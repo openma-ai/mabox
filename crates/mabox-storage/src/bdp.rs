@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
+use serde::{Deserialize, Serialize};
 
 use crate::{ObjectMetaEntry, ObjectStore, Sha256, StorageError, hex_encode, temp_sibling};
 
@@ -37,13 +38,267 @@ pub const DEFAULT_WIRE_CHUNK_BYTES: u64 = 100 * 1024;
 /// Default lower bound for adaptive demand coalescing chunks (`2` chunks = 512 KiB).
 pub const DEFAULT_MIN_ADAPTIVE_LOOKAHEAD_CHUNKS: usize = 2;
 
+/// Default upper bound for adaptive demand coalescing chunks (`32` chunks = 8 MiB).
+pub const DEFAULT_MAX_ADAPTIVE_LOOKAHEAD_CHUNKS: usize = 32;
+
+/// Hard safety ceiling on configurable adaptive demand coalescing chunks.
+pub const MAX_ADAPTIVE_LOOKAHEAD_CHUNKS_CEILING: usize = 64;
+
+/// Hard lower bound on configurable adaptive pack target size (`256 KiB`).
+pub const MIN_ADAPTIVE_PACK_BYTES_FLOOR: u64 = 256 * 1024;
+
 /// Default minimum adaptive pack target size (`1 MiB`).
 pub const DEFAULT_MIN_ADAPTIVE_PACK_BYTES: u64 = 1024 * 1024;
 
 /// Default maximum adaptive pack target size (`16 MiB`).
 pub const DEFAULT_MAX_ADAPTIVE_PACK_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Coarse latency tier derived from observed object-store TTFB (`ADR-021`).
+/// Hard upper bound on configurable adaptive pack target size (`64 MiB`).
+pub const MAX_ADAPTIVE_PACK_BYTES_CEILING: u64 = 64 * 1024 * 1024;
+
+/// Default maximum wire size (`256 KiB`) eligible to update fixed TTFB EWMA.
+///
+/// Decoupling small-payload TTFB probes from large-payload streaming bandwidth
+/// measurements eliminates the positive-feedback loop where larger batches
+/// inflate total transfer latency and falsely push estimated TTFB upward.
+pub const DEFAULT_BDP_TTFB_MAX_SAMPLE_BYTES: u64 = 256 * 1024;
+
+/// Default minimum wire size (`512 KiB`) eligible to update streaming BW EWMA.
+pub const DEFAULT_BDP_BW_MIN_SAMPLE_BYTES: u64 = 512 * 1024;
+
+/// Default minimum TTFB samples required before adaptive BDP activates.
+pub const DEFAULT_BDP_MIN_TTFB_SAMPLES: u64 = 2;
+
+const MIN_TTFB_SAMPLE_BYTES_BOUND: u64 = 16 * 1024;
+const MAX_TTFB_SAMPLE_BYTES_BOUND: u64 = 1024 * 1024;
+const MAX_BW_MIN_SAMPLE_BYTES_BOUND: u64 = 16 * 1024 * 1024;
+const MAX_MIN_TTFB_SAMPLES_BOUND: u64 = 64;
+
+/// Hard clamp on any single observed TTFB sample (`10 s`) so one transient
+/// stall cannot destabilize the EWMA.
+const MAX_OBSERVED_TTFB_US: u64 = 10_000_000;
+const MIN_OBSERVED_BPS: u64 = 1_000_000;
+const MAX_OBSERVED_BPS: u64 = 4_000_000_000;
+/// Conservative streaming throughput assumed before large-transfer samples arrive (`100 MB/s`).
+const DEFAULT_ASSUMED_STREAM_BPS: u64 = 100_000_000;
+/// Effective bandwidth floor (`20 MB/s`) used in smooth BDP sizing so slow
+/// links still coalesce meaningfully without collapsing to zero.
+const MIN_BDP_EFF_BPS: u64 = 20_000_000;
+/// Effective single-stream speculation bandwidth cap (`120 MB/s`) so ultra-fast
+/// 10 Gbps+ Express/LAN stores keep demand lookahead tight instead of
+/// over-speculating on high NIC speed.
+const MAX_BDP_SPECULATION_BPS: u64 = 120_000_000;
+
+/// Omitted-by-default, strictly bounded configuration governing OSS BDP
+/// telemetry calibration and smooth adaptive coalescing (Issue #145 Phase 1, `ADR-021`).
+///
+/// Operators and `mabox-lab` cluster load sweeps can tune these orthogonal
+/// bounds directly—or set `auto_bdp = false` ([`Self::disabled`]) for controlled
+/// OFF vs ON ablations—while 95% of deployments use [`Self::default`] with zero
+/// configuration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OssBdpPolicy {
+    /// Enable smooth BDP-adaptive lookahead and pack sizing (`false` locks to
+    /// the caller's static upper cap for deterministic OFF-vs-ON ablations).
+    pub auto_bdp: bool,
+    /// Minimum adaptive demand lookahead ceiling in chunks (`1..=max_lookahead_chunks`).
+    pub min_lookahead_chunks: usize,
+    /// Maximum adaptive demand lookahead ceiling in chunks (`1..=64`).
+    pub max_lookahead_chunks: usize,
+    /// Minimum adaptive coalesced pack target in bytes (`256 KiB..=max_pack_bytes`).
+    pub min_pack_bytes: u64,
+    /// Maximum adaptive coalesced pack target in bytes (`256 KiB..=64 MiB`).
+    pub max_pack_bytes: u64,
+    /// Maximum transfer size (bytes) eligible to update fixed TTFB EWMA (`16 KiB..=1 MiB`).
+    pub ttfb_max_sample_bytes: u64,
+    /// Minimum transfer size (bytes) eligible to update streaming BW EWMA
+    /// (`ttfb_max_sample_bytes..=16 MiB`).
+    pub bw_min_sample_bytes: u64,
+    /// Minimum small-transfer / probe TTFB samples required before adapting (`1..=64`).
+    pub min_ttfb_samples: u64,
+}
+
+impl Default for OssBdpPolicy {
+    fn default() -> Self {
+        Self {
+            auto_bdp: true,
+            min_lookahead_chunks: DEFAULT_MIN_ADAPTIVE_LOOKAHEAD_CHUNKS,
+            max_lookahead_chunks: DEFAULT_MAX_ADAPTIVE_LOOKAHEAD_CHUNKS,
+            min_pack_bytes: DEFAULT_MIN_ADAPTIVE_PACK_BYTES,
+            max_pack_bytes: DEFAULT_MAX_ADAPTIVE_PACK_BYTES,
+            ttfb_max_sample_bytes: DEFAULT_BDP_TTFB_MAX_SAMPLE_BYTES,
+            bw_min_sample_bytes: DEFAULT_BDP_BW_MIN_SAMPLE_BYTES,
+            min_ttfb_samples: DEFAULT_BDP_MIN_TTFB_SAMPLES,
+        }
+    }
+}
+
+impl OssBdpPolicy {
+    /// Returns a policy with adaptive BDP disabled (`auto_bdp = false`) so
+    /// demand coalescing and pack sealing stay pinned to their static ceilings.
+    #[must_use]
+    pub const fn disabled() -> Self {
+        Self {
+            auto_bdp: false,
+            min_lookahead_chunks: DEFAULT_MIN_ADAPTIVE_LOOKAHEAD_CHUNKS,
+            max_lookahead_chunks: DEFAULT_MAX_ADAPTIVE_LOOKAHEAD_CHUNKS,
+            min_pack_bytes: DEFAULT_MIN_ADAPTIVE_PACK_BYTES,
+            max_pack_bytes: DEFAULT_MAX_ADAPTIVE_PACK_BYTES,
+            ttfb_max_sample_bytes: DEFAULT_BDP_TTFB_MAX_SAMPLE_BYTES,
+            bw_min_sample_bytes: DEFAULT_BDP_BW_MIN_SAMPLE_BYTES,
+            min_ttfb_samples: DEFAULT_BDP_MIN_TTFB_SAMPLES,
+        }
+    }
+
+    /// Validates all field bounds and cross-field ordering invariants fail-closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive validation error if any field falls outside hard
+    /// safety bounds or violates `min <= max` / `ttfb_max_sample_bytes <= bw_min_sample_bytes`.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.min_lookahead_chunks == 0
+            || self.max_lookahead_chunks == 0
+            || self.max_lookahead_chunks > MAX_ADAPTIVE_LOOKAHEAD_CHUNKS_CEILING
+        {
+            return Err(format!(
+                "lookahead chunks must be in 1..={MAX_ADAPTIVE_LOOKAHEAD_CHUNKS_CEILING}, got min={} max={}",
+                self.min_lookahead_chunks, self.max_lookahead_chunks
+            ));
+        }
+        if self.min_lookahead_chunks > self.max_lookahead_chunks {
+            return Err(format!(
+                "min_lookahead_chunks ({}) must be <= max_lookahead_chunks ({})",
+                self.min_lookahead_chunks, self.max_lookahead_chunks
+            ));
+        }
+        if self.min_pack_bytes < MIN_ADAPTIVE_PACK_BYTES_FLOOR
+            || self.max_pack_bytes > MAX_ADAPTIVE_PACK_BYTES_CEILING
+        {
+            return Err(format!(
+                "pack bytes must be in {MIN_ADAPTIVE_PACK_BYTES_FLOOR}..={MAX_ADAPTIVE_PACK_BYTES_CEILING}, got min={} max={}",
+                self.min_pack_bytes, self.max_pack_bytes
+            ));
+        }
+        if self.min_pack_bytes > self.max_pack_bytes {
+            return Err(format!(
+                "min_pack_bytes ({}) must be <= max_pack_bytes ({})",
+                self.min_pack_bytes, self.max_pack_bytes
+            ));
+        }
+        if !(MIN_TTFB_SAMPLE_BYTES_BOUND..=MAX_TTFB_SAMPLE_BYTES_BOUND)
+            .contains(&self.ttfb_max_sample_bytes)
+        {
+            return Err(format!(
+                "ttfb_max_sample_bytes ({}) must be in {MIN_TTFB_SAMPLE_BYTES_BOUND}..={MAX_TTFB_SAMPLE_BYTES_BOUND}",
+                self.ttfb_max_sample_bytes
+            ));
+        }
+        if self.bw_min_sample_bytes < self.ttfb_max_sample_bytes
+            || self.bw_min_sample_bytes > MAX_BW_MIN_SAMPLE_BYTES_BOUND
+        {
+            return Err(format!(
+                "bw_min_sample_bytes ({}) must be in {}..={MAX_BW_MIN_SAMPLE_BYTES_BOUND}",
+                self.bw_min_sample_bytes, self.ttfb_max_sample_bytes
+            ));
+        }
+        if !(1..=MAX_MIN_TTFB_SAMPLES_BOUND).contains(&self.min_ttfb_samples) {
+            return Err(format!(
+                "min_ttfb_samples ({}) must be in 1..={MAX_MIN_TTFB_SAMPLES_BOUND}",
+                self.min_ttfb_samples
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns a strictly hard-clamped copy enforcing every safety bound and
+    /// cross-field ordering invariant even if constructed with raw struct literals.
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        let max_lookahead = self
+            .max_lookahead_chunks
+            .clamp(1, MAX_ADAPTIVE_LOOKAHEAD_CHUNKS_CEILING);
+        let min_lookahead = self.min_lookahead_chunks.clamp(1, max_lookahead);
+        let max_pack = self.max_pack_bytes.clamp(
+            MIN_ADAPTIVE_PACK_BYTES_FLOOR,
+            MAX_ADAPTIVE_PACK_BYTES_CEILING,
+        );
+        let min_pack = self
+            .min_pack_bytes
+            .clamp(MIN_ADAPTIVE_PACK_BYTES_FLOOR, max_pack);
+        let ttfb_max = self
+            .ttfb_max_sample_bytes
+            .clamp(MIN_TTFB_SAMPLE_BYTES_BOUND, MAX_TTFB_SAMPLE_BYTES_BOUND);
+        let bw_min = self
+            .bw_min_sample_bytes
+            .clamp(ttfb_max, MAX_BW_MIN_SAMPLE_BYTES_BOUND);
+        let min_samples = self.min_ttfb_samples.clamp(1, MAX_MIN_TTFB_SAMPLES_BOUND);
+        Self {
+            auto_bdp: self.auto_bdp,
+            min_lookahead_chunks: min_lookahead,
+            max_lookahead_chunks: max_lookahead,
+            min_pack_bytes: min_pack,
+            max_pack_bytes: max_pack,
+            ttfb_max_sample_bytes: ttfb_max,
+            bw_min_sample_bytes: bw_min,
+            min_ttfb_samples: min_samples,
+        }
+    }
+
+    /// Evaluates the effective demand lookahead ceiling for `snap`, bounded by
+    /// `hard_max_chunks` and this policy. Returns `hard_max_chunks` unchanged
+    /// when `auto_bdp == false` or before `min_ttfb_samples` small TTFB samples
+    /// have calibrated.
+    #[must_use]
+    pub fn effective_lookahead_ceiling(
+        &self,
+        snap: &OssBdpSnapshot,
+        hard_max_chunks: usize,
+        chunk_wire_bytes: u64,
+    ) -> usize {
+        if hard_max_chunks == 0 {
+            return 0;
+        }
+        let policy = self.sanitized();
+        if !policy.auto_bdp || !snap.is_calibrated(policy.min_ttfb_samples) {
+            return hard_max_chunks;
+        }
+        let cap = hard_max_chunks.min(policy.max_lookahead_chunks);
+        let floor = policy.min_lookahead_chunks.min(cap);
+        compute_adaptive_lookahead_chunks(
+            snap.ewma_ttfb_ms(),
+            snap.ewma_bandwidth_bps,
+            chunk_wire_bytes,
+            floor,
+            cap,
+        )
+    }
+
+    /// Evaluates the effective coalesced pack auto-seal target in bytes for
+    /// `snap`, bounded by `hard_max_pack_bytes` and this policy. Returns
+    /// `hard_max_pack_bytes` unchanged when `auto_bdp == false` or before
+    /// `min_ttfb_samples` small TTFB samples have calibrated.
+    #[must_use]
+    pub fn effective_pack_target_bytes(
+        &self,
+        snap: &OssBdpSnapshot,
+        hard_max_pack_bytes: u64,
+    ) -> u64 {
+        let policy = self.sanitized();
+        if !policy.auto_bdp || !snap.is_calibrated(policy.min_ttfb_samples) {
+            return hard_max_pack_bytes;
+        }
+        let cap = hard_max_pack_bytes.min(policy.max_pack_bytes);
+        let floor = policy.min_pack_bytes.min(cap);
+        compute_adaptive_pack_target_bytes(snap.ewma_ttfb_ms(), snap.ewma_bandwidth_bps, floor, cap)
+    }
+}
+
+/// Coarse observational latency label derived from measured OSS TTFB (`ADR-021`).
+///
+/// Used strictly for telemetry/reporting (never as a discontinuous control cliff
+/// in [`compute_adaptive_lookahead_chunks`] or [`compute_adaptive_pack_target_bytes`]).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OssLatencyTier {
     /// Local NVMe/MinIO or AWS S3 Express One Zone (`< 10 ms` TTFB).
@@ -71,12 +326,24 @@ impl OssLatencyTier {
 /// Point-in-time snapshot of observed OSS BDP telemetry.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct OssBdpSnapshot {
+    /// Total completed transfers and probes observed.
     pub samples: u64,
+    /// Small-transfer / probe observations contributing to `ewma_ttfb_us`.
+    pub ttfb_samples: u64,
+    /// Large-transfer observations contributing to `ewma_bandwidth_bps`.
+    pub bw_samples: u64,
     pub ewma_ttfb_us: u64,
     pub ewma_bandwidth_bps: u64,
 }
 
 impl OssBdpSnapshot {
+    /// Returns `true` once at least `min_ttfb_samples` decoupled TTFB
+    /// observations have been collected.
+    #[must_use]
+    pub const fn is_calibrated(&self, min_ttfb_samples: u64) -> bool {
+        self.ttfb_samples >= min_ttfb_samples
+    }
+
     /// Returns the EWMA TTFB rounded to whole milliseconds.
     #[must_use]
     pub const fn ewma_ttfb_ms(&self) -> u64 {
@@ -98,7 +365,7 @@ impl OssBdpSnapshot {
         }
     }
 
-    /// Returns the latency tier corresponding to current observations.
+    /// Returns the observational latency tier corresponding to current TTFB.
     #[must_use]
     pub const fn tier(&self) -> OssLatencyTier {
         OssLatencyTier::from_ttfb_ms(self.ewma_ttfb_ms())
@@ -106,105 +373,157 @@ impl OssBdpSnapshot {
 }
 
 /// Lock-free atomic EWMA tracker for observed object-store request latency and
-/// streaming throughput.
-#[derive(Debug, Default)]
+/// streaming throughput with strict open-loop small-vs-large decoupling
+/// (verified in `formal/ilvm/oss_bdp_estimator.ilvm`).
+#[derive(Debug)]
 pub struct OssBdpTelemetry {
     samples: AtomicU64,
+    ttfb_samples: AtomicU64,
+    bw_samples: AtomicU64,
     ewma_ttfb_us: AtomicU64,
     ewma_bandwidth_bps: AtomicU64,
+    ttfb_max_sample_bytes: u64,
+    bw_min_sample_bytes: u64,
+}
+
+impl Default for OssBdpTelemetry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn update_ewma_atomic(target: &AtomicU64, sample: u64, initialize: bool, min_v: u64, max_v: u64) {
+    let clamped = sample.clamp(min_v, max_v);
+    let mut cur = target.load(Ordering::Acquire);
+    loop {
+        let next = if initialize || cur == 0 {
+            clamped
+        } else {
+            (cur.saturating_mul(3).saturating_add(clamped) / 4).clamp(min_v, max_v)
+        };
+        match target.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(observed) => cur = observed,
+        }
+    }
 }
 
 impl OssBdpTelemetry {
-    /// Creates an empty telemetry observer (`samples == 0`).
+    /// Creates an empty telemetry observer (`samples == 0`) using default
+    /// small/large decoupling thresholds (`256 KiB` / `512 KiB`).
     #[must_use]
     pub const fn new() -> Self {
         Self {
             samples: AtomicU64::new(0),
+            ttfb_samples: AtomicU64::new(0),
+            bw_samples: AtomicU64::new(0),
             ewma_ttfb_us: AtomicU64::new(0),
             ewma_bandwidth_bps: AtomicU64::new(0),
+            ttfb_max_sample_bytes: DEFAULT_BDP_TTFB_MAX_SAMPLE_BYTES,
+            bw_min_sample_bytes: DEFAULT_BDP_BW_MIN_SAMPLE_BYTES,
         }
     }
 
-    /// Records one completed remote read/write transfer of `wire_bytes` that took `elapsed`.
-    ///
-    /// Uses a `1/4` EWMA smoothing factor (`new = (3 * old + sample) / 4`) with
-    /// atomic lock-free updates. Separates fixed per-request TTFB (`L`) from
-    /// wire serialization time (`W / B`) without circularly feeding TTFB-polluted
-    /// `W / T_total` back into TTFB subtraction.
-    pub fn record_transfer(&self, wire_bytes: u64, elapsed: Duration) {
-        const BASELINE_STREAM_BPS: u64 = 200_000_000; // 200 MB/s baseline before large-transfer samples
+    /// Creates an empty telemetry observer configured from `policy`'s sanitized
+    /// sample-size thresholds.
+    #[must_use]
+    pub fn with_policy(policy: OssBdpPolicy) -> Self {
+        let p = policy.sanitized();
+        Self {
+            samples: AtomicU64::new(0),
+            ttfb_samples: AtomicU64::new(0),
+            bw_samples: AtomicU64::new(0),
+            ewma_ttfb_us: AtomicU64::new(0),
+            ewma_bandwidth_bps: AtomicU64::new(0),
+            ttfb_max_sample_bytes: p.ttfb_max_sample_bytes,
+            bw_min_sample_bytes: p.bw_min_sample_bytes,
+        }
+    }
 
+    /// Explicitly records a zero-body or header-only TTFB probe (e.g., `HEAD`).
+    pub fn record_ttfb_probe(&self, elapsed: Duration) {
+        self.record_transfer(0, elapsed);
+    }
+
+    /// Records one completed remote transfer of `wire_bytes` that took `elapsed`.
+    ///
+    /// Uses strictly decoupled open-loop estimation (`1/4` lock-free CAS EWMA):
+    /// - Small transfers (`wire_bytes <= ttfb_max_sample_bytes`, default `256 KiB`)
+    ///   update ONLY `ewma_ttfb_us` (optionally subtracting tiny known wire
+    ///   serialization time once streaming BW is calibrated).
+    /// - Large transfers (`wire_bytes >= bw_min_sample_bytes`, default `512 KiB`)
+    ///   update ONLY `ewma_bandwidth_bps` and **NEVER** perturb `ewma_ttfb_us`,
+    ///   making batch-size-induced TTFB positive feedback impossible.
+    pub fn record_transfer(&self, wire_bytes: u64, elapsed: Duration) {
         let elapsed_us = u64::try_from(elapsed.as_micros())
             .unwrap_or(u64::MAX)
             .max(1);
-        let prev_samples = self.samples.fetch_add(1, Ordering::AcqRel);
+        self.samples.fetch_add(1, Ordering::AcqRel);
 
-        let cur_bps = self.ewma_bandwidth_bps.load(Ordering::Acquire);
-        let cur_ttfb = self.ewma_ttfb_us.load(Ordering::Acquire);
-
-        // Estimate the fixed TTFB component cleanly:
-        // - Small transfers (<= 256 KiB) are dominated by fixed request TTFB.
-        // - Larger transfers subtract estimated serialization time `W / B_stream`
-        //   using a non-circular bandwidth estimate (clamped so moderate <= 2 MiB
-        //   transfers never under-estimate high TTFB by more than 50%).
-        let stream_bps_for_ttfb = if cur_bps >= 50_000_000 {
-            cur_bps
-        } else {
-            BASELINE_STREAM_BPS
-        };
-        let est_transfer_us = if wire_bytes > 256 * 1024 {
-            u64::try_from(
-                u128::from(wire_bytes).saturating_mul(1_000_000) / u128::from(stream_bps_for_ttfb),
-            )
-            .unwrap_or(u64::MAX)
-        } else {
-            0
-        };
-        let ttfb_floor = if wire_bytes <= 2 * 1024 * 1024 {
-            elapsed_us / 2
-        } else {
-            elapsed_us / 4
-        };
-        let sample_ttfb_us = elapsed_us
-            .saturating_sub(est_transfer_us)
-            .max(ttfb_floor)
-            .max(1);
-
-        // Estimate streaming bandwidth from wire bytes divided by post-TTFB
-        // transfer time so high TTFB does not artificially depress bandwidth.
-        let ttfb_est = if prev_samples == 0 {
-            sample_ttfb_us
-        } else {
-            cur_ttfb
-        };
-        let net_transfer_us = elapsed_us
-            .saturating_sub(ttfb_est.min(elapsed_us.saturating_mul(3) / 4))
-            .max(1);
-        let sample_bps = u64::try_from(
-            (u128::from(wire_bytes).saturating_mul(1_000_000) / u128::from(net_transfer_us))
-                .clamp(1_000_000, 4_000_000_000),
-        )
-        .unwrap_or(4_000_000_000);
-
-        if prev_samples == 0 {
-            self.ewma_ttfb_us.store(sample_ttfb_us, Ordering::Release);
-            let init_bps = if wire_bytes >= 256 * 1024 {
-                sample_bps
+        if wire_bytes <= self.ttfb_max_sample_bytes {
+            let bw_count = self.bw_samples.load(Ordering::Acquire);
+            let cur_bps = self.ewma_bandwidth_bps.load(Ordering::Acquire);
+            let est_wire_us = if wire_bytes > 0 && bw_count > 0 && cur_bps >= MIN_OBSERVED_BPS {
+                u64::try_from(
+                    u128::from(wire_bytes).saturating_mul(1_000_000) / u128::from(cur_bps),
+                )
+                .unwrap_or(u64::MAX)
+                .min(elapsed_us / 2)
             } else {
-                BASELINE_STREAM_BPS
+                0
             };
-            self.ewma_bandwidth_bps.store(init_bps, Ordering::Release);
+            let sample_ttfb_us = elapsed_us
+                .saturating_sub(est_wire_us)
+                .clamp(1, MAX_OBSERVED_TTFB_US);
+            let prev_ttfb = self.ttfb_samples.fetch_add(1, Ordering::AcqRel);
+            update_ewma_atomic(
+                &self.ewma_ttfb_us,
+                sample_ttfb_us,
+                prev_ttfb == 0,
+                1,
+                MAX_OBSERVED_TTFB_US,
+            );
+            // Seed conservative streaming BW once TTFB initializes if no large
+            // transfer has arrived yet so BDP calculations stay well-formed.
+            let _ = self.ewma_bandwidth_bps.compare_exchange(
+                0,
+                DEFAULT_ASSUMED_STREAM_BPS,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
             return;
         }
 
-        let next_ttfb = cur_ttfb.saturating_mul(3).saturating_add(sample_ttfb_us) / 4;
-        self.ewma_ttfb_us.store(next_ttfb.max(1), Ordering::Release);
-
-        // Update streaming bandwidth EWMA on meaningful payload transfers (>= 256 KiB).
-        if wire_bytes >= 256 * 1024 {
-            let next_bps = cur_bps.saturating_mul(3).saturating_add(sample_bps) / 4;
-            self.ewma_bandwidth_bps
-                .store(next_bps.max(1_000_000), Ordering::Release);
+        if wire_bytes >= self.bw_min_sample_bytes {
+            let ttfb_count = self.ttfb_samples.load(Ordering::Acquire);
+            let net_wire_us = if ttfb_count > 0 {
+                let cur_ttfb = self.ewma_ttfb_us.load(Ordering::Acquire);
+                let Some(diff) = elapsed_us.checked_sub(cur_ttfb) else {
+                    // Faster than EWMA TTFB (jitter outlier): skip BW update.
+                    return;
+                };
+                // Require the wire-serialization share to be distinguishable
+                // above TTFB jitter (>= max(1 us, cur_ttfb / 8)).
+                if diff < (cur_ttfb / 8).max(1) {
+                    return;
+                }
+                diff
+            } else {
+                elapsed_us
+            };
+            let sample_bps = u64::try_from(
+                (u128::from(wire_bytes).saturating_mul(1_000_000) / u128::from(net_wire_us))
+                    .clamp(u128::from(MIN_OBSERVED_BPS), u128::from(MAX_OBSERVED_BPS)),
+            )
+            .unwrap_or(MAX_OBSERVED_BPS);
+            let prev_bw = self.bw_samples.fetch_add(1, Ordering::AcqRel);
+            update_ewma_atomic(
+                &self.ewma_bandwidth_bps,
+                sample_bps,
+                prev_bw == 0,
+                MIN_OBSERVED_BPS,
+                MAX_OBSERVED_BPS,
+            );
         }
     }
 
@@ -213,19 +532,21 @@ impl OssBdpTelemetry {
     pub fn snapshot(&self) -> OssBdpSnapshot {
         OssBdpSnapshot {
             samples: self.samples.load(Ordering::Acquire),
+            ttfb_samples: self.ttfb_samples.load(Ordering::Acquire),
+            bw_samples: self.bw_samples.load(Ordering::Acquire),
             ewma_ttfb_us: self.ewma_ttfb_us.load(Ordering::Acquire),
             ewma_bandwidth_bps: self.ewma_bandwidth_bps.load(Ordering::Acquire),
         }
     }
 }
 
-/// Pure Sans-I/O Pareto policy (`ADR-021`): derives the optimal demand-fault
-/// look-ahead chunk count `k*` from observed OSS TTFB (`ewma_ttfb_ms`) and
-/// bandwidth (`ewma_bandwidth_bps`).
+/// Pure Sans-I/O Pareto policy (`ADR-021`, Issue #145 Phase 1): derives the
+/// optimal demand-fault look-ahead chunk count `k*` from observed OSS TTFB
+/// (`ewma_ttfb_ms`) and streaming bandwidth (`ewma_bandwidth_bps`).
 ///
-/// Closed-form operating point:
-/// `k* = clamp(floor(0.5 * L * B / chunk_wire_bytes), tier_floor..=tier_cap)`
-/// bounded inside `min_chunks..=max_chunks`.
+/// Strictly continuous, Lipschitz-smooth, and monotone (zero discrete tier
+/// cliff jumps):
+/// `k* = clamp(floor(0.5 * L * clamp(B, 20 MB/s, 120 MB/s) / chunk_wire_bytes), min_chunks..=max_chunks)`.
 #[must_use]
 pub fn compute_adaptive_lookahead_chunks(
     ewma_ttfb_ms: u64,
@@ -239,27 +560,17 @@ pub fn compute_adaptive_lookahead_chunks(
     }
     let min_c = min_chunks.min(max_chunks);
     let wire = chunk_wire_bytes.max(16 * 1024);
-    let bps = ewma_bandwidth_bps.max(1_000_000);
+    let bps = ewma_bandwidth_bps.clamp(MIN_BDP_EFF_BPS, MAX_BDP_SPECULATION_BPS);
 
-    // Compute `0.5 * L * B / chunk_wire_bytes` using integer arithmetic.
-    let half_bdp_bytes = (u128::from(ewma_ttfb_ms) * u128::from(bps)) / 2_000_u128;
+    // Compute `0.5 * L * B_eff / chunk_wire_bytes` using overflow-safe u128 math.
+    let half_bdp_bytes = u128::from(ewma_ttfb_ms).saturating_mul(u128::from(bps)) / 2_000_u128;
     let raw_chunks = usize::try_from(half_bdp_bytes / u128::from(wire)).unwrap_or(max_chunks);
-
-    // Apply tier-aware dominance guards so ultra-fast Express stores stay tight
-    // (avoiding read amplification) while high-TTFB cloud stores coalesce aggressively.
-    let (tier_floor, tier_cap) = match OssLatencyTier::from_ttfb_ms(ewma_ttfb_ms) {
-        OssLatencyTier::UltraFastExpress => (min_c, 4_usize.min(max_chunks).max(min_c)),
-        OssLatencyTier::StandardRegional => (min_c.max(4).min(max_chunks), max_chunks),
-        OssLatencyTier::HighLatencyCloud => (min_c.max(12).min(max_chunks), max_chunks),
-    };
-
-    raw_chunks
-        .clamp(tier_floor, tier_cap)
-        .clamp(min_c, max_chunks)
+    raw_chunks.clamp(min_c, max_chunks)
 }
 
-/// Pure Sans-I/O Pareto policy (`ADR-021`): derives the optimal coalesced pack
-/// target byte size (`~1.5 * BDP`) clamped to `[min_bytes, max_bytes]`.
+/// Pure Sans-I/O Pareto policy (`ADR-021`, Issue #145 Phase 1): derives the
+/// optimal coalesced pack target byte size (`1.5 * L * clamp(B, 20 MB/s, 120 MB/s)`)
+/// smoothly clamped to `[min_bytes, max_bytes]` with zero discrete tier cliffs.
 #[must_use]
 pub fn compute_adaptive_pack_target_bytes(
     ewma_ttfb_ms: u64,
@@ -268,16 +579,14 @@ pub fn compute_adaptive_pack_target_bytes(
     max_bytes: u64,
 ) -> u64 {
     let min_b = min_bytes.min(max_bytes);
-    let bps = ewma_bandwidth_bps.max(1_000_000);
-    // `1.5 * L * B`
-    let bdp_150pct = (u128::from(ewma_ttfb_ms) * u128::from(bps) * 3_u128) / 2_000_u128;
-    let target = u64::try_from(bdp_150pct).unwrap_or(max_bytes);
-    let tier_floor = match OssLatencyTier::from_ttfb_ms(ewma_ttfb_ms) {
-        OssLatencyTier::UltraFastExpress => min_b,
-        OssLatencyTier::StandardRegional => (2 * 1024 * 1024_u64).clamp(min_b, max_bytes),
-        OssLatencyTier::HighLatencyCloud => (4 * 1024 * 1024_u64).clamp(min_b, max_bytes),
-    };
-    target.max(tier_floor).clamp(min_b, max_bytes)
+    let bps = ewma_bandwidth_bps.clamp(MIN_BDP_EFF_BPS, MAX_BDP_SPECULATION_BPS);
+    let bdp_150pct = u128::from(ewma_ttfb_ms)
+        .saturating_mul(u128::from(bps))
+        .saturating_mul(3_u128)
+        / 2_000_u128;
+    u64::try_from(bdp_150pct)
+        .unwrap_or(max_bytes)
+        .clamp(min_b, max_bytes)
 }
 
 /// Pure Sans-I/O Linux `mm/readahead.c`-isomorphic sequentiality detector and
@@ -1070,14 +1379,219 @@ mod tests {
     fn telemetry_ewma_converges_without_locks() {
         let t = OssBdpTelemetry::new();
         assert_eq!(t.snapshot().samples, 0);
+        assert_eq!(t.snapshot().ttfb_samples, 0);
         for _ in 0..8 {
             // Simulate 160 ms R2 fetch of 200 KiB
             t.record_transfer(200 * 1024, Duration::from_millis(160));
         }
         let snap = t.snapshot();
         assert_eq!(snap.samples, 8);
+        assert_eq!(snap.ttfb_samples, 8);
+        assert_eq!(snap.bw_samples, 0);
         assert_eq!(snap.tier(), OssLatencyTier::HighLatencyCloud);
         assert!(snap.ewma_ttfb_ms() >= 100);
+    }
+
+    #[test]
+    fn decoupled_bdp_has_zero_positive_feedback_on_large_transfers_and_accepts_slow_r2_bw() {
+        // 1. S3 Express (true L = 2 ms, B = 200 MB/s):
+        //    First 2 small transfers calibrate TTFB (~2 ms). Then 32 huge 16 MiB
+        //    transfers taking 82 ms MUST NEVER drag `ewma_ttfb_us` upward!
+        let express = OssBdpTelemetry::new();
+        express.record_transfer(64 * 1024, Duration::from_millis(2));
+        express.record_transfer(64 * 1024, Duration::from_millis(2));
+        for _ in 0..32 {
+            express.record_transfer(16 * 1024 * 1024, Duration::from_millis(82));
+        }
+        let esnap = express.snapshot();
+        assert_eq!(esnap.ttfb_samples, 2);
+        assert_eq!(esnap.bw_samples, 32);
+        assert_eq!(esnap.ewma_ttfb_ms(), 2);
+        assert_eq!(esnap.tier(), OssLatencyTier::UltraFastExpress);
+        assert!(
+            (180_000_000..=230_000_000).contains(&esnap.ewma_bandwidth_bps),
+            "S3 Express streaming BW should converge near ~209 MB/s, got {}",
+            esnap.ewma_bandwidth_bps
+        );
+        let express_k = OssBdpPolicy::default().effective_lookahead_ceiling(
+            &esnap,
+            32,
+            DEFAULT_WIRE_CHUNK_BYTES,
+        );
+        assert!(
+            express_k <= 4,
+            "S3 Express lookahead must remain tight after 16 MiB transfers, got {express_k}"
+        );
+
+        // 2. Real Vultr + R2 regime (true L = 53 ms, B = 23.3 MB/s):
+        //    Slow BW (< 50 MB/s) MUST be learned faithfully without magic rejection,
+        //    and fast jitter outliers (< ewma_ttfb) MUST be skipped cleanly.
+        let r2 = OssBdpTelemetry::new();
+        r2.record_ttfb_probe(Duration::from_millis(53));
+        r2.record_ttfb_probe(Duration::from_millis(53));
+        for _ in 0..16 {
+            // 2 MiB at 23.3 MB/s = ~90 ms wire + 53 ms TTFB = 143 ms total
+            r2.record_transfer(2 * 1024 * 1024, Duration::from_millis(143));
+        }
+        let before_outlier = r2.snapshot();
+        assert_eq!(before_outlier.ttfb_samples, 2);
+        assert_eq!(before_outlier.bw_samples, 16);
+        assert_eq!(before_outlier.ewma_ttfb_ms(), 53);
+        assert!(
+            (20_000_000..=27_000_000).contains(&before_outlier.ewma_bandwidth_bps),
+            "Real R2 23.3 MB/s BW must be learned faithfully, got {}",
+            before_outlier.ewma_bandwidth_bps
+        );
+
+        // Fast outlier below EWMA TTFB must not corrupt BW.
+        r2.record_transfer(2 * 1024 * 1024, Duration::from_millis(40));
+        let after_outlier = r2.snapshot();
+        assert_eq!(after_outlier.bw_samples, before_outlier.bw_samples);
+        assert_eq!(
+            after_outlier.ewma_bandwidth_bps,
+            before_outlier.ewma_bandwidth_bps
+        );
+    }
+
+    #[test]
+    fn adaptive_bdp_curves_are_smooth_monotone_and_clamped_on_extremes() {
+        // Verify zero cliff jumps across 9->10 ms and 79->80 ms (Lipschitz smooth + monotone).
+        for bps in [23_300_000_u64, 50_000_000, 120_000_000, 1_000_000_000] {
+            let mut prev_k = 0_usize;
+            let mut prev_pack = 0_u64;
+            for ttfb_ms in 0..=200_u64 {
+                let k = compute_adaptive_lookahead_chunks(
+                    ttfb_ms,
+                    bps,
+                    DEFAULT_WIRE_CHUNK_BYTES,
+                    2,
+                    32,
+                );
+                let pack = compute_adaptive_pack_target_bytes(
+                    ttfb_ms,
+                    bps,
+                    DEFAULT_MIN_ADAPTIVE_PACK_BYTES,
+                    DEFAULT_MAX_ADAPTIVE_PACK_BYTES,
+                );
+                assert!((2..=32).contains(&k));
+                assert!(
+                    (DEFAULT_MIN_ADAPTIVE_PACK_BYTES..=DEFAULT_MAX_ADAPTIVE_PACK_BYTES)
+                        .contains(&pack)
+                );
+                if ttfb_ms > 0 {
+                    assert!(
+                        k >= prev_k,
+                        "lookahead must be monotone at ttfb={ttfb_ms}ms"
+                    );
+                    assert!(
+                        k - prev_k <= 1,
+                        "lookahead must have no cliff jump at ttfb={ttfb_ms}ms: {prev_k} -> {k}"
+                    );
+                    assert!(
+                        pack >= prev_pack,
+                        "pack target must be monotone at ttfb={ttfb_ms}ms"
+                    );
+                    assert!(
+                        pack - prev_pack <= 200_000,
+                        "pack target must have no cliff jump at ttfb={ttfb_ms}ms: {prev_pack} -> {pack}"
+                    );
+                }
+                prev_k = k;
+                prev_pack = pack;
+            }
+        }
+
+        // Extreme values: 0, 1, u64::MAX must never panic or escape bounds.
+        assert_eq!(compute_adaptive_lookahead_chunks(0, 0, 0, 2, 32), 2);
+        assert_eq!(
+            compute_adaptive_lookahead_chunks(u64::MAX, u64::MAX, 0, 2, 32),
+            32
+        );
+        assert_eq!(compute_adaptive_lookahead_chunks(100, 100, 100, 2, 0), 0);
+        assert_eq!(
+            compute_adaptive_pack_target_bytes(0, 0, DEFAULT_MIN_ADAPTIVE_PACK_BYTES, 16 << 20),
+            DEFAULT_MIN_ADAPTIVE_PACK_BYTES
+        );
+        assert_eq!(
+            compute_adaptive_pack_target_bytes(
+                u64::MAX,
+                u64::MAX,
+                DEFAULT_MIN_ADAPTIVE_PACK_BYTES,
+                16 << 20
+            ),
+            16 << 20
+        );
+
+        let extreme_tel = OssBdpTelemetry::new();
+        extreme_tel.record_transfer(0, Duration::ZERO);
+        extreme_tel.record_transfer(1, Duration::from_secs(3600));
+        extreme_tel.record_transfer(u64::MAX, Duration::from_secs(3600));
+        let snap = extreme_tel.snapshot();
+        assert!(snap.ewma_ttfb_us <= MAX_OBSERVED_TTFB_US);
+        assert!((MIN_OBSERVED_BPS..=MAX_OBSERVED_BPS).contains(&snap.ewma_bandwidth_bps));
+    }
+
+    #[test]
+    fn bdp_policy_config_serde_validation_sanitization_and_off_lock() {
+        // Omitted-by-default JSON deserializes cleanly to defaults.
+        let from_empty: OssBdpPolicy = serde_json::from_str("{}").expect("empty serde default");
+        assert_eq!(from_empty, OssBdpPolicy::default());
+        assert!(from_empty.validate().is_ok());
+
+        // Invalid / inverted / extreme configs fail closed on validate(), and sanitize cleanly.
+        let broken = OssBdpPolicy {
+            auto_bdp: true,
+            min_lookahead_chunks: 40,
+            max_lookahead_chunks: 999,
+            min_pack_bytes: 100 * 1024 * 1024,
+            max_pack_bytes: 1024,
+            ttfb_max_sample_bytes: 4 * 1024 * 1024,
+            bw_min_sample_bytes: 8 * 1024,
+            min_ttfb_samples: 0,
+        };
+        assert!(broken.validate().is_err());
+        let fixed = broken.sanitized();
+        assert!(fixed.validate().is_ok());
+        assert!(fixed.min_lookahead_chunks <= fixed.max_lookahead_chunks);
+        assert!(fixed.min_pack_bytes <= fixed.max_pack_bytes);
+        assert!(fixed.ttfb_max_sample_bytes <= fixed.bw_min_sample_bytes);
+
+        // Disabled policy strictly pins lookahead and pack target to static caps.
+        let express_snap = OssBdpSnapshot {
+            samples: 10,
+            ttfb_samples: 5,
+            bw_samples: 5,
+            ewma_ttfb_us: 2_000,
+            ewma_bandwidth_bps: 200_000_000,
+        };
+        let off = OssBdpPolicy::disabled();
+        assert_eq!(
+            off.effective_lookahead_ceiling(&express_snap, 16, DEFAULT_WIRE_CHUNK_BYTES),
+            16
+        );
+        assert_eq!(
+            off.effective_pack_target_bytes(&express_snap, 16 * 1024 * 1024),
+            16 * 1024 * 1024
+        );
+
+        // Custom sweep bounds are honored strictly.
+        let custom = OssBdpPolicy {
+            auto_bdp: true,
+            min_lookahead_chunks: 5,
+            max_lookahead_chunks: 9,
+            min_pack_bytes: 3 * 1024 * 1024,
+            max_pack_bytes: 6 * 1024 * 1024,
+            ..OssBdpPolicy::default()
+        };
+        assert!(custom.validate().is_ok());
+        assert_eq!(
+            custom.effective_lookahead_ceiling(&express_snap, 32, DEFAULT_WIRE_CHUNK_BYTES),
+            5
+        );
+        assert_eq!(
+            custom.effective_pack_target_bytes(&express_snap, 16 * 1024 * 1024),
+            3 * 1024 * 1024
+        );
     }
 
     #[test]

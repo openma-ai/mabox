@@ -1,0 +1,170 @@
+// First-Principles ILVM v0.6 specification: Decoupled, Zero-Positive-Feedback
+// OSS BDP Estimator & Configurable Smooth Policy (Issue #145 Phase 1, ADR-021).
+//
+// Models BOTH the physical OSS transfer regimes (S3 Express 2ms/200MB/s,
+// Standard Regional 25ms/200MB/s, Cloudflare R2 53ms/23MB/s) AND the decoupled
+// open-loop telemetry estimator so ILVM formally proves:
+//   1. `INV_NO_POSITIVE_FEEDBACK_ON_LARGE_TRANSFER`: Large transfers (>= 512 KiB,
+//      e.g. 16 MiB taking 82 ms on S3 Express) NEVER perturb `est_ttfb`, making
+//      the "larger batch -> higher elapsed/4 -> higher ewma_ttfb -> larger batch"
+//      positive-feedback spiral unreachable.
+//   2. `INV_LOW_BW_ACCEPTED_ON_R2`: Real slow-cloud bandwidths (`SlowB`, e.g.
+//      23.3 MB/s on R2) are faithfully learned without any `>= 50 MB/s` magic
+//      rejection threshold.
+//   3. `INV_OFF_OR_WARMUP_STAYS_STATIC`: When `auto_bdp == false` (OFF ablation)
+//      or `ttfb_samples < 2` (uncalibrated), the controller strictly emits
+//      `StaticMax` without hallucinating TTFB from large-transfer latency.
+//   4. `INV_EXPRESS_STAYS_TIGHT_WHEN_CALIBRATED`: Under `S3Express` with
+//      `auto_bdp == true` and `ttfb_samples >= 2`, the window strictly remains
+//      `Tight` across any interleaving of small and large transfers.
+//   5. `INV_TRANSFER_ACK_SOUNDNESS`: Returning `Ok` from transfer recording
+//      requires the underlying mutating effect to have applied.
+
+module oss_bdp_estimator version 1
+
+type PhysicalRegime = enum { Unset, S3Express, StandardRegional, CloudR2 }
+type LatencyBand = enum { UnknownL, LowL, MidL, HighL }
+type BandwidthBand = enum { UnknownB, SlowB, FastB }
+type WindowChoice = enum { StaticMax, Tight, Moderate, Wide }
+
+state OssBdpEstimatorFsm {
+  regime: PhysicalRegime = Unset,
+  auto_bdp: bool = true,
+  ttfb_samples: u64 = 0,
+  bw_samples: u64 = 0,
+  est_ttfb: LatencyBand = UnknownL,
+  est_bw: BandwidthBand = UnknownB,
+  last_window: WindowChoice = StaticMax,
+  small_applied: bool = false,
+  small_acked: bool = false,
+  large_applied: bool = false,
+  large_acked: bool = false,
+}
+
+effects {
+  mutating apply_small_transfer(obs_l: LatencyBand, next_ttfb_samples: u64, next_win: WindowChoice) -> ()
+    apply {
+      ttfb_samples = next_ttfb_samples;
+      est_ttfb = obs_l;
+      last_window = next_win;
+      small_applied = true;
+    };
+
+  mutating apply_large_transfer(obs_b: BandwidthBand, next_bw_samples: u64, next_win: WindowChoice) -> ()
+    apply {
+      bw_samples = next_bw_samples;
+      est_bw = obs_b;
+      last_window = next_win;
+      large_applied = true;
+    };
+}
+
+invariant INV_NO_POSITIVE_FEEDBACK_ON_LARGE_TRANSFER "Large transfers MUST NEVER drift est_ttfb away from the physical regime TTFB" {
+  (ttfb_samples == 0 => est_ttfb == UnknownL) &&
+  (ttfb_samples > 0 => (
+    (regime == S3Express => est_ttfb == LowL) &&
+    (regime == StandardRegional => est_ttfb == MidL) &&
+    (regime == CloudR2 => est_ttfb == HighL)
+  )) &&
+  ttfb_samples <= 2 &&
+  bw_samples <= 2
+}
+
+invariant INV_LOW_BW_ACCEPTED_ON_R2 "Streaming bandwidth estimator MUST accept slow cloud throughput (e.g. R2 23.3 MB/s) without magic >= 50 MB/s cutoff" {
+  (bw_samples == 0 => est_bw == UnknownB) &&
+  (bw_samples > 0 => (
+    (regime == CloudR2 => est_bw == SlowB) &&
+    ((regime == S3Express || regime == StandardRegional) => est_bw == FastB)
+  ))
+}
+
+invariant INV_OFF_OR_WARMUP_STAYS_STATIC "When auto_bdp is disabled or fewer than 2 small TTFB samples exist, controller MUST emit StaticMax" {
+  ((!auto_bdp || ttfb_samples < 2) => last_window == StaticMax)
+}
+
+invariant INV_CALIBRATED_MONOTONE_WINDOW "Calibrated auto_bdp window MUST stay Tight on S3Express and never collapse to StaticMax once calibrated" {
+  (auto_bdp && ttfb_samples >= 2 && regime == S3Express => last_window == Tight) &&
+  (auto_bdp && ttfb_samples >= 2 && regime == StandardRegional => last_window == Moderate) &&
+  (auto_bdp && ttfb_samples >= 2 && regime == CloudR2 && est_bw == SlowB => last_window == Moderate) &&
+  (auto_bdp && ttfb_samples >= 2 && regime == CloudR2 && est_bw != SlowB => last_window == Wide)
+}
+
+invariant INV_TRANSFER_ACK_SOUNDNESS "Acknowledging small or large transfer recording requires the mutating effect to have applied" {
+  (small_acked == true => small_applied == true) &&
+  (large_acked == true => large_applied == true)
+}
+
+eventually strong_fair LIVE_CALIBRATION_CONVERGES "Under fair small transfers, an active auto_bdp estimator converges to calibrated ttfb_samples == 2" {
+  (regime != Unset && auto_bdp && ttfb_samples < 2) ~> (ttfb_samples == 2)
+}
+
+// Initialize the physical OSS regime and configurable `auto_bdp` mode once.
+flow configure_cluster(next_regime: PhysicalRegime, enable_auto: bool)
+  requires regime == Unset && next_regime != Unset
+{
+  regime = next_regime;
+  auto_bdp = enable_auto;
+  return Ok();
+}
+
+// Complete a small transfer (`<= ttfb_max_sample_bytes`, default 256 KiB):
+// updates ONLY `est_ttfb` and `ttfb_samples`, then recomputes smooth bounded window.
+flow complete_small_transfer() requires regime != Unset {
+  let obs_l = if regime == S3Express {
+    LowL
+  } else {
+    if regime == StandardRegional { MidL } else { HighL }
+  };
+  let next_n = if ttfb_samples < 2 { ttfb_samples + 1 } else { 2 };
+  let next_win = if !auto_bdp || next_n < 2 {
+    StaticMax
+  } else {
+    if obs_l == LowL {
+      Tight
+    } else {
+      if obs_l == MidL {
+        Moderate
+      } else {
+        if est_bw == SlowB { Moderate } else { Wide }
+      }
+    }
+  };
+
+  @record_small
+  perform apply_small_transfer(obs_l, next_n, next_win) on {
+    Rejected | Ambiguous => {
+      return Err("small_transfer_failed");
+    }
+  };
+  small_acked = true;
+  return Ok();
+}
+
+// Complete a large transfer (`>= bw_min_sample_bytes`, default 512 KiB, up to 16 MiB):
+// updates ONLY `est_bw` and `bw_samples` — NEVER mutates `est_ttfb`!
+flow complete_large_transfer() requires regime != Unset {
+  let obs_b = if regime == CloudR2 { SlowB } else { FastB };
+  let next_n = if bw_samples < 2 { bw_samples + 1 } else { 2 };
+  let next_win = if !auto_bdp || ttfb_samples < 2 {
+    StaticMax
+  } else {
+    if est_ttfb == LowL {
+      Tight
+    } else {
+      if est_ttfb == MidL {
+        Moderate
+      } else {
+        if obs_b == SlowB { Moderate } else { Wide }
+      }
+    }
+  };
+
+  @record_large
+  perform apply_large_transfer(obs_b, next_n, next_win) on {
+    Rejected | Ambiguous => {
+      return Err("large_transfer_failed");
+    }
+  };
+  large_acked = true;
+  return Ok();
+}

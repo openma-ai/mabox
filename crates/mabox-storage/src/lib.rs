@@ -15,9 +15,12 @@ pub mod upload_queue;
 pub mod working_set;
 pub use bdp::{
     CdnReadConfig, CdnReadStatsSnapshot, CdnReadThroughObjectStore,
+    DEFAULT_BDP_BW_MIN_SAMPLE_BYTES, DEFAULT_BDP_MIN_TTFB_SAMPLES,
+    DEFAULT_BDP_TTFB_MAX_SAMPLE_BYTES, DEFAULT_MAX_ADAPTIVE_LOOKAHEAD_CHUNKS,
     DEFAULT_MAX_ADAPTIVE_PACK_BYTES, DEFAULT_MIN_ADAPTIVE_LOOKAHEAD_CHUNKS,
     DEFAULT_MIN_ADAPTIVE_PACK_BYTES, DEFAULT_WIRE_CHUNK_BYTES, DemandReadaheadState,
-    DemandReadaheadTracker, OssBdpSnapshot, OssBdpTelemetry, OssLatencyTier,
+    DemandReadaheadTracker, MAX_ADAPTIVE_LOOKAHEAD_CHUNKS_CEILING, MAX_ADAPTIVE_PACK_BYTES_CEILING,
+    MIN_ADAPTIVE_PACK_BYTES_FLOOR, OssBdpPolicy, OssBdpSnapshot, OssBdpTelemetry, OssLatencyTier,
     compute_adaptive_lookahead_chunks, compute_adaptive_pack_target_bytes,
 };
 pub use compat::{
@@ -940,6 +943,7 @@ struct LazyChunkedMemory {
     working_set_chunks_loaded: AtomicU64,
     working_set_blob_fetches: AtomicU64,
     bdp: OssBdpTelemetry,
+    bdp_policy: OssBdpPolicy,
     readahead: DemandReadaheadTracker,
 }
 
@@ -970,7 +974,9 @@ impl LazyChunkedMemory {
         chunk_index: &MemoryChunkIndex,
         remote: Arc<dyn ArtifactBackend>,
         prefetch_chunks: usize,
+        bdp_policy: OssBdpPolicy,
     ) -> Result<Self, StorageError> {
+        let sanitized_policy = bdp_policy.sanitized();
         fs::create_dir_all(lazy_cache_dir).map_err(StorageError::Io)?;
         let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let cache_path = lazy_cache_dir.join(format!(
@@ -1019,7 +1025,8 @@ impl LazyChunkedMemory {
             demand_range_fetches: AtomicU64::new(0),
             working_set_chunks_loaded: AtomicU64::new(0),
             working_set_blob_fetches: AtomicU64::new(0),
-            bdp: OssBdpTelemetry::new(),
+            bdp: OssBdpTelemetry::with_policy(sanitized_policy),
+            bdp_policy: sanitized_policy,
             readahead: DemandReadaheadTracker::new(),
         })
     }
@@ -1844,20 +1851,11 @@ impl LazyChunkedMemory {
     }
 
     fn bdp_demand_lookahead_ceiling(&self) -> usize {
-        let max_chunks = self.prefetch_chunks;
-        if max_chunks <= DEFAULT_MIN_ADAPTIVE_LOOKAHEAD_CHUNKS {
-            return max_chunks;
-        }
         let snap = self.bdp.snapshot();
-        if snap.samples < 2 {
-            return max_chunks;
-        }
-        compute_adaptive_lookahead_chunks(
-            snap.ewma_ttfb_ms(),
-            snap.ewma_bandwidth_bps,
+        self.bdp_policy.effective_lookahead_ceiling(
+            &snap,
+            self.prefetch_chunks,
             DEFAULT_WIRE_CHUNK_BYTES,
-            DEFAULT_MIN_ADAPTIVE_LOOKAHEAD_CHUNKS.min(max_chunks),
-            max_chunks,
         )
     }
 
@@ -6259,6 +6257,7 @@ pub struct LayerStore {
     memory_chunk_bytes: u32,
     remote_prefetch_chunks: usize,
     remote_eager_prefetch_mib: Option<usize>,
+    bdp_policy: OssBdpPolicy,
     remote: Option<Arc<dyn ArtifactBackend>>,
     clone_backend: Arc<dyn WritableCloneBackend>,
     clone_stats: Arc<DiskCloneStats>,
@@ -6428,6 +6427,7 @@ impl LayerStore {
             memory_chunk_bytes: DEFAULT_MEMORY_CHUNK_BYTES,
             remote_prefetch_chunks: DEFAULT_REMOTE_PREFETCH_CHUNKS,
             remote_eager_prefetch_mib: None,
+            bdp_policy: OssBdpPolicy::default(),
             remote: None,
             clone_backend: Arc::new(ReflinkWritableCloneBackend::with_cross_fs_cache_dir(
                 cross_fs_cache,
@@ -6498,6 +6498,7 @@ impl LayerStore {
             memory_chunk_bytes: DEFAULT_MEMORY_CHUNK_BYTES,
             remote_prefetch_chunks: DEFAULT_REMOTE_PREFETCH_CHUNKS,
             remote_eager_prefetch_mib: None,
+            bdp_policy: OssBdpPolicy::default(),
             remote: Some(remote),
             clone_backend: Arc::new(ReflinkWritableCloneBackend::with_cross_fs_cache_dir(
                 cross_fs_cache,
@@ -6589,6 +6590,21 @@ impl LayerStore {
     pub fn with_remote_prefetch_chunks(mut self, chunks: usize) -> Self {
         self.remote_prefetch_chunks = chunks;
         self
+    }
+
+    /// Configures the bounded OSS BDP telemetry and adaptive coalescing policy
+    /// (`ADR-021`, Issue #145 Phase 1). Pass [`OssBdpPolicy::disabled`] to pin
+    /// demand coalescing to static `remote_prefetch_chunks` for OFF-vs-ON ablations.
+    #[must_use]
+    pub fn with_bdp_policy(mut self, policy: OssBdpPolicy) -> Self {
+        self.bdp_policy = policy.sanitized();
+        self
+    }
+
+    /// Returns the active sanitized [`OssBdpPolicy`] for this store.
+    #[must_use]
+    pub const fn bdp_policy(&self) -> OssBdpPolicy {
+        self.bdp_policy
     }
 
     /// Configures the compressed wire budget (in MiB) eagerly pre-warmed by
@@ -12740,6 +12756,7 @@ impl LayerStore {
             chunk_index,
             Arc::clone(remote),
             prefetch_chunks,
+            self.bdp_policy,
         )?);
         let selected = match guard.try_insert(key.clone(), Arc::clone(&candidate)) {
             Ok(_) => {

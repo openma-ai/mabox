@@ -25,10 +25,11 @@ use mabox_storage::{
     ArtifactBackend, CdnReadConfig, CdnReadThroughObjectStore, ChainedPartitionReader,
     CoalescedPackSink, CoalescedPackSinkConfig, Digest, ExchangeSinkOptions, FilesystemObjectStore,
     LayerStore, LayerStoreConfig, ObjectArtifactBackend, ObjectMetaEntry, ObjectStore,
-    OssBdpSnapshot, OssBdpTelemetry, OssLatencyTier, PackCompactionFetchMode, PackCompactionPolicy,
-    PackDurabilityMode, PackItemDedupIndex, PackTtlCohort, StorageError, compact_pack_adaptive,
-    compact_pack_range_only, evaluate_pack_compaction, parse_rfc3339_unix_ms,
-    read_pack_item_verified, read_pack_partition_verified, select_compaction_fetch_mode,
+    OssBdpPolicy, OssBdpSnapshot, OssBdpTelemetry, OssLatencyTier, PackCompactionFetchMode,
+    PackCompactionPolicy, PackDurabilityMode, PackItemDedupIndex, PackTtlCohort, StorageError,
+    compact_pack_adaptive, compact_pack_range_only, evaluate_pack_compaction,
+    parse_rfc3339_unix_ms, read_pack_item_verified, read_pack_partition_verified,
+    select_compaction_fetch_mode,
 };
 
 struct TempDir(PathBuf);
@@ -1194,6 +1195,8 @@ fn bounded_adaptive_compaction_skips_ephemeral_and_switches_range_vs_full_get() 
     // Extreme huge BDP (10 GiB) is hard-clamped to 4 MiB so large dead gaps STILL use RangeOnly!
     let huge_bdp = OssBdpSnapshot {
         samples: 8,
+        ttfb_samples: 4,
+        bw_samples: 4,
         ewma_ttfb_us: 1_000_000,
         ewma_bandwidth_bps: 10_000_000_000,
     };
@@ -1204,6 +1207,8 @@ fn bounded_adaptive_compaction_skips_ephemeral_and_switches_range_vs_full_get() 
     // Extreme zero BDP is hard-clamped to 512 KiB floor so tiny fragmented dead gaps use FullGetFilter!
     let zero_bdp = OssBdpSnapshot {
         samples: 8,
+        ttfb_samples: 4,
+        bw_samples: 4,
         ewma_ttfb_us: 1,
         ewma_bandwidth_bps: 1_000_000,
     };
@@ -1294,6 +1299,8 @@ fn bounded_adaptive_compaction_skips_ephemeral_and_switches_range_vs_full_get() 
 
     let r2_bdp = OssBdpSnapshot {
         samples: 8,
+        ttfb_samples: 4,
+        bw_samples: 4,
         ewma_ttfb_us: 53_000,
         ewma_bandwidth_bps: 23_300_000,
     };
@@ -1338,4 +1345,110 @@ fn bounded_adaptive_compaction_skips_ephemeral_and_switches_range_vs_full_get() 
         frag_compacted.new_pack.blob.digest, range_compacted.new_pack.blob.digest,
         "FullGetFilter and RangeOnly MUST produce bit-identical compacted CAS packs"
     );
+}
+
+#[test]
+fn bdp_policy_off_lock_and_custom_bounds_control_pack_and_lazy_memory() {
+    let tmp = TempDir::new("bdp-policy-off-and-bounds");
+    let remote_store = CountingObjectStore::new(tmp.0.join("remote"), Duration::ZERO, true);
+    let backend = Arc::new(ObjectArtifactBackend::new(remote_store.clone()));
+
+    let mem_bytes = 64 * 64 * 1024;
+    let mem_data = pseudo_random_bytes(99, mem_bytes);
+    let mem_path = tmp.0.join("memory.bin");
+    let disk_path = tmp.0.join("disk.bin");
+    let state_path = tmp.0.join("vmstate.bin");
+    fs::write(&mem_path, &mem_data).expect("write memory");
+    fs::write(&disk_path, b"rootfs-bytes").expect("write disk");
+    fs::write(&state_path, b"vmstate-bytes").expect("write state");
+
+    let writer = LayerStore::with_backend(
+        tmp.0.join("writer"),
+        LayerStoreConfig::default(),
+        backend.clone(),
+    )
+    .with_chunked_lazy_memory(true)
+    .with_memory_chunk_bytes(64 * 1024);
+    let base_blob = writer.put_file(&disk_path).expect("put base rootfs");
+    let _manifest = writer
+        .commit_checkpoint(
+            "sb-off",
+            "cp-1",
+            &base_blob.digest,
+            &disk_path,
+            &state_path,
+            &mem_path,
+        )
+        .expect("commit chunked checkpoint");
+
+    // 1. `OssBdpPolicy::disabled()` MUST keep `LazyChunkedMemory` pinned to static
+    //    `remote_prefetch_chunks = 16` even on 0 ms local OSS (so sequential scan
+    //    ramps to 16 instead of tightening to 2).
+    let reader_off = LayerStore::with_backend(
+        tmp.0.join("reader-off"),
+        LayerStoreConfig::default(),
+        backend.clone(),
+    )
+    .with_chunked_lazy_memory(true)
+    .with_remote_prefetch_chunks(16)
+    .with_bdp_policy(OssBdpPolicy::disabled());
+    assert!(!reader_off.bdp_policy().auto_bdp);
+
+    let prepared = reader_off
+        .prepare_checkpoint_for_lazy_uffd("owner-off", "sb-off", "cp-1")
+        .expect("prepare lazy");
+    let view = reader_off
+        .open_memory_snapshot_view(&prepared.manifest)
+        .expect("open lazy view");
+    remote_store.reset_counters();
+    let mut buf = vec![0_u8; 4096];
+    view.read_at(0, &mut buf).unwrap();
+    view.read_at(12 * 64 * 1024, &mut buf).unwrap();
+    let before = remote_store.get_range_calls.load(Ordering::SeqCst);
+    for chunk_idx in 20..52_usize {
+        view.read_at((chunk_idx * 64 * 1024) as u64, &mut buf)
+            .unwrap();
+    }
+    let off_scan_fetches = remote_store.get_range_calls.load(Ordering::SeqCst) - before;
+    assert!(
+        off_scan_fetches <= 6,
+        "auto_bdp=false must ramp to full static cap (16) even on 0ms OSS, got {off_scan_fetches}"
+    );
+
+    // 2. `CoalescedPackSink::with_bdp_policy(disabled)` MUST stay locked to
+    //    `config.max_pack_bytes` even after Express telemetry samples.
+    let bdp = Arc::new(OssBdpTelemetry::new());
+    for _ in 0..8 {
+        bdp.record_transfer(64 * 1024, Duration::from_millis(2));
+    }
+    let sink_off = CoalescedPackSink::new(
+        writer.clone(),
+        None,
+        CoalescedPackSinkConfig {
+            max_pack_bytes: 16 * 1024 * 1024,
+            ..CoalescedPackSinkConfig::default()
+        },
+    )
+    .with_bdp_telemetry(Arc::clone(&bdp))
+    .with_bdp_policy(OssBdpPolicy::disabled());
+    assert_eq!(sink_off.effective_max_pack_bytes(), 16 * 1024 * 1024);
+
+    // 3. Custom sweep bounds are strictly enforced on `CoalescedPackSink`.
+    let custom_policy = OssBdpPolicy {
+        auto_bdp: true,
+        min_pack_bytes: 3 * 1024 * 1024,
+        max_pack_bytes: 6 * 1024 * 1024,
+        ..OssBdpPolicy::default()
+    };
+    let sink_custom = CoalescedPackSink::new(
+        writer,
+        None,
+        CoalescedPackSinkConfig {
+            max_pack_bytes: 16 * 1024 * 1024,
+            ..CoalescedPackSinkConfig::default()
+        },
+    )
+    .with_bdp_telemetry(bdp)
+    .with_bdp_policy(custom_policy);
+    assert_eq!(sink_custom.effective_max_pack_bytes(), 3 * 1024 * 1024);
 }

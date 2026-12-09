@@ -27,9 +27,9 @@ use mabox_core::fsm::checkpoint::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ArtifactBackend, BlobRef, CheckpointUploadManager, DEFAULT_MIN_ADAPTIVE_PACK_BYTES, Digest,
-    LayerStore, OssBdpSnapshot, OssBdpTelemetry, PendingRemoteUpload, Sha256, StorageError,
-    compute_adaptive_pack_target_bytes, hex_encode,
+    ArtifactBackend, BlobRef, CheckpointUploadManager, DEFAULT_BDP_MIN_TTFB_SAMPLES, Digest,
+    LayerStore, OssBdpPolicy, OssBdpSnapshot, OssBdpTelemetry, PendingRemoteUpload, Sha256,
+    StorageError, hex_encode,
 };
 
 /// Current schema version for [`PackManifest`].
@@ -706,6 +706,7 @@ pub struct CoalescedPackSink {
     staging_root: PathBuf,
     state: Arc<Mutex<SinkInnerState>>,
     bdp: Option<Arc<OssBdpTelemetry>>,
+    bdp_policy: OssBdpPolicy,
     dedup_index: Option<Arc<PackItemDedupIndex>>,
     dedup_min_item_bytes: u64,
 }
@@ -739,6 +740,7 @@ impl CoalescedPackSink {
             staging_root,
             state: Arc::new(Mutex::new(SinkInnerState::default())),
             bdp: None,
+            bdp_policy: OssBdpPolicy::default(),
             dedup_index: None,
             dedup_min_item_bytes: DEFAULT_PACK_DEDUP_MIN_ITEM_BYTES,
         }
@@ -752,6 +754,20 @@ impl CoalescedPackSink {
         self
     }
 
+    /// Configures the bounded [`OssBdpPolicy`] governing adaptive pack target
+    /// sizing (pass [`OssBdpPolicy::disabled`] to lock to `config.max_pack_bytes`).
+    #[must_use]
+    pub fn with_bdp_policy(mut self, policy: OssBdpPolicy) -> Self {
+        self.bdp_policy = policy.sanitized();
+        self
+    }
+
+    /// Returns the active sanitized [`OssBdpPolicy`] for this sink.
+    #[must_use]
+    pub const fn bdp_policy(&self) -> OssBdpPolicy {
+        self.bdp_policy
+    }
+
     /// Attaches a tenant- and cohort-scoped [`PackItemDedupIndex`] so duplicate
     /// items of at least `min_item_bytes` store compact [`ExternalItemRef`]
     /// Range pointers instead of duplicating bytes across packs (`ADR-021`).
@@ -762,9 +778,9 @@ impl CoalescedPackSink {
         self
     }
 
-    /// Returns the effective auto-seal byte target, adapting to observed OSS
-    /// Bandwidth-Delay Product once telemetry has warmed up (`>= 2` samples)
-    /// and always staying bounded by `config.max_pack_bytes`.
+    /// Returns the effective auto-seal byte target, adapting smoothly to
+    /// calibrated OSS Bandwidth-Delay Product when `bdp_policy.auto_bdp` is
+    /// enabled and always staying bounded by `config.max_pack_bytes`.
     #[must_use]
     pub fn effective_max_pack_bytes(&self) -> u64 {
         let hard_cap = self.config.max_pack_bytes;
@@ -772,16 +788,7 @@ impl CoalescedPackSink {
             return hard_cap;
         };
         let snap = bdp.snapshot();
-        if snap.samples < 2 {
-            return hard_cap;
-        }
-        let min_bytes = DEFAULT_MIN_ADAPTIVE_PACK_BYTES.min(hard_cap);
-        compute_adaptive_pack_target_bytes(
-            snap.ewma_ttfb_ms(),
-            snap.ewma_bandwidth_bps,
-            min_bytes,
-            hard_cap,
-        )
+        self.bdp_policy.effective_pack_target_bytes(&snap, hard_cap)
     }
 
     /// Returns the underlying [`LayerStore`].
@@ -1716,7 +1723,7 @@ pub fn select_compaction_fetch_mode(
         return PackCompactionFetchMode::RangeOnly;
     }
     let clamped_bdp = bdp
-        .filter(|s| s.samples >= 2)
+        .filter(|s| s.is_calibrated(DEFAULT_BDP_MIN_TTFB_SAMPLES))
         .map_or(COMPACTION_DEFAULT_BDP_BYTES, |s| {
             s.bdp_bytes().clamp(
                 COMPACTION_MIN_CLAMPED_BDP_BYTES,

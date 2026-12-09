@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted and implemented across `crates/mabox-storage/src/bdp.rs`, [crates/mabox-storage/src/pack.rs](../../crates/mabox-storage/src/pack.rs), and [crates/mabox-storage/src/lib.rs](../../crates/mabox-storage/src/lib.rs), with safety and liveness verified in [formal/ilvm/generational_gc_and_compaction.ilvm](../../formal/ilvm/generational_gc_and_compaction.ilvm).
+Accepted and implemented across `crates/mabox-storage/src/bdp.rs`, [crates/mabox-storage/src/pack.rs](../../crates/mabox-storage/src/pack.rs), and [crates/mabox-storage/src/lib.rs](../../crates/mabox-storage/src/lib.rs), with safety and liveness verified in [formal/ilvm/generational_gc_and_compaction.ilvm](../../formal/ilvm/generational_gc_and_compaction.ilvm), [formal/ilvm/demand_readahead_bdp.ilvm](../../formal/ilvm/demand_readahead_bdp.ilvm), and [formal/ilvm/oss_bdp_estimator.ilvm](../../formal/ilvm/oss_bdp_estimator.ilvm).
 
 This ADR extends [ADR-019](ADR-019-memory-layer-compaction-pareto-frontier.md) from per-sandbox checkpoint delta chains to the **cluster-wide object-store data plane** (read coalescing, edge CDN caching, cross-sandbox coalesced packing, remote garbage collection, and dead-space compaction).
 
@@ -40,11 +40,11 @@ $$T_{\text{eff}}(k) = \frac{\hat{L}}{k \cdot \alpha(k)} + \frac{s_w}{\hat{B} \cd
 Define the dimensionless bandwidth-delay product in chunks $\text{BDP}_{\text{chunks}} = \dfrac{\hat{L} \cdot \hat{B}}{s_w}$.
 
 - **Strict dominance boundary**: For $k \ll \text{BDP}_{\text{chunks}}$, transfer time $k s_w / \hat{B} \ll \hat{L}$, so increasing $k$ adds negligible per-request wall time while cutting TTFB amortization and HTTP request count by $k\times$.
-- **Minimax-regret operating point**: Using an EWMA telemetry observer over live Range-GETs (zero user configuration), `mabox-storage` clamps the adaptive lookahead window to:
+- **Minimax-regret, zero-feedback operating point**: `OssBdpTelemetry` strictly decouples fixed TTFB measurement (small transfers $\le 256\text{ KiB}$ or explicit probes) from streaming bandwidth measurement (large transfers $\ge 512\text{ KiB}$ — **never** feeding large-batch duration back into TTFB). Using a continuous, Lipschitz-smooth, hard-clamped formula with effective speculation bandwidth $\hat{B}_{\text{eff}} = \text{clamp}(\hat{B}, 20\text{ MB/s}, 120\text{ MB/s})$ (zero discrete tier cliffs), `mabox-storage` computes:
 
-$$k^*(\hat{L}, \hat{B}) = \text{clamp}\!\left(\left\lfloor \gamma \cdot \frac{\hat{L} \cdot \hat{B}}{s_w} \right\rfloor,\ k_{\min},\ k_{\max}\right),$$
+$$k^*(\hat{L}, \hat{B}) = \text{clamp}\!\left(\left\lfloor \gamma \cdot \frac{\hat{L} \cdot \hat{B}_{\text{eff}}}{s_w} \right\rfloor,\ k_{\min},\ k_{\max}\right),$$
 
-where $\gamma = 0.5$ targets transferring half a BDP per demand fault (so transfer time stays $\le 0.5 \hat{L}$ while amortizing TTFB):
+where $\gamma = 0.5$ targets transferring half a BDP per demand fault (and pack sizing targets $1.5 \cdot \hat{L} \cdot \hat{B}_{\text{eff}}$), configurable via omitted-by-default `OssBdpPolicy` (including `OssBdpPolicy::disabled()` for controlled OFF-vs-ON cluster load sweeps):
 
 - S3 Express / LAN ($\hat{L} \approx 2\text{ ms}$): $k^* \in [2, 4]$ chunks (`0.5–1 MiB`).
 - Standard S3 / GCS ($\hat{L} \approx 25\text{ ms}$): $k^* \in [8, 16]$ chunks (`2–4 MiB`).
@@ -95,5 +95,5 @@ To prevent multi-node upload-vs-GC races and eliminate $O(M)$ full-bucket manife
 
 ## Consequences
 
-- **Zero mandatory config**: All BDP tuning, TTL cohort classification, and batch deletion activate automatically; only `cdn_read_base_url` is an optional deployment override for clusters with a Cloudflare R2 Custom Domain.
-- **Strict safety invariants**: Formally verified in [formal/ilvm/generational_gc_and_compaction.ilvm](../../formal/ilvm/generational_gc_and_compaction.ilvm) (`100%` mutant kill score) and covered by end-to-end Rust unit and integration tests.
+- **Zero mandatory config, full cluster load-sweep configurability**: All BDP tuning, TTL cohort classification, and batch deletion activate automatically with minimax-regret defaults, while `OssBdpPolicy` (`#[serde(default)]`, `auto_bdp`, bounded min/max clamps) and `PackCompactionPolicy` let operators sweep real clusters or pin static caps fail-closed.
+- **Strict safety invariants**: Formally verified in [formal/ilvm/generational_gc_and_compaction.ilvm](../../formal/ilvm/generational_gc_and_compaction.ilvm), [formal/ilvm/demand_readahead_bdp.ilvm](../../formal/ilvm/demand_readahead_bdp.ilvm), and [formal/ilvm/oss_bdp_estimator.ilvm](../../formal/ilvm/oss_bdp_estimator.ilvm) (`100%` mutant kill score) and covered by end-to-end Rust unit and integration tests.

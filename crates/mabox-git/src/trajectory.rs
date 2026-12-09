@@ -113,6 +113,10 @@ pub struct HumanFeedback {
     pub final_merged_commit: Option<String>,
 }
 
+fn default_tenant_id() -> String {
+    "default".to_owned()
+}
+
 /// RFC-0003 §8 & RFC-0004 §7 Slot 4 domain-agnostic executable trajectory.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ExecutableTrajectory {
@@ -121,6 +125,9 @@ pub struct ExecutableTrajectory {
     pub change_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intent_id: Option<String>,
+    /// Owning tenant namespace for strict single-tenant training export isolation.
+    #[serde(default = "default_tenant_id")]
+    pub tenant_id: String,
     pub env: TrajectoryEnv,
     pub tree: Vec<TrajectoryAttemptNode>,
     #[serde(default)]
@@ -151,6 +158,7 @@ impl ExecutableTrajectory {
             trace_id,
             change_id,
             intent_id,
+            tenant_id: default_tenant_id(),
             env,
             tree,
             human_feedback: HumanFeedback::default(),
@@ -158,6 +166,13 @@ impl ExecutableTrajectory {
             training_opt_in: false,
             created_at_ms,
         }
+    }
+
+    /// Sets the owning tenant namespace on this trajectory.
+    #[must_use]
+    pub fn with_tenant(mut self, tenant_id: impl Into<String>) -> Self {
+        self.tenant_id = tenant_id.into();
+        self
     }
 
     /// Returns a redacted copy where any accidental plaintext secret patterns or
@@ -207,6 +222,7 @@ impl ExecutableTrajectory {
             "trace_id": safe.trace_id,
             "change_id": safe.change_id,
             "intent_id": safe.intent_id,
+            "tenant_id": safe.tenant_id,
             "env": safe.env,
             "human_feedback": safe.human_feedback,
             "attestation": safe.attestation,
@@ -276,6 +292,9 @@ impl ExecutableTrajectory {
                 .ok_or_else(|| TrajectoryError::Compression("missing change_id".to_owned()))?
                 .to_owned(),
             intent_id: header["intent_id"].as_str().map(str::to_owned),
+            tenant_id: header["tenant_id"]
+                .as_str()
+                .map_or_else(default_tenant_id, str::to_owned),
             env: serde_json::from_value(header["env"].clone())
                 .map_err(|err| TrajectoryError::Compression(err.to_string()))?,
             tree,

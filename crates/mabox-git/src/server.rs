@@ -1,4 +1,5 @@
-//! Standalone HTTP API server for `mabox-git-server` (RFC-0003 Phase 1).
+//! Standalone HTTP API & Cloud-Native Git Smart HTTP Server for `mabox-git-server`
+//! (RFC-0003 Phase 1–3).
 //!
 //! Exposes:
 //! - `GET  /healthz`
@@ -9,8 +10,13 @@
 //! - `GET  /v1/changes/{id}`
 //! - `POST /v1/issues/{id}/run`
 //! - `POST /v1/changes/{id}/deploy`
+//! - `POST /v1/changes/{id}/merge`
 //! - `GET  /v1/changes/{id}/attach`
 //! - `GET  /v1/trajectories/{id}`
+//! - `POST /v1/datasets/export`
+//! - `GET  /git/{owner}/{repo}.git/info/refs?service=git-upload-pack|git-receive-pack`
+//! - `POST /git/{owner}/{repo}.git/git-upload-pack`
+//! - `POST /git/{owner}/{repo}.git/git-receive-pack`
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -27,11 +33,14 @@ use serde::Serialize;
 use serde_json::json;
 use tokio::net::TcpListener;
 
+use crate::dataset_export::DatasetExportRequest;
+use crate::git_gateway::{GitService, SmartHttpResponse};
 use crate::runner::{
-    CompanionError, DeployChangeRequest, ForgeCompanion, RegisterMirrorRequest, RunIssueRequest,
+    CompanionError, DeployChangeRequest, ForgeCompanion, MergeChangeRequest, RegisterMirrorRequest,
+    RunIssueRequest,
 };
 
-const MAX_REQUEST_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 /// Runs `mabox-git-server` on an already-bound [`TcpListener`] until shutdown.
 ///
@@ -207,6 +216,32 @@ pub async fn handle_request(
             };
         }
 
+        if method == Method::POST
+            && let Some(change_id) = rest.strip_suffix("/merge")
+            && !change_id.is_empty()
+        {
+            let parsed: MergeChangeRequest = if body_bytes.is_empty() {
+                MergeChangeRequest::default()
+            } else {
+                match serde_json::from_slice(&body_bytes) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        return error_response(
+                            StatusCode::BAD_REQUEST,
+                            &format!("invalid merge request JSON: {err}"),
+                        );
+                    }
+                }
+            };
+            return match companion
+                .merge_change(&percent_decode(change_id), parsed)
+                .await
+            {
+                Ok(resp) => json_response(StatusCode::OK, &resp),
+                Err(err) => companion_error_response(&err),
+            };
+        }
+
         if method == Method::GET
             && let Some(change_id) = rest.strip_suffix("/attach")
             && !change_id.is_empty()
@@ -236,6 +271,57 @@ pub async fn handle_request(
         };
     }
 
+    if method == Method::POST && path == "/v1/datasets/export" {
+        let parsed: DatasetExportRequest = match serde_json::from_slice(&body_bytes) {
+            Ok(v) => v,
+            Err(err) => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    &format!("invalid dataset export JSON: {err}"),
+                );
+            }
+        };
+        return match companion.export_datasets(&parsed) {
+            Ok(resp) => json_response(StatusCode::OK, &resp),
+            Err(err) => companion_error_response(&err),
+        };
+    }
+
+    // Cloud-Native Git Smart HTTP Wire Gateway:
+    //   GET  /git/{owner}/{repo}.git/info/refs?service=git-upload-pack|git-receive-pack
+    //   POST /git/{owner}/{repo}.git/git-upload-pack
+    //   POST /git/{owner}/{repo}.git/git-receive-pack
+    if let Some((owner, repo, endpoint)) = parse_git_smart_http_route(&path) {
+        if method == Method::GET && endpoint == "info/refs" {
+            let Some(service_raw) = parse_query_param(&query, "service") else {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "missing required ?service=git-upload-pack|git-receive-pack query parameter",
+                );
+            };
+            let service = match GitService::parse(&service_raw) {
+                Ok(s) => s,
+                Err(err) => return error_response(StatusCode::BAD_REQUEST, &err.to_string()),
+            };
+            return match companion.git_info_refs(&owner, &repo, service).await {
+                Ok(resp) => smart_http_response(resp),
+                Err(err) => companion_error_response(&err),
+            };
+        }
+        if method == Method::POST && endpoint == "git-receive-pack" {
+            return match companion.git_receive_pack(&owner, &repo, &body_bytes).await {
+                Ok(outcome) => smart_http_response(outcome.response),
+                Err(err) => companion_error_response(&err),
+            };
+        }
+        if method == Method::POST && endpoint == "git-upload-pack" {
+            return match companion.git_upload_pack(&owner, &repo, &body_bytes).await {
+                Ok(resp) => smart_http_response(resp),
+                Err(err) => companion_error_response(&err),
+            };
+        }
+    }
+
     error_response(
         StatusCode::NOT_FOUND,
         &format!("route not found: {method} {path}"),
@@ -254,6 +340,30 @@ async fn collect_body(mut body: Incoming) -> Result<Vec<u8>, String> {
         }
     }
     Ok(out)
+}
+
+fn smart_http_response(resp: SmartHttpResponse) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", resp.content_type)
+        .header("cache-control", "no-cache")
+        .body(Full::new(Bytes::from(resp.body)))
+        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
+}
+
+fn parse_git_smart_http_route(path: &str) -> Option<(String, String, String)> {
+    let rest = path.strip_prefix("/git/")?;
+    let (owner, after_owner) = rest.split_once('/')?;
+    let (repo_raw, endpoint) = after_owner.split_once('/')?;
+    let repo = repo_raw.strip_suffix(".git").unwrap_or(repo_raw);
+    if owner.is_empty() || repo.is_empty() || endpoint.is_empty() {
+        return None;
+    }
+    Some((
+        percent_decode(owner),
+        percent_decode(repo),
+        endpoint.to_owned(),
+    ))
 }
 
 fn json_response<T: Serialize>(status: StatusCode, payload: &T) -> Response<Full<Bytes>> {

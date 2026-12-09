@@ -249,6 +249,34 @@ pub struct AttestationPublicKey {
     pub public_key_hex: String,
 }
 
+/// Entry kind returned by Dormant zero-VM-boot filesystem inspection
+/// (`GET /v1/sandboxes/{id}/fs/list`, ADR-020 Stage C).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DormantEntryKind {
+    File,
+    Dir,
+    Symlink,
+}
+
+/// Single file/directory/symlink entry inside a `Dormant` sandbox's `dormant_upper/`
+/// diff layer, read with 0 VM boot via `mabox` public data-plane APIs.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DormantFileEntry {
+    pub path: String,
+    pub kind: DormantEntryKind,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default = "default_file_mode")]
+    pub mode: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symlink_target: Option<String>,
+}
+
+const fn default_file_mode() -> u32 {
+    0o100_644
+}
+
 /// Non-invasive public API client trait for communicating with `mabox`.
 pub trait MaboxPublicApiClient: Send + Sync {
     /// Returns the base HTTP endpoint URL (e.g. `http://127.0.0.1:8080`).
@@ -307,6 +335,27 @@ pub trait MaboxPublicApiClient: Send + Sync {
     fn get_attestation_public_keys(
         &self,
     ) -> BoxFuture<'_, Result<Vec<AttestationPublicKey>, MaboxApiError>>;
+
+    /// Lists entries under `prefix` in a `Dormant` sandbox's `dormant_upper/`
+    /// with **0 VM boot** (`GET /v1/sandboxes/{id}/fs/list`).
+    fn list_dormant_upper(
+        &self,
+        _sandbox_id: &str,
+        _prefix: &str,
+    ) -> BoxFuture<'_, Result<Vec<DormantFileEntry>, MaboxApiError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Reads raw file bytes from a `Dormant` sandbox with **0 VM boot**
+    /// (`GET /v1/sandboxes/{id}/fs`).
+    fn read_dormant_file(
+        &self,
+        sandbox_id: &str,
+        path: &str,
+    ) -> BoxFuture<'_, Result<Vec<u8>, MaboxApiError>> {
+        let msg = format!("dormant file read not supported for {sandbox_id}:{path}");
+        Box::pin(async move { Err(MaboxApiError::new(Some(501), msg)) })
+    }
 }
 
 /// Real HTTP/HTTPS client targeting local `mabox dev` (`http://127.0.0.1:8080`)
@@ -663,4 +712,85 @@ impl MaboxPublicApiClient for HttpMaboxPublicApiClient {
             })
         })
     }
+
+    fn list_dormant_upper(
+        &self,
+        sandbox_id: &str,
+        prefix: &str,
+    ) -> BoxFuture<'_, Result<Vec<DormantFileEntry>, MaboxApiError>> {
+        let sb = sandbox_id.to_owned();
+        let pref = prefix.to_owned();
+        Box::pin(async move {
+            let path = format!(
+                "/v1/sandboxes/{sb}/fs/list?tenant={}&path={}",
+                encode_query_component(&self.tenant),
+                encode_query_component(&pref),
+            );
+            let raw: Value = self
+                .send_json::<Value, Value>(reqwest::Method::GET, &path, None)
+                .await?;
+            let entries_val = raw.get("entries").unwrap_or(&raw);
+            serde_json::from_value(entries_val.clone())
+                .map_err(|e| MaboxApiError::new(None, format!("decode dormant fs list: {e}")))
+        })
+    }
+
+    fn read_dormant_file(
+        &self,
+        sandbox_id: &str,
+        path: &str,
+    ) -> BoxFuture<'_, Result<Vec<u8>, MaboxApiError>> {
+        let sb = sandbox_id.to_owned();
+        let file_path = path.to_owned();
+        Box::pin(async move {
+            let url = format!(
+                "{}/v1/sandboxes/{sb}/fs?tenant={}&path={}",
+                self.endpoint,
+                encode_query_component(&self.tenant),
+                encode_query_component(&file_path),
+            );
+            let mut req = self
+                .http
+                .get(&url)
+                .header("accept", "application/octet-stream")
+                .header("x-mabox-tenant", &self.tenant);
+            if let Some(tok) = &self.token {
+                req = req.header("authorization", format!("Bearer {tok}"));
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| MaboxApiError::new(None, format!("HTTP {url} failed: {e}")))?;
+            let status = resp.status().as_u16();
+            let bytes = resp
+                .bytes()
+                .await
+                .map_err(|e| MaboxApiError::new(Some(status), format!("read body {url}: {e}")))?;
+            if !(200..300).contains(&status) {
+                let msg = String::from_utf8_lossy(&bytes).trim().to_owned();
+                return Err(MaboxApiError::new(
+                    Some(status),
+                    if msg.is_empty() {
+                        format!("HTTP {status}")
+                    } else {
+                        msg
+                    },
+                ));
+            }
+            Ok(bytes.to_vec())
+        })
+    }
+}
+
+fn encode_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
 }

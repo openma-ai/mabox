@@ -2266,6 +2266,7 @@ name = "mabox-git"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "flate2",
  "http-body",
  "http-body-util",
  "hyper",

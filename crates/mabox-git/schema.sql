@@ -129,3 +129,12 @@ CREATE TABLE IF NOT EXISTS mabox_git.trajectories (
     created_at_ms         BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_mabox_git_trajectories_change ON mabox_git.trajectories(change_id);
+
+-- 5. Per-repo tenant ownership & fail-closed training opt-in policy (Phase 3)
+CREATE TABLE IF NOT EXISTS mabox_git.repo_policies (
+    repo_id             TEXT PRIMARY KEY REFERENCES mabox_git.github_mirrors(repo_id) ON DELETE CASCADE,
+    tenant_id           TEXT NOT NULL DEFAULT 'default',
+    export_for_training BOOLEAN NOT NULL DEFAULT FALSE,
+    updated_at_ms       BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mabox_git_repo_policies_tenant ON mabox_git.repo_policies(tenant_id);

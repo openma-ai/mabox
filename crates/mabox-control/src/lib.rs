@@ -888,6 +888,7 @@ impl RestoreOptions {
     /// `disk_size_mib` or `policy_override` bounds are invalid, or
     /// [`ControlError::InvalidNodeState`] when a shape resize or structural
     /// guest policy change is requested under strict [`RestoreMode::Memory`].
+    #[allow(clippy::too_many_lines)]
     pub fn validate_and_apply(
         &self,
         spec: &mut PersistedSpec,
@@ -944,6 +945,11 @@ impl RestoreOptions {
                 merged
                     .template_init_path
                     .clone_from(&policy.template_init_path);
+            }
+            if merged.template_erofs_digest.is_none() {
+                merged
+                    .template_erofs_digest
+                    .clone_from(&policy.template_erofs_digest);
             }
             if merged.disk_size_mib.is_none() {
                 merged.disk_size_mib = policy.disk_size_mib;
@@ -1350,6 +1356,12 @@ pub struct SandboxPolicy {
     /// `"/sbin/mabox-init"` for OCI-converted rootfs images).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template_init_path: Option<String>,
+    /// Optional content-addressed SHA-256 hex digest of a read-only `.erofs`
+    /// rootfs image in CAS published by the resolved template (consumed by
+    /// L2 `gVisor` native Sentry EROFS and L1 `crun` kernel EROFS+`fscache`,
+    /// ignored by L3 Firecracker / Apple VZ).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_erofs_digest: Option<String>,
     /// Optional per-sandbox writable rootfs target capacity in MiB (`64..=1_048_576`).
     /// When larger than the base ext4 image, the runtime sparse-expands the writable
     /// disk and grows the ext4 filesystem before or during boot.
@@ -1675,6 +1687,7 @@ impl Default for SandboxPolicy {
             template_env: BTreeMap::new(),
             template_workdir: None,
             template_init_path: None,
+            template_erofs_digest: None,
             disk_size_mib: None,
             disruption: DisruptionPolicy::default(),
             ephemeral: false,
@@ -1914,6 +1927,14 @@ impl SandboxPolicy {
             return Err(ControlError::InvalidSpec(format!(
                 "policy template_init_path must be a clean absolute path: {init_path:?}"
             )));
+        }
+        if let Some(erofs_digest) = &self.template_erofs_digest {
+            let trimmed = erofs_digest.strip_prefix("cas://").unwrap_or(erofs_digest);
+            if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(ControlError::InvalidSpec(format!(
+                    "policy template_erofs_digest must be a 64-char hex SHA-256 digest: {erofs_digest:?}"
+                )));
+            }
         }
         if !self.pool.trim().is_empty() {
             validate_pool_name(&self.pool)?;

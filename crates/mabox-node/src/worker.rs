@@ -2234,6 +2234,8 @@ async fn execute_artifact_prewarm_dispatch<T: ControlTransport>(
                         guest_agent_bin: None,
                         pack_ext4: false,
                         ext4_options: mabox_oci::Ext4PackOptions::default(),
+                        pack_erofs: false,
+                        erofs_options: mabox_oci::ErofsPackOptions::default(),
                     };
                     let rt = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
@@ -3303,6 +3305,8 @@ async fn execute_template_build_dispatch<T: ControlTransport>(
             status: TemplateStatus::Building,
             resolved_oci_digest: None,
             rootfs_digest: None,
+            erofs_digest: None,
+            erofs_chunk_index_digest: None,
             golden_snapshot: None,
             compat_class_id: None,
             golden_vcpu_count: None,
@@ -3344,6 +3348,8 @@ async fn execute_template_build_dispatch<T: ControlTransport>(
             status: TemplateStatus::Ready,
             resolved_oci_digest: outcome.resolved_oci_digest,
             rootfs_digest: outcome.rootfs_digest,
+            erofs_digest: outcome.erofs_digest,
+            erofs_chunk_index_digest: outcome.erofs_chunk_index_digest,
             golden_snapshot: outcome.golden_snapshot,
             compat_class_id: outcome.compat_class_id,
             golden_vcpu_count: outcome.golden_vcpu_count,
@@ -3365,6 +3371,8 @@ async fn execute_template_build_dispatch<T: ControlTransport>(
             status: TemplateStatus::Failed,
             resolved_oci_digest: None,
             rootfs_digest: None,
+            erofs_digest: None,
+            erofs_chunk_index_digest: None,
             golden_snapshot: None,
             compat_class_id: None,
             golden_vcpu_count: None,

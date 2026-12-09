@@ -323,6 +323,15 @@ pub struct TemplateRecord {
     /// Content-addressed SHA-256 hex digest of the built `rootfs.ext4` in CAS (`cas://<hex>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rootfs_digest: Option<String>,
+    /// Optional content-addressed SHA-256 hex digest of the deterministic
+    /// read-only `.erofs` rootfs image in CAS (`cas://<hex>`) for L2 `gVisor`
+    /// native Sentry EROFS and L1 `crun` kernel EROFS+`fscache` (Issue #91).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erofs_digest: Option<String>,
+    /// Optional SHA-256 hex digest of the 256 KiB seekable zstd chunked blob
+    /// backing `RootfsChunkIndex` for lazy on-demand EROFS hydration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erofs_chunk_index_digest: Option<String>,
     /// Canonical tier-agnostic rootfs digest in CAS (`cas://<hex>`) used to
     /// materialize per-isolation-tier artifacts without re-running build steps (ADR-014).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -389,6 +398,28 @@ impl TemplateRecord {
             .map(|d| format!("cas://{d}"))
     }
 
+    /// Returns the SHA-256 hex digest of this template's read-only `.erofs`
+    /// artifact, checking [`Self::erofs_digest`] first and falling back to
+    /// `artifacts_by_format["erofs"]`.
+    #[must_use]
+    pub fn effective_erofs_digest(&self) -> Option<&str> {
+        self.erofs_digest
+            .as_deref()
+            .filter(|d| !d.is_empty())
+            .or_else(|| {
+                self.artifacts_by_format
+                    .get("erofs")
+                    .map(String::as_str)
+                    .filter(|d| !d.is_empty())
+            })
+    }
+
+    /// Returns the `cas://<sha256>` EROFS rootfs reference when published.
+    #[must_use]
+    pub fn cas_erofs_ref(&self) -> Option<String> {
+        self.effective_erofs_digest().map(|d| format!("cas://{d}"))
+    }
+
     /// Returns the primary canonical cache-affinity key used for CHBL Home-ring
     /// hashing and cache-hit checks (`cp:<src>/<ckpt>` when a Golden Snapshot
     /// exists, otherwise `cas:<sha256>`).
@@ -422,6 +453,13 @@ impl TemplateRecord {
             .and_then(crate::format_cas_affinity_key)
         {
             keys.push(cas);
+        }
+        if let Some(erofs_cas) = self
+            .effective_erofs_digest()
+            .and_then(crate::format_cas_affinity_key)
+            && !keys.contains(&erofs_cas)
+        {
+            keys.push(erofs_cas);
         }
         keys
     }
@@ -557,6 +595,10 @@ pub struct TemplateBuildEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rootfs_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erofs_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erofs_chunk_index_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub golden_snapshot: Option<GoldenSnapshotRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compat_class_id: Option<String>,
@@ -627,6 +669,18 @@ pub fn apply_template_build_event(record: &mut TemplateRecord, event: &TemplateB
     }
     if let Some(rootfs) = &event.rootfs_digest {
         record.rootfs_digest = Some(rootfs.clone());
+    }
+    if let Some(erofs) = &event.erofs_digest {
+        record.erofs_digest = Some(erofs.clone());
+        record
+            .artifacts_by_format
+            .insert("erofs".to_owned(), erofs.clone());
+    }
+    if let Some(erofs_idx) = &event.erofs_chunk_index_digest {
+        record.erofs_chunk_index_digest = Some(erofs_idx.clone());
+        record
+            .artifacts_by_format
+            .insert("erofs_chunk_index".to_owned(), erofs_idx.clone());
     }
     if let Some(golden) = &event.golden_snapshot {
         record.golden_snapshot = Some(golden.clone());
@@ -719,6 +773,8 @@ mod tests {
             },
             resolved_oci_digest: None,
             rootfs_digest: Some("a".repeat(64)),
+            erofs_digest: None,
+            erofs_chunk_index_digest: None,
             canonical_rootfs_digest: None,
             artifacts_by_format: BTreeMap::new(),
             golden_snapshot: Some(l0_ref.clone()),
@@ -817,6 +873,8 @@ mod tests {
             },
             resolved_oci_digest: None,
             rootfs_digest: None,
+            erofs_digest: None,
+            erofs_chunk_index_digest: None,
             canonical_rootfs_digest: None,
             artifacts_by_format: BTreeMap::new(),
             golden_snapshot: None,
@@ -843,6 +901,8 @@ mod tests {
             status,
             resolved_oci_digest: None,
             rootfs_digest: None,
+            erofs_digest: None,
+            erofs_chunk_index_digest: None,
             golden_snapshot: None,
             compat_class_id: None,
             golden_vcpu_count: None,

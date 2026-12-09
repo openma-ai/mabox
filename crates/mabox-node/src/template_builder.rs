@@ -18,8 +18,9 @@ use mabox_control::{
 use mabox_core::SandboxId;
 use mabox_core::fsm::node::GpuCheckpointCompatSpec;
 use mabox_oci::{
-    BuiltOciRootfs, Ext4PackOptions, GUEST_INIT_PATH, OciBuildRequest, OciImageConfig, OciPlatform,
-    RegistryAuth, base64_decode, build_rootfs_from_oci, compute_step_cache_key,
+    BuiltOciRootfs, ErofsPackOptions, Ext4PackOptions, GUEST_INIT_PATH, OciBuildRequest,
+    OciImageConfig, OciPlatform, RegistryAuth, base64_decode, build_rootfs_from_oci,
+    compute_step_cache_key,
 };
 use mabox_storage::{
     CheckpointManifest, DEFAULT_ROOTFS_WORKING_SET_MAX_BYTES, DEFAULT_WORKING_SET_MAX_BYTES,
@@ -230,6 +231,8 @@ pub fn pack_and_attach_golden_working_set(
 pub struct TemplateBuildOutcome {
     pub resolved_oci_digest: Option<String>,
     pub rootfs_digest: Option<String>,
+    pub erofs_digest: Option<String>,
+    pub erofs_chunk_index_digest: Option<String>,
     pub golden_snapshot: Option<GoldenSnapshotRef>,
     pub compat_class_id: Option<String>,
     pub golden_vcpu_count: Option<u8>,
@@ -412,6 +415,8 @@ pub fn prepare_oci_rootfs_blocking(
         guest_agent_bin: discover_guest_agent_bin(),
         pack_ext4,
         ext4_options,
+        pack_erofs: false,
+        erofs_options: ErofsPackOptions::default(),
     };
 
     let rt = tokio::runtime::Builder::new_current_thread()

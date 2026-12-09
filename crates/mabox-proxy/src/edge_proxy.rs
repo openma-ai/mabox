@@ -36,7 +36,9 @@ use tokio_rustls::TlsConnector;
 use crate::ProxyError;
 use crate::ingress_tunnel::{EdgeTunnelRegistry, MuxStream};
 use crate::preview_token::{DEFAULT_POOL_ID, PreviewTokenError, verify_preview_token};
-use crate::service_router::{ServiceRouteInfo, ServiceRouter, select_revision_by_weight};
+use crate::service_router::{
+    ServiceRouteInfo, ServiceRouter, TenantKeepAlivePool, TenantPoolKey, select_revision_by_weight,
+};
 
 const MAX_INGRESS_HEADER_BYTES: usize = 64 * 1024;
 const MAX_INGRESS_HEADERS: usize = 128;
@@ -46,6 +48,10 @@ const DEFAULT_ROUTE_CACHE_SHARDS: usize = 16;
 const DEFAULT_AUTO_RESUME_TIMEOUT: Duration = Duration::from_secs(15);
 const AUTO_RESUME_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const CLIENT_KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_CLIENT_KEEPALIVE_REQUESTS: usize = 1024;
+const MAX_HTTP_CHUNK_BYTES: usize = 64 * 1024 * 1024;
+const MAX_HTTP_TRAILER_BYTES: usize = 16 * 1024;
 const CONTROL_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const CONTROL_POOL_MAX_IDLE: usize = 16;
 const CONTROL_POOL_IDLE_TTL: Duration = Duration::from_secs(30);
@@ -1631,6 +1637,7 @@ pub(crate) struct EdgeProxyState {
     pub(crate) resolver: Arc<dyn EdgeRouteResolver>,
     pub(crate) route_cache: ShardedAdmissionCache<String, CachedRoute>,
     pub(crate) service_router: Arc<ServiceRouter>,
+    pub(crate) preview_pool: TenantKeepAlivePool<MuxStream>,
     service_roll_cursor: AtomicU64,
     resuming: ConcurrentHashMap<String, Arc<ResumingEntry>>,
     pub(crate) stats: EdgeProxyStats,
@@ -1894,6 +1901,7 @@ impl EdgeProxyHandle {
                 DEFAULT_ROUTE_CACHE_SHARDS,
             ),
             service_router: Arc::new(ServiceRouter::new(route_cache_ttl, route_cache_capacity)),
+            preview_pool: TenantKeepAlivePool::default(),
             service_roll_cursor: AtomicU64::new(0),
             resuming: ConcurrentHashMap::new(),
             stats: EdgeProxyStats::default(),
@@ -1919,6 +1927,7 @@ impl EdgeProxyHandle {
                     event = replica_drains.recv() => {
                         if let Ok(sandbox_id) = event {
                             let _ = drain_state.service_router.mark_replica_draining(&sandbox_id);
+                            let _ = drain_state.preview_pool.mark_draining(&sandbox_id);
                         }
                     }
                 }
@@ -2073,6 +2082,12 @@ impl EdgeProxyHandle {
         Arc::clone(&self.state.service_router)
     }
 
+    /// Returns the tenant-scoped upstream Keep-Alive pool for direct sandbox preview ingress.
+    #[must_use]
+    pub fn preview_keep_alive_pool(&self) -> &TenantKeepAlivePool<MuxStream> {
+        &self.state.preview_pool
+    }
+
     /// Returns a lock-free snapshot of proxy metrics.
     #[must_use]
     pub fn stats(&self) -> EdgeProxyStatsSnapshot {
@@ -2219,9 +2234,7 @@ async fn handle_public_connection(
     peer_addr: SocketAddr,
     state: Arc<EdgeProxyState>,
 ) {
-    state.stats.requests_total.fetch_add(1, Ordering::Relaxed);
-
-    let (head_bytes, leftover) = match read_initial_protocol_or_http_head(&mut client).await {
+    let mut current = match read_initial_protocol_or_http_head(&mut client).await {
         Ok(Some(InitialPublicConnection::Http(head, leftover))) => (head, leftover),
         Ok(Some(InitialPublicConnection::Postgres(prefix))) => {
             let _stream_guard = ActiveStreamGuard::enter(&state);
@@ -2231,464 +2244,619 @@ async fn handle_public_connection(
         Ok(None) | Err(()) => return,
     };
 
-    let mut headers_storage = [httparse::EMPTY_HEADER; MAX_INGRESS_HEADERS];
-    let mut req = httparse::Request::new(&mut headers_storage);
-    let Ok(httparse::Status::Complete(_)) = req.parse(&head_bytes) else {
-        let _ =
-            send_simple_response(&mut client, 400, "Bad Request", "malformed HTTP request").await;
-        return;
-    };
+    let mut drain_rx = state.subscribe_drain();
+    for req_idx in 0..MAX_CLIENT_KEEPALIVE_REQUESTS {
+        let (head_bytes, leftover) = current;
+        state.stats.requests_total.fetch_add(1, Ordering::Relaxed);
 
-    let method = req.method.unwrap_or("GET");
-    let path = req.path.unwrap_or("/");
-
-    if method == "GET" && matches!(path, "/healthz" | "/readyz" | "/version") {
-        let workers = state.tunnels.connected_nodes().len();
-        let barrier = state.drain_snapshot();
-        let draining = barrier.draining;
-        let active_streams = barrier.active;
-        let pool_json =
-            serde_json::to_string(&state.config.pool).unwrap_or_else(|_| "\"default\"".to_owned());
-        let release_json =
-            serde_json::to_string(&state.release_id).unwrap_or_else(|_| "\"unknown\"".to_owned());
-        if path == "/readyz" && draining {
-            let body = format!(
-                "{{\"status\":\"draining\",\"ready\":false,\"draining\":true,\"pool\":{pool_json},\"release_id\":{release_json},\"connected_workers\":{workers},\"active_streams\":{active_streams}}}"
-            );
-            let _ = send_json_response(&mut client, 503, "Service Unavailable", &body).await;
-            return;
-        }
-        let body = format!(
-            "{{\"status\":\"ok\",\"ready\":{},\"draining\":{draining},\"pool\":{pool_json},\"release_id\":{release_json},\"connected_workers\":{workers},\"active_streams\":{active_streams}}}",
-            !draining
-        );
-        let _ = send_json_response(&mut client, 200, "OK", &body).await;
-        return;
-    }
-
-    if method == "GET" && matches!(path, "/metrics" | "/_mabox/metrics") {
-        let workers = state.tunnels.connected_nodes().len();
-        let body = state.stats.render_prometheus(&state.config.pool, workers);
-        let _ = send_prometheus_response(&mut client, &body).await;
-        return;
-    }
-
-    let _stream_guard = ActiveStreamGuard::enter(&state);
-
-    let mut host_header: Option<String> = None;
-    let mut header_sandbox: Option<String> = None;
-    let mut header_port: Option<String> = None;
-    let mut header_pool: Option<String> = None;
-    let mut token_header: Option<String> = None;
-    let mut agent_token_header: Option<String> = None;
-    let mut auth_bearer: Option<String> = None;
-    let mut cookie_header: Option<String> = None;
-    let mut forwarded_proto: Option<String> = None;
-    let mut content_length: Option<usize> = None;
-    let mut has_content_length = false;
-    let mut has_transfer_encoding = false;
-    let mut invalid_framing = false;
-    let mut is_chunked = false;
-    let mut is_websocket_upgrade = false;
-    let mut ws_key: Option<String> = None;
-    let mut ws_protocols: Option<String> = None;
-
-    for hdr in req.headers.iter() {
-        let val = String::from_utf8_lossy(hdr.value).trim().to_owned();
-        if hdr.name.eq_ignore_ascii_case("host") {
-            host_header = Some(val);
-        } else if hdr.name.eq_ignore_ascii_case("x-mabox-sandbox") {
-            header_sandbox = Some(val);
-        } else if hdr.name.eq_ignore_ascii_case("x-mabox-port") {
-            header_port = Some(val);
-        } else if hdr.name.eq_ignore_ascii_case("x-mabox-pool") {
-            header_pool = Some(val);
-        } else if hdr.name.eq_ignore_ascii_case("x-mabox-preview-token") {
-            token_header = Some(val);
-        } else if hdr.name.eq_ignore_ascii_case("x-mabox-agent-token") {
-            agent_token_header = Some(val);
-        } else if hdr.name.eq_ignore_ascii_case("authorization") {
-            if let Some(bearer) = val
-                .strip_prefix("Bearer ")
-                .or_else(|| val.strip_prefix("bearer "))
-            {
-                auth_bearer = Some(bearer.trim().to_owned());
-            }
-        } else if hdr.name.eq_ignore_ascii_case("cookie") {
-            match &mut cookie_header {
-                Some(existing) => {
-                    existing.push_str("; ");
-                    existing.push_str(&val);
-                }
-                None => cookie_header = Some(val),
-            }
-        } else if hdr.name.eq_ignore_ascii_case("x-forwarded-proto") {
-            forwarded_proto = Some(val);
-        } else if hdr.name.eq_ignore_ascii_case("content-length") {
-            if let Ok(parsed) = val.parse::<usize>() {
-                if has_content_length && content_length != Some(parsed) {
-                    invalid_framing = true;
-                } else {
-                    has_content_length = true;
-                    content_length = Some(parsed);
-                }
-            } else {
-                invalid_framing = true;
-            }
-        } else if hdr.name.eq_ignore_ascii_case("transfer-encoding") {
-            if has_transfer_encoding {
-                invalid_framing = true;
-            }
-            has_transfer_encoding = true;
-            match parse_transfer_encoding_chunked(&val) {
-                Ok(true) => is_chunked = true,
-                Ok(false) | Err(_) => invalid_framing = true,
-            }
-        } else if hdr.name.eq_ignore_ascii_case("upgrade") && val.eq_ignore_ascii_case("websocket")
-        {
-            is_websocket_upgrade = true;
-        } else if hdr.name.eq_ignore_ascii_case("sec-websocket-key") {
-            ws_key = Some(val);
-        } else if hdr.name.eq_ignore_ascii_case("sec-websocket-protocol") {
-            match &mut ws_protocols {
-                Some(existing) => {
-                    existing.push_str(", ");
-                    existing.push_str(&val);
-                }
-                None => ws_protocols = Some(val),
-            }
-        }
-    }
-
-    // Reject conflicting duplicate Content-Length or simultaneous Content-Length +
-    // Transfer-Encoding (CL.TE / TE.CL HTTP request smuggling).
-    if invalid_framing || (has_content_length && has_transfer_encoding) {
-        let _ = send_simple_response(
-            &mut client,
-            400,
-            "Bad Request",
-            "invalid or conflicting Content-Length / Transfer-Encoding headers",
-        )
-        .await;
-        return;
-    }
-
-    // Zero-DB Edge Data-Plane guest-agent endpoints (strictly isolated from browser preview auth).
-    if path.starts_with("/_mabox/agent/") {
-        crate::edge_agent::handle_agent_request(
-            client,
-            method,
-            path,
-            crate::edge_agent::AgentRequestHeaders {
-                auth_bearer,
-                agent_token_header,
-                content_length,
-                is_chunked,
-                is_websocket_upgrade,
-                ws_key,
-                ws_protocols,
-            },
-            leftover,
-            state,
-        )
-        .await;
-        return;
-    }
-
-    let is_connect = method.eq_ignore_ascii_case("CONNECT");
-    let (target, effective_path, path_proxy_prefix) = if is_connect {
-        (
-            parse_connect_authority(path, header_pool.as_deref()),
-            path.to_owned(),
-            None,
-        )
-    } else if let Some(host_target) = parse_ingress_target(
-        host_header.as_deref(),
-        &state.config.preview_domain,
-        header_sandbox.as_deref(),
-        header_port.as_deref(),
-        header_pool.as_deref(),
-    ) {
-        (Some(host_target), path.to_owned(), None)
-    } else if let Some((path_target, stripped_path)) =
-        parse_path_proxy_target(path, header_pool.as_deref())
-    {
-        let prefix = format!(
-            "/_mabox/proxy/{}/{}",
-            path_target.sandbox_id, path_target.guest_port
-        );
-        (Some(path_target), stripped_path, Some(prefix))
-    } else {
-        (None, path.to_owned(), None)
-    };
-    let Some(target) = target else {
-        if !is_connect && let Some(raw_host) = host_header.as_deref() {
-            let handled = handle_service_http_request(
-                &mut client,
-                &state,
-                ServiceHttpRequestContext {
-                    method,
-                    path,
-                    host: raw_host,
-                    headers: req.headers,
-                    leftover: &leftover,
-                    auth_bearer: auth_bearer.as_deref(),
-                    token_header: token_header.as_deref(),
-                    cookie_header: cookie_header.as_deref(),
-                    forwarded_proto: forwarded_proto.as_deref(),
-                    peer_addr,
-                    content_length,
-                    is_chunked,
-                    is_websocket_upgrade,
-                },
-            )
-            .await;
-            if handled {
-                return;
-            }
-        }
-        let _ = send_simple_response(
-            &mut client,
-            404,
-            "Not Found",
-            "missing or unrecognized sandbox ingress host (<port>-<sandbox>.<pool>.<domain>), service domain, or /_mabox/proxy/<sandbox>/<port>/...",
-        )
-        .await;
-        return;
-    };
-
-    if state.config.blocked_ports.contains(&target.guest_port) {
-        let _ = send_simple_response(&mut client, 403, "Forbidden", "target port is blocked").await;
-        return;
-    }
-    if let Some(pool_hint) = target.pool_hint.as_deref()
-        && pool_hint != state.config.pool
-    {
-        let _ = send_simple_response(
-            &mut client,
-            421,
-            "Misdirected Request",
-            "sandbox pool does not match this edge proxy pool",
-        )
-        .await;
-        return;
-    }
-
-    // Strict HMAC-SHA256 preview auth + browser query-to-host-only-cookie upgrade.
-    let (query_token, cleaned_path) = if is_connect {
-        (None, effective_path)
-    } else {
-        extract_and_strip_query_token(&effective_path)
-    };
-    let mut verified_tenant: Option<String> = None;
-    if let Some(secret) = state.config.preview_signing_secret.as_deref()
-        && !secret.is_empty()
-        && !state.config.public_ports.contains(&target.guest_port)
-    {
-        let cookie_token = cookie_header
-            .as_deref()
-            .and_then(|raw| extract_cookie(raw, PREVIEW_COOKIE_NAME));
-        let candidate = query_token
-            .as_deref()
-            .or(token_header.as_deref())
-            .or(auth_bearer.as_deref())
-            .or(cookie_token.as_deref());
-
-        let Some(token) = candidate else {
-            state.stats.auth_rejections.fetch_add(1, Ordering::Relaxed);
-            let _ = send_simple_response(
-                &mut client,
-                401,
-                "Unauthorized",
-                "missing mabox preview token",
-            )
-            .await;
+        let mut headers_storage = [httparse::EMPTY_HEADER; MAX_INGRESS_HEADERS];
+        let mut req = httparse::Request::new(&mut headers_storage);
+        let Ok(httparse::Status::Complete(_)) = req.parse(&head_bytes) else {
+            let _ = send_simple_response(&mut client, 400, "Bad Request", "malformed HTTP request")
+                .await;
             return;
         };
 
-        let now_s = unix_now_s();
-        match verify_preview_token(
-            secret,
-            token,
-            &target.sandbox_id,
-            target.guest_port,
-            Some(state.config.pool.as_str()),
-            now_s,
-        ) {
-            Ok(claims) => {
-                verified_tenant = Some(claims.tenant);
-            }
-            Err(err) => {
-                state.stats.auth_rejections.fetch_add(1, Ordering::Relaxed);
-                let msg = match err {
-                    PreviewTokenError::Expired => "preview token expired",
-                    _ => "invalid or mismatched preview token",
-                };
-                let _ = send_simple_response(&mut client, 403, "Forbidden", msg).await;
+        let method = req.method.unwrap_or("GET");
+        let path = req.path.unwrap_or("/");
+        let http_version = req.version.unwrap_or(1);
+        let req_wants_keep_alive = client_wants_keep_alive(http_version, req.headers)
+            && !state.is_draining()
+            && req_idx + 1 < MAX_CLIENT_KEEPALIVE_REQUESTS;
+
+        if method == "GET" && matches!(path, "/healthz" | "/readyz" | "/version") {
+            let workers = state.tunnels.connected_nodes().len();
+            let barrier = state.drain_snapshot();
+            let draining = barrier.draining;
+            let active_streams = barrier.active;
+            let pool_json = serde_json::to_string(&state.config.pool)
+                .unwrap_or_else(|_| "\"default\"".to_owned());
+            let release_json = serde_json::to_string(&state.release_id)
+                .unwrap_or_else(|_| "\"unknown\"".to_owned());
+            if path == "/readyz" && draining {
+                let body = format!(
+                    "{{\"status\":\"draining\",\"ready\":false,\"draining\":true,\"pool\":{pool_json},\"release_id\":{release_json},\"connected_workers\":{workers},\"active_streams\":{active_streams}}}"
+                );
+                let _ = send_json_response(&mut client, 503, "Service Unavailable", &body).await;
                 return;
             }
-        }
-
-        // Browser navigation carrying ?mabox_token=... upgrades to a strictly
-        // host-scoped HttpOnly cookie (NO Domain= attribute!) and strips the
-        // secret from the address bar and Referer headers.
-        if query_token.is_some()
-            && !is_connect
-            && !is_websocket_upgrade
-            && matches!(method, "GET" | "HEAD")
-        {
-            let secure = state.config.secure_cookies
-                || forwarded_proto
-                    .as_deref()
-                    .is_some_and(|p| p.eq_ignore_ascii_case("https"));
-            let (redirect_location, cookie_path) = match path_proxy_prefix.as_deref() {
-                Some(prefix) => (format!("{prefix}{cleaned_path}"), prefix),
-                None => (cleaned_path.clone(), "/"),
-            };
-            let _ =
-                send_cookie_redirect(&mut client, &redirect_location, cookie_path, token, secure)
-                    .await;
-            return;
-        }
-    }
-
-    // Resolve active worker route (with coalesced Auto-Resume if Paused) and open MuxStream.
-    let (mut mux_stream, resolved_route) = match open_sandbox_stream_with_route_info(
-        &state,
-        &target,
-        verified_tenant.as_deref(),
-    )
-    .await
-    {
-        Ok(opened) => opened,
-        Err((status, reason, msg)) => {
-            let _ = send_simple_response(&mut client, status, reason, &msg).await;
-            return;
-        }
-    };
-
-    if is_connect {
-        state.stats.connect_tunnels.fetch_add(1, Ordering::Relaxed);
-        let ok = b"HTTP/1.1 200 Connection Established\r\nX-Robots-Tag: noindex, nofollow\r\n\r\n";
-        if client.write_all(ok).await.is_err() || client.flush().await.is_err() {
-            return;
-        }
-        if resolved_route.connection_parking.mode == mabox_core::ConnectionParkingMode::Postgres {
-            let Ok((startup, pg_leftover)) =
-                crate::parking::read_pg_client_startup(&mut client, &leftover, HEADER_READ_TIMEOUT)
-                    .await
+            let body = format!(
+                "{{\"status\":\"ok\",\"ready\":{},\"draining\":{draining},\"pool\":{pool_json},\"release_id\":{release_json},\"connected_workers\":{workers},\"active_streams\":{active_streams}}}",
+                !draining
+            );
+            let keep = req_wants_keep_alive && !draining;
+            if send_json_response_with_connection(&mut client, 200, "OK", &body, keep)
+                .await
+                .is_err()
+                || !keep
+            {
+                return;
+            }
+            let Some(next) = await_next_keepalive_head(&mut client, leftover, &mut drain_rx).await
             else {
                 return;
             };
-            let attached = crate::parking::AttachedUpstream {
-                stream: mux_stream,
-                sandbox_id: resolved_route.sandbox.clone(),
-                _lease: None,
+            current = next;
+            continue;
+        }
+
+        if method == "GET" && matches!(path, "/metrics" | "/_mabox/metrics") {
+            let workers = state.tunnels.connected_nodes().len();
+            let body = state.stats.render_prometheus(&state.config.pool, workers);
+            let keep = req_wants_keep_alive;
+            if send_prometheus_response_with_connection(&mut client, &body, keep)
+                .await
+                .is_err()
+                || !keep
+            {
+                return;
+            }
+            let Some(next) = await_next_keepalive_head(&mut client, leftover, &mut drain_rx).await
+            else {
+                return;
             };
-            let route_target = crate::parking::ParkingRouteTarget::Sandbox {
-                tenant: resolved_route.tenant.clone(),
-                target,
-            };
-            crate::parking::serve_parked_postgres(
+            current = next;
+            continue;
+        }
+
+        let stream_guard = ActiveStreamGuard::enter(&state);
+
+        let mut host_header: Option<String> = None;
+        let mut header_sandbox: Option<String> = None;
+        let mut header_port: Option<String> = None;
+        let mut header_pool: Option<String> = None;
+        let mut token_header: Option<String> = None;
+        let mut agent_token_header: Option<String> = None;
+        let mut auth_bearer: Option<String> = None;
+        let mut cookie_header: Option<String> = None;
+        let mut forwarded_proto: Option<String> = None;
+        let mut content_length: Option<usize> = None;
+        let mut has_content_length = false;
+        let mut has_transfer_encoding = false;
+        let mut invalid_framing = false;
+        let mut is_chunked = false;
+        let mut is_websocket_upgrade = false;
+        let mut ws_key: Option<String> = None;
+        let mut ws_protocols: Option<String> = None;
+
+        for hdr in req.headers.iter() {
+            let val = String::from_utf8_lossy(hdr.value).trim().to_owned();
+            if hdr.name.eq_ignore_ascii_case("host") {
+                host_header = Some(val);
+            } else if hdr.name.eq_ignore_ascii_case("x-mabox-sandbox") {
+                header_sandbox = Some(val);
+            } else if hdr.name.eq_ignore_ascii_case("x-mabox-port") {
+                header_port = Some(val);
+            } else if hdr.name.eq_ignore_ascii_case("x-mabox-pool") {
+                header_pool = Some(val);
+            } else if hdr.name.eq_ignore_ascii_case("x-mabox-preview-token") {
+                token_header = Some(val);
+            } else if hdr.name.eq_ignore_ascii_case("x-mabox-agent-token") {
+                agent_token_header = Some(val);
+            } else if hdr.name.eq_ignore_ascii_case("authorization") {
+                if let Some(bearer) = val
+                    .strip_prefix("Bearer ")
+                    .or_else(|| val.strip_prefix("bearer "))
+                {
+                    auth_bearer = Some(bearer.trim().to_owned());
+                }
+            } else if hdr.name.eq_ignore_ascii_case("cookie") {
+                match &mut cookie_header {
+                    Some(existing) => {
+                        existing.push_str("; ");
+                        existing.push_str(&val);
+                    }
+                    None => cookie_header = Some(val),
+                }
+            } else if hdr.name.eq_ignore_ascii_case("x-forwarded-proto") {
+                forwarded_proto = Some(val);
+            } else if hdr.name.eq_ignore_ascii_case("content-length") {
+                if let Ok(parsed) = val.parse::<usize>() {
+                    if has_content_length && content_length != Some(parsed) {
+                        invalid_framing = true;
+                    } else {
+                        has_content_length = true;
+                        content_length = Some(parsed);
+                    }
+                } else {
+                    invalid_framing = true;
+                }
+            } else if hdr.name.eq_ignore_ascii_case("transfer-encoding") {
+                if has_transfer_encoding {
+                    invalid_framing = true;
+                }
+                has_transfer_encoding = true;
+                match parse_transfer_encoding_chunked(&val) {
+                    Ok(true) => is_chunked = true,
+                    Ok(false) | Err(_) => invalid_framing = true,
+                }
+            } else if hdr.name.eq_ignore_ascii_case("upgrade")
+                && val.eq_ignore_ascii_case("websocket")
+            {
+                is_websocket_upgrade = true;
+            } else if hdr.name.eq_ignore_ascii_case("sec-websocket-key") {
+                ws_key = Some(val);
+            } else if hdr.name.eq_ignore_ascii_case("sec-websocket-protocol") {
+                match &mut ws_protocols {
+                    Some(existing) => {
+                        existing.push_str(", ");
+                        existing.push_str(&val);
+                    }
+                    None => ws_protocols = Some(val),
+                }
+            }
+        }
+
+        // Reject conflicting duplicate Content-Length or simultaneous Content-Length +
+        // Transfer-Encoding (CL.TE / TE.CL HTTP request smuggling).
+        if invalid_framing || (has_content_length && has_transfer_encoding) {
+            let _ = send_simple_response(
                 &mut client,
-                attached,
-                route_target,
-                &state,
-                &resolved_route.connection_parking,
-                startup,
-                &pg_leftover,
+                400,
+                "Bad Request",
+                "invalid or conflicting Content-Length / Transfer-Encoding headers",
             )
             .await;
             return;
         }
-        if !leftover.is_empty() && mux_stream.write_all(&leftover).await.is_err() {
+
+        // Zero-DB Edge Data-Plane guest-agent endpoints (strictly isolated from browser preview auth).
+        if path.starts_with("/_mabox/agent/") {
+            crate::edge_agent::handle_agent_request(
+                client,
+                method,
+                path,
+                crate::edge_agent::AgentRequestHeaders {
+                    auth_bearer,
+                    agent_token_header,
+                    content_length,
+                    is_chunked,
+                    is_websocket_upgrade,
+                    ws_key,
+                    ws_protocols,
+                },
+                leftover,
+                state,
+            )
+            .await;
             return;
         }
-        let _ = tokio::io::copy_bidirectional(&mut client, &mut mux_stream).await;
-        return;
-    }
 
-    if is_websocket_upgrade {
-        state
-            .stats
-            .websocket_upgrades
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    // Rebuild clean upstream HTTP/1.1 request head:
-    // - Strip mabox_token from URL and mabox_preview from Cookie so untrusted guest
-    //   apps never see the platform preview token!
-    // - For non-WebSocket HTTP/1.1 requests, force `Connection: close` on BOTH the
-    //   request and response so keep-alive reuse cannot bypass header stripping or
-    //   cross-tenant routing behind L7 load balancers!
-    // - Rewrite Host to 127.0.0.1:<guest_port> when enabled.
-    let rewritten_head = build_upstream_request_head(
-        method,
-        &cleaned_path,
-        req.version.unwrap_or(1),
-        req.headers,
-        &target,
-        &state.config,
-        host_header.as_deref(),
-        forwarded_proto.as_deref(),
-        peer_addr,
-        is_websocket_upgrade,
-    );
-
-    if is_websocket_upgrade
-        && resolved_route.connection_parking.mode
-            == mabox_core::ConnectionParkingMode::WebsocketHibernation
-    {
-        let attached = crate::parking::AttachedUpstream {
-            stream: mux_stream,
-            sandbox_id: resolved_route.sandbox.clone(),
-            _lease: None,
+        let is_connect = method.eq_ignore_ascii_case("CONNECT");
+        let (target, effective_path, path_proxy_prefix) = if is_connect {
+            (
+                parse_connect_authority(path, header_pool.as_deref()),
+                path.to_owned(),
+                None,
+            )
+        } else if let Some(host_target) = parse_ingress_target(
+            host_header.as_deref(),
+            &state.config.preview_domain,
+            header_sandbox.as_deref(),
+            header_port.as_deref(),
+            header_pool.as_deref(),
+        ) {
+            (Some(host_target), path.to_owned(), None)
+        } else if let Some((path_target, stripped_path)) =
+            parse_path_proxy_target(path, header_pool.as_deref())
+        {
+            let prefix = format!(
+                "/_mabox/proxy/{}/{}",
+                path_target.sandbox_id, path_target.guest_port
+            );
+            (Some(path_target), stripped_path, Some(prefix))
+        } else {
+            (None, path.to_owned(), None)
         };
-        let route_target = crate::parking::ParkingRouteTarget::Sandbox {
-            tenant: resolved_route.tenant.clone(),
-            target,
+        let Some(target) = target else {
+            if !is_connect && let Some(raw_host) = host_header.as_deref() {
+                match handle_service_http_request(
+                    &mut client,
+                    &state,
+                    ServiceHttpRequestContext {
+                        method,
+                        path,
+                        host: raw_host,
+                        headers: req.headers,
+                        leftover: &leftover,
+                        auth_bearer: auth_bearer.as_deref(),
+                        token_header: token_header.as_deref(),
+                        cookie_header: cookie_header.as_deref(),
+                        forwarded_proto: forwarded_proto.as_deref(),
+                        peer_addr,
+                        content_length,
+                        is_chunked,
+                        is_websocket_upgrade,
+                        client_keep_alive: req_wants_keep_alive,
+                    },
+                )
+                .await
+                {
+                    ServiceHandleOutcome::NotMatched => {}
+                    ServiceHandleOutcome::HandledClose => return,
+                    ServiceHandleOutcome::HandledKeepAlive(next_leftover) => {
+                        drop(stream_guard);
+                        let Some(next) =
+                            await_next_keepalive_head(&mut client, next_leftover, &mut drain_rx)
+                                .await
+                        else {
+                            return;
+                        };
+                        current = next;
+                        continue;
+                    }
+                }
+            }
+            let _ = send_simple_response(
+                &mut client,
+                404,
+                "Not Found",
+                "missing or unrecognized sandbox ingress host (<port>-<sandbox>.<pool>.<domain>), service domain, or /_mabox/proxy/<sandbox>/<port>/...",
+            )
+            .await;
+            return;
         };
-        crate::parking::serve_hibernating_websocket(
-            &mut client,
-            attached,
-            route_target,
-            &state,
-            &resolved_route.connection_parking,
-            &rewritten_head,
-            &leftover,
-        )
-        .await;
-        return;
-    }
 
-    if mux_stream.write_all(&rewritten_head).await.is_err() {
-        let _ =
-            send_simple_response(&mut client, 502, "Bad Gateway", "upstream write failed").await;
-        return;
+        if state.config.blocked_ports.contains(&target.guest_port) {
+            let _ =
+                send_simple_response(&mut client, 403, "Forbidden", "target port is blocked").await;
+            return;
+        }
+        if let Some(pool_hint) = target.pool_hint.as_deref()
+            && pool_hint != state.config.pool
+        {
+            let _ = send_simple_response(
+                &mut client,
+                421,
+                "Misdirected Request",
+                "sandbox pool does not match this edge proxy pool",
+            )
+            .await;
+            return;
+        }
+
+        // Strict HMAC-SHA256 preview auth + browser query-to-host-only-cookie upgrade.
+        let (query_token, cleaned_path) = if is_connect {
+            (None, effective_path)
+        } else {
+            extract_and_strip_query_token(&effective_path)
+        };
+        let mut verified_tenant: Option<String> = None;
+        if let Some(secret) = state.config.preview_signing_secret.as_deref()
+            && !secret.is_empty()
+            && !state.config.public_ports.contains(&target.guest_port)
+        {
+            let cookie_token = cookie_header
+                .as_deref()
+                .and_then(|raw| extract_cookie(raw, PREVIEW_COOKIE_NAME));
+            let candidate = query_token
+                .as_deref()
+                .or(token_header.as_deref())
+                .or(auth_bearer.as_deref())
+                .or(cookie_token.as_deref());
+
+            let Some(token) = candidate else {
+                state.stats.auth_rejections.fetch_add(1, Ordering::Relaxed);
+                let _ = send_simple_response(
+                    &mut client,
+                    401,
+                    "Unauthorized",
+                    "missing mabox preview token",
+                )
+                .await;
+                return;
+            };
+
+            let now_s = unix_now_s();
+            match verify_preview_token(
+                secret,
+                token,
+                &target.sandbox_id,
+                target.guest_port,
+                Some(state.config.pool.as_str()),
+                now_s,
+            ) {
+                Ok(claims) => {
+                    verified_tenant = Some(claims.tenant);
+                }
+                Err(err) => {
+                    state.stats.auth_rejections.fetch_add(1, Ordering::Relaxed);
+                    let msg = match err {
+                        PreviewTokenError::Expired => "preview token expired",
+                        _ => "invalid or mismatched preview token",
+                    };
+                    let _ = send_simple_response(&mut client, 403, "Forbidden", msg).await;
+                    return;
+                }
+            }
+
+            // Browser navigation carrying ?mabox_token=... upgrades to a strictly
+            // host-scoped HttpOnly cookie (NO Domain= attribute!) and strips the
+            // secret from the address bar and Referer headers.
+            if query_token.is_some()
+                && !is_connect
+                && !is_websocket_upgrade
+                && matches!(method, "GET" | "HEAD")
+            {
+                let secure = state.config.secure_cookies
+                    || forwarded_proto
+                        .as_deref()
+                        .is_some_and(|p| p.eq_ignore_ascii_case("https"));
+                let (redirect_location, cookie_path) = match path_proxy_prefix.as_deref() {
+                    Some(prefix) => (format!("{prefix}{cleaned_path}"), prefix),
+                    None => (cleaned_path.clone(), "/"),
+                };
+                let _ = send_cookie_redirect(
+                    &mut client,
+                    &redirect_location,
+                    cookie_path,
+                    token,
+                    secure,
+                )
+                .await;
+                return;
+            }
+        }
+
+        if is_connect || is_websocket_upgrade {
+            let (mut mux_stream, resolved_route) = match open_sandbox_stream_with_route_info(
+                &state,
+                &target,
+                verified_tenant.as_deref(),
+            )
+            .await
+            {
+                Ok(opened) => opened,
+                Err((status, reason, msg)) => {
+                    let _ = send_simple_response(&mut client, status, reason, &msg).await;
+                    return;
+                }
+            };
+
+            if is_connect {
+                state.stats.connect_tunnels.fetch_add(1, Ordering::Relaxed);
+                let ok =
+                    b"HTTP/1.1 200 Connection Established\r\nX-Robots-Tag: noindex, nofollow\r\n\r\n";
+                if client.write_all(ok).await.is_err() || client.flush().await.is_err() {
+                    return;
+                }
+                if resolved_route.connection_parking.mode
+                    == mabox_core::ConnectionParkingMode::Postgres
+                {
+                    let Ok((startup, pg_leftover)) = crate::parking::read_pg_client_startup(
+                        &mut client,
+                        &leftover,
+                        HEADER_READ_TIMEOUT,
+                    )
+                    .await
+                    else {
+                        return;
+                    };
+                    let attached = crate::parking::AttachedUpstream {
+                        stream: mux_stream,
+                        sandbox_id: resolved_route.sandbox.clone(),
+                        _lease: None,
+                    };
+                    let route_target = crate::parking::ParkingRouteTarget::Sandbox {
+                        tenant: resolved_route.tenant.clone(),
+                        target,
+                    };
+                    crate::parking::serve_parked_postgres(
+                        &mut client,
+                        attached,
+                        route_target,
+                        &state,
+                        &resolved_route.connection_parking,
+                        startup,
+                        &pg_leftover,
+                    )
+                    .await;
+                    return;
+                }
+                if !leftover.is_empty() && mux_stream.write_all(&leftover).await.is_err() {
+                    return;
+                }
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut mux_stream).await;
+                return;
+            }
+
+            state
+                .stats
+                .websocket_upgrades
+                .fetch_add(1, Ordering::Relaxed);
+            let rewritten_head = build_upstream_request_head(
+                method,
+                &cleaned_path,
+                http_version,
+                req.headers,
+                &target,
+                &state.config,
+                host_header.as_deref(),
+                forwarded_proto.as_deref(),
+                peer_addr,
+                true,
+            );
+            if resolved_route.connection_parking.mode
+                == mabox_core::ConnectionParkingMode::WebsocketHibernation
+            {
+                let attached = crate::parking::AttachedUpstream {
+                    stream: mux_stream,
+                    sandbox_id: resolved_route.sandbox.clone(),
+                    _lease: None,
+                };
+                let route_target = crate::parking::ParkingRouteTarget::Sandbox {
+                    tenant: resolved_route.tenant.clone(),
+                    target,
+                };
+                crate::parking::serve_hibernating_websocket(
+                    &mut client,
+                    attached,
+                    route_target,
+                    &state,
+                    &resolved_route.connection_parking,
+                    &rewritten_head,
+                    &leftover,
+                )
+                .await;
+                return;
+            }
+            if mux_stream.write_all(&rewritten_head).await.is_err() {
+                let _ =
+                    send_simple_response(&mut client, 502, "Bad Gateway", "upstream write failed")
+                        .await;
+                return;
+            }
+            if !leftover.is_empty() && mux_stream.write_all(&leftover).await.is_err() {
+                let _ = send_simple_response(
+                    &mut client,
+                    502,
+                    "Bad Gateway",
+                    "upstream body write failed",
+                )
+                .await;
+                return;
+            }
+            let _ = mux_stream.flush().await;
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut mux_stream).await;
+            return;
+        }
+
+        // Standard non-WebSocket HTTP/1.1 direct sandbox preview exchange with
+        // tenant-scoped upstream Keep-Alive pool + stale-connection retry.
+        let rewritten_head = build_upstream_request_head_with_connection(
+            method,
+            &cleaned_path,
+            1,
+            req.headers,
+            &target,
+            &state.config,
+            host_header.as_deref(),
+            forwarded_proto.as_deref(),
+            peer_addr,
+            false,
+            true,
+        );
+        let req_body_fully_buffered =
+            !is_chunked && content_length.is_none_or(|cl| cl <= leftover.len());
+        let (req_body_prefix, pipelined_after_body) =
+            split_buffered_request_body(&leftover, content_length, is_chunked);
+
+        let mut exchange_outcome: Option<HttpExchangeOutcome> = None;
+        for attempt in 0..2 {
+            let allow_pool = attempt == 0;
+            let (mut mux_stream, resolved_route, reused) =
+                match open_sandbox_stream_with_route_info_pooled(
+                    &state,
+                    &target,
+                    verified_tenant.as_deref(),
+                    allow_pool,
+                )
+                .await
+                {
+                    Ok(opened) => opened,
+                    Err((status, reason, msg)) => {
+                        let _ = send_simple_response(&mut client, status, reason, &msg).await;
+                        return;
+                    }
+                };
+            let can_retry_stale = reused && attempt == 0 && req_body_fully_buffered;
+
+            if write_request_prefix(&mut mux_stream, &rewritten_head, req_body_prefix)
+                .await
+                .is_err()
+            {
+                if can_retry_stale {
+                    continue;
+                }
+                let _ =
+                    send_simple_response(&mut client, 502, "Bad Gateway", "upstream write failed")
+                        .await;
+                return;
+            }
+
+            let req_body = if is_chunked {
+                RequestBodySpec::Chunked(&leftover)
+            } else if let Some(total) = content_length {
+                RequestBodySpec::ContentLength {
+                    total,
+                    buffered: req_body_prefix.len(),
+                    pipelined_after_body,
+                }
+            } else {
+                RequestBodySpec::Empty {
+                    pipelined_after_body,
+                }
+            };
+            let outcome = proxy_http_exchange_keepalive(
+                &mut client,
+                &mut mux_stream,
+                HttpExchangeSpec {
+                    method,
+                    req_body,
+                    client_keep_alive: req_wants_keep_alive,
+                    try_upstream_keep_alive: true,
+                    allow_stale_retry: can_retry_stale,
+                },
+            )
+            .await;
+
+            if !outcome.got_first_response_byte && can_retry_stale {
+                continue;
+            }
+            if outcome.upstream_reusable
+                && let Some(node_id) = resolved_route.assigned_node.as_deref()
+            {
+                let pool_key = TenantPoolKey::new(
+                    resolved_route.tenant.clone(),
+                    format!("{node_id}:{}", target.guest_port),
+                    resolved_route.sandbox.clone(),
+                );
+                state.preview_pool.checkin(pool_key, mux_stream);
+            }
+            exchange_outcome = Some(outcome);
+            break;
+        }
+
+        let Some(outcome) = exchange_outcome else {
+            return;
+        };
+        if !outcome.client_reusable {
+            return;
+        }
+        drop(stream_guard);
+        let Some(next) =
+            await_next_keepalive_head(&mut client, outcome.client_leftover, &mut drain_rx).await
+        else {
+            return;
+        };
+        current = next;
     }
-    if !leftover.is_empty() && mux_stream.write_all(&leftover).await.is_err() {
-        let _ = send_simple_response(
-            &mut client,
-            502,
-            "Bad Gateway",
-            "upstream body write failed",
-        )
-        .await;
-        return;
-    }
-    let _ = mux_stream.flush().await;
-    if is_websocket_upgrade {
-        let _ = tokio::io::copy_bidirectional(&mut client, &mut mux_stream).await;
-    } else {
-        proxy_single_http_exchange(
-            &mut client,
-            &mut mux_stream,
-            content_length,
-            leftover.len(),
-            is_chunked,
-        )
-        .await;
-    }
+}
+
+enum ServiceHandleOutcome {
+    NotMatched,
+    HandledClose,
+    HandledKeepAlive(Vec<u8>),
 }
 
 struct ServiceHttpRequestContext<'a> {
@@ -2705,6 +2873,7 @@ struct ServiceHttpRequestContext<'a> {
     content_length: Option<usize>,
     is_chunked: bool,
     is_websocket_upgrade: bool,
+    client_keep_alive: bool,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2712,7 +2881,7 @@ async fn handle_service_http_request(
     client: &mut TcpStream,
     state: &Arc<EdgeProxyState>,
     ctx: ServiceHttpRequestContext<'_>,
-) -> bool {
+) -> ServiceHandleOutcome {
     let route = if let Some(cached) = state.service_router.get_cached_route(ctx.host) {
         cached
     } else {
@@ -2721,7 +2890,7 @@ async fn handle_service_http_request(
                 state.service_router.put_route(fetched.clone());
                 Arc::new(fetched)
             }
-            Ok(None) => return false,
+            Ok(None) => return ServiceHandleOutcome::NotMatched,
             Err(err) => {
                 let _ = send_simple_response(
                     client,
@@ -2730,7 +2899,7 @@ async fn handle_service_http_request(
                     &format!("service route lookup failed: {err}"),
                 )
                 .await;
-                return true;
+                return ServiceHandleOutcome::HandledClose;
             }
         }
     };
@@ -2743,13 +2912,13 @@ async fn handle_service_http_request(
             "service pool does not match this edge proxy pool",
         )
         .await;
-        return true;
+        return ServiceHandleOutcome::HandledClose;
     }
 
     if let Err((status, reason, msg)) = verify_service_request_auth(state, &route, &ctx) {
         state.stats.auth_rejections.fetch_add(1, Ordering::Relaxed);
         let _ = send_simple_response(client, status, reason, msg).await;
-        return true;
+        return ServiceHandleOutcome::HandledClose;
     }
 
     let roll =
@@ -2762,7 +2931,7 @@ async fn handle_service_http_request(
             "service has no active traffic targets",
         )
         .await;
-        return true;
+        return ServiceHandleOutcome::HandledClose;
     };
     let Some(mut revision) = route.revision(revision_id).cloned() else {
         let _ = send_simple_response(
@@ -2772,70 +2941,167 @@ async fn handle_service_http_request(
             "selected service revision metadata is unavailable",
         )
         .await;
-        return true;
+        return ServiceHandleOutcome::HandledClose;
     };
 
-    let edge_id = state
-        .config
-        .registration
-        .as_ref()
-        .map_or("edge-local", |r| r.edge_id.as_str());
-    let cold_start_budget =
-        Duration::from_millis(revision.cold_start_timeout_ms.clamp(250, 15_000));
-    let deadline = Instant::now() + cold_start_budget;
+    let head = build_service_upstream_request_head(&route, &revision, &ctx);
 
-    let (mut mux_stream, chosen_replica, lease) = loop {
-        let max_attempts = revision.replicas.len().max(1);
-        match state
-            .service_router
-            .open_service_stream_with_retry(
-                &state.tunnels,
-                &route.tenant,
-                &revision,
-                1,
-                max_attempts,
+    if ctx.is_websocket_upgrade {
+        let Ok((mut mux_stream, chosen_replica, lease, _)) =
+            acquire_service_stream_with_cold_start(
+                client,
+                state,
+                &route,
+                revision_id,
+                &mut revision,
+                ctx.host,
+                false,
             )
             .await
+        else {
+            return ServiceHandleOutcome::HandledClose;
+        };
+        if revision.connection_parking.mode
+            == mabox_core::ConnectionParkingMode::WebsocketHibernation
         {
-            Ok(opened) => break opened,
-            Err(err) => {
-                if Instant::now() >= deadline {
-                    let _ = send_simple_response(
-                        client,
-                        503,
-                        "Service Unavailable",
-                        &format!("service replica unavailable: {err}"),
-                    )
-                    .await;
-                    return true;
-                }
-                state
-                    .stats
-                    .auto_resume_triggers
-                    .fetch_add(1, Ordering::Relaxed);
-                let _ = state
-                    .resolver
-                    .report_service_scale_demand(
-                        &route.tenant,
-                        &route.service_id,
-                        edge_id,
-                        &revision.revision_id,
-                        0,
-                        1,
-                    )
-                    .await;
-                tokio::time::sleep(AUTO_RESUME_POLL_INTERVAL).await;
-                state.service_router.invalidate_host(ctx.host);
-                if let Ok(Some(refreshed)) = state.resolver.lookup_service_route(ctx.host).await {
-                    state.service_router.put_route(refreshed.clone());
-                    if let Some(updated_rev) = refreshed.revision(revision_id) {
-                        revision = updated_rev.clone();
-                    }
-                }
-            }
+            state
+                .stats
+                .websocket_upgrades
+                .fetch_add(1, Ordering::Relaxed);
+            let parking_cfg = revision.connection_parking.clone();
+            let attached = crate::parking::AttachedUpstream {
+                stream: mux_stream,
+                sandbox_id: chosen_replica.sandbox_id.clone(),
+                _lease: Some(lease),
+            };
+            let route_target = crate::parking::ParkingRouteTarget::Service {
+                tenant: route.tenant.clone(),
+                service_id: route.service_id.clone(),
+                revision_id: revision.revision_id.clone(),
+                host: ctx.host.to_owned(),
+                revision,
+                last_sandbox_id: chosen_replica.sandbox_id,
+            };
+            crate::parking::serve_hibernating_websocket(
+                client,
+                attached,
+                route_target,
+                state,
+                &parking_cfg,
+                &head,
+                ctx.leftover,
+            )
+            .await;
+            return ServiceHandleOutcome::HandledClose;
         }
-    };
+        if mux_stream.write_all(&head).await.is_err()
+            || (!ctx.leftover.is_empty() && mux_stream.write_all(ctx.leftover).await.is_err())
+        {
+            let _ =
+                send_simple_response(client, 502, "Bad Gateway", "service upstream write failed")
+                    .await;
+            return ServiceHandleOutcome::HandledClose;
+        }
+        let _ = mux_stream.flush().await;
+        state
+            .stats
+            .websocket_upgrades
+            .fetch_add(1, Ordering::Relaxed);
+        let _ = tokio::io::copy_bidirectional(client, &mut mux_stream).await;
+        return ServiceHandleOutcome::HandledClose;
+    }
 
+    let req_body_fully_buffered =
+        !ctx.is_chunked && ctx.content_length.is_none_or(|cl| cl <= ctx.leftover.len());
+    let (req_body_prefix, pipelined_after_body) =
+        split_buffered_request_body(ctx.leftover, ctx.content_length, ctx.is_chunked);
+
+    for attempt in 0..2 {
+        let allow_pool = attempt == 0;
+        let Ok((mut mux_stream, chosen_replica, _lease, reused)) =
+            acquire_service_stream_with_cold_start(
+                client,
+                state,
+                &route,
+                revision_id,
+                &mut revision,
+                ctx.host,
+                allow_pool,
+            )
+            .await
+        else {
+            return ServiceHandleOutcome::HandledClose;
+        };
+        let can_retry_stale = reused && attempt == 0 && req_body_fully_buffered;
+
+        if write_request_prefix(&mut mux_stream, &head, req_body_prefix)
+            .await
+            .is_err()
+        {
+            if can_retry_stale {
+                continue;
+            }
+            let _ =
+                send_simple_response(client, 502, "Bad Gateway", "service upstream write failed")
+                    .await;
+            return ServiceHandleOutcome::HandledClose;
+        }
+
+        let req_body = if ctx.is_chunked {
+            RequestBodySpec::Chunked(ctx.leftover)
+        } else if let Some(total) = ctx.content_length {
+            RequestBodySpec::ContentLength {
+                total,
+                buffered: req_body_prefix.len(),
+                pipelined_after_body,
+            }
+        } else {
+            RequestBodySpec::Empty {
+                pipelined_after_body,
+            }
+        };
+        let outcome = proxy_http_exchange_keepalive(
+            client,
+            &mut mux_stream,
+            HttpExchangeSpec {
+                method: ctx.method,
+                req_body,
+                client_keep_alive: ctx.client_keep_alive,
+                try_upstream_keep_alive: true,
+                allow_stale_retry: can_retry_stale,
+            },
+        )
+        .await;
+
+        if !outcome.got_first_response_byte && can_retry_stale {
+            continue;
+        }
+        if outcome.upstream_reusable {
+            let pool_key = TenantPoolKey::new(
+                route.tenant.clone(),
+                revision.revision_id.clone(),
+                chosen_replica.sandbox_id.clone(),
+            );
+            state
+                .service_router
+                .keep_alive_pool()
+                .checkin(pool_key, mux_stream);
+        }
+        return if outcome.client_reusable {
+            ServiceHandleOutcome::HandledKeepAlive(outcome.client_leftover)
+        } else {
+            ServiceHandleOutcome::HandledClose
+        };
+    }
+
+    ServiceHandleOutcome::HandledClose
+}
+
+fn build_service_upstream_request_head(
+    route: &ServiceRouteInfo,
+    revision: &crate::service_router::ServiceRevisionTarget,
+    ctx: &ServiceHttpRequestContext<'_>,
+) -> Vec<u8> {
     let mut head = Vec::with_capacity(512);
     let _ = write!(head, "{} {} HTTP/1.1\r\n", ctx.method, ctx.path);
     let mut has_host = false;
@@ -2871,7 +3137,7 @@ async fn handle_service_http_request(
         let _ = write!(head, "Host: {}\r\n", ctx.host);
     }
     if !ctx.is_websocket_upgrade {
-        head.extend_from_slice(b"Connection: close\r\n");
+        head.extend_from_slice(b"Connection: keep-alive\r\n");
     }
     let _ = write!(head, "X-Forwarded-For: {}\r\n", ctx.peer_addr.ip());
     if let Some(proto) = ctx.forwarded_proto {
@@ -2880,75 +3146,87 @@ async fn handle_service_http_request(
     let _ = write!(head, "X-Mabox-Service: {}\r\n", route.service_id);
     let _ = write!(head, "X-Mabox-Revision: {}\r\n", revision.revision_id);
     head.extend_from_slice(b"\r\n");
+    head
+}
 
-    if ctx.is_websocket_upgrade
-        && revision.connection_parking.mode
-            == mabox_core::ConnectionParkingMode::WebsocketHibernation
-    {
-        state
-            .stats
-            .websocket_upgrades
-            .fetch_add(1, Ordering::Relaxed);
-        let parking_cfg = revision.connection_parking.clone();
-        let attached = crate::parking::AttachedUpstream {
-            stream: mux_stream,
-            sandbox_id: chosen_replica.sandbox_id.clone(),
-            _lease: Some(lease),
-        };
-        let route_target = crate::parking::ParkingRouteTarget::Service {
-            tenant: route.tenant.clone(),
-            service_id: route.service_id.clone(),
-            revision_id: revision.revision_id.clone(),
-            host: ctx.host.to_owned(),
-            revision,
-            last_sandbox_id: chosen_replica.sandbox_id,
-        };
-        crate::parking::serve_hibernating_websocket(
-            client,
-            attached,
-            route_target,
-            state,
-            &parking_cfg,
-            &head,
-            ctx.leftover,
-        )
-        .await;
-        return true;
-    }
+async fn acquire_service_stream_with_cold_start(
+    client: &mut TcpStream,
+    state: &Arc<EdgeProxyState>,
+    route: &ServiceRouteInfo,
+    revision_id: &str,
+    revision: &mut crate::service_router::ServiceRevisionTarget,
+    host: &str,
+    allow_pool: bool,
+) -> Result<
+    (
+        MuxStream,
+        crate::service_router::ServiceReplicaTarget,
+        crate::service_router::ReplicaLeaseGuard,
+        bool,
+    ),
+    (),
+> {
+    let edge_id = state
+        .config
+        .registration
+        .as_ref()
+        .map_or("edge-local", |r| r.edge_id.as_str());
+    let cold_start_budget =
+        Duration::from_millis(revision.cold_start_timeout_ms.clamp(250, 15_000));
+    let deadline = Instant::now() + cold_start_budget;
 
-    if mux_stream.write_all(&head).await.is_err() {
-        let _ =
-            send_simple_response(client, 502, "Bad Gateway", "service upstream write failed").await;
-        return true;
+    loop {
+        let max_attempts = revision.replicas.len().max(1);
+        match state
+            .service_router
+            .open_service_stream_with_retry_pooled(
+                &state.tunnels,
+                &route.tenant,
+                revision,
+                1,
+                max_attempts,
+                allow_pool,
+            )
+            .await
+        {
+            Ok(opened) => return Ok(opened),
+            Err(err) => {
+                if Instant::now() >= deadline {
+                    let _ = send_simple_response(
+                        client,
+                        503,
+                        "Service Unavailable",
+                        &format!("service replica unavailable: {err}"),
+                    )
+                    .await;
+                    return Err(());
+                }
+                state
+                    .stats
+                    .auto_resume_triggers
+                    .fetch_add(1, Ordering::Relaxed);
+                let _ = state
+                    .resolver
+                    .report_service_scale_demand(
+                        &route.tenant,
+                        &route.service_id,
+                        edge_id,
+                        &revision.revision_id,
+                        0,
+                        1,
+                    )
+                    .await;
+                tokio::time::sleep(AUTO_RESUME_POLL_INTERVAL).await;
+                state.service_router.invalidate_host(host);
+                if let Ok(Some(refreshed)) = state.resolver.lookup_service_route(host).await {
+                    state.service_router.put_route(refreshed.clone());
+                    if let Some(updated_rev) = refreshed.revision(revision_id) {
+                        *revision = updated_rev.clone();
+                    }
+                }
+            }
+        }
     }
-    if !ctx.leftover.is_empty() && mux_stream.write_all(ctx.leftover).await.is_err() {
-        let _ = send_simple_response(
-            client,
-            502,
-            "Bad Gateway",
-            "service upstream body write failed",
-        )
-        .await;
-        return true;
-    }
-    let _ = mux_stream.flush().await;
-    if ctx.is_websocket_upgrade {
-        state
-            .stats
-            .websocket_upgrades
-            .fetch_add(1, Ordering::Relaxed);
-        let _ = tokio::io::copy_bidirectional(client, &mut mux_stream).await;
-    } else {
-        proxy_single_http_exchange(
-            client,
-            &mut mux_stream,
-            ctx.content_length,
-            ctx.leftover.len(),
-            ctx.is_chunked,
-        )
-        .await;
-    }
-    true
 }
 
 #[allow(clippy::too_many_lines)]
@@ -3075,49 +3353,352 @@ fn verify_service_request_auth(
     }
 }
 
-/// Proxies a single non-WebSocket HTTP/1.1 exchange while forcing `Connection: close`
-/// in the response headers and bounding upstream forwarding to the single request body,
-/// preventing keep-alive pipelining from leaking tokens or crossing tenant boundaries.
-async fn proxy_single_http_exchange(
+enum RequestBodySpec<'a> {
+    Empty {
+        pipelined_after_body: &'a [u8],
+    },
+    ContentLength {
+        total: usize,
+        buffered: usize,
+        pipelined_after_body: &'a [u8],
+    },
+    Chunked(&'a [u8]),
+}
+
+struct HttpExchangeSpec<'a> {
+    method: &'a str,
+    req_body: RequestBodySpec<'a>,
+    client_keep_alive: bool,
+    try_upstream_keep_alive: bool,
+    allow_stale_retry: bool,
+}
+
+struct HttpExchangeOutcome {
+    upstream_reusable: bool,
+    client_reusable: bool,
+    client_leftover: Vec<u8>,
+    got_first_response_byte: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UpstreamBodyFraming {
+    Empty,
+    ContentLength(usize),
+    Chunked,
+    CloseDelimited,
+}
+
+fn connection_header_has_token(value: &str, token: &str) -> bool {
+    value
+        .split(',')
+        .any(|part| part.trim().eq_ignore_ascii_case(token))
+}
+
+fn client_wants_keep_alive(version: u8, headers: &[httparse::Header<'_>]) -> bool {
+    let mut saw_keep_alive = false;
+    for hdr in headers {
+        if hdr.name.eq_ignore_ascii_case("connection") {
+            let val = String::from_utf8_lossy(hdr.value);
+            if connection_header_has_token(&val, "close") {
+                return false;
+            }
+            if connection_header_has_token(&val, "keep-alive") {
+                saw_keep_alive = true;
+            }
+        }
+    }
+    version >= 1 || saw_keep_alive
+}
+
+fn split_buffered_request_body(
+    leftover: &[u8],
+    content_length: Option<usize>,
+    is_chunked: bool,
+) -> (&[u8], &[u8]) {
+    if is_chunked {
+        (&[], &[])
+    } else if let Some(cl) = content_length {
+        let take = leftover.len().min(cl);
+        (&leftover[..take], &leftover[take..])
+    } else {
+        (&[], leftover)
+    }
+}
+
+async fn write_request_prefix(
+    mux_stream: &mut MuxStream,
+    head: &[u8],
+    body_prefix: &[u8],
+) -> std::io::Result<()> {
+    mux_stream.write_all(head).await?;
+    if !body_prefix.is_empty() {
+        mux_stream.write_all(body_prefix).await?;
+    }
+    mux_stream.flush().await
+}
+
+fn parse_response_head_framing(method: &str, raw_head: &[u8]) -> (bool, UpstreamBodyFraming) {
+    let mut full = Vec::with_capacity(raw_head.len() + 4);
+    full.extend_from_slice(raw_head);
+    full.extend_from_slice(b"\r\n\r\n");
+
+    let mut headers_storage = [httparse::EMPTY_HEADER; MAX_INGRESS_HEADERS];
+    let mut resp = httparse::Response::new(&mut headers_storage);
+    let Ok(httparse::Status::Complete(_)) = resp.parse(&full) else {
+        return (false, UpstreamBodyFraming::CloseDelimited);
+    };
+    let status = resp.code.unwrap_or(0);
+    if (100..200).contains(&status) {
+        return (false, UpstreamBodyFraming::CloseDelimited);
+    }
+
+    let mut resp_close = false;
+    let mut content_length: Option<usize> = None;
+    let mut has_content_length = false;
+    let mut has_transfer_encoding = false;
+    let mut is_chunked = false;
+
+    for hdr in resp.headers.iter() {
+        let val = String::from_utf8_lossy(hdr.value);
+        if hdr.name.eq_ignore_ascii_case("connection") && connection_header_has_token(&val, "close")
+        {
+            resp_close = true;
+        } else if hdr.name.eq_ignore_ascii_case("content-length") {
+            let Ok(parsed) = val.trim().parse::<usize>() else {
+                return (false, UpstreamBodyFraming::CloseDelimited);
+            };
+            if has_content_length && content_length != Some(parsed) {
+                return (false, UpstreamBodyFraming::CloseDelimited);
+            }
+            has_content_length = true;
+            content_length = Some(parsed);
+        } else if hdr.name.eq_ignore_ascii_case("transfer-encoding") {
+            if has_transfer_encoding {
+                return (false, UpstreamBodyFraming::CloseDelimited);
+            }
+            has_transfer_encoding = true;
+            match parse_transfer_encoding_chunked(val.trim()) {
+                Ok(true) => is_chunked = true,
+                Ok(false) | Err(_) => return (false, UpstreamBodyFraming::CloseDelimited),
+            }
+        }
+    }
+
+    if has_content_length && has_transfer_encoding {
+        return (false, UpstreamBodyFraming::CloseDelimited);
+    }
+
+    let framing = if method.eq_ignore_ascii_case("HEAD") || status == 204 || status == 304 {
+        UpstreamBodyFraming::Empty
+    } else if is_chunked {
+        UpstreamBodyFraming::Chunked
+    } else if let Some(cl) = content_length {
+        UpstreamBodyFraming::ContentLength(cl)
+    } else {
+        UpstreamBodyFraming::CloseDelimited
+    };
+
+    let upstream_keep_alive = resp.version == Some(1)
+        && !resp_close
+        && !matches!(framing, UpstreamBodyFraming::CloseDelimited);
+    (upstream_keep_alive, framing)
+}
+
+async fn read_crlf_line_into<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut BytesMut,
+    max_line_len: usize,
+) -> Result<usize, ()> {
+    let mut tmp = vec![0_u8; 4096];
+    loop {
+        if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
+            return Ok(pos);
+        }
+        if buf.len() > max_line_len {
+            return Err(());
+        }
+        let n = reader.read(&mut tmp).await.map_err(|_| ())?;
+        if n == 0 {
+            return Err(());
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+}
+
+async fn forward_exact_chunked_body<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    reader: &mut R,
+    initial: &[u8],
+    writer: &mut W,
+) -> Result<Vec<u8>, ()> {
+    let mut buf = BytesMut::from(initial);
+    let mut tmp = vec![0_u8; 8192];
+    loop {
+        let line_end = read_crlf_line_into(reader, &mut buf, 4096).await?;
+        let line_str = std::str::from_utf8(&buf[..line_end]).map_err(|_| ())?;
+        let size_hex = line_str.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(size_hex, 16).map_err(|_| ())?;
+        if chunk_len > MAX_HTTP_CHUNK_BYTES {
+            return Err(());
+        }
+        let size_line = buf.split_to(line_end + 2);
+        writer.write_all(&size_line).await.map_err(|_| ())?;
+
+        if chunk_len == 0 {
+            let mut trailer_bytes = 0_usize;
+            loop {
+                let t_end = read_crlf_line_into(reader, &mut buf, MAX_HTTP_TRAILER_BYTES).await?;
+                trailer_bytes = trailer_bytes.saturating_add(t_end + 2);
+                if trailer_bytes > MAX_HTTP_TRAILER_BYTES {
+                    return Err(());
+                }
+                let line = buf.split_to(t_end + 2);
+                writer.write_all(&line).await.map_err(|_| ())?;
+                if t_end == 0 {
+                    writer.flush().await.map_err(|_| ())?;
+                    return Ok(buf.to_vec());
+                }
+            }
+        }
+
+        let mut remaining = chunk_len;
+        while remaining > 0 {
+            if !buf.is_empty() {
+                let take = buf.len().min(remaining);
+                let slice = buf.split_to(take);
+                writer.write_all(&slice).await.map_err(|_| ())?;
+                remaining -= take;
+                continue;
+            }
+            let n = reader.read(&mut tmp).await.map_err(|_| ())?;
+            if n == 0 {
+                return Err(());
+            }
+            let take = n.min(remaining);
+            writer.write_all(&tmp[..take]).await.map_err(|_| ())?;
+            remaining -= take;
+            if n > take {
+                buf.extend_from_slice(&tmp[take..n]);
+            }
+        }
+
+        while buf.len() < 2 {
+            let n = reader.read(&mut tmp).await.map_err(|_| ())?;
+            if n == 0 {
+                return Err(());
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        if &buf[..2] != b"\r\n" {
+            return Err(());
+        }
+        let crlf = buf.split_to(2);
+        writer.write_all(&crlf).await.map_err(|_| ())?;
+    }
+}
+
+async fn forward_exact_bytes<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    reader: &mut R,
+    writer: &mut W,
+    mut remaining: usize,
+) -> Result<(), ()> {
+    let mut tmp = vec![0_u8; 8192];
+    while remaining > 0 {
+        let want = tmp.len().min(remaining);
+        let n = reader.read(&mut tmp[..want]).await.map_err(|_| ())?;
+        if n == 0 {
+            return Err(());
+        }
+        writer.write_all(&tmp[..n]).await.map_err(|_| ())?;
+        remaining -= n;
+    }
+    Ok(())
+}
+
+/// Proxies one HTTP/1.1 request/response exchange with exact RFC 9112 framing
+/// on both sides so healthy connections can be safely reused without leaking
+/// pipelined bytes or crossing tenant boundaries.
+#[allow(clippy::too_many_lines)]
+async fn proxy_http_exchange_keepalive(
     client: &mut TcpStream,
     mux_stream: &mut MuxStream,
-    content_length: Option<usize>,
-    leftover_len: usize,
-    is_chunked: bool,
-) {
+    spec: HttpExchangeSpec<'_>,
+) -> HttpExchangeOutcome {
     let (mut client_read, mut client_write) = client.split();
     let (mut mux_read, mut mux_write) = tokio::io::split(mux_stream);
+    let (early_stop_tx, mut early_stop_rx) = watch::channel(false);
 
-    // Request-body pump: bound Content-Length bodies to exact remaining bytes so
-    // HTTP/1.1 clients holding the TCP connection open don't hang waiting for EOF,
-    // and pipelined bytes from a second request can never leak into this sandbox.
     let req_pump = async {
-        if let Some(cl) = content_length {
-            let remaining = cl.saturating_sub(leftover_len);
-            if remaining > 0 {
-                let mut limited =
-                    (&mut client_read).take(u64::try_from(remaining).unwrap_or(u64::MAX));
-                let _ = tokio::io::copy(&mut limited, &mut mux_write).await;
+        match spec.req_body {
+            RequestBodySpec::Chunked(chunked_initial) => {
+                let chunk_res = tokio::select! {
+                    biased;
+                    _ = early_stop_rx.changed() => Err(()),
+                    res = forward_exact_chunked_body(&mut client_read, chunked_initial, &mut mux_write) => res,
+                };
+                if let Ok(leftover) = chunk_res {
+                    if !spec.try_upstream_keep_alive {
+                        let _ = mux_write.shutdown().await;
+                    }
+                    (true, leftover)
+                } else {
+                    let _ = mux_write.shutdown().await;
+                    (false, Vec::new())
+                }
             }
-        } else if is_chunked {
-            let _ = tokio::io::copy(&mut client_read, &mut mux_write).await;
+            RequestBodySpec::ContentLength {
+                total,
+                buffered,
+                pipelined_after_body,
+            } => {
+                let remaining = total.saturating_sub(buffered);
+                if remaining == 0 {
+                    if !spec.try_upstream_keep_alive {
+                        let _ = mux_write.shutdown().await;
+                    }
+                    (true, pipelined_after_body.to_vec())
+                } else {
+                    let copy_res = tokio::select! {
+                        biased;
+                        _ = early_stop_rx.changed() => Err(()),
+                        res = forward_exact_bytes(&mut client_read, &mut mux_write, remaining) => res,
+                    };
+                    if copy_res.is_ok() && mux_write.flush().await.is_ok() {
+                        if !spec.try_upstream_keep_alive {
+                            let _ = mux_write.shutdown().await;
+                        }
+                        (true, Vec::new())
+                    } else {
+                        let _ = mux_write.shutdown().await;
+                        (false, Vec::new())
+                    }
+                }
+            }
+            RequestBodySpec::Empty {
+                pipelined_after_body,
+            } => {
+                if !spec.try_upstream_keep_alive {
+                    let _ = mux_write.shutdown().await;
+                }
+                (true, pipelined_after_body.to_vec())
+            }
         }
-        let _ = mux_write.shutdown().await;
     };
 
     let resp_pump = async {
-        // Buffer upstream response head and inject `Connection: close` so browsers and
-        // L7 load balancers close this TCP connection after Response #1.
         let mut head_buf = Vec::with_capacity(2048);
-        let mut tmp = [0_u8; 2048];
+        let mut tmp = vec![0_u8; 4096];
         let header_end = loop {
             match mux_read.read(&mut tmp).await {
                 Ok(0) | Err(_) => {
+                    let _ = early_stop_tx.send(true);
+                    if head_buf.is_empty() && spec.allow_stale_retry {
+                        return (false, false, false);
+                    }
                     if !head_buf.is_empty() {
                         let _ = client_write.write_all(&head_buf).await;
                     }
                     let _ = client_write.shutdown().await;
-                    return;
+                    return (!head_buf.is_empty(), false, false);
                 }
                 Ok(n) => {
                     head_buf.extend_from_slice(&tmp[..n]);
@@ -3125,30 +3706,91 @@ async fn proxy_single_http_exchange(
                         break pos;
                     }
                     if head_buf.len() > MAX_INGRESS_HEADER_BYTES {
+                        let _ = early_stop_tx.send(true);
                         let _ = client_write.write_all(&head_buf).await;
                         let _ = tokio::io::copy(&mut mux_read, &mut client_write).await;
                         let _ = client_write.shutdown().await;
-                        return;
+                        return (true, false, false);
                     }
                 }
             }
         };
-        let rewritten_resp_head = rewrite_response_head_connection_close(&head_buf[..header_end]);
+
+        let (upstream_keep_alive, framing) =
+            parse_response_head_framing(spec.method, &head_buf[..header_end]);
+        let client_keep =
+            spec.client_keep_alive && !matches!(framing, UpstreamBodyFraming::CloseDelimited);
+        let rewritten_resp_head =
+            rewrite_response_head_for_connection(&head_buf[..header_end], client_keep);
         if client_write.write_all(&rewritten_resp_head).await.is_err() {
-            return;
+            let _ = early_stop_tx.send(true);
+            return (true, false, false);
         }
+
         let resp_leftover = &head_buf[header_end + 4..];
-        if !resp_leftover.is_empty() && client_write.write_all(resp_leftover).await.is_err() {
-            return;
+        let (body_ok, clean_upstream) = match framing {
+            UpstreamBodyFraming::Empty => {
+                let ok = resp_leftover.is_empty();
+                (ok, ok)
+            }
+            UpstreamBodyFraming::ContentLength(cl) => {
+                if resp_leftover.len() > cl {
+                    let _ = client_write.write_all(&resp_leftover[..cl]).await;
+                    (false, false)
+                } else if !resp_leftover.is_empty()
+                    && client_write.write_all(resp_leftover).await.is_err()
+                {
+                    (false, false)
+                } else {
+                    let remaining = cl - resp_leftover.len();
+                    let ok = forward_exact_bytes(&mut mux_read, &mut client_write, remaining)
+                        .await
+                        .is_ok();
+                    (ok, ok)
+                }
+            }
+            UpstreamBodyFraming::Chunked => {
+                match forward_exact_chunked_body(&mut mux_read, resp_leftover, &mut client_write)
+                    .await
+                {
+                    Ok(extra) => (true, extra.is_empty()),
+                    Err(()) => (false, false),
+                }
+            }
+            UpstreamBodyFraming::CloseDelimited => {
+                if !resp_leftover.is_empty() && client_write.write_all(resp_leftover).await.is_err()
+                {
+                    (false, false)
+                } else {
+                    let _ = tokio::io::copy(&mut mux_read, &mut client_write).await;
+                    (false, false)
+                }
+            }
+        };
+
+        let flush_ok = client_write.flush().await.is_ok();
+        let resp_client_reusable = client_keep && body_ok && flush_ok;
+        let resp_upstream_reusable =
+            spec.try_upstream_keep_alive && upstream_keep_alive && body_ok && clean_upstream;
+        if !resp_client_reusable {
+            let _ = early_stop_tx.send(true);
+            let _ = client_write.shutdown().await;
         }
-        let _ = tokio::io::copy(&mut mux_read, &mut client_write).await;
-        let _ = client_write.shutdown().await;
+        (true, resp_upstream_reusable, resp_client_reusable)
     };
 
-    tokio::join!(req_pump, resp_pump);
+    let ((req_ok, client_leftover), (got_first_byte, resp_upstream_ok, resp_client_ok)) =
+        tokio::join!(req_pump, resp_pump);
+
+    HttpExchangeOutcome {
+        upstream_reusable: req_ok && resp_upstream_ok,
+        client_reusable: req_ok && resp_client_ok,
+        client_leftover,
+        got_first_response_byte: got_first_byte,
+    }
 }
 
-fn rewrite_response_head_connection_close(raw_head: &[u8]) -> Vec<u8> {
+fn rewrite_response_head_for_connection(raw_head: &[u8], keep_alive: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(raw_head.len() + 32);
     let head_str = String::from_utf8_lossy(raw_head);
     let mut lines = head_str.split("\r\n");
@@ -3166,8 +3808,17 @@ fn rewrite_response_head_connection_close(raw_head: &[u8]) -> Vec<u8> {
         out.extend_from_slice(line.as_bytes());
         out.extend_from_slice(b"\r\n");
     }
-    out.extend_from_slice(b"Connection: close\r\n\r\n");
+    if keep_alive {
+        out.extend_from_slice(b"Connection: keep-alive\r\n\r\n");
+    } else {
+        out.extend_from_slice(b"Connection: close\r\n\r\n");
+    }
     out
+}
+
+#[cfg(test)]
+fn rewrite_response_head_connection_close(raw_head: &[u8]) -> Vec<u8> {
+    rewrite_response_head_for_connection(raw_head, false)
 }
 
 #[cfg(test)]
@@ -3288,6 +3939,17 @@ async fn open_sandbox_stream_with_route_info(
     target: &ParsedIngressTarget,
     expected_tenant: Option<&str>,
 ) -> Result<(MuxStream, SandboxRouteInfo), (u16, &'static str, String)> {
+    open_sandbox_stream_with_route_info_pooled(state, target, expected_tenant, false)
+        .await
+        .map(|(stream, route, _)| (stream, route))
+}
+
+async fn open_sandbox_stream_with_route_info_pooled(
+    state: &EdgeProxyState,
+    target: &ParsedIngressTarget,
+    expected_tenant: Option<&str>,
+    allow_pool: bool,
+) -> Result<(MuxStream, SandboxRouteInfo, bool), (u16, &'static str, String)> {
     for attempt in 0..2 {
         let force_refresh = attempt > 0;
         let route = resolve_active_route(state, &target.sandbox_id, force_refresh).await?;
@@ -3320,12 +3982,22 @@ async fn open_sandbox_stream_with_route_info(
                 format!("sandbox {} has no assigned worker yet", route.sandbox),
             ));
         };
+        if allow_pool && attempt == 0 {
+            let pool_key = TenantPoolKey::new(
+                route.tenant.clone(),
+                format!("{node_id}:{}", target.guest_port),
+                route.sandbox.clone(),
+            );
+            if let Some(reused) = state.preview_pool.checkout(&pool_key) {
+                return Ok((reused, route, true));
+            }
+        }
         match state
             .tunnels
             .open_sandbox_stream(node_id, &route.sandbox, target.guest_port)
             .await
         {
-            Ok(stream) => return Ok((stream, route)),
+            Ok(stream) => return Ok((stream, route, false)),
             Err(err) if attempt == 0 => {
                 // Route may be stale right after a Wave 7 hot migration; evict cache and retry once.
                 state.route_cache.remove(&target.sandbox_id);
@@ -3695,6 +4367,35 @@ fn build_upstream_request_head(
     peer_addr: SocketAddr,
     is_websocket_upgrade: bool,
 ) -> Vec<u8> {
+    build_upstream_request_head_with_connection(
+        method,
+        path,
+        version,
+        headers,
+        target,
+        config,
+        original_host,
+        forwarded_proto,
+        peer_addr,
+        is_websocket_upgrade,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_upstream_request_head_with_connection(
+    method: &str,
+    path: &str,
+    version: u8,
+    headers: &[httparse::Header<'_>],
+    target: &ParsedIngressTarget,
+    config: &EdgeProxyConfig,
+    original_host: Option<&str>,
+    forwarded_proto: Option<&str>,
+    peer_addr: SocketAddr,
+    is_websocket_upgrade: bool,
+    upstream_keep_alive: bool,
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(512);
     let _ = write!(out, "{method} {path} HTTP/1.{version}\r\n");
     if config.rewrite_host_header {
@@ -3732,7 +4433,11 @@ fn build_upstream_request_head(
     }
 
     if !is_websocket_upgrade {
-        out.extend_from_slice(b"Connection: close\r\n");
+        if upstream_keep_alive {
+            out.extend_from_slice(b"Connection: keep-alive\r\n");
+        } else {
+            out.extend_from_slice(b"Connection: close\r\n");
+        }
     }
     if let Some(host) = original_host {
         let _ = write!(out, "X-Forwarded-Host: {host}\r\n");
@@ -3875,6 +4580,42 @@ async fn read_initial_protocol_or_http_head(
         if buf.len() > MAX_INGRESS_HEADER_BYTES {
             return Err(());
         }
+    }
+}
+
+async fn await_next_keepalive_head(
+    stream: &mut TcpStream,
+    initial: Vec<u8>,
+    drain_rx: &mut watch::Receiver<bool>,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    if *drain_rx.borrow() {
+        return None;
+    }
+    let mut buf = BytesMut::from(initial.as_slice());
+    let mut chunk = vec![0_u8; 2048];
+    loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = buf[..pos + 4].to_vec();
+            let leftover = buf[pos + 4..].to_vec();
+            return Some((head, leftover));
+        }
+        if buf.len() > MAX_INGRESS_HEADER_BYTES {
+            return None;
+        }
+        let read_wait = if buf.is_empty() {
+            CLIENT_KEEPALIVE_IDLE_TIMEOUT
+        } else {
+            HEADER_READ_TIMEOUT
+        };
+        let n = tokio::select! {
+            biased;
+            _ = drain_rx.changed() => return None,
+            res = timeout(read_wait, stream.read(&mut chunk)) => match res {
+                Ok(Ok(n)) if n > 0 => n,
+                _ => return None,
+            }
+        };
+        buf.extend_from_slice(&chunk[..n]);
     }
 }
 
@@ -4149,17 +4890,33 @@ pub(crate) async fn send_json_response(
     reason: &str,
     body: &str,
 ) -> std::io::Result<()> {
+    send_json_response_with_connection(stream, status, reason, body, false).await
+}
+
+async fn send_json_response_with_connection(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    body: &str,
+    keep_alive: bool,
+) -> std::io::Result<()> {
+    let conn = if keep_alive { "keep-alive" } else { "close" };
     let resp = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(resp.as_bytes()).await?;
     stream.flush().await
 }
 
-async fn send_prometheus_response(stream: &mut TcpStream, body: &str) -> std::io::Result<()> {
+async fn send_prometheus_response_with_connection(
+    stream: &mut TcpStream,
+    body: &str,
+    keep_alive: bool,
+) -> std::io::Result<()> {
+    let conn = if keep_alive { "keep-alive" } else { "close" };
     let resp = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(resp.as_bytes()).await?;
@@ -4451,6 +5208,7 @@ mod tests {
             resolver: resolver.clone(),
             route_cache: ShardedAdmissionCache::new(64, 4),
             service_router: Arc::new(ServiceRouter::default()),
+            preview_pool: TenantKeepAlivePool::default(),
             service_roll_cursor: AtomicU64::new(0),
             resuming: ConcurrentHashMap::new(),
             stats: EdgeProxyStats::default(),
@@ -4830,6 +5588,7 @@ mod tests {
             resolver: resolver.clone(),
             route_cache: ShardedAdmissionCache::new(64, 4),
             service_router: Arc::new(ServiceRouter::default()),
+            preview_pool: TenantKeepAlivePool::default(),
             service_roll_cursor: AtomicU64::new(0),
             resuming: ConcurrentHashMap::new(),
             stats: EdgeProxyStats::default(),
@@ -5121,6 +5880,7 @@ mod tests {
             resolver: Arc::new(DummyResolver),
             route_cache: ShardedAdmissionCache::new(16, 2),
             service_router: Arc::new(ServiceRouter::default()),
+            preview_pool: TenantKeepAlivePool::default(),
             service_roll_cursor: AtomicU64::new(0),
             resuming: ConcurrentHashMap::new(),
             stats: EdgeProxyStats::default(),
@@ -5158,6 +5918,7 @@ mod tests {
                 content_length: None,
                 is_chunked: false,
                 is_websocket_upgrade: false,
+                client_keep_alive: false,
             }
         };
 
@@ -5320,6 +6081,7 @@ mod tests {
             }),
             route_cache: ShardedAdmissionCache::new(16, 2),
             service_router: Arc::new(ServiceRouter::default()),
+            preview_pool: TenantKeepAlivePool::default(),
             service_roll_cursor: AtomicU64::new(0),
             resuming: ConcurrentHashMap::new(),
             stats: EdgeProxyStats::default(),
@@ -5450,6 +6212,7 @@ mod tests {
             resolver: Arc::new(DormantResolver),
             route_cache: ShardedAdmissionCache::new(16, 2),
             service_router: Arc::new(ServiceRouter::default()),
+            preview_pool: TenantKeepAlivePool::default(),
             service_roll_cursor: AtomicU64::new(0),
             resuming: ConcurrentHashMap::new(),
             stats: EdgeProxyStats::default(),
@@ -5705,5 +6468,455 @@ mod tests {
         assert_eq!(r3.revision, 7);
         server.await.expect("server join");
         assert_eq!(accepts.load(Ordering::Relaxed), 2);
+    }
+
+    async fn read_one_http_response(reader: &mut BufReader<&mut TcpStream>) -> (String, Vec<u8>) {
+        let mut head = String::new();
+        let mut content_length: Option<usize> = None;
+        let mut is_chunked = false;
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).await.expect("read resp line");
+            assert!(n > 0, "unexpected EOF while reading response head");
+            head.push_str(&line);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    content_length = v.trim().parse::<usize>().ok();
+                } else if k.trim().eq_ignore_ascii_case("transfer-encoding")
+                    && v.to_ascii_lowercase().contains("chunked")
+                {
+                    is_chunked = true;
+                }
+            }
+        }
+        if is_chunked {
+            let mut body = Vec::new();
+            loop {
+                let mut sz_line = String::new();
+                reader.read_line(&mut sz_line).await.expect("chunk size");
+                let sz = usize::from_str_radix(sz_line.split(';').next().unwrap_or("").trim(), 16)
+                    .expect("hex chunk size");
+                if sz == 0 {
+                    let mut tr = String::new();
+                    loop {
+                        tr.clear();
+                        reader.read_line(&mut tr).await.expect("trailer");
+                        if tr == "\r\n" {
+                            break;
+                        }
+                    }
+                    break;
+                }
+                let mut chunk = vec![0_u8; sz + 2];
+                reader.read_exact(&mut chunk).await.expect("chunk data");
+                assert_eq!(&chunk[sz..], b"\r\n");
+                body.extend_from_slice(&chunk[..sz]);
+            }
+            (head, body)
+        } else {
+            let len = content_length.unwrap_or(0);
+            let mut body = vec![0_u8; len];
+            if len > 0 {
+                reader.read_exact(&mut body).await.expect("fixed body");
+            }
+            (head, body)
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn service_and_preview_keepalive_pool_reuse_stale_retry_and_tenant_isolation() {
+        use crate::ingress_tunnel::{
+            SandboxIngressTarget, WorkerIngressRegistry, serve_worker_tunnel_connection,
+        };
+        use crate::service_router::{
+            ServiceReplicaTarget, ServiceRevisionTarget, ServiceTrafficTarget,
+        };
+
+        async fn spawn_keepalive_guest(
+            tag: &'static str,
+            close_after_first: bool,
+        ) -> (u16, Arc<AtomicU64>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("guest bind");
+            let port = listener.local_addr().expect("guest addr").port();
+            let accepts = Arc::new(AtomicU64::new(0));
+            let accepts_bg = Arc::clone(&accepts);
+            tokio::spawn(async move {
+                loop {
+                    let Ok((sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let conn_idx = accepts_bg.fetch_add(1, Ordering::Relaxed);
+                    tokio::spawn(async move {
+                        let mut reader = BufReader::new(sock);
+                        let mut served = 0_u64;
+                        loop {
+                            let mut req_line = String::new();
+                            match reader.read_line(&mut req_line).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {}
+                            }
+                            let path = req_line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                            let mut cl = 0_usize;
+                            let mut chunked = false;
+                            let mut want_close = false;
+                            loop {
+                                let mut h = String::new();
+                                match reader.read_line(&mut h).await {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(_) => {}
+                                }
+                                if h == "\r\n" {
+                                    break;
+                                }
+                                if let Some((k, v)) = h.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        cl = v.trim().parse().unwrap_or(0);
+                                    } else if k.trim().eq_ignore_ascii_case("transfer-encoding")
+                                        && v.to_ascii_lowercase().contains("chunked")
+                                    {
+                                        chunked = true;
+                                    } else if k.trim().eq_ignore_ascii_case("connection")
+                                        && v.to_ascii_lowercase().contains("close")
+                                    {
+                                        want_close = true;
+                                    }
+                                }
+                            }
+                            let mut req_body = Vec::new();
+                            if chunked {
+                                loop {
+                                    let mut sz_line = String::new();
+                                    if reader.read_line(&mut sz_line).await.unwrap_or(0) == 0 {
+                                        return;
+                                    }
+                                    let sz = usize::from_str_radix(
+                                        sz_line.split(';').next().unwrap_or("").trim(),
+                                        16,
+                                    )
+                                    .unwrap_or(0);
+                                    if sz == 0 {
+                                        let mut tr = String::new();
+                                        loop {
+                                            tr.clear();
+                                            if reader.read_line(&mut tr).await.unwrap_or(0) == 0
+                                                || tr == "\r\n"
+                                            {
+                                                break;
+                                            }
+                                        }
+                                        break;
+                                    }
+                                    let mut c = vec![0_u8; sz + 2];
+                                    if reader.read_exact(&mut c).await.is_err() {
+                                        return;
+                                    }
+                                    req_body.extend_from_slice(&c[..sz]);
+                                }
+                            } else if cl > 0 {
+                                req_body.resize(cl, 0);
+                                if reader.read_exact(&mut req_body).await.is_err() {
+                                    return;
+                                }
+                            }
+
+                            served += 1;
+                            let body_text = format!(
+                                "{tag}:{path}:{served}:{}",
+                                String::from_utf8_lossy(&req_body)
+                            );
+                            let resp = if path == "/chunked" {
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n{:x}\r\n{body_text}\r\n0\r\n\r\n",
+                                    body_text.len()
+                                )
+                            } else {
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body_text}",
+                                    body_text.len()
+                                )
+                            };
+                            if reader.get_mut().write_all(resp.as_bytes()).await.is_err()
+                                || reader.get_mut().flush().await.is_err()
+                            {
+                                break;
+                            }
+                            if want_close || (close_after_first && conn_idx == 0) {
+                                // Simulate idle server closing pooled keep-alive socket!
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+            (port, accepts)
+        }
+
+        struct KeepAliveResolver {
+            port_a: u16,
+            port_b: u16,
+        }
+        impl EdgeRouteResolver for KeepAliveResolver {
+            fn lookup_route<'a>(
+                &'a self,
+                sandbox_id: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<Option<SandboxRouteInfo>, String>> + Send + 'a>>
+            {
+                let sb = sandbox_id.to_owned();
+                Box::pin(async move {
+                    Ok(Some(SandboxRouteInfo {
+                        tenant: "tenant-preview".to_owned(),
+                        sandbox: sb,
+                        pool: DEFAULT_POOL_ID.to_owned(),
+                        desired: Some("running".to_owned()),
+                        observed: "running".to_owned(),
+                        assigned_node: Some("worker-ka".to_owned()),
+                        revision: 1,
+                        runtime_generation: 1,
+                        fence_token: 1,
+                        connection_parking: mabox_core::ConnectionParkingConfig::default(),
+                    }))
+                })
+            }
+
+            fn trigger_resume<'a>(
+                &'a self,
+                _route: &'a SandboxRouteInfo,
+            ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn lookup_service_route<'a>(
+                &'a self,
+                host: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<Option<ServiceRouteInfo>, String>> + Send + 'a>>
+            {
+                let h = host.to_owned();
+                let (port_a, port_b) = (self.port_a, self.port_b);
+                Box::pin(async move {
+                    let (tenant, svc_id, rev_id, sb_id, port) = match h.as_str() {
+                        "alpha.apps.mabox.dev" => {
+                            ("tenant-a", "svc-a", "rev-a1", "sb-svc-a", port_a)
+                        }
+                        "beta.apps.mabox.dev" => {
+                            ("tenant-b", "svc-b", "rev-b1", "sb-svc-b", port_b)
+                        }
+                        _ => return Ok(None),
+                    };
+                    Ok(Some(ServiceRouteInfo {
+                        tenant: tenant.to_owned(),
+                        service_id: svc_id.to_owned(),
+                        pool: DEFAULT_POOL_ID.to_owned(),
+                        host: h,
+                        route_version: 1,
+                        auth_mode: "public".to_owned(),
+                        traffic: vec![ServiceTrafficTarget {
+                            revision_id: rev_id.to_owned(),
+                            weight: 100,
+                        }],
+                        revisions: vec![ServiceRevisionTarget {
+                            revision_id: rev_id.to_owned(),
+                            port,
+                            target_concurrency: 16,
+                            hard_concurrency: 64,
+                            min_replicas: 1,
+                            max_replicas: 4,
+                            cold_start_timeout_ms: 2_000,
+                            request_timeout_ms: 5_000,
+                            connection_parking: mabox_core::ConnectionParkingConfig::default(),
+                            replicas: vec![ServiceReplicaTarget {
+                                sandbox_id: sb_id.to_owned(),
+                                node_id: Some("worker-ka".to_owned()),
+                                isolation_class: "user_kernel".to_owned(),
+                                health_state: "ready".to_owned(),
+                                last_active_unix_ms: 1_000,
+                            }],
+                        }],
+                    }))
+                })
+            }
+        }
+
+        let (port_a, accepts_a) = spawn_keepalive_guest("svc-alpha", false).await;
+        let (port_b, accepts_b) = spawn_keepalive_guest("svc-beta", false).await;
+        let (port_stale, accepts_stale) = spawn_keepalive_guest("preview-stale", true).await;
+
+        let handle = EdgeProxyHandle::bind(
+            "127.0.0.1:0".parse().expect("pub"),
+            "127.0.0.1:0".parse().expect("tun"),
+            EdgeProxyConfig {
+                preview_domain: "preview.mabox.local".to_owned(),
+                ..EdgeProxyConfig::default()
+            },
+            Arc::new(KeepAliveResolver { port_a, port_b }),
+        )
+        .await
+        .expect("bind");
+
+        let worker_reg = Arc::new(WorkerIngressRegistry::new());
+        worker_reg.register(
+            "sb-svc-a".to_owned(),
+            SandboxIngressTarget::FixedTcp {
+                addr: SocketAddr::from(([127, 0, 0, 1], port_a)),
+            },
+        );
+        worker_reg.register(
+            "sb-svc-b".to_owned(),
+            SandboxIngressTarget::FixedTcp {
+                addr: SocketAddr::from(([127, 0, 0, 1], port_b)),
+            },
+        );
+        worker_reg.register(
+            "sb-preview-stale".to_owned(),
+            SandboxIngressTarget::FixedTcp {
+                addr: SocketAddr::from(([127, 0, 0, 1], port_stale)),
+            },
+        );
+
+        let (_worker_stop_tx, worker_stop_rx) = watch::channel(false);
+        let tun_sock = TcpStream::connect(handle.tunnel_addr())
+            .await
+            .expect("worker connect");
+        let _worker_task = tokio::spawn(async move {
+            let _ = serve_worker_tunnel_connection(
+                tun_sock,
+                "worker-ka",
+                DEFAULT_POOL_ID,
+                "",
+                Arc::clone(&worker_reg),
+                worker_stop_rx,
+            )
+            .await;
+        });
+        for _ in 0..50 {
+            if handle.tunnel_registry().get("worker-ka").is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let session = handle
+            .tunnel_registry()
+            .get("worker-ka")
+            .expect("worker session");
+
+        // 1. 16 consecutive HTTP/1.1 requests over ONE persistent client TCP socket ->
+        //    must reuse 1 upstream MuxStream (15 pool hits, 1 guest accept!).
+        let mut client = TcpStream::connect(handle.public_addr())
+            .await
+            .expect("client connect");
+        {
+            let mut reader = BufReader::new(&mut client);
+            for i in 0..16_u32 {
+                let req = format!("GET /item/{i} HTTP/1.1\r\nHost: alpha.apps.mabox.dev\r\n\r\n");
+                reader
+                    .get_mut()
+                    .write_all(req.as_bytes())
+                    .await
+                    .expect("write req");
+                reader.get_mut().flush().await.expect("flush req");
+                let (head, body) = read_one_http_response(&mut reader).await;
+                assert!(head.starts_with("HTTP/1.1 200 OK"), "bad head: {head}");
+                assert!(
+                    head.to_ascii_lowercase().contains("connection: keep-alive"),
+                    "expected keep-alive response header, got: {head}"
+                );
+                assert_eq!(
+                    String::from_utf8_lossy(&body),
+                    format!("svc-alpha:/item/{i}:{}:", i + 1)
+                );
+            }
+            assert_eq!(accepts_a.load(Ordering::Relaxed), 1);
+            assert_eq!(session.streams_opened_total(), 1);
+            assert_eq!(handle.service_router().keep_alive_pool().hits(), 15);
+            assert_eq!(handle.service_router().keep_alive_pool().checkins(), 16);
+
+            // 2. Chunked request + chunked response + cross-tenant switch on the SAME client TCP socket.
+            let chunked_req = "POST /chunked HTTP/1.1\r\nHost: alpha.apps.mabox.dev\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+            let beta_req = "GET /tenant-b HTTP/1.1\r\nHost: beta.apps.mabox.dev\r\n\r\n";
+            // Send BOTH pipelined in one write_all to verify exact framing boundary!
+            let mut pipelined = Vec::new();
+            pipelined.extend_from_slice(chunked_req.as_bytes());
+            pipelined.extend_from_slice(beta_req.as_bytes());
+            reader
+                .get_mut()
+                .write_all(&pipelined)
+                .await
+                .expect("write pipelined");
+            reader.get_mut().flush().await.expect("flush pipelined");
+
+            let (head_ch, body_ch) = read_one_http_response(&mut reader).await;
+            assert!(
+                head_ch
+                    .to_ascii_lowercase()
+                    .contains("connection: keep-alive")
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&body_ch),
+                "svc-alpha:/chunked:17:hello"
+            );
+
+            let (head_b, body_b) = read_one_http_response(&mut reader).await;
+            assert!(
+                head_b
+                    .to_ascii_lowercase()
+                    .contains("connection: keep-alive")
+            );
+            assert_eq!(String::from_utf8_lossy(&body_b), "svc-beta:/tenant-b:1:");
+            assert_eq!(
+                accepts_a.load(Ordering::Relaxed),
+                1,
+                "alpha still reused 1 socket"
+            );
+            assert_eq!(
+                accepts_b.load(Ordering::Relaxed),
+                1,
+                "beta isolated on its own socket"
+            );
+
+            // 3. Direct preview stale-pool recovery: guest closes after response #1 ->
+            //    request #2 transparently retries on a fresh stream with 0 client error!
+            let prev_req1 = format!(
+                "GET /p1 HTTP/1.1\r\nHost: {port_stale}-sb-preview-stale.preview.mabox.local\r\n\r\n"
+            );
+            reader
+                .get_mut()
+                .write_all(prev_req1.as_bytes())
+                .await
+                .expect("prev 1");
+            reader.get_mut().flush().await.expect("flush prev 1");
+            let (_, body_p1) = read_one_http_response(&mut reader).await;
+            assert_eq!(String::from_utf8_lossy(&body_p1), "preview-stale:/p1:1:");
+
+            // Wait briefly so guest's post-response #1 TCP close propagates through MuxStream.
+            tokio::time::sleep(Duration::from_millis(25)).await;
+
+            let prev_req2 = format!(
+                "GET /p2 HTTP/1.1\r\nHost: {port_stale}-sb-preview-stale.preview.mabox.local\r\n\r\n"
+            );
+            reader
+                .get_mut()
+                .write_all(prev_req2.as_bytes())
+                .await
+                .expect("prev 2");
+            reader.get_mut().flush().await.expect("flush prev 2");
+            let (_, body_p2) = read_one_http_response(&mut reader).await;
+            assert_eq!(String::from_utf8_lossy(&body_p2), "preview-stale:/p2:1:");
+            assert_eq!(accepts_stale.load(Ordering::Relaxed), 2);
+        }
+
+        // 4. Idle persistent client TCP socket MUST NOT block graceful_shutdown!
+        let drain_report = handle
+            .graceful_shutdown(Duration::from_millis(50), Duration::from_secs(2))
+            .await;
+        assert_eq!(drain_report.remaining_streams, 0);
+        assert!(
+            drain_report.elapsed_ms < 500,
+            "idle keep-alive client must close immediately on drain, took {}ms",
+            drain_report.elapsed_ms
+        );
+        drop(client);
     }
 }

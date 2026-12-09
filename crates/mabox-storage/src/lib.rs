@@ -1986,7 +1986,7 @@ fn write_seekable_memory_chunk(
     raw_len: u32,
     chunked_offset: &mut u64,
     compressor: &mut zstd::bulk::Compressor<'_>,
-    output: &mut File,
+    output: &mut impl Write,
     chunked_hasher: &mut Sha256,
 ) -> Result<SeekableMemoryChunk, StorageError> {
     if is_all_zero(slice) {
@@ -5450,6 +5450,13 @@ pub trait ArtifactBackend: Send + Sync + fmt::Debug {
         self.publish_blob(digest, source)
     }
 
+    /// Returns whether content-addressed blob `digest` is already durable on
+    /// this backend without downloading its payload.
+    fn contains_blob(&self, digest: &Digest) -> Result<bool, StorageError> {
+        let _ = digest;
+        Ok(false)
+    }
+
     /// Fetches a blob into a local cache path.
     fn fetch_blob(&self, digest: &Digest, destination: &Path) -> Result<BlobRef, StorageError>;
 
@@ -5705,6 +5712,13 @@ impl<S: ObjectStore> ArtifactBackend for ObjectArtifactBackend<S> {
 
     fn supports_range_fetch(&self) -> bool {
         self.store.supports_range_get()
+    }
+
+    fn contains_blob(&self, digest: &Digest) -> Result<bool, StorageError> {
+        if self.known_remote_bytes(digest).is_some() {
+            return Ok(true);
+        }
+        self.store.contains(&blob_key(digest))
     }
 
     fn fetch_blob_range(
@@ -8988,6 +9002,7 @@ impl LayerStore {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     fn build_memory_chunk_index_unlocked(
         &self,
         raw_memory_path: &Path,
@@ -9005,45 +9020,257 @@ impl LayerStore {
             });
         let temp_chunked = self.temp_path("memory-chunked")?;
         let result = (|| -> Result<MemoryChunkIndex, StorageError> {
-            let mut input = File::open(raw_memory_path).map_err(StorageError::Io)?;
-            let mut output = File::create(&temp_chunked).map_err(StorageError::Io)?;
-            let mut compressor = zstd::bulk::Compressor::new(level)
-                .map_err(|error| StorageError::Backend(error.to_string()))?;
-            let mut buf = vec![0_u8; chunk_size];
-            let mut chunked_hasher = Sha256::new();
-            let mut chunked_offset = 0_u64;
-            let mut offset = 0_u64;
             let expected_chunks =
                 usize::try_from(logical_bytes.div_ceil(u64::from(chunk_bytes))).unwrap_or(0);
+            let worker_count = if expected_chunks <= 4 {
+                1
+            } else {
+                std::thread::available_parallelism()
+                    .map_or(1, usize::from)
+                    .min(8)
+                    .min(expected_chunks / 2)
+                    .max(1)
+            };
+
+            let mut output = io::BufWriter::with_capacity(
+                256 * 1024,
+                File::create(&temp_chunked).map_err(StorageError::Io)?,
+            );
+            let mut chunked_hasher = Sha256::new();
+            let mut chunked_offset = 0_u64;
             let mut chunks = Vec::with_capacity(expected_chunks);
 
-            while offset < logical_bytes {
-                let raw_len = u32::try_from((logical_bytes - offset).min(u64::from(chunk_bytes)))
-                    .map_err(|_| {
-                    StorageError::Backend("memory chunk raw length overflow".into())
-                })?;
-                let raw_len_usize = usize::try_from(raw_len).map_err(|_| {
-                    StorageError::Backend("memory chunk raw length overflow".into())
-                })?;
-                let slice = &mut buf[..raw_len_usize];
-                input.read_exact(slice).map_err(StorageError::Io)?;
-                let chunk = write_seekable_memory_chunk(
-                    slice,
-                    raw_len,
-                    &mut chunked_offset,
-                    &mut compressor,
-                    &mut output,
-                    &mut chunked_hasher,
-                )?;
-                chunks.push(chunk);
-                offset += u64::from(raw_len);
+            if worker_count <= 1 {
+                let mut input = File::open(raw_memory_path).map_err(StorageError::Io)?;
+                let mut compressor = zstd::bulk::Compressor::new(level)
+                    .map_err(|error| StorageError::Backend(error.to_string()))?;
+                let mut buf = vec![0_u8; chunk_size];
+                let mut offset = 0_u64;
+
+                while offset < logical_bytes {
+                    let raw_len =
+                        u32::try_from((logical_bytes - offset).min(u64::from(chunk_bytes)))
+                            .map_err(|_| {
+                                StorageError::Backend("memory chunk raw length overflow".into())
+                            })?;
+                    let raw_len_usize = usize::try_from(raw_len).map_err(|_| {
+                        StorageError::Backend("memory chunk raw length overflow".into())
+                    })?;
+                    let slice = &mut buf[..raw_len_usize];
+                    input.read_exact(slice).map_err(StorageError::Io)?;
+                    let chunk = write_seekable_memory_chunk(
+                        slice,
+                        raw_len,
+                        &mut chunked_offset,
+                        &mut compressor,
+                        &mut output,
+                        &mut chunked_hasher,
+                    )?;
+                    chunks.push(chunk);
+                    offset += u64::from(raw_len);
+                }
+            } else {
+                // Bounded-memory multi-threaded chunking pipeline (Issue #149 Wave 1):
+                // producer reads sequential chunks -> N scoped workers run zero-check +
+                // SHA-256 + zstd in parallel -> main writer reorders strictly by chunk
+                // index so the resulting CAS blob is bit-identical to sequential output.
+                struct PreparedChunk {
+                    raw_len: u32,
+                    compressed: bool,
+                    raw_sha256: Option<Digest>,
+                    payload: Vec<u8>,
+                }
+
+                let abort = AtomicBool::new(false);
+                let (work_tx, work_rx) = std::sync::mpsc::sync_channel::<
+                    Result<(usize, Vec<u8>), StorageError>,
+                >(worker_count * 2);
+                let work_rx = Mutex::new(work_rx);
+                let (res_tx, res_rx) = std::sync::mpsc::sync_channel::<
+                    Result<(usize, PreparedChunk), StorageError>,
+                >(worker_count * 4);
+
+                let pipeline_res: Result<(), StorageError> = std::thread::scope(|scope| {
+                    let abort_ref = &abort;
+                    let work_rx_ref = &work_rx;
+                    let producer_tx = work_tx;
+                    scope.spawn(move || {
+                        let mut input = match File::open(raw_memory_path) {
+                            Ok(f) => f,
+                            Err(err) => {
+                                let _ = producer_tx.send(Err(StorageError::Io(err)));
+                                return;
+                            }
+                        };
+                        let mut offset = 0_u64;
+                        let mut idx = 0_usize;
+                        while offset < logical_bytes && !abort_ref.load(Ordering::Acquire) {
+                            let raw_len_u64 = (logical_bytes - offset).min(u64::from(chunk_bytes));
+                            let Ok(raw_len_usize) = usize::try_from(raw_len_u64) else {
+                                let _ = producer_tx.send(Err(StorageError::Backend(
+                                    "memory chunk raw length overflow".into(),
+                                )));
+                                return;
+                            };
+                            let mut raw = vec![0_u8; raw_len_usize];
+                            if let Err(err) = input.read_exact(&mut raw) {
+                                let _ = producer_tx.send(Err(StorageError::Io(err)));
+                                return;
+                            }
+                            if producer_tx.send(Ok((idx, raw))).is_err() {
+                                return;
+                            }
+                            offset += raw_len_u64;
+                            idx += 1;
+                        }
+                    });
+
+                    for _ in 0..worker_count {
+                        let tx = res_tx.clone();
+                        scope.spawn(move || {
+                            let mut compressor = match zstd::bulk::Compressor::new(level) {
+                                Ok(c) => c,
+                                Err(err) => {
+                                    let _ = tx.send(Err(StorageError::Backend(err.to_string())));
+                                    return;
+                                }
+                            };
+                            loop {
+                                if abort_ref.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                let item = {
+                                    let guard = work_rx_ref
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    guard.recv()
+                                };
+                                let Ok(task) = item else {
+                                    break;
+                                };
+                                let (idx, raw) = match task {
+                                    Ok(pair) => pair,
+                                    Err(err) => {
+                                        let _ = tx.send(Err(err));
+                                        break;
+                                    }
+                                };
+                                let Ok(raw_len) = u32::try_from(raw.len()) else {
+                                    let _ = tx.send(Err(StorageError::Backend(
+                                        "memory chunk raw length overflow".into(),
+                                    )));
+                                    break;
+                                };
+                                let prepared = if is_all_zero(&raw) {
+                                    PreparedChunk {
+                                        raw_len,
+                                        compressed: false,
+                                        raw_sha256: None,
+                                        payload: Vec::new(),
+                                    }
+                                } else {
+                                    let raw_sha256 = Digest::from_bytes(&raw);
+                                    match compressor.compress(&raw) {
+                                        Ok(compressed) if compressed.len() < raw.len() => {
+                                            PreparedChunk {
+                                                raw_len,
+                                                compressed: true,
+                                                raw_sha256: Some(raw_sha256),
+                                                payload: compressed,
+                                            }
+                                        }
+                                        _ => PreparedChunk {
+                                            raw_len,
+                                            compressed: false,
+                                            raw_sha256: Some(raw_sha256),
+                                            payload: raw,
+                                        },
+                                    }
+                                };
+                                if tx.send(Ok((idx, prepared))).is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                    drop(res_tx);
+
+                    let mut pending: BTreeMap<usize, PreparedChunk> = BTreeMap::new();
+                    let mut next_idx = 0_usize;
+                    let mut writer_err: Option<StorageError> = None;
+
+                    for msg in res_rx {
+                        match msg {
+                            Ok((idx, prepared)) => {
+                                pending.insert(idx, prepared);
+                                while let Some(chunk_data) = pending.remove(&next_idx) {
+                                    let blob_offset = chunked_offset;
+                                    let Ok(blob_len) = u32::try_from(chunk_data.payload.len())
+                                    else {
+                                        writer_err = Some(StorageError::Backend(
+                                            "compressed chunk length overflow".into(),
+                                        ));
+                                        break;
+                                    };
+                                    if !chunk_data.payload.is_empty() {
+                                        if let Err(err) = output.write_all(&chunk_data.payload) {
+                                            writer_err = Some(StorageError::Io(err));
+                                            break;
+                                        }
+                                        chunked_hasher.update(&chunk_data.payload);
+                                        let Some(next_off) =
+                                            chunked_offset.checked_add(u64::from(blob_len))
+                                        else {
+                                            writer_err = Some(StorageError::Backend(
+                                                "chunked memory blob size overflow".into(),
+                                            ));
+                                            break;
+                                        };
+                                        chunked_offset = next_off;
+                                    }
+                                    chunks.push(SeekableMemoryChunk {
+                                        blob_offset,
+                                        blob_len,
+                                        raw_len: chunk_data.raw_len,
+                                        compressed: chunk_data.compressed,
+                                        raw_sha256: chunk_data.raw_sha256,
+                                    });
+                                    next_idx += 1;
+                                }
+                                if writer_err.is_some() {
+                                    abort_ref.store(true, Ordering::Release);
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                writer_err = Some(err);
+                                abort_ref.store(true, Ordering::Release);
+                                break;
+                            }
+                        }
+                    }
+
+                    if let Some(err) = writer_err {
+                        Err(err)
+                    } else if next_idx != expected_chunks {
+                        Err(StorageError::Backend(format!(
+                            "parallel chunking wrote {next_idx} chunks, expected {expected_chunks}"
+                        )))
+                    } else {
+                        Ok(())
+                    }
+                });
+                pipeline_res?;
             }
 
             output.flush().map_err(StorageError::Io)?;
+            let output_file = output
+                .into_inner()
+                .map_err(|err| StorageError::Io(err.into_error()))?;
             if self.remote.is_none() {
-                output.sync_all().map_err(StorageError::Io)?;
+                output_file.sync_all().map_err(StorageError::Io)?;
             }
-            drop(output);
+            drop(output_file);
 
             let chunked_digest = Digest(hex_encode(&chunked_hasher.finalize()));
             let object = self.object_path(&chunked_digest);
@@ -9064,6 +9291,100 @@ impl LayerStore {
             let _ = fs::remove_file(&temp_chunked);
         }
         result
+    }
+
+    /// Ensures `parent`'s base memory and prior memory delta layers are valid
+    /// and accessible without downloading multi-GiB remote base RAM on lazy
+    /// UFFD restores when incremental commit only appends a small delta layer
+    /// (Issue #149 Wave 1).
+    ///
+    /// Local-only stores (no writable remote) always verify/materialize locally;
+    /// remote-backed stores accept already-durable remote `chunked_blob` /
+    /// base memory / parent delta blobs via metadata `contains_blob` checks
+    /// and defer fetching strictly to compaction when bytes are actually read.
+    fn ensure_parent_memory_accessible_unlocked(
+        &self,
+        parent: &CheckpointManifest,
+    ) -> Result<(), StorageError> {
+        let parent_memory = parent.require_memory()?;
+        let writable_remote = self.writable_remote();
+
+        let base_remote_durable = if let Some(ci) = &parent.memory_chunk_index {
+            validate_memory_chunk_index(ci, parent_memory.bytes)?;
+            writable_remote
+                .is_some_and(|r| r.contains_blob(&ci.chunked_blob.digest).unwrap_or(false))
+        } else {
+            false
+        };
+
+        if !base_remote_durable {
+            if self.object_path(&parent_memory.digest).is_file() {
+                let verified = self.verify_unlocked(&parent_memory.digest)?;
+                if verified.bytes != parent_memory.bytes {
+                    return Err(StorageError::Backend(format!(
+                        "verified parent base memory size {} does not match manifest size {}",
+                        verified.bytes, parent_memory.bytes
+                    )));
+                }
+            } else if !writable_remote
+                .is_some_and(|r| r.contains_blob(&parent_memory.digest).unwrap_or(false))
+            {
+                let verified = self.ensure_manifest_memory_local_unlocked(parent)?;
+                if verified.bytes != parent_memory.bytes {
+                    return Err(StorageError::Backend(format!(
+                        "verified parent base memory size {} does not match manifest size {}",
+                        verified.bytes, parent_memory.bytes
+                    )));
+                }
+            }
+        }
+
+        let mut verified_parent_blobs = BTreeMap::new();
+        for layer in &parent.memory_layers {
+            validate_memory_layer(layer, parent_memory.bytes)?;
+            if let Some(packed) = &layer.packed_blob {
+                if verified_parent_blobs.contains_key(&packed.digest) {
+                    continue;
+                }
+                if !self.object_path(&packed.digest).is_file()
+                    && writable_remote
+                        .is_some_and(|r| r.contains_blob(&packed.digest).unwrap_or(false))
+                {
+                    verified_parent_blobs.insert(packed.digest.clone(), packed.bytes);
+                    continue;
+                }
+                let verified = self.verify_or_fetch_unlocked(&packed.digest)?;
+                if verified.bytes != packed.bytes {
+                    return Err(StorageError::Backend(format!(
+                        "verified parent packed layer size {} does not match manifest size {}",
+                        verified.bytes, packed.bytes
+                    )));
+                }
+                verified_parent_blobs.insert(packed.digest.clone(), verified.bytes);
+            } else {
+                for chunk in &layer.chunks {
+                    if verified_parent_blobs.contains_key(&chunk.blob.digest) {
+                        continue;
+                    }
+                    if !self.object_path(&chunk.blob.digest).is_file()
+                        && writable_remote
+                            .is_some_and(|r| r.contains_blob(&chunk.blob.digest).unwrap_or(false))
+                    {
+                        verified_parent_blobs.insert(chunk.blob.digest.clone(), chunk.blob.bytes);
+                        continue;
+                    }
+                    let verified = self.verify_or_fetch_unlocked(&chunk.blob.digest)?;
+                    if verified.bytes != chunk.blob.bytes {
+                        return Err(StorageError::Backend(format!(
+                            "verified parent chunk size {} does not match manifest size {}",
+                            verified.bytes, chunk.blob.bytes
+                        )));
+                    }
+                    verified_parent_blobs.insert(chunk.blob.digest.clone(), verified.bytes);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn ensure_manifest_memory_local_unlocked(
@@ -10966,49 +11287,7 @@ impl LayerStore {
             ));
         }
         let parent_memory = parent.require_memory()?.clone();
-        let verified_base_memory = self.ensure_manifest_memory_local_unlocked(&parent)?;
-        if verified_base_memory.bytes != parent_memory.bytes {
-            return Err(StorageError::Backend(format!(
-                "verified parent base memory size {} does not match manifest size {}",
-                verified_base_memory.bytes, parent_memory.bytes
-            )));
-        }
-        let mut verified_parent_blobs = BTreeMap::new();
-        for layer in &parent.memory_layers {
-            validate_memory_layer(layer, parent_memory.bytes)?;
-            if let Some(packed) = &layer.packed_blob {
-                let actual_bytes = if let Some(&bytes) = verified_parent_blobs.get(&packed.digest) {
-                    bytes
-                } else {
-                    let verified = self.verify_or_fetch_unlocked(&packed.digest)?;
-                    verified_parent_blobs.insert(packed.digest.clone(), verified.bytes);
-                    verified.bytes
-                };
-                if actual_bytes != packed.bytes {
-                    return Err(StorageError::Backend(format!(
-                        "verified parent packed layer size {actual_bytes} does not match manifest size {}",
-                        packed.bytes
-                    )));
-                }
-            } else {
-                for chunk in &layer.chunks {
-                    let actual_bytes =
-                        if let Some(&bytes) = verified_parent_blobs.get(&chunk.blob.digest) {
-                            bytes
-                        } else {
-                            let verified = self.verify_or_fetch_unlocked(&chunk.blob.digest)?;
-                            verified_parent_blobs.insert(chunk.blob.digest.clone(), verified.bytes);
-                            verified.bytes
-                        };
-                    if actual_bytes != chunk.blob.bytes {
-                        return Err(StorageError::Backend(format!(
-                            "verified parent chunk size {actual_bytes} does not match manifest size {}",
-                            chunk.blob.bytes
-                        )));
-                    }
-                }
-            }
-        }
+        self.ensure_parent_memory_accessible_unlocked(&parent)?;
 
         let mut temp_cleanup = TempFileCleanup::default();
         let mut local_pins: Vec<Digest> = vec![base.digest.clone(), parent_memory.digest.clone()];
@@ -11268,17 +11547,24 @@ impl LayerStore {
                 });
             }
             if let Some(chunk_index) = &manifest.memory_chunk_index {
-                if !self.object_path(&chunk_index.chunked_blob.digest).is_file() {
-                    let _ = self.verify_or_fetch_unlocked(&chunk_index.chunked_blob.digest)?;
+                let chunked_path = self.object_path(&chunk_index.chunked_blob.digest);
+                if chunked_path.is_file()
+                    || !remote
+                        .contains_blob(&chunk_index.chunked_blob.digest)
+                        .unwrap_or(false)
+                {
+                    if !chunked_path.is_file() {
+                        let _ = self.verify_or_fetch_unlocked(&chunk_index.chunked_blob.digest)?;
+                    }
+                    blobs.push(BlobUpload {
+                        digest: chunk_index.chunked_blob.digest.clone(),
+                        source: chunked_path,
+                        bytes: chunk_index.chunked_blob.bytes,
+                        precompressed_source: None,
+                        precompression_attempted: false,
+                        raw_transport: true,
+                    });
                 }
-                blobs.push(BlobUpload {
-                    digest: chunk_index.chunked_blob.digest.clone(),
-                    source: self.object_path(&chunk_index.chunked_blob.digest),
-                    bytes: chunk_index.chunked_blob.bytes,
-                    precompressed_source: None,
-                    precompression_attempted: false,
-                    raw_transport: true,
-                });
                 if let Some(packed) = chunk_index
                     .working_set
                     .as_ref()
@@ -11297,14 +11583,17 @@ impl LayerStore {
                     }
                 }
             } else if let Some(mem) = &manifest.memory {
-                blobs.push(BlobUpload {
-                    digest: mem.digest.clone(),
-                    source: self.object_path(&mem.digest),
-                    bytes: mem.bytes,
-                    precompressed_source: None,
-                    precompression_attempted: false,
-                    raw_transport: false,
-                });
+                let mem_path = self.object_path(&mem.digest);
+                if mem_path.is_file() || !remote.contains_blob(&mem.digest).unwrap_or(false) {
+                    blobs.push(BlobUpload {
+                        digest: mem.digest.clone(),
+                        source: mem_path,
+                        bytes: mem.bytes,
+                        precompressed_source: None,
+                        precompression_attempted: false,
+                        raw_transport: false,
+                    });
+                }
             }
             if let Some(vm_state) = &manifest.vm_state {
                 blobs.push(BlobUpload {
@@ -11318,24 +11607,34 @@ impl LayerStore {
             }
             for layer in &manifest.memory_layers {
                 if let Some(packed) = &layer.packed_blob {
-                    blobs.push(BlobUpload {
-                        digest: packed.digest.clone(),
-                        source: self.object_path(&packed.digest),
-                        bytes: packed.bytes,
-                        precompressed_source: None,
-                        precompression_attempted: false,
-                        raw_transport: false,
-                    });
-                } else {
-                    for chunk in &layer.chunks {
+                    let packed_path = self.object_path(&packed.digest);
+                    if packed_path.is_file()
+                        || !remote.contains_blob(&packed.digest).unwrap_or(false)
+                    {
                         blobs.push(BlobUpload {
-                            digest: chunk.blob.digest.clone(),
-                            source: self.object_path(&chunk.blob.digest),
-                            bytes: chunk.blob.bytes,
+                            digest: packed.digest.clone(),
+                            source: packed_path,
+                            bytes: packed.bytes,
                             precompressed_source: None,
                             precompression_attempted: false,
                             raw_transport: false,
                         });
+                    }
+                } else {
+                    for chunk in &layer.chunks {
+                        let chunk_path = self.object_path(&chunk.blob.digest);
+                        if chunk_path.is_file()
+                            || !remote.contains_blob(&chunk.blob.digest).unwrap_or(false)
+                        {
+                            blobs.push(BlobUpload {
+                                digest: chunk.blob.digest.clone(),
+                                source: chunk_path,
+                                bytes: chunk.blob.bytes,
+                                precompressed_source: None,
+                                precompression_attempted: false,
+                                raw_transport: false,
+                            });
+                        }
                     }
                 }
             }
@@ -11755,49 +12054,7 @@ impl LayerStore {
             ));
         }
         let parent_memory = parent.require_memory()?.clone();
-        let verified_base_memory = self.ensure_manifest_memory_local_unlocked(&parent)?;
-        if verified_base_memory.bytes != parent_memory.bytes {
-            return Err(StorageError::Backend(format!(
-                "verified parent base memory size {} does not match manifest size {}",
-                verified_base_memory.bytes, parent_memory.bytes
-            )));
-        }
-        let mut verified_parent_blobs = BTreeMap::new();
-        for layer in &parent.memory_layers {
-            validate_memory_layer(layer, parent_memory.bytes)?;
-            if let Some(packed) = &layer.packed_blob {
-                let actual_bytes = if let Some(&bytes) = verified_parent_blobs.get(&packed.digest) {
-                    bytes
-                } else {
-                    let verified = self.verify_or_fetch_unlocked(&packed.digest)?;
-                    verified_parent_blobs.insert(packed.digest.clone(), verified.bytes);
-                    verified.bytes
-                };
-                if actual_bytes != packed.bytes {
-                    return Err(StorageError::Backend(format!(
-                        "verified parent packed layer size {actual_bytes} does not match manifest size {}",
-                        packed.bytes
-                    )));
-                }
-            } else {
-                for chunk in &layer.chunks {
-                    let actual_bytes =
-                        if let Some(&bytes) = verified_parent_blobs.get(&chunk.blob.digest) {
-                            bytes
-                        } else {
-                            let verified = self.verify_or_fetch_unlocked(&chunk.blob.digest)?;
-                            verified_parent_blobs.insert(chunk.blob.digest.clone(), verified.bytes);
-                            verified.bytes
-                        };
-                    if actual_bytes != chunk.blob.bytes {
-                        return Err(StorageError::Backend(format!(
-                            "verified parent chunk size {actual_bytes} does not match manifest size {}",
-                            chunk.blob.bytes
-                        )));
-                    }
-                }
-            }
-        }
+        self.ensure_parent_memory_accessible_unlocked(&parent)?;
 
         let mut temp_cleanup = TempFileCleanup::default();
         let import_started_at = Instant::now();
@@ -11927,17 +12184,24 @@ impl LayerStore {
                 });
             }
             if let Some(chunk_index) = &manifest.memory_chunk_index {
-                if !self.object_path(&chunk_index.chunked_blob.digest).is_file() {
-                    let _ = self.verify_or_fetch_unlocked(&chunk_index.chunked_blob.digest)?;
+                let chunked_path = self.object_path(&chunk_index.chunked_blob.digest);
+                if chunked_path.is_file()
+                    || !remote
+                        .contains_blob(&chunk_index.chunked_blob.digest)
+                        .unwrap_or(false)
+                {
+                    if !chunked_path.is_file() {
+                        let _ = self.verify_or_fetch_unlocked(&chunk_index.chunked_blob.digest)?;
+                    }
+                    blobs.push(BlobUpload {
+                        digest: chunk_index.chunked_blob.digest.clone(),
+                        source: chunked_path,
+                        bytes: chunk_index.chunked_blob.bytes,
+                        precompressed_source: None,
+                        precompression_attempted: false,
+                        raw_transport: true,
+                    });
                 }
-                blobs.push(BlobUpload {
-                    digest: chunk_index.chunked_blob.digest.clone(),
-                    source: self.object_path(&chunk_index.chunked_blob.digest),
-                    bytes: chunk_index.chunked_blob.bytes,
-                    precompressed_source: None,
-                    precompression_attempted: false,
-                    raw_transport: true,
-                });
                 if let Some(packed) = chunk_index
                     .working_set
                     .as_ref()
@@ -11956,18 +12220,25 @@ impl LayerStore {
                     }
                 }
             } else {
-                let (mem_precompressed_source, mem_precompression_attempted) =
-                    compacted_memory_precompressed
-                        .as_ref()
-                        .map_or((None, false), |(src, attempted)| (src.clone(), *attempted));
-                blobs.push(BlobUpload {
-                    digest: auto_compacted.memory.digest.clone(),
-                    source: self.object_path(&auto_compacted.memory.digest),
-                    bytes: auto_compacted.memory.bytes,
-                    precompressed_source: mem_precompressed_source,
-                    precompression_attempted: mem_precompression_attempted,
-                    raw_transport: false,
-                });
+                let mem_path = self.object_path(&auto_compacted.memory.digest);
+                if mem_path.is_file()
+                    || !remote
+                        .contains_blob(&auto_compacted.memory.digest)
+                        .unwrap_or(false)
+                {
+                    let (mem_precompressed_source, mem_precompression_attempted) =
+                        compacted_memory_precompressed
+                            .as_ref()
+                            .map_or((None, false), |(src, attempted)| (src.clone(), *attempted));
+                    blobs.push(BlobUpload {
+                        digest: auto_compacted.memory.digest.clone(),
+                        source: mem_path,
+                        bytes: auto_compacted.memory.bytes,
+                        precompressed_source: mem_precompressed_source,
+                        precompression_attempted: mem_precompression_attempted,
+                        raw_transport: false,
+                    });
+                }
             }
             blobs.push(BlobUpload {
                 digest: vm_state.blob.digest.clone(),
@@ -11979,27 +12250,37 @@ impl LayerStore {
             });
             for layer in &manifest.memory_layers {
                 if let Some(packed) = &layer.packed_blob {
-                    let (precompressed_source, precompression_attempted) = layer_precompressed
-                        .get(&packed.digest)
-                        .map_or((None, false), |(src, attempted)| (src.clone(), *attempted));
-                    blobs.push(BlobUpload {
-                        digest: packed.digest.clone(),
-                        source: self.object_path(&packed.digest),
-                        bytes: packed.bytes,
-                        precompressed_source,
-                        precompression_attempted,
-                        raw_transport: false,
-                    });
-                } else {
-                    for chunk in &layer.chunks {
+                    let packed_path = self.object_path(&packed.digest);
+                    if packed_path.is_file()
+                        || !remote.contains_blob(&packed.digest).unwrap_or(false)
+                    {
+                        let (precompressed_source, precompression_attempted) = layer_precompressed
+                            .get(&packed.digest)
+                            .map_or((None, false), |(src, attempted)| (src.clone(), *attempted));
                         blobs.push(BlobUpload {
-                            digest: chunk.blob.digest.clone(),
-                            source: self.object_path(&chunk.blob.digest),
-                            bytes: chunk.blob.bytes,
-                            precompressed_source: None,
-                            precompression_attempted: false,
+                            digest: packed.digest.clone(),
+                            source: packed_path,
+                            bytes: packed.bytes,
+                            precompressed_source,
+                            precompression_attempted,
                             raw_transport: false,
                         });
+                    }
+                } else {
+                    for chunk in &layer.chunks {
+                        let chunk_path = self.object_path(&chunk.blob.digest);
+                        if chunk_path.is_file()
+                            || !remote.contains_blob(&chunk.blob.digest).unwrap_or(false)
+                        {
+                            blobs.push(BlobUpload {
+                                digest: chunk.blob.digest.clone(),
+                                source: chunk_path,
+                                bytes: chunk.blob.bytes,
+                                precompressed_source: None,
+                                precompression_attempted: false,
+                                raw_transport: false,
+                            });
+                        }
                     }
                 }
             }
@@ -15556,6 +15837,10 @@ impl ArtifactBackend for LayerStore {
             });
         }
         Ok(blob)
+    }
+
+    fn contains_blob(&self, digest: &Digest) -> Result<bool, StorageError> {
+        Ok(self.object_path(digest).is_file())
     }
 
     fn fetch_blob(&self, digest: &Digest, destination: &Path) -> Result<BlobRef, StorageError> {

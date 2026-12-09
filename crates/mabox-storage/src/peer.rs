@@ -17,20 +17,21 @@
 //!   a single network download via an in-flight table.
 
 use std::collections::{HashMap, VecDeque};
+use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 
 use crate::{
-    ArtifactBackend, BlobRef, BlobUpload, CheckpointManifest, Digest, StorageError, blob_key,
-    file_blob_ref, manifest_digests, temp_sibling, validate_component, validate_manifest,
+    ArtifactBackend, BlobRef, BlobUpload, CheckpointManifest, Digest, Sha256, StorageError,
+    blob_key, hex_encode, manifest_digests, temp_sibling, validate_component, validate_manifest,
 };
 
 const DEFAULT_PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -39,6 +40,9 @@ const DEFAULT_MAX_HINT_ENTRIES: usize = 2048;
 const MAX_PEER_RESPONSE_HEADER_BYTES: usize = 16 * 1024;
 const MAX_PEER_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
 const STREAM_COPY_BUFFER_BYTES: usize = 64 * 1024;
+const PEER_POOL_MAX_IDLE_PER_HOST: usize = 16;
+const PEER_POOL_MAX_HOSTS: usize = 64;
+const PEER_POOL_IDLE_TTL: Duration = Duration::from_secs(30);
 
 /// Default chunk granularity (256 KiB) used when deriving a Rendezvous Hashing
 /// (HRW) `chunk_idx` from a byte-range `offset` (Issue #85 Phase 2).
@@ -412,6 +416,7 @@ pub struct PeerTransferStatsSnapshot {
     pub peer_throttle_failovers: u64,
     pub remote_fallback_hits: u64,
     pub coalesced_blob_waits: u64,
+    pub peer_connection_reuses: u64,
 }
 
 #[derive(Debug, Default)]
@@ -425,6 +430,7 @@ struct PeerTransferStats {
     peer_throttle_failovers: AtomicU64,
     remote_fallback_hits: AtomicU64,
     coalesced_blob_waits: AtomicU64,
+    peer_connection_reuses: AtomicU64,
 }
 
 impl PeerTransferStats {
@@ -439,6 +445,80 @@ impl PeerTransferStats {
             peer_throttle_failovers: self.peer_throttle_failovers.load(Ordering::Relaxed),
             remote_fallback_hits: self.remote_fallback_hits.load(Ordering::Relaxed),
             coalesced_blob_waits: self.coalesced_blob_waits.load(Ordering::Relaxed),
+            peer_connection_reuses: self.peer_connection_reuses.load(Ordering::Relaxed),
+        }
+    }
+}
+
+struct PooledPeerConn {
+    reader: BufReader<PeerStream>,
+    last_used: Instant,
+}
+
+#[derive(Default)]
+struct PeerConnectionPool {
+    idle: Mutex<HashMap<String, Vec<PooledPeerConn>>>,
+}
+
+impl fmt::Debug for PeerConnectionPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let idle_conns = self
+            .idle
+            .lock()
+            .map_or(0, |guard| guard.values().map(Vec::len).sum());
+        f.debug_struct("PeerConnectionPool")
+            .field("idle_conns", &idle_conns)
+            .finish()
+    }
+}
+
+impl PeerConnectionPool {
+    fn checkout(&self, peer_url: &str) -> Option<BufReader<PeerStream>> {
+        let mut guard = self
+            .idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let list = guard.get_mut(peer_url)?;
+        let now = Instant::now();
+        while let Some(conn) = list.pop() {
+            if now.saturating_duration_since(conn.last_used) <= PEER_POOL_IDLE_TTL {
+                if list.is_empty() {
+                    guard.remove(peer_url);
+                }
+                return Some(conn.reader);
+            }
+        }
+        guard.remove(peer_url);
+        None
+    }
+
+    fn checkin(&self, peer_url: &str, reader: BufReader<PeerStream>) {
+        if !reader.buffer().is_empty() {
+            return;
+        }
+        let mut guard = self
+            .idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        if !guard.contains_key(peer_url) && guard.len() >= PEER_POOL_MAX_HOSTS {
+            guard.retain(|_, list| {
+                list.retain(|conn| {
+                    now.saturating_duration_since(conn.last_used) <= PEER_POOL_IDLE_TTL
+                });
+                !list.is_empty()
+            });
+            if guard.len() >= PEER_POOL_MAX_HOSTS {
+                return;
+            }
+        }
+        let list = guard.entry(peer_url.to_owned()).or_default();
+        list.retain(|conn| now.saturating_duration_since(conn.last_used) <= PEER_POOL_IDLE_TTL);
+        if list.len() < PEER_POOL_MAX_IDLE_PER_HOST {
+            list.push(PooledPeerConn {
+                reader,
+                last_used: now,
+            });
         }
     }
 }
@@ -536,6 +616,7 @@ pub struct PeerFallbackBackend {
     config: PeerClientConfig,
     stats: Arc<PeerTransferStats>,
     in_flight_blobs: Arc<Mutex<HashMap<Digest, Arc<InFlightBlob>>>>,
+    conn_pool: Arc<PeerConnectionPool>,
 }
 
 impl PeerFallbackBackend {
@@ -552,6 +633,7 @@ impl PeerFallbackBackend {
             config,
             stats: Arc::new(PeerTransferStats::default()),
             in_flight_blobs: Arc::new(Mutex::new(HashMap::new())),
+            conn_pool: Arc::new(PeerConnectionPool::default()),
         }
     }
 
@@ -619,6 +701,46 @@ impl PeerFallbackBackend {
         Err(last_error.unwrap_or_else(|| StorageError::ObjectNotFound(blob_key(digest))))
     }
 
+    fn send_and_read_head(
+        &self,
+        peer_url: &str,
+        request_path: &str,
+        range_header: Option<&str>,
+    ) -> Result<(BufReader<PeerStream>, HttpResponseHead), PeerAttemptError> {
+        if let Some(mut reader) = self.conn_pool.checkout(peer_url) {
+            let attempt = send_http_get(
+                reader.get_mut(),
+                peer_url,
+                request_path,
+                self.config.auth_token.as_deref(),
+                range_header,
+                true,
+            )
+            .and_then(|()| read_http_response_head(&mut reader));
+            if let Ok(head) = attempt {
+                self.stats
+                    .peer_connection_reuses
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok((reader, head));
+            }
+            // Stale idle keep-alive socket (server timeout / reset): fall through
+            // transparently and dial one fresh connection.
+        }
+
+        let mut stream = connect_peer_stream(peer_url, &self.config)?;
+        send_http_get(
+            &mut stream,
+            peer_url,
+            request_path,
+            self.config.auth_token.as_deref(),
+            range_header,
+            true,
+        )?;
+        let mut reader = BufReader::new(stream);
+        let head = read_http_response_head(&mut reader)?;
+        Ok((reader, head))
+    }
+
     fn http_get_to_verified_blob(
         &self,
         peer_url: &str,
@@ -626,16 +748,7 @@ impl PeerFallbackBackend {
         expected_digest: &Digest,
         destination: &Path,
     ) -> Result<BlobRef, PeerAttemptError> {
-        let mut stream = connect_peer_stream(peer_url, &self.config)?;
-        send_http_get(
-            &mut stream,
-            peer_url,
-            request_path,
-            self.config.auth_token.as_deref(),
-            None,
-        )?;
-        let mut reader = BufReader::new(stream);
-        let head = read_http_response_head(&mut reader)?;
+        let (mut reader, head) = self.send_and_read_head(peer_url, request_path, None)?;
         match head.status {
             200 => {}
             429 => {
@@ -662,8 +775,10 @@ impl PeerFallbackBackend {
         }
         let temp_path = temp_sibling(destination);
         let write_result = (|| -> Result<BlobRef, PeerAttemptError> {
-            let mut out = File::create(&temp_path)
+            let file = File::create(&temp_path)
                 .map_err(|e| PeerAttemptError::Other(StorageError::Io(e)))?;
+            let mut out =
+                HashingWriter::new(BufWriter::with_capacity(STREAM_COPY_BUFFER_BYTES, file));
             let written = copy_http_body(&mut reader, &head, &mut out, None)?;
             if let Some(expected_len) = head.content_length
                 && written != expected_len
@@ -673,20 +788,24 @@ impl PeerFallbackBackend {
                     expected_digest.as_str()
                 ))));
             }
+            if head.keep_alive && reader.buffer().is_empty() {
+                self.conn_pool.checkin(peer_url, reader);
+            }
             out.flush()
                 .map_err(|e| PeerAttemptError::Other(StorageError::Io(e)))?;
-            drop(out);
-
-            let actual = file_blob_ref(&temp_path).map_err(PeerAttemptError::Other)?;
-            if actual.digest != *expected_digest {
+            let actual_digest = out.finalize_digest();
+            if actual_digest != *expected_digest {
                 return Err(PeerAttemptError::Corrupt(StorageError::CorruptBlob {
                     expected: expected_digest.clone(),
-                    actual: actual.digest,
+                    actual: actual_digest,
                 }));
             }
             fs::rename(&temp_path, destination)
                 .map_err(|e| PeerAttemptError::Other(StorageError::Io(e)))?;
-            Ok(actual)
+            Ok(BlobRef {
+                digest: actual_digest,
+                bytes: written,
+            })
         })();
         if write_result.is_err() {
             let _ = fs::remove_file(&temp_path);
@@ -702,16 +821,7 @@ impl PeerFallbackBackend {
         max_bytes: usize,
         expected_statuses: &[u16],
     ) -> Result<(u16, Vec<u8>), PeerAttemptError> {
-        let mut stream = connect_peer_stream(peer_url, &self.config)?;
-        send_http_get(
-            &mut stream,
-            peer_url,
-            request_path,
-            self.config.auth_token.as_deref(),
-            range_header,
-        )?;
-        let mut reader = BufReader::new(stream);
-        let head = read_http_response_head(&mut reader)?;
+        let (mut reader, head) = self.send_and_read_head(peer_url, request_path, range_header)?;
         if head.status == 429 {
             return Err(PeerAttemptError::Throttled(StorageError::Backend(format!(
                 "peer {peer_url} throttled {request_path} (HTTP 429)"
@@ -743,6 +853,9 @@ impl PeerFallbackBackend {
             return Err(PeerAttemptError::Other(StorageError::Backend(format!(
                 "peer {peer_url} truncated response for {request_path}: got {written} of {expected_len} bytes"
             ))));
+        }
+        if head.keep_alive && reader.buffer().is_empty() {
+            self.conn_pool.checkin(peer_url, reader);
         }
         Ok((head.status, buf))
     }
@@ -874,6 +987,12 @@ impl ArtifactBackend for PeerFallbackBackend {
         self.remote
             .as_ref()
             .is_some_and(|remote| remote.supports_remote_writes())
+    }
+
+    fn contains_blob(&self, digest: &Digest) -> Result<bool, StorageError> {
+        self.remote
+            .as_ref()
+            .map_or(Ok(false), |remote| remote.contains_blob(digest))
     }
 
     fn publish_blob(&self, digest: &Digest, source: &Path) -> Result<BlobRef, StorageError> {
@@ -1401,16 +1520,49 @@ fn connect_peer_stream(
     Ok(PeerStream::Tls(Box::new(StreamOwned::new(conn, tcp))))
 }
 
+struct HashingWriter<W> {
+    inner: W,
+    hasher: Sha256,
+}
+
+impl<W> HashingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+        }
+    }
+
+    fn finalize_digest(self) -> Digest {
+        drop(self.inner);
+        Digest(hex_encode(&self.hasher.finalize()))
+    }
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.hasher.update(&buf[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 fn send_http_get(
     stream: &mut PeerStream,
     peer_url: &str,
     request_path: &str,
     auth_token: Option<&str>,
     range_header: Option<&str>,
+    keep_alive: bool,
 ) -> Result<(), PeerAttemptError> {
     let parsed = parse_peer_endpoint(peer_url)?;
+    let connection = if keep_alive { "keep-alive" } else { "close" };
     let mut req = format!(
-        "GET {request_path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+        "GET {request_path} HTTP/1.1\r\nHost: {}\r\nConnection: {connection}\r\n",
         parsed.host_header
     );
     if let Some(token) = auth_token.map(str::trim).filter(|t| !t.is_empty()) {
@@ -1437,6 +1589,7 @@ struct HttpResponseHead {
     status: u16,
     content_length: Option<u64>,
     chunked: bool,
+    keep_alive: bool,
 }
 
 fn read_bounded_line<R: BufRead>(
@@ -1459,6 +1612,7 @@ fn read_bounded_line<R: BufRead>(
     Ok(n)
 }
 
+#[allow(clippy::too_many_lines)]
 fn read_http_response_head<R: BufRead>(
     reader: &mut R,
 ) -> Result<HttpResponseHead, PeerAttemptError> {
@@ -1477,7 +1631,8 @@ fn read_http_response_head<R: BufRead>(
     }
     total_header_bytes += n;
     let mut parts = status_line.split_whitespace();
-    let _http_ver = parts.next();
+    let http_ver = parts.next().unwrap_or("");
+    let is_http_1_0 = http_ver.eq_ignore_ascii_case("HTTP/1.0");
     let status = parts
         .next()
         .and_then(|code| code.parse::<u16>().ok())
@@ -1490,6 +1645,8 @@ fn read_http_response_head<R: BufRead>(
 
     let mut content_length = None;
     let mut chunked = false;
+    let mut connection_close = false;
+    let mut connection_keep_alive = false;
     loop {
         let mut line = String::new();
         let remaining = MAX_PEER_RESPONSE_HEADER_BYTES.saturating_sub(total_header_bytes);
@@ -1539,6 +1696,14 @@ fn read_http_response_head<R: BufRead>(
                     ))));
                 }
                 chunked = true;
+            } else if key.eq_ignore_ascii_case("connection") {
+                for token in val.split(',').map(str::trim) {
+                    if token.eq_ignore_ascii_case("close") {
+                        connection_close = true;
+                    } else if token.eq_ignore_ascii_case("keep-alive") {
+                        connection_keep_alive = true;
+                    }
+                }
             }
         }
     }
@@ -1549,10 +1714,15 @@ fn read_http_response_head<R: BufRead>(
         )));
     }
 
+    let keep_alive = !connection_close
+        && (!is_http_1_0 || connection_keep_alive)
+        && (content_length.is_some() || chunked);
+
     Ok(HttpResponseHead {
         status,
         content_length,
         chunked,
+        keep_alive,
     })
 }
 

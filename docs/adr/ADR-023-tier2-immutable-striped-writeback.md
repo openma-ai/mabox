@@ -59,7 +59,20 @@ Protocol safety and liveness are formally modeled in [formal/ilvm/tier2_writebac
 - **Unbounded Z3 SMT BMC (`--smt --mode bmc --depth 6 --solver z3`)**: `SAFE_BOUNDED` (304.7 ms, unbounded `u64`).
 - **Live runtime trace validation (`ilvm trace-check`)**: 7/7 live HTTP `PUT -> OSS Put -> Post-OSS Prune` events verified (`@stage_temp -> @commit_chain -> @oss_put -> @prune_replica`).
 
-## 4. Consequences & Trade-Offs
+## 4. Real-Hardware Linux 7.0 Local NVMe + Same-Region GCS (`US-CENTRAL1`) Ablation
+
+Measured in `--release` on GCP `n2-standard-16` (`us-central1-a`, Linux `7.0.0-1021-gcp`, 16 vCPU Intel Xeon, 375 GiB Local PCIe NVMe SSD `/dev/nvme0n1`) paired with a temporary same-region `US-CENTRAL1` GCS bucket (page caches dropped via `/proc/sys/vm/drop_caches` before each phase; VM and bucket destroyed & audited immediately after run):
+
+| Workload / Metric | OFF (Baseline: Single Compute Host + Direct GCS) | ON (`#148`: 3-Node Standalone Tier-2 NVMe Ring) | Improvement |
+| :--- | ---: | ---: | :--- |
+| **256 MiB Spot/VRAM Burst Ingress (`64 × 4 MiB`, `R=1`)** | `3,052.66 ms` (`83.86 MiB/s`) | **`234.02 ms` (`1,093.91 MiB/s`)** | **13.04× faster** (HRW `[22, 21, 21]`, 0/64 dirty evicted) |
+| **256 MiB Real `US-CENTRAL1` GCS Archival** | `3,052.66 ms` (1×4 streams) | **`959.70 ms`** (WAL replay + 3×4 = 12 streams) | **3.18× faster** parallel cloud archival |
+| **64 MiB Chained `R=2` `[N1->N2]` Synchronous Commit** | `763 ms` equiv. direct GCS (`83.86 MiB/s`) | **`97.14 ms` (`658.85 MiB/s`)** | **7.86× faster** with synchronous 2-node `RPO=0` |
+| **Steady-State Hot NVMe Footprint (Post-OSS)** | `3.00 copies` (ref. 3-replica CRAQ) | **`1.00 copy`** (auto-pruned after GCS ack) | **3.0× better NVMe hot-set capacity** |
+| **`1 -> 50` Fork Fan-Out (64 MiB, before GCS)** | `5/50` ok (`45` failed), `72` × `429`, `240.62 MiB/s` | **`50/50` ok, `0` × `429`, `1,184.19 MiB/s`** | **100% completion, 0 `429`, 4.92× aggregate BW** |
+| **Single Tier-2 `kill -9` before GCS (`32 MiB`, `R=2`)** | N/A | **100% bit-exact readback + 8/8 archived to GCS** | **`RPO = 0` verified under fault** |
+
+## 5. Consequences & Trade-Offs
 
 - **Zero metadata bottleneck**: Write path requires 0 PG queries, 0 DCS/FDB RPCs, and 0 CRAQ version transitions.
 - **Explicit durability boundary**: `R = 1` minimizes write amplification (`1.0×`) for ephemeral/scratch/Spot bursts; `R = 2` (`2.0×` transient write amplification, `1.0×` steady-state NVMe after OSS archival) guarantees `RPO = 0` across single Tier-2 `kill -9`.

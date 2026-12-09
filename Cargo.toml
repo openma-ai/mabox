@@ -20,6 +20,7 @@ members = [
     "crates/mabox-verify",
     "crates/mabox-vfs",
     "crates/mabox-vm-shim",
+    "crates/mabox-wal",
     "crates/mabox-workspace",
 ]
 resolver = "2"

@@ -45,6 +45,11 @@ pub const UBLK_IO_F_FUA: u32 = 1 << 9;
 
 /// Linux ublk basic parameter attribute: device is strictly read-only.
 pub const UBLK_ATTR_READ_ONLY: u32 = 1 << 0;
+/// Linux ublk basic parameter attribute: device exposes a volatile write cache
+/// so the kernel block layer delivers `REQ_OP_FLUSH` barriers to userspace.
+pub const UBLK_ATTR_VOLATILE_CACHE: u32 = 1 << 2;
+/// Linux ublk basic parameter attribute: device honors `REQ_FUA` writes.
+pub const UBLK_ATTR_FUA: u32 = 1 << 3;
 
 /// Parameter type mask: `UblkParamBasic` is populated.
 pub const UBLK_PARAM_TYPE_BASIC: u32 = 1 << 0;
@@ -258,7 +263,11 @@ pub fn build_rw_ublk_params(logical_bytes: u64, max_io_bytes: u32) -> UblkParams
         len: u32::try_from(size_of::<UblkParams>()).unwrap_or(80),
         types: UBLK_PARAM_TYPE_BASIC,
         basic: UblkParamBasic {
-            attrs: 0,              // read-write standard block device
+            // Advertise volatile write cache + FUA so the Linux block layer
+            // delivers every `fsync`/`fdatasync`/`ext4` JBD2 `REQ_OP_FLUSH`
+            // and `REQ_FUA` barrier to userspace (`LazyCowRootfsDevice::flush`
+            // and `QuorumWalCowBlockDevice::flush`) instead of silently no-oping.
+            attrs: UBLK_ATTR_VOLATILE_CACHE | UBLK_ATTR_FUA,
             logical_bs_shift: 9,   // 512 bytes (supports ext4 1K/4K & virtio-blk)
             physical_bs_shift: 12, // 4096 bytes (matches CoW bitmap block size)
             io_opt_shift: 18,      // 256 KiB (matches remote chunked rootfs size)
@@ -1521,9 +1530,9 @@ pub use linux_impl::LinuxUblkCowBackend;
 #[cfg(test)]
 mod tests {
     use super::{
-        UBLK_ATTR_READ_ONLY, UBLK_CMD_ADD_DEV, UBLK_IO_F_FUA, UBLK_IO_OP_READ, UBLK_IO_OP_WRITE,
-        UBLK_PARAM_TYPE_BASIC, UblksrvIoDesc, build_readonly_ublk_params, build_rw_ublk_params,
-        ublk_ctrl_cmd_ioctl, ublk_io_cmd_ioctl,
+        UBLK_ATTR_FUA, UBLK_ATTR_READ_ONLY, UBLK_ATTR_VOLATILE_CACHE, UBLK_CMD_ADD_DEV,
+        UBLK_IO_F_FUA, UBLK_IO_OP_READ, UBLK_IO_OP_WRITE, UBLK_PARAM_TYPE_BASIC, UblksrvIoDesc,
+        build_readonly_ublk_params, build_rw_ublk_params, ublk_ctrl_cmd_ioctl, ublk_io_cmd_ioctl,
     };
 
     #[test]
@@ -1541,7 +1550,10 @@ mod tests {
         let rw_params = build_rw_ublk_params(2 * 1024 * 1024 * 1024, 256 * 1024);
         assert_eq!(rw_params.len, 80);
         assert_eq!(rw_params.types, UBLK_PARAM_TYPE_BASIC);
-        assert_eq!(rw_params.basic.attrs, 0);
+        assert_eq!(
+            rw_params.basic.attrs,
+            UBLK_ATTR_VOLATILE_CACHE | UBLK_ATTR_FUA
+        );
         assert_eq!(rw_params.basic.logical_bs_shift, 9);
         assert_eq!(rw_params.basic.physical_bs_shift, 12);
         assert_eq!(rw_params.basic.io_opt_shift, 18);

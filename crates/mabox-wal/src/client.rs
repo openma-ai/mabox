@@ -57,7 +57,9 @@ pub struct VolumeRecoveryTail {
 }
 
 struct ClientState {
-    channels: BTreeMap<String, TcpRpcChannel>,
+    /// Per-`(shard_id, peer_addr)` pooled TCP connections so independent fixed
+    /// Raft shards commit concurrently without cross-shard head-of-line blocking.
+    channels: BTreeMap<(u16, String), TcpRpcChannel>,
     shard_leader_addr: BTreeMap<u16, String>,
 }
 
@@ -319,13 +321,14 @@ impl WalClient {
         }
     }
 
-    async fn get_channel(&self, addr: &str) -> TcpRpcChannel {
+    async fn get_channel(&self, shard_id: u16, addr: &str) -> TcpRpcChannel {
+        let key = (shard_id, addr.to_owned());
         let mut guard = self.state.lock().await;
-        if let Some(ch) = guard.channels.get(addr) {
+        if let Some(ch) = guard.channels.get(&key) {
             return ch.clone();
         }
         let ch = TcpRpcChannel::new(addr.to_owned(), self.rpc_timeout);
-        guard.channels.insert(addr.to_owned(), ch.clone());
+        guard.channels.insert(key, ch.clone());
         ch
     }
 
@@ -365,7 +368,7 @@ impl WalClient {
             while idx < candidates.len() {
                 let addr = candidates[idx].clone();
                 idx += 1;
-                let ch = self.get_channel(&addr).await;
+                let ch = self.get_channel(shard_id, &addr).await;
                 match ch.call(req).await {
                     Ok(WalWireResponse::ForwardToLeader {
                         leader_addr: Some(new_addr),

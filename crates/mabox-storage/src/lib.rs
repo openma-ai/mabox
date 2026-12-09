@@ -7,12 +7,14 @@
 
 pub mod bdp;
 pub mod compat;
+pub mod discovery;
 pub mod dormant;
 pub mod ext4_reader;
 pub mod pack;
 pub mod peer;
 pub mod upload_queue;
 pub mod working_set;
+pub mod writeback;
 pub use bdp::{
     CdnReadConfig, CdnReadStatsSnapshot, CdnReadThroughObjectStore,
     DEFAULT_BDP_BW_MIN_SAMPLE_BYTES, DEFAULT_BDP_MIN_TTFB_SAMPLES,
@@ -27,6 +29,10 @@ pub use compat::{
     DEFAULT_RETAINED_RUNTIME_SLOTS, RuntimeArtifactSlot, RuntimeCompatFingerprint,
     RuntimeSlotRegistry, compute_file_sha256, detect_host_virtualization_tier,
     parse_virtualization_tier_from_cpuinfo, stage_verified_artifact, verify_file_sha256,
+};
+pub use discovery::{
+    ClusterRingDiscovery, ControlPlanePollDiscovery, DnsClusterDiscovery, PeerUrlScheme,
+    StaticClusterDiscovery, normalize_cache_endpoints,
 };
 pub use dormant::{
     DEFAULT_DORMANT_GREP_MAX_DURATION_MS, DEFAULT_DORMANT_GREP_MAX_FILE_BYTES,
@@ -44,6 +50,7 @@ pub use dormant::{
 pub use ext4_reader::{
     Ext4DirEntry, Ext4Error, Ext4FileData, Ext4RangeFileData, Ext4Reader, Ext4Stat,
 };
+pub use mabox_core::fsm::checkpoint::tier2_writeback::{Tier2ChunkPhase, WriteBackReplication};
 pub use mabox_core::{CheckpointKind, NvmeCacheDomain, SharedNvmeCacheBudget};
 pub use pack::{
     ChainedPartitionReader, CoalescedPackSink, CoalescedPackSinkConfig, CoalescedPackSinkStats,
@@ -72,6 +79,15 @@ pub use working_set::{
     WORKING_SET_SCHEMA_VERSION, WorkingSetChunkEntry, WorkingSetPackedBlob, WorkingSetProfile,
     dedup_preserve_order_u32, dedup_preserve_order_u64, validate_working_set_profile,
     validate_working_set_profile_standalone,
+};
+pub use writeback::{
+    DEFAULT_TIER2_ARCHIVER_CONCURRENCY, DEFAULT_TIER2_CLIENT_CONCURRENCY,
+    DEFAULT_TIER2_TEMP_ORPHAN_TTL, DEFAULT_TIER2_WRITEBACK_CHUNK_BYTES, HEADER_CHAIN_NEXT,
+    HEADER_CHAIN_ROLE, HEADER_OSS_ARCHIVED, HEADER_REPLICAS_COMMITTED, HEADER_REPLICATION,
+    MAX_TIER2_WRITEBACK_CHUNK_BYTES, MIN_TIER2_WRITEBACK_CHUNK_BYTES, StripedBlobManifest,
+    StripedChunkReceipt, Tier2TraceRecorder, Tier2WriteBackClient, Tier2WriteBackClientConfig,
+    Tier2WriteBackConfig, Tier2WriteBackMetricsSnapshot, Tier2WriteBackStore,
+    WriteBackAcceptReceipt, WriteBackError,
 };
 
 use std::cell::RefCell;
@@ -11319,6 +11335,49 @@ impl LayerStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains_key(digest)
+    }
+
+    pub(crate) fn writeback_staging_dir(&self) -> PathBuf {
+        self.root.join("staging").join("writeback")
+    }
+
+    pub(crate) fn commit_verified_writeback_temp(
+        &self,
+        temp_path: &Path,
+        digest: &Digest,
+    ) -> Result<PathBuf, StorageError> {
+        self.ensure_layout()?;
+        let object = self.object_path(digest);
+        Self::commit_object(temp_path, &object)?;
+        let bytes = fs::metadata(&object).map_err(StorageError::Io)?.len();
+        self.record_verified(digest, &object, bytes);
+        self.promote_hot_without_eviction(digest)?;
+        Ok(object)
+    }
+
+    pub(crate) fn evict_unpinned_local_blob(&self, digest: &Digest) -> Result<bool, StorageError> {
+        if self.is_upload_pinned(digest) {
+            return Err(StorageError::Backend(
+                "cannot evict upload/write-back pinned local blob".to_owned(),
+            ));
+        }
+        let mut removed = false;
+        for path in [
+            self.cache_path(CacheTier::Hot, digest),
+            self.cache_path(CacheTier::Warm, digest),
+            self.object_path(digest),
+        ] {
+            match fs::remove_file(&path) {
+                Ok(()) => removed = true,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(StorageError::Io(err)),
+            }
+        }
+        if removed {
+            self.invalidate_verified(digest);
+            self.invalidate_cache_accounting();
+        }
+        Ok(removed)
     }
 
     /// Persists a durable write-ahead queue entry for a pending remote upload.

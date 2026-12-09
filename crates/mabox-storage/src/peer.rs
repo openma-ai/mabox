@@ -261,6 +261,21 @@ impl PeerHintDirectory {
             .map_or_else(|_| Vec::new(), |guard| guard.cache_nodes.clone())
     }
 
+    /// Synchronizes the Tier-2 `CacheOnly` node ring from a Layer-1 [`crate::ClusterRingDiscovery`]
+    /// source. If discovery fails, preserves the previously known ring (fail-closed static stability).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if `discovery.discover_cache_nodes()` fails.
+    pub fn sync_from_discovery(
+        &self,
+        discovery: &dyn crate::ClusterRingDiscovery,
+    ) -> Result<usize, StorageError> {
+        let nodes = discovery.discover_cache_nodes()?;
+        self.set_cache_nodes(&nodes);
+        Ok(self.cache_nodes().len())
+    }
+
     /// Returns whether any default peers, artifact peer hints, or Tier-2 cache
     /// nodes are currently registered.
     #[must_use]

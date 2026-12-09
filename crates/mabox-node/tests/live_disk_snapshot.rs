@@ -359,6 +359,8 @@ impl LiveTestNode {
                 max_bandwidth_bytes_per_sec: None,
                 io_timeout: Duration::from_secs(5),
                 allow_upstream_fetch: false,
+                allow_writeback: false,
+                writeback_store: None,
                 vfs_read_cache: None,
             },
         )

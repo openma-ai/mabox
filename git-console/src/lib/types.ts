@@ -114,6 +114,10 @@ export interface Attempt {
   projected_git_ref?: string | null;
   status: AttemptStatus;
   created_at_ms: number;
+  duration_ms?: number | null;
+  additions?: number | null;
+  deletions?: number | null;
+  verifier_summary?: string | null;
 }
 
 export interface ChangeRecord {
@@ -122,6 +126,13 @@ export interface ChangeRecord {
   parent_change_id?: string | null;
   intent_id?: string | null;
   pr_number?: number | null;
+  title?: string | null;
+  branch_name?: string | null;
+  additions?: number | null;
+  deletions?: number | null;
+  files_changed_count?: number | null;
+  smoke_ms?: number | null;
+  verify_summary?: string | null;
   head_commit_sha: string;
   base_commit_sha: string;
   conflict_state: ConflictState;
@@ -196,6 +207,7 @@ export interface TrajectoryRecord {
 
 export interface TrajectorySummary extends TrajectoryRecord {
   repo_id?: string | null;
+  title?: string | null;
   attempts_count: number;
   passed_count: number;
   selected_harness?: string | null;
@@ -389,6 +401,7 @@ export interface SpeculativeChainView {
   phase: SpeculationPhase;
   candidate_merged_oid?: string | null;
   failure_reason?: string | null;
+  duration_ms?: number | null;
 }
 
 export interface RepoMergeQueueView {

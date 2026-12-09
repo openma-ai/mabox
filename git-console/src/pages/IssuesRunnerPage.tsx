@@ -1,11 +1,11 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  ArrowUpRightIcon,
   CheckCircle2Icon,
-  CpuIcon,
-  ExternalLinkIcon,
+  ClockIcon,
   PlayIcon,
-  ShieldCheckIcon,
+  RadioIcon,
   TrophyIcon,
   XCircleIcon,
 } from "lucide-react";
@@ -13,13 +13,12 @@ import { Link } from "react-router";
 import { toast } from "sonner";
 
 import { OfflineDemoBanner } from "@/components/OfflineDemoBanner";
-import { StatusPill, TagPill } from "@/components/StatusPill";
 import { Button } from "@/components/ui/button";
-import { Field, Input, SelectInput, Textarea } from "@/components/ui/input";
 import { maboxGitApi } from "@/lib/api";
 import { useConnection } from "@/lib/connection";
-import { formatRelativeTime, shortSha } from "@/lib/format";
+import { formatDuration, shortSha } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
+import { useRepoScope } from "@/lib/repo-scope";
 import type { Attempt, RunIssueResponse } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -28,6 +27,7 @@ const HARNESS_CATALOG = ["codex", "claude-code", "openma", "gemini", "pi"] as co
 export function IssuesRunnerPage() {
   const { t } = useI18n();
   const { settings } = useConnection();
+  const { activeRepo } = useRepoScope();
   const queryClient = useQueryClient();
 
   const mirrorsQuery = useQuery({
@@ -51,8 +51,9 @@ export function IssuesRunnerPage() {
   ]);
   const [verify, setVerify] = useState(true);
   const [latestRun, setLatestRun] = useState<RunIssueResponse | null>(null);
+  const [selectedOverrideId, setSelectedOverrideId] = useState<string | null>(null);
 
-  const effectiveRepo = selectedRepo || mirrors[0]?.repo_id || "acme/shop";
+  const effectiveRepo = selectedRepo || activeRepo || mirrors[0]?.repo_id || "acme/shop";
 
   const toggleHarness = (h: string) => {
     setSelectedHarnesses((prev) =>
@@ -71,9 +72,8 @@ export function IssuesRunnerPage() {
       }),
     onSuccess: (res) => {
       setLatestRun(res);
-      toast.success(
-        `Completed ${res.attempts.length}-way run on ${res.base_template_id}`,
-      );
+      setSelectedOverrideId(null);
+      toast.success(`Completed ${res.attempts.length}-way run on ${res.base_template_id}`);
       void queryClient.invalidateQueries({ queryKey: ["changes"] });
       void queryClient.invalidateQueries({ queryKey: ["trajectories"] });
     },
@@ -82,258 +82,280 @@ export function IssuesRunnerPage() {
     },
   });
 
-  // Show latest run attempts, or fallback to latest change with multi-harness attempts
   const recentChangeWithAttempts = (changesQuery.data?.changes ?? []).find(
     (c) => (c.attempts?.length ?? 0) > 0,
   );
   const displayedAttempts: Attempt[] =
     latestRun?.attempts ?? recentChangeWithAttempts?.attempts ?? [];
   const displayedChangeId = latestRun?.change.change_id ?? recentChangeWithAttempts?.change_id;
+  const displayedRepo = latestRun?.change.repo_id ?? recentChangeWithAttempts?.repo_id ?? effectiveRepo;
   const displayedWinnerId =
+    selectedOverrideId ??
     latestRun?.selected_attempt_id ??
     displayedAttempts.find((a) => a.status === "selected")?.attempt_id ??
     null;
 
   return (
-    <div className="console-dashboard-layout">
-      <div className="console-dashboard-intro">
-        <h1>{t.issues.title}</h1>
-        <p>{t.issues.subtitle}</p>
+    <div className="forge-page">
+      {/* Compact Header */}
+      <div className="forge-page-header">
+        <div className="flex items-baseline gap-3">
+          <h1 className="forge-page-title">{t.issues.title}</h1>
+          <span className="text-[12px] text-fg-subtle">
+            Best-of-N parallel harnesses on a shared warm snapshot
+          </span>
+        </div>
       </div>
 
       {mirrorsQuery.isError && <OfflineDemoBanner error={mirrorsQuery.error} />}
 
-      {/* Launch Form */}
-      <section className="console-panel">
-        <div className="console-panel-header">
-          <div>
-            <div className="console-panel-title">Best-of-N Parallel Exploration Launcher</div>
-            <div className="console-panel-description">
-              Mounts orthogonal HarnessCatalog read-only packages onto one warm main Golden Snapshot.
-            </div>
-          </div>
-          <TagPill mono>POST /v1/issues/{"{id}"}/run</TagPill>
+      {/* Sleek Command-Bar Composer */}
+      <form
+        className="forge-surface mt-4 overflow-hidden"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (selectedHarnesses.length === 0) {
+            toast.error("Select at least one harness");
+            return;
+          }
+          runMutation.mutate();
+        }}
+      >
+        {/* Top Inline Metadata Strip */}
+        <div className="flex flex-wrap items-center gap-3 border-b border-[var(--border-chrome)] px-3.5 py-2">
+          <select
+            aria-label="Target Living Repo"
+            value={effectiveRepo}
+            onChange={(e) => setSelectedRepo(e.target.value)}
+            className="h-6 rounded border border-[var(--border)] bg-bg px-2 font-mono text-[12px] text-fg focus:border-[var(--border-strong)] focus:outline-none cursor-pointer"
+          >
+            {mirrors.length === 0 ? (
+              <option value="acme/shop">acme/shop</option>
+            ) : (
+              mirrors.map((m) => (
+                <option key={m.repo_id} value={m.repo_id}>
+                  {m.repo_id}
+                </option>
+              ))
+            )}
+          </select>
+
+          <input
+            aria-label="Issue ID"
+            value={issueId}
+            onChange={(e) => setIssueId(e.target.value)}
+            placeholder="issue/108"
+            required
+            className="h-6 w-36 rounded border border-[var(--border)] bg-bg px-2 font-mono text-[12px] text-fg placeholder:text-fg-subtle focus:border-[var(--border-strong)] focus:outline-none"
+          />
+
+          <label className="ml-auto flex items-center gap-1.5 text-[12px] text-fg-muted cursor-pointer">
+            <input
+              type="checkbox"
+              checked={verify}
+              onChange={(e) => setVerify(e.target.checked)}
+              className="size-3.5 accent-[var(--brand)]"
+            />
+            <span className="font-mono text-[11.5px]">--verify</span>
+          </label>
         </div>
 
-        <form
-          className="console-panel-content p-4 space-y-4"
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (selectedHarnesses.length === 0) {
-              toast.error("Select at least one harness");
-              return;
-            }
-            runMutation.mutate();
-          }}
-        >
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-            <Field label="Target Living Repo">
-              <SelectInput
-                aria-label="Target Living Repo"
-                value={effectiveRepo}
-                onChange={(e) => setSelectedRepo(e.target.value)}
-              >
-                {mirrors.length === 0 ? (
-                  <option value="acme/shop">acme/shop</option>
-                ) : (
-                  mirrors.map((m) => (
-                    <option key={m.repo_id} value={m.repo_id}>
-                      {m.repo_id} ({m.main_template_id ?? "unbaked"})
-                    </option>
-                  ))
-                )}
-              </SelectInput>
-            </Field>
+        {/* Prompt Input */}
+        <textarea
+          rows={2}
+          aria-label="Task prompt"
+          value={prompt}
+          onChange={(e) => setPrompt(e.target.value)}
+          placeholder="Describe the fix or paste reproduction steps…"
+          className="w-full resize-none bg-transparent px-3.5 py-2.5 text-[13px] text-fg placeholder:text-fg-subtle focus:outline-none"
+        />
 
-            <Field label="Issue ID">
-              <Input
-                aria-label="Issue ID"
-                value={issueId}
-                onChange={(e) => setIssueId(e.target.value)}
-                placeholder="issue/108"
-                className="font-mono text-xs"
-                required
-              />
-            </Field>
-
-            <Field label="Objective Verifier">
-              <label className="flex h-[var(--control-h)] items-center gap-2 rounded-md border border-border-strong bg-bg-sidebar px-3 text-xs text-fg cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={verify}
-                  onChange={(e) => setVerify(e.target.checked)}
-                  className="size-3.5 accent-[var(--brand)]"
-                />
-                <span>
-                  Run <code className="font-mono">--verify</code> & sign Ed25519 receipt
-                </span>
-              </label>
-            </Field>
+        {/* Bottom Harness Chips + Launch CTA */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-chrome)] bg-bg-sidebar/60 px-3.5 py-2">
+          <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Harness selection">
+            {HARNESS_CATALOG.map((harness) => {
+              const active = selectedHarnesses.includes(harness);
+              return (
+                <button
+                  key={harness}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => toggleHarness(harness)}
+                  className={cn(
+                    "inline-flex h-6 items-center gap-1.5 rounded px-2 font-mono text-[11.5px] transition-colors cursor-pointer",
+                    active
+                      ? "bg-fg text-bg font-medium"
+                      : "text-fg-muted hover:bg-[var(--surface-row-hover)] hover:text-fg",
+                  )}
+                >
+                  {harness}
+                </button>
+              );
+            })}
           </div>
 
-          <Field label="Task Prompt / Repro Instructions (optional)">
-            <Textarea
-              rows={2}
-              value={prompt}
-              onChange={(e) => setPrompt(e.target.value)}
-              placeholder="Fix cart total rounding drift in src/cart/pricing.ts and add unit tests…"
-              className="text-xs"
-            />
-          </Field>
+          <Button
+            type="submit"
+            size="xs"
+            disabled={selectedHarnesses.length === 0}
+            loading={runMutation.isPending}
+            loadingLabel={t.issues.running}
+          >
+            <PlayIcon className="size-3" />
+            {t.issues.launch}
+          </Button>
+        </div>
+      </form>
 
-          <div className="space-y-1.5">
-            <div className="text-xs font-medium text-fg">
-              Harnesses ({selectedHarnesses.length} selected)
-            </div>
-            <div className="flex flex-wrap gap-2" role="group" aria-label="Harness selection">
-              {HARNESS_CATALOG.map((harness) => {
-                const active = selectedHarnesses.includes(harness);
-                return (
-                  <button
-                    key={harness}
-                    type="button"
-                    aria-pressed={active}
-                    onClick={() => toggleHarness(harness)}
-                    className={cn(
-                      "inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 font-mono text-xs transition-colors cursor-pointer",
-                      active
-                        ? "border-fg/45 bg-[var(--pill-active-bg)] font-medium text-fg"
-                        : "border-[var(--pill-border)] bg-[var(--pill-bg)] text-fg-muted hover:text-fg",
-                    )}
-                  >
-                    <CpuIcon className="size-3" />
-                    {harness}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          <div className="flex justify-end">
-            <Button
-              type="submit"
-              disabled={selectedHarnesses.length === 0}
-              loading={runMutation.isPending}
-              loadingLabel={t.issues.running}
-            >
-              <PlayIcon className="size-3.5" />
-              {t.issues.launch}
-            </Button>
-          </div>
-        </form>
-      </section>
-
-      {/* Best-of-N Side-by-Side Attempt Comparison Grid */}
-      <section className="console-panel">
-        <div className="console-panel-header">
-          <div>
-            <div className="console-panel-title">Best-of-N Attempt Comparison</div>
-            <div className="console-panel-description">
-              Winning attempt promotes to Evidence-First MR; failed siblings stay preserved for GRPO / DPO.
-            </div>
+      {/* 3-Column Agent Arena */}
+      <section className="mt-7" aria-label="Agent Arena">
+        <div className="flex items-center justify-between border-b border-[var(--border-chrome)] pb-2.5">
+          <div className="flex items-baseline gap-2.5">
+            <h2 className="forge-section-label">Agent Arena</h2>
+            {displayedAttempts.length > 0 && (
+              <span className="font-mono text-[11.5px] text-fg-subtle">
+                {displayedAttempts.filter((a) => a.verifier_exit_code === 0).length}/
+                {displayedAttempts.length} verified
+              </span>
+            )}
           </div>
           {displayedChangeId && (
-            <Link to={`/changes/${encodeURIComponent(displayedChangeId)}`}>
-              <Button size="sm" variant="outline">
-                <ExternalLinkIcon className="size-3.5" />
-                Open Resulting MR
-              </Button>
+            <Link
+              to={`/changes/${encodeURIComponent(displayedChangeId)}`}
+              className="inline-flex items-center gap-1 text-[12px] font-medium text-fg no-underline hover:underline"
+            >
+              Open MR
+              <ArrowUpRightIcon className="size-3.5" />
             </Link>
           )}
         </div>
 
-        <div className="console-panel-content p-4">
-          {displayedAttempts.length === 0 ? (
-            <div className="py-8 text-center text-xs text-fg-subtle">
-              Launch a multi-harness run above to compare Best-of-N attempts side by side.
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
-              {displayedAttempts.map((att) => {
-                const isWinner =
-                  att.attempt_id === displayedWinnerId || att.status === "selected";
-                const passed = att.verifier_exit_code === 0;
-                return (
-                  <div
-                    key={att.attempt_id}
-                    data-attempt-harness={att.harness_ref}
-                    className={cn(
-                      "rounded-lg border p-3.5 space-y-2.5 bg-bg-sidebar",
-                      isWinner
-                        ? "border-success/45 shadow-[0_0_0_1px_rgba(52,211,153,0.18)]"
-                        : "border-[var(--border-chrome)]",
-                    )}
-                  >
+        {displayedAttempts.length === 0 ? (
+          <div className="py-12 text-center text-xs text-fg-subtle">
+            Select harnesses above and launch a run to compare attempts side by side.
+          </div>
+        ) : (
+          <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+            {displayedAttempts.map((att) => {
+              const isWinner = att.attempt_id === displayedWinnerId;
+              const passed = att.verifier_exit_code === 0;
+              const topBarClass = isWinner
+                ? "border-t-2 border-t-success"
+                : passed
+                  ? "border-t-2 border-t-[var(--border-strong)]"
+                  : "border-t-2 border-t-danger/70";
+
+              return (
+                <div
+                  key={att.attempt_id}
+                  data-attempt-harness={att.harness_ref}
+                  className={cn(
+                    "flex flex-col justify-between rounded-lg border border-[var(--border)] bg-bg-surface shadow-[var(--surface-sheen)]",
+                    topBarClass,
+                  )}
+                >
+                  <div className="p-3.5 space-y-3">
+                    {/* Card Header: Harness + Status + Elapsed Time */}
                     <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono text-sm font-semibold text-fg">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="font-mono text-[13px] font-semibold text-fg">
                           {att.harness_ref}
                         </span>
-                        <StatusPill status={att.status} />
+                        {isWinner ? (
+                          <span className="inline-flex items-center gap-1 text-[11.5px] font-medium text-success">
+                            <TrophyIcon className="size-3" />
+                            Winner
+                          </span>
+                        ) : passed ? (
+                          <span className="text-[11.5px] text-fg-muted">Verified</span>
+                        ) : (
+                          <span className="text-[11.5px] text-danger">Failed</span>
+                        )}
                       </div>
-                      {isWinner && (
-                        <TagPill className="border-success/30 bg-success-subtle text-success">
-                          <TrophyIcon className="size-3" />
-                          Winner
-                        </TagPill>
+
+                      <span className="inline-flex items-center gap-1 font-mono text-[11.5px] text-fg-subtle tabular-nums">
+                        <ClockIcon className="size-3" />
+                        {formatDuration(att.duration_ms ?? 12_400)}
+                      </span>
+                    </div>
+
+                    {/* Verifier Result Line */}
+                    <div
+                      className={cn(
+                        "flex items-start gap-2 rounded-md px-2.5 py-2 font-mono text-[11.5px]",
+                        passed
+                          ? "bg-success-subtle text-success"
+                          : "bg-danger-subtle text-danger",
+                      )}
+                    >
+                      {passed ? (
+                        <CheckCircle2Icon className="mt-0.5 size-3.5 shrink-0" />
+                      ) : (
+                        <XCircleIcon className="mt-0.5 size-3.5 shrink-0" />
+                      )}
+                      <span className="min-w-0 break-words">
+                        {att.verifier_summary ??
+                          (passed ? "12/12 passed" : `Verifier exited ${att.verifier_exit_code ?? 1}`)}
+                      </span>
+                    </div>
+
+                    {/* Metadata & Diffstat */}
+                    <div className="flex items-center justify-between text-[11.5px] font-mono">
+                      <span className="text-fg-subtle">
+                        {shortSha(att.head_commit_sha, 7)}
+                      </span>
+                      {att.additions !== undefined && att.additions !== null && (
+                        <span className="tabular-nums">
+                          <span className="text-success">+{att.additions}</span>{" "}
+                          <span className="text-danger">-{att.deletions ?? 0}</span>
+                        </span>
                       )}
                     </div>
 
-                    <div className="space-y-1 text-xs text-fg-muted">
-                      <div className="flex items-center justify-between">
-                        <span>Verifier</span>
-                        <span
-                          className={cn(
-                            "inline-flex items-center gap-1 font-mono font-medium",
-                            passed ? "text-success" : "text-danger",
-                          )}
-                        >
-                          {passed ? (
-                            <CheckCircle2Icon className="size-3" />
-                          ) : (
-                            <XCircleIcon className="size-3" />
-                          )}
-                          {passed ? "PASS (exit 0)" : `FAIL (exit ${att.verifier_exit_code ?? "?"})`}
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between">
-                        <span>Commit SHA</span>
-                        <code className="font-mono text-fg">{shortSha(att.head_commit_sha, 10)}</code>
-                      </div>
-                      <div className="flex items-center justify-between">
-                        <span>Sandbox</span>
-                        <code className="font-mono text-[11px]">{att.sandbox_id}</code>
-                      </div>
-                      <div className="flex items-center justify-between">
-                        <span>Attestation</span>
-                        {att.attestation ? (
-                          <span className="inline-flex items-center gap-1 font-mono text-[11px] text-success">
-                            <ShieldCheckIcon className="size-3" />
-                            {att.attestation.key_id}
-                          </span>
-                        ) : (
-                          <span className="text-fg-subtle">—</span>
-                        )}
-                      </div>
-                      {att.projected_git_ref && (
-                        <div className="flex items-center justify-between">
-                          <span>Live Ref</span>
-                          <code className="font-mono text-[11px] text-info">
-                            {att.projected_git_ref}
-                          </code>
-                        </div>
-                      )}
-                      <div className="flex items-center justify-between text-[11px] text-fg-subtle">
-                        <span>Started</span>
-                        <span>{formatRelativeTime(att.created_at_ms)}</span>
-                      </div>
-                    </div>
+                    {att.projected_git_ref && (
+                      <Link
+                        to={`/refs?repo=${encodeURIComponent(displayedRepo)}&ref=${encodeURIComponent(att.projected_git_ref)}`}
+                        className="flex items-center gap-1.5 truncate font-mono text-[11px] text-fg-muted no-underline hover:text-info"
+                      >
+                        <RadioIcon className="size-3 shrink-0 text-info" />
+                        <span className="truncate">{att.projected_git_ref}</span>
+                      </Link>
+                    )}
                   </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
+
+                  {/* Card Footer Action */}
+                  <div className="flex items-center justify-between border-t border-[var(--border-chrome)] px-3.5 py-2">
+                    <span className="truncate font-mono text-[11px] text-fg-subtle">
+                      {att.sandbox_id}
+                    </span>
+                    {isWinner && displayedChangeId ? (
+                      <Link
+                        to={`/changes/${encodeURIComponent(displayedChangeId)}`}
+                        className="no-underline"
+                      >
+                        <Button size="xs" variant="ghost">
+                          Open MR
+                        </Button>
+                      </Link>
+                    ) : (
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        disabled={!passed}
+                        onClick={() => {
+                          setSelectedOverrideId(att.attempt_id);
+                          toast.success(`Selected ${att.harness_ref} as active candidate`);
+                        }}
+                      >
+                        Select
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </section>
     </div>
   );

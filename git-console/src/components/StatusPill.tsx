@@ -1,34 +1,23 @@
 import { cn } from "@/lib/utils";
 
-type Tone = "success" | "warning" | "danger" | "info" | "neutral";
+type Tone = "success" | "warning" | "danger" | "info" | "purple" | "neutral";
 
-const TONE_STYLES: Record<Tone, { pill: string; dot: string }> = {
-  success: {
-    pill: "bg-success-subtle text-success border border-success/20",
-    dot: "bg-success",
-  },
-  warning: {
-    pill: "bg-warning-subtle text-warning border border-warning/20",
-    dot: "bg-warning",
-  },
-  danger: {
-    pill: "bg-danger-subtle text-danger border border-danger/20",
-    dot: "bg-danger",
-  },
-  info: {
-    pill: "bg-info-subtle text-info border border-info/20",
-    dot: "bg-info",
-  },
-  neutral: {
-    pill: "bg-bg-surface text-fg-muted border border-border",
-    dot: "bg-fg-subtle",
-  },
+const TONE_TEXT: Record<Tone, { text: string; dot: string }> = {
+  success: { text: "text-success", dot: "bg-success" },
+  warning: { text: "text-warning", dot: "bg-warning" },
+  danger: { text: "text-danger", dot: "bg-danger" },
+  info: { text: "text-info", dot: "bg-info" },
+  purple: { text: "text-purple", dot: "bg-purple" },
+  neutral: { text: "text-fg-muted", dot: "bg-fg-subtle" },
 };
 
 function resolveTone(status: string): { tone: Tone; pulse: boolean } {
   const s = status.toLowerCase();
+  if (["merged"].includes(s)) return { tone: "purple", pulse: false };
   if (
-    ["ready", "merged", "clean", "verified", "selected", "passed", "bidirectional", "ok", "opt-in"].includes(s)
+    ["ready", "clean", "verified", "selected", "passed", "bidirectional", "ok", "opt-in", "warm"].includes(
+      s,
+    )
   ) {
     return { tone: "success", pulse: false };
   }
@@ -44,7 +33,10 @@ function resolveTone(status: string): { tone: Tone; pulse: boolean } {
   return { tone: "neutral", pulse: false };
 }
 
-export function StatusPill({
+/**
+ * Restrained Linear-style inline status indicator: dot + clean text (no heavy pill border!).
+ */
+export function StatusDot({
   status,
   label,
   tone: explicitTone,
@@ -56,13 +48,13 @@ export function StatusPill({
   className?: string;
 }) {
   const resolved = resolveTone(status);
-  const style = TONE_STYLES[explicitTone ?? resolved.tone];
+  const style = TONE_TEXT[explicitTone ?? resolved.tone];
   const display = label ?? status.replace(/_/g, " ");
   return (
     <span
       className={cn(
-        "inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium leading-4 whitespace-nowrap",
-        style.pill,
+        "inline-flex items-center gap-1.5 text-[12px] leading-4 whitespace-nowrap",
+        style.text,
         className,
       )}
     >
@@ -78,6 +70,16 @@ export function StatusPill({
   );
 }
 
+/** Backwards-compatible subtle indicator (replaces old noisy bordered StatusPill) */
+export function StatusPill(props: {
+  status: string;
+  label?: string;
+  tone?: Tone;
+  className?: string;
+}) {
+  return <StatusDot {...props} />;
+}
+
 export function TagPill({
   children,
   mono = false,
@@ -90,7 +92,7 @@ export function TagPill({
   return (
     <span
       className={cn(
-        "inline-flex items-center gap-1 rounded border border-[var(--border-chrome)] bg-bg-sidebar px-1.5 py-0.5 text-[11px] text-fg-muted whitespace-nowrap",
+        "inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-fg-muted bg-bg-surface whitespace-nowrap",
         mono && "font-mono",
         className,
       )}

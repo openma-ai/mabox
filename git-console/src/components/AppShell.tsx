@@ -1,6 +1,7 @@
 import { useMemo } from "react";
 import { Outlet, useLocation, useNavigate } from "react-router";
 
+import { RepoScopeProvider } from "@/lib/repo-scope";
 import { useChordKeybinding, type ChordBinding } from "@/lib/useChordKeybinding";
 import { AppSidebar } from "./AppSidebar";
 import { AppTopbar } from "./AppTopbar";
@@ -34,7 +35,7 @@ export function AppShell() {
   useChordKeybinding(chordBindings);
 
   return (
-    <>
+    <RepoScopeProvider>
       <CommandPalette />
       <ConnectionDialog />
       <ConsoleShell sidebar={<AppSidebar />} topbar={<AppTopbar />}>
@@ -42,6 +43,6 @@ export function AppShell() {
           <Outlet />
         </main>
       </ConsoleShell>
-    </>
+    </RepoScopeProvider>
   );
 }

@@ -1,50 +1,64 @@
-/* Mabox Console — Obsidian Pitch-Black Palette & OpenMA Linear-Density Geometry
+/* Mabox Git Console — Linear / Graphite / Vercel Graphite-Obsidian Design Tokens
  *
- * Inherited shell/table/detail skeleton geometry from openma's console,
- * re-skinned in pitch-black obsidian luminance steps with monochrome chalk
- * primary controls and crisp semantic telemetry accents.
+ * Refined graphite-obsidian dark canvas (#09090b) with razor-thin hairlines,
+ * subtle top sheen on elevated surfaces, zero box-in-box clutter, and crisp
+ * monochrome light mode (#fafafa).
  */
 
 :root {
   color-scheme: light;
 
-  /* Motion tokens */
+  /* Motion */
   --dur-quick: 110ms;
   --dur-base: 160ms;
-  --dur-slow: 220ms;
+  --dur-slow: 210ms;
   --ease-soft: cubic-bezier(0.2, 0.8, 0.2, 1);
 
-  /* Light fallback palette (monochrome architectural) */
-  --brand: #111114;
-  --brand-hover: #24242b;
-  --brand-subtle: rgba(17, 17, 20, 0.07);
+  /* Light theme — crisp zinc editorial */
+  --brand: #18181b;
+  --brand-hover: #27272a;
+  --brand-subtle: rgba(24, 24, 27, 0.06);
   --brand-fg: #fafafa;
 
-  --bg: #ffffff;
-  --bg-sidebar: #f4f4f6;
-  --bg-surface: #f1f1f4;
+  --bg: #fafafa;
+  --bg-sidebar: #f4f4f5;
+  --bg-surface: #ffffff;
   --bg-elevated: #ffffff;
-  --bg-overlay: rgba(8, 8, 12, 0.36);
+  --bg-code: #f4f4f6;
+  --bg-overlay: rgba(9, 9, 11, 0.32);
 
-  --fg: #111114;
-  --fg-muted: #52525c;
-  --fg-subtle: #6b6b76;
+  --fg: #18181b;
+  --fg-muted: #52525b;
+  --fg-subtle: #71717a;
 
-  --border: #e3e3e8;
-  --border-strong: #c8c8d2;
+  --border: #e4e4e7;
+  --border-strong: #d4d4d8;
+  --border-chrome: #e4e4e7;
 
   --success: #15803d;
-  --success-subtle: rgba(21, 128, 61, 0.1);
+  --success-subtle: rgba(21, 128, 61, 0.09);
   --warning: #b45309;
-  --warning-subtle: rgba(180, 83, 9, 0.1);
+  --warning-subtle: rgba(180, 83, 9, 0.09);
   --danger: #dc2626;
-  --danger-subtle: rgba(220, 38, 38, 0.1);
+  --danger-subtle: rgba(220, 38, 38, 0.09);
   --info: #2563eb;
-  --info-subtle: rgba(37, 99, 235, 0.1);
-  --accent-steel: #3f3f46;
-  --accent-steel-subtle: rgba(63, 63, 70, 0.1);
+  --info-subtle: rgba(37, 99, 235, 0.09);
+  --purple: #7c3aed;
+  --purple-subtle: rgba(124, 58, 237, 0.09);
+  --accent-steel: #52525b;
+  --accent-steel-subtle: rgba(82, 82, 91, 0.08);
 
-  /* OpenMA Linear-density geometry tokens */
+  /* Diff colors (light) */
+  --diff-add-bg: rgba(22, 163, 74, 0.09);
+  --diff-add-bar: #16a34a;
+  --diff-add-fg: #14532d;
+  --diff-del-bg: rgba(220, 38, 38, 0.085);
+  --diff-del-bar: #dc2626;
+  --diff-del-fg: #7f1d1d;
+  --diff-hunk-bg: rgba(37, 99, 235, 0.06);
+  --diff-hunk-fg: #1d4ed8;
+
+  /* Geometry & density */
   --console-pad-xs: 6px;
   --console-pad-sm: 8px;
   --console-pad-md: 10px;
@@ -57,145 +71,146 @@
   --console-gap-sm: 6px;
   --console-gap-md: 7px;
   --console-gap-lg: 8px;
-  --console-gap-xl: 9px;
-  --console-gap-2xl: 10px;
-  --console-radius-sm: 6px;
-  --console-radius-md: 7px;
-  --console-radius-row: 8px;
-  --console-radius-card: 10px;
-  --console-radius-popover: 12px;
+  --console-gap-xl: 10px;
+  --console-gap-2xl: 12px;
+  --console-radius-sm: 5px;
+  --console-radius-md: 6px;
+  --console-radius-row: 6px;
+  --console-radius-card: 8px;
+  --console-radius-popover: 10px;
   --console-radius-pill: 999px;
 
-  /* Product type scale */
+  /* Typography scale — compact developer tool */
   --console-type-label: 11px;
-  --console-type-body: 12.5px;
-  --console-type-ui: 14px;
-  --console-type-section: 17px;
-  --console-type-title: 24px;
-  --console-type-kpi: 32px;
+  --console-type-body: 13px;
+  --console-type-ui: 13.5px;
+  --console-type-section: 15px;
+  --console-type-title: 18px;
+  --console-type-kpi: 22px;
 
   --density-unit: 1px;
-  --type-line: calc(var(--density-unit) * 18);
-  --shell-top-h: calc(var(--density-unit) * 44);
-  --sidebar-row-h: calc(var(--type-line) + var(--density-unit) * 10);
-  --sidebar-pill-gap: var(--density-unit);
-  --sidebar-section-gap: var(--console-pad-md);
-  --list-toolbar-h: calc(var(--density-unit) * 44);
-  --list-toolbar-pad-top: var(--console-pad-lg);
-  --list-toolbar-pad-bottom: var(--console-gap-2xs);
-  --table-head-h: calc(var(--density-unit) * 28);
-  --data-row-h: calc(var(--density-unit) * 38);
-  --data-row-gap: 4px;
-  --data-head-body-gap: var(--console-gap-lg);
-  --control-h: calc(var(--type-line) + var(--density-unit) * 10);
-  --chip-h: 26px;
+  --type-line: 18px;
+  --shell-top-h: 44px;
+  --sidebar-row-h: 28px;
+  --sidebar-pill-gap: 1px;
+  --sidebar-section-gap: 16px;
+  --list-toolbar-h: 42px;
+  --list-toolbar-pad-top: 10px;
+  --list-toolbar-pad-bottom: 4px;
+  --table-head-h: 28px;
+  --data-row-h: 40px;
+  --data-row-gap: 0px;
+  --data-head-body-gap: 0px;
+  --control-h: 28px;
+  --chip-h: 24px;
   --filter-chip-max-w: 240px;
   --filter-chip-clear-w: 20px;
-  --switch-w: 34px;
-  --switch-h: 19px;
-  --switch-thumb-size: 13px;
-  --switch-inset: 2px;
-  --switch-thumb-bg: #050506;
 
-  --shell-stage-gap: var(--console-pad-sm);
-  --shell-route-radius: var(--console-radius-card);
-  --sidebar-preview-radius: var(--console-radius-sm);
-  --shell-header-bottom: calc(var(--shell-stage-gap) + var(--shell-top-h));
-  --sidebar-preview-top: calc(var(--shell-header-bottom) - var(--sidebar-preview-radius));
-  --sidebar-preview-left: calc(var(--shell-stage-gap) - var(--sidebar-preview-radius));
-  --sidebar-preview-bottom: max(0px, calc(var(--shell-stage-gap) - var(--sidebar-preview-radius)));
-  --sidebar-preview-dim: rgb(0 0 0 / 50%);
-  --shell-sidebar-w: 236px;
-  --shell-sidebar-min-w: 216px;
-  --shell-sidebar-max-w: 310px;
-  --shell-slot-size: 18px;
-  --sidebar-frame-inset: var(--console-pad-sm);
-  --sidebar-row-inset: var(--console-pad-sm);
-  --sidebar-track-gap: var(--console-gap-xl);
-  --list-frame-inset: var(--console-pad-lg);
-  --list-content-inset: var(--list-frame-inset);
-  --topbar-gap: var(--console-gap-lg);
+  --shell-sidebar-w: 216px;
+  --shell-sidebar-min-w: 196px;
+  --shell-sidebar-max-w: 280px;
+  --shell-slot-size: 16px;
+  --sidebar-frame-inset: 10px;
+  --sidebar-row-inset: 8px;
+  --sidebar-track-gap: 8px;
+  --list-frame-inset: 20px;
+  --list-content-inset: 20px;
+  --topbar-gap: 10px;
   --shell-restore-icon: 15px;
-  --detail-frame-inset: 32px;
-  --detail-rail-w: 340px;
-  --detail-layout-gap: var(--console-pad-2xl);
-  --detail-action-strip-h: 44px;
-  --dashboard-frame-inset: var(--console-pad-2xl);
-  --dashboard-kpi-h: 106px;
-  --menu-action-row-h: 34px;
-  --scroll-fade-size: var(--console-pad-2xl);
+  --detail-frame-inset: 24px;
+  --detail-rail-w: 320px;
+  --detail-layout-gap: 24px;
+  --dashboard-frame-inset: 24px;
+  --scroll-fade-size: 20px;
 
+  /* Surface mappings */
   --surface-stage: var(--bg-sidebar);
   --surface-route: var(--bg);
   --surface-overlay: var(--bg-elevated);
-  --surface-row-hover: color-mix(in srgb, var(--fg) 4%, var(--surface-stage));
-  --surface-row-selected: color-mix(in srgb, var(--fg) 8%, var(--surface-stage));
-  --data-row-bg: color-mix(in srgb, var(--fg) 2.2%, var(--surface-route));
-  --border-chrome: color-mix(in srgb, var(--border) 82%, transparent);
-  --pill-bg: var(--surface-route);
-  --pill-border: color-mix(in srgb, var(--border) 94%, transparent);
-  --pill-hover-bg: color-mix(in srgb, var(--fg) 4%, var(--surface-route));
-  --pill-hover-border: var(--border-strong);
-  --pill-active-bg: color-mix(in srgb, var(--fg) 8%, var(--surface-route));
-  --pill-active-border: var(--border-strong);
-  --shadow-pill: 0 1px 1px rgb(0 0 0 / 0.04);
-  --shadow-pill-active: inset 0 1px 1px rgb(0 0 0 / 0.06);
+  --surface-row-hover: rgba(24, 24, 27, 0.032);
+  --surface-row-selected: rgba(24, 24, 27, 0.065);
+  --data-row-bg: #ffffff;
+  --pill-bg: #ffffff;
+  --pill-border: #e4e4e7;
+  --pill-hover-bg: #f4f4f5;
+  --pill-hover-border: #d4d4d8;
+  --pill-active-bg: #e4e4e7;
+  --pill-active-border: #d4d4d8;
+  --surface-sheen: inset 0 1px 0 rgba(255, 255, 255, 0.8);
+  --shadow-pill: 0 1px 1px rgb(0 0 0 / 0.03);
+  --shadow-pill-active: inset 0 1px 1px rgb(0 0 0 / 0.04);
   --pill-shadow: var(--shadow-pill);
   --pill-active-shadow: var(--shadow-pill-active);
-  --shadow-route: 0 1px 2px rgb(0 0 0 / 0.04), 0 10px 30px rgb(0 0 0 / 0.04);
-  --shadow-overlay: 0 22px 70px rgb(0 0 0 / 0.18), 0 2px 8px rgb(0 0 0 / 0.08);
-  --shadow-popover: 0 1px 2px rgb(0 0 0 / 0.1), 0 16px 40px rgb(0 0 0 / 0.12);
+  --shadow-route: none;
+  --shadow-overlay: 0 18px 50px rgb(0 0 0 / 0.14), 0 1px 3px rgb(0 0 0 / 0.06);
+  --shadow-popover: 0 12px 32px rgb(0 0 0 / 0.12), 0 0 0 1px rgba(0, 0, 0, 0.06);
+  --canvas-vignette: none;
 }
 
-/* Pitch-black obsidian theme (default) */
+/* Graphite-Obsidian dark theme (default) */
 .dark {
   color-scheme: dark;
 
-  --brand: #f2f2f5;
+  --brand: #f4f4f5;
   --brand-hover: #ffffff;
-  --brand-subtle: rgba(255, 255, 255, 0.08);
-  --brand-fg: #050506;
+  --brand-subtle: rgba(255, 255, 255, 0.07);
+  --brand-fg: #09090b;
 
-  --bg-sidebar: #040405;
-  --bg: #08080a;
-  --bg-surface: #0f0f12;
-  --bg-elevated: #131317;
-  --bg-overlay: rgba(0, 0, 0, 0.78);
+  --bg-sidebar: #0c0c0f;
+  --bg: #09090b;
+  --bg-surface: #111114;
+  --bg-elevated: #151519;
+  --bg-code: #0c0c0f;
+  --bg-overlay: rgba(0, 0, 0, 0.68);
 
-  --fg: #f2f2f5;
-  --fg-muted: #9494a0;
-  --fg-subtle: #72727e;
+  --fg: #f4f4f5;
+  --fg-muted: #a1a1aa;
+  --fg-subtle: #71717a;
 
-  --border: #1a1a20;
-  --border-strong: #2c2c36;
-  --border-chrome: rgba(255, 255, 255, 0.075);
+  --border: rgba(255, 255, 255, 0.07);
+  --border-strong: rgba(255, 255, 255, 0.13);
+  --border-chrome: rgba(255, 255, 255, 0.06);
 
   --success: #34d399;
-  --success-subtle: rgba(52, 211, 153, 0.11);
+  --success-subtle: rgba(52, 211, 153, 0.1);
   --warning: #fbbf24;
-  --warning-subtle: rgba(251, 191, 36, 0.11);
-  --danger: #f87171;
-  --danger-subtle: rgba(248, 113, 113, 0.12);
+  --warning-subtle: rgba(251, 191, 36, 0.1);
+  --danger: #fb7185;
+  --danger-subtle: rgba(251, 113, 133, 0.1);
   --info: #60a5fa;
-  --info-subtle: rgba(96, 165, 250, 0.11);
+  --info-subtle: rgba(96, 165, 250, 0.1);
+  --purple: #a78bfa;
+  --purple-subtle: rgba(167, 139, 250, 0.1);
   --accent-steel: #a1a1aa;
-  --accent-steel-subtle: rgba(161, 161, 170, 0.12);
+  --accent-steel-subtle: rgba(161, 161, 170, 0.1);
+
+  /* Diff colors (dark) */
+  --diff-add-bg: rgba(16, 185, 129, 0.09);
+  --diff-add-bar: rgba(52, 211, 153, 0.75);
+  --diff-add-fg: #86efac;
+  --diff-del-bg: rgba(244, 63, 94, 0.09);
+  --diff-del-bar: rgba(251, 113, 133, 0.75);
+  --diff-del-fg: #fda4af;
+  --diff-hunk-bg: rgba(96, 165, 250, 0.07);
+  --diff-hunk-fg: #93c5fd;
 
   --surface-stage: var(--bg-sidebar);
   --surface-route: var(--bg);
   --surface-overlay: var(--bg-elevated);
-  --surface-row-hover: rgba(255, 255, 255, 0.045);
-  --surface-row-selected: rgba(255, 255, 255, 0.085);
-  --data-row-bg: #0d0d10;
-  --pill-bg: #0e0e12;
-  --pill-border: rgba(255, 255, 255, 0.09);
-  --pill-hover-bg: #15151b;
-  --pill-hover-border: rgba(255, 255, 255, 0.16);
-  --pill-active-bg: #1a1a22;
-  --pill-active-border: rgba(255, 255, 255, 0.22);
-  --shadow-pill: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 1px 2px rgba(0, 0, 0, 0.5);
-  --shadow-pill-active: inset 0 1px 2px rgba(0, 0, 0, 0.6);
-  --shadow-route: inset 0 1px 0 rgba(255, 255, 255, 0.03), 0 20px 50px rgba(0, 0, 0, 0.72);
-  --shadow-overlay: 0 28px 90px rgba(0, 0, 0, 0.88), 0 0 0 1px rgba(255, 255, 255, 0.07);
-  --shadow-popover: 0 18px 48px rgba(0, 0, 0, 0.82), 0 0 0 1px rgba(255, 255, 255, 0.07);
+  --surface-row-hover: rgba(255, 255, 255, 0.028);
+  --surface-row-selected: rgba(255, 255, 255, 0.06);
+  --data-row-bg: #111114;
+  --pill-bg: #111114;
+  --pill-border: rgba(255, 255, 255, 0.08);
+  --pill-hover-bg: #17171c;
+  --pill-hover-border: rgba(255, 255, 255, 0.15);
+  --pill-active-bg: #1c1c22;
+  --pill-active-border: rgba(255, 255, 255, 0.2);
+  --surface-sheen: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  --shadow-pill: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-pill-active: inset 0 1px 2px rgba(0, 0, 0, 0.5);
+  --shadow-route: none;
+  --shadow-overlay: 0 24px 72px rgba(0, 0, 0, 0.8), 0 0 0 1px rgba(255, 255, 255, 0.07);
+  --shadow-popover: 0 14px 40px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.07);
+  --canvas-vignette: radial-gradient(ellipse 75% 42% at 50% -12%, rgba(255, 255, 255, 0.032), transparent 72%);
 }

@@ -705,7 +705,7 @@ async fn wait_sandbox_running_on(
         rec
     } else {
         let last = server.get_sandbox_typed(tenant, sandbox).await;
-        let (_, state_bytes) = server.dispatch_json("GET", "/v1/state", None, &[]).await;
+        let (_, state_bytes) = Box::pin(server.dispatch_json("GET", "/v1/state", None, &[])).await;
         panic!(
             "timed out waiting for {tenant}/{sandbox} Running on {expected_node}; last={last:?}; state={}",
             String::from_utf8_lossy(&state_bytes)

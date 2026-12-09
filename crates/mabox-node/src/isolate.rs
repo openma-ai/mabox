@@ -2031,11 +2031,12 @@ mod tests {
         let _ = sleeper.wait();
         drop(listener);
 
+        let closed_addr = SocketAddr::from(([127, 0, 0, 1], 1));
         let mut early_exit = Command::new("/bin/sh")
             .args(["-c", "exit 42"])
             .spawn()
             .expect("spawn exit 42");
-        let err = wait_for_isolate_ready(&mut early_exit, live_addr, Duration::from_millis(500))
+        let err = wait_for_isolate_ready(&mut early_exit, closed_addr, Duration::from_millis(500))
             .expect_err("early exit must fail readiness fast");
         assert!(err.to_string().contains("exited early"));
 

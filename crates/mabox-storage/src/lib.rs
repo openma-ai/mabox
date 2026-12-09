@@ -38,11 +38,12 @@ pub use pack::{
     DEFAULT_PACK_COMPACTION_MIN_DEAD_BYTES, DEFAULT_PACK_DEDUP_MIN_ITEM_BYTES,
     DEFAULT_PACK_FLUSH_WINDOW, DEFAULT_PACK_MAX_BYTES, DEFAULT_PACK_MAX_ITEMS,
     DEFAULT_PACK_MAX_OPEN_EXCHANGES, DEFAULT_PACK_MAX_TOTAL_STAGED_BYTES, ExchangeSinkOptions,
-    ExternalItemRef, PACK_MANIFEST_SCHEMA_VERSION, PackCompactionDecision, PackCompactionPolicy,
-    PackDurabilityMode, PackIndex, PackItemDedupIndex, PackItemEntry, PackManifest,
-    PackPartitionSpan, PackTtlCohort, SealedPack, StageItemOutcome, compact_pack_range_only,
-    evaluate_pack_compaction, read_pack_item_verified, read_pack_partition_verified,
-    read_partition_span_verified, validate_pack_manifest,
+    ExternalItemRef, PACK_MANIFEST_SCHEMA_VERSION, PackCompactionDecision, PackCompactionFetchMode,
+    PackCompactionPolicy, PackDurabilityMode, PackIndex, PackItemDedupIndex, PackItemEntry,
+    PackManifest, PackPartitionSpan, PackTtlCohort, SealedPack, StageItemOutcome,
+    compact_pack_adaptive, compact_pack_range_only, evaluate_pack_compaction,
+    read_pack_item_verified, read_pack_partition_verified, read_partition_span_verified,
+    select_compaction_fetch_mode, validate_pack_manifest,
 };
 pub use peer::{
     CacheNodeEndpoint, DEFAULT_PEER_SHARD_CHUNK_BYTES, PeerClientConfig, PeerFallbackBackend,

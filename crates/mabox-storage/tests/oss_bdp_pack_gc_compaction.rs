@@ -25,9 +25,10 @@ use mabox_storage::{
     ArtifactBackend, CdnReadConfig, CdnReadThroughObjectStore, ChainedPartitionReader,
     CoalescedPackSink, CoalescedPackSinkConfig, Digest, ExchangeSinkOptions, FilesystemObjectStore,
     LayerStore, LayerStoreConfig, ObjectArtifactBackend, ObjectMetaEntry, ObjectStore,
-    OssBdpTelemetry, OssLatencyTier, PackCompactionPolicy, PackDurabilityMode, PackItemDedupIndex,
-    PackTtlCohort, StorageError, compact_pack_range_only, evaluate_pack_compaction,
-    parse_rfc3339_unix_ms, read_pack_item_verified, read_pack_partition_verified,
+    OssBdpSnapshot, OssBdpTelemetry, OssLatencyTier, PackCompactionFetchMode, PackCompactionPolicy,
+    PackDurabilityMode, PackItemDedupIndex, PackTtlCohort, StorageError, compact_pack_adaptive,
+    compact_pack_range_only, evaluate_pack_compaction, parse_rfc3339_unix_ms,
+    read_pack_item_verified, read_pack_partition_verified, select_compaction_fetch_mode,
 };
 
 struct TempDir(PathBuf);
@@ -1173,5 +1174,168 @@ fn ablation_demand_readahead_eliminates_random_read_amplification() {
     eprintln!(
         "[ablation:random-readamp] 32 random faults: fetched={} bytes, wasted_prefetch_chunks={} (1.00x vs old 17.0x blind lookahead)",
         st.remote_bytes_fetched, st.prefetch_chunks_loaded
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn bounded_adaptive_compaction_skips_ephemeral_and_switches_range_vs_full_get() {
+    // 1. Deterministic cohort policy + hard-clamped BDP selector boundary tests.
+    assert!(PackCompactionPolicy::for_cohort(PackTtlCohort::Ephemeral1h).is_none());
+    let sess_pol = PackCompactionPolicy::for_cohort(PackTtlCohort::Session24h).unwrap();
+    assert_eq!(sess_pol.min_dead_bytes, 16 * 1024 * 1024);
+    assert!(PackCompactionPolicy::for_cohort(PackTtlCohort::LongLived).is_some());
+
+    // Single surviving span ALWAYS picks RangeOnly (same 1 request, strictly fewer bytes).
+    assert_eq!(
+        select_compaction_fetch_mode(1, 4, 64 * 1024, None),
+        PackCompactionFetchMode::RangeOnly
+    );
+    // Extreme huge BDP (10 GiB) is hard-clamped to 4 MiB so large dead gaps STILL use RangeOnly!
+    let huge_bdp = OssBdpSnapshot {
+        samples: 8,
+        ewma_ttfb_us: 1_000_000,
+        ewma_bandwidth_bps: 10_000_000_000,
+    };
+    assert_eq!(
+        select_compaction_fetch_mode(8, 4, 5 * 1024 * 1024, Some(&huge_bdp)),
+        PackCompactionFetchMode::RangeOnly
+    );
+    // Extreme zero BDP is hard-clamped to 512 KiB floor so tiny fragmented dead gaps use FullGetFilter!
+    let zero_bdp = OssBdpSnapshot {
+        samples: 8,
+        ewma_ttfb_us: 1,
+        ewma_bandwidth_bps: 1_000_000,
+    };
+    assert_eq!(
+        select_compaction_fetch_mode(12, 4, 512 * 1024, Some(&zero_bdp)),
+        PackCompactionFetchMode::FullGetFilter
+    );
+
+    // 2. End-to-end adaptive compaction on remote store:
+    let tmp = TempDir::new("adaptive-compact");
+    let remote_store = CountingObjectStore::new(tmp.0.join("remote"), Duration::ZERO, true);
+    let backend = Arc::new(ObjectArtifactBackend::new(remote_store.clone()));
+    let writer = LayerStore::with_backend(
+        tmp.0.join("writer"),
+        LayerStoreConfig::default(),
+        backend.clone(),
+    );
+    let compactor = LayerStore::with_backend(
+        tmp.0.join("compactor"),
+        LayerStoreConfig::default(),
+        backend.clone(),
+    );
+    let sink = CoalescedPackSink::new(writer, None, CoalescedPackSinkConfig::default());
+
+    // Case A: Ephemeral1h pack MUST be skipped with ZERO remote RPCs!
+    sink.open_exchange(ExchangeSinkOptions {
+        tenant_id: "acme".into(),
+        exchange_id: "ex-eph".into(),
+        durability: PackDurabilityMode::Durable,
+        writer_fence: 1,
+        ttl_ms: Some(1_800_000),
+    })
+    .unwrap();
+    for i in 0..4_u64 {
+        sink.stage_item(
+            "acme",
+            "ex-eph",
+            1,
+            "p0",
+            &format!("e-{i}"),
+            &pseudo_random_bytes(50 + i, 128 * 1024),
+            None,
+        )
+        .unwrap();
+    }
+    let eph_pack = sink.seal_exchange("acme", "ex-eph", 1).unwrap().unwrap();
+    remote_store.reset_counters();
+    let eph_res = compact_pack_adaptive(
+        &compactor,
+        backend.as_ref(),
+        None,
+        &eph_pack.manifest,
+        &BTreeSet::from([("p0".to_owned(), "e-0".to_owned())]),
+        &PackCompactionPolicy {
+            max_live_ratio: 0.35,
+            min_dead_bytes: 64 * 1024,
+        },
+        None,
+    )
+    .unwrap();
+    assert!(eph_res.is_none());
+    assert_eq!(remote_store.get_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(remote_store.get_range_calls.load(Ordering::SeqCst), 0);
+
+    // Case B: Fragmented 36-item small pack (12 disjoint 32 KiB spans, 768 KiB dead <= 2 * 1 MiB) ->
+    // MUST pick FullGetFilter (1 Full GET, 0 Range-GETs) and produce bit-exact verified output!
+    sink.open_exchange(ExchangeSinkOptions {
+        tenant_id: "acme".into(),
+        exchange_id: "ex-frag".into(),
+        durability: PackDurabilityMode::Durable,
+        writer_fence: 1,
+        ttl_ms: None,
+    })
+    .unwrap();
+    let frag_payloads: Vec<Vec<u8>> = (0..36_u64)
+        .map(|i| pseudo_random_bytes(600 + i, 32 * 1024))
+        .collect();
+    let mut frag_surviving = BTreeSet::new();
+    for (idx, data) in frag_payloads.iter().enumerate() {
+        let k = format!("f-{idx:02}");
+        sink.stage_item("acme", "ex-frag", 1, "p0", &k, data, None)
+            .unwrap();
+        if idx % 3 == 0 {
+            frag_surviving.insert(("p0".to_owned(), k));
+        }
+    }
+    let frag_pack = sink.seal_exchange("acme", "ex-frag", 1).unwrap().unwrap();
+
+    let r2_bdp = OssBdpSnapshot {
+        samples: 8,
+        ewma_ttfb_us: 53_000,
+        ewma_bandwidth_bps: 23_300_000,
+    };
+    remote_store.reset_counters();
+    let frag_compacted = compact_pack_adaptive(
+        &compactor,
+        backend.as_ref(),
+        None,
+        &frag_pack.manifest,
+        &frag_surviving,
+        &PackCompactionPolicy {
+            max_live_ratio: 0.35,
+            min_dead_bytes: 256 * 1024,
+        },
+        Some(&r2_bdp),
+    )
+    .unwrap()
+    .expect("fragmented small pack compacts via FullGetFilter");
+    assert_eq!(
+        frag_compacted.fetch_mode,
+        PackCompactionFetchMode::FullGetFilter
+    );
+    assert_eq!(remote_store.get_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(remote_store.get_range_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(frag_compacted.range_fetches, 0);
+
+    // Compare bit-exactness with explicit RangeOnly compaction of the same manifest!
+    let range_compacted = compact_pack_range_only(
+        &compactor,
+        backend.as_ref(),
+        None,
+        &frag_pack.manifest,
+        &frag_surviving,
+        &PackCompactionPolicy {
+            max_live_ratio: 0.35,
+            min_dead_bytes: 256 * 1024,
+        },
+    )
+    .unwrap()
+    .expect("range compaction succeeds");
+    assert_eq!(
+        frag_compacted.new_pack.blob.digest, range_compacted.new_pack.blob.digest,
+        "FullGetFilter and RangeOnly MUST produce bit-identical compacted CAS packs"
     );
 }

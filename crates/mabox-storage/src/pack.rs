@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ArtifactBackend, BlobRef, CheckpointUploadManager, DEFAULT_MIN_ADAPTIVE_PACK_BYTES, Digest,
-    LayerStore, OssBdpTelemetry, PendingRemoteUpload, Sha256, StorageError,
+    LayerStore, OssBdpSnapshot, OssBdpTelemetry, PendingRemoteUpload, Sha256, StorageError,
     compute_adaptive_pack_target_bytes, hex_encode,
 };
 
@@ -1652,6 +1652,87 @@ impl Default for PackCompactionPolicy {
     }
 }
 
+impl PackCompactionPolicy {
+    /// Returns the bounded, deterministic compaction policy for a generational
+    /// [`PackTtlCohort`] (`ADR-021`):
+    /// - [`PackTtlCohort::Ephemeral1h`]: `None` (never compact; bucket TTL
+    ///   lifecycle expires the pack for free within 1 hour).
+    /// - [`PackTtlCohort::Session24h`]: stricter threshold (`max_live_ratio = 0.25`,
+    ///   `min_dead_bytes = 16 MiB`).
+    /// - [`PackTtlCohort::LongLived`]: default Pareto threshold (`0.35`, `4 MiB`).
+    #[must_use]
+    pub const fn for_cohort(cohort: PackTtlCohort) -> Option<Self> {
+        match cohort {
+            PackTtlCohort::Ephemeral1h => None,
+            PackTtlCohort::Session24h => Some(Self {
+                max_live_ratio: 0.25,
+                min_dead_bytes: 16 * 1024 * 1024,
+            }),
+            PackTtlCohort::LongLived => Some(Self {
+                max_live_ratio: DEFAULT_PACK_COMPACTION_MAX_LIVE_RATIO,
+                min_dead_bytes: DEFAULT_PACK_COMPACTION_MIN_DEAD_BYTES,
+            }),
+        }
+    }
+}
+
+/// Read strategy chosen by pack compaction when fetching surviving items from
+/// the old Pack Blob (`ADR-021`). Both modes verify every surviving item's
+/// `item_sha256` and produce bit-identical compacted packs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PackCompactionFetchMode {
+    /// Fetch only surviving inline byte spans via coalesced (4-way parallel)
+    /// HTTP `206 Range-GET`s, skipping dead byte gaps completely.
+    RangeOnly,
+    /// Fetch the entire old Pack Blob in 1 single HTTP `GET` and filter
+    /// surviving items in memory (strictly faster & cheaper when many tiny
+    /// fragmented spans would cost more RTTs than downloading the dead gap).
+    FullGetFilter,
+}
+
+const COMPACTION_MIN_CLAMPED_BDP_BYTES: u64 = 512 * 1024;
+const COMPACTION_DEFAULT_BDP_BYTES: u64 = 1024 * 1024;
+const COMPACTION_MAX_CLAMPED_BDP_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Closed-form, hard-clamped selector deciding whether pack compaction should
+/// read surviving spans via [`PackCompactionFetchMode::RangeOnly`] or 1 single
+/// [`PackCompactionFetchMode::FullGetFilter`] (`ADR-021`).
+///
+/// Range-only beats 1 full GET in wall-clock time iff:
+/// `dead_bytes > (ceil(span_count / concurrency) - 1) * clamp(L * B, 512 KiB, 4 MiB)`.
+#[must_use]
+pub fn select_compaction_fetch_mode(
+    span_count: usize,
+    concurrency: usize,
+    dead_bytes: u64,
+    bdp: Option<&OssBdpSnapshot>,
+) -> PackCompactionFetchMode {
+    if span_count <= 1 {
+        return PackCompactionFetchMode::RangeOnly;
+    }
+    let workers = concurrency.max(1);
+    let extra_rounds = span_count.div_ceil(workers).saturating_sub(1);
+    if extra_rounds == 0 {
+        return PackCompactionFetchMode::RangeOnly;
+    }
+    let clamped_bdp = bdp
+        .filter(|s| s.samples >= 2)
+        .map_or(COMPACTION_DEFAULT_BDP_BYTES, |s| {
+            s.bdp_bytes().clamp(
+                COMPACTION_MIN_CLAMPED_BDP_BYTES,
+                COMPACTION_MAX_CLAMPED_BDP_BYTES,
+            )
+        });
+    let threshold = u64::try_from(extra_rounds)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(clamped_bdp);
+    if dead_bytes > threshold {
+        PackCompactionFetchMode::RangeOnly
+    } else {
+        PackCompactionFetchMode::FullGetFilter
+    }
+}
+
 /// Closed-form Pareto compaction evaluation for one Pack Blob (`ADR-021`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PackCompactionDecision {
@@ -1709,16 +1790,18 @@ pub fn evaluate_pack_compaction(
     }
 }
 
-/// Outcome of one Range-only live pack compaction (`ADR-021`).
+/// Outcome of one live pack compaction (`ADR-021`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CompactedPackResult {
     pub new_pack: SealedPack,
     pub old_pack_digest: Digest,
     pub decision: PackCompactionDecision,
-    /// Exact byte volume fetched from `old_manifest` (surviving items only —
-    /// zero dead bytes downloaded).
+    /// Fetch strategy executed when reading surviving items from `old_manifest`.
+    pub fetch_mode: PackCompactionFetchMode,
+    /// Exact byte volume fetched from `old_manifest`.
     pub bytes_read_from_old: u64,
-    /// Number of coalesced Range fetches issued against `old_manifest`.
+    /// Number of coalesced Range fetches issued against `old_manifest`
+    /// (`0` when [`PackCompactionFetchMode::FullGetFilter`] fetched the whole blob in 1 GET).
     pub range_fetches: u64,
     /// Dead bytes reclaimable once the caller switches references to `new_pack`
     /// and the remote GC grace window elapses.
@@ -1763,6 +1846,68 @@ pub fn compact_pack_range_only(
     old_manifest: &PackManifest,
     surviving_keys: &BTreeSet<(String, String)>,
     policy: &PackCompactionPolicy,
+) -> Result<Option<CompactedPackResult>, StorageError> {
+    compact_pack_impl(
+        local_store,
+        backend,
+        upload_manager,
+        old_manifest,
+        surviving_keys,
+        policy,
+        true,
+        None,
+    )
+}
+
+/// Compacts a partially dead Pack Blob using bounded, stateless auto-selection
+/// between [`PackCompactionFetchMode::RangeOnly`] and
+/// [`PackCompactionFetchMode::FullGetFilter`] (`ADR-021`).
+///
+/// Automatically skips [`PackTtlCohort::Ephemeral1h`] packs (expired free by
+/// bucket TTL lifecycle), and when reading from remote storage selects
+/// `RangeOnly` vs `FullGetFilter` via [`select_compaction_fetch_mode`] using
+/// hard-clamped `[512 KiB, 4 MiB]` BDP bounds. Both modes verify every
+/// surviving item's `item_sha256` and yield bit-identical compacted packs.
+///
+/// # Errors
+///
+/// Returns [`StorageError`] on invalid manifest, transport / SHA-256 failure,
+/// or local/remote CAS commit error.
+#[allow(clippy::too_many_arguments)]
+pub fn compact_pack_adaptive(
+    local_store: &LayerStore,
+    backend: &dyn ArtifactBackend,
+    upload_manager: Option<&Arc<CheckpointUploadManager>>,
+    old_manifest: &PackManifest,
+    surviving_keys: &BTreeSet<(String, String)>,
+    policy: &PackCompactionPolicy,
+    bdp: Option<&OssBdpSnapshot>,
+) -> Result<Option<CompactedPackResult>, StorageError> {
+    if old_manifest.ttl_cohort == PackTtlCohort::Ephemeral1h {
+        return Ok(None);
+    }
+    compact_pack_impl(
+        local_store,
+        backend,
+        upload_manager,
+        old_manifest,
+        surviving_keys,
+        policy,
+        false,
+        bdp,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn compact_pack_impl(
+    local_store: &LayerStore,
+    backend: &dyn ArtifactBackend,
+    upload_manager: Option<&Arc<CheckpointUploadManager>>,
+    old_manifest: &PackManifest,
+    surviving_keys: &BTreeSet<(String, String)>,
+    policy: &PackCompactionPolicy,
+    force_range_only: bool,
+    bdp: Option<&OssBdpSnapshot>,
 ) -> Result<Option<CompactedPackResult>, StorageError> {
     old_manifest.validate()?;
 
@@ -1848,86 +1993,144 @@ pub fn compact_pack_range_only(
     // when >= 2 disjoint remote spans exist (cuts scattered high-RTT compaction
     // latency by up to 4x while still downloading 0 dead bytes).
     let local_old_path = local_store.local_object_path(&old_manifest.pack_digest);
-    let fetch_one_span = |plan: &CompactionSpanPlan<'_>| -> Result<Vec<u8>, StorageError> {
-        let verify_run = |wire: &[u8]| -> Result<(), StorageError> {
-            let wire_len = u64::try_from(wire.len())
-                .map_err(|_| StorageError::Backend("compaction range overflow".into()))?;
-            if wire_len != plan.len {
-                return Err(StorageError::Backend(format!(
-                    "compaction range returned {wire_len} bytes, expected {}",
-                    plan.len
-                )));
-            }
-            for it in &plan.items {
-                let rel = usize::try_from(it.offset - plan.start)
-                    .map_err(|_| StorageError::Backend("compaction rel offset overflow".into()))?;
-                let len = usize::try_from(it.len)
-                    .map_err(|_| StorageError::Backend("compaction item len overflow".into()))?;
-                let slice = wire
-                    .get(rel..rel + len)
-                    .ok_or_else(|| StorageError::Backend("compaction slice truncated".into()))?;
-                verify_slice_digest(slice, &it.item_sha256)?;
-            }
-            Ok(())
-        };
-        if let Some(ref local_path) = local_old_path
-            && let Ok(bytes) = read_local_range(local_path, plan.start, plan.len)
-            && verify_run(&bytes).is_ok()
-        {
-            return Ok(bytes);
-        }
-        backend.fetch_blob_range_verified(
-            &old_manifest.pack_digest,
-            plan.start,
-            plan.len,
-            &mut |wire| verify_run(wire),
+    let fetch_mode = if force_range_only || local_old_path.is_some() {
+        PackCompactionFetchMode::RangeOnly
+    } else {
+        select_compaction_fetch_mode(
+            span_plans.len(),
+            MAX_COMPACTION_CONCURRENT_RANGES,
+            decision.dead_bytes,
+            bdp,
         )
     };
 
-    let fetched_spans: Vec<Vec<u8>> = if span_plans.len() <= 1 || local_old_path.is_some() {
-        span_plans
-            .iter()
-            .map(fetch_one_span)
-            .collect::<Result<Vec<_>, _>>()?
-    } else {
-        let next_idx = AtomicUsize::new(0);
-        let slots: Vec<CompactionSpanSlot> =
-            (0..span_plans.len()).map(|_| Mutex::new(None)).collect();
-        let workers = span_plans.len().min(MAX_COMPACTION_CONCURRENT_RANGES);
-        std::thread::scope(|scope| {
-            for _ in 0..workers {
-                let next_idx = &next_idx;
-                let slots = &slots;
-                let span_plans = &span_plans;
-                let fetch_one_span = &fetch_one_span;
-                scope.spawn(move || {
-                    loop {
-                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                        if i >= span_plans.len() {
-                            break;
-                        }
-                        let res = fetch_one_span(&span_plans[i]);
-                        *slots[i].lock().unwrap_or_else(PoisonError::into_inner) = Some(res);
+    let (fetched_spans, bytes_read_from_old, range_fetches): (Vec<Vec<u8>>, u64, u64) =
+        if fetch_mode == PackCompactionFetchMode::FullGetFilter {
+            // Single Full-GET + in-memory verified slice extraction (strictly
+            // dominates many tiny fragmented Range-GETs when dead_bytes <= extra_rounds * BDP).
+            let seq = PACK_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let temp_full = std::env::temp_dir().join(format!(
+                "mabox-compact-full-{}-{seq}.blob",
+                std::process::id()
+            ));
+            let fetch_res = (|| -> Result<(Vec<Vec<u8>>, u64), StorageError> {
+                let blob_ref = backend.fetch_blob(&old_manifest.pack_digest, &temp_full)?;
+                let mut file = File::open(&temp_full).map_err(StorageError::Io)?;
+                let mut out = Vec::with_capacity(span_plans.len());
+                for plan in &span_plans {
+                    let span_len = usize::try_from(plan.len).map_err(|_| {
+                        StorageError::Backend("compaction span len overflow".into())
+                    })?;
+                    let mut buf = vec![0_u8; span_len];
+                    file.seek(SeekFrom::Start(plan.start))
+                        .map_err(StorageError::Io)?;
+                    file.read_exact(&mut buf).map_err(StorageError::Io)?;
+                    for it in &plan.items {
+                        let rel = usize::try_from(it.offset - plan.start).map_err(|_| {
+                            StorageError::Backend("compaction rel offset overflow".into())
+                        })?;
+                        let len = usize::try_from(it.len).map_err(|_| {
+                            StorageError::Backend("compaction item len overflow".into())
+                        })?;
+                        let slice = buf.get(rel..rel + len).ok_or_else(|| {
+                            StorageError::Backend("compaction slice truncated".into())
+                        })?;
+                        verify_slice_digest(slice, &it.item_sha256)?;
+                    }
+                    out.push(buf);
+                }
+                Ok((out, blob_ref.bytes))
+            })();
+            let _ = fs::remove_file(&temp_full);
+            let (spans, full_bytes) = fetch_res?;
+            (spans, full_bytes, 0)
+        } else {
+            let fetch_one_span = |plan: &CompactionSpanPlan<'_>| -> Result<Vec<u8>, StorageError> {
+                let verify_run = |wire: &[u8]| -> Result<(), StorageError> {
+                    let wire_len = u64::try_from(wire.len())
+                        .map_err(|_| StorageError::Backend("compaction range overflow".into()))?;
+                    if wire_len != plan.len {
+                        return Err(StorageError::Backend(format!(
+                            "compaction range returned {wire_len} bytes, expected {}",
+                            plan.len
+                        )));
+                    }
+                    for it in &plan.items {
+                        let rel = usize::try_from(it.offset - plan.start).map_err(|_| {
+                            StorageError::Backend("compaction rel offset overflow".into())
+                        })?;
+                        let len = usize::try_from(it.len).map_err(|_| {
+                            StorageError::Backend("compaction item len overflow".into())
+                        })?;
+                        let slice = wire.get(rel..rel + len).ok_or_else(|| {
+                            StorageError::Backend("compaction slice truncated".into())
+                        })?;
+                        verify_slice_digest(slice, &it.item_sha256)?;
+                    }
+                    Ok(())
+                };
+                if let Some(ref local_path) = local_old_path
+                    && let Ok(bytes) = read_local_range(local_path, plan.start, plan.len)
+                    && verify_run(&bytes).is_ok()
+                {
+                    return Ok(bytes);
+                }
+                backend.fetch_blob_range_verified(
+                    &old_manifest.pack_digest,
+                    plan.start,
+                    plan.len,
+                    &mut |wire| verify_run(wire),
+                )
+            };
+
+            let spans: Vec<Vec<u8>> = if span_plans.len() <= 1 || local_old_path.is_some() {
+                span_plans
+                    .iter()
+                    .map(fetch_one_span)
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                let next_idx = AtomicUsize::new(0);
+                let slots: Vec<CompactionSpanSlot> =
+                    (0..span_plans.len()).map(|_| Mutex::new(None)).collect();
+                let workers = span_plans.len().min(MAX_COMPACTION_CONCURRENT_RANGES);
+                std::thread::scope(|scope| {
+                    for _ in 0..workers {
+                        let next_idx = &next_idx;
+                        let slots = &slots;
+                        let span_plans = &span_plans;
+                        let fetch_one_span = &fetch_one_span;
+                        scope.spawn(move || {
+                            loop {
+                                let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                                if i >= span_plans.len() {
+                                    break;
+                                }
+                                let res = fetch_one_span(&span_plans[i]);
+                                *slots[i].lock().unwrap_or_else(PoisonError::into_inner) =
+                                    Some(res);
+                            }
+                        });
                     }
                 });
-            }
-        });
-        let mut out = Vec::with_capacity(span_plans.len());
-        for slot in slots {
-            let res = slot
-                .into_inner()
-                .unwrap_or_else(PoisonError::into_inner)
-                .ok_or_else(|| StorageError::Backend("missing compaction range result".into()))??;
-            out.push(res);
-        }
-        out
-    };
-
-    let bytes_read_from_old: u64 = span_plans
-        .iter()
-        .map(|p| p.len)
-        .fold(0_u64, u64::saturating_add);
-    let range_fetches = u64::try_from(span_plans.len()).unwrap_or(u64::MAX);
+                let mut out = Vec::with_capacity(span_plans.len());
+                for slot in slots {
+                    let res = slot
+                        .into_inner()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .ok_or_else(|| {
+                            StorageError::Backend("missing compaction range result".into())
+                        })??;
+                    out.push(res);
+                }
+                out
+            };
+            let bytes_read: u64 = span_plans
+                .iter()
+                .map(|p| p.len)
+                .fold(0_u64, u64::saturating_add);
+            let fetches = u64::try_from(span_plans.len()).unwrap_or(u64::MAX);
+            (spans, bytes_read, fetches)
+        };
 
     // Phase 3: Reassemble partitions in deterministic canonical order.
     let mut new_pack_bytes = Vec::with_capacity(usize::try_from(inline_live_bytes).unwrap_or(0));
@@ -2070,6 +2273,7 @@ pub fn compact_pack_range_only(
         },
         old_pack_digest: old_manifest.pack_digest.clone(),
         decision,
+        fetch_mode,
         bytes_read_from_old,
         range_fetches,
         dead_bytes_reclaimed: decision.dead_bytes,

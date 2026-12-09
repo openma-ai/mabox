@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1477,6 +1477,7 @@ pub fn read_pack_partition_verified(
 ///
 /// Returns [`StorageError`] on out-of-bounds items, transport failure, or
 /// SHA-256 mismatch.
+#[allow(clippy::too_many_lines)]
 pub fn read_partition_span_verified(
     local_store: Option<&LayerStore>,
     backend: &dyn ArtifactBackend,
@@ -1516,10 +1517,101 @@ pub fn read_partition_span_verified(
         })?
     };
 
+    // Coalesce cross-pack `external_ref` items by `(ext.pack_digest, contiguous offset)`
+    // so N deduplicated items referencing adjacent spans in a base pack resolve in
+    // 1 verified Range-GET instead of N serial round-trips (ADR-021).
+    let mut external_by_pack: BTreeMap<&Digest, Vec<(usize, &PackItemEntry, &ExternalItemRef)>> =
+        BTreeMap::new();
+    for (idx, item) in items.iter().enumerate() {
+        if let Some(ext) = &item.external_ref {
+            external_by_pack
+                .entry(&ext.pack_digest)
+                .or_default()
+                .push((idx, item, ext));
+        }
+    }
+    let mut resolved_external: Vec<Option<Vec<u8>>> = vec![None; items.len()];
+    for (ext_digest, mut group) in external_by_pack {
+        group.sort_by_key(|(_, _, ext)| ext.offset);
+        let mut g_idx = 0_usize;
+        while g_idx < group.len() {
+            let (_, _, first_ext) = group[g_idx];
+            let run_start = first_ext.offset;
+            let mut run_end = first_ext
+                .offset
+                .checked_add(first_ext.len)
+                .ok_or_else(|| StorageError::Backend("external_ref range overflow".into()))?;
+            let mut run_members = vec![group[g_idx]];
+            g_idx += 1;
+            while g_idx < group.len() {
+                let (_, _, next_ext) = group[g_idx];
+                // Coalesce both contiguous (`next.offset == run_end`) and
+                // identical/overlapping (`next.offset < run_end`) external_refs!
+                if next_ext.offset > run_end {
+                    break;
+                }
+                let next_end = next_ext
+                    .offset
+                    .checked_add(next_ext.len)
+                    .ok_or_else(|| StorageError::Backend("external_ref range overflow".into()))?;
+                run_end = run_end.max(next_end);
+                run_members.push(group[g_idx]);
+                g_idx += 1;
+            }
+            let run_len = run_end.saturating_sub(run_start);
+            let verify_ext_run = |wire: &[u8]| -> Result<(), StorageError> {
+                let wire_len = u64::try_from(wire.len())
+                    .map_err(|_| StorageError::Backend("external_ref span len overflow".into()))?;
+                if wire_len != run_len {
+                    return Err(StorageError::Backend(format!(
+                        "external_ref range returned {wire_len} bytes, expected {run_len}"
+                    )));
+                }
+                for &(_, it, ext) in &run_members {
+                    let rel = usize::try_from(ext.offset - run_start).map_err(|_| {
+                        StorageError::Backend("external_ref rel offset overflow".into())
+                    })?;
+                    let len = usize::try_from(ext.len).map_err(|_| {
+                        StorageError::Backend("external_ref item len overflow".into())
+                    })?;
+                    let slice = wire.get(rel..rel + len).ok_or_else(|| {
+                        StorageError::Backend("external_ref buffer truncated".into())
+                    })?;
+                    verify_slice_digest(slice, &it.item_sha256)?;
+                }
+                Ok(())
+            };
+            let span_bytes = if let Some(store) = local_store
+                && let Some(local_path) = store.local_object_path(ext_digest)
+                && let Ok(bytes) = read_local_range(&local_path, run_start, run_len)
+                && verify_ext_run(&bytes).is_ok()
+            {
+                bytes
+            } else {
+                backend.fetch_blob_range_verified(ext_digest, run_start, run_len, &mut |wire| {
+                    verify_ext_run(wire)
+                })?
+            };
+            for &(orig_idx, _, ext) in &run_members {
+                let rel = usize::try_from(ext.offset - run_start).map_err(|_| {
+                    StorageError::Backend("external_ref rel offset overflow".into())
+                })?;
+                let len = usize::try_from(ext.len)
+                    .map_err(|_| StorageError::Backend("external_ref item len overflow".into()))?;
+                resolved_external[orig_idx] = Some(span_bytes[rel..rel + len].to_vec());
+            }
+        }
+    }
+
     let mut out = Vec::with_capacity(items.len());
-    for item in items {
+    for (idx, item) in items.iter().enumerate() {
         if item.external_ref.is_some() {
-            let bytes = read_pack_item_verified(local_store, backend, pack_digest, item)?;
+            let bytes = resolved_external[idx].take().ok_or_else(|| {
+                StorageError::Backend(format!(
+                    "missing resolved external_ref for item {:?}",
+                    item.item_key
+                ))
+            })?;
             out.push((item.clone(), bytes));
             continue;
         }
@@ -1633,6 +1725,22 @@ pub struct CompactedPackResult {
     pub dead_bytes_reclaimed: u64,
 }
 
+const MAX_COMPACTION_CONCURRENT_RANGES: usize = 4;
+
+type CompactionSpanSlot = Mutex<Option<Result<Vec<u8>, StorageError>>>;
+
+struct CompactionSpanPlan<'a> {
+    start: u64,
+    len: u64,
+    items: Vec<&'a PackItemEntry>,
+}
+
+enum CompactionPartitionStep<'a> {
+    External(&'a PackItemEntry),
+    ZeroInline(&'a PackItemEntry),
+    InlineSpan(usize),
+}
+
 /// Compacts a partially dead Pack Blob by reading **only surviving item byte
 /// ranges** via HTTP `206 Range-GET` (coalescing contiguous surviving spans and
 /// skipping dead byte gaps completely) and committing a new immutable Pack Blob
@@ -1689,139 +1797,210 @@ pub fn compact_pack_range_only(
         items.sort_by_key(|item| item.offset);
     }
 
-    // Fetch ONLY surviving inline byte spans (coalescing contiguous runs and
-    // skipping all dead gaps completely!), verifying every item's SHA-256.
-    let mut bytes_read_from_old = 0_u64;
-    let mut range_fetches = 0_u64;
-    let mut new_pack_bytes = Vec::with_capacity(usize::try_from(inline_live_bytes).unwrap_or(0));
-    let mut new_partitions = BTreeMap::new();
-    let mut new_items = Vec::new();
+    // Phase 1: Plan maximal contiguous inline surviving spans across every partition
+    // (skipping all dead gaps completely).
+    let mut span_plans: Vec<CompactionSpanPlan<'_>> = Vec::new();
+    let mut part_plans: Vec<(String, usize, Vec<CompactionPartitionStep<'_>>)> =
+        Vec::with_capacity(by_partition.len());
 
     for (partition_key, items) in by_partition {
-        let part_start = u64::try_from(new_pack_bytes.len())
-            .map_err(|_| StorageError::Backend("compacted pack size overflow".into()))?;
-        let mut part_hasher = Sha256::new();
-        let mut part_bytes = 0_u64;
-
-        // Collect contiguous runs of inline items; emit external_ref items in place.
+        let item_count = items.len();
+        let mut steps = Vec::new();
         let mut idx = 0_usize;
         while idx < items.len() {
             let item = items[idx];
             if item.external_ref.is_some() {
-                new_items.push(PackItemEntry {
-                    partition_key: partition_key.clone(),
-                    item_key: item.item_key.clone(),
-                    offset: part_start.saturating_add(part_bytes),
-                    len: 0,
-                    item_sha256: item.item_sha256.clone(),
-                    producer_sandbox: item.producer_sandbox.clone(),
-                    external_ref: item.external_ref.clone(),
-                });
+                steps.push(CompactionPartitionStep::External(item));
                 idx += 1;
                 continue;
             }
             if item.len == 0 {
                 verify_slice_digest(&[], &item.item_sha256)?;
-                new_items.push(PackItemEntry {
-                    partition_key: partition_key.clone(),
-                    item_key: item.item_key.clone(),
-                    offset: part_start.saturating_add(part_bytes),
-                    len: 0,
-                    item_sha256: item.item_sha256.clone(),
-                    producer_sandbox: item.producer_sandbox.clone(),
-                    external_ref: None,
-                });
+                steps.push(CompactionPartitionStep::ZeroInline(item));
                 idx += 1;
                 continue;
             }
-
-            // Build maximal contiguous inline span starting at `idx`.
-            let run_start_offset = item.offset;
-            let mut run_end_offset = item.offset.saturating_add(item.len);
+            let start = item.offset;
+            let mut end = item.offset.saturating_add(item.len);
             let mut run_items = vec![item];
             idx += 1;
             while idx < items.len() {
                 let next = items[idx];
-                if next.external_ref.is_some() || next.len == 0 || next.offset != run_end_offset {
+                if next.external_ref.is_some() || next.len == 0 || next.offset != end {
                     break;
                 }
-                run_end_offset = run_end_offset.saturating_add(next.len);
+                end = end.saturating_add(next.len);
                 run_items.push(next);
                 idx += 1;
             }
+            let plan_idx = span_plans.len();
+            span_plans.push(CompactionSpanPlan {
+                start,
+                len: end.saturating_sub(start),
+                items: run_items,
+            });
+            steps.push(CompactionPartitionStep::InlineSpan(plan_idx));
+        }
+        part_plans.push((partition_key, item_count, steps));
+    }
 
-            let run_len = run_end_offset.saturating_sub(run_start_offset);
-            let verify_run = |wire: &[u8]| -> Result<(), StorageError> {
-                let wire_len = u64::try_from(wire.len())
-                    .map_err(|_| StorageError::Backend("compaction range overflow".into()))?;
-                if wire_len != run_len {
-                    return Err(StorageError::Backend(format!(
-                        "compaction range returned {wire_len} bytes, expected {run_len}"
-                    )));
-                }
-                for it in &run_items {
-                    let rel = usize::try_from(it.offset - run_start_offset).map_err(|_| {
-                        StorageError::Backend("compaction rel offset overflow".into())
-                    })?;
-                    let len = usize::try_from(it.len).map_err(|_| {
-                        StorageError::Backend("compaction item len overflow".into())
-                    })?;
-                    let slice = wire.get(rel..rel + len).ok_or_else(|| {
-                        StorageError::Backend("compaction slice truncated".into())
-                    })?;
-                    verify_slice_digest(slice, &it.item_sha256)?;
-                }
-                Ok(())
-            };
-
-            let span_bytes = if let Some(local_path) =
-                local_store.local_object_path(&old_manifest.pack_digest)
-                && let Ok(bytes) = read_local_range(&local_path, run_start_offset, run_len)
-                && verify_run(&bytes).is_ok()
-            {
-                bytes
-            } else {
-                backend.fetch_blob_range_verified(
-                    &old_manifest.pack_digest,
-                    run_start_offset,
-                    run_len,
-                    &mut |wire| verify_run(wire),
-                )?
-            };
-            bytes_read_from_old = bytes_read_from_old.saturating_add(run_len);
-            range_fetches = range_fetches.saturating_add(1);
-
-            for it in &run_items {
-                let rel = usize::try_from(it.offset - run_start_offset)
+    // Phase 2: Fetch ONLY surviving inline spans with bounded 4-way parallelism
+    // when >= 2 disjoint remote spans exist (cuts scattered high-RTT compaction
+    // latency by up to 4x while still downloading 0 dead bytes).
+    let local_old_path = local_store.local_object_path(&old_manifest.pack_digest);
+    let fetch_one_span = |plan: &CompactionSpanPlan<'_>| -> Result<Vec<u8>, StorageError> {
+        let verify_run = |wire: &[u8]| -> Result<(), StorageError> {
+            let wire_len = u64::try_from(wire.len())
+                .map_err(|_| StorageError::Backend("compaction range overflow".into()))?;
+            if wire_len != plan.len {
+                return Err(StorageError::Backend(format!(
+                    "compaction range returned {wire_len} bytes, expected {}",
+                    plan.len
+                )));
+            }
+            for it in &plan.items {
+                let rel = usize::try_from(it.offset - plan.start)
                     .map_err(|_| StorageError::Backend("compaction rel offset overflow".into()))?;
                 let len = usize::try_from(it.len)
                     .map_err(|_| StorageError::Backend("compaction item len overflow".into()))?;
-                let slice = &span_bytes[rel..rel + len];
-                let new_offset = part_start.saturating_add(part_bytes);
-                new_pack_bytes.extend_from_slice(slice);
-                part_hasher.update(slice);
-                part_bytes = part_bytes.saturating_add(it.len);
-                new_items.push(PackItemEntry {
-                    partition_key: partition_key.clone(),
-                    item_key: it.item_key.clone(),
-                    offset: new_offset,
-                    len: it.len,
-                    item_sha256: it.item_sha256.clone(),
-                    producer_sandbox: it.producer_sandbox.clone(),
-                    external_ref: None,
+                let slice = wire
+                    .get(rel..rel + len)
+                    .ok_or_else(|| StorageError::Backend("compaction slice truncated".into()))?;
+                verify_slice_digest(slice, &it.item_sha256)?;
+            }
+            Ok(())
+        };
+        if let Some(ref local_path) = local_old_path
+            && let Ok(bytes) = read_local_range(local_path, plan.start, plan.len)
+            && verify_run(&bytes).is_ok()
+        {
+            return Ok(bytes);
+        }
+        backend.fetch_blob_range_verified(
+            &old_manifest.pack_digest,
+            plan.start,
+            plan.len,
+            &mut |wire| verify_run(wire),
+        )
+    };
+
+    let fetched_spans: Vec<Vec<u8>> = if span_plans.len() <= 1 || local_old_path.is_some() {
+        span_plans
+            .iter()
+            .map(fetch_one_span)
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        let next_idx = AtomicUsize::new(0);
+        let slots: Vec<CompactionSpanSlot> =
+            (0..span_plans.len()).map(|_| Mutex::new(None)).collect();
+        let workers = span_plans.len().min(MAX_COMPACTION_CONCURRENT_RANGES);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let next_idx = &next_idx;
+                let slots = &slots;
+                let span_plans = &span_plans;
+                let fetch_one_span = &fetch_one_span;
+                scope.spawn(move || {
+                    loop {
+                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if i >= span_plans.len() {
+                            break;
+                        }
+                        let res = fetch_one_span(&span_plans[i]);
+                        *slots[i].lock().unwrap_or_else(PoisonError::into_inner) = Some(res);
+                    }
                 });
+            }
+        });
+        let mut out = Vec::with_capacity(span_plans.len());
+        for slot in slots {
+            let res = slot
+                .into_inner()
+                .unwrap_or_else(PoisonError::into_inner)
+                .ok_or_else(|| StorageError::Backend("missing compaction range result".into()))??;
+            out.push(res);
+        }
+        out
+    };
+
+    let bytes_read_from_old: u64 = span_plans
+        .iter()
+        .map(|p| p.len)
+        .fold(0_u64, u64::saturating_add);
+    let range_fetches = u64::try_from(span_plans.len()).unwrap_or(u64::MAX);
+
+    // Phase 3: Reassemble partitions in deterministic canonical order.
+    let mut new_pack_bytes = Vec::with_capacity(usize::try_from(inline_live_bytes).unwrap_or(0));
+    let mut new_partitions = BTreeMap::new();
+    let mut new_items = Vec::new();
+
+    for (partition_key, item_count, steps) in part_plans {
+        let part_start = u64::try_from(new_pack_bytes.len())
+            .map_err(|_| StorageError::Backend("compacted pack size overflow".into()))?;
+        let mut part_hasher = Sha256::new();
+        let mut part_bytes = 0_u64;
+
+        for step in steps {
+            match step {
+                CompactionPartitionStep::External(item) => {
+                    new_items.push(PackItemEntry {
+                        partition_key: partition_key.clone(),
+                        item_key: item.item_key.clone(),
+                        offset: part_start.saturating_add(part_bytes),
+                        len: 0,
+                        item_sha256: item.item_sha256.clone(),
+                        producer_sandbox: item.producer_sandbox.clone(),
+                        external_ref: item.external_ref.clone(),
+                    });
+                }
+                CompactionPartitionStep::ZeroInline(item) => {
+                    new_items.push(PackItemEntry {
+                        partition_key: partition_key.clone(),
+                        item_key: item.item_key.clone(),
+                        offset: part_start.saturating_add(part_bytes),
+                        len: 0,
+                        item_sha256: item.item_sha256.clone(),
+                        producer_sandbox: item.producer_sandbox.clone(),
+                        external_ref: None,
+                    });
+                }
+                CompactionPartitionStep::InlineSpan(plan_idx) => {
+                    let plan = &span_plans[plan_idx];
+                    let span_bytes = &fetched_spans[plan_idx];
+                    for it in &plan.items {
+                        let rel = usize::try_from(it.offset - plan.start).map_err(|_| {
+                            StorageError::Backend("compaction rel offset overflow".into())
+                        })?;
+                        let len = usize::try_from(it.len).map_err(|_| {
+                            StorageError::Backend("compaction item len overflow".into())
+                        })?;
+                        let slice = &span_bytes[rel..rel + len];
+                        let new_offset = part_start.saturating_add(part_bytes);
+                        new_pack_bytes.extend_from_slice(slice);
+                        part_hasher.update(slice);
+                        part_bytes = part_bytes.saturating_add(it.len);
+                        new_items.push(PackItemEntry {
+                            partition_key: partition_key.clone(),
+                            item_key: it.item_key.clone(),
+                            offset: new_offset,
+                            len: it.len,
+                            item_sha256: it.item_sha256.clone(),
+                            producer_sandbox: it.producer_sandbox.clone(),
+                            external_ref: None,
+                        });
+                    }
+                }
             }
         }
 
         let part_digest = Digest(hex_encode(&part_hasher.finalize()));
-        let item_count = u64::try_from(items.len()).unwrap_or(u64::MAX);
         new_partitions.insert(
             partition_key.clone(),
             PackPartitionSpan {
                 partition_key,
                 offset: part_start,
                 len: part_bytes,
-                item_count,
+                item_count: u64::try_from(item_count).unwrap_or(u64::MAX),
                 partition_sha256: Some(part_digest),
             },
         );

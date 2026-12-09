@@ -16,7 +16,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
@@ -27,6 +27,8 @@ const DEFAULT_CDN_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_CDN_READ_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_CDN_HEADER_BYTES: usize = 16 * 1024;
 const CDN_COPY_BUF_BYTES: usize = 64 * 1024;
+const MAX_CDN_POOL_CONNS: usize = 16;
+const CDN_POOL_IDLE_TTL: Duration = Duration::from_secs(30);
 
 /// Default compressed wire size assumption (~100 KiB per 256 KiB logical chunk)
 /// when deriving BDP chunk counts.
@@ -443,6 +445,8 @@ pub struct CdnReadStatsSnapshot {
     pub fallbacks: u64,
     pub tamper_rejections: u64,
     pub cdn_bytes_served: u64,
+    /// Number of CDN requests served over a reused HTTP/1.1 Keep-Alive connection.
+    pub pool_reuses: u64,
 }
 
 #[derive(Debug, Default)]
@@ -452,6 +456,7 @@ struct CdnReadStats {
     fallbacks: AtomicU64,
     tamper_rejections: AtomicU64,
     cdn_bytes_served: AtomicU64,
+    pool_reuses: AtomicU64,
 }
 
 impl CdnReadStats {
@@ -462,8 +467,23 @@ impl CdnReadStats {
             fallbacks: self.fallbacks.load(Ordering::Relaxed),
             tamper_rejections: self.tamper_rejections.load(Ordering::Relaxed),
             cdn_bytes_served: self.cdn_bytes_served.load(Ordering::Relaxed),
+            pool_reuses: self.pool_reuses.load(Ordering::Relaxed),
         }
     }
+}
+
+#[derive(Clone, Debug)]
+struct ParsedCdnEndpoint {
+    is_https: bool,
+    host: String,
+    port: u16,
+    base_path: String,
+    host_header: String,
+}
+
+struct PooledCdnConn {
+    reader: BufReader<CdnStream>,
+    idle_since: Instant,
 }
 
 /// Read-only Edge CDN accelerator wrapping any authoritative [`ObjectStore`].
@@ -471,21 +491,36 @@ impl CdnReadStats {
 /// Only intercepts immutable CAS blob reads (`blobs/...`). Mutable keys
 /// (`manifests/...`, `pending/...`, `rootfs-chunks/...`), writes (`put*`),
 /// deletions (`delete*`), and listings always bypass the CDN and hit `inner`
-/// directly.
-#[derive(Debug)]
+/// directly. Maintains a bounded HTTP/1.1 Keep-Alive connection pool to avoid
+/// per-request TCP/TLS handshake overhead on repeated Range-GETs.
 pub struct CdnReadThroughObjectStore<S: ObjectStore> {
     inner: S,
     config: CdnReadConfig,
+    endpoint: Option<ParsedCdnEndpoint>,
+    pool: Mutex<Vec<PooledCdnConn>>,
     stats: CdnReadStats,
+}
+
+impl<S: ObjectStore> std::fmt::Debug for CdnReadThroughObjectStore<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CdnReadThroughObjectStore")
+            .field("inner", &self.inner)
+            .field("config", &self.config)
+            .field("stats", &self.stats.snapshot())
+            .finish_non_exhaustive()
+    }
 }
 
 impl<S: ObjectStore> CdnReadThroughObjectStore<S> {
     /// Wraps `inner` with an optional read-only Edge CDN accelerator.
     #[must_use]
     pub fn new(inner: S, config: CdnReadConfig) -> Self {
+        let endpoint = Self::parse_endpoint_str(&config.base_url);
         Self {
             inner,
             config,
+            endpoint,
+            pool: Mutex::new(Vec::new()),
             stats: CdnReadStats::default(),
         }
     }
@@ -526,8 +561,8 @@ impl<S: ObjectStore> CdnReadThroughObjectStore<S> {
         }
     }
 
-    fn parse_endpoint(&self) -> Option<(bool, String, u16, String)> {
-        let raw = self.config.base_url.trim();
+    fn parse_endpoint_str(raw_url: &str) -> Option<ParsedCdnEndpoint> {
+        let raw = raw_url.trim();
         let (is_https, rest) = if let Some(r) = raw.strip_prefix("https://") {
             (true, r)
         } else {
@@ -557,67 +592,86 @@ impl<S: ObjectStore> CdnReadThroughObjectStore<S> {
         if host.is_empty() {
             return None;
         }
-        Some((is_https, host, port, base_path))
-    }
-
-    fn open_stream(&self, is_https: bool, host: &str, port: u16) -> io::Result<CdnStream> {
-        let addr = (host, port)
-            .to_socket_addrs()?
-            .next()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "CDN DNS resolution empty"))?;
-        let tcp = TcpStream::connect_timeout(&addr, self.config.connect_timeout)?;
-        tcp.set_read_timeout(Some(self.config.read_timeout))?;
-        tcp.set_write_timeout(Some(self.config.read_timeout))?;
-        if !is_https {
-            return Ok(CdnStream::Plain(tcp));
-        }
-        let tls_cfg = self.config.tls_client_config.clone().ok_or_else(|| {
-            io::Error::other("https CDN endpoint requires tls_client_config on CdnReadConfig")
-        })?;
-        let server_name = ServerName::try_from(host.to_owned())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-        let conn = ClientConnection::new(tls_cfg, server_name)
-            .map_err(|e| io::Error::other(e.to_string()))?;
-        Ok(CdnStream::Tls(Box::new(StreamOwned::new(conn, tcp))))
-    }
-
-    fn http_get_raw(
-        &self,
-        key: &str,
-        range: Option<(u64, u64)>,
-    ) -> Result<(u16, Option<u64>, BufReader<CdnStream>), String> {
-        let (is_https, host, port, base_path) = self
-            .parse_endpoint()
-            .ok_or_else(|| "invalid CDN base_url".to_owned())?;
-        let mut stream = self
-            .open_stream(is_https, &host, port)
-            .map_err(|e| e.to_string())?;
-        let req_path = format!("{base_path}/{}", key.trim_start_matches('/'));
-        let host_hdr = if (is_https && port == 443) || (!is_https && port == 80) {
+        let host_header = if (is_https && port == 443) || (!is_https && port == 80) {
             host.clone()
         } else {
             format!("{host}:{port}")
         };
-        let mut req = format!(
-            "GET {req_path} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\nUser-Agent: mabox-storage-cdn/1.0\r\n"
-        );
-        if let Some((start, end_inclusive)) = range {
-            let _ = write!(req, "Range: bytes={start}-{end_inclusive}\r\n");
-        }
-        if let Some(tok) = &self.config.auth_token {
-            let _ = write!(req, "Authorization: Bearer {tok}\r\n");
-        }
-        req.push_str("\r\n");
-        stream
-            .write_all(req.as_bytes())
-            .map_err(|e| e.to_string())?;
-        stream.flush().map_err(|e| e.to_string())?;
+        Some(ParsedCdnEndpoint {
+            is_https,
+            host,
+            port,
+            base_path,
+            host_header,
+        })
+    }
 
-        let mut reader = BufReader::new(stream);
-        let mut status_line = String::new();
+    fn open_stream(&self, ep: &ParsedCdnEndpoint) -> io::Result<BufReader<CdnStream>> {
+        let addr = (ep.host.as_str(), ep.port)
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "CDN DNS resolution empty"))?;
+        let tcp = TcpStream::connect_timeout(&addr, self.config.connect_timeout)?;
+        let _ = tcp.set_nodelay(true);
+        tcp.set_read_timeout(Some(self.config.read_timeout))?;
+        tcp.set_write_timeout(Some(self.config.read_timeout))?;
+        let stream = if ep.is_https {
+            let tls_cfg = self.config.tls_client_config.clone().ok_or_else(|| {
+                io::Error::other("https CDN endpoint requires tls_client_config on CdnReadConfig")
+            })?;
+            let server_name = ServerName::try_from(ep.host.clone())
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+            let conn = ClientConnection::new(tls_cfg, server_name)
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            CdnStream::Tls(Box::new(StreamOwned::new(conn, tcp)))
+        } else {
+            CdnStream::Plain(tcp)
+        };
+        Ok(BufReader::new(stream))
+    }
+
+    fn take_pooled_conn(&self) -> Option<BufReader<CdnStream>> {
+        let now = Instant::now();
+        let mut pool = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
+        while let Some(entry) = pool.pop() {
+            if now.duration_since(entry.idle_since) <= CDN_POOL_IDLE_TTL {
+                return Some(entry.reader);
+            }
+        }
+        None
+    }
+
+    fn return_pooled_conn(&self, reader: BufReader<CdnStream>) {
+        // Only pool clean connections whose internal read buffer has no leftover bytes.
+        if !reader.buffer().is_empty() {
+            return;
+        }
+        let mut pool = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
+        if pool.len() < MAX_CDN_POOL_CONNS {
+            pool.push(PooledCdnConn {
+                reader,
+                idle_since: Instant::now(),
+            });
+        }
+    }
+
+    fn send_http_get_on(
+        mut reader: BufReader<CdnStream>,
+        req_bytes: &[u8],
+    ) -> Result<(u16, Option<u64>, bool, BufReader<CdnStream>), String> {
         reader
+            .get_mut()
+            .write_all(req_bytes)
+            .map_err(|e| e.to_string())?;
+        reader.get_mut().flush().map_err(|e| e.to_string())?;
+
+        let mut status_line = String::new();
+        let status_n = reader
             .read_line(&mut status_line)
             .map_err(|e| e.to_string())?;
+        if status_n == 0 {
+            return Err("CDN closed connection before status line".to_owned());
+        }
         let status = status_line
             .split_whitespace()
             .nth(1)
@@ -627,6 +681,7 @@ impl<S: ObjectStore> CdnReadThroughObjectStore<S> {
         let mut header_bytes = status_line.len();
         let mut content_length: Option<u64> = None;
         let mut chunked = false;
+        let mut server_close = false;
         loop {
             let mut line = String::new();
             let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
@@ -644,6 +699,10 @@ impl<S: ObjectStore> CdnReadThroughObjectStore<S> {
                     && val.to_ascii_lowercase().contains("chunked")
                 {
                     chunked = true;
+                } else if name.trim().eq_ignore_ascii_case("connection")
+                    && val.to_ascii_lowercase().contains("close")
+                {
+                    server_close = true;
                 }
             }
         }
@@ -652,11 +711,45 @@ impl<S: ObjectStore> CdnReadThroughObjectStore<S> {
                 "chunked CDN transfer-encoding falls back to authoritative store".to_owned(),
             );
         }
-        Ok((status, content_length, reader))
+        Ok((status, content_length, server_close, reader))
+    }
+
+    fn http_get_raw(
+        &self,
+        key: &str,
+        range: Option<(u64, u64)>,
+    ) -> Result<(u16, Option<u64>, bool, BufReader<CdnStream>), String> {
+        let ep = self
+            .endpoint
+            .as_ref()
+            .ok_or_else(|| "invalid CDN base_url".to_owned())?;
+        let req_path = format!("{}/{}", ep.base_path, key.trim_start_matches('/'));
+        let mut req = format!(
+            "GET {req_path} HTTP/1.1\r\nHost: {}\r\nConnection: keep-alive\r\nUser-Agent: mabox-storage-cdn/1.0\r\n",
+            ep.host_header
+        );
+        if let Some((start, end_inclusive)) = range {
+            let _ = write!(req, "Range: bytes={start}-{end_inclusive}\r\n");
+        }
+        if let Some(tok) = &self.config.auth_token {
+            let _ = write!(req, "Authorization: Bearer {tok}\r\n");
+        }
+        req.push_str("\r\n");
+
+        // Try reusing a pooled Keep-Alive connection first; if stale/closed by peer,
+        // transparently retry once on a fresh TCP/TLS connection.
+        if let Some(pooled) = self.take_pooled_conn()
+            && let Ok(resp) = Self::send_http_get_on(pooled, req.as_bytes())
+        {
+            self.stats.pool_reuses.fetch_add(1, Ordering::Relaxed);
+            return Ok(resp);
+        }
+        let fresh = self.open_stream(ep).map_err(|e| e.to_string())?;
+        Self::send_http_get_on(fresh, req.as_bytes())
     }
 
     fn try_cdn_get_file(&self, key: &str, destination: &Path) -> Result<u64, (String, bool)> {
-        let (status, content_len, mut reader) =
+        let (status, content_len, server_close, mut reader) =
             self.http_get_raw(key, None).map_err(|e| (e, false))?;
         if status != 200 {
             return Err((format!("CDN GET returned HTTP {status}"), false));
@@ -669,31 +762,38 @@ impl<S: ObjectStore> CdnReadThroughObjectStore<S> {
         let mut hasher = Sha256::new();
         let mut buf = vec![0_u8; CDN_COPY_BUF_BYTES];
         let mut written = 0_u64;
-        loop {
-            match reader.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if let Err(err) = file.write_all(&buf[..n]) {
+        let mut read_body = |src: &mut dyn Read| -> Result<(), (String, bool)> {
+            loop {
+                match src.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if let Err(err) = file.write_all(&buf[..n]) {
+                            let _ = fs::remove_file(&temp);
+                            return Err((err.to_string(), false));
+                        }
+                        hasher.update(&buf[..n]);
+                        written = written.saturating_add(n as u64);
+                    }
+                    Err(err) => {
                         let _ = fs::remove_file(&temp);
                         return Err((err.to_string(), false));
                     }
-                    hasher.update(&buf[..n]);
-                    written = written.saturating_add(n as u64);
-                }
-                Err(err) => {
-                    let _ = fs::remove_file(&temp);
-                    return Err((err.to_string(), false));
                 }
             }
-        }
-        if let Some(expected_len) = content_len
-            && written != expected_len
-        {
-            let _ = fs::remove_file(&temp);
-            return Err((
-                format!("CDN truncated response: got {written}, expected {expected_len}"),
-                false,
-            ));
+            Ok(())
+        };
+        if let Some(expected_len) = content_len {
+            let mut limited = reader.by_ref().take(expected_len);
+            read_body(&mut limited)?;
+            if written != expected_len {
+                let _ = fs::remove_file(&temp);
+                return Err((
+                    format!("CDN truncated response: got {written}, expected {expected_len}"),
+                    false,
+                ));
+            }
+        } else {
+            read_body(&mut reader)?;
         }
         if let Some(expected_hex) = Self::expected_sha256_from_key(key) {
             let actual_hex = hex_encode(&hasher.finalize());
@@ -715,6 +815,9 @@ impl<S: ObjectStore> CdnReadThroughObjectStore<S> {
             let _ = fs::remove_file(&temp);
             (e.to_string(), false)
         })?;
+        if !server_close && content_len.is_some() {
+            self.return_pooled_conn(reader);
+        }
         Ok(written)
     }
 
@@ -724,7 +827,7 @@ impl<S: ObjectStore> CdnReadThroughObjectStore<S> {
             .ok_or_else(|| "CDN range overflow".to_owned())?;
         let expected_len =
             usize::try_from(length).map_err(|_| "CDN range exceeds usize".to_owned())?;
-        let (status, content_len, mut reader) =
+        let (status, content_len, server_close, mut reader) =
             self.http_get_raw(key, Some((offset, end_inclusive)))?;
         if status != 206 {
             return Err(format!(
@@ -742,6 +845,9 @@ impl<S: ObjectStore> CdnReadThroughObjectStore<S> {
         reader
             .read_exact(&mut out)
             .map_err(|e| format!("CDN Range-GET read_exact failed: {e}"))?;
+        if !server_close && content_len == Some(length) {
+            self.return_pooled_conn(reader);
+        }
         Ok(out)
     }
 }

@@ -13,13 +13,13 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use mabox_storage::{
     ArtifactBackend, CdnReadConfig, CdnReadThroughObjectStore, ChainedPartitionReader,
@@ -797,4 +797,381 @@ fn range_only_live_pack_compaction_downloads_zero_dead_bytes() {
         .unwrap();
     assert_eq!(gc_late.deleted_blobs, 1);
     assert_eq!(gc_late.retained_blobs, 1);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn ablation_cdn_keep_alive_pool_eliminates_per_request_handshakes() {
+    let tmp = TempDir::new("cdn-keepalive");
+    let origin = CountingObjectStore::new(tmp.0.join("origin"), Duration::ZERO, true);
+
+    let payload = pseudo_random_bytes(314, 64 * 1024);
+    let digest = Digest::from_bytes(&payload);
+    let key = format!("blobs/sha256/{digest}");
+    let src = tmp.0.join("src.bin");
+    fs::write(&src, &payload).unwrap();
+    origin.put(&key, &src).unwrap();
+    origin.reset_counters();
+
+    // Real HTTP/1.1 Keep-Alive edge server:
+    // - Serves 64 Range-GETs + 2 full GETs over a SINGLE persistent TCP socket,
+    //   then closes the socket so the 67th request tests stale-socket transparent retry!
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let tcp_accepts = Arc::new(AtomicU64::new(0));
+    let accepts_srv = Arc::clone(&tcp_accepts);
+    let srv_payload = payload.clone();
+
+    let srv = thread::spawn(move || {
+        // Connection 1: serves 66 requests on 1 Keep-Alive TCP socket, then closes cleanly.
+        let (sock, _) = listener.accept().unwrap();
+        accepts_srv.fetch_add(1, Ordering::SeqCst);
+        let mut reader = BufReader::new(sock);
+        for _ in 0..66_usize {
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).unwrap() == 0 {
+                break;
+            }
+            let mut range: Option<(usize, usize)> = None;
+            loop {
+                let mut hdr = String::new();
+                let n = reader.read_line(&mut hdr).unwrap();
+                if n == 0 || hdr == "\r\n" || hdr == "\n" {
+                    break;
+                }
+                if let Some((k, v)) = hdr.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("range")
+                    && let Some(spec) = v.trim().strip_prefix("bytes=")
+                    && let Some((a, b)) = spec.split_once('-')
+                {
+                    range = Some((a.parse().unwrap(), b.parse().unwrap()));
+                }
+            }
+            let sock = reader.get_mut();
+            if let Some((start, end_inc)) = range {
+                let slice = &srv_payload[start..=end_inc];
+                let resp = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                    slice.len()
+                );
+                sock.write_all(resp.as_bytes()).unwrap();
+                sock.write_all(slice).unwrap();
+            } else {
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                    srv_payload.len()
+                );
+                sock.write_all(resp.as_bytes()).unwrap();
+                sock.write_all(&srv_payload).unwrap();
+            }
+            sock.flush().unwrap();
+        }
+        drop(reader);
+
+        // Connection 2: serves 1 final request after stale pooled connection closed!
+        let (sock2, _) = listener.accept().unwrap();
+        accepts_srv.fetch_add(1, Ordering::SeqCst);
+        let mut r2 = BufReader::new(sock2);
+        loop {
+            let mut line = String::new();
+            let n = r2.read_line(&mut line).unwrap();
+            if n == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+        }
+        let slice = &srv_payload[0..1024];
+        let resp = format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            slice.len()
+        );
+        r2.get_mut().write_all(resp.as_bytes()).unwrap();
+        r2.get_mut().write_all(slice).unwrap();
+        r2.get_mut().flush().unwrap();
+    });
+
+    let cdn = CdnReadThroughObjectStore::new(
+        origin.clone(),
+        CdnReadConfig::new(format!("http://{addr}")),
+    );
+
+    let t0 = Instant::now();
+    for i in 0..64_u64 {
+        let off = (i * 1024) % (payload.len() as u64);
+        let got = cdn.get_range(&key, off, 1024).unwrap();
+        let off_u = usize::try_from(off).unwrap();
+        assert_eq!(got, &payload[off_u..off_u + 1024]);
+    }
+    for j in 0..2_usize {
+        let dst = tmp.0.join(format!("full-{j}.bin"));
+        assert_eq!(cdn.get(&key, &dst).unwrap(), payload.len() as u64);
+        assert_eq!(fs::read(&dst).unwrap(), payload);
+    }
+    let elapsed_66 = t0.elapsed();
+
+    // All 66 requests reused 1 single TCP connection (65 pool reuses, 0 origin calls)!
+    assert_eq!(tcp_accepts.load(Ordering::SeqCst), 1);
+    assert_eq!(cdn.stats().pool_reuses, 65);
+    assert_eq!(origin.get_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(origin.get_range_calls.load(Ordering::SeqCst), 0);
+
+    // 67th request encounters server-closed idle socket and transparently retries on conn #2!
+    let got_retry = cdn.get_range(&key, 0, 1024).unwrap();
+    assert_eq!(got_retry, &payload[0..1024]);
+    srv.join().unwrap();
+
+    assert_eq!(tcp_accepts.load(Ordering::SeqCst), 2);
+    assert_eq!(cdn.stats().fallbacks, 0);
+    eprintln!(
+        "[ablation:cdn-keepalive] 66 reqs over 1 TCP socket in {:.2} ms (pool_reuses=65, -98.5% handshakes)",
+        elapsed_66.as_secs_f64() * 1000.0
+    );
+}
+
+#[test]
+fn ablation_external_ref_partition_read_coalesces_16_dedup_items_into_1_range_get() {
+    let tmp = TempDir::new("extref-coalesce");
+    let remote_store = CountingObjectStore::new(
+        tmp.0.join("remote"),
+        Duration::from_millis(40), // simulated cloud RTT
+        true,
+    );
+    let backend = Arc::new(ObjectArtifactBackend::new(remote_store.clone()));
+    let store = LayerStore::with_backend(
+        tmp.0.join("store"),
+        LayerStoreConfig::default(),
+        backend.clone(),
+    );
+
+    let dedup = Arc::new(PackItemDedupIndex::new());
+    let sink = CoalescedPackSink::new(store, None, CoalescedPackSinkConfig::default())
+        .with_item_dedup(Arc::clone(&dedup), 4 * 1024);
+
+    for ex in ["ex-base", "ex-dedup"] {
+        sink.open_exchange(ExchangeSinkOptions {
+            tenant_id: "acme".into(),
+            exchange_id: ex.into(),
+            durability: PackDurabilityMode::Durable,
+            writer_fence: 1,
+            ttl_ms: None,
+        })
+        .unwrap();
+    }
+
+    let payloads: Vec<Vec<u8>> = (0..16_u64)
+        .map(|i| pseudo_random_bytes(7000 + i, 8 * 1024))
+        .collect();
+    for (idx, data) in payloads.iter().enumerate() {
+        sink.stage_item(
+            "acme",
+            "ex-base",
+            1,
+            "p0",
+            &format!("k-{idx:02}"),
+            data,
+            None,
+        )
+        .unwrap();
+    }
+    let _pack1 = sink.seal_exchange("acme", "ex-base", 1).unwrap().unwrap();
+
+    for (idx, data) in payloads.iter().enumerate() {
+        sink.stage_item(
+            "acme",
+            "ex-dedup",
+            1,
+            "p0",
+            &format!("d-{idx:02}"),
+            data,
+            None,
+        )
+        .unwrap();
+    }
+    let pack2 = sink.seal_exchange("acme", "ex-dedup", 1).unwrap().unwrap();
+    assert_eq!(pack2.manifest.total_bytes, 0, "all 16 items deduped");
+
+    // Reading the whole 16-item deduped partition from remote MUST coalesce all 16
+    // contiguous external_refs into 1 single Range-GET (~40 ms instead of 16 x 40 ms = 640 ms)!
+    remote_store.reset_counters();
+    let t0 = Instant::now();
+    let items = read_pack_partition_verified(None, backend.as_ref(), &pack2.manifest, "p0")
+        .expect("coalesced external_ref partition read");
+    let elapsed = t0.elapsed();
+
+    assert_eq!(items.len(), 16);
+    for (idx, (_, got)) in items.iter().enumerate() {
+        assert_eq!(got, &payloads[idx]);
+    }
+    assert_eq!(
+        remote_store.get_range_calls.load(Ordering::SeqCst),
+        1,
+        "16 contiguous external_refs must coalesce into 1 Range-GET"
+    );
+    assert!(
+        elapsed < Duration::from_millis(250),
+        "coalesced 16-item read should take ~1 RTT (40 ms), took {elapsed:?}"
+    );
+    eprintln!(
+        "[ablation:extref-coalesce] 16 dedup items -> 1 Range-GET in {:.1} ms (vs 16x serial >= 640 ms)",
+        elapsed.as_secs_f64() * 1000.0
+    );
+}
+
+#[test]
+fn ablation_range_only_compaction_parallelizes_8_disjoint_spans_under_high_rtt() {
+    let tmp = TempDir::new("compact-parallel");
+    let remote_store = CountingObjectStore::new(
+        tmp.0.join("remote"),
+        Duration::from_millis(40), // 8 serial fetches = >= 320 ms; 4-way parallel = ~80 ms!
+        true,
+    );
+    let backend = Arc::new(ObjectArtifactBackend::new(remote_store.clone()));
+    let writer_store = LayerStore::with_backend(
+        tmp.0.join("writer"),
+        LayerStoreConfig::default(),
+        backend.clone(),
+    );
+    let compactor_store = LayerStore::with_backend(
+        tmp.0.join("compactor"),
+        LayerStoreConfig::default(),
+        backend.clone(),
+    );
+
+    let sink = CoalescedPackSink::new(writer_store, None, CoalescedPackSinkConfig::default());
+    sink.open_exchange(ExchangeSinkOptions {
+        tenant_id: "acme".into(),
+        exchange_id: "ex-scattered".into(),
+        durability: PackDurabilityMode::Durable,
+        writer_fence: 1,
+        ttl_ms: None,
+    })
+    .unwrap();
+
+    // 24 items x 64 KiB = 1.5 MiB; keep every 3rd item (0, 3, 6, 9, 12, 15, 18, 21) ->
+    // 8 strictly disjoint surviving spans separated by 128 KiB dead gaps (33.3% live < 35%).
+    let payloads: Vec<Vec<u8>> = (0..24_u64)
+        .map(|i| pseudo_random_bytes(8000 + i, 64 * 1024))
+        .collect();
+    let mut surviving = BTreeSet::new();
+    for (idx, data) in payloads.iter().enumerate() {
+        let key = format!("item-{idx:02}");
+        sink.stage_item("acme", "ex-scattered", 1, "p0", &key, data, None)
+            .unwrap();
+        if idx % 3 == 0 {
+            surviving.insert(("p0".to_owned(), key));
+        }
+    }
+    let old_pack = sink
+        .seal_exchange("acme", "ex-scattered", 1)
+        .unwrap()
+        .unwrap();
+
+    remote_store.reset_counters();
+    let policy = PackCompactionPolicy {
+        max_live_ratio: 0.35,
+        min_dead_bytes: 512 * 1024,
+    };
+    let t0 = Instant::now();
+    let compacted = compact_pack_range_only(
+        &compactor_store,
+        backend.as_ref(),
+        None,
+        &old_pack.manifest,
+        &surviving,
+        &policy,
+    )
+    .expect("compact scattered")
+    .expect("compaction triggered");
+    let elapsed = t0.elapsed();
+
+    assert_eq!(remote_store.get_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(remote_store.get_range_calls.load(Ordering::SeqCst), 8);
+    assert_eq!(
+        remote_store.get_range_bytes.load(Ordering::SeqCst),
+        8 * 64 * 1024,
+        "MUST download zero dead bytes across all 8 disjoint spans"
+    );
+    assert_eq!(compacted.bytes_read_from_old, 8 * 64 * 1024);
+    assert_eq!(compacted.dead_bytes_reclaimed, 16 * 64 * 1024);
+    assert!(
+        elapsed < Duration::from_millis(240),
+        "4-way parallel Range-GET compaction of 8 x 40ms spans should finish well under 320ms serial bound, took {elapsed:?}"
+    );
+
+    // Verify every surviving item reads bit-exactly in canonical order from the compacted pack.
+    let read_back =
+        read_pack_partition_verified(None, backend.as_ref(), &compacted.new_pack.manifest, "p0")
+            .unwrap();
+    assert_eq!(read_back.len(), 8);
+    for (pos, (_, got)) in read_back.iter().enumerate() {
+        assert_eq!(got, &payloads[pos * 3]);
+    }
+    eprintln!(
+        "[ablation:compact-parallel] 8 disjoint 64KiB spans (16 dead skipped, 0 dead bytes read) in {:.1} ms (serial bound >= 320 ms)",
+        elapsed.as_secs_f64() * 1000.0
+    );
+}
+
+#[test]
+fn ablation_demand_readahead_eliminates_random_read_amplification() {
+    let tmp = TempDir::new("ra-random-amp");
+    let mem_bytes = 128 * 64 * 1024; // 128 x 64 KiB = 8 MiB
+    let mem_data = pseudo_random_bytes(9001, mem_bytes);
+    let mem_path = tmp.0.join("memory.bin");
+    let disk_path = tmp.0.join("disk.bin");
+    let state_path = tmp.0.join("vmstate.bin");
+    fs::write(&mem_path, &mem_data).unwrap();
+    fs::write(&disk_path, b"rootfs").unwrap();
+    fs::write(&state_path, b"vmstate").unwrap();
+
+    let remote_store = CountingObjectStore::new(tmp.0.join("remote"), Duration::ZERO, true);
+    let backend = Arc::new(ObjectArtifactBackend::new(remote_store.clone()));
+    let writer = LayerStore::with_backend(
+        tmp.0.join("writer"),
+        LayerStoreConfig::default(),
+        backend.clone(),
+    )
+    .with_chunked_lazy_memory(true)
+    .with_memory_chunk_bytes(64 * 1024);
+    let base = writer.put_file(&disk_path).unwrap();
+    let _ = writer
+        .commit_checkpoint(
+            "sb-ra",
+            "cp-1",
+            &base.digest,
+            &disk_path,
+            &state_path,
+            &mem_path,
+        )
+        .unwrap();
+
+    let reader =
+        LayerStore::with_backend(tmp.0.join("reader"), LayerStoreConfig::default(), backend)
+            .with_chunked_lazy_memory(true)
+            .with_remote_prefetch_chunks(16);
+    let prep = reader
+        .prepare_checkpoint_for_lazy_uffd("owner-ra", "sb-ra", "cp-1")
+        .unwrap();
+    let view = reader.open_memory_snapshot_view(&prep.manifest).unwrap();
+
+    remote_store.reset_counters();
+    let mut buf = vec![0_u8; 4096];
+    // 32 scattered non-adjacent random faults (`chunks 3, 7, 11, ..., 127`):
+    // Old blind `lookahead = 16` would waste ~480 prefetched chunks (~16x read amp).
+    // New `DemandReadaheadTracker` MUST achieve strictly 1.00x read amp (0 wasted prefetch)!
+    for k in 0..32_usize {
+        let chunk_idx = k * 4 + 3;
+        let off_u = chunk_idx * 64 * 1024;
+        view.read_at(off_u as u64, &mut buf).unwrap();
+        assert_eq!(buf, mem_data[off_u..off_u + 4096]);
+    }
+    let st = view.lazy_stats();
+    assert_eq!(st.demand_range_fetches, 32);
+    assert_eq!(
+        st.prefetch_chunks_loaded, 0,
+        "32 random scattered faults must incur strictly 0 wasted prefetch chunks (1.0x read amp)"
+    );
+    eprintln!(
+        "[ablation:random-readamp] 32 random faults: fetched={} bytes, wasted_prefetch_chunks={} (1.00x vs old 17.0x blind lookahead)",
+        st.remote_bytes_fetched, st.prefetch_chunks_loaded
+    );
 }

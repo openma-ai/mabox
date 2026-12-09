@@ -164,6 +164,97 @@ impl SharedPageCache {
         self.state.lock().map_or(0, |guard| guard.bytes_used)
     }
 
+    /// Attempts a non-blocking, RAM-only read from the already-resident chunk
+    /// cache.
+    ///
+    /// Returns `Some(kind)` iff every chunk overlapping `[offset..offset + buf.len())`
+    /// is currently hot in memory (serving the read without touching disk or
+    /// remote object storage). Returns `None` without modifying `buf` or cache
+    /// counters if any chunk must be loaded, allowing `ublk` queue loops to
+    /// offload cold misses to background worker threads while serving warm hits
+    /// inline with zero thread-hop overhead.
+    pub fn try_read_cached_at(&self, offset: u64, buf: &mut [u8]) -> Option<MemoryReadKind> {
+        const MAX_INLINE_CHUNKS: usize = 8;
+
+        let logical = self.view.logical_bytes();
+        if buf.is_empty() || offset >= logical {
+            self.stats.record_read_op(buf.len());
+            buf.fill(0);
+            self.stats.inc_zero_read();
+            return Some(MemoryReadKind::Zero);
+        }
+
+        let chunk_sz = SHARED_CACHE_CHUNK_BYTES as u64;
+        let end = offset.saturating_add(buf.len() as u64).min(logical);
+        let first_chunk = offset / chunk_sz;
+        let last_chunk = (end - 1) / chunk_sz;
+        let chunk_count = usize::try_from(last_chunk - first_chunk + 1).ok()?;
+        if chunk_count > MAX_INLINE_CHUNKS {
+            return None;
+        }
+
+        let mut chunks: [Option<CachedChunk>; MAX_INLINE_CHUNKS] =
+            [const { None }; MAX_INLINE_CHUNKS];
+        {
+            let mut guard = self.state.lock().ok()?;
+            for ci in first_chunk..=last_chunk {
+                guard.entries.peek(&ci)?;
+            }
+            for (slot, ci) in chunks.iter_mut().zip(first_chunk..=last_chunk) {
+                *slot = guard.entries.get(&ci).cloned();
+            }
+        }
+
+        self.stats.record_read_op(buf.len());
+        let mut cur_offset = offset;
+        let mut dst_pos = 0_usize;
+        let mut all_zero = true;
+
+        for chunk in chunks.into_iter().take(chunk_count) {
+            if cur_offset >= logical || dst_pos >= buf.len() {
+                break;
+            }
+            let Some(chunk) = chunk else {
+                break;
+            };
+            let chunk_idx = cur_offset / chunk_sz;
+            let chunk_start = chunk_idx * chunk_sz;
+            let in_chunk = usize::try_from(cur_offset - chunk_start).unwrap_or(0);
+            let chunk_logical_len =
+                usize::try_from((logical - chunk_start).min(chunk_sz)).unwrap_or(0);
+            let avail = chunk_logical_len.saturating_sub(in_chunk);
+            let take = avail.min(buf.len() - dst_pos);
+            if take == 0 {
+                break;
+            }
+            self.stats.inc_cache_hit();
+            match chunk {
+                CachedChunk::Zero => {
+                    buf[dst_pos..dst_pos + take].fill(0);
+                }
+                CachedChunk::Data(bytes) => {
+                    let slice = &bytes[in_chunk..in_chunk + take];
+                    buf[dst_pos..dst_pos + take].copy_from_slice(slice);
+                    if slice.iter().any(|&b| b != 0) {
+                        all_zero = false;
+                    }
+                }
+            }
+            cur_offset += u64::try_from(take).unwrap_or(0);
+            dst_pos += take;
+        }
+        if dst_pos < buf.len() {
+            buf[dst_pos..].fill(0);
+        }
+
+        if all_zero {
+            self.stats.inc_zero_read();
+            Some(MemoryReadKind::Zero)
+        } else {
+            Some(MemoryReadKind::Data)
+        }
+    }
+
     /// Reads `buf.len()` bytes starting at `offset` through the shared chunk cache.
     ///
     /// Out-of-bounds tail bytes beyond `logical_bytes()` (for 4 KiB sector-aligned
@@ -886,5 +977,72 @@ mod tests {
             !still_present,
             "Bug #27 regression: settled flight must be removed from in_flight BEFORE waking followers"
         );
+    }
+
+    #[test]
+    fn try_read_cached_at_returns_none_on_miss_and_serves_warm_multi_chunk_hits() {
+        let dir = TestDir::new("mabox-ublk-try-read-cached");
+        let store = LayerStore::new(dir.0.join("store"));
+        let base = store.put_bytes(&vec![0x11_u8; 4096]).expect("base");
+        let writable = store
+            .create_writable_layer("sb-try-cached", &base.digest)
+            .expect("writable");
+        let vmstate_path = dir.0.join("vm.state");
+        fs::write(&vmstate_path, b"vmstate").expect("write vmstate");
+        let mem_path = dir.0.join("guest.mem");
+        let mut mem_data = vec![0_u8; 3 * SHARED_CACHE_CHUNK_BYTES];
+        mem_data[..SHARED_CACHE_CHUNK_BYTES].fill(0xA5);
+        // Second chunk stays all-zero (CachedChunk::Zero).
+        mem_data[2 * SHARED_CACHE_CHUNK_BYTES..].fill(0x5A);
+        fs::write(&mem_path, &mem_data).expect("write mem");
+        let manifest = store
+            .commit_checkpoint(
+                "sb-try-cached",
+                "cp-0",
+                &base.digest,
+                &writable.path,
+                &vmstate_path,
+                &mem_path,
+            )
+            .expect("commit");
+        let view = Arc::new(
+            store
+                .open_memory_snapshot_view(&manifest)
+                .expect("open view"),
+        );
+        let stats = Arc::new(UblkProviderStats::new());
+        let cache = SharedPageCache::new(view, Arc::clone(&stats), DEFAULT_GRAPH_CACHE_BYTES);
+
+        // Cold read returns None without touching buf or stats counters.
+        let mut buf = vec![0xEE_u8; 8192];
+        assert!(cache.try_read_cached_at(0, &mut buf).is_none());
+        assert_eq!(buf, vec![0xEE_u8; 8192]);
+        assert_eq!(stats.read_ops_total(), 0);
+        assert_eq!(stats.cache_hits_total(), 0);
+
+        // Warm all 3 chunks via normal read_at.
+        let mut full = vec![0_u8; mem_data.len()];
+        cache.read_at(0, &mut full).expect("warm read_at");
+        assert_eq!(full, mem_data);
+
+        // Warm span across chunks 0..=2 succeeds inline with exact bytes and stats.
+        let hits_before = stats.cache_hits_total();
+        let ops_before = stats.read_ops_total();
+        let mut span = vec![0_u8; 2 * SHARED_CACHE_CHUNK_BYTES + 1024];
+        let kind = cache
+            .try_read_cached_at(4096, &mut span)
+            .expect("warm multi-chunk hit");
+        assert_eq!(kind, super::MemoryReadKind::Data);
+        assert_eq!(span, mem_data[4096..4096 + span.len()]);
+        assert_eq!(stats.read_ops_total(), ops_before + 1);
+        assert_eq!(stats.cache_hits_total(), hits_before + 3);
+
+        // Pure zero chunk returns MemoryReadKind::Zero.
+        let mut zero_buf = vec![0xFF_u8; 4096];
+        let zero_kind = cache
+            .try_read_cached_at(SHARED_CACHE_CHUNK_BYTES as u64, &mut zero_buf)
+            .expect("warm zero hit");
+        assert_eq!(zero_kind, super::MemoryReadKind::Zero);
+        assert_eq!(zero_buf, vec![0_u8; 4096]);
     }
 }

@@ -345,6 +345,8 @@ def check_production_delegation(errors: list[str]) -> int:
         ("crates/mabox-proxy/src/edge_proxy.rs", "service_claim_tenant_matches"),
         ("crates/mabox-proxy/src/edge_proxy.rs", "DrainBarrierFsm::transition"),
         ("crates/mabox-proxy/src/edge_proxy.rs", "InFlightFetchFsm::transition"),
+        ("crates/mabox-proxy/src/edge_proxy.rs", "evaluate_dormant_edge_route"),
+        ("crates/mabox-proxy/src/edge_agent.rs", "classify_edge_agent_intent"),
         ("crates/mabox-guest-agent/src/vfs_bridge.rs", "GuestVfsBridgeFsm::step"),
         ("crates/mabox-guest-agent/src/lib.rs", "GuestServiceProcessState"),
         ("crates/mabox-vm-shim/src/supervisor.rs", "NodeSupervisorFsm::step"),

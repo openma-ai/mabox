@@ -1530,7 +1530,7 @@ async fn connect_vsock_stdio(
                         break;
                     }
                 }
-                Payload::ExecFinished { exit_code } => {
+                Payload::ExecFinished { exit_code, .. } => {
                     let _ = tx_out.send(TransportEvent::Exit(exit_code)).await;
                     writer_task.abort();
                     return;

@@ -13308,9 +13308,14 @@ async fn command_repository_async(
                 } else {
                     source_sb.policy.clone()
                 };
-                let snapshot_kind =
+                let snapshot_kind = if source_sb.observed == SandboxStateWire::Dormant
+                    && checkpoint_id.is_none()
+                {
+                    CheckpointKind::DiskOnly
+                } else {
                     resolve_checkpoint_snapshot_kind(&state, source_sb, checkpoint_id.as_deref())
-                        .unwrap_or(CheckpointKind::FullMemoryAndDisk);
+                        .unwrap_or(CheckpointKind::FullMemoryAndDisk)
+                };
                 restore_options.validate_and_apply_for_snapshot_kind(
                     &mut eff_spec,
                     &mut eff_policy,

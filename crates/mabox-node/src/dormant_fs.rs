@@ -31,18 +31,19 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use mabox_core::fsm::node::dormant::{
     DormantLifecycleError, DormantLifecycleState, PureDormantBacking, PureDormantState,
     PureWakeStrategy,
 };
-use mabox_protocol::{DirEntry, Frame, MAX_FRAME_BYTES, Payload};
+use mabox_protocol::{DirEntry, Frame, GrepMatch, MAX_FRAME_BYTES, Payload, WalkEntry};
 use mabox_proxy::ingress_tunnel::DormantAgentConnector;
 use mabox_storage::{
-    Digest, DormantFlushStats, DormantFsError, DormantRootfsBacking, DormantRootfsStore,
-    LayerStore, StorageError,
+    Digest, DormantCloneStats, DormantFileRangeData, DormantFlushStats, DormantFsError,
+    DormantGrepOptions, DormantGrepResult, DormantRootfsBacking, DormantRootfsStore,
+    DormantWalkOptions, DormantWalkResult, LayerStore, StorageError,
 };
 use mabox_vfs::{MaboxVfsEngine, SandboxVfsManager, VfsError};
 use serde::{Deserialize, Serialize};
@@ -137,6 +138,13 @@ pub enum DormantHandlerError {
         from: DormantLocalState,
         to: DormantLocalState,
     },
+    /// Optimistic CAS `WriteFile(expected_sha256)` failed due to digest mismatch.
+    CasConflict {
+        sandbox_id: String,
+        path: String,
+        expected_sha256: String,
+        actual_sha256: Option<String>,
+    },
     Fs(DormantFsError),
     Storage(StorageError),
 }
@@ -179,6 +187,16 @@ impl fmt::Display for DormantHandlerError {
             } => write!(
                 formatter,
                 "invalid dormant lifecycle transition for {sandbox_id:?}: {from:?} -> {to:?}"
+            ),
+            Self::CasConflict {
+                sandbox_id,
+                path,
+                expected_sha256,
+                actual_sha256,
+            } => write!(
+                formatter,
+                "CAS digest mismatch for dormant sandbox {sandbox_id:?} path {path:?}: expected sha256={expected_sha256}, actual={}",
+                actual_sha256.as_deref().unwrap_or("<missing>")
             ),
             Self::Fs(err) => write!(formatter, "dormant fs error: {err}"),
             Self::Storage(err) => write!(formatter, "dormant CAS storage error: {err}"),
@@ -397,6 +415,81 @@ impl DormantFsHandler {
         })
     }
 
+    /// Reads a byte range `[offset, offset + max_bytes)` from a `Dormant`
+    /// sandbox rootfs without waking the VM or loading the full file into RAM.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DormantHandlerError`] on fence mismatch, wake in progress,
+    /// kernel pseudo-path, or filesystem error.
+    pub fn read_file_range(
+        &self,
+        sandbox_id: &str,
+        fence_token: u64,
+        path: &str,
+        offset: u64,
+        max_bytes: Option<u64>,
+    ) -> Result<DormantFileRangeData, DormantHandlerError> {
+        {
+            let guard = self.lock_entries();
+            let _ = require_dormant_and_fenced(&guard, sandbox_id, fence_token)?;
+        }
+        if let Some((engine, rel_path)) = self.resolve_vfs_mount(sandbox_id, path) {
+            let cap = max_bytes.map(|m| offset.saturating_add(m));
+            let (full, full_trunc) = engine
+                .direct_read_file(&rel_path, cap)
+                .map_err(map_vfs_error)?;
+            let total_size_bytes = u64::try_from(full.len()).unwrap_or(u64::MAX);
+            let off_usize = usize::try_from(offset).unwrap_or(usize::MAX);
+            if off_usize >= full.len() {
+                return Ok(DormantFileRangeData {
+                    data: Vec::new(),
+                    truncated: full_trunc,
+                    total_size_bytes,
+                    offset,
+                });
+            }
+            let slice = &full[off_usize..];
+            let limit = max_bytes
+                .and_then(|m| usize::try_from(m).ok())
+                .unwrap_or(usize::MAX);
+            let truncated = full_trunc || slice.len() > limit;
+            let data = slice[..slice.len().min(limit)].to_vec();
+            return Ok(DormantFileRangeData {
+                data,
+                truncated,
+                total_size_bytes,
+                offset,
+            });
+        }
+        let guard = self.lock_entries();
+        let entry = require_dormant_and_fenced(&guard, sandbox_id, fence_token)?;
+        entry
+            .store
+            .read_file_range(path, offset, max_bytes)
+            .map_err(|err| map_fs_error(sandbox_id, err))
+    }
+
+    /// Computes the lowercase hex SHA-256 digest of a merged file in a `Dormant`
+    /// sandbox, returning `Ok(None)` when absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DormantHandlerError`] on fence mismatch, wake in progress, or FS error.
+    pub fn file_sha256(
+        &self,
+        sandbox_id: &str,
+        fence_token: u64,
+        path: &str,
+    ) -> Result<Option<String>, DormantHandlerError> {
+        let guard = self.lock_entries();
+        let entry = require_dormant_and_fenced(&guard, sandbox_id, fence_token)?;
+        entry
+            .store
+            .file_sha256(path)
+            .map_err(|err| map_fs_error(sandbox_id, err))
+    }
+
     /// Writes a file into `dormant_upper/` (`0` vCPU / `0` RAM, never mutating
     /// lower `.ext4` blocks), or directly into a matched host-managed VFS mount.
     ///
@@ -414,11 +507,50 @@ impl DormantFsHandler {
         mode: Option<u32>,
         create_parents: bool,
     ) -> Result<u64, DormantHandlerError> {
+        self.write_file_cas(
+            sandbox_id,
+            fence_token,
+            path,
+            data,
+            mode,
+            create_parents,
+            None,
+        )
+    }
+
+    /// Writes a file into `dormant_upper/` with an optional optimistic CAS
+    /// `expected_sha256` precondition, returning [`DormantHandlerError::CasConflict`]
+    /// on digest mismatch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DormantHandlerError::CasConflict`], [`DormantHandlerError::StaleFence`],
+    /// [`DormantHandlerError::WakingInProgress`], [`DormantHandlerError::WakeRequired`],
+    /// or [`DormantHandlerError::Fs`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_file_cas(
+        &self,
+        sandbox_id: &str,
+        fence_token: u64,
+        path: &str,
+        data: &[u8],
+        mode: Option<u32>,
+        create_parents: bool,
+        expected_sha256: Option<&str>,
+    ) -> Result<u64, DormantHandlerError> {
         {
             let guard = self.lock_entries();
             let _ = require_dormant_and_fenced(&guard, sandbox_id, fence_token)?;
         }
         if let Some((engine, rel_path)) = self.resolve_vfs_mount(sandbox_id, path) {
+            if let Some(expected) = expected_sha256 {
+                return Err(DormantHandlerError::CasConflict {
+                    sandbox_id: sandbox_id.to_owned(),
+                    path: path.to_owned(),
+                    expected_sha256: expected.to_owned(),
+                    actual_sha256: None,
+                });
+            }
             return engine
                 .direct_write_file(&rel_path, data, create_parents)
                 .map_err(map_vfs_error);
@@ -427,8 +559,123 @@ impl DormantFsHandler {
         let entry = require_dormant_and_fenced(&guard, sandbox_id, fence_token)?;
         entry
             .store
-            .write_file(path, data, mode, create_parents)
+            .write_file_cas(path, data, mode, create_parents, expected_sha256)
             .map_err(|err| map_fs_error(sandbox_id, err))
+    }
+
+    /// Performs a bounded recursive walk / glob search over the merged
+    /// `lower + upper` tree of a `Dormant` sandbox at `0` vCPU / `0` RAM.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DormantHandlerError`] on fence mismatch, wake in progress,
+    /// kernel pseudo-path, or filesystem error.
+    pub fn walk_glob(
+        &self,
+        sandbox_id: &str,
+        fence_token: u64,
+        root_path: &str,
+        opts: &DormantWalkOptions,
+    ) -> Result<DormantWalkResult, DormantHandlerError> {
+        let guard = self.lock_entries();
+        let entry = require_dormant_and_fenced(&guard, sandbox_id, fence_token)?;
+        entry
+            .store
+            .walk_glob(root_path, opts)
+            .map_err(|err| map_fs_error(sandbox_id, err))
+    }
+
+    /// Performs a bounded text `grep` over the merged `lower + upper` tree of a
+    /// `Dormant` sandbox at `0` vCPU / `0` RAM.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DormantHandlerError`] on fence mismatch, wake in progress,
+    /// kernel pseudo-path, or filesystem error.
+    pub fn grep(
+        &self,
+        sandbox_id: &str,
+        fence_token: u64,
+        root_path: &str,
+        opts: &DormantGrepOptions,
+    ) -> Result<DormantGrepResult, DormantHandlerError> {
+        let guard = self.lock_entries();
+        let entry = require_dormant_and_fenced(&guard, sandbox_id, fence_token)?;
+        entry
+            .store
+            .grep(root_path, opts)
+            .map_err(|err| map_fs_error(sandbox_id, err))
+    }
+
+    /// Performs an O(1) `CoW` fork of a tracked `Dormant` sandbox by cloning its
+    /// `dormant_upper/` (via reflink/copy) and registering the child in
+    /// `Dormant` state with `child_fence_token` without booting any VM.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DormantHandlerError`] if the source sandbox is missing, not
+    /// `Dormant`, tenant-mismatched, fence-mismatched, or the child cannot be cloned.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fork_dormant(
+        &self,
+        source_sandbox_id: &str,
+        source_fence_token: Option<u64>,
+        child_sandbox_id: impl Into<String>,
+        child_tenant: impl Into<String>,
+        child_fence_token: u64,
+        child_upper_dir: impl Into<PathBuf>,
+    ) -> Result<DormantCloneStats, DormantHandlerError> {
+        let child_sandbox_id = child_sandbox_id.into();
+        let child_tenant = child_tenant.into();
+        let child_upper_dir = child_upper_dir.into();
+        let mut guard = self.lock_entries();
+        if let Some(existing) = guard.get(&child_sandbox_id)
+            && existing.fsm.state == PureDormantState::Waking
+        {
+            return Err(DormantHandlerError::WakingInProgress(child_sandbox_id));
+        }
+        let source = guard
+            .get(source_sandbox_id)
+            .ok_or_else(|| DormantHandlerError::NotFound(source_sandbox_id.to_owned()))?;
+        if let Some(ft) = source_fence_token {
+            check_dormant_and_fenced(source_sandbox_id, source, ft)?;
+        } else if source.fsm.state == PureDormantState::Waking {
+            return Err(DormantHandlerError::WakingInProgress(
+                source_sandbox_id.to_owned(),
+            ));
+        } else if source.fsm.state != PureDormantState::Dormant {
+            return Err(DormantHandlerError::NotDormant {
+                sandbox_id: source_sandbox_id.to_owned(),
+                state: from_pure_dormant_state(source.fsm.state),
+            });
+        }
+        if !source.tenant.is_empty() && !child_tenant.is_empty() && source.tenant != child_tenant {
+            return Err(DormantHandlerError::Fs(DormantFsError::InvalidPath(
+                format!(
+                    "cross-tenant dormant fork forbidden: source tenant {:?} != child tenant {:?}",
+                    source.tenant, child_tenant
+                ),
+            )));
+        }
+        let stats = source
+            .store
+            .clone_upper_to(&child_upper_dir)
+            .map_err(|err| map_fs_error(source_sandbox_id, err))?;
+        let child_store = DormantRootfsStore::open(source.store.backing().clone(), child_upper_dir)
+            .map_err(|err| map_fs_error(&child_sandbox_id, err))?;
+        let backing = match child_store.backing() {
+            DormantRootfsBacking::Directory(_) => PureDormantBacking::Directory,
+            DormantRootfsBacking::Ext4Image(_) => PureDormantBacking::Ext4Image,
+        };
+        guard.insert(
+            child_sandbox_id,
+            DormantEntry {
+                tenant: child_tenant,
+                fsm: DormantLifecycleState::new_dormant(backing, child_fence_token),
+                store: child_store,
+            },
+        );
+        Ok(stats)
     }
 
     /// Stats a path in the merged dormant rootfs or matched host-managed VFS mount.
@@ -884,6 +1131,7 @@ impl DormantFsHandler {
     /// Dispatches one `mabox-protocol` [`Frame`] against a `Dormant` sandbox
     /// without booting any VM/container (`~1ms`, 0 vCPU/RAM).
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn handle_protocol_frame(&self, sandbox_id: &str, fence_token: u64, frame: Frame) -> Frame {
         let req_id = frame.request_id;
         match frame.payload {
@@ -905,15 +1153,37 @@ impl DormantFsHandler {
                 }
                 Err(err) => protocol_error_frame(req_id, &err),
             },
-            Payload::ReadFile { path, max_bytes } => {
-                match self.read_file(sandbox_id, fence_token, &path, max_bytes) {
-                    Ok(file) => Frame::new(
-                        req_id,
-                        Payload::FileData {
-                            data: file.data,
-                            truncated: file.truncated,
-                        },
-                    ),
+            Payload::ReadFile {
+                path,
+                max_bytes,
+                offset,
+            } => {
+                let effective_offset = offset.unwrap_or(0);
+                match self.read_file_range(
+                    sandbox_id,
+                    fence_token,
+                    &path,
+                    effective_offset,
+                    max_bytes,
+                ) {
+                    Ok(file) => {
+                        let sha256 = if effective_offset == 0 && !file.truncated {
+                            self.file_sha256(sandbox_id, fence_token, &path)
+                                .ok()
+                                .flatten()
+                        } else {
+                            None
+                        };
+                        Frame::new(
+                            req_id,
+                            Payload::FileData {
+                                data: file.data,
+                                truncated: file.truncated,
+                                total_size_bytes: Some(file.total_size_bytes),
+                                sha256,
+                            },
+                        )
+                    }
                     Err(err) => protocol_error_frame(req_id, &err),
                 }
             }
@@ -922,11 +1192,109 @@ impl DormantFsHandler {
                 data,
                 mode,
                 create_parents,
-            } => match self.write_file(sandbox_id, fence_token, &path, &data, mode, create_parents)
-            {
+                expected_sha256,
+            } => match self.write_file_cas(
+                sandbox_id,
+                fence_token,
+                &path,
+                &data,
+                mode,
+                create_parents,
+                expected_sha256.as_deref(),
+            ) {
                 Ok(bytes) => Frame::new(req_id, Payload::FileWritten { bytes }),
                 Err(err) => protocol_error_frame(req_id, &err),
             },
+            Payload::WalkGlob {
+                path,
+                glob,
+                max_entries,
+                max_depth,
+                max_duration_ms,
+            } => {
+                let mut opts = DormantWalkOptions {
+                    glob,
+                    ..DormantWalkOptions::default()
+                };
+                if let Some(v) = max_entries {
+                    opts.max_entries = v;
+                }
+                if let Some(v) = max_depth {
+                    opts.max_depth = v;
+                }
+                if let Some(v) = max_duration_ms {
+                    opts.max_duration_ms = v;
+                }
+                match self.walk_glob(sandbox_id, fence_token, &path, &opts) {
+                    Ok(res) => Frame::new(
+                        req_id,
+                        Payload::WalkEntries {
+                            entries: res
+                                .entries
+                                .into_iter()
+                                .map(|e| WalkEntry {
+                                    path: e.path,
+                                    is_dir: e.is_dir,
+                                    is_file: e.is_file,
+                                    size_bytes: e.size_bytes,
+                                    mode: e.mode,
+                                })
+                                .collect(),
+                            truncated: res.truncated,
+                        },
+                    ),
+                    Err(err) => protocol_error_frame(req_id, &err),
+                }
+            }
+            Payload::Grep {
+                path,
+                pattern,
+                case_insensitive,
+                glob,
+                max_matches,
+                max_output_bytes,
+                max_file_bytes,
+                max_depth,
+                max_duration_ms,
+            } => {
+                let mut opts = DormantGrepOptions::new(pattern);
+                opts.case_insensitive = case_insensitive;
+                opts.glob = glob;
+                if let Some(v) = max_matches {
+                    opts.max_matches = v;
+                }
+                if let Some(v) = max_output_bytes {
+                    opts.max_output_bytes = v;
+                }
+                if let Some(v) = max_file_bytes {
+                    opts.max_file_bytes = v;
+                }
+                if let Some(v) = max_depth {
+                    opts.max_depth = v;
+                }
+                if let Some(v) = max_duration_ms {
+                    opts.max_duration_ms = v;
+                }
+                match self.grep(sandbox_id, fence_token, &path, &opts) {
+                    Ok(res) => Frame::new(
+                        req_id,
+                        Payload::GrepMatches {
+                            matches: res
+                                .matches
+                                .into_iter()
+                                .map(|m| GrepMatch {
+                                    path: m.path,
+                                    line_number: m.line_number,
+                                    line: m.line,
+                                })
+                                .collect(),
+                            files_searched: res.files_searched,
+                            truncated: res.truncated,
+                        },
+                    ),
+                    Err(err) => protocol_error_frame(req_id, &err),
+                }
+            }
             Payload::StatPath { path } => match self.stat_path(sandbox_id, fence_token, &path) {
                 Ok(st) => Frame::new(
                     req_id,
@@ -1030,6 +1398,7 @@ fn protocol_error_frame(request_id: u64, err: &DormantHandlerError) -> Frame {
         DormantHandlerError::WakeRequired { .. } => "wake_required",
         DormantHandlerError::NotDormant { .. } => "not_dormant",
         DormantHandlerError::NotFound(_) => "not_found",
+        DormantHandlerError::CasConflict { .. } => "cas_conflict",
         _ => "dormant_fs_error",
     };
     Frame::new(
@@ -1126,6 +1495,16 @@ fn map_fs_error(sandbox_id: &str, err: DormantFsError) -> DormantHandlerError {
             reason: format!(
                 "dormant_upper quota exceeded (current={current_bytes}, attempted={attempted_bytes}, limit={limit_bytes})"
             ),
+        },
+        DormantFsError::CasMismatch {
+            path,
+            expected_sha256,
+            actual_sha256,
+        } => DormantHandlerError::CasConflict {
+            sandbox_id: sandbox_id.to_owned(),
+            path,
+            expected_sha256,
+            actual_sha256,
         },
         other => DormantHandlerError::Fs(other),
     }
@@ -1504,17 +1883,20 @@ mod tests {
                 Payload::ReadFile {
                     path: "/app/hello.txt".to_owned(),
                     max_bytes: None,
+                    offset: None,
                 },
             ),
         )
         .await;
-        assert_eq!(
-            read_lower.payload,
+        assert!(matches!(
+            &read_lower.payload,
             Payload::FileData {
-                data: b"from-lower".to_vec(),
-                truncated: false
-            }
-        );
+                data,
+                truncated: false,
+                total_size_bytes: Some(10),
+                sha256: Some(_),
+            } if data == b"from-lower"
+        ));
 
         let written = rpc(
             &mut mux,
@@ -1525,6 +1907,7 @@ mod tests {
                     data: b"zero-compute-write".to_vec(),
                     mode: Some(0o644),
                     create_parents: true,
+                    expected_sha256: None,
                 },
             ),
         )
@@ -1538,17 +1921,20 @@ mod tests {
                 Payload::ReadFile {
                     path: "/app/created.txt".to_owned(),
                     max_bytes: None,
+                    offset: None,
                 },
             ),
         )
         .await;
-        assert_eq!(
-            read_upper.payload,
+        assert!(matches!(
+            &read_upper.payload,
             Payload::FileData {
-                data: b"zero-compute-write".to_vec(),
-                truncated: false
-            }
-        );
+                data,
+                truncated: false,
+                total_size_bytes: Some(18),
+                sha256: Some(_),
+            } if data == b"zero-compute-write"
+        ));
 
         // 4. Kernel pseudo-path & Exec both emit structured wake_required errors.
         let proc_err = rpc(
@@ -1558,6 +1944,7 @@ mod tests {
                 Payload::ReadFile {
                     path: "/proc/cpuinfo".to_owned(),
                     max_bytes: None,
+                    offset: None,
                 },
             ),
         )
@@ -1743,6 +2130,202 @@ mod tests {
             .read_file("sb-stale-wake", 5, "/workspace/keep.txt", None)
             .expect("read preserved upper");
         assert_eq!(read_back.data, b"safe");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dormant_handler_pushdown_protocol_frames_and_o1_fork_isolation() {
+        let tmp = unique_temp_dir("stage-c-handler");
+        let lower = tmp.join("lower");
+        fs::create_dir_all(lower.join("workspace/src")).expect("mkdir lower");
+        fs::write(
+            lower.join("workspace/src/app.rs"),
+            b"fn one() {}\nfn two() {}\nfn three() {}\n",
+        )
+        .expect("write app.rs");
+
+        let store = DormantRootfsStore::open(
+            DormantRootfsBacking::Directory(lower),
+            tmp.join("upper-parent"),
+        )
+        .expect("open parent");
+        let handler = DormantFsHandler::new();
+        handler
+            .register_dormant("sb-parent", "acme", 3, store)
+            .expect("register parent");
+
+        // 1) Range ReadFile via protocol frame.
+        let r_frame = handler.handle_protocol_frame(
+            "sb-parent",
+            3,
+            Frame::new(
+                10,
+                Payload::ReadFile {
+                    path: "/workspace/src/app.rs".to_owned(),
+                    max_bytes: Some(12),
+                    offset: Some(12),
+                },
+            ),
+        );
+        assert_eq!(
+            r_frame.payload,
+            Payload::FileData {
+                data: b"fn two() {}\n".to_vec(),
+                truncated: true,
+                total_size_bytes: Some(38),
+                sha256: None,
+            }
+        );
+
+        // 2) Full ReadFile returns SHA-256; CAS WriteFile fails on mismatch and succeeds on match.
+        let full_frame = handler.handle_protocol_frame(
+            "sb-parent",
+            3,
+            Frame::new(
+                11,
+                Payload::ReadFile {
+                    path: "/workspace/src/app.rs".to_owned(),
+                    max_bytes: None,
+                    offset: None,
+                },
+            ),
+        );
+        let digest = match full_frame.payload {
+            Payload::FileData {
+                sha256: Some(d), ..
+            } => d,
+            other => panic!("expected sha256, got {other:?}"),
+        };
+        let conflict = handler.handle_protocol_frame(
+            "sb-parent",
+            3,
+            Frame::new(
+                12,
+                Payload::WriteFile {
+                    path: "/workspace/src/app.rs".to_owned(),
+                    data: b"bad".to_vec(),
+                    mode: None,
+                    create_parents: false,
+                    expected_sha256: Some("0".repeat(64)),
+                },
+            ),
+        );
+        assert!(matches!(
+            conflict.payload,
+            Payload::Error { ref code, .. } if code == "cas_conflict"
+        ));
+        let ok_write = handler.handle_protocol_frame(
+            "sb-parent",
+            3,
+            Frame::new(
+                13,
+                Payload::WriteFile {
+                    path: "/workspace/src/app.rs".to_owned(),
+                    data: b"fn updated_parent() {}\n".to_vec(),
+                    mode: Some(0o644),
+                    create_parents: false,
+                    expected_sha256: Some(digest),
+                },
+            ),
+        );
+        assert_eq!(ok_write.payload, Payload::FileWritten { bytes: 23 });
+
+        // 3) WalkGlob & Grep via protocol frames at 0 vCPU / 0 RAM.
+        let walked = handler.handle_protocol_frame(
+            "sb-parent",
+            3,
+            Frame::new(
+                14,
+                Payload::WalkGlob {
+                    path: "/workspace".to_owned(),
+                    glob: Some("**/*.rs".to_owned()),
+                    max_entries: Some(10),
+                    max_depth: Some(4),
+                    max_duration_ms: Some(1_000),
+                },
+            ),
+        );
+        assert!(matches!(
+            walked.payload,
+            Payload::WalkEntries { ref entries, truncated: false }
+                if entries.len() == 1 && entries[0].path == "/workspace/src/app.rs"
+        ));
+
+        let grepped = handler.handle_protocol_frame(
+            "sb-parent",
+            3,
+            Frame::new(
+                15,
+                Payload::Grep {
+                    path: "/workspace".to_owned(),
+                    pattern: "updated_parent".to_owned(),
+                    case_insensitive: false,
+                    glob: Some("*.rs".to_owned()),
+                    max_matches: Some(10),
+                    max_output_bytes: Some(4096),
+                    max_file_bytes: Some(1024 * 1024),
+                    max_depth: Some(4),
+                    max_duration_ms: Some(1_000),
+                },
+            ),
+        );
+        assert!(matches!(
+            grepped.payload,
+            Payload::GrepMatches { ref matches, files_searched: 1, truncated: false }
+                if matches.len() == 1 && matches[0].line_number == 1
+        ));
+
+        // 4) O(1) Dormant fork clones dormant_upper/ without booting a VM and isolates writes!
+        let stats = handler
+            .fork_dormant(
+                "sb-parent",
+                Some(3),
+                "sb-child",
+                "acme",
+                1,
+                tmp.join("upper-child"),
+            )
+            .expect("fork dormant");
+        assert_eq!(stats.files_cloned, 1);
+        assert_eq!(
+            handler
+                .read_file("sb-child", 1, "/workspace/src/app.rs", None)
+                .expect("child sees parent edit")
+                .data,
+            b"fn updated_parent() {}\n"
+        );
+        // Cross-tenant fork is rejected.
+        assert!(
+            handler
+                .fork_dormant(
+                    "sb-parent",
+                    Some(3),
+                    "sb-evil",
+                    "other-tenant",
+                    1,
+                    tmp.join("upper-evil"),
+                )
+                .is_err()
+        );
+        // Child edits never mutate parent's dormant_upper/.
+        handler
+            .write_file(
+                "sb-child",
+                1,
+                "/workspace/src/app.rs",
+                b"fn child_branch() {}\n",
+                None,
+                false,
+            )
+            .expect("child edit");
+        assert_eq!(
+            handler
+                .read_file("sb-parent", 3, "/workspace/src/app.rs", None)
+                .expect("parent unaffected")
+                .data,
+            b"fn updated_parent() {}\n"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

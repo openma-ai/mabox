@@ -3552,6 +3552,7 @@ async fn execute_command_dispatch<T: ControlTransport>(
     let allowed_rootfs_dirs = ctx.allowed_rootfs_dirs.clone();
     let ingress_registry = ctx.ingress_registry.clone();
     let dormant_handler = ctx.dormant_handler.clone();
+    let layer_store_for_dormant = ctx.layer_store.clone();
     let vfs_manager = ctx.vfs_manager.clone();
     let private_mesh = ctx.private_mesh.clone();
     let dormant_start_ops = Arc::clone(&ctx.dormant_start_ops);
@@ -3690,30 +3691,125 @@ async fn execute_command_dispatch<T: ControlTransport>(
                             .join("dormant")
                             .join(&sandbox_key);
                         let upper_dir = base_dir.join("upper");
-                        let image_path = PathBuf::from(&spec.image_ref);
-                        let backing = if image_path.is_file() {
-                            DormantRootfsBacking::Ext4Image(image_path)
-                        } else if image_path.is_dir() {
-                            DormantRootfsBacking::Directory(image_path)
-                        } else {
-                            let lower_dir = base_dir.join("lower");
-                            let _ = fs::create_dir_all(&lower_dir);
-                            DormantRootfsBacking::Directory(lower_dir)
-                        };
-                        match DormantRootfsStore::open(backing, upper_dir).and_then(|store| {
-                            handler
-                                .register_dormant(
+                        let fork_source = dispatch
+                            .request
+                            .spec
+                            .policy
+                            .labels
+                            .get(mabox_control::DORMANT_FORK_SOURCE_LABEL)
+                            .map(String::as_str);
+                        let fork_source_fence = dispatch
+                            .request
+                            .spec
+                            .policy
+                            .labels
+                            .get(mabox_control::DORMANT_FORK_SOURCE_FENCE_LABEL)
+                            .and_then(|v| v.parse::<u64>().ok());
+                        let fork_upper_digest = dispatch
+                            .request
+                            .spec
+                            .policy
+                            .labels
+                            .get(mabox_control::DORMANT_FORK_UPPER_DIGEST_LABEL)
+                            .map(String::as_str);
+
+                        let setup_res: Result<(), mabox_storage::DormantFsError> =
+                            if let Some(src_sb) = fork_source {
+                                match handler.fork_dormant(
+                                    src_sb,
+                                    fork_source_fence,
                                     sandbox_key.clone(),
                                     tenant_for_dormant.clone(),
                                     fence_token,
-                                    store,
-                                )
-                                .map_err(|err| {
-                                    mabox_storage::DormantFsError::Io(io::Error::other(
-                                        err.to_string(),
-                                    ))
+                                    &upper_dir,
+                                ) {
+                                    Ok(_) => Ok(()),
+                                    Err(crate::DormantHandlerError::NotFound(_))
+                                        if fork_upper_digest.is_some() =>
+                                    {
+                                        // Cross-node fallback when source dormant upper was flushed to CAS.
+                                        let image_path = PathBuf::from(&spec.image_ref);
+                                        let backing = if image_path.is_file() {
+                                            DormantRootfsBacking::Ext4Image(image_path)
+                                        } else if image_path.is_dir() {
+                                            DormantRootfsBacking::Directory(image_path)
+                                        } else {
+                                            let lower_dir = base_dir.join("lower");
+                                            let _ = fs::create_dir_all(&lower_dir);
+                                            DormantRootfsBacking::Directory(lower_dir)
+                                        };
+                                        DormantRootfsStore::open(backing, &upper_dir)
+                                            .and_then(|store| {
+                                                handler
+                                                    .register_dormant(
+                                                        sandbox_key.clone(),
+                                                        tenant_for_dormant.clone(),
+                                                        fence_token,
+                                                        store,
+                                                    )
+                                                    .map_err(|err| {
+                                                        mabox_storage::DormantFsError::Io(
+                                                            io::Error::other(err.to_string()),
+                                                        )
+                                                    })?;
+                                                if let (Some(digest_str), Some(ls)) = (
+                                                    fork_upper_digest,
+                                                    layer_store_for_dormant.as_ref(),
+                                                ) {
+                                                    let digest = mabox_storage::Digest::parse(
+                                                        digest_str,
+                                                    )
+                                                    .map_err(|err| {
+                                                        mabox_storage::DormantFsError::InvalidPath(
+                                                            err.to_string(),
+                                                        )
+                                                    })?;
+                                                    handler
+                                                        .hydrate_upper_from_cas(
+                                                            &sandbox_key,
+                                                            ls,
+                                                            &digest,
+                                                        )
+                                                        .map_err(|err| {
+                                                            mabox_storage::DormantFsError::Io(
+                                                                io::Error::other(err.to_string()),
+                                                            )
+                                                        })?;
+                                                }
+                                                Ok(())
+                                            })
+                                    }
+                                    Err(err) => Err(mabox_storage::DormantFsError::Io(
+                                        io::Error::other(err.to_string()),
+                                    )),
+                                }
+                            } else {
+                                let image_path = PathBuf::from(&spec.image_ref);
+                                let backing = if image_path.is_file() {
+                                    DormantRootfsBacking::Ext4Image(image_path)
+                                } else if image_path.is_dir() {
+                                    DormantRootfsBacking::Directory(image_path)
+                                } else {
+                                    let lower_dir = base_dir.join("lower");
+                                    let _ = fs::create_dir_all(&lower_dir);
+                                    DormantRootfsBacking::Directory(lower_dir)
+                                };
+                                DormantRootfsStore::open(backing, &upper_dir).and_then(|store| {
+                                    handler
+                                        .register_dormant(
+                                            sandbox_key.clone(),
+                                            tenant_for_dormant.clone(),
+                                            fence_token,
+                                            store,
+                                        )
+                                        .map_err(|err| {
+                                            mabox_storage::DormantFsError::Io(io::Error::other(
+                                                err.to_string(),
+                                            ))
+                                        })
                                 })
-                        }) {
+                            };
+                        match setup_res {
                             Ok(()) => {
                                 if let Some(vfs) = &vfs_manager {
                                     let empty_secrets = HashMap::new();

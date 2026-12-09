@@ -1,0 +1,1710 @@
+//! Multi-Harness Parallel Issue Runner, PR Scale-to-Zero Previewer,
+//! Distill/Promote Deployer, and GitHub Shadow Companion Orchestrator
+//! (RFC-0003 Phase 1 & RFC-0004 §7).
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use tokio::task::JoinSet;
+
+use crate::baker::{
+    BakeResult, BakerError, REPO_CONFIG_CANDIDATE_FILES, bake_main_golden_snapshot,
+    runtime_policy_from_config,
+};
+use crate::config::{DeployMode, ResolvedRepoConfig, resolve_repo_config_from_files};
+use crate::distill::{
+    DistillError, DistillInput, DistillResolution, translate_authoritative_manifest,
+};
+use crate::domain::{
+    Attempt, AttemptStatus, CapabilityLevel, ChangeBinding, ChangeRecord, ChangeStatus,
+    ConflictState, DomainError, GitHubMirror, Grant, Intent, MirrorSyncMode, Principal,
+    StagedEffect, TrajectoryRecord, deterministic_uuid, parse_repo_slug,
+};
+use crate::github::{
+    CommitStatusPayload, GitHubApiClient, GitHubError, GitHubPullRequest, GitHubWebhookEvent,
+    PrEvidenceCard, parse_github_webhook, render_pr_evidence_comment,
+    verify_github_webhook_signature,
+};
+use crate::mabox_api::{
+    CreateSandboxRequest, ExecCommandRequest, MaboxApiError, MaboxPublicApiClient, PromoteMode,
+    PromoteSandboxRequest, PromoteSandboxResponse, UpsertServiceRequest,
+};
+use crate::store::{SqliteForgeStore, StoreError};
+use crate::trajectory::{
+    AgentTracePointer, CasBlobStore, EntireSessionPointer, ExecutableTrajectory, HumanFeedback,
+    MaboxGitNotePayload, ToolIoEvent, TrajectoryAttemptNode, TrajectoryEnv, TrajectoryError,
+    TrajectoryTurn, redact_secrets,
+};
+
+const DEFAULT_GRANT_TTL_MS: u64 = 3_600_000; // 1 hour (ZSP)
+const DEFAULT_PREVIEW_PORT: u16 = 3000;
+
+/// Orchestrator error.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CompanionError {
+    Domain(DomainError),
+    Baker(BakerError),
+    Distill(DistillError),
+    GitHub(GitHubError),
+    MaboxApi(MaboxApiError),
+    Store(StoreError),
+    Trajectory(TrajectoryError),
+    NotFound(String),
+    BadRequest(String),
+}
+
+impl CompanionError {
+    /// Maps this error to an appropriate HTTP status code.
+    #[must_use]
+    pub const fn status_code(&self) -> u16 {
+        match self {
+            Self::Domain(_) | Self::BadRequest(_) | Self::Distill(_) => 400,
+            Self::GitHub(e) => match e.status {
+                Some(code) => code,
+                None => 502,
+            },
+            Self::MaboxApi(e) => match e.status {
+                Some(code) => code,
+                None => 502,
+            },
+            Self::NotFound(_) => 404,
+            Self::Trajectory(TrajectoryError::TrainingOptOut(_)) => 403,
+            Self::Baker(_) | Self::Store(_) | Self::Trajectory(_) => 500,
+        }
+    }
+}
+
+impl fmt::Display for CompanionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Domain(e) => write!(f, "{e}"),
+            Self::Baker(e) => write!(f, "{e}"),
+            Self::Distill(e) => write!(f, "{e}"),
+            Self::GitHub(e) => write!(f, "{e}"),
+            Self::MaboxApi(e) => write!(f, "{e}"),
+            Self::Store(e) => write!(f, "{e}"),
+            Self::Trajectory(e) => write!(f, "{e}"),
+            Self::NotFound(msg) => write!(f, "not found: {msg}"),
+            Self::BadRequest(msg) => write!(f, "bad request: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for CompanionError {}
+
+/// Request to register a GitHub shadow mirror (`POST /v1/mirrors`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RegisterMirrorRequest {
+    pub repo: String,
+    #[serde(default)]
+    pub sync_mode: MirrorSyncMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
+    #[serde(default = "default_true")]
+    pub bake_now: bool,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Response from registering a mirror.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RegisterMirrorResponse {
+    pub mirror: GitHubMirror,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_bake: Option<BakeResult>,
+}
+
+/// Request to fan out a multi-harness Issue run (`POST /v1/issues/{id}/run`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RunIssueRequest {
+    pub repo_id: String,
+    pub issue_id: String,
+    pub harnesses: Vec<String>,
+    #[serde(default = "default_true")]
+    pub verify: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_number: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+}
+
+/// Outcome of a multi-harness Issue run.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RunIssueResponse {
+    pub intent: Intent,
+    pub base_template_id: String,
+    pub attempts: Vec<Attempt>,
+    pub selected_attempt_id: Option<String>,
+    pub change: ChangeRecord,
+    pub binding: ChangeBinding,
+    pub trajectory: TrajectoryRecord,
+    pub git_note: MaboxGitNotePayload,
+}
+
+/// Request to deploy/promote a verified change (`POST /v1/changes/{id}/deploy`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DeployChangeRequest {
+    #[serde(default)]
+    pub prod: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canary_pct: Option<u8>,
+    #[serde(default)]
+    pub mode: DeployMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distill_input: Option<DistillInput>,
+}
+
+/// Result of deploying/promoting a change via `POST /v1/sandboxes/{id}/promote`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DeployChangeResponse {
+    pub change_id: String,
+    pub promotion: PromoteSandboxResponse,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distill: Option<DistillResolution>,
+}
+
+/// Metadata required for `mabox git attach <mr>` to bridge directly into `mabox acp`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AttachTarget {
+    pub change_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_number: Option<u64>,
+    pub sandbox_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_id: Option<String>,
+    pub mabox_endpoint: String,
+    pub stdio_ws_url: String,
+    pub guest_cwd: String,
+}
+
+/// Structured webhook processing summary.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WebhookOutcome {
+    pub handled: bool,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bake: Option<BakeResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub updated_changes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_comment_url: Option<String>,
+}
+
+/// Full trajectory inspection response (`GET /v1/trajectories/{id}`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TrajectoryDetail {
+    pub record: TrajectoryRecord,
+    pub trajectory: ExecutableTrajectory,
+    pub git_note: MaboxGitNotePayload,
+}
+
+/// Detailed change inspection response (`GET /v1/changes/{id}`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ChangeDetail {
+    pub change: ChangeRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<ChangeBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trajectory: Option<TrajectoryRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_note: Option<MaboxGitNotePayload>,
+}
+
+/// Core non-invasive RFC-0003 Phase 1 GitHub Shadow Companion orchestrator.
+pub struct ForgeCompanion {
+    store: Arc<SqliteForgeStore>,
+    mabox: Arc<dyn MaboxPublicApiClient>,
+    github: Arc<dyn GitHubApiClient>,
+    cas: Arc<dyn CasBlobStore>,
+    edge_base_domain: String,
+    webhook_secret: Option<String>,
+}
+
+impl ForgeCompanion {
+    /// Creates a new [`ForgeCompanion`] backed by independent persistence, CAS,
+    /// `mabox` public HTTP client, and GitHub client.
+    #[must_use]
+    pub fn new(
+        store: Arc<SqliteForgeStore>,
+        mabox: Arc<dyn MaboxPublicApiClient>,
+        github: Arc<dyn GitHubApiClient>,
+        cas: Arc<dyn CasBlobStore>,
+        edge_base_domain: impl Into<String>,
+        webhook_secret: Option<String>,
+    ) -> Self {
+        Self {
+            store,
+            mabox,
+            github,
+            cas,
+            edge_base_domain: edge_base_domain.into(),
+            webhook_secret: webhook_secret.filter(|s| !s.trim().is_empty()),
+        }
+    }
+
+    #[must_use]
+    pub fn mabox_endpoint(&self) -> &str {
+        self.mabox.endpoint()
+    }
+
+    /// Lists all registered GitHub mirrors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompanionError::Store`] on database failure.
+    pub fn list_mirrors(&self) -> Result<Vec<GitHubMirror>, CompanionError> {
+        self.store.list_mirrors().map_err(CompanionError::Store)
+    }
+
+    /// Lists changes optionally filtered by `repo_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompanionError::Store`] on database failure.
+    pub fn list_changes(&self, repo_id: Option<&str>) -> Result<Vec<ChangeRecord>, CompanionError> {
+        self.store
+            .list_changes(repo_id)
+            .map_err(CompanionError::Store)
+    }
+
+    /// Registers a GitHub repository shadow mirror and optionally bakes its
+    /// initial `main` Golden Snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompanionError`] on invalid repo slug, GitHub API failure,
+    /// bake failure, or store failure.
+    pub async fn register_mirror(
+        &self,
+        req: RegisterMirrorRequest,
+    ) -> Result<RegisterMirrorResponse, CompanionError> {
+        let (owner, repo) = parse_repo_slug(&req.repo).map_err(CompanionError::Domain)?;
+        let repo_id = format!("{owner}/{repo}");
+        let info = self
+            .github
+            .fetch_repo_info(&owner, &repo)
+            .await
+            .map_err(CompanionError::GitHub)?;
+        let default_branch = req.default_branch.unwrap_or(info.default_branch);
+        let now_ms = current_unix_ms();
+
+        let existing = self
+            .store
+            .get_mirror(&repo_id)
+            .map_err(CompanionError::Store)?;
+        let mirror = GitHubMirror {
+            repo_id: repo_id.clone(),
+            owner,
+            repo,
+            default_branch,
+            sync_mode: req.sync_mode,
+            current_main_sha: existing.as_ref().and_then(|m| m.current_main_sha.clone()),
+            current_main_template_id: existing
+                .as_ref()
+                .and_then(|m| m.current_main_template_id.clone()),
+            last_synced_at_ms: now_ms,
+            created_at_ms: existing.map_or(now_ms, |m| m.created_at_ms),
+        };
+        self.store
+            .upsert_mirror(&mirror)
+            .map_err(CompanionError::Store)?;
+
+        let initial_bake = if req.bake_now && !info.head_sha.is_empty() {
+            let bake = bake_main_golden_snapshot(
+                &self.store,
+                self.mabox.as_ref(),
+                self.github.as_ref(),
+                &mirror,
+                &info.head_sha,
+                now_ms,
+            )
+            .await
+            .map_err(CompanionError::Baker)?;
+            Some(bake)
+        } else {
+            None
+        };
+
+        let fresh_mirror = self
+            .store
+            .get_mirror(&repo_id)
+            .map_err(CompanionError::Store)?
+            .unwrap_or(mirror);
+
+        Ok(RegisterMirrorResponse {
+            mirror: fresh_mirror,
+            initial_bake,
+        })
+    }
+
+    /// Processes a GitHub webhook event (`push`, `pull_request`, `issue_comment`).
+    ///
+    /// # Errors
+    ///
+    /// Fails closed on invalid HMAC signature, unregistered mirror, or downstream API errors.
+    #[allow(clippy::too_many_lines)]
+    pub async fn handle_github_webhook(
+        &self,
+        event_name: &str,
+        signature_header: Option<&str>,
+        raw_body: &[u8],
+    ) -> Result<WebhookOutcome, CompanionError> {
+        if let Some(secret) = &self.webhook_secret {
+            verify_github_webhook_signature(secret, raw_body, signature_header)
+                .map_err(CompanionError::GitHub)?;
+        }
+
+        let event = parse_github_webhook(event_name, raw_body).map_err(CompanionError::GitHub)?;
+        let now_ms = current_unix_ms();
+
+        match event {
+            GitHubWebhookEvent::Ignored { reason } => Ok(WebhookOutcome {
+                handled: false,
+                action: format!("ignored: {reason}"),
+                bake: None,
+                updated_changes: Vec::new(),
+                evidence_comment_url: None,
+            }),
+            GitHubWebhookEvent::Push {
+                repo_id,
+                branch,
+                after_sha,
+                ..
+            } => {
+                let mirror = self
+                    .store
+                    .get_mirror(&repo_id)
+                    .map_err(CompanionError::Store)?
+                    .ok_or_else(|| {
+                        CompanionError::NotFound(format!("mirror {repo_id:?} not registered"))
+                    })?;
+                if branch != mirror.default_branch {
+                    return Ok(WebhookOutcome {
+                        handled: false,
+                        action: format!(
+                            "ignored push to non-default branch {branch:?} (default={:?})",
+                            mirror.default_branch
+                        ),
+                        bake: None,
+                        updated_changes: Vec::new(),
+                        evidence_comment_url: None,
+                    });
+                }
+
+                // 1. Incrementally bake a fresh `main` Golden Snapshot using `base_template_id`.
+                let bake = bake_main_golden_snapshot(
+                    &self.store,
+                    self.mabox.as_ref(),
+                    self.github.as_ref(),
+                    &mirror,
+                    &after_sha,
+                    now_ms,
+                )
+                .await
+                .map_err(CompanionError::Baker)?;
+
+                let refreshed_mirror = self
+                    .store
+                    .get_mirror(&repo_id)
+                    .map_err(CompanionError::Store)?
+                    .unwrap_or(mirror);
+
+                // 2. Refresh open PRs against the new `main` Golden Snapshot,
+                //    updating their Scale-to-Zero preview URL + signed attestation comment.
+                let open_prs = self
+                    .github
+                    .list_open_pull_requests(&refreshed_mirror.owner, &refreshed_mirror.repo)
+                    .await
+                    .map_err(CompanionError::GitHub)?;
+
+                let mut updated_changes = Vec::new();
+                let mut last_comment_url = None;
+                for pr in open_prs {
+                    let (change, comment_url) = self
+                        .verify_and_preview_pr(
+                            &refreshed_mirror,
+                            &pr,
+                            Some(&bake.resolved_config),
+                            now_ms,
+                        )
+                        .await?;
+                    updated_changes.push(change.change_id);
+                    if comment_url.is_some() {
+                        last_comment_url = comment_url;
+                    }
+                }
+
+                Ok(WebhookOutcome {
+                    handled: true,
+                    action: "main_golden_snapshot_baked".to_owned(),
+                    bake: Some(bake),
+                    updated_changes,
+                    evidence_comment_url: last_comment_url,
+                })
+            }
+            GitHubWebhookEvent::PullRequest {
+                repo_id,
+                pr_number,
+                title,
+                head_sha,
+                base_sha,
+                head_ref,
+                base_ref,
+                ..
+            } => {
+                let mirror = self
+                    .store
+                    .get_mirror(&repo_id)
+                    .map_err(CompanionError::Store)?
+                    .ok_or_else(|| {
+                        CompanionError::NotFound(format!("mirror {repo_id:?} not registered"))
+                    })?;
+                let pr = GitHubPullRequest {
+                    number: pr_number,
+                    title,
+                    head_sha,
+                    base_sha,
+                    head_ref,
+                    base_ref,
+                };
+                let (change, comment_url) = self
+                    .verify_and_preview_pr(&mirror, &pr, None, now_ms)
+                    .await?;
+                Ok(WebhookOutcome {
+                    handled: true,
+                    action: format!("pr_{pr_number}_verified_and_previewed"),
+                    bake: None,
+                    updated_changes: vec![change.change_id],
+                    evidence_comment_url: comment_url,
+                })
+            }
+            GitHubWebhookEvent::IssueCommentRun {
+                repo_id,
+                issue_number,
+                commenter,
+                harnesses,
+                verify,
+            } => {
+                let run_resp = self
+                    .run_issue_multi_harness(RunIssueRequest {
+                        repo_id,
+                        issue_id: format!("issue/{issue_number}"),
+                        harnesses,
+                        verify,
+                        prompt: None,
+                        pr_number: None,
+                        owner: Some(commenter),
+                    })
+                    .await?;
+                Ok(WebhookOutcome {
+                    handled: true,
+                    action: format!("issue_{issue_number}_multi_harness_run"),
+                    bake: None,
+                    updated_changes: vec![run_resp.change.change_id],
+                    evidence_comment_url: None,
+                })
+            }
+        }
+    }
+
+    async fn resolve_mirror_config(
+        &self,
+        mirror: &GitHubMirror,
+        git_ref: &str,
+    ) -> Result<ResolvedRepoConfig, CompanionError> {
+        let candidate_paths: Vec<String> = REPO_CONFIG_CANDIDATE_FILES
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let files = self
+            .github
+            .fetch_repo_files(&mirror.owner, &mirror.repo, git_ref, &candidate_paths)
+            .await
+            .map_err(CompanionError::GitHub)?;
+        resolve_repo_config_from_files(&files)
+            .map_err(|e| CompanionError::Baker(BakerError::Config(e)))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn verify_and_preview_pr(
+        &self,
+        mirror: &GitHubMirror,
+        pr: &GitHubPullRequest,
+        cached_config: Option<&ResolvedRepoConfig>,
+        now_ms: u64,
+    ) -> Result<(ChangeRecord, Option<String>), CompanionError> {
+        let base_template_id = mirror.current_main_template_id.clone().ok_or_else(|| {
+            CompanionError::BadRequest(format!(
+                "mirror {} has no baked main Golden Snapshot yet",
+                mirror.repo_id
+            ))
+        })?;
+        let resolved = match cached_config {
+            Some(c) => c.clone(),
+            None => self.resolve_mirror_config(mirror, &pr.head_sha).await?,
+        };
+        let runtime_policy = runtime_policy_from_config(&resolved);
+
+        let change_id = match self
+            .store
+            .find_change_by_pr(Some(&mirror.repo_id), pr.number)
+            .map_err(CompanionError::Store)?
+        {
+            Some(existing) => existing.change_id,
+            None => deterministic_uuid(
+                "mabox-git-change",
+                &format!("{}:pr:{}", mirror.repo_id, pr.number),
+            ),
+        };
+
+        let short_sha = &pr.head_sha[..pr.head_sha.len().min(10)];
+        let sandbox_id = format!("sb-pr-{}-{short_sha}", pr.number);
+        let mut labels = BTreeMap::new();
+        labels.insert("mabox.git/repo".to_owned(), mirror.repo_id.clone());
+        labels.insert("mabox.git/change".to_owned(), change_id.clone());
+        labels.insert("mabox.git/pr".to_owned(), pr.number.to_string());
+
+        let _sb = self
+            .mabox
+            .create_sandbox(CreateSandboxRequest {
+                sandbox_id: sandbox_id.clone(),
+                template_id: base_template_id.clone(),
+                harness: None,
+                policy: runtime_policy.clone(),
+                labels,
+            })
+            .await
+            .map_err(CompanionError::MaboxApi)?;
+
+        let verify_cmd = resolved.verify.clone().unwrap_or_else(|| "true".to_owned());
+        let exec_res = self
+            .mabox
+            .exec_command(ExecCommandRequest {
+                sandbox_id: sandbox_id.clone(),
+                command: vec!["sh".to_owned(), "-lc".to_owned(), verify_cmd.clone()],
+                cwd: Some("/workspace".to_owned()),
+                timeout_ms: Some(120_000),
+            })
+            .await
+            .map_err(CompanionError::MaboxApi)?;
+
+        let verified = exec_res.exit_code == 0;
+        let checkpoint = if verified {
+            Some(
+                self.mabox
+                    .checkpoint_sandbox(&sandbox_id, &format!("pr-{}-verified", pr.number))
+                    .await
+                    .map_err(CompanionError::MaboxApi)?,
+            )
+        } else {
+            None
+        };
+
+        let service_id = format!("pr-{}-{}", pr.number, sanitize_dns(&mirror.repo));
+        let revision_id = format!("rev-{short_sha}");
+        let domain = format!("{service_id}.{}", self.edge_base_domain);
+        let preview_service = self
+            .mabox
+            .upsert_service(UpsertServiceRequest {
+                service_id: service_id.clone(),
+                revision_id: revision_id.clone(),
+                template_id: base_template_id.clone(),
+                checkpoint_id: checkpoint.as_ref().map(|c| c.checkpoint_id.clone()),
+                domain,
+                port: resolved.config.deploy.port.unwrap_or(DEFAULT_PREVIEW_PORT),
+                min_isolation: resolved.config.security.min_isolation,
+                min_replicas: 0,
+                max_replicas: 4,
+                scale_to_zero_mode: "pause".to_owned(),
+                policy: runtime_policy,
+            })
+            .await
+            .map_err(CompanionError::MaboxApi)?;
+
+        let staged_effect = StagedEffect::GitPatch {
+            repo_id: mirror.repo_id.clone(),
+            base_commit_sha: pr.base_sha.clone(),
+            head_commit_sha: pr.head_sha.clone(),
+            patch_cas_ref: None,
+            files_changed: Vec::new(),
+        };
+
+        let mut change = ChangeRecord {
+            change_id: change_id.clone(),
+            repo_id: mirror.repo_id.clone(),
+            parent_change_id: None,
+            intent_id: None,
+            pr_number: Some(pr.number),
+            head_commit_sha: pr.head_sha.clone(),
+            base_commit_sha: pr.base_sha.clone(),
+            conflict_state: ConflictState::Clean,
+            status: ChangeStatus::Verifying,
+            staged_effects: vec![staged_effect],
+            updated_at_ms: now_ms,
+        };
+        if verified {
+            change
+                .transition(ChangeStatus::Ready, now_ms)
+                .map_err(CompanionError::Domain)?;
+        } else {
+            change
+                .transition(ChangeStatus::Draft, now_ms)
+                .map_err(CompanionError::Domain)?;
+        }
+        self.store
+            .upsert_change(&change)
+            .map_err(CompanionError::Store)?;
+
+        let binding = ChangeBinding {
+            change_id: change_id.clone(),
+            commit_sha: pr.head_sha.clone(),
+            base_template_id: base_template_id.clone(),
+            sandbox_id: Some(sandbox_id.clone()),
+            harness_ref: None,
+            verified_checkpoint_id: checkpoint.as_ref().map(|c| c.checkpoint_id.clone()),
+            preview_service_id: Some(preview_service.service_id.clone()),
+            preview_revision_id: Some(preview_service.revision_id.clone()),
+            preview_url: Some(preview_service.url.clone()),
+            attestation_sig: exec_res
+                .attestation
+                .as_ref()
+                .map(|a| a.signature_hex.clone()),
+            attestation: exec_res.attestation.clone(),
+            updated_at_ms: now_ms,
+        };
+        self.store
+            .upsert_change_binding(&binding)
+            .map_err(CompanionError::Store)?;
+
+        // Capture sidecar trajectory with fail-closed `training_opt_in = false`.
+        let trace_id = deterministic_uuid(
+            "mabox-git-trace",
+            &format!("{change_id}:{}:{now_ms}", pr.head_sha),
+        );
+        let node = TrajectoryAttemptNode {
+            attempt_id: format!("pr-verify-{short_sha}"),
+            parent_step_sha: Some(pr.base_sha.clone()),
+            harness_ref: "pr-verifier".to_owned(),
+            turns: Vec::new(),
+            tool_io: vec![ToolIoEvent {
+                seq: 1,
+                tool: "mabox.exec".to_owned(),
+                input_summary: verify_cmd,
+                output_summary: format!("{}\n{}", exec_res.stdout, exec_res.stderr),
+                exit_code: Some(exec_res.exit_code),
+            }],
+            step_commits: vec![pr.head_sha.clone()],
+            verifier_exit_code: Some(exec_res.exit_code),
+            verifier_passed: verified,
+            selected: verified,
+        };
+        let trajectory = ExecutableTrajectory::new(
+            trace_id.clone(),
+            change_id.clone(),
+            None,
+            TrajectoryEnv {
+                repo_commit: pr.head_sha.clone(),
+                base_template_cas: base_template_id.clone(),
+                harness_id_version: "pr-verifier".to_owned(),
+                isolation_class: resolved.config.security.min_isolation.as_str().to_owned(),
+            },
+            vec![node],
+            exec_res.attestation.clone(),
+            now_ms,
+        );
+        let blob = trajectory
+            .encode_ndjson_zstd(&[])
+            .map_err(CompanionError::Trajectory)?;
+        let blob_cas_ref = self
+            .cas
+            .put_blob("traces", &blob)
+            .map_err(CompanionError::Trajectory)?;
+        let trace_rec = TrajectoryRecord {
+            trace_id,
+            change_id: change_id.clone(),
+            base_template_cas: base_template_id.clone(),
+            harness_ref: "pr-verifier".to_owned(),
+            blob_cas_ref: blob_cas_ref.clone(),
+            attempts_summary_json: serde_json::json!([{
+                "harness": "pr-verifier",
+                "exit_code": exec_res.exit_code,
+                "verified": verified,
+            }])
+            .to_string(),
+            human_diff_cas_ref: None,
+            training_opt_in: false,
+            created_at_ms: now_ms,
+        };
+        self.store
+            .upsert_trajectory(&trace_rec)
+            .map_err(CompanionError::Store)?;
+
+        let mut comment_url = None;
+        if mirror.sync_mode == MirrorSyncMode::Bidirectional {
+            let observed_egress_hosts = exec_res
+                .attestation
+                .as_ref()
+                .map_or_default(|a| a.egress_hosts.clone());
+            let card = PrEvidenceCard {
+                schema_version: 1,
+                change_id: change_id.clone(),
+                repo_id: mirror.repo_id.clone(),
+                pr_number: pr.number,
+                commit_sha: pr.head_sha.clone(),
+                base_template_id,
+                verified,
+                verifier_exit_code: exec_res.exit_code,
+                preview_url: Some(preview_service.url.clone()),
+                preview_isolation_tier: Some(preview_service.isolation_class.as_str().to_owned()),
+                checkpoint_id: checkpoint.as_ref().map(|c| c.checkpoint_id.clone()),
+                trace_cas_ref: Some(blob_cas_ref),
+                training_opt_in: false,
+                observed_egress_hosts,
+                attestation: exec_res.attestation,
+            };
+            let body = render_pr_evidence_comment(&card);
+            let receipt = self
+                .github
+                .post_pr_comment(&mirror.owner, &mirror.repo, pr.number, &body)
+                .await
+                .map_err(CompanionError::GitHub)?;
+            comment_url = Some(receipt.url);
+
+            let commit_state = if verified { "success" } else { "failure" };
+            let _ = self
+                .github
+                .set_commit_status(
+                    &mirror.owner,
+                    &mirror.repo,
+                    &pr.head_sha,
+                    CommitStatusPayload {
+                        state: commit_state.to_owned(),
+                        context: "mabox-git/verify".to_owned(),
+                        description: if verified {
+                            "Signed verification passed with Scale-to-Zero preview".to_owned()
+                        } else {
+                            format!("Verification failed (exit {})", exec_res.exit_code)
+                        },
+                        target_url: Some(preview_service.url),
+                    },
+                )
+                .await;
+        }
+
+        Ok((change, comment_url))
+    }
+
+    /// Fans out N parallel `Attempt` sandboxes from the same `main` Golden Snapshot
+    /// using orthogonal `HarnessCatalog` refs (`codex`, `claude-code`, `openma`, etc.)
+    /// with ZERO `N x M` image builds, collects signed attestations, provisions a
+    /// same-tier Scale-to-Zero live preview, and persists the sidecar exploration tree.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompanionError`] if the mirror or Golden Snapshot is missing,
+    /// harnesses are empty, grant attenuation fails, or API calls fail.
+    #[allow(clippy::too_many_lines)]
+    pub async fn run_issue_multi_harness(
+        &self,
+        req: RunIssueRequest,
+    ) -> Result<RunIssueResponse, CompanionError> {
+        if req.harnesses.is_empty() {
+            return Err(CompanionError::BadRequest(
+                "at least one harness must be specified in --harnesses".to_owned(),
+            ));
+        }
+        let mirror = self
+            .store
+            .get_mirror(&req.repo_id)
+            .map_err(CompanionError::Store)?
+            .ok_or_else(|| {
+                CompanionError::NotFound(format!("mirror {:?} not registered", req.repo_id))
+            })?;
+        let base_template_id = mirror.current_main_template_id.clone().ok_or_else(|| {
+            CompanionError::BadRequest(format!(
+                "mirror {} has no baked main Golden Snapshot yet",
+                mirror.repo_id
+            ))
+        })?;
+        let base_commit_sha = mirror
+            .current_main_sha
+            .clone()
+            .unwrap_or_else(|| "0000000000000000000000000000000000000000".to_owned());
+
+        let now_ms = current_unix_ms();
+        let resolved = self
+            .resolve_mirror_config(&mirror, &base_commit_sha)
+            .await?;
+        let runtime_policy = runtime_policy_from_config(&resolved);
+
+        let issue_num = parse_numeric_ref(&req.issue_id);
+        let (title, description, owner) = if let Some(num) = issue_num {
+            match self
+                .github
+                .fetch_issue(&mirror.owner, &mirror.repo, num)
+                .await
+            {
+                Ok(issue) => (
+                    issue.title,
+                    req.prompt.clone().unwrap_or(issue.body),
+                    req.owner.clone().unwrap_or(issue.author),
+                ),
+                Err(_) => (
+                    format!("Issue {}", req.issue_id),
+                    req.prompt.clone().unwrap_or_default(),
+                    req.owner.clone().unwrap_or_else(|| "human".to_owned()),
+                ),
+            }
+        } else {
+            (
+                format!("Issue {}", req.issue_id),
+                req.prompt.clone().unwrap_or_default(),
+                req.owner.clone().unwrap_or_else(|| "human".to_owned()),
+            )
+        };
+
+        // 1. Create first-class Intent (independent of Git branch names, RFC-0004 §7 Slot 3).
+        let intent_id = deterministic_uuid(
+            "mabox-git-intent",
+            &format!("{}:{}:{now_ms}", mirror.repo_id, req.issue_id),
+        );
+        let verify_cmd = resolved.verify.clone().unwrap_or_else(|| "true".to_owned());
+        let intent = Intent {
+            intent_id: intent_id.clone(),
+            repo_id: mirror.repo_id.clone(),
+            external_ref: req.issue_id.clone(),
+            title,
+            description: description.clone(),
+            verifiers: if req.verify {
+                vec![verify_cmd.clone()]
+            } else {
+                Vec::new()
+            },
+            repro_checkpoint_id: None,
+            owner: owner.clone(),
+            budget_max_attempts: u32::try_from(req.harnesses.len()).unwrap_or(u32::MAX),
+            created_at_ms: now_ms,
+        };
+        self.store
+            .upsert_intent(&intent)
+            .map_err(CompanionError::Store)?;
+
+        // 2. Create parent Human Grant (`Principal ∩ Ceiling ∩ Capabilities ∩ TTL`, RFC-0004 §7 Slot 2).
+        let mut parent_caps = BTreeMap::new();
+        parent_caps.insert("sandbox.exec".to_owned(), CapabilityLevel::StageWrite);
+        parent_caps.insert("repo.patch".to_owned(), CapabilityLevel::StageWrite);
+        parent_caps.insert("repo.main".to_owned(), CapabilityLevel::Read);
+        let parent_grant = Grant {
+            grant_id: deterministic_uuid("mabox-git-grant", &format!("{intent_id}:parent")),
+            principal: Principal::Human {
+                subject: owner.clone(),
+                tenant: "default".to_owned(),
+            },
+            ceiling: CapabilityLevel::StageWrite,
+            capabilities: parent_caps,
+            issued_at_ms: now_ms,
+            ttl_ms: DEFAULT_GRANT_TTL_MS,
+        };
+        self.store
+            .upsert_grant(&parent_grant)
+            .map_err(CompanionError::Store)?;
+
+        // 3. Fan out N parallel attempts sharing the exact same `base_template_id`
+        //    with orthogonal `HarnessCatalog` refs (zero `N x M` image builds).
+        let mut join_set: JoinSet<Result<(usize, Attempt, TrajectoryAttemptNode), CompanionError>> =
+            JoinSet::new();
+
+        for (idx, harness_ref) in req.harnesses.iter().enumerate() {
+            let mut child_caps = BTreeMap::new();
+            child_caps.insert("sandbox.exec".to_owned(), CapabilityLevel::StageWrite);
+            child_caps.insert("repo.patch".to_owned(), CapabilityLevel::StageWrite);
+            let child_grant_id = deterministic_uuid(
+                "mabox-git-grant",
+                &format!("{intent_id}:{idx}:{harness_ref}"),
+            );
+            let child_grant = parent_grant
+                .attenuate(
+                    child_grant_id.clone(),
+                    Principal::Agent {
+                        harness: harness_ref.clone(),
+                        model: "default".to_owned(),
+                        version: "latest".to_owned(),
+                        owner_subject: owner.clone(),
+                    },
+                    CapabilityLevel::StageWrite,
+                    child_caps,
+                    DEFAULT_GRANT_TTL_MS / 2,
+                    now_ms,
+                )
+                .map_err(CompanionError::Domain)?;
+            self.store
+                .upsert_grant(&child_grant)
+                .map_err(CompanionError::Store)?;
+
+            let mabox = Arc::clone(&self.mabox);
+            let cas = Arc::clone(&self.cas);
+            let intent_id_cl = intent_id.clone();
+            let repo_id_cl = mirror.repo_id.clone();
+            let base_tmpl = base_template_id.clone();
+            let base_sha = base_commit_sha.clone();
+            let harness = harness_ref.clone();
+            let policy = runtime_policy.clone();
+            let verify_flag = req.verify;
+            let verify_command = verify_cmd.clone();
+            let issue_ref = req.issue_id.clone();
+            let prompt_text = description.clone();
+
+            join_set.spawn(async move {
+                let attempt_id = deterministic_uuid(
+                    "mabox-git-attempt",
+                    &format!("{intent_id_cl}:{idx}:{harness}"),
+                );
+                let sandbox_id = format!(
+                    "sb-{}-{}-{}",
+                    sanitize_dns(&issue_ref),
+                    sanitize_dns(&harness),
+                    &attempt_id[..8]
+                );
+                let mut labels = BTreeMap::new();
+                labels.insert("mabox.git/repo".to_owned(), repo_id_cl.clone());
+                labels.insert("mabox.git/intent".to_owned(), intent_id_cl.clone());
+                labels.insert("mabox.git/attempt".to_owned(), attempt_id.clone());
+                labels.insert("mabox.git/harness".to_owned(), harness.clone());
+
+                let _sb = mabox
+                    .create_sandbox(CreateSandboxRequest {
+                        sandbox_id: sandbox_id.clone(),
+                        template_id: base_tmpl.clone(),
+                        harness: Some(harness.clone()),
+                        policy,
+                        labels,
+                    })
+                    .await
+                    .map_err(CompanionError::MaboxApi)?;
+
+                // Step 1: invoke harness solver command inside sandbox.
+                let solve_cmd =
+                    format!("mabox-harness-run --harness {harness} --issue {issue_ref}");
+                let solve_exec = mabox
+                    .exec_command(ExecCommandRequest {
+                        sandbox_id: sandbox_id.clone(),
+                        command: vec!["sh".to_owned(), "-lc".to_owned(), solve_cmd.clone()],
+                        cwd: Some("/workspace".to_owned()),
+                        timeout_ms: Some(120_000),
+                    })
+                    .await
+                    .map_err(CompanionError::MaboxApi)?;
+
+                // Step 2: run objective verifier if `--verify` is enabled.
+                let (final_exec, verifier_passed) = if verify_flag && solve_exec.exit_code == 0 {
+                    let v = mabox
+                        .exec_command(ExecCommandRequest {
+                            sandbox_id: sandbox_id.clone(),
+                            command: vec![
+                                "sh".to_owned(),
+                                "-lc".to_owned(),
+                                verify_command.clone(),
+                            ],
+                            cwd: Some("/workspace".to_owned()),
+                            timeout_ms: Some(120_000),
+                        })
+                        .await
+                        .map_err(CompanionError::MaboxApi)?;
+                    let ok = v.exit_code == 0;
+                    (v, ok)
+                } else {
+                    let ok = solve_exec.exit_code == 0;
+                    (solve_exec.clone(), ok)
+                };
+
+                let checkpoint_id = if verifier_passed {
+                    let cp = mabox
+                        .checkpoint_sandbox(&sandbox_id, &format!("attempt-{harness}-verified"))
+                        .await
+                        .map_err(CompanionError::MaboxApi)?;
+                    Some(cp.checkpoint_id)
+                } else {
+                    None
+                };
+
+                let head_commit_sha = crate::domain::sha256_hex(
+                    format!("{base_sha}:{attempt_id}:{harness}").as_bytes(),
+                );
+                let patch_bytes = format!(
+                    "diff --git a/solution.txt b/solution.txt\n# harness={harness} exit={}\n",
+                    final_exec.exit_code
+                )
+                .into_bytes();
+                let patch_cas_ref = cas
+                    .put_blob("patches", &patch_bytes)
+                    .map_err(CompanionError::Trajectory)?;
+
+                let effect = StagedEffect::GitPatch {
+                    repo_id: repo_id_cl,
+                    base_commit_sha: base_sha.clone(),
+                    head_commit_sha: head_commit_sha.clone(),
+                    patch_cas_ref: Some(patch_cas_ref),
+                    files_changed: vec!["solution.txt".to_owned()],
+                };
+
+                let attempt = Attempt {
+                    attempt_id: attempt_id.clone(),
+                    intent_id: intent_id_cl,
+                    parent_attempt_id: None,
+                    grant_id: child_grant_id,
+                    harness_ref: harness.clone(),
+                    base_template_id: base_tmpl,
+                    sandbox_id,
+                    head_commit_sha: head_commit_sha.clone(),
+                    checkpoint_id,
+                    preview_url: None,
+                    verifier_exit_code: Some(final_exec.exit_code),
+                    attestation: final_exec.attestation.clone(),
+                    staged_effects: vec![effect],
+                    projected_git_ref: Some(format!(
+                        "refs/live/{}-{}",
+                        sanitize_dns(&issue_ref),
+                        sanitize_dns(&harness)
+                    )),
+                    status: if verifier_passed {
+                        AttemptStatus::Verified
+                    } else {
+                        AttemptStatus::Failed
+                    },
+                    created_at_ms: now_ms,
+                };
+
+                let mut tool_io = vec![ToolIoEvent {
+                    seq: 1,
+                    tool: format!("harness.{harness}"),
+                    input_summary: solve_cmd,
+                    output_summary: format!("{}\n{}", solve_exec.stdout, solve_exec.stderr),
+                    exit_code: Some(solve_exec.exit_code),
+                }];
+                if verify_flag {
+                    tool_io.push(ToolIoEvent {
+                        seq: 2,
+                        tool: "mabox.verify".to_owned(),
+                        input_summary: verify_command,
+                        output_summary: format!("{}\n{}", final_exec.stdout, final_exec.stderr),
+                        exit_code: Some(final_exec.exit_code),
+                    });
+                }
+
+                let trace_node = TrajectoryAttemptNode {
+                    attempt_id,
+                    parent_step_sha: Some(base_sha),
+                    harness_ref: harness,
+                    turns: vec![TrajectoryTurn {
+                        seq: 1,
+                        role: "user".to_owned(),
+                        content: prompt_text,
+                        timestamp_ms: now_ms,
+                    }],
+                    tool_io,
+                    step_commits: vec![head_commit_sha],
+                    verifier_exit_code: Some(final_exec.exit_code),
+                    verifier_passed,
+                    selected: false,
+                };
+
+                Ok((idx, attempt, trace_node))
+            });
+        }
+
+        let mut results = Vec::with_capacity(req.harnesses.len());
+        while let Some(joined) = join_set.join_next().await {
+            let item = joined
+                .map_err(|e| CompanionError::BadRequest(format!("attempt task panicked: {e}")))??;
+            results.push(item);
+        }
+        results.sort_by_key(|(idx, _, _)| *idx);
+
+        // Select winning passing attempt deterministically (first passing attempt in input order).
+        let winning_pos = results
+            .iter()
+            .position(|(_, a, _)| a.status == AttemptStatus::Verified);
+
+        let mut attempts = Vec::with_capacity(results.len());
+        let mut trace_nodes = Vec::with_capacity(results.len());
+        for (pos, (_, mut attempt, mut node)) in results.into_iter().enumerate() {
+            if winning_pos == Some(pos) {
+                attempt.status = AttemptStatus::Selected;
+                node.selected = true;
+            }
+            self.store
+                .upsert_attempt(&attempt)
+                .map_err(CompanionError::Store)?;
+            attempts.push(attempt);
+            trace_nodes.push(node);
+        }
+
+        let chosen = winning_pos
+            .map(|p| &attempts[p])
+            .or_else(|| attempts.first())
+            .ok_or_else(|| CompanionError::BadRequest("no attempts executed".to_owned()))?;
+        let selected_attempt_id = winning_pos.map(|p| attempts[p].attempt_id.clone());
+
+        // Provision same-tier Scale-to-Zero live preview (`min_replicas = 0`) for the winning attempt.
+        let change_id = deterministic_uuid(
+            "mabox-git-change",
+            &format!("{}:intent:{intent_id}", mirror.repo_id),
+        );
+        let service_id = format!("mr-{}", &change_id[..8]);
+        let revision_id = format!("rev-{}", &chosen.head_commit_sha[..10]);
+        let domain = format!("{service_id}.{}", self.edge_base_domain);
+        let preview_service = self
+            .mabox
+            .upsert_service(UpsertServiceRequest {
+                service_id: service_id.clone(),
+                revision_id: revision_id.clone(),
+                template_id: base_template_id.clone(),
+                checkpoint_id: chosen.checkpoint_id.clone(),
+                domain,
+                port: resolved.config.deploy.port.unwrap_or(DEFAULT_PREVIEW_PORT),
+                min_isolation: resolved.config.security.min_isolation,
+                min_replicas: 0,
+                max_replicas: 4,
+                scale_to_zero_mode: "pause".to_owned(),
+                policy: runtime_policy,
+            })
+            .await
+            .map_err(CompanionError::MaboxApi)?;
+
+        let mut change = ChangeRecord {
+            change_id: change_id.clone(),
+            repo_id: mirror.repo_id.clone(),
+            parent_change_id: None,
+            intent_id: Some(intent_id.clone()),
+            pr_number: req.pr_number,
+            head_commit_sha: chosen.head_commit_sha.clone(),
+            base_commit_sha: base_commit_sha.clone(),
+            conflict_state: ConflictState::Clean,
+            status: ChangeStatus::Verifying,
+            staged_effects: chosen.staged_effects.clone(),
+            updated_at_ms: now_ms,
+        };
+        if winning_pos.is_some() {
+            change
+                .transition(ChangeStatus::Ready, now_ms)
+                .map_err(CompanionError::Domain)?;
+        } else {
+            change
+                .transition(ChangeStatus::Draft, now_ms)
+                .map_err(CompanionError::Domain)?;
+        }
+        self.store
+            .upsert_change(&change)
+            .map_err(CompanionError::Store)?;
+
+        let binding = ChangeBinding {
+            change_id: change_id.clone(),
+            commit_sha: chosen.head_commit_sha.clone(),
+            base_template_id: base_template_id.clone(),
+            sandbox_id: Some(chosen.sandbox_id.clone()),
+            harness_ref: Some(chosen.harness_ref.clone()),
+            verified_checkpoint_id: chosen.checkpoint_id.clone(),
+            preview_service_id: Some(preview_service.service_id.clone()),
+            preview_revision_id: Some(preview_service.revision_id.clone()),
+            preview_url: Some(preview_service.url.clone()),
+            attestation_sig: chosen.attestation.as_ref().map(|a| a.signature_hex.clone()),
+            attestation: chosen.attestation.clone(),
+            updated_at_ms: now_ms,
+        };
+        self.store
+            .upsert_change_binding(&binding)
+            .map_err(CompanionError::Store)?;
+
+        // Persist full multi-attempt exploration tree (including rejected siblings!)
+        // to CAS (`traces/` prefix, zstd-NDJSON) with `training_opt_in = false`.
+        let trace_id = deterministic_uuid("mabox-git-trace", &format!("{change_id}:{now_ms}"));
+        let trajectory = ExecutableTrajectory::new(
+            trace_id.clone(),
+            change_id.clone(),
+            Some(intent_id),
+            TrajectoryEnv {
+                repo_commit: chosen.head_commit_sha.clone(),
+                base_template_cas: base_template_id.clone(),
+                harness_id_version: chosen.harness_ref.clone(),
+                isolation_class: resolved.config.security.min_isolation.as_str().to_owned(),
+            },
+            trace_nodes,
+            chosen.attestation.clone(),
+            now_ms,
+        );
+        let blob = trajectory
+            .encode_ndjson_zstd(&[])
+            .map_err(CompanionError::Trajectory)?;
+        let blob_cas_ref = self
+            .cas
+            .put_blob("traces", &blob)
+            .map_err(CompanionError::Trajectory)?;
+
+        let summary_json = serde_json::to_string(
+            &attempts
+                .iter()
+                .map(|a| {
+                    serde_json::json!({
+                        "attempt_id": a.attempt_id,
+                        "harness": a.harness_ref,
+                        "status": a.status.as_str(),
+                        "exit_code": a.verifier_exit_code,
+                    })
+                })
+                .collect::<Vec<_>>(),
+        )
+        .unwrap_or_else(|_| "[]".to_owned());
+
+        let traj_rec = TrajectoryRecord {
+            trace_id: trace_id.clone(),
+            change_id: change_id.clone(),
+            base_template_cas: base_template_id.clone(),
+            harness_ref: chosen.harness_ref.clone(),
+            blob_cas_ref: blob_cas_ref.clone(),
+            attempts_summary_json: summary_json,
+            human_diff_cas_ref: None,
+            training_opt_in: false,
+            created_at_ms: now_ms,
+        };
+        self.store
+            .upsert_trajectory(&traj_rec)
+            .map_err(CompanionError::Store)?;
+
+        let git_note = build_git_note(&change_id, &binding, &traj_rec);
+        let _ = git_note
+            .to_compact_json()
+            .map_err(CompanionError::Trajectory)?;
+
+        // Write back signed PR evidence comment if linked to a PR and mirror is bidirectional.
+        if let Some(pr_num) = req.pr_number
+            && mirror.sync_mode == MirrorSyncMode::Bidirectional
+        {
+            let card = PrEvidenceCard {
+                schema_version: 1,
+                change_id: change_id.clone(),
+                repo_id: mirror.repo_id.clone(),
+                pr_number: pr_num,
+                commit_sha: chosen.head_commit_sha.clone(),
+                base_template_id: base_template_id.clone(),
+                verified: winning_pos.is_some(),
+                verifier_exit_code: chosen.verifier_exit_code.unwrap_or(1),
+                preview_url: Some(preview_service.url),
+                preview_isolation_tier: Some(preview_service.isolation_class.as_str().to_owned()),
+                checkpoint_id: chosen.checkpoint_id.clone(),
+                trace_cas_ref: Some(blob_cas_ref),
+                training_opt_in: false,
+                observed_egress_hosts: chosen
+                    .attestation
+                    .as_ref()
+                    .map_or_default(|a| a.egress_hosts.clone()),
+                attestation: chosen.attestation.clone(),
+            };
+            let body = render_pr_evidence_comment(&card);
+            let _ = self
+                .github
+                .post_pr_comment(&mirror.owner, &mirror.repo, pr_num, &body)
+                .await
+                .map_err(CompanionError::GitHub)?;
+        }
+
+        Ok(RunIssueResponse {
+            intent,
+            base_template_id,
+            attempts,
+            selected_attempt_id,
+            change,
+            binding,
+            trajectory: traj_rec,
+            git_note,
+        })
+    }
+
+    /// Promotes a verified change to production or canary via
+    /// `POST /v1/sandboxes/{id}/promote` (#124), using deterministic Tier-1 / Tier-2
+    /// authoritative framework manifest translation (RFC-0003 §7.2).
+    ///
+    /// # Errors
+    ///
+    /// Fails closed if the change is missing, conflicted, lacks a sandbox,
+    /// has an invalid canary percentage, or requests `isolate` without a valid
+    /// Tier-1 / Tier-2 authoritative manifest.
+    pub async fn deploy_change(
+        &self,
+        change_ref: &str,
+        req: DeployChangeRequest,
+    ) -> Result<DeployChangeResponse, CompanionError> {
+        let change = self.resolve_change(change_ref)?;
+        if change.conflict_state == ConflictState::Conflicted {
+            return Err(CompanionError::Domain(DomainError::ConflictedChange(
+                change.change_id,
+            )));
+        }
+        let binding = self
+            .store
+            .get_latest_binding(&change.change_id)
+            .map_err(CompanionError::Store)?
+            .ok_or_else(|| {
+                CompanionError::NotFound(format!(
+                    "no execution binding for change {}",
+                    change.change_id
+                ))
+            })?;
+        let sandbox_id = binding.sandbox_id.clone().ok_or_else(|| {
+            CompanionError::BadRequest(format!(
+                "change {} has no live sandbox bound for promotion",
+                change.change_id
+            ))
+        })?;
+
+        let canary_weight_pct = match req.canary_pct {
+            Some(pct) if (1..=100).contains(&pct) => pct,
+            Some(bad) => {
+                return Err(CompanionError::BadRequest(format!(
+                    "--canary percentage must be in 1..=100, got {bad}"
+                )));
+            }
+            None => 100,
+        };
+
+        let mirror = self
+            .store
+            .get_mirror(&change.repo_id)
+            .map_err(CompanionError::Store)?
+            .ok_or_else(|| CompanionError::NotFound(format!("mirror {}", change.repo_id)))?;
+        let resolved_cfg = self
+            .resolve_mirror_config(&mirror, &change.head_commit_sha)
+            .await
+            .ok();
+        let min_isolation = resolved_cfg
+            .as_ref()
+            .map_or(crate::config::IsolationFloor::MicroVm, |c| {
+                c.config.security.min_isolation
+            });
+
+        let effective_mode = match req.mode {
+            DeployMode::Auto => resolved_cfg
+                .as_ref()
+                .map_or(DeployMode::Auto, |c| c.config.deploy.mode),
+            explicit => explicit,
+        };
+
+        let (promote_mode, distill_res) = match effective_mode {
+            DeployMode::Isolate => {
+                let input = req.distill_input.unwrap_or_default();
+                let res =
+                    translate_authoritative_manifest(&input).map_err(CompanionError::Distill)?;
+                (PromoteMode::Isolate, Some(res))
+            }
+            DeployMode::Service => (PromoteMode::Service, None),
+            DeployMode::Auto => match req.distill_input {
+                Some(input) => match translate_authoritative_manifest(&input) {
+                    Ok(res) => (PromoteMode::Isolate, Some(res)),
+                    Err(_) => (PromoteMode::Service, None),
+                },
+                None => (PromoteMode::Service, None),
+            },
+        };
+
+        let service_id = if req.prod {
+            sanitize_dns(&mirror.repo)
+        } else {
+            format!("preview-{}", &change.change_id[..8])
+        };
+        let domain = req
+            .domain
+            .or_else(|| resolved_cfg.and_then(|c| c.config.deploy.domain))
+            .or_else(|| Some(format!("{service_id}.{}", self.edge_base_domain)));
+
+        let promotion = self
+            .mabox
+            .promote_sandbox(
+                &sandbox_id,
+                PromoteSandboxRequest {
+                    mode: promote_mode,
+                    service_id,
+                    domain,
+                    min_isolation,
+                    canary_weight_pct,
+                    manifest: distill_res.as_ref().map(|d| d.manifest.clone()),
+                    static_assets_only: distill_res.as_ref().is_some_and(|d| d.static_assets_only),
+                },
+            )
+            .await
+            .map_err(CompanionError::MaboxApi)?;
+
+        Ok(DeployChangeResponse {
+            change_id: change.change_id,
+            promotion,
+            distill: distill_res,
+        })
+    }
+
+    /// Resolves the live sandbox and ACP WebSocket URL for `mabox git attach <mr>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompanionError::NotFound`] if the change or bound sandbox does not exist.
+    pub fn resolve_attach_target(&self, change_ref: &str) -> Result<AttachTarget, CompanionError> {
+        let change = self.resolve_change(change_ref)?;
+        let binding = self
+            .store
+            .get_latest_binding(&change.change_id)
+            .map_err(CompanionError::Store)?
+            .ok_or_else(|| {
+                CompanionError::NotFound(format!(
+                    "no binding found for change {}",
+                    change.change_id
+                ))
+            })?;
+        let sandbox_id = binding.sandbox_id.ok_or_else(|| {
+            CompanionError::NotFound(format!(
+                "no live sandbox bound to change {}",
+                change.change_id
+            ))
+        })?;
+        let stdio_ws_url = self.mabox.agent_stdio_ws_url(&sandbox_id);
+        Ok(AttachTarget {
+            change_id: change.change_id,
+            pr_number: change.pr_number,
+            sandbox_id,
+            harness: binding.harness_ref,
+            checkpoint_id: binding.verified_checkpoint_id,
+            mabox_endpoint: self.mabox.endpoint().to_owned(),
+            stdio_ws_url,
+            guest_cwd: "/workspace".to_owned(),
+        })
+    }
+
+    /// Inspects a change along with its latest binding, trajectory, and compact `refs/notes/mabox`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompanionError::NotFound`] if the change does not exist.
+    pub fn get_change_detail(&self, change_ref: &str) -> Result<ChangeDetail, CompanionError> {
+        let change = self.resolve_change(change_ref)?;
+        let binding = self
+            .store
+            .get_latest_binding(&change.change_id)
+            .map_err(CompanionError::Store)?;
+        let trajectory = self
+            .store
+            .get_latest_trajectory_for_change(&change.change_id)
+            .map_err(CompanionError::Store)?;
+        let git_note = match (&binding, &trajectory) {
+            (Some(b), Some(t)) => Some(build_git_note(&change.change_id, b, t)),
+            _ => None,
+        };
+        Ok(ChangeDetail {
+            change,
+            binding,
+            trajectory,
+            git_note,
+        })
+    }
+
+    /// Inspects a persisted trajectory by `trace_id` (decoding its redacted zstd-NDJSON blob).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompanionError::NotFound`] or [`CompanionError::Trajectory`].
+    pub fn get_trajectory_detail(
+        &self,
+        trace_id: &str,
+    ) -> Result<TrajectoryDetail, CompanionError> {
+        let record = self
+            .store
+            .get_trajectory(trace_id)
+            .map_err(CompanionError::Store)?
+            .ok_or_else(|| {
+                CompanionError::NotFound(format!("trajectory {trace_id:?} not found"))
+            })?;
+        let blob = self
+            .cas
+            .get_blob(&record.blob_cas_ref)
+            .map_err(CompanionError::Trajectory)?;
+        let trajectory =
+            ExecutableTrajectory::decode_ndjson_zstd(&blob).map_err(CompanionError::Trajectory)?;
+        let binding = self
+            .store
+            .get_latest_binding(&record.change_id)
+            .map_err(CompanionError::Store)?
+            .unwrap_or(ChangeBinding {
+                change_id: record.change_id.clone(),
+                commit_sha: trajectory.env.repo_commit.clone(),
+                base_template_id: record.base_template_cas.clone(),
+                sandbox_id: None,
+                harness_ref: Some(record.harness_ref.clone()),
+                verified_checkpoint_id: None,
+                preview_service_id: None,
+                preview_revision_id: None,
+                preview_url: None,
+                attestation_sig: None,
+                attestation: None,
+                updated_at_ms: record.created_at_ms,
+            });
+        let git_note = build_git_note(&record.change_id, &binding, &record);
+        Ok(TrajectoryDetail {
+            record,
+            trajectory,
+            git_note,
+        })
+    }
+
+    /// Appends human review comments / `mabox acp` takeover diff to the change's
+    /// sidecar trajectory (redacting secrets and preserving `training_opt_in = false`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompanionError`] if the change or trajectory is missing.
+    pub fn record_human_feedback(
+        &self,
+        change_ref: &str,
+        feedback: HumanFeedback,
+    ) -> Result<TrajectoryRecord, CompanionError> {
+        let change = self.resolve_change(change_ref)?;
+        let mut rec = self
+            .store
+            .get_latest_trajectory_for_change(&change.change_id)
+            .map_err(CompanionError::Store)?
+            .ok_or_else(|| {
+                CompanionError::NotFound(format!(
+                    "no trajectory recorded for change {}",
+                    change.change_id
+                ))
+            })?;
+        let raw_blob = self
+            .cas
+            .get_blob(&rec.blob_cas_ref)
+            .map_err(CompanionError::Trajectory)?;
+        let mut traj = ExecutableTrajectory::decode_ndjson_zstd(&raw_blob)
+            .map_err(CompanionError::Trajectory)?;
+
+        for comment in feedback.review_comments {
+            traj.human_feedback
+                .review_comments
+                .push(redact_secrets(&comment, &[]));
+        }
+        if let Some(diff) = feedback.takeover_acp_diff {
+            let clean_diff = redact_secrets(&diff, &[]);
+            let compressed_diff = zstd::encode_all(clean_diff.as_bytes(), 3).map_err(|e| {
+                CompanionError::Trajectory(TrajectoryError::Compression(e.to_string()))
+            })?;
+            let diff_cas = self
+                .cas
+                .put_blob("diffs", &compressed_diff)
+                .map_err(CompanionError::Trajectory)?;
+            rec.human_diff_cas_ref = Some(diff_cas);
+            traj.human_feedback.takeover_acp_diff = Some(clean_diff);
+        }
+        if let Some(merged) = feedback.final_merged_commit {
+            traj.human_feedback.final_merged_commit = Some(merged);
+        }
+
+        let updated_blob = traj
+            .encode_ndjson_zstd(&[])
+            .map_err(CompanionError::Trajectory)?;
+        rec.blob_cas_ref = self
+            .cas
+            .put_blob("traces", &updated_blob)
+            .map_err(CompanionError::Trajectory)?;
+        self.store
+            .upsert_trajectory(&rec)
+            .map_err(CompanionError::Store)?;
+        Ok(rec)
+    }
+
+    fn resolve_change(&self, change_ref: &str) -> Result<ChangeRecord, CompanionError> {
+        let trimmed = change_ref.trim();
+        if let Some(direct) = self
+            .store
+            .get_change(trimmed)
+            .map_err(CompanionError::Store)?
+        {
+            return Ok(direct);
+        }
+        if let Some(pr_num) = parse_numeric_ref(trimmed)
+            && let Some(by_pr) = self
+                .store
+                .find_change_by_pr(None, pr_num)
+                .map_err(CompanionError::Store)?
+        {
+            return Ok(by_pr);
+        }
+        Err(CompanionError::NotFound(format!(
+            "change {change_ref:?} not found"
+        )))
+    }
+}
+
+fn build_git_note(
+    change_id: &str,
+    binding: &ChangeBinding,
+    traj: &TrajectoryRecord,
+) -> MaboxGitNotePayload {
+    MaboxGitNotePayload {
+        version: 1,
+        change_id: change_id.to_owned(),
+        template_ref: binding.base_template_id.clone(),
+        checkpoint_ref: binding.verified_checkpoint_id.clone(),
+        preview_url: binding.preview_url.clone(),
+        attestation_sig: binding.attestation_sig.clone(),
+        trace_cas_ref: traj.blob_cas_ref.clone(),
+        training_opt_in: traj.training_opt_in,
+        agent_trace: Some(AgentTracePointer {
+            version: "1.0".to_owned(),
+            trace_uri: traj.blob_cas_ref.clone(),
+            tool: traj.harness_ref.clone(),
+        }),
+        entire: Some(EntireSessionPointer {
+            session_id: traj.trace_id.clone(),
+            trace_uri: traj.blob_cas_ref.clone(),
+        }),
+    }
+}
+
+fn parse_numeric_ref(raw: &str) -> Option<u64> {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches("issue/")
+        .trim_start_matches("mr/")
+        .trim_start_matches("pr/")
+        .trim_start_matches('#');
+    trimmed.parse::<u64>().ok()
+}
+
+fn sanitize_dns(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() {
+            out.push(char::from(b.to_ascii_lowercase()));
+        } else {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    let shortened = &trimmed[..trimmed.len().min(24)];
+    if shortened.is_empty() {
+        "app".to_owned()
+    } else {
+        shortened.to_owned()
+    }
+}
+
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}

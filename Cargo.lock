@@ -2262,6 +2262,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "mabox-git"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "reqwest 0.13.5",
+ "ring",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "toml",
+ "zstd",
+]
+
+[[package]]
 name = "mabox-guest-agent"
 version = "0.1.0"
 dependencies = [

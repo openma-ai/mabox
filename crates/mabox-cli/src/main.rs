@@ -8,6 +8,7 @@
 mod acp_proxy;
 mod apple_routing;
 mod dev_server;
+mod git_cli;
 mod http_client;
 mod local_attach;
 mod worktree;
@@ -332,6 +333,7 @@ async fn dispatch_cli(raw_args: &[String]) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         "worktree" | "wt" => worktree::cmd_worktree(&mut globals, args).await,
+        "git" => git_cli::cmd_git(&mut globals, args).await,
         "inspect" => {
             cmd_inspect(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
@@ -5502,6 +5504,7 @@ SANDBOX LIFECYCLE (IDENTICAL ON LOCAL & CLOUD)
   service | svc     Manage Serverless Services (`service deploy|ls|get|traffic|replicas|rm`)
   promote           Promote a sandbox to a Serverless Service (`promote <SANDBOX> --service <NAME> [--mode isolate|service] [--canary <PCT>]`)
   worktree | wt     Isolated Agent Worktrees (`wt init|fork|ls|exec|shell|preview|step|diff|merge|publish|rm|mcp|ui`)
+  git               AI-First Executable Forge & GitHub Shadow Companion (`git mirror|run|attach|deploy|status`)
   inspect           Print full JSON record for one sandbox
   cp                Copy files between host and <sandbox>:/path
   shell             Attach interactive PTY shell (apple-vz, firecracker, linux-ns, wsl, container)

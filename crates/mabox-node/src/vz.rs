@@ -14,7 +14,7 @@
 //!   `restoreMachineStateFrom`, paired with O(1) APFS `CoW` disk clones for
 //!   instant forks.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::env;
 use std::fmt;
 use std::fs::{self, OpenOptions};
@@ -22,7 +22,7 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -3667,7 +3667,7 @@ impl RuntimeControl for AppleVzRuntime {
                 self.config.macos_slot_coordinator.release_slot(id);
             }
             stop_managed_vm(&mut evicted_vm);
-            let _ = fs::remove_dir_all(&sandbox_dir);
+            remove_dir_async(&self.config.work_dir, &sandbox_dir);
             self.evicted.insert(
                 id.clone(),
                 EvictedVzSandbox {
@@ -4282,7 +4282,51 @@ fn shell_single_quote(raw: &str) -> String {
     out
 }
 
+struct VzTrashPool {
+    queue: Mutex<VecDeque<PathBuf>>,
+    ready: Condvar,
+}
+
+fn vz_trash_pool() -> &'static Arc<VzTrashPool> {
+    static POOL: OnceLock<Arc<VzTrashPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let pool = Arc::new(VzTrashPool {
+            queue: Mutex::new(VecDeque::new()),
+            ready: Condvar::new(),
+        });
+        // Bounded 2-worker background cleaner prevents thread storms on burst
+        // sandbox teardowns while keeping `destroy()`/`pause()` O(1) rename.
+        for idx in 0..2_usize {
+            let worker_pool = Arc::clone(&pool);
+            let _ = thread::Builder::new()
+                .name(format!("mabox-vz-trash-{idx}"))
+                .spawn(move || {
+                    loop {
+                        let next = {
+                            let mut q = worker_pool
+                                .queue
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            while q.is_empty() {
+                                q = worker_pool
+                                    .ready
+                                    .wait(q)
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            }
+                            q.pop_front()
+                        };
+                        if let Some(dir) = next {
+                            let _ = fs::remove_dir_all(&dir);
+                        }
+                    }
+                });
+        }
+        pool
+    })
+}
+
 fn remove_dir_async(work_dir: &Path, target: &Path) {
+    static TRASH_SEQ: AtomicU64 = AtomicU64::new(1);
     if !target.exists() {
         return;
     }
@@ -4295,13 +4339,17 @@ fn remove_dir_async(work_dir: &Path, target: &Path) {
         let stamp = std::time::SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let trashed = trash_root.join(format!("{name}-{}-{stamp}", std::process::id()));
+        let seq = TRASH_SEQ.fetch_add(1, Ordering::Relaxed);
+        let trashed = trash_root.join(format!("{name}-{}-{stamp}-{seq}", std::process::id()));
         if fs::rename(target, &trashed).is_ok() {
-            let _ = thread::Builder::new()
-                .name("mabox-vz-trash".to_owned())
-                .spawn(move || {
-                    let _ = fs::remove_dir_all(&trashed);
-                });
+            let pool = vz_trash_pool();
+            let mut q = pool
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            q.push_back(trashed);
+            drop(q);
+            pool.ready.notify_one();
             return;
         }
     }

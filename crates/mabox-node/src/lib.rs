@@ -191,10 +191,11 @@ pub use mabox_uffd::{
     UffdServerConfig as LazyUffdServerConfig, UffdStatsSnapshot as LazyUffdStatsSnapshot,
 };
 pub use runtime::{
-    CloudRuntimePolicy, ConcurrentExecHandle, FirecrackerHostReport, GVisorCapabilities,
-    HostRuntimeReport, LazyMemoryReport, ManagedRuntime, ManagedRuntimeError, RuntimeBackendKind,
-    RuntimeSelection, detect_local_host_memory_info, detect_local_host_memory_mib,
-    parse_macos_vm_stat, probe_gvisor_capabilities, probe_host_runtime_report,
+    CloudRuntimePolicy, ConcurrentExecHandle, EgressHostsReader, FirecrackerHostReport,
+    GVisorCapabilities, HostRuntimeReport, LazyMemoryReport, ManagedRuntime, ManagedRuntimeError,
+    RuntimeBackendKind, RuntimeSelection, detect_local_host_memory_info,
+    detect_local_host_memory_mib, parse_macos_vm_stat, probe_gvisor_capabilities,
+    probe_host_runtime_report,
 };
 pub use vz::{
     APPLE_MAX_CONCURRENT_MACOS_VMS, AppleVzCapabilities, AppleVzRuntime, AppleVzRuntimeConfig,
@@ -3827,6 +3828,19 @@ impl FirecrackerRuntime {
             .get(id)
             .and_then(|record| record.egress_proxy.as_ref())
             .map_or_else(Vec::new, ProxyServerHandle::observed_egress_hosts)
+    }
+
+    /// Returns a lock-free handle for reading host-observed egress hostnames
+    /// without holding the runtime shard lock.
+    #[must_use]
+    pub fn observed_egress_hosts_handle(
+        &self,
+        id: &SandboxId,
+    ) -> Option<mabox_proxy::ObservedEgressHostsHandle> {
+        self.sandboxes
+            .get(id)
+            .and_then(|record| record.egress_proxy.as_ref())
+            .map(ProxyServerHandle::observed_egress_hosts_handle)
     }
 
     /// Returns the ephemeral PEM-encoded Root CA certificate for the sandbox's

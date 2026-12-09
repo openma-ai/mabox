@@ -1052,11 +1052,18 @@ pub struct VzExecHandle {
     proxy_env: BTreeMap<String, String>,
     template_env: BTreeMap<String, String>,
     template_workdir: Option<String>,
-    #[allow(dead_code)]
-    _macos_lease: Option<MacosExecLease>,
+    macos_lease: Option<MacosExecLease>,
 }
 
 impl VzExecHandle {
+    /// Returns `true` when this exec handle can be safely cached in the worker's
+    /// lock-free fast-handle table (Linux guests have no physical macOS slot lease
+    /// that must be released between commands).
+    #[must_use]
+    pub const fn is_cacheable(&self) -> bool {
+        self.macos_lease.is_none()
+    }
+
     /// Executes one command directly over Virtio-VSOCK port 1024 using the
     /// sandbox's persistent keep-alive connection pool.
     ///
@@ -1522,7 +1529,7 @@ impl AppleVzRuntime {
             proxy_env: sandbox.proxy_env.clone(),
             template_env: sandbox.policy.template_env.clone(),
             template_workdir: sandbox.policy.template_workdir.clone(),
-            _macos_lease: macos_lease,
+            macos_lease,
         })
     }
 
@@ -2251,6 +2258,19 @@ impl AppleVzRuntime {
             .get(id)
             .and_then(|record| record.proxy_handle.as_ref())
             .map_or_else(Vec::new, ProxyServerHandle::observed_egress_hosts)
+    }
+
+    /// Returns a lock-free handle for reading host-observed egress hostnames
+    /// without holding the runtime shard lock.
+    #[must_use]
+    pub fn observed_egress_hosts_handle(
+        &self,
+        id: &SandboxId,
+    ) -> Option<mabox_proxy::ObservedEgressHostsHandle> {
+        self.sandboxes
+            .get(id)
+            .and_then(|record| record.proxy_handle.as_ref())
+            .map(ProxyServerHandle::observed_egress_hosts_handle)
     }
 
     /// Hot-reloads the running Apple VZ sandbox's host-side `mabox-proxy` policy.

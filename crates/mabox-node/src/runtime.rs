@@ -1124,6 +1124,33 @@ pub enum ManagedRuntime {
     InMemory(Box<InMemoryRuntime>),
 }
 
+/// Lock-free handle for reading host-observed egress hostnames of a running
+/// sandbox without acquiring the runtime shard mutex.
+#[derive(Clone, Debug, Default)]
+pub enum EgressHostsReader {
+    #[default]
+    Empty,
+    Proxy(mabox_proxy::ObservedEgressHostsHandle),
+    InMemory(std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>),
+}
+
+impl EgressHostsReader {
+    /// Returns deduplicated, sorted lowercase egress hostnames observed so far.
+    #[must_use]
+    pub fn observed_egress_hosts(&self) -> Vec<String> {
+        match self {
+            Self::Empty => Vec::new(),
+            Self::Proxy(handle) => handle.observed_egress_hosts(),
+            Self::InMemory(hosts) => hosts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .cloned()
+                .collect(),
+        }
+    }
+}
+
 /// Lock-free handle allowing concurrent guest `exec`, signal delivery, native
 /// binary `fs`, and streaming tar `archive` RPCs against the same running
 /// sandbox without holding the runtime mutex.
@@ -1137,6 +1164,16 @@ pub enum ConcurrentExecHandle {
 }
 
 impl ConcurrentExecHandle {
+    /// Returns `true` when this handle can be safely cached in the worker's
+    /// lock-free per-sandbox handle table across concurrent RPCs.
+    #[must_use]
+    pub const fn is_cacheable(&self) -> bool {
+        match self {
+            Self::Firecracker(_) | Self::GVisor(_) | Self::Crun(_) | Self::InMemory(_) => true,
+            Self::AppleVz(handle) => handle.is_cacheable(),
+        }
+    }
+
     /// Executes one command directly against the running sandbox.
     ///
     /// # Errors
@@ -2284,6 +2321,32 @@ impl ManagedRuntime {
             Self::Wsl(runtime) => runtime.observed_egress_hosts(id),
             Self::Container(runtime) => runtime.observed_egress_hosts(id),
             Self::InMemory(runtime) => runtime.observed_egress_hosts(id),
+        }
+    }
+
+    /// Returns a cloneable, lock-free reader for host-observed egress hostnames
+    /// of a running sandbox so concurrent data-plane RPCs do not lock the shard.
+    #[must_use]
+    pub fn egress_hosts_reader(&self, id: &SandboxId) -> EgressHostsReader {
+        match self {
+            Self::Firecracker(runtime) => runtime
+                .observed_egress_hosts_handle(id)
+                .map_or(EgressHostsReader::Empty, EgressHostsReader::Proxy),
+            Self::AppleVz(runtime) => runtime
+                .observed_egress_hosts_handle(id)
+                .map_or(EgressHostsReader::Empty, EgressHostsReader::Proxy),
+            Self::GVisor(runtime) => runtime
+                .observed_egress_hosts_handle(id)
+                .map_or(EgressHostsReader::Empty, EgressHostsReader::Proxy),
+            Self::Crun(runtime) => runtime
+                .observed_egress_hosts_handle(id)
+                .map_or(EgressHostsReader::Empty, EgressHostsReader::Proxy),
+            Self::InMemory(runtime) => runtime
+                .observed_egress_hosts_shared(id)
+                .map_or(EgressHostsReader::Empty, EgressHostsReader::InMemory),
+            Self::Isolate(_) | Self::LinuxNamespace(_) | Self::Wsl(_) | Self::Container(_) => {
+                EgressHostsReader::Empty
+            }
         }
     }
 

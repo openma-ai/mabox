@@ -294,10 +294,10 @@ impl<K: Ord> IndexedLruQueue<K> {
         } else {
             self.head = next;
         }
-        if let Some(next_idx) = next {
-            if let Some(next_node) = self.nodes[next_idx].as_mut() {
-                next_node.prev = prev;
-            }
+        if let Some(next_idx) = next
+            && let Some(next_node) = self.nodes[next_idx].as_mut()
+        {
+            next_node.prev = prev;
         }
         let old_tail = self.tail;
         if let Some(tail_idx) = old_tail
@@ -325,6 +325,15 @@ impl<K: Ord> IndexedLruQueue<K> {
     }
 }
 
+impl<'a, K: Ord> IntoIterator for &'a IndexedLruQueue<K> {
+    type Item = &'a K;
+    type IntoIter = IndexedLruIter<'a, K>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 impl<K: Ord + PartialEq> PartialEq for IndexedLruQueue<K> {
     fn eq(&self, other: &Self) -> bool {
         self.len == other.len && self.iter().eq(other.iter())
@@ -348,7 +357,7 @@ impl<K: Ord> Ord for IndexedLruQueue<K> {
 impl<K: Ord + Hash> Hash for IndexedLruQueue<K> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.len.hash(state);
-        for key in self.iter() {
+        for key in self {
             key.hash(state);
         }
     }

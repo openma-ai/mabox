@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::BytesMut;
@@ -24,7 +25,9 @@ use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
+};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 use tokio::time::timeout;
@@ -44,6 +47,10 @@ const DEFAULT_AUTO_RESUME_TIMEOUT: Duration = Duration::from_secs(15);
 const AUTO_RESUME_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const CONTROL_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+const CONTROL_POOL_MAX_IDLE: usize = 16;
+const CONTROL_POOL_IDLE_TTL: Duration = Duration::from_secs(30);
+const CONTROL_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const CONTROL_MAX_HEADER_BYTES: usize = 64 * 1024;
 const PREVIEW_COOKIE_NAME: &str = "mabox_preview";
 const PREVIEW_QUERY_PARAM: &str = "mabox_token";
 
@@ -296,7 +303,7 @@ fn build_control_tls_config(opts: &EdgeControlTlsOptions) -> Result<Arc<ClientCo
     }
 
     let builder = ClientConfig::builder().with_root_certificates(roots);
-    let cfg = match (&opts.client_cert_file, &opts.client_key_file) {
+    let mut cfg = match (&opts.client_cert_file, &opts.client_key_file) {
         (Some(cert_path), Some(key_path)) => {
             let certs = load_pem_certs(cert_path)?;
             let key = PrivateKeyDer::from_pem_file(key_path).map_err(|err| {
@@ -311,7 +318,84 @@ fn build_control_tls_config(opts: &EdgeControlTlsOptions) -> Result<Arc<ClientCo
         }
         _ => builder.with_no_client_auth(),
     };
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Arc::new(cfg))
+}
+
+enum ControlTransport {
+    Plain(TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl ControlTransport {
+    fn is_idle_alive(&self) -> bool {
+        let (tcp, is_tls) = match self {
+            Self::Plain(stream) => (stream, false),
+            Self::Tls(stream) => (stream.get_ref().0, true),
+        };
+        let mut probe = [0_u8; 1];
+        let mut fut = std::pin::pin!(tcp.peek(&mut probe));
+        let mut cx = Context::from_waker(Waker::noop());
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Pending => true,
+            Poll::Ready(Ok(n)) if n > 0 && is_tls => true,
+            Poll::Ready(_) => false,
+        }
+    }
+}
+
+impl AsyncRead for ControlTransport {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for ControlTransport {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_flush(cx),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
+struct PooledControlConn {
+    reader: BufReader<ControlTransport>,
+    last_used: Instant,
+}
+
+impl std::fmt::Debug for PooledControlConn {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PooledControlConn")
+            .field("idle_ms", &self.last_used.elapsed().as_millis())
+            .finish_non_exhaustive()
+    }
 }
 
 /// HTTP/HTTPS route resolver talking directly to `mabox-control-server`.
@@ -324,6 +408,7 @@ pub struct HttpControlRouteResolver {
     base_path: String,
     api_token: Option<String>,
     tls_config: Option<Arc<ClientConfig>>,
+    pool: Arc<std::sync::Mutex<Vec<PooledControlConn>>>,
 }
 
 impl HttpControlRouteResolver {
@@ -409,15 +494,44 @@ impl HttpControlRouteResolver {
             base_path,
             api_token,
             tls_config,
+            pool: Arc::new(std::sync::Mutex::new(Vec::new())),
         })
     }
 
-    async fn http_request(
-        &self,
-        method: &str,
-        path: &str,
-        body: Option<&[u8]>,
-    ) -> Result<(u16, Vec<u8>), String> {
+    fn take_pooled_conn(&self) -> Option<BufReader<ControlTransport>> {
+        let mut guard = self.pool.lock().ok()?;
+        let now = Instant::now();
+        while let Some(conn) = guard.pop() {
+            if now.duration_since(conn.last_used) >= CONTROL_POOL_IDLE_TTL {
+                continue;
+            }
+            if !conn.reader.buffer().is_empty() || !conn.reader.get_ref().is_idle_alive() {
+                continue;
+            }
+            return Some(conn.reader);
+        }
+        None
+    }
+
+    fn return_pooled_conn(&self, reader: BufReader<ControlTransport>) {
+        if !reader.buffer().is_empty() {
+            return;
+        }
+        let Ok(mut guard) = self.pool.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        guard.retain(|conn| now.duration_since(conn.last_used) < CONTROL_POOL_IDLE_TTL);
+        if guard.len() >= CONTROL_POOL_MAX_IDLE {
+            guard.remove(0);
+        }
+        guard.push(PooledControlConn {
+            reader,
+            last_used: now,
+        });
+    }
+
+    async fn dial_control_transport(&self) -> Result<BufReader<ControlTransport>, String> {
         let addr = if self.host.contains(':') {
             format!("[{}]:{}", self.host, self.port)
         } else {
@@ -429,10 +543,34 @@ impl HttpControlRouteResolver {
             .map_err(|err| format!("connect control plane {addr}: {err}"))?;
         let _ = tcp.set_nodelay(true);
 
+        if self.use_tls {
+            let tls_cfg = self
+                .tls_config
+                .clone()
+                .ok_or_else(|| "missing cached TLS config for HTTPS control endpoint".to_owned())?;
+            let connector = TlsConnector::from(tls_cfg);
+            let sni = ServerName::try_from(self.host.clone())
+                .map_err(|err| format!("invalid SNI {}: {err}", self.host))?;
+            let tls = timeout(CONTROL_HTTP_TIMEOUT, connector.connect(sni, tcp))
+                .await
+                .map_err(|_| "TLS handshake with control plane timed out".to_owned())?
+                .map_err(|err| format!("TLS handshake with control plane: {err}"))?;
+            Ok(BufReader::new(ControlTransport::Tls(Box::new(tls))))
+        } else {
+            Ok(BufReader::new(ControlTransport::Plain(tcp)))
+        }
+    }
+
+    async fn http_request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+    ) -> Result<(u16, Vec<u8>), String> {
         let full_path = format!("{}{}", self.base_path, path);
         let payload = body.unwrap_or(&[]);
         let mut req = format!(
-            "{method} {full_path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: application/json\r\n",
+            "{method} {full_path} HTTP/1.1\r\nHost: {}\r\nConnection: keep-alive\r\nAccept: application/json\r\n",
             self.host_header
         );
         if let Some(tok) = self.api_token.as_deref().filter(|v| !v.is_empty()) {
@@ -447,76 +585,376 @@ impl HttpControlRouteResolver {
         }
         req.push_str("\r\n");
 
-        if self.use_tls {
-            let tls_cfg = self
-                .tls_config
-                .clone()
-                .ok_or_else(|| "missing cached TLS config for HTTPS control endpoint".to_owned())?;
-            let connector = TlsConnector::from(tls_cfg);
-            let sni = ServerName::try_from(self.host.clone())
-                .map_err(|err| format!("invalid SNI {}: {err}", self.host))?;
-            let mut tls = timeout(CONTROL_HTTP_TIMEOUT, connector.connect(sni, tcp))
+        if let Some(mut pooled) = self.take_pooled_conn() {
+            match execute_http_exchange_keepalive(&mut pooled, method, req.as_bytes(), payload)
                 .await
-                .map_err(|_| "TLS handshake with control plane timed out".to_owned())?
-                .map_err(|err| format!("TLS handshake with control plane: {err}"))?;
-            execute_http_exchange(&mut tls, req.as_bytes(), payload).await
-        } else {
-            let mut tcp = tcp;
-            execute_http_exchange(&mut tcp, req.as_bytes(), payload).await
+            {
+                Ok((status, resp_body, reusable)) => {
+                    if reusable {
+                        self.return_pooled_conn(pooled);
+                    }
+                    return Ok((status, resp_body));
+                }
+                Err(ControlExchangeError::StaleBeforeResponse(_)) => {
+                    // Idle keep-alive socket closed before processing request;
+                    // transparently redial a fresh connection once.
+                }
+                Err(ControlExchangeError::Fatal(err)) => return Err(err),
+            }
+        }
+
+        let mut fresh = self.dial_control_transport().await?;
+        match execute_http_exchange_keepalive(&mut fresh, method, req.as_bytes(), payload).await {
+            Ok((status, resp_body, reusable)) => {
+                if reusable {
+                    self.return_pooled_conn(fresh);
+                }
+                Ok((status, resp_body))
+            }
+            Err(
+                ControlExchangeError::StaleBeforeResponse(err) | ControlExchangeError::Fatal(err),
+            ) => Err(err),
         }
     }
 }
 
-async fn execute_http_exchange<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: &mut S,
+enum ControlExchangeError {
+    StaleBeforeResponse(String),
+    Fatal(String),
+}
+
+fn is_stale_io_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::UnexpectedEof
+    )
+}
+
+fn header_contains_token(value: &str, token: &str) -> bool {
+    value
+        .split(',')
+        .any(|part| part.trim().eq_ignore_ascii_case(token))
+}
+
+struct ControlResponseHeaders {
+    status: u16,
+    is_chunked: bool,
+    content_length: Option<usize>,
+    keep_alive_allows: bool,
+}
+
+fn apply_control_response_header(
+    trimmed: &str,
+    is_chunked: &mut bool,
+    content_length: &mut Option<usize>,
+    connection_close: &mut bool,
+    connection_keep_alive: &mut bool,
+) -> Result<(), ControlExchangeError> {
+    let Some((name, value)) = trimmed.split_once(':') else {
+        return Ok(());
+    };
+    let trimmed_name = name.trim();
+    if trimmed_name.eq_ignore_ascii_case("transfer-encoding") {
+        *is_chunked = parse_transfer_encoding_chunked(value)
+            .map_err(|err| ControlExchangeError::Fatal(err.to_owned()))?;
+    } else if trimmed_name.eq_ignore_ascii_case("content-length") {
+        let parsed = value.trim().parse::<usize>().map_err(|err| {
+            ControlExchangeError::Fatal(format!("invalid Content-Length from control plane: {err}"))
+        })?;
+        if let Some(prev) = *content_length
+            && prev != parsed
+        {
+            return Err(ControlExchangeError::Fatal(
+                "conflicting Content-Length headers from control plane".to_owned(),
+            ));
+        }
+        *content_length = Some(parsed);
+    } else if trimmed_name.eq_ignore_ascii_case("connection") {
+        if header_contains_token(value, "close") {
+            *connection_close = true;
+        }
+        if header_contains_token(value, "keep-alive") {
+            *connection_keep_alive = true;
+        }
+    }
+    Ok(())
+}
+
+async fn read_control_response_headers<S: AsyncRead + Unpin>(
+    reader: &mut BufReader<S>,
+) -> Result<ControlResponseHeaders, ControlExchangeError> {
+    let mut header_bytes = 0usize;
+    let mut status_line = String::new();
+    let status_read = timeout(CONTROL_HTTP_TIMEOUT, reader.read_line(&mut status_line)).await;
+    let n = match status_read {
+        Ok(Ok(n)) => n,
+        Ok(Err(err)) => {
+            let msg = format!("read from control plane: {err}");
+            return Err(if is_stale_io_error(&err) {
+                ControlExchangeError::StaleBeforeResponse(msg)
+            } else {
+                ControlExchangeError::Fatal(msg)
+            });
+        }
+        Err(_) => {
+            return Err(ControlExchangeError::Fatal(
+                "read from control plane timed out".to_owned(),
+            ));
+        }
+    };
+    if n == 0 {
+        return Err(ControlExchangeError::StaleBeforeResponse(
+            "empty HTTP status line from control plane".to_owned(),
+        ));
+    }
+    header_bytes += n;
+    let mut parts = status_line.split_whitespace();
+    let http_version = parts.next().unwrap_or("");
+    let status = parts
+        .next()
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| {
+            ControlExchangeError::Fatal("missing status code from control plane".to_owned())
+        })?;
+
+    let mut is_chunked = false;
+    let mut content_length: Option<usize> = None;
+    let mut connection_close = false;
+    let mut connection_keep_alive = false;
+    loop {
+        let mut line = String::new();
+        let read = timeout(CONTROL_HTTP_TIMEOUT, reader.read_line(&mut line))
+            .await
+            .map_err(|_| {
+                ControlExchangeError::Fatal("read from control plane timed out".to_owned())
+            })?
+            .map_err(|err| {
+                ControlExchangeError::Fatal(format!("read from control plane: {err}"))
+            })?;
+        if read == 0 {
+            return Err(ControlExchangeError::Fatal(
+                "malformed HTTP response from control plane".to_owned(),
+            ));
+        }
+        header_bytes += read;
+        if header_bytes > CONTROL_MAX_HEADER_BYTES {
+            return Err(ControlExchangeError::Fatal(format!(
+                "control plane headers exceeded {CONTROL_MAX_HEADER_BYTES} bytes"
+            )));
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        apply_control_response_header(
+            trimmed,
+            &mut is_chunked,
+            &mut content_length,
+            &mut connection_close,
+            &mut connection_keep_alive,
+        )?;
+    }
+
+    let keep_alive_allows = if connection_close {
+        false
+    } else if http_version.eq_ignore_ascii_case("HTTP/1.1") {
+        true
+    } else {
+        connection_keep_alive
+    };
+
+    Ok(ControlResponseHeaders {
+        status,
+        is_chunked,
+        content_length,
+        keep_alive_allows,
+    })
+}
+
+async fn execute_http_exchange_keepalive<S: AsyncRead + AsyncWrite + Unpin>(
+    reader: &mut BufReader<S>,
+    method: &str,
     head: &[u8],
     payload: &[u8],
-) -> Result<(u16, Vec<u8>), String> {
-    timeout(CONTROL_HTTP_TIMEOUT, async {
+) -> Result<(u16, Vec<u8>, bool), ControlExchangeError> {
+    let write_res = timeout(CONTROL_HTTP_TIMEOUT, async {
+        let stream = reader.get_mut();
         stream.write_all(head).await?;
         if !payload.is_empty() {
             stream.write_all(payload).await?;
         }
         stream.flush().await
     })
-    .await
-    .map_err(|_| "write to control plane timed out".to_owned())?
-    .map_err(|err| format!("write to control plane: {err}"))?;
+    .await;
+    match write_res {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            let msg = format!("write to control plane: {err}");
+            return Err(if is_stale_io_error(&err) {
+                ControlExchangeError::StaleBeforeResponse(msg)
+            } else {
+                ControlExchangeError::Fatal(msg)
+            });
+        }
+        Err(_) => {
+            return Err(ControlExchangeError::Fatal(
+                "write to control plane timed out".to_owned(),
+            ));
+        }
+    }
 
-    let mut raw = Vec::new();
-    let read_res = timeout(CONTROL_HTTP_TIMEOUT, stream.read_to_end(&mut raw)).await;
+    let hdrs = read_control_response_headers(reader).await?;
+
+    if method.eq_ignore_ascii_case("HEAD") || matches!(hdrs.status, 204 | 304) {
+        let reusable = hdrs.keep_alive_allows && reader.buffer().is_empty();
+        return Ok((hdrs.status, Vec::new(), reusable));
+    }
+
+    if hdrs.is_chunked {
+        let (body, trailer_complete) =
+            read_chunked_body_async(reader, CONTROL_MAX_RESPONSE_BYTES).await?;
+        let reusable = hdrs.keep_alive_allows && trailer_complete && reader.buffer().is_empty();
+        return Ok((hdrs.status, body, reusable));
+    }
+
+    if let Some(len) = hdrs.content_length {
+        if len > CONTROL_MAX_RESPONSE_BYTES {
+            return Err(ControlExchangeError::Fatal(format!(
+                "control plane response exceeded {CONTROL_MAX_RESPONSE_BYTES} bytes"
+            )));
+        }
+        let mut body = vec![0_u8; len];
+        timeout(CONTROL_HTTP_TIMEOUT, reader.read_exact(&mut body))
+            .await
+            .map_err(|_| {
+                ControlExchangeError::Fatal("read from control plane timed out".to_owned())
+            })?
+            .map_err(|err| {
+                ControlExchangeError::Fatal(format!("read from control plane: {err}"))
+            })?;
+        let reusable = hdrs.keep_alive_allows && reader.buffer().is_empty();
+        return Ok((hdrs.status, body, reusable));
+    }
+
+    let mut body = Vec::new();
+    let mut limited = reader.take((CONTROL_MAX_RESPONSE_BYTES + 1) as u64);
+    let read_res = timeout(CONTROL_HTTP_TIMEOUT, limited.read_to_end(&mut body)).await;
     match read_res {
         Ok(Ok(_)) => {}
-        Ok(Err(err)) if !raw.is_empty() => {
+        Ok(Err(err)) if !body.is_empty() => {
             let _ = err;
         }
-        Ok(Err(err)) => return Err(format!("read from control plane: {err}")),
-        Err(_) => return Err("read from control plane timed out".to_owned()),
+        Ok(Err(err)) => {
+            return Err(ControlExchangeError::Fatal(format!(
+                "read from control plane: {err}"
+            )));
+        }
+        Err(_) => {
+            return Err(ControlExchangeError::Fatal(
+                "read from control plane timed out".to_owned(),
+            ));
+        }
     }
-    let Some(header_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return Err("malformed HTTP response from control plane".to_owned());
-    };
-    let head_str = std::str::from_utf8(&raw[..header_end])
-        .map_err(|err| format!("non-UTF8 control plane headers: {err}"))?;
-    let status = head_str
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| "missing status code from control plane".to_owned())?;
-    let is_chunked = head_str.lines().skip(1).any(|line| {
-        line.split_once(':').is_some_and(|(name, value)| {
-            name.trim().eq_ignore_ascii_case("transfer-encoding")
-                && value.to_ascii_lowercase().contains("chunked")
-        })
-    });
-    let raw_body = &raw[header_end + 4..];
-    let body = if is_chunked {
-        decode_http_chunked_body(raw_body)?
-    } else {
-        raw_body.to_vec()
-    };
-    Ok((status, body))
+    if body.len() > CONTROL_MAX_RESPONSE_BYTES {
+        return Err(ControlExchangeError::Fatal(format!(
+            "control plane response exceeded {CONTROL_MAX_RESPONSE_BYTES} bytes"
+        )));
+    }
+    Ok((hdrs.status, body, false))
+}
+
+async fn read_chunked_body_async<S: AsyncRead + Unpin>(
+    reader: &mut BufReader<S>,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, bool), ControlExchangeError> {
+    let mut out = Vec::new();
+    let mut trailer_complete = false;
+    loop {
+        let mut size_line = String::new();
+        let read = timeout(CONTROL_HTTP_TIMEOUT, reader.read_line(&mut size_line))
+            .await
+            .map_err(|_| {
+                ControlExchangeError::Fatal("read from control plane timed out".to_owned())
+            })?
+            .map_err(|err| {
+                ControlExchangeError::Fatal(format!("read from control plane: {err}"))
+            })?;
+        if read == 0 {
+            return Err(ControlExchangeError::Fatal(
+                "truncated chunked response from control plane".to_owned(),
+            ));
+        }
+        let hex_part = size_line
+            .trim_end_matches(['\r', '\n'])
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let chunk_len = usize::from_str_radix(hex_part, 16).map_err(|err| {
+            ControlExchangeError::Fatal(format!("invalid chunk size {hex_part:?}: {err}"))
+        })?;
+        if chunk_len == 0 {
+            let mut trailer_bytes = 0usize;
+            loop {
+                let mut trailer = String::new();
+                let n = timeout(CONTROL_HTTP_TIMEOUT, reader.read_line(&mut trailer))
+                    .await
+                    .map_err(|_| {
+                        ControlExchangeError::Fatal("read from control plane timed out".to_owned())
+                    })?
+                    .map_err(|err| {
+                        ControlExchangeError::Fatal(format!("read from control plane: {err}"))
+                    })?;
+                if n == 0 {
+                    break;
+                }
+                trailer_bytes += n;
+                if trailer_bytes > CONTROL_MAX_HEADER_BYTES {
+                    return Err(ControlExchangeError::Fatal(format!(
+                        "chunked trailers exceeded {CONTROL_MAX_HEADER_BYTES} bytes"
+                    )));
+                }
+                if trailer.trim_end_matches(['\r', '\n']).is_empty() {
+                    trailer_complete = true;
+                    break;
+                }
+            }
+            break;
+        }
+        if out.len().saturating_add(chunk_len) > max_bytes {
+            return Err(ControlExchangeError::Fatal(format!(
+                "chunked response exceeded {max_bytes} bytes"
+            )));
+        }
+        let start = out.len();
+        out.resize(start + chunk_len, 0);
+        timeout(CONTROL_HTTP_TIMEOUT, reader.read_exact(&mut out[start..]))
+            .await
+            .map_err(|_| {
+                ControlExchangeError::Fatal("read from control plane timed out".to_owned())
+            })?
+            .map_err(|err| {
+                ControlExchangeError::Fatal(format!("read from control plane: {err}"))
+            })?;
+        let mut crlf = [0_u8; 2];
+        timeout(CONTROL_HTTP_TIMEOUT, reader.read_exact(&mut crlf))
+            .await
+            .map_err(|_| {
+                ControlExchangeError::Fatal("read from control plane timed out".to_owned())
+            })?
+            .map_err(|err| {
+                ControlExchangeError::Fatal(format!("read from control plane: {err}"))
+            })?;
+        if crlf != *b"\r\n" {
+            return Err(ControlExchangeError::Fatal(
+                "missing chunk trailing CRLF from control plane".to_owned(),
+            ));
+        }
+    }
+    Ok((out, trailer_complete))
 }
 
 /// Strictly parses an HTTP `Transfer-Encoding` header value per RFC 9112 §6.3,
@@ -5166,5 +5604,106 @@ mod tests {
             decode_http_chunked_body(b"4\r\nabcd\r\n0\r\n\r\n").expect("valid"),
             b"abcd"
         );
+    }
+
+    #[tokio::test]
+    async fn control_route_resolver_reuses_keepalive_handles_chunked_and_recovers_on_idle_close() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let accepts = Arc::new(AtomicU64::new(0));
+        let accepts_bg = Arc::clone(&accepts);
+
+        let route_json = r#"{"tenant":"t1","sandbox":"sb-1","pool":"default","desired":"running","observed":"running","assigned_node":"worker-1","revision":7,"runtime_generation":1,"fence_token":1}"#;
+        let chunked_body = format!(
+            "{:x}\r\n{route_json}\r\n0\r\nX-Trailer: ok\r\n\r\n",
+            route_json.len()
+        );
+        let server = tokio::spawn(async move {
+            // Connection 1: serves 2 keep-alive requests (Content-Length + chunked w/ trailer),
+            // then closes the socket silently to exercise idle-close recovery.
+            let (sock1, _) = listener.accept().await.expect("accept 1");
+            accepts_bg.fetch_add(1, Ordering::Relaxed);
+            let mut r1 = BufReader::new(sock1);
+            for idx in 0..2 {
+                let mut line = String::new();
+                assert!(r1.read_line(&mut line).await.expect("req line") > 0);
+                loop {
+                    let mut hdr = String::new();
+                    assert!(r1.read_line(&mut hdr).await.expect("hdr") > 0);
+                    if hdr.trim().is_empty() {
+                        break;
+                    }
+                }
+                let resp = if idx == 0 {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{route_json}",
+                        route_json.len()
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n{chunked_body}"
+                    )
+                };
+                r1.get_mut()
+                    .write_all(resp.as_bytes())
+                    .await
+                    .expect("write");
+                r1.get_mut().flush().await.expect("flush");
+            }
+            drop(r1);
+
+            // Connection 2: transparent redial after server closed idle connection 1.
+            let (sock2, _) = listener.accept().await.expect("accept 2");
+            accepts_bg.fetch_add(1, Ordering::Relaxed);
+            let mut r2 = BufReader::new(sock2);
+            let mut line = String::new();
+            assert!(r2.read_line(&mut line).await.expect("req line 2") > 0);
+            loop {
+                let mut hdr = String::new();
+                assert!(r2.read_line(&mut hdr).await.expect("hdr 2") > 0);
+                if hdr.trim().is_empty() {
+                    break;
+                }
+            }
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{route_json}",
+                route_json.len()
+            );
+            r2.get_mut()
+                .write_all(resp.as_bytes())
+                .await
+                .expect("write 2");
+            r2.get_mut().flush().await.expect("flush 2");
+        });
+
+        let resolver = HttpControlRouteResolver::parse(&format!("http://{addr}"), None)
+            .expect("parse resolver");
+        let r1 = resolver
+            .lookup_route("sb-1")
+            .await
+            .expect("lookup 1")
+            .expect("route 1");
+        assert_eq!(r1.revision, 7);
+        let r2 = resolver
+            .lookup_route("sb-1")
+            .await
+            .expect("lookup 2")
+            .expect("route 2");
+        assert_eq!(r2.revision, 7);
+        assert_eq!(
+            accepts.load(Ordering::Relaxed),
+            1,
+            "first two lookups (Content-Length + chunked w/ trailer) must share 1 TCP socket"
+        );
+
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let r3 = resolver
+            .lookup_route("sb-1")
+            .await
+            .expect("lookup 3 after idle close")
+            .expect("route 3");
+        assert_eq!(r3.revision, 7);
+        server.await.expect("server join");
+        assert_eq!(accepts.load(Ordering::Relaxed), 2);
     }
 }

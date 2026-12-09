@@ -11,17 +11,43 @@ pub struct Machine {
 }
 
 impl Default for Machine {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 fn outcome_matches_frame(frame: &CheckpointFrame, outcome: &EffectOutcome) -> bool {
     match (frame, outcome) {
-        (CheckpointFrame::V1_StageTemp, EffectOutcome::ChainStageTempN1Ok | EffectOutcome::Rejected | EffectOutcome::Ambiguous) => true,
-        (CheckpointFrame::V1_CommitChain, EffectOutcome::ChainVerifyAndCommitQuorumOk | EffectOutcome::Rejected | EffectOutcome::Ambiguous) => true,
-        (CheckpointFrame::V1_OssPut, EffectOutcome::OssPutChunkOk | EffectOutcome::Rejected | EffectOutcome::Ambiguous) => true,
-        (CheckpointFrame::V1_PruneReplica, EffectOutcome::PruneExtraReplicaOk | EffectOutcome::Rejected | EffectOutcome::Ambiguous) => true,
-        (CheckpointFrame::V1_LruEvict, EffectOutcome::LruEvictCleanChunkOk | EffectOutcome::Rejected | EffectOutcome::Ambiguous) => true,
-        (CheckpointFrame::V1_TtlSweep { .. }, EffectOutcome::SweepOrphanTempBlobOk | EffectOutcome::Rejected | EffectOutcome::Ambiguous) => true,
+        (
+            CheckpointFrame::V1_StageTemp,
+            EffectOutcome::ChainStageTempN1Ok | EffectOutcome::Rejected | EffectOutcome::Ambiguous,
+        ) => true,
+        (
+            CheckpointFrame::V1_CommitChain,
+            EffectOutcome::ChainVerifyAndCommitQuorumOk
+            | EffectOutcome::Rejected
+            | EffectOutcome::Ambiguous,
+        ) => true,
+        (
+            CheckpointFrame::V1_OssPut,
+            EffectOutcome::OssPutChunkOk | EffectOutcome::Rejected | EffectOutcome::Ambiguous,
+        ) => true,
+        (
+            CheckpointFrame::V1_PruneReplica,
+            EffectOutcome::PruneExtraReplicaOk | EffectOutcome::Rejected | EffectOutcome::Ambiguous,
+        ) => true,
+        (
+            CheckpointFrame::V1_LruEvict,
+            EffectOutcome::LruEvictCleanChunkOk
+            | EffectOutcome::Rejected
+            | EffectOutcome::Ambiguous,
+        ) => true,
+        (
+            CheckpointFrame::V1_TtlSweep { .. },
+            EffectOutcome::SweepOrphanTempBlobOk
+            | EffectOutcome::Rejected
+            | EffectOutcome::Ambiguous,
+        ) => true,
         _ => false,
     }
 }
@@ -40,7 +66,11 @@ impl Machine {
 
     /// Zero-allocation in-place `&mut self` transition step.
     /// Emits effects directly to stack callback `emit` (0 heap allocations on bitmask/scalar cores).
-    pub fn step_into<F: FnMut(Effect)>(&mut self, input: Input, mut emit: F) -> Result<Option<Result<(), &'static str>>, &'static str> {
+    pub fn step_into<F: FnMut(Effect)>(
+        &mut self,
+        input: Input,
+        mut emit: F,
+    ) -> Result<Option<Result<(), &'static str>>, &'static str> {
         let __prev_temp_gen = self.state.temp_gen;
         let __prev_temp_sweeps_done = self.state.temp_sweeps_done;
         let __prev_temp_sweeps_acked = self.state.temp_sweeps_acked;
@@ -52,7 +82,11 @@ impl Machine {
                 if self.active_frame.is_some() {
                     return Err("flow already in progress");
                 }
-                if !(((((self.state.phase == ChunkPhase::TempWriting) && (self.state.writer_active == false)) && (self.state.temp_blobs > 0u64)) && (self.state.temp_ttl_expired == false))) {
+                if !((((self.state.phase == ChunkPhase::TempWriting)
+                    && (self.state.writer_active == false))
+                    && (self.state.temp_blobs > 0u64))
+                    && (self.state.temp_ttl_expired == false))
+                {
                     return Err("precondition not satisfied");
                 }
                 self.state.temp_ttl_expired = true;
@@ -62,7 +96,12 @@ impl Machine {
                 if self.active_frame.is_some() {
                     return Err("flow already in progress");
                 }
-                if !((((((self.state.phase == ChunkPhase::Absent) && (self.state.writer_active == false)) && (self.state.write_acked == false)) && (self.state.oss_archived == false)) && (self.state.temp_gen < 2u64))) {
+                if !(((((self.state.phase == ChunkPhase::Absent)
+                    && (self.state.writer_active == false))
+                    && (self.state.write_acked == false))
+                    && (self.state.oss_archived == false))
+                    && (self.state.temp_gen < 2u64))
+                {
                     return Err("precondition not satisfied");
                 }
                 self.state.writer_active = true;
@@ -73,7 +112,10 @@ impl Machine {
                 if self.active_frame.is_some() {
                     return Err("flow already in progress");
                 }
-                if !((((self.state.phase == ChunkPhase::DirtyPinned) && (self.state.oss_archived == false)) && (self.state.replicas_committed >= 1u64))) {
+                if !(((self.state.phase == ChunkPhase::DirtyPinned)
+                    && (self.state.oss_archived == false))
+                    && (self.state.replicas_committed >= 1u64))
+                {
                     return Err("precondition not satisfied");
                 }
                 emit(Effect::OssPutChunk);
@@ -83,7 +125,7 @@ impl Machine {
                 if self.active_frame.is_some() {
                     return Err("flow already in progress");
                 }
-                if !(((self.state.oss_archived == true) && (self.state.replicas_committed > 1u64))) {
+                if !((self.state.oss_archived == true) && (self.state.replicas_committed > 1u64)) {
                     return Err("precondition not satisfied");
                 }
                 emit(Effect::PruneExtraReplica);
@@ -93,18 +135,26 @@ impl Machine {
                 if self.active_frame.is_some() {
                     return Err("flow already in progress");
                 }
-                if !((((self.state.single_node_killed == false) && (self.state.replicas_committed == 2u64)) && (self.state.phase == ChunkPhase::DirtyPinned))) {
+                if !(((self.state.single_node_killed == false)
+                    && (self.state.replicas_committed == 2u64))
+                    && (self.state.phase == ChunkPhase::DirtyPinned))
+                {
                     return Err("precondition not satisfied");
                 }
                 self.state.single_node_killed = true;
-                self.state.replicas_committed = (self.state.replicas_committed.saturating_sub(1u64));
+                self.state.replicas_committed =
+                    (self.state.replicas_committed.saturating_sub(1u64));
                 finished = Some(Ok(()));
             }
             Input::StartLruEvictUnderPressure => {
                 if self.active_frame.is_some() {
                     return Err("flow already in progress");
                 }
-                if !(((((self.state.phase == ChunkPhase::CleanCached) && (self.state.oss_archived == true)) && (self.state.replicas_committed == 1u64)) && (self.state.evictions_acked == 0u64))) {
+                if !((((self.state.phase == ChunkPhase::CleanCached)
+                    && (self.state.oss_archived == true))
+                    && (self.state.replicas_committed == 1u64))
+                    && (self.state.evictions_acked == 0u64))
+                {
                     return Err("precondition not satisfied");
                 }
                 emit(Effect::LruEvictCleanChunk);
@@ -114,120 +164,118 @@ impl Machine {
                 if self.active_frame.is_some() {
                     return Err("flow already in progress");
                 }
-                if !(((((self.state.phase == ChunkPhase::TempWriting) && (self.state.writer_active == false)) && (self.state.temp_blobs > 0u64)) && (self.state.temp_ttl_expired == true))) {
+                if !((((self.state.phase == ChunkPhase::TempWriting)
+                    && (self.state.writer_active == false))
+                    && (self.state.temp_blobs > 0u64))
+                    && (self.state.temp_ttl_expired == true))
+                {
                     return Err("precondition not satisfied");
                 }
                 let expired_gen = self.state.temp_gen;
-                emit(Effect::SweepOrphanTempBlob { target_gen: expired_gen });
+                emit(Effect::SweepOrphanTempBlob {
+                    target_gen: expired_gen,
+                });
                 self.active_frame = Some(CheckpointFrame::V1_TtlSweep { expired_gen });
             }
             Input::Resume(outcome) => {
                 match self.active_frame.as_ref() {
                     None => return Err("no active checkpoint to resume"),
-                    Some(f) if !outcome_matches_frame(f, &outcome) => return Err("mismatched effect outcome for checkpoint"),
+                    Some(f) if !outcome_matches_frame(f, &outcome) => {
+                        return Err("mismatched effect outcome for checkpoint");
+                    }
                     Some(_) => {}
                 }
                 let frame = self.active_frame.take().unwrap();
                 match frame {
-                    CheckpointFrame::V1_StageTemp => {
-                        match outcome {
-                            EffectOutcome::ChainStageTempN1Ok => {
-                                emit(Effect::ChainVerifyAndCommitQuorum);
-                                self.active_frame = Some(CheckpointFrame::V1_CommitChain);
-                            }
-                            EffectOutcome::Rejected => {
-                                self.state.writer_active = false;
-                                finished = Some(Err("stage_temp_retry"));
-                            }
-                            EffectOutcome::Ambiguous => {
-                                self.state.writer_active = false;
-                                finished = Some(Err("stage_temp_retry"));
-                            }
-                            _ => return Err("mismatched effect outcome for checkpoint"),
+                    CheckpointFrame::V1_StageTemp => match outcome {
+                        EffectOutcome::ChainStageTempN1Ok => {
+                            emit(Effect::ChainVerifyAndCommitQuorum);
+                            self.active_frame = Some(CheckpointFrame::V1_CommitChain);
                         }
-                    }
-                    CheckpointFrame::V1_CommitChain => {
-                        match outcome {
-                            EffectOutcome::ChainVerifyAndCommitQuorumOk => {
-                                self.state.writer_active = false;
-                                if ((self.state.phase != ChunkPhase::DirtyPinned) && (self.state.oss_archived == false)) {
-                                    self.state.corrupt_published = true;
-                                    finished = Some(Err("commit_postcondition_failed"));
-                                }
-                                self.state.write_acked = true;
-                                finished = Some(Ok(()));
-                            }
-                            EffectOutcome::Rejected => {
-                                self.state.writer_active = false;
-                                finished = Some(Err("chain_commit_retry"));
-                            }
-                            EffectOutcome::Ambiguous => {
-                                self.state.writer_active = false;
-                                finished = Some(Err("chain_commit_retry"));
-                            }
-                            _ => return Err("mismatched effect outcome for checkpoint"),
+                        EffectOutcome::Rejected => {
+                            self.state.writer_active = false;
+                            finished = Some(Err("stage_temp_retry"));
                         }
-                    }
-                    CheckpointFrame::V1_OssPut => {
-                        match outcome {
-                            EffectOutcome::OssPutChunkOk => {
-                                self.state.archive_acked = true;
-                                finished = Some(Ok(()));
-                            }
-                            EffectOutcome::Rejected => {
-                                finished = Some(Err("oss_put_retry"));
-                            }
-                            EffectOutcome::Ambiguous => {
-                                finished = Some(Err("oss_put_retry"));
-                            }
-                            _ => return Err("mismatched effect outcome for checkpoint"),
+                        EffectOutcome::Ambiguous => {
+                            self.state.writer_active = false;
+                            finished = Some(Err("stage_temp_retry"));
                         }
-                    }
-                    CheckpointFrame::V1_PruneReplica => {
-                        match outcome {
-                            EffectOutcome::PruneExtraReplicaOk => {
-                                self.state.prune_acked = true;
-                                finished = Some(Ok(()));
+                        _ => return Err("mismatched effect outcome for checkpoint"),
+                    },
+                    CheckpointFrame::V1_CommitChain => match outcome {
+                        EffectOutcome::ChainVerifyAndCommitQuorumOk => {
+                            self.state.writer_active = false;
+                            if ((self.state.phase != ChunkPhase::DirtyPinned)
+                                && (self.state.oss_archived == false))
+                            {
+                                self.state.corrupt_published = true;
+                                finished = Some(Err("commit_postcondition_failed"));
                             }
-                            EffectOutcome::Rejected => {
-                                finished = Some(Err("prune_retry"));
-                            }
-                            EffectOutcome::Ambiguous => {
-                                finished = Some(Err("prune_retry"));
-                            }
-                            _ => return Err("mismatched effect outcome for checkpoint"),
+                            self.state.write_acked = true;
+                            finished = Some(Ok(()));
                         }
-                    }
-                    CheckpointFrame::V1_LruEvict => {
-                        match outcome {
-                            EffectOutcome::LruEvictCleanChunkOk => {
-                                self.state.evictions_acked = 1u64;
-                                finished = Some(Ok(()));
-                            }
-                            EffectOutcome::Rejected => {
-                                finished = Some(Err("evict_retry"));
-                            }
-                            EffectOutcome::Ambiguous => {
-                                finished = Some(Err("evict_retry"));
-                            }
-                            _ => return Err("mismatched effect outcome for checkpoint"),
+                        EffectOutcome::Rejected => {
+                            self.state.writer_active = false;
+                            finished = Some(Err("chain_commit_retry"));
                         }
-                    }
-                    CheckpointFrame::V1_TtlSweep { expired_gen } => {
-                        match outcome {
-                            EffectOutcome::SweepOrphanTempBlobOk => {
-                                self.state.temp_sweeps_acked = 1u64;
-                                finished = Some(Ok(()));
-                            }
-                            EffectOutcome::Rejected => {
-                                finished = Some(Err("sweep_retry"));
-                            }
-                            EffectOutcome::Ambiguous => {
-                                finished = Some(Err("sweep_retry"));
-                            }
-                            _ => return Err("mismatched effect outcome for checkpoint"),
+                        EffectOutcome::Ambiguous => {
+                            self.state.writer_active = false;
+                            finished = Some(Err("chain_commit_retry"));
                         }
-                    }
+                        _ => return Err("mismatched effect outcome for checkpoint"),
+                    },
+                    CheckpointFrame::V1_OssPut => match outcome {
+                        EffectOutcome::OssPutChunkOk => {
+                            self.state.archive_acked = true;
+                            finished = Some(Ok(()));
+                        }
+                        EffectOutcome::Rejected => {
+                            finished = Some(Err("oss_put_retry"));
+                        }
+                        EffectOutcome::Ambiguous => {
+                            finished = Some(Err("oss_put_retry"));
+                        }
+                        _ => return Err("mismatched effect outcome for checkpoint"),
+                    },
+                    CheckpointFrame::V1_PruneReplica => match outcome {
+                        EffectOutcome::PruneExtraReplicaOk => {
+                            self.state.prune_acked = true;
+                            finished = Some(Ok(()));
+                        }
+                        EffectOutcome::Rejected => {
+                            finished = Some(Err("prune_retry"));
+                        }
+                        EffectOutcome::Ambiguous => {
+                            finished = Some(Err("prune_retry"));
+                        }
+                        _ => return Err("mismatched effect outcome for checkpoint"),
+                    },
+                    CheckpointFrame::V1_LruEvict => match outcome {
+                        EffectOutcome::LruEvictCleanChunkOk => {
+                            self.state.evictions_acked = 1u64;
+                            finished = Some(Ok(()));
+                        }
+                        EffectOutcome::Rejected => {
+                            finished = Some(Err("evict_retry"));
+                        }
+                        EffectOutcome::Ambiguous => {
+                            finished = Some(Err("evict_retry"));
+                        }
+                        _ => return Err("mismatched effect outcome for checkpoint"),
+                    },
+                    CheckpointFrame::V1_TtlSweep { expired_gen } => match outcome {
+                        EffectOutcome::SweepOrphanTempBlobOk => {
+                            self.state.temp_sweeps_acked = 1u64;
+                            finished = Some(Ok(()));
+                        }
+                        EffectOutcome::Rejected => {
+                            finished = Some(Err("sweep_retry"));
+                        }
+                        EffectOutcome::Ambiguous => {
+                            finished = Some(Err("sweep_retry"));
+                        }
+                        _ => return Err("mismatched effect outcome for checkpoint"),
+                    },
                 }
             }
         }
@@ -255,7 +303,11 @@ impl Machine {
     }
 
     /// Cache-hot Batched-WAL loop helper: executes a batch of inputs with zero heap allocation.
-    pub fn step_batch<I: IntoIterator<Item = Input>, F: FnMut(Effect)>(&mut self, inputs: I, mut emit: F) -> Result<usize, &'static str> {
+    pub fn step_batch<I: IntoIterator<Item = Input>, F: FnMut(Effect)>(
+        &mut self,
+        inputs: I,
+        mut emit: F,
+    ) -> Result<usize, &'static str> {
         let mut count = 0usize;
         for input in inputs {
             let _ = self.step_into(input, &mut emit)?;
@@ -266,10 +318,19 @@ impl Machine {
 
     /// Unified Online Runtime Verification (RV) monitor: steps the machine and verifies all
     /// O(1) invariants under `OnViolation::Log` (non-blocking) or `OnViolation::FailFast`.
-    pub fn observe<FE: FnMut(Effect), FV: FnMut(ViolationEvent)>(&mut self, input: Input, policy: OnViolation, mut emit: FE, mut on_violation: FV) -> Result<Option<Result<(), &'static str>>, &'static str> {
+    pub fn observe<FE: FnMut(Effect), FV: FnMut(ViolationEvent)>(
+        &mut self,
+        input: Input,
+        policy: OnViolation,
+        mut emit: FE,
+        mut on_violation: FV,
+    ) -> Result<Option<Result<(), &'static str>>, &'static str> {
         let fin = self.step_into(input, &mut emit)?;
         if let Err((id, desc)) = self.check_invariants() {
-            on_violation(ViolationEvent { invariant_id: id, description: desc });
+            on_violation(ViolationEvent {
+                invariant_id: id,
+                description: desc,
+            });
             if policy == OnViolation::FailFast {
                 return Err(id);
             }
@@ -284,4 +345,3 @@ impl Machine {
         Ok(StepOutput { effects, finished })
     }
 }
-

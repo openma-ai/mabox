@@ -541,9 +541,10 @@ impl Tier2WriteBackStore {
                 WriteBackReplication::Single
             };
             let mut fsm = Tier2WriteBackState::new(replication);
-            fsm = Tier2WriteBackFsm::step(&fsm, &Tier2WriteBackEvent::StageTemp { bytes: rec.bytes })
-                .map_err(|e| StorageError::Backend(e.to_owned()))?
-                .state;
+            fsm =
+                Tier2WriteBackFsm::step(&fsm, &Tier2WriteBackEvent::StageTemp { bytes: rec.bytes })
+                    .map_err(|e| StorageError::Backend(e.to_owned()))?
+                    .state;
             fsm = Tier2WriteBackFsm::step(
                 &fsm,
                 &Tier2WriteBackEvent::CommitVerified {
@@ -723,9 +724,7 @@ impl Tier2WriteBackStore {
             )));
         }
 
-        if is_chain_head
-            && let Some(rec) = &self.config.trace_recorder
-        {
+        if is_chain_head && let Some(rec) = &self.config.trace_recorder {
             rec.record_start("chained_write_r2");
         }
 
@@ -789,9 +788,9 @@ impl Tier2WriteBackStore {
             let mut buf = vec![0_u8; STREAM_BUF_BYTES];
             while remaining > 0 {
                 let want = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
-                let n = reader
-                    .read(&mut buf[..want])
-                    .map_err(|err| WriteBackError::BadRequest(format!("body read failed: {err}")))?;
+                let n = reader.read(&mut buf[..want]).map_err(|err| {
+                    WriteBackError::BadRequest(format!("body read failed: {err}"))
+                })?;
                 if n == 0 {
                     return Err(WriteBackError::BadRequest(
                         "truncated write-back chunk body".to_owned(),
@@ -862,18 +861,14 @@ impl Tier2WriteBackStore {
         let downstream_replicas = match stream_result {
             Ok(count) => count,
             Err(err) => {
-                if is_chain_head
-                    && let Some(rec) = &self.config.trace_recorder
-                {
+                if is_chain_head && let Some(rec) = &self.config.trace_recorder {
                     rec.record_effect_rejected("chain_stage_temp_n1");
                 }
                 return Err(err);
             }
         };
 
-        if is_chain_head
-            && let Some(rec) = &self.config.trace_recorder
-        {
+        if is_chain_head && let Some(rec) = &self.config.trace_recorder {
             rec.record_effect_ok("chain_stage_temp_n1");
         }
 
@@ -937,9 +932,7 @@ impl Tier2WriteBackStore {
             )));
         }
 
-        if is_chain_head
-            && let Some(rec) = &self.config.trace_recorder
-        {
+        if is_chain_head && let Some(rec) = &self.config.trace_recorder {
             rec.record_effect_ok("chain_verify_and_commit_quorum");
         }
 
@@ -1221,7 +1214,8 @@ impl Tier2WriteBackStore {
                 next
             };
 
-            if self.archive_one_digest(&digest).is_err() && !self.shutdown_flag.load(Ordering::Acquire)
+            if self.archive_one_digest(&digest).is_err()
+                && !self.shutdown_flag.load(Ordering::Acquire)
             {
                 // Transient OSS failure: keep chunk dirty-pinned (`RPO = 0`) and retry after brief backoff.
                 thread::sleep(Duration::from_millis(100));
@@ -1250,9 +1244,7 @@ impl Tier2WriteBackStore {
             return Ok(false);
         }
 
-        if is_head
-            && let Some(rec) = &self.config.trace_recorder
-        {
+        if is_head && let Some(rec) = &self.config.trace_recorder {
             rec.record_start("archive_dirty_to_oss");
         }
 
@@ -1266,9 +1258,7 @@ impl Tier2WriteBackStore {
             return Ok(false);
         }
 
-        if is_head
-            && let Some(rec) = &self.config.trace_recorder
-        {
+        if is_head && let Some(rec) = &self.config.trace_recorder {
             rec.record_effect_ok("oss_put_chunk");
         }
 
@@ -1289,12 +1279,10 @@ impl Tier2WriteBackStore {
                     .map_err(|e| StorageError::Backend(e.to_owned()))?;
             rec.fsm = outcome.state;
             rec.archived_by_local = true;
-            let should_prune = evaluate_replica_prune_guard(
-                rec.fsm.oss_archived,
-                rec.fsm.replicas_committed,
-            )
-            .unwrap_or(false)
-                && !extra_peers.is_empty();
+            let should_prune =
+                evaluate_replica_prune_guard(rec.fsm.oss_archived, rec.fsm.replicas_committed)
+                    .unwrap_or(false)
+                    && !extra_peers.is_empty();
             (freed, should_prune)
         };
 
@@ -1312,9 +1300,7 @@ impl Tier2WriteBackStore {
             .fetch_add(1, Ordering::Relaxed);
 
         if needs_prune {
-            if is_head
-                && let Some(rec) = &self.config.trace_recorder
-            {
+            if is_head && let Some(rec) = &self.config.trace_recorder {
                 rec.record_start("prune_after_oss");
             }
             let mut all_pruned = true;
@@ -1344,9 +1330,7 @@ impl Tier2WriteBackStore {
                 {
                     rec.fsm = pruned.state;
                 }
-                if is_head
-                    && let Some(rec) = &self.config.trace_recorder
-                {
+                if is_head && let Some(rec) = &self.config.trace_recorder {
                     rec.record_effect_ok("prune_extra_replica");
                 }
             }
@@ -1423,9 +1407,10 @@ impl Tier2WriteBackClient {
     /// Creates a new striped write-back client bound to `peers`.
     #[must_use]
     pub fn new(peers: PeerHintDirectory, mut config: Tier2WriteBackClientConfig) -> Self {
-        config.chunk_bytes = config
-            .chunk_bytes
-            .clamp(MIN_TIER2_WRITEBACK_CHUNK_BYTES, MAX_TIER2_WRITEBACK_CHUNK_BYTES);
+        config.chunk_bytes = config.chunk_bytes.clamp(
+            MIN_TIER2_WRITEBACK_CHUNK_BYTES,
+            MAX_TIER2_WRITEBACK_CHUNK_BYTES,
+        );
         config.max_parallel_chunks = config.max_parallel_chunks.max(1);
         Self { peers, config }
     }
@@ -1856,7 +1841,10 @@ fn connect_peer_stream(
             .map_err(|e| WriteBackError::BadGateway(format!("invalid TLS server name: {e}")))?;
         let conn = ClientConnection::new(Arc::new(cfg.clone()), server_name)
             .map_err(|e| WriteBackError::BadGateway(format!("TLS init failed: {e}")))?;
-        Ok((PeerWireStream::Tls(Box::new(StreamOwned::new(conn, tcp))), host_header))
+        Ok((
+            PeerWireStream::Tls(Box::new(StreamOwned::new(conn, tcp))),
+            host_header,
+        ))
     } else {
         Ok((PeerWireStream::Plain(tcp), host_header))
     }

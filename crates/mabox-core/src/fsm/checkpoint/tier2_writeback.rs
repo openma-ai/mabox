@@ -289,7 +289,8 @@ impl PureStateMachine for Tier2WriteBackFsm {
                 next.dirty_pinned_bytes = 0;
                 effects.push(Tier2WriteBackEffect::MarkCleanInWal);
                 if state.replicas_committed > 1 {
-                    effects.push(Tier2WriteBackEffect::PruneExtraChainReplicas { keep_replicas: 1 });
+                    effects
+                        .push(Tier2WriteBackEffect::PruneExtraChainReplicas { keep_replicas: 1 });
                 }
             }
             Tier2WriteBackEvent::CompleteReplicaPrune => {
@@ -693,9 +694,11 @@ mod tests {
         .state;
         let archived =
             Tier2WriteBackFsm::step(&prod2, &Tier2WriteBackEvent::ConfirmOssArchived).unwrap();
-        assert!(archived.effects.contains(
-            &Tier2WriteBackEffect::PruneExtraChainReplicas { keep_replicas: 1 }
-        ));
+        assert!(
+            archived
+                .effects
+                .contains(&Tier2WriteBackEffect::PruneExtraChainReplicas { keep_replicas: 1 })
+        );
         prod2 =
             Tier2WriteBackFsm::step(&archived.state, &Tier2WriteBackEvent::CompleteReplicaPrune)
                 .unwrap()
@@ -727,10 +730,12 @@ mod tests {
             vec![Tier2WriteBackEffect::UnlinkOrphanTemp { nonce_gen: gen1 }]
         );
         // Start retry gen2 and verify stale sweep for gen1 is a clean no-op!
-        let gen2_state =
-            Tier2WriteBackFsm::step(&swept.state, &Tier2WriteBackEvent::StageTemp { bytes: 4096 })
-                .unwrap()
-                .state;
+        let gen2_state = Tier2WriteBackFsm::step(
+            &swept.state,
+            &Tier2WriteBackEvent::StageTemp { bytes: 4096 },
+        )
+        .unwrap()
+        .state;
         let stale = Tier2WriteBackFsm::step(
             &gen2_state,
             &Tier2WriteBackEvent::SweepOrphanTemp { target_gen: gen1 },

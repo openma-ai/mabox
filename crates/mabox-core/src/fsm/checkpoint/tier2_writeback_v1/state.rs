@@ -74,8 +74,5 @@ pub enum CheckpointFrame {
     V1_OssPut,
     V1_PruneReplica,
     V1_LruEvict,
-    V1_TtlSweep {
-        expired_gen: u64,
-    },
+    V1_TtlSweep { expired_gen: u64 },
 }
-

@@ -50,6 +50,7 @@ pub use dormant::{
 pub use ext4_reader::{
     Ext4DirEntry, Ext4Error, Ext4FileData, Ext4RangeFileData, Ext4Reader, Ext4Stat,
 };
+pub use mabox_core::fsm::checkpoint::tier2_writeback::{Tier2ChunkPhase, WriteBackReplication};
 pub use mabox_core::{CheckpointKind, NvmeCacheDomain, SharedNvmeCacheBudget};
 pub use pack::{
     ChainedPartitionReader, CoalescedPackSink, CoalescedPackSinkConfig, CoalescedPackSinkStats,
@@ -88,7 +89,6 @@ pub use writeback::{
     Tier2WriteBackConfig, Tier2WriteBackMetricsSnapshot, Tier2WriteBackStore,
     WriteBackAcceptReceipt, WriteBackError,
 };
-pub use mabox_core::fsm::checkpoint::tier2_writeback::{Tier2ChunkPhase, WriteBackReplication};
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};

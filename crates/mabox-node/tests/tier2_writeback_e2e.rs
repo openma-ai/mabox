@@ -171,7 +171,10 @@ fn standalone_tier2_r1_striped_writeback_dirty_pin_non_eviction_and_parallel_oss
         dummy_digest.as_str()
     );
     let (status, _) = send_raw_http(compute_peer.addr(), req.as_bytes());
-    assert_eq!(status, 405, "compute nodes MUST reject Tier-2 write-back fail-closed");
+    assert_eq!(
+        status, 405,
+        "compute nodes MUST reject Tier-2 write-back fail-closed"
+    );
     compute_peer.shutdown();
 
     // 1. Standalone 3-node Tier-2 ring via StaticClusterDiscovery (zero PG, zero DCS).
@@ -218,11 +221,17 @@ fn standalone_tier2_r1_striped_writeback_dirty_pin_non_eviction_and_parallel_oss
             .entry(chunk.replica_peers[0].clone())
             .or_insert(0) += 1;
     }
-    assert_eq!(per_node_counts.len(), 3, "HRW must spread chunks across all 3 Tier-2 nodes");
+    assert_eq!(
+        per_node_counts.len(),
+        3,
+        "HRW must spread chunks across all 3 Tier-2 nodes"
+    );
 
     // Verify Layer-0 OSS has 0 blobs yet, yet hot read succeeds directly from Tier-2 NVMe.
     assert_eq!(remote.list_blobs().unwrap().len(), 0);
-    let read_before_oss = client.get_blob_striped(&manifest, None).expect("hot read before OSS");
+    let read_before_oss = client
+        .get_blob_striped(&manifest, None)
+        .expect("hot read before OSS");
     assert_eq!(read_before_oss, payload);
 
     // Hammer LRU eviction under extreme cache pressure -> ZERO dirty-pinned chunks evicted (RPO=0)!
@@ -246,7 +255,10 @@ fn standalone_tier2_r1_striped_writeback_dirty_pin_non_eviction_and_parallel_oss
     // Parallel OSS archival across all 3 Tier-2 nodes.
     let mut archived_total = 0;
     for node in &nodes {
-        archived_total += node.writeback.archive_all_dirty_now().expect("archive dirty");
+        archived_total += node
+            .writeback
+            .archive_all_dirty_now()
+            .expect("archive dirty");
         assert_eq!(node.writeback.metrics().dirty_pinned_bytes, 0);
         assert_eq!(node.writeback.metrics().dirty_pinned_chunks, 0);
     }
@@ -263,7 +275,12 @@ fn standalone_tier2_r1_striped_writeback_dirty_pin_non_eviction_and_parallel_oss
             owner.writeback.chunk_state(&chunk.digest).unwrap().phase,
             Tier2ChunkPhase::CleanCached
         );
-        assert!(owner.writeback.check_eviction_allowed(&chunk.digest).is_ok());
+        assert!(
+            owner
+                .writeback
+                .check_eviction_allowed(&chunk.digest)
+                .is_ok()
+        );
     }
     for node in &nodes {
         let _ = node.storage.evict_cache_bytes_for_budget(u64::MAX, &[]);
@@ -366,7 +383,10 @@ fn chained_r2_pipeline_survives_single_node_kill_before_oss_and_prunes_after_oss
             "post-OSS pruner MUST reclaim extra secondary copy (R=2 -> 1 hot copy)"
         );
         assert_eq!(
-            head.writeback.chunk_state(&chunk.digest).unwrap().replicas_committed,
+            head.writeback
+                .chunk_state(&chunk.digest)
+                .unwrap()
+                .replicas_committed,
             1
         );
     }
@@ -426,7 +446,10 @@ fn corrupted_sha256_rejected_fail_closed_and_orphan_temps_swept() {
     req.extend_from_slice(corrupted_bytes);
 
     let (status, _) = send_raw_http(node.server.addr(), &req);
-    assert_eq!(status, 400, "corrupted SHA-256 upload MUST fail closed with 400");
+    assert_eq!(
+        status, 400,
+        "corrupted SHA-256 upload MUST fail closed with 400"
+    );
     assert!(!node.storage.has_local_object(&expected_digest));
     assert_eq!(node.writeback.metrics().digest_mismatches_rejected, 1);
 
@@ -436,7 +459,10 @@ fn corrupted_sha256_rejected_fail_closed_and_orphan_temps_swept() {
     let orphan = staging.join(format!(".tmp.{}.1.99999.1", expected_digest.as_str()));
     fs::write(&orphan, b"partial-abandoned-bytes").unwrap();
     thread::sleep(Duration::from_millis(35));
-    let swept = node.writeback.sweep_orphan_temps(SystemTime::now()).unwrap();
+    let swept = node
+        .writeback
+        .sweep_orphan_temps(SystemTime::now())
+        .unwrap();
     assert_eq!(swept, 1);
     assert!(!orphan.exists());
     assert_eq!(node.writeback.metrics().orphan_temps_swept, 1);
@@ -580,8 +606,16 @@ fn cross_host_1_to_50_fork_fanout_before_oss_with_zero_source_429() {
     let mut total_blobs_served = 0_u64;
     for node in &nodes {
         let snap = node.server.metrics().snapshot();
-        assert_eq!(snap.throttled_429, 0, "Tier-2 node {} had 429 saturation", node.node_id);
-        assert!(snap.blobs_served > 0, "Tier-2 node {} must serve fork fan-out reads", node.node_id);
+        assert_eq!(
+            snap.throttled_429, 0,
+            "Tier-2 node {} had 429 saturation",
+            node.node_id
+        );
+        assert!(
+            snap.blobs_served > 0,
+            "Tier-2 node {} must serve fork fan-out reads",
+            node.node_id
+        );
         total_blobs_served += snap.blobs_served;
     }
     assert_eq!(total_blobs_served, 50 * 32);

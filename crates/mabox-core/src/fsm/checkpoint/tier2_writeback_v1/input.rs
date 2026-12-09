@@ -10,9 +10,7 @@ pub enum Effect {
     LruEvictCleanChunk,
     OssPutChunk,
     PruneExtraReplica,
-    SweepOrphanTempBlob {
-        target_gen: u64,
-    },
+    SweepOrphanTempBlob { target_gen: u64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -57,4 +55,3 @@ pub struct ViolationEvent {
     pub invariant_id: &'static str,
     pub description: &'static str,
 }
-

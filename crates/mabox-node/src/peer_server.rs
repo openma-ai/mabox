@@ -748,8 +748,7 @@ fn handle_http_connection<S: Read + Write>(
         let keep_alive = req.keep_alive
             && req_idx + 1 < MAX_KEEP_ALIVE_REQUESTS_PER_CONN
             && !state.shutdown.load(Ordering::Acquire);
-        let continue_conn =
-            handle_parsed_request(&mut reader, &req, state, is_tls, keep_alive)?;
+        let continue_conn = handle_parsed_request(&mut reader, &req, state, is_tls, keep_alive)?;
         if !continue_conn {
             break;
         }
@@ -777,12 +776,20 @@ fn handle_parsed_request<S: Read + Write>(
             )?;
             return Ok(false);
         }
-        write_json_response(reader.get_mut(), 200, "OK", br#"{"status":"ok"}"#, keep_alive)?;
+        write_json_response(
+            reader.get_mut(),
+            200,
+            "OK",
+            br#"{"status":"ok"}"#,
+            keep_alive,
+        )?;
         return Ok(keep_alive);
     }
 
     let is_writeback_method = matches!(req.method.as_str(), "PUT" | "DELETE");
-    if req.method != "GET" && (!is_writeback_method || !state.allow_writeback || state.writeback_store.is_none()) {
+    if req.method != "GET"
+        && (!is_writeback_method || !state.allow_writeback || state.writeback_store.is_none())
+    {
         write_simple_response(
             reader.get_mut(),
             405,
@@ -808,7 +815,13 @@ fn handle_parsed_request<S: Read + Write>(
     if req.method == "DELETE"
         && let Some(raw_digest) = req.path.strip_prefix("/v1/peer/writeback/replicas/")
     {
-        return handle_writeback_prune_request(reader.get_mut(), state, req, raw_digest, keep_alive);
+        return handle_writeback_prune_request(
+            reader.get_mut(),
+            state,
+            req,
+            raw_digest,
+            keep_alive,
+        );
     }
 
     if req.method != "GET" {
@@ -851,7 +864,13 @@ fn handle_writeback_put_request<S: Read + Write>(
         return Ok(false);
     };
     let Ok(digest) = Digest::parse(raw_digest) else {
-        write_simple_response(reader.get_mut(), 400, "Bad Request", "invalid digest", false)?;
+        write_simple_response(
+            reader.get_mut(),
+            400,
+            "Bad Request",
+            "invalid digest",
+            false,
+        )?;
         return Ok(false);
     };
     let Some(content_length) = req.content_length else {

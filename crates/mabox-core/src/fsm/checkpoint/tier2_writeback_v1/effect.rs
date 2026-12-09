@@ -11,12 +11,19 @@ pub trait Tier2WriteBackFsmPort {
 }
 
 /// Drive a single flow to quiescence (or error) against any `Tier2WriteBackFsmPort` implementation.
-pub fn drive_with_port<P: Tier2WriteBackFsmPort>(machine: &mut Machine, start: Input, port: &mut P, max_steps: usize) -> Result<Option<Result<(), &'static str>>, &'static str> {
+pub fn drive_with_port<P: Tier2WriteBackFsmPort>(
+    machine: &mut Machine,
+    start: Input,
+    port: &mut P,
+    max_steps: usize,
+) -> Result<Option<Result<(), &'static str>>, &'static str> {
     let mut pending: Option<Effect> = None;
     let mut fin = machine.step_into(start, |e| pending = Some(e))?;
     let mut steps = 0usize;
     while let Some(eff) = pending.take() {
-        if steps >= max_steps { return Err("max_steps exceeded"); }
+        if steps >= max_steps {
+            return Err("max_steps exceeded");
+        }
         steps += 1;
         let outcome = port.execute(eff, &mut machine.state);
         fin = machine.step_into(Input::Resume(outcome), |e| pending = Some(e))?;
@@ -44,25 +51,38 @@ pub struct InMemoryPort {
 }
 
 impl InMemoryPort {
-    pub fn new() -> Self { Self { scripted: Vec::new(), cursor: 0, executed: Vec::new() } }
-    pub fn with_outcomes(scripted: Vec<EffectOutcome>) -> Self { Self { scripted, cursor: 0, executed: Vec::new() } }
+    pub fn new() -> Self {
+        Self {
+            scripted: Vec::new(),
+            cursor: 0,
+            executed: Vec::new(),
+        }
+    }
+    pub fn with_outcomes(scripted: Vec<EffectOutcome>) -> Self {
+        Self {
+            scripted,
+            cursor: 0,
+            executed: Vec::new(),
+        }
+    }
 }
 
 impl Tier2WriteBackFsmPort for InMemoryPort {
     fn execute(&mut self, effect: Effect, state: &mut Tier2WriteBackFsm) -> EffectOutcome {
-        let outcome = if self.cursor < self.scripted.len() { let o = self.scripted[self.cursor].clone(); self.cursor += 1; o } else { default_happy_outcome(&effect) };
+        let outcome = if self.cursor < self.scripted.len() {
+            let o = self.scripted[self.cursor].clone();
+            self.cursor += 1;
+            o
+        } else {
+            default_happy_outcome(&effect)
+        };
         if !matches!(outcome, EffectOutcome::Rejected | EffectOutcome::Ambiguous) {
             match &effect {
-                Effect::ChainStageTempN1 => {
-                }
-                Effect::ChainVerifyAndCommitQuorum => {
-                }
-                Effect::LruEvictCleanChunk => {
-                }
-                Effect::OssPutChunk => {
-                }
-                Effect::PruneExtraReplica => {
-                }
+                Effect::ChainStageTempN1 => {}
+                Effect::ChainVerifyAndCommitQuorum => {}
+                Effect::LruEvictCleanChunk => {}
+                Effect::OssPutChunk => {}
+                Effect::PruneExtraReplica => {}
                 Effect::SweepOrphanTempBlob { target_gen } => {
                     let target_gen = *target_gen;
                 }
@@ -73,4 +93,3 @@ impl Tier2WriteBackFsmPort for InMemoryPort {
         outcome
     }
 }
-

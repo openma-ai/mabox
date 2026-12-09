@@ -11,7 +11,14 @@ pub mod exchange;
 pub mod lifecycle;
 pub mod peer_fetch;
 pub mod tier2_writeback;
-#[allow(clippy::all, clippy::pedantic, dead_code, unused_imports, unused_variables, non_camel_case_types)]
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    dead_code,
+    unused_imports,
+    unused_variables,
+    non_camel_case_types
+)]
 pub mod tier2_writeback_v1;
 pub mod upload_queue;
 

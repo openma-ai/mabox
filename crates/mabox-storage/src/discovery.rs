@@ -12,8 +12,8 @@ use std::fmt;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, RwLock};
 
-use crate::peer::{CacheNodeEndpoint, normalize_peer_url};
 use crate::StorageError;
+use crate::peer::{CacheNodeEndpoint, normalize_peer_url};
 
 /// Pluggable Layer-1 membership discovery source for Tier-2 `CacheOnly` `NVMe` rings.
 ///

@@ -172,6 +172,7 @@ fn run_trace_validation_on_store<S: ControlStore>(store: S, label: &str) {
             observed: SandboxStateWire::Running,
             checkpoint: None,
             error: None,
+            attestation: None,
         },
     )
     .unwrap();
@@ -203,6 +204,7 @@ fn run_trace_validation_on_store<S: ControlStore>(store: S, label: &str) {
                 checkpoint_id: "cp-stale".to_owned(),
             }),
             error: None,
+            attestation: None,
         },
     );
     assert!(stale_err.is_err());
@@ -243,6 +245,7 @@ fn run_trace_validation_on_store<S: ControlStore>(store: S, label: &str) {
                 checkpoint_id: "cp-tv-1".to_owned(),
             }),
             error: None,
+            attestation: None,
         },
     )
     .unwrap();
@@ -282,6 +285,7 @@ fn run_trace_validation_on_store<S: ControlStore>(store: S, label: &str) {
             observed: SandboxStateWire::Stopped,
             checkpoint: None,
             error: None,
+            attestation: None,
         },
     )
     .unwrap();
@@ -674,6 +678,7 @@ fn run_randomized_control_plane_fault_trace<S: ControlStore>(store: S, seed: u64
                             observed: SandboxStateWire::Running,
                             checkpoint: None,
                             error: None,
+                            attestation: None,
                         },
                         now_ms,
                     );
@@ -693,6 +698,7 @@ fn run_randomized_control_plane_fault_trace<S: ControlStore>(store: S, seed: u64
                             observed: SandboxStateWire::Failed,
                             checkpoint: None,
                             error: Some("stale replay".to_owned()),
+                            attestation: None,
                         },
                         now_ms,
                     );
@@ -731,6 +737,7 @@ fn run_randomized_control_plane_fault_trace<S: ControlStore>(store: S, seed: u64
                                 checkpoint_id: cp_id,
                             }),
                             error: None,
+                            attestation: None,
                         },
                         now_ms,
                     );
@@ -768,6 +775,7 @@ fn run_randomized_control_plane_fault_trace<S: ControlStore>(store: S, seed: u64
                             observed: SandboxStateWire::Stopped,
                             checkpoint: None,
                             error: None,
+                            attestation: None,
                         },
                         now_ms,
                     );

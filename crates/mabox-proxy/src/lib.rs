@@ -19,7 +19,7 @@ pub use upstream::{
 
 pub use mabox_core::{ConnectionParkingConfig, ConnectionParkingMode};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -901,6 +901,7 @@ struct ProxyState {
     ca: EphemeralCa,
     stats: ProxyStats,
     audit: Option<AuditCallback>,
+    observed_hosts: Mutex<BTreeSet<String>>,
     fenced: AtomicBool,
     fence_tx: watch::Sender<u64>,
     drain_tx: watch::Sender<u64>,
@@ -916,6 +917,7 @@ impl ProxyState {
             ca,
             stats: ProxyStats::default(),
             audit,
+            observed_hosts: Mutex::new(BTreeSet::new()),
             fenced: AtomicBool::new(false),
             fence_tx,
             drain_tx,
@@ -1071,6 +1073,7 @@ impl ProxyState {
         cross_host_blocked: Vec<String>,
         route: AuditRouteContext,
     ) {
+        self.record_observed_host(host);
         if let Some(callback) = &self.audit {
             callback(ProxyAuditEvent {
                 timestamp_unix_ms: unix_timestamp_ms(),
@@ -1085,6 +1088,41 @@ impl ProxyState {
                 upstream_error: route.error,
             });
         }
+    }
+
+    fn record_observed_host(&self, raw_host: &str) {
+        const MAX_OBSERVED_EGRESS_HOSTS: usize = 1024;
+        let trimmed = raw_host.trim();
+        if trimmed.is_empty()
+            || trimmed.contains(['@', '/', '?', '#', '\\'])
+            || trimmed.chars().any(char::is_whitespace)
+        {
+            return;
+        }
+        let normalized = trimmed
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if normalized.is_empty() {
+            return;
+        }
+        let mut hosts = self
+            .observed_hosts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if hosts.len() < MAX_OBSERVED_EGRESS_HOSTS || hosts.contains(&normalized) {
+            hosts.insert(normalized);
+        }
+    }
+
+    fn observed_egress_hosts(&self) -> Vec<String> {
+        self.observed_hosts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect()
     }
 }
 
@@ -1162,6 +1200,13 @@ impl ProxyServerHandle {
     #[must_use]
     pub fn stats(&self) -> ProxyStatsSnapshot {
         self.state.stats.snapshot()
+    }
+
+    /// Returns deduplicated, lexicographically sorted lowercase egress hostnames
+    /// observed by this host proxy instance (NEVER secret values or URLs).
+    #[must_use]
+    pub fn observed_egress_hosts(&self) -> Vec<String> {
+        self.state.observed_egress_hosts()
     }
 
     /// Returns a clone of the currently active [`EgressProxyPolicy`].
@@ -4937,5 +4982,52 @@ mod tests {
                 rewritten.body.len()
             );
         }
+    }
+
+    #[test]
+    fn proxy_state_tracks_normalized_deduplicated_observed_egress_hosts_without_secrets() {
+        let compiled = CompiledProxyRuntime::compile(0, EgressProxyPolicy::default())
+            .expect("compile default policy");
+        let ca = EphemeralCa::generate().expect("ephemeral ca");
+        let state = ProxyState::new(compiled, ca, None);
+
+        state.emit_audit(
+            "CONNECT",
+            "API.GitHub.com.",
+            443,
+            ProxyDecision::AllowedTunnel,
+            vec!["GITHUB_TOKEN".to_owned()],
+            Vec::new(),
+        );
+        state.emit_audit(
+            "GET",
+            "crates.io",
+            443,
+            ProxyDecision::AllowedHttp,
+            Vec::new(),
+            Vec::new(),
+        );
+        state.emit_audit(
+            "CONNECT",
+            "api.github.com",
+            443,
+            ProxyDecision::AllowedTunnel,
+            Vec::new(),
+            Vec::new(),
+        );
+        // Strings with userinfo / paths / whitespace are rejected so secrets/URLs never leak.
+        state.emit_audit(
+            "GET",
+            "user:secret_tok@evil.example/path?token=123",
+            80,
+            ProxyDecision::BlockedHost,
+            Vec::new(),
+            Vec::new(),
+        );
+
+        assert_eq!(
+            state.observed_egress_hosts(),
+            vec!["api.github.com".to_owned(), "crates.io".to_owned()]
+        );
     }
 }

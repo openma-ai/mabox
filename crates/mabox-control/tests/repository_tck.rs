@@ -179,6 +179,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
         fence_token: 0,
         checkpoint: None,
         error: None,
+        attestation: None,
     };
     let fence_err = repo
         .apply_node_event(&sb1, &stale_event)
@@ -197,6 +198,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
         fence_token: start_cmd.fence_token,
         checkpoint: None,
         error: None,
+        attestation: None,
     };
     let running = repo
         .apply_node_event(&sb1, &running_event)
@@ -241,6 +243,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
         stderr: binary_stderr.clone(),
         exit_code: 0,
         error: None,
+        attestation: None,
     };
     let committed_exec = repo
         .apply_node_exec_result(&sb1, &exec_result_msg)
@@ -290,6 +293,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
                 fence_token: current.fence_token,
                 checkpoint: Some(cp_ref.clone()),
                 error: None,
+                attestation: None,
             },
         )
         .await
@@ -344,6 +348,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
                 fence_token: paused.fence_token,
                 checkpoint: Some(cp_ref),
                 error: None,
+                attestation: None,
             },
         )
         .await
@@ -409,6 +414,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
                 fence_token: exp_cmd.fence_token,
                 checkpoint: None,
                 error: None,
+                attestation: None,
             },
         )
         .await
@@ -871,6 +877,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
                 fence_token: snap_assign.fence_token,
                 checkpoint: None,
                 error: None,
+                attestation: None,
             },
         )
         .await
@@ -905,6 +912,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
                 fence_token: snap_run.fence_token,
                 checkpoint: Some(first_cp.clone()),
                 error: None,
+                attestation: None,
             },
         )
         .await
@@ -931,6 +939,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
                 fence_token: p1_done.fence_token,
                 checkpoint: Some(first_cp.clone()),
                 error: None,
+                attestation: None,
             },
         )
         .await
@@ -964,6 +973,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
                 fence_token: r1_done.fence_token,
                 checkpoint: Some(second_cp.clone()),
                 error: None,
+                attestation: None,
             },
         )
         .await
@@ -1046,6 +1056,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
                 fence_token: rollback_cmd.fence_token,
                 checkpoint: Some(first_cp),
                 error: None,
+                attestation: None,
             },
         )
         .await
@@ -1423,6 +1434,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
                     fence_token: assigned.fence_token,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
             )
             .await
@@ -1636,6 +1648,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
                     fence_token: assigned.fence_token,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
             )
             .await
@@ -2491,6 +2504,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
                 observed: SandboxStateWire::Running,
                 checkpoint: None,
                 error: None,
+                attestation: None,
             },
         )
         .await
@@ -3354,6 +3368,7 @@ async fn differential_oracle_proves_identical_semantics_across_all_local_backend
                         observed: SandboxStateWire::Running,
                         checkpoint: None,
                         error: None,
+                        attestation: None,
                     };
                     outcomes.push(
                         repo.apply_node_event(sb_key, &ev)

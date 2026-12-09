@@ -1043,6 +1043,8 @@ struct NodePollRequest {
     #[serde(default)]
     host_zram: Option<crate::HostZramStatus>,
     #[serde(default)]
+    attestation_public_key: Option<crate::AttestationPublicKey>,
+    #[serde(default)]
     reattach_mode: Option<String>,
     #[serde(default)]
     reattached_sandboxes: Vec<ReattachedSandboxWire>,
@@ -1098,6 +1100,7 @@ impl NodePollRequest {
             cuda_checkpoint_available: self.cuda_checkpoint_available,
             trusted_tenant_scope: self.trusted_tenant_scope.clone(),
             host_zram: self.host_zram.clone(),
+            attestation_public_key: self.attestation_public_key.clone(),
         }
     }
 }
@@ -1433,6 +1436,7 @@ struct ServerRuntime {
     services: crate::ServiceRegistryHub,
     restore_outcomes: LockFreeMap<(String, String), crate::RestoreOutcome>,
     cache_nodes_cache: LockFreeMap<(String, Option<String>), Vec<crate::CacheNodeInfo>>,
+    attestation_keys: LockFreeMap<String, crate::AttestationPublicKey>,
     metrics: Arc<ControlMetrics>,
 }
 
@@ -1472,6 +1476,7 @@ impl Default for ServerRuntime {
             services: crate::ServiceRegistryHub::new(),
             restore_outcomes: LockFreeMap::new(),
             cache_nodes_cache: LockFreeMap::new(),
+            attestation_keys: LockFreeMap::new(),
             metrics: Arc::new(ControlMetrics::new()),
         }
     }
@@ -1857,6 +1862,17 @@ impl ServerRuntime {
     /// Completes a queued data RPC and, when it corresponds to a zero-DB direct
     /// exec, updates [`DirectExecHub`] and [`LiveExecStreamHub`] atomically so
     /// long-running follow-ups (`GET /v1/exec/{id}`, `/stream`) stay consistent.
+    fn register_attestation_public_key(&self, key: crate::AttestationPublicKey) {
+        if key.key_id.trim().is_empty() || key.public_key_base64.trim().is_empty() {
+            return;
+        }
+        self.attestation_keys.pin().insert(key.key_id.clone(), key);
+    }
+
+    fn collect_attestation_keys(&self) -> Vec<crate::AttestationPublicKey> {
+        self.attestation_keys.pin().values().cloned().collect()
+    }
+
     fn complete_data_rpc(&self, rpc_id: &str, result: DataRpcResultPayload) -> bool {
         if let Some(op_id) = self.direct_exec_rpc_to_op.pin().remove(rpc_id).cloned() {
             match &result {
@@ -1865,13 +1881,15 @@ impl ServerRuntime {
                     stderr,
                     exit_code,
                     error,
+                    attestation,
                 } => {
-                    self.direct_execs.complete(
+                    self.direct_execs.complete_with_attestation(
                         &op_id,
                         stdout.clone(),
                         stderr.clone(),
                         *exit_code,
                         error.clone(),
+                        attestation.as_deref().cloned(),
                     );
                     self.exec_streams.mark_finished(
                         &op_id,
@@ -2830,6 +2848,7 @@ pub struct TypedNodePoll {
     pub cuda_checkpoint_available: bool,
     pub trusted_tenant_scope: Option<String>,
     pub host_zram: Option<crate::HostZramStatus>,
+    pub attestation_public_key: Option<crate::AttestationPublicKey>,
     pub reattach_mode: Option<String>,
     pub reattached_sandboxes: Vec<crate::ReattachedSandbox>,
     pub preserved_sandboxes: Vec<String>,
@@ -3161,6 +3180,7 @@ impl ControlServer {
             cuda_checkpoint_available: req.cuda_checkpoint_available,
             trusted_tenant_scope: req.trusted_tenant_scope,
             host_zram: req.host_zram,
+            attestation_public_key: req.attestation_public_key,
             reattach_mode: req.reattach_mode,
             reattached_sandboxes: req
                 .reattached_sandboxes
@@ -4015,6 +4035,7 @@ impl ControlServer {
                         fence_token: current_sb.fence_token,
                         checkpoint: None,
                         error: Some("service replica destroyed".to_owned()),
+                        attestation: None,
                     },
                 )
                 .await
@@ -4704,6 +4725,7 @@ impl ControlServer {
                 stderr,
                 exit_code,
                 error,
+                attestation,
             })) => {
                 let phase = if error.is_some() {
                     OperationPhase::Failed
@@ -4717,6 +4739,7 @@ impl ControlServer {
                     stderr,
                     exit_code,
                     error: error.clone(),
+                    attestation: attestation.map(|boxed| *boxed),
                 };
                 Some(HttpResponse::json(
                     200,
@@ -4844,6 +4867,12 @@ impl ControlServer {
                     .await
                     .unwrap_or(snap)
             };
+            if let Err(err) = enforce_attestation_tenant_scope(
+                principal,
+                latest.result.as_ref().and_then(|r| r.attestation.as_ref()),
+            ) {
+                return HttpResponse::error(err.status_code(), err.message());
+            }
             return exec_status_response_direct(&latest);
         }
         match self.get_operation_async(op_id).await {
@@ -4856,12 +4885,29 @@ impl ControlServer {
                     return HttpResponse::error(err.status_code(), err.message());
                 }
                 if wait_ms == 0 || is_terminal_phase(op.phase) {
+                    if let Err(err) = enforce_attestation_tenant_scope(
+                        principal,
+                        res.as_ref().and_then(|r| r.attestation.as_ref()),
+                    ) {
+                        return HttpResponse::error(err.status_code(), err.message());
+                    }
                     return exec_status_response_ctrl(Ok(Some((op, res))));
                 }
             }
             Err(error) => return error_response(error),
         }
-        exec_status_response_ctrl(self.wait_for_operation_async(op_id, wait_ms).await)
+        match self.wait_for_operation_async(op_id, wait_ms).await {
+            Ok(Some((op, res))) => {
+                if let Err(err) = enforce_attestation_tenant_scope(
+                    principal,
+                    res.as_ref().and_then(|r| r.attestation.as_ref()),
+                ) {
+                    return HttpResponse::error(err.status_code(), err.message());
+                }
+                exec_status_response_ctrl(Ok(Some((op, res))))
+            }
+            other => exec_status_response_ctrl(other),
+        }
     }
 
     async fn handle_get_exec_stream_async(
@@ -6373,6 +6419,45 @@ impl ControlServer {
     }
 
     #[allow(clippy::too_many_lines)]
+    /// Registers an active or rotated Ed25519 attestation public key for
+    /// exposure on `GET /v1/attestations/public-keys`.
+    pub fn register_attestation_public_key(&self, key: crate::AttestationPublicKey) {
+        self.runtime.register_attestation_public_key(key);
+    }
+
+    async fn handle_get_attestation_public_keys_async(&self, query: Option<&str>) -> HttpResponse {
+        let node_filter = parse_query_string(query, "node_id");
+        let mut key_set = crate::AttestationKeySet::default();
+        for key in self.runtime.collect_attestation_keys() {
+            if node_filter
+                .as_deref()
+                .is_none_or(|wanted| key.node_id == wanted)
+            {
+                key_set.upsert(key);
+            }
+        }
+        if let Ok(state) = self.repo.load_state().await {
+            for key in state.attestation_keys {
+                if node_filter
+                    .as_deref()
+                    .is_none_or(|wanted| key.node_id == wanted)
+                {
+                    key_set.upsert(key);
+                }
+            }
+            for node in state.nodes {
+                if let Some(key) = node.attestation_public_key
+                    && node_filter
+                        .as_deref()
+                        .is_none_or(|wanted| key.node_id == wanted)
+                {
+                    key_set.upsert(key);
+                }
+            }
+        }
+        HttpResponse::json(200, key_set)
+    }
+
     async fn handle_get_metrics_async(&self) -> HttpResponse {
         let state_snapshot = self
             .repo
@@ -6436,6 +6521,9 @@ impl ControlServer {
         }
         if method == "GET" && route_path == "/v1/version" {
             return HttpResponse::json(200, self.version_view());
+        }
+        if method == "GET" && route_path == "/v1/attestations/public-keys" {
+            return self.handle_get_attestation_public_keys_async(query).await;
         }
         if method == "GET" && route_path == "/metrics" && !self.config.metrics_require_auth {
             return self.handle_get_metrics_async().await;
@@ -6702,7 +6790,16 @@ impl ControlServer {
                 .list_checkpoints(tenant.as_deref(), sandbox.as_deref())
                 .await
             {
-                Ok(checkpoints) => HttpResponse::json(200, CheckpointsView { checkpoints }),
+                Ok(checkpoints) => {
+                    for cp in &checkpoints {
+                        if let Err(err) =
+                            enforce_attestation_tenant_scope(&principal, cp.attestation.as_ref())
+                        {
+                            return HttpResponse::error(err.status_code(), err.message());
+                        }
+                    }
+                    HttpResponse::json(200, CheckpointsView { checkpoints })
+                }
                 Err(error) => error_response(error),
             };
         }
@@ -8014,7 +8111,16 @@ impl ControlServer {
             .list_checkpoints(Some(tenant), Some(sandbox_id))
             .await
         {
-            Ok(checkpoints) => HttpResponse::json(200, CheckpointsView { checkpoints }),
+            Ok(checkpoints) => {
+                for cp in &checkpoints {
+                    if let Some(att) = cp.attestation.as_ref()
+                        && crate::check_attestation_tenant_access(att, tenant).is_err()
+                    {
+                        return HttpResponse::error(403, "cross-tenant attestation access denied");
+                    }
+                }
+                HttpResponse::json(200, CheckpointsView { checkpoints })
+            }
             Err(error) => error_response(error),
         }
     }
@@ -8543,6 +8649,11 @@ impl ControlServer {
             Ok(None) => return HttpResponse::error(404, "checkpoint not found"),
             Err(error) => return error_response(error),
         };
+        if let Some(att) = initial.attestation.as_ref()
+            && crate::check_attestation_tenant_access(att, tenant).is_err()
+        {
+            return HttpResponse::error(403, "cross-tenant attestation access denied");
+        }
         if wait_ms == 0 || initial.status != CheckpointStatus::Deleting {
             return HttpResponse::json(200, &initial);
         }
@@ -10405,7 +10516,22 @@ fn persisted_node_to_metrics(node: &crate::PersistedNode) -> NodeHeartbeatMetric
         cuda_checkpoint_available: node.cuda_checkpoint_available,
         trusted_tenant_scope: node.trusted_tenant_scope.clone(),
         host_zram: node.host_zram.clone(),
+        attestation_public_key: node.attestation_public_key.clone(),
     }
+}
+
+fn enforce_attestation_tenant_scope(
+    principal: &AuthPrincipal,
+    attestation: Option<&crate::SignedExecutionAttestation>,
+) -> Result<(), AuthError> {
+    if let (Some(bound_tenant), Some(att)) = (principal.bound_tenant(), attestation)
+        && crate::check_attestation_tenant_access(att, bound_tenant).is_err()
+    {
+        return Err(AuthError::Forbidden(
+            "cross-tenant attestation access denied".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 async fn check_storage_quota(
@@ -12343,6 +12469,12 @@ async fn dispatch_repository_async(
                     if let Err(err) = principal.check_tenant_access(&op.tenant) {
                         return HttpResponse::error(err.status_code(), err.message());
                     }
+                    if let Err(err) = enforce_attestation_tenant_scope(
+                        principal,
+                        res.as_ref().and_then(|r| r.attestation.as_ref()),
+                    ) {
+                        return HttpResponse::error(err.status_code(), err.message());
+                    }
                     exec_status_response_ctrl(Ok(Some((op, res))))
                 }
                 other => exec_status_response_ctrl(other),
@@ -12392,6 +12524,12 @@ async fn dispatch_repository_async(
             match repo.get_operation(op_id).await {
                 Ok(Some((op, res))) => {
                     if let Err(err) = principal.check_tenant_access(&op.tenant) {
+                        return HttpResponse::error(err.status_code(), err.message());
+                    }
+                    if let Err(err) = enforce_attestation_tenant_scope(
+                        principal,
+                        res.as_ref().and_then(|r| r.attestation.as_ref()),
+                    ) {
                         return HttpResponse::error(err.status_code(), err.message());
                     }
                     operation_status_response_ctrl(Ok(Some((op, res))))
@@ -13621,6 +13759,7 @@ async fn record_builder_template_affinity_async(
         cuda_checkpoint_available: existing.cuda_checkpoint_available,
         trusted_tenant_scope: existing.trusted_tenant_scope.clone(),
         host_zram: existing.host_zram.clone(),
+        attestation_public_key: existing.attestation_public_key.clone(),
     };
     let ts = existing
         .last_heartbeat_unix_ms
@@ -13846,6 +13985,9 @@ async fn poll_repository_async(
     req: NodePollRequest,
 ) -> Result<TypedPollOutcome, ControlError> {
     let mut metrics = req.metrics();
+    if let Some(pk) = &metrics.attestation_public_key {
+        runtime.register_attestation_public_key(pk.clone());
+    }
     let is_cache_only = metrics.role.is_cache_only();
     let is_preempting = metrics.preempting;
     let should_claim = !is_cache_only
@@ -19457,6 +19599,7 @@ mod tests {
             fence_token: fence,
             checkpoint: None,
             error: None,
+            attestation: None,
         };
         let sb_running = server
             .apply_node_event_typed("t-live", "sb-live", &running_ev, None, None)
@@ -19536,6 +19679,7 @@ mod tests {
                     stderr: b"warn\n".to_vec(),
                     exit_code: 0,
                     error: None,
+                    attestation: None,
                 },
             )
             .await
@@ -19899,6 +20043,7 @@ mod tests {
                     fence_token: fence,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 };
                 server
                     .apply_node_event_typed(tenant, sb_id, &ev, None, None)
@@ -21306,6 +21451,7 @@ mod tests {
                     observed: SandboxStateWire::Running,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
                 None,
                 None,
@@ -21376,6 +21522,7 @@ mod tests {
                                         stderr: Vec::new(),
                                         exit_code: Some(0),
                                         error: None,
+                                        attestation: None,
                                     },
                                 );
                             });
@@ -21388,6 +21535,7 @@ mod tests {
                                     stderr: Vec::new(),
                                     exit_code: Some(0),
                                     error: None,
+                                    attestation: None,
                                 },
                             );
                         }
@@ -22431,6 +22579,7 @@ mod tests {
                         fence_token: disp.request.command.fence_token,
                         checkpoint: None,
                         error: None,
+                        attestation: None,
                     },
                 )
                 .await
@@ -23659,6 +23808,7 @@ mod tests {
             fence_token: aj["fence_token"].as_u64().unwrap(),
             checkpoint: None,
             error: None,
+            attestation: None,
         };
         server
             .apply_node_event_typed("t-vfs", "sb-vfs-1", &dormant_ev, None, None)
@@ -24429,6 +24579,7 @@ mod tests {
                     fence_token: start_cmd.request.command.fence_token,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
             )
             .await
@@ -24469,6 +24620,7 @@ mod tests {
                         checkpoint_id: "cp-1".to_owned(),
                     }),
                     error: None,
+                    attestation: None,
                 },
             )
             .await
@@ -25239,6 +25391,7 @@ mod tests {
             fence_token: aj["fence_token"].as_u64().unwrap(),
             checkpoint: None,
             error: None,
+            attestation: None,
         };
         server
             .apply_node_event_typed("t-up", "sb-up-1", &run_ev, None, None)

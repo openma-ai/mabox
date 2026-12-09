@@ -72,6 +72,7 @@ fn crash_fs_file_store_survives_torn_temp_files_and_fails_closed_on_corruption()
                 observed: SandboxStateWire::Running,
                 checkpoint: None,
                 error: None,
+                attestation: None,
             },
         )
         .unwrap();

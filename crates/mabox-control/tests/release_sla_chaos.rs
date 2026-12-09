@@ -499,6 +499,7 @@ async fn chaos_track_b_surge_and_drain_mixed_disruption_preemption_and_parity() 
                 fence_token,
                 checkpoint: None,
                 error: None,
+                attestation: None,
             }
         });
         let ev_resp = http_request(addr, "POST", "/v1/event", Some(&ev_body)).await;
@@ -853,6 +854,7 @@ async fn chaos_track_b_surge_and_drain_mixed_disruption_preemption_and_parity() 
                         checkpoint_id: "cp-idle-mig".to_owned(),
                     }),
                     error: None,
+                    attestation: None,
                 }
             });
             assert_eq!(
@@ -892,6 +894,7 @@ async fn chaos_track_b_surge_and_drain_mixed_disruption_preemption_and_parity() 
             fence_token: stop_json["sandbox"]["fence_token"].as_u64().expect("f"),
             checkpoint: None,
             error: None,
+            attestation: None,
         }
     });
     assert_eq!(
@@ -1068,6 +1071,7 @@ async fn chaos_track_a_selective_reattach_preserves_live_vms_and_fails_closed_on
                         fence_token: fence_val,
                         checkpoint: None,
                         error: None,
+                        attestation: None,
                     }
                 }))
             )
@@ -1354,6 +1358,7 @@ async fn chaos_canary_slo_breach_triggers_automatic_sub_10s_rollback_and_restore
                         fence_token: aj["fence_token"].as_u64().expect("f"),
                         checkpoint: None,
                         error: Some("firecracker boot panic on canary".to_owned()),
+                        attestation: None,
                     }
                 }))
             )

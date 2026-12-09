@@ -110,6 +110,7 @@ fn empty_poll(node_id: &str, mesh_advertise_addr: Option<&str>) -> TypedNodePoll
         availability_zone: None,
         role: mabox_protocol::NodeRole::Compute,
         host_zram: None,
+        attestation_public_key: None,
     }
 }
 
@@ -272,6 +273,7 @@ async fn create_and_start_sandbox(
                 fence_token: fence,
                 checkpoint: None,
                 error: None,
+                attestation: None,
             },
             None,
             None,
@@ -323,6 +325,7 @@ async fn snapshot_running_sandbox(
                     checkpoint_id: cp_id,
                 }),
                 error: None,
+                attestation: None,
             },
             None,
             None,
@@ -379,6 +382,7 @@ impl ControlTransport for InProcessControlTransport {
                 availability_zone: request.availability_zone,
                 role: request.role,
                 host_zram: request.host_zram,
+                attestation_public_key: None,
             })
             .await
             .map_err(|e| e.to_string())?;
@@ -1727,6 +1731,7 @@ async fn pr_preview_network_clone_and_fork_resolves_identical_hostname_cleanly()
                         fence_token: cmd.fence_token,
                         checkpoint: None,
                         error: None,
+                        attestation: None,
                     },
                     None,
                     None,
@@ -2322,6 +2327,7 @@ async fn local_mabox_dev_parity_and_adr014_service_internal_dns() {
         private_mesh: Some(Arc::clone(&private_mesh)),
         vfs_manager: None,
         peer_client_config: None,
+        attestation_signer: None,
     };
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);

@@ -515,6 +515,16 @@ impl LinuxNamespaceRuntime {
             && policy.network.upstream_proxy.is_none()
     }
 
+    /// Returns deduplicated, sorted lowercase egress hostnames observed by the
+    /// sandbox's host-side `mabox-proxy` instance, when active.
+    #[must_use]
+    pub fn observed_egress_hosts(&self, id: &SandboxId) -> Vec<String> {
+        self.sandboxes
+            .get(id)
+            .and_then(|record| record.proxy_handle.as_ref())
+            .map_or_else(Vec::new, ProxyServerHandle::observed_egress_hosts)
+    }
+
     /// Hot-reloads the running Linux namespace sandbox's host-side `mabox-proxy` policy.
     ///
     /// # Errors

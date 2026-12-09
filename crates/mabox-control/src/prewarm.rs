@@ -650,6 +650,7 @@ mod tests {
             cuda_checkpoint_available: false,
             trusted_tenant_scope: None,
             host_zram: None,
+            attestation_public_key: None,
             lifecycle_state: crate::NodeLifecycleState::Active,
             drain_deadline_unix_ms: None,
             drain_reason: None,

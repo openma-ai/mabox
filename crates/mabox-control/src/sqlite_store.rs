@@ -317,6 +317,7 @@ pub(crate) enum SqliteOp {
         stdout: Vec<u8>,
         stderr: Vec<u8>,
         error: Option<String>,
+        attestation_json: Option<String>,
     },
     DeleteExecResult {
         operation_id: String,
@@ -754,7 +755,7 @@ fn load_initial_state(conn: &Connection) -> Result<LoadedSqliteState, StoreError
     let exec_results = {
         let mut stmt = conn
             .prepare(
-                "SELECT order_seq, operation_id, request_id, exit_code, stdout, stderr, error
+                "SELECT order_seq, operation_id, request_id, exit_code, stdout, stderr, error, attestation_json
                  FROM mabox_exec_results
                  ORDER BY order_seq ASC",
             )
@@ -763,6 +764,13 @@ fn load_initial_state(conn: &Connection) -> Result<LoadedSqliteState, StoreError
         let mut items = Vec::new();
         while let Some(row) = rows.next().map_err(sqlite_err)? {
             let order = sql_to_u64(row.get(0).map_err(sqlite_err)?);
+            let attestation_raw: Option<String> = row.get(7).map_err(sqlite_err)?;
+            let attestation = match attestation_raw {
+                Some(raw) if !raw.is_empty() => {
+                    Some(serde_json::from_str(&raw).map_err(StoreError::Serialization)?)
+                }
+                _ => None,
+            };
             items.push(Ordered {
                 order,
                 item: PersistedExecResult {
@@ -772,6 +780,7 @@ fn load_initial_state(conn: &Connection) -> Result<LoadedSqliteState, StoreError
                     stdout: row.get(4).map_err(sqlite_err)?,
                     stderr: row.get(5).map_err(sqlite_err)?,
                     error: row.get(6).map_err(sqlite_err)?,
+                    attestation,
                 },
             });
         }
@@ -1055,15 +1064,16 @@ impl<'conn> PreparedStatements<'conn> {
                 .prepare("DELETE FROM mabox_exec_requests WHERE operation_id = ?1")?,
             put_exec_result: conn.prepare(
                 "INSERT INTO mabox_exec_results (
-                   operation_id, order_seq, request_id, exit_code, stdout, stderr, error
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                   operation_id, order_seq, request_id, exit_code, stdout, stderr, error, attestation_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT(operation_id) DO UPDATE SET
                    order_seq = excluded.order_seq,
                    request_id = excluded.request_id,
                    exit_code = excluded.exit_code,
                    stdout = excluded.stdout,
                    stderr = excluded.stderr,
-                   error = excluded.error",
+                   error = excluded.error,
+                   attestation_json = excluded.attestation_json",
             )?,
             del_exec_result: conn
                 .prepare("DELETE FROM mabox_exec_results WHERE operation_id = ?1")?,
@@ -1283,6 +1293,7 @@ impl<'conn> PreparedStatements<'conn> {
                 stdout,
                 stderr,
                 error,
+                attestation_json,
             } => {
                 self.put_exec_result.execute(params![
                     operation_id,
@@ -1292,6 +1303,7 @@ impl<'conn> PreparedStatements<'conn> {
                     stdout,
                     stderr,
                     error,
+                    attestation_json,
                 ])?;
             }
             SqliteOp::DeleteExecResult { operation_id } => {
@@ -1672,6 +1684,10 @@ pub(crate) fn make_put_exec_request_op(
 
 pub(crate) fn make_put_exec_result_op(record: &Ordered<PersistedExecResult>) -> SqliteOp {
     let res = &record.item;
+    let attestation_json = res
+        .attestation
+        .as_ref()
+        .and_then(|att| serde_json::to_string(att).ok());
     SqliteOp::PutExecResult {
         operation_id: res.operation_id.clone(),
         order: record.order,
@@ -1680,6 +1696,7 @@ pub(crate) fn make_put_exec_result_op(record: &Ordered<PersistedExecResult>) -> 
         stdout: res.stdout.clone(),
         stderr: res.stderr.clone(),
         error: res.error.clone(),
+        attestation_json,
     }
 }
 

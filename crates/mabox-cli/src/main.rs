@@ -214,7 +214,7 @@ impl CreateFlags {
 async fn main() -> ExitCode {
     mabox_node::install_default_crypto_provider();
     let raw_args: Vec<String> = env::args().skip(1).collect();
-    match dispatch_cli(&raw_args).await {
+    match Box::pin(dispatch_cli(&raw_args)).await {
         Ok(code) => code,
         Err(error) => {
             eprintln!("mabox: {error}");
@@ -343,6 +343,7 @@ async fn dispatch_cli(raw_args: &[String]) -> Result<ExitCode, String> {
             cmd_port_forward(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
         }
+        "verify-attestation" => cmd_verify_attestation(&mut globals, args).await,
         other => Err(format!("unknown command {other:?}; run `mabox --help`")),
     }
 }
@@ -5500,8 +5501,194 @@ SANDBOX LIFECYCLE (IDENTICAL ON LOCAL & CLOUD)
   shell             Attach interactive PTY shell (apple-vz, firecracker, linux-ns, wsl, container)
   acp               Run local stdio ACP proxy bridged cleanly over 3-pipe WS/VSOCK into a sandbox
   stdio             Run protocol-agnostic 3-pipe stdio passthrough into a sandbox (stream-json, app-server, rpc, MCP, LSP)
-  port-forward | pf Forward local TCP ports into an air-gapped microVM over Virtio-VSOCK"
+  port-forward | pf Forward local TCP ports into an air-gapped microVM over Virtio-VSOCK
+  verify-attestation Verify a signed execution or checkpoint attestation offline (--keys-file) or online (--endpoint)"
     );
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct VerifyAttestationArgs {
+    file: String,
+    keys_file: Option<String>,
+    endpoint: Option<String>,
+    token: Option<String>,
+    json: bool,
+}
+
+fn parse_verify_attestation_args(
+    globals: &GlobalOpts,
+    args: &[String],
+) -> Result<Option<VerifyAttestationArgs>, String> {
+    let mut file: Option<String> = None;
+    let mut keys_file: Option<String> = None;
+    let mut endpoint: Option<String> = None;
+    let mut token = globals.token.clone();
+    let mut json = globals.json_output;
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "USAGE:\n  mabox verify-attestation --file <path> (--keys-file <path> | --endpoint <url>) [--token <token>] [--json]"
+                );
+                return Ok(None);
+            }
+            "--file" => {
+                file = Some(take_value(args, &mut idx, "--file")?);
+            }
+            "--keys-file" => {
+                keys_file = Some(take_value(args, &mut idx, "--keys-file")?);
+            }
+            "--endpoint" => {
+                endpoint = Some(take_value(args, &mut idx, "--endpoint")?);
+            }
+            "--token" => {
+                token = Some(take_value(args, &mut idx, "--token")?);
+            }
+            "--json" => {
+                json = true;
+                idx += 1;
+            }
+            other => {
+                return Err(format!(
+                    "unknown verify-attestation option {other:?}; expected --file, --keys-file, --endpoint, --token, or --json"
+                ));
+            }
+        }
+    }
+    let file =
+        file.ok_or_else(|| "verify-attestation requires --file <path> (receipt JSON)".to_owned())?;
+    if keys_file.is_some() && endpoint.is_some() {
+        return Err(
+            "verify-attestation accepts either --keys-file <path> OR --endpoint <url>, not both"
+                .to_owned(),
+        );
+    }
+    if keys_file.is_none() && endpoint.is_none() {
+        return Err(
+            "verify-attestation requires either --keys-file <path> (offline) or --endpoint <url> (online)"
+                .to_owned(),
+        );
+    }
+    Ok(Some(VerifyAttestationArgs {
+        file,
+        keys_file,
+        endpoint,
+        token,
+        json,
+    }))
+}
+
+fn parse_signed_attestation_bytes(
+    raw: &[u8],
+) -> Result<mabox_control::SignedExecutionAttestation, String> {
+    if let Ok(direct) = serde_json::from_slice::<mabox_control::SignedExecutionAttestation>(raw) {
+        return Ok(direct);
+    }
+    let val: Value = serde_json::from_slice(raw)
+        .map_err(|err| format!("failed to parse attestation JSON file: {err}"))?;
+    let candidate = val
+        .get("attestation")
+        .or_else(|| val.get("result").and_then(|r| r.get("attestation")))
+        .or_else(|| val.get("checkpoint").and_then(|c| c.get("attestation")))
+        .ok_or_else(|| {
+            "JSON file is neither a SignedExecutionAttestation nor an API response containing an `attestation` field"
+                .to_owned()
+        })?;
+    serde_json::from_value(candidate.clone())
+        .map_err(|err| format!("invalid `attestation` object in JSON file: {err}"))
+}
+
+fn parse_attestation_key_set_bytes(raw: &[u8]) -> Result<mabox_control::AttestationKeySet, String> {
+    let val: Value = serde_json::from_slice(raw)
+        .map_err(|err| format!("failed to parse keys JSON file: {err}"))?;
+    if val.get("keys").is_some() {
+        serde_json::from_value(val).map_err(|err| format!("invalid AttestationKeySet JSON: {err}"))
+    } else if val.get("public_key_base64").is_some() {
+        let single: mabox_control::AttestationPublicKey = serde_json::from_value(val)
+            .map_err(|err| format!("invalid AttestationPublicKey JSON: {err}"))?;
+        let mut set = mabox_control::AttestationKeySet::default();
+        set.upsert(single);
+        Ok(set)
+    } else {
+        Err("keys JSON file must contain either `keys` (AttestationKeySet) or a single AttestationPublicKey object".to_owned())
+    }
+}
+
+async fn cmd_verify_attestation(
+    globals: &mut GlobalOpts,
+    args: &[String],
+) -> Result<ExitCode, String> {
+    let Some(parsed) = parse_verify_attestation_args(globals, args)? else {
+        return Ok(ExitCode::SUCCESS);
+    };
+    let receipt_raw = std::fs::read(&parsed.file)
+        .map_err(|err| format!("failed to read attestation file {:?}: {err}", parsed.file))?;
+    let signed = parse_signed_attestation_bytes(&receipt_raw)?;
+
+    let key_set = if let Some(keys_path) = &parsed.keys_file {
+        let keys_raw = std::fs::read(keys_path)
+            .map_err(|err| format!("failed to read keys file {keys_path:?}: {err}"))?;
+        parse_attestation_key_set_bytes(&keys_raw)?
+    } else if let Some(endpoint) = &parsed.endpoint {
+        let client =
+            ApiClient::new(endpoint, parsed.token.clone()).map_err(|err| err.to_string())?;
+        client
+            .get_json::<mabox_control::AttestationKeySet>("/v1/attestations/public-keys")
+            .await
+            .map_err(|err| {
+                format!("failed to fetch attestation public keys from {endpoint}: {err}")
+            })?
+    } else {
+        return Err("either --keys-file or --endpoint is required".to_owned());
+    };
+
+    match mabox_control::verify_execution_attestation(&signed, &key_set) {
+        Ok(()) => {
+            if parsed.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "valid": true,
+                        "key_id": signed.key_id,
+                        "algorithm": signed.algorithm,
+                        "kind": signed.payload.kind,
+                        "tenant": signed.payload.tenant,
+                        "sandbox_id": signed.payload.sandbox_id,
+                        "node_id": signed.payload.node_id,
+                        "isolation_class": signed.payload.isolation_class,
+                        "payload_sha256": signed.payload_sha256,
+                    })
+                );
+            } else {
+                println!(
+                    "VALID: {} attestation verified (key_id={}, node={}, sandbox={}, sha256={})",
+                    signed.payload.kind,
+                    signed.key_id,
+                    signed.payload.node_id,
+                    signed.payload.sandbox_id,
+                    signed.payload_sha256
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(err) => {
+            if parsed.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "valid": false,
+                        "key_id": signed.key_id,
+                        "payload_sha256": signed.payload_sha256,
+                        "error": err.to_string(),
+                    })
+                );
+            } else {
+                eprintln!("INVALID: {err}");
+            }
+            Ok(ExitCode::from(1))
+        }
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -6996,5 +7183,174 @@ mod tests {
             "must not create any directories outside dest before rejecting symlink"
         );
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn verify_attestation_cli_succeeds_offline_and_online_and_rejects_tamper() {
+        let dir = env::temp_dir().join(format!(
+            "mabox-cli-verify-attest-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let signer = mabox_control::AttestationSigner::generate_ephemeral("node-cli-1", 1_000)
+            .expect("signer");
+        let receipt = signer
+            .sign_payload(mabox_control::ExecutionAttestationPayload {
+                schema_version: mabox_control::ATTESTATION_SCHEMA_VERSION,
+                kind: mabox_control::AttestationKind::Exec,
+                tenant: "acme".to_owned(),
+                sandbox_id: "sb-cli-1".to_owned(),
+                node_id: "node-cli-1".to_owned(),
+                isolation_class: "micro_vm".to_owned(),
+                template_digest: Some("cas:tmpl".to_owned()),
+                harness_digest: None,
+                input_checkpoint_id: None,
+                output_checkpoint_id: None,
+                command_digest: Some(mabox_control::compute_command_digest(
+                    "echo",
+                    &["ok".to_owned()],
+                    Some("/"),
+                )),
+                exit_code: Some(0),
+                oom_killed: false,
+                egress_hosts_observed: vec!["api.github.com".to_owned()],
+                started_at_unix_ms: 1_000,
+                finished_at_unix_ms: 1_100,
+            })
+            .expect("sign");
+
+        let mut key_set = mabox_control::AttestationKeySet::default();
+        key_set.upsert(signer.public_key());
+
+        let receipt_path = dir.join("receipt.json");
+        let wrapped_path = dir.join("wrapped.json");
+        let tampered_path = dir.join("tampered.json");
+        let keys_path = dir.join("keys.json");
+        let empty_keys_path = dir.join("empty-keys.json");
+
+        fs::write(&receipt_path, serde_json::to_vec_pretty(&receipt).unwrap()).unwrap();
+        fs::write(
+            &wrapped_path,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "operation_id": "op-1",
+                "phase": "Succeeded",
+                "result": { "attestation": &receipt }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut tampered = receipt.clone();
+        tampered.payload.exit_code = Some(1);
+        fs::write(
+            &tampered_path,
+            serde_json::to_vec_pretty(&tampered).unwrap(),
+        )
+        .unwrap();
+        fs::write(&keys_path, serde_json::to_vec_pretty(&key_set).unwrap()).unwrap();
+        fs::write(
+            &empty_keys_path,
+            serde_json::to_vec_pretty(&mabox_control::AttestationKeySet::default()).unwrap(),
+        )
+        .unwrap();
+
+        let mut globals = GlobalOpts::from_env();
+
+        // 1. Offline verification with raw SignedExecutionAttestation succeeds (exit 0).
+        let ok_code = cmd_verify_attestation(
+            &mut globals,
+            &[
+                "--file".to_owned(),
+                receipt_path.display().to_string(),
+                "--keys-file".to_owned(),
+                keys_path.display().to_string(),
+            ],
+        )
+        .await
+        .expect("offline verify");
+        assert_eq!(ok_code, ExitCode::SUCCESS);
+
+        // 2. Offline verification with wrapped API exec response succeeds (exit 0).
+        let wrapped_code = cmd_verify_attestation(
+            &mut globals,
+            &[
+                "--file".to_owned(),
+                wrapped_path.display().to_string(),
+                "--keys-file".to_owned(),
+                keys_path.display().to_string(),
+                "--json".to_owned(),
+            ],
+        )
+        .await
+        .expect("wrapped offline verify");
+        assert_eq!(wrapped_code, ExitCode::SUCCESS);
+
+        // 3. Tampered receipt fails deterministically (exit 1).
+        let bad_code = cmd_verify_attestation(
+            &mut globals,
+            &[
+                "--file".to_owned(),
+                tampered_path.display().to_string(),
+                "--keys-file".to_owned(),
+                keys_path.display().to_string(),
+            ],
+        )
+        .await
+        .expect("tampered verify");
+        assert_eq!(bad_code, ExitCode::from(1));
+
+        // 4. Unknown key_id fails deterministically (exit 1).
+        let unknown_code = cmd_verify_attestation(
+            &mut globals,
+            &[
+                "--file".to_owned(),
+                receipt_path.display().to_string(),
+                "--keys-file".to_owned(),
+                empty_keys_path.display().to_string(),
+            ],
+        )
+        .await
+        .expect("unknown key verify");
+        assert_eq!(unknown_code, ExitCode::from(1));
+
+        // 5. Online verification via `--endpoint` against a live ControlServer succeeds (exit 0).
+        let db_path = dir.join("control.db");
+        let server = std::sync::Arc::new(
+            mabox_control::http_server::ControlServer::open_local_sqlite(&db_path)
+                .expect("open local sqlite control server"),
+        );
+        server.register_attestation_public_key(signer.public_key());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test control server");
+        let addr = listener.local_addr().expect("local addr");
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let serve_task = tokio::spawn(async move {
+            let _ = mabox_control::http_server::serve_on_listener_with_shutdown(
+                server,
+                listener,
+                shutdown_rx,
+            )
+            .await;
+        });
+
+        let online_code = cmd_verify_attestation(
+            &mut globals,
+            &[
+                "--file".to_owned(),
+                receipt_path.display().to_string(),
+                "--endpoint".to_owned(),
+                format!("http://{addr}"),
+            ],
+        )
+        .await
+        .expect("online verify");
+        assert_eq!(online_code, ExitCode::SUCCESS);
+
+        let _ = shutdown_tx.send(true);
+        let _ = serve_task.await;
+        let _ = fs::remove_dir_all(&dir);
     }
 }

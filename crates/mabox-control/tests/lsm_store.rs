@@ -276,6 +276,7 @@ fn lsm_store_full_lifecycle_matches_memory_store_and_recovers_after_reopen() {
             observed: SandboxStateWire::Running,
             checkpoint: None,
             error: None,
+            attestation: None,
         };
         assert_eq!(
             lsm.apply_node_event(sb, ev.clone()).expect("lsm event"),
@@ -293,6 +294,7 @@ fn lsm_store_full_lifecycle_matches_memory_store_and_recovers_after_reopen() {
                 observed: SandboxStateWire::Running,
                 checkpoint: None,
                 error: None,
+                attestation: None,
             },
         ),
         Err(ControlError::StaleFence { .. })
@@ -339,6 +341,7 @@ fn lsm_store_full_lifecycle_matches_memory_store_and_recovers_after_reopen() {
         stderr: vec![0x80, b'w'],
         exit_code: 0,
         error: None,
+        attestation: None,
     };
     assert_eq!(
         lsm.apply_node_exec_result(&sb1, exec_result.clone())
@@ -383,6 +386,7 @@ fn lsm_store_full_lifecycle_matches_memory_store_and_recovers_after_reopen() {
             checkpoint_id: "autopause-sb-primary-3000".into(),
         }),
         error: None,
+        attestation: None,
     };
     assert_eq!(
         lsm.apply_node_event(&sb1, pause_ev.clone())
@@ -448,6 +452,7 @@ fn lsm_store_full_lifecycle_matches_memory_store_and_recovers_after_reopen() {
         observed: SandboxStateWire::Stopped,
         checkpoint: None,
         error: None,
+        attestation: None,
     };
     let stopped_lsm = lsm
         .apply_node_event(&sb2, stop_ev.clone())
@@ -731,6 +736,7 @@ fn lsm_store_reconciles_hard_expired_leases_and_prunes_aged_history() {
                 observed: SandboxStateWire::Running,
                 checkpoint: None,
                 error: None,
+                attestation: None,
             },
         )
         .expect("running");

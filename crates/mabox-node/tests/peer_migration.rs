@@ -115,6 +115,7 @@ impl ControlTransport for InProcessControlTransport {
                 gpu_arch: request.gpu_arch,
                 cuda_checkpoint_available: request.cuda_checkpoint_available,
                 trusted_tenant_scope: request.trusted_tenant_scope,
+                attestation_public_key: None,
             })
             .await
             .map_err(|error| error.to_string())?;
@@ -535,6 +536,7 @@ impl PeerTestNode {
             private_mesh: None,
             vfs_manager: None,
             peer_client_config: None,
+            attestation_signer: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1330,6 +1332,7 @@ async fn failed_peer_migration_rolls_back_with_strict_fencing_and_no_orphaned_pi
         observed: SandboxStateWire::Running,
         checkpoint: None,
         error: None,
+        attestation: None,
     };
     let stale_res = server
         .apply_node_event_typed_with_durability("acme", &target_sb, &stale_event, None, None, None)

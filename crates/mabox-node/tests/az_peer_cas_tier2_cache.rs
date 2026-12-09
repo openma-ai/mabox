@@ -360,6 +360,7 @@ async fn phase0_multi_az_peer_hint_routing_and_local_only_exception() {
         snapshot_kind: mabox_control::CheckpointKind::default(),
         metadata: std::collections::BTreeMap::new(),
         gpu_compat: None,
+        attestation: None,
     })
     .await
     .expect("upsert durable cp");
@@ -382,6 +383,7 @@ async fn phase0_multi_az_peer_hint_routing_and_local_only_exception() {
         snapshot_kind: mabox_control::CheckpointKind::default(),
         metadata: std::collections::BTreeMap::new(),
         gpu_compat: None,
+        attestation: None,
     })
     .await
     .expect("upsert local_only cp");

@@ -236,6 +236,10 @@ pub struct CheckpointRecord {
     /// (e.g., `backup_label`, database WAL LSN, logical backup timestamp).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, String>,
+    /// Optional host-signed execution attestation receipt for this checkpoint
+    /// (RFC-0003 §11.1 #3 / GitHub issue #125).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation: Option<crate::SignedExecutionAttestation>,
 }
 
 /// Checkpoint deletion work dispatched to a worker node on `/v1/node/poll`.

@@ -1,11 +1,19 @@
 //! Versioned, length-delimited messages exchanged with the guest agent.
 
 pub mod acp;
+pub mod attestation;
 pub mod exchange;
 pub mod mesh;
 pub mod parking;
 pub mod peer;
 pub mod postgres_ha;
+
+pub use attestation::{
+    ATTESTATION_ALGORITHM_ED25519, ATTESTATION_SCHEMA_VERSION, AttestationKeySet, AttestationKind,
+    AttestationPublicKey, AttestationVerificationError, ExecutionAttestationPayload,
+    SignedExecutionAttestation, canonical_json_value_bytes, decode_base64_standard,
+    encode_base64_standard, normalize_egress_hosts, sanitize_egress_hostname,
+};
 
 pub use exchange::{
     CommitBarrierRequest, CreateExchangeRequest, DEFAULT_EXCHANGE_POOL, ExchangeDurabilityMode,

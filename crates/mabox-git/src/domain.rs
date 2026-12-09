@@ -1,0 +1,658 @@
+//! Pure Sans-I/O domain types for `mabox-git` (RFC-0003 & RFC-0004 §7).
+//!
+//! Embeds the 4 lightweight RFC-0004 §7 extension slots without premature
+//! over-abstraction:
+//! 1. [`StagedEffect`] — tagged enum (`GitPatch`, extensible to other domains)
+//! 2. [`Grant`] — `Principal ∩ Ceiling ∩ Capabilities ∩ TTL` with monotonic attenuation
+//! 3. [`Intent`] & [`Attempt`] — first-class entities independent of Git branch names
+//! 4. Domain-agnostic `ExecutableTrajectory` (defined in [`crate::trajectory`])
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// Pure domain validation or state-transition error.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DomainError {
+    InvalidInput(String),
+    GrantExpired,
+    GrantEscalation(String),
+    InvalidTransition { from: String, to: String },
+    ConflictedChange(String),
+}
+
+impl fmt::Display for DomainError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInput(msg) => write!(f, "invalid domain input: {msg}"),
+            Self::GrantExpired => write!(f, "grant TTL has expired (zero standing privileges)"),
+            Self::GrantEscalation(msg) => write!(f, "grant attenuation rejected: {msg}"),
+            Self::InvalidTransition { from, to } => {
+                write!(f, "invalid change transition from {from} to {to}")
+            }
+            Self::ConflictedChange(id) => {
+                write!(f, "change {id} has unresolved conflicts (fail-closed)")
+            }
+        }
+    }
+}
+
+impl std::error::Error for DomainError {}
+
+/// Computes lowercase hex SHA-256 of arbitrary bytes.
+#[must_use]
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Deterministically derives a canonical UUIDv5-like identifier string from
+/// a namespace and seed bytes (pure, Sans-I/O, zero randomness required).
+#[must_use]
+pub fn deterministic_uuid(namespace: &str, seed: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(namespace.as_bytes());
+    hasher.update(b":");
+    hasher.update(seed.as_bytes());
+    let digest = hasher.finalize();
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-5{:01x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        digest[0],
+        digest[1],
+        digest[2],
+        digest[3],
+        digest[4],
+        digest[5],
+        digest[6] & 0x0f,
+        digest[7],
+        (digest[8] & 0x3f) | 0x80,
+        digest[9],
+        digest[10],
+        digest[11],
+        digest[12],
+        digest[13],
+        digest[14],
+        digest[15],
+    )
+}
+
+/// Validates a GitHub `owner/repo` slug fail-closed.
+///
+/// # Errors
+///
+/// Returns [`DomainError::InvalidInput`] if `owner` or `repo` contains invalid
+/// path characters, traversal sequences, or whitespace.
+pub fn parse_repo_slug(slug: &str) -> Result<(String, String), DomainError> {
+    let trimmed = slug
+        .trim()
+        .trim_start_matches("https://github.com/")
+        .trim_start_matches("http://github.com/")
+        .trim_start_matches("github.com/")
+        .trim_end_matches(".git")
+        .trim_matches('/');
+    let Some((owner, repo)) = trimmed.split_once('/') else {
+        return Err(DomainError::InvalidInput(format!(
+            "expected <owner>/<repo>, got {slug:?}"
+        )));
+    };
+    if owner.is_empty() || repo.is_empty() || repo.contains('/') {
+        return Err(DomainError::InvalidInput(format!(
+            "invalid repository slug {slug:?}"
+        )));
+    }
+    let valid_segment = |s: &str| {
+        s != "."
+            && s != ".."
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    if !valid_segment(owner) || !valid_segment(repo) {
+        return Err(DomainError::InvalidInput(format!(
+            "repository slug contains disallowed characters: {slug:?}"
+        )));
+    }
+    Ok((owner.to_owned(), repo.to_owned()))
+}
+
+// ============================================================================
+// RFC-0004 §7 Slot 1: Tagged `StagedEffect` enum
+// ============================================================================
+
+/// Immutable staged side effect produced by an [`Attempt`] before commit/merge.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StagedEffect {
+    /// Clean source code patch staged for a Git repository.
+    GitPatch {
+        repo_id: String,
+        base_commit_sha: String,
+        head_commit_sha: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        patch_cas_ref: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files_changed: Vec<String>,
+    },
+    /// Domain-agnostic extension point for future non-code Layer 3 adapters.
+    Generic {
+        domain: String,
+        action: String,
+        payload_cas_ref: String,
+    },
+}
+
+// ============================================================================
+// RFC-0004 §7 Slot 2: Independent `Grant` (`Principal ∩ Ceiling ∩ Caps ∩ TTL`)
+// ============================================================================
+
+/// First-class actor identity (`Human` or `Agent`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Principal {
+    Human {
+        subject: String,
+        tenant: String,
+    },
+    Agent {
+        harness: String,
+        model: String,
+        version: String,
+        owner_subject: String,
+    },
+}
+
+/// Ordered capability lattice (`Deny < Read < StageWrite < DirectWrite`).
+#[derive(
+    Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityLevel {
+    #[default]
+    Deny = 0,
+    Read = 1,
+    StageWrite = 2,
+    DirectWrite = 3,
+}
+
+/// Delegated capability lease enforcing:
+/// 1. Delegation != inheritance (`effective = min(ceiling, capability)`)
+/// 2. Zero standing privileges (`now_ms >= issued_at_ms + ttl_ms => Deny`)
+/// 3. Monotonic child attenuation (`Child_Grant ⊆ Parent_Grant`)
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Grant {
+    pub grant_id: String,
+    pub principal: Principal,
+    pub ceiling: CapabilityLevel,
+    pub capabilities: BTreeMap<String, CapabilityLevel>,
+    pub issued_at_ms: u64,
+    pub ttl_ms: u64,
+}
+
+impl Grant {
+    /// Returns the expiration timestamp (saturating).
+    #[must_use]
+    pub const fn expires_at_ms(&self) -> u64 {
+        self.issued_at_ms.saturating_add(self.ttl_ms)
+    }
+
+    /// Returns whether this grant is still valid at `now_ms`.
+    #[must_use]
+    pub const fn is_active_at(&self, now_ms: u64) -> bool {
+        self.ttl_ms > 0 && now_ms >= self.issued_at_ms && now_ms < self.expires_at_ms()
+    }
+
+    /// Computes effective capability for `scope` as `Principal ∩ Ceiling ∩ Capabilities ∩ TTL`.
+    #[must_use]
+    pub fn effective_capability(&self, scope: &str, now_ms: u64) -> CapabilityLevel {
+        if !self.is_active_at(now_ms) {
+            return CapabilityLevel::Deny;
+        }
+        let granted = self
+            .capabilities
+            .get(scope)
+            .copied()
+            .unwrap_or(CapabilityLevel::Deny);
+        self.ceiling.min(granted)
+    }
+
+    /// Derives a child grant enforcing strict monotonic attenuation:
+    /// `child.ceiling <= parent.ceiling`, every child capability `<=` parent effective
+    /// capability, and child expiry `<=` parent expiry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::GrantExpired`] if parent is expired or
+    /// [`DomainError::GrantEscalation`] if the child attempts to expand scope,
+    /// capability level, or TTL beyond the parent grant.
+    pub fn attenuate(
+        &self,
+        child_grant_id: String,
+        child_principal: Principal,
+        child_ceiling: CapabilityLevel,
+        child_capabilities: BTreeMap<String, CapabilityLevel>,
+        child_ttl_ms: u64,
+        now_ms: u64,
+    ) -> Result<Self, DomainError> {
+        if !self.is_active_at(now_ms) {
+            return Err(DomainError::GrantExpired);
+        }
+        if child_ceiling > self.ceiling {
+            return Err(DomainError::GrantEscalation(format!(
+                "child ceiling {child_ceiling:?} exceeds parent ceiling {:?}",
+                self.ceiling
+            )));
+        }
+        let parent_exp = self.expires_at_ms();
+        let child_exp = now_ms.saturating_add(child_ttl_ms);
+        if child_ttl_ms == 0 || child_exp > parent_exp {
+            return Err(DomainError::GrantEscalation(
+                "child grant TTL exceeds parent grant expiration".to_owned(),
+            ));
+        }
+        let mut bounded = BTreeMap::new();
+        for (scope, req_level) in child_capabilities {
+            let parent_eff = self.effective_capability(&scope, now_ms);
+            if req_level > parent_eff {
+                return Err(DomainError::GrantEscalation(format!(
+                    "scope {scope:?} requested {req_level:?} > parent effective {parent_eff:?}"
+                )));
+            }
+            bounded.insert(scope, req_level.min(child_ceiling));
+        }
+        Ok(Self {
+            grant_id: child_grant_id,
+            principal: child_principal,
+            ceiling: child_ceiling,
+            capabilities: bounded,
+            issued_at_ms: now_ms,
+            ttl_ms: child_ttl_ms,
+        })
+    }
+}
+
+// ============================================================================
+// RFC-0004 §7 Slot 3: `Intent` & `Attempt` independent of Git branch names
+// ============================================================================
+
+/// Structured work intent (e.g. a GitHub Issue or verification task).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Intent {
+    pub intent_id: String,
+    pub repo_id: String,
+    pub external_ref: String,
+    pub title: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verifiers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repro_checkpoint_id: Option<String>,
+    pub owner: String,
+    pub budget_max_attempts: u32,
+    pub created_at_ms: u64,
+}
+
+/// Explicit lifecycle phase for an [`Attempt`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttemptStatus {
+    Pending,
+    Running,
+    Verified,
+    Failed,
+    Selected,
+    Abandoned,
+}
+
+impl AttemptStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Verified => "verified",
+            Self::Failed => "failed",
+            Self::Selected => "selected",
+            Self::Abandoned => "abandoned",
+        }
+    }
+
+    /// Parses a persisted attempt status string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::InvalidInput`] for unknown statuses.
+    pub fn parse(raw: &str) -> Result<Self, DomainError> {
+        match raw {
+            "pending" => Ok(Self::Pending),
+            "running" => Ok(Self::Running),
+            "verified" => Ok(Self::Verified),
+            "failed" => Ok(Self::Failed),
+            "selected" => Ok(Self::Selected),
+            "abandoned" => Ok(Self::Abandoned),
+            other => Err(DomainError::InvalidInput(format!(
+                "unknown attempt status {other:?}"
+            ))),
+        }
+    }
+}
+
+/// Cryptographically signed execution receipt returned by `mabox` (`#125`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ExecutionAttestation {
+    pub attestation_id: String,
+    pub key_id: String,
+    pub algorithm: String,
+    pub template_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_checkpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_checkpoint: Option<String>,
+    #[serde(default)]
+    pub egress_hosts: Vec<String>,
+    pub exit_code: i32,
+    pub signature_hex: String,
+    pub issued_at_ms: u64,
+}
+
+/// One speculative sandbox execution attempt for an [`Intent`].
+///
+/// Git branch names are optional projections (`projected_git_ref`); the
+/// attempt's identity (`attempt_id`) is completely decoupled from branch names.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Attempt {
+    pub attempt_id: String,
+    pub intent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_attempt_id: Option<String>,
+    pub grant_id: String,
+    pub harness_ref: String,
+    pub base_template_id: String,
+    pub sandbox_id: String,
+    pub head_commit_sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verifier_exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation: Option<ExecutionAttestation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub staged_effects: Vec<StagedEffect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projected_git_ref: Option<String>,
+    pub status: AttemptStatus,
+    pub created_at_ms: u64,
+}
+
+// ============================================================================
+// RFC-0003 Forge Records (`github_mirrors`, `git_refs`, `changes`, `change_bindings`)
+// ============================================================================
+
+/// Synchronization direction for a GitHub shadow mirror.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MirrorSyncMode {
+    #[default]
+    Bidirectional,
+    PullOnly,
+}
+
+impl MirrorSyncMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bidirectional => "bidirectional",
+            Self::PullOnly => "pull_only",
+        }
+    }
+
+    /// Parses a mirror sync mode string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::InvalidInput`] for unknown values.
+    pub fn parse(raw: &str) -> Result<Self, DomainError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "bidirectional" => Ok(Self::Bidirectional),
+            "pull_only" | "pull-only" => Ok(Self::PullOnly),
+            other => Err(DomainError::InvalidInput(format!(
+                "invalid mirror sync mode {other:?} (expected bidirectional or pull_only)"
+            ))),
+        }
+    }
+}
+
+/// Registered GitHub repository mirror paired with a Living Repo Golden Snapshot.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GitHubMirror {
+    pub repo_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub default_branch: String,
+    pub sync_mode: MirrorSyncMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_main_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_main_template_id: Option<String>,
+    pub last_synced_at_ms: u64,
+    pub created_at_ms: u64,
+}
+
+/// Per-ref compare-and-swap pointer (RFC-0003 §9.1 `git_refs`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GitRefRecord {
+    pub repo_id: String,
+    pub ref_name: String,
+    pub oid: String,
+    pub version: u64,
+}
+
+/// Immutable pack/WAL entry (RFC-0003 §9.1 `git_wal`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GitWalEntry {
+    pub repo_id: String,
+    pub seq: u64,
+    pub pack_cas_ref: String,
+    pub ref_ops_json: String,
+    pub created_at_ms: u64,
+}
+
+/// First-class JJ-style conflict status on a change (fail-closed merge gate).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictState {
+    #[default]
+    Clean,
+    Conflicted,
+}
+
+impl ConflictState {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Clean => "clean",
+            Self::Conflicted => "conflicted",
+        }
+    }
+
+    /// Parses a persisted conflict state string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::InvalidInput`] on unknown strings.
+    pub fn parse(raw: &str) -> Result<Self, DomainError> {
+        match raw {
+            "clean" => Ok(Self::Clean),
+            "conflicted" => Ok(Self::Conflicted),
+            other => Err(DomainError::InvalidInput(format!(
+                "unknown conflict_state {other:?}"
+            ))),
+        }
+    }
+}
+
+/// Explicit FSM status for a `Change` / Verifiable Proposal (RFC-0003 §9.1).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeStatus {
+    #[default]
+    Draft,
+    Verifying,
+    Ready,
+    Queued,
+    Merged,
+    Abandoned,
+}
+
+impl ChangeStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Draft => "draft",
+            Self::Verifying => "verifying",
+            Self::Ready => "ready",
+            Self::Queued => "queued",
+            Self::Merged => "merged",
+            Self::Abandoned => "abandoned",
+        }
+    }
+
+    /// Parses a persisted change status string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::InvalidInput`] on unknown values.
+    pub fn parse(raw: &str) -> Result<Self, DomainError> {
+        match raw {
+            "draft" => Ok(Self::Draft),
+            "verifying" => Ok(Self::Verifying),
+            "ready" => Ok(Self::Ready),
+            "queued" => Ok(Self::Queued),
+            "merged" => Ok(Self::Merged),
+            "abandoned" => Ok(Self::Abandoned),
+            other => Err(DomainError::InvalidInput(format!(
+                "unknown change status {other:?}"
+            ))),
+        }
+    }
+
+    /// Pure FSM transition guard for a Verifiable Proposal.
+    #[must_use]
+    pub const fn can_transition_to(self, next: Self) -> bool {
+        matches!(
+            (self, next),
+            (Self::Draft, Self::Draft | Self::Verifying | Self::Abandoned)
+                | (
+                    Self::Verifying,
+                    Self::Verifying | Self::Ready | Self::Draft | Self::Abandoned
+                )
+                | (
+                    Self::Ready,
+                    Self::Ready | Self::Verifying | Self::Queued | Self::Merged | Self::Abandoned
+                )
+                | (
+                    Self::Queued,
+                    Self::Verifying | Self::Ready | Self::Merged | Self::Abandoned
+                )
+        )
+    }
+}
+
+/// Immutable Change-ID record (RFC-0003 §9.1 `changes`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ChangeRecord {
+    pub change_id: String,
+    pub repo_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_change_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_number: Option<u64>,
+    pub head_commit_sha: String,
+    pub base_commit_sha: String,
+    pub conflict_state: ConflictState,
+    pub status: ChangeStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub staged_effects: Vec<StagedEffect>,
+    pub updated_at_ms: u64,
+}
+
+impl ChangeRecord {
+    /// Transitions this change's status fail-closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::ConflictedChange`] if trying to mark `Ready`, `Queued`,
+    /// or `Merged` while `conflict_state == Conflicted`, or
+    /// [`DomainError::InvalidTransition`] if the transition is disallowed.
+    pub fn transition(&mut self, next: ChangeStatus, now_ms: u64) -> Result<(), DomainError> {
+        if !self.status.can_transition_to(next) {
+            return Err(DomainError::InvalidTransition {
+                from: self.status.as_str().to_owned(),
+                to: next.as_str().to_owned(),
+            });
+        }
+        if matches!(
+            next,
+            ChangeStatus::Ready | ChangeStatus::Queued | ChangeStatus::Merged
+        ) && self.conflict_state == ConflictState::Conflicted
+        {
+            return Err(DomainError::ConflictedChange(self.change_id.clone()));
+        }
+        self.status = next;
+        self.updated_at_ms = now_ms;
+        Ok(())
+    }
+}
+
+/// Execution binding attaching `(change_id, commit_sha)` to its warm template,
+/// live sandbox, verified checkpoint, Scale-to-Zero preview, and signed attestation
+/// (RFC-0003 §9.1 `change_bindings`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ChangeBinding {
+    pub change_id: String,
+    pub commit_sha: String,
+    pub base_template_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_checkpoint_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_service_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_revision_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation_sig: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation: Option<ExecutionAttestation>,
+    pub updated_at_ms: u64,
+}
+
+/// Persisted trajectory metadata row (RFC-0003 §9.1 `trajectories`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TrajectoryRecord {
+    pub trace_id: String,
+    pub change_id: String,
+    pub base_template_cas: String,
+    pub harness_ref: String,
+    pub blob_cas_ref: String,
+    pub attempts_summary_json: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_diff_cas_ref: Option<String>,
+    pub training_opt_in: bool,
+    pub created_at_ms: u64,
+}

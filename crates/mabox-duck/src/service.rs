@@ -19,12 +19,17 @@ use crate::executor::{
     DuckQueryExecutor, ExecutorError, QueryExecutionResult, SqlIntent, classify_and_guard_sql,
     sha256_hex,
 };
+use crate::flight_sql::{ColumnarFlightResponse, LakeProtocolInfo, to_columnar_flight_response};
 use crate::fsm::{
     DuckSessionEffect, DuckSessionError, DuckSessionEvent, DuckSessionFsm, DuckSessionState,
     LakeOperation, LeaseState, SessionPhase, evaluate_tenant_access,
 };
+use crate::gc::{DEFAULT_ORPHAN_GC_GRACE_MS, OrphanGcReport, OrphanParquetCompactor};
 use crate::mabox_api::MaboxControlClient;
-use crate::mount_plan::{SandboxMountPlan, build_sandbox_mount_plan, canonical_branch_data_prefix};
+use crate::mount_plan::{
+    SandboxMountPlan, build_sandbox_mount_plan, canonical_branch_data_prefix, canonical_lake_prefix,
+};
+use crate::pg_catalog::PgDuckLakeCatalogClient;
 use crate::store::{
     BranchRecord, LakeRecord, QueryAuditRecord, SnapshotRecord, SqliteDuckStore, StoreError,
 };
@@ -97,6 +102,15 @@ pub struct CreateBranchRequest {
 pub struct PauseSessionRequest {
     #[serde(default)]
     pub branch: Option<String>,
+}
+
+/// Request payload for `POST /v1/lakes/{id}/gc`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RunOrphanGcRequest {
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub gc_grace_ms: Option<u64>,
 }
 
 /// Detailed view returned by `GET /v1/lakes/{id}`.
@@ -226,6 +240,8 @@ pub struct DuckService {
     store: Arc<SqliteDuckStore>,
     control: Arc<dyn MaboxControlClient>,
     executor: Arc<dyn DuckQueryExecutor>,
+    compactor: Option<Arc<OrphanParquetCompactor>>,
+    pg_catalog: Option<Arc<PgDuckLakeCatalogClient>>,
     sessions: Mutex<BTreeMap<SessionKey, SessionSlot>>,
 }
 
@@ -253,8 +269,24 @@ impl DuckService {
             store,
             control,
             executor,
+            compactor: None,
+            pg_catalog: None,
             sessions: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// Attaches a trusted out-of-band [`OrphanParquetCompactor`] for `POST /v1/lakes/{id}/gc`.
+    #[must_use]
+    pub fn with_compactor(mut self, compactor: Arc<OrphanParquetCompactor>) -> Self {
+        self.compactor = Some(compactor);
+        self
+    }
+
+    /// Attaches a `#90` HA PostgreSQL `DuckLake` catalog coordinator.
+    #[must_use]
+    pub fn with_pg_catalog(mut self, pg_catalog: Arc<PgDuckLakeCatalogClient>) -> Self {
+        self.pg_catalog = Some(pg_catalog);
+        self
     }
 
     /// Returns server health and active session count.
@@ -426,6 +458,28 @@ impl DuckService {
             created_at_ms: unix_now_ms(),
         };
         self.store.create_branch(&new_branch)?;
+        self.control
+            .fork_sandbox(
+                &lake.tenant,
+                &parent.sandbox_id,
+                &new_branch.sandbox_id,
+                new_branch.created_at_ms,
+            )
+            .await
+            .map_err(|e| ServiceError::Upstream(e.to_string()))?;
+        if let Some(pg) = &self.pg_catalog {
+            pg.fork_branch_catalog(
+                &lake.tenant,
+                &lake.lake_id,
+                &parent.branch,
+                &new_branch.branch,
+                parent.head_snapshot,
+                &new_branch.write_prefix,
+                new_branch.created_at_ms,
+            )
+            .await
+            .map_err(|e| ServiceError::Upstream(e.to_string()))?;
+        }
         self.executor
             .clone_branch_state(
                 &lake.tenant,
@@ -562,7 +616,7 @@ impl DuckService {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     async fn execute_admitted_query(
         &self,
         key: &SessionKey,
@@ -642,7 +696,8 @@ impl DuckService {
                     return Err(err);
                 }
 
-                // Persist catalog snapshot receipt in SQLite store before advancing FSM to CatalogCommitted.
+                // Persist catalog snapshot receipt in optional #90 HA PG & SQLite store
+                // strictly before advancing FSM to CatalogCommitted (`INV-S19`).
                 let snap_record = SnapshotRecord {
                     lake_id: branch_rec.lake_id.clone(),
                     tenant: branch_rec.tenant.clone(),
@@ -654,6 +709,27 @@ impl DuckService {
                     sql_sha256: sql_hash.to_owned(),
                     committed_at_ms: unix_now_ms(),
                 };
+                if let Some(pg) = &self.pg_catalog
+                    && let Err(err) = pg
+                        .record_snapshot_file(
+                            &snap_record.tenant,
+                            &snap_record.lake_id,
+                            &snap_record.branch,
+                            snap_record.snapshot,
+                            &snap_record.parquet_path,
+                            &snap_record.parquet_sha256,
+                            snap_record.session_epoch,
+                            snap_record.committed_at_ms,
+                        )
+                        .await
+                {
+                    let _ = self.apply_fsm_event(
+                        key,
+                        branch_rec.head_snapshot,
+                        DuckSessionEvent::AbortUncommittedTx,
+                    );
+                    return Err(ServiceError::Upstream(err.to_string()));
+                }
                 if let Err(err) = self.store.record_snapshot_commit(&snap_record) {
                     let _ = self.apply_fsm_event(
                         key,
@@ -720,6 +796,110 @@ impl DuckService {
                 .map_err(|e| ServiceError::Upstream(e.to_string()))?;
         }
         Ok(paused_state)
+    }
+
+    /// Executes a SQL query and packs results into Arrow-aligned dense columnar vectors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError`] on auth denial, SQL guard rejection, or execution failure.
+    pub async fn query_columnar(
+        &self,
+        caller: &CallerIdentity,
+        lake_id: &str,
+        req: QueryLakeRequest,
+    ) -> Result<ColumnarFlightResponse, ServiceError> {
+        let resp = self.query_lake(caller, lake_id, req).await?;
+        Ok(to_columnar_flight_response(resp))
+    }
+
+    /// Returns protocol & `#95` PG connection-parking descriptors for `lake_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Forbidden` on cross-tenant access or `NotFound` if lake is missing.
+    pub fn protocol_info(
+        &self,
+        caller: &CallerIdentity,
+        lake_id: &str,
+        pg_wire_listen: Option<String>,
+    ) -> Result<LakeProtocolInfo, ServiceError> {
+        let lake = self.load_authorized_lake(caller, lake_id, LakeOperation::Inspect)?;
+        let plan = build_sandbox_mount_plan(&lake.tenant, &lake.config, DEFAULT_BRANCH, true)
+            .map_err(ServiceError::BadRequest)?;
+        Ok(LakeProtocolInfo {
+            lake_id: lake.lake_id.clone(),
+            tenant: lake.tenant,
+            http_query_path: format!("/v1/lakes/{}/query", lake.lake_id),
+            flight_columnar_path: format!("/v1/lakes/{}/flight/query", lake.lake_id),
+            pg_wire_listen,
+            pg_connection_parking: plan.connection_parking,
+            pg_database_format: format!("{}[@<branch>]", lake.lake_id),
+        })
+    }
+
+    /// Runs a trusted out-of-band grace-window orphan Parquet GC sweep (`INV-S20`)
+    /// against `lake_id` using the current wall clock.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Forbidden` on cross-tenant access, `Conflict` if no compactor is configured,
+    /// or `Upstream` if authoritative live-set fetch or storage listing/deletion fails.
+    pub async fn run_orphan_gc(
+        &self,
+        caller: &CallerIdentity,
+        lake_id: &str,
+        req: RunOrphanGcRequest,
+    ) -> Result<OrphanGcReport, ServiceError> {
+        self.run_orphan_gc_at(caller, lake_id, req, unix_now_ms())
+            .await
+    }
+
+    /// Runs a trusted out-of-band grace-window orphan Parquet GC sweep at an explicit
+    /// `now_unix_ms` clock timestamp (fail-closed if authoritative PG catalog fails).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError`] on authorization, catalog, or storage failure.
+    pub async fn run_orphan_gc_at(
+        &self,
+        caller: &CallerIdentity,
+        lake_id: &str,
+        req: RunOrphanGcRequest,
+        now_unix_ms: u64,
+    ) -> Result<OrphanGcReport, ServiceError> {
+        let lake = self.load_authorized_lake(caller, lake_id, LakeOperation::RunOrphanGc)?;
+        let Some(compactor) = &self.compactor else {
+            return Err(ServiceError::Conflict(
+                "orphan Parquet compactor is not configured on this server".to_owned(),
+            ));
+        };
+        let mut authoritative_live = self
+            .store
+            .list_all_live_parquet_paths(&lake.tenant, &lake.lake_id)?;
+        if let Some(pg) = &self.pg_catalog {
+            let pg_live = pg
+                .list_authoritative_live_files(&lake.tenant, &lake.lake_id)
+                .await
+                .map_err(|e| {
+                    ServiceError::Upstream(format!(
+                        "INV-S20 fail-closed PG catalog live-set fetch failed: {e}"
+                    ))
+                })?;
+            authoritative_live.extend(pg_live);
+        }
+        let prefix = canonical_lake_prefix(&lake.tenant, &lake.config);
+        let grace_ms = req.gc_grace_ms.unwrap_or(DEFAULT_ORPHAN_GC_GRACE_MS);
+        compactor
+            .sweep_orphans(
+                &prefix,
+                &authoritative_live,
+                now_unix_ms,
+                grace_ms,
+                req.dry_run,
+            )
+            .await
+            .map_err(|e| ServiceError::Upstream(e.to_string()))
     }
 
     async fn admit_and_wake_session(

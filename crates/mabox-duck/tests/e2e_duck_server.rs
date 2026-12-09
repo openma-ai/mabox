@@ -48,6 +48,7 @@ async fn spawn_test_server(
         listen_addr: addr,
         default_tenant: "tenant-default".to_owned(),
         auth_token,
+        pg_wire_listen: None,
     });
     tokio::spawn(async move {
         let _ = serve_on_listener(listener, service, options).await;

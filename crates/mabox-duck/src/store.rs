@@ -4,6 +4,7 @@
 //! snapshot receipts, and query audit logs. Completely independent of `mabox-control`'s
 //! database schema (`RFC-0005 §3` non-invasive red line #1).
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
 use std::sync::Mutex;
@@ -579,6 +580,37 @@ impl SqliteDuckStore {
             out.push(item.map_err(|e| StoreError::Database(e.to_string()))?);
         }
         Ok(out)
+    }
+
+    /// Returns the union of all committed Parquet artifact paths across EVERY
+    /// branch and snapshot of `(tenant, lake_id)` for orphan GC (`INV-S20`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Database`] on SQLite failure.
+    pub fn list_all_live_parquet_paths(
+        &self,
+        tenant: &str,
+        lake_id: &str,
+    ) -> Result<BTreeSet<String>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| StoreError::Database("store lock poisoned".to_owned()))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT parquet_path
+                 FROM duck_snapshots WHERE tenant = ?1 AND lake_id = ?2",
+            )
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![tenant, lake_id], |r| r.get::<_, String>(0))
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let mut live = BTreeSet::new();
+        for item in rows {
+            live.insert(item.map_err(|e| StoreError::Database(e.to_string()))?);
+        }
+        Ok(live)
     }
 
     /// Appends a query audit record.

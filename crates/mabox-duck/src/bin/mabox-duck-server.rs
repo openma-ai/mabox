@@ -1,4 +1,4 @@
-//! Standalone HTTP server binary for `mabox duck` (RFC-0005 Phase 1).
+//! Standalone HTTP + PostgreSQL v3 Wire server binary for `mabox duck` (RFC-0005).
 
 #![forbid(unsafe_code)]
 
@@ -10,24 +10,28 @@ use std::sync::Arc;
 
 use mabox_duck::{
     DEFAULT_DUCK_LISTEN_ADDR, DuckQueryExecutor, DuckService, EmbeddedSqlExecutor,
-    HttpMaboxControlClient, InMemoryMaboxControlClient, LocalDuckCliExecutor, MaboxControlClient,
+    HttpMaboxControlClient, InMemoryMaboxControlClient, LocalDuckCliExecutor, LocalWormPrefixStore,
+    MaboxControlClient, OrphanParquetCompactor, PgDuckLakeCatalogClient, PgWireServerOptions,
     SandboxDuckExecutor, ServerOptions, SqliteDuckStore, serve_on_listener,
+    serve_pg_wire_on_listener,
 };
 use tokio::net::TcpListener;
 
 fn print_help() {
     println!(
-        "mabox-duck-server — Serverless DuckDB + DuckLake Gateway (RFC-0005 Phase 1)\n\n\
+        "mabox-duck-server — Serverless DuckDB + DuckLake Gateway (RFC-0005)\n\n\
          USAGE\n\
            mabox-duck-server [OPTIONS]\n\n\
          OPTIONS\n\
-           --listen ADDR          Bind address (default {DEFAULT_DUCK_LISTEN_ADDR})\n\
+           --listen ADDR          HTTP bind address (default {DEFAULT_DUCK_LISTEN_ADDR})\n\
+           --pg-listen ADDR       Optional PostgreSQL v3 wire bind address (e.g. 127.0.0.1:5433)\n\
+           --pg-catalog-url URL   Optional #90 HA PostgreSQL DuckLake catalog URL\n\
            --data-dir PATH        Local SQLite metadata & staging directory (default .mabox-duck)\n\
            --backend MODE         Execution backend: embedded | local_duckdb | sandbox (default embedded)\n\
            --duckdb-bin PATH      Path to local duckdb binary when --backend local_duckdb (default duckdb)\n\
            --mabox-endpoint URL   mabox-control public HTTP URL when --backend sandbox (default http://127.0.0.1:8080)\n\
            --mabox-token TOKEN    Optional bearer token for mabox-control API\n\
-           --auth-token TOKEN     Optional bearer token required on all /v1/* requests\n\
+           --auth-token TOKEN     Optional bearer token / PG password required on requests\n\
            --default-tenant ID    Fallback tenant when X-Mabox-Tenant header is omitted (default default)\n\
            -h, --help             Show this help message"
     );
@@ -49,6 +53,12 @@ async fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut listen_str =
         env::var("MABOX_DUCK_LISTEN").unwrap_or_else(|_| DEFAULT_DUCK_LISTEN_ADDR.to_owned());
+    let mut pg_listen_str = env::var("MABOX_DUCK_PG_LISTEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let mut pg_catalog_url = env::var("MABOX_DUCK_PG_CATALOG_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
     let mut data_dir =
         PathBuf::from(env::var("MABOX_DUCK_DATA_DIR").unwrap_or_else(|_| ".mabox-duck".to_owned()));
     let mut backend = env::var("MABOX_DUCK_BACKEND").unwrap_or_else(|_| "embedded".to_owned());
@@ -75,6 +85,8 @@ async fn run() -> Result<(), String> {
                 return Ok(());
             }
             "--listen" => listen_str = next_val(&mut i, "--listen")?,
+            "--pg-listen" => pg_listen_str = Some(next_val(&mut i, "--pg-listen")?),
+            "--pg-catalog-url" => pg_catalog_url = Some(next_val(&mut i, "--pg-catalog-url")?),
             "--data-dir" => data_dir = PathBuf::from(next_val(&mut i, "--data-dir")?),
             "--backend" => backend = next_val(&mut i, "--backend")?,
             "--duckdb-bin" => duckdb_bin = next_val(&mut i, "--duckdb-bin")?,
@@ -128,11 +140,37 @@ async fn run() -> Result<(), String> {
             }
         };
 
-    let service = Arc::new(DuckService::new(store, control, executor));
+    let compactor = Arc::new(OrphanParquetCompactor::new(Arc::new(
+        LocalWormPrefixStore::new(data_dir.join("worm_lake")),
+    )));
+    let mut service_builder = DuckService::new(store, control, executor).with_compactor(compactor);
+    if let Some(pg_url) = pg_catalog_url {
+        let pg_client = Arc::new(
+            PgDuckLakeCatalogClient::new(pg_url)
+                .map_err(|e| format!("invalid --pg-catalog-url: {e}"))?,
+        );
+        service_builder = service_builder.with_pg_catalog(pg_client);
+    }
+    let service = Arc::new(service_builder);
+
+    let pg_listener = match pg_listen_str {
+        Some(ref raw) => {
+            let pg_addr: SocketAddr = raw
+                .parse()
+                .map_err(|e| format!("invalid --pg-listen address `{raw}`: {e}"))?;
+            let bound = TcpListener::bind(pg_addr)
+                .await
+                .map_err(|e| format!("bind PG wire {pg_addr}: {e}"))?;
+            Some((bound, pg_addr))
+        }
+        None => None,
+    };
+
     let options = Arc::new(ServerOptions {
         listen_addr,
-        default_tenant,
-        auth_token,
+        default_tenant: default_tenant.clone(),
+        auth_token: auth_token.clone(),
+        pg_wire_listen: pg_listener.as_ref().map(|(_, a)| a.to_string()),
     });
     let listener = TcpListener::bind(listen_addr)
         .await
@@ -143,13 +181,34 @@ async fn run() -> Result<(), String> {
         service.health().engine_backend
     );
 
-    tokio::select! {
-        res = serve_on_listener(listener, service, options) => {
-            res.map_err(|e| format!("server accept loop failed: {e}"))
+    if let Some((pg_bound, pg_addr)) = pg_listener {
+        eprintln!("mabox-duck-server PG v3 wire listening on postgres://{pg_addr}");
+        let pg_opts = Arc::new(PgWireServerOptions {
+            listen_addr: pg_addr,
+            default_tenant,
+            auth_token,
+        });
+        tokio::select! {
+            res = serve_on_listener(listener, Arc::clone(&service), options) => {
+                res.map_err(|e| format!("HTTP server accept loop failed: {e}"))
+            }
+            res = serve_pg_wire_on_listener(pg_bound, service, pg_opts) => {
+                res.map_err(|e| format!("PG wire accept loop failed: {e}"))
+            }
+            _ = tokio::signal::ctrl_c() => {
+                eprintln!("mabox-duck-server shutting down cleanly");
+                Ok(())
+            }
         }
-        _ = tokio::signal::ctrl_c() => {
-            eprintln!("mabox-duck-server shutting down cleanly");
-            Ok(())
+    } else {
+        tokio::select! {
+            res = serve_on_listener(listener, service, options) => {
+                res.map_err(|e| format!("server accept loop failed: {e}"))
+            }
+            _ = tokio::signal::ctrl_c() => {
+                eprintln!("mabox-duck-server shutting down cleanly");
+                Ok(())
+            }
         }
     }
 }

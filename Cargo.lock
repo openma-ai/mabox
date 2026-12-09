@@ -2258,15 +2258,18 @@ name = "mabox-duck"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "futures-util",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "object_store",
  "reqwest 0.13.5",
  "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+ "tokio-postgres",
  "toml",
 ]
 

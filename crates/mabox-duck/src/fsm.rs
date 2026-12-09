@@ -556,6 +556,7 @@ impl DuckSessionFsm {
     /// # Errors
     ///
     /// Returns [`DuckSessionError`] on precondition or safety guard failure.
+    #[allow(clippy::too_many_lines)]
     pub fn step(
         state: &DuckSessionState,
         event: DuckSessionEvent,
@@ -578,6 +579,7 @@ pub enum LakeOperation {
     QueryWrite,
     CreateBranch,
     PauseSession,
+    RunOrphanGc,
 }
 
 /// Pure multi-tenant non-interference guard (`INV-SEC8`, Goguen-Meseguer).
@@ -709,6 +711,332 @@ pub fn bfs_verify_duck_session_fsm(
     }
 
     Ok(visited.len())
+}
+
+// =============================================================================
+// Phase 2 Pure Sans-I/O FSMs (`INV-S20`, `INV-L7`, `#173`):
+//   1. `PgWireParkingFsm` (isomorphic to `formal/ilvm/duck_pg_wire_parking.ilvm`)
+//   2. `evaluate_orphan_parquet_sweep` (isomorphic to `formal/ilvm/duck_orphan_parquet_gc.ilvm`)
+// =============================================================================
+
+/// PostgreSQL v3 wire connection lifecycle phase (`#95` parking parity).
+#[derive(
+    Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PgConnPhase {
+    #[default]
+    Active,
+    Parked,
+    Waking,
+    Closed,
+}
+
+/// PostgreSQL v3 `ReadyForQuery` transaction readiness state.
+#[derive(
+    Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PgTxState {
+    #[default]
+    IdleOutsideTx,
+    QueryInFlight,
+    InTransaction,
+    FailedTransaction,
+}
+
+/// Pure Sans-I/O state of one PG v3 wire client connection (`INV-S20`, `INV-L7`).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+pub struct PgWireParkingState {
+    pub conn_phase: PgConnPhase,
+    pub pg_tx: PgTxState,
+    pub session_dirty: bool,
+    pub wake_seq: u64,
+    pub reattach_seq: u64,
+}
+
+impl PgWireParkingState {
+    /// Checks all `INV-S20` PG v3 connection parking invariants.
+    ///
+    /// # Errors
+    ///
+    /// Returns a static violation message when an invariant is breached.
+    pub fn check_invariants(&self) -> Result<(), &'static str> {
+        if matches!(self.conn_phase, PgConnPhase::Parked | PgConnPhase::Waking)
+            && (self.pg_tx != PgTxState::IdleOutsideTx || self.session_dirty)
+        {
+            return Err(
+                "INV-S20: PG v3 connection parking/waking requires clean ReadyForQuery('I') and session_dirty == false",
+            );
+        }
+        if self.reattach_seq > self.wake_seq {
+            return Err("INV-S20: reattach_seq must never exceed wake_seq");
+        }
+        Ok(())
+    }
+
+    /// Returns `true` iff this connection is eligible for `#95` idle-session parking.
+    #[must_use]
+    pub const fn can_park_now(&self) -> bool {
+        matches!(self.conn_phase, PgConnPhase::Active)
+            && matches!(self.pg_tx, PgTxState::IdleOutsideTx)
+            && !self.session_dirty
+            && self.wake_seq == self.reattach_seq
+    }
+}
+
+/// Inputs to [`PgWireParkingFsm::step`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PgWireParkingEvent {
+    BeginTx,
+    FailTx,
+    EndTx,
+    StartInFlightQuery,
+    FinishInFlightQuery,
+    MarkSessionDirty,
+    ParkIdleConnection,
+    CloseParkedWithoutWake,
+    WakeOnBoundedQuery { payload_bytes: usize },
+    CompleteReattach,
+    AbortWakeClose,
+}
+
+/// Pure effects emitted by [`PgWireParkingFsm::step`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PgWireParkingEffect {
+    DetachBackendAndParkSocket,
+    TriggerCoalescedWake { wake_seq: u64 },
+    ReplayStartupAndFlushQuery { reattach_seq: u64 },
+    CloseClientSocketWithoutWake,
+}
+
+/// Default `#95` PG wire wake buffer cap (64 KiB).
+pub const PG_WIRE_MAX_WAKE_BUFFER_BYTES: usize = 65_536;
+
+/// Pure Sans-I/O PG v3 connection parking state machine (`INV-S20`).
+pub struct PgWireParkingFsm;
+
+impl PgWireParkingFsm {
+    /// Transitions [`PgWireParkingState`] deterministically.
+    ///
+    /// # Errors
+    ///
+    /// Returns a static error description on precondition or `INV-S20` guard violation.
+    #[allow(clippy::too_many_lines)]
+    pub fn step(
+        state: &PgWireParkingState,
+        event: PgWireParkingEvent,
+    ) -> Result<(PgWireParkingState, Vec<PgWireParkingEffect>), &'static str> {
+        if state.conn_phase == PgConnPhase::Closed {
+            return Err("INV-S20: Closed PG v3 connection is absorbing and cannot transition");
+        }
+        let mut next = state.clone();
+        let mut effects = Vec::new();
+        match event {
+            PgWireParkingEvent::BeginTx => {
+                if state.conn_phase != PgConnPhase::Active
+                    || state.pg_tx != PgTxState::IdleOutsideTx
+                {
+                    return Err("BeginTx requires Active + IdleOutsideTx");
+                }
+                next.pg_tx = PgTxState::InTransaction;
+            }
+            PgWireParkingEvent::FailTx => {
+                if state.conn_phase != PgConnPhase::Active
+                    || state.pg_tx != PgTxState::InTransaction
+                {
+                    return Err("FailTx requires Active + InTransaction");
+                }
+                next.pg_tx = PgTxState::FailedTransaction;
+            }
+            PgWireParkingEvent::EndTx => {
+                if state.conn_phase != PgConnPhase::Active
+                    || !matches!(
+                        state.pg_tx,
+                        PgTxState::InTransaction | PgTxState::FailedTransaction
+                    )
+                {
+                    return Err("EndTx requires Active + (InTransaction | FailedTransaction)");
+                }
+                next.pg_tx = PgTxState::IdleOutsideTx;
+            }
+            PgWireParkingEvent::StartInFlightQuery => {
+                if state.conn_phase != PgConnPhase::Active
+                    || state.pg_tx != PgTxState::IdleOutsideTx
+                {
+                    return Err("StartInFlightQuery requires Active + IdleOutsideTx");
+                }
+                next.pg_tx = PgTxState::QueryInFlight;
+            }
+            PgWireParkingEvent::FinishInFlightQuery => {
+                if state.conn_phase != PgConnPhase::Active
+                    || state.pg_tx != PgTxState::QueryInFlight
+                {
+                    return Err("FinishInFlightQuery requires Active + QueryInFlight");
+                }
+                next.pg_tx = PgTxState::IdleOutsideTx;
+            }
+            PgWireParkingEvent::MarkSessionDirty => {
+                if state.conn_phase != PgConnPhase::Active {
+                    return Err("MarkSessionDirty requires Active connection");
+                }
+                next.session_dirty = true;
+            }
+            PgWireParkingEvent::ParkIdleConnection => {
+                if !state.can_park_now() {
+                    return Err(
+                        "INV-S20: refusing to park PG connection outside clean ReadyForQuery('I')",
+                    );
+                }
+                next.conn_phase = PgConnPhase::Parked;
+                effects.push(PgWireParkingEffect::DetachBackendAndParkSocket);
+            }
+            PgWireParkingEvent::CloseParkedWithoutWake => {
+                if state.conn_phase != PgConnPhase::Parked {
+                    return Err("CloseParkedWithoutWake requires Parked connection");
+                }
+                next.conn_phase = PgConnPhase::Closed;
+                effects.push(PgWireParkingEffect::CloseClientSocketWithoutWake);
+            }
+            PgWireParkingEvent::WakeOnBoundedQuery { payload_bytes } => {
+                if state.conn_phase != PgConnPhase::Parked
+                    || state.pg_tx != PgTxState::IdleOutsideTx
+                    || state.session_dirty
+                {
+                    return Err("WakeOnBoundedQuery requires cleanly Parked connection");
+                }
+                if payload_bytes > PG_WIRE_MAX_WAKE_BUFFER_BYTES {
+                    next.conn_phase = PgConnPhase::Closed;
+                    effects.push(PgWireParkingEffect::CloseClientSocketWithoutWake);
+                } else {
+                    let next_wake = state.wake_seq.checked_add(1).ok_or("wake_seq overflow")?;
+                    next.conn_phase = PgConnPhase::Waking;
+                    next.wake_seq = next_wake;
+                    effects.push(PgWireParkingEffect::TriggerCoalescedWake {
+                        wake_seq: next_wake,
+                    });
+                }
+            }
+            PgWireParkingEvent::CompleteReattach => {
+                if state.conn_phase != PgConnPhase::Waking || state.reattach_seq >= state.wake_seq {
+                    return Err(
+                        "CompleteReattach requires Waking connection with pending wake_seq",
+                    );
+                }
+                next.conn_phase = PgConnPhase::Active;
+                next.pg_tx = PgTxState::IdleOutsideTx;
+                next.reattach_seq = state.wake_seq;
+                effects.push(PgWireParkingEffect::ReplayStartupAndFlushQuery {
+                    reattach_seq: next.reattach_seq,
+                });
+            }
+            PgWireParkingEvent::AbortWakeClose => {
+                if state.conn_phase != PgConnPhase::Waking {
+                    return Err("AbortWakeClose requires Waking connection");
+                }
+                next.conn_phase = PgConnPhase::Closed;
+                effects.push(PgWireParkingEffect::CloseClientSocketWithoutWake);
+            }
+        }
+        debug_assert!(next.check_invariants().is_ok());
+        Ok((next, effects))
+    }
+}
+
+/// Exhaustive bounded BFS verification over [`PgWireParkingFsm`].
+///
+/// # Errors
+///
+/// Returns an invariant failure description if any reachable state violates `INV-S20`.
+pub fn bfs_verify_pg_wire_parking_fsm(max_wakes: u64) -> Result<usize, String> {
+    let init = PgWireParkingState::default();
+    init.check_invariants().map_err(ToOwned::to_owned)?;
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(init.clone());
+    queue.push_back(init);
+
+    let events = [
+        PgWireParkingEvent::BeginTx,
+        PgWireParkingEvent::FailTx,
+        PgWireParkingEvent::EndTx,
+        PgWireParkingEvent::StartInFlightQuery,
+        PgWireParkingEvent::FinishInFlightQuery,
+        PgWireParkingEvent::MarkSessionDirty,
+        PgWireParkingEvent::ParkIdleConnection,
+        PgWireParkingEvent::CloseParkedWithoutWake,
+        PgWireParkingEvent::WakeOnBoundedQuery { payload_bytes: 128 },
+        PgWireParkingEvent::WakeOnBoundedQuery {
+            payload_bytes: PG_WIRE_MAX_WAKE_BUFFER_BYTES + 1,
+        },
+        PgWireParkingEvent::CompleteReattach,
+        PgWireParkingEvent::AbortWakeClose,
+    ];
+
+    while let Some(st) = queue.pop_front() {
+        for ev in events {
+            if let Ok((next, _)) = PgWireParkingFsm::step(&st, ev) {
+                if next.wake_seq > max_wakes {
+                    continue;
+                }
+                next.check_invariants()
+                    .map_err(|e| format!("PgWireParkingFsm invariant failed after {ev:?}: {e}"))?;
+                if visited.insert(next.clone()) {
+                    queue.push_back(next);
+                }
+            }
+        }
+    }
+    Ok(visited.len())
+}
+
+/// Candidate Parquet object inspected by the trusted grace-window orphan GC (`INV-S20`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct OrphanGcCandidate {
+    pub object_path: String,
+    pub size_bytes: u64,
+    pub last_modified_unix_ms: Option<u64>,
+}
+
+/// Pure GC classification for a single object (`INV-S20`, aligned with `ADR-021` `INV-S18`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrphanGcDecision {
+    KeepLiveReferenced,
+    KeepWithinGrace,
+    KeepMissingTimestampFailClosed,
+    ReclaimOrphan,
+}
+
+/// Pure Sans-I/O decision function for trusted out-of-band orphan Parquet GC.
+///
+/// Guarantees:
+/// - Any object in `authoritative_live_set` (across `main` and all `#90` PG `CoW`
+///   branches) is strictly retained (`KeepLiveReferenced`).
+/// - Any object missing a modification timestamp while `gc_grace_ms > 0` fails
+///   closed (`KeepMissingTimestampFailClosed`).
+/// - Any object younger than `gc_grace_ms` is strictly retained (`KeepWithinGrace`).
+#[must_use]
+pub fn evaluate_orphan_parquet_sweep(
+    candidate: &OrphanGcCandidate,
+    authoritative_live_set: &BTreeSet<String>,
+    now_unix_ms: u64,
+    gc_grace_ms: u64,
+) -> OrphanGcDecision {
+    if authoritative_live_set.contains(&candidate.object_path) {
+        return OrphanGcDecision::KeepLiveReferenced;
+    }
+    if gc_grace_ms > 0 {
+        let Some(mtime_ms) = candidate.last_modified_unix_ms else {
+            return OrphanGcDecision::KeepMissingTimestampFailClosed;
+        };
+        if now_unix_ms.saturating_sub(mtime_ms) < gc_grace_ms {
+            return OrphanGcDecision::KeepWithinGrace;
+        }
+    }
+    OrphanGcDecision::ReclaimOrphan
 }
 
 #[cfg(test)]
@@ -887,6 +1215,82 @@ mod tests {
                 endpoint: "https://s3.us-east-1.amazonaws.com",
             })
             .is_err()
+        );
+    }
+
+    #[test]
+    fn exhaustive_bfs_pg_wire_parking_fsm_preserves_invariants() {
+        let states = bfs_verify_pg_wire_parking_fsm(2)
+            .expect("exhaustive PG wire parking BFS must pass with zero violations");
+        assert!(
+            states >= 15,
+            "expected non-trivial PG state space, got {states}"
+        );
+    }
+
+    #[test]
+    fn pg_wire_parking_forbids_park_in_tx_and_resurrection() {
+        let s0 = PgWireParkingState::default();
+        let (in_tx, _) = PgWireParkingFsm::step(&s0, PgWireParkingEvent::BeginTx).unwrap();
+        assert!(PgWireParkingFsm::step(&in_tx, PgWireParkingEvent::ParkIdleConnection).is_err());
+
+        let (failed_tx, _) = PgWireParkingFsm::step(&in_tx, PgWireParkingEvent::FailTx).unwrap();
+        assert!(
+            PgWireParkingFsm::step(&failed_tx, PgWireParkingEvent::ParkIdleConnection).is_err()
+        );
+
+        let (clean, _) = PgWireParkingFsm::step(&failed_tx, PgWireParkingEvent::EndTx).unwrap();
+        let (parked, _) =
+            PgWireParkingFsm::step(&clean, PgWireParkingEvent::ParkIdleConnection).unwrap();
+        let (closed, eff) =
+            PgWireParkingFsm::step(&parked, PgWireParkingEvent::CloseParkedWithoutWake).unwrap();
+        assert_eq!(eff, vec![PgWireParkingEffect::CloseClientSocketWithoutWake]);
+        assert!(PgWireParkingFsm::step(&closed, PgWireParkingEvent::CompleteReattach).is_err());
+    }
+
+    #[test]
+    fn orphan_gc_never_deletes_live_branch_or_young_parquet() {
+        let mut live = BTreeSet::new();
+        live.insert("lake/acme/sales/ducklake/snap_000001.parquet".to_owned());
+
+        let live_obj = OrphanGcCandidate {
+            object_path: "lake/acme/sales/ducklake/snap_000001.parquet".to_owned(),
+            size_bytes: 4096,
+            last_modified_unix_ms: Some(1_000),
+        };
+        assert_eq!(
+            evaluate_orphan_parquet_sweep(&live_obj, &live, 9_999_999, 60_000),
+            OrphanGcDecision::KeepLiveReferenced
+        );
+
+        let young_orphan = OrphanGcCandidate {
+            object_path: "lake/acme/sales/ducklake/orphan_young.parquet".to_owned(),
+            size_bytes: 4096,
+            last_modified_unix_ms: Some(95_000),
+        };
+        assert_eq!(
+            evaluate_orphan_parquet_sweep(&young_orphan, &live, 100_000, 60_000),
+            OrphanGcDecision::KeepWithinGrace
+        );
+
+        let missing_ts = OrphanGcCandidate {
+            object_path: "lake/acme/sales/ducklake/orphan_no_ts.parquet".to_owned(),
+            size_bytes: 4096,
+            last_modified_unix_ms: None,
+        };
+        assert_eq!(
+            evaluate_orphan_parquet_sweep(&missing_ts, &live, 9_999_999, 60_000),
+            OrphanGcDecision::KeepMissingTimestampFailClosed
+        );
+
+        let old_orphan = OrphanGcCandidate {
+            object_path: "lake/acme/sales/ducklake/orphan_old.parquet".to_owned(),
+            size_bytes: 4096,
+            last_modified_unix_ms: Some(10_000),
+        };
+        assert_eq!(
+            evaluate_orphan_parquet_sweep(&old_orphan, &live, 100_000, 60_000),
+            OrphanGcDecision::ReclaimOrphan
         );
     }
 }

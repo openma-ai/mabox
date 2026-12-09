@@ -1,0 +1,195 @@
+// First-Principles ILVM specification for RFC-0005 Phase 2 (`#173` / `#95` parity):
+// PostgreSQL v3 Wire Protocol Idle-Session Connection Parking Boundary Safety.
+//
+// Universal safety & liveness invariants (`INV-S20`, `INV-L7`):
+//   1. `INV_PG_PARK_ONLY_AT_CLEAN_IDLE`: Parking MUST ONLY engage at clean
+//      `ReadyForQuery('I')` (`IdleOutsideTx`) with `session_dirty == false` —
+//      NEVER mid-query (`QueryInFlight`), mid-tx (`InTransaction`), or in
+//      `FailedTransaction` (`'E'`).
+//   2. `INV_PG_CLOSED_ABSORBING`: Once a client TCP connection enters `Closed`,
+//      it MUST NEVER reattach or resurrect into `Active`, `Parked`, or `Waking`.
+//   3. `INV_PG_ACK_SOUNDNESS`: Returning `Ok` from park, wake, or reattach
+//      requires the underlying mutating effect to have durably applied, and
+//      every wake/reattach strictly advances `reattach_seq <= wake_seq <= 1`.
+//   4. `LIVE_PG_WAKE_CONVERGES`: Under strong fairness, every `Waking` PG v3
+//      connection eventually resolves to `Active` or `Closed`.
+
+module duck_pg_wire_parking version 1
+
+type PgConnPhase = enum { Active, Parked, Waking, Closed }
+type PgTxState = enum { IdleOutsideTx, QueryInFlight, InTransaction, FailedTransaction }
+
+state DuckPgWireParking {
+  conn_phase: PgConnPhase = Active,
+  pg_tx: PgTxState = IdleOutsideTx,
+  session_dirty: bool = false,
+  was_closed: bool = false,
+  wake_seq: u64 = 0,
+  reattach_seq: u64 = 0,
+  park_acked: bool = false,
+  wake_acked: bool = false,
+  reattach_acked: bool = false,
+  tx_ended_cleanly: bool = false,
+  query_finished_cleanly: bool = false,
+  ever_woke_on_close: bool = false,
+}
+
+effects {
+  mutating park_pg_socket() -> ()
+    apply {
+      conn_phase = Parked;
+      wake_acked = false;
+      reattach_acked = false;
+    };
+
+  mutating trigger_pg_wake(next_wake: u64) -> ()
+    apply {
+      conn_phase = Waking;
+      wake_seq = next_wake;
+      park_acked = false;
+      reattach_acked = false;
+    };
+
+  mutating reattach_pg_backend(next_reattach: u64) -> ()
+    apply {
+      conn_phase = Active;
+      pg_tx = IdleOutsideTx;
+      reattach_seq = next_reattach;
+      park_acked = false;
+      wake_acked = false;
+    };
+}
+
+invariant INV_PG_PARK_ONLY_AT_CLEAN_IDLE "PG v3 connection parking MUST ONLY engage at ReadyForQuery('I') with clean session state" {
+  (conn_phase == Parked => (pg_tx == IdleOutsideTx && session_dirty == false)) &&
+  (conn_phase == Waking => (pg_tx == IdleOutsideTx && session_dirty == false)) &&
+  ever_woke_on_close == false
+}
+
+invariant INV_PG_CLOSED_ABSORBING "Once Closed, a PG v3 client connection MUST NEVER resurrect to Active, Parked, or Waking" {
+  (was_closed == true => conn_phase == Closed) &&
+  (conn_phase == Closed => (was_closed == true && park_acked == false && wake_acked == false))
+}
+
+invariant INV_PG_ACK_SOUNDNESS "Park, wake, reattach, tx-end, and query-finish acks require exact protocol preconditions and monotonic sequence" {
+  (park_acked == true => (conn_phase == Parked && pg_tx == IdleOutsideTx && session_dirty == false)) &&
+  (wake_acked == true => (conn_phase == Waking && pg_tx == IdleOutsideTx && session_dirty == false && wake_seq > reattach_seq)) &&
+  (reattach_acked == true => (conn_phase == Active && reattach_seq == wake_seq && reattach_seq > 0 && park_acked == false && wake_acked == false)) &&
+  (tx_ended_cleanly == true => (conn_phase == Active && pg_tx == IdleOutsideTx)) &&
+  (query_finished_cleanly == true => (conn_phase == Active && pg_tx == IdleOutsideTx)) &&
+  reattach_seq <= wake_seq &&
+  wake_seq <= 1
+}
+
+eventually strong_fair LIVE_PG_WAKE_CONVERGES "Under fair scheduling, every Waking PG v3 connection converges to Active or Closed" {
+  conn_phase == Waking ~> (conn_phase == Active || conn_phase == Closed)
+}
+
+flow pg_begin_tx()
+  requires conn_phase == Active && pg_tx == IdleOutsideTx
+{
+  pg_tx = InTransaction;
+  tx_ended_cleanly = false;
+  query_finished_cleanly = false;
+  return Ok();
+}
+
+flow pg_fail_tx()
+  requires conn_phase == Active && pg_tx == InTransaction
+{
+  pg_tx = FailedTransaction;
+  return Ok();
+}
+
+flow pg_end_tx()
+  requires conn_phase == Active && (pg_tx == InTransaction || pg_tx == FailedTransaction)
+{
+  pg_tx = IdleOutsideTx;
+  tx_ended_cleanly = true;
+  return Ok();
+}
+
+flow pg_start_inflight_query()
+  requires conn_phase == Active && pg_tx == IdleOutsideTx
+{
+  pg_tx = QueryInFlight;
+  tx_ended_cleanly = false;
+  query_finished_cleanly = false;
+  return Ok();
+}
+
+flow pg_finish_inflight_query()
+  requires conn_phase == Active && pg_tx == QueryInFlight
+{
+  pg_tx = IdleOutsideTx;
+  query_finished_cleanly = true;
+  return Ok();
+}
+
+flow pg_mark_session_dirty()
+  requires conn_phase == Active && session_dirty == false
+{
+  session_dirty = true;
+  return Ok();
+}
+
+flow pg_park_idle_connection()
+  requires conn_phase == Active && pg_tx == IdleOutsideTx && session_dirty == false && wake_seq == reattach_seq
+{
+  tx_ended_cleanly = false;
+  query_finished_cleanly = false;
+  @pg_park
+  perform park_pg_socket() on {
+    Rejected | Ambiguous => {
+      return Err("park_rejected");
+    }
+  };
+  park_acked = true;
+  return Ok();
+}
+
+flow pg_close_parked_without_wake()
+  requires conn_phase == Parked
+{
+  conn_phase = Closed;
+  was_closed = true;
+  park_acked = false;
+  return Ok();
+}
+
+flow pg_wake_on_bounded_query()
+  requires conn_phase == Parked && pg_tx == IdleOutsideTx && session_dirty == false && wake_seq < 1
+{
+  let next_wake = wake_seq + 1;
+  @pg_wake
+  perform trigger_pg_wake(next_wake) on {
+    Rejected | Ambiguous => {
+      return Err("wake_rejected");
+    }
+  };
+  wake_acked = true;
+  return Ok();
+}
+
+flow pg_complete_reattach()
+  requires conn_phase == Waking && reattach_seq < wake_seq
+{
+  let next_reattach = wake_seq;
+  @pg_reattach
+  perform reattach_pg_backend(next_reattach) on {
+    Rejected | Ambiguous => {
+      return Err("reattach_failed");
+    }
+  };
+  reattach_acked = true;
+  return Ok();
+}
+
+flow pg_abort_wake_close()
+  requires conn_phase == Waking
+{
+  conn_phase = Closed;
+  was_closed = true;
+  wake_acked = false;
+  return Ok();
+}

@@ -34,11 +34,13 @@ use crate::{
     OperationListFilter, OperationListPage, OperationPhase, OperationRef, PREEMPTION_PARKED_ACTION,
     PersistedExecRequest, PersistedExecResult, PersistedIdempotency, PersistedNode,
     PersistedOperation, PersistedSandbox, PersistedSpec, PruneStats, RebalanceAction,
-    RebalanceConfig, RebalanceExecutionReport, STATE_VERSION, SandboxKey, SandboxListFilter,
-    SandboxListPage, SandboxPolicy, SandboxRecord, SandboxStateWire, SchedulerStrategy, StoreError,
-    TemplateBuildEvent, TemplateRecord, apply_template_build_event, build_postgres_tls,
+    RebalanceConfig, RebalanceExecutionReport, ResolvedParentTemplate, STATE_VERSION, SandboxKey,
+    SandboxListFilter, SandboxListPage, SandboxPolicy, SandboxRecord, SandboxStateWire,
+    SchedulerStrategy, StoreError, TemplateBuildEvent, TemplateRecord, TemplateStatus,
+    apply_template_build_event, build_postgres_tls, check_template_delete_safety,
     decode_operation_cursor, decode_sandbox_cursor, encode_operation_cursor, encode_sandbox_cursor,
-    extract_live_disk_snapshot_metadata, normalize_pool_id, unix_now_ms, validate_api_key_id,
+    extract_live_disk_snapshot_metadata, normalize_pool_id, normalize_template_record_with_parent,
+    resolve_and_validate_incremental_parent, unix_now_ms, validate_api_key_id,
     validate_api_key_record, validate_checkpoint_id, validate_template_id,
 };
 
@@ -3653,17 +3655,30 @@ impl NormalizedPostgresStore {
             validate_template_id(alias)?;
         }
         record.spec.validate()?;
+        let mut normalized = record.clone();
+        if normalized.effective_base_template_id().is_some() {
+            let tenant_templates = self.list_templates_async(Some(&normalized.tenant)).await?;
+            let require_ready = normalized.status == TemplateStatus::Pending;
+            if let Some(parent) = resolve_and_validate_incremental_parent(
+                &normalized,
+                &tenant_templates,
+                require_ready,
+            )? {
+                normalize_template_record_with_parent(&mut normalized, parent);
+            }
+        }
         let client = self.get_client().await?;
-        let pool = record.pool().to_owned();
-        let status = record.status.as_str();
-        let version = u64_to_i64(record.version, "template.version")?;
-        let updated = u64_to_i64(record.updated_unix_ms, "template.updated_unix_ms")?;
+        let pool = normalized.pool().to_owned();
+        let status = normalized.status.as_str();
+        let version = u64_to_i64(normalized.version, "template.version")?;
+        let updated = u64_to_i64(normalized.updated_unix_ms, "template.updated_unix_ms")?;
+        let base_template_id = normalized.effective_base_template_id().map(str::to_owned);
         let stmt = client
             .prepare_cached(
                 "INSERT INTO mabox_templates \
                  (tenant_id, template_id, alias, pool, status, version, payload, updated_unix_ms, \
-                  canonical_rootfs_digest, artifacts_by_format_json) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+                  canonical_rootfs_digest, artifacts_by_format_json, base_template_id) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
                  ON CONFLICT (tenant_id, template_id) DO UPDATE SET \
                    alias = EXCLUDED.alias, \
                    pool = EXCLUDED.pool, \
@@ -3672,7 +3687,8 @@ impl NormalizedPostgresStore {
                    payload = EXCLUDED.payload, \
                    updated_unix_ms = EXCLUDED.updated_unix_ms, \
                    canonical_rootfs_digest = EXCLUDED.canonical_rootfs_digest, \
-                   artifacts_by_format_json = EXCLUDED.artifacts_by_format_json",
+                   artifacts_by_format_json = EXCLUDED.artifacts_by_format_json, \
+                   base_template_id = EXCLUDED.base_template_id",
             )
             .await
             .map_err(backend_err)?;
@@ -3680,21 +3696,22 @@ impl NormalizedPostgresStore {
             .execute(
                 &stmt,
                 &[
-                    &record.tenant,
-                    &record.template_id,
-                    &record.alias,
+                    &normalized.tenant,
+                    &normalized.template_id,
+                    &normalized.alias,
                     &pool,
                     &status,
                     &version,
-                    &Json(record),
+                    &Json(&normalized),
                     &updated,
-                    &record.canonical_rootfs_digest,
-                    &Json(&record.artifacts_by_format),
+                    &normalized.canonical_rootfs_digest,
+                    &Json(&normalized.artifacts_by_format),
+                    &base_template_id,
                 ],
             )
             .await
             .map_err(backend_err)?;
-        Ok(record.clone())
+        Ok(normalized)
     }
 
     /// Looks up a template by `(tenant, template_id_or_alias)`.
@@ -3779,6 +3796,11 @@ impl NormalizedPostgresStore {
         tenant: &str,
         id_or_alias: &str,
     ) -> Result<Option<TemplateRecord>, ControlError> {
+        let Some(target) = self.get_template_async(tenant, id_or_alias).await? else {
+            return Ok(None);
+        };
+        let tenant_templates = self.list_templates_async(Some(tenant)).await?;
+        check_template_delete_safety(tenant, &target.template_id, &tenant_templates)?;
         let client = self.get_client().await?;
         let by_id_stmt = client
             .prepare_cached(
@@ -3788,29 +3810,8 @@ impl NormalizedPostgresStore {
             )
             .await
             .map_err(backend_err)?;
-        if let Some(row) = client
-            .query_opt(&by_id_stmt, &[&tenant, &id_or_alias])
-            .await
-            .map_err(backend_err)?
-        {
-            let payload: Json<TemplateRecord> = row.try_get(0).map_err(backend_err)?;
-            return Ok(Some(payload.0));
-        }
-        let by_alias_stmt = client
-            .prepare_cached(
-                "DELETE FROM mabox_templates \
-                 WHERE ctid = (\
-                     SELECT ctid FROM mabox_templates \
-                     WHERE tenant_id = $1 AND alias = $2 \
-                     ORDER BY template_id ASC \
-                     LIMIT 1\
-                 ) \
-                 RETURNING payload",
-            )
-            .await
-            .map_err(backend_err)?;
         let row = client
-            .query_opt(&by_alias_stmt, &[&tenant, &id_or_alias])
+            .query_opt(&by_id_stmt, &[&tenant, &target.template_id])
             .await
             .map_err(backend_err)?;
         match row {
@@ -3876,11 +3877,19 @@ impl NormalizedPostgresStore {
         for row in rows {
             let payload: Json<TemplateRecord> = row.try_get(0).map_err(backend_err)?;
             let record = payload.0;
+            let parent = if let Some(parent_id) = record.effective_base_template_id() {
+                self.get_template_async(&record.tenant, parent_id)
+                    .await?
+                    .map(|p| ResolvedParentTemplate::from_record(&p))
+            } else {
+                None
+            };
             out.push(NodeTemplateBuildDispatch {
                 tenant: record.tenant,
                 template_id: record.template_id,
                 version: record.version,
                 spec: record.spec,
+                parent,
             });
         }
         Ok(out)

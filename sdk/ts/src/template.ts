@@ -45,6 +45,8 @@ export interface TemplateOciMetadataView {
 
 export interface TemplateSpecWire {
   base_image: string;
+  base_template_id?: string;
+  isolation_class?: string;
   steps?: TemplateBuildStepWire[];
   vcpu_count?: number;
   memory_mib?: number;
@@ -90,6 +92,7 @@ export interface TemplateRecordView {
   alias?: string | null;
   version: number;
   status: TemplateStatus;
+  base_template_id?: string | null;
   spec: TemplateSpecWire;
   resolved_oci_digest?: string | null;
   rootfs_digest?: string | null;
@@ -116,6 +119,8 @@ export interface TemplateBuildOptions extends MaboxClientOptions {
    * dispatching a worker build (requires `rootfsDigest`, `goldenSnapshot`, or `cas://`).
    */
   build?: boolean;
+  /** Optional parent `Ready` template ID (or alias) to CoW-fork incrementally from. */
+  baseTemplateId?: string;
   rootfsDigest?: string;
   goldenSnapshot?: { source_sandbox: string; checkpoint_id: string };
 }
@@ -133,6 +138,8 @@ export interface TemplateBuildOptions extends MaboxClientOptions {
  */
 export class Template {
   readonly #baseImage: string;
+  readonly #baseTemplateId?: string;
+  readonly #isolationClass?: string;
   readonly #steps: TemplateBuildStepWire[];
   readonly #vcpuCount: number;
   readonly #memoryMib: number;
@@ -148,6 +155,8 @@ export class Template {
 
   private constructor(init: {
     baseImage: string;
+    baseTemplateId?: string;
+    isolationClass?: string;
     steps?: TemplateBuildStepWire[];
     vcpuCount?: number;
     memoryMib?: number;
@@ -162,6 +171,8 @@ export class Template {
     prewarmReplicas?: number;
   }) {
     this.#baseImage = init.baseImage;
+    this.#baseTemplateId = init.baseTemplateId;
+    this.#isolationClass = init.isolationClass;
     this.#steps = init.steps ? [...init.steps] : [];
     this.#vcpuCount = init.vcpuCount ?? 1;
     this.#memoryMib = init.memoryMib ?? 512;
@@ -181,9 +192,21 @@ export class Template {
     return new Template({ baseImage: image });
   }
 
+  /** Starts an incremental template by CoW-forking from an existing `Ready` parent template. */
+  static fromTemplate(baseTemplateId: string, options?: { baseImage?: string }): Template {
+    return new Template({
+      baseImage: options?.baseImage ?? "",
+      baseTemplateId,
+    });
+  }
+
   #clone(overrides: Partial<ConstructorParameters<typeof Template>[0]>): Template {
     return new Template({
       baseImage: overrides.baseImage ?? this.#baseImage,
+      baseTemplateId:
+        "baseTemplateId" in overrides ? overrides.baseTemplateId : this.#baseTemplateId,
+      isolationClass:
+        "isolationClass" in overrides ? overrides.isolationClass : this.#isolationClass,
       steps: overrides.steps ?? this.#steps,
       vcpuCount: overrides.vcpuCount ?? this.#vcpuCount,
       memoryMib: overrides.memoryMib ?? this.#memoryMib,
@@ -317,10 +340,22 @@ export class Template {
     });
   }
 
+  /** Configures incremental CoW baking from an existing `Ready` parent template ID or alias. */
+  baseTemplate(baseTemplateId: string): Template {
+    return this.#clone({ baseTemplateId });
+  }
+
+  /** Pins target isolation class (`"micro_vm"`, `"user_kernel"`, `"container"`, `"isolate"`). */
+  isolationClass(isolationClass: string): Template {
+    return this.#clone({ isolationClass });
+  }
+
   /** Serializes the builder into the control-plane `TemplateSpec` wire format. */
   toSpec(): TemplateSpecWire {
     return {
       base_image: this.#baseImage,
+      ...(this.#baseTemplateId ? { base_template_id: this.#baseTemplateId } : {}),
+      ...(this.#isolationClass ? { isolation_class: this.#isolationClass } : {}),
       ...(this.#steps.length > 0 ? { steps: this.#steps } : {}),
       vcpu_count: this.#vcpuCount,
       memory_mib: this.#memoryMib,
@@ -350,11 +385,27 @@ export class Template {
     const initialWait = wait ? Math.min(timeoutMs, client.defaultWaitMs) : 0;
     const postPath = initialWait > 0 ? `/v1/templates?wait_ms=${initialWait}` : "/v1/templates";
 
+    const spec = this.toSpec();
+    const resolvedBaseTemplateId = options.baseTemplateId ?? spec.base_template_id;
+    if (
+      options.baseTemplateId &&
+      spec.base_template_id &&
+      options.baseTemplateId !== spec.base_template_id
+    ) {
+      throw new Error(
+        `conflicting baseTemplateId (${options.baseTemplateId} vs ${spec.base_template_id})`,
+      );
+    }
+    if (resolvedBaseTemplateId) {
+      spec.base_template_id = resolvedBaseTemplateId;
+    }
+
     let record = await client.request<TemplateRecordView>("POST", postPath, {
       tenant: client.tenant,
       template_id: templateId,
       ...(options.alias ? { alias: options.alias } : {}),
-      spec: this.toSpec(),
+      ...(resolvedBaseTemplateId ? { base_template_id: resolvedBaseTemplateId } : {}),
+      spec,
       build: shouldBuild,
       ...(options.rootfsDigest ? { rootfs_digest: options.rootfsDigest } : {}),
       ...(options.goldenSnapshot ? { golden_snapshot: options.goldenSnapshot } : {}),

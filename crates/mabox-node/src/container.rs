@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use mabox_control::{
     GoldenSnapshotRef, MountKind, MountSpec, MountWriteMode, NetworkAction, NetworkPolicy,
-    ProfileCatalog, SandboxPolicy, TemplateOciMetadata, TemplateSpec,
+    ProfileCatalog, SandboxPolicy, TemplateSpec,
 };
 use mabox_core::{SandboxId, SandboxSpec};
 use mabox_proxy::{
@@ -1007,9 +1007,29 @@ impl ContainerRuntime {
         version: u64,
         spec: &TemplateSpec,
     ) -> Result<TemplateBuildOutcome, ContainerRuntimeError> {
+        self.build_template_with_parent(tenant, template_id, version, spec, None)
+    }
+
+    /// Builds a container template from `spec.base_image` or incrementally from
+    /// a `Ready` parent template's committed container checkpoint (`parent`,
+    /// Issue #123).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContainerRuntimeError`] if container start/fork, step
+    /// execution, snapshot commit, or cleanup fails.
+    pub fn build_template_with_parent(
+        &mut self,
+        tenant: &str,
+        template_id: &str,
+        version: u64,
+        spec: &TemplateSpec,
+        parent: Option<&mabox_control::ResolvedParentTemplate>,
+    ) -> Result<TemplateBuildOutcome, ContainerRuntimeError> {
         let mut logs = vec![format!(
-            "container builder: base_image={} steps={}",
+            "container builder: base_image={} parent={} steps={}",
             spec.base_image,
+            parent.map_or("none", |p| p.template_id.as_str()),
             spec.steps.len()
         )];
         let safe_tenant = template_builder::sanitize_template_path_segment(tenant);
@@ -1027,10 +1047,19 @@ impl ContainerRuntime {
             lease_ttl: Some(Duration::from_secs(600)),
             renewal_window: Duration::from_secs(30),
         };
-        let build_policy = template_builder::build_isolated_build_policy(spec, None);
+        let mut build_policy = template_builder::build_isolated_build_policy(spec, None);
+        let mut oci_metadata = parent.map_or_default(|p| p.oci_metadata.clone());
+        if let Some(parent) = parent
+            && let Some(pg) = &parent.golden_snapshot
+        {
+            logs.push(format!(
+                "container incremental fork from parent template {} snapshot {}/{}",
+                parent.template_id, pg.source_sandbox, pg.checkpoint_id
+            ));
+            build_policy.template_snapshot = Some(pg.clone());
+        }
         self.launch_with_policy(&bake_id, &build_spec, &build_policy)?;
 
-        let mut oci_metadata = TemplateOciMetadata::default();
         let run_res: Result<GoldenSnapshotRef, ContainerRuntimeError> = (|| {
             let mut req_id = 1_u64;
             template_builder::run_build_steps_on_runtime(
@@ -1057,9 +1086,13 @@ impl ContainerRuntime {
         let golden = run_res?;
         destroy_res?;
 
-        let cache_key = template_builder::compute_template_cache_key(&spec.base_image, &spec.steps);
+        let cache_key = if let Some(parent) = parent {
+            template_builder::compute_incremental_template_cache_key(parent, &spec.steps)
+        } else {
+            template_builder::compute_template_cache_key(&spec.base_image, &spec.steps)
+        };
         Ok(TemplateBuildOutcome {
-            resolved_oci_digest: None,
+            resolved_oci_digest: parent.and_then(|p| p.resolved_oci_digest.clone()),
             rootfs_digest: None,
             golden_snapshot: Some(golden),
             init_path: None,

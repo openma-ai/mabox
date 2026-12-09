@@ -154,8 +154,10 @@ pub use services::{
 };
 pub use sqlite_store::{SqliteDurability, SqliteStore};
 pub use templates::{
-    NodeArtifactPrewarmDispatch, NodeTemplateBuildDispatch, TemplateBuildEvent, TemplateBuildStep,
-    TemplateOciMetadata, TemplateRecord, TemplateSpec, TemplateStatus, apply_template_build_event,
+    NodeArtifactPrewarmDispatch, NodeTemplateBuildDispatch, ResolvedParentTemplate,
+    TemplateBuildEvent, TemplateBuildStep, TemplateOciMetadata, TemplateRecord, TemplateSpec,
+    TemplateStatus, apply_template_build_event, check_template_delete_safety,
+    normalize_template_record_with_parent, resolve_and_validate_incremental_parent,
     validate_template_id,
 };
 pub use tenant_store::{
@@ -12813,16 +12815,26 @@ impl<S: ControlStore> ControlPlane<S> {
         }
         record.spec.validate()?;
         self.mutate(|state| {
+            let mut normalized = record.clone();
+            let require_ready = normalized.status == TemplateStatus::Pending;
+            if let Some(parent) = resolve_and_validate_incremental_parent(
+                &normalized,
+                &state.templates,
+                require_ready,
+            )? {
+                let parent_cloned = parent.clone();
+                normalize_template_record_with_parent(&mut normalized, &parent_cloned);
+            }
             if let Some(existing) = state
                 .templates
                 .iter_mut()
-                .find(|t| t.tenant == record.tenant && t.template_id == record.template_id)
+                .find(|t| t.tenant == normalized.tenant && t.template_id == normalized.template_id)
             {
-                *existing = record.clone();
+                *existing = normalized.clone();
             } else {
-                state.templates.push(record.clone());
+                state.templates.push(normalized.clone());
             }
-            Ok(record.clone())
+            Ok(normalized)
         })
     }
 
@@ -12876,7 +12888,12 @@ impl<S: ControlStore> ControlPlane<S> {
                 t.tenant == tenant
                     && (t.template_id == id_or_alias || t.alias.as_deref() == Some(id_or_alias))
             });
-            Ok(pos.map(|idx| state.templates.remove(idx)))
+            let Some(idx) = pos else {
+                return Ok(None);
+            };
+            let target_id = state.templates[idx].template_id.clone();
+            check_template_delete_safety(tenant, &target_id, &state.templates)?;
+            Ok(Some(state.templates.remove(idx)))
         })
     }
 
@@ -12895,22 +12912,39 @@ impl<S: ControlStore> ControlPlane<S> {
     ) -> Result<Vec<NodeTemplateBuildDispatch>, ControlError> {
         let target_pool = normalize_pool_id(pool);
         self.mutate(|state| {
-            let mut claimed = Vec::new();
-            for tmpl in &mut state.templates {
-                if claimed.len() >= max_claims {
+            let mut claimed_indices = Vec::new();
+            for (idx, tmpl) in state.templates.iter_mut().enumerate() {
+                if claimed_indices.len() >= max_claims {
                     break;
                 }
                 if tmpl.status == TemplateStatus::Pending && tmpl.pool() == target_pool {
                     tmpl.status = TemplateStatus::Building;
                     tmpl.assigned_builder_node = Some(node_id.to_owned());
                     tmpl.updated_unix_ms = now_unix_ms;
-                    claimed.push(NodeTemplateBuildDispatch {
-                        tenant: tmpl.tenant.clone(),
-                        template_id: tmpl.template_id.clone(),
-                        version: tmpl.version,
-                        spec: tmpl.spec.clone(),
-                    });
+                    claimed_indices.push(idx);
                 }
+            }
+            let mut claimed = Vec::with_capacity(claimed_indices.len());
+            for idx in claimed_indices {
+                let tmpl = &state.templates[idx];
+                let parent = tmpl.effective_base_template_id().and_then(|parent_id| {
+                    state
+                        .templates
+                        .iter()
+                        .find(|t| {
+                            t.tenant == tmpl.tenant
+                                && (t.template_id == parent_id
+                                    || t.alias.as_deref() == Some(parent_id))
+                        })
+                        .map(ResolvedParentTemplate::from_record)
+                });
+                claimed.push(NodeTemplateBuildDispatch {
+                    tenant: tmpl.tenant.clone(),
+                    template_id: tmpl.template_id.clone(),
+                    version: tmpl.version,
+                    spec: tmpl.spec.clone(),
+                    parent,
+                });
             }
             Ok(claimed)
         })

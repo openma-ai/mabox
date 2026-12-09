@@ -2969,6 +2969,26 @@ impl GVisorRuntime {
         version: u64,
         spec: &TemplateSpec,
     ) -> Result<TemplateBuildOutcome, GVisorRuntimeError> {
+        self.build_template_with_parent(tenant, template_id, version, spec, None)
+    }
+
+    /// Builds a dynamic `gVisor` template from an OCI image, CAS archive, local
+    /// rootfs directory, or by CoW-forking a `Ready` parent template (`parent`,
+    /// Issue #123).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GVisorRuntimeError`] on OCI pull/unpack, parent CoW-fork,
+    /// build step, or CAS error.
+    #[allow(clippy::too_many_lines)]
+    pub fn build_template_with_parent(
+        &mut self,
+        tenant: &str,
+        template_id: &str,
+        version: u64,
+        spec: &TemplateSpec,
+        parent: Option<&mabox_control::ResolvedParentTemplate>,
+    ) -> Result<TemplateBuildOutcome, GVisorRuntimeError> {
         let mut logs = Vec::new();
         let tmpl_dir = self
             .config
@@ -2980,7 +3000,37 @@ impl GVisorRuntime {
 
         let mut resolved_oci_digest = None;
         let mut oci_metadata = TemplateOciMetadata::default();
-        let rootfs_dir = if template_builder::is_oci_base_image(&spec.base_image) {
+        let rootfs_dir = if let Some(parent) = parent {
+            let protected =
+                template_builder::protect_parent_template_artifacts(&self.storage, parent, None);
+            resolved_oci_digest.clone_from(&parent.resolved_oci_digest);
+            oci_metadata = parent.oci_metadata.clone();
+            let dst = tmpl_dir.join("rootfs");
+            if let Some(digest_hex) = parent.rootfs_digest.as_deref() {
+                let cas_ref = format!("cas://{digest_hex}");
+                let resolved =
+                    self.resolve_and_materialize_oci_source(&cas_ref, &SandboxPolicy::default())?;
+                clone_tree_cow(&resolved.rootfs_dir, &dst)?;
+                logs.push(format!(
+                    "gVisor incremental CoW fork from parent template {} v{} ({cas_ref}, protected {} CAS digests)",
+                    parent.template_id,
+                    parent.version,
+                    protected.len()
+                ));
+            } else if Path::new(&spec.base_image).is_dir() {
+                clone_tree_cow(Path::new(&spec.base_image), &dst)?;
+                logs.push(format!(
+                    "gVisor incremental CoW fork from parent template {} local dir {}",
+                    parent.template_id, spec.base_image
+                ));
+            } else {
+                return Err(GVisorRuntimeError::InvalidBundle(format!(
+                    "parent template {} has no resolvable CAS rootfs_digest for gVisor incremental build",
+                    parent.template_id
+                )));
+            }
+            dst
+        } else if template_builder::is_oci_base_image(&spec.base_image) {
             let blob_cache = self.config.state_dir.join("oci-blobs");
             let built = template_builder::prepare_oci_rootfs_blocking(
                 spec,
@@ -2998,6 +3048,13 @@ impl GVisorRuntime {
                 built.unpack_report.files_extracted
             ));
             built.rootfs_dir
+        } else if parse_cas_ref(&spec.base_image).is_some() {
+            let resolved = self
+                .resolve_and_materialize_oci_source(&spec.base_image, &SandboxPolicy::default())?;
+            let dst = tmpl_dir.join("rootfs");
+            clone_tree_cow(&resolved.rootfs_dir, &dst)?;
+            oci_metadata = resolved.oci_metadata;
+            dst
         } else {
             let src = PathBuf::from(&spec.base_image);
             let dst = tmpl_dir.join("rootfs");
@@ -3154,8 +3211,12 @@ impl GVisorRuntime {
                 }
             };
 
-        let base_key = resolved_oci_digest.as_deref().unwrap_or(&spec.base_image);
-        let cache_key = template_builder::compute_template_cache_key(base_key, &spec.steps);
+        let cache_key = if let Some(parent) = parent {
+            template_builder::compute_incremental_template_cache_key(parent, &spec.steps)
+        } else {
+            let base_key = resolved_oci_digest.as_deref().unwrap_or(&spec.base_image);
+            template_builder::compute_template_cache_key(base_key, &spec.steps)
+        };
         logs.push(format!(
             "packed gVisor OCI template rootfs tar into CAS ({rootfs_digest}, {} bytes)",
             blob_ref.bytes
@@ -6936,6 +6997,8 @@ mod tests {
 
         let tmpl_spec = TemplateSpec {
             base_image: oci_ref,
+            base_template_id: None,
+            isolation_class: None,
             steps: vec![mabox_control::TemplateBuildStep::Env {
                 vars: BTreeMap::from([("GVISOR_BAKED".to_owned(), "yes".to_owned())]),
             }],
@@ -8207,6 +8270,8 @@ done
 
         let tmpl_spec = TemplateSpec {
             base_image: base_rootfs.display().to_string(),
+            base_template_id: None,
+            isolation_class: None,
             steps: vec![
                 mabox_control::TemplateBuildStep::StartCmd {
                     args: vec![

@@ -462,8 +462,11 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
         alias: Some("python-tck".to_owned()),
         version: 1,
         status: TemplateStatus::Pending,
+        base_template_id: None,
         spec: TemplateSpec {
             base_image: "python:3.12-slim".to_owned(),
+            base_template_id: None,
+            isolation_class: None,
             steps: Vec::new(),
             vcpu_count: 1,
             memory_mib: 512,
@@ -594,6 +597,206 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
         .await
         .unwrap_or_else(|e| panic!("[{backend}] list_templates: {e}"));
     assert_eq!(listed.len(), 1);
+
+    // 8b. Incremental template baking from parent Ready template (`base_template_id`):
+    //     lineage persistence, fail-closed validation, GC pin while active, and parent resolution.
+    let mut bad_self = ready.clone();
+    bad_self.status = TemplateStatus::Pending;
+    bad_self.base_template_id = Some("py-tck".to_owned());
+    bad_self.spec.base_template_id = Some("py-tck".to_owned());
+    assert!(
+        repo.upsert_template(&bad_self).await.is_err(),
+        "[{backend}] self-referencing base_template_id must fail closed"
+    );
+
+    let mut bad_cross_tenant = ready.clone();
+    "tenant-other".clone_into(&mut bad_cross_tenant.tenant);
+    "py-child-steal".clone_into(&mut bad_cross_tenant.template_id);
+    bad_cross_tenant.alias = None;
+    bad_cross_tenant.status = TemplateStatus::Pending;
+    bad_cross_tenant.base_template_id = Some("py-tck".to_owned());
+    bad_cross_tenant.spec.base_template_id = Some("py-tck".to_owned());
+    assert!(
+        repo.upsert_template(&bad_cross_tenant).await.is_err(),
+        "[{backend}] cross-tenant base_template_id must fail closed"
+    );
+
+    let mut bad_arch = ready.clone();
+    "py-child-arm64".clone_into(&mut bad_arch.template_id);
+    bad_arch.alias = None;
+    bad_arch.status = TemplateStatus::Pending;
+    bad_arch.base_template_id = Some("py-tck".to_owned());
+    bad_arch.spec.base_template_id = Some("py-tck".to_owned());
+    "arm64".clone_into(&mut bad_arch.spec.arch);
+    assert!(
+        repo.upsert_template(&bad_arch).await.is_err(),
+        "[{backend}] mismatched arch base_template_id must fail closed"
+    );
+
+    let mut bad_iso = ready.clone();
+    "py-child-iso".clone_into(&mut bad_iso.template_id);
+    bad_iso.alias = None;
+    bad_iso.status = TemplateStatus::Pending;
+    bad_iso.base_template_id = Some("py-tck".to_owned());
+    bad_iso.spec.base_template_id = Some("py-tck".to_owned());
+    bad_iso.spec.isolation_class = Some(mabox_core::IsolationClass::UserKernel);
+    assert!(
+        repo.upsert_template(&bad_iso).await.is_err(),
+        "[{backend}] mismatched IsolationClass base_template_id must fail closed"
+    );
+
+    // Valid incremental child referencing parent via its alias `python-tck`.
+    let child_tmpl = TemplateRecord {
+        tenant: "tenant-tck".to_owned(),
+        template_id: "py-tck-inc".to_owned(),
+        alias: None,
+        version: 1,
+        status: TemplateStatus::Pending,
+        base_template_id: Some("python-tck".to_owned()),
+        spec: TemplateSpec {
+            base_image: String::new(),
+            base_template_id: Some("python-tck".to_owned()),
+            isolation_class: None,
+            steps: vec![mabox_control::TemplateBuildStep::Run {
+                cmd: "echo delta".to_owned(),
+                cwd: None,
+                env: BTreeMap::new(),
+            }],
+            vcpu_count: 1,
+            memory_mib: 512,
+            disk_size_mib: None,
+            arch: "amd64".to_owned(),
+            pool: "pool-build".to_owned(),
+            build_network_allowed_hosts: Vec::new(),
+            registry_auth_ref: None,
+            bake_snapshot: true,
+            profile: None,
+            harness: None,
+            auto_prewarm: false,
+            prewarm_replicas: None,
+            gpu_count: 0,
+        },
+        resolved_oci_digest: None,
+        rootfs_digest: None,
+        erofs_digest: None,
+        erofs_chunk_index_digest: None,
+        canonical_rootfs_digest: None,
+        artifacts_by_format: BTreeMap::new(),
+        golden_snapshot: None,
+        golden_snapshots_by_compat: BTreeMap::new(),
+        golden_vcpu_count: None,
+        golden_memory_mib: None,
+        golden_tap_enabled: None,
+        golden_gpu_compat: None,
+        init_path: None,
+        oci_metadata: TemplateOciMetadata::default(),
+        cache_key: None,
+        assigned_builder_node: None,
+        build_logs: Vec::new(),
+        error: None,
+        created_unix_ms: 6_400,
+        updated_unix_ms: 6_400,
+    };
+    let saved_child = repo
+        .upsert_template(&child_tmpl)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] upsert incremental child: {e}"));
+    assert_eq!(
+        saved_child.base_template_id.as_deref(),
+        Some("py-tck"),
+        "[{backend}] parent alias must resolve to canonical template_id"
+    );
+    assert!(
+        saved_child.spec.base_image.starts_with("cas://"),
+        "[{backend}] omitted base_image must default from parent CAS rootfs"
+    );
+
+    // Non-Ready parent (`py-tck-inc` is Pending) must fail closed as a parent.
+    let mut grandchild_too_early = child_tmpl.clone();
+    "py-tck-grandchild".clone_into(&mut grandchild_too_early.template_id);
+    grandchild_too_early.base_template_id = Some("py-tck-inc".to_owned());
+    grandchild_too_early.spec.base_template_id = Some("py-tck-inc".to_owned());
+    assert!(
+        repo.upsert_template(&grandchild_too_early).await.is_err(),
+        "[{backend}] Pending parent must be rejected fail-closed"
+    );
+
+    // Parent template MUST be GC-pinned against deletion while incremental child is Pending.
+    assert!(
+        repo.delete_template("tenant-tck", "py-tck").await.is_err(),
+        "[{backend}] parent template must remain pinned while incremental child is Pending"
+    );
+
+    // Claim incremental build -> dispatch must include resolved parent artifacts.
+    let claimed_inc = repo
+        .claim_pending_template_builds("builder-inc", "pool-build", 4, 6_500)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] claim incremental build: {e}"));
+    assert_eq!(claimed_inc.len(), 1);
+    assert_eq!(claimed_inc[0].template_id, "py-tck-inc");
+    let resolved_parent = claimed_inc[0]
+        .parent
+        .as_ref()
+        .expect("claimed incremental build must carry ResolvedParentTemplate");
+    assert_eq!(resolved_parent.template_id, "py-tck");
+    assert_eq!(resolved_parent.rootfs_digest, ready.rootfs_digest);
+    assert_eq!(resolved_parent.golden_snapshot, ready.golden_snapshot);
+
+    // Parent template MUST remain pinned while incremental child is Building.
+    assert!(
+        repo.delete_template("tenant-tck", "py-tck").await.is_err(),
+        "[{backend}] parent template must remain pinned while incremental child is Building"
+    );
+
+    // Complete incremental child -> Ready; verify lineage persisted & cycle rejection.
+    let ready_child = repo
+        .apply_template_build_event(&TemplateBuildEvent {
+            tenant: "tenant-tck".to_owned(),
+            template_id: "py-tck-inc".to_owned(),
+            version: 1,
+            node_id: "builder-inc".to_owned(),
+            status: TemplateStatus::Ready,
+            resolved_oci_digest: ready.resolved_oci_digest.clone(),
+            rootfs_digest: ready.rootfs_digest.clone(),
+            erofs_digest: None,
+            erofs_chunk_index_digest: None,
+            golden_snapshot: Some(GoldenSnapshotRef {
+                source_sandbox: "tmpl-tck-inc-v1".to_owned(),
+                checkpoint_id: "golden-v1".to_owned(),
+                working_set: None,
+            }),
+            compat_class_id: None,
+            golden_vcpu_count: Some(1),
+            golden_memory_mib: Some(512),
+            golden_tap_enabled: Some(false),
+            golden_gpu_compat: None,
+            init_path: Some("/sbin/mabox-init".to_owned()),
+            oci_metadata: None,
+            cache_key: Some("inc-cache-key".to_owned()),
+            logs: vec!["incremental build ok".to_owned()],
+            error: None,
+            at_unix_ms: 6_600,
+        })
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] complete incremental child: {e}"));
+    assert_eq!(ready_child.status, TemplateStatus::Ready);
+    assert_eq!(ready_child.base_template_id.as_deref(), Some("py-tck"));
+
+    // Multi-hop cycle (`py-tck` -> `py-tck-inc` -> `py-tck`) must be rejected.
+    let mut cycle_parent = ready.clone();
+    cycle_parent.version = 2;
+    cycle_parent.status = TemplateStatus::Pending;
+    cycle_parent.base_template_id = Some("py-tck-inc".to_owned());
+    cycle_parent.spec.base_template_id = Some("py-tck-inc".to_owned());
+    assert!(
+        repo.upsert_template(&cycle_parent).await.is_err(),
+        "[{backend}] lineage cycle must fail closed"
+    );
+
+    let _ = repo
+        .delete_template("tenant-tck", "py-tck-inc")
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] delete incremental child: {e}"));
 
     // fork_with_policy decouples child policy from parent sandbox.
     let override_policy = SandboxPolicy {
@@ -1638,8 +1841,11 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
         alias: None,
         version: 1,
         status: TemplateStatus::Ready,
+        base_template_id: None,
         spec: TemplateSpec {
             base_image: "python:3.12-slim".to_owned(),
+            base_template_id: None,
+            isolation_class: None,
             steps: Vec::new(),
             vcpu_count: 1,
             memory_mib: 512,

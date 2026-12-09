@@ -346,6 +346,26 @@ impl LinuxNamespaceRuntime {
         version: u64,
         spec: &TemplateSpec,
     ) -> Result<TemplateBuildOutcome, LinuxNamespaceError> {
+        self.build_template_with_parent(tenant, template_id, version, spec, None)
+    }
+
+    /// Builds a dynamic template on `LinuxNamespaceRuntime`, either from an OCI
+    /// image / local rootfs or incrementally by CoW-forking a `Ready` parent
+    /// template (`parent`, Issue #123).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinuxNamespaceError`] if OCI pull, parent CoW-fork, step
+    /// execution, or snapshot fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn build_template_with_parent(
+        &mut self,
+        tenant: &str,
+        template_id: &str,
+        version: u64,
+        spec: &TemplateSpec,
+        parent: Option<&mabox_control::ResolvedParentTemplate>,
+    ) -> Result<TemplateBuildOutcome, LinuxNamespaceError> {
         let mut logs = Vec::new();
         let safe_tenant = template_builder::sanitize_template_path_segment(tenant);
         let safe_template = template_builder::sanitize_template_path_segment(template_id);
@@ -360,7 +380,17 @@ impl LinuxNamespaceRuntime {
 
         let mut resolved_oci_digest = None;
         let mut oci_metadata = TemplateOciMetadata::default();
-        let rootfs_dir = if template_builder::is_oci_base_image(&spec.base_image) {
+        let mut parent_golden_for_fork: Option<GoldenSnapshotRef> = None;
+        let rootfs_dir = if let Some(parent) = parent {
+            resolved_oci_digest.clone_from(&parent.resolved_oci_digest);
+            oci_metadata = parent.oci_metadata.clone();
+            parent_golden_for_fork.clone_from(&parent.golden_snapshot);
+            if Path::new(&spec.base_image).is_dir() {
+                PathBuf::from(&spec.base_image)
+            } else {
+                self.config.default_rootfs_dir.clone()
+            }
+        } else if template_builder::is_oci_base_image(&spec.base_image) {
             let cache_dir = self.config.work_dir.join("oci-cache");
             let built = template_builder::prepare_oci_rootfs_blocking(
                 spec,
@@ -395,8 +425,27 @@ impl LinuxNamespaceRuntime {
             lease_ttl: Some(Duration::from_secs(600)),
             renewal_window: Duration::from_secs(30),
         };
-        let build_policy = template_builder::build_isolated_build_policy(spec, None);
-        self.launch_with_policy(&bake_id, &build_spec, &build_policy)?;
+        if let Some(pg) = &parent_golden_for_fork {
+            let build_policy = template_builder::build_isolated_incremental_build_policy_for_host(
+                spec, None, false,
+            );
+            let parent_cp =
+                CheckpointRef::from_source(pg.source_sandbox.clone(), pg.checkpoint_id.clone());
+            logs.push(format!(
+                "linux-ns: incremental CoW fork from parent Golden Snapshot {}/{}",
+                pg.source_sandbox, pg.checkpoint_id
+            ));
+            self.restore_from_with_spec_and_policy(
+                &bake_id,
+                &build_spec,
+                &pg.source_sandbox,
+                &parent_cp,
+                &build_policy,
+            )?;
+        } else {
+            let build_policy = template_builder::build_isolated_build_policy(spec, None);
+            self.launch_with_policy(&bake_id, &build_spec, &build_policy)?;
+        }
         let run_res: Result<GoldenSnapshotRef, LinuxNamespaceError> = (|| {
             let mut req_id = 1_u64;
             template_builder::run_build_steps_on_runtime(
@@ -420,10 +469,14 @@ impl LinuxNamespaceRuntime {
         let golden = run_res?;
         destroy_res?;
 
-        let cache_seed = resolved_oci_digest
-            .as_deref()
-            .unwrap_or(spec.base_image.as_str());
-        let cache_key = template_builder::compute_template_cache_key(cache_seed, &spec.steps);
+        let cache_key = if let Some(parent) = parent {
+            template_builder::compute_incremental_template_cache_key(parent, &spec.steps)
+        } else {
+            let cache_seed = resolved_oci_digest
+                .as_deref()
+                .unwrap_or(spec.base_image.as_str());
+            template_builder::compute_template_cache_key(cache_seed, &spec.steps)
+        };
         Ok(TemplateBuildOutcome {
             resolved_oci_digest,
             rootfs_digest: None,

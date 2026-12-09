@@ -7,12 +7,12 @@
 //! - `crates/mabox-control/src/k8s_rollout.rs` (`plan_k8s_rollout_sync`)
 //! - `crates/mabox-control/src/{lib.rs, lsm_store.rs, normalized_postgres.rs}` (`create_rollout`, `sandbox_blocks_node_drain`, `try_acquire_autoscaler_lease`, `commit_autoscaler_state`)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
 use super::{PureStateMachine, StepOutcome};
-use crate::SandboxState;
+use crate::{IsolationClass, SandboxState};
 
 /// Minimum autoscaler HA lease TTL (`1_000 ms`) enforced across all persistence backends.
 pub const MIN_AUTOSCALER_LEASE_TTL_MS: u64 = 1_000;
@@ -839,6 +839,130 @@ impl PureStateMachine for TemplateBuildFsm {
     fn check_invariants(_state: &Self::State) -> Result<(), &'static str> {
         Ok(())
     }
+}
+
+/// Fail-closed validation error when deriving an incremental template build from
+/// a `base_template_id` parent (Issue #123).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum IncrementalTemplateParentError {
+    SelfReference,
+    CycleDetected,
+    ParentNotFound,
+    CrossTenantParent,
+    ParentNotReady,
+    IncompatibleArch,
+    IncompatibleIsolationClass,
+}
+
+/// Normalizes a Linux CPU architecture identifier into its canonical wire token
+/// (`"amd64"` or `"arm64"`), returning `None` for unsupported architectures.
+#[must_use]
+pub fn normalize_template_arch(arch: &str) -> Option<&'static str> {
+    match arch.trim().to_ascii_lowercase().as_str() {
+        "amd64" | "x86_64" => Some("amd64"),
+        "arm64" | "aarch64" => Some("arm64"),
+        _ => None,
+    }
+}
+
+/// Pure fail-closed guard validating that a child incremental template build
+/// may CoW-fork from `parent`: enforces same-tenant isolation, forbids self-
+/// reference, requires parent `Ready` status, and verifies matching normalized
+/// CPU architecture and target [`IsolationClass`].
+///
+/// # Errors
+///
+/// Returns [`IncrementalTemplateParentError`] on any safety or compatibility violation.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_incremental_template_parent(
+    child_tenant: &str,
+    child_template_id: &str,
+    child_alias: Option<&str>,
+    child_arch: &str,
+    child_isolation: IsolationClass,
+    parent_tenant: &str,
+    parent_template_id: &str,
+    parent_status: PureTemplateStatus,
+    parent_arch: &str,
+    parent_isolation: IsolationClass,
+) -> Result<(), IncrementalTemplateParentError> {
+    if child_tenant != parent_tenant {
+        return Err(IncrementalTemplateParentError::CrossTenantParent);
+    }
+    if child_template_id == parent_template_id || child_alias == Some(parent_template_id) {
+        return Err(IncrementalTemplateParentError::SelfReference);
+    }
+    if parent_status != PureTemplateStatus::Ready {
+        return Err(IncrementalTemplateParentError::ParentNotReady);
+    }
+    let Some(c_arch) = normalize_template_arch(child_arch) else {
+        return Err(IncrementalTemplateParentError::IncompatibleArch);
+    };
+    let Some(p_arch) = normalize_template_arch(parent_arch) else {
+        return Err(IncrementalTemplateParentError::IncompatibleArch);
+    };
+    if c_arch != p_arch {
+        return Err(IncrementalTemplateParentError::IncompatibleArch);
+    }
+    if child_isolation != parent_isolation {
+        return Err(IncrementalTemplateParentError::IncompatibleIsolationClass);
+    }
+    Ok(())
+}
+
+/// Pure fail-closed lineage cycle detector walking `parent_edges` from
+/// `start_parent_id` up to `max_depth` hops, rejecting self-references,
+/// multi-hop cycles, and chains exceeding `max_depth`.
+///
+/// # Errors
+///
+/// Returns [`IncrementalTemplateParentError::SelfReference`] or
+/// [`IncrementalTemplateParentError::CycleDetected`].
+pub fn check_template_lineage_acyclic(
+    child_template_id: &str,
+    start_parent_id: &str,
+    parent_edges: &BTreeMap<&str, &str>,
+    max_depth: usize,
+) -> Result<(), IncrementalTemplateParentError> {
+    if child_template_id == start_parent_id {
+        return Err(IncrementalTemplateParentError::SelfReference);
+    }
+    let mut visited = BTreeSet::new();
+    let mut cur = start_parent_id;
+    let mut hops = 0_usize;
+    loop {
+        if cur == child_template_id {
+            return Err(IncrementalTemplateParentError::CycleDetected);
+        }
+        if !visited.insert(cur) {
+            return Err(IncrementalTemplateParentError::CycleDetected);
+        }
+        if let Some(&next) = parent_edges.get(cur) {
+            hops = hops.saturating_add(1);
+            if hops > max_depth {
+                return Err(IncrementalTemplateParentError::CycleDetected);
+            }
+            cur = next;
+        } else {
+            return Ok(());
+        }
+    }
+}
+
+/// Pure GC-pin guard returning `true` when `parent_template_id` is actively
+/// referenced by an in-flight (`Pending` or `Building`) incremental child build
+/// and therefore MUST NOT be deleted.
+#[must_use]
+pub fn is_template_pinned_by_active_incremental_build(
+    parent_template_id: &str,
+    candidate_base_template_id: Option<&str>,
+    candidate_status: PureTemplateStatus,
+) -> bool {
+    candidate_base_template_id == Some(parent_template_id)
+        && matches!(
+            candidate_status,
+            PureTemplateStatus::Pending | PureTemplateStatus::Building
+        )
 }
 
 #[cfg(test)]
@@ -1736,5 +1860,222 @@ mod tests {
             TemplateBuildFsm::step(&del, &TemplateBuildFsmEvent::RequestDelete),
             Err(TemplateBuildFsmError::RejectedByGuard)
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn incremental_template_parent_lineage_and_pin_guards_cover_all_boundaries() {
+        use super::{
+            IncrementalTemplateParentError, check_template_lineage_acyclic,
+            is_template_pinned_by_active_incremental_build, normalize_template_arch,
+            validate_incremental_template_parent,
+        };
+        use crate::IsolationClass;
+
+        assert_eq!(normalize_template_arch("amd64"), Some("amd64"));
+        assert_eq!(normalize_template_arch("X86_64"), Some("amd64"));
+        assert_eq!(normalize_template_arch("arm64"), Some("arm64"));
+        assert_eq!(normalize_template_arch(" aarch64 "), Some("arm64"));
+        assert_eq!(normalize_template_arch("riscv64"), None);
+
+        // Happy path (including x86_64 <-> amd64 alias normalization).
+        assert_eq!(
+            validate_incremental_template_parent(
+                "t1",
+                "app-v2",
+                Some("app-latest"),
+                "x86_64",
+                IsolationClass::MicroVm,
+                "t1",
+                "app-v1",
+                PureTemplateStatus::Ready,
+                "amd64",
+                IsolationClass::MicroVm,
+            ),
+            Ok(())
+        );
+        // Cross-tenant rejected fail-closed.
+        assert_eq!(
+            validate_incremental_template_parent(
+                "t1",
+                "app-v2",
+                None,
+                "amd64",
+                IsolationClass::MicroVm,
+                "t2",
+                "app-v1",
+                PureTemplateStatus::Ready,
+                "amd64",
+                IsolationClass::MicroVm,
+            ),
+            Err(IncrementalTemplateParentError::CrossTenantParent)
+        );
+        // Self-reference by id or alias rejected.
+        assert_eq!(
+            validate_incremental_template_parent(
+                "t1",
+                "app-v1",
+                None,
+                "amd64",
+                IsolationClass::MicroVm,
+                "t1",
+                "app-v1",
+                PureTemplateStatus::Ready,
+                "amd64",
+                IsolationClass::MicroVm,
+            ),
+            Err(IncrementalTemplateParentError::SelfReference)
+        );
+        assert_eq!(
+            validate_incremental_template_parent(
+                "t1",
+                "app-v2",
+                Some("app-v1"),
+                "amd64",
+                IsolationClass::MicroVm,
+                "t1",
+                "app-v1",
+                PureTemplateStatus::Ready,
+                "amd64",
+                IsolationClass::MicroVm,
+            ),
+            Err(IncrementalTemplateParentError::SelfReference)
+        );
+        // Non-Ready parent statuses rejected.
+        for bad_status in [
+            PureTemplateStatus::Pending,
+            PureTemplateStatus::Building,
+            PureTemplateStatus::Failed,
+            PureTemplateStatus::Deleting,
+        ] {
+            assert_eq!(
+                validate_incremental_template_parent(
+                    "t1",
+                    "app-v2",
+                    None,
+                    "amd64",
+                    IsolationClass::MicroVm,
+                    "t1",
+                    "app-v1",
+                    bad_status,
+                    "amd64",
+                    IsolationClass::MicroVm,
+                ),
+                Err(IncrementalTemplateParentError::ParentNotReady)
+            );
+        }
+        // Incompatible arch or unsupported arch rejected.
+        assert_eq!(
+            validate_incremental_template_parent(
+                "t1",
+                "app-v2",
+                None,
+                "arm64",
+                IsolationClass::MicroVm,
+                "t1",
+                "app-v1",
+                PureTemplateStatus::Ready,
+                "amd64",
+                IsolationClass::MicroVm,
+            ),
+            Err(IncrementalTemplateParentError::IncompatibleArch)
+        );
+        assert_eq!(
+            validate_incremental_template_parent(
+                "t1",
+                "app-v2",
+                None,
+                "mips",
+                IsolationClass::MicroVm,
+                "t1",
+                "app-v1",
+                PureTemplateStatus::Ready,
+                "mips",
+                IsolationClass::MicroVm,
+            ),
+            Err(IncrementalTemplateParentError::IncompatibleArch)
+        );
+        // Incompatible IsolationClass rejected.
+        assert_eq!(
+            validate_incremental_template_parent(
+                "t1",
+                "app-v2",
+                None,
+                "amd64",
+                IsolationClass::UserKernel,
+                "t1",
+                "app-v1",
+                PureTemplateStatus::Ready,
+                "amd64",
+                IsolationClass::MicroVm,
+            ),
+            Err(IncrementalTemplateParentError::IncompatibleIsolationClass)
+        );
+
+        // Acyclic lineage checks: valid chain, self-reference, 2-hop cycle, 3-hop cycle, depth overflow.
+        let mut edges = BTreeMap::new();
+        edges.insert("v2", "v1");
+        edges.insert("v3", "v2");
+        assert_eq!(
+            check_template_lineage_acyclic("v4", "v3", &edges, 8),
+            Ok(())
+        );
+        assert_eq!(
+            check_template_lineage_acyclic("v1", "v1", &edges, 8),
+            Err(IncrementalTemplateParentError::SelfReference)
+        );
+        assert_eq!(
+            check_template_lineage_acyclic("v1", "v3", &edges, 8),
+            Err(IncrementalTemplateParentError::CycleDetected)
+        );
+        assert_eq!(
+            check_template_lineage_acyclic("v4", "v3", &edges, 1),
+            Err(IncrementalTemplateParentError::CycleDetected)
+        );
+        // Existing corrupted loop in ancestor edges is also caught.
+        let mut loop_edges = BTreeMap::new();
+        loop_edges.insert("a", "b");
+        loop_edges.insert("b", "a");
+        assert_eq!(
+            check_template_lineage_acyclic("c", "a", &loop_edges, 8),
+            Err(IncrementalTemplateParentError::CycleDetected)
+        );
+
+        // Active incremental build pin guard.
+        assert!(is_template_pinned_by_active_incremental_build(
+            "base",
+            Some("base"),
+            PureTemplateStatus::Pending
+        ));
+        assert!(is_template_pinned_by_active_incremental_build(
+            "base",
+            Some("base"),
+            PureTemplateStatus::Building
+        ));
+        assert!(!is_template_pinned_by_active_incremental_build(
+            "base",
+            Some("base"),
+            PureTemplateStatus::Ready
+        ));
+        assert!(!is_template_pinned_by_active_incremental_build(
+            "base",
+            Some("base"),
+            PureTemplateStatus::Failed
+        ));
+        assert!(!is_template_pinned_by_active_incremental_build(
+            "base",
+            Some("base"),
+            PureTemplateStatus::Deleting
+        ));
+        assert!(!is_template_pinned_by_active_incremental_build(
+            "base",
+            Some("other"),
+            PureTemplateStatus::Pending
+        ));
+        assert!(!is_template_pinned_by_active_incremental_build(
+            "base",
+            None,
+            PureTemplateStatus::Building
+        ));
     }
 }

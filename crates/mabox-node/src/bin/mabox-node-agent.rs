@@ -4495,6 +4495,8 @@ fn build_template_cli() -> Result<(), Box<dyn std::error::Error>> {
 
     let spec = mabox_control::TemplateSpec {
         base_image,
+        base_template_id: None,
+        isolation_class: None,
         steps,
         vcpu_count: vcpu,
         memory_mib,

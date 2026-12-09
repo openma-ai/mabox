@@ -55,16 +55,17 @@ use crate::{
     OperationPhase, OperationRef, PREEMPTION_PARKED_ACTION, PersistedExecRequest,
     PersistedExecResult, PersistedIdempotency, PersistedNode, PersistedOperation, PersistedSandbox,
     PersistedSpec, PruneStats, RebalanceAction, RebalanceConfig, RebalanceExecutionReport,
-    RestoreOptions, STATE_VERSION, SandboxKey, SandboxListFilter, SandboxListPage, SandboxPolicy,
-    SandboxRecord, SandboxStateWire, SchedulerStrategy, StoreError, TemplateBuildEvent,
-    TemplateRecord, TemplateStatus, apply_template_build_event, command_is_valid_for_state,
-    decode_operation_cursor, decode_sandbox_cursor, default_pool_id, encode_operation_cursor,
-    encode_sandbox_cursor, extract_live_disk_snapshot_metadata, is_assignable_sandbox_state,
-    is_default_pool_id, is_lifecycle_command_op, metering_state_transition_details,
-    normalize_pool_id, operation_matches_filter, requested_audit_action, sandbox_blocks_node_drain,
-    sandbox_matches_filter, transitioned_audit_action, unix_now_ms, validate_api_key_id,
-    validate_api_key_record, validate_checkpoint_id, validate_checkpoint_metadata,
-    validate_template_id,
+    ResolvedParentTemplate, RestoreOptions, STATE_VERSION, SandboxKey, SandboxListFilter,
+    SandboxListPage, SandboxPolicy, SandboxRecord, SandboxStateWire, SchedulerStrategy, StoreError,
+    TemplateBuildEvent, TemplateRecord, TemplateStatus, apply_template_build_event,
+    check_template_delete_safety, command_is_valid_for_state, decode_operation_cursor,
+    decode_sandbox_cursor, default_pool_id, encode_operation_cursor, encode_sandbox_cursor,
+    extract_live_disk_snapshot_metadata, is_assignable_sandbox_state, is_default_pool_id,
+    is_lifecycle_command_op, metering_state_transition_details, normalize_pool_id,
+    normalize_template_record_with_parent, operation_matches_filter, requested_audit_action,
+    resolve_and_validate_incremental_parent, sandbox_blocks_node_drain, sandbox_matches_filter,
+    transitioned_audit_action, unix_now_ms, validate_api_key_id, validate_api_key_record,
+    validate_checkpoint_id, validate_checkpoint_metadata, validate_template_id,
 };
 
 use mabox_core::fsm::persistence::{
@@ -6892,15 +6893,27 @@ impl LsmStore {
             validate_template_id(alias)?;
         }
         record.spec.validate()?;
-        let key = (record.tenant.clone(), record.template_id.clone());
+        let mut normalized = record.clone();
+        if normalized.effective_base_template_id().is_some() {
+            let tenant_templates = self.list_templates(Some(&normalized.tenant));
+            let require_ready = normalized.status == TemplateStatus::Pending;
+            if let Some(parent) = resolve_and_validate_incremental_parent(
+                &normalized,
+                &tenant_templates,
+                require_ready,
+            )? {
+                normalize_template_record_with_parent(&mut normalized, parent);
+            }
+        }
+        let key = (normalized.tenant.clone(), normalized.template_id.clone());
         let mut batch = self.inner.new_batch();
-        batch.put_template(record)?;
+        batch.put_template(&normalized)?;
         self.inner.commit_batch_with_meta(batch)?;
         self.inner
             .templates
             .pin()
-            .insert(key, Arc::new(record.clone()));
-        Ok(record.clone())
+            .insert(key, Arc::new(normalized.clone()));
+        Ok(normalized)
     }
 
     /// Wait-free lookup of a template by `(tenant, template_id_or_alias)`.
@@ -6945,6 +6958,8 @@ impl LsmStore {
         let Some(found) = self.get_template(tenant, id_or_alias) else {
             return Ok(None);
         };
+        let tenant_templates = self.list_templates(Some(tenant));
+        check_template_delete_safety(tenant, &found.template_id, &tenant_templates)?;
         let key = (found.tenant.clone(), found.template_id.clone());
         let mut batch = self.inner.new_batch();
         batch.remove_template(&found.tenant, &found.template_id);
@@ -7000,11 +7015,16 @@ impl LsmStore {
             } = res
             {
                 batch.put_template(updated.as_ref())?;
+                let parent = updated
+                    .effective_base_template_id()
+                    .and_then(|parent_id| self.get_template(&updated.tenant, parent_id))
+                    .map(|parent_rec| ResolvedParentTemplate::from_record(&parent_rec));
                 claimed.push(NodeTemplateBuildDispatch {
                     tenant: updated.tenant.clone(),
                     template_id: updated.template_id.clone(),
                     version: updated.version,
                     spec: updated.spec.clone(),
+                    parent,
                 });
             }
         }

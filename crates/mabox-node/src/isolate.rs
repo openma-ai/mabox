@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use mabox_control::{NetworkPolicy, SandboxPolicy, TemplateOciMetadata, TemplateSpec};
+use mabox_control::{NetworkPolicy, SandboxPolicy, TemplateSpec};
 use mabox_core::{
     IsolationClass, RuntimeCapability, SandboxId, SandboxSpec, effective_cpu_millicores,
 };
@@ -702,14 +702,45 @@ impl IsolateRuntime {
     /// Returns [`IsolateRuntimeError`] on artifact resolution, AOT compile, or CAS error.
     pub fn build_template(
         &mut self,
-        _tenant: &str,
+        tenant: &str,
         template_id: &str,
         version: u64,
         spec: &TemplateSpec,
     ) -> Result<TemplateBuildOutcome, IsolateRuntimeError> {
+        self.build_template_with_parent(tenant, template_id, version, spec, None)
+    }
+
+    /// Builds an L0 isolate template from `spec.base_image` or by inheriting
+    /// the CAS artifact from a `Ready` parent isolate template (`parent`,
+    /// Issue #123).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IsolateRuntimeError`] on artifact resolution, AOT compile, or CAS error.
+    pub fn build_template_with_parent(
+        &mut self,
+        _tenant: &str,
+        template_id: &str,
+        version: u64,
+        spec: &TemplateSpec,
+        parent: Option<&mabox_control::ResolvedParentTemplate>,
+    ) -> Result<TemplateBuildOutcome, IsolateRuntimeError> {
         let mut logs = Vec::new();
         let policy = SandboxPolicy::default();
-        let resolved = self.resolve_isolate_artifact(&spec.base_image, &policy)?;
+        let source_ref = if let Some(parent) = parent {
+            let _ = template_builder::protect_parent_template_artifacts(
+                &self.config.storage,
+                parent,
+                None,
+            );
+            parent
+                .rootfs_digest
+                .as_deref()
+                .map_or_else(|| spec.base_image.clone(), |d| format!("cas://{d}"))
+        } else {
+            spec.base_image.clone()
+        };
+        let resolved = self.resolve_isolate_artifact(&source_ref, &policy)?;
         let blob_ref = self.config.storage.put_file(&resolved.path)?;
         let rootfs_digest = blob_ref.digest.as_str().to_owned();
         logs.push(format!(
@@ -729,8 +760,19 @@ impl IsolateRuntime {
             ));
         }
 
-        let cache_key = template_builder::compute_template_cache_key(&rootfs_digest, &spec.steps);
-        let mut oci_metadata = TemplateOciMetadata::default();
+        let cache_key = if let Some(parent) = parent {
+            template_builder::compute_incremental_template_cache_key(parent, &spec.steps)
+        } else {
+            template_builder::compute_template_cache_key(&rootfs_digest, &spec.steps)
+        };
+        let mut oci_metadata = parent.map_or_default(|p| p.oci_metadata.clone());
+        for step in &spec.steps {
+            if let mabox_control::TemplateBuildStep::Env { vars } = step {
+                for (k, v) in vars {
+                    oci_metadata.env.insert(k.clone(), v.clone());
+                }
+            }
+        }
         oci_metadata
             .env
             .insert("MABOX_TEMPLATE_ID".to_owned(), template_id.to_owned());
@@ -1941,6 +1983,8 @@ mod tests {
         // 3) build_template from `oci-layout://` -> stores in CAS + precompiles `.cwasm`!
         let tmpl_spec = TemplateSpec {
             base_image: format!("oci-layout://{}", layout.display()),
+            base_template_id: None,
+            isolation_class: None,
             steps: Vec::new(),
             vcpu_count: 1,
             memory_mib: 64,

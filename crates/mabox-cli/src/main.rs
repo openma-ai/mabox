@@ -3427,6 +3427,7 @@ fn print_template_help() {
 
 USAGE
   mabox template build <ID> --from <OCI_IMAGE> [OPTIONS]
+  mabox template build <ID> --base-template <PARENT_ID> [OPTIONS]
   mabox template build [ID] --preset <rust|node|electron|python> [OPTIONS]
   mabox template ls [--tenant TENANT]
   mabox template inspect <ID>
@@ -3436,6 +3437,7 @@ USAGE
 
 BUILD OPTIONS
   --from IMAGE              OCI image (e.g. python:3.12-slim, ghcr.io/org/app:v1, oci-layout:///path)
+  --base-template ID        Incremental CoW fork from an existing Ready parent template in the same tenant
   --preset NAME             Built-in dev preset (`rust`, `node`, `electron`, `python`) with git + e2fsprogs + toolchain
   --alias NAME              Optional human-friendly alias
   --run CMD                 Run a shell step inside the isolated build VM (repeatable)
@@ -3548,6 +3550,7 @@ fn parse_template_build_args(
 ) -> Result<ParsedTemplateBuild, String> {
     let mut template_id: Option<String> = None;
     let mut base_image: Option<String> = None;
+    let mut base_template_id: Option<String> = None;
     let mut preset_name: Option<String> = None;
     let mut alias: Option<String> = None;
     let mut steps: Vec<TemplateBuildStep> = Vec::new();
@@ -3584,6 +3587,9 @@ fn parse_template_build_args(
             }
             "--from" | "--image" => {
                 base_image = Some(take_value(args, &mut i, "--from")?);
+            }
+            "--base-template" | "--base-template-id" => {
+                base_template_id = Some(take_value(args, &mut i, "--base-template")?);
             }
             "--preset" => {
                 preset_name = Some(take_value(args, &mut i, "--preset")?);
@@ -3743,13 +3749,19 @@ fn parse_template_build_args(
     }
 
     let template_id = template_id.ok_or_else(|| {
-        "usage: mabox template build <ID> --from <OCI_IMAGE> [OPTIONS] (or --preset rust|node|electron|python)"
+        "usage: mabox template build <ID> --from <OCI_IMAGE> [OPTIONS] (or --base-template <PARENT_ID> / --preset rust|node|electron|python)"
             .to_owned()
     })?;
-    let base_image = base_image.ok_or_else(|| {
-        "missing --from <OCI_IMAGE> (e.g. --from python:3.12-slim) or --preset <rust|node|electron|python>"
-            .to_owned()
-    })?;
+    let base_image = match (base_image, base_template_id.as_ref()) {
+        (Some(img), _) => img,
+        (None, Some(_)) => String::new(),
+        (None, None) => {
+            return Err(
+                "missing --from <OCI_IMAGE> (e.g. --from python:3.12-slim), --base-template <PARENT_ID>, or --preset <rust|node|electron|python>"
+                    .to_owned(),
+            );
+        }
+    };
 
     if !env_acc.is_empty() {
         steps.insert(0, TemplateBuildStep::Env { vars: env_acc });
@@ -3763,6 +3775,8 @@ fn parse_template_build_args(
 
     let spec = TemplateSpec {
         base_image,
+        base_template_id,
+        isolation_class: None,
         steps,
         vcpu_count: vcpu_count.unwrap_or(1),
         memory_mib: memory_mib.unwrap_or(512),
@@ -6471,6 +6485,28 @@ mod tests {
             parse_template_build_args(&mut globals, &["--preset".to_owned(), "bogus".to_owned()])
                 .is_err()
         );
+
+        let incremental = parse_template_build_args(
+            &mut globals,
+            &[
+                "app-v2".to_owned(),
+                "--base-template".to_owned(),
+                "app-v1".to_owned(),
+                "--run".to_owned(),
+                "pip install httpx".to_owned(),
+                "--allow-build-host".to_owned(),
+                "pypi.org".to_owned(),
+            ],
+        )
+        .expect("incremental template build args");
+        assert_eq!(incremental.template_id, "app-v2");
+        assert_eq!(incremental.spec.base_template_id.as_deref(), Some("app-v1"));
+        assert_eq!(incremental.spec.base_image, "");
+        assert_eq!(
+            incremental.spec.build_network_allowed_hosts,
+            vec!["pypi.org".to_owned()]
+        );
+        assert!(incremental.spec.validate().is_ok());
     }
 
     #[test]

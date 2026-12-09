@@ -3138,6 +3138,26 @@ impl FirecrackerRuntime {
         version: u64,
         spec: &TemplateSpec,
     ) -> Result<TemplateBuildOutcome, FirecrackerRuntimeError> {
+        self.build_template_with_parent(tenant, template_id, version, spec, None)
+    }
+
+    /// Builds a dynamic template from an OCI image, CAS blob, local rootfs, or
+    /// by CoW-forking an existing `Ready` parent template (`parent`, Issue #123).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerRuntimeError`] if OCI pull, parent artifact resolution,
+    /// ext4 packing, CAS import, VM boot/CoW-fork, build-step execution, or
+    /// snapshot publication fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn build_template_with_parent(
+        &mut self,
+        tenant: &str,
+        template_id: &str,
+        version: u64,
+        spec: &TemplateSpec,
+        parent: Option<&mabox_control::ResolvedParentTemplate>,
+    ) -> Result<TemplateBuildOutcome, FirecrackerRuntimeError> {
         let mut logs = Vec::new();
         let safe_tenant = template_builder::sanitize_template_path_segment(tenant);
         let safe_template = template_builder::sanitize_template_path_segment(template_id);
@@ -3153,8 +3173,57 @@ impl FirecrackerRuntime {
             let mut resolved_oci_digest = None;
             let mut oci_metadata = TemplateOciMetadata::default();
             let mut init_path = None;
+            let mut parent_golden_for_fork: Option<GoldenSnapshotRef> = None;
 
-            let base_blob = if template_builder::is_oci_base_image(&spec.base_image) {
+            let base_blob = if let Some(parent) = parent {
+                let host_compat_id = self.host_runtime_compat().compat_class_id;
+                let protected_count = template_builder::protect_parent_template_artifacts(
+                    &self.storage,
+                    parent,
+                    Some(&host_compat_id),
+                )
+                .len();
+                resolved_oci_digest.clone_from(&parent.resolved_oci_digest);
+                oci_metadata = parent.oci_metadata.clone();
+                init_path.clone_from(&parent.init_path);
+                parent_golden_for_fork = parent
+                    .golden_snapshot_for_compat(Some(&host_compat_id))
+                    .cloned();
+                logs.push(format!(
+                    "incremental build from parent template {} v{} (protected {} CAS digests)",
+                    parent.template_id, parent.version, protected_count
+                ));
+                if let Some(digest_hex) = parent.rootfs_digest.as_deref() {
+                    let digest = mabox_storage::Digest::parse(digest_hex)
+                        .map_err(FirecrackerRuntimeError::Storage)?;
+                    let (blob, _) = self
+                        .storage
+                        .ensure_blob_local(&digest)
+                        .map_err(FirecrackerRuntimeError::Storage)?;
+                    blob
+                } else if let Some(pg) = &parent_golden_for_fork {
+                    let manifest = self
+                        .storage
+                        .load_checkpoint(&pg.source_sandbox, &pg.checkpoint_id)
+                        .map_err(FirecrackerRuntimeError::Storage)?;
+                    let (blob, _) = self
+                        .storage
+                        .ensure_blob_local(&manifest.base_layer.digest)
+                        .map_err(FirecrackerRuntimeError::Storage)?;
+                    blob
+                } else if let Some(parsed) = parse_cas_ref(&spec.base_image) {
+                    let digest = parsed.map_err(FirecrackerRuntimeError::Storage)?;
+                    self.storage
+                        .ensure_blob_local(&digest)
+                        .map_err(FirecrackerRuntimeError::Storage)?
+                        .0
+                } else {
+                    return Err(FirecrackerRuntimeError::Policy(format!(
+                        "parent template {} has no resolvable rootfs_digest or golden_snapshot",
+                        parent.template_id
+                    )));
+                }
+            } else if template_builder::is_oci_base_image(&spec.base_image) {
                 logs.push(format!(
                     "pulling OCI base image {} (arch={})",
                     spec.base_image, spec.arch
@@ -3235,11 +3304,14 @@ impl FirecrackerRuntime {
                     }
                 }
             }
-            let base_cache_seed = resolved_oci_digest
-                .as_deref()
-                .unwrap_or(rootfs_digest.as_str());
-            let cache_key =
-                template_builder::compute_template_cache_key(base_cache_seed, &spec.steps);
+            let cache_key = if let Some(parent) = parent {
+                template_builder::compute_incremental_template_cache_key(parent, &spec.steps)
+            } else {
+                let base_cache_seed = resolved_oci_digest
+                    .as_deref()
+                    .unwrap_or(rootfs_digest.as_str());
+                template_builder::compute_template_cache_key(base_cache_seed, &spec.steps)
+            };
 
             // Apply declarative Env / Workdir steps to metadata even when baking is skipped.
             for step in &spec.steps {
@@ -3276,34 +3348,62 @@ impl FirecrackerRuntime {
                     lease_ttl: Some(Duration::from_secs(600)),
                     renewal_window: Duration::from_secs(30),
                 };
-                let build_policy = template_builder::build_isolated_build_policy_for_host(
-                    spec,
-                    init_path.clone(),
-                    self.config.tap_network.enabled,
-                );
+                let build_policy = if parent_golden_for_fork.is_some() {
+                    template_builder::build_isolated_incremental_build_policy_for_host(
+                        spec,
+                        init_path.clone(),
+                        self.config.tap_network.enabled,
+                    )
+                } else {
+                    template_builder::build_isolated_build_policy_for_host(
+                        spec,
+                        init_path.clone(),
+                        self.config.tap_network.enabled,
+                    )
+                };
                 let baked_tap =
                     build_policy.network.uses_tap_networking() && self.config.tap_network.enabled;
 
-                // Temporarily bypass default profile golden snapshot during template cold boot.
-                let saved_default_golden = self
-                    .config
-                    .profiles
-                    .get("default")
-                    .and_then(|p| p.golden_snapshot.clone());
-                if saved_default_golden.is_some()
-                    && let Some(mut default_profile) = self.config.profiles.get("default").cloned()
-                {
-                    default_profile.golden_snapshot = None;
-                    let _ = self.config.profiles.upsert(default_profile);
+                if let Some(pg) = &parent_golden_for_fork {
+                    let parent_cp = CheckpointRef::from_source(
+                        pg.source_sandbox.clone(),
+                        pg.checkpoint_id.clone(),
+                    );
+                    logs.push(format!(
+                        "CoW-forking build VM from parent Golden Snapshot {}/{} (RestoreMode::Disk)",
+                        pg.source_sandbox, pg.checkpoint_id
+                    ));
+                    self.restore_from_with_spec_and_policy(
+                        &bake_id,
+                        &build_spec,
+                        &pg.source_sandbox,
+                        &parent_cp,
+                        &build_policy,
+                    )?;
+                } else {
+                    // Temporarily bypass default profile golden snapshot during template cold boot.
+                    let saved_default_golden = self
+                        .config
+                        .profiles
+                        .get("default")
+                        .and_then(|p| p.golden_snapshot.clone());
+                    if saved_default_golden.is_some()
+                        && let Some(mut default_profile) =
+                            self.config.profiles.get("default").cloned()
+                    {
+                        default_profile.golden_snapshot = None;
+                        let _ = self.config.profiles.upsert(default_profile);
+                    }
+                    let launch_res = self.launch_with_policy(&bake_id, &build_spec, &build_policy);
+                    if let Some(golden) = saved_default_golden
+                        && let Some(mut default_profile) =
+                            self.config.profiles.get("default").cloned()
+                    {
+                        default_profile.golden_snapshot = Some(golden);
+                        let _ = self.config.profiles.upsert(default_profile);
+                    }
+                    launch_res?;
                 }
-                let launch_res = self.launch_with_policy(&bake_id, &build_spec, &build_policy);
-                if let Some(golden) = saved_default_golden
-                    && let Some(mut default_profile) = self.config.profiles.get("default").cloned()
-                {
-                    default_profile.golden_snapshot = Some(golden);
-                    let _ = self.config.profiles.upsert(default_profile);
-                }
-                launch_res?;
 
                 let run_res: Result<(GoldenSnapshotRef, String), FirecrackerRuntimeError> =
                     (|| {
@@ -12968,6 +13068,8 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
     fn template_build_policy_selects_tap_or_hybrid_on_tap_hosts_and_passes_compat() {
         let mut spec = mabox_control::TemplateSpec {
             base_image: "/opt/mabox/artifacts/dev-rootfs.ext4".to_owned(),
+            base_template_id: None,
+            isolation_class: None,
             steps: Vec::new(),
             vcpu_count: 2,
             memory_mib: 2048,

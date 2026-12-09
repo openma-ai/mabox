@@ -1241,6 +1241,65 @@ impl<S: ObjectStore> ObjectStore for CdnReadThroughObjectStore<S> {
         self.inner.get(key, destination)
     }
 
+    fn get_to_writer(
+        &self,
+        key: &str,
+        writer: &mut (dyn std::io::Write + Send),
+    ) -> Result<u64, StorageError> {
+        if Self::is_immutable_blob_key(key) {
+            let temporary = std::env::temp_dir().join(format!(
+                "mabox-cdn-stream-{}-{}",
+                std::process::id(),
+                crate::TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            match self.try_cdn_get_file(key, &temporary) {
+                Ok(bytes) => {
+                    self.stats.full_hits.fetch_add(1, Ordering::Relaxed);
+                    self.stats
+                        .cdn_bytes_served
+                        .fetch_add(bytes, Ordering::Relaxed);
+                    let res = (|| {
+                        let mut input =
+                            std::fs::File::open(&temporary).map_err(StorageError::Io)?;
+                        let copied = std::io::copy(&mut input, writer).map_err(StorageError::Io)?;
+                        Ok(copied)
+                    })();
+                    let _ = std::fs::remove_file(&temporary);
+                    return res;
+                }
+                Err((_, is_tamper)) => {
+                    let _ = std::fs::remove_file(&temporary);
+                    if is_tamper {
+                        self.stats.tamper_rejections.fetch_add(1, Ordering::Relaxed);
+                    }
+                    self.stats.fallbacks.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        self.inner.get_to_writer(key, writer)
+    }
+
+    fn get_and_hash(&self, key: &str, destination: &Path) -> Result<crate::BlobRef, StorageError> {
+        if Self::is_immutable_blob_key(key) {
+            match self.try_cdn_get_file(key, destination) {
+                Ok(bytes) => {
+                    self.stats.full_hits.fetch_add(1, Ordering::Relaxed);
+                    self.stats
+                        .cdn_bytes_served
+                        .fetch_add(bytes, Ordering::Relaxed);
+                    return crate::file_blob_ref(destination);
+                }
+                Err((_, is_tamper)) => {
+                    if is_tamper {
+                        self.stats.tamper_rejections.fetch_add(1, Ordering::Relaxed);
+                    }
+                    self.stats.fallbacks.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        self.inner.get_and_hash(key, destination)
+    }
+
     fn get_range(&self, key: &str, offset: u64, length: u64) -> Result<Vec<u8>, StorageError> {
         if length == 0 {
             return Ok(Vec::new());

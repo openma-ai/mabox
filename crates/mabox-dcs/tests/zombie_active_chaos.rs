@@ -1,20 +1,30 @@
 //! Zombie Active split-brain chaos test, fencing storm prevention, and
 //! cross-failover monotonic TTL tests (`INV-S13`, `INV-L5`).
 
+use std::fmt;
+use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use async_trait::async_trait;
 use bytes::Bytes;
+use futures_util::stream::BoxStream;
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1 as client_http1;
 use hyper_util::rt::TokioIo;
 use mabox_dcs::{
-    AcquireLeaderRequest, DcsCoordinator, DcsCoordinatorConfig, DcsEngine, DcsError, DcsHttpServer,
-    DcsNodePhase, DcsTimingPolicy, LEADER_HINT_HEADER, ManualDcsClock, PutKvRequest,
+    AcquireLeaderRequest, DcsClock, DcsCoordinator, DcsCoordinatorConfig, DcsEngine, DcsError,
+    DcsHttpServer, DcsNodePhase, DcsTimingPolicy, LEADER_HINT_HEADER, ManualDcsClock, PutKvRequest,
     RenewLeaderRequest,
 };
-use object_store::ObjectStore;
 use object_store::memory::InMemory;
+use object_store::path::Path as ObjectPath;
+use object_store::{
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+    Result as ObjectStoreResult,
+};
 use slatedb::config::WriteOptions;
 use slatedb::{CloseReason, ErrorKind, WriteBatch};
 use tokio::net::TcpStream;
@@ -411,6 +421,185 @@ async fn steady_state_monotonic_ttl_ignores_ntp_wall_clock_jumps() {
         .await
         .expect("pg-2 acquires after monotonic expiry");
     assert_eq!(next.record.version, 2);
+
+    coord.shutdown_step_down().await;
+}
+
+/// `ObjectStore` wrapper that advances `clock` once when `SlateDB` writes inside
+/// its data prefix (`slatedb/`), simulating a slow multi-second cloud R2/OSS
+/// `SlateDB::open` that consumes most of the initial epoch lease window (Bug #1).
+struct SlowOpenObjectStore {
+    inner: Arc<dyn ObjectStore>,
+    clock: Arc<ManualDcsClock>,
+    advance_ms: u64,
+    triggered: AtomicBool,
+}
+
+impl fmt::Display for SlowOpenObjectStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SlowOpenObjectStore")
+    }
+}
+
+impl fmt::Debug for SlowOpenObjectStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SlowOpenObjectStore")
+            .field("advance_ms", &self.advance_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+impl ObjectStore for SlowOpenObjectStore {
+    async fn put_opts(
+        &self,
+        location: &ObjectPath,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> ObjectStoreResult<PutResult> {
+        if location.as_ref().contains("slatedb")
+            && self
+                .triggered
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            self.clock.advance_ms(self.advance_ms);
+        }
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &ObjectPath,
+        opts: PutMultipartOptions,
+    ) -> ObjectStoreResult<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &ObjectPath,
+        options: GetOptions,
+    ) -> ObjectStoreResult<GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &ObjectPath,
+        ranges: &[Range<u64>],
+    ) -> ObjectStoreResult<Vec<Bytes>> {
+        self.inner.get_ranges(location, ranges).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, ObjectStoreResult<ObjectPath>>,
+    ) -> BoxStream<'static, ObjectStoreResult<ObjectPath>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&ObjectPath>,
+    ) -> BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&ObjectPath>,
+        offset: &ObjectPath,
+    ) -> BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
+        self.inner.list_with_offset(prefix, offset)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&ObjectPath>,
+    ) -> ObjectStoreResult<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &ObjectPath,
+        to: &ObjectPath,
+        options: CopyOptions,
+    ) -> ObjectStoreResult<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+
+    async fn rename_opts(
+        &self,
+        from: &ObjectPath,
+        to: &ObjectPath,
+        options: RenameOptions,
+    ) -> ObjectStoreResult<()> {
+        self.inner.rename_opts(from, to, options).await
+    }
+}
+
+#[tokio::test]
+async fn slow_slatedb_open_refreshes_lease_before_promoting_to_active() {
+    let timing = DcsTimingPolicy {
+        lease_ttl_ms: 15_000,
+        renew_interval_ms: 5_000,
+        clock_skew_margin_ms: 2_000,
+        local_lease_safety_margin_ms: 2_000,
+    };
+    let clock = Arc::new(ManualDcsClock::new(10_000, 1_700_000_000_000));
+    let slow_oss: Arc<dyn ObjectStore> = Arc::new(SlowOpenObjectStore {
+        inner: Arc::new(InMemory::new()),
+        clock: Arc::clone(&clock),
+        // Consume 12_500 ms during SlateDB::open (only 500 ms left of the
+        // initial 13_000 ms effective lease window if we did not refresh!).
+        advance_ms: 12_500,
+        triggered: AtomicBool::new(false),
+    });
+
+    let engine = Arc::new(DcsEngine::new("node-slow-open", Arc::clone(&clock) as _));
+    let mut cfg = DcsCoordinatorConfig::new("node-slow-open", "http://127.0.0.1:2379");
+    cfg.timing = timing;
+    cfg.flush_interval_ms = 10;
+    let coord = DcsCoordinator::new(cfg, slow_oss, Arc::clone(&engine)).expect("coord");
+
+    // Promote to Active across the simulated 12.5 s cloud OSS SlateDB::open.
+    assert_eq!(coord.tick().await.expect("promote"), DcsNodePhase::Active);
+
+    // Post-open lease refresh MUST give Active a full monotonic window from
+    // `now_mono = 22_500` (`deadline = 22_500 + 13_000 = 35_500`), NOT the stale
+    // pre-open deadline (`23_000`) that would immediately expire and flap!
+    let now_after_open = clock.now_mono_ms();
+    assert_eq!(now_after_open, 22_500);
+    let remaining = engine
+        .local_lease_deadline_ms()
+        .saturating_sub(now_after_open);
+    assert!(
+        remaining >= timing.lease_ttl_ms - timing.clock_skew_margin_ms,
+        "post-open refresh must restore full lease margin, got remaining={remaining}ms"
+    );
+
+    // Advancing by one full renew interval (+5_000 ms) must still keep Active
+    // healthy and serving linearizable writes without stepping down!
+    clock.advance_ms(timing.renew_interval_ms);
+    assert_eq!(coord.tick().await.expect("renew"), DcsNodePhase::Active);
+
+    engine
+        .put_kv(
+            "pg-slow-open",
+            "config",
+            PutKvRequest {
+                value: r#"{"ttl":20}"#.to_string(),
+                owner: None,
+                ttl_ms: None,
+                expected_version: None,
+                expected_owner: None,
+                create_only: true,
+            },
+        )
+        .await
+        .expect("linearizable write after slow open must succeed");
 
     coord.shutdown_step_down().await;
 }

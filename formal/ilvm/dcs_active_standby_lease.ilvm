@@ -1,0 +1,168 @@
+// First-Principles ILVM v0.5 specification: Distributed Lease & Fencing Coordinator
+// under Universal Ambient Physical Time Passage (`clock_tick`).
+//
+// Pure First-Principles Physics (ZERO post-hoc bug special-casing):
+//   - Physical time (`lease_budget`: Full -> Half -> Expired) advances
+//     asynchronously via ambient `clock_tick()` from ANY state, modeling
+//     arbitrary OSS latency, GC pauses, scheduler stalls, or SIGSTOP freezes
+//     without special-casing any individual RPC as "slow".
+//   - Any protocol that acquires a lease, runs an unbounded-latency I/O step
+//     (`open_storage`), and enters `Active` without re-establishing `lease_budget`
+//     is AUTOMATICALLY refuted by BFS via `clock_tick()`.
+
+module dcs_active_standby_lease version 1
+
+type Role = enum { Standby, Claiming, Opening, Opened, Active, SteppingDown }
+type LeaseBudget = enum { Expired, Half, Full }
+
+state LeaseCoordinator {
+  role: Role = Standby,
+  monotonic epoch: u64 = 0,
+  oss_claimed_epoch: u64 = 0,
+  storage_open: bool = false,
+  lease_budget: LeaseBudget = Expired,
+  renew_committed: bool = false,
+  served_expired: bool = false,
+}
+
+effects {
+  mutating claim_epoch_cas(next_epoch: u64) -> ()
+    apply { oss_claimed_epoch = next_epoch; lease_budget = Full; };
+  mutating open_storage(cur_epoch: u64) -> ()
+    apply { storage_open = true; };
+  mutating renew_lease(cur_epoch: u64) -> ()
+    apply { lease_budget = Full; };
+  mutating close_storage() -> ()
+    apply { storage_open = false; lease_budget = Expired; };
+  readonly serve_linearizable(cur_epoch: u64) -> ();
+}
+
+invariant INV_PASSIVE_NO_STORAGE "Standby or Claiming node MUST NEVER hold exclusive storage open (zero fencing storms)" {
+  (role == Standby || role == Claiming) => storage_open == false
+}
+
+invariant INV_OPEN_MATCHES_CLAIMED_EPOCH "Opening, Opened, Active, or SteppingDown node MUST match a strictly positive OSS-claimed epoch" {
+  (role == Opening || role == Opened || role == Active || role == SteppingDown) => (epoch >= 1 && oss_claimed_epoch == epoch)
+}
+
+invariant INV_OPENED_HAS_STORAGE "Opened or Active node MUST hold an actually opened storage handle" {
+  (role == Opened || role == Active) => storage_open == true
+}
+
+invariant INV_ACTIVE_UNEXPIRED_LEASE "Active node MUST hold open storage AND a non-expired lease (automatically forces post-open refresh under ambient clock_tick)" {
+  role == Active => (storage_open == true && lease_budget != Expired)
+}
+
+invariant INV_RENEW_COMMITTED_IMPLIES_FULL "When periodic renew commits before the next clock tick, lease_budget MUST actually be Full" {
+  renew_committed == true => lease_budget == Full
+}
+
+invariant INV_NO_ZOMBIE_SERVE "Coordinator MUST NEVER execute a linearizable op after lease expiry" {
+  served_expired == false
+}
+
+eventually strong_fair LIVE_OPENING_CONVERGES "Opening/Opened node converges to Active or cleanly steps down to Standby" {
+  (role == Opening || role == Opened) ~> (role == Active || role == Standby)
+}
+
+eventually weak_fair LIVE_STEPDOWN_CONVERGES "SteppingDown node always closes storage and returns to Standby" {
+  role == SteppingDown ~> (role == Standby && storage_open == false)
+}
+
+// Universal ambient physical time progression: fires in ANY state (including
+// Claiming, Opening, Opened, Active, Standby) — zero RPC-specific assumptions.
+flow clock_tick() {
+  renew_committed = false;
+  if lease_budget == Full {
+    lease_budget = Half;
+  } else {
+    lease_budget = Expired;
+    if role == Active {
+      role = SteppingDown;
+    }
+  }
+  return Ok();
+}
+
+flow claim_and_open() requires role == Standby && epoch < 2 {
+  role = Claiming;
+  let next_epoch = epoch + 1;
+
+  @claim_cas
+  perform claim_epoch_cas(next_epoch) on {
+    Rejected | Ambiguous => {
+      role = Standby;
+      lease_budget = Expired;
+      return Err("claim_failed");
+    }
+  };
+  epoch = next_epoch;
+  role = Opening;
+
+  @open_storage
+  perform open_storage(epoch) on {
+    Rejected | Ambiguous => {
+      role = SteppingDown;
+      return Err("open_failed");
+    }
+  };
+  role = Opened;
+  return Ok();
+}
+
+// Promoting Opened -> Active MUST refresh the lease after open_storage because
+// ambient `clock_tick()` events may have exhausted `lease_budget` during open.
+flow promote_to_active() requires role == Opened {
+  @post_open_renew
+  perform renew_lease(epoch) on {
+    Rejected | Ambiguous => {
+      role = SteppingDown;
+      return Err("post_open_renew_failed");
+    }
+  };
+  renew_committed = true;
+  role = Active;
+  return Ok();
+}
+
+flow renew_active_lease() requires role == Active && lease_budget == Half {
+  @periodic_renew
+  perform renew_lease(epoch) on {
+    Rejected | Ambiguous => {
+      role = SteppingDown;
+      return Err("renew_failed");
+    }
+  };
+  renew_committed = true;
+  return Ok();
+}
+
+flow serve_client() requires role == Active {
+  if lease_budget == Expired {
+    served_expired = true;
+    role = SteppingDown;
+    return Err("lease_expired_503");
+  }
+  @serve_op
+  perform serve_linearizable(epoch) on {
+    Rejected | Ambiguous => {
+      return Err("op_io_err");
+    }
+  };
+  return Ok();
+}
+
+flow finish_step_down() requires role == SteppingDown {
+  renew_committed = false;
+  @close_storage
+  perform close_storage() on {
+    Rejected | Ambiguous => {
+      storage_open = false;
+      lease_budget = Expired;
+      role = Standby;
+      return Err("forced_close");
+    }
+  };
+  role = Standby;
+  return Ok();
+}

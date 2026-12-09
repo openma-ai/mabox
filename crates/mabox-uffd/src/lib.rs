@@ -171,26 +171,34 @@ pub struct GuestRegionUffdMapping {
 
 impl From<GuestRegionUffdMappingWire> for GuestRegionUffdMapping {
     fn from(wire: GuestRegionUffdMappingWire) -> Self {
+        const ONE_GIB_IN_KIB: usize = 1024 * 1024;
+        const ONE_GIB_BYTES: usize = 1024 * 1024 * 1024;
+        const ONE_GIB_BYTES_U64: u64 = 1024 * 1024 * 1024;
+
         let page_size = match (wire.page_size, wire.page_size_kib) {
             (Some(bytes), _) => Some(bytes),
             (None, Some(kib)) if kib > 0 && kib.is_power_of_two() => {
                 if kib < DEFAULT_PAGE_SIZE {
+                    // Values in `1..4096` are unambiguously KiB (e.g. 4 -> 4 KiB,
+                    // 16 -> 16 KiB, 64 -> 64 KiB, 2048 -> 2 MiB).
                     Some(kib)
-                } else if let Some(as_bytes) = kib.checked_mul(1024)
-                    && as_bytes.is_power_of_two()
-                    && let Ok(as_bytes_u64) = u64::try_from(as_bytes)
+                } else if kib == ONE_GIB_IN_KIB
                     && wire.size > 0
-                    && wire.size.is_multiple_of(as_bytes)
-                    && wire.base_host_virt_addr.is_multiple_of(as_bytes_u64)
-                    && wire.offset.is_multiple_of(as_bytes_u64)
+                    && wire.size.is_multiple_of(ONE_GIB_BYTES)
+                    && wire.base_host_virt_addr.is_multiple_of(ONE_GIB_BYTES_U64)
+                    && wire.offset.is_multiple_of(ONE_GIB_BYTES_U64)
                 {
-                    // `page_size_kib >= 4096` (e.g. 4 MiB or 1 GiB hugepages in KiB)
-                    // aligned with the region geometry: convert explicitly to bytes
-                    // so `effective_page_size_bytes()` never misparses it by 1024x.
-                    Some(as_bytes)
+                    // 1 MiB is not a valid Linux x86_64/arm64 page size, so
+                    // `page_size_kib == 1_048_576` on a 1 GiB-aligned region
+                    // unambiguously means 1 GiB hugepages in KiB.
+                    Some(ONE_GIB_BYTES)
                 } else {
-                    // Historical Firecracker quirk where `page_size_kib` carried raw
-                    // bytes (e.g. `4096` for 4 KiB pages on a smaller region).
+                    // Firecracker v1.1–v1.11 populated `page_size_kib` with raw
+                    // page size in BYTES (e.g. `4096` for 4 KiB pages and
+                    // `2_097_152` for 2 MiB hugetlbfs), even on 256 MiB+ VMs
+                    // whose mmap base and size are 4 MiB-aligned. Linux x86_64
+                    // and arm64 do not have 4 MiB pages, so `4096` MUST stay
+                    // 4096 bytes and never be multiplied by 1024.
                     Some(kib)
                 }
             }
@@ -278,6 +286,21 @@ pub struct UffdRegionMap {
     regions: Vec<GuestRegion>,
 }
 
+/// Returns `true` if `page_size` is a valid physical Linux `x86_64` or `arm64`
+/// base or hugepage size (`4 KiB`, `16 KiB`, `64 KiB`, `2 MiB`, `32 MiB`,
+/// `512 MiB`, or `1 GiB`).
+///
+/// Rejects physically impossible sizes such as `4 MiB` (`4_194_304`), which
+/// prevents silent `1024x` fault amplification if an external VMM handshake
+/// misreports byte vs KiB units.
+#[must_use]
+pub const fn is_valid_linux_page_size(page_size: usize) -> bool {
+    matches!(
+        page_size,
+        4_096 | 16_384 | 65_536 | 2_097_152 | 33_554_432 | 536_870_912 | 1_073_741_824
+    )
+}
+
 impl UffdRegionMap {
     /// Validates and builds a sorted, non-overlapping region map.
     ///
@@ -299,6 +322,9 @@ impl UffdRegionMap {
             }
 
             let page_size = mapping.effective_page_size_bytes();
+            if !is_valid_linux_page_size(page_size) {
+                return Err(UffdError::UnsupportedPageSize { index, page_size });
+            }
             let page_size_u64 =
                 u64::try_from(page_size).map_err(|_| UffdError::AddressOverflow { index })?;
             let size_u64 =
@@ -2546,6 +2572,9 @@ pub enum UffdError {
     EmptyMappings,
     /// A guest region declared `size == 0`.
     ZeroSizeRegion { index: usize },
+    /// A guest region resolved to a physically impossible Linux page size
+    /// (e.g. `4 MiB` from a `1024x` unit mismatch).
+    UnsupportedPageSize { index: usize, page_size: usize },
     /// A guest region field was not aligned to its effective page size.
     UnalignedAddress {
         index: usize,
@@ -2589,6 +2618,10 @@ impl fmt::Display for UffdError {
             Self::ZeroSizeRegion { index } => {
                 write!(f, "guest memory region {index} has zero size")
             }
+            Self::UnsupportedPageSize { index, page_size } => write!(
+                f,
+                "guest memory region {index} has unsupported physical Linux page size {page_size} bytes"
+            ),
             Self::UnalignedAddress {
                 index,
                 field,
@@ -5037,18 +5070,28 @@ mod tests {
     }
 
     #[test]
-    fn parses_large_hugepage_page_size_kib_without_1024x_underestimation() {
-        // 4 MiB hugepages expressed as `page_size_kib: 4096`
-        let four_mib_mapping: GuestRegionUffdMapping = serde_json::from_str(
-            r#"{"base_host_virt_addr": 4194304, "size": 8388608, "offset": 0, "page_size_kib": 4096}"#,
+    fn parses_firecracker_v1_11_aligned_page_size_kib_bytes_and_1gib_hugepages() {
+        // Real Firecracker v1.11.0 256 MiB VM handshake: `page_size_kib: 4096`
+        // is raw BYTES (4 KiB), NOT 4 MiB, even though base/size/offset are
+        // all 4 MiB-aligned!
+        let fc_1_11_256m = UffdRegionMap::parse_mappings_json(
+            br#"[{"base_host_virt_addr":125289642328064,"size":268435456,"offset":0,"page_size_kib":4096}]"#,
         )
-        .expect("4 MiB page_size_kib JSON should parse");
-        assert_eq!(
-            four_mib_mapping.effective_page_size_bytes(),
-            4 * 1024 * 1024
-        );
+        .expect("real Firecracker v1.11 256 MiB handshake must parse");
+        assert_eq!(fc_1_11_256m.len(), 1);
+        assert_eq!(fc_1_11_256m.regions()[0].page_size, 4096);
+        assert_eq!(fc_1_11_256m.regions()[0].page_count, 268_435_456 / 4096);
 
-        // 1 GiB hugepages expressed as `page_size_kib: 1048576`
+        // Firecracker v1.1–v1.11 2 MiB hugetlbfs sends `page_size_kib: 2097152`
+        // (bytes), never 2 GiB.
+        let fc_2m_bytes: GuestRegionUffdMapping = serde_json::from_str(
+            r#"{"base_host_virt_addr": 2147483648, "size": 2147483648, "offset": 0, "page_size_kib": 2097152}"#,
+        )
+        .expect("2 MiB page_size_kib bytes JSON should parse");
+        assert_eq!(fc_2m_bytes.effective_page_size_bytes(), 2 * 1024 * 1024);
+
+        // 1 GiB hugepages expressed as `page_size_kib: 1048576` (1 MiB is not a
+        // valid Linux page size, so this unambiguously means 1 GiB in KiB).
         let one_gib_mapping: GuestRegionUffdMapping = serde_json::from_str(
             r#"{"base_host_virt_addr": 1073741824, "size": 2147483648, "offset": 0, "page_size_kib": 1048576}"#,
         )
@@ -5057,6 +5100,20 @@ mod tests {
             one_gib_mapping.effective_page_size_bytes(),
             1024 * 1024 * 1024
         );
+
+        // Fail-closed dimensional invariant: a physically impossible 4 MiB Linux
+        // page size MUST be rejected by `UffdRegionMap::new` instead of causing
+        // silent 1024x UFFD fault amplification.
+        let bogus_4m = UffdRegionMap::parse_mappings_json(
+            br#"[{"base_host_virt_addr":4194304,"size":8388608,"offset":0,"page_size":4194304}]"#,
+        );
+        assert!(matches!(
+            bogus_4m,
+            Err(UffdError::UnsupportedPageSize {
+                index: 0,
+                page_size: 4_194_304
+            })
+        ));
     }
 
     struct VecPageSource(Vec<u8>);

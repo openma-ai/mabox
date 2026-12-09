@@ -669,6 +669,28 @@ async fn standalone_space_packstore_bake_real_diff_commit_and_real_git_fetch_aft
     let untouched_test = fs::read_to_string(clone_target.join("test.js")).expect("read test.js");
     assert!(untouched_test.contains("add(2, 3) !== 5"));
 
+    // 6. Real native incremental `git fetch origin` from the original working repo
+    //    (which already has `initial_sha`) MUST negotiate `ACK <oid>` cleanly with
+    //    ZERO `warning: no common commits`!
+    let fetch_out = Command::new("git")
+        .current_dir(&src_dir.0)
+        .args(["fetch", "origin", "main"])
+        .output()
+        .expect("git fetch origin main");
+    let fetch_stderr = String::from_utf8_lossy(&fetch_out.stderr);
+    assert!(
+        fetch_out.status.success(),
+        "incremental git fetch failed: {fetch_stderr}"
+    );
+    assert!(
+        !fetch_stderr
+            .to_ascii_lowercase()
+            .contains("no common commits"),
+        "incremental git fetch must negotiate ACK without warning, got stderr: {fetch_stderr}"
+    );
+    let fetched_head = run_git(&src_dir.0, &["rev-parse", "FETCH_HEAD"]);
+    assert_eq!(fetched_head, merged_sha);
+
     srv.abort();
 }
 
@@ -791,4 +813,128 @@ fn three_way_tree_merge_resolves_disjoint_edits_and_fails_closed_on_conflicts() 
     let conflicts =
         three_way_merge_trees(&base, &ours, &theirs_conflict).expect_err("conflict must fail");
     assert_eq!(conflicts, vec!["a.txt".to_owned()]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn upload_pack_ack_negotiation_eliminates_no_common_commits_warning() {
+    use mabox_git::{GitGateway, encode_pkt_line, push_flush_pkt};
+
+    let store = Arc::new(SqliteForgeStore::open_in_memory().expect("sqlite"));
+    let mabox = Arc::new(WorkspaceMaboxClient::new(vec!["ready"]));
+    let github = Arc::new(PanickingGitHubClient);
+    let cas = Arc::new(InMemoryCasStore::new());
+    let companion = Arc::new(ForgeCompanion::new(
+        Arc::clone(&store),
+        mabox,
+        github,
+        cas,
+        "preview.mabox.local",
+        None,
+    ));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let srv_companion = Arc::clone(&companion);
+    let srv = tokio::spawn(async move {
+        let _ = server::serve_listener(listener, srv_companion).await;
+    });
+    let remote_url = format!("http://{addr}/git/acme/acktest.git");
+
+    // Create a repo with 36 commits so native `git fetch` exercises multi-round negotiation!
+    let repo_a = TempDir::new("ack-repo-a");
+    run_git(&repo_a.0, &["init", "-b", "main"]);
+    run_git(&repo_a.0, &["config", "user.name", "Test"]);
+    run_git(&repo_a.0, &["config", "user.email", "test@mabox.local"]);
+    for n in 0..36_u32 {
+        fs::write(repo_a.0.join("count.txt"), format!("{n}\n")).expect("write");
+        run_git(&repo_a.0, &["add", "count.txt"]);
+        run_git(&repo_a.0, &["commit", "-m", &format!("c{n}")]);
+    }
+    let base_sha = run_git(&repo_a.0, &["rev-parse", "HEAD"]);
+    run_git(&repo_a.0, &["remote", "add", "origin", &remote_url]);
+    run_git(&repo_a.0, &["push", "-u", "origin", "main"]);
+
+    // Clone into repo_b, then advance repo_a and push a new commit.
+    let repo_b_parent = TempDir::new("ack-repo-b");
+    let repo_b = repo_b_parent.0.join("checkout");
+    let clone_out = Command::new("git")
+        .args(["clone", &remote_url, repo_b.to_str().expect("utf8")])
+        .output()
+        .expect("clone");
+    assert!(clone_out.status.success());
+
+    fs::write(repo_a.0.join("count.txt"), "36\n").expect("write 36");
+    run_git(&repo_a.0, &["add", "count.txt"]);
+    run_git(&repo_a.0, &["commit", "-m", "c36"]);
+    let tip_sha = run_git(&repo_a.0, &["rev-parse", "HEAD"]);
+    run_git(&repo_a.0, &["push", "origin", "main"]);
+
+    // Native incremental `git fetch` from repo_b (which has 36 commits -> triggers multi-round!).
+    let fetch_out = Command::new("git")
+        .current_dir(&repo_b)
+        .args(["fetch", "origin"])
+        .output()
+        .expect("git fetch");
+    let stderr = String::from_utf8_lossy(&fetch_out.stderr);
+    assert!(fetch_out.status.success(), "git fetch failed: {stderr}");
+    assert!(
+        !stderr.to_ascii_lowercase().contains("no common commits"),
+        "expected clean ACK negotiation, got stderr: {stderr}"
+    );
+    assert_eq!(run_git(&repo_b, &["rev-parse", "origin/main"]), tip_sha);
+
+    // Direct wire-level assertions:
+    // 1. `want <tip> multi_ack_detailed` + `have <base>` + `done` -> emits `ACK <base> common` + `ACK <base>`.
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        &encode_pkt_line(format!("want {tip_sha} multi_ack_detailed\n").as_bytes()).expect("want"),
+    );
+    push_flush_pkt(&mut body);
+    body.extend_from_slice(
+        &encode_pkt_line(format!("have {base_sha}\n").as_bytes()).expect("have"),
+    );
+    body.extend_from_slice(&encode_pkt_line(b"done\n").expect("done"));
+    let resp =
+        GitGateway::handle_upload_pack(&store, companion.pack_store(), "acme/acktest", &body, &[])
+            .await
+            .expect("upload-pack with known have");
+    let mut expected_prefix = Vec::new();
+    expected_prefix.extend_from_slice(
+        &encode_pkt_line(format!("ACK {base_sha} common\n").as_bytes()).expect("ack common"),
+    );
+    expected_prefix.extend_from_slice(
+        &encode_pkt_line(format!("ACK {base_sha}\n").as_bytes()).expect("ack final"),
+    );
+    assert!(
+        resp.body.starts_with(&expected_prefix),
+        "expected ACK common + final ACK prefix"
+    );
+    assert!(
+        resp.body[expected_prefix.len()..].starts_with(b"PACK"),
+        "expected PACK immediately following final ACK"
+    );
+
+    // 2. Disjoint unknown `have` + `done` -> falls back cleanly to `NAK\n` + pack.
+    let unknown_sha = "f".repeat(40);
+    let mut disjoint_body = Vec::new();
+    disjoint_body
+        .extend_from_slice(&encode_pkt_line(format!("want {tip_sha}\n").as_bytes()).expect("want"));
+    push_flush_pkt(&mut disjoint_body);
+    disjoint_body.extend_from_slice(
+        &encode_pkt_line(format!("have {unknown_sha}\n").as_bytes()).expect("have"),
+    );
+    disjoint_body.extend_from_slice(&encode_pkt_line(b"done\n").expect("done"));
+    let disjoint_resp = GitGateway::handle_upload_pack(
+        &store,
+        companion.pack_store(),
+        "acme/acktest",
+        &disjoint_body,
+        &[],
+    )
+    .await
+    .expect("upload-pack disjoint");
+    assert_eq!(&disjoint_resp.body[..8], b"0008NAK\n");
+
+    srv.abort();
 }

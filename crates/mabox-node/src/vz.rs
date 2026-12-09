@@ -2144,11 +2144,38 @@ impl AppleVzRuntime {
                     .ensure_blob_local(&digest)
                     .map_err(AppleVzRuntimeError::Storage)?
                     .0
+            } else if mabox_control::is_local_rootfs_base_image(&spec.base_image) {
+                let path = template_builder::resolve_local_rootfs_artifact(Some(
+                    &self.config.default_rootfs_image,
+                ))
+                .map_err(AppleVzRuntimeError::Control)?;
+                logs.push(format!(
+                    "apple-vz: offline template build from local rootfs {}",
+                    path.display()
+                ));
+                self.config
+                    .storage
+                    .put_file(&path)
+                    .map_err(AppleVzRuntimeError::Storage)?
+            } else if mabox_control::has_local_base_image_scheme(&spec.base_image) {
+                return Err(AppleVzRuntimeError::Control(format!(
+                    "unsupported local base_image {:?} (expected {})",
+                    spec.base_image,
+                    mabox_control::LOCAL_ROOTFS_BASE_IMAGE
+                )));
             } else {
                 let path = if Path::new(&spec.base_image).is_file() {
                     PathBuf::from(&spec.base_image)
+                } else if spec.base_image.trim() == "/rootfs.ext4" {
+                    template_builder::resolve_local_rootfs_artifact(Some(
+                        &self.config.default_rootfs_image,
+                    ))
+                    .map_err(AppleVzRuntimeError::Control)?
                 } else {
-                    self.config.default_rootfs_image.clone()
+                    return Err(AppleVzRuntimeError::Control(format!(
+                        "local template base_image {:?} not found",
+                        spec.base_image
+                    )));
                 };
                 self.config
                     .storage
@@ -2242,6 +2269,9 @@ impl AppleVzRuntime {
             Ok(TemplateBuildOutcome {
                 resolved_oci_digest,
                 rootfs_digest: Some(rootfs_digest),
+                golden_vcpu_count: golden_snapshot.as_ref().map(|_| spec.vcpu_count),
+                golden_memory_mib: golden_snapshot.as_ref().map(|_| spec.memory_mib),
+                golden_tap_enabled: golden_snapshot.as_ref().map(|_| false),
                 golden_snapshot,
                 init_path,
                 oci_metadata,

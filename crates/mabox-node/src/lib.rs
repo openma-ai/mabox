@@ -3574,6 +3574,22 @@ impl FirecrackerRuntime {
                     .map_err(FirecrackerRuntimeError::Storage)?;
                 logs.push(format!("resolved CAS base rootfs {}", blob.digest));
                 blob
+            } else if mabox_control::is_local_rootfs_base_image(&spec.base_image) {
+                let path = template_builder::resolve_local_rootfs_artifact(None)
+                    .map_err(FirecrackerRuntimeError::Policy)?;
+                logs.push(format!(
+                    "offline template build from local rootfs {}",
+                    path.display()
+                ));
+                self.storage
+                    .put_file(&path)
+                    .map_err(FirecrackerRuntimeError::Storage)?
+            } else if mabox_control::has_local_base_image_scheme(&spec.base_image) {
+                return Err(FirecrackerRuntimeError::Policy(format!(
+                    "unsupported local base_image {:?} (expected {})",
+                    spec.base_image,
+                    mabox_control::LOCAL_ROOTFS_BASE_IMAGE
+                )));
             } else {
                 let rootfs = Path::new(&spec.base_image);
                 if !rootfs.is_absolute() {

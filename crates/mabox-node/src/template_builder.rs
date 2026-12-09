@@ -401,11 +401,50 @@ pub fn discover_guest_agent_bin() -> Option<PathBuf> {
 }
 
 /// Returns `true` when `base_image` refers to a remote/layout OCI image rather
-/// than a local filesystem path or `cas://` blob digest.
+/// than a local filesystem path, `cas://` blob digest, or `local://` selector.
 #[must_use]
 pub fn is_oci_base_image(base_image: &str) -> bool {
     let trimmed = base_image.trim();
-    !trimmed.is_empty() && !trimmed.starts_with('/') && !trimmed.starts_with("cas://")
+    !trimmed.is_empty()
+        && !trimmed.starts_with('/')
+        && !trimmed.starts_with("cas://")
+        && !mabox_control::has_local_base_image_scheme(trimmed)
+}
+
+/// Resolves the host's pre-installed local rootfs artifact for `local://rootfs`
+/// offline template baking, checking (in order):
+/// 1. `configured_default` (e.g., `AppleVzRuntimeConfig::default_rootfs_image`),
+/// 2. `MABOX_ARTIFACT_ROOTFS` environment variable,
+/// 3. `~/.mabox/artifacts/rootfs.ext4`.
+///
+/// Fails closed if no existing regular file is found so offline baking never
+/// silently falls back to remote registry pulls or an empty rootfs.
+///
+/// # Errors
+///
+/// Returns an actionable error message when no local rootfs artifact exists.
+pub fn resolve_local_rootfs_artifact(configured_default: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(default_path) = configured_default
+        && default_path.is_file()
+    {
+        return Ok(default_path.to_path_buf());
+    }
+    if let Some(raw) = env::var_os("MABOX_ARTIFACT_ROOTFS").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(raw);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let candidate = PathBuf::from(home).join(".mabox/artifacts/rootfs.ext4");
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(
+        "local://rootfs requested, but no local rootfs artifact was found (checked configured default, MABOX_ARTIFACT_ROOTFS, and ~/.mabox/artifacts/rootfs.ext4)"
+            .to_owned(),
+    )
 }
 
 /// Constructs an isolated **build-time-only** [`SandboxPolicy`] that allows
@@ -911,6 +950,21 @@ mod tests {
         assert!(is_oci_base_image("oci-layout:///tmp/layout"));
         assert!(!is_oci_base_image("/var/lib/mabox/rootfs.ext4"));
         assert!(!is_oci_base_image(&format!("cas://{}", "a".repeat(64))));
+        assert!(!is_oci_base_image(mabox_control::LOCAL_ROOTFS_BASE_IMAGE));
+        assert!(!is_oci_base_image("local://unknown"));
+
+        let tmp =
+            std::env::temp_dir().join(format!("mabox-local-rootfs-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+        let fake_rootfs = tmp.join("rootfs.ext4");
+        std::fs::write(&fake_rootfs, b"ext4-placeholder").expect("write rootfs");
+        assert_eq!(
+            super::resolve_local_rootfs_artifact(Some(&fake_rootfs))
+                .expect("resolve explicit default"),
+            fake_rootfs
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
 
         let steps = vec![TemplateBuildStep::Workdir {
             path: "/app".to_owned(),

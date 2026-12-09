@@ -19,6 +19,30 @@ use crate::{
     ControlError, GoldenSnapshotRef, default_pool_id, is_default_pool_id, normalize_pool_id,
 };
 
+/// Canonical offline base-image selector instructing a local builder node
+/// (such as `mabox dev`) to bake from its pre-installed local rootfs artifact
+/// (`MABOX_ARTIFACT_ROOTFS` or `~/.mabox/artifacts/rootfs.ext4`) with zero
+/// outbound OCI registry pulls.
+pub const LOCAL_ROOTFS_BASE_IMAGE: &str = "local://rootfs";
+
+/// Returns `true` when `base_image` selects the canonical offline local rootfs
+/// artifact ([`LOCAL_ROOTFS_BASE_IMAGE`]).
+#[must_use]
+pub fn is_local_rootfs_base_image(base_image: &str) -> bool {
+    base_image
+        .trim()
+        .eq_ignore_ascii_case(LOCAL_ROOTFS_BASE_IMAGE)
+}
+
+/// Returns `true` when `base_image` uses the `local://` URI scheme.
+#[must_use]
+pub fn has_local_base_image_scheme(base_image: &str) -> bool {
+    base_image
+        .trim()
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("local://"))
+}
+
 /// Lifecycle state of a dynamic sandbox template.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -248,6 +272,14 @@ impl TemplateSpec {
             return Err(ControlError::InvalidSpec(format!(
                 "invalid template base_image: {:?}",
                 self.base_image
+            )));
+        }
+        if has_local_base_image_scheme(&self.base_image)
+            && !is_local_rootfs_base_image(&self.base_image)
+        {
+            return Err(ControlError::InvalidSpec(format!(
+                "unsupported local template base_image {:?}: only {:?} is supported",
+                self.base_image, LOCAL_ROOTFS_BASE_IMAGE
             )));
         }
         if self.vcpu_count == 0 {
@@ -1317,5 +1349,19 @@ mod tests {
             &mut record,
             &make_event(2, "builder-1", TemplateStatus::Ready)
         ));
+    }
+
+    #[test]
+    fn template_spec_accepts_local_rootfs_and_rejects_unknown_local_scheme_fail_closed() {
+        let make = |base_image: &str| -> TemplateSpec {
+            serde_json::from_value(serde_json::json!({ "base_image": base_image }))
+                .expect("deserialize TemplateSpec")
+        };
+
+        assert!(make(LOCAL_ROOTFS_BASE_IMAGE).validate().is_ok());
+        assert!(is_local_rootfs_base_image("LOCAL://ROOTFS"));
+        assert!(make("local://unknown").validate().is_err());
+        assert!(make("local://").validate().is_err());
+        assert!(make("").validate().is_err());
     }
 }

@@ -74,6 +74,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
       - run: scripts/ci.sh test
+      - name: Headless Agent-First Dogfooding E2E Gate (--no-ui)
+        run: scripts/ci.sh headless-dogfood
 
   dependency-audit:
     name: dependency audit

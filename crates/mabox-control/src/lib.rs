@@ -182,9 +182,10 @@ pub use services::{
 };
 pub use sqlite_store::{SqliteDurability, SqliteStore};
 pub use templates::{
-    NodeArtifactPrewarmDispatch, NodeTemplateBuildDispatch, ResolvedParentTemplate,
-    TemplateBuildEvent, TemplateBuildStep, TemplateOciMetadata, TemplateRecord, TemplateSpec,
-    TemplateStatus, apply_template_build_event, check_template_delete_safety,
+    LOCAL_ROOTFS_BASE_IMAGE, NodeArtifactPrewarmDispatch, NodeTemplateBuildDispatch,
+    ResolvedParentTemplate, TemplateBuildEvent, TemplateBuildStep, TemplateOciMetadata,
+    TemplateRecord, TemplateSpec, TemplateStatus, apply_template_build_event,
+    check_template_delete_safety, has_local_base_image_scheme, is_local_rootfs_base_image,
     normalize_template_record_with_parent, resolve_and_validate_incremental_parent,
     validate_template_id,
 };

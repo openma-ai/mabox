@@ -16,6 +16,7 @@ Core commands
   docs            Validate local Markdown links and build Rust docs
   test            Run all workspace tests and doctests
   smoke           Compile and exercise native executable help paths
+  headless-dogfood Run non-mock 7-stage Headless Agent-First Dogfooding E2E (--no-ui)
   scripts         Syntax-check shell and Python helper scripts
   fvdd            Enforce FVDD Sans-I/O purity, invariants ledger, Lean 4 & TLA+ pairing
   radar           Run FVDD PR implicit-state-machine diff radar
@@ -74,6 +75,10 @@ smoke() {
     cargo run -p mabox-daemon --all-features --locked -- --help >/dev/null
     cargo run -p mabox-dcs --bin mabox-dcs --all-features --locked -- --help >/dev/null
     cargo run -p mabox-node --bin mabox-node-agent --all-features --locked -- --help >/dev/null
+}
+
+headless_dogfood() {
+    cargo test --locked -p mabox-cli --bin mabox headless_dogfood_e2e -- --nocapture
 }
 
 scripts() {
@@ -366,6 +371,7 @@ case "$command_name" in
     docs) docs ;;
     test) test ;;
     smoke) smoke ;;
+    headless-dogfood) headless_dogfood ;;
     scripts) scripts ;;
     fvdd) fvdd ;;
     radar)

@@ -2799,6 +2799,15 @@ impl ServerConfig {
                 policy.disruption = crate::DisruptionPolicy::DestroyOnShutdown;
             }
         }
+        if crate::is_local_rootfs_base_image(&spec.image_ref) {
+            spec.image_ref = self.artifact_rootfs.to_string_lossy().into_owned();
+        } else if crate::has_local_base_image_scheme(&spec.image_ref) {
+            return Err(ControlError::InvalidSpec(format!(
+                "unsupported local image_ref {:?}: only {:?} is supported",
+                spec.image_ref,
+                crate::LOCAL_ROOTFS_BASE_IMAGE
+            )));
+        }
         if self.cloud_only {
             let default_rootfs = self.artifact_rootfs.to_string_lossy();
             let profile_rootfs = active_profile.and_then(|p| p.rootfs_ref.as_deref());
@@ -8650,10 +8659,11 @@ impl ControlServer {
                 && req.golden_snapshot.is_none()
                 && !req.spec.base_image.starts_with('/')
                 && !req.spec.base_image.starts_with("cas://")
+                && !crate::is_local_rootfs_base_image(&req.spec.base_image)
             {
                 return HttpResponse::error(
                     400,
-                    "registering a Ready template without build=true requires rootfs_digest, erofs_digest, golden_snapshot, or a cas:///local rootfs base_image",
+                    "registering a Ready template without build=true requires rootfs_digest, erofs_digest, golden_snapshot, local://rootfs, or a cas:///local rootfs base_image",
                 );
             }
             TemplateStatus::Ready
@@ -10885,11 +10895,29 @@ impl ControlServer {
                 let checkpoint_id = match req.checkpoint_id.as_deref().map(str::trim) {
                     Some(id) if !id.is_empty() => id.to_owned(),
                     _ => {
-                        let raw = format!("promote-{revision_id}");
-                        if raw.len() <= 64 {
-                            raw
+                        let existing_paused_cp = if sandbox.observed == SandboxStateWire::Paused {
+                            self.repo
+                                .list_checkpoints(Some(&tenant), Some(sandbox_id))
+                                .await
+                                .ok()
+                                .and_then(|cps| {
+                                    cps.into_iter()
+                                        .filter(|cp| cp.status == CheckpointStatus::Active)
+                                        .max_by_key(|cp| cp.created_unix_ms)
+                                        .map(|cp| cp.checkpoint_id)
+                                })
                         } else {
-                            raw[..64].to_owned()
+                            None
+                        };
+                        if let Some(existing_id) = existing_paused_cp {
+                            existing_id
+                        } else {
+                            let raw = format!("promote-{revision_id}");
+                            if raw.len() <= 64 {
+                                raw
+                            } else {
+                                raw[..64].to_owned()
+                            }
                         }
                     }
                 };
@@ -15134,10 +15162,14 @@ async fn command_repository_async(
                 let default_rootfs = config.artifact_rootfs.to_string_lossy();
                 let is_default_image = spec.image_ref.trim().is_empty()
                     || spec.image_ref == "/rootfs.ext4"
-                    || spec.image_ref == default_rootfs.as_ref();
+                    || spec.image_ref == default_rootfs.as_ref()
+                    || spec.image_ref.starts_with("template://")
+                    || crate::is_local_rootfs_base_image(&spec.image_ref);
                 if is_default_image {
                     if let Some(cas_ref) = tmpl.cas_rootfs_ref() {
                         spec.image_ref = cas_ref;
+                    } else if crate::is_local_rootfs_base_image(&tmpl.spec.base_image) {
+                        spec.image_ref = default_rootfs.into_owned();
                     } else {
                         spec.image_ref.clone_from(&tmpl.spec.base_image);
                     }

@@ -50,7 +50,9 @@ pub fn route_volume_to_shard(vol_id: &str, num_shards: u16) -> u16 {
 }
 
 /// Per-volume durability mode for `mabox-ublk` block devices.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum BlockDurabilityMode {
     /// Standard local `NVMe` overlay with local `fdatasync` only (`RPO > 0` on host loss).
@@ -62,7 +64,9 @@ pub enum BlockDurabilityMode {
 }
 
 /// Pareto placement mode for a 3-node `mabox-wal` cluster.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum WalPlacementMode {
     /// 2-of-3 across racks/hosts in the same AZ: `$0` cross-AZ transfer fee,
@@ -508,7 +512,9 @@ impl PureStateMachine for QuorumWalShardFsm {
 }
 
 /// Lifecycle phase of a host-side `mabox-ublk` Quorum WAL writer.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize,
+)]
 pub enum WalWriterPhase {
     /// Writer holds a valid epoch and may submit the next contiguous batch.
     #[default]

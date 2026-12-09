@@ -560,7 +560,8 @@ async fn dispatch_request(runtime: &NodeRuntime, req: WalWireRequest) -> WalWire
             if shard.raft.current_leader().await != Some(runtime.node_id) {
                 return forward_hint_for_shard(shard).await;
             }
-            let new_epoch = target_epoch.unwrap_or_else(|| shard.state_machine.next_fence_epoch(&vol_id));
+            let new_epoch =
+                target_epoch.unwrap_or_else(|| shard.state_machine.next_fence_epoch(&vol_id));
             let cmd = WalCommand::FenceVolume {
                 vol_id: vol_id.clone(),
                 new_epoch,
@@ -654,9 +655,7 @@ async fn dispatch_request(runtime: &NodeRuntime, req: WalWireRequest) -> WalWire
             }
             let state = shard.state_machine.volume_state(&vol_id);
             let mut merged: BTreeMap<u64, crate::raft_types::CommittedWalEntry> = BTreeMap::new();
-            if include_archived
-                && let Some(archiver) = &runtime.archiver
-            {
+            if include_archived && let Some(archiver) = &runtime.archiver {
                 match archiver
                     .read_archived_volume_entries(shard_id, &vol_id, after_lsn)
                     .await
@@ -673,7 +672,10 @@ async fn dispatch_request(runtime: &NodeRuntime, req: WalWireRequest) -> WalWire
                     }
                 }
             }
-            for entry in shard.state_machine.unarchived_volume_tail(&vol_id, after_lsn) {
+            for entry in shard
+                .state_machine
+                .unarchived_volume_tail(&vol_id, after_lsn)
+            {
                 merged.insert(entry.vol_lsn, entry);
             }
             WalWireResponse::ClientVolumeTail {
@@ -744,7 +746,9 @@ async fn archive_shard_with_trace(
     trace_recorder: Option<&WalTraceRecorder>,
 ) -> io::Result<ShardArchiveReport> {
     let shard_id = state_machine.shard_id();
-    let report = archiver.archive_and_purge_shard(raft, state_machine).await?;
+    let report = archiver
+        .archive_and_purge_shard(raft, state_machine)
+        .await?;
     if let Some(rec) = trace_recorder
         && let Some((_start, end)) = report.archived_range
     {

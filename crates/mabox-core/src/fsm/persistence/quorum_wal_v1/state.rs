@@ -73,22 +73,10 @@ impl QuorumWalFsm {
 /// Explicit durable suspension checkpoints (v1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CheckpointFrame {
-    V1_RaftAppend {
-        next_lsn: u64,
-        req_epoch: u64,
-    },
+    V1_RaftAppend { next_lsn: u64, req_epoch: u64 },
     V1_ReconcileRead,
-    V1_RaftFence {
-        target_epoch: u64,
-    },
-    V1_OssPutSegment {
-        target: u64,
-    },
-    V1_OssPutManifest {
-        target: u64,
-    },
-    V1_RaftPurge {
-        target: u64,
-    },
+    V1_RaftFence { target_epoch: u64 },
+    V1_OssPutSegment { target: u64 },
+    V1_OssPutManifest { target: u64 },
+    V1_RaftPurge { target: u64 },
 }
-

@@ -32,9 +32,7 @@ pub use protocol::{
     AcquireResponse, ErrorResponse, GraphSummary, LAZY_MEMORY_PROTOCOL_VERSION, LeaseSummary,
     ProviderRequest, ProviderStatusReport, ReleaseResponse,
 };
-pub use quorum_wal::{
-    QuorumWalCowBlockDevice, QuorumWalDeviceConfig, QuorumWalDeviceStats,
-};
+pub use quorum_wal::{QuorumWalCowBlockDevice, QuorumWalDeviceConfig, QuorumWalDeviceStats};
 pub use rootfs::{
     COW_BLOCK_BYTES, CowBlockDevice, DEFAULT_BACKGROUND_IO_MAX_BYTES_PER_SEC,
     DEFAULT_BASE_CACHE_MAX_BYTES, DEFAULT_BASE_CACHE_PAGE_BYTES,

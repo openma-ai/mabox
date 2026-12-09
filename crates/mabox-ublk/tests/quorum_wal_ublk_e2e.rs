@@ -96,7 +96,9 @@ fn ublk_quorum_wal_cow_device_failover_discard_and_zombie_fencing_e2e() {
     // Flush 1 (LSN 1): multi-block write + sub-block RMW update.
     let mut expected_committed = base_bytes.clone();
     let write1 = vec![0x42_u8; 2 * COW_BLOCK_BYTES];
-    dev_a.write_at(4 * COW_BLOCK_BYTES as u64, &write1).expect("write1");
+    dev_a
+        .write_at(4 * COW_BLOCK_BYTES as u64, &write1)
+        .expect("write1");
     expected_committed[4 * COW_BLOCK_BYTES..6 * COW_BLOCK_BYTES].copy_from_slice(&write1);
 
     let partial = b"SQLITE-HEADER-COMMIT-1";
@@ -185,10 +187,7 @@ fn ublk_quorum_wal_cow_device_failover_discard_and_zombie_fencing_e2e() {
     assert_eq!(dev_a.stats().phase, WalWriterPhase::FencedOut);
     // Subsequent local writes on fenced Host A are ALSO rejected fail-closed!
     assert_eq!(
-        dev_a
-            .write_at(0, b"ZOMBIE-WRITE")
-            .unwrap_err()
-            .kind(),
+        dev_a.write_at(0, b"ZOMBIE-WRITE").unwrap_err().kind(),
         io::ErrorKind::PermissionDenied
     );
 

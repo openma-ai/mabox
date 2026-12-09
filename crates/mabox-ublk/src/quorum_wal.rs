@@ -234,8 +234,8 @@ impl<B: CowBlockDevice> QuorumWalCowBlockDevice<B> {
         let offset = block_index.saturating_mul(block_bytes_u64);
         let mut buf = vec![0_u8; WAL_BLOCK_BYTES];
         if offset < logical {
-            let valid_len = usize::try_from((logical - offset).min(block_bytes_u64))
-                .unwrap_or(WAL_BLOCK_BYTES);
+            let valid_len =
+                usize::try_from((logical - offset).min(block_bytes_u64)).unwrap_or(WAL_BLOCK_BYTES);
             self.inner.read_at(offset, &mut buf[..valid_len])?;
         }
         Ok(buf)
@@ -246,7 +246,10 @@ impl<B: CowBlockDevice> QuorumWalCowBlockDevice<B> {
             self.fenced_rejections_total.fetch_add(1, Ordering::Relaxed);
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                format!("volume {} is fenced out at epoch {}", self.vol_id, guard.writer.epoch),
+                format!(
+                    "volume {} is fenced out at epoch {}",
+                    self.vol_id, guard.writer.epoch
+                ),
             ));
         }
         if guard.writer.phase != WalWriterPhase::NeedsReconcile {
@@ -303,7 +306,10 @@ impl<B: CowBlockDevice> CowBlockDevice for QuorumWalCowBlockDevice<B> {
             self.fenced_rejections_total.fetch_add(1, Ordering::Relaxed);
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                format!("volume {} is fenced out; write rejected fail-closed", self.vol_id),
+                format!(
+                    "volume {} is fenced out; write rejected fail-closed",
+                    self.vol_id
+                ),
             ));
         }
 
@@ -337,10 +343,9 @@ impl<B: CowBlockDevice> CowBlockDevice for QuorumWalCowBlockDevice<B> {
                 guard.pending_ops.get(&blk),
                 Some(PendingBlockMutation::Discarded)
             ) {
-                guard.pending_ops.insert(
-                    blk,
-                    PendingBlockMutation::Dirty { prior_block: None },
-                );
+                guard
+                    .pending_ops
+                    .insert(blk, PendingBlockMutation::Dirty { prior_block: None });
             }
         }
 
@@ -373,8 +378,7 @@ impl<B: CowBlockDevice> CowBlockDevice for QuorumWalCowBlockDevice<B> {
             match mutation {
                 PendingBlockMutation::Dirty { prior_block } => {
                     let current = self.read_full_block(block_index)?;
-                    let delta =
-                        encode_block_delta(block_index, prior_block.as_deref(), &current)?;
+                    let delta = encode_block_delta(block_index, prior_block.as_deref(), &current)?;
                     ops.push(delta);
                 }
                 PendingBlockMutation::Discarded => {
@@ -402,7 +406,10 @@ impl<B: CowBlockDevice> CowBlockDevice for QuorumWalCowBlockDevice<B> {
             })
             .ok_or_else(|| io::Error::other("QuorumWalWriterFsm did not emit SubmitAppend"))?;
 
-        match self.client.append_batch(&self.vol_id, epoch, next_lsn, payload) {
+        match self
+            .client
+            .append_batch(&self.vol_id, epoch, next_lsn, payload)
+        {
             Ok((_outcome, _raft_idx)) => {
                 let done = QuorumWalWriterFsm::step(
                     &guard.writer,
@@ -479,9 +486,9 @@ impl<B: CowBlockDevice> CowBlockDevice for QuorumWalCowBlockDevice<B> {
         }
 
         let logical = self.inner.logical_bytes();
-        let end = offset
-            .checked_add(len)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "discard offset overflow"))?;
+        let end = offset.checked_add(len).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "discard offset overflow")
+        })?;
         if end > logical {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

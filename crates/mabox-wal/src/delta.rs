@@ -263,7 +263,8 @@ mod tests {
             compressed_data.len()
         );
 
-        let batch = WalBatchPayload::new(vec![op.clone(), BlockDeltaOp::Discard { block_index: 99 }]);
+        let batch =
+            WalBatchPayload::new(vec![op.clone(), BlockDeltaOp::Discard { block_index: 99 }]);
         batch.verify_crc().expect("valid CRC");
 
         let mut replay = prior.clone();

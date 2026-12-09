@@ -199,12 +199,10 @@ impl WalStateMachine {
             &QuorumWalShardEvent::AdvancePurgeLog { target_raft_index },
         )?;
         invariant!(QuorumWalShardFsm::check_invariants(&outcome.state).is_ok());
-        let authorized = outcome.effects.iter().any(|eff| {
-            matches!(
-                eff,
-                QuorumWalShardEffect::PurgeLogAuthorized { .. }
-            )
-        });
+        let authorized = outcome
+            .effects
+            .iter()
+            .any(|eff| matches!(eff, QuorumWalShardEffect::PurgeLogAuthorized { .. }));
         guard.fsm = outcome.state;
         if authorized {
             guard
@@ -224,7 +222,9 @@ pub struct WalSnapshotBuilder {
 impl RaftSnapshotBuilder<WalTypeConfig> for WalSnapshotBuilder {
     type SnapshotData = Cursor<Vec<u8>>;
 
-    async fn build_snapshot(&mut self) -> Result<SnapshotOf<WalTypeConfig, Cursor<Vec<u8>>>, io::Error> {
+    async fn build_snapshot(
+        &mut self,
+    ) -> Result<SnapshotOf<WalTypeConfig, Cursor<Vec<u8>>>, io::Error> {
         let (meta, bytes) = {
             let mut guard = self
                 .inner
@@ -260,7 +260,13 @@ impl RaftStateMachine<WalTypeConfig> for WalStateMachine {
 
     async fn applied_state(
         &mut self,
-    ) -> Result<(Option<LogIdOf<WalTypeConfig>>, StoredMembershipOf<WalTypeConfig>), io::Error> {
+    ) -> Result<
+        (
+            Option<LogIdOf<WalTypeConfig>>,
+            StoredMembershipOf<WalTypeConfig>,
+        ),
+        io::Error,
+    > {
         let guard = self
             .inner
             .read()
@@ -298,13 +304,15 @@ impl RaftStateMachine<WalTypeConfig> for WalStateMachine {
                         raft_index,
                     },
                     EntryPayload::Membership(mem) => {
-                        guard.last_membership = StoredMembershipOf::<WalTypeConfig>::new(Some(log_id), mem);
+                        guard.last_membership =
+                            StoredMembershipOf::<WalTypeConfig>::new(Some(log_id), mem);
                         WalResponse::Appended {
                             vol_id: String::new(),
-                            outcome: mabox_core::fsm::persistence::WalAppendOutcome::AlreadyApplied {
-                                epoch: 1,
-                                vol_lsn: 0,
-                            },
+                            outcome:
+                                mabox_core::fsm::persistence::WalAppendOutcome::AlreadyApplied {
+                                    epoch: 1,
+                                    vol_lsn: 0,
+                                },
                             raft_index,
                         }
                     }
@@ -320,7 +328,8 @@ impl RaftStateMachine<WalTypeConfig> for WalStateMachine {
                                     invariant!(
                                         QuorumWalShardFsm::check_invariants(&outcome.state).is_ok()
                                     );
-                                    let last_vol_lsn = outcome.state.volume_state(&vol_id).last_vol_lsn;
+                                    let last_vol_lsn =
+                                        outcome.state.volume_state(&vol_id).last_vol_lsn;
                                     guard.fsm = outcome.state;
                                     WalResponse::Fenced {
                                         vol_id,
@@ -354,14 +363,15 @@ impl RaftStateMachine<WalTypeConfig> for WalStateMachine {
                                             QuorumWalShardFsm::check_invariants(&step_out.state)
                                                 .is_ok()
                                         );
-                                        let settled = step_out.effects.into_iter().find_map(|eff| {
-                                            match eff {
+                                        let settled = step_out.effects.into_iter().find_map(
+                                            |eff| match eff {
                                                 QuorumWalShardEffect::AppendSettled {
-                                                    outcome, ..
+                                                    outcome,
+                                                    ..
                                                 } => Some(outcome),
                                                 _ => None,
-                                            }
-                                        });
+                                            },
+                                        );
                                         let outcome = settled.unwrap_or(
                                             mabox_core::fsm::persistence::WalAppendOutcome::Applied {
                                                 epoch,
@@ -451,9 +461,11 @@ impl RaftStateMachine<WalTypeConfig> for WalStateMachine {
         Ok(guard
             .last_snapshot
             .as_ref()
-            .map(|(meta, bytes)| SnapshotOf::<WalTypeConfig, Cursor<Vec<u8>>> {
-                meta: meta.clone(),
-                snapshot: Cursor::new(bytes.clone()),
-            }))
+            .map(
+                |(meta, bytes)| SnapshotOf::<WalTypeConfig, Cursor<Vec<u8>>> {
+                    meta: meta.clone(),
+                    snapshot: Cursor::new(bytes.clone()),
+                },
+            ))
     }
 }

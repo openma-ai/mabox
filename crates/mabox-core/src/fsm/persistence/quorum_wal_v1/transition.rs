@@ -11,17 +11,43 @@ pub struct Machine {
 }
 
 impl Default for Machine {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 fn outcome_matches_frame(frame: &CheckpointFrame, outcome: &EffectOutcome) -> bool {
     match (frame, outcome) {
-        (CheckpointFrame::V1_RaftAppend { .. }, EffectOutcome::RaftAppendQuorumOk | EffectOutcome::Rejected | EffectOutcome::Ambiguous) => true,
-        (CheckpointFrame::V1_ReconcileRead, EffectOutcome::RaftReadAuthoritativeStateOk(_) | EffectOutcome::Rejected | EffectOutcome::Ambiguous) => true,
-        (CheckpointFrame::V1_RaftFence { .. }, EffectOutcome::RaftFenceVolumeOk | EffectOutcome::Rejected | EffectOutcome::Ambiguous) => true,
-        (CheckpointFrame::V1_OssPutSegment { .. }, EffectOutcome::OssUploadShardSegmentOk | EffectOutcome::Rejected | EffectOutcome::Ambiguous) => true,
-        (CheckpointFrame::V1_OssPutManifest { .. }, EffectOutcome::OssCommitShardManifestOk | EffectOutcome::Rejected | EffectOutcome::Ambiguous) => true,
-        (CheckpointFrame::V1_RaftPurge { .. }, EffectOutcome::RaftPurgeLogOk | EffectOutcome::Rejected | EffectOutcome::Ambiguous) => true,
+        (
+            CheckpointFrame::V1_RaftAppend { .. },
+            EffectOutcome::RaftAppendQuorumOk | EffectOutcome::Rejected | EffectOutcome::Ambiguous,
+        ) => true,
+        (
+            CheckpointFrame::V1_ReconcileRead,
+            EffectOutcome::RaftReadAuthoritativeStateOk(_)
+            | EffectOutcome::Rejected
+            | EffectOutcome::Ambiguous,
+        ) => true,
+        (
+            CheckpointFrame::V1_RaftFence { .. },
+            EffectOutcome::RaftFenceVolumeOk | EffectOutcome::Rejected | EffectOutcome::Ambiguous,
+        ) => true,
+        (
+            CheckpointFrame::V1_OssPutSegment { .. },
+            EffectOutcome::OssUploadShardSegmentOk
+            | EffectOutcome::Rejected
+            | EffectOutcome::Ambiguous,
+        ) => true,
+        (
+            CheckpointFrame::V1_OssPutManifest { .. },
+            EffectOutcome::OssCommitShardManifestOk
+            | EffectOutcome::Rejected
+            | EffectOutcome::Ambiguous,
+        ) => true,
+        (
+            CheckpointFrame::V1_RaftPurge { .. },
+            EffectOutcome::RaftPurgeLogOk | EffectOutcome::Rejected | EffectOutcome::Ambiguous,
+        ) => true,
         _ => false,
     }
 }
@@ -40,7 +66,11 @@ impl Machine {
 
     /// Zero-allocation in-place `&mut self` transition step.
     /// Emits effects directly to stack callback `emit` (0 heap allocations on bitmask/scalar cores).
-    pub fn step_into<F: FnMut(Effect)>(&mut self, input: Input, mut emit: F) -> Result<Option<Result<(), &'static str>>, &'static str> {
+    pub fn step_into<F: FnMut(Effect)>(
+        &mut self,
+        input: Input,
+        mut emit: F,
+    ) -> Result<Option<Result<(), &'static str>>, &'static str> {
         let __prev_raft_epoch = self.state.raft_epoch;
         let __prev_raft_vol_lsn = self.state.raft_vol_lsn;
         let __prev_raft_committed_idx = self.state.raft_committed_idx;
@@ -53,7 +83,10 @@ impl Machine {
                 if self.active_frame.is_some() {
                     return Err("flow already in progress");
                 }
-                if !((((self.state.writer_phase == WriterPhase::Active) && (self.state.writer_durable_lsn < 2u64)) && (self.state.raft_committed_idx < 2u64))) {
+                if !(((self.state.writer_phase == WriterPhase::Active)
+                    && (self.state.writer_durable_lsn < 2u64))
+                    && (self.state.raft_committed_idx < 2u64))
+                {
                     return Err("precondition not satisfied");
                 }
                 let req_epoch = self.state.writer_epoch;
@@ -67,39 +100,51 @@ impl Machine {
                     finished = Some(Err("lsn_mismatch_reconcile"));
                 }
                 self.state.writer_phase = WriterPhase::NeedsReconcile;
-                emit(Effect::RaftAppendQuorum { req_epoch: req_epoch, req_lsn: next_lsn });
-                self.active_frame = Some(CheckpointFrame::V1_RaftAppend { next_lsn: next_lsn.clone(), req_epoch });
+                emit(Effect::RaftAppendQuorum {
+                    req_epoch: req_epoch,
+                    req_lsn: next_lsn,
+                });
+                self.active_frame = Some(CheckpointFrame::V1_RaftAppend {
+                    next_lsn: next_lsn.clone(),
+                    req_epoch,
+                });
             }
             Input::StartReconcileWriterState => {
                 if self.active_frame.is_some() {
                     return Err("flow already in progress");
                 }
-                if !((self.state.writer_phase == WriterPhase::NeedsReconcile)) {
+                if !(self.state.writer_phase == WriterPhase::NeedsReconcile) {
                     return Err("precondition not satisfied");
                 }
                 if (self.state.writer_phase != WriterPhase::NeedsReconcile) {
                     self.state.reconcile_invoked_while_clean = true;
                     finished = Some(Err("reconcile_not_needed"));
                 }
-                emit(Effect::RaftReadAuthoritativeState { cur_epoch: self.state.raft_epoch });
+                emit(Effect::RaftReadAuthoritativeState {
+                    cur_epoch: self.state.raft_epoch,
+                });
                 self.active_frame = Some(CheckpointFrame::V1_ReconcileRead);
             }
             Input::StartFailoverFenceAndReplay => {
                 if self.active_frame.is_some() {
                     return Err("flow already in progress");
                 }
-                if !(((self.state.failover_fenced == false) && (self.state.raft_epoch == 1u64))) {
+                if !((self.state.failover_fenced == false) && (self.state.raft_epoch == 1u64)) {
                     return Err("precondition not satisfied");
                 }
                 let target_epoch = (self.state.raft_epoch.saturating_add(1u64));
-                emit(Effect::RaftFenceVolume { new_epoch: target_epoch });
-                self.active_frame = Some(CheckpointFrame::V1_RaftFence { target_epoch: target_epoch.clone() });
+                emit(Effect::RaftFenceVolume {
+                    new_epoch: target_epoch,
+                });
+                self.active_frame = Some(CheckpointFrame::V1_RaftFence {
+                    target_epoch: target_epoch.clone(),
+                });
             }
             Input::StartArchiveUploadSegment => {
                 if self.active_frame.is_some() {
                     return Err("flow already in progress");
                 }
-                if !((self.state.segment_uploaded_idx < self.state.raft_committed_idx)) {
+                if !(self.state.segment_uploaded_idx < self.state.raft_committed_idx) {
                     return Err("precondition not satisfied");
                 }
                 let target = self.state.raft_committed_idx;
@@ -110,7 +155,7 @@ impl Machine {
                 if self.active_frame.is_some() {
                     return Err("flow already in progress");
                 }
-                if !((self.state.manifest_committed_idx < self.state.segment_uploaded_idx)) {
+                if !(self.state.manifest_committed_idx < self.state.segment_uploaded_idx) {
                     return Err("precondition not satisfied");
                 }
                 let target = self.state.segment_uploaded_idx;
@@ -121,7 +166,7 @@ impl Machine {
                 if self.active_frame.is_some() {
                     return Err("flow already in progress");
                 }
-                if !((self.state.raft_purged_idx < self.state.manifest_committed_idx)) {
+                if !(self.state.raft_purged_idx < self.state.manifest_committed_idx) {
                     return Err("precondition not satisfied");
                 }
                 let target = self.state.manifest_committed_idx;
@@ -131,116 +176,109 @@ impl Machine {
             Input::Resume(outcome) => {
                 match self.active_frame.as_ref() {
                     None => return Err("no active checkpoint to resume"),
-                    Some(f) if !outcome_matches_frame(f, &outcome) => return Err("mismatched effect outcome for checkpoint"),
+                    Some(f) if !outcome_matches_frame(f, &outcome) => {
+                        return Err("mismatched effect outcome for checkpoint");
+                    }
                     Some(_) => {}
                 }
                 let frame = self.active_frame.take().unwrap();
                 match frame {
-                    CheckpointFrame::V1_RaftAppend { next_lsn, req_epoch } => {
-                        match outcome {
-                            EffectOutcome::RaftAppendQuorumOk => {
-                                if (req_epoch != self.state.raft_epoch) {
-                                    self.state.writer_phase = WriterPhase::FencedOut;
-                                    finished = Some(Err("fenced_during_append"));
-                                }
-                                self.state.writer_durable_lsn = next_lsn;
-                                self.state.writer_phase = WriterPhase::Active;
-                                self.state.flush_acked = true;
+                    CheckpointFrame::V1_RaftAppend {
+                        next_lsn,
+                        req_epoch,
+                    } => match outcome {
+                        EffectOutcome::RaftAppendQuorumOk => {
+                            if (req_epoch != self.state.raft_epoch) {
+                                self.state.writer_phase = WriterPhase::FencedOut;
+                                finished = Some(Err("fenced_during_append"));
+                            }
+                            self.state.writer_durable_lsn = next_lsn;
+                            self.state.writer_phase = WriterPhase::Active;
+                            self.state.flush_acked = true;
+                            finished = Some(Ok(()));
+                        }
+                        EffectOutcome::Rejected => {
+                            finished = Some(Err("append_ambiguous_or_rejected"));
+                        }
+                        EffectOutcome::Ambiguous => {
+                            finished = Some(Err("append_ambiguous_or_rejected"));
+                        }
+                        _ => return Err("mismatched effect outcome for checkpoint"),
+                    },
+                    CheckpointFrame::V1_ReconcileRead => match outcome {
+                        EffectOutcome::RaftReadAuthoritativeStateOk(observed_epoch) => {
+                            if (self.state.writer_epoch != observed_epoch) {
+                                self.state.writer_phase = WriterPhase::FencedOut;
                                 finished = Some(Ok(()));
                             }
-                            EffectOutcome::Rejected => {
-                                finished = Some(Err("append_ambiguous_or_rejected"));
-                            }
-                            EffectOutcome::Ambiguous => {
-                                finished = Some(Err("append_ambiguous_or_rejected"));
-                            }
-                            _ => return Err("mismatched effect outcome for checkpoint"),
+                            self.state.writer_durable_lsn = self.state.raft_vol_lsn;
+                            self.state.writer_phase = WriterPhase::Active;
+                            finished = Some(Ok(()));
                         }
-                    }
-                    CheckpointFrame::V1_ReconcileRead => {
-                        match outcome {
-                            EffectOutcome::RaftReadAuthoritativeStateOk(observed_epoch) => {
-                                if (self.state.writer_epoch != observed_epoch) {
-                                    self.state.writer_phase = WriterPhase::FencedOut;
-                                    finished = Some(Ok(()));
-                                }
-                                self.state.writer_durable_lsn = self.state.raft_vol_lsn;
-                                self.state.writer_phase = WriterPhase::Active;
-                                finished = Some(Ok(()));
-                            }
-                            EffectOutcome::Rejected => {
-                                finished = Some(Err("reconcile_read_retry"));
-                            }
-                            EffectOutcome::Ambiguous => {
-                                finished = Some(Err("ambiguous:raft_read_authoritative_state"));
-                            }
-                            _ => return Err("mismatched effect outcome for checkpoint"),
+                        EffectOutcome::Rejected => {
+                            finished = Some(Err("reconcile_read_retry"));
                         }
-                    }
-                    CheckpointFrame::V1_RaftFence { target_epoch } => {
-                        match outcome {
-                            EffectOutcome::RaftFenceVolumeOk => {
-                                self.state.failover_fenced = true;
-                                self.state.failover_replayed_lsn = self.state.raft_vol_lsn;
-                                finished = Some(Ok(()));
-                            }
-                            EffectOutcome::Rejected => {
-                                finished = Some(Err("fence_retry"));
-                            }
-                            EffectOutcome::Ambiguous => {
-                                finished = Some(Err("fence_retry"));
-                            }
-                            _ => return Err("mismatched effect outcome for checkpoint"),
+                        EffectOutcome::Ambiguous => {
+                            finished = Some(Err("ambiguous:raft_read_authoritative_state"));
                         }
-                    }
-                    CheckpointFrame::V1_OssPutSegment { target } => {
-                        match outcome {
-                            EffectOutcome::OssUploadShardSegmentOk => {
-                                self.state.segment_acked_idx = target;
-                                self.state.segment_acked = true;
-                                finished = Some(Ok(()));
-                            }
-                            EffectOutcome::Rejected => {
-                                finished = Some(Err("segment_upload_retry"));
-                            }
-                            EffectOutcome::Ambiguous => {
-                                finished = Some(Err("segment_upload_retry"));
-                            }
-                            _ => return Err("mismatched effect outcome for checkpoint"),
+                        _ => return Err("mismatched effect outcome for checkpoint"),
+                    },
+                    CheckpointFrame::V1_RaftFence { target_epoch } => match outcome {
+                        EffectOutcome::RaftFenceVolumeOk => {
+                            self.state.failover_fenced = true;
+                            self.state.failover_replayed_lsn = self.state.raft_vol_lsn;
+                            finished = Some(Ok(()));
                         }
-                    }
-                    CheckpointFrame::V1_OssPutManifest { target } => {
-                        match outcome {
-                            EffectOutcome::OssCommitShardManifestOk => {
-                                self.state.manifest_acked_idx = target;
-                                self.state.manifest_acked = true;
-                                finished = Some(Ok(()));
-                            }
-                            EffectOutcome::Rejected => {
-                                finished = Some(Err("manifest_commit_retry"));
-                            }
-                            EffectOutcome::Ambiguous => {
-                                finished = Some(Err("manifest_commit_retry"));
-                            }
-                            _ => return Err("mismatched effect outcome for checkpoint"),
+                        EffectOutcome::Rejected => {
+                            finished = Some(Err("fence_retry"));
                         }
-                    }
-                    CheckpointFrame::V1_RaftPurge { target } => {
-                        match outcome {
-                            EffectOutcome::RaftPurgeLogOk => {
-                                self.state.purge_acked_idx = target;
-                                self.state.purge_acked = true;
-                                finished = Some(Ok(()));
-                            }
-                            EffectOutcome::Rejected => {
-                                finished = Some(Err("purge_retry"));
-                            }
-                            EffectOutcome::Ambiguous => {
-                                finished = Some(Err("purge_retry"));
-                            }
-                            _ => return Err("mismatched effect outcome for checkpoint"),
+                        EffectOutcome::Ambiguous => {
+                            finished = Some(Err("fence_retry"));
                         }
-                    }
+                        _ => return Err("mismatched effect outcome for checkpoint"),
+                    },
+                    CheckpointFrame::V1_OssPutSegment { target } => match outcome {
+                        EffectOutcome::OssUploadShardSegmentOk => {
+                            self.state.segment_acked_idx = target;
+                            self.state.segment_acked = true;
+                            finished = Some(Ok(()));
+                        }
+                        EffectOutcome::Rejected => {
+                            finished = Some(Err("segment_upload_retry"));
+                        }
+                        EffectOutcome::Ambiguous => {
+                            finished = Some(Err("segment_upload_retry"));
+                        }
+                        _ => return Err("mismatched effect outcome for checkpoint"),
+                    },
+                    CheckpointFrame::V1_OssPutManifest { target } => match outcome {
+                        EffectOutcome::OssCommitShardManifestOk => {
+                            self.state.manifest_acked_idx = target;
+                            self.state.manifest_acked = true;
+                            finished = Some(Ok(()));
+                        }
+                        EffectOutcome::Rejected => {
+                            finished = Some(Err("manifest_commit_retry"));
+                        }
+                        EffectOutcome::Ambiguous => {
+                            finished = Some(Err("manifest_commit_retry"));
+                        }
+                        _ => return Err("mismatched effect outcome for checkpoint"),
+                    },
+                    CheckpointFrame::V1_RaftPurge { target } => match outcome {
+                        EffectOutcome::RaftPurgeLogOk => {
+                            self.state.purge_acked_idx = target;
+                            self.state.purge_acked = true;
+                            finished = Some(Ok(()));
+                        }
+                        EffectOutcome::Rejected => {
+                            finished = Some(Err("purge_retry"));
+                        }
+                        EffectOutcome::Ambiguous => {
+                            finished = Some(Err("purge_retry"));
+                        }
+                        _ => return Err("mismatched effect outcome for checkpoint"),
+                    },
                 }
             }
         }
@@ -272,7 +310,11 @@ impl Machine {
     }
 
     /// Cache-hot Batched-WAL loop helper: executes a batch of inputs with zero heap allocation.
-    pub fn step_batch<I: IntoIterator<Item = Input>, F: FnMut(Effect)>(&mut self, inputs: I, mut emit: F) -> Result<usize, &'static str> {
+    pub fn step_batch<I: IntoIterator<Item = Input>, F: FnMut(Effect)>(
+        &mut self,
+        inputs: I,
+        mut emit: F,
+    ) -> Result<usize, &'static str> {
         let mut count = 0usize;
         for input in inputs {
             let _ = self.step_into(input, &mut emit)?;
@@ -283,10 +325,19 @@ impl Machine {
 
     /// Unified Online Runtime Verification (RV) monitor: steps the machine and verifies all
     /// O(1) invariants under `OnViolation::Log` (non-blocking) or `OnViolation::FailFast`.
-    pub fn observe<FE: FnMut(Effect), FV: FnMut(ViolationEvent)>(&mut self, input: Input, policy: OnViolation, mut emit: FE, mut on_violation: FV) -> Result<Option<Result<(), &'static str>>, &'static str> {
+    pub fn observe<FE: FnMut(Effect), FV: FnMut(ViolationEvent)>(
+        &mut self,
+        input: Input,
+        policy: OnViolation,
+        mut emit: FE,
+        mut on_violation: FV,
+    ) -> Result<Option<Result<(), &'static str>>, &'static str> {
         let fin = self.step_into(input, &mut emit)?;
         if let Err((id, desc)) = self.check_invariants() {
-            on_violation(ViolationEvent { invariant_id: id, description: desc });
+            on_violation(ViolationEvent {
+                invariant_id: id,
+                description: desc,
+            });
             if policy == OnViolation::FailFast {
                 return Err(id);
             }
@@ -301,4 +352,3 @@ impl Machine {
         Ok(StepOutput { effects, finished })
     }
 }
-

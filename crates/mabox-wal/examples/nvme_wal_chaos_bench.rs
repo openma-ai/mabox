@@ -174,10 +174,7 @@ async fn main() {
     let archive_ms = arch_t0.elapsed().as_millis();
 
     // 4. Chaos: kill current Raft leader, append post-kill tail, fence & verify RPO = 0 + stale rejection!
-    let leader_id = nodes[0]
-        .shard_leader(shard_id)
-        .await
-        .expect("shard leader");
+    let leader_id = nodes[0].shard_leader(shard_id).await.expect("shard leader");
     let kill_pos = nodes
         .iter()
         .position(|n| n.node_id() == leader_id)
@@ -228,7 +225,10 @@ async fn main() {
     println!("ABLATION_METRIC oss_archive_and_purge_ms={archive_ms}");
     println!("ABLATION_METRIC purged_raft_index={}", report.purged_up_to);
     println!("ABLATION_METRIC leader_kill_failover_ms={failover_ms}");
-    println!("ABLATION_METRIC rpo0_recovered_batches={}", tail.entries.len());
+    println!(
+        "ABLATION_METRIC rpo0_recovered_batches={}",
+        tail.entries.len()
+    );
     println!("ABLATION_METRIC zombie_stale_epoch_fenced=1");
 
     for srv in nodes {

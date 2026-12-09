@@ -11,12 +11,19 @@ pub trait QuorumWalFsmPort {
 }
 
 /// Drive a single flow to quiescence (or error) against any `QuorumWalFsmPort` implementation.
-pub fn drive_with_port<P: QuorumWalFsmPort>(machine: &mut Machine, start: Input, port: &mut P, max_steps: usize) -> Result<Option<Result<(), &'static str>>, &'static str> {
+pub fn drive_with_port<P: QuorumWalFsmPort>(
+    machine: &mut Machine,
+    start: Input,
+    port: &mut P,
+    max_steps: usize,
+) -> Result<Option<Result<(), &'static str>>, &'static str> {
     let mut pending: Option<Effect> = None;
     let mut fin = machine.step_into(start, |e| pending = Some(e))?;
     let mut steps = 0usize;
     while let Some(eff) = pending.take() {
-        if steps >= max_steps { return Err("max_steps exceeded"); }
+        if steps >= max_steps {
+            return Err("max_steps exceeded");
+        }
         steps += 1;
         let outcome = port.execute(eff, &mut machine.state);
         fin = machine.step_into(Input::Resume(outcome), |e| pending = Some(e))?;
@@ -31,7 +38,9 @@ fn default_happy_outcome(effect: &Effect) -> EffectOutcome {
         Effect::RaftAppendQuorum { .. } => EffectOutcome::RaftAppendQuorumOk,
         Effect::RaftFenceVolume { .. } => EffectOutcome::RaftFenceVolumeOk,
         Effect::RaftPurgeLog { .. } => EffectOutcome::RaftPurgeLogOk,
-        Effect::RaftReadAuthoritativeState { cur_epoch, .. } => EffectOutcome::RaftReadAuthoritativeStateOk(*cur_epoch),
+        Effect::RaftReadAuthoritativeState { cur_epoch, .. } => {
+            EffectOutcome::RaftReadAuthoritativeStateOk(*cur_epoch)
+        }
     }
 }
 
@@ -44,13 +53,31 @@ pub struct InMemoryPort {
 }
 
 impl InMemoryPort {
-    pub fn new() -> Self { Self { scripted: Vec::new(), cursor: 0, executed: Vec::new() } }
-    pub fn with_outcomes(scripted: Vec<EffectOutcome>) -> Self { Self { scripted, cursor: 0, executed: Vec::new() } }
+    pub fn new() -> Self {
+        Self {
+            scripted: Vec::new(),
+            cursor: 0,
+            executed: Vec::new(),
+        }
+    }
+    pub fn with_outcomes(scripted: Vec<EffectOutcome>) -> Self {
+        Self {
+            scripted,
+            cursor: 0,
+            executed: Vec::new(),
+        }
+    }
 }
 
 impl QuorumWalFsmPort for InMemoryPort {
     fn execute(&mut self, effect: Effect, state: &mut QuorumWalFsm) -> EffectOutcome {
-        let outcome = if self.cursor < self.scripted.len() { let o = self.scripted[self.cursor].clone(); self.cursor += 1; o } else { default_happy_outcome(&effect) };
+        let outcome = if self.cursor < self.scripted.len() {
+            let o = self.scripted[self.cursor].clone();
+            self.cursor += 1;
+            o
+        } else {
+            default_happy_outcome(&effect)
+        };
         if !matches!(outcome, EffectOutcome::Rejected | EffectOutcome::Ambiguous) {
             match &effect {
                 Effect::OssCommitShardManifest { target_idx } => {
@@ -76,4 +103,3 @@ impl QuorumWalFsmPort for InMemoryPort {
         outcome
     }
 }
-

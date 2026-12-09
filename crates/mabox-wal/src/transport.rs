@@ -171,12 +171,15 @@ where
     W: AsyncWriteExt + Unpin,
     T: Serialize,
 {
-    let payload = serde_json::to_vec(msg)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    let payload =
+        serde_json::to_vec(msg).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
     if payload.len() > MAX_RPC_FRAME_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("RPC frame {} exceeds max {MAX_RPC_FRAME_BYTES}", payload.len()),
+            format!(
+                "RPC frame {} exceeds max {MAX_RPC_FRAME_BYTES}",
+                payload.len()
+            ),
         ));
     }
     let len = u32::try_from(payload.len())
@@ -266,7 +269,9 @@ impl TcpRpcChannel {
                 write_frame(stream, req).await?;
                 read_frame::<_, WalWireResponse>(stream)
                     .await?
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "peer closed socket"))
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::UnexpectedEof, "peer closed socket")
+                    })
             };
             match tokio::time::timeout(self.timeout, exchange).await {
                 Ok(Ok(resp)) => return Ok(resp),

@@ -221,7 +221,11 @@ impl SegmentWalLogStore {
     /// Reads raw Raft log entries in `[start_index..=end_index]` directly for
     /// shard-sequential OSS archival without interfering with Raft replication.
     #[must_use]
-    pub fn read_entries_range(&self, start_index: u64, end_index: u64) -> Vec<EntryOf<WalTypeConfig>> {
+    pub fn read_entries_range(
+        &self,
+        start_index: u64,
+        end_index: u64,
+    ) -> Vec<EntryOf<WalTypeConfig>> {
         if start_index > end_index {
             return Vec::new();
         }
@@ -699,8 +703,8 @@ fn persist_meta(guard: &SegmentLogInner) -> io::Result<()> {
         committed: guard.committed,
         last_purged: guard.last_purged,
     };
-    let bytes = serde_json::to_vec(&meta)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    let bytes =
+        serde_json::to_vec(&meta).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
     let tmp_path = guard.dir.join("raft-meta.json.tmp");
     let final_path = meta_path(&guard.dir);
     {
@@ -786,7 +790,8 @@ mod tests {
                 .open(&active_path.0)
                 .expect("open active seg");
             f.seek(SeekFrom::Start(active_path.1)).expect("seek tail");
-            f.write_all(b"MWAL\x01\xff\x00\x00\x00BAD!").expect("write torn tail");
+            f.write_all(b"MWAL\x01\xff\x00\x00\x00BAD!")
+                .expect("write torn tail");
             f.sync_data().expect("sync torn");
         }
 
@@ -805,7 +810,10 @@ mod tests {
             .purge(LogId::new(leader, 150))
             .await
             .expect("purge 150");
-        let state_after = recovered.get_log_state().await.expect("log state after purge");
+        let state_after = recovered
+            .get_log_state()
+            .await
+            .expect("log state after purge");
         assert_eq!(state_after.last_purged_log_id.expect("purged").index, 150);
         assert_eq!(recovered.read_entries_range(151, 200).len(), 50);
     }

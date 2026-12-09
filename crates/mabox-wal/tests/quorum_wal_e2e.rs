@@ -219,9 +219,11 @@ async fn three_node_quorum_wal_commit_archival_purge_fencing_and_rpo0_recovery()
         assert_eq!(entry.vol_lsn, expected_lsn);
         let mut block = vec![0_u8; WAL_BLOCK_BYTES];
         apply_block_delta(&entry.payload.ops[0], &mut block).expect("decode delta");
-        assert!(block[0..128]
-            .iter()
-            .all(|&b| b == u8::try_from(expected_lsn).unwrap_or(0)));
+        assert!(
+            block[0..128]
+                .iter()
+                .all(|&b| b == u8::try_from(expected_lsn).unwrap_or(0))
+        );
     }
 
     // Adversarial Attack 1: Zombie epoch-1 writer MUST be rejected with StaleEpoch!
@@ -293,7 +295,12 @@ async fn three_node_raft_leader_kill_and_wiped_node_rebuild_preserves_rpo0() {
     // Phase 1: Commit 12 batches across the healthy 3-node cluster.
     for lsn in 1..=12_u64 {
         client
-            .append_batch("vol-chaos", 1, lsn, make_test_batch(lsn, u8::try_from(lsn).unwrap_or(1)))
+            .append_batch(
+                "vol-chaos",
+                1,
+                lsn,
+                make_test_batch(lsn, u8::try_from(lsn).unwrap_or(1)),
+            )
             .await
             .expect("phase 1 commit");
     }
@@ -316,13 +323,22 @@ async fn three_node_raft_leader_kill_and_wiped_node_rebuild_preserves_rpo0() {
     // Phase 3: Surviving 2-of-3 quorum MUST elect a new leader and commit LSN 13..=24!
     for lsn in 13..=24_u64 {
         client
-            .append_batch("vol-chaos", 1, lsn, make_test_batch(lsn, u8::try_from(lsn).unwrap_or(1)))
+            .append_batch(
+                "vol-chaos",
+                1,
+                lsn,
+                make_test_batch(lsn, u8::try_from(lsn).unwrap_or(1)),
+            )
             .await
             .expect("phase 3 commit on surviving 2-of-3 quorum");
     }
 
     // Phase 4: Completely WIPE the killed node's NVMe directory and rebuild it from scratch!
-    let wiped_dir = cluster.node_dirs.get(&killed_leader_id).expect("dir").clone();
+    let wiped_dir = cluster
+        .node_dirs
+        .get(&killed_leader_id)
+        .expect("dir")
+        .clone();
     std::fs::remove_dir_all(&wiped_dir).expect("wipe dead node nvme dir");
     std::fs::create_dir_all(&wiped_dir).expect("recreate empty nvme dir");
 

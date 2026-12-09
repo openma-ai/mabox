@@ -5,25 +5,12 @@ use super::state::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Effect {
-    OssCommitShardManifest {
-        target_idx: u64,
-    },
-    OssUploadShardSegment {
-        target_idx: u64,
-    },
-    RaftAppendQuorum {
-        req_epoch: u64,
-        req_lsn: u64,
-    },
-    RaftFenceVolume {
-        new_epoch: u64,
-    },
-    RaftPurgeLog {
-        target_idx: u64,
-    },
-    RaftReadAuthoritativeState {
-        cur_epoch: u64,
-    },
+    OssCommitShardManifest { target_idx: u64 },
+    OssUploadShardSegment { target_idx: u64 },
+    RaftAppendQuorum { req_epoch: u64, req_lsn: u64 },
+    RaftFenceVolume { new_epoch: u64 },
+    RaftPurgeLog { target_idx: u64 },
+    RaftReadAuthoritativeState { cur_epoch: u64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -67,4 +54,3 @@ pub struct ViolationEvent {
     pub invariant_id: &'static str,
     pub description: &'static str,
 }
-

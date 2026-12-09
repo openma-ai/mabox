@@ -92,11 +92,7 @@ impl WalClient {
 
     /// Configures per-RPC timeout and total failover retry budget.
     #[must_use]
-    pub fn with_timeouts(
-        mut self,
-        rpc_timeout: Duration,
-        max_retry_duration: Duration,
-    ) -> Self {
+    pub fn with_timeouts(mut self, rpc_timeout: Duration, max_retry_duration: Duration) -> Self {
         self.rpc_timeout = rpc_timeout;
         self.max_retry_duration = max_retry_duration;
         self
@@ -452,11 +448,7 @@ impl SyncWalClient {
 
     /// Configures per-RPC timeout and total failover retry budget.
     #[must_use]
-    pub fn with_timeouts(
-        mut self,
-        rpc_timeout: Duration,
-        max_retry_duration: Duration,
-    ) -> Self {
+    pub fn with_timeouts(mut self, rpc_timeout: Duration, max_retry_duration: Duration) -> Self {
         self.inner = self.inner.with_timeouts(rpc_timeout, max_retry_duration);
         self
     }
@@ -512,9 +504,10 @@ impl SyncWalClient {
         baseline_lsn: u64,
         include_archived: bool,
     ) -> Result<VolumeRecoveryTail, WalClientError> {
-        self.runtime.block_on(
-            self.inner
-                .fence_and_read_tail(vol_id, baseline_lsn, include_archived),
-        )
+        self.runtime.block_on(self.inner.fence_and_read_tail(
+            vol_id,
+            baseline_lsn,
+            include_archived,
+        ))
     }
 }

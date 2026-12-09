@@ -188,7 +188,9 @@ impl ShardOssArchiver {
         self.store
             .put(&seg_path, Bytes::from(compressed).into())
             .await
-            .map_err(|err| io::Error::other(format!("upload WAL segment {seg_key} failed: {err}")))?;
+            .map_err(|err| {
+                io::Error::other(format!("upload WAL segment {seg_key} failed: {err}"))
+            })?;
         state_machine
             .record_segment_uploaded(end_idx)
             .map_err(|e| io::Error::other(e.to_string()))?;

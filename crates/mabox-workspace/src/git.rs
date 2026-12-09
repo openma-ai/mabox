@@ -39,11 +39,208 @@ const SAFE_GIT_ARGS: &[&str] = &[
     "protocol.file.allow=never",
 ];
 
+/// Returns `true` if a Git `config` file sets `core.bare` to a truthy value.
+fn is_bare_git_config(config_text: &str) -> bool {
+    let mut in_core = false;
+    let mut bare = false;
+    for raw_line in config_text.lines() {
+        let mut line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[')
+            && let Some((header, after)) = rest.split_once(']')
+        {
+            in_core = header.trim().eq_ignore_ascii_case("core");
+            line = after.trim();
+        }
+        if !in_core || line.is_empty() {
+            continue;
+        }
+        // Strip inline comments not inside double quotes.
+        let mut stripped = String::with_capacity(line.len());
+        let mut in_quotes = false;
+        let mut escaped = false;
+        for ch in line.chars() {
+            if escaped {
+                stripped.push(ch);
+                escaped = false;
+                continue;
+            }
+            match ch {
+                '\\' if in_quotes => {
+                    escaped = true;
+                }
+                '"' => {
+                    in_quotes = !in_quotes;
+                }
+                '#' | ';' if !in_quotes => break,
+                _ => stripped.push(ch),
+            }
+        }
+        let entry = stripped.trim();
+        if let Some((key, raw_val)) = entry.split_once('=') {
+            if key.trim().eq_ignore_ascii_case("bare") {
+                let val = raw_val.trim().to_ascii_lowercase();
+                bare = matches!(val.as_str(), "true" | "yes" | "on" | "1");
+            }
+        } else if entry.eq_ignore_ascii_case("bare") {
+            bare = true;
+        }
+    }
+    bare
+}
+
+fn parse_gitfile_target(contents: &str) -> Option<&str> {
+    let rest = contents.strip_prefix("gitdir: ")?;
+    let target = rest.trim_end_matches(['\r', '\n']);
+    (!target.is_empty()).then_some(target)
+}
+
+fn has_git_head(git_dir: &Path) -> bool {
+    fs::symlink_metadata(git_dir.join("HEAD")).is_ok()
+}
+
+fn has_bare_config(git_dir: &Path) -> bool {
+    fs::read_to_string(git_dir.join("config")).is_ok_and(|text| is_bare_git_config(&text))
+}
+
+/// Resolves the explicit `GIT_DIR` when `repo_root` itself is a bare Git
+/// repository (`core.bare = true`).
+///
+/// Inspects only `repo_root` directly (never ancestor directories) and supports:
+/// 1. `<repo_root>/.git/` directory with `core.bare = true`;
+/// 2. `<repo_root>/.git` gitfile pointing inside `repo_root` to a bare directory
+///    without a `commondir` file (worktree container layout);
+/// 3. `<repo_root>/` itself containing `HEAD`, `objects/`, and `config` with
+///    `core.bare = true` (`git init --bare` / `git clone --bare`).
+#[must_use]
+pub fn resolve_explicit_bare_git_dir(repo_root: &Path) -> Option<PathBuf> {
+    if !repo_root.is_dir() {
+        return None;
+    }
+    let dot_git = repo_root.join(".git");
+    if let Ok(meta) = fs::symlink_metadata(&dot_git) {
+        if meta.is_dir() {
+            return (has_git_head(&dot_git) && has_bare_config(&dot_git)).then_some(dot_git);
+        }
+        if meta.is_file() {
+            let contents = fs::read_to_string(&dot_git).ok()?;
+            let target = parse_gitfile_target(&contents)?;
+            let resolved = repo_root.join(target);
+            let canon_root = fs::canonicalize(repo_root).ok()?;
+            let canon_git_dir = fs::canonicalize(&resolved).ok()?;
+            if !canon_git_dir.starts_with(&canon_root) || canon_git_dir == canon_root {
+                return None;
+            }
+            if canon_git_dir.join("commondir").exists() {
+                return None;
+            }
+            return (has_git_head(&canon_git_dir) && has_bare_config(&canon_git_dir))
+                .then_some(canon_git_dir);
+        }
+        return None;
+    }
+    if repo_root.join("objects").is_dir() && has_git_head(repo_root) && has_bare_config(repo_root) {
+        return Some(repo_root.to_path_buf());
+    }
+    None
+}
+
 fn git_cmd(repo_root: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.args(SAFE_GIT_ARGS);
+    if let Some(bare_git_dir) = resolve_explicit_bare_git_dir(repo_root) {
+        cmd.env("GIT_DIR", bare_git_dir);
+    }
     cmd.arg("-C").arg(repo_root);
     cmd
+}
+
+/// Normalizes a private frozen copy (`clean_src` or `frozen_lowerdir`) of a bare
+/// host repository so the guest microVM always sees a standard non-bare `.git/`
+/// working tree.
+///
+/// **Never modifies the host repository** — only mutates `frozen_dir` (breaking
+/// APFS `CoW` links on `.git/config` via atomic `git config` write-and-rename).
+///
+/// Returns `Ok(true)` if `frozen_dir` was bare and normalized, or `Ok(false)`
+/// if it was already a normal non-bare checkout.
+///
+/// # Errors
+///
+/// Returns an I/O or Git error if rearranging metadata or clearing `core.bare`
+/// fails inside `frozen_dir`.
+pub fn normalize_frozen_git_for_guest(frozen_dir: &Path) -> Result<bool, WorkspaceError> {
+    let Some(bare_git_dir) = resolve_explicit_bare_git_dir(frozen_dir) else {
+        return Ok(false);
+    };
+
+    let dot_git = frozen_dir.join(".git");
+    let canonical_frozen =
+        fs::canonicalize(frozen_dir).unwrap_or_else(|_| frozen_dir.to_path_buf());
+    let canonical_bare = fs::canonicalize(&bare_git_dir).unwrap_or_else(|_| bare_git_dir.clone());
+
+    if canonical_bare == canonical_frozen {
+        const BARE_GIT_ENTRIES: &[&str] = &[
+            "HEAD",
+            "config",
+            "objects",
+            "refs",
+            "packed-refs",
+            "info",
+            "description",
+            "branches",
+            "logs",
+            "reftable",
+            "shallow",
+            "FETCH_HEAD",
+            "ORIG_HEAD",
+            "worktrees",
+            "modules",
+            "hooks",
+        ];
+        // Layout 3: true bare `repo.git/` copied directly into `frozen_dir`.
+        // Move standard bare Git entries into `frozen_dir/.git/`.
+        fs::create_dir_all(&dot_git)?;
+        for name in BARE_GIT_ENTRIES {
+            let src = frozen_dir.join(name);
+            if fs::symlink_metadata(&src).is_ok() {
+                fs::rename(&src, dot_git.join(name))?;
+            }
+        }
+    } else if fs::symlink_metadata(&dot_git).is_ok_and(|m| m.is_file()) {
+        // Layout 2: `.git` gitfile pointing inside `frozen_dir` (e.g. `./.bare`).
+        fs::remove_file(&dot_git)?;
+        fs::rename(&canonical_bare, &dot_git)?;
+    }
+
+    // Remove stale host linked-worktree admin entries from the private guest copy.
+    let copied_worktrees = dot_git.join("worktrees");
+    if copied_worktrees.is_dir() {
+        let _ = fs::remove_dir_all(&copied_worktrees);
+    }
+
+    // Atomically clear `core.bare` inside the private frozen copy's `.git/config`.
+    let out = Command::new("git")
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "--git-dir",
+        ])
+        .arg(&dot_git)
+        .args(["config", "--bool", "core.bare", "false"])
+        .output()?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(WorkspaceError::Git(format!(
+            "failed to clear core.bare in frozen guest copy: {stderr}"
+        )));
+    }
+
+    Ok(true)
 }
 
 /// Discovers the enclosing Git repository root from `start_dir`.
@@ -59,6 +256,9 @@ fn git_cmd(repo_root: &Path) -> Command {
 /// repository.
 pub fn discover_repo_root(start_dir: &Path) -> Result<PathBuf, WorkspaceError> {
     let canonical_start = fs::canonicalize(start_dir).unwrap_or_else(|_| start_dir.to_path_buf());
+    if resolve_explicit_bare_git_dir(&canonical_start).is_some() {
+        return Ok(canonical_start);
+    }
     let mut cur: Option<&Path> = Some(canonical_start.as_path());
     while let Some(dir) = cur {
         let dot_git = dir.join(".git");
@@ -118,9 +318,11 @@ pub fn fetch_remote_ref(repo_root: &Path, remote_ref: &str) -> Result<(), Worksp
         "core.fsmonitor=false",
         "-c",
         "core.autocrlf=false",
-        "-C",
-    ])
-    .arg(repo_root);
+    ]);
+    if let Some(bare_git_dir) = resolve_explicit_bare_git_dir(repo_root) {
+        cmd.env("GIT_DIR", bare_git_dir);
+    }
+    cmd.arg("-C").arg(repo_root);
     if let Some((remote, branch)) = remote_ref.split_once('/') {
         cmd.args(["fetch", "--quiet", remote, branch]);
     } else {
@@ -139,10 +341,16 @@ pub fn fetch_remote_ref(repo_root: &Path, remote_ref: &str) -> Result<(), Worksp
 /// Returns true if the host working tree has any tracked modifications or
 /// non-ignored untracked files relative to `HEAD`.
 ///
+/// Bare repositories (`core.bare = true`) have no host working tree and always
+/// return `Ok(false)`.
+///
 /// # Errors
 ///
 /// Returns [`WorkspaceError::Git`] if `git status` fails.
 pub fn host_working_tree_is_dirty(repo_root: &Path) -> Result<bool, WorkspaceError> {
+    if resolve_explicit_bare_git_dir(repo_root).is_some() {
+        return Ok(false);
+    }
     let out = git_cmd(repo_root)
         .args([
             "-c",
@@ -486,6 +694,9 @@ pub fn export_host_working_tree_delta(
     base_commit: &str,
     hide_paths: &[String],
 ) -> Result<Vec<u8>, WorkspaceError> {
+    if resolve_explicit_bare_git_dir(repo_root).is_some() {
+        return Ok(Vec::new());
+    }
     let tmp_index = make_temp_index_path("wt-host-delta");
     let _guard = TempFileGuard(tmp_index.clone());
 
@@ -725,6 +936,12 @@ pub fn publish_patch_to_host_working_tree(
     hide_paths: &[String],
     max_patch_bytes: usize,
 ) -> Result<PatchSummary, WorkspaceError> {
+    if resolve_explicit_bare_git_dir(repo_root).is_some() {
+        return Err(WorkspaceError::InvalidInput(
+            "cannot publish directly to host working-tree on a bare repository; use --mode branch or --mode patch"
+                .to_owned(),
+        ));
+    }
     let summary = validate_patch(patch_bytes, hide_paths, max_patch_bytes)?;
     if summary.is_empty() {
         return Err(WorkspaceError::InvalidInput(
@@ -2332,6 +2549,211 @@ mod tests {
             })
             .collect();
         assert!(leaked.is_empty(), "ephemeral git dir leaked: {leaked:?}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn bare_repositories_discover_resolve_freeze_and_publish_without_mutating_host() {
+        let base =
+            std::env::temp_dir().join(format!("mabox-ws-bare-layouts-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("mkdir");
+
+        // Build a source repo with one commit.
+        let src = base.join("src");
+        fs::create_dir_all(&src).expect("mkdir src");
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.name", "Test"],
+            vec!["config", "user.email", "test@mabox.local"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&src)
+                    .args(args)
+                    .status()
+                    .expect("git")
+                    .success()
+            );
+        }
+        fs::write(src.join("hello.txt"), "hello world\n").expect("write hello");
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&src)
+                .args(["add", "."])
+                .status()
+                .expect("add")
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&src)
+                .args(["commit", "-m", "initial"])
+                .status()
+                .expect("commit")
+                .success()
+        );
+        let expected_sha = resolve_commit(&src, "HEAD").expect("resolve src HEAD");
+
+        // Layout A: `.git/` directory with `core.bare = true` + linked worktree.
+        let layout_a = base.join("dotgit-bare");
+        assert!(
+            Command::new("git")
+                .args(["clone", "--quiet"])
+                .arg(&src)
+                .arg(&layout_a)
+                .status()
+                .expect("clone")
+                .success()
+        );
+        let linked_wt = base.join("linked-wt");
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&layout_a)
+                .args(["worktree", "add", "--quiet", "-b", "side"])
+                .arg(&linked_wt)
+                .arg("HEAD")
+                .status()
+                .expect("wt add")
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&layout_a)
+                .args(["config", "core.bare", "true"])
+                .status()
+                .expect("set bare")
+                .success()
+        );
+
+        // Layout B: true bare `repo.git/`.
+        let layout_b = base.join("repo.git");
+        assert!(
+            Command::new("git")
+                .args(["clone", "--quiet", "--bare"])
+                .arg(&src)
+                .arg(&layout_b)
+                .status()
+                .expect("clone bare")
+                .success()
+        );
+
+        // Layout C: bare container (`.git` gitfile -> `./.bare`).
+        let layout_c = base.join("container");
+        fs::create_dir_all(&layout_c).expect("mkdir container");
+        let bare_inner = layout_c.join(".bare");
+        assert!(
+            Command::new("git")
+                .args(["clone", "--quiet", "--bare"])
+                .arg(&src)
+                .arg(&bare_inner)
+                .status()
+                .expect("clone bare inner")
+                .success()
+        );
+        fs::write(layout_c.join(".git"), "gitdir: ./.bare\n").expect("write gitfile");
+
+        for (label, repo_dir) in [
+            ("dotgit-bare", &layout_a),
+            ("true-bare", &layout_b),
+            ("bare-container", &layout_c),
+        ] {
+            let discovered = discover_repo_root(repo_dir).expect(label);
+            assert_eq!(
+                fs::canonicalize(&discovered).unwrap(),
+                fs::canonicalize(repo_dir).unwrap(),
+                "{label} discover_repo_root"
+            );
+            assert!(
+                resolve_explicit_bare_git_dir(repo_dir).is_some(),
+                "{label} should resolve explicit bare git dir"
+            );
+            assert_eq!(
+                resolve_commit(repo_dir, "HEAD").expect(label),
+                expected_sha,
+                "{label} resolve_commit"
+            );
+            assert!(
+                !host_working_tree_is_dirty(repo_dir).expect(label),
+                "{label} host_working_tree_is_dirty must return false"
+            );
+            assert!(
+                export_host_working_tree_delta(repo_dir, &expected_sha, &[])
+                    .expect(label)
+                    .is_empty(),
+                "{label} working-tree delta must be empty"
+            );
+
+            // Freeze + normalize private copy for guest microVM.
+            let frozen = base.join(format!("frozen-{label}"));
+            freeze_cow_directory_with_excludes(repo_dir, &frozen, &[], &[]).expect("freeze");
+            assert!(
+                normalize_frozen_git_for_guest(&frozen).expect("normalize"),
+                "{label} frozen copy must report normalized"
+            );
+            assert!(
+                resolve_explicit_bare_git_dir(&frozen).is_none(),
+                "{label} frozen copy must no longer be bare"
+            );
+            assert!(
+                !frozen.join(".git").join("worktrees").exists(),
+                "{label} stale host worktrees metadata must be stripped from guest copy"
+            );
+            // Resetting inside frozen copy must succeed cleanly and check out hello.txt!
+            let reset = Command::new("git")
+                .arg("-C")
+                .arg(&frozen)
+                .args(["reset", "--hard", "--quiet", &expected_sha])
+                .output()
+                .expect("reset frozen");
+            assert!(
+                reset.status.success(),
+                "{label} frozen git reset failed: {}",
+                String::from_utf8_lossy(&reset.stderr)
+            );
+            assert_eq!(
+                fs::read_to_string(frozen.join("hello.txt")).expect("read checked-out file"),
+                "hello world\n"
+            );
+
+            // Host repo MUST STILL be bare (CoW link broken cleanly on frozen copy).
+            assert!(
+                resolve_explicit_bare_git_dir(repo_dir).is_some(),
+                "{label} host repository must remain untouched (bare = true)"
+            );
+
+            // Publishing to a host branch works purely via git object DB even when host is bare.
+            let patch = b"diff --git a/hello.txt b/hello.txt\nindex 3b18e51..9daeafb 100644\n--- a/hello.txt\n+++ b/hello.txt\n@@ -1 +1 @@\n-hello world\n+hello bare\n";
+            let published = publish_patch_to_host_branch(
+                repo_dir,
+                &expected_sha,
+                patch,
+                "mabox/from-bare",
+                "publish from bare",
+                &[],
+                65_536,
+                false,
+            )
+            .expect("publish branch on bare host");
+            assert_eq!(published.branch, "mabox/from-bare");
+            assert_eq!(
+                resolve_commit(repo_dir, "refs/heads/mabox/from-bare").expect("published ref"),
+                published.commit_sha
+            );
+        }
+
+        // Linked worktree attached to a bare=true host is itself a normal working tree (NOT bare).
+        assert!(
+            resolve_explicit_bare_git_dir(&linked_wt).is_none(),
+            "linked worktree must not be treated as bare"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

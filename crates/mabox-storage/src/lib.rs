@@ -100,6 +100,25 @@ impl Sha256 {
     }
 }
 
+/// Computes a hardware-accelerated SHA-256 digest using `ring`.
+#[must_use]
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    let digest = ring::digest::digest(&ring::digest::SHA256, data);
+    let mut out = [0_u8; 32];
+    out.copy_from_slice(digest.as_ref());
+    out
+}
+
+/// Computes an HMAC-SHA256 authentication tag using `ring`.
+#[must_use]
+pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let signing_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
+    let tag = ring::hmac::sign(&signing_key, data);
+    let mut out = [0_u8; 32];
+    out.copy_from_slice(tag.as_ref());
+    out
+}
+
 fn merge_incremental_compat(
     parent_compat: Option<&RuntimeCompatFingerprint>,
     override_compat: Option<RuntimeCompatFingerprint>,

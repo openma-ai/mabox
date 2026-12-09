@@ -2354,6 +2354,7 @@ pub struct GVisorRuntime {
     allocated_gpu_devices: Arc<Mutex<BTreeSet<String>>>,
     last_telemetry: HashMap<SandboxId, SandboxTelemetrySnapshot>,
     last_checkpoint_upload_pending: HashMap<SandboxId, bool>,
+    secret_resolver: crate::secret_resolver::SecretResolver,
 }
 
 impl GVisorRuntime {
@@ -2410,7 +2411,19 @@ impl GVisorRuntime {
             allocated_gpu_devices,
             last_telemetry: HashMap::new(),
             last_checkpoint_upload_pending: HashMap::new(),
+            secret_resolver: crate::secret_resolver::SecretResolver::from_env(),
         }
+    }
+
+    /// Overrides the host-side [`crate::SecretResolver`] used for `mabox-proxy`
+    /// secret resolution (`vault://`, `gcp://`, `aws-sm://`, `env://`, `file://`).
+    #[must_use]
+    pub fn with_secret_resolver(
+        mut self,
+        resolver: crate::secret_resolver::SecretResolver,
+    ) -> Self {
+        self.secret_resolver = resolver;
+        self
     }
 
     /// Probes and caches native in-Sentry EROFS capabilities for `config.runsc_bin`.
@@ -3497,28 +3510,16 @@ impl GVisorRuntime {
         &self,
         secret_ref: &str,
         env_name: &str,
+        tenant: Option<&str>,
     ) -> Result<String, GVisorRuntimeError> {
-        if let Some(val) = self.config.secret_overrides.get(secret_ref) {
-            return Ok(val.clone());
-        }
-        if let Some(var) = secret_ref.strip_prefix("env://") {
-            return env::var(var).map_err(|_| {
-                GVisorRuntimeError::InvalidBundle(format!(
-                    "secret {env_name} references env://{var}, which is not set on host"
-                ))
-            });
-        }
-        if let Some(path) = secret_ref.strip_prefix("file://") {
-            let raw = fs::read_to_string(path).map_err(|err| {
-                GVisorRuntimeError::InvalidBundle(format!(
-                    "secret {env_name} failed to read file://{path}: {err}"
-                ))
-            })?;
-            return Ok(raw.trim_end_matches(['\r', '\n']).to_owned());
-        }
-        Err(GVisorRuntimeError::InvalidBundle(format!(
-            "secret {env_name} uses unresolved secret_ref {secret_ref:?} (provide secret_overrides, env://, or file://)"
-        )))
+        crate::egress_proxy::resolve_proxy_secret(
+            &self.secret_resolver,
+            &self.config.secret_overrides,
+            secret_ref,
+            env_name,
+            tenant,
+        )
+        .map_err(GVisorRuntimeError::InvalidBundle)
     }
 
     fn policy_uses_builtin_proxy(policy: &SandboxPolicy) -> bool {
@@ -3549,13 +3550,14 @@ impl GVisorRuntime {
                 id.as_str()
             )));
         };
+        let tenant = record.policy.labels.get("mabox.tenant").map(String::as_str);
         crate::egress_proxy::hot_reload_proxy_handle(
             id,
             handle,
             network,
             drain_active,
             |secret_ref, label| {
-                self.resolve_secret_value(secret_ref, label)
+                self.resolve_secret_value(secret_ref, label, tenant)
                     .map_err(|e| e.to_string())
             },
         )
@@ -3576,13 +3578,14 @@ impl GVisorRuntime {
             return Ok(StartedGVisorProxy::default());
         }
 
+        let tenant = normalized.labels.get("mabox.tenant").map(String::as_str);
         let (proxy_policy, mut proxy_env) = crate::egress_proxy::build_egress_proxy_policy(
             id,
             &normalized,
             self.config.proxy_extra_upstream_ca_pem.clone(),
             self.config.proxy_dns_overrides.clone(),
             |secret_ref, label| {
-                self.resolve_secret_value(secret_ref, label)
+                self.resolve_secret_value(secret_ref, label, tenant)
                     .map_err(|e| e.to_string())
             },
         )

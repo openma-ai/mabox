@@ -6,7 +6,7 @@ use std::fs;
 use std::fs::OpenOptions;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -69,6 +69,7 @@ pub mod peer_server;
 pub mod preemption;
 pub mod private_mesh;
 mod runtime;
+pub mod secret_resolver;
 pub mod storage_mounts;
 pub mod tap_network;
 pub mod template_builder;
@@ -106,6 +107,10 @@ pub use preemption::{
 pub use private_mesh::{
     NodePrivateMeshManager, convert_control_sync_to_mesh, to_pure_default_policy,
     to_pure_endpoint_phase, to_pure_l4_rule,
+};
+pub use secret_resolver::{
+    AwsSigV4Headers, SecretBytes, SecretResolveError, SecretResolver, SecretResolverConfig,
+    SecretUri, format_amz_utc_timestamps, sign_aws_sigv4_secretsmanager, validate_tenant_scope,
 };
 pub use tap_network::{
     HOST_NFT_TABLE, NETNS_GUEST_IP, NETNS_GUEST_MAC, NETNS_TAP_GATEWAY_IP, NETNS_TAP_NAME,
@@ -2280,6 +2285,7 @@ pub struct FirecrackerRuntime {
     tap_pool: Option<TapSlotPool>,
     cpu_allocator: PhysicalCoreAllocator,
     apply_os_cpu_affinity: bool,
+    secret_resolver: SecretResolver,
 }
 
 impl FirecrackerRuntime {
@@ -2343,6 +2349,7 @@ impl FirecrackerRuntime {
             tap_pool,
             cpu_allocator: PhysicalCoreAllocator::detect_host(),
             apply_os_cpu_affinity: true,
+            secret_resolver: SecretResolver::from_env(),
         }
     }
 
@@ -2387,6 +2394,7 @@ impl FirecrackerRuntime {
             tap_pool,
             cpu_allocator: PhysicalCoreAllocator::detect_host(),
             apply_os_cpu_affinity: true,
+            secret_resolver: SecretResolver::from_env(),
         }
     }
 
@@ -2452,7 +2460,16 @@ impl FirecrackerRuntime {
             tap_pool,
             cpu_allocator: PhysicalCoreAllocator::detect_host(),
             apply_os_cpu_affinity: true,
+            secret_resolver: SecretResolver::from_env(),
         }
+    }
+
+    /// Overrides the host-side [`SecretResolver`] used for `VaultRef` and `mabox-proxy`
+    /// secret resolution (`vault://`, `gcp://`, `aws-sm://`, `env://`, `file://`).
+    #[must_use]
+    pub fn with_secret_resolver(mut self, resolver: SecretResolver) -> Self {
+        self.secret_resolver = resolver;
+        self
     }
 
     /// Returns a cloned handle to the shared pre-allocated [`TapSlotPool`] when enabled.
@@ -3748,13 +3765,14 @@ impl FirecrackerRuntime {
                 id.as_str()
             )));
         };
+        let tenant = record.policy.labels.get("mabox.tenant").cloned();
         let result = egress_proxy::hot_reload_proxy_handle(
             id,
             handle,
             network,
             drain_active,
-            |secret_ref, _label| {
-                self.resolve_secret_ref(secret_ref)
+            |secret_ref, label| {
+                self.resolve_secret_ref(secret_ref, label, tenant.as_deref())
                     .map_err(|e| e.to_string())
             },
         )
@@ -4391,12 +4409,18 @@ impl FirecrackerRuntime {
         }
         let mut normalized_policy = policy.clone();
         normalized_policy.ensure_secret_placeholders();
-        let prepared_mounts = match storage_mounts::prepare_firecracker_mounts(
+        let tenant = normalized_policy
+            .labels
+            .get("mabox.tenant")
+            .map(String::as_str);
+        let prepared_mounts = match storage_mounts::prepare_firecracker_mounts_with_resolver(
             &self.storage,
             sandbox_dir,
             &normalized_policy,
             &self.config.secret_overrides,
             &storage_mounts::PrepareMountsOptions::default(),
+            &self.secret_resolver,
+            tenant,
         ) {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -5474,64 +5498,20 @@ impl FirecrackerRuntime {
         egress_proxy::policy_uses_builtin_proxy(policy)
     }
 
-    fn resolve_secret_ref(&self, secret_ref: &str) -> Result<String, FirecrackerRuntimeError> {
-        if let Some(value) = self.config.secret_overrides.get(secret_ref) {
-            if value.is_empty() {
-                return Err(FirecrackerRuntimeError::Policy(format!(
-                    "secret override for {secret_ref} must not be empty"
-                )));
-            }
-            return Ok(value.clone());
-        }
-        if let Some(var_name) = secret_ref.strip_prefix("env://") {
-            if var_name.is_empty()
-                || var_name
-                    .bytes()
-                    .any(|byte| byte == b'=' || byte == 0 || byte.is_ascii_control())
-            {
-                return Err(FirecrackerRuntimeError::Policy(format!(
-                    "invalid env secret_ref: {secret_ref}"
-                )));
-            }
-            let value = std::env::var(var_name).map_err(|_| {
-                FirecrackerRuntimeError::Policy(format!(
-                    "required secret environment variable {var_name} is not set on node"
-                ))
-            })?;
-            if value.is_empty() {
-                return Err(FirecrackerRuntimeError::Policy(format!(
-                    "required secret environment variable {var_name} is empty on node"
-                )));
-            }
-            return Ok(value);
-        }
-        if let Some(raw_path) = secret_ref.strip_prefix("file://") {
-            let path = Path::new(raw_path);
-            if !path.is_absolute()
-                || path
-                    .components()
-                    .any(|component| matches!(component, Component::ParentDir))
-            {
-                return Err(FirecrackerRuntimeError::Policy(format!(
-                    "file secret_ref must be a clean absolute path: {secret_ref}"
-                )));
-            }
-            let raw = fs::read_to_string(path).map_err(|error| {
-                FirecrackerRuntimeError::Policy(format!(
-                    "failed to read secret file {raw_path}: {error}"
-                ))
-            })?;
-            let trimmed = raw.trim_end_matches(['\r', '\n']);
-            if trimmed.is_empty() {
-                return Err(FirecrackerRuntimeError::Policy(format!(
-                    "secret file {raw_path} is empty"
-                )));
-            }
-            return Ok(trimmed.to_owned());
-        }
-        Err(FirecrackerRuntimeError::Policy(format!(
-            "unsupported secret_ref scheme: {secret_ref} (expected env:// or file://)"
-        )))
+    fn resolve_secret_ref(
+        &self,
+        secret_ref: &str,
+        alias: &str,
+        tenant: Option<&str>,
+    ) -> Result<String, FirecrackerRuntimeError> {
+        egress_proxy::resolve_proxy_secret(
+            &self.secret_resolver,
+            &self.config.secret_overrides,
+            secret_ref,
+            alias,
+            tenant,
+        )
+        .map_err(FirecrackerRuntimeError::Policy)
     }
 
     fn start_builtin_egress_proxy(
@@ -5552,13 +5532,14 @@ impl FirecrackerRuntime {
         proxy_env.insert("NO_PROXY".to_owned(), "localhost,127.0.0.1".to_owned());
         proxy_env.insert("no_proxy".to_owned(), "localhost,127.0.0.1".to_owned());
 
+        let tenant = policy.labels.get("mabox.tenant").map(String::as_str);
         let (proxy_policy, secret_placeholder_env) = egress_proxy::build_egress_proxy_policy(
             id,
             policy,
             self.config.proxy_extra_upstream_ca_pem.clone(),
             self.config.proxy_dns_overrides.clone(),
-            |secret_ref, _label| {
-                self.resolve_secret_ref(secret_ref)
+            |secret_ref, label| {
+                self.resolve_secret_ref(secret_ref, label, tenant)
                     .map_err(|e| e.to_string())
             },
         )
@@ -7220,10 +7201,11 @@ impl FirecrackerRuntime {
             .mounts
             .iter()
             .any(|m| m.kind == mabox_control::MountKind::HostPath);
-        let vault_hook_required = normalized_policy
-            .vaults
-            .iter()
-            .any(|v| !v.secret_ref.starts_with("env://") && !v.secret_ref.starts_with("file://"));
+        let vault_hook_required = normalized_policy.vaults.iter().any(|v| {
+            !self.config.secret_overrides.contains_key(&v.name)
+                && !self.config.secret_overrides.contains_key(&v.secret_ref)
+                && !self.secret_resolver.can_resolve_natively(&v.secret_ref)
+        });
         if let Err(error) = Self::apply_policy_hooks_with_requirements(
             id,
             &sandbox_dir,

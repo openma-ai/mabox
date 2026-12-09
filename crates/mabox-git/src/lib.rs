@@ -43,17 +43,19 @@ pub use distill::{
 pub use domain::{
     Attempt, AttemptStatus, CapabilityLevel, ChangeBinding, ChangeRecord, ChangeReview,
     ChangeStatus, CommitGuardAction, CommitGuardPolicy, CommitGuardViolation, ConflictState,
-    DecisionRecord, DecisionStatus, DomainError, ExecutionAttestation, GitHubMirror, GitRefRecord,
-    GitWalEntry, Grant, Intent, IntentClaim, MirrorSyncMode, Principal, ReviewDecision,
-    StagedEffect, TrajectoryRecord, VerificationVerdict, deterministic_uuid, evaluate_commit_guard,
-    parse_repo_slug, sha256_hex,
+    DecisionRecord, DecisionStatus, DomainError, ExecutionAttestation, GitHubMirror,
+    GitObjectIndexEntry, GitRefRecord, GitWalEntry, Grant, Intent, IntentClaim, MirrorSyncMode,
+    Principal, ReviewDecision, StagedEffect, TrajectoryRecord, VerificationVerdict,
+    deterministic_uuid, evaluate_commit_guard, parse_repo_slug, sha256_hex,
 };
 pub use git_gateway::{
-    AdvertisedRef, GitGateway, GitGatewayError, GitObject, GitObjectKind, GitService, PktLine,
-    ReceivePackCommand, ReceivePackOutcome, SmartHttpResponse, TreeEntry, ZERO_OID,
-    apply_git_delta, build_commit_object, build_packfile_v2, build_tree_hierarchy_from_files,
-    build_tree_object, encode_info_refs_response, encode_pkt_line, extract_commit_parents,
-    extract_commit_tree_oid, flatten_commit_tree, oid_to_hex, parse_oid_hex, parse_packfile_v2,
+    AdvertisedRef, GitGateway, GitGatewayError, GitObject, GitObjectKind, GitService,
+    IndexedPackEntry, PackCompactionReport, PackOutputEntry, PktLine, ReceivePackCommand,
+    ReceivePackOutcome, SmartHttpResponse, TreeEntry, ZERO_OID, apply_git_delta,
+    build_commit_object, build_packfile_v2, build_packfile_v2_from_entries,
+    build_tree_hierarchy_from_files, build_tree_object, decode_pack_entry_range,
+    encode_info_refs_response, encode_pkt_line, extract_commit_parents, extract_commit_tree_oid,
+    flatten_commit_tree, oid_to_hex, parse_and_index_packfile_v2, parse_oid_hex, parse_packfile_v2,
     parse_pkt_lines, parse_tree_entries, push_delim_pkt, push_flush_pkt, sha1_digest, sha1_hex,
     three_way_merge_trees, validate_git_ref_name,
 };
@@ -81,9 +83,13 @@ pub use merge_queue::{
     VerificationFreshness,
 };
 pub use pack_store::{
-    ChblPackCache, DEFAULT_HOT_CACHE_MAX_BYTES, GIT_PACK_KEY_PREFIX, HotCacheStats,
-    HttpS3ObjectCasStore, InMemoryObjectCasStore, LocalFsObjectCasStore, ObjectCasStore, PackStore,
-    PackStoreError, StoredPackMeta, canonical_pack_key, extract_pack_sha256, validate_cas_key,
+    CdnReadConfig, CdnReadThroughObjectStore, ChblPackCache, DEFAULT_HOT_CACHE_MAX_BYTES,
+    FilesystemObjectStore, GIT_PACK_KEY_PREFIX, HotCacheStats, HttpS3ObjectCasStore,
+    InMemoryObjectCasStore, LocalFsObjectCasStore, MaboxStorageObjectCasStore, ObjectCasStore,
+    ObjectStore, OssBdpPolicy, OssBdpSnapshot, OssBdpTelemetry, PackCompactionDecision,
+    PackCompactionPolicy, PackStore, PackStoreError, PackTtlCohort, StoredPackMeta,
+    canonical_pack_key, canonical_pack_key_for_cohort, evaluate_pack_compaction,
+    extract_pack_sha256, pack_cohort_from_key, validate_cas_key,
 };
 pub use runner::{
     AttachTarget, AttenuateGrantRequest, BakeMirrorRequest, BakeMirrorResponse, ChangeDetail,

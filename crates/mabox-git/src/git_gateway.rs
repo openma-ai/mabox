@@ -22,7 +22,11 @@ use flate2::FlushDecompress;
 use flate2::Status as FlateStatus;
 use flate2::write::ZlibEncoder;
 
-use crate::pack_store::{PackStore, PackStoreError, extract_pack_sha256};
+use crate::domain::GitObjectIndexEntry;
+use crate::pack_store::{
+    PackCompactionPolicy, PackStore, PackStoreError, PackTtlCohort, StoredPackMeta,
+    evaluate_pack_compaction, extract_pack_sha256,
+};
 use crate::store::{RefCasOp, SqliteForgeStore, StoreError};
 
 /// 40-zero Git null OID used for ref creation/deletion in Smart HTTP wire protocol.
@@ -709,19 +713,129 @@ fn encode_pack_obj_header(type_code: u8, mut size: usize, out: &mut Vec<u8>) {
     }
 }
 
-/// Parses and validates a Git Packfile v2, verifying the `PACK` header, version 2,
-/// trailing SHA-1 checksum, zlib streams, and resolving `OFS_DELTA` / `REF_DELTA`
-/// objects.
+/// Entry byte-range metadata captured while parsing a Packfile v2, enabling
+/// O(1) `Range-GET` reads and zero-decompress raw pack entry splicing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IndexedPackEntry {
+    pub oid: [u8; 20],
+    pub kind: GitObjectKind,
+    pub entry_offset: u64,
+    pub entry_len: u64,
+    pub delta_base_oid: Option<[u8; 20]>,
+}
+
+/// Output entry fed into [`build_packfile_v2_from_entries`]: either a pre-encoded
+/// raw non-delta `(pack_obj_header + zlib_stream)` byte slice spliced verbatim
+/// with zero zlib inflate/deflate, or a fresh [`GitObject`] to encode.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PackOutputEntry {
+    RawEncoded(Vec<u8>),
+    Object(GitObject),
+}
+
+/// Builds a Git Packfile v2 from a mix of zero-decompress raw pack slices and
+/// newly encoded [`GitObject`]s.
+///
+/// # Errors
+///
+/// Returns [`GitGatewayError::InvalidPack`] if entry count overflows `u32` or
+/// zlib encoding fails.
+pub fn build_packfile_v2_from_entries(
+    entries: &[PackOutputEntry],
+) -> Result<Vec<u8>, GitGatewayError> {
+    let count = u32::try_from(entries.len())
+        .map_err(|_| GitGatewayError::InvalidPack("pack object count overflows u32".to_owned()))?;
+    let mut out = Vec::with_capacity(12 + entries.len() * 64 + 20);
+    out.extend_from_slice(b"PACK");
+    out.extend_from_slice(&2_u32.to_be_bytes());
+    out.extend_from_slice(&count.to_be_bytes());
+
+    for entry in entries {
+        match entry {
+            PackOutputEntry::RawEncoded(raw) => out.extend_from_slice(raw),
+            PackOutputEntry::Object(obj) => {
+                encode_pack_obj_header(obj.kind.pack_type_code(), obj.data.len(), &mut out);
+                let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+                encoder
+                    .write_all(&obj.data)
+                    .map_err(|e| GitGatewayError::InvalidPack(format!("zlib encode write: {e}")))?;
+                let compressed = encoder.finish().map_err(|e| {
+                    GitGatewayError::InvalidPack(format!("zlib encode finish: {e}"))
+                })?;
+                out.extend_from_slice(&compressed);
+            }
+        }
+    }
+
+    let checksum = sha1_digest(&out);
+    out.extend_from_slice(&checksum);
+    Ok(out)
+}
+
+/// Decodes a single packfile entry byte slice previously retrieved via
+/// `PackStore::get_pack_range(pack_cas_ref, entry_offset, entry_len)` without
+/// reading any other bytes from the packfile.
+///
+/// # Errors
+///
+/// Fails closed on truncated headers, corrupt zlib streams, or missing delta base.
+pub fn decode_pack_entry_range(
+    entry_bytes: &[u8],
+    base: Option<&GitObject>,
+) -> Result<GitObject, GitGatewayError> {
+    let (type_code, expected_size, header_len) = decode_pack_obj_header(entry_bytes)?;
+    let mut pos = header_len;
+    match type_code {
+        1..=4 => {
+            let kind = GitObjectKind::from_pack_type_code(type_code)?;
+            let (inflated, _consumed) =
+                inflate_zlib_exact(&entry_bytes[pos..], expected_size, MAX_PACK_INFLATED_BYTES)?;
+            Ok(GitObject::new(kind, inflated))
+        }
+        6 => {
+            let (_neg_offset, ofs_len) = decode_ofs_delta_distance(&entry_bytes[pos..])?;
+            pos += ofs_len;
+            let (delta, _consumed) =
+                inflate_zlib_exact(&entry_bytes[pos..], expected_size, MAX_PACK_INFLATED_BYTES)?;
+            let base_obj = base.ok_or_else(|| {
+                GitGatewayError::InvalidPack("OFS_DELTA range decode requires resolved base".into())
+            })?;
+            let reconstructed = apply_git_delta(&base_obj.data, &delta)?;
+            Ok(GitObject::new(base_obj.kind, reconstructed))
+        }
+        7 => {
+            if pos + 20 > entry_bytes.len() {
+                return Err(GitGatewayError::InvalidPack(
+                    "truncated REF_DELTA base OID in range".to_owned(),
+                ));
+            }
+            pos += 20;
+            let (delta, _consumed) =
+                inflate_zlib_exact(&entry_bytes[pos..], expected_size, MAX_PACK_INFLATED_BYTES)?;
+            let base_obj = base.ok_or_else(|| {
+                GitGatewayError::InvalidPack("REF_DELTA range decode requires resolved base".into())
+            })?;
+            let reconstructed = apply_git_delta(&base_obj.data, &delta)?;
+            Ok(GitObject::new(base_obj.kind, reconstructed))
+        }
+        other => Err(GitGatewayError::InvalidPack(format!(
+            "unsupported pack entry type {other}"
+        ))),
+    }
+}
+
+/// Parses and validates a Git Packfile v2, returning both the decoded objects and
+/// their exact byte-range index entries for O(1) `Range-GET` lookups.
 ///
 /// # Errors
 ///
 /// Fails closed on truncated packs, bad checksums, zip bombs, corrupt zlib streams,
 /// or unresolvable delta bases.
 #[allow(clippy::too_many_lines)]
-pub fn parse_packfile_v2<F>(
+pub fn parse_and_index_packfile_v2<F>(
     bytes: &[u8],
     external_base_resolver: F,
-) -> Result<Vec<GitObject>, GitGatewayError>
+) -> Result<Vec<(GitObject, IndexedPackEntry)>, GitGatewayError>
 where
     F: Fn(&[u8; 20]) -> Option<GitObject>,
 {
@@ -760,7 +874,7 @@ where
     let mut total_inflated = 0_usize;
     let mut by_offset: BTreeMap<usize, GitObject> = BTreeMap::new();
     let mut by_oid: BTreeMap<[u8; 20], GitObject> = BTreeMap::new();
-    let mut pending_ref_deltas: Vec<([u8; 20], Vec<u8>)> = Vec::new();
+    let mut pending_ref_deltas: Vec<(usize, usize, [u8; 20], Vec<u8>)> = Vec::new();
     let mut out = Vec::with_capacity(obj_count);
 
     for _ in 0..obj_count {
@@ -778,11 +892,22 @@ where
                     MAX_PACK_INFLATED_BYTES.saturating_sub(total_inflated),
                 )?;
                 pos += consumed;
+                let entry_len = pos - entry_offset;
                 total_inflated = total_inflated.saturating_add(inflated.len());
                 let obj = GitObject::new(kind, inflated);
+                let oid = obj.oid();
                 by_offset.insert(entry_offset, obj.clone());
-                by_oid.insert(obj.oid(), obj.clone());
-                out.push(obj);
+                by_oid.insert(oid, obj.clone());
+                out.push((
+                    obj,
+                    IndexedPackEntry {
+                        oid,
+                        kind,
+                        entry_offset: u64::try_from(entry_offset).unwrap_or(u64::MAX),
+                        entry_len: u64::try_from(entry_len).unwrap_or(u64::MAX),
+                        delta_base_oid: None,
+                    },
+                ));
             }
             6 => {
                 // OBJ_OFS_DELTA
@@ -797,11 +922,14 @@ where
                     MAX_PACK_INFLATED_BYTES.saturating_sub(total_inflated),
                 )?;
                 pos += consumed;
+                let entry_len = pos - entry_offset;
                 let base = by_offset.get(&base_offset).ok_or_else(|| {
                     GitGatewayError::InvalidPack(format!(
                         "OFS_DELTA base offset {base_offset} not found"
                     ))
                 })?;
+                let base_oid = base.oid();
+                let base_kind = base.kind;
                 let reconstructed = apply_git_delta(&base.data, &delta)?;
                 total_inflated = total_inflated.saturating_add(reconstructed.len());
                 if total_inflated > MAX_PACK_INFLATED_BYTES {
@@ -809,10 +937,20 @@ where
                         "inflated pack exceeds size budget".to_owned(),
                     ));
                 }
-                let obj = GitObject::new(base.kind, reconstructed);
+                let obj = GitObject::new(base_kind, reconstructed);
+                let oid = obj.oid();
                 by_offset.insert(entry_offset, obj.clone());
-                by_oid.insert(obj.oid(), obj.clone());
-                out.push(obj);
+                by_oid.insert(oid, obj.clone());
+                out.push((
+                    obj,
+                    IndexedPackEntry {
+                        oid,
+                        kind: base_kind,
+                        entry_offset: u64::try_from(entry_offset).unwrap_or(u64::MAX),
+                        entry_len: u64::try_from(entry_len).unwrap_or(u64::MAX),
+                        delta_base_oid: Some(base_oid),
+                    },
+                ));
             }
             7 => {
                 // OBJ_REF_DELTA
@@ -830,6 +968,7 @@ where
                     MAX_PACK_INFLATED_BYTES.saturating_sub(total_inflated),
                 )?;
                 pos += consumed;
+                let entry_len = pos - entry_offset;
                 if let Some(base) = by_oid
                     .get(&base_oid)
                     .cloned()
@@ -843,11 +982,21 @@ where
                         ));
                     }
                     let obj = GitObject::new(base.kind, reconstructed);
+                    let oid = obj.oid();
                     by_offset.insert(entry_offset, obj.clone());
-                    by_oid.insert(obj.oid(), obj.clone());
-                    out.push(obj);
+                    by_oid.insert(oid, obj.clone());
+                    out.push((
+                        obj,
+                        IndexedPackEntry {
+                            oid,
+                            kind: base.kind,
+                            entry_offset: u64::try_from(entry_offset).unwrap_or(u64::MAX),
+                            entry_len: u64::try_from(entry_len).unwrap_or(u64::MAX),
+                            delta_base_oid: Some(base_oid),
+                        },
+                    ));
                 } else {
-                    pending_ref_deltas.push((base_oid, delta));
+                    pending_ref_deltas.push((entry_offset, entry_len, base_oid, delta));
                 }
             }
             other => {
@@ -863,7 +1012,7 @@ where
     while !pending_ref_deltas.is_empty() && progress {
         progress = false;
         let mut remaining = Vec::new();
-        for (base_oid, delta) in pending_ref_deltas {
+        for (entry_offset, entry_len, base_oid, delta) in pending_ref_deltas {
             if let Some(base) = by_oid
                 .get(&base_oid)
                 .cloned()
@@ -877,17 +1026,27 @@ where
                     ));
                 }
                 let obj = GitObject::new(base.kind, reconstructed);
-                by_oid.insert(obj.oid(), obj.clone());
-                out.push(obj);
+                let oid = obj.oid();
+                by_oid.insert(oid, obj.clone());
+                out.push((
+                    obj,
+                    IndexedPackEntry {
+                        oid,
+                        kind: base.kind,
+                        entry_offset: u64::try_from(entry_offset).unwrap_or(u64::MAX),
+                        entry_len: u64::try_from(entry_len).unwrap_or(u64::MAX),
+                        delta_base_oid: Some(base_oid),
+                    },
+                ));
                 progress = true;
             } else {
-                remaining.push((base_oid, delta));
+                remaining.push((entry_offset, entry_len, base_oid, delta));
             }
         }
         pending_ref_deltas = remaining;
     }
 
-    if let Some((missing_oid, _)) = pending_ref_deltas.first() {
+    if let Some((_, _, missing_oid, _)) = pending_ref_deltas.first() {
         return Err(GitGatewayError::MissingObject(oid_to_hex(missing_oid)));
     }
 
@@ -899,6 +1058,25 @@ where
     }
 
     Ok(out)
+}
+
+/// Parses and validates a Git Packfile v2, verifying the `PACK` header, version 2,
+/// trailing SHA-1 checksum, zlib streams, and resolving `OFS_DELTA` / `REF_DELTA`
+/// objects.
+///
+/// # Errors
+///
+/// Fails closed on truncated packs, bad checksums, zip bombs, corrupt zlib streams,
+/// or unresolvable delta bases.
+pub fn parse_packfile_v2<F>(
+    bytes: &[u8],
+    external_base_resolver: F,
+) -> Result<Vec<GitObject>, GitGatewayError>
+where
+    F: Fn(&[u8; 20]) -> Option<GitObject>,
+{
+    parse_and_index_packfile_v2(bytes, external_base_resolver)
+        .map(|pairs| pairs.into_iter().map(|(obj, _)| obj).collect())
 }
 
 fn decode_pack_obj_header(slice: &[u8]) -> Result<(u8, usize, usize), GitGatewayError> {
@@ -1414,6 +1592,45 @@ pub struct ReceivePackOutcome {
 /// (Per-Ref CAS + `git_wal`) and [`PackStore`] (immutable CAS + CHBL hot cache).
 pub struct GitGateway;
 
+/// Summary returned by [`GitGateway::compact_repo_packs`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PackCompactionReport {
+    pub compacted: bool,
+    pub new_pack_cas_ref: Option<String>,
+    pub surviving_objects: usize,
+    pub spliced_raw_objects: usize,
+    pub reclaimed_packs: usize,
+    pub reclaimed_bytes: u64,
+}
+
+const MAX_DELTA_CHAIN_DEPTH: usize = 64;
+
+fn kind_as_str(kind: GitObjectKind) -> &'static str {
+    kind.header_str()
+}
+
+fn indexed_entries_to_records(
+    repo_id: &str,
+    pack_cas_ref: &str,
+    cohort: PackTtlCohort,
+    indexed: &[IndexedPackEntry],
+) -> Vec<GitObjectIndexEntry> {
+    let cohort_str = cohort.storage_prefix().to_owned();
+    indexed
+        .iter()
+        .map(|entry| GitObjectIndexEntry {
+            repo_id: repo_id.to_owned(),
+            oid: oid_to_hex(&entry.oid),
+            pack_cas_ref: pack_cas_ref.to_owned(),
+            entry_offset: entry.entry_offset,
+            entry_len: entry.entry_len,
+            object_kind: kind_as_str(entry.kind).to_owned(),
+            delta_base_oid: entry.delta_base_oid.as_ref().map(oid_to_hex),
+            cohort: cohort_str.clone(),
+        })
+        .collect()
+}
+
 impl GitGateway {
     /// Collects all advertised refs for a repository (persisted `git_refs`,
     /// projected `refs/changes/<id>/head`, and virtual `refs/live/<branch>`).
@@ -1489,15 +1706,166 @@ impl GitGateway {
                 .get_pack(normalized)
                 .await
                 .map_err(GitGatewayError::PackStore)?;
-            let parsed = parse_packfile_v2(&pack_bytes, |oid| objects.get(oid).cloned())?;
-            for obj in parsed {
+            let parsed = parse_and_index_packfile_v2(&pack_bytes, |oid| objects.get(oid).cloned())?;
+            let cohort = crate::pack_store::pack_cohort_from_key(normalized);
+            let mut idx_entries = Vec::with_capacity(parsed.len());
+            for (obj, idx) in parsed {
+                idx_entries.push(idx);
                 objects.insert(obj.oid(), obj);
             }
+            let records = indexed_entries_to_records(repo_id, normalized, cohort, &idx_entries);
+            let _ = store.upsert_git_object_index(&records, false);
         }
         Ok(objects)
     }
 
-    /// Reads requested UTF-8 files from a commit stored in [`PackStore`].
+    /// Stores a packfile into [`PackStore`] under an ADR-021 [`PackTtlCohort`]
+    /// and persists its byte-range index entries into `git_object_index` for
+    /// O(1) `Range-GET` lookups & zero-decompress pack splicing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitGatewayError`] if pack parsing, CAS storage, or SQLite indexing fails.
+    pub async fn store_and_index_pack(
+        store: &SqliteForgeStore,
+        pack_store: &PackStore,
+        repo_id: &str,
+        pack_bytes: &[u8],
+        cohort: PackTtlCohort,
+        warm_hot_cache: bool,
+    ) -> Result<StoredPackMeta, GitGatewayError> {
+        let parsed = parse_and_index_packfile_v2(pack_bytes, |_| None)?;
+        let indexed: Vec<IndexedPackEntry> = parsed.into_iter().map(|(_, idx)| idx).collect();
+        let meta = pack_store
+            .put_pack_with_cohort(pack_bytes, cohort, warm_hot_cache)
+            .await
+            .map_err(GitGatewayError::PackStore)?;
+        let records = indexed_entries_to_records(repo_id, &meta.pack_cas_ref, cohort, &indexed);
+        store
+            .upsert_git_object_index(&records, false)
+            .map_err(GitGatewayError::Store)?;
+        Ok(meta)
+    }
+
+    /// Ensures legacy unindexed WAL packs (e.g., packs seeded directly via
+    /// `put_pack` + `cas_update_git_ref`) have their object offsets recorded
+    /// in `git_object_index`. Does zero work when `git_object_index` is already
+    /// populated or WAL is empty.
+    async fn backfill_index_if_empty(
+        store: &SqliteForgeStore,
+        pack_store: &PackStore,
+        repo_id: &str,
+        cache: &mut BTreeMap<[u8; 20], GitObject>,
+    ) -> Result<(), GitGatewayError> {
+        if store
+            .has_any_indexed_git_objects(repo_id)
+            .map_err(GitGatewayError::Store)?
+        {
+            return Ok(());
+        }
+        let wal = store
+            .list_git_wal(repo_id)
+            .map_err(GitGatewayError::Store)?;
+        if wal.iter().all(|e| {
+            extract_pack_sha256(
+                e.pack_cas_ref
+                    .strip_prefix("cas://")
+                    .unwrap_or(&e.pack_cas_ref),
+            )
+            .is_none()
+        }) {
+            return Ok(());
+        }
+        let loaded = Self::load_repo_objects(store, pack_store, repo_id).await?;
+        cache.extend(loaded);
+        Ok(())
+    }
+
+    /// O(1) indexed object read via `PackStore::get_pack_range` (zero full-pack
+    /// download and zero WAL replay!). Resolves `OFS_DELTA`/`REF_DELTA` chains
+    /// iteratively up to [`MAX_DELTA_CHAIN_DEPTH`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitGatewayError`] on range read, decode, or delta cycle failures.
+    pub async fn read_object_by_oid(
+        store: &SqliteForgeStore,
+        pack_store: &PackStore,
+        repo_id: &str,
+        oid: &[u8; 20],
+        cache: &mut BTreeMap<[u8; 20], GitObject>,
+    ) -> Result<Option<GitObject>, GitGatewayError> {
+        if let Some(hit) = cache.get(oid) {
+            return Ok(Some(hit.clone()));
+        }
+        let oid_hex = oid_to_hex(oid);
+        let mut idx_opt = store
+            .get_git_object_index(repo_id, &oid_hex)
+            .map_err(GitGatewayError::Store)?;
+        if idx_opt.is_none() {
+            Self::backfill_index_if_empty(store, pack_store, repo_id, cache).await?;
+            if let Some(hit) = cache.get(oid) {
+                return Ok(Some(hit.clone()));
+            }
+            idx_opt = store
+                .get_git_object_index(repo_id, &oid_hex)
+                .map_err(GitGatewayError::Store)?;
+        }
+        let Some(root_idx) = idx_opt else {
+            return Ok(None);
+        };
+
+        // Walk delta base chain iteratively from target -> root non-delta base.
+        let mut chain: Vec<GitObjectIndexEntry> = vec![root_idx];
+        let mut seen: BTreeSet<String> = BTreeSet::from([oid_hex]);
+        while let Some(base_hex) = chain.last().and_then(|e| e.delta_base_oid.clone()) {
+            let base_oid = parse_oid_hex(&base_hex)?;
+            if cache.contains_key(&base_oid) {
+                break;
+            }
+            if chain.len() >= MAX_DELTA_CHAIN_DEPTH || !seen.insert(base_hex.clone()) {
+                return Err(GitGatewayError::InvalidPack(format!(
+                    "delta chain depth limit ({MAX_DELTA_CHAIN_DEPTH}) or cycle at {base_hex}"
+                )));
+            }
+            let base_idx = store
+                .get_git_object_index(repo_id, &base_hex)
+                .map_err(GitGatewayError::Store)?
+                .ok_or_else(|| GitGatewayError::MissingObject(base_hex.clone()))?;
+            chain.push(base_idx);
+        }
+
+        // Decode from base -> leaf using single-entry `Range-GET`s.
+        while let Some(entry) = chain.pop() {
+            let entry_oid = parse_oid_hex(&entry.oid)?;
+            if cache.contains_key(&entry_oid) {
+                continue;
+            }
+            let base_obj = match entry.delta_base_oid.as_deref() {
+                Some(base_hex) => {
+                    let base_oid = parse_oid_hex(base_hex)?;
+                    Some(
+                        cache
+                            .get(&base_oid)
+                            .cloned()
+                            .ok_or_else(|| GitGatewayError::MissingObject(base_hex.to_owned()))?,
+                    )
+                }
+                None => None,
+            };
+            let raw_entry = pack_store
+                .get_pack_range(&entry.pack_cas_ref, entry.entry_offset, entry.entry_len)
+                .await
+                .map_err(GitGatewayError::PackStore)?;
+            let decoded = decode_pack_entry_range(&raw_entry, base_obj.as_ref())?;
+            cache.insert(entry_oid, decoded);
+        }
+
+        Ok(cache.get(oid).cloned())
+    }
+
+    /// Reads requested UTF-8 files from a commit stored in [`PackStore`] using
+    /// O(depth) indexed `Range-GET` lookups (zero full-WAL replay!).
     ///
     /// Returns:
     /// - `Ok(None)` when `commit_oid_hex` is not a valid 40-char SHA-1 or does not
@@ -1508,7 +1876,7 @@ impl GitGateway {
     ///
     /// # Errors
     ///
-    /// Returns [`GitGatewayError`] if `PackStore` / WAL loading or tree parsing fails.
+    /// Returns [`GitGatewayError`] if `PackStore` / range loading or tree parsing fails.
     pub async fn read_commit_files(
         store: &SqliteForgeStore,
         pack_store: &PackStore,
@@ -1519,18 +1887,61 @@ impl GitGateway {
         let Ok(commit_oid) = parse_oid_hex(commit_oid_hex.trim()) else {
             return Ok(None);
         };
-        let objects = Self::load_repo_objects(store, pack_store, repo_id).await?;
-        if !objects.contains_key(&commit_oid) {
+        let mut cache: BTreeMap<[u8; 20], GitObject> = BTreeMap::new();
+        let Some(commit_obj) =
+            Self::read_object_by_oid(store, pack_store, repo_id, &commit_oid, &mut cache).await?
+        else {
             return Ok(None);
-        }
-        let flat = flatten_commit_tree(&objects, &commit_oid)?;
+        };
+        let Ok(root_tree_oid) = extract_commit_tree_oid(&commit_obj) else {
+            return Ok(Some(BTreeMap::new()));
+        };
+
         let mut found = BTreeMap::new();
         for raw_path in paths {
             let norm = raw_path.trim_matches('/');
-            if let Some((_mode, blob_oid)) = flat.get(norm)
-                && let Some(obj) = objects.get(blob_oid)
-                && obj.kind == GitObjectKind::Blob
-                && let Ok(text) = std::str::from_utf8(&obj.data)
+            if norm.is_empty() {
+                continue;
+            }
+            let segments: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+            let mut cur_tree_oid = root_tree_oid;
+            let mut matched_blob: Option<[u8; 20]> = None;
+
+            for (idx, seg) in segments.iter().enumerate() {
+                let Some(tree_obj) =
+                    Self::read_object_by_oid(store, pack_store, repo_id, &cur_tree_oid, &mut cache)
+                        .await?
+                else {
+                    break;
+                };
+                if tree_obj.kind != GitObjectKind::Tree {
+                    break;
+                }
+                let entries = parse_tree_entries(&tree_obj.data)?;
+                let Some((mode, child_oid)) = entries
+                    .into_iter()
+                    .find(|entry| entry.name == *seg)
+                    .map(|entry| (entry.mode, entry.oid))
+                else {
+                    break;
+                };
+                if idx + 1 == segments.len() {
+                    if mode != "40000" {
+                        matched_blob = Some(child_oid);
+                    }
+                } else if mode == "40000" {
+                    cur_tree_oid = child_oid;
+                } else {
+                    break;
+                }
+            }
+
+            if let Some(blob_oid) = matched_blob
+                && let Some(blob_obj) =
+                    Self::read_object_by_oid(store, pack_store, repo_id, &blob_oid, &mut cache)
+                        .await?
+                && blob_obj.kind == GitObjectKind::Blob
+                && let Ok(text) = std::str::from_utf8(&blob_obj.data)
             {
                 found.insert(norm.to_owned(), text.to_owned());
             }
@@ -1617,36 +2028,83 @@ impl GitGateway {
             });
         }
 
-        let has_non_delete = commands.iter().any(|c| c.new_oid != ZERO_OID);
-        let existing_objects = if trailing_pack.is_empty() || has_non_delete {
-            Self::load_repo_objects(store, pack_store, &repo_id).await?
-        } else {
-            BTreeMap::new()
-        };
-
         let mut incoming_oids: BTreeSet<[u8; 20]> = BTreeSet::new();
+        let mut external_cache: BTreeMap<[u8; 20], GitObject> = BTreeMap::new();
         let pack_cas_ref = if trailing_pack.is_empty() {
             "cas://empty/delete-only".to_owned()
         } else {
-            let parsed =
-                parse_packfile_v2(trailing_pack, |oid| existing_objects.get(oid).cloned())?;
-            for obj in parsed {
+            // Fast path: parse self-contained incoming packfile with ZERO prior pack downloads!
+            // Only thin packs referencing an external REF_DELTA base trigger targeted Range-GETs.
+            let parsed = match parse_and_index_packfile_v2(trailing_pack, |_| None) {
+                Ok(v) => v,
+                Err(GitGatewayError::MissingObject(_)) => {
+                    // Thin pack with external REF_DELTA base(s): resolve missing bases via O(1) index.
+                    let mut attempts = 0_usize;
+                    loop {
+                        match parse_and_index_packfile_v2(trailing_pack, |oid| {
+                            external_cache.get(oid).cloned()
+                        }) {
+                            Ok(v) => break v,
+                            Err(GitGatewayError::MissingObject(missing_hex)) if attempts < 64 => {
+                                attempts += 1;
+                                let missing_oid = parse_oid_hex(&missing_hex)?;
+                                if Self::read_object_by_oid(
+                                    store,
+                                    pack_store,
+                                    &repo_id,
+                                    &missing_oid,
+                                    &mut external_cache,
+                                )
+                                .await?
+                                .is_none()
+                                {
+                                    return Err(GitGatewayError::MissingObject(missing_hex));
+                                }
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                }
+                Err(err) => return Err(err),
+            };
+            let mut indexed_entries = Vec::with_capacity(parsed.len());
+            for (obj, idx) in parsed {
                 incoming_oids.insert(obj.oid());
+                indexed_entries.push(idx);
             }
             // Store immutable packfile in ObjectCasStore (`git/packs/<sha256>.pack`),
-            // keeping cold local NVMe cache 0 B until read.
+            // keeping cold local NVMe cache 0 B until read, and index all entry ranges!
             let meta = pack_store
-                .put_pack(trailing_pack, false)
+                .put_pack_with_cohort(trailing_pack, PackTtlCohort::LongLived, false)
                 .await
                 .map_err(GitGatewayError::PackStore)?;
+            let records = indexed_entries_to_records(
+                &repo_id,
+                &meta.pack_cas_ref,
+                PackTtlCohort::LongLived,
+                &indexed_entries,
+            );
+            store
+                .upsert_git_object_index(&records, false)
+                .map_err(GitGatewayError::Store)?;
             meta.pack_cas_ref
         };
 
-        // Fail-closed: verify every non-delete target OID exists in incoming pack or existing repo objects.
+        // Fail-closed: verify every non-delete target OID exists in incoming pack or indexed store.
         for cmd in &commands {
             if cmd.new_oid != ZERO_OID {
                 let target = parse_oid_hex(&cmd.new_oid)?;
-                if !incoming_oids.contains(&target) && !existing_objects.contains_key(&target) {
+                if !incoming_oids.contains(&target)
+                    && Self::read_object_by_oid(
+                        store,
+                        pack_store,
+                        &repo_id,
+                        &target,
+                        &mut external_cache,
+                    )
+                    .await?
+                    .is_none()
+                {
                     return Err(GitGatewayError::MissingObject(cmd.new_oid.clone()));
                 }
             }
@@ -1782,17 +2240,29 @@ impl GitGateway {
             }
         }
 
-        let mut all_objects = Self::load_repo_objects(store, pack_store, repo_id).await?;
+        let mut obj_cache: BTreeMap<[u8; 20], GitObject> = BTreeMap::new();
+        let mut extra_oids: BTreeSet<[u8; 20]> = BTreeSet::new();
         for obj in extra_objects {
-            all_objects.insert(obj.oid(), obj.clone());
+            let oid = obj.oid();
+            extra_oids.insert(oid);
+            obj_cache.insert(oid, obj.clone());
         }
 
-        // Preserve client order for common `have` OIDs known to the server.
-        let common_haves: Vec<[u8; 20]> = haves_ordered
-            .iter()
-            .copied()
-            .filter(|oid| all_objects.contains_key(oid))
-            .collect();
+        // Ensure legacy unindexed WAL packs are indexed once; indexed repos do ZERO pack downloads here!
+        Self::backfill_index_if_empty(store, pack_store, repo_id, &mut obj_cache).await?;
+
+        // Preserve client order for common `have` OIDs known to the server (O(1) index lookup!).
+        let mut common_haves: Vec<[u8; 20]> = Vec::new();
+        for oid in &haves_ordered {
+            if obj_cache.contains_key(oid)
+                || store
+                    .get_git_object_index(repo_id, &oid_to_hex(oid))
+                    .map_err(GitGatewayError::Store)?
+                    .is_some()
+            {
+                common_haves.push(*oid);
+            }
+        }
 
         // Determine whether this stateless-RPC round sends a packfile or only
         // negotiation ACKs/NAKs (when client has not yet sent `done`).
@@ -1854,15 +2324,26 @@ impl GitGateway {
             });
         }
 
-        // Compute objects already reachable from client's `have` set.
+        // Compute objects already reachable from client's common `have` set via O(1) Range-GETs.
+        // Blobs have zero outgoing Git references, so skip fetching/inflating indexed blobs!
         let mut excluded: BTreeSet<[u8; 20]> = BTreeSet::new();
-        let mut have_queue: VecDeque<[u8; 20]> = haves_ordered.into_iter().collect();
+        let mut have_queue: VecDeque<[u8; 20]> = common_haves.into_iter().collect();
         while let Some(oid) = have_queue.pop_front() {
             if !excluded.insert(oid) {
                 continue;
             }
-            if let Some(obj) = all_objects.get(&oid) {
-                for child in extract_referenced_oids(obj) {
+            if !obj_cache.contains_key(&oid)
+                && let Some(idx) = store
+                    .get_git_object_index(repo_id, &oid_to_hex(&oid))
+                    .map_err(GitGatewayError::Store)?
+                && idx.object_kind == "blob"
+            {
+                continue;
+            }
+            if let Some(obj) =
+                Self::read_object_by_oid(store, pack_store, repo_id, &oid, &mut obj_cache).await?
+            {
+                for child in extract_referenced_oids(&obj) {
                     if !excluded.contains(&child) {
                         have_queue.push_back(child);
                     }
@@ -1870,10 +2351,12 @@ impl GitGateway {
             }
         }
 
-        // Walk transitive closure of client's `want` set minus `excluded`.
+        // Walk transitive closure of client's `want` set minus `excluded` via O(1) Range-GETs.
+        // Indexed non-delta blobs are NOT fetched or inflated during walk; they are spliced
+        // raw into the outgoing packfile with 1 single Range-GET and zero zlib CPU!
         // Explicitly wanted OIDs and tree entries must exist (fail-closed); missing
         // parent commits act as shallow boundary stops (supporting mirrored/live refs).
-        let mut to_send: Vec<GitObject> = Vec::new();
+        let mut to_send_oids: Vec<[u8; 20]> = Vec::new();
         let mut visited: BTreeSet<[u8; 20]> = BTreeSet::new();
         let mut queue: VecDeque<([u8; 20], bool)> =
             wants.into_iter().map(|oid| (oid, true)).collect();
@@ -1881,7 +2364,20 @@ impl GitGateway {
             if excluded.contains(&oid) || !visited.insert(oid) {
                 continue;
             }
-            let Some(obj) = all_objects.get(&oid) else {
+            if !extra_oids.contains(&oid)
+                && !obj_cache.contains_key(&oid)
+                && let Some(idx) = store
+                    .get_git_object_index(repo_id, &oid_to_hex(&oid))
+                    .map_err(GitGatewayError::Store)?
+                && idx.object_kind == "blob"
+                && idx.delta_base_oid.is_none()
+            {
+                to_send_oids.push(oid);
+                continue;
+            }
+            let Some(obj) =
+                Self::read_object_by_oid(store, pack_store, repo_id, &oid, &mut obj_cache).await?
+            else {
                 if required {
                     return Err(GitGatewayError::MissingObject(oid_to_hex(&oid)));
                 }
@@ -1911,17 +2407,45 @@ impl GitGateway {
                     }
                 }
                 _ => {
-                    for child in extract_referenced_oids(obj) {
+                    for child in extract_referenced_oids(&obj) {
                         if !excluded.contains(&child) && !visited.contains(&child) {
                             queue.push_back((child, true));
                         }
                     }
                 }
             }
-            to_send.push(obj.clone());
+            to_send_oids.push(oid);
         }
 
-        let pack = build_packfile_v2(&to_send)?;
+        // Zero-decompress raw pack entry splice: for every non-delta blob skipped
+        // during the reachability walk, copy its pre-compressed `(header + zlib)`
+        // slice straight from `PackStore::get_pack_range` into the outgoing packfile!
+        let mut out_entries = Vec::with_capacity(to_send_oids.len());
+        for oid in to_send_oids {
+            if let Some(obj) = obj_cache.get(&oid) {
+                out_entries.push(PackOutputEntry::Object(obj.clone()));
+                continue;
+            }
+            if !extra_oids.contains(&oid)
+                && let Some(idx) = store
+                    .get_git_object_index(repo_id, &oid_to_hex(&oid))
+                    .map_err(GitGatewayError::Store)?
+                && idx.delta_base_oid.is_none()
+            {
+                let raw_entry = pack_store
+                    .get_pack_range(&idx.pack_cas_ref, idx.entry_offset, idx.entry_len)
+                    .await
+                    .map_err(GitGatewayError::PackStore)?;
+                out_entries.push(PackOutputEntry::RawEncoded(raw_entry));
+                continue;
+            }
+            if let Some(obj) =
+                Self::read_object_by_oid(store, pack_store, repo_id, &oid, &mut obj_cache).await?
+            {
+                out_entries.push(PackOutputEntry::Object(obj));
+            }
+        }
+        let pack = build_packfile_v2_from_entries(&out_entries)?;
 
         if use_sideband_64k {
             // Stream packfile over side-band channel 1 (`0x01`) in <= 65515-byte chunks.
@@ -1939,6 +2463,248 @@ impl GitGateway {
         Ok(SmartHttpResponse {
             content_type: GitService::UploadPack.result_content_type(),
             body: resp,
+        })
+    }
+
+    /// ADR-021 Range-Only pack compaction over `mabox-storage`:
+    /// 1. Authoritative mark from current `git_refs` + `changes` (zero bucket scan);
+    /// 2. Evaluates each pack against [`PackCompactionPolicy`] ($\rho < \rho^*$ and
+    ///    dead bytes $\ge D_{\min}$) or compacts fragmented multi-pack repositories;
+    /// 3. Reads ONLY surviving objects via `Range-GET` (splicing non-delta entries
+    ///    verbatim without recompression) into one clean [`PackTtlCohort::LongLived`] pack;
+    /// 4. Atomically cuts over `git_object_index` BEFORE deleting superseded dead
+    ///    packs via `PackStore::delete_packs` (1,000-key S3/R2 `DeleteObjects`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitGatewayError`] on index, Range-GET, pack build, or delete failure.
+    #[allow(clippy::too_many_lines)]
+    pub async fn compact_repo_packs(
+        store: &SqliteForgeStore,
+        pack_store: &PackStore,
+        repo_id: &str,
+        policy: &PackCompactionPolicy,
+        force_coalesce_min_packs: usize,
+    ) -> Result<PackCompactionReport, GitGatewayError> {
+        let mut obj_cache: BTreeMap<[u8; 20], GitObject> = BTreeMap::new();
+        Self::backfill_index_if_empty(store, pack_store, repo_id, &mut obj_cache).await?;
+
+        let all_indexed = store
+            .list_git_object_index(repo_id)
+            .map_err(GitGatewayError::Store)?;
+        if all_indexed.is_empty() {
+            return Ok(PackCompactionReport::default());
+        }
+
+        let index_by_oid: BTreeMap<[u8; 20], &GitObjectIndexEntry> = all_indexed
+            .iter()
+            .filter_map(|e| parse_oid_hex(&e.oid).ok().map(|oid| (oid, e)))
+            .collect();
+
+        // 1. Authoritative Mark: compute live OIDs reachable from all refs + active changes.
+        // Indexed blobs have zero outgoing Git references, so mark without reading/inflating!
+        let mut roots: VecDeque<[u8; 20]> = VecDeque::new();
+        for git_ref in store
+            .list_git_refs(repo_id)
+            .map_err(GitGatewayError::Store)?
+        {
+            if let Ok(oid) = parse_oid_hex(&git_ref.oid) {
+                roots.push_back(oid);
+            }
+        }
+        for change in store
+            .list_changes(Some(repo_id))
+            .map_err(GitGatewayError::Store)?
+        {
+            if let Ok(oid) = parse_oid_hex(&change.head_commit_sha) {
+                roots.push_back(oid);
+            }
+        }
+        let mut live_oids: BTreeSet<[u8; 20]> = BTreeSet::new();
+        while let Some(oid) = roots.pop_front() {
+            if !live_oids.insert(oid) {
+                continue;
+            }
+            if index_by_oid
+                .get(&oid)
+                .is_some_and(|idx| idx.object_kind == "blob")
+            {
+                continue;
+            }
+            if let Some(obj) =
+                Self::read_object_by_oid(store, pack_store, repo_id, &oid, &mut obj_cache).await?
+            {
+                for child in extract_referenced_oids(&obj) {
+                    if !live_oids.contains(&child) {
+                        roots.push_back(child);
+                    }
+                }
+            }
+        }
+
+        // 2. Partition indexed entries by pack and apply ADR-021 `evaluate_pack_compaction`.
+        let mut by_pack: BTreeMap<String, Vec<&GitObjectIndexEntry>> = BTreeMap::new();
+        for entry in &all_indexed {
+            by_pack
+                .entry(entry.pack_cas_ref.clone())
+                .or_default()
+                .push(entry);
+        }
+
+        let mut candidate_packs: Vec<String> = Vec::new();
+        let mut estimated_dead_bytes = 0_u64;
+        for (pack_ref, entries) in &by_pack {
+            let total_bytes: u64 = entries.iter().map(|e| e.entry_len).sum();
+            let live_bytes: u64 = entries
+                .iter()
+                .filter(|e| parse_oid_hex(&e.oid).is_ok_and(|oid| live_oids.contains(&oid)))
+                .map(|e| e.entry_len)
+                .sum();
+            let decision = evaluate_pack_compaction(total_bytes, live_bytes, policy);
+            if decision.should_compact || live_bytes == 0 {
+                candidate_packs.push(pack_ref.clone());
+                estimated_dead_bytes =
+                    estimated_dead_bytes.saturating_add(total_bytes.saturating_sub(live_bytes));
+            }
+        }
+        if candidate_packs.is_empty()
+            && force_coalesce_min_packs > 1
+            && by_pack.len() >= force_coalesce_min_packs
+        {
+            candidate_packs = by_pack.keys().cloned().collect();
+        }
+        if candidate_packs.is_empty() {
+            return Ok(PackCompactionReport::default());
+        }
+
+        let candidate_set: BTreeSet<&str> = candidate_packs.iter().map(String::as_str).collect();
+
+        // 3. Range-Only Read of surviving objects from candidate packs (zero dead-byte downloads!),
+        //    PLUS delta-chain safety: if any live delta in a RETAINED pack depends (directly or
+        //    transitively) on a base inside `candidate_packs`, materialize it standalone into the
+        //    new pack BEFORE deleting `candidate_packs` so zero dangling deltas can ever occur!
+        let mut out_entries: Vec<PackOutputEntry> = Vec::new();
+        let mut surviving_oids: BTreeSet<[u8; 20]> = BTreeSet::new();
+        let mut spliced_raw_objects = 0_usize;
+
+        for pack_ref in &candidate_packs {
+            if let Some(entries) = by_pack.get(pack_ref) {
+                for entry in entries {
+                    let Ok(oid) = parse_oid_hex(&entry.oid) else {
+                        continue;
+                    };
+                    if !live_oids.contains(&oid) || !surviving_oids.insert(oid) {
+                        continue;
+                    }
+                    if entry.delta_base_oid.is_none() {
+                        let raw = pack_store
+                            .get_pack_range(
+                                &entry.pack_cas_ref,
+                                entry.entry_offset,
+                                entry.entry_len,
+                            )
+                            .await
+                            .map_err(GitGatewayError::PackStore)?;
+                        out_entries.push(PackOutputEntry::RawEncoded(raw));
+                        spliced_raw_objects += 1;
+                    } else if let Some(obj) =
+                        Self::read_object_by_oid(store, pack_store, repo_id, &oid, &mut obj_cache)
+                            .await?
+                    {
+                        out_entries.push(PackOutputEntry::Object(obj));
+                    }
+                }
+            }
+        }
+
+        for (pack_ref, entries) in &by_pack {
+            if candidate_set.contains(pack_ref.as_str()) {
+                continue;
+            }
+            for entry in entries {
+                if entry.delta_base_oid.is_none() {
+                    continue;
+                }
+                let Ok(oid) = parse_oid_hex(&entry.oid) else {
+                    continue;
+                };
+                if !live_oids.contains(&oid) || surviving_oids.contains(&oid) {
+                    continue;
+                }
+                // Walk delta base chain; if any ancestor lives in a pack slated for deletion,
+                // materialize this live delta standalone in the new LongLived pack!
+                let mut cur_base = entry.delta_base_oid.as_deref();
+                let mut hops = 0_usize;
+                let mut depends_on_candidate = false;
+                while let Some(base_hex) = cur_base
+                    && hops < MAX_DELTA_CHAIN_DEPTH
+                {
+                    hops += 1;
+                    let Ok(base_oid) = parse_oid_hex(base_hex) else {
+                        break;
+                    };
+                    let Some(base_entry) = index_by_oid.get(&base_oid) else {
+                        break;
+                    };
+                    if candidate_set.contains(base_entry.pack_cas_ref.as_str()) {
+                        depends_on_candidate = true;
+                        break;
+                    }
+                    cur_base = base_entry.delta_base_oid.as_deref();
+                }
+                if depends_on_candidate
+                    && surviving_oids.insert(oid)
+                    && let Some(obj) =
+                        Self::read_object_by_oid(store, pack_store, repo_id, &oid, &mut obj_cache)
+                            .await?
+                {
+                    out_entries.push(PackOutputEntry::Object(obj));
+                }
+            }
+        }
+
+        // 4. Write compacted LongLived pack + atomic index cutover BEFORE reclaiming dead packs!
+        let new_pack_cas_ref = if out_entries.is_empty() {
+            None
+        } else {
+            let new_pack_bytes = build_packfile_v2_from_entries(&out_entries)?;
+            let parsed = parse_and_index_packfile_v2(&new_pack_bytes, |_| None)?;
+            let indexed: Vec<IndexedPackEntry> = parsed.into_iter().map(|(_, idx)| idx).collect();
+            let meta = pack_store
+                .put_pack_with_cohort(&new_pack_bytes, PackTtlCohort::LongLived, false)
+                .await
+                .map_err(GitGatewayError::PackStore)?;
+            let records = indexed_entries_to_records(
+                repo_id,
+                &meta.pack_cas_ref,
+                PackTtlCohort::LongLived,
+                &indexed,
+            );
+            store
+                .upsert_git_object_index(&records, true)
+                .map_err(GitGatewayError::Store)?;
+            Some(meta.pack_cas_ref)
+        };
+
+        let packs_to_delete: Vec<String> = candidate_packs
+            .into_iter()
+            .filter(|p| new_pack_cas_ref.as_deref() != Some(p.as_str()))
+            .collect();
+        let _ = store
+            .delete_git_object_index_for_packs(repo_id, &packs_to_delete)
+            .map_err(GitGatewayError::Store)?;
+        let reclaimed_packs = pack_store
+            .delete_packs(&packs_to_delete)
+            .await
+            .map_err(GitGatewayError::PackStore)?;
+
+        Ok(PackCompactionReport {
+            compacted: true,
+            new_pack_cas_ref,
+            surviving_objects: surviving_oids.len(),
+            spliced_raw_objects,
+            reclaimed_packs,
+            reclaimed_bytes: estimated_dead_bytes,
         })
     }
 }

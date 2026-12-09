@@ -22,6 +22,7 @@ http-body = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["http1", "server", "tokio"] }
+mabox-storage = { path = "../mabox-storage", version = "0.1.0" }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 ring = "0.17"
 rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }

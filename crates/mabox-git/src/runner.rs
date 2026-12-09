@@ -54,7 +54,7 @@ use crate::merge_queue::{
     CasCommitIntent, ForgeChangeNode, ForgeMergeQueueFsm, MergeQueueError, SpeculationPhase,
     SpeculativeForkPlan, VerificationFreshness,
 };
-use crate::pack_store::{DEFAULT_HOT_CACHE_MAX_BYTES, HotCacheStats, PackStore};
+use crate::pack_store::{DEFAULT_HOT_CACHE_MAX_BYTES, HotCacheStats, PackStore, PackTtlCohort};
 use crate::store::{RepoPolicy, SqliteForgeStore, StoreError};
 use crate::trajectory::{
     AgentTracePointer, CasBlobStore, EntireSessionPointer, ExecutableTrajectory, HumanFeedback,
@@ -3441,11 +3441,16 @@ impl ForgeCompanion {
             }
             let pack_bytes =
                 build_packfile_v2(&pack_objects).map_err(CompanionError::GitGateway)?;
-            let stored = self
-                .pack_store
-                .put_pack(&pack_bytes, false)
-                .await
-                .map_err(|e| CompanionError::GitGateway(GitGatewayError::PackStore(e)))?;
+            let stored = GitGateway::store_and_index_pack(
+                &self.store,
+                &self.pack_store,
+                repo_id,
+                &pack_bytes,
+                PackTtlCohort::LongLived,
+                false,
+            )
+            .await
+            .map_err(CompanionError::GitGateway)?;
 
             Ok((true, Some(merged_oid), Some(stored.pack_cas_ref), None))
         } else {
@@ -5457,10 +5462,16 @@ async fn materialize_attempt_commit_in_pack_store(
     }
 
     let pack_bytes = build_packfile_v2(&pack_objects).map_err(CompanionError::GitGateway)?;
-    let stored = pack_store
-        .put_pack(&pack_bytes, false)
-        .await
-        .map_err(|e| CompanionError::GitGateway(GitGatewayError::PackStore(e)))?;
+    let stored = GitGateway::store_and_index_pack(
+        store,
+        pack_store,
+        repo_id,
+        &pack_bytes,
+        PackTtlCohort::Ephemeral1h,
+        false,
+    )
+    .await
+    .map_err(CompanionError::GitGateway)?;
 
     let attempt_ref = format!("refs/mabox/attempts/{attempt_id}");
     let expected_oid = store

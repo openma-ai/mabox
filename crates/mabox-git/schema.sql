@@ -204,3 +204,17 @@ CREATE TABLE IF NOT EXISTS mabox_git.commit_guards (
     require_prod_deploy_quorum   BOOLEAN NOT NULL DEFAULT FALSE,
     updated_at_ms                BIGINT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS mabox_git.git_object_index (
+    repo_id        TEXT NOT NULL REFERENCES mabox_git.github_mirrors(repo_id) ON DELETE CASCADE,
+    oid            TEXT NOT NULL,
+    pack_cas_ref   TEXT NOT NULL,
+    entry_offset   BIGINT NOT NULL,
+    entry_len      BIGINT NOT NULL,
+    object_kind    TEXT NOT NULL CHECK (object_kind IN ('commit', 'tree', 'blob', 'tag')),
+    delta_base_oid TEXT,
+    cohort         TEXT NOT NULL DEFAULT 'long_lived',
+    PRIMARY KEY (repo_id, oid)
+);
+CREATE INDEX IF NOT EXISTS idx_mabox_git_object_index_pack
+    ON mabox_git.git_object_index(repo_id, pack_cas_ref);

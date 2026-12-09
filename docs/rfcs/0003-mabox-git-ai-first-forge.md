@@ -108,7 +108,7 @@ flowchart TB
 延续 [RFC-0002](0002-isolated-agent-workspace.md) 为 `mabox-workspace` 设立的上层边界，并将隔离贯彻到进程与仓库级：
 
 1. **数据库与控制面零侵入**：`mabox-control` 现有表（`mabox_sandboxes`、`mabox_templates`、`mabox_services`、`mabox_checkpoints`）**零字段改动**。`mabox-git-server` 维护独立 Schema（或独立数据库），通过单向逻辑 ID（及底层资源 `labels`）关联 `mabox` 对象；`mabox-control` 反向完全不可见。
-2. **Cargo 依赖与仓库边界**：`mabox-core` / `mabox-control` / `mabox-node` / `mabox-storage` / `mabox-proxy` / `mabox-vfs` 严禁依赖任何 Git/Forge crate。`mabox-git-server` 只消费 `mabox` 公开 HTTP/Edge API，**推荐放在独立仓库（或独立顶层二进制）**，不拖慢 `mabox` 编译、不污染 `deny.toml`、不增加 [ADR-018](../adr/ADR-018-fvdd-sans-io-core-and-verification-matrix.md) 核心门禁负担。
+2. **Cargo 依赖与仓库边界**：`mabox-core` / `mabox-control` / `mabox-node` / `mabox-storage` / `mabox-proxy` / `mabox-vfs` **严禁反向依赖**任何 Git/Forge crate。`mabox-git-server` 作为上层服务单向消费 `mabox` 公开 HTTP/Edge API 与底座通用的 `mabox-storage` CAS/Pack/BDP/GC 引擎（100% git-agnostic），不侵入控制面、不增加 [ADR-018](../adr/ADR-018-fvdd-sans-io-core-and-verification-matrix.md) 核心门禁负担。
 3. **数据面与存储隔离**：Git Smart HTTP/SSH 与 Forge UI/API 走 `mabox-git-server`；沙箱预览、L0/L2/L3 生产服务与 `/_mabox/agent/*/stdio` 仍全部走原生 `mabox-edge-proxy`。对象存储通过前缀（`git/`、`traces/` 与 `mabox/`）逻辑隔离，也可配置物理独立存储桶。
 4. **内核增强反证法检验**：任何进入 `mabox` 内核的原语必须满足——**假设世界上没有 `mabox git`，它对 `mabox` 自身的 Agent 云 / Serverless / RL Rollout 依然通用且严格处于 Pareto 前沿**。任何仅服务于 Git/MR 业务的逻辑一律挡在内核之外。
 5. **与 `mabox wt` 正交且本地同构**：`mabox wt`（[crates/mabox-workspace](../../crates/mabox-workspace/src/lib.rs)）继续专注单机/单仓库隔离工作区；`mabox git` 专注多租户托管、协作、轨迹与部署，本地模式作为独立进程连接 `mabox dev` 的 `http://127.0.0.1:8080`（遵循 [ADR-010](../adr/ADR-010-local-dev-parity.md)）。

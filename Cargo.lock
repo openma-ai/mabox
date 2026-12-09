@@ -2360,6 +2360,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "mabox-storage",
  "reqwest 0.13.5",
  "ring",
  "rusqlite",

@@ -554,6 +554,23 @@ pub struct GitWalEntry {
     pub created_at_ms: u64,
 }
 
+/// Multi-Pack Index (MIDX) entry mapping a Git object OID to its exact byte
+/// span `[entry_offset .. entry_offset + entry_len)` inside an immutable
+/// `mabox-storage` pack blob for O(1) `Range-GET` reads & zero-decompress
+/// packfile entry splicing.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GitObjectIndexEntry {
+    pub repo_id: String,
+    pub oid: String,
+    pub pack_cas_ref: String,
+    pub entry_offset: u64,
+    pub entry_len: u64,
+    pub object_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_base_oid: Option<String>,
+    pub cohort: String,
+}
+
 /// First-class JJ-style conflict status on a change (fail-closed merge gate).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

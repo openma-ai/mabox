@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use mabox_git::{
     ChblPackCache, DEFAULT_HOT_CACHE_MAX_BYTES, ForgeCompanion, HttpGitHubApiClient,
-    HttpMaboxPublicApiClient, HttpS3ObjectCasStore, LocalDirCasStore, LocalFsObjectCasStore,
+    HttpMaboxPublicApiClient, HttpS3ObjectCasStore, LocalDirCasStore, MaboxStorageObjectCasStore,
     ObjectCasStore, PackStore, ServerOptions, SqliteForgeStore, detect_local_ui_dir, server,
 };
 
@@ -224,10 +224,10 @@ async fn main() -> ExitCode {
                 }
             }
         }
-        _ => match LocalFsObjectCasStore::open(cfg.state_dir.join("packs-cas")) {
+        _ => match MaboxStorageObjectCasStore::local_fs(cfg.state_dir.join("packs-cas")) {
             Ok(local) => Arc::new(local),
             Err(err) => {
-                eprintln!("mabox-git-server: failed to open local pack CAS: {err}");
+                eprintln!("mabox-git-server: failed to open local mabox-storage pack CAS: {err}");
                 return ExitCode::from(1);
             }
         },

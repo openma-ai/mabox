@@ -1154,6 +1154,31 @@ impl Drop for ActiveConnectionGuard {
 /// Entrypoint for spawning TCP or Unix-domain-socket egress proxy instances.
 pub struct EgressProxyServer;
 
+/// Lock-free, cloneable handle for reading deduplicated egress hostnames
+/// observed by a running [`ProxyServerHandle`] without holding runtime shard
+/// locks.
+#[derive(Clone)]
+pub struct ObservedEgressHostsHandle {
+    state: Arc<ProxyState>,
+}
+
+impl fmt::Debug for ObservedEgressHostsHandle {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ObservedEgressHostsHandle")
+            .finish_non_exhaustive()
+    }
+}
+
+impl ObservedEgressHostsHandle {
+    /// Returns deduplicated, lexicographically sorted lowercase egress hostnames
+    /// observed by this host proxy instance (NEVER secret values or URLs).
+    #[must_use]
+    pub fn observed_egress_hosts(&self) -> Vec<String> {
+        self.state.observed_egress_hosts()
+    }
+}
+
 /// Owning handle to a running egress proxy background runtime.
 ///
 /// Dropping this handle signals shutdown, joins the background thread, and cleans up any bound
@@ -1207,6 +1232,15 @@ impl ProxyServerHandle {
     #[must_use]
     pub fn observed_egress_hosts(&self) -> Vec<String> {
         self.state.observed_egress_hosts()
+    }
+
+    /// Returns a cloneable lock-free handle for reading observed egress hostnames
+    /// without acquiring the parent runtime's sandbox map lock.
+    #[must_use]
+    pub fn observed_egress_hosts_handle(&self) -> ObservedEgressHostsHandle {
+        ObservedEgressHostsHandle {
+            state: Arc::clone(&self.state),
+        }
     }
 
     /// Returns a clone of the currently active [`EgressProxyPolicy`].

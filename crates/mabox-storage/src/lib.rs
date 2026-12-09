@@ -6284,6 +6284,14 @@ struct ExchangePinLease {
     digests: Vec<Digest>,
 }
 
+#[derive(Debug)]
+struct CachedAffinitySnapshot {
+    generation: u64,
+    max_entries: usize,
+    earliest_exchange_pin_expiry_ms: Option<u64>,
+    keys: Vec<String>,
+}
+
 /// Content-addressed immutable blobs with hot and warm local cache tiers.
 #[derive(Clone, Debug)]
 pub struct LayerStore {
@@ -6343,6 +6351,16 @@ pub struct LayerStore {
     /// Optional unified host `NVMe` cache budget shared across `LayerStore` and
     /// `mabox-vfs` (`TenantReadCache`) (Issue #85).
     nvme_budget: Option<Arc<SharedNvmeCacheBudget>>,
+    /// Monotonic counter bumped on every local CAS object, manifest, cache
+    /// tier, or exchange-pin mutation so worker heartbeats avoid rescanning
+    /// `<root>/manifests` and `<root>/cache` when nothing changed.
+    affinity_generation: Arc<AtomicU64>,
+    /// Memoized result of [`Self::cached_affinity_keys`] keyed by
+    /// `(affinity_generation, max_entries)` plus active exchange-pin expiry.
+    affinity_cache: Arc<Mutex<Option<CachedAffinitySnapshot>>>,
+    /// Number of full filesystem affinity scans performed through
+    /// [`Self::cached_affinity_keys`] (for telemetry and tests).
+    affinity_scans: Arc<AtomicU64>,
 }
 
 /// Summary of a node-local template artifact pre-warm operation.
@@ -6490,6 +6508,9 @@ impl LayerStore {
             template_protected_digests: Arc::new(Mutex::new(template_protected)),
             default_runtime_compat: None,
             nvme_budget: None,
+            affinity_generation: Arc::new(AtomicU64::new(1)),
+            affinity_cache: Arc::new(Mutex::new(None)),
+            affinity_scans: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -6561,6 +6582,9 @@ impl LayerStore {
             template_protected_digests: Arc::new(Mutex::new(template_protected)),
             default_runtime_compat: None,
             nvme_budget: None,
+            affinity_generation: Arc::new(AtomicU64::new(1)),
+            affinity_cache: Arc::new(Mutex::new(None)),
+            affinity_scans: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -7036,7 +7060,7 @@ impl LayerStore {
 
             let digest = Digest(hex_encode(&hasher.finalize()));
             let object = self.object_path(&digest);
-            Self::commit_object(&temp_packed, &object)?;
+            self.install_object(&temp_packed, &object)?;
             self.promote_hot_without_eviction(&digest)?;
             self.record_verified(&digest, &object, blob_offset);
             Ok(Some(WorkingSetPackedBlob {
@@ -7196,7 +7220,7 @@ impl LayerStore {
 
             let digest = Digest(hex_encode(&hasher.finalize()));
             let object = self.object_path(&digest);
-            Self::commit_object(&temp_packed, &object)?;
+            self.install_object(&temp_packed, &object)?;
             self.promote_hot_without_eviction(&digest)?;
             self.record_verified(&digest, &object, blob_offset);
             Ok(Some(WorkingSetPackedBlob {
@@ -7462,7 +7486,7 @@ impl LayerStore {
         }
 
         let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
-        write_atomic(&path, &encoded)?;
+        self.write_local_manifest(sandbox_id, checkpoint_id, &encoded)?;
         Ok(manifest)
     }
 
@@ -7692,7 +7716,7 @@ impl LayerStore {
                 created_at_unix_ms: unix_now_ms(),
             };
             let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
-            write_atomic(&self.manifest_path(sandbox_id, checkpoint_id), &encoded)?;
+            self.write_local_manifest(sandbox_id, checkpoint_id, &encoded)?;
 
             let pending_upload = if has_writable_remote {
                 let blobs = manifest_digests(&manifest);
@@ -8043,7 +8067,7 @@ impl LayerStore {
             if sync_local {
                 file.sync_all().map_err(StorageError::Io)?;
             }
-            Self::commit_object(&temp, &object)?;
+            self.install_object(&temp, &object)?;
         }
         if publish_remote && let Some(remote) = self.writable_remote() {
             remote.publish_verified_blob(&digest, &object, bytes.len() as u64)?;
@@ -8129,7 +8153,7 @@ impl LayerStore {
             touch_object_mtime(&object);
             let _ = fs::remove_file(&temp);
         } else {
-            Self::commit_object(&temp, &object)?;
+            self.install_object(&temp, &object)?;
         }
         if self.has_remote() {
             self.promote_hot_without_eviction(&digest)?;
@@ -8347,7 +8371,7 @@ impl LayerStore {
                     let _ = file.sync_all();
                 }
             }
-            Self::commit_object(&temp, &object)?;
+            self.install_object(&temp, &object)?;
         }
         if publish_remote && let Some(remote) = self.writable_remote() {
             remote.publish_verified_blob(&digest, &object, bytes)?;
@@ -9274,7 +9298,7 @@ impl LayerStore {
 
             let chunked_digest = Digest(hex_encode(&chunked_hasher.finalize()));
             let object = self.object_path(&chunked_digest);
-            Self::commit_object(&temp_chunked, &object)?;
+            self.install_object(&temp_chunked, &object)?;
             self.promote_hot_without_eviction(&chunked_digest)?;
             self.record_verified(&chunked_digest, &object, chunked_offset);
             Ok(MemoryChunkIndex {
@@ -9414,6 +9438,7 @@ impl LayerStore {
                     let _ = fs::remove_file(self.object_path(&memory.digest));
                     let _ = fs::remove_file(self.cache_path(CacheTier::Hot, &memory.digest));
                     let _ = fs::remove_file(self.cache_path(CacheTier::Warm, &memory.digest));
+                    self.bump_affinity_generation();
                 }
             }
         }
@@ -9492,7 +9517,7 @@ impl LayerStore {
             drop(output);
 
             let object = self.object_path(&memory.digest);
-            Self::commit_object(&temp_raw, &object)?;
+            self.install_object(&temp_raw, &object)?;
             self.promote_hot(&memory.digest)?;
             self.record_verified(&memory.digest, &object, memory.bytes);
             Ok(memory.clone())
@@ -9691,7 +9716,7 @@ impl LayerStore {
             let object = self.object_path(digest);
             let temp = self.temp_path("remote-fetch")?;
             let fetch_result = remote.fetch_blob(digest, &temp).and_then(|fetched| {
-                Self::commit_object(&temp, &object)?;
+                self.install_object(&temp, &object)?;
                 Ok(fetched.bytes)
             });
             if fetch_result.is_err() {
@@ -10272,7 +10297,7 @@ impl LayerStore {
                 created_at_unix_ms: unix_now_ms(),
             };
             let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
-            write_atomic(&self.manifest_path(sandbox_id, checkpoint_id), &encoded)?;
+            self.write_local_manifest(sandbox_id, checkpoint_id, &encoded)?;
 
             let pending_upload = if enqueue_remote {
                 let blobs = manifest_digests(&manifest);
@@ -10383,7 +10408,7 @@ impl LayerStore {
                 created_at_unix_ms: unix_now_ms(),
             };
             let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
-            write_atomic(&self.manifest_path(sandbox_id, checkpoint_id), &encoded)?;
+            self.write_local_manifest(sandbox_id, checkpoint_id, &encoded)?;
 
             let pending_upload = if enqueue_remote {
                 let blobs = manifest_digests(&manifest);
@@ -10468,7 +10493,7 @@ impl LayerStore {
             created_at_unix_ms: unix_now_ms(),
         };
         let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
-        write_atomic(&self.manifest_path(sandbox_id, checkpoint_id), &encoded)?;
+        self.write_local_manifest(sandbox_id, checkpoint_id, &encoded)?;
 
         let pending_upload = if enqueue_remote {
             let blobs = manifest_digests(&manifest);
@@ -10577,7 +10602,7 @@ impl LayerStore {
                 created_at_unix_ms: unix_now_ms(),
             };
             let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
-            write_atomic(&self.manifest_path(sandbox_id, checkpoint_id), &encoded)?;
+            self.write_local_manifest(sandbox_id, checkpoint_id, &encoded)?;
 
             let pending_upload = if enqueue_remote {
                 let blobs = manifest_digests(&manifest);
@@ -11093,7 +11118,7 @@ impl LayerStore {
             };
             let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
             let manifest_started_at = Instant::now();
-            write_atomic(&self.manifest_path(sandbox_id, checkpoint_id), &encoded)?;
+            self.write_local_manifest(sandbox_id, checkpoint_id, &encoded)?;
             emit_checkpoint_timing(
                 sandbox_id,
                 checkpoint_id,
@@ -11386,7 +11411,7 @@ impl LayerStore {
             };
             let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
             let manifest_started_at = Instant::now();
-            write_atomic(&self.manifest_path(sandbox_id, checkpoint_id), &encoded)?;
+            self.write_local_manifest(sandbox_id, checkpoint_id, &encoded)?;
             emit_checkpoint_timing(
                 sandbox_id,
                 checkpoint_id,
@@ -11670,7 +11695,7 @@ impl LayerStore {
 
             if manifest_updated {
                 let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
-                write_atomic(&manifest_path, &encoded)?;
+                self.write_local_manifest(sandbox_id, checkpoint_id, &encoded)?;
             }
             if self.chunked_lazy_rootfs && self.object_path(&manifest.base_layer.digest).is_file() {
                 let _ = self.build_and_publish_rootfs_chunk_index(&manifest.base_layer.digest);
@@ -11937,7 +11962,7 @@ impl LayerStore {
         }
         let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
         let manifest_started_at = Instant::now();
-        write_atomic(&self.manifest_path(sandbox_id, checkpoint_id), &encoded)?;
+        self.write_local_manifest(sandbox_id, checkpoint_id, &encoded)?;
         emit_checkpoint_timing(
             sandbox_id,
             checkpoint_id,
@@ -12314,7 +12339,7 @@ impl LayerStore {
         }
         let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
         let manifest_started_at = Instant::now();
-        write_atomic(&self.manifest_path(sandbox_id, checkpoint_id), &encoded)?;
+        self.write_local_manifest(sandbox_id, checkpoint_id, &encoded)?;
         emit_checkpoint_timing(
             sandbox_id,
             checkpoint_id,
@@ -12458,7 +12483,7 @@ impl LayerStore {
         }
         let encoded = serde_json::to_vec_pretty(&updated_manifest).map_err(StorageError::Json)?;
         let manifest_started_at = Instant::now();
-        write_atomic(&self.manifest_path(sandbox_id, checkpoint_id), &encoded)?;
+        self.write_local_manifest(sandbox_id, checkpoint_id, &encoded)?;
         emit_checkpoint_timing(
             sandbox_id,
             checkpoint_id,
@@ -12497,7 +12522,7 @@ impl LayerStore {
             remote.publish_checkpoint(&manifest, &[])?;
         }
         let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
-        write_atomic(&self.manifest_path(sandbox_id, checkpoint_id), &encoded)?;
+        self.write_local_manifest(sandbox_id, checkpoint_id, &encoded)?;
         Ok(manifest)
     }
 
@@ -12545,7 +12570,7 @@ impl LayerStore {
                 remote.publish_checkpoint(&manifest, &[])?;
             }
             let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
-            write_atomic(&self.manifest_path(sandbox_id, checkpoint_id), &encoded)?;
+            self.write_local_manifest(sandbox_id, checkpoint_id, &encoded)?;
             return Ok(manifest);
         }
 
@@ -12623,7 +12648,7 @@ impl LayerStore {
         }
         let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
         let manifest_started_at = Instant::now();
-        write_atomic(&self.manifest_path(sandbox_id, checkpoint_id), &encoded)?;
+        self.write_local_manifest(sandbox_id, checkpoint_id, &encoded)?;
         emit_checkpoint_timing(
             sandbox_id,
             checkpoint_id,
@@ -12658,7 +12683,7 @@ impl LayerStore {
                 let manifest = remote.fetch_manifest(sandbox_id, checkpoint_id)?;
                 validate_manifest(&manifest, sandbox_id, checkpoint_id, &path)?;
                 let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
-                write_atomic(&path, &encoded)?;
+                self.write_local_manifest(sandbox_id, checkpoint_id, &encoded)?;
                 encoded
             }
             Err(error) => return Err(StorageError::Io(error)),
@@ -12685,9 +12710,8 @@ impl LayerStore {
     ) -> Result<CheckpointManifest, StorageError> {
         let mut manifest = self.load_checkpoint(sandbox_id, checkpoint_id)?;
         manifest.runtime_compat = Some(compat);
-        let path = self.manifest_path(sandbox_id, checkpoint_id);
         let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
-        write_atomic(&path, &encoded)?;
+        self.write_local_manifest(sandbox_id, checkpoint_id, &encoded)?;
         if let Some(remote) = self.writable_remote() {
             remote.publish_manifest(&manifest)?;
         }
@@ -12733,9 +12757,8 @@ impl LayerStore {
             runtime_compat: runtime_compat.or_else(|| self.default_runtime_compat.clone()),
             created_at_unix_ms: unix_now_ms(),
         };
-        let path = self.manifest_path(sandbox_id, checkpoint_id);
         let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
-        write_atomic(&path, &encoded)?;
+        self.write_local_manifest(sandbox_id, checkpoint_id, &encoded)?;
         if publish_remote {
             if let Some(remote) = self.writable_remote() {
                 remote.publish_manifest(&manifest)?;
@@ -13498,7 +13521,7 @@ impl LayerStore {
                             }
                             let temp = self.temp_path("remote-prefetch")?;
                             let res = remote.fetch_blob(digest, &temp).and_then(|fetched| {
-                                Self::commit_object(&temp, &object)?;
+                                self.install_object(&temp, &object)?;
                                 self.promote_hot_without_eviction(digest)?;
                                 self.record_verified(digest, &object, fetched.bytes);
                                 Ok(())
@@ -14076,11 +14099,12 @@ impl LayerStore {
                 let _ = fs::remove_file(&object);
                 let _ = fs::remove_file(self.cache_path(CacheTier::Hot, digest));
                 let _ = fs::remove_file(self.cache_path(CacheTier::Warm, digest));
+                self.bump_affinity_generation();
                 let temp = self.temp_path("remote-refetch")?;
                 let fetched = remote.fetch_blob(digest, &temp);
                 match fetched {
                     Ok(blob_ref) => {
-                        Self::commit_object(&temp, &object)?;
+                        self.install_object(&temp, &object)?;
                         self.promote_hot(digest)?;
                         self.record_verified(digest, &object, blob_ref.bytes);
                         Ok(blob_ref)
@@ -14126,7 +14150,10 @@ impl LayerStore {
         }
         self.clear_local_only_manifest(sandbox_id, checkpoint_id);
         match fs::remove_file(self.manifest_path(sandbox_id, checkpoint_id)) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.bump_affinity_generation();
+                Ok(())
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(StorageError::Io(error)),
         }
@@ -14345,6 +14372,9 @@ impl LayerStore {
                 swept += 1;
             }
         }
+        if swept > 0 {
+            self.bump_affinity_generation();
+        }
         Ok(swept)
     }
 
@@ -14393,7 +14423,9 @@ impl LayerStore {
             digests: merged.into_iter().collect(),
         };
         let encoded = serde_json::to_vec(&lease).map_err(StorageError::Json)?;
-        write_atomic_ephemeral(&path, &encoded)
+        write_atomic_ephemeral(&path, &encoded)?;
+        self.bump_affinity_generation();
+        Ok(())
     }
 
     /// Releases all GC pins held by exchange `pin_id`.
@@ -14410,7 +14442,10 @@ impl LayerStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match fs::remove_file(self.exchange_pin_path(pin_id)) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.bump_affinity_generation();
+                Ok(())
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(StorageError::Io(error)),
         }
@@ -14472,6 +14507,9 @@ impl LayerStore {
                 swept += 1;
             }
         }
+        if swept > 0 {
+            self.bump_affinity_generation();
+        }
         Ok(swept)
     }
 
@@ -14530,7 +14568,10 @@ impl LayerStore {
         // refs.json is a derived GC index rebuilt by `gc()` and explicit
         // `rebuild_refs()`, so avoid scanning all manifests/pins on remove.
         match fs::remove_file(self.manifest_path(sandbox_id, checkpoint_id)) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.bump_affinity_generation();
+                Ok(())
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(StorageError::Io(error)),
         }
@@ -14654,12 +14695,92 @@ impl LayerStore {
         )
     }
 
-    /// Scans local manifests and hot/warm CAS tiers to produce a sorted,
-    /// deduplicated, bounded list of cache-affinity keys (`cp:<sandbox>/<id>`
-    /// and `cas:<sha256>`) ready for instant restore or launch on this node.
+    /// Monotonic local-artifact affinity generation counter bumped on every
+    /// local CAS blob, manifest, cache tier, or exchange-pin mutation.
+    #[must_use]
+    pub fn affinity_generation(&self) -> u64 {
+        self.affinity_generation.load(Ordering::Acquire)
+    }
+
+    /// Number of full filesystem affinity scans performed via
+    /// [`Self::cached_affinity_keys`].
+    #[must_use]
+    pub fn affinity_scan_count(&self) -> u64 {
+        self.affinity_scans.load(Ordering::Relaxed)
+    }
+
+    /// Marks the memoized affinity cache stale so the next
+    /// [`Self::cached_affinity_keys`] call rescans `<root>` from disk.
+    pub fn invalidate_affinity_cache(&self) {
+        self.bump_affinity_generation();
+    }
+
+    #[inline]
+    fn bump_affinity_generation(&self) {
+        self.affinity_generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn install_object(&self, temp: &Path, object: &Path) -> Result<(), StorageError> {
+        Self::commit_object(temp, object)?;
+        self.bump_affinity_generation();
+        Ok(())
+    }
+
+    fn write_local_manifest(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+        encoded: &[u8],
+    ) -> Result<(), StorageError> {
+        write_atomic(&self.manifest_path(sandbox_id, checkpoint_id), encoded)?;
+        self.bump_affinity_generation();
+        Ok(())
+    }
+
+    /// Returns a sorted, deduplicated, bounded list of cache-affinity keys
+    /// (`cp:<sandbox>/<id>` and `cas:<sha256>`) ready for instant restore or
+    /// launch on this node.
+    ///
+    /// Memoized by [`Self::affinity_generation`] and active exchange-pin expiry
+    /// so steady-state worker heartbeats pay zero directory walks or JSON reads.
     #[must_use]
     pub fn cached_affinity_keys(&self, max_entries: usize) -> Vec<String> {
-        scan_cached_affinity_keys(&self.root, max_entries)
+        if max_entries == 0 {
+            return Vec::new();
+        }
+        let gen_before = self.affinity_generation.load(Ordering::Acquire);
+        let now_ms = unix_now_ms();
+        {
+            let guard = self
+                .affinity_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(snapshot) = guard.as_ref()
+                && snapshot.generation == gen_before
+                && snapshot.max_entries == max_entries
+                && snapshot
+                    .earliest_exchange_pin_expiry_ms
+                    .is_none_or(|exp| now_ms < exp)
+            {
+                return snapshot.keys.clone();
+            }
+        }
+        let (keys, earliest_exchange_pin_expiry_ms) =
+            scan_cached_affinity_keys_with_expiry(&self.root, max_entries);
+        self.affinity_scans.fetch_add(1, Ordering::Relaxed);
+        if self.affinity_generation.load(Ordering::Acquire) == gen_before {
+            let mut guard = self
+                .affinity_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = Some(CachedAffinitySnapshot {
+                generation: gen_before,
+                max_entries,
+                earliest_exchange_pin_expiry_ms,
+                keys: keys.clone(),
+            });
+        }
+        keys
     }
 
     /// Runs a mark-and-sweep GC pass without blocking concurrent CAS readers
@@ -14719,11 +14840,16 @@ impl LayerStore {
                 }
                 self.invalidate_verified(&digest);
                 match fs::remove_file(&object) {
-                    Ok(()) => report.deleted_blobs += 1,
+                    Ok(()) => {
+                        report.deleted_blobs += 1;
+                    }
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => return Err(StorageError::Io(error)),
                 }
             }
+        }
+        if report.deleted_blobs > 0 {
+            self.bump_affinity_generation();
         }
         self.clean_cache()?;
         self.clean_lazy_cache(&refs, cutoff)?;
@@ -15115,6 +15241,7 @@ impl LayerStore {
                     .then_with(|| left.3.cmp(&right.3))
             });
 
+            let mut evicted_cas = false;
             for (digest, bytes, _, _, _) in evictable {
                 if freed >= target_free_bytes {
                     break;
@@ -15123,7 +15250,11 @@ impl LayerStore {
                 let _ = fs::remove_file(self.cache_path(CacheTier::Warm, &digest));
                 self.invalidate_verified(&digest);
                 let _ = fs::remove_file(self.object_path(&digest));
+                evicted_cas = true;
                 freed = freed.saturating_add(bytes);
+            }
+            if evicted_cas {
+                self.bump_affinity_generation();
             }
         }
 
@@ -15226,7 +15357,9 @@ impl LayerStore {
         } else {
             self.object_path(digest)
         };
-        copy_or_link_atomic(&source, &hot)
+        copy_or_link_atomic(&source, &hot)?;
+        self.bump_affinity_generation();
+        Ok(())
     }
 
     fn promote_hot(&self, digest: &Digest) -> Result<(), StorageError> {
@@ -15361,6 +15494,7 @@ impl LayerStore {
                     .cmp(&right_score)
                     .then_with(|| left.modified.cmp(&right.modified))
             });
+            let mut tier_mutated = false;
             for entry in entries {
                 if total <= capacity {
                     break;
@@ -15368,14 +15502,14 @@ impl LayerStore {
                 if demote_to_warm {
                     let warm_dest = self.cache_path(CacheTier::Warm, &entry.digest);
                     match copy_or_link_atomic(&entry.path, &warm_dest) {
-                        Ok(()) => {}
+                        Ok(()) => tier_mutated = true,
                         Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
                         }
                         Err(error) => return Err(error),
                     }
                 }
                 match fs::remove_file(&entry.path) {
-                    Ok(()) => {}
+                    Ok(()) => tier_mutated = true,
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => return Err(StorageError::Io(error)),
                 }
@@ -15392,12 +15526,15 @@ impl LayerStore {
                 {
                     self.invalidate_verified(&entry.digest);
                     match fs::remove_file(self.object_path(&entry.digest)) {
-                        Ok(()) => {}
+                        Ok(()) => tier_mutated = true,
                         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                         Err(error) => return Err(StorageError::Io(error)),
                     }
                 }
                 total = total.saturating_sub(entry.bytes);
+            }
+            if tier_mutated {
+                self.bump_affinity_generation();
             }
         }
         if demote_to_warm {
@@ -15413,16 +15550,20 @@ impl LayerStore {
     }
 
     fn clean_cache(&self) -> Result<(), StorageError> {
+        let mut removed_any = false;
         for tier in [CacheTier::Hot, CacheTier::Warm] {
             for entry in cache_entries(&self.root.join("cache").join(tier.directory()))? {
                 if !self.object_path(&entry.digest).is_file() {
                     match fs::remove_file(entry.path) {
-                        Ok(()) => {}
+                        Ok(()) => removed_any = true,
                         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                         Err(error) => return Err(StorageError::Io(error)),
                     }
                 }
             }
+        }
+        if removed_any {
+            self.bump_affinity_generation();
         }
         let hot_capacity =
             self.nvme_budget
@@ -15749,11 +15890,19 @@ fn scan_local_cas_affinity(
 /// without acquiring any runtime shard locks.
 #[must_use]
 pub fn scan_cached_affinity_keys(storage_root: &Path, max_entries: usize) -> Vec<String> {
+    scan_cached_affinity_keys_with_expiry(storage_root, max_entries).0
+}
+
+fn scan_cached_affinity_keys_with_expiry(
+    storage_root: &Path,
+    max_entries: usize,
+) -> (Vec<String>, Option<u64>) {
     if max_entries == 0 || !storage_root.is_dir() {
-        return Vec::new();
+        return (Vec::new(), None);
     }
 
     let (mut cp_entries, mut manifest_base_digests) = scan_local_checkpoint_affinity(storage_root);
+    let mut earliest_exchange_pin_expiry_ms: Option<u64> = None;
     // Include active pinned exchange pack blobs as priority CAS affinity keys
     // so even small packs (< 1 MiB) are advertised via heartbeat `cached_artifacts`.
     if let Ok(entries) = fs::read_dir(storage_root.join("exchange_pins")) {
@@ -15769,6 +15918,11 @@ pub fn scan_cached_affinity_keys(storage_root: &Path, max_entries: usize) -> Vec
                 && let Ok(lease) = serde_json::from_slice::<ExchangePinLease>(&raw)
                 && lease.expires_unix_ms.is_none_or(|exp| exp > now_ms)
             {
+                if let Some(exp) = lease.expires_unix_ms {
+                    earliest_exchange_pin_expiry_ms = Some(
+                        earliest_exchange_pin_expiry_ms.map_or(exp, |current| current.min(exp)),
+                    );
+                }
                 for digest in lease.digests {
                     if object_exists_under(storage_root, &digest) {
                         manifest_base_digests.insert(digest.0);
@@ -15804,7 +15958,7 @@ pub fn scan_cached_affinity_keys(storage_root: &Path, max_entries: usize) -> Vec
     );
     out.sort();
     out.dedup();
-    out
+    (out, earliest_exchange_pin_expiry_ms)
 }
 
 fn emit_checkpoint_timing(sandbox_id: &str, checkpoint_id: &str, phase: &str, elapsed: Duration) {
@@ -15896,17 +16050,17 @@ impl ArtifactBackend for LayerStore {
     fn publish_manifest(&self, manifest: &CheckpointManifest) -> Result<(), StorageError> {
         validate_component(&manifest.sandbox_id)?;
         validate_component(&manifest.checkpoint_id)?;
-        let path = self.manifest_path(&manifest.sandbox_id, &manifest.checkpoint_id);
-        write_atomic(
-            &path,
-            &serde_json::to_vec_pretty(manifest).map_err(StorageError::Json)?,
-        )
+        let encoded = serde_json::to_vec_pretty(manifest).map_err(StorageError::Json)?;
+        self.write_local_manifest(&manifest.sandbox_id, &manifest.checkpoint_id, &encoded)
     }
 
     fn remove_blob(&self, digest: &Digest) -> Result<(), StorageError> {
         self.invalidate_verified(digest);
         match fs::remove_file(self.object_path(digest)) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.bump_affinity_generation();
+                Ok(())
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(StorageError::Io(error)),
         }
@@ -26425,5 +26579,69 @@ mod tests {
         assert_eq!(restored.manifest.metadata, metadata);
         let restored_bytes = fs::read(&restored.writable_rootfs).expect("read restored disk");
         assert_eq!(restored_bytes, disk);
+    }
+
+    #[test]
+    fn cached_affinity_keys_memoizes_steady_state_and_invalidates_on_mutations() {
+        let dir = TestDirectory::new("affinity-cache-gen");
+        let store = LayerStore::new(&dir.path);
+
+        let base_bytes = vec![0xAB_u8; 64 * 1024];
+        let base_ref = store.put_bytes(&base_bytes).expect("put base");
+        let gen_after_put = store.affinity_generation();
+        assert!(gen_after_put > 1, "put_bytes must bump affinity_generation");
+
+        // First call performs a filesystem scan.
+        let keys_1 = store.cached_affinity_keys(64);
+        assert_eq!(store.affinity_scan_count(), 1);
+
+        // Steady-state repeated calls reuse memoized result with zero extra disk scans.
+        for _ in 0..8 {
+            assert_eq!(store.cached_affinity_keys(64), keys_1);
+        }
+        assert_eq!(store.affinity_scan_count(), 1);
+
+        // Exchange pin mutation bumps generation and exposes small blob as priority CAS key.
+        let cas_key = format!("cas:{}", base_ref.digest.as_str());
+        store
+            .pin_exchange_pack("pin-1", std::slice::from_ref(&base_ref.digest), None)
+            .expect("pin exchange");
+        assert!(store.affinity_generation() > gen_after_put);
+        let keys_2 = store.cached_affinity_keys(64);
+        assert_eq!(store.affinity_scan_count(), 2);
+        assert!(
+            keys_2.contains(&cas_key),
+            "pinned CAS key must appear: {keys_2:?}"
+        );
+
+        // Another steady-state call hits the memoized cache again.
+        assert_eq!(store.cached_affinity_keys(64), keys_2);
+        assert_eq!(store.affinity_scan_count(), 2);
+
+        // Committing and removing a checkpoint manifest immediately invalidates the cache.
+        let writable = dir.path.join("writable.img");
+        let vm = dir.path.join("vm.state");
+        let mem = dir.path.join("mem.bin");
+        fs::write(&writable, vec![0xCD_u8; 4096]).expect("write writable");
+        fs::write(&vm, b"vmstate").expect("write vm");
+        fs::write(&mem, vec![0xEF_u8; 4096]).expect("write mem");
+        let _ = store
+            .commit_checkpoint("sb-aff", "cp-1", &base_ref.digest, &writable, &vm, &mem)
+            .expect("commit checkpoint");
+        let keys_3 = store.cached_affinity_keys(64);
+        assert_eq!(store.affinity_scan_count(), 3);
+        assert!(keys_3.contains(&"cp:sb-aff/cp-1".to_owned()));
+
+        store
+            .remove_checkpoint_local_only("sb-aff", "cp-1")
+            .expect("remove checkpoint");
+        let keys_4 = store.cached_affinity_keys(64);
+        assert_eq!(store.affinity_scan_count(), 4);
+        assert!(!keys_4.contains(&"cp:sb-aff/cp-1".to_owned()));
+
+        // Explicit safety reconcile invalidation forces one fresh scan.
+        store.invalidate_affinity_cache();
+        let _ = store.cached_affinity_keys(64);
+        assert_eq!(store.affinity_scan_count(), 5);
     }
 }

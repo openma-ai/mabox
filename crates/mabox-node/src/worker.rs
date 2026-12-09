@@ -51,10 +51,10 @@ use mabox_vfs::{OutboundEndpointPolicy, SandboxVfsManager};
 use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc, oneshot, watch};
 
 use super::{
-    CheckpointRef, DormantFsHandler, DormantLocalState, DormantWakePlan, HostMemoryInfo,
-    HostZramStatus, LoopbackNode, ManagedRuntime, NodeMetrics, OvercommitConfig,
-    PreparedLoopbackExec, ReattachReport, RuntimeControl, SandboxTelemetrySnapshot,
-    UpgradeDrainReport, WakeStrategy, detect_local_host_memory_info,
+    CheckpointRef, ConcurrentExecHandle, DormantFsHandler, DormantLocalState, DormantWakePlan,
+    EgressHostsReader, HostMemoryInfo, HostZramStatus, LoopbackNode, ManagedRuntime, NodeMetrics,
+    OvercommitConfig, PreparedLoopbackExec, ReattachReport, RuntimeControl,
+    SandboxTelemetrySnapshot, UpgradeDrainReport, WakeStrategy, detect_local_host_memory_info,
 };
 
 /// Default consistent-hash shard count for OS-backed runtimes (`Firecracker`,
@@ -84,6 +84,7 @@ pub const DEFAULT_DRAIN_CONCURRENCY: usize = 8;
 pub const MAX_DRAIN_CONCURRENCY: usize = 64;
 
 const PRESSURE_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+const AFFINITY_SAFETY_RECONCILE_INTERVAL: Duration = Duration::from_secs(60);
 const DRAIN_IN_FLIGHT_WAIT: Duration = Duration::from_secs(5);
 const DIRECT_EXEC_CHUNK_COALESCE_DELAY: Duration = Duration::from_millis(40);
 const DIRECT_EXEC_CHUNK_COALESCE_MAX_BYTES: usize = 256 * 1024;
@@ -816,10 +817,18 @@ impl CompletedOpCache {
     }
 }
 
+#[derive(Clone, Debug)]
+struct FastSandboxHandleEntry {
+    handle: ConcurrentExecHandle,
+    isolation_class: String,
+    egress_hosts: EgressHostsReader,
+}
+
 struct WorkerShared<T> {
     node_id: String,
     transport: T,
     shards: Arc<Vec<NodeShard>>,
+    fast_handles: Arc<papaya::HashMap<String, FastSandboxHandleEntry>>,
     lifecycle_sem: Arc<Semaphore>,
     exec_sem: Arc<Semaphore>,
     prewarm_sem: Arc<Semaphore>,
@@ -851,12 +860,73 @@ struct WorkerShared<T> {
     sandbox_attestation_meta: Arc<StdMutex<HashMap<String, SandboxAttestationMeta>>>,
 }
 
+impl<T> WorkerShared<T> {
+    fn lookup_fast_handle(&self, sandbox: &str) -> Option<FastSandboxHandleEntry> {
+        self.fast_handles.pin().get(sandbox).cloned()
+    }
+
+    fn cache_fast_handle(&self, sandbox: &str, entry: FastSandboxHandleEntry) {
+        if entry.handle.is_cacheable() {
+            self.fast_handles.pin().insert(sandbox.to_owned(), entry);
+        }
+    }
+
+    fn evict_fast_handle(&self, sandbox: &str) {
+        self.fast_handles.pin().remove(sandbox);
+    }
+
+    async fn resolve_concurrent_handle(
+        &self,
+        sandbox_name: &str,
+    ) -> Result<Option<(ConcurrentExecHandle, bool)>, String> {
+        if let Some(entry) = self.lookup_fast_handle(sandbox_name) {
+            return Ok(Some((entry.handle, true)));
+        }
+        let sandbox_id = SandboxId::new(sandbox_name.to_owned()).map_err(|e| e.to_string())?;
+        let shard = Arc::clone(&self.shards[worker_shard_index(sandbox_name, self.shards.len())]);
+        let mut guard = shard.lock().await;
+        let _ = guard
+            .agent_mut()
+            .runtime_mut()
+            .ensure_slot_resident(&sandbox_id)
+            .map_err(|e| e.to_string())?;
+        let handle = guard
+            .agent()
+            .runtime()
+            .concurrent_exec_handle(&sandbox_id)
+            .map_err(|e| e.to_string())?;
+        if let Some(ref handle) = handle
+            && guard.agent().sandbox_state(&sandbox_id) == Some(SandboxState::Running)
+            && handle.is_cacheable()
+        {
+            let isolation_class = guard
+                .agent()
+                .runtime()
+                .backend_kind()
+                .isolation_class()
+                .as_str()
+                .to_owned();
+            let egress_hosts = guard.agent().runtime().egress_hosts_reader(&sandbox_id);
+            self.cache_fast_handle(
+                sandbox_name,
+                FastSandboxHandleEntry {
+                    handle: handle.clone(),
+                    isolation_class,
+                    egress_hosts,
+                },
+            );
+        }
+        Ok(handle.map(|h| (h, false)))
+    }
+}
+
 impl<T: Clone> Clone for WorkerShared<T> {
     fn clone(&self) -> Self {
         Self {
             node_id: self.node_id.clone(),
             transport: self.transport.clone(),
             shards: Arc::clone(&self.shards),
+            fast_handles: Arc::clone(&self.fast_handles),
             lifecycle_sem: Arc::clone(&self.lifecycle_sem),
             exec_sem: Arc::clone(&self.exec_sem),
             prewarm_sem: Arc::clone(&self.prewarm_sem),
@@ -986,22 +1056,29 @@ pub fn worker_shard_index(sandbox_id: &str, shard_count: usize) -> usize {
 
 #[derive(Clone, Debug, Default)]
 struct CachedArtifactScanner {
+    layer_store: Option<mabox_storage::LayerStore>,
     storage_root: Option<PathBuf>,
     vz_checkpoints_root: Option<PathBuf>,
 }
 
 impl CachedArtifactScanner {
     fn is_enabled(&self) -> bool {
-        self.storage_root.is_some() || self.vz_checkpoints_root.is_some()
+        self.layer_store.is_some()
+            || self.storage_root.is_some()
+            || self.vz_checkpoints_root.is_some()
     }
 
     fn scan(&self) -> Vec<String> {
-        let mut keys = self.storage_root.as_deref().map_or_else(Vec::new, |root| {
-            mabox_storage::scan_cached_affinity_keys(
-                root,
-                mabox_storage::DEFAULT_CACHED_ARTIFACT_LIMIT,
-            )
-        });
+        let mut keys = if let Some(store) = self.layer_store.as_ref() {
+            store.cached_affinity_keys(mabox_storage::DEFAULT_CACHED_ARTIFACT_LIMIT)
+        } else {
+            self.storage_root.as_deref().map_or_else(Vec::new, |root| {
+                mabox_storage::scan_cached_affinity_keys(
+                    root,
+                    mabox_storage::DEFAULT_CACHED_ARTIFACT_LIMIT,
+                )
+            })
+        };
         if let Some(vz_root) = self.vz_checkpoints_root.as_deref()
             && let Ok(owners) = fs::read_dir(vz_root)
         {
@@ -1048,13 +1125,15 @@ pub async fn run_sharded_worker<T: ControlTransport>(
     let (artifact_scanner, upload_manager, shared_layer_store) =
         if let Some(first_shard) = shards.first() {
             let guard = first_shard.lock().await;
+            let layer_store = guard.agent().runtime().shared_layer_store();
             (
                 CachedArtifactScanner {
+                    layer_store: layer_store.clone(),
                     storage_root: guard.agent().runtime().storage_root(),
                     vz_checkpoints_root: guard.agent().runtime().vz_checkpoints_root(),
                 },
                 guard.agent().runtime().shared_upload_manager(),
-                guard.agent().runtime().shared_layer_store(),
+                layer_store,
             )
         } else {
             (CachedArtifactScanner::default(), None, None)
@@ -1135,6 +1214,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         node_id: config.node_id.clone(),
         transport: transport.clone(),
         shards: Arc::clone(&shards),
+        fast_handles: Arc::new(papaya::HashMap::new()),
         lifecycle_sem: Arc::new(Semaphore::new(config.lifecycle_concurrency.max(1))),
         exec_sem: Arc::new(Semaphore::new(config.exec_concurrency.max(1))),
         prewarm_sem: Arc::new(Semaphore::new(2)),
@@ -1314,6 +1394,8 @@ pub async fn run_sharded_worker<T: ControlTransport>(
     let (mut advertised_physical_cpu, mut advertised_physical_memory_mib) =
         compute_worker_physical_capacity(&config, initial_mem.as_ref());
     let mut cached_artifacts: Vec<String> = Vec::new();
+    let mut last_observed_affinity_gen: u64 = 0;
+    let mut last_safety_cache_reconcile = Instant::now();
 
     loop {
         if *shutdown_rx.borrow() {
@@ -1322,7 +1404,6 @@ pub async fn run_sharded_worker<T: ControlTransport>(
 
         if last_pressure_check.elapsed() >= PRESSURE_CHECK_INTERVAL {
             last_pressure_check = Instant::now();
-            shared.cache_scan_dirty.store(true, Ordering::Release);
             let host_mem = detect_local_host_memory_info();
             host_memory_used_pct = host_mem.as_ref().map_or(0, HostMemoryInfo::used_pct);
             latest_host_zram = host_mem.as_ref().and_then(|m| m.zram.clone());
@@ -1437,9 +1518,27 @@ pub async fn run_sharded_worker<T: ControlTransport>(
             });
         }
 
+        let store_gen_changed = shared
+            .layer_store
+            .as_ref()
+            .is_some_and(|store| store.affinity_generation() != last_observed_affinity_gen);
+        let safety_reconcile_due =
+            last_safety_cache_reconcile.elapsed() >= AFFINITY_SAFETY_RECONCILE_INTERVAL;
         if is_cache_only {
             cached_artifacts.clear();
-        } else if shared.cache_scan_dirty.swap(false, Ordering::AcqRel) {
+        } else if shared.cache_scan_dirty.swap(false, Ordering::AcqRel)
+            || store_gen_changed
+            || safety_reconcile_due
+        {
+            if safety_reconcile_due {
+                last_safety_cache_reconcile = Instant::now();
+                if let Some(store) = shared.layer_store.as_ref() {
+                    store.invalidate_affinity_cache();
+                }
+            }
+            if let Some(store) = shared.layer_store.as_ref() {
+                last_observed_affinity_gen = store.affinity_generation();
+            }
             let mut merged = if artifact_scanner.is_enabled() {
                 let scanner = artifact_scanner.clone();
                 tokio::task::spawn_blocking(move || scanner.scan())
@@ -1804,6 +1903,8 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         detached_for_reattach.extend(upgrade_report.detached_for_reattach);
         detached_for_reattach.extend(upgrade_report.marked_fail_closed);
     }
+
+    shared.fast_handles.pin().clear();
 
     let drain_report = drain_all_shards_with_reporting(
         &shared.shards,
@@ -2390,36 +2491,32 @@ async fn execute_artifact_prewarm_dispatch<T: ControlTransport>(
     }
 }
 
+fn is_stale_fast_handle_error(error: &crate::ManagedRuntimeError) -> bool {
+    matches!(
+        error,
+        crate::ManagedRuntimeError::InMemory(
+            crate::InMemoryRuntimeError::NotFound(_)
+                | crate::InMemoryRuntimeError::InvalidTransition { .. }
+        ) | crate::ManagedRuntimeError::Firecracker(crate::FirecrackerRuntimeError::NotFound(_))
+            | crate::ManagedRuntimeError::AppleVz(crate::AppleVzRuntimeError::NotFound(_))
+            | crate::ManagedRuntimeError::GVisor(crate::GVisorRuntimeError::NotFound(_))
+            | crate::ManagedRuntimeError::Crun(crate::CrunRuntimeError::SandboxNotFound(_))
+    )
+}
+
 async fn execute_exec_signal_dispatch<T: ControlTransport>(
     ctx: WorkerShared<T>,
     dispatch: NodeExecSignalDispatch,
 ) {
-    let shard = Arc::clone(&ctx.shards[worker_shard_index(&dispatch.sandbox, ctx.shards.len())]);
     let sandbox_name = dispatch.sandbox.clone();
     let op_id = dispatch.operation_id.clone();
     let req_id = (dispatch.request_id != 0).then_some(dispatch.request_id);
     let signal = dispatch.signal;
 
-    let handle_res = {
-        let mut guard = shard.lock().await;
-        SandboxId::new(sandbox_name)
-            .map_err(|e| e.to_string())
-            .and_then(|id| {
-                let _ = guard
-                    .agent_mut()
-                    .runtime_mut()
-                    .ensure_slot_resident(&id)
-                    .map_err(|e| e.to_string())?;
-                guard
-                    .agent()
-                    .runtime()
-                    .concurrent_exec_handle(&id)
-                    .map_err(|e| e.to_string())
-            })
-    };
+    let handle_res = ctx.resolve_concurrent_handle(&sandbox_name).await;
 
     let event = match handle_res {
-        Ok(Some(handle)) => {
+        Ok(Some((handle, from_cache))) => {
             let op_id_for_task = op_id.clone();
             match tokio::task::spawn_blocking(move || {
                 handle.signal_exec(req_id, Some(&op_id_for_task), signal)
@@ -2433,13 +2530,18 @@ async fn execute_exec_signal_dispatch<T: ControlTransport>(
                     pid: outcome.pid,
                     error: None,
                 },
-                Ok(Err(error)) => ExecSignalEvent {
-                    signal_id: dispatch.signal_id,
-                    operation_id: op_id,
-                    delivered: false,
-                    pid: None,
-                    error: Some(error.to_string()),
-                },
+                Ok(Err(error)) => {
+                    if from_cache && is_stale_fast_handle_error(&error) {
+                        ctx.evict_fast_handle(&sandbox_name);
+                    }
+                    ExecSignalEvent {
+                        signal_id: dispatch.signal_id,
+                        operation_id: op_id,
+                        delivered: false,
+                        pid: None,
+                        error: Some(error.to_string()),
+                    }
+                }
                 Err(error) => ExecSignalEvent {
                     signal_id: dispatch.signal_id,
                     operation_id: op_id,
@@ -2615,152 +2717,230 @@ async fn execute_direct_exec_rpc<T: ControlTransport>(
                 Vec::new(),
             ),
             Ok(sandbox_id) => {
-                let mut owned_guard = shard.clone().lock_owned().await;
-                let iso_class = owned_guard
-                    .agent()
-                    .runtime()
-                    .backend_kind()
-                    .isolation_class()
-                    .as_str()
-                    .to_owned();
-                let pre_hosts = owned_guard
-                    .agent()
-                    .runtime()
-                    .observed_egress_hosts(&sandbox_id);
-                if owned_guard.agent().sandbox_state(&sandbox_id) == Some(SandboxState::Running) {
-                    match owned_guard
-                        .agent_mut()
-                        .runtime_mut()
-                        .ensure_slot_resident(&sandbox_id)
-                        .and_then(|_| {
-                            owned_guard
-                                .agent()
-                                .runtime()
-                                .concurrent_exec_handle(&sandbox_id)
-                        }) {
-                        Ok(Some(handle)) => {
-                            drop(owned_guard);
-                            let (chunk_tx, chunk_rx) = mpsc::channel::<(OutputStream, Vec<u8>)>(64);
-                            let (done_tx, done_rx) = oneshot::channel::<()>();
-                            let fwd_transport = ctx.transport.clone();
-                            let fwd_op_id = operation_id.clone();
-                            let chunk_forwarder = tokio::spawn(forward_direct_exec_chunks(
-                                fwd_transport,
-                                fwd_op_id,
-                                chunk_rx,
-                                done_rx,
-                                DIRECT_EXEC_CHUNK_COALESCE_DELAY,
-                            ));
-                            let exec_op_id = operation_id.clone();
-                            let exec_res = tokio::task::spawn_blocking(move || {
-                                let mut on_chunk = |stream: OutputStream, bytes: &[u8]| {
-                                    let _ = chunk_tx.blocking_send((stream, bytes.to_vec()));
-                                };
-                                let out = handle.exec_streaming(
-                                    &guest_request,
-                                    Some(&exec_op_id),
-                                    &mut on_chunk,
-                                );
-                                let _ = done_tx.send(());
-                                out
-                            })
-                            .await;
-                            let _ = chunk_forwarder.await;
-                            let mut hosts = pre_hosts;
-                            {
-                                let guard = shard.lock().await;
-                                hosts.extend(
-                                    guard.agent().runtime().observed_egress_hosts(&sandbox_id),
-                                );
+                enum DirectExecTarget {
+                    Concurrent {
+                        handle: ConcurrentExecHandle,
+                        iso_class: String,
+                        egress_hosts: EgressHostsReader,
+                        pre_hosts: Vec<String>,
+                        from_cache: bool,
+                    },
+                    SerialFallback {
+                        owned_guard: tokio::sync::OwnedMutexGuard<LoopbackNode<ManagedRuntime>>,
+                        iso_class: String,
+                        pre_hosts: Vec<String>,
+                    },
+                    Failed {
+                        payload: DataRpcResultPayload,
+                        iso_class: String,
+                        pre_hosts: Vec<String>,
+                    },
+                }
+
+                let target = if let Some(entry) = ctx.lookup_fast_handle(&sandbox_name) {
+                    let pre_hosts = entry.egress_hosts.observed_egress_hosts();
+                    DirectExecTarget::Concurrent {
+                        handle: entry.handle,
+                        iso_class: entry.isolation_class,
+                        egress_hosts: entry.egress_hosts,
+                        pre_hosts,
+                        from_cache: true,
+                    }
+                } else {
+                    let mut owned_guard = shard.clone().lock_owned().await;
+                    let iso_class = owned_guard
+                        .agent()
+                        .runtime()
+                        .backend_kind()
+                        .isolation_class()
+                        .as_str()
+                        .to_owned();
+                    let egress_hosts = owned_guard
+                        .agent()
+                        .runtime()
+                        .egress_hosts_reader(&sandbox_id);
+                    let pre_hosts = owned_guard
+                        .agent()
+                        .runtime()
+                        .observed_egress_hosts(&sandbox_id);
+                    if owned_guard.agent().sandbox_state(&sandbox_id) == Some(SandboxState::Running)
+                    {
+                        match owned_guard
+                            .agent_mut()
+                            .runtime_mut()
+                            .ensure_slot_resident(&sandbox_id)
+                            .and_then(|_| {
+                                owned_guard
+                                    .agent()
+                                    .runtime()
+                                    .concurrent_exec_handle(&sandbox_id)
+                            }) {
+                            Ok(Some(handle)) => {
+                                if handle.is_cacheable() {
+                                    ctx.cache_fast_handle(
+                                        &sandbox_name,
+                                        FastSandboxHandleEntry {
+                                            handle: handle.clone(),
+                                            isolation_class: iso_class.clone(),
+                                            egress_hosts: egress_hosts.clone(),
+                                        },
+                                    );
+                                }
+                                drop(owned_guard);
+                                DirectExecTarget::Concurrent {
+                                    handle,
+                                    iso_class,
+                                    egress_hosts,
+                                    pre_hosts,
+                                    from_cache: false,
+                                }
                             }
-                            let payload = match exec_res {
-                                Ok(Ok(output)) => DataRpcResultPayload::Exec {
-                                    stdout: output.stdout,
-                                    stderr: output.stderr,
-                                    exit_code: Some(output.exit_code),
-                                    error: None,
-                                    attestation: None,
+                            Ok(None) => DirectExecTarget::SerialFallback {
+                                owned_guard,
+                                iso_class,
+                                pre_hosts,
+                            },
+                            Err(error) => DirectExecTarget::Failed {
+                                payload: DataRpcResultPayload::Error {
+                                    status: 404,
+                                    message: error.to_string(),
                                 },
-                                Ok(Err(error)) => DataRpcResultPayload::Exec {
+                                iso_class,
+                                pre_hosts,
+                            },
+                        }
+                    } else {
+                        DirectExecTarget::Failed {
+                            payload: DataRpcResultPayload::Error {
+                                status: 404,
+                                message: format!(
+                                    "sandbox {sandbox_name} is not running on this worker"
+                                ),
+                            },
+                            iso_class,
+                            pre_hosts,
+                        }
+                    }
+                };
+
+                match target {
+                    DirectExecTarget::Concurrent {
+                        handle,
+                        iso_class,
+                        egress_hosts,
+                        pre_hosts,
+                        from_cache,
+                    } => {
+                        let (chunk_tx, chunk_rx) = mpsc::channel::<(OutputStream, Vec<u8>)>(64);
+                        let (done_tx, done_rx) = oneshot::channel::<()>();
+                        let fwd_transport = ctx.transport.clone();
+                        let fwd_op_id = operation_id.clone();
+                        let chunk_forwarder = tokio::spawn(forward_direct_exec_chunks(
+                            fwd_transport,
+                            fwd_op_id,
+                            chunk_rx,
+                            done_rx,
+                            DIRECT_EXEC_CHUNK_COALESCE_DELAY,
+                        ));
+                        let exec_op_id = operation_id.clone();
+                        let exec_res = tokio::task::spawn_blocking(move || {
+                            let mut on_chunk = |stream: OutputStream, bytes: &[u8]| {
+                                let _ = chunk_tx.blocking_send((stream, bytes.to_vec()));
+                            };
+                            let out = handle.exec_streaming(
+                                &guest_request,
+                                Some(&exec_op_id),
+                                &mut on_chunk,
+                            );
+                            let _ = done_tx.send(());
+                            out
+                        })
+                        .await;
+                        let _ = chunk_forwarder.await;
+                        let mut hosts = pre_hosts;
+                        hosts.extend(egress_hosts.observed_egress_hosts());
+                        let payload = match exec_res {
+                            Ok(Ok(output)) => DataRpcResultPayload::Exec {
+                                stdout: output.stdout,
+                                stderr: output.stderr,
+                                exit_code: Some(output.exit_code),
+                                error: None,
+                                attestation: None,
+                            },
+                            Ok(Err(error)) => {
+                                if from_cache && is_stale_fast_handle_error(&error) {
+                                    ctx.evict_fast_handle(&sandbox_name);
+                                }
+                                DataRpcResultPayload::Exec {
                                     stdout: Vec::new(),
                                     stderr: Vec::new(),
                                     exit_code: None,
                                     error: Some(error.to_string()),
                                     attestation: None,
-                                },
-                                Err(error) => DataRpcResultPayload::Exec {
-                                    stdout: Vec::new(),
-                                    stderr: Vec::new(),
-                                    exit_code: None,
-                                    error: Some(format!("direct exec task panicked: {error}")),
-                                    attestation: None,
-                                },
-                            };
-                            (payload, iso_class, hosts)
-                        }
-                        Ok(None) => {
-                            let sb_id_for_hosts = sandbox_id.clone();
-                            let (exec_res, post_hosts) = tokio::task::spawn_blocking(move || {
-                                let res = owned_guard
-                                    .agent_mut()
-                                    .runtime_mut()
-                                    .exec(&sandbox_id, &guest_request);
-                                let hosts = owned_guard
-                                    .agent()
-                                    .runtime()
-                                    .observed_egress_hosts(&sb_id_for_hosts);
-                                (res, hosts)
-                            })
-                            .await
-                            .map_or_else(
-                                |error| {
-                                    (
-                                        Err(format!("direct exec task panicked: {error}")),
-                                        Vec::new(),
-                                    )
-                                },
-                                |(res, hosts)| (res.map_err(|e| e.to_string()), hosts),
-                            );
-                            let mut hosts = pre_hosts;
-                            hosts.extend(post_hosts);
-                            let payload = match exec_res {
-                                Ok(output) => DataRpcResultPayload::Exec {
-                                    stdout: output.stdout,
-                                    stderr: output.stderr,
-                                    exit_code: Some(output.exit_code),
-                                    error: None,
-                                    attestation: None,
-                                },
-                                Err(error) => DataRpcResultPayload::Exec {
-                                    stdout: Vec::new(),
-                                    stderr: Vec::new(),
-                                    exit_code: None,
-                                    error: Some(error),
-                                    attestation: None,
-                                },
-                            };
-                            (payload, iso_class, hosts)
-                        }
-                        Err(error) => (
-                            DataRpcResultPayload::Error {
-                                status: 404,
-                                message: error.to_string(),
+                                }
+                            }
+                            Err(error) => DataRpcResultPayload::Exec {
+                                stdout: Vec::new(),
+                                stderr: Vec::new(),
+                                exit_code: None,
+                                error: Some(format!("direct exec task panicked: {error}")),
+                                attestation: None,
                             },
-                            iso_class,
-                            pre_hosts,
-                        ),
+                        };
+                        (payload, iso_class, hosts)
                     }
-                } else {
-                    (
-                        DataRpcResultPayload::Error {
-                            status: 404,
-                            message: format!(
-                                "sandbox {sandbox_name} is not running on this worker"
-                            ),
-                        },
+                    DirectExecTarget::SerialFallback {
+                        mut owned_guard,
                         iso_class,
                         pre_hosts,
-                    )
+                    } => {
+                        let sb_id_for_hosts = sandbox_id.clone();
+                        let (exec_res, post_hosts) = tokio::task::spawn_blocking(move || {
+                            let res = owned_guard
+                                .agent_mut()
+                                .runtime_mut()
+                                .exec(&sandbox_id, &guest_request);
+                            let hosts = owned_guard
+                                .agent()
+                                .runtime()
+                                .observed_egress_hosts(&sb_id_for_hosts);
+                            (res, hosts)
+                        })
+                        .await
+                        .map_or_else(
+                            |error| {
+                                (
+                                    Err(format!("direct exec task panicked: {error}")),
+                                    Vec::new(),
+                                )
+                            },
+                            |(res, hosts)| (res.map_err(|e| e.to_string()), hosts),
+                        );
+                        let mut hosts = pre_hosts;
+                        hosts.extend(post_hosts);
+                        let payload = match exec_res {
+                            Ok(output) => DataRpcResultPayload::Exec {
+                                stdout: output.stdout,
+                                stderr: output.stderr,
+                                exit_code: Some(output.exit_code),
+                                error: None,
+                                attestation: None,
+                            },
+                            Err(error) => DataRpcResultPayload::Exec {
+                                stdout: Vec::new(),
+                                stderr: Vec::new(),
+                                exit_code: None,
+                                error: Some(error),
+                                attestation: None,
+                            },
+                        };
+                        (payload, iso_class, hosts)
+                    }
+                    DirectExecTarget::Failed {
+                        payload,
+                        iso_class,
+                        pre_hosts,
+                    } => (payload, iso_class, pre_hosts),
                 }
             }
         };
@@ -2906,14 +3086,23 @@ async fn execute_data_rpc_dispatch<T: ControlTransport>(
             return;
         }
         SandboxDataRpcKind::MountDiff { mount_name } => {
-            let result = match ctx.vfs_manager.as_ref() {
-                Some(mgr) => match mgr.diff_mount(&dispatch.sandbox, &mount_name) {
-                    Ok(report) => DataRpcResultPayload::MountDiff(report),
-                    Err(err) => DataRpcResultPayload::Error {
-                        status: err.http_status(),
-                        message: err.to_string(),
-                    },
-                },
+            let result = match ctx.vfs_manager.clone() {
+                Some(mgr) => {
+                    let sb = dispatch.sandbox.clone();
+                    match tokio::task::spawn_blocking(move || mgr.diff_mount(&sb, &mount_name))
+                        .await
+                    {
+                        Ok(Ok(report)) => DataRpcResultPayload::MountDiff(report),
+                        Ok(Err(err)) => DataRpcResultPayload::Error {
+                            status: err.http_status(),
+                            message: err.to_string(),
+                        },
+                        Err(err) => DataRpcResultPayload::Error {
+                            status: 500,
+                            message: format!("mount diff task panicked: {err}"),
+                        },
+                    }
+                }
                 None => DataRpcResultPayload::Error {
                     status: 501,
                     message: "host VFS manager is not initialized on this node".to_owned(),
@@ -2923,14 +3112,23 @@ async fn execute_data_rpc_dispatch<T: ControlTransport>(
             return;
         }
         SandboxDataRpcKind::MountRollback { mount_name } => {
-            let result = match ctx.vfs_manager.as_ref() {
-                Some(mgr) => match mgr.rollback_mount(&dispatch.sandbox, &mount_name) {
-                    Ok(report) => DataRpcResultPayload::MountRollback(report),
-                    Err(err) => DataRpcResultPayload::Error {
-                        status: err.http_status(),
-                        message: err.to_string(),
-                    },
-                },
+            let result = match ctx.vfs_manager.clone() {
+                Some(mgr) => {
+                    let sb = dispatch.sandbox.clone();
+                    match tokio::task::spawn_blocking(move || mgr.rollback_mount(&sb, &mount_name))
+                        .await
+                    {
+                        Ok(Ok(report)) => DataRpcResultPayload::MountRollback(report),
+                        Ok(Err(err)) => DataRpcResultPayload::Error {
+                            status: err.http_status(),
+                            message: err.to_string(),
+                        },
+                        Err(err) => DataRpcResultPayload::Error {
+                            status: 500,
+                            message: format!("mount rollback task panicked: {err}"),
+                        },
+                    }
+                }
                 None => DataRpcResultPayload::Error {
                     status: 501,
                     message: "host VFS manager is not initialized on this node".to_owned(),
@@ -2940,13 +3138,22 @@ async fn execute_data_rpc_dispatch<T: ControlTransport>(
             return;
         }
         SandboxDataRpcKind::MountInvalidate { mount_name, prefix } => {
-            let result = match ctx.vfs_manager.as_ref() {
+            let result = match ctx.vfs_manager.clone() {
                 Some(mgr) => {
-                    match mgr.invalidate_mount(&dispatch.sandbox, &mount_name, prefix.as_deref()) {
-                        Ok(report) => DataRpcResultPayload::MountInvalidate(report),
-                        Err(err) => DataRpcResultPayload::Error {
+                    let sb = dispatch.sandbox.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        mgr.invalidate_mount(&sb, &mount_name, prefix.as_deref())
+                    })
+                    .await
+                    {
+                        Ok(Ok(report)) => DataRpcResultPayload::MountInvalidate(report),
+                        Ok(Err(err)) => DataRpcResultPayload::Error {
                             status: err.http_status(),
                             message: err.to_string(),
+                        },
+                        Err(err) => DataRpcResultPayload::Error {
+                            status: 500,
+                            message: format!("mount invalidate task panicked: {err}"),
                         },
                     }
                 }
@@ -3102,10 +3309,15 @@ async fn execute_data_rpc_dispatch<T: ControlTransport>(
                     message,
                 }
             } else {
-                let shard = Arc::clone(
-                    &ctx.shards[worker_shard_index(&dispatch.sandbox, ctx.shards.len())],
-                );
-                let prep = {
+                let prep = if let (Some(entry), Some(storage)) = (
+                    ctx.lookup_fast_handle(&dispatch.sandbox),
+                    ctx.layer_store.clone(),
+                ) {
+                    Ok((entry.handle, storage))
+                } else {
+                    let shard = Arc::clone(
+                        &ctx.shards[worker_shard_index(&dispatch.sandbox, ctx.shards.len())],
+                    );
                     let mut guard = shard.lock().await;
                     let storage = ctx
                         .layer_store
@@ -3131,6 +3343,27 @@ async fn execute_data_rpc_dispatch<T: ControlTransport>(
                                             .to_owned(),
                                     )
                                 })?;
+                            if guard.agent().sandbox_state(&id) == Some(SandboxState::Running)
+                                && handle.is_cacheable()
+                            {
+                                let isolation_class = guard
+                                    .agent()
+                                    .runtime()
+                                    .backend_kind()
+                                    .isolation_class()
+                                    .as_str()
+                                    .to_owned();
+                                let egress_hosts =
+                                    guard.agent().runtime().egress_hosts_reader(&id);
+                                ctx.cache_fast_handle(
+                                    &dispatch.sandbox,
+                                    FastSandboxHandleEntry {
+                                        handle: handle.clone(),
+                                        isolation_class,
+                                        egress_hosts,
+                                    },
+                                );
+                            }
                             let storage = storage.ok_or_else(|| {
                                 (
                                     501_u16,
@@ -3176,27 +3409,10 @@ async fn execute_data_rpc_dispatch<T: ControlTransport>(
         }
         _ => {}
     }
-    let shard = Arc::clone(&ctx.shards[worker_shard_index(&dispatch.sandbox, ctx.shards.len())]);
-    let handle_res = {
-        let mut guard = shard.lock().await;
-        SandboxId::new(dispatch.sandbox.clone())
-            .map_err(|e| e.to_string())
-            .and_then(|id| {
-                let _ = guard
-                    .agent_mut()
-                    .runtime_mut()
-                    .ensure_slot_resident(&id)
-                    .map_err(|e| e.to_string())?;
-                guard
-                    .agent()
-                    .runtime()
-                    .concurrent_exec_handle(&id)
-                    .map_err(|e| e.to_string())
-            })
-    };
+    let handle_res = ctx.resolve_concurrent_handle(&dispatch.sandbox).await;
 
-    let handle = match handle_res {
-        Ok(Some(handle)) => handle,
+    let (handle, from_cache) = match handle_res {
+        Ok(Some(resolved)) => resolved,
         Ok(None) => {
             let _ = ctx
                 .transport
@@ -3227,6 +3443,16 @@ async fn execute_data_rpc_dispatch<T: ControlTransport>(
         }
     };
 
+    let map_data_err = |error: crate::ManagedRuntimeError| {
+        if from_cache && is_stale_fast_handle_error(&error) {
+            ctx.evict_fast_handle(&dispatch.sandbox);
+        }
+        DataRpcResultPayload::Error {
+            status: 400,
+            message: error.to_string(),
+        }
+    };
+
     let result = match dispatch.kind {
         SandboxDataRpcKind::FsRead { path, max_bytes } => {
             match tokio::task::spawn_blocking(move || handle.read_file(&path, max_bytes)).await {
@@ -3234,10 +3460,7 @@ async fn execute_data_rpc_dispatch<T: ControlTransport>(
                     data: file.data,
                     truncated: file.truncated,
                 },
-                Ok(Err(error)) => DataRpcResultPayload::Error {
-                    status: 400,
-                    message: error.to_string(),
-                },
+                Ok(Err(error)) => map_data_err(error),
                 Err(error) => DataRpcResultPayload::Error {
                     status: 500,
                     message: format!("fs read task panicked: {error}"),
@@ -3260,10 +3483,7 @@ async fn execute_data_rpc_dispatch<T: ControlTransport>(
                 .await
                 {
                     Ok(Ok(bytes)) => DataRpcResultPayload::FsWritten { bytes },
-                    Ok(Err(error)) => DataRpcResultPayload::Error {
-                        status: 400,
-                        message: error.to_string(),
-                    },
+                    Ok(Err(error)) => map_data_err(error),
                     Err(error) => DataRpcResultPayload::Error {
                         status: 500,
                         message: format!("fs write task panicked: {error}"),
@@ -3284,10 +3504,7 @@ async fn execute_data_rpc_dispatch<T: ControlTransport>(
                     size_bytes: stat.size_bytes,
                     mode: stat.mode,
                 },
-                Ok(Err(error)) => DataRpcResultPayload::Error {
-                    status: 400,
-                    message: error.to_string(),
-                },
+                Ok(Err(error)) => map_data_err(error),
                 Err(error) => DataRpcResultPayload::Error {
                     status: 500,
                     message: format!("fs stat task panicked: {error}"),
@@ -3297,10 +3514,7 @@ async fn execute_data_rpc_dispatch<T: ControlTransport>(
         SandboxDataRpcKind::FsList { path } => {
             match tokio::task::spawn_blocking(move || handle.list_dir(&path)).await {
                 Ok(Ok(entries)) => DataRpcResultPayload::FsList { entries },
-                Ok(Err(error)) => DataRpcResultPayload::Error {
-                    status: 400,
-                    message: error.to_string(),
-                },
+                Ok(Err(error)) => map_data_err(error),
                 Err(error) => DataRpcResultPayload::Error {
                     status: 500,
                     message: format!("fs list task panicked: {error}"),
@@ -3337,10 +3551,7 @@ async fn execute_data_rpc_dispatch<T: ControlTransport>(
                     total_bytes: stats.total_bytes,
                     entries: stats.entries,
                 },
-                Ok(Err(error)) => DataRpcResultPayload::Error {
-                    status: 400,
-                    message: error.to_string(),
-                },
+                Ok(Err(error)) => map_data_err(error),
                 Err(error) => DataRpcResultPayload::Error {
                     status: 500,
                     message: format!("archive download task panicked: {error}"),
@@ -3367,10 +3578,7 @@ async fn execute_data_rpc_dispatch<T: ControlTransport>(
                         total_bytes: stats.total_bytes,
                         entries: stats.entries,
                     },
-                    Ok(Err(error)) => DataRpcResultPayload::Error {
-                        status: 400,
-                        message: error.to_string(),
-                    },
+                    Ok(Err(error)) => map_data_err(error),
                     Err(error) => DataRpcResultPayload::Error {
                         status: 500,
                         message: format!("archive upload task panicked: {error}"),
@@ -3794,6 +4002,9 @@ async fn execute_command_dispatch<T: ControlTransport>(
 
     let shard = Arc::clone(&ctx.shards[worker_shard_index(&sandbox_name, ctx.shards.len())]);
     let permit = ctx.lifecycle_sem.clone().acquire_owned().await.ok();
+    if !is_live_disk_snapshot {
+        ctx.evict_fast_handle(&sandbox_name);
+    }
     let owned_guard = shard.lock_owned().await;
     let profiles = ctx.profiles.clone();
     let cloud_only = ctx.cloud_only;
@@ -3806,6 +4017,7 @@ async fn execute_command_dispatch<T: ControlTransport>(
     let private_mesh = ctx.private_mesh.clone();
     let dormant_start_ops = Arc::clone(&ctx.dormant_start_ops);
     let active_fences_for_task = Arc::clone(&ctx.active_fences);
+    let fast_handles_for_task = Arc::clone(&ctx.fast_handles);
     let tenant_for_dormant = tenant.clone();
     let tenant_for_fence = tenant.clone();
     let compat_for_fence = required_compat_class;
@@ -3814,6 +4026,9 @@ async fn execute_command_dispatch<T: ControlTransport>(
         tokio::task::spawn_blocking(move || {
             let mut node = owned_guard;
             let sandbox_key = dispatch.request.command.sandbox.clone();
+            if !is_live_disk_snapshot {
+                fast_handles_for_task.pin().remove(&sandbox_key);
+            }
             let fence_token = dispatch.request.command.fence_token;
             let backend_isolation_class = node
                 .agent()
@@ -4520,6 +4735,25 @@ async fn execute_command_dispatch<T: ControlTransport>(
                 sandbox_checkpoint_on_shutdown,
             );
         }
+        if result.0.observed == SandboxStateWire::Running
+            && result.0.error.is_none()
+            && let Ok(sb_id) = SandboxId::new(sandbox_key.clone())
+            && node.agent().sandbox_state(&sb_id) == Some(SandboxState::Running)
+            && let Ok(Some(handle)) = node.agent().runtime().concurrent_exec_handle(&sb_id)
+            && handle.is_cacheable()
+        {
+            let egress_hosts = node.agent().runtime().egress_hosts_reader(&sb_id);
+            fast_handles_for_task.pin().insert(
+                sandbox_key,
+                FastSandboxHandleEntry {
+                    handle,
+                    isolation_class: backend_isolation_class.clone(),
+                    egress_hosts,
+                },
+            );
+        } else {
+            fast_handles_for_task.pin().remove(&sandbox_key);
+        }
         drop(node);
         (
             result,
@@ -4739,6 +4973,10 @@ async fn execute_exec_dispatch<T: ControlTransport>(
                     // execs against the exact same sandbox run in parallel, and
                     // stream live stdout/stderr chunks to the control plane as
                     // they arrive from `mabox-guest-agent`.
+                    let egress_hosts = owned_guard
+                        .agent()
+                        .runtime()
+                        .egress_hosts_reader(&sandbox_id);
                     drop(owned_guard);
                     let req_meta = dispatch.request.clone();
                     let exec_op_id = req_meta.operation_id.clone();
@@ -4765,13 +5003,7 @@ async fn execute_exec_dispatch<T: ControlTransport>(
                     );
                     let _ = chunk_forwarder.await;
                     let mut hosts = pre_egress_hosts;
-                    let mut rec_guard = shard.lock().await;
-                    hosts.extend(
-                        rec_guard
-                            .agent()
-                            .runtime()
-                            .observed_egress_hosts(&sandbox_id),
-                    );
+                    hosts.extend(egress_hosts.observed_egress_hosts());
                     let hosts = normalize_egress_hosts(hosts);
                     match exec_res {
                         Ok(output) => {
@@ -4798,6 +5030,7 @@ async fn execute_exec_dispatch<T: ControlTransport>(
                                 error: None,
                                 attestation,
                             };
+                            let mut rec_guard = shard.lock().await;
                             rec_guard.record_exec_result(req_meta.operation_id, res.clone());
                             res
                         }
@@ -6613,6 +6846,7 @@ mod tests {
         std::fs::write(vz_cp_dir.join("checkpoint.json"), b"{}").expect("write checkpoint.json");
 
         let scanner = super::CachedArtifactScanner {
+            layer_store: Some(store),
             storage_root: Some(storage_root),
             vz_checkpoints_root: Some(vz_root),
         };
@@ -9032,5 +9266,313 @@ mod tests {
                 .as_deref(),
             Some("sticky-2")
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn fast_handle_bypasses_held_shard_lock_and_evicts_on_pause() {
+        let transport = MockTransport::default();
+        // Single shard so holding `shards[0]` simulates a sibling sandbox
+        // running a slow lifecycle command on the exact same shard.
+        let shards: Arc<Vec<NodeShard>> = Arc::new(vec![Arc::new(AsyncMutex::new(
+            LoopbackNode::new(NodeAgent::new(ManagedRuntime::InMemory(Box::new(
+                InMemoryRuntime::new(InMemoryRuntimeConfig {
+                    capacity_vcpus: 8,
+                    capacity_memory_mib: 4096,
+                    fail_every: None,
+                }),
+            )))),
+        ))]);
+        let config = ShardedWorkerConfig {
+            node_id: "fast-handle-node".to_owned(),
+            pool: DEFAULT_POOL_ID.to_owned(),
+            availability_zone: None,
+            role: mabox_control::NodeRole::Compute,
+            physical_cpu: 4,
+            overcommit: OvercommitConfig::default(),
+            explicit_cpu: Some(8),
+            explicit_memory_mib: Some(4096),
+            fallback_memory_mib: None,
+            scale_explicit_with_overcommit: false,
+            lifecycle_concurrency: 2,
+            exec_concurrency: 8,
+            drain_concurrency: super::DEFAULT_DRAIN_CONCURRENCY,
+            long_poll_ms: Some(100),
+            active_long_poll_ms: None,
+            active_long_poll_grace: Duration::ZERO,
+            idle_poll_initial: Duration::from_millis(10),
+            idle_poll_max: Duration::from_millis(50),
+            local_gc_interval: None,
+            cloud_only: false,
+            cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
+            allowed_rootfs_dirs: Vec::new(),
+            profiles: ProfileCatalog::builtin(),
+            log_prefix: "test-fast-handle",
+            on_sandbox_started: None,
+            preemption_checker: None,
+            ingress_registry: None,
+            on_edge_tunnel_addrs: None,
+            release_id: String::new(),
+            agent_version: String::new(),
+            supported_compat_classes: Vec::new(),
+            reattach_capable: false,
+            initial_reattached_sandboxes: Vec::new(),
+            preserved_sandboxes: Vec::new(),
+            handover_flag: None,
+            preserve_on_shutdown: false,
+            checkpoint_on_shutdown: false,
+            drain_strategy: None,
+            drain_handoff_timeout: None,
+            peer_advertise_addr: None,
+            peer_hints: None,
+            metrics: None,
+            isolation_classes: Vec::new(),
+            capabilities: Vec::new(),
+            capacity_cpu_millicores: 0,
+            capacity_gpus: 0,
+            gpu_model: None,
+            gpu_vram_mib: 0,
+            cuda_driver_version: None,
+            gpu_arch: None,
+            cuda_checkpoint_available: false,
+            trusted_tenant_scope: None,
+            dormant_handler: None,
+            mesh_advertise_addr: None,
+            private_mesh: None,
+            vfs_manager: None,
+            peer_client_config: None,
+            attestation_signer: None,
+        };
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let worker_handle = tokio::spawn(run_sharded_worker(
+            transport.clone(),
+            Arc::clone(&shards),
+            config,
+            shutdown_rx,
+            Some(ready_tx),
+        ));
+        ready_rx.await.expect("worker registered");
+
+        // 1. Start `sb-fast` -> populates `fast_handles`.
+        let start_spec = NodeSpec {
+            image_ref: "alpine:latest".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            disk_size_mib: None,
+            hard_ttl_ms: None,
+            lease_ttl_ms: None,
+            renewal_window_ms: 30_000,
+            policy: SandboxPolicy::default(),
+        };
+        {
+            let mut pending = transport.pending.lock().expect("pending");
+            pending.commands.push(NodeDispatch {
+                tenant: "t1".to_owned(),
+                request: NodeApplyRequest {
+                    command: NodeCommand {
+                        operation_id: "op-start-fast".to_owned(),
+                        sandbox: "sb-fast".to_owned(),
+                        kind: NodeCommandKind::Start,
+                        generation: 0,
+                        fence_token: 1,
+                    },
+                    spec: start_spec.clone(),
+                    peer_hints: Vec::new(),
+                    local_only_checkpoint: false,
+                    eager_peer_handoff: false,
+                },
+            });
+        }
+        transport.notify.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if !transport.events.lock().expect("events").is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("start delivered");
+
+        // 2. Record an observed egress host, then HOLD `shards[0]` continuously
+        //    to simulate a slow sibling lifecycle op on the exact same shard!
+        let held_shard_guard = {
+            let mut guard = shards[0].lock().await;
+            let sb_id = mabox_core::SandboxId::new("sb-fast").expect("id");
+            if let ManagedRuntime::InMemory(rt) = guard.agent_mut().runtime_mut() {
+                rt.record_observed_egress_host(&sb_id, "api.github.com");
+            }
+            guard
+        };
+
+        // 3. While `held_shard_guard` is STILL HELD, fire direct Exec AND FsStat RPCs!
+        {
+            let mut pending = transport.pending.lock().expect("pending");
+            pending.data_rpcs.push(NodeDataRpcDispatch {
+                rpc_id: "rpc-fast-exec".to_owned(),
+                tenant: "t1".to_owned(),
+                sandbox: "sb-fast".to_owned(),
+                kind: SandboxDataRpcKind::Exec {
+                    operation_id: "dexec-fast-1".to_owned(),
+                    request_id: 1,
+                    program: "/bin/echo".to_owned(),
+                    args: vec!["lock-free-ok".to_owned()],
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: Some(5_000),
+                },
+            });
+            pending.data_rpcs.push(NodeDataRpcDispatch {
+                rpc_id: "rpc-fast-stat".to_owned(),
+                tenant: "t1".to_owned(),
+                sandbox: "sb-fast".to_owned(),
+                kind: SandboxDataRpcKind::FsStat {
+                    path: "/".to_owned(),
+                },
+            });
+        }
+        transport.notify.notify_waiters();
+        tokio::time::timeout(Duration::from_millis(500), async {
+            loop {
+                if transport
+                    .data_rpc_results
+                    .lock()
+                    .expect("rpc results")
+                    .len()
+                    >= 2
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("direct exec and fs stat must complete without waiting on held shard lock");
+
+        // Verify both completed with accurate output & lock-free egress attestation.
+        {
+            let results = transport.data_rpc_results.lock().expect("rpc results");
+            let exec_res = results
+                .iter()
+                .find(|(id, _)| id == "rpc-fast-exec")
+                .map(|(_, payload)| payload)
+                .expect("exec result");
+            match exec_res {
+                DataRpcResultPayload::Exec {
+                    stdout,
+                    exit_code,
+                    error,
+                    attestation,
+                    ..
+                } => {
+                    assert_eq!(*exit_code, Some(0));
+                    assert!(error.is_none(), "unexpected exec error: {error:?}");
+                    assert_eq!(String::from_utf8_lossy(stdout).trim(), "lock-free-ok");
+                    let att = attestation.as_ref().expect("attestation signed");
+                    assert_eq!(
+                        att.payload.egress_hosts_observed,
+                        vec!["api.github.com".to_owned()]
+                    );
+                }
+                other => panic!("expected Exec payload, got {other:?}"),
+            }
+            let stat_res = results
+                .iter()
+                .find(|(id, _)| id == "rpc-fast-stat")
+                .map(|(_, payload)| payload)
+                .expect("stat result");
+            assert!(
+                matches!(stat_res, DataRpcResultPayload::FsStat { exists: true, .. }),
+                "expected FsStat exists=true, got {stat_res:?}"
+            );
+        }
+
+        // 4. Release shard lock, Pause `sb-fast`, and verify fail-closed eviction.
+        drop(held_shard_guard);
+        {
+            let mut pending = transport.pending.lock().expect("pending");
+            pending.commands.push(NodeDispatch {
+                tenant: "t1".to_owned(),
+                request: NodeApplyRequest {
+                    command: NodeCommand {
+                        operation_id: "op-pause-fast".to_owned(),
+                        sandbox: "sb-fast".to_owned(),
+                        kind: NodeCommandKind::Pause,
+                        generation: 1,
+                        fence_token: 2,
+                    },
+                    spec: start_spec,
+                    peer_hints: Vec::new(),
+                    local_only_checkpoint: true,
+                    eager_peer_handoff: false,
+                },
+            });
+        }
+        transport.notify.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if transport.events.lock().expect("events").len() >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("pause delivered");
+
+        {
+            let mut pending = transport.pending.lock().expect("pending");
+            pending.data_rpcs.push(NodeDataRpcDispatch {
+                rpc_id: "rpc-after-pause".to_owned(),
+                tenant: "t1".to_owned(),
+                sandbox: "sb-fast".to_owned(),
+                kind: SandboxDataRpcKind::Exec {
+                    operation_id: "dexec-after-pause".to_owned(),
+                    request_id: 2,
+                    program: "/bin/echo".to_owned(),
+                    args: vec!["must-not-run".to_owned()],
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: Some(5_000),
+                },
+            });
+        }
+        transport.notify.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if transport
+                    .data_rpc_results
+                    .lock()
+                    .expect("rpc results")
+                    .len()
+                    >= 3
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("post-pause rpc completed");
+
+        {
+            let results = transport.data_rpc_results.lock().expect("rpc results");
+            let after_pause = results
+                .iter()
+                .find(|(id, _)| id == "rpc-after-pause")
+                .map(|(_, payload)| payload)
+                .expect("after-pause result");
+            assert!(
+                matches!(after_pause, DataRpcResultPayload::Error { status: 404, .. }),
+                "paused sandbox must fail closed with 404 after fast-handle eviction, got {after_pause:?}"
+            );
+        }
+
+        let _ = shutdown_tx.send(true);
+        transport.notify.notify_waiters();
+        let _ = worker_handle.await;
     }
 }

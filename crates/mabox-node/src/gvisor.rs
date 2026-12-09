@@ -3597,6 +3597,19 @@ impl GVisorRuntime {
             .map_or_else(Vec::new, ProxyServerHandle::observed_egress_hosts)
     }
 
+    /// Returns a lock-free handle for reading host-observed egress hostnames
+    /// without holding the runtime shard lock.
+    #[must_use]
+    pub fn observed_egress_hosts_handle(
+        &self,
+        id: &SandboxId,
+    ) -> Option<mabox_proxy::ObservedEgressHostsHandle> {
+        self.sandboxes
+            .get(id)
+            .and_then(|record| record.proxy_handle.as_ref())
+            .map(ProxyServerHandle::observed_egress_hosts_handle)
+    }
+
     /// Hot-reloads the running `gVisor` sandbox's host-side `mabox-proxy` policy.
     ///
     /// # Errors

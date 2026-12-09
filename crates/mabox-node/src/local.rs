@@ -754,7 +754,7 @@ struct InMemoryRecord {
     data: Arc<Mutex<InMemorySandboxData>>,
     last_checkpoint_id: Option<String>,
     policy: SandboxPolicy,
-    observed_egress_hosts: BTreeSet<String>,
+    observed_egress_hosts: Arc<Mutex<BTreeSet<String>>>,
 }
 
 /// Errors returned by the in-memory runtime.
@@ -895,10 +895,13 @@ impl InMemoryRuntime {
     /// Records a host-observed egress hostname for an in-memory sandbox (for tests).
     pub fn record_observed_egress_host(&mut self, id: &SandboxId, host: &str) {
         if let (Some(rec), Some(normalized)) = (
-            self.sandboxes.get_mut(id),
+            self.sandboxes.get(id),
             mabox_control::sanitize_egress_hostname(host),
         ) {
-            rec.observed_egress_hosts.insert(normalized);
+            rec.observed_egress_hosts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(normalized);
         }
     }
 
@@ -906,8 +909,24 @@ impl InMemoryRuntime {
     #[must_use]
     pub fn observed_egress_hosts(&self, id: &SandboxId) -> Vec<String> {
         self.sandboxes.get(id).map_or_else(Vec::new, |rec| {
-            rec.observed_egress_hosts.iter().cloned().collect()
+            rec.observed_egress_hosts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .cloned()
+                .collect()
         })
+    }
+
+    /// Returns a cloneable handle for lock-free reads of observed egress hostnames.
+    #[must_use]
+    pub fn observed_egress_hosts_shared(
+        &self,
+        id: &SandboxId,
+    ) -> Option<Arc<Mutex<BTreeSet<String>>>> {
+        self.sandboxes
+            .get(id)
+            .map(|rec| Arc::clone(&rec.observed_egress_hosts))
     }
 
     /// Hot-reloads the in-memory sandbox's stored [`mabox_control::NetworkPolicy`],
@@ -1381,7 +1400,7 @@ impl InMemoryRuntime {
                 data: Arc::new(Mutex::new(restored_data)),
                 last_checkpoint_id: None,
                 policy: policy_override.cloned().unwrap_or_default(),
-                observed_egress_hosts: BTreeSet::new(),
+                observed_egress_hosts: Arc::new(Mutex::new(BTreeSet::new())),
             },
         );
         if let Some(store) = &self.layer_store {
@@ -1415,7 +1434,7 @@ impl RuntimeControl for InMemoryRuntime {
                 data: Arc::new(Mutex::new(InMemorySandboxData::default())),
                 last_checkpoint_id: None,
                 policy: SandboxPolicy::default(),
-                observed_egress_hosts: BTreeSet::new(),
+                observed_egress_hosts: Arc::new(Mutex::new(BTreeSet::new())),
             },
         );
         Ok(())

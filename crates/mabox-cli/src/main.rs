@@ -327,6 +327,10 @@ async fn dispatch_cli(raw_args: &[String]) -> Result<ExitCode, String> {
             cmd_service(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
         }
+        "promote" => {
+            cmd_promote(&mut globals, args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
         "worktree" | "wt" => worktree::cmd_worktree(&mut globals, args).await,
         "inspect" => {
             cmd_inspect(&mut globals, args).await?;
@@ -5495,6 +5499,8 @@ SANDBOX LIFECYCLE (IDENTICAL ON LOCAL & CLOUD)
   rollout           Orchestrate progressive rollouts with SLO gates & rollback (`rollout start|ls|status|promote|pause|resume|rollback`)
   profiles          List workload trimming profiles
   template          Build, list, inspect, and remove dynamic OCI templates (`template build|ls|inspect|rm`)
+  service | svc     Manage Serverless Services (`service deploy|ls|get|traffic|replicas|rm`)
+  promote           Promote a sandbox to a Serverless Service (`promote <SANDBOX> --service <NAME> [--mode isolate|service] [--canary <PCT>]`)
   worktree | wt     Isolated Agent Worktrees (`wt init|fork|ls|exec|shell|preview|step|diff|merge|publish|rm|mcp|ui`)
   inspect           Print full JSON record for one sandbox
   cp                Copy files between host and <sandbox>:/path
@@ -5953,6 +5959,291 @@ USAGE
   mabox service replicas <SERVICE_ID> [--tenant TENANT]
   mabox service rm <SERVICE_ID> [--tenant TENANT]"
     );
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct PromoteArgs {
+    sandbox_id: String,
+    service_id: String,
+    tenant: String,
+    mode: String,
+    revision_id: Option<String>,
+    canary_percent: Option<u8>,
+    manifest_path: Option<String>,
+    workdir: Option<String>,
+    port: u16,
+    domains: Vec<String>,
+    pool: Option<String>,
+    auth_mode: Option<String>,
+    min_isolation: Option<String>,
+    checkpoint_id: Option<String>,
+    min_replicas: Option<u32>,
+    max_replicas: Option<u32>,
+    smoke_timeout_ms: Option<u64>,
+    require_live_smoke: bool,
+    wait_ms: Option<u64>,
+}
+
+fn print_promote_help() {
+    println!(
+        "mabox promote — promote a Sandbox to a Serverless Service (RFC-0003 §7)
+
+USAGE
+  mabox promote <SANDBOX_ID> --service <NAME> [OPTIONS]
+
+OPTIONS
+  --service, -s <NAME>       Target Serverless Service ID (required)
+  --mode <isolate|service>   Promotion mode: `isolate` (L3->L0 distill, default) or `service` (same-tier O(1) checkpoint)
+  --canary <0..=100>         Gradual canary traffic percentage (default: 100% atomic cutover)
+  --manifest <PATH>          Relative output manifest path (default: .mabox/output/manifest.json)
+  --workdir <PATH>           Guest working directory containing manifest (default: /workspace)
+  --revision, -r <ID>        Explicit immutable revision ID (auto-generated when omitted)
+  --port, -p <PORT>          HTTP service port (default: 8080)
+  --domain, -d <HOST>        Custom domain binding (repeatable)
+  --pool <POOL>              Target worker pool override
+  --auth <MODE>              Service auth mode: public|bearer_token|hmac_preview
+  --min-isolation <CLASS>    Minimum isolation class (e.g. micro_vm for L3-nested isolate hardening)
+  --checkpoint <ID>          Existing Ready checkpoint ID to reuse or name for newly sealed checkpoint (mode=service)
+  --min-replicas <N>         Minimum replicas (default: 0 Scale-to-Zero)
+  --max-replicas <N>         Maximum replicas (default: 10)
+  --smoke-timeout-ms <MS>    Bounded in-sandbox smoke check timeout in milliseconds
+  --require-live-smoke       Fail closed if workerd/wasmtime binary is absent in sandbox
+  --wait-ms <MS>             Maximum wait time for promotion completion
+  --tenant <TENANT>          Tenant namespace override
+  --json                     Emit raw JSON output"
+    );
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_promote_args(globals: &mut GlobalOpts, args: &[String]) -> Result<PromoteArgs, String> {
+    let mut sandbox_id: Option<String> = None;
+    let mut service_id: Option<String> = None;
+    let mut tenant: Option<String> = None;
+    let mut mode = "isolate".to_owned();
+    let mut revision_id: Option<String> = None;
+    let mut canary_percent: Option<u8> = None;
+    let mut manifest_path: Option<String> = None;
+    let mut workdir: Option<String> = None;
+    let mut port = 8080_u16;
+    let mut domains: Vec<String> = Vec::new();
+    let mut pool: Option<String> = None;
+    let mut auth_mode: Option<String> = None;
+    let mut min_isolation: Option<String> = None;
+    let mut checkpoint_id: Option<String> = None;
+    let mut min_replicas: Option<u32> = None;
+    let mut max_replicas: Option<u32> = None;
+    let mut smoke_timeout_ms: Option<u64> = None;
+    let mut require_live_smoke = false;
+    let mut wait_ms: Option<u64> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut i, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut i, "--token")?),
+            "--json" => {
+                globals.json_output = true;
+                i += 1;
+            }
+            "--tenant" => tenant = Some(take_value(args, &mut i, "--tenant")?),
+            "--service" | "-s" => service_id = Some(take_value(args, &mut i, "--service")?),
+            "--mode" | "-m" => {
+                let raw = take_value(args, &mut i, "--mode")?;
+                let parsed = mabox_core::PromoteMode::parse(&raw).map_err(|e| e.to_string())?;
+                parsed.as_str().clone_into(&mut mode);
+            }
+            "--canary" => {
+                let pct = take_value(args, &mut i, "--canary")?
+                    .parse::<u8>()
+                    .map_err(|e| format!("invalid --canary: {e}"))?;
+                if pct > 100 {
+                    return Err(format!("--canary must be 0..=100, got {pct}"));
+                }
+                canary_percent = Some(pct);
+            }
+            "--manifest" => {
+                let raw = take_value(args, &mut i, "--manifest")?;
+                let norm = mabox_core::validate_manifest_path(&raw).map_err(|e| e.to_string())?;
+                manifest_path = Some(norm);
+            }
+            "--workdir" => workdir = Some(take_value(args, &mut i, "--workdir")?),
+            "--revision" | "-r" => revision_id = Some(take_value(args, &mut i, "--revision")?),
+            "--port" | "-p" => {
+                port = take_value(args, &mut i, "--port")?
+                    .parse::<u16>()
+                    .map_err(|e| format!("invalid --port: {e}"))?;
+            }
+            "--domain" | "-d" => domains.push(take_value(args, &mut i, "--domain")?),
+            "--pool" => pool = Some(take_value(args, &mut i, "--pool")?),
+            "--auth" => auth_mode = Some(take_value(args, &mut i, "--auth")?),
+            "--min-isolation" => {
+                min_isolation = Some(take_value(args, &mut i, "--min-isolation")?);
+            }
+            "--checkpoint" => checkpoint_id = Some(take_value(args, &mut i, "--checkpoint")?),
+            "--min-replicas" => {
+                min_replicas = Some(
+                    take_value(args, &mut i, "--min-replicas")?
+                        .parse::<u32>()
+                        .map_err(|e| format!("invalid --min-replicas: {e}"))?,
+                );
+            }
+            "--max-replicas" => {
+                max_replicas = Some(
+                    take_value(args, &mut i, "--max-replicas")?
+                        .parse::<u32>()
+                        .map_err(|e| format!("invalid --max-replicas: {e}"))?,
+                );
+            }
+            "--smoke-timeout-ms" => {
+                smoke_timeout_ms = Some(
+                    take_value(args, &mut i, "--smoke-timeout-ms")?
+                        .parse::<u64>()
+                        .map_err(|e| format!("invalid --smoke-timeout-ms: {e}"))?,
+                );
+            }
+            "--require-live-smoke" => {
+                require_live_smoke = true;
+                i += 1;
+            }
+            "--wait-ms" => {
+                wait_ms = Some(
+                    take_value(args, &mut i, "--wait-ms")?
+                        .parse::<u64>()
+                        .map_err(|e| format!("invalid --wait-ms: {e}"))?,
+                );
+            }
+            other if !other.starts_with('-') && sandbox_id.is_none() => {
+                sandbox_id = Some(other.to_owned());
+                i += 1;
+            }
+            other => {
+                return Err(format!("unknown argument for `mabox promote`: {other}"));
+            }
+        }
+    }
+
+    let sandbox_id = sandbox_id.ok_or_else(|| {
+        "usage: mabox promote <SANDBOX_ID> --service <NAME> [--mode isolate|service] [--canary <PCT>] [--manifest <PATH>]"
+            .to_owned()
+    })?;
+    let service_id =
+        service_id.ok_or_else(|| "missing required flag --service <NAME>".to_owned())?;
+
+    Ok(PromoteArgs {
+        sandbox_id,
+        service_id,
+        tenant: tenant.unwrap_or_else(|| globals.tenant.clone()),
+        mode,
+        revision_id,
+        canary_percent,
+        manifest_path,
+        workdir,
+        port,
+        domains,
+        pool,
+        auth_mode,
+        min_isolation,
+        checkpoint_id,
+        min_replicas,
+        max_replicas,
+        smoke_timeout_ms,
+        require_live_smoke,
+        wait_ms,
+    })
+}
+
+async fn cmd_promote(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        print_promote_help();
+        return Ok(());
+    }
+    let parsed = parse_promote_args(globals, args)?;
+    let mut payload = serde_json::Map::new();
+    payload.insert("tenant".to_owned(), json!(parsed.tenant));
+    payload.insert("service_id".to_owned(), json!(parsed.service_id));
+    payload.insert("mode".to_owned(), json!(parsed.mode));
+    payload.insert("port".to_owned(), json!(parsed.port));
+    if let Some(rev) = parsed.revision_id {
+        payload.insert("revision_id".to_owned(), json!(rev));
+    }
+    if let Some(pct) = parsed.canary_percent {
+        payload.insert("canary_percent".to_owned(), json!(pct));
+    }
+    if let Some(manifest) = parsed.manifest_path {
+        payload.insert("manifest_path".to_owned(), json!(manifest));
+    }
+    if let Some(workdir) = parsed.workdir {
+        payload.insert("workdir".to_owned(), json!(workdir));
+    }
+    if !parsed.domains.is_empty() {
+        payload.insert("domains".to_owned(), json!(parsed.domains));
+    }
+    if let Some(pool) = parsed.pool {
+        payload.insert("pool".to_owned(), json!(pool));
+    }
+    if let Some(auth) = parsed.auth_mode {
+        payload.insert("auth_mode".to_owned(), json!(auth));
+    }
+    if let Some(min_iso) = parsed.min_isolation {
+        payload.insert("min_isolation".to_owned(), json!(min_iso));
+    }
+    if let Some(cp) = parsed.checkpoint_id {
+        payload.insert("checkpoint_id".to_owned(), json!(cp));
+    }
+    if parsed.min_replicas.is_some() || parsed.max_replicas.is_some() {
+        let mut scaling = serde_json::Map::new();
+        if let Some(min_r) = parsed.min_replicas {
+            scaling.insert("min_replicas".to_owned(), json!(min_r));
+        }
+        if let Some(max_r) = parsed.max_replicas {
+            scaling.insert("max_replicas".to_owned(), json!(max_r));
+        }
+        payload.insert("scaling".to_owned(), Value::Object(scaling));
+    }
+    if let Some(timeout) = parsed.smoke_timeout_ms {
+        payload.insert("smoke_timeout_ms".to_owned(), json!(timeout));
+    }
+    if parsed.require_live_smoke {
+        payload.insert("require_live_smoke".to_owned(), json!(true));
+    }
+    if let Some(wait_ms) = parsed.wait_ms {
+        payload.insert("wait_ms".to_owned(), json!(wait_ms));
+    }
+
+    let path = format!("/v1/sandboxes/{}/promote", parsed.sandbox_id);
+    let client = globals.client()?;
+    let resp: Value = client
+        .post_json(&path, &Value::Object(payload))
+        .await
+        .map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+    } else {
+        let svc = resp["service"]["service_id"].as_str().unwrap_or("-");
+        let rev = resp["revision"]["revision_id"].as_str().unwrap_or("-");
+        let mode = resp["mode"].as_str().unwrap_or(&parsed.mode);
+        let route_ver = resp["service"]["route_version"].as_u64().unwrap_or(0);
+        let traffic = resp["service"]["traffic"].as_array().map_or_default(|arr| {
+            arr.iter()
+                .map(|t| {
+                    format!(
+                        "{}={}%",
+                        t["revision_id"].as_str().unwrap_or("?"),
+                        t["weight"].as_u64().unwrap_or(0)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        });
+        println!(
+            "promoted sandbox {} -> service {} (mode={}, revision={}, route_version={}, traffic=[{}])",
+            parsed.sandbox_id, svc, mode, rev, route_ver, traffic,
+        );
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_lines)]
@@ -7352,5 +7643,99 @@ mod tests {
         let _ = shutdown_tx.send(true);
         let _ = serve_task.await;
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_promote_args_covers_isolate_service_canary_manifest_and_validation() {
+        let mut globals = GlobalOpts::from_env();
+        let isolate = parse_promote_args(
+            &mut globals,
+            &[
+                "sb-web-1".to_owned(),
+                "--service".to_owned(),
+                "shop-edge".to_owned(),
+                "--mode".to_owned(),
+                "isolate".to_owned(),
+                "--canary".to_owned(),
+                "15".to_owned(),
+                "--manifest".to_owned(),
+                ".mabox/output/manifest.json".to_owned(),
+                "--min-isolation".to_owned(),
+                "micro_vm".to_owned(),
+                "--require-live-smoke".to_owned(),
+            ],
+        )
+        .expect("parse isolate promote args");
+        assert_eq!(isolate.sandbox_id, "sb-web-1");
+        assert_eq!(isolate.service_id, "shop-edge");
+        assert_eq!(isolate.mode, "isolate");
+        assert_eq!(isolate.canary_percent, Some(15));
+        assert_eq!(
+            isolate.manifest_path.as_deref(),
+            Some(".mabox/output/manifest.json")
+        );
+        assert_eq!(isolate.min_isolation.as_deref(), Some("micro_vm"));
+        assert!(isolate.require_live_smoke);
+
+        let svc = parse_promote_args(
+            &mut globals,
+            &[
+                "sb-ml-1".to_owned(),
+                "-s".to_owned(),
+                "ml-api".to_owned(),
+                "--mode".to_owned(),
+                "service".to_owned(),
+                "--checkpoint".to_owned(),
+                "cp-prod-1".to_owned(),
+                "--min-replicas".to_owned(),
+                "0".to_owned(),
+            ],
+        )
+        .expect("parse service promote args");
+        assert_eq!(svc.mode, "service");
+        assert_eq!(svc.checkpoint_id.as_deref(), Some("cp-prod-1"));
+        assert_eq!(svc.min_replicas, Some(0));
+
+        // Reject invalid canary > 100, traversal manifest, invalid mode, or missing --service.
+        assert!(
+            parse_promote_args(
+                &mut globals,
+                &[
+                    "sb-1".to_owned(),
+                    "--service".to_owned(),
+                    "app".to_owned(),
+                    "--canary".to_owned(),
+                    "101".to_owned(),
+                ],
+            )
+            .is_err()
+        );
+        assert!(
+            parse_promote_args(
+                &mut globals,
+                &[
+                    "sb-1".to_owned(),
+                    "--service".to_owned(),
+                    "app".to_owned(),
+                    "--manifest".to_owned(),
+                    "../escape.json".to_owned(),
+                ],
+            )
+            .is_err()
+        );
+        assert!(
+            parse_promote_args(
+                &mut globals,
+                &[
+                    "sb-1".to_owned(),
+                    "--service".to_owned(),
+                    "app".to_owned(),
+                    "--mode".to_owned(),
+                    "invalid".to_owned(),
+                ],
+            )
+            .is_err()
+        );
+        assert!(parse_promote_args(&mut globals, &["sb-1".to_owned()]).is_err());
     }
 }

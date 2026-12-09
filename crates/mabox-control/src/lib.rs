@@ -17,12 +17,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use mabox_core::{
     AntiAffinityEnforcement, AntiAffinityPolicy, ConnectionParkingConfig, ConnectionParkingMode,
-    DEFAULT_IDLE_PARK_TIMEOUT_MS, DEFAULT_MAX_WAKE_BUFFER_BYTES, DEFAULT_RESUME_SESSION_HEADER,
+    DEFAULT_IDLE_PARK_TIMEOUT_MS, DEFAULT_MAX_DISTILL_ASSETS_BYTES,
+    DEFAULT_MAX_DISTILL_BUNDLE_BYTES, DEFAULT_MAX_WAKE_BUFFER_BYTES, DEFAULT_OUTPUT_MANIFEST_PATH,
+    DEFAULT_RESUME_SESSION_HEADER, DEFAULT_SMOKE_CHECK_TIMEOUT_MS, DistilledIsolateArtifact,
     IsolationClass, IsolationRequirement, IsolationUpgradePolicy, MAX_ALLOWED_WAKE_BUFFER_BYTES,
-    MAX_CPU_MILLICORES, MIN_CPU_MILLICORES, NvmeCacheDomain, NvmeCachePoolState, RuntimeCapability,
-    SharedNvmeCacheBudget, TopologyDomain, default_micro_vm_capabilities, driver_version_satisfies,
+    MAX_CPU_MILLICORES, MAX_SMOKE_CHECK_TIMEOUT_MS, MIN_CPU_MILLICORES, MIN_SMOKE_CHECK_TIMEOUT_MS,
+    ManifestValidationError, NvmeCacheDomain, NvmeCachePoolState, OutputManifest, OutputRuntime,
+    PromoteMode, PromotePlanError, PromoteRoute, PromoteRouteTarget, RuntimeCapability,
+    SharedNvmeCacheBudget, SmokeCheckMode, SmokeCheckReport, TopologyDomain,
+    compute_promote_traffic_split, default_micro_vm_capabilities, driver_version_satisfies,
     effective_cpu_millicores, fsm, hrw_chunk_score, hrw_score, normalize_isolation_classes,
-    normalize_runtime_capabilities, parse_allowed_cloud_isolation_classes, rank_cache_nodes_hrw,
+    normalize_runtime_capabilities, parse_allowed_cloud_isolation_classes,
+    parse_output_manifest_json, rank_cache_nodes_hrw, validate_manifest_path,
 };
 use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use serde::{Deserialize, Serialize};
@@ -158,8 +164,8 @@ pub use services::{
     ServiceReconcilePlan, ServiceReconcileReport, ServiceRecord, ServiceRegistryHub,
     ServiceReplica, ServiceReplicaEndpoint, ServiceRevision, ServiceRevisionRoute,
     ServiceRevisionStatus, ServiceRouteSnapshot, ServiceScalingPolicy, ServiceStoreState,
-    TrafficTarget, normalize_service_domain, validate_revision_id, validate_service_id,
-    validate_traffic_targets,
+    TrafficTarget, normalize_service_domain, sanitize_policy_for_service_promotion,
+    validate_revision_id, validate_service_id, validate_traffic_targets,
 };
 pub use sqlite_store::{SqliteDurability, SqliteStore};
 pub use templates::{

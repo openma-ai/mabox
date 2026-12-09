@@ -68,6 +68,7 @@ pub mod metrics;
 pub mod peer_server;
 pub mod preemption;
 pub mod private_mesh;
+pub mod promote;
 mod runtime;
 pub mod secret_resolver;
 pub mod storage_mounts;
@@ -107,6 +108,11 @@ pub use preemption::{
 pub use private_mesh::{
     NodePrivateMeshManager, convert_control_sync_to_mesh, to_pure_default_policy,
     to_pure_endpoint_phase, to_pure_l4_rule,
+};
+pub use promote::{
+    DistillIsolateRequest, commit_distilled_to_cas, distill_isolate_from_handle,
+    distill_isolate_from_host_dir, extract_and_validate_clean_tar, join_guest_posix_path,
+    pack_deterministic_tar, validate_distilled_bundle_files,
 };
 pub use secret_resolver::{
     AwsSigV4Headers, SecretBytes, SecretResolveError, SecretResolver, SecretResolverConfig,

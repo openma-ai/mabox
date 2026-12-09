@@ -8,6 +8,84 @@ export type ServiceAuthMode = "public" | "bearer_token" | "hmac_preview";
 export type ScaleToZeroMode = "pause" | "destroy";
 export type ServiceRevisionStatus = "active" | "draining" | "inactive";
 export type ReplicaHealthState = "starting" | "ready" | "draining" | "unhealthy";
+export type PromoteMode = "isolate" | "service";
+export type OutputRuntime = "workerd" | "wasmtime";
+export type PromoteRouteTarget = "assets" | "entry";
+export type SmokeCheckMode = "live_runtime_probe" | "static_contract_fallback";
+
+export interface PromoteRouteWire {
+  prefix: string;
+  target: PromoteRouteTarget;
+  cache_control?: string;
+}
+
+export interface OutputManifestView {
+  version: number;
+  runtime: OutputRuntime;
+  bundle_root: string;
+  entry: string;
+  assets?: string | null;
+  routes?: PromoteRouteWire[];
+  compat_date?: string | null;
+}
+
+export interface SmokeCheckReportView {
+  mode: SmokeCheckMode;
+  passed: boolean;
+  http_status?: number | null;
+  duration_ms: number;
+  detail: string;
+}
+
+export interface DistilledIsolateArtifactView {
+  manifest: OutputManifestView;
+  bundle_cas_digest: string;
+  bundle_bytes: number;
+  bundle_file_count: number;
+  bundle_is_tar: boolean;
+  assets_cas_digest?: string | null;
+  assets_bytes: number;
+  assets_file_count: number;
+  stripped_os_files: number;
+  smoke_check: SmokeCheckReportView;
+}
+
+export interface GoldenSnapshotRefView {
+  source_sandbox: string;
+  checkpoint_id: string;
+}
+
+export interface PromoteSandboxOptions {
+  serviceId: string;
+  mode?: PromoteMode;
+  revisionId?: string;
+  canaryPercent?: number;
+  manifestPath?: string;
+  workdir?: string;
+  port?: number;
+  domains?: string[];
+  pool?: string;
+  authMode?: ServiceAuthMode;
+  minIsolation?: IsolationClass;
+  policy?: SandboxPolicyWire;
+  scaling?: ServiceScalingPolicyWire;
+  checkpointId?: string;
+  smokeTimeoutMs?: number;
+  requireLiveSmoke?: boolean;
+  waitMs?: number;
+  tenant?: string;
+}
+
+export interface PromoteSandboxResultView {
+  mode: PromoteMode;
+  tenant: string;
+  sandbox_id: string;
+  template_id: string;
+  service: ServiceRecordView;
+  revision: ServiceRevisionView;
+  distill?: DistilledIsolateArtifactView | null;
+  checkpoint?: GoldenSnapshotRefView | null;
+}
 
 export interface ServiceScalingPolicyWire {
   min_replicas?: number;
@@ -317,6 +395,46 @@ export class ServicesClient {
     return this.#transport.request(
       "DELETE",
       `/v1/services/${encodeURIComponent(serviceId)}${qs}`,
+    );
+  }
+
+  /**
+   * Promotes a sandbox to a Serverless Service (`POST /v1/sandboxes/{id}/promote`),
+   * supporting both `mode: "isolate"` (L3 -> L0 distill via `.mabox/output/manifest.json`)
+   * and `mode: "service"` (same-tier O(1) checkpoint promotion).
+   */
+  async promoteSandbox(
+    sandboxId: string,
+    options: PromoteSandboxOptions,
+  ): Promise<PromoteSandboxResultView> {
+    const body: Record<string, unknown> = {
+      tenant: options.tenant ?? this.#transport.tenant,
+      service_id: options.serviceId,
+      ...(options.mode !== undefined ? { mode: options.mode } : {}),
+      ...(options.revisionId !== undefined ? { revision_id: options.revisionId } : {}),
+      ...(options.canaryPercent !== undefined ? { canary_percent: options.canaryPercent } : {}),
+      ...(options.manifestPath !== undefined ? { manifest_path: options.manifestPath } : {}),
+      ...(options.workdir !== undefined ? { workdir: options.workdir } : {}),
+      ...(options.port !== undefined ? { port: options.port } : {}),
+      ...(options.domains !== undefined ? { domains: options.domains } : {}),
+      ...(options.pool !== undefined ? { pool: options.pool } : {}),
+      ...(options.authMode !== undefined ? { auth_mode: options.authMode } : {}),
+      ...(options.minIsolation !== undefined ? { min_isolation: options.minIsolation } : {}),
+      ...(options.policy !== undefined ? { policy: options.policy } : {}),
+      ...(options.scaling !== undefined ? { scaling: options.scaling } : {}),
+      ...(options.checkpointId !== undefined ? { checkpoint_id: options.checkpointId } : {}),
+      ...(options.smokeTimeoutMs !== undefined
+        ? { smoke_timeout_ms: options.smokeTimeoutMs }
+        : {}),
+      ...(options.requireLiveSmoke !== undefined
+        ? { require_live_smoke: options.requireLiveSmoke }
+        : {}),
+      ...(options.waitMs !== undefined ? { wait_ms: options.waitMs } : {}),
+    };
+    return this.#transport.request(
+      "POST",
+      `/v1/sandboxes/${encodeURIComponent(sandboxId)}/promote`,
+      body,
     );
   }
 }

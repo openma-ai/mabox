@@ -186,6 +186,51 @@ class MaboxClient(_BaseClientConfig):
     def services(self) -> ServicesClient:
         return ServicesClient(self)
 
+    def promote_sandbox(
+        self,
+        sandbox_id: str,
+        *,
+        service_id: str,
+        mode: str = "isolate",
+        revision_id: Optional[str] = None,
+        canary_percent: Optional[int] = None,
+        manifest_path: Optional[str] = None,
+        workdir: Optional[str] = None,
+        port: Optional[int] = None,
+        domains: Optional[Sequence[str]] = None,
+        pool: Optional[str] = None,
+        auth_mode: Optional[str] = None,
+        min_isolation: Optional[str] = None,
+        policy: Optional[Mapping[str, Any]] = None,
+        scaling: Optional[Mapping[str, Any]] = None,
+        checkpoint_id: Optional[str] = None,
+        smoke_timeout_ms: Optional[int] = None,
+        require_live_smoke: bool = False,
+        wait_ms: Optional[int] = None,
+        tenant: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        return self.services.promote_sandbox(
+            sandbox_id,
+            service_id=service_id,
+            mode=mode,
+            revision_id=revision_id,
+            canary_percent=canary_percent,
+            manifest_path=manifest_path,
+            workdir=workdir,
+            port=port,
+            domains=domains,
+            pool=pool,
+            auth_mode=auth_mode,
+            min_isolation=min_isolation,
+            policy=policy,
+            scaling=scaling,
+            checkpoint_id=checkpoint_id,
+            smoke_timeout_ms=smoke_timeout_ms,
+            require_live_smoke=require_live_smoke,
+            wait_ms=wait_ms,
+            tenant=tenant,
+        )
+
     def request(
         self,
         method: str,
@@ -1204,6 +1249,49 @@ class Sandbox:
         )
         return self._record
 
+    def promote(
+        self,
+        *,
+        service_id: str,
+        mode: str = "isolate",
+        revision_id: Optional[str] = None,
+        canary_percent: Optional[int] = None,
+        manifest_path: Optional[str] = None,
+        workdir: Optional[str] = None,
+        port: Optional[int] = None,
+        domains: Optional[Sequence[str]] = None,
+        pool: Optional[str] = None,
+        auth_mode: Optional[str] = None,
+        min_isolation: Optional[str] = None,
+        policy: Optional[Mapping[str, Any]] = None,
+        scaling: Optional[Mapping[str, Any]] = None,
+        checkpoint_id: Optional[str] = None,
+        smoke_timeout_ms: Optional[int] = None,
+        require_live_smoke: bool = False,
+        wait_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return self.client.promote_sandbox(
+            self.id,
+            service_id=service_id,
+            mode=mode,
+            revision_id=revision_id,
+            canary_percent=canary_percent,
+            manifest_path=manifest_path,
+            workdir=workdir,
+            port=port,
+            domains=domains,
+            pool=pool,
+            auth_mode=auth_mode,
+            min_isolation=min_isolation,
+            policy=policy,
+            scaling=scaling,
+            checkpoint_id=checkpoint_id,
+            smoke_timeout_ms=smoke_timeout_ms,
+            require_live_smoke=require_live_smoke,
+            wait_ms=wait_ms,
+            tenant=self.tenant,
+        )
+
     def exec(
         self,
         command: ExecCommand,
@@ -1554,6 +1642,51 @@ class AsyncMaboxClient(_BaseClientConfig):
     @property
     def services(self) -> AsyncServicesClient:
         return AsyncServicesClient(self)
+
+    async def promote_sandbox(
+        self,
+        sandbox_id: str,
+        *,
+        service_id: str,
+        mode: str = "isolate",
+        revision_id: Optional[str] = None,
+        canary_percent: Optional[int] = None,
+        manifest_path: Optional[str] = None,
+        workdir: Optional[str] = None,
+        port: Optional[int] = None,
+        domains: Optional[Sequence[str]] = None,
+        pool: Optional[str] = None,
+        auth_mode: Optional[str] = None,
+        min_isolation: Optional[str] = None,
+        policy: Optional[Mapping[str, Any]] = None,
+        scaling: Optional[Mapping[str, Any]] = None,
+        checkpoint_id: Optional[str] = None,
+        smoke_timeout_ms: Optional[int] = None,
+        require_live_smoke: bool = False,
+        wait_ms: Optional[int] = None,
+        tenant: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        return await self.services.promote_sandbox(
+            sandbox_id,
+            service_id=service_id,
+            mode=mode,
+            revision_id=revision_id,
+            canary_percent=canary_percent,
+            manifest_path=manifest_path,
+            workdir=workdir,
+            port=port,
+            domains=domains,
+            pool=pool,
+            auth_mode=auth_mode,
+            min_isolation=min_isolation,
+            policy=policy,
+            scaling=scaling,
+            checkpoint_id=checkpoint_id,
+            smoke_timeout_ms=smoke_timeout_ms,
+            require_live_smoke=require_live_smoke,
+            wait_ms=wait_ms,
+            tenant=tenant,
+        )
 
     async def request(
         self,
@@ -2587,6 +2720,49 @@ class AsyncSandbox:
             {"op": "get", "tenant": self.tenant, "sandbox": self.id}
         )
         return self._record
+
+    async def promote(
+        self,
+        *,
+        service_id: str,
+        mode: str = "isolate",
+        revision_id: Optional[str] = None,
+        canary_percent: Optional[int] = None,
+        manifest_path: Optional[str] = None,
+        workdir: Optional[str] = None,
+        port: Optional[int] = None,
+        domains: Optional[Sequence[str]] = None,
+        pool: Optional[str] = None,
+        auth_mode: Optional[str] = None,
+        min_isolation: Optional[str] = None,
+        policy: Optional[Mapping[str, Any]] = None,
+        scaling: Optional[Mapping[str, Any]] = None,
+        checkpoint_id: Optional[str] = None,
+        smoke_timeout_ms: Optional[int] = None,
+        require_live_smoke: bool = False,
+        wait_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return await self.client.promote_sandbox(
+            self.id,
+            service_id=service_id,
+            mode=mode,
+            revision_id=revision_id,
+            canary_percent=canary_percent,
+            manifest_path=manifest_path,
+            workdir=workdir,
+            port=port,
+            domains=domains,
+            pool=pool,
+            auth_mode=auth_mode,
+            min_isolation=min_isolation,
+            policy=policy,
+            scaling=scaling,
+            checkpoint_id=checkpoint_id,
+            smoke_timeout_ms=smoke_timeout_ms,
+            require_live_smoke=require_live_smoke,
+            wait_ms=wait_ms,
+            tenant=self.tenant,
+        )
 
     def exec(
         self,

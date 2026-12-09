@@ -69,6 +69,26 @@ class _ServiceMockServer:
                     payload = {"service_id": "inference", "host": "inference.acme.apps.mabox.dev", "route_version": 3}
                 elif self.command == "DELETE" and self.path == "/v1/services/inference?tenant=acme":
                     payload = {"tenant": "acme", "service_id": "inference"}
+                elif self.command == "POST" and self.path == "/v1/sandboxes/sb-preview-1/promote":
+                    payload = {
+                        "mode": body.get("mode", "isolate"),
+                        "tenant": body.get("tenant", "acme"),
+                        "sandbox_id": "sb-preview-1",
+                        "template_id": f"promote-{body['service_id']}-rev-2",
+                        "service": {
+                            "tenant": "acme",
+                            "service_id": body["service_id"],
+                            "traffic": [
+                                {"revision_id": "rev-1", "weight": 90},
+                                {"revision_id": "rev-2", "weight": 10},
+                            ],
+                            "route_version": 2,
+                        },
+                        "revision": {
+                            "revision_id": "rev-2",
+                            "port": body.get("port", 8080),
+                        },
+                    }
                 else:
                     self.send_response(404)
                     self.end_headers()
@@ -172,6 +192,41 @@ class TestAdr014ServicesSdk(unittest.TestCase):
                 self.assertEqual(detail["service"]["service_id"], "inference")
                 rt = await aclient.services.resolve_route("inference.acme.apps.mabox.dev")
                 self.assertEqual(rt["route_version"], 3)
+
+            asyncio.run(_exercise_async())
+
+    def test_sync_and_async_promote_sandbox_round_trip(self) -> None:
+        with _ServiceMockServer() as mock:
+            client = MaboxClient(endpoint=mock.endpoint, tenant="acme")
+            res = client.promote_sandbox(
+                "sb-preview-1",
+                service_id="shop",
+                mode="isolate",
+                canary_percent=10,
+                manifest_path=".mabox/output/manifest.json",
+                min_isolation="micro_vm",
+                require_live_smoke=True,
+            )
+            self.assertEqual(res["mode"], "isolate")
+            self.assertEqual(res["service"]["service_id"], "shop")
+            self.assertEqual(res["service"]["route_version"], 2)
+            self.assertEqual(mock.recorded[-1][1], "/v1/sandboxes/sb-preview-1/promote")
+            self.assertEqual(mock.recorded[-1][2]["canary_percent"], 10)
+            self.assertEqual(mock.recorded[-1][2]["min_isolation"], "micro_vm")
+            self.assertTrue(mock.recorded[-1][2]["require_live_smoke"])
+
+            async def _exercise_async() -> None:
+                aclient = AsyncMaboxClient(endpoint=mock.endpoint, tenant="acme")
+                svc_res = await aclient.promote_sandbox(
+                    "sb-preview-1",
+                    service_id="ml-api",
+                    mode="service",
+                    checkpoint_id="cp-prod-1",
+                    port=9000,
+                    scaling={"min_replicas": 0, "max_replicas": 4},
+                )
+                self.assertEqual(svc_res["mode"], "service")
+                self.assertEqual(svc_res["revision"]["port"], 9000)
 
             asyncio.run(_exercise_async())
 

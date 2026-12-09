@@ -3085,6 +3085,95 @@ async fn execute_data_rpc_dispatch<T: ControlTransport>(
             let _ = ctx.transport.complete_data_rpc(rpc_id, result).await;
             return;
         }
+        SandboxDataRpcKind::DistillIsolate {
+            workdir,
+            manifest_path,
+            smoke_timeout_ms,
+            require_live_smoke,
+            max_bundle_bytes,
+            max_assets_bytes,
+            fence_token,
+        } => {
+            let result = if let Err(message) =
+                check_data_rpc_fence_not_stale(&ctx.active_fences, &dispatch.sandbox, fence_token)
+            {
+                DataRpcResultPayload::Error {
+                    status: 409,
+                    message,
+                }
+            } else {
+                let shard = Arc::clone(
+                    &ctx.shards[worker_shard_index(&dispatch.sandbox, ctx.shards.len())],
+                );
+                let prep = {
+                    let mut guard = shard.lock().await;
+                    let storage = ctx
+                        .layer_store
+                        .clone()
+                        .or_else(|| guard.agent().runtime().shared_storage());
+                    SandboxId::new(dispatch.sandbox.clone())
+                        .map_err(|e| (400_u16, e.to_string()))
+                        .and_then(|id| {
+                            let _ = guard
+                                .agent_mut()
+                                .runtime_mut()
+                                .ensure_slot_resident(&id)
+                                .map_err(|e| (404_u16, e.to_string()))?;
+                            let handle = guard
+                                .agent()
+                                .runtime()
+                                .concurrent_exec_handle(&id)
+                                .map_err(|e| (404_u16, e.to_string()))?
+                                .ok_or_else(|| {
+                                    (
+                                        501_u16,
+                                        "active runtime backend does not support direct sandbox distillation RPCs"
+                                            .to_owned(),
+                                    )
+                                })?;
+                            let storage = storage.ok_or_else(|| {
+                                (
+                                    501_u16,
+                                    "node CAS LayerStore is not initialized for sandbox distillation"
+                                        .to_owned(),
+                                )
+                            })?;
+                            Ok((handle, storage))
+                        })
+                };
+                match prep {
+                    Ok((handle, storage)) => {
+                        let req = crate::promote::DistillIsolateRequest {
+                            workdir,
+                            manifest_path,
+                            smoke_timeout_ms,
+                            require_live_smoke,
+                            max_bundle_bytes,
+                            max_assets_bytes,
+                        };
+                        match tokio::task::spawn_blocking(move || {
+                            crate::promote::distill_isolate_from_handle(&handle, &storage, &req)
+                        })
+                        .await
+                        {
+                            Ok(Ok(artifact)) => {
+                                DataRpcResultPayload::DistilledIsolate(Box::new(artifact))
+                            }
+                            Ok(Err((status, message))) => {
+                                DataRpcResultPayload::Error { status, message }
+                            }
+                            Err(err) => DataRpcResultPayload::Error {
+                                status: 500,
+                                message: format!("distill isolate task panicked: {err}"),
+                            },
+                        }
+                    }
+                    Err((status, message)) => DataRpcResultPayload::Error { status, message },
+                }
+            };
+            let _ = ctx.transport.complete_data_rpc(rpc_id, result).await;
+            return;
+        }
         _ => {}
     }
     let shard = Arc::clone(&ctx.shards[worker_shard_index(&dispatch.sandbox, ctx.shards.len())]);
@@ -3300,7 +3389,8 @@ async fn execute_data_rpc_dispatch<T: ControlTransport>(
         | SandboxDataRpcKind::MountInvalidate { .. }
         | SandboxDataRpcKind::MountAttach { .. }
         | SandboxDataRpcKind::MountDetach { .. }
-        | SandboxDataRpcKind::UpdateEgressProxy { .. } => unreachable!("handled above"),
+        | SandboxDataRpcKind::UpdateEgressProxy { .. }
+        | SandboxDataRpcKind::DistillIsolate { .. } => unreachable!("handled above"),
     };
 
     if let Err(error) = ctx.transport.complete_data_rpc(rpc_id, result).await {

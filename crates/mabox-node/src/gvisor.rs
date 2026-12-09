@@ -78,12 +78,13 @@ use crate::crun::{
     sanitize_id_fragment,
 };
 use crate::engine_kit::{
-    CudaCheckpointError, CudaCheckpointRunner, DEFAULT_EROFS_LAZY_METADATA_PREFETCH_BYTES,
-    DetachedSandboxRecord, EngineHostPresetConfig, EnginePlatform, EnginePlatformConfig,
-    ErofsBackingSource, PinnedEngineCpus, VethPoolBackend, VethPoolConfig, VethSlotAttachment,
-    VethSlotPoolStats, attach_lazy_oci_vfs_lowerdir, clone_tree_cow, copy_tree_cow_with_hides,
-    materialize_overlay_or_cow, read_cgroup_v2_frozen, resolve_cas_erofs_backing,
-    set_cgroup_v2_frozen, trigger_cgroup_v2_memory_reclaim, unmount_overlay_if_mounted,
+    ChunkedTarWriter, CudaCheckpointError, CudaCheckpointRunner,
+    DEFAULT_EROFS_LAZY_METADATA_PREFETCH_BYTES, DetachedSandboxRecord, EngineHostPresetConfig,
+    EnginePlatform, EnginePlatformConfig, ErofsBackingSource, PinnedEngineCpus, VethPoolBackend,
+    VethPoolConfig, VethSlotAttachment, VethSlotPoolStats, attach_lazy_oci_vfs_lowerdir,
+    clone_tree_cow, copy_tree_cow_with_hides, materialize_overlay_or_cow, read_cgroup_v2_frozen,
+    resolve_cas_erofs_backing, set_cgroup_v2_frozen, trigger_cgroup_v2_memory_reclaim,
+    unmount_overlay_if_mounted,
 };
 use crate::template_builder::{self, TemplateBuildOutcome};
 
@@ -969,6 +970,7 @@ struct GVisorRecord {
     allocated_gpus: Vec<String>,
     bundle_dir: PathBuf,
     rootfs_dir: PathBuf,
+    image_ref: String,
     owns_bundle: bool,
     overlay_mounted: bool,
     erofs_rootfs: Option<GVisorErofsAttachment>,
@@ -1016,6 +1018,10 @@ struct GVisorCheckpointMeta {
     runsc_image_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rootfs_archive_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    is_overlay_delta: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lower_image_ref: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "mabox_core::CheckpointKind::is_full_memory_and_disk"
@@ -2088,10 +2094,10 @@ impl GVisorExecHandle {
         let limit = max_bytes
             .unwrap_or(DEFAULT_MAX_ARCHIVE_BYTES)
             .min(DEFAULT_MAX_ARCHIVE_BYTES);
-        let mut buf: Vec<u8> = Vec::new();
         let mut entries = 0_u64;
-        {
-            let mut builder = tar::Builder::new(&mut buf);
+        let writer = ChunkedTarWriter::new(limit, on_chunk);
+        let mut builder = tar::Builder::new(writer);
+        let build_res: Result<(), GVisorRuntimeError> = (|| {
             if host_path.is_file() {
                 let name = host_path
                     .file_name()
@@ -2102,20 +2108,27 @@ impl GVisorExecHandle {
                 entries = append_dir_to_tar(&mut builder, &host_path, Path::new(""))?;
             }
             builder.finish()?;
+            Ok(())
+        })();
+        match build_res {
+            Ok(()) => {
+                let writer = builder.into_inner()?;
+                let total_bytes = writer.finish()?;
+                Ok(GuestArchiveStats {
+                    total_bytes,
+                    entries,
+                })
+            }
+            Err(err) => {
+                if builder.get_ref().exceeded_limit() {
+                    let observed = builder.get_ref().total_bytes();
+                    return Err(GVisorRuntimeError::Fs(format!(
+                        "archive exceeds max_bytes limit ({observed} > {limit})"
+                    )));
+                }
+                Err(err)
+            }
         }
-        let total_bytes = u64::try_from(buf.len()).unwrap_or(u64::MAX);
-        if total_bytes > limit {
-            return Err(GVisorRuntimeError::Fs(format!(
-                "archive exceeds max_bytes limit ({total_bytes} > {limit})"
-            )));
-        }
-        for chunk in buf.chunks(64 * 1024) {
-            on_chunk(chunk)?;
-        }
-        Ok(GuestArchiveStats {
-            total_bytes,
-            entries,
-        })
     }
 
     /// Streams a `tar` archive upload into `dest_dir` inside the sandbox `rootfs/`.
@@ -2209,18 +2222,131 @@ impl GVisorExecHandle {
     }
 }
 
-pub(crate) fn stream_child_output(
-    mut child: std::process::Child,
-    on_chunk: &mut dyn FnMut(GuestOutputStream, &[u8]),
-) -> io::Result<GuestExecResult> {
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let (tx, rx) = std::sync::mpsc::channel::<(GuestOutputStream, Vec<u8>)>();
-    let mut stdout_buf = Vec::new();
-    let mut stderr_buf = Vec::new();
+#[cfg(unix)]
+fn set_pipe_nonblocking<F: std::os::fd::AsFd>(fd: &F) -> io::Result<()> {
+    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+    let flags = fcntl(fd, FcntlArg::F_GETFL).map_err(io::Error::from)?;
+    let updated = OFlag::from_bits_truncate(flags) | OFlag::O_NONBLOCK;
+    fcntl(fd, FcntlArg::F_SETFL(updated)).map_err(io::Error::from)?;
+    Ok(())
+}
 
+#[cfg(unix)]
+fn poll_pipes_retry(fds: &mut [nix::poll::PollFd<'_>]) -> io::Result<()> {
+    loop {
+        match nix::poll::poll(fds, nix::poll::PollTimeout::NONE) {
+            Ok(_) => return Ok(()),
+            Err(nix::errno::Errno::EINTR) => {}
+            Err(err) => return Err(io::Error::from(err)),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn drain_nonblocking_pipe<R: io::Read>(
+    pipe: &mut Option<R>,
+    stream: GuestOutputStream,
+    scratch: &mut [u8],
+    dst_buf: &mut Vec<u8>,
+    on_chunk: &mut dyn FnMut(GuestOutputStream, &[u8]),
+) {
+    while let Some(reader) = pipe.as_mut() {
+        match reader.read(scratch) {
+            Ok(0) => {
+                *pipe = None;
+                break;
+            }
+            Ok(n) => {
+                on_chunk(stream, &scratch[..n]);
+                dst_buf.extend_from_slice(&scratch[..n]);
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => {
+                *pipe = None;
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn drain_child_pipes(
+    mut stdout_pipe: Option<std::process::ChildStdout>,
+    mut stderr_pipe: Option<std::process::ChildStderr>,
+    stdout_buf: &mut Vec<u8>,
+    stderr_buf: &mut Vec<u8>,
+    on_chunk: &mut dyn FnMut(GuestOutputStream, &[u8]),
+) -> io::Result<()> {
+    use std::os::fd::AsFd;
+
+    use nix::poll::{PollFd, PollFlags};
+
+    if let Some(ref out) = stdout_pipe {
+        set_pipe_nonblocking(out)?;
+    }
+    if let Some(ref err) = stderr_pipe {
+        set_pipe_nonblocking(err)?;
+    }
+    let mut scratch = [0_u8; 8192];
+    loop {
+        let (out_ready, err_ready) = match (stdout_pipe.as_ref(), stderr_pipe.as_ref()) {
+            (Some(out), Some(err)) => {
+                let mut fds = [
+                    PollFd::new(out.as_fd(), PollFlags::POLLIN),
+                    PollFd::new(err.as_fd(), PollFlags::POLLIN),
+                ];
+                poll_pipes_retry(&mut fds)?;
+                (
+                    fds[0].revents().is_some_and(|r| !r.is_empty()),
+                    fds[1].revents().is_some_and(|r| !r.is_empty()),
+                )
+            }
+            (Some(out), None) => {
+                let mut fds = [PollFd::new(out.as_fd(), PollFlags::POLLIN)];
+                poll_pipes_retry(&mut fds)?;
+                (fds[0].revents().is_some_and(|r| !r.is_empty()), false)
+            }
+            (None, Some(err)) => {
+                let mut fds = [PollFd::new(err.as_fd(), PollFlags::POLLIN)];
+                poll_pipes_retry(&mut fds)?;
+                (false, fds[0].revents().is_some_and(|r| !r.is_empty()))
+            }
+            (None, None) => break,
+        };
+        if out_ready {
+            drain_nonblocking_pipe(
+                &mut stdout_pipe,
+                GuestOutputStream::Stdout,
+                &mut scratch,
+                stdout_buf,
+                on_chunk,
+            );
+        }
+        if err_ready {
+            drain_nonblocking_pipe(
+                &mut stderr_pipe,
+                GuestOutputStream::Stderr,
+                &mut scratch,
+                stderr_buf,
+                on_chunk,
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn drain_child_pipes(
+    mut stdout_pipe: Option<std::process::ChildStdout>,
+    mut stderr_pipe: Option<std::process::ChildStderr>,
+    stdout_buf: &mut Vec<u8>,
+    stderr_buf: &mut Vec<u8>,
+    on_chunk: &mut dyn FnMut(GuestOutputStream, &[u8]),
+) -> io::Result<()> {
+    let (tx, rx) = std::sync::mpsc::channel::<(GuestOutputStream, Vec<u8>)>();
     std::thread::scope(|scope| {
-        if let Some(mut reader) = stdout_pipe {
+        if let Some(mut reader) = stdout_pipe.take() {
             let tx_out = tx.clone();
             scope.spawn(move || {
                 let mut chunk = [0_u8; 8192];
@@ -2237,7 +2363,7 @@ pub(crate) fn stream_child_output(
                 }
             });
         }
-        if let Some(mut reader) = stderr_pipe {
+        if let Some(mut reader) = stderr_pipe.take() {
             let tx_err = tx.clone();
             scope.spawn(move || {
                 let mut chunk = [0_u8; 8192];
@@ -2263,6 +2389,25 @@ pub(crate) fn stream_child_output(
             }
         }
     });
+    Ok(())
+}
+
+pub(crate) fn stream_child_output(
+    mut child: std::process::Child,
+    on_chunk: &mut dyn FnMut(GuestOutputStream, &[u8]),
+) -> io::Result<GuestExecResult> {
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let mut stdout_buf = Vec::new();
+    let mut stderr_buf = Vec::new();
+
+    drain_child_pipes(
+        stdout_pipe,
+        stderr_pipe,
+        &mut stdout_buf,
+        &mut stderr_buf,
+        on_chunk,
+    )?;
 
     let status = child.wait()?;
     Ok(GuestExecResult {
@@ -2323,6 +2468,7 @@ struct PreparedGVisorNetwork {
 struct PreparedGVisorBundle {
     bundle_dir: PathBuf,
     rootfs_dir: PathBuf,
+    image_ref: String,
     owns_bundle: bool,
     overlay_mounted: bool,
     erofs_rootfs: Option<GVisorErofsAttachment>,
@@ -2756,6 +2902,11 @@ impl GVisorRuntime {
                     has_rootfs_archive: true,
                     runsc_image_digest: None,
                     rootfs_archive_digest: Some(mf.writable_layer.digest.as_str().to_owned()),
+                    is_overlay_delta: mf
+                        .metadata
+                        .get("mabox.overlay_delta")
+                        .is_some_and(|v| v == "true"),
+                    lower_image_ref: mf.metadata.get("mabox.lower_image_ref").cloned(),
                     snapshot_kind: mabox_core::CheckpointKind::DiskOnly,
                     metadata: mf.metadata.clone(),
                     erofs_digest: None,
@@ -3470,6 +3621,7 @@ impl GVisorRuntime {
                     allocated_gpus: rec.allocated_gpus.clone(),
                     bundle_dir: rec.bundle_dir.clone(),
                     rootfs_dir: rec.rootfs_dir.clone(),
+                    image_ref: String::new(),
                     owns_bundle: true,
                     overlay_mounted: rec.overlay_mounted,
                     erofs_rootfs: None,
@@ -4242,6 +4394,7 @@ impl GVisorRuntime {
             return Ok(PreparedGVisorBundle {
                 bundle_dir: candidate,
                 rootfs_dir,
+                image_ref: spec.image_ref.clone(),
                 owns_bundle: false,
                 overlay_mounted: false,
                 erofs_rootfs: None,
@@ -4542,6 +4695,7 @@ impl GVisorRuntime {
         Ok(PreparedGVisorBundle {
             bundle_dir,
             rootfs_dir,
+            image_ref: spec.image_ref.clone(),
             owns_bundle: true,
             overlay_mounted,
             erofs_rootfs: erofs_attachment,
@@ -4829,6 +4983,7 @@ impl RuntimeControl for GVisorRuntime {
                 allocated_gpus,
                 bundle_dir: prepared.bundle_dir,
                 rootfs_dir: prepared.rootfs_dir,
+                image_ref: prepared.image_ref,
                 owns_bundle: prepared.owns_bundle,
                 overlay_mounted: prepared.overlay_mounted,
                 erofs_rootfs: prepared.erofs_rootfs,
@@ -5066,7 +5221,10 @@ impl RuntimeControl for GVisorRuntime {
         let (
             nvproxy_enabled,
             effective_network_mode,
+            bundle_dir,
             rootfs_dir,
+            overlay_mounted,
+            image_ref,
             erofs_rootfs,
             cpu_millicores,
             memory_mib,
@@ -5087,7 +5245,10 @@ impl RuntimeControl for GVisorRuntime {
             (
                 record.nvproxy_enabled,
                 record.effective_network_mode,
+                record.bundle_dir.clone(),
                 record.rootfs_dir.clone(),
+                record.overlay_mounted,
+                record.image_ref.clone(),
                 record.erofs_rootfs.clone(),
                 record.cpu_millicores,
                 record.memory_mib,
@@ -5274,16 +5435,33 @@ impl RuntimeControl for GVisorRuntime {
                 let mut archive_bytes = 0_u64;
                 let mut rootfs_archive_digest = None;
                 let mut rootfs_blob: Option<BlobRef> = None;
-                if rootfs_dir.is_dir() {
+                let upper_dir = bundle_dir.join("upper");
+                let (archive_source, is_overlay_delta, lower_image_ref) =
+                    if overlay_mounted && upper_dir.is_dir() && !image_ref.trim().is_empty() {
+                        (upper_dir, true, Some(image_ref.clone()))
+                    } else {
+                        (rootfs_dir.clone(), false, None)
+                    };
+                if archive_source.is_dir() {
                     let live_stage = cp_dir.join(".live-stage");
                     let _ = fs::remove_dir_all(&live_stage);
-                    crate::engine_kit::oci_rootfs::copy_dir_cow_live(&rootfs_dir, &live_stage)?;
+                    crate::engine_kit::oci_rootfs::copy_dir_cow_live(&archive_source, &live_stage)?;
                     let tar_path = cp_dir.join("rootfs.tar");
                     let tar_res = (|| -> Result<(), GVisorRuntimeError> {
-                        let file = fs::File::create(&tar_path)?;
-                        let mut builder = tar::Builder::new(file);
-                        let _ = append_dir_to_tar(&mut builder, &live_stage, Path::new(""))?;
-                        builder.finish()?;
+                        if is_overlay_delta {
+                            crate::engine_kit::async_cas::pack_directory_to_tar(
+                                &live_stage,
+                                &tar_path,
+                            )
+                            .map_err(GVisorRuntimeError::InvalidBundle)?;
+                        } else {
+                            let file = fs::File::create(&tar_path)?;
+                            let writer = io::BufWriter::with_capacity(256 * 1024, file);
+                            let mut builder = tar::Builder::new(writer);
+                            let _ = append_dir_to_tar(&mut builder, &live_stage, Path::new(""))?;
+                            let mut writer = builder.into_inner()?;
+                            io::Write::flush(&mut writer)?;
+                        }
                         Ok(())
                     })();
                     let _ = fs::remove_dir_all(&live_stage);
@@ -5351,6 +5529,8 @@ impl RuntimeControl for GVisorRuntime {
                     has_rootfs_archive,
                     runsc_image_digest,
                     rootfs_archive_digest,
+                    is_overlay_delta,
+                    lower_image_ref,
                     snapshot_kind: mabox_core::CheckpointKind::FullMemoryAndDisk,
                     metadata: BTreeMap::new(),
                     erofs_digest: erofs_rootfs.as_ref().and_then(|e| e.digest.clone()),
@@ -5438,7 +5618,16 @@ impl RuntimeControl for GVisorRuntime {
         checkpoint: &CheckpointRef,
         metadata: &BTreeMap<String, String>,
     ) -> Result<(), Self::Error> {
-        let (rootfs_dir, cpu_millicores, memory_mib, gpu_count, erofs_rootfs) = {
+        let (
+            bundle_dir,
+            rootfs_dir,
+            overlay_mounted,
+            image_ref,
+            cpu_millicores,
+            memory_mib,
+            gpu_count,
+            erofs_rootfs,
+        ) = {
             let record = self
                 .sandboxes
                 .get(id)
@@ -5455,7 +5644,10 @@ impl RuntimeControl for GVisorRuntime {
                 )));
             }
             (
+                record.bundle_dir.clone(),
                 record.rootfs_dir.clone(),
+                record.overlay_mounted,
+                record.image_ref.clone(),
                 record.cpu_millicores,
                 record.memory_mib,
                 u32::try_from(record.allocated_gpus.len()).unwrap_or(0),
@@ -5475,16 +5667,37 @@ impl RuntimeControl for GVisorRuntime {
         let mut has_rootfs_archive = false;
         let mut archive_bytes = 0_u64;
         let mut rootfs_archive_digest = None;
-        if rootfs_dir.is_dir() {
+        let upper_dir = bundle_dir.join("upper");
+        let (archive_source, is_overlay_delta, lower_image_ref) =
+            if overlay_mounted && upper_dir.is_dir() && !image_ref.trim().is_empty() {
+                (upper_dir, true, Some(image_ref.clone()))
+            } else {
+                (rootfs_dir, false, None)
+            };
+        let mut disk_metadata = metadata.clone();
+        if is_overlay_delta {
+            disk_metadata.insert("mabox.overlay_delta".to_owned(), "true".to_owned());
+            if let Some(ref lower) = lower_image_ref {
+                disk_metadata.insert("mabox.lower_image_ref".to_owned(), lower.clone());
+            }
+        }
+        if archive_source.is_dir() {
             let live_stage = cp_dir.join(".live-stage");
             let _ = fs::remove_dir_all(&live_stage);
-            crate::engine_kit::oci_rootfs::copy_dir_cow_live(&rootfs_dir, &live_stage)?;
+            crate::engine_kit::oci_rootfs::copy_dir_cow_live(&archive_source, &live_stage)?;
             let tar_path = cp_dir.join("rootfs.tar");
             let tar_res = (|| -> Result<(), GVisorRuntimeError> {
-                let file = fs::File::create(&tar_path)?;
-                let mut builder = tar::Builder::new(file);
-                let _ = append_dir_to_tar(&mut builder, &live_stage, Path::new(""))?;
-                builder.finish()?;
+                if is_overlay_delta {
+                    crate::engine_kit::async_cas::pack_directory_to_tar(&live_stage, &tar_path)
+                        .map_err(GVisorRuntimeError::InvalidBundle)?;
+                } else {
+                    let file = fs::File::create(&tar_path)?;
+                    let writer = io::BufWriter::with_capacity(256 * 1024, file);
+                    let mut builder = tar::Builder::new(writer);
+                    let _ = append_dir_to_tar(&mut builder, &live_stage, Path::new(""))?;
+                    let mut writer = builder.into_inner()?;
+                    io::Write::flush(&mut writer)?;
+                }
                 Ok(())
             })();
             let _ = fs::remove_dir_all(&live_stage);
@@ -5512,7 +5725,7 @@ impl RuntimeControl for GVisorRuntime {
                     &source_sandbox,
                     &checkpoint.id,
                     &blob_ref,
-                    metadata.clone(),
+                    disk_metadata,
                     checkpoint.local_only,
                 );
                 rootfs_archive_digest = Some(digest.as_str().to_owned());
@@ -5530,6 +5743,8 @@ impl RuntimeControl for GVisorRuntime {
             has_rootfs_archive,
             runsc_image_digest: None,
             rootfs_archive_digest,
+            is_overlay_delta,
+            lower_image_ref,
             snapshot_kind: mabox_core::CheckpointKind::DiskOnly,
             metadata: metadata.clone(),
             erofs_digest: erofs_rootfs.as_ref().and_then(|e| e.digest.clone()),
@@ -5892,6 +6107,13 @@ impl GVisorRuntime {
         }
         fs::create_dir_all(&rootfs_dir)?;
 
+        let mut restored_overlay_mounted = false;
+        let restored_image_ref = meta
+            .lower_image_ref
+            .clone()
+            .or_else(|| spec_override.map(|s| s.image_ref.clone()))
+            .unwrap_or_default();
+
         if meta.has_rootfs_archive {
             let local_tar = cp_dir.join("rootfs.tar");
             let tar_path = if local_tar.is_file() {
@@ -5916,19 +6138,59 @@ impl GVisorRuntime {
             } else {
                 local_tar
             };
-            let tar_file = match fs::File::open(&tar_path) {
-                Ok(f) => f,
-                Err(err) => {
+            if meta.is_overlay_delta && !restored_image_ref.trim().is_empty() {
+                let preseeded_upper = bundle_dir.join(".restore-upper");
+                if let Err(err) = crate::engine_kit::async_cas::unpack_directory_from_tar(
+                    &tar_path,
+                    &preseeded_upper,
+                ) {
+                    self.release_resources(cpu_millicores, reserved_mem, &allocated_gpus);
+                    let _ = fs::remove_dir_all(&bundle_dir);
+                    return Err(GVisorRuntimeError::InvalidBundle(err));
+                }
+                let resolved_img = match self
+                    .resolve_and_materialize_oci_source(&restored_image_ref, &effective_policy)
+                {
+                    Ok(img) => img,
+                    Err(err) => {
+                        self.release_resources(cpu_millicores, reserved_mem, &allocated_gpus);
+                        let _ = fs::remove_dir_all(&bundle_dir);
+                        return Err(err);
+                    }
+                };
+                match materialize_overlay_or_cow(
+                    &resolved_img.rootfs_dir,
+                    &bundle_dir,
+                    &rootfs_dir,
+                    self.config.use_overlayfs,
+                    Some(&preseeded_upper),
+                ) {
+                    Ok(mounted) => {
+                        restored_overlay_mounted = mounted;
+                        let _ = fs::remove_dir_all(&preseeded_upper);
+                    }
+                    Err(err) => {
+                        self.release_resources(cpu_millicores, reserved_mem, &allocated_gpus);
+                        let _ = fs::remove_dir_all(&bundle_dir);
+                        return Err(GVisorRuntimeError::Io(err));
+                    }
+                }
+            } else {
+                let tar_file = match fs::File::open(&tar_path) {
+                    Ok(f) => f,
+                    Err(err) => {
+                        self.release_resources(cpu_millicores, reserved_mem, &allocated_gpus);
+                        let _ = fs::remove_dir_all(&bundle_dir);
+                        return Err(GVisorRuntimeError::Io(err));
+                    }
+                };
+                let reader = io::BufReader::with_capacity(256 * 1024, tar_file);
+                let mut archive = tar::Archive::new(reader);
+                if let Err(err) = archive.unpack(&rootfs_dir) {
                     self.release_resources(cpu_millicores, reserved_mem, &allocated_gpus);
                     let _ = fs::remove_dir_all(&bundle_dir);
                     return Err(GVisorRuntimeError::Io(err));
                 }
-            };
-            let mut archive = tar::Archive::new(tar_file);
-            if let Err(err) = archive.unpack(&rootfs_dir) {
-                self.release_resources(cpu_millicores, reserved_mem, &allocated_gpus);
-                let _ = fs::remove_dir_all(&bundle_dir);
-                return Err(GVisorRuntimeError::Io(err));
             }
         }
 
@@ -5940,6 +6202,9 @@ impl GVisorRuntime {
             && let Some(raw_digest) = meta.runsc_image_digest.as_deref()
         {
             let parsed = Digest::parse(raw_digest).map_err(|err| {
+                if restored_overlay_mounted {
+                    unmount_overlay_if_mounted(&rootfs_dir);
+                }
                 self.release_resources(cpu_millicores, reserved_mem, &allocated_gpus);
                 let _ = fs::remove_dir_all(&bundle_dir);
                 GVisorRuntimeError::InvalidBundle(format!(
@@ -5950,6 +6215,9 @@ impl GVisorRuntime {
                 .platform
                 .hydrate_dir_from_cas(&parsed, &runsc_image_dir)
             {
+                if restored_overlay_mounted {
+                    unmount_overlay_if_mounted(&rootfs_dir);
+                }
                 self.release_resources(cpu_millicores, reserved_mem, &allocated_gpus);
                 let _ = fs::remove_dir_all(&bundle_dir);
                 return Err(GVisorRuntimeError::InvalidBundle(err));
@@ -5960,6 +6228,9 @@ impl GVisorRuntime {
         let extra_mounts = match self.prepare_policy_mounts(&bundle_dir, &effective_policy) {
             Ok(m) => m,
             Err(err) => {
+                if restored_overlay_mounted {
+                    unmount_overlay_if_mounted(&rootfs_dir);
+                }
                 self.release_resources(cpu_millicores, reserved_mem, &allocated_gpus);
                 let _ = fs::remove_dir_all(&bundle_dir);
                 return Err(err);
@@ -5978,6 +6249,9 @@ impl GVisorRuntime {
         ) {
             Ok(res) => res,
             Err(err) => {
+                if restored_overlay_mounted {
+                    unmount_overlay_if_mounted(&rootfs_dir);
+                }
                 self.release_resources(cpu_millicores, reserved_mem, &allocated_gpus);
                 let _ = fs::remove_dir_all(&bundle_dir);
                 return Err(err);
@@ -6120,6 +6394,9 @@ impl GVisorRuntime {
             if let Some(att) = &network {
                 self.platform.release_network(att);
             }
+            if restored_overlay_mounted {
+                unmount_overlay_if_mounted(&rootfs_dir);
+            }
             self.release_resources(cpu_millicores, reserved_mem, &allocated_gpus);
             let _ = fs::remove_dir_all(&bundle_dir);
             return Err(err);
@@ -6194,6 +6471,9 @@ impl GVisorRuntime {
                     if let Some(att) = &network {
                         self.platform.release_network(att);
                     }
+                    if restored_overlay_mounted {
+                        unmount_overlay_if_mounted(&rootfs_dir);
+                    }
                     self.release_resources(cpu_millicores, reserved_mem, &allocated_gpus);
                     let _ = fs::remove_dir_all(&bundle_dir);
                     return Err(err);
@@ -6218,7 +6498,7 @@ impl GVisorRuntime {
             tenant: effective_policy.labels.get("mabox.tenant").cloned(),
             bundle_dir: bundle_dir.clone(),
             rootfs_dir: rootfs_dir.clone(),
-            overlay_mounted: false,
+            overlay_mounted: restored_overlay_mounted,
             net_slot: network.as_ref().map(|a| a.slot),
             host_ip: network.as_ref().map(|a| a.host_ip),
             container_ip: network.as_ref().map(|a| a.container_ip),
@@ -6253,8 +6533,9 @@ impl GVisorRuntime {
                 allocated_gpus,
                 bundle_dir,
                 rootfs_dir,
+                image_ref: restored_image_ref,
                 owns_bundle: true,
-                overlay_mounted: false,
+                overlay_mounted: restored_overlay_mounted,
                 erofs_rootfs: restored_erofs,
                 nvproxy_enabled,
                 effective_network_mode,
@@ -6614,6 +6895,8 @@ mod tests {
             has_runsc_image: false,
             has_rootfs_archive: true,
             rootfs_archive_digest: None,
+            is_overlay_delta: false,
+            lower_image_ref: None,
             runsc_image_digest: None,
             snapshot_kind: mabox_core::CheckpointKind::FullMemoryAndDisk,
             metadata: BTreeMap::new(),
@@ -8883,5 +9166,36 @@ exit 0
         assert!(no_zram_doc["linux"]["resources"]["unified"]["memory.swap.max"].is_null());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stream_child_output_polls_large_interleaved_stdout_and_stderr_without_deadlock() {
+        // Emit >128 KiB to both stdout and stderr (larger than OS pipe buffer)
+        // to prove single-threaded poll(2) multiplexing drains both pipes
+        // cleanly without spawning threads or deadlocking.
+        let child = Command::new("sh")
+            .args([
+                "-c",
+                "head -c 140000 /dev/zero | tr '\\0' 'O' >&1 & head -c 140000 /dev/zero | tr '\\0' 'E' >&2 & wait",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sh");
+        let mut out_cb_bytes = 0_usize;
+        let mut err_cb_bytes = 0_usize;
+        let res = stream_child_output(child, &mut |stream, chunk| match stream {
+            GuestOutputStream::Stdout => out_cb_bytes += chunk.len(),
+            GuestOutputStream::Stderr => err_cb_bytes += chunk.len(),
+        })
+        .expect("stream_child_output");
+        assert_eq!(res.exit_code, 0);
+        assert_eq!(res.stdout.len(), 140_000);
+        assert_eq!(res.stderr.len(), 140_000);
+        assert_eq!(out_cb_bytes, 140_000);
+        assert_eq!(err_cb_bytes, 140_000);
+        assert!(res.stdout.iter().all(|&b| b == b'O'));
+        assert!(res.stderr.iter().all(|&b| b == b'E'));
     }
 }

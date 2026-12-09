@@ -590,11 +590,14 @@ pub(crate) fn pack_directory_to_tar(src_dir: &Path, tar_path: &Path) -> Result<(
     }
     let file = fs::File::create(tar_path)
         .map_err(|err| format!("create tar {}: {err}", tar_path.display()))?;
-    let mut builder = tar::Builder::new(file);
+    let writer = io::BufWriter::with_capacity(256 * 1024, file);
+    let mut builder = tar::Builder::new(writer);
     append_dir_to_tar(&mut builder, src_dir, Path::new(""))?;
-    builder
-        .finish()
+    let mut writer = builder
+        .into_inner()
         .map_err(|err| format!("finish tar {}: {err}", tar_path.display()))?;
+    io::Write::flush(&mut writer)
+        .map_err(|err| format!("flush tar {}: {err}", tar_path.display()))?;
     Ok(())
 }
 
@@ -700,7 +703,8 @@ pub(crate) fn unpack_directory_from_tar(tar_path: &Path, dest_dir: &Path) -> Res
         .map_err(|err| format!("create unpack destination {}: {err}", dest_dir.display()))?;
     let file = fs::File::open(tar_path)
         .map_err(|err| format!("open tar {}: {err}", tar_path.display()))?;
-    let mut archive = tar::Archive::new(file);
+    let reader = io::BufReader::with_capacity(256 * 1024, file);
+    let mut archive = tar::Archive::new(reader);
     let entries = archive
         .entries()
         .map_err(|err| format!("read tar entries: {err}"))?;

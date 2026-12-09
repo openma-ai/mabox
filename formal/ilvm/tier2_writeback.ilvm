@@ -1,0 +1,300 @@
+// First-Principles ILVM v0.7 specification: Tier-2 Immutable Striped Write-Back
+// LoadingCache (`R = 1` default + `R = 2/3` Chained Pipeline Write `[N1->N2->N3]`
+// + Post-OSS Replica Pruning + Dirty Pin Non-Eviction + TTL Orphan Cleanup,
+// Issue #148, ADR-023).
+//
+// Proves all 6 mandatory crash-consistency & cache-budget invariants:
+//   1. `INV_DIRTY_PINNED_NO_LRU_EVICT`: An unarchived dirty chunk pinned in Tier-2
+//      NVMe (`phase == DirtyPinned && oss_archived == false`) MUST NEVER be LRU-evicted
+//      (`evicted_dirty == false`, `RPO = 0`).
+//   2. `INV_CHAIN_QUORUM_BEFORE_ACK`: Returning `write_acked == true` in `R = 2`
+//      chained mode strictly requires all target chain replicas (`replicas_committed == 2`)
+//      to have verified SHA-256 and atomically renamed `temp -> committed`.
+//   3. `INV_NO_CORRUPT_PUBLISH`: Partial/failed writes leave only abandoned temp blobs
+//      (reclaimed only AFTER writer release / TTL expiry — never racing an active writer)
+//      and NEVER publish a corrupt chunk (`corrupt_published == false`).
+//   4. `INV_POST_OSS_PRUNE_SAFETY`: Extra chain replicas are pruned (`replicas_committed`
+//      reduced from 2 -> 1 hot cache copy) STRICTLY AFTER confirmed OSS/R2 archival
+//      (`oss_archived == true`), and every ack strictly witnesses real effect progress.
+//   5. `INV_SURVIVES_SINGLE_NODE_LOSS`: Killing 1 Tier-2 node while an acknowledged
+//      `R = 2` chunk is unarchived still leaves `>= 1` durable replica pinned on a
+//      surviving Tier-2 node (`RPO = 0` under single Tier-2 `kill -9`).
+//   6. Liveness (`LIVE_DIRTY_ARCHIVED_AND_PRUNED`, `LIVE_ORPHAN_TEMP_CLEANED`):
+//      Under fair archival/prune/TTL scheduling, every pinned `R = 2` chunk archives
+//      to OSS and prunes back to 1 hot copy, and every abandoned temp blob is cleaned.
+
+module tier2_writeback version 1
+
+type ChunkPhase = enum { Absent, TempWriting, DirtyPinned, CleanCached }
+
+state Tier2WriteBackFsm {
+  phase: ChunkPhase = Absent,
+  // Number of committed NVMe replicas across HRW chain (0..=2).
+  replicas_committed: u64 = 0,
+  // Number of `.tmp.<nonce>` partial-write files on disk (0..=1).
+  temp_blobs: u64 = 0,
+  // Monotonic `.tmp.<nonce>` generation counter (0..=2) modeling POSIX per-upload nonce non-aliasing.
+  monotonic temp_gen: u64 = 0,
+  // True while a compute writer actively holds the temp-write session (blocks premature TTL sweep).
+  writer_active: bool = false,
+  // True once an abandoned temp blob's TTL has elapsed without an active writer.
+  temp_ttl_expired: bool = false,
+  // Whether durable archival to Layer-0 OSS/R2 has been confirmed.
+  oss_archived: bool = false,
+  // Whether a single Tier-2 node kill has occurred (tolerated once in R=2).
+  single_node_killed: bool = false,
+
+  // Real progress counters vs ack witnesses (bounded 0..=2, zero vacuity).
+  monotonic temp_sweeps_done: u64 = 0,
+  monotonic temp_sweeps_acked: u64 = 0,
+  monotonic evictions_done: u64 = 0,
+  monotonic evictions_acked: u64 = 0,
+  write_acked: bool = false,
+  archive_acked: bool = false,
+  prune_acked: bool = false,
+
+  // Safety violation latches (must remain false in every reachable state).
+  evicted_dirty: bool = false,
+  corrupt_published: bool = false,
+  pruned_before_oss: bool = false,
+  swept_active_temp: bool = false,
+}
+
+effects {
+  // Stage 1 of chained pipeline: write temp blob `.tmp.<nonce>` on N1 (head).
+  mutating chain_stage_temp_n1() -> ()
+    apply {
+      if phase == Absent {
+        phase = TempWriting;
+        temp_blobs = 1;
+        temp_gen = temp_gen + 1;
+        temp_ttl_expired = false;
+      }
+    };
+
+  // Stage 2 of chained pipeline: stream to N2 (tail), verify SHA-256 on both N1 & N2,
+  // atomically rename `temp -> committed` and pin dirty on both replicas (`R = 2`).
+  mutating chain_verify_and_commit_quorum() -> ()
+    apply {
+      if phase == TempWriting && temp_blobs == 1 {
+        temp_blobs = 0;
+        temp_ttl_expired = false;
+        replicas_committed = 2;
+        phase = DirtyPinned;
+      }
+    };
+
+  // Parallel Tier-2 archiver uploads immutable chunk to OSS/R2 and confirms durability.
+  mutating oss_put_chunk() -> ()
+    apply {
+      if replicas_committed >= 1 && phase == DirtyPinned {
+        oss_archived = true;
+        phase = CleanCached;
+      }
+    };
+
+  // Post-OSS replica pruning: deletes extra replica copy on N2 after OSS confirmation.
+  mutating prune_extra_replica() -> ()
+    apply {
+      if oss_archived == false {
+        pruned_before_oss = true;
+      } else {
+        if replicas_committed > 1 {
+          replicas_committed = 1;
+        }
+      }
+    };
+
+  // Cache-pressure LRU eviction of a CLEAN cached chunk (`phase == CleanCached && oss_archived`).
+  mutating lru_evict_clean_chunk() -> ()
+    apply {
+      if phase == DirtyPinned || oss_archived == false {
+        evicted_dirty = true;
+      } else {
+        if phase == CleanCached && replicas_committed == 1 {
+          replicas_committed = 0;
+          phase = Absent;
+          if evictions_done < 1 {
+            evictions_done = evictions_done + 1;
+          }
+        }
+      }
+    };
+
+  // TTL sweeper unlinks a specific expired `.tmp.<target_gen>` partial-write blob.
+  // A stale retry targeting an older nonce (`target_gen != temp_gen`) is a harmless ENOENT no-op
+  // and NEVER touches a fresh concurrent writer's `.tmp.<new_nonce>`.
+  mutating sweep_orphan_temp_blob(target_gen: u64) -> ()
+    apply {
+      if target_gen == temp_gen && temp_blobs > 0 {
+        if writer_active == true {
+          swept_active_temp = true;
+        } else {
+          if phase == TempWriting && temp_ttl_expired == true {
+            temp_blobs = 0;
+            temp_ttl_expired = false;
+            phase = Absent;
+            if temp_sweeps_done < 1 {
+              temp_sweeps_done = temp_sweeps_done + 1;
+            }
+          }
+        }
+      }
+    };
+}
+
+invariant INV_DIRTY_PINNED_NO_LRU_EVICT "Unarchived dirty chunks pinned in Tier-2 NVMe are NEVER LRU-evicted (RPO=0)" {
+  evicted_dirty == false &&
+  (phase == DirtyPinned => oss_archived == false && replicas_committed >= 1) &&
+  (write_acked == true && oss_archived == false => replicas_committed >= 1 && phase == DirtyPinned)
+}
+
+invariant INV_CHAIN_QUORUM_BEFORE_ACK "Acknowledging R=2 chained write requires verified commit across all chain replicas (or surviving >=1 after single-node kill or post-OSS clean)" {
+  replicas_committed <= 2 &&
+  temp_blobs <= 1 &&
+  temp_gen <= 2 &&
+  temp_sweeps_done <= 1 &&
+  temp_sweeps_acked <= 1 &&
+  evictions_done <= 1 &&
+  evictions_acked <= 1 &&
+  (write_acked == true && single_node_killed == false && oss_archived == false => replicas_committed == 2 && phase == DirtyPinned)
+}
+
+invariant INV_NO_CORRUPT_PUBLISH "Partial/failed temp writes NEVER publish corrupt chunks, and active temp writes are NEVER swept prematurely" {
+  corrupt_published == false &&
+  swept_active_temp == false &&
+  (phase == TempWriting => replicas_committed == 0 && write_acked == false && oss_archived == false) &&
+  (phase == Absent => temp_blobs == 0 && replicas_committed == 0 && temp_ttl_expired == false)
+}
+
+invariant INV_POST_OSS_PRUNE_SAFETY "Extra chain replicas are pruned strictly AFTER confirmed OSS archival, and acks witness real progress" {
+  pruned_before_oss == false &&
+  temp_sweeps_acked <= temp_sweeps_done &&
+  evictions_acked <= evictions_done &&
+  (archive_acked == true => oss_archived == true) &&
+  (prune_acked == true => oss_archived == true && replicas_committed <= 1)
+}
+
+invariant INV_SURVIVES_SINGLE_NODE_LOSS "After a single Tier-2 node kill on an unarchived acked R=2 chunk, >=1 pinned replica survives (RPO=0)" {
+  (single_node_killed == true => (phase == DirtyPinned || oss_archived == true)) &&
+  (single_node_killed == true && write_acked == true && oss_archived == false => replicas_committed >= 1 && phase == DirtyPinned)
+}
+
+eventually strong_fair LIVE_DIRTY_ARCHIVED_AND_PRUNED "Under fair archival and pruning, every pinned dirty chunk archives to OSS and prunes extra replicas to <=1" {
+  (phase == DirtyPinned) ~> (oss_archived == true && replicas_committed <= 1)
+}
+
+eventually strong_fair LIVE_ORPHAN_TEMP_CLEANED "Under fair TTL expiration and sweeping, every abandoned partial-write temp blob is reclaimed" {
+  (phase == TempWriting && writer_active == false && temp_blobs > 0) ~> (temp_blobs == 0)
+}
+
+// Ambient physical time progression: marks an abandoned (inactive) temp blob TTL-expired.
+flow clock_tick_temp_ttl()
+  requires phase == TempWriting && writer_active == false && temp_blobs > 0 && temp_ttl_expired == false
+{
+  temp_ttl_expired = true;
+  return Ok();
+}
+
+// Compute node streams immutable chunk along HRW chain [N1 -> N2]:
+// Holds `writer_active = true` while streaming; releases on any error/completion so abandoned
+// temp blobs become eligible for TTL cleanup without racing active writes.
+flow chained_write_r2()
+  requires phase == Absent && writer_active == false && write_acked == false && oss_archived == false && temp_gen < 2
+{
+  writer_active = true;
+
+  @stage_temp
+  perform chain_stage_temp_n1() on {
+    Rejected | Ambiguous => {
+      writer_active = false;
+      return Err("stage_temp_retry");
+    }
+  };
+
+  @commit_chain
+  perform chain_verify_and_commit_quorum() on {
+    Rejected | Ambiguous => {
+      writer_active = false;
+      return Err("chain_commit_retry");
+    }
+  };
+
+  writer_active = false;
+  if phase != DirtyPinned && oss_archived == false {
+    corrupt_published = true;
+    return Err("commit_postcondition_failed");
+  }
+  write_acked = true;
+  return Ok();
+}
+
+// Background parallel Tier-2 archiver uploads dirty pinned chunk to OSS/R2.
+flow archive_dirty_to_oss()
+  requires phase == DirtyPinned && oss_archived == false && replicas_committed >= 1
+{
+  @oss_put
+  perform oss_put_chunk() on {
+    Rejected | Ambiguous => {
+      return Err("oss_put_retry");
+    }
+  };
+
+  archive_acked = true;
+  return Ok();
+}
+
+// Post-OSS replica pruner reclaims extra chain copy on N2 once OSS confirms durability.
+flow prune_after_oss()
+  requires oss_archived == true && replicas_committed > 1
+{
+  @prune_replica
+  perform prune_extra_replica() on {
+    Rejected | Ambiguous => {
+      return Err("prune_retry");
+    }
+  };
+
+  prune_acked = true;
+  return Ok();
+}
+
+// Ambient single Tier-2 node failure (`kill -9` on N1 while R=2 chunk is live).
+flow fault_kill_one_node()
+  requires single_node_killed == false && replicas_committed == 2 && phase == DirtyPinned
+{
+  single_node_killed = true;
+  replicas_committed = replicas_committed - 1;
+  return Ok();
+}
+
+// Cache-pressure LRU eviction: strictly gated on `phase == CleanCached && oss_archived == true`.
+flow lru_evict_under_pressure()
+  requires phase == CleanCached && oss_archived == true && replicas_committed == 1 && evictions_acked == 0
+{
+  @lru_evict
+  perform lru_evict_clean_chunk() on {
+    Rejected | Ambiguous => {
+      return Err("evict_retry");
+    }
+  };
+
+  evictions_acked = 1;
+  return Ok();
+}
+
+// TTL sweeper cleans up abandoned `.tmp.<nonce>` partial-write files once TTL expires.
+flow sweep_temp_blobs()
+  requires phase == TempWriting && writer_active == false && temp_blobs > 0 && temp_ttl_expired == true
+{
+  let expired_gen = temp_gen;
+  @ttl_sweep
+  perform sweep_orphan_temp_blob(expired_gen) on {
+    Rejected | Ambiguous => {
+      return Err("sweep_retry");
+    }
+  };
+
+  temp_sweeps_acked = 1;
+  return Ok();
+}

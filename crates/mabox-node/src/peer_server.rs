@@ -24,7 +24,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use mabox_control::constant_time_eq;
-use mabox_storage::{Digest, LayerStore, StorageError};
+use mabox_storage::{
+    Digest, HEADER_CHAIN_NEXT, HEADER_CHAIN_ROLE, HEADER_OSS_ARCHIVED, HEADER_REPLICAS_COMMITTED,
+    HEADER_REPLICATION, LayerStore, StorageError, Tier2WriteBackStore, WriteBackReplication,
+};
 use mabox_vfs::TenantReadCache;
 
 /// Default maximum concurrent peer artifact transfers per worker node.
@@ -60,6 +63,15 @@ pub struct PeerServerConfig {
     /// Strictly `false` by default on compute worker nodes to prevent fetch
     /// amplification on live sandbox hosts (Issue #85 Phase 1).
     pub allow_upstream_fetch: bool,
+    /// When `true` (ONLY enabled on dedicated Tier-2 `NodeRole::CacheOnly` nodes),
+    /// enables `PUT /v1/peer/writeback/blobs/{digest}` and
+    /// `DELETE /v1/peer/writeback/replicas/{digest}` backed by `writeback_store`
+    /// (Issue #148, ADR-023).
+    ///
+    /// Strictly `false` by default on compute worker nodes (fail-closed `405`).
+    pub allow_writeback: bool,
+    /// Optional Tier-2 [`Tier2WriteBackStore`] attached when `allow_writeback == true`.
+    pub writeback_store: Option<Arc<Tier2WriteBackStore>>,
     /// Optional node-local [`TenantReadCache`] exposing locally cached immutable
     /// VFS chunks by their full tenant-scoped SHA-256 [`mabox_vfs::TenantChunkKey::digest_hex`]
     /// for same-AZ peer read acceleration (Issue #85).
@@ -81,6 +93,8 @@ impl Default for PeerServerConfig {
             tls_client_auth_required: false,
             allow_insecure_no_auth: false,
             allow_upstream_fetch: false,
+            allow_writeback: false,
+            writeback_store: None,
             vfs_read_cache: None,
             max_concurrent_transfers: DEFAULT_PEER_MAX_CONCURRENCY,
             max_bandwidth_bytes_per_sec: None,
@@ -105,6 +119,8 @@ pub struct PeerServerMetricsSnapshot {
     pub range_cache_hits: u64,
     pub connections_accepted: u64,
     pub active_connections: usize,
+    pub writeback_puts: u64,
+    pub writeback_prunes: u64,
 }
 
 /// Lock-free runtime counters for the Peer CAS server.
@@ -123,6 +139,8 @@ pub struct PeerServerMetrics {
     range_cache_hits: AtomicU64,
     connections_accepted: AtomicU64,
     active_connections: AtomicUsize,
+    writeback_puts: AtomicU64,
+    writeback_prunes: AtomicU64,
 }
 
 impl PeerServerMetrics {
@@ -143,6 +161,8 @@ impl PeerServerMetrics {
             range_cache_hits: self.range_cache_hits.load(Ordering::Relaxed),
             connections_accepted: self.connections_accepted.load(Ordering::Relaxed),
             active_connections: self.active_connections.load(Ordering::Relaxed),
+            writeback_puts: self.writeback_puts.load(Ordering::Relaxed),
+            writeback_prunes: self.writeback_prunes.load(Ordering::Relaxed),
         }
     }
 }
@@ -293,6 +313,7 @@ impl Drop for UpstreamLeaderGuard<'_> {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct SharedPeerServerState {
     storage: Arc<LayerStore>,
     vfs_read_cache: Option<Arc<TenantReadCache>>,
@@ -301,6 +322,8 @@ struct SharedPeerServerState {
     tls_client_auth_required: bool,
     allow_insecure_no_auth: bool,
     allow_upstream_fetch: bool,
+    allow_writeback: bool,
+    writeback_store: Option<Arc<Tier2WriteBackStore>>,
     max_concurrent_transfers: usize,
     max_connections: usize,
     io_timeout: Duration,
@@ -474,6 +497,8 @@ pub fn start_peer_artifact_server(
         tls_client_auth_required: config.tls_client_auth_required,
         allow_insecure_no_auth: config.allow_insecure_no_auth,
         allow_upstream_fetch: config.allow_upstream_fetch,
+        allow_writeback: config.allow_writeback,
+        writeback_store: config.writeback_store,
         max_concurrent_transfers,
         max_connections,
         io_timeout: config.io_timeout.max(Duration::from_millis(100)),
@@ -552,6 +577,11 @@ struct ParsedHttpRequest {
     path: String,
     authorization: Option<String>,
     range: Option<String>,
+    content_length: Option<u64>,
+    chain_next: Option<String>,
+    replication: Option<u8>,
+    chain_role: Option<String>,
+    oss_archived: bool,
     keep_alive: bool,
 }
 
@@ -584,6 +614,11 @@ fn read_http_request<R: BufRead>(reader: &mut R) -> io::Result<Option<ParsedHttp
 
     let mut authorization = None;
     let mut range = None;
+    let mut content_length = None;
+    let mut chain_next = None;
+    let mut replication = None;
+    let mut chain_role = None;
+    let mut oss_archived = false;
     let mut connection_close = false;
     let mut connection_keep_alive = false;
     for _ in 0..MAX_REQUEST_HEADERS {
@@ -605,6 +640,16 @@ fn read_http_request<R: BufRead>(reader: &mut R) -> io::Result<Option<ParsedHttp
                 authorization = Some(val.to_owned());
             } else if key.eq_ignore_ascii_case("range") {
                 range = Some(val.to_owned());
+            } else if key.eq_ignore_ascii_case("content-length") {
+                content_length = val.parse::<u64>().ok();
+            } else if key.eq_ignore_ascii_case(HEADER_CHAIN_NEXT) {
+                chain_next = Some(val.to_owned());
+            } else if key.eq_ignore_ascii_case(HEADER_REPLICATION) {
+                replication = val.parse::<u8>().ok();
+            } else if key.eq_ignore_ascii_case(HEADER_CHAIN_ROLE) {
+                chain_role = Some(val.to_owned());
+            } else if key.eq_ignore_ascii_case(HEADER_OSS_ARCHIVED) {
+                oss_archived = val.eq_ignore_ascii_case("true") || val == "1";
             } else if key.eq_ignore_ascii_case("connection") {
                 for token in val.split(',').map(str::trim) {
                     if token.eq_ignore_ascii_case("close") {
@@ -624,6 +669,11 @@ fn read_http_request<R: BufRead>(reader: &mut R) -> io::Result<Option<ParsedHttp
         path,
         authorization,
         range,
+        content_length,
+        chain_next,
+        replication,
+        chain_role,
+        oss_archived,
         keep_alive,
     }))
 }
@@ -698,8 +748,7 @@ fn handle_http_connection<S: Read + Write>(
         let keep_alive = req.keep_alive
             && req_idx + 1 < MAX_KEEP_ALIVE_REQUESTS_PER_CONN
             && !state.shutdown.load(Ordering::Acquire);
-        let continue_conn =
-            handle_parsed_request(reader.get_mut(), &req, state, is_tls, keep_alive)?;
+        let continue_conn = handle_parsed_request(&mut reader, &req, state, is_tls, keep_alive)?;
         if !continue_conn {
             break;
         }
@@ -707,8 +756,8 @@ fn handle_http_connection<S: Read + Write>(
     Ok(())
 }
 
-fn handle_parsed_request<S: Write>(
-    stream: &mut S,
+fn handle_parsed_request<S: Read + Write>(
+    reader: &mut BufReader<S>,
     req: &ParsedHttpRequest,
     state: &SharedPeerServerState,
     is_tls: bool,
@@ -719,7 +768,7 @@ fn handle_parsed_request<S: Write>(
     if req.path == "/healthz" {
         if req.method != "GET" {
             write_simple_response(
-                stream,
+                reader.get_mut(),
                 405,
                 "Method Not Allowed",
                 "method not allowed",
@@ -727,13 +776,22 @@ fn handle_parsed_request<S: Write>(
             )?;
             return Ok(false);
         }
-        write_json_response(stream, 200, "OK", br#"{"status":"ok"}"#, keep_alive)?;
+        write_json_response(
+            reader.get_mut(),
+            200,
+            "OK",
+            br#"{"status":"ok"}"#,
+            keep_alive,
+        )?;
         return Ok(keep_alive);
     }
 
-    if req.method != "GET" {
+    let is_writeback_method = matches!(req.method.as_str(), "PUT" | "DELETE");
+    if req.method != "GET"
+        && (!is_writeback_method || !state.allow_writeback || state.writeback_store.is_none())
+    {
         write_simple_response(
-            stream,
+            reader.get_mut(),
             405,
             "Method Not Allowed",
             "peer CAS endpoint is strictly read-only",
@@ -744,20 +802,182 @@ fn handle_parsed_request<S: Write>(
 
     if !is_authorized(req, state, is_tls) {
         state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
-        write_simple_response(stream, 401, "Unauthorized", "unauthorized", false)?;
+        write_simple_response(reader.get_mut(), 401, "Unauthorized", "unauthorized", false)?;
+        return Ok(false);
+    }
+
+    if req.method == "PUT"
+        && let Some(raw_digest) = req.path.strip_prefix("/v1/peer/writeback/blobs/")
+    {
+        return handle_writeback_put_request(reader, state, req, raw_digest);
+    }
+
+    if req.method == "DELETE"
+        && let Some(raw_digest) = req.path.strip_prefix("/v1/peer/writeback/replicas/")
+    {
+        return handle_writeback_prune_request(
+            reader.get_mut(),
+            state,
+            req,
+            raw_digest,
+            keep_alive,
+        );
+    }
+
+    if req.method != "GET" {
+        write_simple_response(reader.get_mut(), 404, "Not Found", "not found", false)?;
         return Ok(false);
     }
 
     if let Some(raw_digest) = req.path.strip_prefix("/v1/peer/blobs/") {
-        return handle_blob_request(stream, state, raw_digest, req.range.as_deref(), keep_alive);
+        return handle_blob_request(
+            reader.get_mut(),
+            state,
+            raw_digest,
+            req.range.as_deref(),
+            keep_alive,
+        );
     }
 
     if let Some(rest) = req.path.strip_prefix("/v1/peer/manifests/") {
-        return handle_manifest_request(stream, state, rest, keep_alive);
+        return handle_manifest_request(reader.get_mut(), state, rest, keep_alive);
     }
 
-    write_simple_response(stream, 404, "Not Found", "not found", keep_alive)?;
+    write_simple_response(reader.get_mut(), 404, "Not Found", "not found", keep_alive)?;
     Ok(keep_alive)
+}
+
+fn handle_writeback_put_request<S: Read + Write>(
+    reader: &mut BufReader<S>,
+    state: &SharedPeerServerState,
+    req: &ParsedHttpRequest,
+    raw_digest: &str,
+) -> io::Result<bool> {
+    let Some(store) = state.writeback_store.as_ref() else {
+        write_simple_response(
+            reader.get_mut(),
+            405,
+            "Method Not Allowed",
+            "tier2 write-back disabled",
+            false,
+        )?;
+        return Ok(false);
+    };
+    let Ok(digest) = Digest::parse(raw_digest) else {
+        write_simple_response(
+            reader.get_mut(),
+            400,
+            "Bad Request",
+            "invalid digest",
+            false,
+        )?;
+        return Ok(false);
+    };
+    let Some(content_length) = req.content_length else {
+        write_simple_response(
+            reader.get_mut(),
+            411,
+            "Length Required",
+            "Content-Length header is required",
+            false,
+        )?;
+        return Ok(false);
+    };
+    let Some(_permit) = TransferPermit::try_acquire(&state.metrics, state.max_concurrent_transfers)
+    else {
+        write_throttled_response(reader.get_mut())?;
+        return Ok(false);
+    };
+
+    let replication = match req.replication.unwrap_or(1) {
+        0 | 1 => WriteBackReplication::Single,
+        r => WriteBackReplication::Chained { replicas: r },
+    };
+    let chain_next: Vec<String> = req.chain_next.as_deref().map_or_default(|raw| {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect()
+    });
+    let is_chain_head = !req
+        .chain_role
+        .as_deref()
+        .is_some_and(|r| r.eq_ignore_ascii_case("replica"));
+
+    match store.accept_writeback_stream(
+        &digest,
+        content_length,
+        replication,
+        &chain_next,
+        is_chain_head,
+        reader,
+    ) {
+        Ok(receipt) => {
+            state.metrics.writeback_puts.fetch_add(1, Ordering::Relaxed);
+            let body = format!(
+                r#"{{"digest":"{}","bytes":{},"replicas_committed":{},"idempotent_hit":{}}}"#,
+                receipt.digest.as_str(),
+                receipt.bytes,
+                receipt.replicas_committed,
+                receipt.idempotent_hit
+            );
+            let header = format!(
+                "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{HEADER_REPLICAS_COMMITTED}: {}\r\nConnection: close\r\n\r\n",
+                body.len(),
+                receipt.replicas_committed
+            );
+            let out = reader.get_mut();
+            out.write_all(header.as_bytes())?;
+            out.write_all(body.as_bytes())?;
+            out.flush()?;
+            Ok(false)
+        }
+        Err(err) => {
+            let (code, reason) = err.http_status();
+            write_simple_response(reader.get_mut(), code, reason, &err.to_string(), false)?;
+            Ok(false)
+        }
+    }
+}
+
+fn handle_writeback_prune_request<S: Write>(
+    stream: &mut S,
+    state: &SharedPeerServerState,
+    req: &ParsedHttpRequest,
+    raw_digest: &str,
+    keep_alive: bool,
+) -> io::Result<bool> {
+    let Some(store) = state.writeback_store.as_ref() else {
+        write_simple_response(
+            stream,
+            405,
+            "Method Not Allowed",
+            "tier2 write-back disabled",
+            false,
+        )?;
+        return Ok(false);
+    };
+    let Ok(digest) = Digest::parse(raw_digest) else {
+        write_simple_response(stream, 400, "Bad Request", "invalid digest", keep_alive)?;
+        return Ok(keep_alive);
+    };
+    match store.handle_prune_replica(&digest, req.oss_archived) {
+        Ok(pruned) => {
+            state
+                .metrics
+                .writeback_prunes
+                .fetch_add(1, Ordering::Relaxed);
+            let body = format!(r#"{{"pruned":{pruned}}}"#);
+            write_json_response(stream, 200, "OK", body.as_bytes(), keep_alive)?;
+            Ok(keep_alive)
+        }
+        Err(err) => {
+            let (code, reason) = err.http_status();
+            write_simple_response(stream, code, reason, &err.to_string(), keep_alive)?;
+            Ok(keep_alive)
+        }
+    }
 }
 
 fn is_authorized(req: &ParsedHttpRequest, state: &SharedPeerServerState, is_tls: bool) -> bool {

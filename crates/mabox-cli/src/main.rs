@@ -11,6 +11,8 @@ mod dev_server;
 mod http_client;
 mod local_attach;
 mod worktree;
+mod wt_mcp;
+mod wt_tui;
 
 use std::collections::BTreeMap;
 use std::env;
@@ -5478,7 +5480,7 @@ SANDBOX LIFECYCLE (IDENTICAL ON LOCAL & CLOUD)
   rollout           Orchestrate progressive rollouts with SLO gates & rollback (`rollout start|ls|status|promote|pause|resume|rollback`)
   profiles          List workload trimming profiles
   template          Build, list, inspect, and remove dynamic OCI templates (`template build|ls|inspect|rm`)
-  worktree | wt     Isolated Agent Worktrees (`wt init|fork|ls|exec|shell|preview|step|diff|merge|publish|rm`)
+  worktree | wt     Isolated Agent Worktrees (`wt init|fork|ls|exec|shell|preview|step|diff|merge|publish|rm|mcp|ui`)
   inspect           Print full JSON record for one sandbox
   cp                Copy files between host and <sandbox>:/path
   shell             Attach interactive PTY shell (apple-vz, firecracker, linux-ns, wsl, container)

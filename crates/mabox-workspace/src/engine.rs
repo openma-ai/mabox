@@ -154,6 +154,8 @@ pub struct WorktreeStatusView {
     pub base_commit: String,
     pub step_count: usize,
     pub last_checkpoint_id: Option<String>,
+    #[serde(default)]
+    pub last_activity_unix_ms: u64,
     pub created_at_unix_ms: u64,
 }
 
@@ -1029,6 +1031,11 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                     base_commit: record.base_commit.clone(),
                     step_count: record.steps.len(),
                     last_checkpoint_id: record.last_checkpoint_id.clone(),
+                    last_activity_unix_ms: if record.last_activity_unix_ms > 0 {
+                        record.last_activity_unix_ms
+                    } else {
+                        record.created_at_unix_ms
+                    },
                     created_at_unix_ms: record.created_at_unix_ms,
                 });
             }

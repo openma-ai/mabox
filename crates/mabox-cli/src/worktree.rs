@@ -656,7 +656,7 @@ impl WorkspaceControlClient for CliWorkspaceClient {
     }
 }
 
-fn build_engine(
+pub(crate) fn build_engine(
     globals: &GlobalOpts,
     start_dir: Option<&PathBuf>,
 ) -> Result<WorkspaceEngine<CliWorkspaceClient>, String> {
@@ -732,6 +732,8 @@ pub async fn cmd_worktree(globals: &mut GlobalOpts, args: &[String]) -> Result<E
             cmd_wt_refresh_base(globals, rest).await?;
             Ok(ExitCode::SUCCESS)
         }
+        "mcp" => crate::wt_mcp::cmd_wt_mcp(globals, rest).await,
+        "ui" | "watch" => crate::wt_tui::cmd_wt_tui(globals, rest).await,
         other => Err(format!(
             "unknown subcommand `mabox worktree {other}`; run `mabox wt --help`"
         )),
@@ -761,7 +763,9 @@ SUBCOMMANDS
   sync <NAME>               Sync newer host/remote commits (--from HEAD|origin/main) into warm VM
   rm <NAME>                 Destroy worktree and clean frozen base (--all, --force)
   refresh                   Re-bake warm OCI template Golden Snapshot (--template ID)
-  refresh-base              Build or incrementally git-fetch update shared base.ext4 (--base REF, --fetch, --force)"
+  refresh-base              Build or incrementally git-fetch update shared base.ext4 (--base REF, --fetch, --force)
+  mcp [--repo PATH]         Start thin JSON-RPC 2.0 MCP server over stdio exposing all wt_* tools
+  ui | watch [--once]       Launch lightweight interactive TUI dashboard for parallel agent worktrees"
     );
 }
 

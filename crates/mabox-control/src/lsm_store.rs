@@ -5820,65 +5820,85 @@ impl LsmStore {
         now_unix_ms: u64,
         max_heartbeat_age_ms: u64,
     ) -> Result<Vec<(NodeId, NodeCommand)>, ControlError> {
-        let mut assigned = Vec::new();
-        let mut pending: Vec<crate::PendingAssignmentCandidate> = self
-            .load_state()?
+        // Lock-free papaya short-circuit: avoid full `load_state()` on worker
+        // heartbeats when no sandboxes are queued for placement.
+        {
+            let sb_guard = self.inner.sandboxes.pin();
+            let has_pending = sb_guard.values().any(|sb| {
+                sb.item.pending_assignment
+                    && sb.item.observed == SandboxStateWire::Creating
+                    && sb.item.desired == DesiredState::Running
+                    && sb.item.assigned_node.is_none()
+            });
+            if !has_pending {
+                return Ok(Vec::new());
+            }
+        }
+
+        let mut state = self.load_state()?;
+        let mut pending_indices: Vec<usize> = state
             .sandboxes
-            .into_iter()
-            .filter(|sb| {
-                sb.pending_assignment
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, sb)| {
+                (sb.pending_assignment
                     && sb.observed == SandboxStateWire::Creating
                     && sb.desired == DesiredState::Running
-                    && sb.assigned_node.is_none()
-            })
-            .map(|sb| {
-                let preferred_artifacts = crate::sandbox_preferred_artifacts(&sb, None, None);
-                crate::PendingAssignmentCandidate {
-                    tenant: sb.tenant,
-                    sandbox: sb.sandbox,
-                    revision: sb.revision,
-                    preferred_artifacts,
-                }
+                    && sb.assigned_node.is_none())
+                .then_some(idx)
             })
             .collect();
-        pending.sort_by(|left, right| {
-            left.tenant
-                .cmp(&right.tenant)
-                .then_with(|| left.sandbox.cmp(&right.sandbox))
+        if pending_indices.is_empty() {
+            return Ok(Vec::new());
+        }
+        pending_indices.sort_by(|&left, &right| {
+            state.sandboxes[left]
+                .tenant
+                .cmp(&state.sandboxes[right].tenant)
+                .then_with(|| {
+                    state.sandboxes[left]
+                        .sandbox
+                        .cmp(&state.sandboxes[right].sandbox)
+                })
         });
 
-        for candidate in pending {
-            let state = self.load_state()?;
-            let Some(sb) = state
-                .sandboxes
-                .iter()
-                .find(|sb| sb.tenant == candidate.tenant && sb.sandbox == candidate.sandbox)
-            else {
-                continue;
-            };
-            let Ok(Some(target)) = state.select_node_for_sandbox_with_policy(
-                sb,
+        let mut capacities = state.node_capacities();
+        let mut assigned = Vec::with_capacity(pending_indices.len());
+        for idx in pending_indices {
+            let preferred_artifacts =
+                crate::sandbox_preferred_artifacts(&state.sandboxes[idx], None, None);
+            let Ok(Some(target)) = state.select_node_for_sandbox_from_capacities(
+                &capacities,
+                &state.sandboxes[idx],
                 None,
                 now_unix_ms,
                 max_heartbeat_age_ms,
                 strategy,
-                &candidate.preferred_artifacts,
+                &preferred_artifacts,
                 None,
             ) else {
                 continue;
             };
+            let tenant = state.sandboxes[idx].tenant.clone();
+            let sandbox_name = state.sandboxes[idx].sandbox.clone();
+            let revision = state.sandboxes[idx].revision;
             let key = SandboxKey::new(
-                candidate.tenant,
-                mabox_core::SandboxId::new(candidate.sandbox.clone())
+                tenant,
+                mabox_core::SandboxId::new(sandbox_name.clone())
                     .map_err(|error| ControlError::InvalidIdentity(error.to_string()))?,
             )?;
-            let node_id = NodeId::new(target.id)?;
-            let idem = IdempotencyKey::new(format!(
-                "auto-claim-{}-r{}",
-                candidate.sandbox, candidate.revision
-            ))?;
-            match self.assign_node(&key, &node_id, candidate.revision, &idem) {
-                Ok(cmd) => assigned.push((node_id, cmd)),
+            let node_id = NodeId::new(target.id.clone())?;
+            let idem = IdempotencyKey::new(format!("auto-claim-{sandbox_name}-r{revision}"))?;
+            match self.assign_node(&key, &node_id, revision, &idem) {
+                Ok(cmd) => {
+                    state.sandboxes[idx].assigned_node = Some(target.id.clone());
+                    state.sandboxes[idx].pending_assignment = false;
+                    state.sandboxes[idx].revision = state.sandboxes[idx].revision.saturating_add(1);
+                    if let Some(cap) = capacities.iter_mut().find(|n| n.id == target.id) {
+                        cap.record_active_sandbox_allocation(&state.sandboxes[idx]);
+                    }
+                    assigned.push((node_id, cmd));
+                }
                 Err(ControlError::RevisionConflict { .. } | ControlError::InvalidNodeState(_)) => {}
                 Err(error) => return Err(error),
             }

@@ -4109,84 +4109,102 @@ impl ControlServer {
         if !self.runtime.services.has_any_services() {
             return report;
         }
-        let Ok(state) = self.repo.load_state().await else {
+        let Ok(mut state) = self.repo.load_state().await else {
             return report;
         };
 
         // Pass 1: synchronize tracked replica health against live SandboxRecords
         // via the pure FVDD `mabox_core::fsm::service::evaluate_replica_health_sync` kernel.
-        for replica in self.runtime.services.all_replicas() {
-            let sb = state
+        // Build O(1) lookup indices once instead of O(R * N) linear scans.
+        {
+            let sandbox_by_key: std::collections::HashMap<(&str, &str), usize> = state
                 .sandboxes
                 .iter()
-                .find(|s| s.tenant == replica.tenant && s.sandbox == replica.sandbox_id);
-            let observed = match sb.map(|p| p.observed) {
-                Some(SandboxStateWire::Running) => {
-                    mabox_core::fsm::service::ObservedReplicaSandbox::Running
-                }
-                Some(SandboxStateWire::Creating) => {
-                    mabox_core::fsm::service::ObservedReplicaSandbox::Creating
-                }
-                Some(SandboxStateWire::Paused) => {
-                    mabox_core::fsm::service::ObservedReplicaSandbox::Paused
-                }
-                Some(SandboxStateWire::Dormant) => {
-                    mabox_core::fsm::service::ObservedReplicaSandbox::Dormant
-                }
-                Some(SandboxStateWire::Stopping) => {
-                    mabox_core::fsm::service::ObservedReplicaSandbox::Stopping
-                }
-                Some(SandboxStateWire::Stopped) => {
-                    mabox_core::fsm::service::ObservedReplicaSandbox::Stopped
-                }
-                Some(SandboxStateWire::Failed) => {
-                    mabox_core::fsm::service::ObservedReplicaSandbox::Failed
-                }
-                None => mabox_core::fsm::service::ObservedReplicaSandbox::Missing,
-            };
-            let node_id = sb.and_then(|p| p.assigned_node.clone());
-            let node_changed = replica.node_id != node_id;
-            match mabox_core::fsm::service::evaluate_replica_health_sync(
-                replica.health_state.as_fsm_health(),
-                observed,
-                node_changed,
-                now_unix_ms.saturating_sub(replica.created_unix_ms),
-                unhealthy_gc_ms,
-            ) {
-                mabox_core::fsm::service::ReplicaHealthSyncDecision::PromoteReady {
-                    newly_ready,
-                } => {
-                    let iso = node_id
-                        .as_deref()
-                        .and_then(|nid| state.nodes.iter().find(|n| n.id == nid))
-                        .and_then(|n| n.isolation_classes.iter().max().copied())
-                        .or(Some(replica.isolation_class));
-                    self.runtime.services.update_replica_health(
-                        &replica.tenant,
-                        &replica.sandbox_id,
-                        crate::ReplicaHealthState::Ready,
-                        node_id,
-                        iso,
-                        now_unix_ms,
-                    );
-                    if newly_ready {
-                        report.replicas_promoted_ready =
-                            report.replicas_promoted_ready.saturating_add(1);
+                .enumerate()
+                .map(|(idx, s)| ((s.tenant.as_str(), s.sandbox.as_str()), idx))
+                .collect();
+            let node_max_iso: std::collections::HashMap<&str, mabox_core::IsolationClass> = state
+                .nodes
+                .iter()
+                .filter_map(|n| {
+                    n.isolation_classes
+                        .iter()
+                        .max()
+                        .copied()
+                        .map(|iso| (n.id.as_str(), iso))
+                })
+                .collect();
+            for replica in self.runtime.services.all_replicas() {
+                let sb = sandbox_by_key
+                    .get(&(replica.tenant.as_str(), replica.sandbox_id.as_str()))
+                    .map(|&idx| &state.sandboxes[idx]);
+                let observed = match sb.map(|p| p.observed) {
+                    Some(SandboxStateWire::Running) => {
+                        mabox_core::fsm::service::ObservedReplicaSandbox::Running
                     }
+                    Some(SandboxStateWire::Creating) => {
+                        mabox_core::fsm::service::ObservedReplicaSandbox::Creating
+                    }
+                    Some(SandboxStateWire::Paused) => {
+                        mabox_core::fsm::service::ObservedReplicaSandbox::Paused
+                    }
+                    Some(SandboxStateWire::Dormant) => {
+                        mabox_core::fsm::service::ObservedReplicaSandbox::Dormant
+                    }
+                    Some(SandboxStateWire::Stopping) => {
+                        mabox_core::fsm::service::ObservedReplicaSandbox::Stopping
+                    }
+                    Some(SandboxStateWire::Stopped) => {
+                        mabox_core::fsm::service::ObservedReplicaSandbox::Stopped
+                    }
+                    Some(SandboxStateWire::Failed) => {
+                        mabox_core::fsm::service::ObservedReplicaSandbox::Failed
+                    }
+                    None => mabox_core::fsm::service::ObservedReplicaSandbox::Missing,
+                };
+                let node_id = sb.and_then(|p| p.assigned_node.clone());
+                let node_changed = replica.node_id != node_id;
+                match mabox_core::fsm::service::evaluate_replica_health_sync(
+                    replica.health_state.as_fsm_health(),
+                    observed,
+                    node_changed,
+                    now_unix_ms.saturating_sub(replica.created_unix_ms),
+                    unhealthy_gc_ms,
+                ) {
+                    mabox_core::fsm::service::ReplicaHealthSyncDecision::PromoteReady {
+                        newly_ready,
+                    } => {
+                        let iso = node_id
+                            .as_deref()
+                            .and_then(|nid| node_max_iso.get(nid).copied())
+                            .or(Some(replica.isolation_class));
+                        self.runtime.services.update_replica_health(
+                            &replica.tenant,
+                            &replica.sandbox_id,
+                            crate::ReplicaHealthState::Ready,
+                            node_id,
+                            iso,
+                            now_unix_ms,
+                        );
+                        if newly_ready {
+                            report.replicas_promoted_ready =
+                                report.replicas_promoted_ready.saturating_add(1);
+                        }
+                    }
+                    mabox_core::fsm::service::ReplicaHealthSyncDecision::MarkUnhealthy => {
+                        self.runtime.services.update_replica_health(
+                            &replica.tenant,
+                            &replica.sandbox_id,
+                            crate::ReplicaHealthState::Unhealthy,
+                            None,
+                            None,
+                            now_unix_ms,
+                        );
+                        report.replicas_marked_unhealthy =
+                            report.replicas_marked_unhealthy.saturating_add(1);
+                    }
+                    mabox_core::fsm::service::ReplicaHealthSyncDecision::NoChange => {}
                 }
-                mabox_core::fsm::service::ReplicaHealthSyncDecision::MarkUnhealthy => {
-                    self.runtime.services.update_replica_health(
-                        &replica.tenant,
-                        &replica.sandbox_id,
-                        crate::ReplicaHealthState::Unhealthy,
-                        None,
-                        None,
-                        now_unix_ms,
-                    );
-                    report.replicas_marked_unhealthy =
-                        report.replicas_marked_unhealthy.saturating_add(1);
-                }
-                mabox_core::fsm::service::ReplicaHealthSyncDecision::NoChange => {}
             }
         }
 
@@ -4196,6 +4214,10 @@ impl ControlServer {
             drain_grace_ms,
             unhealthy_gc_ms,
         );
+
+        let mut cached_node_caps: Option<Vec<crate::NodeCapacityView>> = None;
+        let mut tenant_disk_cache: std::collections::HashMap<String, u64> =
+            std::collections::HashMap::new();
 
         for action in plan.provision {
             let Ok(key) = make_key(&action.tenant, &action.sandbox_id) else {
@@ -4267,10 +4289,9 @@ impl ControlServer {
             }
             if let Some(requested_disk_mib) = policy.disk_size_mib {
                 if self.config.max_tenant_disk_mib.is_some() {
-                    let Ok(quota_state) = self.repo.load_state().await else {
-                        continue;
-                    };
-                    let allocated = tenant_allocated_disk_mib(&quota_state, &action.tenant);
+                    let allocated = *tenant_disk_cache
+                        .entry(action.tenant.clone())
+                        .or_insert_with(|| tenant_allocated_disk_mib(&state, &action.tenant));
                     if self
                         .config
                         .check_tenant_disk_quota(
@@ -4312,50 +4333,63 @@ impl ControlServer {
             let Ok(op) = self.repo.create_with_policy(&create_req, &policy).await else {
                 continue;
             };
+            if !op.replayed
+                && let Some(requested_disk_mib) = policy.disk_size_mib
+                && let Some(allocated) = tenant_disk_cache.get_mut(&action.tenant)
+            {
+                *allocated = allocated.saturating_add(u64::from(requested_disk_mib));
+            }
 
             let mut assigned_node: Option<String> = None;
             let mut assigned_iso = action.isolation.min_class;
-            if let Ok(fresh_state) = self.repo.load_state().await
-                && let Some(sb) = fresh_state
-                    .sandboxes
-                    .iter()
-                    .find(|s| s.tenant == action.tenant && s.sandbox == action.sandbox_id)
-            {
-                let preferred =
-                    crate::sandbox_preferred_artifacts(sb, None, Some(&self.config.profiles));
-                if let Ok(Some(node)) = fresh_state.select_node_for_sandbox_with_policy(
-                    sb,
-                    None,
-                    now_unix_ms,
-                    60_000,
-                    self.config.scheduler_strategy,
-                    &preferred,
-                    self.config.cloud_isolation_policy.as_ref(),
-                ) && let Ok(node_id) = NodeId::new(node.id.clone())
-                    && let Ok(assign_idem) = IdempotencyKey::new(format!(
-                        "svc-reconcile-assign-{}-{now_unix_ms}",
-                        action.sandbox_id
-                    ))
-                    && self
-                        .repo
-                        .assign_node(&key, &node_id, op.sandbox.revision, &assign_idem)
-                        .await
-                        .is_ok()
-                {
-                    self.runtime.notify_node(node_id.as_str());
-                    assigned_node = Some(node.id.clone());
-                    if let Some(node_iso) = node.isolation_classes.iter().max().copied() {
-                        assigned_iso = node_iso;
-                    }
-                    report.replicas_assigned = report.replicas_assigned.saturating_add(1);
-                } else if self
+            let mut persisted_sb = crate::PersistedSandbox::from_record(&op.sandbox);
+            let node_caps = cached_node_caps.get_or_insert_with(|| state.node_capacities());
+            let preferred = crate::sandbox_preferred_artifacts(
+                &persisted_sb,
+                None,
+                Some(&self.config.profiles),
+            );
+            if let Ok(Some(node)) = state.select_node_for_sandbox_from_capacities(
+                node_caps,
+                &persisted_sb,
+                None,
+                now_unix_ms,
+                60_000,
+                self.config.scheduler_strategy,
+                &preferred,
+                self.config.cloud_isolation_policy.as_ref(),
+            ) && let Ok(node_id) = NodeId::new(node.id.clone())
+                && let Ok(assign_idem) = IdempotencyKey::new(format!(
+                    "svc-reconcile-assign-{}-{now_unix_ms}",
+                    action.sandbox_id
+                ))
+                && self
                     .repo
-                    .queue_pending_assignment(&key, op.sandbox.revision)
+                    .assign_node(&key, &node_id, op.sandbox.revision, &assign_idem)
                     .await
                     .is_ok()
-                {
-                    report.replicas_queued = report.replicas_queued.saturating_add(1);
+            {
+                self.runtime.notify_node(node_id.as_str());
+                assigned_node = Some(node.id.clone());
+                if let Some(node_iso) = node.isolation_classes.iter().max().copied() {
+                    assigned_iso = node_iso;
                 }
+                if let Some(cap) = node_caps.iter_mut().find(|n| n.id == node.id) {
+                    cap.record_active_sandbox_allocation(&persisted_sb);
+                }
+                persisted_sb.assigned_node = Some(node.id.clone());
+                persisted_sb.revision = persisted_sb.revision.saturating_add(1);
+                state.sandboxes.push(persisted_sb);
+                report.replicas_assigned = report.replicas_assigned.saturating_add(1);
+            } else if self
+                .repo
+                .queue_pending_assignment(&key, op.sandbox.revision)
+                .await
+                .is_ok()
+            {
+                persisted_sb.pending_assignment = true;
+                state.sandboxes.push(persisted_sb);
+                report.replicas_queued = report.replicas_queued.saturating_add(1);
             }
 
             let replica_tenant = action.tenant;
@@ -10889,10 +10923,6 @@ fn handle_schedule_on_state(
     };
     let now = req.now_unix_ms.unwrap_or_else(unix_now_ms);
     let max_age = req.max_heartbeat_age_ms.unwrap_or(60_000);
-    let mut effective_state = state.clone();
-    runtime
-        .in_flight_affinity
-        .merge_into_state(&mut effective_state, now);
     if let Err(err) = req.isolation.validate() {
         return HttpResponse::error(400, err);
     }
@@ -10957,13 +10987,14 @@ fn handle_schedule_on_state(
         anti_affinity: req.anti_affinity.as_ref(),
         exclude_sandbox: None,
     };
-    let node = effective_state.select_node_for_requirements(
+    let node = state.select_node_for_requirements_with_in_flight(
         &sched_req,
         now,
         max_age,
         strategy,
         req.pool.as_deref(),
         &preferred,
+        Some(&runtime.in_flight_affinity),
     );
     HttpResponse::json(200, ScheduleResponse { strategy, node })
 }
@@ -11004,11 +11035,7 @@ async fn handle_nodes_batch_prewarm(
         Err(error) => return error_response(ControlError::Store(error)),
     };
     let now_ms = unix_now_ms();
-    let mut effective_state = state.clone();
-    runtime
-        .in_flight_affinity
-        .merge_into_state(&mut effective_state, now_ms);
-    let nodes = effective_state.node_capacities();
+    let nodes = state.node_capacities_with_in_flight(Some(&runtime.in_flight_affinity), now_ms);
     let max_heartbeat_age_ms = if nodes
         .iter()
         .any(|n| n.last_heartbeat_unix_ms >= 1_000_000_000_000)
@@ -11525,12 +11552,8 @@ fn resolve_auto_node_with_options(
     profiles: &ProfileCatalog,
     cloud_policy: Option<&crate::CloudIsolationPolicy>,
 ) -> Result<Option<NodeId>, HttpResponse> {
-    let mut effective_state = state.clone();
     let now_ms = unix_now_ms();
-    runtime
-        .in_flight_affinity
-        .merge_into_state(&mut effective_state, now_ms);
-    let Some(base_sandbox) = effective_state
+    let Some(base_sandbox) = state
         .sandboxes
         .iter()
         .find(|sb| sb.tenant == key.tenant && sb.sandbox == key.sandbox.as_str())
@@ -11538,12 +11561,9 @@ fn resolve_auto_node_with_options(
         return Err(error_response(ControlError::NotFound(key.clone())));
     };
     let mut effective_sandbox = base_sandbox.clone();
-    let snapshot_kind = resolve_checkpoint_snapshot_kind(
-        &effective_state,
-        &effective_sandbox,
-        override_checkpoint_id,
-    )
-    .unwrap_or(CheckpointKind::FullMemoryAndDisk);
+    let snapshot_kind =
+        resolve_checkpoint_snapshot_kind(state, &effective_sandbox, override_checkpoint_id)
+            .unwrap_or(CheckpointKind::FullMemoryAndDisk);
     let default_opts = crate::RestoreOptions::default();
     let effective_opts = restore_options.unwrap_or(&default_opts);
     if let Err(err) = effective_opts.validate_and_apply_for_snapshot_kind(
@@ -11556,7 +11576,7 @@ fn resolve_auto_node_with_options(
     let sandbox = &effective_sandbox;
     let preferred_artifacts =
         crate::sandbox_preferred_artifacts(sandbox, override_checkpoint_id, Some(profiles));
-    match effective_state.select_node_for_sandbox_with_policy(
+    match state.select_node_for_sandbox_with_policy_and_in_flight(
         sandbox,
         override_checkpoint_id,
         now_ms,
@@ -11564,6 +11584,7 @@ fn resolve_auto_node_with_options(
         strategy,
         &preferred_artifacts,
         cloud_policy,
+        Some(&runtime.in_flight_affinity),
     ) {
         Ok(Some(node)) => {
             runtime

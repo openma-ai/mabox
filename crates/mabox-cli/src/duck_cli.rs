@@ -121,10 +121,13 @@ fn print_duck_help() {
            status                                          Check mabox-duck-server health and lakes\n\
            lake create <name> --bucket <B> [OPTIONS]       Register a tenant DuckLake lake\n\
            lake ls                                         List lakes owned by the current tenant\n\
-           query <lake> <sql> [--branch B] [--read-only]   Execute SQL (auto-wakes paused sandbox)\n\
+           query <lake> <sql> [--branch B] [--read-only] [--columnar]\n\
+                                                           Execute SQL (row or columnar Flight output)\n\
            branch create <lake> <branch> [--from B]        Create an O(1) logical data branch\n\
            branch ls <lake>                                List branches & head snapshots\n\
            pause <lake> [--branch B]                       Pause idle compute sandbox to $0 RAM\n\
+           gc <lake> [--dry-run] [--grace-ms N]            Run trusted grace-window orphan Parquet GC\n\
+           info <lake>                                     Inspect PG v3 wire, parking & Flight endpoints\n\
            mount-spec <lake> [--branch B] [--read-only]    Export WORM mabox-vfs MountSpec & init SQL"
     );
 }
@@ -168,6 +171,8 @@ pub(crate) async fn cmd_duck(
         "query" => cmd_duck_query(&http, globals, &endpoint, args).await?,
         "branch" => cmd_duck_branch(&http, globals, &endpoint, args).await?,
         "pause" => cmd_duck_pause(&http, globals, &endpoint, args).await?,
+        "gc" => cmd_duck_gc(&http, globals, &endpoint, args).await?,
+        "info" => cmd_duck_info(&http, globals, &endpoint, args).await?,
         "mount-spec" => cmd_duck_mount_spec(&http, globals, &endpoint, args).await?,
         other => {
             return Err(format!(
@@ -326,13 +331,15 @@ async fn cmd_duck_query(
 ) -> Result<(), String> {
     if args.len() < 2 {
         return Err(
-            "usage: mabox duck query <lake> <sql> [--branch B] [--read-only] [--json]".to_owned(),
+            "usage: mabox duck query <lake> <sql> [--branch B] [--read-only] [--columnar] [--json]"
+                .to_owned(),
         );
     }
     let lake = &args[0];
     let sql = &args[1];
     let mut branch: Option<String> = None;
     let mut read_only = false;
+    let mut columnar = false;
     let mut json_flag = globals.json_output;
     let mut i = 2;
     while i < args.len() {
@@ -342,6 +349,10 @@ async fn cmd_duck_query(
                 read_only = true;
                 i += 1;
             }
+            "--columnar" => {
+                columnar = true;
+                i += 1;
+            }
             "--json" => {
                 json_flag = true;
                 i += 1;
@@ -349,14 +360,18 @@ async fn cmd_duck_query(
             other => return Err(format!("unknown option for `mabox duck query`: {other}")),
         }
     }
-    let path = format!("/v1/lakes/{}/query", percent_encode_segment(lake));
+    let path = if columnar {
+        format!("/v1/lakes/{}/flight/query", percent_encode_segment(lake))
+    } else {
+        format!("/v1/lakes/{}/query", percent_encode_segment(lake))
+    };
     let payload = json!({
         "sql": sql,
         "branch": branch,
         "read_only": read_only,
     });
     let resp = duck_post(http, endpoint, &path, &payload, globals).await?;
-    if json_flag {
+    if json_flag || columnar {
         println!(
             "{}",
             serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
@@ -539,6 +554,112 @@ async fn cmd_duck_mount_spec(
     println!(
         "{}",
         serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+async fn cmd_duck_gc(
+    http: &reqwest::Client,
+    globals: &GlobalOpts,
+    endpoint: &str,
+    args: &[String],
+) -> Result<(), String> {
+    let Some((lake, opts)) = args.split_first() else {
+        return Err("usage: mabox duck gc <lake> [--dry-run] [--grace-ms N] [--json]".to_owned());
+    };
+    let mut dry_run = false;
+    let mut gc_grace_ms: Option<u64> = None;
+    let mut json_flag = globals.json_output;
+    let mut i = 0;
+    while i < opts.len() {
+        match opts[i].as_str() {
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
+            "--grace-ms" => {
+                let raw = take_value(opts, &mut i, "--grace-ms")?;
+                gc_grace_ms = Some(
+                    raw.parse::<u64>()
+                        .map_err(|e| format!("invalid --grace-ms `{raw}`: {e}"))?,
+                );
+            }
+            "--json" => {
+                json_flag = true;
+                i += 1;
+            }
+            other => return Err(format!("unknown option for `mabox duck gc`: {other}")),
+        }
+    }
+    let path = format!("/v1/lakes/{}/gc", percent_encode_segment(lake));
+    let payload = json!({ "dry_run": dry_run, "gc_grace_ms": gc_grace_ms });
+    let resp = duck_post(http, endpoint, &path, &payload, globals).await?;
+    if json_flag {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+    } else {
+        let reclaimed = resp["reclaimed_objects"].as_array().map_or(0, Vec::len);
+        println!(
+            "gc {} lake `{lake}` (scanned={}, kept_live={}, kept_grace={}, reclaimed={}, bytes={})",
+            if dry_run { "dry-run" } else { "completed" },
+            resp["scanned_objects"].as_u64().unwrap_or(0),
+            resp["kept_live"].as_u64().unwrap_or(0),
+            resp["kept_within_grace"].as_u64().unwrap_or(0),
+            reclaimed,
+            resp["reclaimed_bytes"].as_u64().unwrap_or(0),
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_duck_info(
+    http: &reqwest::Client,
+    globals: &GlobalOpts,
+    endpoint: &str,
+    args: &[String],
+) -> Result<(), String> {
+    let Some((lake, opts)) = args.split_first() else {
+        return Err("usage: mabox duck info <lake> [--json]".to_owned());
+    };
+    let json_flag = globals.json_output || opts.iter().any(|a| a == "--json");
+    let path = format!("/v1/lakes/{}/flight/info", percent_encode_segment(lake));
+    let resp = duck_get(http, endpoint, &path, globals).await?;
+    if json_flag {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    println!("lake: {}", resp["lake_id"].as_str().unwrap_or("-"));
+    println!(
+        "  http_query:    {}",
+        resp["http_query_path"].as_str().unwrap_or("-")
+    );
+    println!(
+        "  flight_query:  {}",
+        resp["flight_columnar_path"].as_str().unwrap_or("-")
+    );
+    println!(
+        "  pg_wire:       {}",
+        resp["pg_wire_listen"]
+            .as_str()
+            .unwrap_or("disabled (pass --pg-listen)")
+    );
+    println!(
+        "  pg_database:   {}",
+        resp["pg_database_format"].as_str().unwrap_or("-")
+    );
+    println!(
+        "  pg_parking:    mode={} idle_park_timeout_ms={}",
+        resp["pg_connection_parking"]["mode"]
+            .as_str()
+            .unwrap_or("-"),
+        resp["pg_connection_parking"]["idle_park_timeout_ms"]
+            .as_u64()
+            .unwrap_or(0)
     );
     Ok(())
 }

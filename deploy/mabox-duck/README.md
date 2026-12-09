@@ -1,24 +1,31 @@
 # `mabox duck` — Serverless DuckDB + DuckLake Deployment & Local Quickstart
 
-Implements [RFC-0005](../../docs/rfcs/0005-mabox-duck-serverless-olap.md) Phase 1: a strictly non-invasive MotherDuck-style Serverless DuckDB + DuckLake gateway layered over `mabox`'s public HTTP APIs, WORM `mabox-vfs` `ObjectStore` mounts, `#85` AZ Peer CAS, and `#90` HA PostgreSQL catalog.
+Implements [RFC-0005](../../docs/rfcs/0005-mabox-duck-serverless-olap.md) Phases 1 & 2: a strictly non-invasive MotherDuck-style Serverless DuckDB + DuckLake gateway layered over `mabox`'s public HTTP APIs, WORM `mabox-vfs` `ObjectStore` mounts, `#95` PostgreSQL v3 Wire & connection parking, `#85` AZ Peer CAS, `#90` HA PostgreSQL catalog + O(1) CoW branching, and trusted out-of-band orphan Parquet GC.
 
 ## 1. Local Quickstart (Zero Cloud Dependencies)
 
 ```bash
-# Terminal 1: start mabox-duck-server (embedded SQL compat mode or --backend local_duckdb)
+# Terminal 1: start mabox-duck-server (HTTP + PostgreSQL v3 wire gateway)
 cargo run -p mabox-duck --bin mabox-duck-server --locked -- \
   --listen 127.0.0.1:8092 \
+  --pg-listen 127.0.0.1:5433 \
   --data-dir /tmp/mabox-duck-dev \
   --backend embedded
 
-# Terminal 2: register a lake, run SQL, fork an O(1) branch, and pause to $0 RAM
+# Terminal 2: register a lake, run SQL (row or columnar Flight), connect via psql, fork branch, sweep orphan GC, and pause
 cargo run -p mabox-cli --bin mabox --locked -- duck status
 cargo run -p mabox-cli --bin mabox --locked -- duck lake create analytics --bucket my-local-lake --shared-lance
 cargo run -p mabox-cli --bin mabox --locked -- duck query analytics "CREATE TABLE sales(region TEXT, amount INT); INSERT INTO sales VALUES ('us', 120), ('eu', 280);"
-cargo run -p mabox-cli --bin mabox --locked -- duck query analytics "SELECT region, SUM(amount) AS total FROM sales GROUP BY region;"
+cargo run -p mabox-cli --bin mabox --locked -- duck query analytics "SELECT region, SUM(amount) AS total FROM sales GROUP BY region;" --columnar
 cargo run -p mabox-cli --bin mabox --locked -- duck branch create analytics exp-q4
+cargo run -p mabox-cli --bin mabox --locked -- duck info analytics
+cargo run -p mabox-cli --bin mabox --locked -- duck gc analytics --dry-run
 cargo run -p mabox-cli --bin mabox --locked -- duck mount-spec analytics
 cargo run -p mabox-cli --bin mabox --locked -- duck pause analytics
+
+# Connect with standard psql / BI drivers (database=<lake> or <lake>@<branch>, user=<tenant>):
+psql "postgres://default@127.0.0.1:5433/analytics?sslmode=disable" -c "SELECT * FROM sales;"
+psql "postgres://default@127.0.0.1:5433/analytics@exp-q4?sslmode=disable" -c "SELECT COUNT(*) FROM sales;"
 ```
 
 ## 2. Baking the DuckDB + DuckLake Golden Snapshot (`mabox-control`)

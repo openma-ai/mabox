@@ -265,6 +265,7 @@ mutants() {
         --file crates/mabox-core/src/fsm/service/relay.rs \
         --file crates/mabox-core/src/fsm/shim/lifecycle.rs \
         --file crates/mabox-core/src/fsm/shim/supervisor.rs \
+        --file crates/mabox-core/src/fsm/tunnel/dormant_routing.rs \
         --file crates/mabox-core/src/fsm/tunnel/drain.rs \
         --file crates/mabox-core/src/fsm/tunnel/parking.rs \
         --file crates/mabox-core/src/fsm/tunnel/session.rs \

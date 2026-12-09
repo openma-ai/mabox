@@ -326,6 +326,10 @@ struct CreateTemplateRequest {
     #[serde(default)]
     rootfs_digest: Option<String>,
     #[serde(default)]
+    erofs_digest: Option<String>,
+    #[serde(default)]
+    erofs_chunk_index_digest: Option<String>,
+    #[serde(default)]
     golden_snapshot: Option<GoldenSnapshotRef>,
     #[serde(default)]
     golden_vcpu_count: Option<u8>,
@@ -7480,17 +7484,25 @@ impl ControlServer {
             TemplateStatus::Pending
         } else {
             if req.rootfs_digest.is_none()
+                && req.erofs_digest.is_none()
                 && req.golden_snapshot.is_none()
                 && !req.spec.base_image.starts_with('/')
                 && !req.spec.base_image.starts_with("cas://")
             {
                 return HttpResponse::error(
                     400,
-                    "registering a Ready template without build=true requires rootfs_digest, golden_snapshot, or a cas:///local rootfs base_image",
+                    "registering a Ready template without build=true requires rootfs_digest, erofs_digest, golden_snapshot, or a cas:///local rootfs base_image",
                 );
             }
             TemplateStatus::Ready
         };
+        let mut artifacts_by_format = BTreeMap::new();
+        if let Some(erofs) = &req.erofs_digest {
+            artifacts_by_format.insert("erofs".to_owned(), erofs.clone());
+        }
+        if let Some(erofs_idx) = &req.erofs_chunk_index_digest {
+            artifacts_by_format.insert("erofs_chunk_index".to_owned(), erofs_idx.clone());
+        }
         let record = TemplateRecord {
             tenant,
             template_id: req.template_id.clone(),
@@ -7500,8 +7512,10 @@ impl ControlServer {
             spec: req.spec,
             resolved_oci_digest: req.resolved_oci_digest,
             rootfs_digest: req.rootfs_digest,
+            erofs_digest: req.erofs_digest,
+            erofs_chunk_index_digest: req.erofs_chunk_index_digest,
             canonical_rootfs_digest: None,
-            artifacts_by_format: BTreeMap::new(),
+            artifacts_by_format,
             golden_snapshot: req.golden_snapshot,
             golden_snapshots_by_compat: BTreeMap::new(),
             golden_vcpu_count: req.golden_vcpu_count,
@@ -12335,6 +12349,9 @@ async fn command_repository_async(
                 }
                 if policy.template_init_path.is_none() {
                     policy.template_init_path.clone_from(&tmpl.init_path);
+                }
+                if policy.template_erofs_digest.is_none() {
+                    policy.template_erofs_digest = tmpl.effective_erofs_digest().map(str::to_owned);
                 }
                 if policy.profile.is_none() {
                     policy.profile.clone_from(&tmpl.spec.profile);

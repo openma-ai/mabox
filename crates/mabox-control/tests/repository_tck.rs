@@ -481,6 +481,8 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
         },
         resolved_oci_digest: None,
         rootfs_digest: None,
+        erofs_digest: None,
+        erofs_chunk_index_digest: None,
         canonical_rootfs_digest: None,
         artifacts_by_format: BTreeMap::new(),
         golden_snapshot: None,
@@ -548,6 +550,8 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
             status: TemplateStatus::Ready,
             resolved_oci_digest: Some("sha256:1234".to_owned()),
             rootfs_digest: Some("b".repeat(64)),
+            erofs_digest: Some("e".repeat(64)),
+            erofs_chunk_index_digest: Some("f".repeat(64)),
             golden_snapshot: Some(GoldenSnapshotRef {
                 source_sandbox: "tmpl-build-py-tck".to_owned(),
                 checkpoint_id: "tmpl-py-tck-v1".to_owned(),
@@ -575,6 +579,14 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
     assert_eq!(
         ready.rootfs_digest.as_deref(),
         Some("b".repeat(64).as_str())
+    );
+    assert_eq!(
+        ready.effective_erofs_digest(),
+        Some("e".repeat(64).as_str())
+    );
+    assert_eq!(
+        ready.erofs_chunk_index_digest.as_deref(),
+        Some("f".repeat(64).as_str())
     );
 
     let listed = repo
@@ -1645,6 +1657,8 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
         },
         resolved_oci_digest: Some("sha256:ro".to_owned()),
         rootfs_digest: Some(sha_a.clone()),
+        erofs_digest: None,
+        erofs_chunk_index_digest: None,
         canonical_rootfs_digest: None,
         artifacts_by_format: BTreeMap::new(),
         golden_snapshot: Some(GoldenSnapshotRef {
@@ -1734,6 +1748,8 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
             status: TemplateStatus::Ready,
             resolved_oci_digest: None,
             rootfs_digest: None,
+            erofs_digest: None,
+            erofs_chunk_index_digest: None,
             golden_snapshot: Some(GoldenSnapshotRef {
                 source_sandbox: "tpl-ro-build-v2".to_owned(),
                 checkpoint_id: "golden-v2".to_owned(),

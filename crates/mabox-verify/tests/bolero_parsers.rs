@@ -22,7 +22,7 @@ use mabox_core::fsm::PureStateMachine;
 use mabox_core::fsm::guest_vfs::{GuestVfsBridgeEvent, GuestVfsBridgeFsm, GuestVfsBridgeState};
 use mabox_core::fsm::policy::{CheckpointDagEvent, CheckpointDagFsm, CheckpointDagState};
 use mabox_core::fsm::tunnel::{TunnelReplicaEvent, TunnelReplicaFsm, TunnelReplicaState};
-use mabox_oci::{OciImageRef, base64_decode, base64_encode};
+use mabox_oci::{ErofsImageReader, OciImageRef, base64_decode, base64_encode};
 use mabox_protocol::{
     MAX_VFS_VSOCK_FRAME_BYTES, read_frame_opt, read_pty_frame_opt, read_vfs_vsock_frame_opt,
 };
@@ -438,6 +438,16 @@ fn bolero_lisafs_and_fuse_abi_decoders_never_panic_or_exceed_wire_limits() {
                 reply.len() <= MAX_VFS_VSOCK_FRAME_BYTES as usize,
                 "FUSE reply exceeded MAX_VFS_VSOCK_FRAME_BYTES"
             );
+        }
+    });
+}
+
+#[test]
+fn bolero_erofs_image_reader_never_panics_on_arbitrary_bytes() {
+    bolero::check!().for_each(|bytes: &[u8]| {
+        if let Ok(reader) = ErofsImageReader::from_bytes(bytes) {
+            let _ = reader.verify_full_tree();
+            let _ = reader.lookup_path("/bin/sh");
         }
     });
 }

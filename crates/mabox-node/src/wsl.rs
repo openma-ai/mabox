@@ -268,6 +268,13 @@ struct WslCheckpointMeta {
     vcpu_count: u8,
     memory_mib: u32,
     policy: SandboxPolicy,
+    #[serde(
+        default,
+        skip_serializing_if = "mabox_core::CheckpointKind::is_full_memory_and_disk"
+    )]
+    snapshot_kind: mabox_core::CheckpointKind,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    metadata: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug)]
@@ -882,6 +889,56 @@ impl RuntimeControl for WslRuntime {
             vcpu_count: sandbox.spec.vcpu_count,
             memory_mib: sandbox.spec.memory_mib,
             policy: sanitized,
+            snapshot_kind: mabox_core::CheckpointKind::FullMemoryAndDisk,
+            metadata: std::collections::BTreeMap::new(),
+        };
+        fs::write(
+            host_dir.join("checkpoint.json"),
+            serde_json::to_vec_pretty(&meta).map_err(|error| {
+                WslRuntimeError::CommandFailed(format!("serialize meta: {error}"))
+            })?,
+        )?;
+        Ok(())
+    }
+
+    fn live_disk_snapshot(
+        &mut self,
+        id: &SandboxId,
+        checkpoint: &CheckpointRef,
+        metadata: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), Self::Error> {
+        let sandbox = self
+            .sandboxes
+            .get(id)
+            .ok_or_else(|| WslRuntimeError::NotFound(id.clone()))?;
+        if !matches!(
+            sandbox.lifecycle,
+            mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen
+                | mabox_core::fsm::node::RuntimeInstancePhase::RunningQuarantined
+        ) {
+            return Err(WslRuntimeError::CommandFailed(format!(
+                "sandbox {id} must be Running for live_disk_snapshot (phase={:?})",
+                sandbox.lifecycle
+            )));
+        }
+        // Non-negotiable invariant: NEVER pause or fence proxy egress.
+        let cp_guest = self.checkpoint_dir_guest(id.as_str(), &checkpoint.id);
+        let src_guest = &sandbox.guest_dir;
+        self.run_wsl_sh(&format!(
+            "rm -rf '{cp_guest}' && mkdir -p '{cp_guest}' && cp --reflink=auto -a '{src_guest}/.' '{cp_guest}/'"
+        ))?;
+
+        let host_dir = self.checkpoint_dir_host(id.as_str(), &checkpoint.id);
+        fs::create_dir_all(&host_dir)?;
+        let mut sanitized = sandbox.policy.clone();
+        sanitized.ensure_secret_placeholders();
+        let meta = WslCheckpointMeta {
+            image_ref: sandbox.spec.image_ref.clone(),
+            vcpu_count: sandbox.spec.vcpu_count,
+            memory_mib: sandbox.spec.memory_mib,
+            policy: sanitized,
+            snapshot_kind: mabox_core::CheckpointKind::DiskOnly,
+            metadata: metadata.clone(),
         };
         fs::write(
             host_dir.join("checkpoint.json"),

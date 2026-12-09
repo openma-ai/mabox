@@ -2482,6 +2482,43 @@ impl RuntimeControl for ManagedRuntime {
         }
     }
 
+    fn live_disk_snapshot(
+        &mut self,
+        id: &SandboxId,
+        checkpoint: &CheckpointRef,
+        metadata: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), Self::Error> {
+        match self {
+            Self::Firecracker(runtime) => runtime
+                .live_disk_snapshot(id, checkpoint, metadata)
+                .map_err(ManagedRuntimeError::Firecracker),
+            Self::AppleVz(runtime) => runtime
+                .live_disk_snapshot(id, checkpoint, metadata)
+                .map_err(ManagedRuntimeError::AppleVz),
+            Self::GVisor(runtime) => runtime
+                .live_disk_snapshot(id, checkpoint, metadata)
+                .map_err(ManagedRuntimeError::GVisor),
+            Self::Crun(runtime) => runtime
+                .live_disk_snapshot(id, checkpoint, metadata)
+                .map_err(ManagedRuntimeError::Crun),
+            Self::Isolate(runtime) => runtime
+                .live_disk_snapshot(id, checkpoint, metadata)
+                .map_err(ManagedRuntimeError::Isolate),
+            Self::LinuxNamespace(runtime) => runtime
+                .live_disk_snapshot(id, checkpoint, metadata)
+                .map_err(ManagedRuntimeError::LinuxNamespace),
+            Self::Wsl(runtime) => runtime
+                .live_disk_snapshot(id, checkpoint, metadata)
+                .map_err(ManagedRuntimeError::Wsl),
+            Self::Container(runtime) => runtime
+                .live_disk_snapshot(id, checkpoint, metadata)
+                .map_err(ManagedRuntimeError::Container),
+            Self::InMemory(runtime) => runtime
+                .live_disk_snapshot(id, checkpoint, metadata)
+                .map_err(ManagedRuntimeError::InMemory),
+        }
+    }
+
     fn restore(&mut self, id: &SandboxId, checkpoint: &CheckpointRef) -> Result<(), Self::Error> {
         match self {
             Self::Firecracker(runtime) => runtime

@@ -1729,6 +1729,7 @@ const fn operation_kind_name(kind: OperationKind) -> &'static str {
         OperationKind::Pause => "pause",
         OperationKind::Resume => "resume",
         OperationKind::Snapshot => "snapshot",
+        OperationKind::LiveDiskSnapshot => "live_disk_snapshot",
         OperationKind::Restore => "restore",
         OperationKind::Fork => "fork",
         OperationKind::Destroy => "destroy",

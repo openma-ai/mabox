@@ -4366,7 +4366,7 @@ fn bake_golden() -> Result<(), Box<dyn std::error::Error>> {
         "cold_boot_ready_ms": baked.cold_boot_ready_ms,
         "pause_commit_ms": baked.pause_commit_ms,
         "bake_total_ms": baked.bake_total_ms,
-        "memory_bytes": baked.manifest.memory.bytes,
+        "memory_bytes": baked.manifest.memory.as_ref().map_or(0, |b| b.bytes),
         "memory_chunk_count": chunk_count,
         "memory_chunked_blob_bytes": chunked_blob_bytes,
         "profiles_json": profiles_overlay,

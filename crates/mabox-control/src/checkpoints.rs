@@ -1,6 +1,8 @@
 //! Durable sandbox checkpoint/snapshot catalog, deletion safety checks, and
 //! worker GC reclamation dispatch for `mabox`.
 
+use std::collections::BTreeMap;
+
 use mabox_core::fsm::node::GpuCheckpointCompatSpec;
 use serde::{Deserialize, Serialize};
 
@@ -222,6 +224,18 @@ pub struct CheckpointRecord {
     /// `Durable` checkpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub durable_unix_ms: Option<u64>,
+    /// Whether this checkpoint captures full VM/container memory + disk state
+    /// (`full_memory_and_disk`, default) or a crash-consistent live disk-only
+    /// snapshot (`disk_only`).
+    #[serde(
+        default,
+        skip_serializing_if = "mabox_core::CheckpointKind::is_full_memory_and_disk"
+    )]
+    pub snapshot_kind: mabox_core::CheckpointKind,
+    /// Arbitrary caller-supplied key-value metadata attached to this checkpoint
+    /// (e.g., `backup_label`, database WAL LSN, logical backup timestamp).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, String>,
 }
 
 /// Checkpoint deletion work dispatched to a worker node on `/v1/node/poll`.
@@ -311,6 +325,88 @@ pub fn resolve_checkpoint_remote_state(
             && cp.checkpoint_id == target.checkpoint_id
     })?;
     Some((target, rec.remote_state.clone()))
+}
+
+/// Resolves the tracked [`mabox_core::CheckpointKind`] for the checkpoint that
+/// `sandbox` will restore/fork from, when a matching [`CheckpointRecord`] exists.
+#[must_use]
+pub fn resolve_checkpoint_snapshot_kind(
+    state: &ControlState,
+    sandbox: &PersistedSandbox,
+    override_checkpoint_id: Option<&str>,
+) -> Option<mabox_core::CheckpointKind> {
+    let target = if let Some(req_id) = override_checkpoint_id {
+        if let Some(rec) = state.checkpoints.iter().find(|cp| {
+            cp.tenant == sandbox.tenant
+                && cp.sandbox == sandbox.sandbox
+                && cp.checkpoint_id == req_id
+        }) {
+            return Some(rec.snapshot_kind);
+        }
+        sandbox
+            .checkpoint
+            .as_ref()
+            .filter(|cp| cp.checkpoint_id == req_id)
+            .cloned()
+    } else {
+        sandbox.checkpoint.clone()
+    }?;
+
+    let rec = state.checkpoints.iter().find(|cp| {
+        cp.tenant == sandbox.tenant
+            && cp.sandbox == target.source_sandbox
+            && cp.checkpoint_id == target.checkpoint_id
+    })?;
+    Some(rec.snapshot_kind)
+}
+
+/// Maximum number of caller-supplied metadata entries per checkpoint.
+pub const MAX_CHECKPOINT_METADATA_ENTRIES: usize = 64;
+/// Maximum byte length of a checkpoint metadata key.
+pub const MAX_CHECKPOINT_METADATA_KEY_BYTES: usize = 128;
+/// Maximum byte length of a checkpoint metadata value.
+pub const MAX_CHECKPOINT_METADATA_VALUE_BYTES: usize = 4096;
+
+/// Validates caller-supplied checkpoint metadata tags (bounds and NUL rejection).
+///
+/// # Errors
+///
+/// Returns [`ControlError::InvalidSpec`] when entry count or key/value limits are
+/// exceeded or when a key is empty or contains NUL bytes.
+pub fn validate_checkpoint_metadata(
+    metadata: &BTreeMap<String, String>,
+) -> Result<(), ControlError> {
+    if metadata.len() > MAX_CHECKPOINT_METADATA_ENTRIES {
+        return Err(ControlError::InvalidSpec(format!(
+            "checkpoint metadata has {} entries, exceeding maximum {}",
+            metadata.len(),
+            MAX_CHECKPOINT_METADATA_ENTRIES
+        )));
+    }
+    for (key, value) in metadata {
+        if key.is_empty() || key.len() > MAX_CHECKPOINT_METADATA_KEY_BYTES {
+            return Err(ControlError::InvalidSpec(format!(
+                "checkpoint metadata key {key:?} must be 1..={MAX_CHECKPOINT_METADATA_KEY_BYTES} bytes"
+            )));
+        }
+        if key.contains('\0') {
+            return Err(ControlError::InvalidSpec(format!(
+                "checkpoint metadata key {key:?} must not contain NUL bytes"
+            )));
+        }
+        if value.len() > MAX_CHECKPOINT_METADATA_VALUE_BYTES {
+            return Err(ControlError::InvalidSpec(format!(
+                "checkpoint metadata value for key {key:?} is {} bytes, exceeding maximum {MAX_CHECKPOINT_METADATA_VALUE_BYTES}",
+                value.len()
+            )));
+        }
+        if value.contains('\0') {
+            return Err(ControlError::InvalidSpec(format!(
+                "checkpoint metadata value for key {key:?} must not contain NUL bytes"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Resolves any [`GpuCheckpointCompatSpec`] associated with the checkpoint or

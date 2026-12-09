@@ -24,8 +24,8 @@ use tokio_postgres::{Config, IsolationLevel, Row};
 
 use crate::normalized_ops;
 use crate::{
-    ApiKeyRecord, AuditEvent, CheckpointDeleteEvent, CheckpointRecord, CheckpointRef,
-    CheckpointStatus, ControlError, ControlState, ControlStore, CreateRequest,
+    ApiKeyRecord, AuditEvent, CheckpointDeleteEvent, CheckpointKind, CheckpointRecord,
+    CheckpointRef, CheckpointStatus, ControlError, ControlState, ControlStore, CreateRequest,
     DEFRAG_MIGRATION_PLANNED_ACTION, DefragConfig, DefragExecutionReport, DesiredState,
     ExecOperationRef, ExecRecord, ExecRequest, IdempotencyKey, LeaseRecord, NodeApplyRequest,
     NodeCheckpointDeleteDispatch, NodeCommand, NodeCommandKind, NodeDispatch, NodeEvent,
@@ -38,8 +38,8 @@ use crate::{
     SandboxListPage, SandboxPolicy, SandboxRecord, SandboxStateWire, SchedulerStrategy, StoreError,
     TemplateBuildEvent, TemplateRecord, apply_template_build_event, build_postgres_tls,
     decode_operation_cursor, decode_sandbox_cursor, encode_operation_cursor, encode_sandbox_cursor,
-    normalize_pool_id, unix_now_ms, validate_api_key_id, validate_api_key_record,
-    validate_checkpoint_id, validate_template_id,
+    extract_live_disk_snapshot_metadata, normalize_pool_id, unix_now_ms, validate_api_key_id,
+    validate_api_key_record, validate_checkpoint_id, validate_template_id,
 };
 
 const DEFAULT_MAX_POOL_CONNECTIONS: usize = 32;
@@ -1417,12 +1417,22 @@ impl NormalizedPostgresStore {
                 checkpoint_id,
             )
             .await?;
-            let (next_spec, next_policy) = if options.is_empty() {
+            let snapshot_kind = normalized_ops::resolve_pg_checkpoint_snapshot_kind(
+                &client,
+                &key.tenant,
+                &resolved,
+            )
+            .await?;
+            let (next_spec, next_policy) = if options.is_empty() && !snapshot_kind.is_disk_only() {
                 (None, None)
             } else {
                 let mut spec = sb.spec.clone();
                 let mut policy = sb.policy.clone();
-                options.validate_and_apply(&mut spec, &mut policy)?;
+                options.validate_and_apply_for_snapshot_kind(
+                    &mut spec,
+                    &mut policy,
+                    snapshot_kind,
+                )?;
                 (Some(spec), Some(policy))
             };
             (checkpoint_id.map(|_| resolved), next_spec, next_policy)
@@ -2026,6 +2036,8 @@ impl NormalizedPostgresStore {
                 crate::CheckpointRemoteState::Durable
             },
             durable_unix_ms,
+            snapshot_kind: CheckpointKind::FullMemoryAndDisk,
+            metadata: BTreeMap::new(),
         };
         let cp_payload = Json(&cp_rec);
         let _ = tx
@@ -4355,19 +4367,18 @@ impl NormalizedPostgresStore {
             let client = self.get_client().await?;
             let inflight_stmt = client
                 .prepare_cached(
-                    "SELECT 1 FROM mabox_operations \
+                    "SELECT kind, command FROM mabox_operations \
                      WHERE tenant_id = $1 AND sandbox_id = $2 \
                        AND phase IN ('Pending', 'Running') \
-                       AND kind IN ('Pause', 'Snapshot') \
+                       AND kind IN ('Pause', 'Snapshot', 'LiveDiskSnapshot') \
                      LIMIT 1",
                 )
                 .await
                 .map_err(backend_err)?;
-            let has_inflight = client
+            let inflight_row = client
                 .query_opt(&inflight_stmt, &[&event.tenant, &event.source_sandbox])
                 .await
-                .map_err(backend_err)?
-                .is_some();
+                .map_err(backend_err)?;
             let deleted_stmt = client
                 .prepare_cached(
                     "SELECT 1 FROM mabox_audit_events \
@@ -4386,9 +4397,21 @@ impl NormalizedPostgresStore {
                 .await
                 .map_err(backend_err)?
                 .is_some();
-            if !has_inflight || already_deleted {
+            let Some(inflight_row) = inflight_row else {
+                return Ok(None);
+            };
+            if already_deleted {
                 return Ok(None);
             }
+            let inflight_kind: String = inflight_row.try_get(0).map_err(backend_err)?;
+            let inflight_cmd: Option<Json<NodeCommandKind>> =
+                inflight_row.try_get(1).map_err(backend_err)?;
+            let snapshot_kind = if inflight_kind == "LiveDiskSnapshot" {
+                CheckpointKind::DiskOnly
+            } else {
+                CheckpointKind::FullMemoryAndDisk
+            };
+            let metadata = extract_live_disk_snapshot_metadata(inflight_cmd.as_ref().map(|j| &j.0));
             let pool_stmt = client
                 .prepare_cached(
                     "SELECT COALESCE(NULLIF(BTRIM(policy->>'pool'), ''), 'default') \
@@ -4417,6 +4440,8 @@ impl NormalizedPostgresStore {
                 error: None,
                 remote_state: event.remote_state.clone(),
                 durable_unix_ms: event.remote_state.is_durable().then_some(event.at_unix_ms),
+                snapshot_kind,
+                metadata,
             }
         };
         match mabox_core::fsm::checkpoint::evaluate_checkpoint_durability_transition(
@@ -6552,6 +6577,7 @@ pub(crate) const fn operation_kind_to_str(value: OperationKind) -> &'static str 
         OperationKind::Pause => "Pause",
         OperationKind::Resume => "Resume",
         OperationKind::Snapshot => "Snapshot",
+        OperationKind::LiveDiskSnapshot => "LiveDiskSnapshot",
         OperationKind::Restore => "Restore",
         OperationKind::Fork => "Fork",
         OperationKind::Destroy => "Destroy",
@@ -6567,6 +6593,7 @@ fn str_to_operation_kind(value: &str) -> Result<OperationKind, StoreError> {
         "Pause" => Ok(OperationKind::Pause),
         "Resume" => Ok(OperationKind::Resume),
         "Snapshot" => Ok(OperationKind::Snapshot),
+        "LiveDiskSnapshot" => Ok(OperationKind::LiveDiskSnapshot),
         "Restore" => Ok(OperationKind::Restore),
         "Fork" => Ok(OperationKind::Fork),
         "Destroy" => Ok(OperationKind::Destroy),

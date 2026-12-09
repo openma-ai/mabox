@@ -7,7 +7,7 @@
 //! fixes and optimizations (such as static musl `mabox-pause` validation and
 //! lazy OCI VFS lowerdirs) apply automatically everywhere.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs;
 use std::io;
@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mabox_control::{MountKind, MountSpec, MountWriteMode, OciImageMountConfig};
-use mabox_storage::{Digest, clone_file_cow};
+use mabox_storage::{BlobRef, Digest, clone_file_cow};
 use mabox_vfs::{PreparedHostVfsBind, SandboxVfsManager};
 use serde::{Deserialize, Serialize};
 
@@ -373,6 +373,10 @@ pub struct UpperdirSnapshotManifest {
     /// `false` when it contains a full fallback `rootfs` snapshot.
     pub is_overlay_delta: bool,
     pub created_unix_ms: u64,
+    /// Arbitrary caller-supplied key-value metadata tags persisted alongside
+    /// the disk-only snapshot (backward-compatible default empty).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, String>,
 }
 
 fn upperdir_manifest_path(state_dir: &Path, sandbox_id: &str, checkpoint_id: &str) -> PathBuf {
@@ -403,6 +407,45 @@ pub fn snapshot_overlay_upperdir(
     rootfs_dir: &Path,
     overlay_mounted: bool,
 ) -> Result<UpperdirSnapshotManifest, String> {
+    snapshot_overlay_upperdir_with_metadata(
+        async_cas,
+        state_dir,
+        sandbox_id,
+        checkpoint_id,
+        engine,
+        image_ref,
+        bundle_dir,
+        rootfs_dir,
+        overlay_mounted,
+        &BTreeMap::new(),
+        false,
+    )
+}
+
+/// Captures an OCI container's mutable `overlayfs` `upperdir` (or fallback
+/// `rootfs_dir`) into CAS with caller-supplied `metadata`, publishing both an
+/// [`UpperdirSnapshotManifest`] and a `CheckpointKind::DiskOnly`
+/// `CheckpointManifest` in `async_cas.storage()` without pausing or fencing the
+/// running container.
+///
+/// # Errors
+///
+/// Returns a descriptive error string if archiving, local CAS commit, or
+/// manifest persistence fails.
+#[allow(clippy::too_many_arguments)]
+pub fn snapshot_overlay_upperdir_with_metadata(
+    async_cas: &AsyncCasWriteback,
+    state_dir: &Path,
+    sandbox_id: &str,
+    checkpoint_id: &str,
+    engine: &str,
+    image_ref: &str,
+    bundle_dir: &Path,
+    rootfs_dir: &Path,
+    overlay_mounted: bool,
+    metadata: &BTreeMap<String, String>,
+    local_only: bool,
+) -> Result<UpperdirSnapshotManifest, String> {
     let upper_dir = bundle_dir.join("upper");
     let (source_dir, is_overlay_delta) = if overlay_mounted && upper_dir.is_dir() {
         (upper_dir, true)
@@ -410,8 +453,43 @@ pub fn snapshot_overlay_upperdir(
         (rootfs_dir.to_path_buf(), false)
     };
     let staging = state_dir.join("disk-snapshots").join(".staging");
+    let staged_copy = staging.join(format!(
+        "cow-{}-{}-{}",
+        sanitize_fragment(sandbox_id),
+        sanitize_fragment(checkpoint_id),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .map_or(0, |d| d.as_nanos())
+    ));
+    copy_dir_cow_live(&source_dir, &staged_copy).map_err(|err| {
+        let _ = fs::remove_dir_all(&staged_copy);
+        format!(
+            "point-in-time CoW stage of {} failed: {err}",
+            source_dir.display()
+        )
+    })?;
     let label = format!("{engine}-disk-snap-{sandbox_id}-{checkpoint_id}");
-    let digest = async_cas.publish_dir_async(&label, &source_dir, &staging)?;
+    let publish_res = async_cas.publish_dir_async(&label, &staged_copy, &staging);
+    let _ = fs::remove_dir_all(&staged_copy);
+    let digest = publish_res?;
+    let blob_bytes = async_cas
+        .storage()
+        .resolve(&digest)
+        .ok()
+        .and_then(|p| fs::metadata(p).ok())
+        .map_or(0, |m| m.len());
+    let blob_ref = BlobRef {
+        digest: digest.clone(),
+        bytes: blob_bytes,
+    };
+    let _ = async_cas.storage().commit_disk_only_checkpoint_from_blob(
+        sandbox_id,
+        checkpoint_id,
+        &blob_ref,
+        metadata.clone(),
+        local_only,
+    );
 
     let manifest = UpperdirSnapshotManifest {
         sandbox_id: sandbox_id.to_owned(),
@@ -425,6 +503,7 @@ pub fn snapshot_overlay_upperdir(
             .ok()
             .and_then(|d| u64::try_from(d.as_millis()).ok())
             .unwrap_or(0),
+        metadata: metadata.clone(),
     };
 
     let manifest_path = upperdir_manifest_path(state_dir, sandbox_id, checkpoint_id);
@@ -455,18 +534,88 @@ pub fn restore_overlay_upperdir(
     dest_dir: &Path,
 ) -> Result<UpperdirSnapshotManifest, String> {
     let manifest_path = upperdir_manifest_path(state_dir, source_sandbox_id, checkpoint_id);
-    let raw = fs::read(&manifest_path).map_err(|err| {
-        format!(
-            "disk snapshot manifest not found at {}: {err}",
-            manifest_path.display()
-        )
-    })?;
-    let manifest: UpperdirSnapshotManifest = serde_json::from_slice(&raw)
-        .map_err(|err| format!("parse disk snapshot manifest: {err}"))?;
+    let manifest = if let Ok(raw) = fs::read(&manifest_path) {
+        serde_json::from_slice::<UpperdirSnapshotManifest>(&raw)
+            .map_err(|err| format!("parse disk snapshot manifest: {err}"))?
+    } else {
+        // Cold peer fallback: load the portable DiskOnly CheckpointManifest from
+        // shared/peer CAS when the local sidecar JSON is not on this worker.
+        let cp_manifest = async_cas
+            .storage()
+            .load_checkpoint(source_sandbox_id, checkpoint_id)
+            .map_err(|err| {
+                format!(
+                    "disk snapshot manifest not found at {} and CAS load failed: {err}",
+                    manifest_path.display()
+                )
+            })?;
+        UpperdirSnapshotManifest {
+            sandbox_id: source_sandbox_id.to_owned(),
+            checkpoint_id: checkpoint_id.to_owned(),
+            engine: "oci".to_owned(),
+            image_ref: String::new(),
+            upperdir_digest: cp_manifest.writable_layer.digest.as_str().to_owned(),
+            is_overlay_delta: true,
+            created_unix_ms: 0,
+            metadata: cp_manifest.metadata,
+        }
+    };
     let digest = Digest::parse(&manifest.upperdir_digest)
         .map_err(|err| format!("invalid upperdir digest in manifest: {err}"))?;
     async_cas.hydrate_dir_from_cas(&digest, dest_dir)?;
     Ok(manifest)
+}
+
+/// Recursively stages a running container's directory tree into `dst` using
+/// per-file `CoW` clones (`clone_file_cow`), tolerating transient `NotFound`
+/// errors on concurrently unlinked temporary files so live containers never
+/// need to be paused or fenced.
+///
+/// # Errors
+///
+/// Returns an [`io::Error`] if directory creation or cloning a live file fails.
+pub fn copy_dir_cow_live(src: &Path, dst: &Path) -> io::Result<()> {
+    fs::create_dir_all(dst)?;
+    let entries = match fs::read_dir(src) {
+        Ok(it) => it,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        let file_type = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        if file_type.is_dir() {
+            copy_dir_cow_live(&src_path, &dst_path)?;
+        } else if file_type.is_symlink() {
+            #[cfg(unix)]
+            match fs::read_link(&src_path) {
+                Ok(target) => {
+                    let _ = std::os::unix::fs::symlink(target, &dst_path);
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        } else if file_type.is_file() {
+            match clone_file_cow(&src_path, &dst_path) {
+                Ok(_) => {}
+                Err(mabox_storage::StorageError::Io(err))
+                    if err.kind() == io::ErrorKind::NotFound => {}
+                Err(mabox_storage::StorageError::Io(err)) => return Err(err),
+                Err(err) => return Err(io::Error::other(err.to_string())),
+            }
+        }
+    }
+    Ok(())
 }
 
 fn sanitize_fragment(raw: &str) -> String {

@@ -89,6 +89,7 @@ struct WritebackInner {
     storage: LayerStore,
     wal_dir: PathBuf,
     max_retries: u32,
+    io_max_bytes_per_sec: AtomicU64,
     state: Mutex<WritebackQueue>,
     cv: Condvar,
 }
@@ -129,6 +130,7 @@ impl AsyncCasWriteback {
             storage,
             wal_dir,
             max_retries: max_retries.max(1),
+            io_max_bytes_per_sec: AtomicU64::new(0),
             state: Mutex::new(WritebackQueue::default()),
             cv: Condvar::new(),
         });
@@ -204,6 +206,21 @@ impl AsyncCasWriteback {
             .unwrap_or_else(PoisonError::into_inner)
             .fsm
             .active_count()
+    }
+
+    /// Configures an optional background remote-upload rate ceiling in bytes/sec
+    /// (`0` disables throttling). Prevents background disk-snapshot CAS uploads
+    /// from starving live guest I/O.
+    pub fn set_io_max_bytes_per_sec(&self, bytes_per_sec: u64) {
+        self.inner
+            .io_max_bytes_per_sec
+            .store(bytes_per_sec, Ordering::Release);
+    }
+
+    /// Returns the configured background upload rate limit in bytes/sec (`0` = unlimited).
+    #[must_use]
+    pub fn io_max_bytes_per_sec(&self) -> u64 {
+        self.inner.io_max_bytes_per_sec.load(Ordering::Acquire)
     }
 
     /// Commits a regular file locally into CAS immediately and schedules remote
@@ -402,8 +419,31 @@ impl AsyncCasWriteback {
         let mut backoff = BASE_RETRY_BACKOFF;
         let max_backoff_ms = u64::try_from(MAX_RETRY_BACKOFF.as_millis()).unwrap_or(u64::MAX);
         for attempt in 1..=inner.max_retries {
+            let max_bps = inner.io_max_bytes_per_sec.load(Ordering::Acquire);
+            let blob_bytes = if max_bps > 0 {
+                inner
+                    .storage
+                    .resolve(&digest)
+                    .ok()
+                    .and_then(|p| fs::metadata(p).ok())
+                    .map_or(0, |m| m.len())
+            } else {
+                0
+            };
+            let upload_started = Instant::now();
             match inner.storage.publish_local_blob_remote(&digest) {
                 Ok(published) => {
+                    if published && max_bps > 0 && blob_bytes > 0 {
+                        let target_nanos = u128::from(blob_bytes).saturating_mul(1_000_000_000)
+                            / u128::from(max_bps);
+                        let elapsed_nanos = upload_started.elapsed().as_nanos();
+                        if target_nanos > elapsed_nanos {
+                            let sleep_nanos =
+                                u64::try_from((target_nanos - elapsed_nanos).min(5_000_000_000))
+                                    .unwrap_or(5_000_000_000);
+                            thread::sleep(Duration::from_nanos(sleep_nanos));
+                        }
+                    }
                     Self::remove_wal_file(&inner.wal_dir, &entry.digest);
                     inner.storage.unpin_upload_digests(&[digest]);
                     debug!(

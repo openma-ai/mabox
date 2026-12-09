@@ -42,29 +42,30 @@ use crate::observability::{
 use crate::{
     API_KEY_TOKEN_PREFIX, ApiKeyPublicView, ApiKeyRecord, AuditEvent, AuditStore, AuditStoreMode,
     AuthError, AuthPrincipal, CheckpointDeleteEvent, CheckpointDurability,
-    CheckpointDurabilityEvent, CheckpointRecord, CheckpointRemoteState, CheckpointStatus,
-    CommitBarrierRequest, ControlError, ControlRepoAuditAdapter, ControlRepoTenantAdapter,
-    ControlRepository, ControlStoreRepository, CreateExchangeRequest, CreateRequest, CreatedApiKey,
-    DEFAULT_EGRESS_QUOTA_WINDOW_MS, DefragConfig, DefragExecutionReport, DesiredState, DirEntry,
-    DisabledAuditStore, DisabledTenantStore, ExchangeDurabilityMode, ExchangePackItem,
-    ExchangePackPartition, ExchangePartitionScheme, ExchangeRangeQuery, ExchangeRangesResponse,
-    ExchangeRecord, ExecRequest, ExecSignal, FileStore, GoldenSnapshotRef, HarnessCatalog,
-    HarnessManifest, IdempotencyKey, JwtConfig, LsmStore, METERING_TELEMETRY_ACTION, NetworkPolicy,
-    NodeCheckpointDeleteDispatch, NodeCommandKind, NodeEvent, NodeExecResult, NodeHeartbeatMetrics,
-    NodeId, NodeSpec, NodeTemplateBuildDispatch, NormalizedPostgresStore, OperationKind,
-    OperationListFilter, OperationLookup, OperationPhase, OutputStream, PeerTlsIdentity,
-    PersistedEdge, PostgresAuditStore, PostgresStore, PostgresTenantStore, ProfileCatalog,
-    RebalanceConfig, RebalanceExecutionReport, Role, RuntimeProfile, SandboxKey, SandboxListFilter,
-    SandboxPolicy, SandboxStateWire, SchedulerStrategy, SealPackRequest, SqliteAuditStore,
-    SqliteStore, SqliteTenantStore, TemplateBuildEvent, TemplateOciMetadata, TemplateRecord,
-    TemplateSpec, TemplateStatus, TenantQuotaLimits, TenantQuotaView, TenantRateLimiter,
-    TenantStore, TenantStoreMode, TlsServerOptions, authorize_route, build_rustls_server_config,
-    compute_tenant_quota_usage, constant_time_eq, default_harness_arch, extract_peer_identity,
-    generate_api_key, generate_sandbox_id, is_default_pool_id, normalize_pool_id,
-    parse_bootstrap_api_keys, parse_operation_kind, parse_operation_phase,
-    parse_sandbox_state_wire, resolve_checkpoint_remote_state, tenant_allocated_disk_mib,
-    validate_checkpoint_id, validate_disk_size_mib, validate_exchange_id, validate_template_id,
-    verify_api_key_against_records, verify_jwt_hs256,
+    CheckpointDurabilityEvent, CheckpointKind, CheckpointRecord, CheckpointRemoteState,
+    CheckpointStatus, CommitBarrierRequest, ControlError, ControlRepoAuditAdapter,
+    ControlRepoTenantAdapter, ControlRepository, ControlStoreRepository, CreateExchangeRequest,
+    CreateRequest, CreatedApiKey, DEFAULT_EGRESS_QUOTA_WINDOW_MS, DefragConfig,
+    DefragExecutionReport, DesiredState, DirEntry, DisabledAuditStore, DisabledTenantStore,
+    ExchangeDurabilityMode, ExchangePackItem, ExchangePackPartition, ExchangePartitionScheme,
+    ExchangeRangeQuery, ExchangeRangesResponse, ExchangeRecord, ExecRequest, ExecSignal, FileStore,
+    GoldenSnapshotRef, HarnessCatalog, HarnessManifest, IdempotencyKey, JwtConfig, LsmStore,
+    METERING_TELEMETRY_ACTION, NetworkPolicy, NodeCheckpointDeleteDispatch, NodeCommandKind,
+    NodeEvent, NodeExecResult, NodeHeartbeatMetrics, NodeId, NodeSpec, NodeTemplateBuildDispatch,
+    NormalizedPostgresStore, OperationKind, OperationListFilter, OperationLookup, OperationPhase,
+    OutputStream, PeerTlsIdentity, PersistedEdge, PostgresAuditStore, PostgresStore,
+    PostgresTenantStore, ProfileCatalog, RebalanceConfig, RebalanceExecutionReport, Role,
+    RuntimeProfile, SandboxKey, SandboxListFilter, SandboxPolicy, SandboxStateWire,
+    SchedulerStrategy, SealPackRequest, SqliteAuditStore, SqliteStore, SqliteTenantStore,
+    TemplateBuildEvent, TemplateOciMetadata, TemplateRecord, TemplateSpec, TemplateStatus,
+    TenantQuotaLimits, TenantQuotaView, TenantRateLimiter, TenantStore, TenantStoreMode,
+    TlsServerOptions, authorize_route, build_rustls_server_config, compute_tenant_quota_usage,
+    constant_time_eq, default_harness_arch, extract_peer_identity, generate_api_key,
+    generate_sandbox_id, is_default_pool_id, normalize_pool_id, parse_bootstrap_api_keys,
+    parse_operation_kind, parse_operation_phase, parse_sandbox_state_wire,
+    resolve_checkpoint_remote_state, resolve_checkpoint_snapshot_kind, tenant_allocated_disk_mib,
+    validate_checkpoint_id, validate_checkpoint_metadata, validate_disk_size_mib,
+    validate_exchange_id, validate_template_id, verify_api_key_against_records, verify_jwt_hs256,
 };
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
@@ -649,6 +650,16 @@ enum CommandRequest {
         expected_revision: u64,
         idempotency_key: String,
         checkpoint_id: String,
+    },
+    LiveDiskSnapshot {
+        #[serde(default)]
+        tenant: Option<String>,
+        sandbox: String,
+        expected_revision: u64,
+        idempotency_key: String,
+        checkpoint_id: String,
+        #[serde(default)]
+        metadata: BTreeMap<String, String>,
     },
     Restore {
         #[serde(default)]
@@ -6820,6 +6831,16 @@ impl ControlServer {
                 .handle_checkpoint_durability_event_async(body, peer_tls)
                 .await;
         }
+        if method == "POST"
+            && let Some(rest) = route_path.strip_prefix("/v1/sandboxes/")
+            && let Some(sandbox_id) = rest.strip_suffix("/live-disk-snapshots")
+            && !sandbox_id.is_empty()
+            && !sandbox_id.contains('/')
+        {
+            return self
+                .handle_live_disk_snapshot_rest_async(sandbox_id, query, body, &principal)
+                .await;
+        }
         if let Some(rest) = route_path.strip_prefix("/v1/sandboxes/")
             && let Some((sandbox_id, tail)) = rest.split_once("/checkpoints")
             && !sandbox_id.is_empty()
@@ -7890,6 +7911,103 @@ impl ControlServer {
         {
             Ok(checkpoints) => HttpResponse::json(200, CheckpointsView { checkpoints }),
             Err(error) => error_response(error),
+        }
+    }
+
+    async fn handle_live_disk_snapshot_rest_async(
+        &self,
+        sandbox_id: &str,
+        query: Option<&str>,
+        body: &[u8],
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        #[derive(Deserialize)]
+        struct LiveDiskSnapshotRestBody {
+            #[serde(default)]
+            tenant: Option<String>,
+            checkpoint_id: String,
+            #[serde(default)]
+            expected_revision: Option<u64>,
+            #[serde(default)]
+            idempotency_key: Option<String>,
+            #[serde(default)]
+            metadata: BTreeMap<String, String>,
+        }
+        let parsed: LiveDiskSnapshotRestBody = match serde_json::from_slice(body) {
+            Ok(val) => val,
+            Err(error) => {
+                return HttpResponse::error(
+                    400,
+                    format!("invalid live disk snapshot payload: {error}"),
+                );
+            }
+        };
+        let requested_tenant = parsed
+            .tenant
+            .or_else(|| parse_query_string(query, "tenant"));
+        let tenant = match resolve_request_tenant(principal, requested_tenant.as_deref()) {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+        if let Err(err) = validate_checkpoint_id(&parsed.checkpoint_id) {
+            return error_response(err);
+        }
+        if let Err(err) = validate_checkpoint_metadata(&parsed.metadata) {
+            return error_response(err);
+        }
+        let key = match make_key(&tenant, sandbox_id) {
+            Ok(k) => k,
+            Err(err) => return error_response(err),
+        };
+        if let Err(resp) = check_storage_quota(
+            self.repo.as_ref(),
+            self.audit_store.as_ref(),
+            &self.config,
+            &tenant,
+            0,
+        )
+        .await
+        {
+            return resp;
+        }
+        let expected_revision = match parsed.expected_revision {
+            Some(rev) => rev,
+            None => match self.repo.get_public_sandbox(&key).await {
+                Ok(sb) => sb.revision,
+                Err(err) => return error_response(err),
+            },
+        };
+        let idem_raw = parsed
+            .idempotency_key
+            .unwrap_or_else(|| format!("live-disk-snapshot-{sandbox_id}-{}", parsed.checkpoint_id));
+        let idem_key = match IdempotencyKey::new(idem_raw) {
+            Ok(k) => k,
+            Err(err) => return error_response(err),
+        };
+        match self
+            .repo
+            .request_node_command(
+                &key,
+                expected_revision,
+                &idem_key,
+                OperationKind::LiveDiskSnapshot,
+                DesiredState::Running,
+                &NodeCommandKind::LiveDiskSnapshot {
+                    checkpoint_id: parsed.checkpoint_id,
+                    metadata: parsed.metadata,
+                },
+            )
+            .await
+        {
+            Ok(op) => {
+                // Zero-intrusion invariant: never invalidate route_cache or drop
+                // active TCP/UDP connections during LiveDiskSnapshot.
+                if let Some(node) = &op.sandbox.assigned_node {
+                    self.runtime.notify_node(node.as_str());
+                }
+                HttpResponse::json(200, OperationView::from_operation(&op))
+            }
+            Err(err) => error_response(err),
         }
     }
 
@@ -10308,11 +10426,19 @@ fn resolve_auto_node_with_options(
         return Err(error_response(ControlError::NotFound(key.clone())));
     };
     let mut effective_sandbox = base_sandbox.clone();
-    if let Some(opts) = restore_options
-        && !opts.is_empty()
-        && let Err(err) =
-            opts.validate_and_apply(&mut effective_sandbox.spec, &mut effective_sandbox.policy)
-    {
+    let snapshot_kind = resolve_checkpoint_snapshot_kind(
+        &effective_state,
+        &effective_sandbox,
+        override_checkpoint_id,
+    )
+    .unwrap_or(CheckpointKind::FullMemoryAndDisk);
+    let default_opts = crate::RestoreOptions::default();
+    let effective_opts = restore_options.unwrap_or(&default_opts);
+    if let Err(err) = effective_opts.validate_and_apply_for_snapshot_kind(
+        &mut effective_sandbox.spec,
+        &mut effective_sandbox.policy,
+        snapshot_kind,
+    ) {
         return Err(error_response(err));
     }
     let sandbox = &effective_sandbox;
@@ -10405,7 +10531,7 @@ async fn apply_node_event_inner(
     {
         runtime.record_restore_outcome(tenant, sandbox, outcome);
     }
-    if event.observed == SandboxStateWire::Paused
+    if (event.observed == SandboxStateWire::Paused || event.observed == SandboxStateWire::Running)
         && event.error.is_none()
         && let Some(cp) = &event.checkpoint
         && (paused_storage_bytes.is_some() || checkpoint_remote_state.is_some())
@@ -12678,6 +12804,43 @@ async fn command_repository_async(
             }
             Ok(HttpResponse::json(200, OperationView::from_operation(&op)))
         }
+        CommandRequest::LiveDiskSnapshot {
+            tenant,
+            sandbox,
+            expected_revision,
+            idempotency_key,
+            checkpoint_id,
+            metadata,
+        } => {
+            let tenant = match resolve_request_tenant(principal, tenant.as_deref()) {
+                Ok(t) => t,
+                Err(err) => return Ok(HttpResponse::error(err.status_code(), err.message())),
+            };
+            validate_checkpoint_id(&checkpoint_id)?;
+            validate_checkpoint_metadata(&metadata)?;
+            if let Err(resp) = check_storage_quota(repo, audit_store, config, &tenant, 0).await {
+                return Ok(resp);
+            }
+            let op = repo
+                .request_node_command(
+                    &make_key(&tenant, &sandbox)?,
+                    expected_revision,
+                    &IdempotencyKey::new(idempotency_key)?,
+                    OperationKind::LiveDiskSnapshot,
+                    DesiredState::Running,
+                    &NodeCommandKind::LiveDiskSnapshot {
+                        checkpoint_id,
+                        metadata,
+                    },
+                )
+                .await?;
+            // Zero-intrusion invariant: never invalidate route_cache or drop
+            // active TCP/UDP connections during LiveDiskSnapshot.
+            if let Some(node) = &op.sandbox.assigned_node {
+                runtime.notify_node(node.as_str());
+            }
+            Ok(HttpResponse::json(200, OperationView::from_operation(&op)))
+        }
         CommandRequest::Restore {
             tenant,
             sandbox,
@@ -12716,11 +12879,16 @@ async fn command_repository_async(
                 .iter()
                 .find(|s| s.tenant == key.tenant && s.sandbox == key.sandbox.as_str())
             {
+                let snapshot_kind =
+                    resolve_checkpoint_snapshot_kind(&state, sb, checkpoint_id.as_deref())
+                        .unwrap_or(CheckpointKind::FullMemoryAndDisk);
                 let mut probe_spec = sb.spec.clone();
                 let mut probe_policy = sb.policy.clone();
-                if !restore_options.is_empty() {
-                    restore_options.validate_and_apply(&mut probe_spec, &mut probe_policy)?;
-                }
+                restore_options.validate_and_apply_for_snapshot_kind(
+                    &mut probe_spec,
+                    &mut probe_policy,
+                    snapshot_kind,
+                )?;
                 let mut probe_node_spec = NodeSpec {
                     image_ref: probe_spec.image_ref.clone(),
                     vcpu_count: probe_spec.vcpu_count,
@@ -12787,7 +12955,10 @@ async fn command_repository_async(
                         .into_iter()
                         .find(|n| n.id == explicit_node.as_str())
                 {
-                    let effective_restore_mode = restore_options.effective_restore_mode(&sb.policy);
+                    let effective_restore_mode = effective_restore_policy.as_ref().map_or_else(
+                        || restore_options.effective_restore_mode(&sb.policy),
+                        |p| p.restore_mode,
+                    );
                     if target_cap.role.is_cache_only() {
                         return Err(ControlError::InvalidNodeState(format!(
                             "node {explicit_node} has role cache_only and cannot accept restore"
@@ -13137,9 +13308,14 @@ async fn command_repository_async(
                 } else {
                     source_sb.policy.clone()
                 };
-                if !restore_options.is_empty() {
-                    restore_options.validate_and_apply(&mut eff_spec, &mut eff_policy)?;
-                }
+                let snapshot_kind =
+                    resolve_checkpoint_snapshot_kind(&state, source_sb, checkpoint_id.as_deref())
+                        .unwrap_or(CheckpointKind::FullMemoryAndDisk);
+                restore_options.validate_and_apply_for_snapshot_kind(
+                    &mut eff_spec,
+                    &mut eff_policy,
+                    snapshot_kind,
+                )?;
                 let mut probe_node_spec = NodeSpec {
                     image_ref: eff_spec.image_ref.clone(),
                     vcpu_count: eff_spec.vcpu_count,

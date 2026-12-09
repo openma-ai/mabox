@@ -4625,6 +4625,20 @@ fn dispatch_actor_request<S: ControlStore>(plane: &mut ControlPlane<S>, req: Act
                     DesiredState::Paused,
                     NodeCommandKind::Snapshot { checkpoint_id },
                 ) => plane.pause(&key, expected_revision, idempotency_key, checkpoint_id),
+                (
+                    OperationKind::LiveDiskSnapshot,
+                    DesiredState::Running,
+                    NodeCommandKind::LiveDiskSnapshot {
+                        checkpoint_id,
+                        metadata,
+                    },
+                ) => plane.live_disk_snapshot(
+                    &key,
+                    expected_revision,
+                    idempotency_key,
+                    checkpoint_id,
+                    metadata,
+                ),
                 (OperationKind::Resume, DesiredState::Running, NodeCommandKind::Resume) => {
                     plane.resume(&key, expected_revision, idempotency_key)
                 }

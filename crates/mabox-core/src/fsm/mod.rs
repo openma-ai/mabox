@@ -27,6 +27,7 @@ pub mod service;
 pub mod shim;
 pub mod trace;
 pub mod tunnel;
+pub mod ublk_gen_roll;
 pub mod ublk_uffd;
 pub mod vfs;
 pub mod workspace;

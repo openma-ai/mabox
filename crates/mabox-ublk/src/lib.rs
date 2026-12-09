@@ -32,9 +32,11 @@ pub use protocol::{
     ProviderRequest, ProviderStatusReport, ReleaseResponse,
 };
 pub use rootfs::{
-    COW_BLOCK_BYTES, CowBlockDevice, DEFAULT_BASE_CACHE_MAX_BYTES, DEFAULT_BASE_CACHE_PAGE_BYTES,
-    DEFAULT_ROOTFS_WORKING_SET_CHUNK_BYTES, LazyCowRootfsDevice, LazyCowRootfsStats,
-    MountedCowBlockDevice, PosixBaseReadCache, PosixBaseReadCacheStats, RootfsWorkingSetRecorder,
+    COW_BLOCK_BYTES, CowBlockDevice, DEFAULT_BACKGROUND_IO_MAX_BYTES_PER_SEC,
+    DEFAULT_BASE_CACHE_MAX_BYTES, DEFAULT_BASE_CACHE_PAGE_BYTES,
+    DEFAULT_ROOTFS_WORKING_SET_CHUNK_BYTES, GenerationRollConfig, GenerationRollStats,
+    LazyCowRootfsDevice, LazyCowRootfsStats, MountedCowBlockDevice, PosixBaseReadCache,
+    PosixBaseReadCacheStats, RolledOverlaySnapshot, RootfsWorkingSetRecorder,
     RootfsWorkingSetTrace, UblkCowWritableCloneBackend,
 };
 pub use server::{UblkMetricsServerHandle, UblkProviderServer, start_metrics_server};
@@ -99,6 +101,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn unix_lazy_memory_provider_round_trips_refcounted_leases_and_metrics() {
         let root = unique_temp_dir("mabox-ublk-e2e");
         let storage_root = root.join("storage");
@@ -128,6 +131,7 @@ mod tests {
             schema_version: 1,
             sandbox_id: "tmpl-python".to_owned(),
             checkpoint_id: "cp-1".to_owned(),
+            snapshot_kind: mabox_storage::CheckpointKind::FullMemoryAndDisk,
             base_layer: BlobRef {
                 digest: rootfs_blob.digest.clone(),
                 bytes: rootfs_blob.bytes,
@@ -137,19 +141,20 @@ mod tests {
                 bytes: rootfs_blob.bytes,
             },
             writable_delta: None,
-            vm_state: BlobRef {
+            vm_state: Some(BlobRef {
                 digest: vmstate_blob.digest,
                 bytes: vmstate_blob.bytes,
-            },
-            memory: BlobRef {
+            }),
+            memory: Some(BlobRef {
                 digest: mem_blob.digest,
                 bytes: mem_blob.bytes,
-            },
+            }),
             memory_chunk_index: None,
             memory_layers: Vec::new(),
             working_set: None,
             created_at_unix_ms: 1_700_000_000_000,
             runtime_compat: None,
+            metadata: std::collections::BTreeMap::new(),
         };
 
         // Two manifests with different sandbox IDs but identical memory layers MUST hash identically.

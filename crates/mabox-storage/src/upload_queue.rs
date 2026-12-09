@@ -1030,7 +1030,7 @@ mod tests {
             .expect("commit local");
         let pending = local.pending_upload.expect("pending upload queued");
         assert!(pending.needs_memory_chunk_index);
-        assert!(store.is_upload_pinned(&local.manifest.memory.digest));
+        assert!(store.is_upload_pinned(&local.manifest.memory.as_ref().expect("mem").digest));
         // Remote does NOT have the checkpoint yet!
         assert!(remote.fetch_manifest("sb-crash", "cp-1").is_err());
 
@@ -1048,8 +1048,8 @@ mod tests {
         let _ = store
             .gc(std::time::SystemTime::now() + Duration::from_secs(60))
             .expect("gc");
-        assert!(store.has_local_blob(&local.manifest.memory.digest));
-        assert!(store.has_local_blob(&local.manifest.vm_state.digest));
+        assert!(store.has_local_blob(&local.manifest.memory.as_ref().expect("mem").digest));
+        assert!(store.has_local_blob(&local.manifest.vm_state.as_ref().expect("vm").digest));
 
         // Simulate abrupt worker crash (`kill -9`): drop original LayerStore without uploading.
         drop(store);
@@ -1087,7 +1087,7 @@ mod tests {
             restarted.list_pending_remote_uploads().expect("list WAL"),
             Vec::<PendingRemoteUpload>::new()
         );
-        assert!(!restarted.is_upload_pinned(&local.manifest.memory.digest));
+        assert!(!restarted.is_upload_pinned(&local.manifest.memory.as_ref().expect("mem").digest));
         let recorded = outcomes.lock().expect("outcomes").clone();
         assert_eq!(
             recorded,

@@ -357,6 +357,8 @@ async fn phase0_multi_az_peer_hint_routing_and_local_only_exception() {
         error: None,
         remote_state: CheckpointRemoteState::Durable,
         durable_unix_ms: Some(now_ms),
+        snapshot_kind: mabox_control::CheckpointKind::default(),
+        metadata: std::collections::BTreeMap::new(),
         gpu_compat: None,
     })
     .await
@@ -377,6 +379,8 @@ async fn phase0_multi_az_peer_hint_routing_and_local_only_exception() {
             owner_node_id: "node-a1".to_owned(),
         },
         durable_unix_ms: None,
+        snapshot_kind: mabox_control::CheckpointKind::default(),
+        metadata: std::collections::BTreeMap::new(),
         gpu_compat: None,
     })
     .await
@@ -1183,7 +1187,13 @@ fn unified_nvme_cache_budget_across_layer_store_and_vfs() {
             None,
         )
         .expect("commit local-only checkpoint");
-    let local_only_mem_digest = local_commit.manifest.memory.digest.clone();
+    let local_only_mem_digest = local_commit
+        .manifest
+        .memory
+        .as_ref()
+        .expect("full checkpoint memory blob")
+        .digest
+        .clone();
 
     // VFS bursts 4 x 64 KiB (256 KiB): LayerStore's pinned & LocalOnly blobs MUST survive!
     for idx in 10..14_u64 {

@@ -1163,6 +1163,212 @@ impl InMemoryRuntime {
         self.checkpoints.insert(checkpoint_key(checkpoint), cp_data);
         Ok(())
     }
+
+    fn reserve_live_disk_snapshot(
+        &mut self,
+        id: &SandboxId,
+        checkpoint: &CheckpointRef,
+        metadata: &BTreeMap<String, String>,
+    ) -> Result<(), InMemoryRuntimeError> {
+        let record = self
+            .sandboxes
+            .get(id)
+            .ok_or_else(|| InMemoryRuntimeError::NotFound(id.clone()))?;
+        if record.state != InMemoryState::Running {
+            return Err(InMemoryRuntimeError::InvalidTransition {
+                id: id.clone(),
+                operation: "live_disk_snapshot",
+            });
+        }
+        // Zero-intrusion invariant: NEVER pause and NEVER touch `self.fenced_egress`.
+        let (files, dirs) = {
+            let guard = record.data.lock().unwrap_or_else(PoisonError::into_inner);
+            (guard.files.clone(), guard.dirs.clone())
+        };
+        let cp_data = InMemoryCheckpoint {
+            vcpus: record.vcpus,
+            memory_mib: record.memory_mib,
+            files,
+            dirs,
+        };
+        if let Some(store) = &self.layer_store {
+            let staging = store.root().join("inmem-live-staging").join(format!(
+                "{}-{}",
+                id.as_str(),
+                checkpoint.id
+            ));
+            std::fs::create_dir_all(&staging)
+                .map_err(|e| InMemoryRuntimeError::Fs(e.to_string()))?;
+            let encoded = serde_json::to_vec(&cp_data)
+                .map_err(|e| InMemoryRuntimeError::Fs(e.to_string()))?;
+            let base_file = staging.join("base.ext4");
+            let rw_file = staging.join("rw.ext4");
+            std::fs::write(&base_file, b"inmem-base")
+                .map_err(|e| InMemoryRuntimeError::Fs(e.to_string()))?;
+            std::fs::write(&rw_file, &encoded)
+                .map_err(|e| InMemoryRuntimeError::Fs(e.to_string()))?;
+            let base_ref = store
+                .put_file_local_only(&base_file)
+                .map_err(|e| InMemoryRuntimeError::Fs(e.to_string()))?;
+            let commit = store
+                .commit_disk_only_checkpoint_from_writable_file(
+                    id.as_str(),
+                    &checkpoint.id,
+                    &base_ref.digest,
+                    &rw_file,
+                    None,
+                    metadata.clone(),
+                    checkpoint.local_only,
+                )
+                .map_err(|e| InMemoryRuntimeError::Fs(e.to_string()))?;
+            if checkpoint.local_only {
+                let digests: Vec<_> = manifest_digests(&commit.manifest).into_iter().collect();
+                let _ = store.pin_migration_checkpoint(
+                    id.as_str(),
+                    &checkpoint.id,
+                    &digests,
+                    Duration::from_secs(600),
+                );
+            } else if store.has_remote() {
+                let _ = store
+                    .publish_checkpoint_remote(id.as_str(), &checkpoint.id)
+                    .map_err(|e| InMemoryRuntimeError::Fs(e.to_string()))?;
+            }
+            let _ = std::fs::remove_dir_all(&staging);
+        }
+        let mut scoped_ref = checkpoint.clone();
+        if scoped_ref.source_sandbox.is_none() {
+            scoped_ref.source_sandbox = Some(id.as_str().to_owned());
+        }
+        self.checkpoints
+            .insert(checkpoint_key(&scoped_ref), cp_data.clone());
+        self.checkpoints.insert(checkpoint_key(checkpoint), cp_data);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn restore_inner(
+        &mut self,
+        id: &SandboxId,
+        spec_override: Option<&SandboxSpec>,
+        source_sandbox_override: Option<&str>,
+        checkpoint: &CheckpointRef,
+        policy_override: Option<&SandboxPolicy>,
+    ) -> Result<(), InMemoryRuntimeError> {
+        self.begin("restore")?;
+        if self.fail_restores {
+            return Err(InMemoryRuntimeError::InjectedFailure {
+                operation: "restore",
+            });
+        }
+        if self.sandboxes.contains_key(id) {
+            return Err(InMemoryRuntimeError::AlreadyExists(id.clone()));
+        }
+        let source_sandbox = source_sandbox_override
+            .or(checkpoint.source_sandbox.as_deref())
+            .unwrap_or_else(|| id.as_str());
+        let mut scoped_ref = checkpoint.clone();
+        scoped_ref.source_sandbox = Some(source_sandbox.to_owned());
+        let mut checkpoint_data = self
+            .checkpoints
+            .get(&checkpoint_key(&scoped_ref))
+            .or_else(|| self.checkpoints.get(&checkpoint_key(checkpoint)))
+            .cloned();
+        if checkpoint_data.is_none()
+            && let Some(store) = &self.layer_store
+        {
+            let manifest = store
+                .load_checkpoint(source_sandbox, &checkpoint.id)
+                .map_err(|e| InMemoryRuntimeError::Fs(format!("checkpoint load failed: {e}")))?;
+            let writable_rootfs = if manifest.is_disk_only() {
+                store
+                    .prepare_checkpoint_disk_only(
+                        id.as_str(),
+                        source_sandbox,
+                        &checkpoint.id,
+                        false,
+                    )
+                    .map_err(|e| {
+                        InMemoryRuntimeError::Fs(format!(
+                            "peer/storage disk-only prepare failed: {e}"
+                        ))
+                    })?
+                    .writable_rootfs
+            } else {
+                let prepared = store
+                    .prepare_checkpoint_as(id.as_str(), source_sandbox, &checkpoint.id)
+                    .map_err(|e| {
+                        InMemoryRuntimeError::Fs(format!("peer/storage prepare failed: {e}"))
+                    })?;
+                store
+                    .finish_prepared_checkpoint(prepared)
+                    .map_err(|e| {
+                        InMemoryRuntimeError::Fs(format!("peer/storage materialize failed: {e}"))
+                    })?
+                    .writable_rootfs
+            };
+            let raw = std::fs::read(&writable_rootfs)
+                .map_err(|e| InMemoryRuntimeError::Fs(e.to_string()))?;
+            let decoded: InMemoryCheckpoint = serde_json::from_slice(&raw).map_err(|e| {
+                InMemoryRuntimeError::Fs(format!("invalid checkpoint payload: {e}"))
+            })?;
+            checkpoint_data = Some(decoded);
+        }
+        let (vcpus, memory_mib) = if let Some(spec) = spec_override {
+            (u32::from(spec.vcpu_count), u64::from(spec.memory_mib))
+        } else {
+            checkpoint_data
+                .as_ref()
+                .map_or((1, 1), |cp| (cp.vcpus, cp.memory_mib))
+        };
+        let available_vcpus = if self.config.capacity_vcpus == 0 {
+            None
+        } else {
+            Some(self.config.capacity_vcpus.saturating_sub(self.used_vcpus))
+        };
+        let available_memory_mib = if self.config.capacity_memory_mib == 0 {
+            None
+        } else {
+            Some(
+                self.config
+                    .capacity_memory_mib
+                    .saturating_sub(self.used_memory_mib),
+            )
+        };
+        if available_vcpus.is_some_and(|available| vcpus > available)
+            || available_memory_mib.is_some_and(|available| memory_mib > available)
+        {
+            return Err(InMemoryRuntimeError::Capacity {
+                requested_vcpus: vcpus,
+                requested_memory_mib: memory_mib,
+                available_vcpus,
+                available_memory_mib,
+            });
+        }
+        self.used_vcpus = self.used_vcpus.saturating_add(vcpus);
+        self.used_memory_mib = self.used_memory_mib.saturating_add(memory_mib);
+        let restored_data =
+            checkpoint_data.map_or_else(InMemorySandboxData::default, |cp| InMemorySandboxData {
+                files: cp.files,
+                dirs: cp.dirs,
+                active_execs: HashMap::new(),
+            });
+        self.sandboxes.insert(
+            id.clone(),
+            InMemoryRecord {
+                state: InMemoryState::Running,
+                vcpus,
+                memory_mib,
+                data: Arc::new(Mutex::new(restored_data)),
+                last_checkpoint_id: None,
+                policy: policy_override.cloned().unwrap_or_default(),
+            },
+        );
+        if let Some(store) = &self.layer_store {
+            let _ = store.release_migration_pin(source_sandbox, &checkpoint.id);
+        }
+        Ok(())
+    }
 }
 
 impl Default for InMemoryRuntime {
@@ -1239,93 +1445,18 @@ impl RuntimeControl for InMemoryRuntime {
         self.reserve_checkpoint(id, checkpoint)
     }
 
+    fn live_disk_snapshot(
+        &mut self,
+        id: &SandboxId,
+        checkpoint: &CheckpointRef,
+        metadata: &BTreeMap<String, String>,
+    ) -> Result<(), Self::Error> {
+        self.begin("live_disk_snapshot")?;
+        self.reserve_live_disk_snapshot(id, checkpoint, metadata)
+    }
+
     fn restore(&mut self, id: &SandboxId, checkpoint: &CheckpointRef) -> Result<(), Self::Error> {
-        self.begin("restore")?;
-        if self.fail_restores {
-            return Err(InMemoryRuntimeError::InjectedFailure {
-                operation: "restore",
-            });
-        }
-        if self.sandboxes.contains_key(id) {
-            return Err(InMemoryRuntimeError::AlreadyExists(id.clone()));
-        }
-        let mut checkpoint_data = self.checkpoints.get(&checkpoint_key(checkpoint)).cloned();
-        if checkpoint_data.is_none()
-            && let Some(store) = &self.layer_store
-        {
-            let source_sandbox = checkpoint
-                .source_sandbox
-                .as_deref()
-                .unwrap_or_else(|| id.as_str());
-            let prepared = store
-                .prepare_checkpoint_as(id.as_str(), source_sandbox, &checkpoint.id)
-                .map_err(|e| {
-                    InMemoryRuntimeError::Fs(format!("peer/storage prepare failed: {e}"))
-                })?;
-            let restored = store.finish_prepared_checkpoint(prepared).map_err(|e| {
-                InMemoryRuntimeError::Fs(format!("peer/storage materialize failed: {e}"))
-            })?;
-            let raw = std::fs::read(&restored.writable_rootfs)
-                .map_err(|e| InMemoryRuntimeError::Fs(e.to_string()))?;
-            let decoded: InMemoryCheckpoint = serde_json::from_slice(&raw).map_err(|e| {
-                InMemoryRuntimeError::Fs(format!("invalid checkpoint payload: {e}"))
-            })?;
-            checkpoint_data = Some(decoded);
-        }
-        let (vcpus, memory_mib) = checkpoint_data
-            .as_ref()
-            .map_or((1, 1), |cp| (cp.vcpus, cp.memory_mib));
-        let available_vcpus = if self.config.capacity_vcpus == 0 {
-            None
-        } else {
-            Some(self.config.capacity_vcpus.saturating_sub(self.used_vcpus))
-        };
-        let available_memory_mib = if self.config.capacity_memory_mib == 0 {
-            None
-        } else {
-            Some(
-                self.config
-                    .capacity_memory_mib
-                    .saturating_sub(self.used_memory_mib),
-            )
-        };
-        if available_vcpus.is_some_and(|available| vcpus > available)
-            || available_memory_mib.is_some_and(|available| memory_mib > available)
-        {
-            return Err(InMemoryRuntimeError::Capacity {
-                requested_vcpus: vcpus,
-                requested_memory_mib: memory_mib,
-                available_vcpus,
-                available_memory_mib,
-            });
-        }
-        self.used_vcpus = self.used_vcpus.saturating_add(vcpus);
-        self.used_memory_mib = self.used_memory_mib.saturating_add(memory_mib);
-        let restored_data =
-            checkpoint_data.map_or_else(InMemorySandboxData::default, |cp| InMemorySandboxData {
-                files: cp.files,
-                dirs: cp.dirs,
-                active_execs: HashMap::new(),
-            });
-        self.sandboxes.insert(
-            id.clone(),
-            InMemoryRecord {
-                state: InMemoryState::Running,
-                vcpus,
-                memory_mib,
-                data: Arc::new(Mutex::new(restored_data)),
-                last_checkpoint_id: None,
-                policy: SandboxPolicy::default(),
-            },
-        );
-        if let Some(store) = &self.layer_store {
-            let source_sandbox = checkpoint
-                .source_sandbox
-                .as_deref()
-                .unwrap_or_else(|| id.as_str());
-            let _ = store.release_migration_pin(source_sandbox, &checkpoint.id);
-        }
-        Ok(())
+        self.restore_inner(id, None, None, checkpoint, None)
     }
 
     fn restore_with_policy(
@@ -1334,11 +1465,16 @@ impl RuntimeControl for InMemoryRuntime {
         checkpoint: &CheckpointRef,
         policy: &SandboxPolicy,
     ) -> Result<(), Self::Error> {
-        self.restore(id, checkpoint)?;
-        if let Some(rec) = self.sandboxes.get_mut(id) {
-            rec.policy = policy.clone();
-        }
-        Ok(())
+        self.restore_inner(id, None, None, checkpoint, Some(policy))
+    }
+
+    fn restore_from(
+        &mut self,
+        id: &SandboxId,
+        source_sandbox: &str,
+        checkpoint: &CheckpointRef,
+    ) -> Result<(), Self::Error> {
+        self.restore_inner(id, None, Some(source_sandbox), checkpoint, None)
     }
 
     fn restore_from_with_policy(
@@ -1348,11 +1484,24 @@ impl RuntimeControl for InMemoryRuntime {
         checkpoint: &CheckpointRef,
         policy: &SandboxPolicy,
     ) -> Result<(), Self::Error> {
-        self.restore_from(id, source_sandbox, checkpoint)?;
-        if let Some(rec) = self.sandboxes.get_mut(id) {
-            rec.policy = policy.clone();
-        }
-        Ok(())
+        self.restore_inner(id, None, Some(source_sandbox), checkpoint, Some(policy))
+    }
+
+    fn restore_from_with_spec_and_policy(
+        &mut self,
+        id: &SandboxId,
+        spec: &SandboxSpec,
+        source_sandbox: &str,
+        checkpoint: &CheckpointRef,
+        policy: &SandboxPolicy,
+    ) -> Result<(), Self::Error> {
+        self.restore_inner(
+            id,
+            Some(spec),
+            Some(source_sandbox),
+            checkpoint,
+            Some(policy),
+        )
     }
 
     fn resume(&mut self, id: &SandboxId) -> Result<(), Self::Error> {

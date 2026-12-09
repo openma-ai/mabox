@@ -120,6 +120,7 @@ pub fn run_ram_density_benchmark(
         schema_version: 1,
         sandbox_id: "tmpl-golden".to_owned(),
         checkpoint_id: "cp-base".to_owned(),
+        snapshot_kind: mabox_storage::CheckpointKind::FullMemoryAndDisk,
         base_layer: BlobRef {
             digest: rootfs_blob.digest.clone(),
             bytes: rootfs_blob.bytes,
@@ -129,19 +130,20 @@ pub fn run_ram_density_benchmark(
             bytes: rootfs_blob.bytes,
         },
         writable_delta: None,
-        vm_state: BlobRef {
+        vm_state: Some(BlobRef {
             digest: vmstate_blob.digest,
             bytes: vmstate_blob.bytes,
-        },
-        memory: BlobRef {
+        }),
+        memory: Some(BlobRef {
             digest: mem_blob.digest,
             bytes: mem_blob.bytes,
-        },
+        }),
         memory_chunk_index: None,
         memory_layers: Vec::new(),
         working_set: None,
         created_at_unix_ms: 1_700_000_000_000,
         runtime_compat: None,
+        metadata: std::collections::BTreeMap::new(),
     };
 
     let factory = Arc::new(AutoBackendFactory::new(BackendMode::SharedFile, &cache_dir));

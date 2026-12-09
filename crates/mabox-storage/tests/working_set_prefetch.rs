@@ -592,7 +592,14 @@ fn scattered_512mib_wan_simulation_directed_working_set_outperforms_blind_offset
             &mem_path,
         )
         .expect("commit blind checkpoint");
-    assert_eq!(blind_manifest.memory.bytes, 512 * 1024 * 1024);
+    assert_eq!(
+        blind_manifest
+            .memory
+            .as_ref()
+            .expect("full checkpoint memory")
+            .bytes,
+        512 * 1024 * 1024
+    );
     assert!(blind_manifest.effective_memory_working_set().is_none());
 
     let _directed_base = node1
@@ -657,7 +664,14 @@ fn scattered_512mib_wan_simulation_directed_working_set_outperforms_blind_offset
             .prepare_checkpoint_for_lazy_restore("sb-eval", "tmpl-512m", checkpoint_id, true, false)
             .expect("prepare cold lazy restore");
         assert!(
-            !cold_store.has_local_blob(&prep.manifest.memory.digest),
+            !cold_store.has_local_blob(
+                &prep
+                    .manifest
+                    .memory
+                    .as_ref()
+                    .expect("full checkpoint memory")
+                    .digest
+            ),
             "cold node must NOT download monolithic 512 MiB memory image"
         );
         let view = cold_store

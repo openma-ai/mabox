@@ -365,6 +365,7 @@ async fn service_record_default_anti_affinity_spreads_replicas_across_azs() {
         traffic: vec![],
         auth_mode: ServiceAuthMode::Public,
         default_isolation: IsolationRequirement::default(),
+        private_network_id: None,
         default_anti_affinity: Some(AntiAffinityPolicy {
             key: "svc-api-ha".to_owned(),
             topology_domain: TopologyDomain::AvailabilityZone,

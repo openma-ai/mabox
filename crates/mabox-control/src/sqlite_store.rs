@@ -395,6 +395,17 @@ pub(crate) enum SqliteOp {
         tenant: String,
         exchange_id: String,
     },
+    PutPrivateNetwork {
+        tenant: String,
+        network_id: String,
+        environment: Option<String>,
+        updated_unix_ms: u64,
+        payload_json: String,
+    },
+    DeletePrivateNetwork {
+        tenant: String,
+        network_id: String,
+    },
 }
 
 struct CommitWaiter {
@@ -475,6 +486,7 @@ pub(crate) struct LoadedSqliteState {
     pub releases: Vec<crate::ReleaseManifest>,
     pub rollouts: Vec<crate::RolloutRecord>,
     pub exchanges: Vec<crate::ExchangeRecord>,
+    pub private_networks: Vec<crate::PrivateNetworkRecord>,
 }
 
 pub(crate) struct SqliteDriver {
@@ -891,6 +903,21 @@ fn load_initial_state(conn: &Connection) -> Result<LoadedSqliteState, StoreError
         items
     };
 
+    let private_networks = {
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM mabox_private_networks ORDER BY updated_unix_ms DESC, network_id ASC")
+            .map_err(sqlite_err)?;
+        let mut rows = stmt.query([]).map_err(sqlite_err)?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next().map_err(sqlite_err)? {
+            let payload: String = row.get(0).map_err(sqlite_err)?;
+            let record: crate::PrivateNetworkRecord =
+                serde_json::from_str(&payload).map_err(StoreError::Serialization)?;
+            items.push(record);
+        }
+        items
+    };
+
     Ok(LoadedSqliteState {
         meta,
         sandboxes,
@@ -907,6 +934,7 @@ fn load_initial_state(conn: &Connection) -> Result<LoadedSqliteState, StoreError
         releases,
         rollouts,
         exchanges,
+        private_networks,
     })
 }
 
@@ -939,6 +967,8 @@ struct PreparedStatements<'conn> {
     del_rollout: rusqlite::Statement<'conn>,
     put_exchange: rusqlite::Statement<'conn>,
     del_exchange: rusqlite::Statement<'conn>,
+    put_private_network: rusqlite::Statement<'conn>,
+    del_private_network: rusqlite::Statement<'conn>,
 }
 
 impl<'conn> PreparedStatements<'conn> {
@@ -1108,6 +1138,17 @@ impl<'conn> PreparedStatements<'conn> {
             )?,
             del_exchange: conn
                 .prepare("DELETE FROM mabox_exchanges WHERE tenant = ?1 AND exchange_id = ?2")?,
+            put_private_network: conn.prepare(
+                "INSERT INTO mabox_private_networks (tenant, network_id, environment, updated_unix_ms, payload_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(tenant, network_id) DO UPDATE SET
+                   environment = excluded.environment,
+                   updated_unix_ms = excluded.updated_unix_ms,
+                   payload_json = excluded.payload_json",
+            )?,
+            del_private_network: conn.prepare(
+                "DELETE FROM mabox_private_networks WHERE tenant = ?1 AND network_id = ?2",
+            )?,
         })
     }
 
@@ -1383,6 +1424,25 @@ impl<'conn> PreparedStatements<'conn> {
                 exchange_id,
             } => {
                 self.del_exchange.execute(params![tenant, exchange_id])?;
+            }
+            SqliteOp::PutPrivateNetwork {
+                tenant,
+                network_id,
+                environment,
+                updated_unix_ms,
+                payload_json,
+            } => {
+                self.put_private_network.execute(params![
+                    tenant,
+                    network_id,
+                    environment,
+                    u64_to_sql(*updated_unix_ms),
+                    payload_json
+                ])?;
+            }
+            SqliteOp::DeletePrivateNetwork { tenant, network_id } => {
+                self.del_private_network
+                    .execute(params![tenant, network_id])?;
             }
         }
         Ok(())
@@ -2181,6 +2241,80 @@ impl SqliteStore {
         now_unix_ms: u64,
     ) -> Result<Option<crate::ExchangeRecord>, ControlError> {
         self.inner.drop_exchange(tenant, exchange_id, now_unix_ms)
+    }
+
+    /// Creates (or idempotently replays) a tenant-scoped `PrivateNetwork` in SQLite.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on invalid spec, conflict, or SQLite failure.
+    pub fn create_private_network(
+        &self,
+        request: &crate::CreatePrivateNetworkRequest,
+    ) -> Result<crate::PrivateNetworkRecord, ControlError> {
+        self.inner.create_private_network(request)
+    }
+
+    /// Fetches one `PrivateNetwork` by `(tenant, network_id)`.
+    #[must_use]
+    pub fn get_private_network(
+        &self,
+        tenant: &str,
+        network_id: &str,
+    ) -> Option<crate::PrivateNetworkRecord> {
+        self.inner.get_private_network(tenant, network_id)
+    }
+
+    /// Lists `PrivateNetwork`s, optionally filtered by `tenant`.
+    #[must_use]
+    pub fn list_private_networks(&self, tenant: Option<&str>) -> Vec<crate::PrivateNetworkRecord> {
+        self.inner.list_private_networks(tenant)
+    }
+
+    /// Deletes a tenant-scoped `PrivateNetwork` in SQLite.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when active sandboxes remain attached or SQLite fails.
+    pub fn delete_private_network(
+        &self,
+        tenant: &str,
+        network_id: &str,
+    ) -> Result<Option<crate::PrivateNetworkRecord>, ControlError> {
+        self.inner.delete_private_network(tenant, network_id)
+    }
+
+    /// Clones a tenant-scoped `PrivateNetwork` into a fresh isolated target network in SQLite.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on missing source, conflict, or SQLite failure.
+    pub fn clone_private_network(
+        &self,
+        request: &crate::ClonePrivateNetworkRequest,
+    ) -> Result<crate::PrivateNetworkRecord, ControlError> {
+        self.inner.clone_private_network(request)
+    }
+
+    /// Projects live internal DNS and private IP endpoint bindings for `(tenant, network_id)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::PrivateNetworkNotFound`] when missing.
+    pub fn list_private_network_endpoints(
+        &self,
+        tenant: &str,
+        network_id: &str,
+    ) -> Result<Vec<crate::PrivateNetworkEndpoint>, ControlError> {
+        self.inner
+            .list_private_network_endpoints(tenant, network_id)
+    }
+
+    /// Returns scoped [`crate::NodePrivateNetworkSync`] snapshots strictly for
+    /// networks active on `node_id`.
+    #[must_use]
+    pub fn node_private_network_syncs(&self, node_id: &str) -> Vec<crate::NodePrivateNetworkSync> {
+        self.inner.node_private_network_syncs(node_id)
     }
 
     /// Creates a new scoped API key record (hash-only) in SQLite.

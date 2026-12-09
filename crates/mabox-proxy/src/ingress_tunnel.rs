@@ -2334,11 +2334,72 @@ where
     Ok(())
 }
 
-enum BackendStream {
+pub(crate) enum BackendStream {
     Tcp(TcpStream),
     Duplex(DuplexStream),
     #[cfg(unix)]
     Vsock(UnixStream),
+}
+
+impl AsyncRead for BackendStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Duplex(s) => Pin::new(s).poll_read(cx, buf),
+            #[cfg(unix)]
+            Self::Vsock(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for BackendStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Duplex(s) => Pin::new(s).poll_write(cx, buf),
+            #[cfg(unix)]
+            Self::Vsock(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_flush(cx),
+            Self::Duplex(s) => Pin::new(s).poll_flush(cx),
+            #[cfg(unix)]
+            Self::Vsock(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Duplex(s) => Pin::new(s).poll_shutdown(cx),
+            #[cfg(unix)]
+            Self::Vsock(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+/// Dials a local [`SandboxIngressTarget`] (`FirecrackerVsock`, L2 `gVisor`
+/// `DirectTcp`, L1 `crun` `DirectTcp`, or `FixedTcp`) for host-side East-West
+/// private mesh forwarding without mutating guest network interfaces.
+pub(crate) async fn connect_local_ingress_target(
+    target: &SandboxIngressTarget,
+    guest_port: u16,
+) -> Result<BackendStream, String> {
+    if guest_port == GUEST_AGENT_MUX_PORT {
+        return Err("private mesh cannot dial reserved guest-agent port 0".to_owned());
+    }
+    dial_worker_backend(String::new(), guest_port, None, target.clone(), None).await
 }
 
 #[allow(clippy::too_many_lines)]

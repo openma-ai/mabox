@@ -7,6 +7,7 @@ pub mod edge_proxy;
 pub mod ingress_tunnel;
 pub mod parking;
 pub mod preview_token;
+pub mod private_mesh;
 pub mod service_router;
 pub mod upstream;
 

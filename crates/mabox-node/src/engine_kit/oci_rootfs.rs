@@ -140,14 +140,15 @@ pub fn materialize_overlay_or_cow(
             upper_dir.display(),
             work_dir.display()
         );
-        let status = std::process::Command::new("mount")
-            .args(["-t", "overlay", "overlay", "-o", &opts])
-            .arg(merged_dir)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-        if status.is_ok_and(|s| s.success()) {
+        if nix::mount::mount(
+            Some("overlay"),
+            merged_dir,
+            Some("overlay"),
+            nix::mount::MsFlags::empty(),
+            Some(opts.as_str()),
+        )
+        .is_ok()
+        {
             return Ok(true);
         }
         let _ = fs::remove_dir_all(&upper_dir);
@@ -171,17 +172,97 @@ pub fn unmount_overlay_if_mounted(merged_dir: &Path) {
     #[cfg(target_os = "linux")]
     {
         if merged_dir.exists() {
-            let _ = std::process::Command::new("umount")
-                .arg("-l")
-                .arg(merged_dir)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
+            let _ = nix::mount::umount2(merged_dir, nix::mount::MntFlags::MNT_DETACH);
         }
     }
     #[cfg(not(target_os = "linux"))]
     let _ = merged_dir;
+}
+
+/// Streaming 64 KiB chunked writer for `tar::Builder` that enforces a hard
+/// `max_bytes` limit incrementally and forwards chunks directly to `on_chunk`
+/// without buffering the entire archive in memory.
+pub(crate) struct ChunkedTarWriter<'a> {
+    limit: u64,
+    total_bytes: u64,
+    exceeded_limit: bool,
+    buf: Vec<u8>,
+    on_chunk: &'a mut dyn FnMut(&[u8]) -> io::Result<()>,
+}
+
+impl<'a> ChunkedTarWriter<'a> {
+    const CHUNK_BYTES: usize = 64 * 1024;
+
+    pub(crate) fn new(limit: u64, on_chunk: &'a mut dyn FnMut(&[u8]) -> io::Result<()>) -> Self {
+        Self {
+            limit,
+            total_bytes: 0,
+            exceeded_limit: false,
+            buf: Vec::with_capacity(Self::CHUNK_BYTES),
+            on_chunk,
+        }
+    }
+
+    pub(crate) fn exceeded_limit(&self) -> bool {
+        self.exceeded_limit
+    }
+
+    pub(crate) fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    pub(crate) fn finish(mut self) -> io::Result<u64> {
+        if !self.buf.is_empty() {
+            (self.on_chunk)(&self.buf)?;
+            self.buf.clear();
+        }
+        Ok(self.total_bytes)
+    }
+}
+
+impl io::Write for ChunkedTarWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let next_total = self.total_bytes.saturating_add(data.len() as u64);
+        if next_total > self.limit {
+            self.total_bytes = next_total;
+            self.exceeded_limit = true;
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                format!(
+                    "archive exceeds max_bytes limit ({next_total} > {})",
+                    self.limit
+                ),
+            ));
+        }
+        self.total_bytes = next_total;
+
+        let mut remaining = data;
+        while !remaining.is_empty() {
+            if self.buf.is_empty() && remaining.len() >= Self::CHUNK_BYTES {
+                let (chunk, rest) = remaining.split_at(Self::CHUNK_BYTES);
+                (self.on_chunk)(chunk)?;
+                remaining = rest;
+                continue;
+            }
+            let space = Self::CHUNK_BYTES - self.buf.len();
+            let take = remaining.len().min(space);
+            self.buf.extend_from_slice(&remaining[..take]);
+            remaining = &remaining[take..];
+            if self.buf.len() == Self::CHUNK_BYTES {
+                (self.on_chunk)(&self.buf)?;
+                self.buf.clear();
+            }
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if !self.buf.is_empty() {
+            (self.on_chunk)(&self.buf)?;
+            self.buf.clear();
+        }
+        Ok(())
+    }
 }
 
 /// Recursively copies `src` to `dst` using O(1) filesystem `CoW` reflinks where
@@ -730,5 +811,34 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chunked_tar_writer_streams_64k_chunks_and_enforces_limit_incrementally() {
+        use std::io::Write as _;
+
+        let mut received = Vec::new();
+        let mut chunk_sizes = Vec::new();
+        {
+            let mut on_chunk = |slice: &[u8]| {
+                chunk_sizes.push(slice.len());
+                received.extend_from_slice(slice);
+                Ok(())
+            };
+            let mut writer = ChunkedTarWriter::new(256 * 1024, &mut on_chunk);
+            writer.write_all(&vec![0xAB_u8; 150 * 1024]).expect("write");
+            let total = writer.finish().expect("finish");
+            assert_eq!(total, 150 * 1024);
+        }
+        assert_eq!(received.len(), 150 * 1024);
+        assert_eq!(chunk_sizes, vec![64 * 1024, 64 * 1024, 22 * 1024]);
+
+        let mut over_on_chunk = |_slice: &[u8]| Ok(());
+        let mut limited = ChunkedTarWriter::new(100 * 1024, &mut over_on_chunk);
+        let err = limited
+            .write_all(&vec![0xCD_u8; 128 * 1024])
+            .expect_err("must reject exceeding limit");
+        assert_eq!(err.kind(), io::ErrorKind::FileTooLarge);
+        assert!(limited.exceeded_limit());
     }
 }

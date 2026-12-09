@@ -28,6 +28,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::process::{Command, Stdio};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -2664,6 +2666,103 @@ fn apply_linux_nft_stdin(ruleset: &str, netns: Option<&str>) -> Result<(), Strin
 }
 
 #[cfg(target_os = "linux")]
+static HOST_IP_FORWARD_ENABLED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+fn ensure_host_ip_forward() -> Result<(), String> {
+    if HOST_IP_FORWARD_ENABLED.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    if let Err(err) = fs::write("/proc/sys/net/ipv4/ip_forward", b"1\n") {
+        // Non-fatal if already enabled on read-only /proc/sys mount in container.
+        let current = fs::read_to_string("/proc/sys/net/ipv4/ip_forward").unwrap_or_default();
+        if current.trim() != "1" {
+            return Err(format!(
+                "failed to enable /proc/sys/net/ipv4/ip_forward: {err}"
+            ));
+        }
+    }
+    HOST_IP_FORWARD_ENABLED.store(true, Ordering::Release);
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn render_pooled_slot_host_ip_batch(
+    ns: &str,
+    host_veth: &str,
+    host_cidr: &str,
+    mtu: u16,
+) -> String {
+    format!(
+        "netns add {ns}\n\
+link add {host_veth} type veth peer name {NETNS_VETH_PEER_NAME} netns {ns}\n\
+addr add {host_cidr} dev {host_veth}\n\
+link set dev {host_veth} mtu {mtu} up\n"
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn render_pooled_slot_netns_ip_batch(
+    peer_cidr: &str,
+    host_gw: &str,
+    tap_gw_cidr: &str,
+    mtu: u16,
+) -> String {
+    format!(
+        "link set lo up\n\
+addr add {peer_cidr} dev {NETNS_VETH_PEER_NAME}\n\
+link set dev {NETNS_VETH_PEER_NAME} mtu {mtu} up\n\
+route add default via {host_gw} dev {NETNS_VETH_PEER_NAME}\n\
+tuntap add dev {NETNS_TAP_NAME} mode tap\n\
+addr add {tap_gw_cidr} dev {NETNS_TAP_NAME}\n\
+link set dev {NETNS_TAP_NAME} mtu {mtu} up\n"
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn render_legacy_tap_ip_batch(tap: &str, host_cidr: &str, mtu: u16) -> String {
+    format!(
+        "tuntap add dev {tap} mode tap\n\
+addr add {host_cidr} dev {tap}\n\
+link set dev {tap} mtu {mtu} up\n"
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn run_ip_batch(netns: Option<&str>, force: bool, script: &str) -> Result<(), String> {
+    let mut cmd = Command::new("ip");
+    if let Some(ns) = netns {
+        cmd.args(["-n", ns]);
+    }
+    if force {
+        cmd.arg("-force");
+    }
+    cmd.args(["-batch", "-"]);
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("failed to spawn `ip -batch -` (netns={netns:?}): {err}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(script.as_bytes())
+            .map_err(|err| format!("failed to write `ip -batch -` script: {err}"))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|err| format!("failed waiting for `ip -batch -`: {err}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "`ip -batch -` (netns={netns:?}) failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 #[allow(clippy::too_many_lines)]
 fn create_pooled_slot_kernel(
     attachment: &TapAttachment,
@@ -2671,7 +2770,6 @@ fn create_pooled_slot_kernel(
 ) -> Result<(), String> {
     let default_policy = NetworkPolicy::default();
     if let (Some(ns), Some(host_veth)) = (&attachment.netns_name, &attachment.host_veth) {
-        let mtu = attachment.mtu.to_string();
         let host_cidr = format!("{}/{}", attachment.host_ip, attachment.prefix_len);
         let peer_cidr = format!("{}/{}", attachment.guest_ip, attachment.prefix_len);
         let host_gw = attachment.host_ip.to_string();
@@ -2681,136 +2779,22 @@ fn create_pooled_slot_kernel(
             attachment.prefix_len
         );
 
-        if let Err(err) = fs::write("/proc/sys/net/ipv4/ip_forward", b"1\n") {
-            let current = fs::read_to_string("/proc/sys/net/ipv4/ip_forward").unwrap_or_default();
-            if current.trim() != "1" {
-                return Err(format!(
-                    "failed to enable /proc/sys/net/ipv4/ip_forward: {err}"
-                ));
-            }
-        }
+        ensure_host_ip_forward()?;
 
-        // 1) Dedicated per-slot Linux netns + host/ns veth pair.
-        run_cmd("ip", &["netns", "add", ns])?;
-        run_cmd(
-            "ip",
-            &[
-                "link",
-                "add",
-                host_veth,
-                "type",
-                "veth",
-                "peer",
-                "name",
-                NETNS_VETH_PEER_NAME,
-                "netns",
-                ns,
-            ],
-        )?;
+        // 1) Dedicated per-slot Linux netns + host/ns veth pair in 1 `ip -batch -` call.
+        let host_batch =
+            render_pooled_slot_host_ip_batch(ns, host_veth, &host_cidr, attachment.mtu);
+        run_ip_batch(None, false, &host_batch)?;
         let _ = fs::write(
             format!("/proc/sys/net/ipv6/conf/{host_veth}/disable_ipv6"),
             b"1\n",
         );
-        run_cmd("ip", &["addr", "add", &host_cidr, "dev", host_veth])?;
-        run_cmd("ip", &["link", "set", "dev", host_veth, "mtu", &mtu, "up"])?;
 
-        // 2) Inside netns: bring up loopback, veth_ns, tap0 (constant 169.254.0.22/30),
-        //    enable ip_forward, default route to host_veth, and static 1:1 SNAT/DNAT.
-        run_cmd(
-            "ip",
-            &["netns", "exec", ns, "ip", "link", "set", "lo", "up"],
-        )?;
-        run_cmd(
-            "ip",
-            &[
-                "netns",
-                "exec",
-                ns,
-                "ip",
-                "addr",
-                "add",
-                &peer_cidr,
-                "dev",
-                NETNS_VETH_PEER_NAME,
-            ],
-        )?;
-        run_cmd(
-            "ip",
-            &[
-                "netns",
-                "exec",
-                ns,
-                "ip",
-                "link",
-                "set",
-                "dev",
-                NETNS_VETH_PEER_NAME,
-                "mtu",
-                &mtu,
-                "up",
-            ],
-        )?;
-        run_cmd(
-            "ip",
-            &[
-                "netns",
-                "exec",
-                ns,
-                "ip",
-                "route",
-                "add",
-                "default",
-                "via",
-                &host_gw,
-                "dev",
-                NETNS_VETH_PEER_NAME,
-            ],
-        )?;
-        run_cmd(
-            "ip",
-            &[
-                "netns",
-                "exec",
-                ns,
-                "ip",
-                "tuntap",
-                "add",
-                "dev",
-                NETNS_TAP_NAME,
-                "mode",
-                "tap",
-            ],
-        )?;
-        run_cmd(
-            "ip",
-            &[
-                "netns",
-                "exec",
-                ns,
-                "ip",
-                "addr",
-                "add",
-                &tap_gw_cidr,
-                "dev",
-                NETNS_TAP_NAME,
-            ],
-        )?;
-        run_cmd(
-            "ip",
-            &[
-                "netns",
-                "exec",
-                ns,
-                "ip",
-                "link",
-                "set",
-                "dev",
-                NETNS_TAP_NAME,
-                "mtu",
-                &mtu,
-                "up",
-            ],
-        )?;
+        // 2) Inside netns: bring up loopback, veth_ns, default route, and tap0
+        //    in 1 `ip -n <ns> -batch -` call (replacing 7 sequential `ip netns exec` forks).
+        let netns_batch =
+            render_pooled_slot_netns_ip_batch(&peer_cidr, &host_gw, &tap_gw_cidr, attachment.mtu);
+        run_ip_batch(Some(ns), false, &netns_batch)?;
         let _ = run_cmd(
             "ip",
             &[
@@ -2920,21 +2904,15 @@ fn flush_linux_slot_conntrack(attachment: &TapAttachment) {
 fn destroy_linux_pooled_slot(attachment: &TapAttachment) {
     let remove_rules = render_host_table_slot_remove(attachment);
     let _ = apply_linux_nft_stdin(&remove_rules, None);
+    let mut batch = String::new();
     if let Some(host_veth) = &attachment.host_veth {
-        let _ = Command::new("ip")
-            .args(["link", "del", "dev", host_veth])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let _ = writeln!(batch, "link del dev {host_veth}");
     }
     if let Some(ns) = &attachment.netns_name {
-        let _ = Command::new("ip")
-            .args(["netns", "delete", ns])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let _ = writeln!(batch, "netns delete {ns}");
+    }
+    if !batch.is_empty() {
+        let _ = run_ip_batch(None, true, &batch);
     }
 }
 
@@ -2955,25 +2933,15 @@ fn destroy_pooled_slot_kernel(attachment: &TapAttachment) {
 fn apply_linux_tap_and_nftables(attachment: &TapAttachment, ruleset: &str) -> Result<(), String> {
     let tap = &attachment.tap_name;
     let host_cidr = format!("{}/{}", attachment.host_ip, attachment.prefix_len);
-    let mtu = attachment.mtu.to_string();
 
-    run_cmd("ip", &["tuntap", "add", "dev", tap, "mode", "tap"])?;
+    let tap_batch = render_legacy_tap_ip_batch(tap, &host_cidr, attachment.mtu);
+    run_ip_batch(None, false, &tap_batch)?;
     // Best-effort: prevent host kernel from assigning a link-local fe80:: IPv6 address to TAP.
     let _ = fs::write(
         format!("/proc/sys/net/ipv6/conf/{tap}/disable_ipv6"),
         b"1\n",
     );
-    run_cmd("ip", &["addr", "add", &host_cidr, "dev", tap])?;
-    run_cmd("ip", &["link", "set", "dev", tap, "mtu", &mtu, "up"])?;
-    if let Err(err) = fs::write("/proc/sys/net/ipv4/ip_forward", b"1\n") {
-        // Non-fatal if already enabled on read-only /proc/sys mount in container.
-        let current = fs::read_to_string("/proc/sys/net/ipv4/ip_forward").unwrap_or_default();
-        if current.trim() != "1" {
-            return Err(format!(
-                "failed to enable /proc/sys/net/ipv4/ip_forward: {err}"
-            ));
-        }
-    }
+    ensure_host_ip_forward()?;
 
     let mut child = Command::new("nft")
         .args(["-f", "-"])
@@ -3804,5 +3772,48 @@ ens4\t0000800A\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n";
         );
 
         pool.shutdown();
+    }
+
+    #[test]
+    fn ip_batch_scripts_coalesce_host_netns_and_legacy_tap_commands() {
+        let host = render_pooled_slot_host_ip_batch("mbx_ns_7", "mbxveth7", "172.16.0.29/30", 1500);
+        assert_eq!(
+            host.lines().collect::<Vec<_>>(),
+            vec![
+                "netns add mbx_ns_7",
+                "link add mbxveth7 type veth peer name veth_ns netns mbx_ns_7",
+                "addr add 172.16.0.29/30 dev mbxveth7",
+                "link set dev mbxveth7 mtu 1500 up",
+            ]
+        );
+
+        let ns = render_pooled_slot_netns_ip_batch(
+            "172.16.0.30/30",
+            "172.16.0.29",
+            "169.254.0.22/30",
+            1500,
+        );
+        assert_eq!(
+            ns.lines().collect::<Vec<_>>(),
+            vec![
+                "link set lo up",
+                "addr add 172.16.0.30/30 dev veth_ns",
+                "link set dev veth_ns mtu 1500 up",
+                "route add default via 172.16.0.29 dev veth_ns",
+                "tuntap add dev tap0 mode tap",
+                "addr add 169.254.0.22/30 dev tap0",
+                "link set dev tap0 mtu 1500 up",
+            ]
+        );
+
+        let legacy = render_legacy_tap_ip_batch("mbxtap7", "172.16.0.29/30", 1500);
+        assert_eq!(
+            legacy.lines().collect::<Vec<_>>(),
+            vec![
+                "tuntap add dev mbxtap7 mode tap",
+                "addr add 172.16.0.29/30 dev mbxtap7",
+                "link set dev mbxtap7 mtu 1500 up",
+            ]
+        );
     }
 }

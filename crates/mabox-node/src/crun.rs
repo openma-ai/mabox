@@ -64,14 +64,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::engine_kit::{
-    DetachedSandboxRecord, EnginePlatform, EnginePlatformConfig, ErofsBackingSource,
-    ErofsFscacheCapabilities, ErofsFscacheReadiness, ErofsMountMode, PinnedEngineCpus,
-    SharedErofsMountManager, SharedErofsMountStats, UpperdirSnapshotManifest, VethPoolBackend,
-    VethPoolConfig, VethSlotAttachment, VethSlotPoolStats, attach_erofs_fscache_lowerdir,
-    attach_lazy_oci_vfs_lowerdir, clone_tree_cow, copy_tree_cow_with_hides,
-    discover_static_pause_bin, materialize_overlay_or_cow, probe_erofs_fscache,
-    read_cgroup_v2_frozen, resolve_cas_erofs_backing, restore_overlay_upperdir,
-    set_cgroup_v2_frozen, snapshot_overlay_upperdir_with_metadata,
+    ChunkedTarWriter, DetachedSandboxRecord, EnginePlatform, EnginePlatformConfig,
+    ErofsBackingSource, ErofsFscacheCapabilities, ErofsFscacheReadiness, ErofsMountMode,
+    PinnedEngineCpus, SharedErofsMountManager, SharedErofsMountStats, UpperdirSnapshotManifest,
+    VethPoolBackend, VethPoolConfig, VethSlotAttachment, VethSlotPoolStats,
+    attach_erofs_fscache_lowerdir, attach_lazy_oci_vfs_lowerdir, clone_tree_cow,
+    copy_tree_cow_with_hides, discover_static_pause_bin, materialize_overlay_or_cow,
+    probe_erofs_fscache, read_cgroup_v2_frozen, resolve_cas_erofs_backing,
+    restore_overlay_upperdir, set_cgroup_v2_frozen, snapshot_overlay_upperdir_with_metadata,
     trigger_cgroup_v2_memory_reclaim,
 };
 pub(crate) use crate::engine_kit::{is_dynamically_linked_linux_elf, unmount_overlay_if_mounted};
@@ -1565,8 +1565,18 @@ impl CrunExecHandle {
         }
         let resolved = resolve_confined_rootfs_path(&self.rootfs_dir, guest_path, false)
             .map_err(|err| CrunRuntimeError::Config(err.to_string()))?;
-        let mut bytes = fs::read(&resolved)?;
         let limit = usize::try_from(max_bytes.unwrap_or(512 * 1024)).unwrap_or(512 * 1024);
+        let limit_u64 = u64::try_from(limit).unwrap_or(u64::MAX);
+        let file = fs::File::open(&resolved)?;
+        let cap_hint = file
+            .metadata()
+            .ok()
+            .and_then(|m| usize::try_from(m.len().min(limit_u64.saturating_add(1))).ok())
+            .unwrap_or(0)
+            .min(1024 * 1024);
+        let mut bytes = Vec::with_capacity(cap_hint);
+        file.take(limit_u64.saturating_add(1))
+            .read_to_end(&mut bytes)?;
         let truncated = bytes.len() > limit;
         if truncated {
             bytes.truncate(limit);
@@ -1722,10 +1732,10 @@ impl CrunExecHandle {
         let limit = max_bytes
             .unwrap_or(DEFAULT_MAX_ARCHIVE_BYTES)
             .min(DEFAULT_MAX_ARCHIVE_BYTES);
-        let mut buf: Vec<u8> = Vec::new();
         let mut entries = 0_u64;
-        {
-            let mut builder = tar::Builder::new(&mut buf);
+        let writer = ChunkedTarWriter::new(limit, on_chunk);
+        let mut builder = tar::Builder::new(writer);
+        let build_res: Result<(), CrunRuntimeError> = (|| {
             if host_path.is_file() {
                 let name = host_path
                     .file_name()
@@ -1736,20 +1746,27 @@ impl CrunExecHandle {
                 entries = append_crun_dir_to_tar(&mut builder, &host_path, Path::new(""))?;
             }
             builder.finish()?;
+            Ok(())
+        })();
+        match build_res {
+            Ok(()) => {
+                let writer = builder.into_inner()?;
+                let total_bytes = writer.finish()?;
+                Ok(GuestArchiveStats {
+                    total_bytes,
+                    entries,
+                })
+            }
+            Err(err) => {
+                if builder.get_ref().exceeded_limit() {
+                    let observed = builder.get_ref().total_bytes();
+                    return Err(CrunRuntimeError::Config(format!(
+                        "archive exceeds max_bytes limit ({observed} > {limit})"
+                    )));
+                }
+                Err(err)
+            }
         }
-        let total_bytes = u64::try_from(buf.len()).unwrap_or(u64::MAX);
-        if total_bytes > limit {
-            return Err(CrunRuntimeError::Config(format!(
-                "archive exceeds max_bytes limit ({total_bytes} > {limit})"
-            )));
-        }
-        for chunk in buf.chunks(64 * 1024) {
-            on_chunk(chunk)?;
-        }
-        Ok(GuestArchiveStats {
-            total_bytes,
-            entries,
-        })
     }
 
     /// Streams a `tar` archive upload into `dest_dir` with zip-slip protection.

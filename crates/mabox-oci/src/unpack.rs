@@ -5,7 +5,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use flate2::read::GzDecoder;
@@ -29,6 +29,7 @@ pub const GUEST_IMAGE_CONFIG_PATH: &str = "/etc/mabox/image-config.json";
 const WHITEOUT_PREFIX: &str = ".wh.";
 const OPAQUE_WHITEOUT: &str = ".wh..wh..opq";
 const MAX_SYMLINK_DEPTH: usize = 40;
+const UNPACK_IO_BUFFER_BYTES: usize = 256 * 1024;
 
 /// Supported OCI layer archive compression formats.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -91,7 +92,7 @@ pub fn unpack_oci_layers(
 
     for layer in layers {
         let compression = LayerCompression::detect(&layer.media_type, &layer.path)?;
-        let file = File::open(&layer.path)?;
+        let file = BufReader::with_capacity(UNPACK_IO_BUFFER_BYTES, File::open(&layer.path)?);
         match compression {
             LayerCompression::None => {
                 apply_tar_layer(file, dest_dir, &mut report)?;
@@ -101,7 +102,7 @@ pub fn unpack_oci_layers(
                 apply_tar_layer(decoder, dest_dir, &mut report)?;
             }
             LayerCompression::Zstd => {
-                let decoder = zstd::stream::read::Decoder::new(file)?;
+                let decoder = zstd::stream::read::Decoder::with_buffer(file)?;
                 apply_tar_layer(decoder, dest_dir, &mut report)?;
             }
         }
@@ -119,7 +120,14 @@ fn apply_tar_layer<R: Read>(
 ) -> Result<(), OciError> {
     let mut archive = Archive::new(reader);
     let mut created_in_layer: HashSet<PathBuf> = HashSet::new();
+    // Per-layer cache of relative directory paths whose entire prefix chain
+    // inside `dest_dir` has been verified symlink-free, real, and writable.
+    // Invalidated conservatively on any symlink extraction, whiteout, or
+    // path replacement so containment invariants remain strictly identical.
+    let mut verified_safe_dirs: HashSet<PathBuf> = HashSet::new();
     let mut deferred_dir_modes: Vec<(PathBuf, u32)> = Vec::new();
+    let mut copy_buf = vec![0_u8; UNPACK_IO_BUFFER_BYTES];
+    make_dir_writable(dest_dir);
 
     for entry_result in archive.entries()? {
         let mut entry = entry_result?;
@@ -130,9 +138,15 @@ fn apply_tar_layer<R: Read>(
             continue;
         };
 
+        let parent_rel = rel_path.parent().unwrap_or_else(|| Path::new(""));
+        let parent_cached =
+            !parent_rel.as_os_str().is_empty() && verified_safe_dirs.contains(parent_rel);
+
         // Ensure no ancestor inside `dest_dir` is an absolute or escaping symlink
         // BEFORE processing whiteouts or extracting entries.
-        verify_no_symlink_escape(dest_dir, &rel_path)?;
+        if !parent_cached {
+            verify_no_symlink_escape(dest_dir, &rel_path)?;
+        }
 
         let file_name = rel_path
             .file_name()
@@ -142,7 +156,6 @@ fn apply_tar_layer<R: Read>(
         // Handle OCI opaque whiteout: remove all lower-layer entries in this
         // directory while preserving entries already created in this layer.
         if file_name == OPAQUE_WHITEOUT {
-            let parent_rel = rel_path.parent().unwrap_or_else(|| Path::new(""));
             let parent_abs = dest_dir.join(parent_rel);
             if parent_abs.is_dir() {
                 make_dir_writable(&parent_abs);
@@ -151,6 +164,7 @@ fn apply_tar_layer<R: Read>(
                     let child_rel = parent_rel.join(child.file_name());
                     if !created_in_layer.contains(&child_rel) {
                         remove_any(&child.path())?;
+                        invalidate_verified_dir_subtree(&mut verified_safe_dirs, &child_rel);
                         report.whiteouts_applied += 1;
                     }
                 }
@@ -170,6 +184,7 @@ fn apply_tar_layer<R: Read>(
                         make_dir_writable(parent);
                     }
                     remove_any(&target_abs)?;
+                    invalidate_verified_dir_subtree(&mut verified_safe_dirs, &target_rel);
                     report.whiteouts_applied += 1;
                 }
             }
@@ -177,9 +192,11 @@ fn apply_tar_layer<R: Read>(
         }
 
         let target_abs = dest_dir.join(&rel_path);
-        if let Some(parent) = target_abs.parent() {
-            fs::create_dir_all(parent)?;
-            make_dir_writable(parent);
+        if !parent_cached && !parent_rel.as_os_str().is_empty() {
+            let parent_abs = dest_dir.join(parent_rel);
+            fs::create_dir_all(&parent_abs)?;
+            make_dir_writable(&parent_abs);
+            record_verified_safe_dir_chain(dest_dir, parent_rel, &mut verified_safe_dirs);
         }
 
         match entry_type {
@@ -187,32 +204,51 @@ fn apply_tar_layer<R: Read>(
                 // Use `symlink_metadata()` (never `Path::is_dir()`, which follows symlinks!)
                 // so a prior symlink pointing to an outside host directory is unlinked and
                 // replaced with a real directory instead of chmodding the outside target.
-                if let Ok(meta) = target_abs.symlink_metadata()
-                    && !meta.file_type().is_dir()
-                {
-                    remove_any(&target_abs)?;
+                let mut already_real_dir = false;
+                if let Ok(meta) = target_abs.symlink_metadata() {
+                    if meta.file_type().is_dir() {
+                        already_real_dir = true;
+                    } else {
+                        remove_any(&target_abs)?;
+                        invalidate_verified_dir_subtree(&mut verified_safe_dirs, &rel_path);
+                    }
                 }
-                fs::create_dir_all(&target_abs)?;
+                if !already_real_dir {
+                    fs::create_dir_all(&target_abs)?;
+                }
                 make_dir_writable(&target_abs);
+                if parent_rel.as_os_str().is_empty() || verified_safe_dirs.contains(parent_rel) {
+                    verified_safe_dirs.insert(rel_path.clone());
+                }
                 if let Some(m) = mode {
                     deferred_dir_modes.push((rel_path.clone(), m));
                 }
                 record_created_with_ancestors(&mut created_in_layer, &rel_path);
             }
             EntryType::Regular | EntryType::Continuous => {
-                if target_abs.symlink_metadata().is_ok() {
-                    remove_any(&target_abs)?;
-                }
-                let mut out = OpenOptions::new()
-                    .create(true)
-                    .truncate(true)
+                // O_CREAT | O_EXCL (`create_new(true)`) never follows a leaf symlink
+                // and saves an `lstat(2)` syscall on the common new-file path.
+                let mut out = match OpenOptions::new()
                     .write(true)
-                    .open(&target_abs)?;
-                io::copy(&mut entry, &mut out)?;
-                drop(out);
+                    .create_new(true)
+                    .open(&target_abs)
+                {
+                    Ok(file) => file,
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                        remove_any(&target_abs)?;
+                        invalidate_verified_dir_subtree(&mut verified_safe_dirs, &rel_path);
+                        OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&target_abs)?
+                    }
+                    Err(err) => return Err(err.into()),
+                };
+                copy_with_buf(&mut entry, &mut out, &mut copy_buf)?;
                 if let Some(m) = mode {
-                    set_unix_mode(&target_abs, m);
+                    set_unix_mode_file(&out, m);
                 }
+                drop(out);
                 record_created_with_ancestors(&mut created_in_layer, &rel_path);
                 report.files_extracted += 1;
             }
@@ -226,6 +262,7 @@ fn apply_tar_layer<R: Read>(
                 if target_abs.symlink_metadata().is_ok() {
                     remove_any(&target_abs)?;
                 }
+                invalidate_verified_dir_subtree(&mut verified_safe_dirs, &rel_path);
                 create_symlink(&link_target, &target_abs)?;
                 record_created_with_ancestors(&mut created_in_layer, &rel_path);
                 report.files_extracted += 1;
@@ -247,6 +284,7 @@ fn apply_tar_layer<R: Read>(
                 let src_abs = dest_dir.join(&clean_link);
                 if target_abs.symlink_metadata().is_ok() {
                     remove_any(&target_abs)?;
+                    invalidate_verified_dir_subtree(&mut verified_safe_dirs, &rel_path);
                 }
                 if src_abs.symlink_metadata().is_ok() {
                     fs::hard_link(&src_abs, &target_abs)?;
@@ -261,19 +299,65 @@ fn apply_tar_layer<R: Read>(
     }
 
     // Apply directory modes bottom-up so read-only dirs don't block child writes.
-    // Re-verify symlink containment on every deferred relative path because a
-    // later tar entry in the same layer may have replaced the directory (or one
-    // of its ancestors) with an escaping symlink.
+    // Any directory invalidated from `verified_safe_dirs` (e.g. replaced by a
+    // symlink later in the same layer) is re-verified via `OciPathContainmentFsm`.
     for (dir_rel, mode) in deferred_dir_modes.into_iter().rev() {
+        let dir_abs = dest_dir.join(&dir_rel);
+        if verified_safe_dirs.contains(&dir_rel) {
+            set_unix_mode(&dir_abs, mode);
+            continue;
+        }
         if verify_path_no_symlink_escape(dest_dir, &dir_rel).is_err() {
             continue;
         }
-        let dir_abs = dest_dir.join(&dir_rel);
         if fs::symlink_metadata(&dir_abs).is_ok_and(|meta| meta.file_type().is_dir()) {
             set_unix_mode(&dir_abs, mode);
         }
     }
     Ok(())
+}
+
+fn copy_with_buf<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    buf: &mut [u8],
+) -> io::Result<()> {
+    loop {
+        let n = reader.read(buf)?;
+        if n == 0 {
+            return Ok(());
+        }
+        writer.write_all(&buf[..n])?;
+    }
+}
+
+fn invalidate_verified_dir_subtree(cache: &mut HashSet<PathBuf>, rel_path: &Path) {
+    cache.retain(|dir| !dir.starts_with(rel_path));
+}
+
+fn record_verified_safe_dir_chain(dest_dir: &Path, rel_dir: &Path, cache: &mut HashSet<PathBuf>) {
+    let mut cur = PathBuf::new();
+    for comp in rel_dir.components() {
+        let Component::Normal(part) = comp else {
+            return;
+        };
+        cur.push(part);
+        if cache.contains(&cur) {
+            continue;
+        }
+        let abs = dest_dir.join(&cur);
+        match fs::symlink_metadata(&abs) {
+            Ok(meta) if meta.file_type().is_dir() => {
+                make_dir_writable(&abs);
+                cache.insert(cur.clone());
+            }
+            _ => {
+                // Stop caching at the first non-directory (e.g. an internal
+                // relative symlink like `bin -> usr/bin`).
+                return;
+            }
+        }
+    }
 }
 
 /// Injects `mabox-guest-agent` (at `/sbin/mabox-init`), standard Linux
@@ -534,6 +618,16 @@ fn set_unix_mode(path: &Path, mode: u32) {
 
 #[cfg(not(unix))]
 fn set_unix_mode(_path: &Path, _mode: u32) {}
+
+#[cfg(unix)]
+fn set_unix_mode_file(file: &File, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let masked = mode & 0o7777;
+    let _ = file.set_permissions(fs::Permissions::from_mode(masked));
+}
+
+#[cfg(not(unix))]
+fn set_unix_mode_file(_file: &File, _mode: u32) {}
 
 #[cfg(unix)]
 fn make_dir_writable(path: &Path) {
@@ -1033,6 +1127,120 @@ mod tests {
             "Bug #9c: nested Directory->parent Symlink deferred mode chmodded outside host dir from 0700 to {mode_c:04o}!"
         );
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ancestor_cache_invalidates_on_whiteout_symlink_swap_and_readonly_layers() {
+        let base = std::env::temp_dir().join(format!(
+            "mabox-oci-ancestor-cache-inval-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+
+        // Layer 1 creates a read-only directory `ro/sub` containing `a.txt`.
+        let mut l1_tar = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut l1_tar);
+            let mut dh = tar::Header::new_gnu();
+            dh.set_entry_type(EntryType::Directory);
+            dh.set_size(0);
+            dh.set_mode(0o555);
+            dh.set_cksum();
+            b.append_data(&mut dh, "ro/sub", io::empty()).unwrap();
+
+            let mut fh = tar::Header::new_gnu();
+            fh.set_size(1);
+            fh.set_mode(0o644);
+            fh.set_cksum();
+            b.append_data(&mut fh, "ro/sub/a.txt", &b"1"[..]).unwrap();
+            b.finish().unwrap();
+        }
+        // Layer 2 writes into `ro/sub/b.txt` (must re-chmod read-only dir from layer 1).
+        let mut l2_tar = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut l2_tar);
+            let mut fh = tar::Header::new_gnu();
+            fh.set_size(1);
+            fh.set_mode(0o644);
+            fh.set_cksum();
+            b.append_data(&mut fh, "ro/sub/b.txt", &b"2"[..]).unwrap();
+            b.finish().unwrap();
+        }
+        let l1_path = base.join("l1.tar");
+        let l2_path = base.join("l2.tar");
+        fs::write(&l1_path, &l1_tar).unwrap();
+        fs::write(&l2_path, &l2_tar).unwrap();
+        let rootfs = base.join("rootfs");
+        unpack_oci_layers(
+            &[
+                PulledLayer {
+                    digest: "sha256:11".to_owned(),
+                    media_type: "application/vnd.oci.image.layer.v1.tar".to_owned(),
+                    path: l1_path,
+                    size_bytes: 0,
+                    cache_hit: false,
+                },
+                PulledLayer {
+                    digest: "sha256:22".to_owned(),
+                    media_type: "application/vnd.oci.image.layer.v1.tar".to_owned(),
+                    path: l2_path,
+                    size_bytes: 0,
+                    cache_hit: false,
+                },
+            ],
+            &rootfs,
+        )
+        .expect("layer 2 must write into read-only layer 1 dir");
+        assert_eq!(fs::read(rootfs.join("ro/sub/b.txt")).unwrap(), b"2");
+
+        // Now verify mid-layer cache invalidation: `a/b/ok.txt` caches `a/b`,
+        // then `a` is replaced by an escaping symlink `a -> outside`, and
+        // `a/b/pwn.txt` MUST be rejected rather than hitting stale cache!
+        let mut poison_tar = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut poison_tar);
+            let mut fh1 = tar::Header::new_gnu();
+            fh1.set_size(2);
+            fh1.set_mode(0o644);
+            fh1.set_cksum();
+            b.append_data(&mut fh1, "a/b/ok.txt", &b"ok"[..]).unwrap();
+
+            let mut sh = tar::Header::new_gnu();
+            sh.set_entry_type(EntryType::Symlink);
+            sh.set_size(0);
+            sh.set_mode(0o777);
+            sh.set_cksum();
+            b.append_link(&mut sh, "a", &outside).unwrap();
+
+            let mut fh2 = tar::Header::new_gnu();
+            fh2.set_size(3);
+            fh2.set_mode(0o644);
+            fh2.set_cksum();
+            b.append_data(&mut fh2, "a/b/pwn.txt", &b"pwn"[..]).unwrap();
+            b.finish().unwrap();
+        }
+        let poison_path = base.join("poison.tar");
+        fs::write(&poison_path, &poison_tar).unwrap();
+        let rootfs_poison = base.join("rootfs-poison");
+        let err = unpack_oci_layers(
+            &[PulledLayer {
+                digest: "sha256:33".to_owned(),
+                media_type: "application/vnd.oci.image.layer.v1.tar".to_owned(),
+                path: poison_path,
+                size_bytes: 0,
+                cache_hit: false,
+            }],
+            &rootfs_poison,
+        )
+        .expect_err("ancestor cache must invalidate when parent replaced by escaping symlink");
+        assert!(matches!(err, OciError::UnsafeLayerEntry(_)));
+        assert!(!outside.join("b/pwn.txt").exists());
+
+        make_tree_writable(&rootfs);
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -121,12 +121,23 @@ pub use container::{
     ContainerCapabilities, ContainerEngineKind, ContainerRuntime, ContainerRuntimeConfig,
     ContainerRuntimeError, DEFAULT_LOCAL_CONTAINER_IMAGE, probe_container_capabilities,
 };
+pub use engine_kit::{
+    CachefilesCodecError, CachefilesDaemonStats, CachefilesDemandDaemon, CachefilesRequest,
+    CachefilesTransport, ErofsBackingSource, ErofsFscacheCapabilities, ErofsFscacheReadiness,
+    ErofsMountMode, InMemoryCachefilesTransport, SharedErofsLease, SharedErofsMountManager,
+    SharedErofsMountStats, decode_cachefiles_msg, encode_cachefiles_msg,
+    evaluate_erofs_fscache_probe, parse_linux_kernel_major_minor, probe_erofs_fscache,
+    resolve_cas_erofs_backing,
+};
 pub use gvisor::{
-    GVisorExecHandle, GVisorNetworkAttachment, GVisorNetworkBackend, GVisorNetworkMode,
-    GVisorPlatform, GVisorRuntime, GVisorRuntimeConfig, GVisorRuntimeError, GVisorSpecOverrides,
-    allocate_gvisor_slot_ips, build_gvisor_oci_spec_json_with_options, build_oci_runtime_spec_json,
-    build_oci_runtime_spec_json_with_mounts, build_runsc_base_args, render_gvisor_nftables_ruleset,
-    resolve_confined_rootfs_path,
+    GVISOR_EROFS_OVERLAY_ANNOTATION, GVISOR_EROFS_SOURCE_ANNOTATION, GVISOR_EROFS_TYPE_ANNOTATION,
+    GVISOR_MIN_EROFS_RELEASE_DATE, GVisorExecHandle, GVisorNetworkAttachment, GVisorNetworkBackend,
+    GVisorNetworkMode, GVisorPlatform, GVisorRuntime, GVisorRuntimeConfig, GVisorRuntimeError,
+    GVisorSpecOverrides, RunscErofsCapabilities, allocate_gvisor_slot_ips,
+    build_gvisor_oci_spec_json_with_options, build_oci_runtime_spec_json,
+    build_oci_runtime_spec_json_with_mounts, build_runsc_base_args,
+    build_runsc_base_args_with_erofs, parse_runsc_erofs_probe, probe_runsc_erofs_support,
+    render_gvisor_nftables_ruleset, resolve_confined_rootfs_path,
 };
 pub use isolate::{
     IsolateCapabilities, IsolateEndpoint, IsolateEngineKind, IsolateMeteringSnapshot,
@@ -3357,6 +3368,8 @@ impl FirecrackerRuntime {
             Ok(TemplateBuildOutcome {
                 resolved_oci_digest,
                 rootfs_digest: Some(rootfs_digest),
+                erofs_digest: None,
+                erofs_chunk_index_digest: None,
                 golden_snapshot,
                 compat_class_id: golden_compat_class_id,
                 golden_vcpu_count,

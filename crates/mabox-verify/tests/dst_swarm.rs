@@ -21,14 +21,16 @@ use mabox_core::fsm::guest_vfs::{
     NodeSupervisorFsm, NodeSupervisorState,
 };
 use mabox_core::fsm::node::{
+    CachefilesDaemonPhase, CachefilesDemandEvent, CachefilesDemandFsm, CachefilesDemandState,
     CheckpointImageStatus, CompletedOpCacheFsm, CompletedOpCacheState, CompletedOpEvent,
     DormantLifecycleEvent, DormantLifecycleFsm, DormantLifecycleState, EgressQuarantineMode,
-    GpuCheckpointEvent, GpuCheckpointFsm, GpuCheckpointPhase, GpuCheckpointState,
-    GroupedResourcePoolEvent, GroupedResourcePoolFsm, GroupedResourcePoolState,
-    NetworkSlotPoolEvent, NetworkSlotPoolFsm, NetworkSlotPoolState, PreemptionLatchEvent,
-    PreemptionLatchFsm, PreemptionLatchState, PreemptionSeverity, PureDormantBacking,
-    RuntimeInstanceEvent, RuntimeInstanceLifecycleFsm, RuntimeInstancePhase, TapSlotSecurityEvent,
-    TapSlotSecurityFsm, TapSlotSecurityPhase, VzSlotCoordinatorFsm, VzSlotEvent, VzSlotTableState,
+    ErofsDomainLeaseEvent, ErofsDomainLeaseFsm, ErofsDomainLeaseState, GpuCheckpointEvent,
+    GpuCheckpointFsm, GpuCheckpointPhase, GpuCheckpointState, GroupedResourcePoolEvent,
+    GroupedResourcePoolFsm, GroupedResourcePoolState, NetworkSlotPoolEvent, NetworkSlotPoolFsm,
+    NetworkSlotPoolState, PreemptionLatchEvent, PreemptionLatchFsm, PreemptionLatchState,
+    PreemptionSeverity, PureDormantBacking, RuntimeInstanceEvent, RuntimeInstanceLifecycleFsm,
+    RuntimeInstancePhase, TapSlotSecurityEvent, TapSlotSecurityFsm, TapSlotSecurityPhase,
+    VzSlotCoordinatorFsm, VzSlotEvent, VzSlotTableState,
 };
 use mabox_core::fsm::persistence::{
     CommitWaiterEvent, CommitWaiterFsm, CommitWaiterPhase, SchemaLedgerEvent, SchemaLedgerFsm,
@@ -280,12 +282,15 @@ fn run_swarm_seed(seed: u64, steps_per_seed: usize) {
     let mut anti_affinity_state =
         AntiAffinityGroupState::new(AntiAffinityPolicy::hard_az("pg-dst"));
     let mut pg_promo_state = PgPromotionState::new(1);
+    // 16. Issue #91 EROFS FSMs: ErofsDomainLeaseFsm + CachefilesDemandFsm.
+    let mut erofs_lease_state = ErofsDomainLeaseState::idle();
+    let mut cachefiles_state = CachefilesDemandState::detached();
 
     let mut next_stream_id = 1_u32;
 
     for step in 0..steps_per_seed {
-        // Choose which FSM domain to step on this tick (weighted across all 40 FSMs).
-        match rng.usize_range(37) {
+        // Choose which FSM domain to step on this tick (weighted across all 42 FSMs).
+        match rng.usize_range(39) {
             0 => {
                 // SandboxFsm
                 let tenant = u8::try_from(1 + rng.usize_range(2)).unwrap_or(1);
@@ -1509,7 +1514,7 @@ fn run_swarm_seed(seed: u64, steps_per_seed: usize) {
                     &ev,
                 );
             }
-            _ => {
+            36 => {
                 // PgPromotionFsm
                 let base_gen = pg_promo_state.base_route_generation;
                 let ev = match rng.usize_range(8) {
@@ -1551,6 +1556,67 @@ fn run_swarm_seed(seed: u64, steps_per_seed: usize) {
                 ) && rng.one_in(2)
                 {
                     pg_promo_state = PgPromotionState::new(pg_promo_state.active_route_generation);
+                }
+            }
+            37 => {
+                // ErofsDomainLeaseFsm
+                let ev = match rng.usize_range(4) {
+                    0 => ErofsDomainLeaseEvent::AcquireReuse,
+                    1 => ErofsDomainLeaseEvent::AcquireCommitted,
+                    2 => ErofsDomainLeaseEvent::ReleaseLease,
+                    _ => ErofsDomainLeaseEvent::ForceUnmountAll,
+                };
+                drive_step::<ErofsDomainLeaseFsm>(
+                    "ErofsDomainLeaseFsm",
+                    seed,
+                    swarm_mask,
+                    step,
+                    &mut erofs_lease_state,
+                    &ev,
+                );
+            }
+            _ => {
+                // CachefilesDemandFsm
+                let obj_id = u32::try_from(1 + rng.usize_range(2)).unwrap_or(1);
+                let msg_id = u32::try_from(1 + rng.usize_range(6)).unwrap_or(1);
+                let ev = match rng.usize_range(9) {
+                    0 => CachefilesDemandEvent::BindDaemon,
+                    1 => CachefilesDemandEvent::KernelOpen {
+                        msg_id,
+                        object_id: obj_id,
+                        anon_fd: 10 + obj_id,
+                        known_backing: rng.one_in(2),
+                    },
+                    2 => CachefilesDemandEvent::CompleteOpen {
+                        msg_id,
+                        size_bytes: if rng.one_in(4) { 0 } else { 8192 },
+                    },
+                    3 => CachefilesDemandEvent::RejectOpen { msg_id },
+                    4 => CachefilesDemandEvent::KernelRead {
+                        msg_id: 20 + msg_id,
+                        object_id: obj_id,
+                        offset: if rng.one_in(4) { 8192 } else { 0 },
+                        len: 4096,
+                    },
+                    5 => CachefilesDemandEvent::CompleteRead {
+                        msg_id: 20 + msg_id,
+                    },
+                    6 => CachefilesDemandEvent::FailRead {
+                        msg_id: 20 + msg_id,
+                    },
+                    7 => CachefilesDemandEvent::KernelClose { object_id: obj_id },
+                    _ => CachefilesDemandEvent::ShutdownDaemon,
+                };
+                drive_step::<CachefilesDemandFsm>(
+                    "CachefilesDemandFsm",
+                    seed,
+                    swarm_mask,
+                    step,
+                    &mut cachefiles_state,
+                    &ev,
+                );
+                if cachefiles_state.phase == CachefilesDaemonPhase::Closed && rng.one_in(2) {
+                    cachefiles_state = CachefilesDemandState::detached();
                 }
             }
         }
@@ -1649,6 +1715,29 @@ fn dst_swarm_negative_fault_injection_detects_corrupted_state() {
         Err("NonZeroServicePid")
     );
 
+    assert_eq!(
+        ErofsDomainLeaseFsm::check_invariants(&ErofsDomainLeaseState {
+            active_sandboxes: 1,
+            mounted: false,
+            cas_pinned: true,
+        }),
+        Err("ActiveErofsMountPinnedAndMounted")
+    );
+
+    let mut bad_cf = CachefilesDemandState::detached();
+    bad_cf.phase = CachefilesDaemonPhase::Closed;
+    bad_cf.objects.insert(
+        1,
+        mabox_core::fsm::node::CachefilesObjectState::Open {
+            anon_fd: 11,
+            size_bytes: 4096,
+            hydrated_reads: 0,
+        },
+    );
+    assert_eq!(
+        CachefilesDemandFsm::check_invariants(&bad_cf),
+        Err("InactiveDaemonHasZeroObjectsOrReads")
+    );
     assert!(
         GpuCheckpointFsm::check_invariants(&GpuCheckpointState {
             phase: GpuCheckpointPhase::PausedGpuReleased,

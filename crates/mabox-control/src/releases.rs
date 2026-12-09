@@ -1395,6 +1395,8 @@ mod tests {
             status: TemplateStatus::Building,
             resolved_oci_digest: None,
             rootfs_digest: None,
+            erofs_digest: None,
+            erofs_chunk_index_digest: None,
             canonical_rootfs_digest: None,
             artifacts_by_format: std::collections::BTreeMap::new(),
             golden_snapshot: None,

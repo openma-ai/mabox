@@ -8,9 +8,9 @@ use std::path::PathBuf;
 use sha2::{Digest as ShaDigest, Sha256};
 
 use crate::{
-    Ext4PackOptions, OciError, OciImageConfig, OciPlatform, OciRegistryClient, OciSource,
-    RegistryAuth, UnpackReport, default_oci_cache_dir, hex_encode, inject_mabox_guest_runtime,
-    pack_ext4_rootfs, unpack_oci_layers,
+    ErofsPackOptions, Ext4PackOptions, OciError, OciImageConfig, OciPlatform, OciRegistryClient,
+    OciSource, RegistryAuth, UnpackReport, default_oci_cache_dir, hex_encode,
+    inject_mabox_guest_runtime, pack_erofs_rootfs, pack_ext4_rootfs, unpack_oci_layers,
 };
 
 /// Input parameters for [`build_rootfs_from_oci`].
@@ -33,6 +33,12 @@ pub struct OciBuildRequest {
     pub pack_ext4: bool,
     /// Sizing and `mke2fs` options when `pack_ext4` is enabled.
     pub ext4_options: Ext4PackOptions,
+    /// Whether to pack a deterministic read-only EROFS v1 image at
+    /// `<output_dir>/rootfs.erofs` (for L2 gVisor Sentry-native EROFS and
+    /// L1 crun kernel EROFS+fscache).
+    pub pack_erofs: bool,
+    /// Packing options when `pack_erofs` is enabled.
+    pub erofs_options: ErofsPackOptions,
 }
 
 /// Output produced by [`build_rootfs_from_oci`].
@@ -48,6 +54,9 @@ pub struct BuiltOciRootfs {
     pub ext4_path: Option<PathBuf>,
     pub ext4_bytes: Option<u64>,
     pub ext4_sha256: Option<String>,
+    pub erofs_path: Option<PathBuf>,
+    pub erofs_bytes: Option<u64>,
+    pub erofs_sha256: Option<String>,
     pub all_layers_cached: bool,
 }
 
@@ -104,6 +113,18 @@ pub async fn build_rootfs_from_oci(request: &OciBuildRequest) -> Result<BuiltOci
         (None, None, None)
     };
 
+    let (erofs_path, erofs_bytes, erofs_sha256) = if request.pack_erofs {
+        let out_erofs = request.output_dir.join("rootfs.erofs");
+        let packed = pack_erofs_rootfs(&rootfs_dir, &out_erofs, &request.erofs_options)?;
+        (
+            Some(packed.path),
+            Some(packed.size_bytes),
+            Some(packed.sha256),
+        )
+    } else {
+        (None, None, None)
+    };
+
     let all_layers_cached = pulled.layers.iter().all(|l| l.cache_hit);
     let layer_digests = pulled.layers.into_iter().map(|l| l.digest).collect();
 
@@ -118,6 +139,9 @@ pub async fn build_rootfs_from_oci(request: &OciBuildRequest) -> Result<BuiltOci
         ext4_path,
         ext4_bytes,
         ext4_sha256,
+        erofs_path,
+        erofs_bytes,
+        erofs_sha256,
         all_layers_cached,
     })
 }
@@ -147,7 +171,9 @@ mod tests {
     use sha2::{Digest as ShaDigest, Sha256};
 
     use super::{OciBuildRequest, build_rootfs_from_oci};
-    use crate::{Ext4PackOptions, OciPlatform, RegistryAuth, hex_encode};
+    use crate::{
+        ErofsImageReader, ErofsPackOptions, Ext4PackOptions, OciPlatform, RegistryAuth, hex_encode,
+    };
 
     fn make_gzip_layer(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut tar_buf = Vec::new();
@@ -272,6 +298,8 @@ mod tests {
                 mke2fs_bin: Some(mock_mke2fs),
                 ..Ext4PackOptions::default()
             },
+            pack_erofs: true,
+            erofs_options: ErofsPackOptions::default(),
         })
         .await
         .expect("build_rootfs_from_oci");
@@ -300,6 +328,20 @@ mod tests {
             assert!(built.ext4_path.as_ref().is_some_and(|p| p.is_file()));
             assert_eq!(built.ext4_sha256.as_ref().map(String::len), Some(64));
         }
+        let erofs_path = built.erofs_path.as_ref().expect("erofs packed");
+        assert!(erofs_path.is_file());
+        assert_eq!(built.erofs_sha256.as_ref().map(String::len), Some(64));
+        let erofs_bytes = fs::read(erofs_path).expect("read erofs");
+        let erofs_reader = ErofsImageReader::from_bytes(&erofs_bytes).expect("parse built erofs");
+        erofs_reader.verify_full_tree().expect("verify built erofs");
+        let hello = erofs_reader
+            .lookup_path("/app/hello.py")
+            .expect("lookup")
+            .expect("hello.py exists");
+        assert_eq!(
+            erofs_reader.read_inode_data(&hello).expect("read hello.py"),
+            b"print('from-oci')\n"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

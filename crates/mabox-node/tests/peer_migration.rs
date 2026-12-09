@@ -639,9 +639,8 @@ async fn create_and_assign_sandbox(
         "now_unix_ms": unix_now_ms(),
     }))
     .expect("encode create");
-    let (status, resp) = server
-        .dispatch_json("POST", "/v1/command", None, &create_body)
-        .await;
+    let (status, resp) =
+        Box::pin(server.dispatch_json("POST", "/v1/command", None, &create_body)).await;
     assert_eq!(
         status,
         200,
@@ -660,9 +659,8 @@ async fn create_and_assign_sandbox(
         "idempotency_key": format!("assign-{tenant}-{sandbox}-{node_id}"),
     }))
     .expect("encode assign");
-    let (status, resp) = server
-        .dispatch_json("POST", "/v1/command", None, &assign_body)
-        .await;
+    let (status, resp) =
+        Box::pin(server.dispatch_json("POST", "/v1/command", None, &assign_body)).await;
     assert_eq!(
         status,
         200,
@@ -670,7 +668,14 @@ async fn create_and_assign_sandbox(
         String::from_utf8_lossy(&resp)
     );
 
-    wait_sandbox_running_on(server, tenant, sandbox, node_id, Duration::from_secs(5)).await;
+    Box::pin(wait_sandbox_running_on(
+        server,
+        tenant,
+        sandbox,
+        node_id,
+        Duration::from_secs(5),
+    ))
+    .await;
 }
 
 async fn wait_sandbox_running_on(

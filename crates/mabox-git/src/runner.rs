@@ -648,6 +648,28 @@ pub struct ResolveDecisionRequest {
     pub grant_id: Option<String>,
 }
 
+/// Request to configure a repository's tenant ownership & fail-closed post-training
+/// opt-in policy (`PUT /v1/repos/{owner}/{repo}/policy`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SetRepoPolicyRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+    #[serde(default)]
+    pub export_for_training: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_id: Option<String>,
+}
+
+/// Request to toggle explicit trajectory training opt-in (`POST /v1/trajectories/{id}/opt-in`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SetTrajectoryOptInRequest {
+    pub training_opt_in: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_id: Option<String>,
+}
+
 /// Request to configure a repository's declarative `CommitGuard` policy
 /// (`PUT /v1/repos/{owner}/{repo}/commit-guard`).
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -1920,6 +1942,18 @@ impl ForgeCompanion {
                         input_summary: verify_command,
                         output_summary: format!("{}\n{}", final_exec.stdout, final_exec.stderr),
                         exit_code: Some(final_exec.exit_code),
+                    });
+                }
+                if let Some(ref diff_text) = captured.unified_diff
+                    && !diff_text.trim().is_empty()
+                {
+                    let seq = u32::try_from(tool_io.len().saturating_add(1)).unwrap_or(u32::MAX);
+                    tool_io.push(ToolIoEvent {
+                        seq,
+                        tool: "mabox.git_diff".to_owned(),
+                        input_summary: format!("git diff {base_sha}..{head_commit_sha}"),
+                        output_summary: diff_text.clone(),
+                        exit_code: Some(0),
                     });
                 }
 
@@ -4593,6 +4627,189 @@ impl ForgeCompanion {
     // ========================================================================
     // Phase 3 — Post-Training Dataset Export (`POST /v1/datasets/export`)
     // ========================================================================
+
+    /// Reads a repository's tenant ownership & fail-closed post-training opt-in policy
+    /// (`GET /v1/repos/{owner}/{repo}/policy`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompanionError`] on invalid repo slug or store failure.
+    pub fn get_repo_policy(&self, owner: &str, repo: &str) -> Result<RepoPolicy, CompanionError> {
+        let (clean_owner, clean_repo) =
+            parse_repo_slug(&format!("{owner}/{repo}")).map_err(CompanionError::Domain)?;
+        let repo_id = format!("{clean_owner}/{clean_repo}");
+        Ok(self
+            .store
+            .get_repo_policy(&repo_id)
+            .map_err(CompanionError::Store)?
+            .unwrap_or(RepoPolicy {
+                repo_id,
+                tenant_id: self.default_tenant.clone(),
+                export_for_training: false,
+                updated_at_ms: 0,
+            }))
+    }
+
+    /// Configures a repository's tenant ownership & fail-closed post-training opt-in
+    /// policy (`PUT /v1/repos/{owner}/{repo}/policy`), unconditionally enforcing an
+    /// active [`Principal::Human`] `policy.admin: DirectWrite` grant and single-tenant
+    /// ownership isolation.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed with `403` if the grant is missing/expired/Agent/insufficient or
+    /// attempts cross-tenant reassignment, or `404` if the repository is unregistered.
+    pub fn set_repo_policy_with_grant(
+        &self,
+        owner: &str,
+        repo: &str,
+        req: &SetRepoPolicyRequest,
+        header_grant_id: Option<&str>,
+    ) -> Result<RepoPolicy, CompanionError> {
+        let effective_grant = header_grant_id.or(req.grant_id.as_deref());
+        let (grant, _subject) = self.enforce_required_human_grant(
+            effective_grant,
+            "policy.admin",
+            CapabilityLevel::DirectWrite,
+        )?;
+        let grant_tenant = match &grant.principal {
+            Principal::Human { tenant, .. } => tenant.as_str(),
+            Principal::Agent { .. } => unreachable!("enforce_required_human_grant ensures Human"),
+        };
+
+        let (clean_owner, clean_repo) =
+            parse_repo_slug(&format!("{owner}/{repo}")).map_err(CompanionError::Domain)?;
+        let repo_id = format!("{clean_owner}/{clean_repo}");
+        if self
+            .store
+            .get_mirror(&repo_id)
+            .map_err(CompanionError::Store)?
+            .is_none()
+        {
+            return Err(CompanionError::NotFound(format!(
+                "space/mirror {repo_id:?} not registered"
+            )));
+        }
+
+        let target_tenant = req
+            .tenant_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .unwrap_or(grant_tenant);
+        if target_tenant != grant_tenant {
+            return Err(CompanionError::Domain(DomainError::GrantEscalation(
+                format!(
+                    "cross-tenant policy update denied: grant tenant {grant_tenant:?} != requested tenant {target_tenant:?}"
+                ),
+            )));
+        }
+        if let Some(existing) = self
+            .store
+            .get_repo_policy(&repo_id)
+            .map_err(CompanionError::Store)?
+            && existing.tenant_id != grant_tenant
+        {
+            return Err(CompanionError::Domain(DomainError::GrantEscalation(
+                format!(
+                    "cross-tenant policy update denied: repo {repo_id:?} is owned by tenant {:?}, not {grant_tenant:?}",
+                    existing.tenant_id
+                ),
+            )));
+        }
+
+        self.set_repo_policy(&repo_id, target_tenant, req.export_for_training)
+    }
+
+    /// Updates a trajectory's explicit `training_opt_in` flag (`POST /v1/trajectories/{id}/opt-in`),
+    /// unconditionally enforcing an active [`Principal::Human`] `policy.admin: DirectWrite`
+    /// grant matching the trajectory's owning tenant.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed with `403` on missing/expired/Agent/cross-tenant grant or `404`
+    /// if the trajectory does not exist.
+    pub fn set_trajectory_opt_in_with_grant(
+        &self,
+        trace_id: &str,
+        req: &SetTrajectoryOptInRequest,
+        header_grant_id: Option<&str>,
+    ) -> Result<TrajectoryRecord, CompanionError> {
+        let effective_grant = header_grant_id.or(req.grant_id.as_deref());
+        let (grant, _subject) = self.enforce_required_human_grant(
+            effective_grant,
+            "policy.admin",
+            CapabilityLevel::DirectWrite,
+        )?;
+        let grant_tenant = match &grant.principal {
+            Principal::Human { tenant, .. } => tenant.as_str(),
+            Principal::Agent { .. } => unreachable!("enforce_required_human_grant ensures Human"),
+        };
+
+        let existing = self
+            .store
+            .get_trajectory(trace_id)
+            .map_err(CompanionError::Store)?
+            .ok_or_else(|| {
+                CompanionError::NotFound(format!("trajectory {trace_id:?} not found"))
+            })?;
+        let blob = self
+            .cas
+            .get_blob(&existing.blob_cas_ref)
+            .map_err(CompanionError::Trajectory)?;
+        let traj =
+            ExecutableTrajectory::decode_ndjson_zstd(&blob).map_err(CompanionError::Trajectory)?;
+        if traj.tenant_id != grant_tenant {
+            return Err(CompanionError::Domain(DomainError::GrantEscalation(
+                format!(
+                    "cross-tenant trajectory opt-in denied: trace {trace_id:?} belongs to tenant {:?}, not {grant_tenant:?}",
+                    traj.tenant_id
+                ),
+            )));
+        }
+        if let Some(req_tenant) = req
+            .tenant_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            && req_tenant != grant_tenant
+        {
+            return Err(CompanionError::Domain(DomainError::GrantEscalation(
+                format!(
+                    "cross-tenant trajectory opt-in denied: grant tenant {grant_tenant:?} != requested tenant {req_tenant:?}"
+                ),
+            )));
+        }
+
+        self.set_trajectory_opt_in(trace_id, req.training_opt_in, Some(grant_tenant))
+    }
+
+    /// Exports verified trajectories with optional scoped [`Grant`] tenant enforcement.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed with `403` on expired/insufficient/cross-tenant grant or dataset
+    /// policy/secret audit violations.
+    pub fn export_datasets_with_grant(
+        &self,
+        req: &DatasetExportRequest,
+        grant_id: Option<&str>,
+    ) -> Result<DatasetExportResponse, CompanionError> {
+        if let Some(grant) =
+            self.enforce_grant(grant_id, "policy.admin", CapabilityLevel::Read, false)?
+            && let Principal::Human { ref tenant, .. } = grant.principal
+            && tenant != req.tenant_id.trim()
+        {
+            return Err(CompanionError::DatasetExport(
+                DatasetExportError::CrossTenantViolation {
+                    requested_tenant: req.tenant_id.clone(),
+                    record_tenant: tenant.clone(),
+                    trace_id: format!("grant:{}", grant.grant_id),
+                },
+            ));
+        }
+        self.export_datasets(req)
+    }
 
     /// Configures a repository's owning tenant and fail-closed post-training opt-in policy.
     ///

@@ -2511,6 +2511,7 @@ mod tests {
             object_store: None,
             oci_image: None,
             virtual_fs: None,
+            volume: None,
         });
         let sanitized =
             sanitize_policy_for_service_promotion(&dev_policy, None).expect("sanitize dev policy");

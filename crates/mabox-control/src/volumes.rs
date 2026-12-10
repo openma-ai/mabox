@@ -1,0 +1,447 @@
+//! Unified pluggable `/v1/volumes` control-plane domain model and pure
+//! transition helpers (Issue #191, `INV-S23`, `INV-L10`).
+//!
+//! All four [`crate::ControlRepository`] backends (`ControlPlane`/Memory/File,
+//! `LsmStore`, `SqliteStore`, and `NormalizedPostgresStore`) share these exact
+//! helpers and delegate RWO/RWX exclusivity, tenant non-interference, monotonic
+//! epoch fencing, and delete safety to [`mabox_core::fsm::volume`].
+
+use std::collections::BTreeMap;
+
+pub use mabox_core::fsm::volume::{
+    VolumeAccessMode, VolumeDriverKind, VolumeFsmError, VolumePhase, evaluate_volume_attach,
+    evaluate_volume_delete, evaluate_volume_detach, validate_driver_access_mode,
+    validate_volume_epoch_fresh,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::ControlError;
+
+/// Default persistent volume size (`4 GiB`) when omitted on creation.
+pub const DEFAULT_VOLUME_SIZE_MIB: u64 = 4096;
+/// Minimum allowed persistent volume size (`64 MiB`, fits ext4 journal + metadata).
+pub const MIN_VOLUME_SIZE_MIB: u64 = 64;
+/// Maximum allowed persistent volume size (`1 TiB`).
+pub const MAX_VOLUME_SIZE_MIB: u64 = 1_048_576;
+
+/// Pluggable configuration seam for the standalone PD-disaggregated RPO=0
+/// full-POSIX distributed filesystem product (`VolumeDriverKind::SharedPosix`,
+/// ADR-022 + ADR-023 + #144/#147).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SharedPosixVolumeConfig {
+    /// Optional external POSIX FS endpoint (e.g. UDS / TCP / virtiofs daemon).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// Optional external filesystem identifier in the standalone POSIX FS product.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_id: Option<String>,
+    /// Optional relative subpath inside the shared POSIX filesystem.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subpath: Option<String>,
+}
+
+/// Configuration embedded in [`crate::MountSpec`] for `MountKind::Volume`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct VolumeMountConfig {
+    /// First-class `/v1/volumes` identifier owned by the same tenant.
+    pub volume_id: String,
+    /// Storage driver hydrated authoritatively by the control plane.
+    #[serde(default)]
+    pub driver: VolumeDriverKind,
+    /// Logical volume capacity in MiB hydrated by the control plane.
+    #[serde(default)]
+    pub size_mib: u64,
+    /// Authoritative fencing epoch granted to this sandbox attachment.
+    #[serde(default)]
+    pub epoch: u64,
+    /// Last durable `mabox-wal` LSN known to the control plane at attach time.
+    #[serde(default)]
+    pub durable_lsn: u64,
+    /// Optional `SharedPosix` driver config hydrated from the `VolumeRecord`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_posix: Option<SharedPosixVolumeConfig>,
+}
+
+/// Active attachment of a volume to a sandbox.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct VolumeAttachment {
+    pub sandbox_id: String,
+    pub mount_path: String,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    pub epoch: u64,
+    pub attached_unix_ms: u64,
+}
+
+/// Durable control-plane record for a tenant-scoped persistent volume.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct VolumeRecord {
+    pub tenant: String,
+    pub volume_id: String,
+    #[serde(default)]
+    pub driver: VolumeDriverKind,
+    #[serde(default)]
+    pub access_mode: VolumeAccessMode,
+    pub size_mib: u64,
+    #[serde(default)]
+    pub status: VolumePhase,
+    #[serde(default)]
+    pub epoch: u64,
+    #[serde(default)]
+    pub durable_lsn: u64,
+    /// Last host that materialized the local block backing file (used as soft
+    /// placement affinity when `mabox-wal` cluster failover is not configured).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_node: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<VolumeAttachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_posix: Option<SharedPosixVolumeConfig>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
+    pub created_unix_ms: u64,
+    pub updated_unix_ms: u64,
+}
+
+/// Request payload for `POST /v1/volumes`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CreateVolumeRequest {
+    pub tenant: String,
+    pub volume_id: String,
+    #[serde(default)]
+    pub driver: VolumeDriverKind,
+    #[serde(default)]
+    pub access_mode: Option<VolumeAccessMode>,
+    #[serde(default)]
+    pub size_mib: Option<u64>,
+    #[serde(default)]
+    pub shared_posix: Option<SharedPosixVolumeConfig>,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    pub now_unix_ms: u64,
+}
+
+/// Request payload for attaching a volume to a sandbox.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AttachVolumeRequest {
+    pub tenant: String,
+    pub volume_id: String,
+    pub sandbox_id: String,
+    pub mount_path: String,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub node_id: Option<String>,
+    pub now_unix_ms: u64,
+}
+
+/// Request payload for detaching a volume from a sandbox.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DetachVolumeRequest {
+    pub tenant: String,
+    pub volume_id: String,
+    pub sandbox_id: String,
+    #[serde(default)]
+    pub node_id: Option<String>,
+    #[serde(default)]
+    pub durable_lsn: Option<u64>,
+    pub now_unix_ms: u64,
+}
+
+/// Maps a pure [`VolumeFsmError`] into the appropriate [`ControlError`].
+#[must_use]
+pub fn map_volume_fsm_error(err: VolumeFsmError) -> ControlError {
+    match err {
+        VolumeFsmError::CrossTenantAccess => ControlError::InvalidIdentity(err.to_string()),
+        VolumeFsmError::InvalidAccessMode => ControlError::InvalidSpec(err.to_string()),
+        VolumeFsmError::VolumeConflict
+        | VolumeFsmError::VolumeInUse
+        | VolumeFsmError::VolumeDeleted
+        | VolumeFsmError::NotAttached
+        | VolumeFsmError::StaleEpoch { .. } => ControlError::VolumeConflict(err.to_string()),
+    }
+}
+
+/// Validates a path-safe volume identifier (`1..=96` ASCII `[a-zA-Z0-9._-]`,
+/// no leading `.` or `-`, no `..`).
+///
+/// # Errors
+///
+/// Returns [`ControlError::InvalidSpec`] when `id` is empty or unsafe.
+pub fn validate_volume_id(id: &str) -> Result<(), ControlError> {
+    if id.is_empty() || id.len() > 96 {
+        return Err(ControlError::InvalidSpec(format!(
+            "volume_id {id:?} must be 1..=96 characters"
+        )));
+    }
+    let bytes = id.as_bytes();
+    if matches!(bytes.first(), Some(b'.' | b'-')) || id.contains("..") {
+        return Err(ControlError::InvalidSpec(format!(
+            "volume_id {id:?} must not start with '.'/'-' or contain '..'"
+        )));
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'.' | b'_' | b'-'))
+    {
+        return Err(ControlError::InvalidSpec(format!(
+            "volume_id {id:?} must contain only ASCII [a-zA-Z0-9._-]"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates a volume capacity in MiB.
+///
+/// # Errors
+///
+/// Returns [`ControlError::InvalidSpec`] if outside `[MIN_VOLUME_SIZE_MIB, MAX_VOLUME_SIZE_MIB]`.
+pub fn validate_volume_size_mib(size_mib: u64) -> Result<(), ControlError> {
+    if !(MIN_VOLUME_SIZE_MIB..=MAX_VOLUME_SIZE_MIB).contains(&size_mib) {
+        return Err(ControlError::InvalidSpec(format!(
+            "volume size_mib {size_mib} must be within {MIN_VOLUME_SIZE_MIB}..={MAX_VOLUME_SIZE_MIB}"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates and builds (or idempotently returns) a [`VolumeRecord`].
+///
+/// Returns `(record, created_new)`.
+///
+/// # Errors
+///
+/// Returns [`ControlError::InvalidSpec`] on invalid fields or [`ControlError::Conflict`]
+/// if an existing volume with the same `(tenant, volume_id)` has mismatched parameters.
+pub fn apply_create_volume(
+    existing: Option<&VolumeRecord>,
+    request: &CreateVolumeRequest,
+) -> Result<(VolumeRecord, bool), ControlError> {
+    if request.tenant.trim().is_empty() {
+        return Err(ControlError::InvalidSpec(
+            "volume tenant must not be empty".to_owned(),
+        ));
+    }
+    validate_volume_id(&request.volume_id)?;
+    let access_mode = request
+        .access_mode
+        .unwrap_or_else(|| request.driver.default_access_mode());
+    validate_driver_access_mode(request.driver, access_mode).map_err(map_volume_fsm_error)?;
+    let size_mib = request.size_mib.unwrap_or(DEFAULT_VOLUME_SIZE_MIB);
+    validate_volume_size_mib(size_mib)?;
+
+    if let Some(found) = existing {
+        if found.tenant != request.tenant {
+            return Err(ControlError::InvalidIdentity(
+                "cross-tenant volume access denied".to_owned(),
+            ));
+        }
+        if found.driver != request.driver
+            || found.access_mode != access_mode
+            || found.size_mib != size_mib
+        {
+            return Err(ControlError::VolumeConflict(format!(
+                "volume {}/{} already exists with different driver/access_mode/size_mib",
+                request.tenant, request.volume_id
+            )));
+        }
+        return Ok((found.clone(), false));
+    }
+
+    let record = VolumeRecord {
+        tenant: request.tenant.clone(),
+        volume_id: request.volume_id.clone(),
+        driver: request.driver,
+        access_mode,
+        size_mib,
+        status: VolumePhase::Available,
+        epoch: 0,
+        durable_lsn: 0,
+        owner_node: None,
+        attachments: Vec::new(),
+        shared_posix: request.shared_posix.clone(),
+        labels: request.labels.clone(),
+        created_unix_ms: request.now_unix_ms,
+        updated_unix_ms: request.now_unix_ms,
+    };
+    Ok((record, true))
+}
+
+/// Applies a tenant-scoped sandbox attachment transition onto `record`.
+///
+/// Returns `Ok(true)` if a new attachment was added (epoch bumped) or
+/// `Ok(false)` on idempotent replay for the same `sandbox_id`.
+///
+/// # Errors
+///
+/// Returns [`ControlError`] on cross-tenant access, invalid mount path, or RWO conflict.
+pub fn apply_attach_volume(
+    record: &mut VolumeRecord,
+    request: &AttachVolumeRequest,
+) -> Result<bool, ControlError> {
+    if request.sandbox_id.trim().is_empty() {
+        return Err(ControlError::InvalidSpec(
+            "sandbox_id must not be empty".to_owned(),
+        ));
+    }
+    if !request.mount_path.starts_with('/') || request.mount_path == "/" {
+        return Err(ControlError::InvalidSpec(format!(
+            "volume mount_path {:?} must be an absolute non-root path",
+            request.mount_path
+        )));
+    }
+    let existing_sandboxes: Vec<&str> = record
+        .attachments
+        .iter()
+        .map(|a| a.sandbox_id.as_str())
+        .collect();
+    let (new_epoch, added) = evaluate_volume_attach(
+        record.status,
+        record.driver,
+        record.access_mode,
+        &record.tenant,
+        &request.tenant,
+        &existing_sandboxes,
+        &request.sandbox_id,
+        record.epoch,
+    )
+    .map_err(map_volume_fsm_error)?;
+
+    if !added {
+        if let Some(att) = record
+            .attachments
+            .iter_mut()
+            .find(|a| a.sandbox_id == request.sandbox_id)
+            && request.node_id.is_some()
+        {
+            att.node_id.clone_from(&request.node_id);
+            if record.driver == VolumeDriverKind::BlockUblk {
+                record.owner_node.clone_from(&request.node_id);
+            }
+            record.updated_unix_ms = request.now_unix_ms;
+        }
+        return Ok(false);
+    }
+
+    record.epoch = new_epoch;
+    record.status = VolumePhase::Attached;
+    if let Some(node) = &request.node_id
+        && record.driver == VolumeDriverKind::BlockUblk
+    {
+        record.owner_node = Some(node.clone());
+    }
+    record.attachments.push(VolumeAttachment {
+        sandbox_id: request.sandbox_id.clone(),
+        mount_path: request.mount_path.clone(),
+        read_only: request.read_only,
+        node_id: request.node_id.clone(),
+        epoch: new_epoch,
+        attached_unix_ms: request.now_unix_ms,
+    });
+    record.updated_unix_ms = request.now_unix_ms;
+    Ok(true)
+}
+
+/// Applies an explicit detach transition onto `record`.
+///
+/// # Errors
+///
+/// Returns [`ControlError`] on cross-tenant access or when the sandbox is not attached.
+pub fn apply_detach_volume(
+    record: &mut VolumeRecord,
+    request: &DetachVolumeRequest,
+) -> Result<(), ControlError> {
+    let existing_sandboxes: Vec<&str> = record
+        .attachments
+        .iter()
+        .map(|a| a.sandbox_id.as_str())
+        .collect();
+    let (new_epoch, next_phase) = evaluate_volume_detach(
+        record.status,
+        &record.tenant,
+        &request.tenant,
+        &existing_sandboxes,
+        &request.sandbox_id,
+        record.epoch,
+    )
+    .map_err(map_volume_fsm_error)?;
+
+    record.epoch = new_epoch;
+    record.status = next_phase;
+    record
+        .attachments
+        .retain(|a| a.sandbox_id != request.sandbox_id);
+    if let Some(lsn) = request.durable_lsn {
+        record.durable_lsn = record.durable_lsn.max(lsn);
+    }
+    if let Some(node) = &request.node_id
+        && record.driver == VolumeDriverKind::BlockUblk
+    {
+        record.owner_node = Some(node.clone());
+    }
+    record.updated_unix_ms = request.now_unix_ms;
+    Ok(())
+}
+
+/// Detaches `sandbox_id` from `record` during terminal sandbox cleanup
+/// (`Stopped` / `Failed` / `Destroyed`), bumping `epoch` monotonically (`INV-L10`).
+///
+/// Returns `true` if `record` was mutated.
+pub fn apply_detach_sandbox_from_volume(
+    record: &mut VolumeRecord,
+    sandbox_id: &str,
+    node_id: Option<&str>,
+    now_unix_ms: u64,
+) -> bool {
+    let before_len = record.attachments.len();
+    record.attachments.retain(|a| a.sandbox_id != sandbox_id);
+    if record.attachments.len() == before_len {
+        return false;
+    }
+    record.epoch = record.epoch.saturating_add(1);
+    record.status = if record.attachments.is_empty() {
+        VolumePhase::Available
+    } else {
+        VolumePhase::Attached
+    };
+    if let Some(node) = node_id
+        && record.driver == VolumeDriverKind::BlockUblk
+    {
+        record.owner_node = Some(node.to_owned());
+    }
+    record.updated_unix_ms = now_unix_ms;
+    true
+}
+
+/// Verifies fail-closed that `record` can be deleted by `caller_tenant`.
+///
+/// # Errors
+///
+/// Returns [`ControlError::CrossTenantAccess`] or [`ControlError::Conflict`] if in use.
+pub fn ensure_volume_deletable(
+    record: &VolumeRecord,
+    caller_tenant: &str,
+) -> Result<(), ControlError> {
+    evaluate_volume_delete(
+        record.status,
+        &record.tenant,
+        caller_tenant,
+        record.attachments.len(),
+    )
+    .map_err(map_volume_fsm_error)
+}
+
+/// Hydrates a [`VolumeMountConfig`] from an authoritative [`VolumeRecord`].
+#[must_use]
+pub fn volume_mount_config_from_record(record: &VolumeRecord, epoch: u64) -> VolumeMountConfig {
+    VolumeMountConfig {
+        volume_id: record.volume_id.clone(),
+        driver: record.driver,
+        size_mib: record.size_mib,
+        epoch,
+        durable_lsn: record.durable_lsn,
+        shared_posix: record.shared_posix.clone(),
+    }
+}

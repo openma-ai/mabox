@@ -408,6 +408,19 @@ pub(crate) enum SqliteOp {
         tenant: String,
         network_id: String,
     },
+    PutVolume {
+        tenant: String,
+        volume_id: String,
+        driver: String,
+        status: String,
+        epoch: u64,
+        updated_unix_ms: u64,
+        payload_json: String,
+    },
+    DeleteVolume {
+        tenant: String,
+        volume_id: String,
+    },
 }
 
 struct CommitWaiter {
@@ -505,6 +518,7 @@ pub(crate) struct LoadedSqliteState {
     pub rollouts: Vec<crate::RolloutRecord>,
     pub exchanges: Vec<crate::ExchangeRecord>,
     pub private_networks: Vec<crate::PrivateNetworkRecord>,
+    pub volumes: Vec<crate::VolumeRecord>,
 }
 
 pub(crate) struct SqliteDriver {
@@ -992,6 +1006,21 @@ fn load_initial_state(conn: &Connection) -> Result<LoadedSqliteState, StoreError
         items
     };
 
+    let volumes = {
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM mabox_volumes ORDER BY updated_unix_ms DESC, volume_id ASC")
+            .map_err(sqlite_err)?;
+        let mut rows = stmt.query([]).map_err(sqlite_err)?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next().map_err(sqlite_err)? {
+            let payload: String = row.get(0).map_err(sqlite_err)?;
+            let record: crate::VolumeRecord =
+                serde_json::from_str(&payload).map_err(StoreError::Serialization)?;
+            items.push(record);
+        }
+        items
+    };
+
     Ok(LoadedSqliteState {
         meta,
         sandboxes,
@@ -1009,6 +1038,7 @@ fn load_initial_state(conn: &Connection) -> Result<LoadedSqliteState, StoreError
         rollouts,
         exchanges,
         private_networks,
+        volumes,
     })
 }
 
@@ -1043,6 +1073,8 @@ struct PreparedStatements<'conn> {
     del_exchange: rusqlite::Statement<'conn>,
     put_private_network: rusqlite::Statement<'conn>,
     del_private_network: rusqlite::Statement<'conn>,
+    put_volume: rusqlite::Statement<'conn>,
+    del_volume: rusqlite::Statement<'conn>,
 }
 
 impl<'conn> PreparedStatements<'conn> {
@@ -1223,6 +1255,19 @@ impl<'conn> PreparedStatements<'conn> {
             )?,
             del_private_network: conn.prepare(
                 "DELETE FROM mabox_private_networks WHERE tenant = ?1 AND network_id = ?2",
+            )?,
+            put_volume: conn.prepare(
+                "INSERT INTO mabox_volumes (tenant, volume_id, driver, status, epoch, updated_unix_ms, payload_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(tenant, volume_id) DO UPDATE SET
+                   driver = excluded.driver,
+                   status = excluded.status,
+                   epoch = excluded.epoch,
+                   updated_unix_ms = excluded.updated_unix_ms,
+                   payload_json = excluded.payload_json",
+            )?,
+            del_volume: conn.prepare(
+                "DELETE FROM mabox_volumes WHERE tenant = ?1 AND volume_id = ?2",
             )?,
         })
     }
@@ -1520,6 +1565,28 @@ impl<'conn> PreparedStatements<'conn> {
             SqliteOp::DeletePrivateNetwork { tenant, network_id } => {
                 self.del_private_network
                     .execute(params![tenant, network_id])?;
+            }
+            SqliteOp::PutVolume {
+                tenant,
+                volume_id,
+                driver,
+                status,
+                epoch,
+                updated_unix_ms,
+                payload_json,
+            } => {
+                self.put_volume.execute(params![
+                    tenant,
+                    volume_id,
+                    driver,
+                    status,
+                    u64_to_sql(*epoch),
+                    u64_to_sql(*updated_unix_ms),
+                    payload_json
+                ])?;
+            }
+            SqliteOp::DeleteVolume { tenant, volume_id } => {
+                self.del_volume.execute(params![tenant, volume_id])?;
             }
         }
         Ok(())
@@ -2404,6 +2471,83 @@ impl SqliteStore {
     #[must_use]
     pub fn node_private_network_syncs(&self, node_id: &str) -> Vec<crate::NodePrivateNetworkSync> {
         self.inner.node_private_network_syncs(node_id)
+    }
+
+    /// Creates (or idempotently returns) a tenant-scoped persistent volume in SQLite.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on invalid spec, conflict, or SQLite failure.
+    pub fn create_volume(
+        &self,
+        request: &crate::CreateVolumeRequest,
+    ) -> Result<crate::VolumeRecord, ControlError> {
+        self.inner.create_volume(request)
+    }
+
+    /// Fetches one persistent volume by `(tenant, volume_id)`.
+    #[must_use]
+    pub fn get_volume(&self, tenant: &str, volume_id: &str) -> Option<crate::VolumeRecord> {
+        self.inner.get_volume(tenant, volume_id)
+    }
+
+    /// Lists persistent volumes, optionally filtered by `tenant`.
+    #[must_use]
+    pub fn list_volumes(&self, tenant: Option<&str>) -> Vec<crate::VolumeRecord> {
+        self.inner.list_volumes(tenant)
+    }
+
+    /// Deletes a tenant-scoped persistent volume in SQLite when unattached.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] if attached or SQLite fails.
+    pub fn delete_volume(
+        &self,
+        tenant: &str,
+        volume_id: &str,
+    ) -> Result<Option<crate::VolumeRecord>, ControlError> {
+        self.inner.delete_volume(tenant, volume_id)
+    }
+
+    /// Attaches a sandbox to a persistent volume in SQLite, advancing `epoch`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on missing volume, conflict, or SQLite failure.
+    pub fn attach_volume(
+        &self,
+        request: &crate::AttachVolumeRequest,
+    ) -> Result<crate::VolumeRecord, ControlError> {
+        self.inner.attach_volume(request)
+    }
+
+    /// Detaches a sandbox from a persistent volume in SQLite, advancing `epoch`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on missing volume, conflict, or SQLite failure.
+    pub fn detach_volume(
+        &self,
+        request: &crate::DetachVolumeRequest,
+    ) -> Result<crate::VolumeRecord, ControlError> {
+        self.inner.detach_volume(request)
+    }
+
+    /// Detaches all volumes held by `sandbox_id` on terminal transition in SQLite.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on SQLite failure.
+    pub fn detach_sandbox_volumes(
+        &self,
+        tenant: &str,
+        sandbox_id: &str,
+        node_id: Option<&str>,
+        now_unix_ms: u64,
+    ) -> Result<usize, ControlError> {
+        self.inner
+            .detach_sandbox_volumes(tenant, sandbox_id, node_id, now_unix_ms)
     }
 
     /// Creates a new scoped API key record (hash-only) in SQLite.

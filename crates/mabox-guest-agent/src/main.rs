@@ -124,6 +124,9 @@ enum GuestBootMount {
 enum GuestBlkMode {
     ReadOnly,
     ReadWrite,
+    /// Persistent `RPO=0` volume (`rwsync`): standard ext4 write barriers /
+    /// journal commits (never `barrier=0,commit=60`) so `fsync()` is crash-safe.
+    PersistentReadWrite,
     Ephemeral,
 }
 
@@ -203,6 +206,7 @@ fn parse_guest_boot_directives(cmdline: &str) -> GuestBootDirectives {
                 {
                     let parsed_mode = match *mode {
                         "ro" => GuestBlkMode::ReadOnly,
+                        "rwsync" => GuestBlkMode::PersistentReadWrite,
                         "ephemeral" => GuestBlkMode::Ephemeral,
                         _ => GuestBlkMode::ReadWrite,
                     };
@@ -332,6 +336,25 @@ fn mount_guest_blk_directive(idx: usize, device: &str, mount_path: &str, mode: G
             {
                 eprintln!(
                     "mabox guest-agent PID 1 blk rw mount {device} -> {mount_path} warning: {err}"
+                );
+            }
+        }
+        GuestBlkMode::PersistentReadWrite => {
+            let _ = std::fs::create_dir_all(mount_path);
+            let rw_flags = MsFlags::MS_NOSUID
+                | MsFlags::MS_NODEV
+                | MsFlags::MS_NOATIME
+                | MsFlags::MS_NODIRATIME;
+            if let Err(err) = nix::mount::mount(
+                Some(device),
+                mount_path,
+                Some("ext4"),
+                rw_flags,
+                Option::<&str>::None,
+            ) && err != nix::errno::Errno::EBUSY
+            {
+                eprintln!(
+                    "mabox guest-agent PID 1 blk rwsync mount {device} -> {mount_path} warning: {err}"
                 );
             }
         }
@@ -1088,6 +1111,7 @@ mod tests {
             mabox.mount=blk:/dev/vdb:/workspace:ephemeral \
             mabox.mount=blk:/dev/vdc:/data:rw \
             mabox.mount=blk:/dev/vdd:/run/mabox-vaults:ro \
+            mabox.mount=blk:/dev/vde:/mnt/bench-volume:rwsync \
             mabox.mount=vfs:1:/mnt/oss:ro \
             mabox.mount=vfs:2:/mnt/skills:rw \
             mabox.vault=/run/mabox-vaults/s0:/run/secrets/api-key \
@@ -1136,6 +1160,11 @@ mod tests {
                     device: "/dev/vdd".into(),
                     mount_path: "/run/mabox-vaults".into(),
                     mode: GuestBlkMode::ReadOnly,
+                },
+                GuestBootMount::Blk {
+                    device: "/dev/vde".into(),
+                    mount_path: "/mnt/bench-volume".into(),
+                    mode: GuestBlkMode::PersistentReadWrite,
                 },
                 GuestBootMount::Vfs {
                     mount_id: 1,

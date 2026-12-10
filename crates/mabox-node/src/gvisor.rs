@@ -4086,9 +4086,9 @@ impl GVisorRuntime {
                         "options": ["rbind", rw_opt, "nosuid", "nodev"]
                     }));
                 }
-                MountKind::Block => {
+                MountKind::Block | MountKind::Volume => {
                     return Err(GVisorRuntimeError::Unsupported(
-                        "block mount requires a microVM runtime",
+                        "persistent block/volume mount requires a Firecracker microVM runtime",
                     ));
                 }
                 MountKind::ObjectStore | MountKind::OciImage | MountKind::VirtualFs => {
@@ -7154,6 +7154,7 @@ mod tests {
             object_store: None,
             oci_image: None,
             virtual_fs: None,
+            volume: None,
         });
         svc_policy.mounts.push(MountSpec {
             name: "shm-scratch".to_owned(),
@@ -7166,6 +7167,7 @@ mod tests {
             object_store: None,
             oci_image: None,
             virtual_fs: None,
+            volume: None,
         });
 
         let spec = SandboxSpec {
@@ -8829,6 +8831,7 @@ exit 0
             object_store: None,
             oci_image: None,
             virtual_fs: None,
+            volume: None,
         });
 
         let spec = SandboxSpec {

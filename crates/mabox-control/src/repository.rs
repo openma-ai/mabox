@@ -752,6 +752,53 @@ pub trait ControlRepository: Send + Sync + fmt::Debug {
         node_id: &'a str,
     ) -> RepoFuture<'a, Result<Vec<crate::NodePrivateNetworkSync>, ControlError>>;
 
+    /// Creates (or idempotently returns) a tenant-scoped persistent volume.
+    fn create_volume<'a>(
+        &'a self,
+        request: &'a crate::CreateVolumeRequest,
+    ) -> RepoFuture<'a, Result<crate::VolumeRecord, ControlError>>;
+
+    /// Fetches one persistent volume by `(tenant, volume_id)`.
+    fn get_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::VolumeRecord>, ControlError>>;
+
+    /// Lists persistent volumes, optionally filtered by `tenant`.
+    fn list_volumes<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<crate::VolumeRecord>, ControlError>>;
+
+    /// Deletes a tenant-scoped persistent volume when unattached.
+    fn delete_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::VolumeRecord>, ControlError>>;
+
+    /// Attaches a sandbox to a persistent volume, advancing `epoch`.
+    fn attach_volume<'a>(
+        &'a self,
+        request: &'a crate::AttachVolumeRequest,
+    ) -> RepoFuture<'a, Result<crate::VolumeRecord, ControlError>>;
+
+    /// Detaches a sandbox from a persistent volume, advancing `epoch`.
+    fn detach_volume<'a>(
+        &'a self,
+        request: &'a crate::DetachVolumeRequest,
+    ) -> RepoFuture<'a, Result<crate::VolumeRecord, ControlError>>;
+
+    /// Detaches all volumes held by `sandbox_id` on terminal transition.
+    fn detach_sandbox_volumes<'a>(
+        &'a self,
+        tenant: &'a str,
+        sandbox_id: &'a str,
+        node_id: Option<&'a str>,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<usize, ControlError>>;
+
     /// Returns healthy same-pool, same-AZ Tier-2 `CacheOnly` nodes for worker
     /// heartbeat discovery (Issue #85 Phase 2).
     fn list_healthy_cache_nodes<'a>(
@@ -1548,6 +1595,60 @@ impl ControlRepository for NormalizedPostgresStore {
         node_id: &'a str,
     ) -> RepoFuture<'a, Result<Vec<crate::NodePrivateNetworkSync>, ControlError>> {
         Box::pin(self.node_private_network_syncs_async(node_id))
+    }
+
+    fn create_volume<'a>(
+        &'a self,
+        request: &'a crate::CreateVolumeRequest,
+    ) -> RepoFuture<'a, Result<crate::VolumeRecord, ControlError>> {
+        Box::pin(self.create_volume_async(request))
+    }
+
+    fn get_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::VolumeRecord>, ControlError>> {
+        Box::pin(self.get_volume_async(tenant, volume_id))
+    }
+
+    fn list_volumes<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<crate::VolumeRecord>, ControlError>> {
+        Box::pin(self.list_volumes_async(tenant))
+    }
+
+    fn delete_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::VolumeRecord>, ControlError>> {
+        Box::pin(self.delete_volume_async(tenant, volume_id))
+    }
+
+    fn attach_volume<'a>(
+        &'a self,
+        request: &'a crate::AttachVolumeRequest,
+    ) -> RepoFuture<'a, Result<crate::VolumeRecord, ControlError>> {
+        Box::pin(self.attach_volume_async(request))
+    }
+
+    fn detach_volume<'a>(
+        &'a self,
+        request: &'a crate::DetachVolumeRequest,
+    ) -> RepoFuture<'a, Result<crate::VolumeRecord, ControlError>> {
+        Box::pin(self.detach_volume_async(request))
+    }
+
+    fn detach_sandbox_volumes<'a>(
+        &'a self,
+        tenant: &'a str,
+        sandbox_id: &'a str,
+        node_id: Option<&'a str>,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<usize, ControlError>> {
+        Box::pin(self.detach_sandbox_volumes_async(tenant, sandbox_id, node_id, now_unix_ms))
     }
 
     fn list_healthy_cache_nodes<'a>(
@@ -2887,6 +2988,83 @@ impl ControlRepository for LsmStore {
         )))
     }
 
+    fn create_volume<'a>(
+        &'a self,
+        request: &'a crate::CreateVolumeRequest,
+    ) -> RepoFuture<'a, Result<crate::VolumeRecord, ControlError>> {
+        let store = self.clone();
+        let request = request.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.create_volume(&request)
+        }))
+    }
+
+    fn get_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::VolumeRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.get_volume(tenant, volume_id))))
+    }
+
+    fn list_volumes<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<crate::VolumeRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.list_volumes(tenant))))
+    }
+
+    fn delete_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::VolumeRecord>, ControlError>> {
+        let store = self.clone();
+        let tenant = tenant.to_owned();
+        let volume_id = volume_id.to_owned();
+        Box::pin(run_embedded_write(false, move || {
+            store.delete_volume(&tenant, &volume_id)
+        }))
+    }
+
+    fn attach_volume<'a>(
+        &'a self,
+        request: &'a crate::AttachVolumeRequest,
+    ) -> RepoFuture<'a, Result<crate::VolumeRecord, ControlError>> {
+        let store = self.clone();
+        let request = request.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.attach_volume(&request)
+        }))
+    }
+
+    fn detach_volume<'a>(
+        &'a self,
+        request: &'a crate::DetachVolumeRequest,
+    ) -> RepoFuture<'a, Result<crate::VolumeRecord, ControlError>> {
+        let store = self.clone();
+        let request = request.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.detach_volume(&request)
+        }))
+    }
+
+    fn detach_sandbox_volumes<'a>(
+        &'a self,
+        tenant: &'a str,
+        sandbox_id: &'a str,
+        node_id: Option<&'a str>,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<usize, ControlError>> {
+        let store = self.clone();
+        let tenant = tenant.to_owned();
+        let sandbox_id = sandbox_id.to_owned();
+        let node_id = node_id.map(ToOwned::to_owned);
+        Box::pin(run_embedded_write(false, move || {
+            store.detach_sandbox_volumes(&tenant, &sandbox_id, node_id.as_deref(), now_unix_ms)
+        }))
+    }
+
     fn list_healthy_cache_nodes<'a>(
         &'a self,
         pool: &'a str,
@@ -3939,6 +4117,83 @@ impl ControlRepository for SqliteStore {
         )))
     }
 
+    fn create_volume<'a>(
+        &'a self,
+        request: &'a crate::CreateVolumeRequest,
+    ) -> RepoFuture<'a, Result<crate::VolumeRecord, ControlError>> {
+        let store = self.clone();
+        let request = request.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.create_volume(&request)
+        }))
+    }
+
+    fn get_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::VolumeRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.get_volume(tenant, volume_id))))
+    }
+
+    fn list_volumes<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<crate::VolumeRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.list_volumes(tenant))))
+    }
+
+    fn delete_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::VolumeRecord>, ControlError>> {
+        let store = self.clone();
+        let tenant = tenant.to_owned();
+        let volume_id = volume_id.to_owned();
+        Box::pin(run_embedded_write(false, move || {
+            store.delete_volume(&tenant, &volume_id)
+        }))
+    }
+
+    fn attach_volume<'a>(
+        &'a self,
+        request: &'a crate::AttachVolumeRequest,
+    ) -> RepoFuture<'a, Result<crate::VolumeRecord, ControlError>> {
+        let store = self.clone();
+        let request = request.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.attach_volume(&request)
+        }))
+    }
+
+    fn detach_volume<'a>(
+        &'a self,
+        request: &'a crate::DetachVolumeRequest,
+    ) -> RepoFuture<'a, Result<crate::VolumeRecord, ControlError>> {
+        let store = self.clone();
+        let request = request.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.detach_volume(&request)
+        }))
+    }
+
+    fn detach_sandbox_volumes<'a>(
+        &'a self,
+        tenant: &'a str,
+        sandbox_id: &'a str,
+        node_id: Option<&'a str>,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<usize, ControlError>> {
+        let store = self.clone();
+        let tenant = tenant.to_owned();
+        let sandbox_id = sandbox_id.to_owned();
+        let node_id = node_id.map(ToOwned::to_owned);
+        Box::pin(run_embedded_write(false, move || {
+            store.detach_sandbox_volumes(&tenant, &sandbox_id, node_id.as_deref(), now_unix_ms)
+        }))
+    }
+
     fn list_healthy_cache_nodes<'a>(
         &'a self,
         pool: &'a str,
@@ -4351,6 +4606,39 @@ enum ActorRequest {
         String,
         oneshot::Sender<Result<Vec<crate::NodePrivateNetworkSync>, ControlError>>,
     ),
+    CreateVolume(
+        Box<crate::CreateVolumeRequest>,
+        oneshot::Sender<Result<crate::VolumeRecord, ControlError>>,
+    ),
+    GetVolume(
+        String,
+        String,
+        oneshot::Sender<Result<Option<crate::VolumeRecord>, ControlError>>,
+    ),
+    ListVolumes(
+        Option<String>,
+        oneshot::Sender<Result<Vec<crate::VolumeRecord>, ControlError>>,
+    ),
+    DeleteVolume(
+        String,
+        String,
+        oneshot::Sender<Result<Option<crate::VolumeRecord>, ControlError>>,
+    ),
+    AttachVolume(
+        Box<crate::AttachVolumeRequest>,
+        oneshot::Sender<Result<crate::VolumeRecord, ControlError>>,
+    ),
+    DetachVolume(
+        Box<crate::DetachVolumeRequest>,
+        oneshot::Sender<Result<crate::VolumeRecord, ControlError>>,
+    ),
+    DetachSandboxVolumes {
+        tenant: String,
+        sandbox_id: String,
+        node_id: Option<String>,
+        now_unix_ms: u64,
+        reply: oneshot::Sender<Result<usize, ControlError>>,
+    },
     ListHealthyCacheNodes {
         pool: String,
         requester_az: Option<String>,
@@ -4836,6 +5124,38 @@ fn dispatch_actor_request<S: ControlStore>(plane: &mut ControlPlane<S>, req: Act
         }
         ActorRequest::NodePrivateNetworkSyncs(node_id, reply) => {
             let _ = reply.send(plane.node_private_network_syncs(&node_id));
+        }
+        ActorRequest::CreateVolume(request, reply) => {
+            let _ = reply.send(plane.create_volume(&request));
+        }
+        ActorRequest::GetVolume(tenant, volume_id, reply) => {
+            let _ = reply.send(plane.get_volume(&tenant, &volume_id));
+        }
+        ActorRequest::ListVolumes(tenant, reply) => {
+            let _ = reply.send(plane.list_volumes(tenant.as_deref()));
+        }
+        ActorRequest::DeleteVolume(tenant, volume_id, reply) => {
+            let _ = reply.send(plane.delete_volume(&tenant, &volume_id));
+        }
+        ActorRequest::AttachVolume(request, reply) => {
+            let _ = reply.send(plane.attach_volume(&request));
+        }
+        ActorRequest::DetachVolume(request, reply) => {
+            let _ = reply.send(plane.detach_volume(&request));
+        }
+        ActorRequest::DetachSandboxVolumes {
+            tenant,
+            sandbox_id,
+            node_id,
+            now_unix_ms,
+            reply,
+        } => {
+            let _ = reply.send(plane.detach_sandbox_volumes(
+                &tenant,
+                &sandbox_id,
+                node_id.as_deref(),
+                now_unix_ms,
+            ));
         }
         ActorRequest::ListHealthyCacheNodes {
             pool,
@@ -5814,6 +6134,79 @@ impl ControlRepository for ControlStoreRepository {
     ) -> RepoFuture<'a, Result<Vec<crate::NodePrivateNetworkSync>, ControlError>> {
         let node_id = node_id.to_owned();
         Box::pin(self.call_ctrl(move |reply| ActorRequest::NodePrivateNetworkSyncs(node_id, reply)))
+    }
+
+    fn create_volume<'a>(
+        &'a self,
+        request: &'a crate::CreateVolumeRequest,
+    ) -> RepoFuture<'a, Result<crate::VolumeRecord, ControlError>> {
+        let request = Box::new(request.clone());
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::CreateVolume(request, reply)))
+    }
+
+    fn get_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::VolumeRecord>, ControlError>> {
+        let tenant = tenant.to_owned();
+        let volume_id = volume_id.to_owned();
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::GetVolume(tenant, volume_id, reply)))
+    }
+
+    fn list_volumes<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<crate::VolumeRecord>, ControlError>> {
+        let tenant = tenant.map(ToOwned::to_owned);
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::ListVolumes(tenant, reply)))
+    }
+
+    fn delete_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::VolumeRecord>, ControlError>> {
+        let tenant = tenant.to_owned();
+        let volume_id = volume_id.to_owned();
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::DeleteVolume(tenant, volume_id, reply)))
+    }
+
+    fn attach_volume<'a>(
+        &'a self,
+        request: &'a crate::AttachVolumeRequest,
+    ) -> RepoFuture<'a, Result<crate::VolumeRecord, ControlError>> {
+        let request = Box::new(request.clone());
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::AttachVolume(request, reply)))
+    }
+
+    fn detach_volume<'a>(
+        &'a self,
+        request: &'a crate::DetachVolumeRequest,
+    ) -> RepoFuture<'a, Result<crate::VolumeRecord, ControlError>> {
+        let request = Box::new(request.clone());
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::DetachVolume(request, reply)))
+    }
+
+    fn detach_sandbox_volumes<'a>(
+        &'a self,
+        tenant: &'a str,
+        sandbox_id: &'a str,
+        node_id: Option<&'a str>,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<usize, ControlError>> {
+        let tenant = tenant.to_owned();
+        let sandbox_id = sandbox_id.to_owned();
+        let node_id = node_id.map(ToOwned::to_owned);
+        Box::pin(
+            self.call_ctrl(move |reply| ActorRequest::DetachSandboxVolumes {
+                tenant,
+                sandbox_id,
+                node_id,
+                now_unix_ms,
+                reply,
+            }),
+        )
     }
 
     fn list_healthy_cache_nodes<'a>(

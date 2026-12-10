@@ -30,6 +30,7 @@ pub mod tunnel;
 pub mod ublk_gen_roll;
 pub mod ublk_uffd;
 pub mod vfs;
+pub mod volume;
 pub mod workspace;
 
 use std::collections::{BTreeSet, VecDeque};

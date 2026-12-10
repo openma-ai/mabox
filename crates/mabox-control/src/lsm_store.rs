@@ -302,6 +302,7 @@ struct FjallDriver {
     ks_rollouts: Keyspace,
     ks_exchanges: Keyspace,
     ks_private_networks: Keyspace,
+    ks_volumes: Keyspace,
     sync_tx: Option<UnboundedSender<Arc<SyncWaiter>>>,
     sync_thread: Option<JoinHandle<()>>,
 }
@@ -879,6 +880,55 @@ impl PersistenceBatchInner<'_> {
             }
         }
     }
+
+    fn put_volume(&mut self, record: &crate::VolumeRecord) -> Result<(), StoreError> {
+        match self {
+            Self::Fjall { driver, batch } => {
+                let key = exchange_storage_key(&record.tenant, &record.volume_id);
+                batch.insert(&driver.ks_volumes, key, encode_lsm_record(record)?);
+                Ok(())
+            }
+            Self::Sqlite { ops } => {
+                let payload_json =
+                    serde_json::to_string(record).map_err(StoreError::Serialization)?;
+                let driver = match record.driver {
+                    crate::VolumeDriverKind::BlockUblk => "block_ublk",
+                    crate::VolumeDriverKind::SharedPosix => "shared_posix",
+                }
+                .to_owned();
+                let status = match record.status {
+                    crate::VolumePhase::Available => "available",
+                    crate::VolumePhase::Attached => "attached",
+                    crate::VolumePhase::Deleted => "deleted",
+                }
+                .to_owned();
+                ops.push(SqliteOp::PutVolume {
+                    tenant: record.tenant.clone(),
+                    volume_id: record.volume_id.clone(),
+                    driver,
+                    status,
+                    epoch: record.epoch,
+                    updated_unix_ms: record.updated_unix_ms,
+                    payload_json,
+                });
+                Ok(())
+            }
+        }
+    }
+
+    fn remove_volume(&mut self, tenant: &str, volume_id: &str) {
+        match self {
+            Self::Fjall { driver, batch } => {
+                batch.remove(&driver.ks_volumes, exchange_storage_key(tenant, volume_id));
+            }
+            Self::Sqlite { ops } => {
+                ops.push(SqliteOp::DeleteVolume {
+                    tenant: tenant.to_owned(),
+                    volume_id: volume_id.to_owned(),
+                });
+            }
+        }
+    }
 }
 
 fn exchange_storage_key(tenant: &str, exchange_id: &str) -> Vec<u8> {
@@ -916,6 +966,8 @@ struct LsmBackend {
     active_pool_rollouts: LockFreeMap<String, String>,
     exchanges: LockFreeMap<(String, String), Arc<crate::ExchangeRecord>>,
     private_networks: LockFreeMap<(String, String), Arc<crate::PrivateNetworkRecord>>,
+    volumes: LockFreeMap<(String, String), Arc<crate::VolumeRecord>>,
+    volume_write_lock: std::sync::Mutex<()>,
     external_audit_sink: LockFreeMap<u8, Arc<dyn crate::AuditStore>>,
     #[cfg(test)]
     load_state_calls: AtomicU64,
@@ -1215,6 +1267,9 @@ impl LsmStore {
         let ks_private_networks = db
             .keyspace("private_networks", KeyspaceCreateOptions::default)
             .map_err(lsm_err)?;
+        let ks_volumes = db
+            .keyspace("volumes", KeyspaceCreateOptions::default)
+            .map_err(lsm_err)?;
 
         let meta: LsmMeta = match ks_meta.get(META_KEY).map_err(lsm_err)? {
             Some(bytes) => decode_lsm_record(&bytes)?,
@@ -1472,6 +1527,18 @@ impl LsmStore {
                 );
             }
         }
+        let volumes: LockFreeMap<(String, String), Arc<crate::VolumeRecord>> = LockFreeMap::new();
+        {
+            let vol_g = volumes.pin();
+            for entry in ks_volumes.iter() {
+                let (_key, val) = entry.into_inner().map_err(lsm_err)?;
+                let record: crate::VolumeRecord = decode_lsm_record(&val)?;
+                vol_g.insert(
+                    (record.tenant.clone(), record.volume_id.clone()),
+                    Arc::new(record),
+                );
+            }
+        }
 
         Ok(Self {
             inner: Arc::new(LsmBackend {
@@ -1494,6 +1561,7 @@ impl LsmStore {
                     ks_rollouts,
                     ks_exchanges,
                     ks_private_networks,
+                    ks_volumes,
                     sync_tx,
                     sync_thread,
                 })),
@@ -1520,6 +1588,8 @@ impl LsmStore {
                 active_pool_rollouts,
                 exchanges,
                 private_networks,
+                volumes,
+                volume_write_lock: std::sync::Mutex::new(()),
                 external_audit_sink: LockFreeMap::new(),
                 #[cfg(test)]
                 load_state_calls: AtomicU64::new(0),
@@ -1621,6 +1691,16 @@ impl LsmStore {
             for record in loaded.private_networks {
                 net_g.insert(
                     (record.tenant.clone(), record.network_id.clone()),
+                    Arc::new(record),
+                );
+            }
+        }
+        let volumes: LockFreeMap<(String, String), Arc<crate::VolumeRecord>> = LockFreeMap::new();
+        {
+            let vol_g = volumes.pin();
+            for record in loaded.volumes {
+                vol_g.insert(
+                    (record.tenant.clone(), record.volume_id.clone()),
                     Arc::new(record),
                 );
             }
@@ -1736,6 +1816,8 @@ impl LsmStore {
                 active_pool_rollouts,
                 exchanges,
                 private_networks,
+                volumes,
+                volume_write_lock: std::sync::Mutex::new(()),
                 external_audit_sink: LockFreeMap::new(),
                 #[cfg(test)]
                 load_state_calls: AtomicU64::new(0),
@@ -2090,6 +2172,19 @@ impl LsmStore {
                 .then_with(|| a.network_id.cmp(&b.network_id))
         });
 
+        let mut volumes: Vec<crate::VolumeRecord> = self
+            .inner
+            .volumes
+            .pin()
+            .values()
+            .map(|entry| entry.as_ref().clone())
+            .collect();
+        volumes.sort_by(|a, b| {
+            b.updated_unix_ms
+                .cmp(&a.updated_unix_ms)
+                .then_with(|| a.volume_id.cmp(&b.volume_id))
+        });
+
         let mut attestation_keys = Vec::new();
         for (_, node) in &nodes {
             if let Some(pk) = &node.attestation_public_key {
@@ -2118,6 +2213,7 @@ impl LsmStore {
             service_replicas: Vec::new(),
             exchanges,
             private_networks,
+            volumes,
             attestation_keys,
             next_sequence: self.inner.next_sequence.load(Ordering::Acquire),
         })
@@ -7036,6 +7132,22 @@ impl LsmStore {
             }
         }
 
+        let vol_g = self.inner.volumes.pin();
+        let existing_vols: Vec<(String, String)> = vol_g.keys().cloned().collect();
+        let mut next_vols = HashSet::with_capacity(state.volumes.len());
+        for vol in &state.volumes {
+            let key = (vol.tenant.clone(), vol.volume_id.clone());
+            next_vols.insert(key.clone());
+            batch.put_volume(vol)?;
+            vol_g.insert(key, Arc::new(vol.clone()));
+        }
+        for stale in existing_vols {
+            if !next_vols.contains(&stale) {
+                batch.remove_volume(&stale.0, &stale.1);
+                vol_g.remove(&stale);
+            }
+        }
+
         let max_len = [
             state.sandboxes.len(),
             state.operations.len(),
@@ -8613,6 +8725,220 @@ impl LsmStore {
             net_g.insert(key, Arc::new(record.clone()));
         }
         Ok(record)
+    }
+
+    /// Creates (or idempotently returns) a tenant-scoped persistent volume.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on invalid spec, conflict, or storage error.
+    pub fn create_volume(
+        &self,
+        request: &crate::CreateVolumeRequest,
+    ) -> Result<crate::VolumeRecord, ControlError> {
+        let _guard = self
+            .inner
+            .volume_write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let vol_g = self.inner.volumes.pin();
+        let key = (request.tenant.clone(), request.volume_id.clone());
+        let existing = vol_g.get(&key).map(AsRef::as_ref);
+        let (record, created_new) = crate::apply_create_volume(existing, request)?;
+        if created_new {
+            let mut batch = self.inner.new_batch();
+            batch.put_volume(&record)?;
+            self.inner
+                .commit_batch_with_meta(batch)
+                .map_err(ControlError::Store)?;
+            vol_g.insert(key, Arc::new(record.clone()));
+        }
+        Ok(record)
+    }
+
+    /// Fetches one persistent volume by `(tenant, volume_id)`.
+    #[must_use]
+    pub fn get_volume(&self, tenant: &str, volume_id: &str) -> Option<crate::VolumeRecord> {
+        self.inner
+            .volumes
+            .pin()
+            .get(&(tenant.to_owned(), volume_id.to_owned()))
+            .map(|entry| entry.as_ref().clone())
+    }
+
+    /// Lists persistent volumes, optionally filtered by `tenant`, newest updated first.
+    #[must_use]
+    pub fn list_volumes(&self, tenant: Option<&str>) -> Vec<crate::VolumeRecord> {
+        let mut out: Vec<crate::VolumeRecord> = self
+            .inner
+            .volumes
+            .pin()
+            .values()
+            .filter(|entry| tenant.is_none_or(|t| entry.tenant == t))
+            .map(|entry| entry.as_ref().clone())
+            .collect();
+        out.sort_by(|a, b| {
+            b.updated_unix_ms
+                .cmp(&a.updated_unix_ms)
+                .then_with(|| a.volume_id.cmp(&b.volume_id))
+        });
+        out
+    }
+
+    /// Deletes a tenant-scoped persistent volume when unattached.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::VolumeConflict`] when attached, or store error.
+    pub fn delete_volume(
+        &self,
+        tenant: &str,
+        volume_id: &str,
+    ) -> Result<Option<crate::VolumeRecord>, ControlError> {
+        let _guard = self
+            .inner
+            .volume_write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (tenant.to_owned(), volume_id.to_owned());
+        let vol_g = self.inner.volumes.pin();
+        let Some(existing) = vol_g.get(&key).cloned() else {
+            return Ok(None);
+        };
+        crate::ensure_volume_deletable(&existing, tenant)?;
+        let Some(removed) = vol_g.remove(&key).cloned() else {
+            return Ok(None);
+        };
+        let mut batch = self.inner.new_batch();
+        batch.remove_volume(tenant, volume_id);
+        if let Err(err) = self.inner.commit_batch_with_meta(batch) {
+            vol_g.insert(key, removed);
+            return Err(ControlError::Store(err));
+        }
+        Ok(Some(removed.as_ref().clone()))
+    }
+
+    /// Attaches a sandbox to a persistent volume, advancing `epoch` atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::VolumeNotFound`], [`ControlError::VolumeConflict`], or store error.
+    pub fn attach_volume(
+        &self,
+        request: &crate::AttachVolumeRequest,
+    ) -> Result<crate::VolumeRecord, ControlError> {
+        let _guard = self
+            .inner
+            .volume_write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (request.tenant.clone(), request.volume_id.clone());
+        let vol_g = self.inner.volumes.pin();
+        let Some(existing) = vol_g.get(&key) else {
+            return Err(ControlError::VolumeNotFound {
+                tenant: request.tenant.clone(),
+                volume_id: request.volume_id.clone(),
+            });
+        };
+        let mut updated = existing.as_ref().clone();
+        let _ = crate::apply_attach_volume(&mut updated, request)?;
+        let mut batch = self.inner.new_batch();
+        batch.put_volume(&updated)?;
+        self.inner
+            .commit_batch_with_meta(batch)
+            .map_err(ControlError::Store)?;
+        vol_g.insert(key, Arc::new(updated.clone()));
+        Ok(updated)
+    }
+
+    /// Detaches a sandbox from a persistent volume, advancing `epoch` atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::VolumeNotFound`], [`ControlError::VolumeConflict`], or store error.
+    pub fn detach_volume(
+        &self,
+        request: &crate::DetachVolumeRequest,
+    ) -> Result<crate::VolumeRecord, ControlError> {
+        let _guard = self
+            .inner
+            .volume_write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (request.tenant.clone(), request.volume_id.clone());
+        let vol_g = self.inner.volumes.pin();
+        let Some(existing) = vol_g.get(&key) else {
+            return Err(ControlError::VolumeNotFound {
+                tenant: request.tenant.clone(),
+                volume_id: request.volume_id.clone(),
+            });
+        };
+        let mut updated = existing.as_ref().clone();
+        crate::apply_detach_volume(&mut updated, request)?;
+        let mut batch = self.inner.new_batch();
+        batch.put_volume(&updated)?;
+        self.inner
+            .commit_batch_with_meta(batch)
+            .map_err(ControlError::Store)?;
+        vol_g.insert(key, Arc::new(updated.clone()));
+        Ok(updated)
+    }
+
+    /// Detaches all volumes attached to `sandbox_id` upon terminal transition.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on storage error.
+    pub fn detach_sandbox_volumes(
+        &self,
+        tenant: &str,
+        sandbox_id: &str,
+        node_id: Option<&str>,
+        now_unix_ms: u64,
+    ) -> Result<usize, ControlError> {
+        let _guard = self
+            .inner
+            .volume_write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let vol_g = self.inner.volumes.pin();
+        let mut mutated = Vec::new();
+        for (key, entry) in &vol_g {
+            if key.0 != tenant {
+                continue;
+            }
+            if !entry
+                .attachments
+                .iter()
+                .any(|att| att.sandbox_id == sandbox_id)
+            {
+                continue;
+            }
+            let mut updated = entry.as_ref().clone();
+            if crate::apply_detach_sandbox_from_volume(
+                &mut updated,
+                sandbox_id,
+                node_id,
+                now_unix_ms,
+            ) {
+                mutated.push((key.clone(), updated));
+            }
+        }
+        if mutated.is_empty() {
+            return Ok(0);
+        }
+        let mut batch = self.inner.new_batch();
+        for (_, rec) in &mutated {
+            batch.put_volume(rec)?;
+        }
+        self.inner
+            .commit_batch_with_meta(batch)
+            .map_err(ControlError::Store)?;
+        let count = mutated.len();
+        for (key, rec) in mutated {
+            vol_g.insert(key, Arc::new(rec));
+        }
+        Ok(count)
     }
 
     /// Projects live internal DNS and private IP endpoint bindings for `(tenant, network_id)`.

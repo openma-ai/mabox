@@ -2490,6 +2490,12 @@ impl AppleVzRuntime {
                     }
                     block_mounts.push((block_idx, mount.mount_path.clone(), read_only));
                 }
+                MountKind::Volume => {
+                    return Err(AppleVzRuntimeError::Policy(format!(
+                        "persistent volume mount {} is currently supported on Linux Firecracker microVMs",
+                        mount.name
+                    )));
+                }
                 // Memory mounts are guest tmpfs; host-managed VFS mounts attach inside
                 // the Linux microVM over `GUEST_VFS_VSOCK_PORT` (`1028`, FUSE-over-vsock)
                 // — zero macFUSE required.
@@ -3994,6 +4000,7 @@ fn build_guest_mount_script(
             }
             MountKind::Shadow
             | MountKind::Block
+            | MountKind::Volume
             | MountKind::ObjectStore
             | MountKind::OciImage
             | MountKind::VirtualFs => {}

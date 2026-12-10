@@ -10,6 +10,7 @@ This directory holds reproducible benchmark harnesses, dated upstream baselines,
 - **Raw archived JSONs**:
   - [2026-12-10_vultr_vbm-4c-32gb_4tier_kernel_showdown.json](results/2026-12-10_vultr_vbm-4c-32gb_4tier_kernel_showdown.json)
   - [2026-12-10_vultr_vbm-4c-32gb_olap_public.json](results/2026-12-10_vultr_vbm-4c-32gb_olap_public.json)
+  - [2026-12-10_gcp_c4-standard-16-lssd_pmem_dax_16core.json](results/2026-12-10_gcp_c4-standard-16-lssd_pmem_dax_16core.json)
   - Upstream reference snapshots: [clickbench_official_refs.json](baselines/clickbench_official_refs.json)
 
 ---
@@ -74,7 +75,33 @@ Measured on the same L0 bare-metal host with 4 guest vCPUs / 8 GiB guest RAM (`m
 
 ---
 
-## 3. Reproducing Locally or on Linux Bare Metal
+## 3. 16-vCPU Modern Xeon (`c4-standard-16-lssd`) & Firecracker v1.18 `virtio-pmem DAX` Ablation
+
+Measured on **GCP `c4-standard-16-lssd`** (`us-central1-a`, **16 vCPU Intel Xeon 6985P-C Granite Rapids**, 58.85 GiB DDR5, 375 GB local NVMe LSSD, `l1_nested_kvm`, Firecracker `v1.18.0`, DuckDB `v2.0.1`, trimmed `vmlinux-olap-6.12` `18.81 MiB` / 622 symbols `=y` with `CONFIG_VIRTIO_PMEM=y` + `CONFIG_FS_DAX_PMD=y` and all security strips verified live):
+
+### 3.1 16-vCPU ClickBench 100M (43 Unmodified Queries) & TPC-H SF=10
+
+| Configuration | Environment | TPC-H SF=10 (Cold / Hot) | ClickBench 100M Cold (43Q) | ClickBench 100M Hot Best (43Q) | Guest `Cached` RAM |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| **`mabox-ducklake` (PG16 + 26 WORM Parquet)** | 16 vCPU Granite Rapids Host (`drop_caches=3`) | — | **`27.67 s`** (`geomean 0.184 s`) | **`19.45 s`** (`geomean 0.138 s`) | Host native |
+| **`duckdb-parquet` (single 13.76 GiB file)** | 16 vCPU Granite Rapids Host (`drop_caches=3`) | `6.15 s / 4.72 s` | `29.75 s` (`geomean 0.235 s`) | `20.36 s` (`geomean 0.183 s`) | Host native |
+| **L3 Firecracker `vmlinux-olap-6.12` + `virtio-pmem DAX`** | 16 vCPU MicroVM (`l1_nested_kvm`, `dax=always`) | `8.34 s / 5.47 s` | **`38.00 s`** (`geomean 0.305 s`) | **`23.92 s`** (`geomean 0.198 s`) | **`48.1 MiB`** (on 14.8 GB dataset!) |
+| *Upstream Ref: MotherDuck (DuckLake) `standard`* | Hosted Serverless (`no-cold`, `startup_time=657ms`) | — | `88.97 s` | `22.73 s` | Managed |
+| *Upstream Ref: DuckDB (Parquet, single)* | AWS `c6a.2xlarge` (8 vCPU EPYC Milan) | — | `132.00 s` | `53.61 s` | Host native |
+
+### 3.2 Controlled Storage-Path Ablation Inside 16-vCPU Firecracker `vmlinux-olap-6.12` (TPC-H SF=10, 22Q)
+
+| Firecracker Storage Path | Host-Cold + Guest-Cold (`drop_caches=3`) | Host-Warm + Guest-Cold (Serverless Wake) | Guest-Hot | Guest `Cached` RAM After Scan | Guest `Used` RAM After Cold |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **`virtio-pmem DAX` (`ro,dax=always`)** | **`8.344 s`** | **`7.481 s`** | **`5.467 s`** | **`46.64 MiB`** (**34–42× less!**) | **`680.36 MiB`** (**2.0× less!**) |
+| `virtio-blk` (`io_engine=Sync`) | `8.676 s` | `7.644 s` | `5.591 s` | `1,588.01 MiB` | `1,355.77 MiB` |
+| `virtio-blk` (`io_engine=Async` + `ra=4M`) | `9.145 s` | `7.635 s` | `5.474 s` | `1,945.60 MiB` | `1,355.73 MiB` |
+
+> **Key Proof**: For immutable read-only WORM Parquet volumes, **`virtio-pmem` (`read_only: true`) + `ext4 -o ro,dax=always`** strictly Pareto-dominates `virtio-blk` across **all 4 measured dimensions** (Cold, Warm Wake, Hot, and a **34×–42× reduction in guest page-cache RAM** — scanning the entire 14.78 GB ClickBench dataset inside a MicroVM using only **`48.1 MiB`** of guest page cache).
+
+---
+
+## 4. Reproducing Locally or on Linux Bare Metal
 
 ```bash
 # 1. Build the fail-closed whitelist Linux 6.12 OLAP kernel (~100s on 8 vCPU Linux x86_64):

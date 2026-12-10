@@ -1190,11 +1190,16 @@ def main() -> int:
         "tiers": {},
     }
 
-    report["tiers"]["l1_native"] = bench_native_l1(
-        args.duckdb_bin, no_agent, sf1_dir, sf10_dir, queries, args.vcpu, mem_gb, work_dir
-    )
-    report["tiers"]["l2_gvisor_systrap"] = bench_gvisor_oci(
-        args.runsc_bin, work_dir, args.duckdb_bin, no_agent, sf1_dir, sf10_dir, guest_sql_sf1, guest_sql_sf10
+    report["tiers"]["l3_firecracker_trimmed_olap"] = bench_firecracker_kernel_profile(
+        args.firecracker_bin,
+        Path(args.trimmed_kernel),
+        "trimmed_olap",
+        rootfs_img,
+        sf1_img,
+        sf10_img,
+        work_dir,
+        args.vcpu,
+        args.mem_mib,
     )
     report["tiers"]["l3_firecracker_stock"] = bench_firecracker_kernel_profile(
         args.firecracker_bin,
@@ -1207,16 +1212,11 @@ def main() -> int:
         args.vcpu,
         args.mem_mib,
     )
-    report["tiers"]["l3_firecracker_trimmed_olap"] = bench_firecracker_kernel_profile(
-        args.firecracker_bin,
-        Path(args.trimmed_kernel),
-        "trimmed_olap",
-        rootfs_img,
-        sf1_img,
-        sf10_img,
-        work_dir,
-        args.vcpu,
-        args.mem_mib,
+    report["tiers"]["l2_gvisor_systrap"] = bench_gvisor_oci(
+        args.runsc_bin, work_dir, args.duckdb_bin, no_agent, sf1_dir, sf10_dir, guest_sql_sf1, guest_sql_sf10
+    )
+    report["tiers"]["l1_native"] = bench_native_l1(
+        args.duckdb_bin, no_agent, sf1_dir, sf10_dir, queries, args.vcpu, mem_gb, work_dir
     )
 
     out_path = Path(args.output)

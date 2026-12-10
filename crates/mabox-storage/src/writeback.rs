@@ -37,8 +37,11 @@ use crate::{ArtifactBackend, Digest, LayerStore, Sha256, StorageError, hex_encod
 pub const DEFAULT_TIER2_WRITEBACK_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 /// Minimum allowed stripe chunk size (64 KiB).
 pub const MIN_TIER2_WRITEBACK_CHUNK_BYTES: usize = 64 * 1024;
-/// Maximum allowed stripe chunk size (16 MiB).
+/// Maximum allowed stripe chunk size (16 MiB) for [`Tier2WriteBackClient`] striping.
 pub const MAX_TIER2_WRITEBACK_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum allowed single streamed CAS blob size (16 GiB) accepted by [`Tier2WriteBackStore`]
+/// (streamed in constant `64 KiB` RAM chunks directly to `.tmp.<nonce>` on `NVMe`).
+pub const MAX_TIER2_WRITEBACK_BLOB_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 /// Default parallel OSS/R2 archiver workers per Tier-2 `CacheOnly` node.
 pub const DEFAULT_TIER2_ARCHIVER_CONCURRENCY: usize = 4;
 /// Default orphan `.tmp.<nonce>` TTL before background cleanup.
@@ -685,9 +688,9 @@ impl Tier2WriteBackStore {
                 "tier2 write-back chunk must be non-empty".to_owned(),
             ));
         }
-        if content_length > MAX_TIER2_WRITEBACK_CHUNK_BYTES as u64 {
+        if content_length > MAX_TIER2_WRITEBACK_BLOB_BYTES {
             return Err(WriteBackError::BadRequest(format!(
-                "tier2 write-back chunk size {content_length} exceeds max {MAX_TIER2_WRITEBACK_CHUNK_BYTES}"
+                "tier2 write-back blob size {content_length} exceeds max {MAX_TIER2_WRITEBACK_BLOB_BYTES}"
             )));
         }
 

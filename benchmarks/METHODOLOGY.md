@@ -36,6 +36,20 @@ A run **cannot** be labeled `"production"` unless **all 7** checks below are ver
 - **True First-Exec TTI (NEVER report `InstanceStart` / `observed == Running` as TTI)**: Because `mabox-node-agent` reports `observed == Running` as soon as Firecracker `InstanceStart` completes (before guest kernel boot / `mabox-init` readiness on cold boots or disk-only restores), every create, cold-boot, resume, restore, and fork latency metric MUST be timed end-to-end until the **first in-guest `exec` command returns `exit_code == 0`** (`node -v` / `echo ok`).
 - **Unmodified official harnesses only**: Competitor leaderboard comparisons MUST run unmodified upstream suites (`computesdk/benchmarks` via `harness/computesdk_mabox_provider.ts`, `starslingdev/hpc-sandbox-benchmarks`, and `harness/run_prod_suite.py`). Ad-hoc scripts may only be tagged `"profile": "exploratory"` and never archived as leaderboard parity.
 
+### 2.1 Product-Semantic Leaderboard Reporting Contract (Production Workloads Only)
+
+Every benchmark result placed on a leaderboard, comparison table, chart, or PR summary MUST obey two strict rules so readers never mistake an internal diagnostic ablation for a shippable product tier:
+
+1. **Primary leaderboards accept end-to-end production workloads only**:
+   - Every Mabox row compared against external products (e.g., ClickBench vs MotherDuck/Snowflake/BigQuery, ComputeSDK vs E2B/Modal/Blaxel) MUST run the **full end-to-end production data and control path** of a real customer-facing deployment mode (for example, `mabox-duck` multi-tenant Serverless MUST run inside an L3 Firecracker MicroVM connected to the real HA PostgreSQL DuckLake catalog and `mabox-vfs` — never a bare host process or an offline MicroVM reading a raw local file without the catalog/VFS stack).
+   - Single-variable engineering ablations (bare-host zero-virtualization ceilings, `virtio-blk` vs `virtio-pmem` isolated storage microbenchmarks, kernel-trimming deltas) MUST stay segregated in an explicit **"Engineering Ablation Appendix (Non-Leaderboard)"** and MUST NOT be mixed into product leaderboards.
+2. **Every row MUST declare explicit business/product semantics — never opaque internal labels**:
+   - Never label a row with ambiguous internal shorthand such as `16c Host` or `L3 DAX`.
+   - Always declare all three product dimensions explicitly on the row or subtitle:
+     1. **Tenancy & Deployment Tier (Business SKU)**: e.g., `Multi-Tenant Serverless (Shared Host · L3 Firecracker Hardware Isolation)` vs `Dedicated Enterprise Node (ADR-016 · Single-Tenant Exclusive Host)`. Even when an exclusive-host run is a legitimate production SKU, its single-tenant exclusive-host business semantic MUST be stated explicitly alongside any multi-tenant SKU.
+     2. **Storage & Cache Hit Layer**: explicitly distinguish `Cold Remote Object Store (OSS/R2/GCS)` vs `Warm Local NVMe / Tier-2 Peer CAS Hit` vs `Hot In-Memory`, and preserve upstream `Cold` vs `Hot` splits (noting upstream `[no-cold]` tags explicitly).
+     3. **Hardware & Virtualization Provenance**: exact SKU, vCPU/RAM, storage media (`Local NVMe` vs `EBS/PD`), and `l0_bare_metal` vs `l1_nested_kvm`.
+
 ## 3. Standardized Workload Suites
 
 Suites align with industry benchmarks (notably [ComputeSDK Benchmarks](https://github.com/computesdk/benchmarks): TTI Sequential/Staggered/Burst, DAX 7-step developer loop, and Snapshot/Restore) while adding Mabox's core cross-node UFFD lazy restore and RL fork fan-out workloads.

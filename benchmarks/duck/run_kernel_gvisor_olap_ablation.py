@@ -533,8 +533,8 @@ def run_firecracker_once(
     try:
         wait_unix_socket(sock_path)
         boot_args = (
-            "console=ttyS0 reboot=k panic=1 pci=off acpi=off "
-            f"root=/dev/vda rw init=/sbin/init quiet mabox_mode={mode}"
+            "console=ttyS0 reboot=k panic=1 pci=off "
+            f"init=/sbin/init quiet mabox_mode={mode}"
         )
         fc_api(
             sock_path,
@@ -663,7 +663,7 @@ def bench_firecracker_snapshot_cycle(
             "/boot-source",
             {
                 "kernel_image_path": str(kernel_path),
-                "boot_args": "console=ttyS0 reboot=k panic=1 pci=off acpi=off root=/dev/vda rw init=/sbin/init quiet mabox_mode=snapshot_wait",
+                "boot_args": "console=ttyS0 reboot=k panic=1 pci=off init=/sbin/init quiet mabox_mode=snapshot_wait",
             },
         )
         fc_api(

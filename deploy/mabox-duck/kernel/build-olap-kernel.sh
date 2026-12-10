@@ -77,6 +77,8 @@ verify_disabled CONFIG_DRM
 verify_disabled CONFIG_SOUND
 
 verify_enabled CONFIG_ACPI
+verify_enabled CONFIG_PCI
+verify_enabled CONFIG_BLK_MQ_VIRTIO
 verify_enabled CONFIG_TRANSPARENT_HUGEPAGE
 verify_enabled CONFIG_VIRTIO_BLK
 verify_enabled CONFIG_VIRTIO_MMIO

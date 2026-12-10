@@ -471,7 +471,7 @@ def bench_clickbench_100m(
         log(f"Downloading official ClickBench hits.parquet (~14.78 GB) from {CLICKBENCH_HITS_URL}...")
         t0 = time.perf_counter()
         run_cmd(
-            ["curl", "-fSL", "--retry", "3", "-o", str(hits_pq), CLICKBENCH_HITS_URL],
+            ["curl", "-fSL", "--http1.1", "--retry", "3", "-o", str(hits_pq), CLICKBENCH_HITS_URL],
             timeout=900,
         )
         dl_s = time.perf_counter() - t0

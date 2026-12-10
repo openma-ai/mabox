@@ -117,6 +117,18 @@ impl FirecrackerClient {
         self.put_json(&format!("/drives/{}", drive.drive_id), drive)
     }
 
+    /// Configures a `virtio-pmem` persistent-memory device (`PUT /pmem/{id}`,
+    /// Firecracker >= v1.12) backed by a 2 MiB-aligned host file for DAX zero-copy reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerError`] when the API socket cannot be reached, `id`
+    /// is invalid, or Firecracker rejects the `pmem` configuration.
+    pub fn put_pmem(&self, pmem: &PmemDevice) -> Result<(), FirecrackerError> {
+        validate_path_segment("pmem_id", &pmem.id)?;
+        self.put_json(&format!("/pmem/{}", pmem.id), pmem)
+    }
+
     /// Configures vCPUs and guest memory.
     ///
     /// # Errors
@@ -459,6 +471,18 @@ impl FirecrackerSession {
     pub fn put_drive(&mut self, drive: &Drive) -> Result<(), FirecrackerError> {
         validate_path_segment("drive_id", &drive.drive_id)?;
         self.put_json(&format!("/drives/{}", drive.drive_id), drive)
+    }
+
+    /// Configures a `virtio-pmem` persistent-memory device (`PUT /pmem/{id}`,
+    /// Firecracker >= v1.12) over this persistent keep-alive session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerError`] when the API socket cannot be reached, `id`
+    /// is invalid, or Firecracker rejects the `pmem` configuration.
+    pub fn put_pmem(&mut self, pmem: &PmemDevice) -> Result<(), FirecrackerError> {
+        validate_path_segment("pmem_id", &pmem.id)?;
+        self.put_json(&format!("/pmem/{}", pmem.id), pmem)
     }
 
     /// Configures vCPUs and guest memory.
@@ -820,6 +844,36 @@ pub struct FirecrackerVersionInfo {
     pub firecracker_version: String,
 }
 
+impl FirecrackerVersionInfo {
+    /// Returns `true` when the reported Firecracker VMM version supports
+    /// `PUT /pmem/{id}` (`virtio-pmem` + DAX, introduced in Firecracker v1.12).
+    #[must_use]
+    pub fn supports_virtio_pmem(&self) -> bool {
+        firecracker_version_supports_pmem(&self.firecracker_version)
+    }
+}
+
+/// Parses a Firecracker version string (e.g., `"1.18.0"`, `"v1.12.1"`, or
+/// `"Firecracker v1.18.0"`) and returns `true` iff `(major, minor) >= (1, 12)`.
+#[must_use]
+pub fn firecracker_version_supports_pmem(raw: &str) -> bool {
+    for token in raw.split_whitespace() {
+        let trimmed = token.trim_start_matches(['v', 'V']);
+        let mut parts = trimmed.split('.');
+        let Some(major_str) = parts.next() else {
+            continue;
+        };
+        let Some(minor_str) = parts.next() else {
+            continue;
+        };
+        let minor_digits: String = minor_str.chars().take_while(char::is_ascii_digit).collect();
+        if let (Ok(major), Ok(minor)) = (major_str.parse::<u32>(), minor_digits.parse::<u32>()) {
+            return (major, minor) >= (1, 12);
+        }
+    }
+    false
+}
+
 /// Portable Firecracker static CPU template used to pin CPUID/MSR features
 /// across heterogeneous worker generations (ADR-012).
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -914,6 +968,19 @@ pub enum HugePagesConfig {
     /// 2 MiB `hugetlbfs` pages (reduces EPT TLB misses for compiler/CI workloads).
     #[serde(rename = "2M")]
     Hugetlbfs2M,
+}
+
+/// Firecracker `virtio-pmem` device configuration (`PUT /pmem/{id}`, >= v1.12).
+///
+/// Maps a 2 MiB-aligned host file directly into the guest physical address space
+/// so read-only WORM volumes (`ext4 -o ro,dax=always`) or per-TrustDomain
+/// `mabox-vfs` read-only Chunk Slabs bypass guest page-cache duplication.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct PmemDevice {
+    pub id: String,
+    pub path_on_host: String,
+    pub root_device: bool,
+    pub read_only: bool,
 }
 
 /// Firecracker block drive configuration.
@@ -2716,5 +2783,71 @@ mod tests {
             .put_network_interface(&bad_iface)
             .expect_err("whitespace in iface_id must be rejected");
         assert!(matches!(err, FirecrackerError::Write(_)));
+
+        let bad_pmem = super::PmemDevice {
+            id: "pmem0/escape".to_owned(),
+            path_on_host: "mounts/data.ext4".to_owned(),
+            root_device: false,
+            read_only: true,
+        };
+        let err = client
+            .put_pmem(&bad_pmem)
+            .expect_err("slash in pmem id must be rejected");
+        assert!(matches!(err, FirecrackerError::Write(_)));
+    }
+
+    #[test]
+    fn firecracker_version_supports_pmem_detects_v1_12_and_above() {
+        assert!(!super::firecracker_version_supports_pmem("1.11.0"));
+        assert!(!super::firecracker_version_supports_pmem(
+            "Firecracker v1.11.4"
+        ));
+        assert!(super::firecracker_version_supports_pmem("1.12.0"));
+        assert!(super::firecracker_version_supports_pmem(
+            "Firecracker v1.18.0"
+        ));
+        assert!(super::firecracker_version_supports_pmem("2.0.0-alpha.1"));
+        assert!(!super::firecracker_version_supports_pmem("unknown"));
+        let info = super::FirecrackerVersionInfo {
+            firecracker_version: "1.18.0".to_owned(),
+        };
+        assert!(info.supports_virtio_pmem());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_put_pmem_sends_exact_rest_payload() {
+        let socket_path = unique_socket_path("put-pmem");
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = UnixListener::bind(&socket_path).expect("bind unix listener");
+
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let mut reader = BufReader::new(stream);
+            let (req_line, body) = read_test_http_request(&mut reader).expect("read request");
+            assert!(req_line.starts_with("PUT /pmem/vfs_slab "));
+            let json: serde_json::Value = serde_json::from_slice(&body).expect("json body");
+            assert_eq!(json["id"], "vfs_slab");
+            assert_eq!(json["path_on_host"], "mounts/vfs_slab.pmem");
+            assert_eq!(json["root_device"], false);
+            assert_eq!(json["read_only"], true);
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n")
+                .expect("write response");
+        });
+
+        let mut session = crate::FirecrackerSession::new(&socket_path);
+        session
+            .put_pmem(&super::PmemDevice {
+                id: "vfs_slab".to_owned(),
+                path_on_host: "mounts/vfs_slab.pmem".to_owned(),
+                root_device: false,
+                read_only: true,
+            })
+            .expect("put_pmem");
+
+        server.join().expect("server join");
+        let _ = std::fs::remove_file(&socket_path);
     }
 }

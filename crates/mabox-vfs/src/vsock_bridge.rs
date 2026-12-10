@@ -15,7 +15,8 @@ use crate::VfsError;
 use crate::backend::VfsObjectStore;
 use crate::cache::TenantReadCache;
 use crate::engine::{MaboxVfsEngine, VfsEngineSnapshot};
-use crate::fuse_abi::FuseSession;
+use crate::fuse_abi::{FUSE_OUT_HEADER_LEN, FuseInHeader, FuseSession, opcode};
+use crate::pmem_slab::HostPmemChunkSlab;
 
 /// Persisted `vfs_state.json` sidecar written alongside Firecracker snapshots
 /// so cross-node restores reconstruct identical virtual inode tables.
@@ -82,6 +83,7 @@ struct RegisteredVsockMount {
 pub struct HostVsockVfsBridge {
     sandbox_id: String,
     mounts: Mutex<HashMap<u32, RegisteredVsockMount>>,
+    pmem_slab: Mutex<Option<Arc<HostPmemChunkSlab>>>,
 }
 
 impl std::fmt::Debug for HostVsockVfsBridge {
@@ -91,10 +93,16 @@ impl std::fmt::Debug for HostVsockVfsBridge {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .len();
+        let has_pmem_slab = self
+            .pmem_slab
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some();
         f.debug_struct("HostVsockVfsBridge")
             .field("sandbox_id", &self.sandbox_id)
             .field("mount_count", &count)
-            .finish()
+            .field("pmem_slab_attached", &has_pmem_slab)
+            .finish_non_exhaustive()
     }
 }
 
@@ -105,7 +113,81 @@ impl HostVsockVfsBridge {
         Self {
             sandbox_id: sandbox_id.into(),
             mounts: Mutex::new(HashMap::new()),
+            pmem_slab: Mutex::new(None),
         }
+    }
+
+    /// Attaches a per-TrustDomain read-only `virtio-pmem` Chunk Slab (`Route B`)
+    /// so large `FUSE_READ` replies bypass inline vsock payload copies.
+    pub fn attach_pmem_slab(&self, slab: Arc<HostPmemChunkSlab>) {
+        *self
+            .pmem_slab
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(slab);
+    }
+
+    /// Returns the attached `virtio-pmem` Chunk Slab if configured.
+    #[must_use]
+    pub fn pmem_slab(&self) -> Option<Arc<HostPmemChunkSlab>> {
+        self.pmem_slab
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Negotiates Route B `PmemSlabEnable` <-> `PmemSlabEnableAck` with the guest
+    /// bridge over `vsock:1028`. If the guest declines or lacks `/dev/pmemX`, the
+    /// bridge transparently stays on inline `FuseResponse` without failing boot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VfsError::Io`] or [`VfsError::BackendIo`] on stream I/O failure.
+    pub fn negotiate_pmem_slab<R: Read, W: Write>(
+        &self,
+        reader: &mut R,
+        writer: &mut W,
+    ) -> Result<bool, VfsError> {
+        let Some(slab) = self.pmem_slab() else {
+            return Ok(false);
+        };
+        let (slot_size_bytes, slot_count) = slab.geometry();
+        let next_epoch = slab.stats().slab_epoch.saturating_add(1).max(1);
+        write_vfs_vsock_frame(
+            writer,
+            &VfsVsockFrame::PmemSlabEnable {
+                slab_device: slab.guest_device_path().to_owned(),
+                slot_size_bytes,
+                slot_count,
+                slab_epoch: next_epoch,
+            },
+        )?;
+        while let Some(frame) = read_vfs_vsock_frame_opt(reader)? {
+            match frame {
+                VfsVsockFrame::PmemSlabEnableAck { ok, .. } => {
+                    if ok {
+                        let _ = slab.mark_enabled();
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                }
+                VfsVsockFrame::FuseRequest { mount_id, raw_fuse } => {
+                    if let Some(reply) = self.dispatch_fuse_request(mount_id, &raw_fuse) {
+                        write_vfs_vsock_frame(writer, &reply)?;
+                    }
+                }
+                VfsVsockFrame::PmemSlabRelease {
+                    slot_id,
+                    slot_gen,
+                    slab_epoch,
+                } => {
+                    let _ = slab.release_lease(slot_id, slot_gen, slab_epoch);
+                }
+                _ => {}
+            }
+        }
+        Err(VfsError::BackendIo(
+            "guest VFS vsock stream closed before PmemSlabEnableAck".into(),
+        ))
     }
 
     /// Registers `engine` under numeric `mount_id` (matching the guest bridge's mount id).
@@ -158,23 +240,67 @@ impl HostVsockVfsBridge {
     /// (`None` for fire-and-forget opcodes like `FUSE_FORGET`).
     #[must_use]
     pub fn dispatch_fuse_request(&self, mount_id: u32, raw_fuse: &[u8]) -> Option<VfsVsockFrame> {
-        let session = {
+        let found = {
             let guard = self.mounts.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.get(&mount_id).map(|m| Arc::clone(&m.session))
+            guard
+                .get(&mount_id)
+                .map(|m| (Arc::clone(&m.session), m.engine.tenant_id().to_owned()))
         };
-        let Some(session) = session else {
-            let unique = crate::fuse_abi::FuseInHeader::decode(raw_fuse).map_or(0, |h| h.unique);
+        let Some((session, tenant_id)) = found else {
+            let unique = FuseInHeader::decode(raw_fuse).map_or(0, |h| h.unique);
             return Some(VfsVsockFrame::FuseResponse {
                 mount_id,
                 raw_fuse: crate::fuse_abi::encode_error_reply(unique, crate::posix_errno::ENOENT),
             });
         };
-        session
-            .handle_frame(raw_fuse)
-            .map(|resp| VfsVsockFrame::FuseResponse {
-                mount_id,
-                raw_fuse: resp,
-            })
+        let in_hdr = FuseInHeader::decode(raw_fuse);
+        let resp = session.handle_frame(raw_fuse)?;
+
+        // Route B zero-copy fast path: for successful FUSE_READ replies above
+        // `min_payload_bytes`, write into the per-TrustDomain read-only `pmem`
+        // Chunk Slab and transmit only a 32-byte `FuseReadSlabResponse` frame.
+        if let Some(hdr) = in_hdr
+            && hdr.opcode == opcode::FUSE_READ
+            && resp.len() >= FUSE_OUT_HEADER_LEN
+            && let Some(slab) = self.pmem_slab()
+        {
+            let err_code = i32::from_ne_bytes([resp[4], resp[5], resp[6], resp[7]]);
+            let payload = &resp[FUSE_OUT_HEADER_LEN..];
+            if err_code == 0 && payload.len() >= slab.min_payload_bytes() {
+                match slab.try_lease_and_write(&tenant_id, payload) {
+                    Ok(lease) => {
+                        return Some(VfsVsockFrame::FuseReadSlabResponse {
+                            mount_id,
+                            fuse_unique: hdr.unique,
+                            slot_id: lease.slot_id,
+                            slot_gen: lease.slot_gen,
+                            slab_epoch: lease.slab_epoch,
+                            data_len: lease.data_len,
+                        });
+                    }
+                    Err(mabox_control::fsm::vfs::pmem_slab::PmemSlabError::CrossTrustDomainViolation {
+                        ..
+                    }) => {
+                        // INV-SEC9 fail-closed: never serve or fall back inline on TD mismatch.
+                        return Some(VfsVsockFrame::FuseResponse {
+                            mount_id,
+                            raw_fuse: crate::fuse_abi::encode_error_reply(
+                                hdr.unique,
+                                crate::posix_errno::EACCES,
+                            ),
+                        });
+                    }
+                    Err(_) => {
+                        // Slab disabled, exhausted, or oversized: transparently fall back inline.
+                    }
+                }
+            }
+        }
+
+        Some(VfsVsockFrame::FuseResponse {
+            mount_id,
+            raw_fuse: resp,
+        })
     }
 
     /// Runs the blocking `FUSE-over-vsock` request/response loop over any
@@ -195,10 +321,22 @@ impl HostVsockVfsBridge {
                         write_vfs_vsock_frame(writer, &reply)?;
                     }
                 }
+                VfsVsockFrame::PmemSlabRelease {
+                    slot_id,
+                    slot_gen,
+                    slab_epoch,
+                } => {
+                    if let Some(slab) = self.pmem_slab() {
+                        let _ = slab.release_lease(slot_id, slot_gen, slab_epoch);
+                    }
+                }
                 VfsVsockFrame::MountAttachAck { .. }
                 | VfsVsockFrame::MountDetachAck { .. }
                 | VfsVsockFrame::QuiesceAck { .. }
                 | VfsVsockFrame::PostRestoreAck { .. }
+                | VfsVsockFrame::PmemSlabEnable { .. }
+                | VfsVsockFrame::PmemSlabEnableAck { .. }
+                | VfsVsockFrame::FuseReadSlabResponse { .. }
                 | VfsVsockFrame::FuseResponse { .. }
                 | VfsVsockFrame::MountAttach { .. }
                 | VfsVsockFrame::MountDetach { .. }
@@ -222,12 +360,24 @@ impl HostVsockVfsBridge {
         writer: &mut W,
         fence_token: u64,
     ) -> Result<(u32, Vec<u32>), VfsError> {
+        if let Some(slab) = self.pmem_slab() {
+            let _ = slab.begin_quiesce();
+        }
         write_vfs_vsock_frame(writer, &VfsVsockFrame::QuiesceReq { fence_token })?;
         while let Some(frame) = read_vfs_vsock_frame_opt(reader)? {
             match frame {
                 VfsVsockFrame::FuseRequest { mount_id, raw_fuse } => {
                     if let Some(reply) = self.dispatch_fuse_request(mount_id, &raw_fuse) {
                         write_vfs_vsock_frame(writer, &reply)?;
+                    }
+                }
+                VfsVsockFrame::PmemSlabRelease {
+                    slot_id,
+                    slot_gen,
+                    slab_epoch,
+                } => {
+                    if let Some(slab) = self.pmem_slab() {
+                        let _ = slab.release_lease(slot_id, slot_gen, slab_epoch);
                     }
                 }
                 VfsVsockFrame::QuiesceAck {
@@ -270,6 +420,20 @@ impl HostVsockVfsBridge {
                 missing_mounts,
             } = frame
             {
+                if let Some(slab) = self.pmem_slab()
+                    && let Ok(next_epoch) = slab.post_restore_rebind()
+                {
+                    let (slot_size_bytes, slot_count) = slab.geometry();
+                    let _ = write_vfs_vsock_frame(
+                        writer,
+                        &VfsVsockFrame::PmemSlabEnable {
+                            slab_device: slab.guest_device_path().to_owned(),
+                            slot_size_bytes,
+                            slot_count,
+                            slab_epoch: next_epoch,
+                        },
+                    );
+                }
                 return Ok((restored_mounts, missing_mounts));
             }
         }
@@ -457,6 +621,226 @@ mod tests {
             panic!("expected child FuseResponse");
         };
         assert_eq!(i32::from_ne_bytes(child_ga[4..8].try_into().unwrap()), 0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn host_vsock_bridge_serves_zero_copy_pmem_slab_reads_and_enforces_cross_td_isolation() {
+        use std::io::Cursor;
+
+        use crate::pmem_slab::{HostPmemChunkSlab, HostPmemSlabConfig};
+        use mabox_control::fsm::vfs::pmem_slab::PmemSlabPhase;
+
+        let root = std::env::temp_dir().join(format!(
+            "mabox-vsock-pmem-slab-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let payload_a: Vec<u8> = (0..16_384_usize)
+            .map(|i| u8::try_from((i * 7 + 3) % 251).unwrap())
+            .collect();
+        let store_a = Arc::new(InMemoryObjectStore::new("https://oss.example.com", "b1"));
+        store_a.seed_object("lake.parquet", payload_a.clone());
+        let store_b = Arc::new(InMemoryObjectStore::new("https://oss.example.com", "b1"));
+        store_b.seed_object("secret.parquet", vec![0xEE_u8; 16_384]);
+
+        let cache =
+            Arc::new(TenantReadCache::new(VfsCacheConfig::new(root.join("cache"))).unwrap());
+        let cfg = ObjectStoreMountConfig {
+            endpoint: "https://oss.example.com".into(),
+            bucket: "b1".into(),
+            ..ObjectStoreMountConfig::default()
+        };
+        let eng_a = Arc::new(
+            MaboxVfsEngine::new(
+                VfsEngineOptions::new(
+                    "lake-a",
+                    "tenant-a",
+                    "/mnt/a",
+                    root.join("stage-a"),
+                    5,
+                    cfg.clone(),
+                ),
+                store_a,
+                Arc::clone(&cache),
+            )
+            .unwrap(),
+        );
+        let eng_b = Arc::new(
+            MaboxVfsEngine::new(
+                VfsEngineOptions::new("lake-b", "tenant-b", "/mnt/b", root.join("stage-b"), 5, cfg),
+                store_b,
+                Arc::clone(&cache),
+            )
+            .unwrap(),
+        );
+
+        let slab_file = root.join("vfs_slab.pmem");
+        let slab_cfg = HostPmemSlabConfig {
+            slot_count: 8,
+            ..HostPmemSlabConfig::for_trust_domain("tenant-a", "/dev/pmem0")
+        };
+        let slab = Arc::new(HostPmemChunkSlab::create(&slab_file, slab_cfg).unwrap());
+        let bridge = HostVsockVfsBridge::new("sb-duck");
+        bridge.attach_pmem_slab(Arc::clone(&slab));
+        bridge.register_mount(1, eng_a).unwrap();
+        bridge.register_mount(2, eng_b).unwrap();
+
+        // 1) Negotiate PmemSlabEnable with guest Ack over vsock.
+        let mut ack_wire = Vec::new();
+        write_vfs_vsock_frame(
+            &mut ack_wire,
+            &VfsVsockFrame::PmemSlabEnableAck {
+                ok: true,
+                mapped_bytes: slab.aligned_file_bytes(),
+                error: None,
+            },
+        )
+        .unwrap();
+        let mut out_wire = Vec::new();
+        let enabled = bridge
+            .negotiate_pmem_slab(&mut Cursor::new(ack_wire), &mut out_wire)
+            .unwrap();
+        assert!(enabled);
+        assert_eq!(slab.phase(), PmemSlabPhase::Enabled);
+        assert_eq!(slab.stats().slab_epoch, 1);
+
+        // 2) Lookup + Open + 16 KiB Read on tenant-a -> zero-copy FuseReadSlabResponse!
+        let lookup_a = make_fuse_req(opcode::FUSE_LOOKUP, 10, ROOT_INO, b"lake.parquet\0");
+        let Some(VfsVsockFrame::FuseResponse { raw_fuse: l_a, .. }) =
+            bridge.dispatch_fuse_request(1, &lookup_a)
+        else {
+            panic!("expected lookup FuseResponse");
+        };
+        let ino_a = u64::from_ne_bytes(
+            l_a[FUSE_OUT_HEADER_LEN..FUSE_OUT_HEADER_LEN + 8]
+                .try_into()
+                .unwrap(),
+        );
+        let open_a = make_fuse_req(opcode::FUSE_OPEN, 11, ino_a, &[0_u8; 8]);
+        let Some(VfsVsockFrame::FuseResponse { raw_fuse: o_a, .. }) =
+            bridge.dispatch_fuse_request(1, &open_a)
+        else {
+            panic!("expected open FuseResponse");
+        };
+        let fh_a = u64::from_ne_bytes(
+            o_a[FUSE_OUT_HEADER_LEN..FUSE_OUT_HEADER_LEN + 8]
+                .try_into()
+                .unwrap(),
+        );
+
+        let mut read_big = Vec::new();
+        read_big.extend_from_slice(&fh_a.to_ne_bytes());
+        read_big.extend_from_slice(&0_u64.to_ne_bytes());
+        read_big.extend_from_slice(&16_384_u32.to_ne_bytes());
+        let read_req_big = make_fuse_req(opcode::FUSE_READ, 12, ino_a, &read_big);
+        let Some(VfsVsockFrame::FuseReadSlabResponse {
+            mount_id,
+            fuse_unique,
+            slot_id,
+            slot_gen,
+            slab_epoch,
+            data_len,
+        }) = bridge.dispatch_fuse_request(1, &read_req_big)
+        else {
+            panic!("expected zero-copy FuseReadSlabResponse for 16 KiB read");
+        };
+        assert_eq!(mount_id, 1);
+        assert_eq!(fuse_unique, 12);
+        assert_eq!(slab_epoch, 1);
+        assert_eq!(data_len, 16_384);
+        assert_eq!(slab.stats().active_leases, 1);
+
+        // Verify exact payload bytes landed in the host slab file at `slot_id * slot_size`.
+        let slab_bytes = fs::read(&slab_file).unwrap();
+        let (slot_size_bytes, _) = slab.geometry();
+        let off = (slot_id as usize) * (slot_size_bytes as usize);
+        assert_eq!(&slab_bytes[off..off + 16_384], payload_a.as_slice());
+
+        // Guest sends PmemSlabRelease -> host recycles slot cleanly.
+        assert!(slab.release_lease(slot_id, slot_gen, slab_epoch));
+        assert_eq!(slab.stats().active_leases, 0);
+        assert_eq!(slab.stats().zero_copy_reads_served, 1);
+
+        // 3) Small read (64B < 4 KiB threshold) stays on inline FuseResponse.
+        let mut read_small = Vec::new();
+        read_small.extend_from_slice(&fh_a.to_ne_bytes());
+        read_small.extend_from_slice(&0_u64.to_ne_bytes());
+        read_small.extend_from_slice(&64_u32.to_ne_bytes());
+        let read_req_small = make_fuse_req(opcode::FUSE_READ, 13, ino_a, &read_small);
+        let Some(VfsVsockFrame::FuseResponse {
+            raw_fuse: s_resp, ..
+        }) = bridge.dispatch_fuse_request(1, &read_req_small)
+        else {
+            panic!("expected inline FuseResponse for 64B read");
+        };
+        assert_eq!(&s_resp[FUSE_OUT_HEADER_LEN..], &payload_a[..64]);
+        assert_eq!(slab.stats().zero_copy_reads_served, 1);
+
+        // 4) Cross-Trust-Domain read (tenant-b mount on tenant-a slab) MUST fail closed with -EACCES!
+        let lookup_b = make_fuse_req(opcode::FUSE_LOOKUP, 20, ROOT_INO, b"secret.parquet\0");
+        let Some(VfsVsockFrame::FuseResponse { raw_fuse: l_b, .. }) =
+            bridge.dispatch_fuse_request(2, &lookup_b)
+        else {
+            panic!("expected lookup_b");
+        };
+        let ino_b = u64::from_ne_bytes(
+            l_b[FUSE_OUT_HEADER_LEN..FUSE_OUT_HEADER_LEN + 8]
+                .try_into()
+                .unwrap(),
+        );
+        let open_b = make_fuse_req(opcode::FUSE_OPEN, 21, ino_b, &[0_u8; 8]);
+        let Some(VfsVsockFrame::FuseResponse { raw_fuse: o_b, .. }) =
+            bridge.dispatch_fuse_request(2, &open_b)
+        else {
+            panic!("expected open_b");
+        };
+        let fh_b = u64::from_ne_bytes(
+            o_b[FUSE_OUT_HEADER_LEN..FUSE_OUT_HEADER_LEN + 8]
+                .try_into()
+                .unwrap(),
+        );
+        let mut read_b = Vec::new();
+        read_b.extend_from_slice(&fh_b.to_ne_bytes());
+        read_b.extend_from_slice(&0_u64.to_ne_bytes());
+        read_b.extend_from_slice(&16_384_u32.to_ne_bytes());
+        let read_req_b = make_fuse_req(opcode::FUSE_READ, 22, ino_b, &read_b);
+        let Some(VfsVsockFrame::FuseResponse {
+            raw_fuse: cross_resp,
+            ..
+        }) = bridge.dispatch_fuse_request(2, &read_req_b)
+        else {
+            panic!("cross-TD read must return -EACCES FuseResponse");
+        };
+        let cross_err = i32::from_ne_bytes(cross_resp[4..8].try_into().unwrap());
+        assert_eq!(
+            cross_err, -13,
+            "INV-SEC9: cross-TD slab read must return -EACCES"
+        );
+        assert_eq!(slab.stats().active_leases, 0);
+        assert_eq!(slab.stats().cross_td_rejections, 1);
+
+        // 5) Verify `open_existing` opens the backing file non-destructively (no O_TRUNC!).
+        let reopened = HostPmemChunkSlab::open_existing(
+            &slab_file,
+            HostPmemSlabConfig {
+                slot_count: 8,
+                ..HostPmemSlabConfig::for_trust_domain("tenant-a", "/dev/pmem0")
+            },
+        )
+        .expect("open_existing must preserve already-mapped slab");
+        assert_eq!(reopened.aligned_file_bytes(), slab.aligned_file_bytes());
+        let slab_bytes_after = fs::read(&slab_file).unwrap();
+        assert_eq!(
+            &slab_bytes_after[off..off + 16_384],
+            payload_a.as_slice(),
+            "open_existing must never truncate backing pages"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

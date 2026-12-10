@@ -25,6 +25,10 @@ use mabox_control::{
     MIN_DISK_SIZE_MIB, MountKind, MountWriteMode, SandboxPolicy, VaultRef, VolumeDriverKind,
     validate_disk_size_mib,
 };
+use mabox_core::fsm::vfs::pmem_slab::{
+    DEFAULT_PMEM_SLAB_SLOT_BYTES, DEFAULT_PMEM_SLAB_SLOT_COUNT, PMEM_ALIGNMENT_BYTES,
+    align_up_pmem_2mib,
+};
 use mabox_oci::{Ext4PackOptions, find_mke2fs_bin, pack_ext4_rootfs};
 use mabox_storage::{Digest, LayerStore, clone_file_cow};
 
@@ -97,6 +101,13 @@ pub enum GuestMountDirective {
         source_path: String,
         target_path: String,
     },
+    /// Read-only or ephemeral-lowerdir `virtio-pmem` DAX device
+    /// (`mabox.mount=pmem:<dev>:<path>:<ro|ephemeral>`).
+    Pmem {
+        device: String,
+        mount_path: String,
+        ephemeral: bool,
+    },
     /// Host-managed VFS (`ObjectStore`, `OciImage`, `VirtualFs`) attached via
     /// `FUSE-over-vsock` (`GUEST_VFS_VSOCK_PORT = 1028`, ADR-015 Phase 2).
     Vfs {
@@ -104,6 +115,31 @@ pub enum GuestMountDirective {
         mount_path: String,
         read_only: bool,
     },
+}
+
+/// Secondary read-only `virtio-pmem` device prepared under `<sandbox_dir>/mounts/...`.
+///
+/// Backing files are always 2 MiB-aligned (`PMEM_ALIGNMENT_BYTES`) and
+/// `relative_path` is sandbox-relative so Firecracker snapshots remain portable.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PreparedPmemDevice {
+    pub id: String,
+    pub relative_path: String,
+    pub host_path: PathBuf,
+    pub read_only: bool,
+}
+
+/// Per-TrustDomain `virtio-pmem` Chunk Slab attached for Route B zero-copy
+/// `mabox-vfs` reads over `FUSE-over-vsock:1028` (`INV-S26`, `INV-SEC9`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PreparedVfsPmemSlab {
+    pub device_id: String,
+    pub guest_device: String,
+    pub relative_path: String,
+    pub host_path: PathBuf,
+    pub owner_trust_domain: String,
+    pub slot_size_bytes: u32,
+    pub slot_count: u32,
 }
 
 /// Secondary `virtio-blk` drive prepared under `<sandbox_dir>/mounts/...`.
@@ -141,6 +177,12 @@ pub struct PreparedVfsMount {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PreparedFirecrackerMounts {
     pub drives: Vec<PreparedDrive>,
+    /// Secondary read-only `virtio-pmem` devices attached via `PUT /pmem/{id}`
+    /// (Route A immutable DAX volumes + optional Route B VFS Chunk Slab).
+    pub pmem_devices: Vec<PreparedPmemDevice>,
+    /// Optional Route B per-TrustDomain `virtio-pmem` Chunk Slab for zero-copy
+    /// `mabox-vfs` reads over `FUSE-over-vsock:1028`.
+    pub vfs_pmem_slab: Option<PreparedVfsPmemSlab>,
     pub directives: Vec<GuestMountDirective>,
     /// Host-managed VFS mounts served over `GUEST_VFS_VSOCK_PORT` (`1028`).
     pub vfs_mounts: Vec<PreparedVfsMount>,
@@ -151,8 +193,8 @@ pub struct PreparedFirecrackerMounts {
     pub needs_external_vault_hook: bool,
 }
 
-/// Optional overrides for volume image formatting and persistent volume
-/// directory resolution (used mainly in tests and custom `NVMe` deployments).
+/// Optional overrides for volume image formatting, persistent volume
+/// directory resolution, and auto-probed Firecracker fast paths.
 #[derive(Clone, Debug, Default)]
 pub struct PrepareMountsOptions {
     pub mke2fs_bin: Option<PathBuf>,
@@ -161,6 +203,12 @@ pub struct PrepareMountsOptions {
     /// `true` when the target Firecracker guest kernel supports mounting `XFS`
     /// (`CONFIG_XFS_FS=y`, auto-probed via [`kernel_image_supports_xfs`]).
     pub kernel_supports_xfs: bool,
+    /// Auto-probed by `FirecrackerRuntime` when the Firecracker VMM supports
+    /// `PUT /pmem/{id}` (`>= v1.12`). Promotes immutable read-only/ephemeral
+    /// shadow & harness volumes to `virtio-pmem` DAX (Route A) and attaches a
+    /// per-TrustDomain `virtio-pmem` VFS Chunk Slab when `vfs_mounts` are
+    /// present (Route B).
+    pub enable_pmem_dax: bool,
 }
 
 /// Probes an uncompressed Linux `vmlinux` image once (process-cached) for
@@ -622,6 +670,127 @@ pub fn virtio_blk_device_name(secondary_index: usize) -> Result<String, String> 
     Ok(format!("/dev/vd{first}{second}"))
 }
 
+/// Ensures `<sandbox_dir>/mounts/vfs_slab.pmem` exists with the default 16 MiB
+/// 2 MiB-aligned sparse geometry without truncating an already-mapped file.
+///
+/// Used on Firecracker `Fork` and cross-node `Restore` so `PUT /snapshot/load`
+/// can bind the relative `mounts/vfs_slab.pmem` backing path before host
+/// `HostVsockVfsBridge` re-enables the slab on the post-restore `slab_epoch`.
+///
+/// # Errors
+///
+/// Returns an actionable error string when the directory or sparse file cannot
+/// be created or sized.
+pub fn ensure_vfs_pmem_slab_file(
+    sandbox_dir: &Path,
+    owner_trust_domain: Option<&str>,
+    guest_device: impl Into<String>,
+) -> Result<PreparedVfsPmemSlab, String> {
+    let mounts_dir = sandbox_dir.join("mounts");
+    fs::create_dir_all(&mounts_dir).map_err(|err| err.to_string())?;
+    let slab_filename = "vfs_slab.pmem";
+    let slab_path = mounts_dir.join(slab_filename);
+    let slab_rel = format!("mounts/{slab_filename}");
+    let slot_size_bytes = DEFAULT_PMEM_SLAB_SLOT_BYTES;
+    let slot_count = DEFAULT_PMEM_SLAB_SLOT_COUNT;
+    let total_bytes =
+        align_up_pmem_2mib(u64::from(slot_count).saturating_mul(u64::from(slot_size_bytes)));
+    let needs_create = !fs::metadata(&slab_path)
+        .is_ok_and(|m| m.len() >= total_bytes && m.len().is_multiple_of(PMEM_ALIGNMENT_BYTES));
+    if needs_create {
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&slab_path)
+            .map_err(|err| {
+                format!(
+                    "failed to open/create vfs pmem slab {}: {err}",
+                    slab_path.display()
+                )
+            })?;
+        file.set_len(total_bytes).map_err(|err| {
+            format!(
+                "failed to size vfs pmem slab {}: {err}",
+                slab_path.display()
+            )
+        })?;
+    }
+    let owner_trust_domain = owner_trust_domain
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .unwrap_or("default")
+        .to_owned();
+    Ok(PreparedVfsPmemSlab {
+        device_id: "vfs_slab".to_owned(),
+        guest_device: guest_device.into(),
+        relative_path: slab_rel,
+        host_path: slab_path,
+        owner_trust_domain,
+        slot_size_bytes,
+        slot_count,
+    })
+}
+
+/// Computes the Linux `virtio-pmem` device path for the `pmem_index`-th
+/// attached device (`0` -> `/dev/pmem0`, `1` -> `/dev/pmem1`, ...).
+#[must_use]
+pub fn virtio_pmem_device_name(pmem_index: usize) -> String {
+    format!("/dev/pmem{pmem_index}")
+}
+
+/// Ensures `path` is sparsely padded up to an exact non-zero multiple of 2 MiB
+/// (`PMEM_ALIGNMENT_BYTES`), as required by Firecracker `PUT /pmem/{id}` and
+/// Linux `FS_DAX_PMD` 2 MiB hugepage mapping.
+fn ensure_file_2mib_aligned(path: &Path) -> Result<u64, String> {
+    let current = fs::metadata(path)
+        .map_err(|err| format!("failed to stat pmem backing {}: {err}", path.display()))?
+        .len();
+    let aligned = align_up_pmem_2mib(current).max(PMEM_ALIGNMENT_BYTES);
+    if aligned == current {
+        return Ok(aligned);
+    }
+    let open_res = OpenOptions::new().write(true).open(path);
+    let file = match open_res {
+        Ok(f) => f,
+        #[cfg(unix)]
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            use std::os::unix::fs::PermissionsExt;
+            let perms = fs::metadata(path)
+                .map_err(|e| format!("failed to stat pmem backing {}: {e}", path.display()))?
+                .permissions();
+            fs::set_permissions(path, fs::Permissions::from_mode(perms.mode() | 0o200)).map_err(
+                |e| {
+                    format!(
+                        "failed to make sandbox-private pmem backing {} writable for 2 MiB padding: {e}",
+                        path.display()
+                    )
+                },
+            )?;
+            OpenOptions::new().write(true).open(path).map_err(|e| {
+                format!(
+                    "failed to open pmem backing {} for 2 MiB alignment: {e}",
+                    path.display()
+                )
+            })?
+        }
+        Err(err) => {
+            return Err(format!(
+                "failed to open pmem backing {} for 2 MiB alignment: {err}",
+                path.display()
+            ));
+        }
+    };
+    file.set_len(aligned).map_err(|err| {
+        format!(
+            "failed to pad pmem backing {} to {aligned} bytes: {err}",
+            path.display()
+        )
+    })?;
+    Ok(aligned)
+}
+
 fn validate_cmdline_path(path: &str, label: &str) -> Result<(), String> {
     if !path.starts_with('/') || path.len() < 2 {
         return Err(format!("{label} {path:?} must be a non-root absolute path"));
@@ -688,6 +857,16 @@ pub fn encode_guest_mount_boot_args(
                 validate_cmdline_path(source_path, "bind source_path")?;
                 validate_cmdline_path(target_path, "bind target_path")?;
                 tokens.push(format!("mabox.bind={source_path}:{target_path}"));
+            }
+            GuestMountDirective::Pmem {
+                device,
+                mount_path,
+                ephemeral,
+            } => {
+                validate_cmdline_path(device, "pmem device")?;
+                validate_cmdline_path(mount_path, "pmem mount_path")?;
+                let mode = if *ephemeral { "ephemeral" } else { "ro" };
+                tokens.push(format!("mabox.mount=pmem:{device}:{mount_path}:{mode}"));
             }
             GuestMountDirective::Vfs {
                 mount_id,
@@ -971,20 +1150,38 @@ pub fn prepare_firecracker_mounts_with_resolver(
                 } else {
                     (false, BlkGuestMountMode::ReadWrite)
                 };
-                let dev = virtio_blk_device_name(out.drives.len())?;
-                out.drives.push(PreparedDrive {
-                    drive_id: format!("shadow_{idx}"),
-                    relative_path,
-                    host_path,
-                    is_read_only: drive_ro,
-                    is_ephemeral: mount.write_mode == MountWriteMode::Ephemeral,
-                    is_persistent_volume: false,
-                });
-                out.directives.push(GuestMountDirective::Blk {
-                    device: dev,
-                    mount_path: mount.mount_path.clone(),
-                    mode: guest_mode,
-                });
+                if options.enable_pmem_dax && drive_ro {
+                    // Route A auto-promotion: immutable read-only / ephemeral lowerdir
+                    // shadow images promote from `virtio-blk` to 2 MiB-aligned `virtio-pmem` DAX.
+                    ensure_file_2mib_aligned(&host_path)?;
+                    let pmem_dev = virtio_pmem_device_name(out.pmem_devices.len());
+                    out.pmem_devices.push(PreparedPmemDevice {
+                        id: format!("shadow_{idx}"),
+                        relative_path,
+                        host_path,
+                        read_only: true,
+                    });
+                    out.directives.push(GuestMountDirective::Pmem {
+                        device: pmem_dev,
+                        mount_path: mount.mount_path.clone(),
+                        ephemeral: guest_mode == BlkGuestMountMode::Ephemeral,
+                    });
+                } else {
+                    let dev = virtio_blk_device_name(out.drives.len())?;
+                    out.drives.push(PreparedDrive {
+                        drive_id: format!("shadow_{idx}"),
+                        relative_path,
+                        host_path,
+                        is_read_only: drive_ro,
+                        is_ephemeral: mount.write_mode == MountWriteMode::Ephemeral,
+                        is_persistent_volume: false,
+                    });
+                    out.directives.push(GuestMountDirective::Blk {
+                        device: dev,
+                        mount_path: mount.mount_path.clone(),
+                        mode: guest_mode,
+                    });
+                }
             }
             MountKind::Block => {
                 return Err(format!(
@@ -1162,20 +1359,38 @@ pub fn prepare_firecracker_mounts_with_resolver(
                     ));
                 }
             }
-            let dev = virtio_blk_device_name(out.drives.len())?;
-            out.drives.push(PreparedDrive {
-                drive_id: "harness".to_owned(),
-                relative_path,
-                host_path,
-                is_read_only: true,
-                is_ephemeral: false,
-                is_persistent_volume: false,
-            });
-            out.directives.push(GuestMountDirective::Blk {
-                device: dev,
-                mount_path: harness.mount_path.clone(),
-                mode: BlkGuestMountMode::ReadOnly,
-            });
+            if options.enable_pmem_dax {
+                // Route A auto-promotion: immutable read-only harness ext4 bundle
+                // promotes to 2 MiB-aligned `virtio-pmem` DAX.
+                ensure_file_2mib_aligned(&host_path)?;
+                let pmem_dev = virtio_pmem_device_name(out.pmem_devices.len());
+                out.pmem_devices.push(PreparedPmemDevice {
+                    id: "harness".to_owned(),
+                    relative_path,
+                    host_path,
+                    read_only: true,
+                });
+                out.directives.push(GuestMountDirective::Pmem {
+                    device: pmem_dev,
+                    mount_path: harness.mount_path.clone(),
+                    ephemeral: false,
+                });
+            } else {
+                let dev = virtio_blk_device_name(out.drives.len())?;
+                out.drives.push(PreparedDrive {
+                    drive_id: "harness".to_owned(),
+                    relative_path,
+                    host_path,
+                    is_read_only: true,
+                    is_ephemeral: false,
+                    is_persistent_volume: false,
+                });
+                out.directives.push(GuestMountDirective::Blk {
+                    device: dev,
+                    mount_path: harness.mount_path.clone(),
+                    mode: BlkGuestMountMode::ReadOnly,
+                });
+            }
         }
         for (source_path, target_path) in harness.override_bindings() {
             out.directives.push(GuestMountDirective::BindReadOnly {
@@ -1251,6 +1466,64 @@ pub fn prepare_firecracker_mounts_with_resolver(
         out.directives.extend(vault_binds);
     }
 
+    // Route B auto-promotion: when Firecracker supports `virtio-pmem` and the
+    // sandbox attaches host-managed `mabox-vfs` mounts, prepare a dedicated
+    // per-TrustDomain 2 MiB-aligned sparse read-only Chunk Slab (`16 MiB` =
+    // `64 × 256 KiB`) for zero-copy `FUSE-over-vsock:1028` read delivery
+    // (`INV-S26`, `INV-SEC9`). PID 1 does not mount this raw block device;
+    // `GuestVfsBridge` opens it on `PmemSlabEnable`.
+    if options.enable_pmem_dax && !out.vfs_mounts.is_empty() {
+        if !needs_mounts_dir {
+            fs::create_dir_all(&mounts_dir).map_err(|err| err.to_string())?;
+        }
+        let owner_trust_domain = tenant
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .unwrap_or("default")
+            .to_owned();
+        let slab_filename = "vfs_slab.pmem";
+        let slab_path = mounts_dir.join(slab_filename);
+        let slab_rel = format!("mounts/{slab_filename}");
+        let slot_size_bytes = DEFAULT_PMEM_SLAB_SLOT_BYTES;
+        let slot_count = DEFAULT_PMEM_SLAB_SLOT_COUNT;
+        let total_bytes =
+            align_up_pmem_2mib(u64::from(slot_count).saturating_mul(u64::from(slot_size_bytes)));
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&slab_path)
+            .map_err(|err| {
+                format!(
+                    "failed to create vfs pmem slab {}: {err}",
+                    slab_path.display()
+                )
+            })?;
+        file.set_len(total_bytes).map_err(|err| {
+            format!(
+                "failed to size vfs pmem slab {}: {err}",
+                slab_path.display()
+            )
+        })?;
+        let guest_device = virtio_pmem_device_name(out.pmem_devices.len());
+        out.pmem_devices.push(PreparedPmemDevice {
+            id: "vfs_slab".to_owned(),
+            relative_path: slab_rel.clone(),
+            host_path: slab_path.clone(),
+            read_only: true,
+        });
+        out.vfs_pmem_slab = Some(PreparedVfsPmemSlab {
+            device_id: "vfs_slab".to_owned(),
+            guest_device,
+            relative_path: slab_rel,
+            host_path: slab_path,
+            owner_trust_domain,
+            slot_size_bytes,
+            slot_count,
+        });
+    }
+
     Ok(out)
 }
 
@@ -1299,7 +1572,7 @@ out_img=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -d) src_dir="$2"; shift 2 ;;
-    -t|-L|-O) shift 2 ;;
+    -t|-b|-L|-O) shift 2 ;;
     -F|-q) shift 1 ;;
     *) out_img="$1"; shift 1 ;;
   esac
@@ -1987,6 +2260,7 @@ done
             mkfs_xfs_bin: Some(mock_mkfs_xfs),
             volumes_root: Some(volumes_root.clone()),
             kernel_supports_xfs: true,
+            ..PrepareMountsOptions::default()
         };
         let sb_xfs_dir = dir.join("sb-xfs");
         fs::create_dir_all(&sb_xfs_dir).expect("sb-xfs dir");
@@ -2024,6 +2298,7 @@ done
             mkfs_xfs_bin: Some(failing_mkfs_xfs),
             volumes_root: Some(volumes_root.clone()),
             kernel_supports_xfs: true,
+            ..PrepareMountsOptions::default()
         };
         let sb_fb_dir = dir.join("sb-fb");
         fs::create_dir_all(&sb_fb_dir).expect("sb-fb dir");
@@ -2040,6 +2315,163 @@ done
                 .expect("fallback ext4 bytes"),
             "FORMATTED_EXT4_MARKER"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn firecracker_auto_promotes_route_a_immutable_mounts_and_route_b_vfs_slab_when_pmem_enabled() {
+        let dir = temp_test_dir("fc-pmem-route-ab");
+        let storage = LayerStore::new(dir.join("storage"));
+        let ro_blob = storage
+            .put_bytes(b"synthetic-ro-parquet-ext4")
+            .expect("put ro blob");
+        let eph_blob = storage
+            .put_bytes(b"synthetic-ephemeral-lower-ext4")
+            .expect("put eph blob");
+        let mutable_blob = storage
+            .put_bytes(b"synthetic-rw-ext4")
+            .expect("put rw blob");
+        let harness_blob = storage
+            .put_bytes(b"synthetic-harness-ext4")
+            .expect("put harness blob");
+
+        let mut policy = SandboxPolicy {
+            mounts: vec![
+                MountSpec {
+                    name: "worm-parquet".to_owned(),
+                    kind: MountKind::Shadow,
+                    source: format!("cas://{}", ro_blob.digest),
+                    mount_path: "/data/worm".to_owned(),
+                    read_only: true,
+                    write_mode: MountWriteMode::ReadOnly,
+                    ..MountSpec::default()
+                },
+                MountSpec {
+                    name: "ephemeral-repo".to_owned(),
+                    kind: MountKind::Shadow,
+                    source: format!("cas://{}", eph_blob.digest),
+                    mount_path: "/workspace".to_owned(),
+                    read_only: false,
+                    write_mode: MountWriteMode::Ephemeral,
+                    ..MountSpec::default()
+                },
+                MountSpec {
+                    name: "mutable-db".to_owned(),
+                    kind: MountKind::Shadow,
+                    source: format!("cas://{}", mutable_blob.digest),
+                    mount_path: "/var/lib/db".to_owned(),
+                    read_only: false,
+                    write_mode: MountWriteMode::ReadWrite,
+                    ..MountSpec::default()
+                },
+                MountSpec {
+                    name: "oss-lake".to_owned(),
+                    kind: MountKind::ObjectStore,
+                    source: String::new(),
+                    mount_path: "/mnt/lake".to_owned(),
+                    read_only: true,
+                    write_mode: MountWriteMode::ReadOnly,
+                    object_store: Some(mabox_control::ObjectStoreMountConfig {
+                        endpoint: "https://s3.us-east-1.amazonaws.com".to_owned(),
+                        bucket: "olap-lake".to_owned(),
+                        ..mabox_control::ObjectStoreMountConfig::default()
+                    }),
+                    ..MountSpec::default()
+                },
+            ],
+            harness: Some("duck@0.1.0".to_owned()),
+            resolved_harness: Some(mabox_control::ResolvedHarnessSpec {
+                harness_ref: "duck@0.1.0".to_owned(),
+                artifact_ref: format!("cas://{}", harness_blob.digest),
+                mount_path: mabox_control::DEFAULT_HARNESS_MOUNT_PATH.to_owned(),
+                bin_rel_path: mabox_control::DEFAULT_HARNESS_BIN_REL_PATH.to_owned(),
+                override_paths: vec!["/usr/local/bin/duck".to_owned()],
+                env_defaults: BTreeMap::new(),
+                acp_command: vec!["duck".to_owned()],
+            }),
+            ..SandboxPolicy::default()
+        };
+        policy
+            .labels
+            .insert("mabox.tenant".to_owned(), "tenant-olap".to_owned());
+
+        let pmem_opts = PrepareMountsOptions {
+            enable_pmem_dax: true,
+            ..PrepareMountsOptions::default()
+        };
+        let prepared = prepare_firecracker_mounts(
+            &storage,
+            &dir.join("sb-pmem"),
+            &policy,
+            &BTreeMap::new(),
+            &pmem_opts,
+        )
+        .expect("prepare route A+B mounts");
+
+        // Mutable ReadWrite shadow MUST remain on virtio-blk (/dev/vdb), NEVER promoted to ro pmem!
+        assert_eq!(prepared.drives.len(), 1);
+        assert_eq!(prepared.drives[0].drive_id, "shadow_2");
+        assert!(!prepared.drives[0].is_read_only);
+
+        // Route A (shadow_0 ro, shadow_1 ephemeral, harness ro) + Route B (vfs_slab) = 4 pmem devices!
+        assert_eq!(prepared.pmem_devices.len(), 4);
+        assert_eq!(prepared.pmem_devices[0].id, "shadow_0");
+        assert_eq!(prepared.pmem_devices[1].id, "shadow_1");
+        assert_eq!(prepared.pmem_devices[2].id, "harness");
+        assert_eq!(prepared.pmem_devices[3].id, "vfs_slab");
+        for pmem in &prepared.pmem_devices {
+            assert!(pmem.read_only, "all pmem devices must be read_only");
+            let len = fs::metadata(&pmem.host_path).expect("pmem stat").len();
+            assert!(
+                len >= PMEM_ALIGNMENT_BYTES && len.is_multiple_of(PMEM_ALIGNMENT_BYTES),
+                "pmem {} length {len} must be 2 MiB aligned",
+                pmem.id
+            );
+        }
+
+        // Route B VFS Chunk Slab metadata binds strictly to tenant-olap at /dev/pmem3.
+        let slab = prepared
+            .vfs_pmem_slab
+            .as_ref()
+            .expect("vfs_pmem_slab must be created when vfs_mounts non-empty");
+        assert_eq!(slab.device_id, "vfs_slab");
+        assert_eq!(slab.guest_device, "/dev/pmem3");
+        assert_eq!(slab.owner_trust_domain, "tenant-olap");
+        assert_eq!(slab.slot_size_bytes, DEFAULT_PMEM_SLAB_SLOT_BYTES);
+        assert_eq!(slab.slot_count, DEFAULT_PMEM_SLAB_SLOT_COUNT);
+        assert_eq!(
+            fs::metadata(&slab.host_path).expect("slab stat").len(),
+            16 * MIB
+        );
+
+        // Kernel boot args emit pmem directives for Route A, blk for rw shadow, vfs for ObjectStore,
+        // and NO PID-1 mount directive for raw /dev/pmem3 vfs_slab.
+        let cmdline = encode_guest_mount_boot_args(&prepared.directives, false)
+            .expect("encode route A+B boot args");
+        assert_eq!(
+            cmdline,
+            "mabox.mount=pmem:/dev/pmem0:/data/worm:ro \
+             mabox.mount=pmem:/dev/pmem1:/workspace:ephemeral \
+             mabox.mount=blk:/dev/vdb:/var/lib/db:rw \
+             mabox.mount=vfs:1:/mnt/lake:ro \
+             mabox.mount=pmem:/dev/pmem2:/.mabox/harness:ro \
+             mabox.bind=/.mabox/harness/bin/duck:/usr/local/bin/duck"
+        );
+        assert!(!cmdline.contains("/dev/pmem3"));
+
+        // Legacy fallback (`enable_pmem_dax = false`) keeps 100% existing virtio-blk behavior.
+        let legacy = prepare_firecracker_mounts(
+            &storage,
+            &dir.join("sb-legacy"),
+            &policy,
+            &BTreeMap::new(),
+            &PrepareMountsOptions::default(),
+        )
+        .expect("prepare legacy mounts");
+        assert_eq!(legacy.pmem_devices.len(), 0);
+        assert!(legacy.vfs_pmem_slab.is_none());
+        assert_eq!(legacy.drives.len(), 4);
 
         let _ = fs::remove_dir_all(&dir);
     }

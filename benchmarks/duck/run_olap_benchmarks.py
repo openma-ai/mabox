@@ -267,7 +267,9 @@ def collect_host_provenance(duckdb_bin: str, args: argparse.Namespace) -> dict[s
         "provider": args.provider,
         "region": args.region,
         "instance_type": args.plan,
-        "virtualization": "l1_cloud_vm",
+        "virtualization": "l0_bare_metal"
+        if (args.plan.startswith("vbm-") or os.path.exists("/dev/kvm"))
+        else "l1_cloud_vm",
         "kernel": platform.release(),
         "arch": platform.machine(),
         "vcpus": os.cpu_count() or 0,

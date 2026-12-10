@@ -285,76 +285,111 @@ fn grow_root_ext4_online() {
     }
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn detect_block_fs_type(device: &str) -> &'static str {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(device) else {
+        return "ext4";
+    };
+    let mut magic = [0_u8; 4];
+    if file.read_exact(&mut magic).is_ok() && &magic == b"XFSB" {
+        "xfs"
+    } else {
+        "ext4"
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn mount_guest_blk_directive(idx: usize, device: &str, mount_path: &str, mode: GuestBlkMode) {
     use nix::mount::MsFlags;
 
+    let fs_type = detect_block_fs_type(device);
     match mode {
         GuestBlkMode::ReadOnly => {
             let _ = std::fs::create_dir_all(mount_path);
             if let Err(err) = nix::mount::mount(
                 Some(device),
                 mount_path,
-                Some("ext4"),
+                Some(fs_type),
                 MsFlags::MS_RDONLY | MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
                 Option::<&str>::None,
             ) && err != nix::errno::Errno::EBUSY
             {
                 eprintln!(
-                    "mabox guest-agent PID 1 blk ro mount {device} -> {mount_path} warning: {err}"
+                    "mabox guest-agent PID 1 blk ro mount {device} ({fs_type}) -> {mount_path} warning: {err}"
                 );
             }
         }
         GuestBlkMode::ReadWrite => {
             let _ = std::fs::create_dir_all(mount_path);
-            let rw_flags = MsFlags::MS_NOSUID
-                | MsFlags::MS_NODEV
-                | MsFlags::MS_NOATIME
-                | MsFlags::MS_NODIRATIME;
-            let mount_res = nix::mount::mount(
-                Some(device),
-                mount_path,
-                Some("ext4"),
-                rw_flags,
-                Some("barrier=0,commit=60"),
-            )
-            .or_else(|first_err| {
-                if first_err == nix::errno::Errno::EBUSY {
-                    Err(first_err)
-                } else {
-                    nix::mount::mount(
-                        Some(device),
-                        mount_path,
-                        Some("ext4"),
-                        rw_flags,
-                        Option::<&str>::None,
-                    )
-                }
-            });
+            let rw_flags = if fs_type == "xfs" {
+                MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOATIME
+            } else {
+                MsFlags::MS_NOSUID
+                    | MsFlags::MS_NODEV
+                    | MsFlags::MS_NOATIME
+                    | MsFlags::MS_NODIRATIME
+            };
+            let mount_res = if fs_type == "xfs" {
+                nix::mount::mount(
+                    Some(device),
+                    mount_path,
+                    Some("xfs"),
+                    rw_flags,
+                    Option::<&str>::None,
+                )
+            } else {
+                nix::mount::mount(
+                    Some(device),
+                    mount_path,
+                    Some("ext4"),
+                    rw_flags,
+                    Some("barrier=0,commit=60"),
+                )
+                .or_else(|first_err| {
+                    if first_err == nix::errno::Errno::EBUSY {
+                        Err(first_err)
+                    } else {
+                        nix::mount::mount(
+                            Some(device),
+                            mount_path,
+                            Some("ext4"),
+                            rw_flags,
+                            Option::<&str>::None,
+                        )
+                    }
+                })
+            };
             if let Err(err) = mount_res
                 && err != nix::errno::Errno::EBUSY
             {
                 eprintln!(
-                    "mabox guest-agent PID 1 blk rw mount {device} -> {mount_path} warning: {err}"
+                    "mabox guest-agent PID 1 blk rw mount {device} ({fs_type}) -> {mount_path} warning: {err}"
                 );
             }
         }
         GuestBlkMode::PersistentReadWrite => {
             let _ = std::fs::create_dir_all(mount_path);
-            let rw_flags = MsFlags::MS_NOSUID
-                | MsFlags::MS_NODEV
-                | MsFlags::MS_NOATIME
-                | MsFlags::MS_NODIRATIME;
+            // Full RPO=0 crash-consistent mount: strict write barriers ON
+            // (never `barrier=0` or `nobarrier`).
+            let rw_flags = if fs_type == "xfs" {
+                MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOATIME
+            } else {
+                MsFlags::MS_NOSUID
+                    | MsFlags::MS_NODEV
+                    | MsFlags::MS_NOATIME
+                    | MsFlags::MS_NODIRATIME
+            };
             if let Err(err) = nix::mount::mount(
                 Some(device),
                 mount_path,
-                Some("ext4"),
+                Some(fs_type),
                 rw_flags,
                 Option::<&str>::None,
             ) && err != nix::errno::Errno::EBUSY
             {
                 eprintln!(
-                    "mabox guest-agent PID 1 blk rwsync mount {device} -> {mount_path} warning: {err}"
+                    "mabox guest-agent PID 1 blk rwsync mount {device} ({fs_type}) -> {mount_path} warning: {err}"
                 );
             }
         }
@@ -368,13 +403,13 @@ fn mount_guest_blk_directive(idx: usize, device: &str, mount_path: &str, mode: G
             if let Err(err) = nix::mount::mount(
                 Some(device),
                 lower.as_str(),
-                Some("ext4"),
+                Some(fs_type),
                 MsFlags::MS_RDONLY | MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
                 Option::<&str>::None,
             ) && err != nix::errno::Errno::EBUSY
             {
                 eprintln!(
-                    "mabox guest-agent PID 1 ephemeral lower mount {device} -> {lower} warning: {err}"
+                    "mabox guest-agent PID 1 ephemeral lower mount {device} ({fs_type}) -> {lower} warning: {err}"
                 );
                 return;
             }
@@ -1186,6 +1221,31 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn detects_xfs_and_ext4_block_superblocks() {
+        let dir =
+            std::env::temp_dir().join(format!("mabox-guest-fs-detect-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let xfs_file = dir.join("vol.xfs");
+        let ext4_file = dir.join("vol.ext4");
+        std::fs::write(&xfs_file, b"XFSB\x00\x00\x10\x00").expect("write xfs magic");
+        std::fs::write(&ext4_file, b"\x00\x00\x00\x00ext4").expect("write ext4 bytes");
+
+        assert_eq!(
+            super::detect_block_fs_type(xfs_file.to_str().unwrap()),
+            "xfs"
+        );
+        assert_eq!(
+            super::detect_block_fs_type(ext4_file.to_str().unwrap()),
+            "ext4"
+        );
+        assert_eq!(
+            super::detect_block_fs_type(dir.join("missing").to_str().unwrap()),
+            "ext4"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

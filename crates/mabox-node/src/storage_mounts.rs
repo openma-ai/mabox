@@ -12,12 +12,13 @@
 //! - Custom internal KMS URI schemes or unconfigured external providers
 //!   not satisfied via `secret_overrides` (`MABOX_VAULT_HOOK`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
-use std::fs::{self, OpenOptions};
-use std::io;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mabox_control::{
@@ -31,6 +32,10 @@ use crate::secret_resolver::{SecretBytes, SecretResolver};
 
 const MIB: u64 = 1024 * 1024;
 const VAULT_MOUNT_DIR: &str = "/run/mabox-vaults";
+/// Minimum volume size (in MiB) eligible for automatic `XFS` v5 formatting
+/// (`mkfs.xfs` rejects filesystems smaller than 300 MiB).
+const XFS_MIN_VOLUME_SIZE_MIB: u64 = 300;
+const XFS_KERNEL_SYMBOL: &[u8] = b"xfs_fs_type";
 
 /// Result of expanding a writable sandbox rootfs `ext4` image to a requested
 /// `disk_size_mib`.
@@ -116,6 +121,11 @@ pub struct PreparedDrive {
     /// `cache_type = "Unsafe"` on CI profiles). Non-ephemeral `ReadWrite`
     /// drives always have `is_ephemeral = false`.
     pub is_ephemeral: bool,
+    /// `true` when this drive backs a first-class persistent `/v1/volumes`
+    /// `MountKind::Volume` disk (strictly `Writeback` + `Sync` engine so
+    /// guest `REQ_OP_FLUSH` barriers are honored without `io_uring` `io-wq`
+    /// latency penalties).
+    pub is_persistent_volume: bool,
 }
 
 /// One host-managed VFS mount prepared for Firecracker `FUSE-over-vsock` (`port 1028`).
@@ -141,12 +151,96 @@ pub struct PreparedFirecrackerMounts {
     pub needs_external_vault_hook: bool,
 }
 
-/// Optional overrides for ext4 image packing and persistent volume directory
-/// resolution (used mainly in tests and custom `NVMe` storage deployments).
+/// Optional overrides for volume image formatting and persistent volume
+/// directory resolution (used mainly in tests and custom `NVMe` deployments).
 #[derive(Clone, Debug, Default)]
 pub struct PrepareMountsOptions {
     pub mke2fs_bin: Option<PathBuf>,
+    pub mkfs_xfs_bin: Option<PathBuf>,
     pub volumes_root: Option<PathBuf>,
+    /// `true` when the target Firecracker guest kernel supports mounting `XFS`
+    /// (`CONFIG_XFS_FS=y`, auto-probed via [`kernel_image_supports_xfs`]).
+    pub kernel_supports_xfs: bool,
+}
+
+/// Probes an uncompressed Linux `vmlinux` image once (process-cached) for
+/// built-in `XFS` filesystem support (`xfs_fs_type` symbol) so persistent
+/// volumes can auto-promote to `XFS` (`AGENTS.md` §1) while failing safe to
+/// `ext4` on minimal custom kernels lacking `CONFIG_XFS_FS`.
+#[must_use]
+pub fn kernel_image_supports_xfs(kernel_path: &Path) -> bool {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
+    let key = fs::canonicalize(kernel_path).unwrap_or_else(|_| kernel_path.to_path_buf());
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(&cached) = guard.get(&key)
+    {
+        return cached;
+    }
+    let supported = scan_file_for_bytes(&key, XFS_KERNEL_SYMBOL);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, supported);
+    }
+    supported
+}
+
+fn scan_file_for_bytes(path: &Path, needle: &[u8]) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let overlap = needle.len().saturating_sub(1);
+    let mut buf = vec![0_u8; 256 * 1024 + overlap];
+    let mut carry = 0_usize;
+    loop {
+        let Ok(read) = file.read(&mut buf[carry..]) else {
+            return false;
+        };
+        if read == 0 {
+            return false;
+        }
+        let valid = carry + read;
+        if buf[..valid]
+            .windows(needle.len())
+            .any(|window| window == needle)
+        {
+            return true;
+        }
+        if valid >= overlap && overlap > 0 {
+            buf.copy_within((valid - overlap)..valid, 0);
+            carry = overlap;
+        } else {
+            carry = valid;
+        }
+    }
+}
+
+fn find_mkfs_xfs_bin() -> Option<PathBuf> {
+    if let Some(raw) = env::var_os("MABOX_MKFS_XFS_BIN").filter(|v| !v.is_empty()) {
+        let candidate = PathBuf::from(raw);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    if let Some(path_var) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_var) {
+            let candidate = dir.join("mkfs.xfs");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    for fixed in [
+        "/sbin/mkfs.xfs",
+        "/usr/sbin/mkfs.xfs",
+        "/bin/mkfs.xfs",
+        "/usr/bin/mkfs.xfs",
+    ] {
+        let candidate = PathBuf::from(fixed);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 fn resolve_volumes_root(storage: &LayerStore, options: &PrepareMountsOptions) -> PathBuf {
@@ -176,11 +270,44 @@ fn sanitize_volume_path_segment(raw: &str, label: &str) -> Result<String, String
     Ok(trimmed.to_owned())
 }
 
+fn resolve_persistent_volume_backing_path(
+    volumes_root: &Path,
+    safe_tenant: &str,
+    safe_volume_id: &str,
+) -> PathBuf {
+    let tenant_dir = volumes_root.join(safe_tenant);
+    let legacy_ext4 = tenant_dir.join(format!("{safe_volume_id}.ext4"));
+    if legacy_ext4.exists() {
+        return legacy_ext4;
+    }
+    tenant_dir.join(format!("{safe_volume_id}.img"))
+}
+
+fn try_format_volume_xfs(
+    mkfs_xfs: &Path,
+    tmp_path: &Path,
+    effective_mib: u64,
+    kernel_supports_xfs: bool,
+) -> bool {
+    if !kernel_supports_xfs || effective_mib < XFS_MIN_VOLUME_SIZE_MIB {
+        return false;
+    }
+    // `-K` skips discard on sparse backing files; XFS v5 uses CRC32C-checksummed
+    // single-barrier CIL commits (strict RPO=0 crash consistency) and strictly
+    // dominates ext4 JBD2 under `Writeback` barriers on both sequential writes
+    // and synchronous small-file ops.
+    Command::new(mkfs_xfs)
+        .args(["-f", "-q", "-K", "-L", "mabox-vol"])
+        .arg(tmp_path)
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
 #[allow(clippy::too_many_lines)]
-fn ensure_volume_ext4_image(
+fn ensure_persistent_volume_image(
     path: &Path,
     size_mib: u64,
-    mke2fs_override: Option<&Path>,
+    options: &PrepareMountsOptions,
 ) -> Result<(), String> {
     if path.exists() {
         return Ok(());
@@ -194,17 +321,22 @@ fn ensure_volume_ext4_image(
             parent.display()
         )
     })?;
-    let mke2fs = mke2fs_override
-        .map(Path::to_path_buf)
-        .or_else(find_mke2fs_bin)
-        .ok_or_else(|| {
-            "mke2fs not found on host; install e2fsprogs or set MABOX_MKE2FS_BIN to format persistent volumes"
-                .to_owned()
-        })?;
     let effective_mib = size_mib.max(u64::from(MIN_DISK_SIZE_MIB));
     let target_bytes = effective_mib
         .checked_mul(MIB)
         .ok_or_else(|| format!("persistent volume size_mib {effective_mib} overflowed u64"))?;
+
+    let mkfs_xfs = options.mkfs_xfs_bin.clone().or_else(find_mkfs_xfs_bin);
+    let wants_xfs = options.kernel_supports_xfs
+        && effective_mib >= XFS_MIN_VOLUME_SIZE_MIB
+        && mkfs_xfs.is_some();
+    let mke2fs = options.mke2fs_bin.clone().or_else(find_mke2fs_bin);
+    if !wants_xfs && mke2fs.is_none() {
+        return Err(
+            "mke2fs not found on host; install e2fsprogs (or xfsprogs) or set MABOX_MKE2FS_BIN to format persistent volumes"
+                .to_owned(),
+        );
+    }
 
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -212,7 +344,7 @@ fn ensure_volume_ext4_image(
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("volume.ext4");
+        .unwrap_or("volume.img");
     let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{stamp}", std::process::id()));
     let file = OpenOptions::new()
         .create_new(true)
@@ -235,35 +367,49 @@ fn ensure_volume_ext4_image(
     }
     drop(file);
 
-    let output = Command::new(&mke2fs)
-        .args([
-            "-t",
-            "ext4",
-            "-F",
-            "-q",
-            "-E",
-            "lazy_itable_init=0,lazy_journal_init=0",
-            "-L",
-            "mabox-vol",
-        ])
-        .arg(&tmp_path)
-        .output()
-        .map_err(|err| {
+    let formatted_xfs = mkfs_xfs.as_deref().is_some_and(|bin| {
+        try_format_volume_xfs(bin, &tmp_path, effective_mib, options.kernel_supports_xfs)
+    });
+    if !formatted_xfs {
+        let Some(mke2fs_bin) = mke2fs else {
             let _ = fs::remove_file(&tmp_path);
-            format!(
-                "failed to invoke mke2fs ({}) for persistent volume {}: {err}",
-                mke2fs.display(),
+            return Err(format!(
+                "mkfs.xfs failed formatting persistent volume {} and mke2fs fallback is unavailable",
                 path.display()
-            )
-        })?;
-    if !output.status.success() {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
-            "mke2fs failed formatting persistent volume {} ({:?}): {}",
-            path.display(),
-            output.status.code(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
+            ));
+        };
+        let output = Command::new(&mke2fs_bin)
+            .args([
+                "-t",
+                "ext4",
+                "-b",
+                "4096",
+                "-F",
+                "-q",
+                "-E",
+                "lazy_itable_init=0,lazy_journal_init=0",
+                "-L",
+                "mabox-vol",
+            ])
+            .arg(&tmp_path)
+            .output()
+            .map_err(|err| {
+                let _ = fs::remove_file(&tmp_path);
+                format!(
+                    "failed to invoke mke2fs ({}) for persistent volume {}: {err}",
+                    mke2fs_bin.display(),
+                    path.display()
+                )
+            })?;
+        if !output.status.success() {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "mke2fs failed formatting persistent volume {} ({:?}): {}",
+                path.display(),
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
     }
 
     // Publish atomically without clobbering an image raced into existence by another process.
@@ -322,11 +468,12 @@ fn link_persistent_volume_into_sandbox(vol_path: &Path, sandbox_link: &Path) -> 
     }
 }
 
-/// Removes the persistent `BlockUblk` `ext4` backing image for `(tenant, volume_id)`
-/// from host storage (`MABOX_VOLUMES_DIR` or `<storage_root>/volumes`).
+/// Removes the persistent `BlockUblk` backing image (`.img` or legacy `.ext4`)
+/// for `(tenant, volume_id)` from host storage (`MABOX_VOLUMES_DIR` or
+/// `<storage_root>/volumes`).
 ///
-/// Returns `Ok(true)` if the backing image existed and was unlinked, or
-/// `Ok(false)` if it was already absent.
+/// Returns `Ok(true)` if at least one backing image existed and was unlinked,
+/// or `Ok(false)` if it was already absent.
 ///
 /// # Errors
 ///
@@ -341,21 +488,25 @@ pub fn remove_persistent_volume_image(
     let safe_tenant = sanitize_volume_path_segment(tenant, "tenant")?;
     let safe_volume_id = sanitize_volume_path_segment(volume_id, "volume_id")?;
     let opts = PrepareMountsOptions {
-        mke2fs_bin: None,
         volumes_root: volumes_root.map(Path::to_path_buf),
+        ..PrepareMountsOptions::default()
     };
-    let root = resolve_volumes_root(storage, &opts);
-    let vol_path = root
-        .join(&safe_tenant)
-        .join(format!("{safe_volume_id}.ext4"));
-    match fs::remove_file(&vol_path) {
-        Ok(()) => Ok(true),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(format!(
-            "failed to remove persistent volume image {}: {err}",
-            vol_path.display()
-        )),
+    let tenant_dir = resolve_volumes_root(storage, &opts).join(&safe_tenant);
+    let mut removed_any = false;
+    for ext in ["img", "ext4"] {
+        let vol_path = tenant_dir.join(format!("{safe_volume_id}.{ext}"));
+        match fs::remove_file(&vol_path) {
+            Ok(()) => removed_any = true,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!(
+                    "failed to remove persistent volume image {}: {err}",
+                    vol_path.display()
+                ));
+            }
+        }
     }
+    Ok(removed_any)
 }
 
 /// Locates `resize2fs` on the host across `MABOX_RESIZE2FS_BIN`, standard Linux
@@ -827,6 +978,7 @@ pub fn prepare_firecracker_mounts_with_resolver(
                     host_path,
                     is_read_only: drive_ro,
                     is_ephemeral: mount.write_mode == MountWriteMode::Ephemeral,
+                    is_persistent_volume: false,
                 });
                 out.directives.push(GuestMountDirective::Blk {
                     device: dev,
@@ -858,16 +1010,14 @@ pub fn prepare_firecracker_mounts_with_resolver(
                         let safe_volume_id =
                             sanitize_volume_path_segment(&cfg.volume_id, "volume_id")?;
                         let volumes_root = resolve_volumes_root(storage, options);
-                        let vol_path = volumes_root
-                            .join(&safe_tenant)
-                            .join(format!("{safe_volume_id}.ext4"));
-                        ensure_volume_ext4_image(
-                            &vol_path,
-                            cfg.size_mib,
-                            options.mke2fs_bin.as_deref(),
-                        )?;
+                        let vol_path = resolve_persistent_volume_backing_path(
+                            &volumes_root,
+                            &safe_tenant,
+                            &safe_volume_id,
+                        );
+                        ensure_persistent_volume_image(&vol_path, cfg.size_mib, options)?;
 
-                        let filename = format!("volume_{idx}.ext4");
+                        let filename = format!("volume_{idx}.img");
                         let sandbox_link = mounts_dir.join(&filename);
                         link_persistent_volume_into_sandbox(&vol_path, &sandbox_link)?;
 
@@ -885,6 +1035,7 @@ pub fn prepare_firecracker_mounts_with_resolver(
                             host_path: vol_path,
                             is_read_only: read_only,
                             is_ephemeral: false,
+                            is_persistent_volume: true,
                         });
                         out.directives.push(GuestMountDirective::Blk {
                             device: dev,
@@ -1018,6 +1169,7 @@ pub fn prepare_firecracker_mounts_with_resolver(
                 host_path,
                 is_read_only: true,
                 is_ephemeral: false,
+                is_persistent_volume: false,
             });
             out.directives.push(GuestMountDirective::Blk {
                 device: dev,
@@ -1089,6 +1241,7 @@ pub fn prepare_firecracker_mounts_with_resolver(
             host_path,
             is_read_only: true,
             is_ephemeral: false,
+            is_persistent_volume: false,
         });
         out.directives.push(GuestMountDirective::Blk {
             device: dev,
@@ -1260,7 +1413,7 @@ done
         let mock_mke2fs = write_mock_mke2fs_script(&dir);
         let opts = PrepareMountsOptions {
             mke2fs_bin: Some(mock_mke2fs),
-            volumes_root: None,
+            ..PrepareMountsOptions::default()
         };
 
         // Shadow source directory with `.env` that must be hidden.
@@ -1598,7 +1751,7 @@ done
         fs::create_dir_all(&sandbox_dir).expect("sandbox dir");
         let opts = PrepareMountsOptions {
             mke2fs_bin: Some(write_mock_mke2fs_script(&dir)),
-            volumes_root: None,
+            ..PrepareMountsOptions::default()
         };
 
         let mut policy = SandboxPolicy {
@@ -1693,8 +1846,9 @@ done
             .expect("chmod mock mke2fs");
 
         let opts = PrepareMountsOptions {
-            mke2fs_bin: Some(mock_mke2fs),
+            mke2fs_bin: Some(mock_mke2fs.clone()),
             volumes_root: Some(volumes_root.clone()),
+            ..PrepareMountsOptions::default()
         };
 
         let mut policy = SandboxPolicy {
@@ -1729,16 +1883,17 @@ done
                 .expect("prepare volume for sandbox A");
         assert_eq!(prep_a.drives.len(), 1);
         assert_eq!(prep_a.drives[0].drive_id, "vol_0");
-        assert_eq!(prep_a.drives[0].relative_path, "mounts/volume_0.ext4");
+        assert_eq!(prep_a.drives[0].relative_path, "mounts/volume_0.img");
         assert!(!prep_a.drives[0].is_read_only);
         assert!(!prep_a.drives[0].is_ephemeral);
+        assert!(prep_a.drives[0].is_persistent_volume);
         let cmdline_a =
             encode_guest_mount_boot_args(&prep_a.directives, false).expect("encode boot args");
         assert_eq!(
             cmdline_a,
             "mabox.mount=blk:/dev/vdb:/mnt/bench-volume:rwsync"
         );
-        let backing_vol = volumes_root.join("acme").join("bench-vol-1.ext4");
+        let backing_vol = volumes_root.join("acme").join("bench-vol-1.img");
         assert!(backing_vol.is_file());
         assert_eq!(
             fs::read_to_string(&backing_vol).expect("initial formatted bytes"),
@@ -1747,7 +1902,7 @@ done
 
         // Simulate Sandbox A writing durable payload through the sandbox link,
         // then destroying Sandbox A's entire sandbox directory.
-        let sb_a_link = sb_a_dir.join("mounts/volume_0.ext4");
+        let sb_a_link = sb_a_dir.join("mounts/volume_0.img");
         fs::write(&sb_a_link, "PERSISTED_BY_SANDBOX_A").expect("write through link");
         fs::remove_dir_all(&sb_a_dir).expect("destroy sandbox A dir");
 
@@ -1798,6 +1953,92 @@ done
         assert!(
             !remove_persistent_volume_image(&storage, Some(&volumes_root), "acme", "bench-vol-1")
                 .expect("idempotent second remove")
+        );
+
+        // Auto-promote to XFS when kernel supports XFS and size >= 300 MiB, with
+        // clean fallback to ext4 if mkfs.xfs fails or kernel lacks XFS.
+        let fake_xfs_kernel = dir.join("vmlinux-xfs");
+        fs::write(&fake_xfs_kernel, b"\x7fELF...xfs_fs_type...").expect("write fake xfs kernel");
+        assert!(kernel_image_supports_xfs(&fake_xfs_kernel));
+        let fake_min_kernel = dir.join("vmlinux-min");
+        fs::write(&fake_min_kernel, b"\x7fELF...ext4_only...").expect("write fake min kernel");
+        assert!(!kernel_image_supports_xfs(&fake_min_kernel));
+
+        let mock_mkfs_xfs = dir.join("mock-mkfs-xfs.sh");
+        fs::write(
+            &mock_mkfs_xfs,
+            "#!/bin/sh\nfor last; do :; done\nprintf 'XFSB_FORMATTED_MARKER' > \"$last\"\n",
+        )
+        .expect("write mock mkfs.xfs");
+        fs::set_permissions(&mock_mkfs_xfs, fs::Permissions::from_mode(0o755))
+            .expect("chmod mock mkfs.xfs");
+
+        let mut xfs_policy = policy.clone();
+        xfs_policy.mounts[0].volume = Some(mabox_control::VolumeMountConfig {
+            volume_id: "xfs-vol-1".into(),
+            driver: VolumeDriverKind::BlockUblk,
+            size_mib: 512,
+            epoch: 0,
+            durable_lsn: 0,
+            shared_posix: None,
+        });
+        let xfs_opts = PrepareMountsOptions {
+            mke2fs_bin: Some(mock_mke2fs.clone()),
+            mkfs_xfs_bin: Some(mock_mkfs_xfs),
+            volumes_root: Some(volumes_root.clone()),
+            kernel_supports_xfs: true,
+        };
+        let sb_xfs_dir = dir.join("sb-xfs");
+        fs::create_dir_all(&sb_xfs_dir).expect("sb-xfs dir");
+        let prep_xfs = prepare_firecracker_mounts(
+            &storage,
+            &sb_xfs_dir,
+            &xfs_policy,
+            &BTreeMap::new(),
+            &xfs_opts,
+        )
+        .expect("prepare xfs volume");
+        assert!(prep_xfs.drives[0].is_persistent_volume);
+        let xfs_backing = volumes_root.join("acme").join("xfs-vol-1.img");
+        assert_eq!(
+            fs::read_to_string(&xfs_backing).expect("xfs backing bytes"),
+            "XFSB_FORMATTED_MARKER"
+        );
+
+        // Failing mkfs.xfs falls back cleanly to mke2fs ext4.
+        let failing_mkfs_xfs = dir.join("mock-failing-xfs.sh");
+        fs::write(&failing_mkfs_xfs, "#!/bin/sh\nexit 1\n").expect("write failing mkfs.xfs");
+        fs::set_permissions(&failing_mkfs_xfs, fs::Permissions::from_mode(0o755))
+            .expect("chmod failing mkfs.xfs");
+        let mut fallback_policy = xfs_policy.clone();
+        fallback_policy.mounts[0].volume = Some(mabox_control::VolumeMountConfig {
+            volume_id: "xfs-fallback-1".into(),
+            driver: VolumeDriverKind::BlockUblk,
+            size_mib: 512,
+            epoch: 0,
+            durable_lsn: 0,
+            shared_posix: None,
+        });
+        let fallback_opts = PrepareMountsOptions {
+            mke2fs_bin: Some(mock_mke2fs),
+            mkfs_xfs_bin: Some(failing_mkfs_xfs),
+            volumes_root: Some(volumes_root.clone()),
+            kernel_supports_xfs: true,
+        };
+        let sb_fb_dir = dir.join("sb-fb");
+        fs::create_dir_all(&sb_fb_dir).expect("sb-fb dir");
+        prepare_firecracker_mounts(
+            &storage,
+            &sb_fb_dir,
+            &fallback_policy,
+            &BTreeMap::new(),
+            &fallback_opts,
+        )
+        .expect("fallback to ext4 when mkfs.xfs fails");
+        assert_eq!(
+            fs::read_to_string(volumes_root.join("acme").join("xfs-fallback-1.img"))
+                .expect("fallback ext4 bytes"),
+            "FORMATTED_EXT4_MARKER"
         );
 
         let _ = fs::remove_dir_all(&dir);

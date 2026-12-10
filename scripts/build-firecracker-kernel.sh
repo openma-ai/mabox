@@ -21,7 +21,9 @@ set -euo pipefail
 
 KERNEL_VERSION="${MABOX_KERNEL_VERSION:-6.1.155}"
 TARGET_ARCH="${MABOX_TARGET_ARCH:-$(uname -m)}"
-OUT_DIR="${MABOX_KERNEL_OUT_DIR:-${HOME}/.mabox/artifacts}"
+# HOME may be unset under service managers / remote exec agents (set -u).
+USER_HOME="${HOME:-$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)}"
+OUT_DIR="${MABOX_KERNEL_OUT_DIR:-${USER_HOME:-/tmp}/.mabox/artifacts}"
 JOBS="${MABOX_KERNEL_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}"
 FIRECRACKER_CONFIG_REF="${MABOX_FIRECRACKER_CONFIG_REF:-main}"
 PRINT_OPTIONS=0

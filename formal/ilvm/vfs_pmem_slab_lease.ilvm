@@ -1,0 +1,215 @@
+// First-Principles ILVM specification for Route B (`mabox-vfs` Read-Only
+// `virtio-pmem` Chunk Slab Zero-Copy Data Plane over `FUSE-over-vsock`).
+//
+// Universal safety & liveness invariants (`INV-S26`, `INV-SEC9`, `INV-L13`):
+//   1. `INV_SLAB_NO_OVERWRITE_WHILE_LEASED`: The host MUST NEVER overwrite or
+//      reallocate a `pmem` slab slot while a guest read lease is active —
+//      including across `Ambiguous(applied=true)` and `Cancel(applied=true)`
+//      outcomes on vsock send.
+//   2. `INV_SLAB_GENERATION_NO_ABA`: Every slot allocation advances a strictly
+//      bounded monotonic `slot_gen`; stale releases from an older generation or
+//      pre-restore epoch MUST NEVER free a newer active lease.
+//   3. `INV_SLAB_TRUST_DOMAIN_ISOLATION`: A `virtio-pmem` slab bound to `TdA`
+//      MUST NEVER admit chunk writes belonging to any other trust domain (`TdB`).
+//   4. `INV_SLAB_QUIESCE_AND_POST_RESTORE_SAFETY`: Entering `Quiesced` (Pause /
+//      Snapshot) requires zero active guest leases (`slot_state == SlotFree`);
+//      `PostRestore` advances `slab_epoch` before re-enabling zero-copy reads.
+//   5. `LIVE_SLAB_LEASE_CONVERGES`: Under strong fairness, every leased slot
+//      eventually returns to `SlotFree` (via guest release or disconnect
+//      watchdog abort) — zero permanent slab leak.
+
+module vfs_pmem_slab_lease version 1
+
+type TrustDomain = enum { TdA, TdB }
+type SlabPhase = enum { Disabled, Enabled, Quiescing, Quiesced, Aborted }
+type SlotState = enum { SlotFree, SlotLeased }
+
+state VfsPmemSlab {
+  slab_phase: SlabPhase = Disabled,
+  slab_owner_td: TrustDomain = TdA,
+  slot_state: SlotState = SlotFree,
+  slot_data_td: TrustDomain = TdA,
+  slot_gen: u64 = 0,
+  leased_gen: u64 = 0,
+  slab_epoch: u64 = 0,
+  enable_acked: bool = false,
+  lease_acked: bool = false,
+  quiesce_acked: bool = false,
+  restore_acked: bool = false,
+  read_served_ok: bool = false,
+  cross_td_leak: bool = false,
+  torn_read: bool = false,
+  was_aborted: bool = false,
+}
+
+effects {
+  mutating negotiate_pmem_slab(next_epoch: u64) -> ()
+    apply {
+      slab_phase = Enabled;
+      slab_epoch = next_epoch;
+      quiesce_acked = false;
+      restore_acked = false;
+    };
+
+  mutating write_and_lease_slot(next_gen: u64) -> ()
+    apply {
+      slot_state = SlotLeased;
+      slot_data_td = slab_owner_td;
+      slot_gen = next_gen;
+      leased_gen = next_gen;
+      read_served_ok = false;
+    };
+
+  mutating finish_quiesce() -> ()
+    apply {
+      slab_phase = Quiesced;
+      enable_acked = false;
+      restore_acked = false;
+      lease_acked = false;
+    };
+
+  mutating post_restore_rebind(next_epoch: u64) -> ()
+    apply {
+      slab_phase = Enabled;
+      slab_epoch = next_epoch;
+      slot_state = SlotFree;
+      leased_gen = 0;
+      quiesce_acked = false;
+      lease_acked = false;
+      read_served_ok = false;
+    };
+}
+
+invariant INV_SLAB_NO_OVERWRITE_WHILE_LEASED "Host MUST NEVER overwrite or prematurely free a pmem slab slot while leased" {
+  torn_read == false &&
+  (slot_state == SlotLeased => (slab_phase == Enabled || slab_phase == Quiescing)) &&
+  (lease_acked == true => (slot_state == SlotLeased && leased_gen == slot_gen && slot_gen > 0)) &&
+  (read_served_ok == true => (slot_state == SlotFree && slot_gen > 0 && leased_gen == 0 && lease_acked == false))
+}
+
+invariant INV_SLAB_GENERATION_NO_ABA "Slot generation is strictly bounded and active leases match current generation (no ABA free)" {
+  slot_gen <= 2 &&
+  slab_epoch <= 2 &&
+  (slot_state == SlotLeased => (leased_gen == slot_gen && slot_gen > 0)) &&
+  (slot_state == SlotFree => leased_gen == 0)
+}
+
+invariant INV_SLAB_TRUST_DOMAIN_ISOLATION "Per-TrustDomain pmem slab MUST NEVER contain cross-domain chunk data" {
+  cross_td_leak == false &&
+  slot_data_td == slab_owner_td
+}
+
+invariant INV_SLAB_QUIESCE_AND_POST_RESTORE_SAFETY "Quiesce requires drained leases; enable/quiesce/restore acks require durable state" {
+  (slab_phase == Quiesced => (slot_state == SlotFree && leased_gen == 0 && lease_acked == false)) &&
+  (slab_phase == Aborted => (was_aborted == true && slot_state == SlotFree && leased_gen == 0 && enable_acked == false && lease_acked == false)) &&
+  (was_aborted == true => slab_phase == Aborted) &&
+  (slab_phase == Disabled => (slot_state == SlotFree && slab_epoch == 0 && slot_gen == 0 && enable_acked == false && lease_acked == false)) &&
+  (enable_acked == true => (slab_phase == Enabled && slab_epoch == 1)) &&
+  (quiesce_acked == true => (slab_phase == Quiesced && slot_state == SlotFree)) &&
+  (restore_acked == true => (slab_phase == Enabled && slab_epoch == 2 && quiesce_acked == false))
+}
+
+eventually strong_fair LIVE_SLAB_LEASE_CONVERGES "Under fair scheduling, every leased slot eventually returns to SlotFree" {
+  slot_state == SlotLeased ~> slot_state == SlotFree
+}
+
+// 1. Host & Guest negotiate read-only per-TrustDomain virtio-pmem Chunk Slab.
+flow enable_pmem_slab()
+  requires slab_phase == Disabled && slab_epoch == 0 && was_aborted == false
+{
+  let next_ep = slab_epoch + 1;
+  @negotiate_slab
+  perform negotiate_pmem_slab(next_ep) on {
+    Rejected | Ambiguous => {
+      return Err("slab_negotiation_failed");
+    }
+  };
+  enable_acked = true;
+  return Ok();
+}
+
+// 2. Host atomically populates a free 256 KiB slot strictly for `slab_owner_td`
+//    and issues the tiny 32-byte `FuseReadSlabResp(slot_id, slot_gen)` frame.
+//    On Rejected/Ambiguous/Cancel, the host does NOT force SlotFree: if the
+//    lease applied remotely, it stays fenced in SlotLeased until guest release
+//    or disconnect watchdog abort.
+flow host_serve_read_via_slab()
+  requires slab_phase == Enabled && slot_state == SlotFree && slot_gen < 2
+{
+  let next_g = slot_gen + 1;
+  read_served_ok = false;
+  @lease_slot
+  perform write_and_lease_slot(next_g) on {
+    Rejected | Ambiguous => {
+      return Err("slab_lease_not_acked");
+    }
+  };
+  lease_acked = true;
+  return Ok();
+}
+
+// 3. Guest finishes zero-copy DAX read from `/dev/pmemX`, writes to `/dev/fuse`,
+//    and returns `PmemSlabRelease(slot_id, slot_gen)` matching current `leased_gen`.
+flow guest_release_matching_lease()
+  requires (slab_phase == Enabled || slab_phase == Quiescing) && slot_state == SlotLeased && leased_gen == slot_gen
+{
+  slot_state = SlotFree;
+  leased_gen = 0;
+  lease_acked = false;
+  read_served_ok = true;
+  return Ok();
+}
+
+// 4. Host starts Firecracker Pause/Snapshot quiesce while a lease is in-flight.
+flow host_begin_quiesce()
+  requires slab_phase == Enabled && slot_state == SlotLeased
+{
+  slab_phase = Quiescing;
+  enable_acked = false;
+  restore_acked = false;
+  return Ok();
+}
+
+// 5. Once in-flight leases drain (`slot_state == SlotFree`), Quiesce completes.
+flow host_complete_quiesce()
+  requires (slab_phase == Enabled || slab_phase == Quiescing) && slot_state == SlotFree
+{
+  @quiesce_slab
+  perform finish_quiesce() on {
+    Rejected | Ambiguous => {
+      return Err("quiesce_retry");
+    }
+  };
+  quiesce_acked = true;
+  return Ok();
+}
+
+// 6. After Resume/Fork/Cross-Node Restore, host advances `slab_epoch` before
+//    re-enabling zero-copy slab reads (fencing out any pre-snapshot references).
+flow host_post_restore_rebind()
+  requires slab_phase == Quiesced && slab_epoch == 1
+{
+  @restore_slab
+  perform post_restore_rebind(2) on {
+    Rejected | Ambiguous => {
+      return Err("restore_rebind_failed");
+    }
+  };
+  restore_acked = true;
+  return Ok();
+}
+
+// 7. Unexpected vsock disconnect watchdog aborts active/fenced leases so slots never leak.
+flow watchdog_abort_on_disconnect()
+  requires (slab_phase == Enabled || slab_phase == Quiescing) && slot_state == SlotLeased
+{
+  slab_phase = Aborted;
+  was_aborted = true;
+  slot_state = SlotFree;
+  leased_gen = 0;
+  enable_acked = false;
+  lease_acked = false;
+  restore_acked = false;
+  read_served_ok = false;
+  return Ok();
+}

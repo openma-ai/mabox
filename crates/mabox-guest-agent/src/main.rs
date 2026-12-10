@@ -270,6 +270,13 @@ enum GuestBootMount {
         mount_path: String,
         mode: GuestBlkMode,
     },
+    /// Read-only `virtio-pmem` persistent-memory device mounted with `ext4`
+    /// `dax=always` (Route A, falls back cleanly to plain `ro` if non-DAX kernel).
+    Pmem {
+        device: String,
+        mount_path: String,
+        ephemeral: bool,
+    },
     VaultBind {
         source_path: String,
         target_path: String,
@@ -380,6 +387,17 @@ fn parse_guest_boot_directives(cmdline: &str) -> GuestBootDirectives {
                         device: (*device).to_owned(),
                         mount_path: (*mount_path).to_owned(),
                         mode: parsed_mode,
+                    });
+                }
+                ["pmem", device, mount_path, mode]
+                    if device.starts_with('/')
+                        && mount_path.starts_with('/')
+                        && matches!(*mode, "ro" | "ephemeral") =>
+                {
+                    out.mounts.push(GuestBootMount::Pmem {
+                        device: (*device).to_owned(),
+                        mount_path: (*mount_path).to_owned(),
+                        ephemeral: *mode == "ephemeral",
                     });
                 }
                 ["vfs", id_raw, mount_path, mode] if mount_path.starts_with('/') => {
@@ -598,6 +616,70 @@ fn mount_guest_blk_directive(idx: usize, device: &str, mount_path: &str, mode: G
 }
 
 #[cfg(target_os = "linux")]
+fn mount_guest_pmem_directive(idx: usize, device: &str, mount_path: &str, ephemeral: bool) {
+    use nix::mount::MsFlags;
+
+    let ro_flags = MsFlags::MS_RDONLY | MsFlags::MS_NOSUID | MsFlags::MS_NODEV;
+    let mount_dax_or_ro = |target: &str| -> Result<(), nix::errno::Errno> {
+        match nix::mount::mount(
+            Some(device),
+            target,
+            Some("ext4"),
+            ro_flags,
+            Some("dax=always"),
+        ) {
+            Ok(()) | Err(nix::errno::Errno::EBUSY) => Ok(()),
+            Err(_) => match nix::mount::mount(
+                Some(device),
+                target,
+                Some("ext4"),
+                ro_flags,
+                Option::<&str>::None,
+            ) {
+                Ok(()) | Err(nix::errno::Errno::EBUSY) => Ok(()),
+                Err(err) => Err(err),
+            },
+        }
+    };
+
+    if !ephemeral {
+        let _ = std::fs::create_dir_all(mount_path);
+        if let Err(err) = mount_dax_or_ro(mount_path) {
+            eprintln!(
+                "mabox guest-agent PID 1 pmem ro dax mount {device} -> {mount_path} warning: {err}"
+            );
+        }
+        return;
+    }
+
+    let lower = format!("/run/mabox-mounts/pmem_lower_{idx}");
+    let upper = format!("/run/mabox-mounts/pmem_upper_{idx}");
+    let work = format!("/run/mabox-mounts/pmem_work_{idx}");
+    for dir in [lower.as_str(), upper.as_str(), work.as_str(), mount_path] {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(err) = mount_dax_or_ro(lower.as_str()) {
+        eprintln!(
+            "mabox guest-agent PID 1 pmem ephemeral lower mount {device} -> {lower} warning: {err}"
+        );
+        return;
+    }
+    let ovl_opts = format!("lowerdir={lower},upperdir={upper},workdir={work}");
+    if let Err(err) = nix::mount::mount(
+        Some("overlay"),
+        mount_path,
+        Some("overlay"),
+        MsFlags::empty(),
+        Some(ovl_opts.as_str()),
+    ) && err != nix::errno::Errno::EBUSY
+    {
+        eprintln!(
+            "mabox guest-agent PID 1 pmem ephemeral overlay mount -> {mount_path} warning: {err}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn configure_guest_virtio_net(net: &GuestNetDirective) {
     let ip_bin = ["/sbin/ip", "/usr/sbin/ip", "/bin/ip"]
         .into_iter()
@@ -735,6 +817,11 @@ fn apply_guest_boot_directives() {
                 mount_path,
                 mode,
             } => mount_guest_blk_directive(idx, device, mount_path, *mode),
+            GuestBootMount::Pmem {
+                device,
+                mount_path,
+                ephemeral,
+            } => mount_guest_pmem_directive(idx, device, mount_path, *ephemeral),
             GuestBootMount::VaultBind {
                 source_path,
                 target_path,
@@ -753,8 +840,52 @@ fn apply_guest_boot_directives() {
 }
 
 #[cfg(target_os = "linux")]
+fn rootfs_is_readonly_or_pmem() -> bool {
+    if let Ok(cmdline) = std::fs::read_to_string("/proc/cmdline")
+        && cmdline
+            .split_whitespace()
+            .any(|tok| tok.starts_with("root=/dev/pmem") || tok == "ro")
+    {
+        return true;
+    }
+    if let Ok(mounts) = std::fs::read_to_string("/proc/mounts") {
+        for line in mounts.lines() {
+            let mut parts = line.split_whitespace();
+            let _dev = parts.next();
+            let mp = parts.next();
+            let _fstype = parts.next();
+            let opts = parts.next();
+            if mp == Some("/")
+                && opts.is_some_and(|o| {
+                    o.split(',')
+                        .any(|flag| flag == "ro" || flag.starts_with("dax"))
+                })
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
 fn tune_guest_runtime_for_throughput() {
     use nix::mount::MsFlags;
+
+    // NEVER remount a read-only `virtio-pmem` DAX rootfs as read-write!
+    // Firecracker's `virtio_pmem` driver does not call `set_disk_ro()`, so an
+    // rw remount succeeds at the VFS layer and causes a ~44x KVM EPT write-fault
+    // storm whenever user code (e.g. Python `__pycache__`) attempts a write.
+    if rootfs_is_readonly_or_pmem() {
+        let _ = nix::mount::mount(
+            Option::<&str>::None,
+            "/",
+            Option::<&str>::None,
+            MsFlags::MS_REMOUNT | MsFlags::MS_RDONLY | MsFlags::MS_NOATIME | MsFlags::MS_NODIRATIME,
+            Option::<&str>::None,
+        );
+        return;
+    }
 
     // Best-effort remount `/` with noatime/nodiratime + relaxed ext4 commit interval
     // to eliminate atime writes and frequent journal flushes during `pnpm`/`cargo` bursts.
@@ -1329,6 +1460,9 @@ mod tests {
             mabox.mount=blk:/dev/vdc:/data:rw \
             mabox.mount=blk:/dev/vdd:/run/mabox-vaults:ro \
             mabox.mount=blk:/dev/vde:/mnt/bench-volume:rwsync \
+            mabox.mount=pmem:/dev/pmem0:/data:ro \
+            mabox.mount=pmem:/dev/pmem1:/workspace-dax:ephemeral \
+            mabox.mount=pmem:/dev/pmem2:/bad-rw:rw \
             mabox.mount=vfs:1:/mnt/oss:ro \
             mabox.mount=vfs:2:/mnt/skills:rw \
             mabox.vault=/run/mabox-vaults/s0:/run/secrets/api-key \
@@ -1382,6 +1516,16 @@ mod tests {
                     device: "/dev/vde".into(),
                     mount_path: "/mnt/bench-volume".into(),
                     mode: GuestBlkMode::PersistentReadWrite,
+                },
+                GuestBootMount::Pmem {
+                    device: "/dev/pmem0".into(),
+                    mount_path: "/data".into(),
+                    ephemeral: false,
+                },
+                GuestBootMount::Pmem {
+                    device: "/dev/pmem1".into(),
+                    mount_path: "/workspace-dax".into(),
+                    ephemeral: true,
                 },
                 GuestBootMount::Vfs {
                     mount_id: 1,

@@ -483,6 +483,37 @@ pub enum VfsVsockFrame {
         restored_mounts: Vec<u32>,
         missing_mounts: Vec<u32>,
     },
+    /// Host -> Guest negotiation enabling the per-TrustDomain read-only
+    /// `virtio-pmem` Chunk Slab zero-copy read path (Route B, `INV-S21`/`INV-SEC9`).
+    PmemSlabEnable {
+        slab_device: String,
+        slot_size_bytes: u32,
+        slot_count: u32,
+        slab_epoch: u64,
+    },
+    /// Guest -> Host acknowledgment after opening & bounds-checking `slab_device`.
+    PmemSlabEnableAck {
+        ok: bool,
+        mapped_bytes: u64,
+        error: Option<String>,
+    },
+    /// Host -> Guest 32-byte zero-copy `FUSE_READ` reply pointing into the read-only
+    /// `virtio-pmem` Chunk Slab instead of copying up to 256 KiB inline over vsock.
+    FuseReadSlabResponse {
+        mount_id: u32,
+        fuse_unique: u64,
+        slot_id: u32,
+        slot_gen: u64,
+        slab_epoch: u64,
+        data_len: u32,
+    },
+    /// Guest -> Host 20-byte release returning a leased `pmem` slab slot after
+    /// writing the zero-copy read bytes to guest `/dev/fuse`.
+    PmemSlabRelease {
+        slot_id: u32,
+        slot_gen: u64,
+        slab_epoch: u64,
+    },
 }
 
 const VFS_TAG_FUSE_REQ: u8 = 1;
@@ -495,6 +526,10 @@ const VFS_TAG_QUIESCE_REQ: u8 = 7;
 const VFS_TAG_QUIESCE_ACK: u8 = 8;
 const VFS_TAG_POST_RESTORE_REQ: u8 = 9;
 const VFS_TAG_POST_RESTORE_ACK: u8 = 10;
+const VFS_TAG_PMEM_SLAB_ENABLE: u8 = 11;
+const VFS_TAG_PMEM_SLAB_ENABLE_ACK: u8 = 12;
+const VFS_TAG_FUSE_READ_SLAB_RESP: u8 = 13;
+const VFS_TAG_PMEM_SLAB_RELEASE: u8 = 14;
 
 #[derive(Serialize, Deserialize)]
 struct VfsAttachWire {
@@ -526,6 +561,22 @@ struct VfsPostRestoreReqWire {
 struct VfsPostRestoreAckWire {
     restored_mounts: Vec<u32>,
     missing_mounts: Vec<u32>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct VfsPmemSlabEnableWire {
+    slab_device: String,
+    slot_size_bytes: u32,
+    slot_count: u32,
+    slab_epoch: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct VfsPmemSlabEnableAckWire {
+    ok: bool,
+    mapped_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 /// Writes one multiplexed [`VfsVsockFrame`] onto `writer` (`[tag:1][mount_id:4][len:4][payload]`).
@@ -616,6 +667,61 @@ pub fn write_vfs_vsock_frame<W: Write>(writer: &mut W, frame: &VfsVsockFrame) ->
             })
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
             (VFS_TAG_POST_RESTORE_ACK, 0, bytes)
+        }
+        VfsVsockFrame::PmemSlabEnable {
+            slab_device,
+            slot_size_bytes,
+            slot_count,
+            slab_epoch,
+        } => {
+            let bytes = serde_json::to_vec(&VfsPmemSlabEnableWire {
+                slab_device: slab_device.clone(),
+                slot_size_bytes: *slot_size_bytes,
+                slot_count: *slot_count,
+                slab_epoch: *slab_epoch,
+            })
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+            (VFS_TAG_PMEM_SLAB_ENABLE, 0, bytes)
+        }
+        VfsVsockFrame::PmemSlabEnableAck {
+            ok,
+            mapped_bytes,
+            error,
+        } => {
+            let bytes = serde_json::to_vec(&VfsPmemSlabEnableAckWire {
+                ok: *ok,
+                mapped_bytes: *mapped_bytes,
+                error: error.clone(),
+            })
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+            (VFS_TAG_PMEM_SLAB_ENABLE_ACK, 0, bytes)
+        }
+        VfsVsockFrame::FuseReadSlabResponse {
+            mount_id,
+            fuse_unique,
+            slot_id,
+            slot_gen,
+            slab_epoch,
+            data_len,
+        } => {
+            let mut bytes = Vec::with_capacity(32);
+            bytes.extend_from_slice(&fuse_unique.to_be_bytes());
+            bytes.extend_from_slice(&slot_id.to_be_bytes());
+            bytes.extend_from_slice(&data_len.to_be_bytes());
+            bytes.extend_from_slice(&slot_gen.to_be_bytes());
+            bytes.extend_from_slice(&slab_epoch.to_be_bytes());
+            (VFS_TAG_FUSE_READ_SLAB_RESP, *mount_id, bytes)
+        }
+        VfsVsockFrame::PmemSlabRelease {
+            slot_id,
+            slot_gen,
+            slab_epoch,
+        } => {
+            let mut bytes = Vec::with_capacity(20);
+            bytes.extend_from_slice(&slot_id.to_be_bytes());
+            bytes.extend_from_slice(&slot_gen.to_be_bytes());
+            bytes.extend_from_slice(&slab_epoch.to_be_bytes());
+            (VFS_TAG_PMEM_SLAB_RELEASE, 0, bytes)
         }
     };
 
@@ -739,6 +845,78 @@ pub fn read_vfs_vsock_frame_opt<R: Read>(reader: &mut R) -> io::Result<Option<Vf
             VfsVsockFrame::PostRestoreAck {
                 restored_mounts: parsed.restored_mounts,
                 missing_mounts: parsed.missing_mounts,
+            }
+        }
+        VFS_TAG_PMEM_SLAB_ENABLE => {
+            let parsed: VfsPmemSlabEnableWire = serde_json::from_slice(&payload)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+            VfsVsockFrame::PmemSlabEnable {
+                slab_device: parsed.slab_device,
+                slot_size_bytes: parsed.slot_size_bytes,
+                slot_count: parsed.slot_count,
+                slab_epoch: parsed.slab_epoch,
+            }
+        }
+        VFS_TAG_PMEM_SLAB_ENABLE_ACK => {
+            let parsed: VfsPmemSlabEnableAckWire = serde_json::from_slice(&payload)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+            VfsVsockFrame::PmemSlabEnableAck {
+                ok: parsed.ok,
+                mapped_bytes: parsed.mapped_bytes,
+                error: parsed.error,
+            }
+        }
+        VFS_TAG_FUSE_READ_SLAB_RESP => {
+            if payload.len() != 32 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid FuseReadSlabResponse payload length",
+                ));
+            }
+            let fuse_unique = u64::from_be_bytes(payload[0..8].try_into().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid fuse_unique bytes")
+            })?);
+            let slot_id = u32::from_be_bytes(payload[8..12].try_into().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid slot_id bytes")
+            })?);
+            let data_len = u32::from_be_bytes(payload[12..16].try_into().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid data_len bytes")
+            })?);
+            let slot_gen = u64::from_be_bytes(payload[16..24].try_into().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid slot_gen bytes")
+            })?);
+            let slab_epoch = u64::from_be_bytes(payload[24..32].try_into().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid slab_epoch bytes")
+            })?);
+            VfsVsockFrame::FuseReadSlabResponse {
+                mount_id,
+                fuse_unique,
+                slot_id,
+                slot_gen,
+                slab_epoch,
+                data_len,
+            }
+        }
+        VFS_TAG_PMEM_SLAB_RELEASE => {
+            if payload.len() != 20 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid PmemSlabRelease payload length",
+                ));
+            }
+            let slot_id = u32::from_be_bytes(payload[0..4].try_into().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid slot_id bytes")
+            })?);
+            let slot_gen = u64::from_be_bytes(payload[4..12].try_into().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid slot_gen bytes")
+            })?);
+            let slab_epoch = u64::from_be_bytes(payload[12..20].try_into().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid slab_epoch bytes")
+            })?);
+            VfsVsockFrame::PmemSlabRelease {
+                slot_id,
+                slot_gen,
+                slab_epoch,
             }
         }
         other => {
@@ -1860,6 +2038,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn vfs_vsock_frames_round_trip_all_variants() {
         let frames = vec![
             VfsVsockFrame::FuseRequest {
@@ -1900,6 +2079,35 @@ mod tests {
                 restored_mounts: vec![1],
                 missing_mounts: vec![2],
             },
+            VfsVsockFrame::PmemSlabEnable {
+                slab_device: "/dev/pmem0".to_owned(),
+                slot_size_bytes: 262_144,
+                slot_count: 64,
+                slab_epoch: 1,
+            },
+            VfsVsockFrame::PmemSlabEnableAck {
+                ok: true,
+                mapped_bytes: 16 * 1024 * 1024,
+                error: None,
+            },
+            VfsVsockFrame::PmemSlabEnableAck {
+                ok: false,
+                mapped_bytes: 0,
+                error: Some("device missing".to_owned()),
+            },
+            VfsVsockFrame::FuseReadSlabResponse {
+                mount_id: 3,
+                fuse_unique: 0x0102_0304_0506_0708,
+                slot_id: 7,
+                slot_gen: 11,
+                slab_epoch: 2,
+                data_len: 131_072,
+            },
+            VfsVsockFrame::PmemSlabRelease {
+                slot_id: 7,
+                slot_gen: 11,
+                slab_epoch: 2,
+            },
         ];
 
         let mut wire = Vec::new();
@@ -1917,6 +2125,55 @@ mod tests {
             read_vfs_vsock_frame_opt(&mut cursor).expect("clean eof"),
             None
         );
+
+        // Verify compact fixed binary wire sizes for hot-path zero-copy frames:
+        // 9B header ([tag:1][mount_id:4][len:4]) + 32B payload = 41B for FuseReadSlabResponse,
+        // 9B header + 20B payload = 29B for PmemSlabRelease.
+        let mut slab_resp_wire = Vec::new();
+        write_vfs_vsock_frame(
+            &mut slab_resp_wire,
+            &VfsVsockFrame::FuseReadSlabResponse {
+                mount_id: 1,
+                fuse_unique: 9,
+                slot_id: 0,
+                slot_gen: 1,
+                slab_epoch: 1,
+                data_len: 4096,
+            },
+        )
+        .expect("encode slab resp");
+        assert_eq!(slab_resp_wire.len(), 9 + 32);
+
+        let mut slab_rel_wire = Vec::new();
+        write_vfs_vsock_frame(
+            &mut slab_rel_wire,
+            &VfsVsockFrame::PmemSlabRelease {
+                slot_id: 0,
+                slot_gen: 1,
+                slab_epoch: 1,
+            },
+        )
+        .expect("encode slab rel");
+        assert_eq!(slab_rel_wire.len(), 9 + 20);
+
+        // Truncated/malformed binary payloads fail closed with InvalidData.
+        let mut bad_resp = Vec::new();
+        bad_resp.push(13_u8);
+        bad_resp.extend_from_slice(&1_u32.to_be_bytes());
+        bad_resp.extend_from_slice(&12_u32.to_be_bytes());
+        bad_resp.extend_from_slice(&[0_u8; 12]);
+        let err = read_vfs_vsock_frame_opt(&mut bad_resp.as_slice())
+            .expect_err("truncated FuseReadSlabResponse must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        let mut bad_rel = Vec::new();
+        bad_rel.push(14_u8);
+        bad_rel.extend_from_slice(&0_u32.to_be_bytes());
+        bad_rel.extend_from_slice(&8_u32.to_be_bytes());
+        bad_rel.extend_from_slice(&[0_u8; 8]);
+        let err = read_vfs_vsock_frame_opt(&mut bad_rel.as_slice())
+            .expect_err("truncated PmemSlabRelease must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 
     #[test]

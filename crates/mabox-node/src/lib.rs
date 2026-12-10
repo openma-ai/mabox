@@ -23,8 +23,8 @@ use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use mabox_firecracker::{
     BootSource, CpuTemplate, Drive, DriveCacheType, DriveIoEngine, FirecrackerClient,
     FirecrackerError, FirecrackerSession, MachineConfig, MemoryBackend, MemoryBackendType,
-    NetworkInterface, NetworkOverride, RateLimiter, SnapshotCreate, SnapshotLoad, SnapshotType,
-    Vsock, VsockOverride,
+    NetworkInterface, NetworkOverride, PmemDevice, RateLimiter, SnapshotCreate, SnapshotLoad,
+    SnapshotType, Vsock, VsockOverride, firecracker_version_supports_pmem,
 };
 use mabox_protocol::{DirEntry, Frame, OutputStream, Payload, read_frame, write_frame};
 use mabox_proxy::{
@@ -2300,6 +2300,9 @@ struct FirecrackerRecord {
     /// Optional per-sandbox Linux `cgroup v2` leaf directory attached when
     /// `zram` overcommit is enabled (`memory.high` / `memory.swap.max` / `memory.reclaim`).
     cgroup_dir: Option<PathBuf>,
+    /// Optional Route B per-TrustDomain `virtio-pmem` Chunk Slab attached for
+    /// zero-copy `mabox-vfs` reads over `FUSE-over-vsock:1028`.
+    vfs_pmem_slab: Option<storage_mounts::PreparedVfsPmemSlab>,
     /// Authoritative pure Sans-I/O execution & egress-fencing phase
     /// (`mabox_core::fsm::node::RuntimeInstanceLifecycleFsm`).
     lifecycle: mabox_core::fsm::node::RuntimeInstancePhase,
@@ -2416,6 +2419,14 @@ pub struct FirecrackerRuntime {
     cpu_allocator: PhysicalCoreAllocator,
     apply_os_cpu_affinity: bool,
     secret_resolver: SecretResolver,
+    /// Cached runtime probe of Firecracker `>= v1.12` `PUT /pmem/{id}` support
+    /// (zero-config auto-promotion for Route A DAX mounts & Route B VFS slab).
+    pmem_dax_supported: std::sync::OnceLock<bool>,
+    /// Per-kernel-image cache of whether the uncompressed `vmlinux`/`Image`
+    /// binary has `CONFIG_VIRTIO_PMEM=y` + `CONFIG_BLK_DEV_PMEM=y` compiled in,
+    /// preventing Route A/B promotion on stock `ComputeSDK` kernels that lack
+    /// `/dev/pmemX` drivers.
+    kernel_pmem_cache: Mutex<HashMap<PathBuf, bool>>,
 }
 
 impl FirecrackerRuntime {
@@ -2480,6 +2491,8 @@ impl FirecrackerRuntime {
             cpu_allocator: PhysicalCoreAllocator::detect_host(),
             apply_os_cpu_affinity: true,
             secret_resolver: SecretResolver::from_env(),
+            pmem_dax_supported: std::sync::OnceLock::new(),
+            kernel_pmem_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -2525,6 +2538,8 @@ impl FirecrackerRuntime {
             cpu_allocator: PhysicalCoreAllocator::detect_host(),
             apply_os_cpu_affinity: true,
             secret_resolver: SecretResolver::from_env(),
+            pmem_dax_supported: std::sync::OnceLock::new(),
+            kernel_pmem_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -2591,7 +2606,52 @@ impl FirecrackerRuntime {
             cpu_allocator: PhysicalCoreAllocator::detect_host(),
             apply_os_cpu_affinity: true,
             secret_resolver: SecretResolver::from_env(),
+            pmem_dax_supported: std::sync::OnceLock::new(),
+            kernel_pmem_cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Auto-probes whether the configured Firecracker binary supports
+    /// `PUT /pmem/{id}` (`>= v1.12`) for zero-config Route A & Route B
+    /// `virtio-pmem` DAX promotion.
+    #[must_use]
+    pub fn supports_virtio_pmem_dax(&self) -> bool {
+        *self
+            .pmem_dax_supported
+            .get_or_init(|| probe_firecracker_pmem_support(&self.config.firecracker_bin))
+    }
+
+    /// Auto-probes whether BOTH the configured Firecracker binary (`>= v1.12`)
+    /// AND `kernel_image` (`CONFIG_VIRTIO_PMEM=y` + `CONFIG_BLK_DEV_PMEM=y`)
+    /// support `virtio-pmem` DAX. Stock `ComputeSDK` kernels without `virtio_pmem`
+    /// cleanly return `false` and remain on `virtio-blk`.
+    #[must_use]
+    pub fn supports_virtio_pmem_dax_for_kernel(&self, kernel_image: &Path) -> bool {
+        if !self.supports_virtio_pmem_dax() {
+            return false;
+        }
+        let mut cache = self
+            .kernel_pmem_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(&cached) = cache.get(kernel_image) {
+            return cached;
+        }
+        let supported = probe_kernel_image_supports_virtio_pmem(kernel_image);
+        cache.insert(kernel_image.to_path_buf(), supported);
+        supported
+    }
+
+    /// Returns the attached Route B per-TrustDomain `virtio-pmem` Chunk Slab
+    /// metadata for a running Firecracker sandbox, if any.
+    #[must_use]
+    pub fn sandbox_vfs_pmem_slab(
+        &self,
+        id: &SandboxId,
+    ) -> Option<&storage_mounts::PreparedVfsPmemSlab> {
+        self.sandboxes
+            .get(id)
+            .and_then(|record| record.vfs_pmem_slab.as_ref())
     }
 
     /// Overrides the host-side [`SecretResolver`] used for `VaultRef` and `mabox-proxy`
@@ -4815,8 +4875,22 @@ impl FirecrackerRuntime {
             .labels
             .get("mabox.tenant")
             .map(String::as_str);
+        let may_use_pmem = normalized_policy.resolved_harness.is_some()
+            || normalized_policy.mounts.iter().any(|m| {
+                matches!(
+                    m.kind,
+                    mabox_control::MountKind::Shadow
+                        | mabox_control::MountKind::ObjectStore
+                        | mabox_control::MountKind::OciImage
+                        | mabox_control::MountKind::VirtualFs
+                )
+            });
+        let enable_pmem_dax =
+            may_use_pmem && self.supports_virtio_pmem_dax_for_kernel(&settings.kernel_image);
         let mount_opts = storage_mounts::PrepareMountsOptions {
             kernel_supports_xfs: storage_mounts::kernel_image_supports_xfs(&settings.kernel_image),
+            enable_pmem_dax,
+            shared_pmem_cache_dir: Some(self.config.state_dir.join("pmem-cache")),
             ..storage_mounts::PrepareMountsOptions::default()
         };
         let prepared_mounts = match storage_mounts::prepare_firecracker_mounts_with_resolver(
@@ -4980,6 +5054,7 @@ impl FirecrackerRuntime {
             spec,
             &settings,
             &prepared_mounts.drives,
+            &prepared_mounts.pmem_devices,
             fc_nic.as_ref(),
         ) {
             Ok(session) => session,
@@ -5049,6 +5124,7 @@ impl FirecrackerRuntime {
             tap_attachment,
             cpu_pin_lease,
             cgroup_dir,
+            vfs_pmem_slab: prepared_mounts.vfs_pmem_slab,
             lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
         };
         let _ = self.write_reattach_manifest(id, &record);
@@ -5631,6 +5707,7 @@ impl FirecrackerRuntime {
                 tap_attachment: manifest.tap_attachment.clone(),
                 cpu_pin_lease: None,
                 cgroup_dir: None,
+                vfs_pmem_slab: None,
                 lifecycle,
             };
             let _ = self.write_reattach_manifest(&id, &record);
@@ -6124,11 +6201,12 @@ impl FirecrackerRuntime {
             spec,
             &settings,
             &[],
+            &[],
             None,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn configure_new_vm_with_settings(
         &self,
         socket_path: &Path,
@@ -6137,6 +6215,7 @@ impl FirecrackerRuntime {
         spec: &SandboxSpec,
         settings: &EffectiveVmSettings,
         extra_drives: &[storage_mounts::PreparedDrive],
+        pmem_devices: &[storage_mounts::PreparedPmemDevice],
         network_interface: Option<&NetworkInterface>,
     ) -> Result<FirecrackerSession, FirecrackerRuntimeError> {
         let mut session = self.wait_for_session(socket_path)?;
@@ -6203,6 +6282,16 @@ impl FirecrackerRuntime {
                     cache_type: drive_cache_type,
                     io_engine: drive_io_engine,
                     rate_limiter: settings.drive_rate_limiter.clone(),
+                })
+                .map_err(FirecrackerRuntimeError::Api)?;
+        }
+        for pmem in pmem_devices {
+            session
+                .put_pmem(&PmemDevice {
+                    id: pmem.id.clone(),
+                    path_on_host: pmem.relative_path.clone(),
+                    root_device: false,
+                    read_only: pmem.read_only,
                 })
                 .map_err(FirecrackerRuntimeError::Api)?;
         }
@@ -7937,6 +8026,50 @@ impl FirecrackerRuntime {
             return Err(FirecrackerRuntimeError::Io(error));
         }
 
+        let has_vfs_mounts = normalized_policy.mounts.iter().any(|m| {
+            matches!(
+                m.kind,
+                mabox_control::MountKind::ObjectStore
+                    | mabox_control::MountKind::OciImage
+                    | mabox_control::MountKind::VirtualFs
+            )
+        }) || normalized_policy
+            .resolved_harness
+            .as_ref()
+            .is_some_and(|h| h.artifact_ref.starts_with("oci://"));
+        let restored_vfs_pmem_slab =
+            if has_vfs_mounts && self.supports_virtio_pmem_dax_for_kernel(&settings.kernel_image) {
+                let tenant = normalized_policy
+                    .labels
+                    .get("mabox.tenant")
+                    .map(String::as_str);
+                // Count Route A read-only/ephemeral pmem devices attached ahead of `vfs_slab`
+                // so the guest `/dev/pmemN` index matches launch order deterministically.
+                let mut prior_pmem = normalized_policy
+                    .mounts
+                    .iter()
+                    .filter(|m| {
+                        m.kind == mabox_control::MountKind::Shadow
+                            && (m.read_only
+                                || matches!(
+                                    m.write_mode,
+                                    mabox_control::MountWriteMode::ReadOnly
+                                        | mabox_control::MountWriteMode::Ephemeral
+                                ))
+                    })
+                    .count();
+                if normalized_policy
+                    .resolved_harness
+                    .as_ref()
+                    .is_some_and(|h| !h.artifact_ref.starts_with("oci://"))
+                {
+                    prior_pmem += 1;
+                }
+                let guest_dev = storage_mounts::virtio_pmem_device_name(prior_pmem);
+                storage_mounts::ensure_vfs_pmem_slab_file(&sandbox_dir, tenant, guest_dev).ok()
+            } else {
+                None
+            };
         let selected_fc_bin = checkpoint_compat
             .as_ref()
             .and_then(|compat| {
@@ -8214,6 +8347,7 @@ impl FirecrackerRuntime {
             tap_attachment,
             cpu_pin_lease,
             cgroup_dir,
+            vfs_pmem_slab: restored_vfs_pmem_slab,
             lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
         };
         let _ = self.write_reattach_manifest(id, &record);
@@ -8223,6 +8357,118 @@ impl FirecrackerRuntime {
             .insert(id.clone(), mabox_control::RestoreOutcome::memory());
         Ok(())
     }
+}
+
+/// Probes `firecracker --version` with a bounded timeout (`1 s`) to
+/// determine whether the local Firecracker binary supports `PUT /pmem/{id}`
+/// (`>= v1.12`). Returns `false` when the binary is unavailable, hangs, is
+/// older than `1.12`, or `MABOX_DISABLE_PMEM_DAX=1`.
+fn probe_firecracker_pmem_support(firecracker_bin: &Path) -> bool {
+    let disabled = std::env::var("MABOX_DISABLE_PMEM_DAX")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    if disabled {
+        return false;
+    }
+    let Ok(mut child) = Command::new(firecracker_bin)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return false;
+                }
+                let mut stdout = String::new();
+                if let Some(mut out) = child.stdout.take() {
+                    let _ = out.read_to_string(&mut stdout);
+                }
+                return parse_firecracker_cli_version_supports_pmem(&stdout);
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+fn parse_firecracker_cli_version_supports_pmem(stdout: &str) -> bool {
+    let Some(first_line) = stdout.lines().next() else {
+        return false;
+    };
+    first_line
+        .split_whitespace()
+        .any(firecracker_version_supports_pmem)
+}
+
+/// Scans an uncompressed Firecracker guest kernel image (`vmlinux` ELF on
+/// `x86_64` or uncompressed `Image` on `aarch64`) in bounded 256 KiB streaming
+/// chunks to verify BOTH `virtio_pmem\0` (`drivers/nvdimm/virtio_pmem.c`) and
+/// `nd_pmem\0` (`drivers/nvdimm/pmem.c`) driver names are compiled in.
+///
+/// Works even when `CONFIG_KALLSYMS=n` and `CONFIG_DEBUG_INFO=n`, failing
+/// closed (`false`) on stock kernels lacking `CONFIG_VIRTIO_PMEM=y`.
+fn probe_kernel_image_supports_virtio_pmem(kernel_image: &Path) -> bool {
+    const NEEDLE_VIRTIO_PMEM: &[u8] = b"virtio_pmem\0";
+    const NEEDLE_ND_PMEM: &[u8] = b"nd_pmem\0";
+    const CHUNK_BYTES: usize = 256 * 1024;
+    const OVERLAP_BYTES: usize = 32;
+
+    let Ok(mut file) = fs::File::open(kernel_image) else {
+        return false;
+    };
+    let mut found_virtio_pmem = false;
+    let mut found_nd_pmem = false;
+    let mut buf = vec![0_u8; OVERLAP_BYTES + CHUNK_BYTES];
+    let mut carry = 0_usize;
+
+    loop {
+        let Ok(n) = file.read(&mut buf[carry..carry + CHUNK_BYTES]) else {
+            return false;
+        };
+        if n == 0 {
+            break;
+        }
+        let total = carry + n;
+        let window = &buf[..total];
+        if !found_virtio_pmem
+            && window
+                .windows(NEEDLE_VIRTIO_PMEM.len())
+                .any(|w| w == NEEDLE_VIRTIO_PMEM)
+        {
+            found_virtio_pmem = true;
+        }
+        if !found_nd_pmem
+            && window
+                .windows(NEEDLE_ND_PMEM.len())
+                .any(|w| w == NEEDLE_ND_PMEM)
+        {
+            found_nd_pmem = true;
+        }
+        if found_virtio_pmem && found_nd_pmem {
+            return true;
+        }
+        let next_carry = total.min(OVERLAP_BYTES);
+        buf.copy_within(total - next_carry..total, 0);
+        carry = next_carry;
+    }
+    false
 }
 
 fn emit_checkpoint_timing(sandbox_id: &str, checkpoint_id: &str, phase: &str, elapsed: Duration) {
@@ -12308,6 +12554,7 @@ mod tests {
                 tap_attachment: None,
                 cpu_pin_lease: None,
                 cgroup_dir: None,
+                vfs_pmem_slab: None,
                 lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
             },
         );
@@ -12460,6 +12707,7 @@ mod tests {
                 tap_attachment: None,
                 cpu_pin_lease: None,
                 cgroup_dir: None,
+                vfs_pmem_slab: None,
                 lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
             },
         );
@@ -12980,6 +13228,7 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
                 &spec,
                 &air_settings,
                 &[],
+                &[],
                 None,
             )
             .expect("air-gapped configure");
@@ -13079,6 +13328,7 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
                 &tap_vsock_path,
                 &spec,
                 &tap_settings,
+                &[],
                 &[],
                 Some(&fc_nic),
             )
@@ -13235,6 +13485,7 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
                 tap_attachment: Some(tap_att.clone()),
                 cpu_pin_lease: None,
                 cgroup_dir: None,
+                vfs_pmem_slab: None,
                 lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
             },
         );
@@ -14073,6 +14324,149 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
             .expect("direct OCI cache hit");
         assert_eq!(hit_blob.digest, cached_blob.digest);
         assert_eq!(hit_init, "/sbin/mabox-init");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn configure_new_vm_attaches_route_a_and_route_b_virtio_pmem_devices_and_probes_version() {
+        use std::io::{Read, Write};
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        assert!(super::parse_firecracker_cli_version_supports_pmem(
+            "Firecracker v1.18.0\nSupported snapshot data format versions: 5.0.0\n"
+        ));
+        assert!(super::parse_firecracker_cli_version_supports_pmem(
+            "Firecracker v1.12.0\n"
+        ));
+        assert!(!super::parse_firecracker_cli_version_supports_pmem(
+            "Firecracker v1.11.0\n"
+        ));
+        assert!(!super::parse_firecracker_cli_version_supports_pmem(""));
+
+        let root = std::path::PathBuf::from(format!("/tmp/mbx-pmem-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("mkdir root");
+
+        // Probe real mock `firecracker --version` scripts (v1.18.0 -> true, v1.11.0 -> false).
+        let fc_new = root.join("fc-1.18.sh");
+        std::fs::write(&fc_new, "#!/bin/sh\necho 'Firecracker v1.18.0'\n").unwrap();
+        std::fs::set_permissions(&fc_new, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(super::probe_firecracker_pmem_support(&fc_new));
+
+        let fc_old = root.join("fc-1.11.sh");
+        std::fs::write(&fc_old, "#!/bin/sh\necho 'Firecracker v1.11.0'\n").unwrap();
+        std::fs::set_permissions(&fc_old, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!super::probe_firecracker_pmem_support(&fc_old));
+
+        // Verify `configure_new_vm_with_settings` issues `PUT /pmem/{id}` for both Route A and Route B!
+        let kernel = root.join("vmlinux");
+        let rootfs = root.join("rootfs.ext4");
+        std::fs::write(&kernel, b"fake-kernel").unwrap();
+        std::fs::write(&rootfs, b"fake-rootfs").unwrap();
+
+        let cfg = super::FirecrackerRuntimeConfig::new(fc_new, kernel.clone(), root.join("state"));
+        let runtime = FirecrackerRuntime::new(cfg);
+        assert!(runtime.supports_virtio_pmem_dax());
+        // Stock kernel without `virtio_pmem\0` + `nd_pmem\0` MUST NOT auto-promote (protects ComputeSDK!).
+        assert!(!runtime.supports_virtio_pmem_dax_for_kernel(&kernel));
+        let pmem_kernel = root.join("vmlinux-dax");
+        let mut pmem_blob = vec![0_u8; 300 * 1024];
+        pmem_blob[262_138..262_150].copy_from_slice(b"virtio_pmem\0"); // crosses 256 KiB chunk boundary!
+        pmem_blob[290_000..290_008].copy_from_slice(b"nd_pmem\0");
+        std::fs::write(&pmem_kernel, &pmem_blob).unwrap();
+        assert!(runtime.supports_virtio_pmem_dax_for_kernel(&pmem_kernel));
+
+        let api_sock = root.join("fc-pmem.sock");
+        let vsock_path = root.join("guest.vsock");
+        let listener = UnixListener::bind(&api_sock).expect("bind mock fc sock");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept keep-alive");
+            let mut recorded = Vec::new();
+            let mut buf = Vec::new();
+            // boot-source, rootfs drive, pmem shadow_0, pmem vfs_slab, machine-config, vsock, start = 7 requests
+            for _ in 0..7 {
+                loop {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..pos]).into_owned();
+                        let content_len = head
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        let total = pos + 4 + content_len;
+                        if buf.len() >= total {
+                            let req_line = head.lines().next().unwrap_or_default().to_owned();
+                            let body: serde_json::Value =
+                                serde_json::from_slice(&buf[pos + 4..total])
+                                    .unwrap_or(serde_json::Value::Null);
+                            recorded.push((req_line, body));
+                            buf.drain(..total);
+                            stream
+                                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                                .unwrap();
+                            break;
+                        }
+                    }
+                    let mut chunk = [0_u8; 4096];
+                    let n = stream.read(&mut chunk).unwrap();
+                    assert!(n > 0, "unexpected EOF before 7 Firecracker requests");
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+            }
+            recorded
+        });
+
+        let pmem_devices = vec![
+            super::storage_mounts::PreparedPmemDevice {
+                id: "shadow_0".to_owned(),
+                relative_path: "mounts/shadow_0.ext4".to_owned(),
+                host_path: root.join("mounts/shadow_0.ext4"),
+                read_only: true,
+            },
+            super::storage_mounts::PreparedPmemDevice {
+                id: "vfs_slab".to_owned(),
+                relative_path: "mounts/vfs_slab.pmem".to_owned(),
+                host_path: root.join("mounts/vfs_slab.pmem"),
+                read_only: true,
+            },
+        ];
+        let settings = runtime.resolve_vm_settings(&SandboxPolicy::default());
+        let _session = runtime
+            .configure_new_vm_with_settings(
+                &api_sock,
+                &rootfs,
+                &vsock_path,
+                &spec(),
+                &settings,
+                &[],
+                &pmem_devices,
+                None,
+            )
+            .expect("configure_new_vm with pmem devices");
+
+        let reqs = server.join().expect("mock fc join");
+        let pmem_reqs: Vec<_> = reqs
+            .iter()
+            .filter(|(line, _)| line.starts_with("PUT /pmem/"))
+            .collect();
+        assert_eq!(pmem_reqs.len(), 2);
+        assert!(pmem_reqs[0].0.starts_with("PUT /pmem/shadow_0 "));
+        assert_eq!(pmem_reqs[0].1["id"], "shadow_0");
+        assert_eq!(pmem_reqs[0].1["path_on_host"], "mounts/shadow_0.ext4");
+        assert_eq!(pmem_reqs[0].1["root_device"], false);
+        assert_eq!(pmem_reqs[0].1["read_only"], true);
+        assert!(pmem_reqs[1].0.starts_with("PUT /pmem/vfs_slab "));
+        assert_eq!(pmem_reqs[1].1["id"], "vfs_slab");
+        assert_eq!(pmem_reqs[1].1["path_on_host"], "mounts/vfs_slab.pmem");
+        assert_eq!(pmem_reqs[1].1["root_device"], false);
+        assert_eq!(pmem_reqs[1].1["read_only"], true);
 
         let _ = std::fs::remove_dir_all(&root);
     }

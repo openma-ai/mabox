@@ -31,6 +31,7 @@ pub mod host_fuse;
 pub mod lisafs;
 pub mod manager;
 pub mod oci_backend;
+pub mod pmem_slab;
 pub mod s3_backend;
 pub mod ssrf;
 pub mod virtual_fs;
@@ -76,6 +77,7 @@ pub use oci_backend::{
     parse_estargz_footer, resolve_oci_registry_auth, scan_and_harden_unpacked_dir, strip_suid_sgid,
     validate_oci_registry_ssrf, validate_pinned_digest,
 };
+pub use pmem_slab::{HostPmemChunkSlab, HostPmemSlabConfig, PmemSlabLeaseGrant, PmemSlabStats};
 pub use s3_backend::{
     ResolvedObjectCredentials, S3ObjectStore, infer_region_from_host, resolve_use_path_style,
 };

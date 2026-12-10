@@ -2241,18 +2241,55 @@ impl ManagedRuntime {
                         ..TemplateBuildOutcome::default()
                     })
                 } else {
+                    if mabox_control::has_local_base_image_scheme(&spec.base_image)
+                        && !mabox_control::is_local_rootfs_base_image(&spec.base_image)
+                    {
+                        return Err(ManagedRuntimeError::InMemory(InMemoryRuntimeError::Fs(
+                            format!(
+                                "unsupported local base_image {:?} (expected {})",
+                                spec.base_image,
+                                mabox_control::LOCAL_ROOTFS_BASE_IMAGE
+                            ),
+                        )));
+                    }
                     let cache_key = crate::template_builder::compute_template_cache_key(
                         &spec.base_image,
                         &spec.steps,
                     );
+                    let safe_tenant =
+                        crate::template_builder::sanitize_template_path_segment(tenant);
+                    let safe_template =
+                        crate::template_builder::sanitize_template_path_segment(template_id);
+                    let golden_snapshot =
+                        spec.bake_snapshot
+                            .then(|| mabox_control::GoldenSnapshotRef {
+                                source_sandbox: format!(
+                                    "tmpl-{safe_tenant}-{safe_template}-v{version}"
+                                ),
+                                checkpoint_id: format!("golden-v{version}"),
+                                working_set: None,
+                            });
+                    let log_line = if mabox_control::is_local_rootfs_base_image(&spec.base_image) {
+                        format!(
+                            "in-memory offline template build from local://rootfs ok for {template_id}"
+                        )
+                    } else {
+                        format!("in-memory template build ok for {template_id}")
+                    };
                     Ok(TemplateBuildOutcome {
-                        resolved_oci_digest: Some(format!("sha256:{cache_key}")),
+                        resolved_oci_digest: (!mabox_control::is_local_rootfs_base_image(
+                            &spec.base_image,
+                        ))
+                        .then(|| format!("sha256:{cache_key}")),
                         rootfs_digest: Some(cache_key.clone()),
-                        golden_snapshot: None,
+                        golden_snapshot,
+                        golden_vcpu_count: spec.bake_snapshot.then_some(spec.vcpu_count),
+                        golden_memory_mib: spec.bake_snapshot.then_some(spec.memory_mib),
+                        golden_tap_enabled: spec.bake_snapshot.then_some(false),
                         init_path: Some(crate::template_builder::default_oci_init_path()),
                         oci_metadata,
                         cache_key: Some(cache_key),
-                        logs: vec![format!("in-memory template build ok for {template_id}")],
+                        logs: vec![log_line],
                         ..TemplateBuildOutcome::default()
                     })
                 }

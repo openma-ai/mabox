@@ -11,6 +11,8 @@ mod dev_server;
 mod dev_stdio_ws;
 mod duck_cli;
 mod git_cli;
+#[cfg(test)]
+mod headless_dogfood_e2e;
 mod http_client;
 mod local_attach;
 mod worktree;

@@ -1352,10 +1352,11 @@ pub fn encode_info_refs_response(
         GitService::UploadPack => {
             if head_oid.is_some() {
                 format!(
-                    "multi_ack_detailed side-band-64k ofs-delta shallow symref=HEAD:{default_ref} agent=mabox-git/0.2"
+                    "multi_ack_detailed no-done side-band-64k ofs-delta shallow symref=HEAD:{default_ref} agent=mabox-git/0.2"
                 )
             } else {
-                "multi_ack_detailed side-band-64k ofs-delta shallow agent=mabox-git/0.2".to_owned()
+                "multi_ack_detailed no-done side-band-64k ofs-delta shallow agent=mabox-git/0.2"
+                    .to_owned()
             }
         }
         GitService::ReceivePack => {
@@ -1738,8 +1739,13 @@ impl GitGateway {
     ) -> Result<SmartHttpResponse, GitGatewayError> {
         let (pkt_lines, _) = parse_pkt_lines(body, false)?;
         let mut wants: Vec<[u8; 20]> = Vec::new();
-        let mut haves: BTreeSet<[u8; 20]> = BTreeSet::new();
+        let mut haves_ordered: Vec<[u8; 20]> = Vec::new();
+        let mut haves_seen: BTreeSet<[u8; 20]> = BTreeSet::new();
         let mut use_sideband_64k = false;
+        let mut use_multi_ack_detailed = false;
+        let mut use_multi_ack = false;
+        let mut use_no_done = false;
+        let mut saw_done = false;
 
         for pkt in pkt_lines {
             let PktLine::Data(raw) = pkt else {
@@ -1755,15 +1761,24 @@ impl GitGateway {
                     wants.push(parse_oid_hex(oid_hex)?);
                 }
                 for cap in parts {
-                    if cap == "side-band-64k" {
-                        use_sideband_64k = true;
+                    match cap {
+                        "side-band-64k" => use_sideband_64k = true,
+                        "multi_ack_detailed" => use_multi_ack_detailed = true,
+                        "multi_ack" => use_multi_ack = true,
+                        "no-done" => use_no_done = true,
+                        _ => {}
                     }
                 }
             } else if let Some(rest) = trimmed.strip_prefix("have ") {
                 let oid_hex = rest.split_whitespace().next().unwrap_or_default();
                 if !oid_hex.is_empty() {
-                    haves.insert(parse_oid_hex(oid_hex)?);
+                    let oid = parse_oid_hex(oid_hex)?;
+                    if haves_seen.insert(oid) {
+                        haves_ordered.push(oid);
+                    }
                 }
+            } else if trimmed == "done" {
+                saw_done = true;
             }
         }
 
@@ -1772,9 +1787,76 @@ impl GitGateway {
             all_objects.insert(obj.oid(), obj.clone());
         }
 
+        // Preserve client order for common `have` OIDs known to the server.
+        let common_haves: Vec<[u8; 20]> = haves_ordered
+            .iter()
+            .copied()
+            .filter(|oid| all_objects.contains_key(oid))
+            .collect();
+
+        // Determine whether this stateless-RPC round sends a packfile or only
+        // negotiation ACKs/NAKs (when client has not yet sent `done`).
+        let mut resp = Vec::new();
+        let send_pack = if saw_done || haves_ordered.is_empty() {
+            if let Some(last_common) = common_haves.last() {
+                if use_multi_ack_detailed {
+                    for common_oid in &common_haves {
+                        let line = format!("ACK {} common\n", oid_to_hex(common_oid));
+                        resp.extend_from_slice(&encode_pkt_line(line.as_bytes())?);
+                    }
+                }
+                let final_ack = format!("ACK {}\n", oid_to_hex(last_common));
+                resp.extend_from_slice(&encode_pkt_line(final_ack.as_bytes())?);
+            } else {
+                resp.extend_from_slice(&encode_pkt_line(b"NAK\n")?);
+            }
+            true
+        } else if use_multi_ack_detailed {
+            for common_oid in &common_haves {
+                let line = format!("ACK {} common\n", oid_to_hex(common_oid));
+                resp.extend_from_slice(&encode_pkt_line(line.as_bytes())?);
+            }
+            if let Some(last_common) = common_haves.last() {
+                let ready = format!("ACK {} ready\n", oid_to_hex(last_common));
+                resp.extend_from_slice(&encode_pkt_line(ready.as_bytes())?);
+                if use_no_done {
+                    let final_ack = format!("ACK {}\n", oid_to_hex(last_common));
+                    resp.extend_from_slice(&encode_pkt_line(final_ack.as_bytes())?);
+                    true
+                } else {
+                    resp.extend_from_slice(&encode_pkt_line(b"NAK\n")?);
+                    false
+                }
+            } else {
+                resp.extend_from_slice(&encode_pkt_line(b"NAK\n")?);
+                false
+            }
+        } else if use_multi_ack {
+            if let Some(last_common) = common_haves.last() {
+                let cont = format!("ACK {} continue\n", oid_to_hex(last_common));
+                resp.extend_from_slice(&encode_pkt_line(cont.as_bytes())?);
+            }
+            resp.extend_from_slice(&encode_pkt_line(b"NAK\n")?);
+            false
+        } else if let Some(last_common) = common_haves.last() {
+            let final_ack = format!("ACK {}\n", oid_to_hex(last_common));
+            resp.extend_from_slice(&encode_pkt_line(final_ack.as_bytes())?);
+            true
+        } else {
+            resp.extend_from_slice(&encode_pkt_line(b"NAK\n")?);
+            false
+        };
+
+        if !send_pack {
+            return Ok(SmartHttpResponse {
+                content_type: GitService::UploadPack.result_content_type(),
+                body: resp,
+            });
+        }
+
         // Compute objects already reachable from client's `have` set.
         let mut excluded: BTreeSet<[u8; 20]> = BTreeSet::new();
-        let mut have_queue: VecDeque<[u8; 20]> = haves.into_iter().collect();
+        let mut have_queue: VecDeque<[u8; 20]> = haves_ordered.into_iter().collect();
         while let Some(oid) = have_queue.pop_front() {
             if !excluded.insert(oid) {
                 continue;
@@ -1840,8 +1922,6 @@ impl GitGateway {
         }
 
         let pack = build_packfile_v2(&to_send)?;
-        let mut resp = Vec::new();
-        resp.extend_from_slice(&encode_pkt_line(b"NAK\n")?);
 
         if use_sideband_64k {
             // Stream packfile over side-band channel 1 (`0x01`) in <= 65515-byte chunks.

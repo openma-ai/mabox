@@ -3206,6 +3206,11 @@ impl GVisorRuntime {
             clone_tree_cow(&resolved.rootfs_dir, &dst)?;
             oci_metadata = resolved.oci_metadata;
             dst
+        } else if mabox_control::has_local_base_image_scheme(&spec.base_image) {
+            return Err(GVisorRuntimeError::InvalidBundle(format!(
+                "base_image {:?} requires a block rootfs microVM backend (Firecracker/Apple VZ) or an OCI/directory rootfs for gVisor",
+                spec.base_image
+            )));
         } else {
             let src = PathBuf::from(&spec.base_image);
             let dst = tmpl_dir.join("rootfs");

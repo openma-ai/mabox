@@ -542,10 +542,7 @@ impl MaboxPublicApiClient for HttpMaboxPublicApiClient {
                     .map(str::to_owned)
                     .or(req.base_template_id),
                 rootfs_digest: tmpl["rootfs_digest"].as_str().map(str::to_owned),
-                golden_snapshot_cas: tmpl["golden_snapshot_digest"]
-                    .as_str()
-                    .or_else(|| tmpl["golden_snapshot_cas"].as_str())
-                    .map(str::to_owned),
+                golden_snapshot_cas: extract_golden_snapshot_ref(tmpl),
             })
         })
     }
@@ -566,10 +563,7 @@ impl MaboxPublicApiClient for HttpMaboxPublicApiClient {
                 status: tmpl["status"].as_str().unwrap_or("ready").to_owned(),
                 base_template_id: tmpl["base_template_id"].as_str().map(str::to_owned),
                 rootfs_digest: tmpl["rootfs_digest"].as_str().map(str::to_owned),
-                golden_snapshot_cas: tmpl["golden_snapshot_digest"]
-                    .as_str()
-                    .or_else(|| tmpl["golden_snapshot_cas"].as_str())
-                    .map(str::to_owned),
+                golden_snapshot_cas: extract_golden_snapshot_ref(tmpl),
             })
         })
     }
@@ -594,12 +588,12 @@ impl MaboxPublicApiClient for HttpMaboxPublicApiClient {
                 .collect();
 
             let template_trimmed = req.template_id.trim();
-            let use_registered_template =
-                !template_trimmed.is_empty() && !template_trimmed.starts_with('/');
-            let image_ref = if template_trimmed.is_empty() {
+            let use_registered_template = !template_trimmed.is_empty()
+                && !template_trimmed.starts_with('/')
+                && !template_trimmed.starts_with("cas://")
+                && !template_trimmed.starts_with("local://");
+            let image_ref = if template_trimmed.is_empty() || use_registered_template {
                 "/rootfs.ext4".to_owned()
-            } else if use_registered_template {
-                format!("template://{template_trimmed}")
             } else {
                 template_trimmed.to_owned()
             };
@@ -1172,6 +1166,24 @@ fn normalize_abs_prefix(prefix: &str) -> String {
         trimmed.trim_end_matches('/').to_owned()
     } else {
         format!("/{}", trimmed.trim_end_matches('/'))
+    }
+}
+
+fn extract_golden_snapshot_ref(tmpl: &Value) -> Option<String> {
+    if let Some(s) = tmpl["golden_snapshot_digest"]
+        .as_str()
+        .or_else(|| tmpl["golden_snapshot_cas"].as_str())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(s.to_owned());
+    }
+    let gs = tmpl.get("golden_snapshot")?;
+    let source = gs["source_sandbox"].as_str()?;
+    let cp = gs["checkpoint_id"].as_str()?;
+    if source.is_empty() || cp.is_empty() {
+        None
+    } else {
+        Some(format!("{source}/{cp}"))
     }
 }
 

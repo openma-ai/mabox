@@ -406,6 +406,18 @@ impl LinuxNamespaceRuntime {
                 spec.base_image, built.unpack_report.layers_applied
             ));
             built.rootfs_dir
+        } else if mabox_control::is_local_rootfs_base_image(&spec.base_image) {
+            logs.push(format!(
+                "linux-ns: offline template build from default rootfs {}",
+                self.config.default_rootfs_dir.display()
+            ));
+            self.config.default_rootfs_dir.clone()
+        } else if mabox_control::has_local_base_image_scheme(&spec.base_image) {
+            return Err(LinuxNamespaceError::CommandFailed(format!(
+                "unsupported local base_image {:?} (expected {})",
+                spec.base_image,
+                mabox_control::LOCAL_ROOTFS_BASE_IMAGE
+            )));
         } else if Path::new(&spec.base_image).is_dir() {
             PathBuf::from(&spec.base_image)
         } else {

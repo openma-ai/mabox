@@ -597,7 +597,10 @@ impl ContainerRuntime {
             .filter(|candidate| !is_firecracker_disk_path(candidate));
 
         let trimmed = image_ref.trim();
-        let chosen = if trimmed.is_empty() || is_firecracker_disk_path(trimmed) {
+        let chosen = if trimmed.is_empty()
+            || is_firecracker_disk_path(trimmed)
+            || mabox_control::is_local_rootfs_base_image(trimmed)
+        {
             profile_image.unwrap_or(&self.config.default_image)
         } else {
             trimmed

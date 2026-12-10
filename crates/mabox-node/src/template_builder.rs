@@ -393,7 +393,9 @@ pub fn discover_guest_agent_bin() -> Option<PathBuf> {
     {
         candidates.push(dir.join("mabox-guest-agent"));
     }
+    candidates.push(PathBuf::from("/mnt/mabox/artifacts/mabox-guest-agent"));
     candidates.push(PathBuf::from("/opt/mabox/artifacts/mabox-guest-agent"));
+    candidates.push(PathBuf::from("/opt/mabox/bin/mabox-guest-agent"));
     candidates.push(PathBuf::from("/usr/local/bin/mabox-guest-agent"));
     candidates.into_iter().find(|p| p.is_file())
 }

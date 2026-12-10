@@ -2867,6 +2867,143 @@ impl FirecrackerRuntime {
         }
     }
 
+    fn take_all_profile_goldens(&mut self) -> Vec<(String, GoldenSnapshotRef)> {
+        let mut saved = Vec::new();
+        let names: Vec<String> = self
+            .config
+            .profiles
+            .list()
+            .into_iter()
+            .filter_map(|profile| {
+                profile
+                    .golden_snapshot
+                    .as_ref()
+                    .map(|_| profile.name.clone())
+            })
+            .collect();
+        for name in names {
+            if let Some(mut profile) = self.config.profiles.get(&name).cloned()
+                && let Some(golden) = profile.golden_snapshot.take()
+            {
+                let _ = self.config.profiles.upsert(profile);
+                saved.push((name, golden));
+            }
+        }
+        saved
+    }
+
+    fn restore_all_profile_goldens(&mut self, saved: Vec<(String, GoldenSnapshotRef)>) {
+        for (name, golden) in saved {
+            if let Some(mut profile) = self.config.profiles.get(&name).cloned() {
+                profile.golden_snapshot = Some(golden);
+                let _ = self.config.profiles.upsert(profile);
+            }
+        }
+    }
+
+    /// Materializes a direct `oci://...` image reference into a local CAS
+    /// `ext4` rootfs (injecting static `mabox-guest-agent` at `/sbin/mabox-init`)
+    /// with persistent per-ref CAS pointer caching under `<state_dir>/oci-direct-cache/`.
+    fn materialize_direct_oci_rootfs(
+        &self,
+        raw_oci_ref: &str,
+        disk_size_mib: Option<u32>,
+    ) -> Result<(BlobRef, String), FirecrackerRuntimeError> {
+        #[derive(Serialize, Deserialize)]
+        struct CachedDirectOciEntry {
+            cas_digest: String,
+            init_path: String,
+        }
+
+        let oci_ref = raw_oci_ref.trim();
+        if oci_ref.is_empty() {
+            return Err(FirecrackerRuntimeError::Policy(
+                "direct oci:// image_ref must not be empty".to_owned(),
+            ));
+        }
+        let arch = match std::env::consts::ARCH {
+            "aarch64" => "arm64",
+            _ => "amd64",
+        };
+        let cache_seed = format!(
+            "direct-oci:v1:{arch}:disk={}:{oci_ref}",
+            disk_size_mib.map_or_else(|| "auto".to_owned(), |d| d.to_string())
+        );
+        let cache_key = crate::template_builder::compute_template_cache_key(&cache_seed, &[]);
+        let cache_root = self.config.state_dir.join("oci-direct-cache");
+        let pointer_path =
+            cache_root.join(format!("{}.json", &cache_key[..32.min(cache_key.len())]));
+        if let Ok(raw) = fs::read_to_string(&pointer_path)
+            && let Ok(entry) = serde_json::from_str::<CachedDirectOciEntry>(&raw)
+            && let Ok(digest) = Digest::parse(&entry.cas_digest)
+            && self.storage.has_local_blob(&digest)
+            && let Ok((blob, _)) = self.storage.ensure_blob_local(&digest)
+        {
+            return Ok((blob, entry.init_path));
+        }
+
+        fs::create_dir_all(&cache_root).map_err(FirecrackerRuntimeError::Io)?;
+        let staging_dir = cache_root.join(format!(
+            "staging-{}-{}",
+            &cache_key[..16.min(cache_key.len())],
+            unix_now_ms()
+        ));
+        fs::create_dir_all(&staging_dir).map_err(FirecrackerRuntimeError::Io)?;
+
+        let spec = mabox_control::TemplateSpec {
+            base_image: oci_ref.to_owned(),
+            base_template_id: None,
+            isolation_class: Some(mabox_core::IsolationClass::MicroVm),
+            steps: Vec::new(),
+            vcpu_count: 1,
+            memory_mib: 512,
+            disk_size_mib,
+            arch: arch.to_owned(),
+            pool: mabox_control::DEFAULT_POOL_ID.to_owned(),
+            build_network_allowed_hosts: Vec::new(),
+            registry_auth_ref: None,
+            bake_snapshot: false,
+            profile: None,
+            harness: None,
+            auto_prewarm: false,
+            prewarm_replicas: None,
+            gpu_count: 0,
+        };
+        let oci_blob_cache = self.config.state_dir.join("oci-cache");
+        let build_res = (|| -> Result<(BlobRef, String), FirecrackerRuntimeError> {
+            let built = template_builder::prepare_oci_rootfs_blocking(
+                &spec,
+                &staging_dir,
+                Some(oci_blob_cache),
+                true,
+            )
+            .map_err(FirecrackerRuntimeError::Policy)?;
+            let ext4_path = built.ext4_path.as_ref().ok_or_else(|| {
+                FirecrackerRuntimeError::Policy(
+                    "direct OCI materialization did not produce rootfs.ext4".into(),
+                )
+            })?;
+            let blob = self
+                .storage
+                .put_file(ext4_path)
+                .map_err(FirecrackerRuntimeError::Storage)?;
+            let init_path = template_builder::default_oci_init_path();
+            let entry = CachedDirectOciEntry {
+                cas_digest: blob.digest.as_str().to_owned(),
+                init_path: init_path.clone(),
+            };
+            if let Ok(encoded) = serde_json::to_vec_pretty(&entry) {
+                let tmp_ptr = pointer_path.with_extension(format!("tmp.{}", unix_now_ms()));
+                if fs::write(&tmp_ptr, encoded).is_ok() {
+                    let _ = fs::rename(&tmp_ptr, &pointer_path);
+                }
+            }
+            Ok((blob, init_path))
+        })();
+        template_builder::cleanup_staging_dir(&staging_dir);
+        build_res
+    }
+
     /// Cold-boots a baseline Firecracker microVM, waits for `guest-agent`
     /// readiness (and optional warm-up command), commits a durable read-only
     /// Golden Snapshot to local CAS and remote object storage, destroys the
@@ -2903,26 +3040,11 @@ impl FirecrackerRuntime {
         // Force a true cold boot even if the configured profile already points
         // at a previous golden snapshot.
         bake_policy.profile = None;
-        let saved_default_golden = self
-            .config
-            .profiles
-            .get("default")
-            .and_then(|profile| profile.golden_snapshot.clone());
-        if saved_default_golden.is_some()
-            && let Some(mut default_profile) = self.config.profiles.get("default").cloned()
-        {
-            default_profile.golden_snapshot = None;
-            let _ = self.config.profiles.upsert(default_profile);
-        }
+        let saved_goldens = self.take_all_profile_goldens();
 
         let launch_res = self.launch_with_policy(&sandbox_id, &bake_spec, &bake_policy);
 
-        if let Some(golden) = saved_default_golden
-            && let Some(mut default_profile) = self.config.profiles.get("default").cloned()
-        {
-            default_profile.golden_snapshot = Some(golden);
-            let _ = self.config.profiles.upsert(default_profile);
-        }
+        self.restore_all_profile_goldens(saved_goldens);
         launch_res?;
 
         let ready_result: Result<(f64, f64, CheckpointManifest), FirecrackerRuntimeError> =
@@ -3388,27 +3510,10 @@ impl FirecrackerRuntime {
                         &build_policy,
                     )?;
                 } else {
-                    // Temporarily bypass default profile golden snapshot during template cold boot.
-                    let saved_default_golden = self
-                        .config
-                        .profiles
-                        .get("default")
-                        .and_then(|p| p.golden_snapshot.clone());
-                    if saved_default_golden.is_some()
-                        && let Some(mut default_profile) =
-                            self.config.profiles.get("default").cloned()
-                    {
-                        default_profile.golden_snapshot = None;
-                        let _ = self.config.profiles.upsert(default_profile);
-                    }
+                    // Temporarily bypass all profile golden snapshots during template cold boot.
+                    let saved_goldens = self.take_all_profile_goldens();
                     let launch_res = self.launch_with_policy(&bake_id, &build_spec, &build_policy);
-                    if let Some(golden) = saved_default_golden
-                        && let Some(mut default_profile) =
-                            self.config.profiles.get("default").cloned()
-                    {
-                        default_profile.golden_snapshot = Some(golden);
-                        let _ = self.config.profiles.upsert(default_profile);
-                    }
+                    self.restore_all_profile_goldens(saved_goldens);
                     launch_res?;
                 }
 
@@ -4341,17 +4446,30 @@ impl FirecrackerRuntime {
                 pin_physical_cores,
             }
         } else {
-            let default_golden = if policy.profile.is_none() && policy.template.is_none() {
-                self.config.profiles.get("default").and_then(|profile| {
-                    let golden = profile.golden_snapshot.as_ref()?;
-                    if let Some(spec) = spec
-                        && (spec.vcpu_count != profile.default_vcpu_count
-                            || spec.memory_mib != profile.default_memory_mib)
-                    {
-                        return None;
+            let default_golden = if policy.profile.is_none()
+                && policy.template.is_none()
+                && policy.mounts.is_empty()
+                && policy.vaults.is_empty()
+            {
+                if let Some(spec) = spec {
+                    if spec.image_ref.starts_with("oci://") {
+                        None
+                    } else {
+                        self.config
+                            .profiles
+                            .find_golden_for_shape(
+                                spec.vcpu_count,
+                                spec.memory_mib,
+                                Some(spec.image_ref.as_str()),
+                            )
+                            .and_then(|profile| profile.golden_snapshot.clone())
                     }
-                    Some(golden.clone())
-                })
+                } else {
+                    self.config
+                        .profiles
+                        .get("default")
+                        .and_then(|profile| profile.golden_snapshot.clone())
+                }
             } else {
                 None
             };
@@ -5997,7 +6115,7 @@ impl RuntimeControl for FirecrackerRuntime {
             return Err(FirecrackerRuntimeError::AlreadyRunning(id.clone()));
         }
         self.check_overcommit_admission(Some(spec), detect_host_memory().as_ref())?;
-        let settings = self.resolve_vm_settings_for_spec(policy, Some(spec));
+        let mut settings = self.resolve_vm_settings_for_spec(policy, Some(spec));
         if let Some(golden) = &settings.golden_snapshot {
             match self.check_golden_snapshot_compatibility(golden, spec, policy) {
                 Ok(()) => {
@@ -6123,6 +6241,21 @@ impl RuntimeControl for FirecrackerRuntime {
                 }
                 (blob, writable.path)
             }
+        } else if let Some(oci_ref) = spec.image_ref.strip_prefix("oci://") {
+            let (blob, init_path) =
+                self.materialize_direct_oci_rootfs(oci_ref, policy.disk_size_mib)?;
+            settings.boot_args =
+                template_builder::apply_init_to_boot_args(&settings.boot_args, &init_path);
+            let writable = self
+                .storage
+                .create_writable_layer(id.as_str(), &blob.digest)
+                .map_err(FirecrackerRuntimeError::Storage)?;
+            if let Err(error) = fs::create_dir_all(&sandbox_dir) {
+                let _ = self.storage.unpin_owner(id.as_str());
+                self.cleanup_writable_rootfs(&writable.path);
+                return Err(FirecrackerRuntimeError::Io(error));
+            }
+            (blob, writable.path)
         } else {
             let rootfs = Path::new(&spec.image_ref);
             if !rootfs.is_absolute() {
@@ -13635,6 +13768,153 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         assert!(!env_dump.contains("res.vendor.example"));
 
         proxy.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multi_shape_golden_auto_match_and_suppress() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "mbx-golden-multi-{}-{}",
+            std::process::id(),
+            nanos % 1_000_000
+        ));
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let rootfs = root.join("dev-rootfs.ext4");
+        std::fs::write(&rootfs, b"dummy-rootfs-bytes").expect("write rootfs");
+
+        let mut cfg = super::FirecrackerRuntimeConfig::new("/bin/true", &rootfs, &root);
+        cfg.profiles = mabox_control::ProfileCatalog::from_json_overlay(
+            r#"[
+                {
+                    "name": "default",
+                    "description": "2C/2G golden",
+                    "default_vcpu_count": 2,
+                    "default_memory_mib": 2048,
+                    "golden_snapshot": { "source_sandbox": "golden-default", "checkpoint_id": "v1" }
+                },
+                {
+                    "name": "ci-runner",
+                    "description": "8C/16G golden",
+                    "default_vcpu_count": 8,
+                    "default_memory_mib": 16384,
+                    "golden_snapshot": { "source_sandbox": "golden-ci-8c-16g", "checkpoint_id": "v1" }
+                }
+            ]"#,
+        )
+        .expect("profiles");
+        let mut rt = FirecrackerRuntime::new(cfg);
+        let base_policy = SandboxPolicy::default();
+
+        // 1. 2C/2G auto-matches `default` golden snapshot.
+        let spec_2c = SandboxSpec {
+            image_ref: rootfs.to_string_lossy().into_owned(),
+            vcpu_count: 2,
+            memory_mib: 2048,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        assert_eq!(
+            rt.resolve_vm_settings_for_spec(&base_policy, Some(&spec_2c))
+                .golden_snapshot
+                .as_ref()
+                .map(|g| g.source_sandbox.as_str()),
+            Some("golden-default")
+        );
+
+        // 2. 8C/16G auto-matches `ci-runner` golden snapshot even when profile is omitted.
+        let spec_8c = SandboxSpec {
+            vcpu_count: 8,
+            memory_mib: 16384,
+            ..spec_2c.clone()
+        };
+        assert_eq!(
+            rt.resolve_vm_settings_for_spec(&base_policy, Some(&spec_8c))
+                .golden_snapshot
+                .as_ref()
+                .map(|g| g.source_sandbox.as_str()),
+            Some("golden-ci-8c-16g")
+        );
+
+        // 3. Direct `oci://ubuntu:24.04` NEVER clones a non-OCI profile golden snapshot.
+        let spec_oci = SandboxSpec {
+            image_ref: "oci://ubuntu:24.04".to_owned(),
+            ..spec_2c
+        };
+        assert!(
+            rt.resolve_vm_settings_for_spec(&base_policy, Some(&spec_oci))
+                .golden_snapshot
+                .is_none()
+        );
+
+        // 4. `take_all_profile_goldens` suppresses every shape and restores them cleanly.
+        let saved = rt.take_all_profile_goldens();
+        assert_eq!(saved.len(), 2);
+        assert!(
+            rt.resolve_vm_settings_for_spec(&base_policy, Some(&spec_8c))
+                .golden_snapshot
+                .is_none()
+        );
+        rt.restore_all_profile_goldens(saved);
+        assert!(
+            rt.resolve_vm_settings_for_spec(&base_policy, Some(&spec_8c))
+                .golden_snapshot
+                .is_some()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn direct_oci_cache_hit_resolves_from_cas_without_pull() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "mbx-oci-cache-{}-{}",
+            std::process::id(),
+            nanos % 1_000_000
+        ));
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let rootfs = root.join("dev-rootfs.ext4");
+        std::fs::write(&rootfs, b"dummy-rootfs-bytes").expect("write rootfs");
+
+        let rt = FirecrackerRuntime::new(super::FirecrackerRuntimeConfig::new(
+            "/bin/true",
+            &rootfs,
+            &root,
+        ));
+        assert!(rt.materialize_direct_oci_rootfs("   ", None).is_err());
+
+        let cached_blob = rt.storage.put_file(&rootfs).expect("put dummy rootfs");
+        let arch = match std::env::consts::ARCH {
+            "aarch64" => "arm64",
+            _ => "amd64",
+        };
+        let cache_seed = format!("direct-oci:v1:{arch}:disk=auto:ubuntu:24.04");
+        let cache_key = crate::template_builder::compute_template_cache_key(&cache_seed, &[]);
+        let cache_dir = root.join("oci-direct-cache");
+        std::fs::create_dir_all(&cache_dir).expect("mkdir cache");
+        std::fs::write(
+            cache_dir.join(format!("{}.json", &cache_key[..32])),
+            serde_json::json!({
+                "cas_digest": cached_blob.digest.as_str(),
+                "init_path": "/sbin/mabox-init"
+            })
+            .to_string(),
+        )
+        .expect("write cache pointer");
+        let (hit_blob, hit_init) = rt
+            .materialize_direct_oci_rootfs("ubuntu:24.04", None)
+            .expect("direct OCI cache hit");
+        assert_eq!(hit_blob.digest, cached_blob.digest);
+        assert_eq!(hit_init, "/sbin/mabox-init");
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

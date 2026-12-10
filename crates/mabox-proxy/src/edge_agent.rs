@@ -61,6 +61,8 @@ const GUEST_PROTOCOL_VERSION: u16 = 1;
 const GUEST_PROTOCOL_MAX_VERSION: u16 = 2;
 const MAX_GUEST_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_AGENT_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_AGENT_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
+const ARCHIVE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_AGENT_EXEC_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_WS_FRAME_BYTES: usize = 1024 * 1024;
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -594,6 +596,19 @@ pub(crate) async fn handle_agent_request(
             )
             .await;
         }
+        AgentAction::ArchiveUpload { query } => {
+            handle_agent_archive_upload_streaming(
+                &mut client,
+                &state,
+                &route.sandbox_id,
+                expected_tenant.as_deref(),
+                &query,
+                leftover,
+                headers.content_length,
+                headers.is_chunked,
+            )
+            .await;
+        }
         action => {
             let body = match read_http_body(
                 &mut client,
@@ -721,18 +736,8 @@ pub(crate) async fn handle_agent_request(
                     )
                     .await;
                 }
-                AgentAction::ArchiveUpload { query } => {
-                    handle_agent_archive_upload(
-                        &mut client,
-                        &state,
-                        &route.sandbox_id,
-                        expected_tenant.as_deref(),
-                        &query,
-                        &body,
-                    )
-                    .await;
-                }
-                AgentAction::Pty { .. }
+                AgentAction::ArchiveUpload { .. }
+                | AgentAction::Pty { .. }
                 | AgentAction::Stdio { .. }
                 | AgentAction::CodexExecServer => {}
             }
@@ -1822,15 +1827,168 @@ async fn write_http_chunk_bytes(client: &mut TcpStream, bytes: &[u8]) -> io::Res
     client.flush().await
 }
 
-#[allow(clippy::too_many_lines)]
-async fn handle_agent_archive_upload(
+async fn send_archive_chunks<S>(
+    mux: &mut S,
+    request_id: u64,
+    data: &[u8],
+) -> Result<(), (u16, &'static str, String)>
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    for chunk in data.chunks(ARCHIVE_STREAM_CHUNK_BYTES) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let chunk_frame = GuestFrame {
+            version: GUEST_PROTOCOL_VERSION,
+            request_id,
+            payload: GuestPayload::ArchiveChunk {
+                data: chunk.to_vec(),
+            },
+        };
+        write_guest_frame(mux, &chunk_frame).await.map_err(|err| {
+            (
+                502,
+                "Bad Gateway",
+                format!("write archive upload chunk failed: {err}"),
+            )
+        })?;
+    }
+    Ok(())
+}
+
+async fn stream_chunked_archive_to_guest<S>(
+    client: &mut TcpStream,
+    mux: &mut S,
+    request_id: u64,
+    mut buf: Vec<u8>,
+    max_total_bytes: usize,
+) -> Result<(), (u16, &'static str, String)>
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    let mut cursor = 0_usize;
+    let mut total_sent = 0_usize;
+    let mut tmp = vec![0_u8; ARCHIVE_STREAM_CHUNK_BYTES];
+
+    loop {
+        while buf[cursor..]
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .is_none()
+        {
+            if buf.len() - cursor > 1024 {
+                return Err((400, "Bad Request", "chunk header line too long".to_owned()));
+            }
+            let n = timeout(BODY_READ_TIMEOUT, client.read(&mut tmp[..4096]))
+                .await
+                .map_err(|_| (408, "Request Timeout", "chunked read timeout".to_owned()))?
+                .map_err(|err| (400, "Bad Request", format!("chunked read error: {err}")))?;
+            if n == 0 {
+                return Err((400, "Bad Request", "truncated chunked body".to_owned()));
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let rel_end = buf[cursor..]
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .unwrap_or(0);
+        let size_line = std::str::from_utf8(&buf[cursor..cursor + rel_end])
+            .map_err(|_| (400, "Bad Request", "invalid chunk size UTF-8".to_owned()))?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let chunk_size = usize::from_str_radix(size_line, 16)
+            .map_err(|_| (400, "Bad Request", "invalid hex chunk size".to_owned()))?;
+        cursor += rel_end + 2;
+        if chunk_size == 0 {
+            return Ok(());
+        }
+        total_sent = total_sent.checked_add(chunk_size).ok_or_else(|| {
+            (
+                413,
+                "Payload Too Large",
+                "archive upload size overflow".to_owned(),
+            )
+        })?;
+        if total_sent > max_total_bytes {
+            return Err((
+                413,
+                "Payload Too Large",
+                format!("archive upload exceeds {max_total_bytes} bytes"),
+            ));
+        }
+
+        let mut remaining = chunk_size;
+        while remaining > 0 {
+            if cursor < buf.len() {
+                let avail = (buf.len() - cursor).min(remaining);
+                send_archive_chunks(mux, request_id, &buf[cursor..cursor + avail]).await?;
+                cursor += avail;
+                remaining -= avail;
+                if cursor == buf.len() {
+                    buf.clear();
+                    cursor = 0;
+                }
+            } else {
+                let want = remaining.min(tmp.len());
+                let n = timeout(BODY_READ_TIMEOUT, client.read(&mut tmp[..want]))
+                    .await
+                    .map_err(|_| (408, "Request Timeout", "chunked read timeout".to_owned()))?
+                    .map_err(|err| (400, "Bad Request", format!("chunked read error: {err}")))?;
+                if n == 0 {
+                    return Err((400, "Bad Request", "truncated chunked body".to_owned()));
+                }
+                send_archive_chunks(mux, request_id, &tmp[..n]).await?;
+                remaining -= n;
+            }
+        }
+
+        // Consume trailing CRLF terminating this HTTP chunk.
+        while buf.len() - cursor < 2 {
+            let n = timeout(BODY_READ_TIMEOUT, client.read(&mut tmp[..4096]))
+                .await
+                .map_err(|_| (408, "Request Timeout", "chunked read timeout".to_owned()))?
+                .map_err(|err| (400, "Bad Request", format!("chunked read error: {err}")))?;
+            if n == 0 {
+                return Err((400, "Bad Request", "truncated chunked body".to_owned()));
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        if &buf[cursor..cursor + 2] != b"\r\n" {
+            return Err((400, "Bad Request", "missing CRLF after chunk".to_owned()));
+        }
+        cursor += 2;
+        if cursor > 0 && cursor >= buf.len() / 2 {
+            buf.drain(..cursor);
+            cursor = 0;
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+async fn handle_agent_archive_upload_streaming(
     client: &mut TcpStream,
     state: &EdgeProxyState,
     sandbox_id: &str,
     expected_tenant: Option<&str>,
     query: &str,
-    body: &[u8],
+    leftover: Vec<u8>,
+    content_length: Option<usize>,
+    is_chunked: bool,
 ) {
+    // Fail closed against CL.TE / TE.CL HTTP request smuggling (RFC 9112 §6.3).
+    if content_length.is_some() && is_chunked {
+        let _ = send_simple_response(
+            client,
+            400,
+            "Bad Request",
+            "conflicting Content-Length and Transfer-Encoding headers",
+        )
+        .await;
+        return;
+    }
     let Some(dest_dir) = query_param_decoded(query, "path").filter(|p| p.starts_with('/')) else {
         let _ = send_simple_response(
             client,
@@ -1844,6 +2002,32 @@ async fn handle_agent_archive_upload(
     let create_parents = query_param_decoded(query, "create_parents")
         .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
     let max_bytes = query_param_decoded(query, "max_bytes").and_then(|v| v.parse::<u64>().ok());
+    let effective_limit = max_bytes
+        .and_then(|v| usize::try_from(v).ok())
+        .map_or(MAX_AGENT_ARCHIVE_BYTES, |v| v.min(MAX_AGENT_ARCHIVE_BYTES));
+
+    if let Some(expected) = content_length
+        && expected > effective_limit
+    {
+        let _ = send_simple_response(
+            client,
+            413,
+            "Payload Too Large",
+            &format!("archive upload exceeds {effective_limit} bytes"),
+        )
+        .await;
+        return;
+    }
+    if content_length.is_none() && !is_chunked && leftover.len() > effective_limit {
+        let _ = send_simple_response(
+            client,
+            413,
+            "Payload Too Large",
+            &format!("archive upload exceeds {effective_limit} bytes"),
+        )
+        .await;
+        return;
+    }
 
     let (mut mux, _) = match open_agent_stream_with_intent(
         state,
@@ -1879,25 +2063,50 @@ async fn handle_agent_archive_upload(
         .await;
         return;
     }
-    for chunk in body.chunks(64 * 1024) {
-        let chunk_frame = GuestFrame {
-            version: GUEST_PROTOCOL_VERSION,
-            request_id,
-            payload: GuestPayload::ArchiveChunk {
-                data: chunk.to_vec(),
-            },
-        };
-        if let Err(err) = write_guest_frame(&mut mux, &chunk_frame).await {
-            let _ = send_simple_response(
-                client,
-                502,
-                "Bad Gateway",
-                &format!("write archive upload chunk failed: {err}"),
-            )
-            .await;
-            return;
+
+    let stream_res: Result<(), (u16, &'static str, String)> = if let Some(expected) = content_length
+    {
+        async {
+            let mut sent = 0_usize;
+            if !leftover.is_empty() {
+                let take = leftover.len().min(expected);
+                send_archive_chunks(&mut mux, request_id, &leftover[..take]).await?;
+                sent += take;
+            }
+            let mut tmp = vec![0_u8; ARCHIVE_STREAM_CHUNK_BYTES];
+            while sent < expected {
+                let want = (expected - sent).min(tmp.len());
+                let n = timeout(BODY_READ_TIMEOUT, client.read(&mut tmp[..want]))
+                    .await
+                    .map_err(|_| {
+                        (
+                            408,
+                            "Request Timeout",
+                            "timed out reading archive upload body".to_owned(),
+                        )
+                    })?
+                    .map_err(|err| (400, "Bad Request", format!("read body error: {err}")))?;
+                if n == 0 {
+                    return Err((400, "Bad Request", "truncated HTTP body".to_owned()));
+                }
+                send_archive_chunks(&mut mux, request_id, &tmp[..n]).await?;
+                sent += n;
+            }
+            Ok(())
         }
+        .await
+    } else if is_chunked {
+        stream_chunked_archive_to_guest(client, &mut mux, request_id, leftover, effective_limit)
+            .await
+    } else {
+        send_archive_chunks(&mut mux, request_id, &leftover).await
+    };
+
+    if let Err((status, reason, msg)) = stream_res {
+        let _ = send_simple_response(client, status, reason, &msg).await;
+        return;
     }
+
     if let Err(err) = write_guest_frame(
         &mut mux,
         &GuestFrame {
@@ -4959,6 +5168,225 @@ mod tests {
         assert!(stats.dormant_wake_coalesced >= 1);
         assert!(stats.dormant_fs_pushdown_total >= 5);
         assert_eq!(stats.agent_codex_exec_server_total, 1);
+
+        live_task.abort();
+        edge.shutdown();
+    }
+
+    struct ArchiveTestResolver {
+        node_id: String,
+    }
+
+    impl crate::edge_proxy::EdgeRouteResolver for ArchiveTestResolver {
+        fn lookup_route<'a>(
+            &'a self,
+            sandbox_id: &'a str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<Option<crate::edge_proxy::SandboxRouteInfo>, String>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            let sb = sandbox_id.to_owned();
+            let node_id = self.node_id.clone();
+            Box::pin(async move {
+                Ok(Some(crate::edge_proxy::SandboxRouteInfo {
+                    tenant: "acme".to_owned(),
+                    sandbox: sb,
+                    pool: "default".to_owned(),
+                    desired: Some("running".to_owned()),
+                    observed: "running".to_owned(),
+                    assigned_node: Some(node_id),
+                    revision: 1,
+                    runtime_generation: 1,
+                    fence_token: 1,
+                    connection_parking: mabox_core::ConnectionParkingConfig::default(),
+                }))
+            })
+        }
+
+        fn trigger_resume<'a>(
+            &'a self,
+            _route: &'a crate::edge_proxy::SandboxRouteInfo,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>
+        {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    async fn spawn_archive_counting_guest_mock()
+    -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind live guest mock");
+        let addr = listener.local_addr().expect("live addr");
+        let task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut total_bytes = 0_u64;
+                    let mut active_req_id = 0_u64;
+                    while let Ok(frame) = read_guest_frame(&mut stream).await {
+                        match frame.payload {
+                            GuestPayload::ArchiveUploadStart { .. } => {
+                                active_req_id = frame.request_id;
+                                total_bytes = 0;
+                            }
+                            GuestPayload::ArchiveChunk { data } => {
+                                assert_eq!(frame.request_id, active_req_id);
+                                total_bytes = total_bytes
+                                    .saturating_add(u64::try_from(data.len()).unwrap_or(0));
+                            }
+                            GuestPayload::ArchiveUploadEnd => {
+                                let reply = GuestFrame {
+                                    version: GUEST_PROTOCOL_VERSION,
+                                    request_id: active_req_id,
+                                    payload: GuestPayload::ArchiveFinished {
+                                        total_bytes,
+                                        entries: 1,
+                                    },
+                                };
+                                let _ = write_guest_frame(&mut stream, &reply).await;
+                                break;
+                            }
+                            _ => break,
+                        }
+                    }
+                });
+            }
+        });
+        (addr, task)
+    }
+
+    async fn send_archive_http_request(
+        addr: std::net::SocketAddr,
+        headers: &str,
+        chunks: &[&[u8]],
+        chunked: bool,
+    ) -> String {
+        let mut client = TcpStream::connect(addr).await.expect("connect edge");
+        client
+            .write_all(headers.as_bytes())
+            .await
+            .expect("write head");
+        for part in chunks {
+            if chunked {
+                let hdr = format!("{:x}\r\n", part.len());
+                client.write_all(hdr.as_bytes()).await.expect("chunk hdr");
+                client.write_all(part).await.expect("chunk body");
+                client.write_all(b"\r\n").await.expect("chunk crlf");
+            } else {
+                client.write_all(part).await.expect("write body");
+            }
+        }
+        if chunked {
+            client.write_all(b"0\r\n\r\n").await.expect("final chunk");
+        }
+        client.flush().await.expect("flush");
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).await.expect("read resp");
+        String::from_utf8_lossy(&raw).into_owned()
+    }
+
+    #[tokio::test]
+    async fn streaming_archive_upload_exceeds_4mib_and_enforces_limit() {
+        use crate::edge_proxy::{EdgeProxyConfig, EdgeProxyHandle};
+        use crate::ingress_tunnel::{
+            SandboxIngressTarget, WorkerIngressRegistry, WorkerTunnelPoolHandle,
+        };
+
+        let (live_addr, live_task) = spawn_archive_counting_guest_mock().await;
+        let edge = EdgeProxyHandle::bind(
+            "127.0.0.1:0".parse().expect("pub"),
+            "127.0.0.1:0".parse().expect("tun"),
+            EdgeProxyConfig {
+                control_api_token: Some("edge-secret".to_owned()),
+                node_registration_token: Some("tok-archive".to_owned()),
+                ..EdgeProxyConfig::default()
+            },
+            Arc::new(ArchiveTestResolver {
+                node_id: "node-arch".to_owned(),
+            }),
+        )
+        .await
+        .expect("bind edge");
+
+        let registry = Arc::new(WorkerIngressRegistry::new());
+        registry.register(
+            "sb-arch".to_owned(),
+            SandboxIngressTarget::DualTcp {
+                ingress_addr: live_addr,
+                agent_addr: live_addr,
+            },
+        );
+        let _tunnel = WorkerTunnelPoolHandle::spawn(
+            vec![edge.tunnel_addr().to_string()],
+            "node-arch".to_owned(),
+            "default".to_owned(),
+            "tok-archive".to_owned(),
+            Duration::from_millis(50),
+            registry,
+        )
+        .expect("spawn tunnel");
+        for _ in 0..50 {
+            if edge.tunnel_registry().get("node-arch").is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(edge.tunnel_registry().get("node-arch").is_some());
+
+        // 1. Stream a 5 MiB (> 4 MiB MAX_AGENT_BODY_BYTES) archive upload via Content-Length.
+        let payload_len = 5 * 1024 * 1024;
+        let payload = vec![b'A'; payload_len];
+        let head = format!(
+            "PUT /_mabox/agent/sb-arch/archive?path=%2Ftmp&create_parents=true HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Authorization: Bearer edge-secret\r\n\
+             Content-Length: {payload_len}\r\n\
+             Connection: close\r\n\r\n"
+        );
+        let text = send_archive_http_request(edge.public_addr(), &head, &[&payload], false).await;
+        assert!(
+            text.starts_with("HTTP/1.1 200"),
+            "expected 200, got: {text}"
+        );
+        let (_, body_str) = text.split_once("\r\n\r\n").expect("split");
+        let json: serde_json::Value = serde_json::from_str(body_str.trim()).expect("json");
+        assert_eq!(json["total_bytes"], payload_len as u64);
+
+        // 2. Stream a 5 MiB archive upload via Transfer-Encoding: chunked.
+        let chunked_head = "PUT /_mabox/agent/sb-arch/archive?path=%2Ftmp&create_parents=true HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Authorization: Bearer edge-secret\r\n\
+             Transfer-Encoding: chunked\r\n\
+             Connection: close\r\n\r\n";
+        let parts: Vec<&[u8]> = payload.chunks(256 * 1024).collect();
+        let text_c =
+            send_archive_http_request(edge.public_addr(), chunked_head, &parts, true).await;
+        assert!(
+            text_c.starts_with("HTTP/1.1 200"),
+            "expected 200 for chunked, got: {text_c}"
+        );
+        let (_, body_c) = text_c.split_once("\r\n\r\n").expect("split chunked");
+        let json_c: serde_json::Value = serde_json::from_str(body_c.trim()).expect("json chunked");
+        assert_eq!(json_c["total_bytes"], payload_len as u64);
+
+        // 3. Reject Content-Length > MAX_AGENT_ARCHIVE_BYTES with 413 Payload Too Large.
+        let too_big = MAX_AGENT_ARCHIVE_BYTES + 1;
+        let req_413 = format!(
+            "PUT /_mabox/agent/sb-arch/archive?path=%2Ftmp HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Authorization: Bearer edge-secret\r\n\
+             Content-Length: {too_big}\r\n\
+             Connection: close\r\n\r\n"
+        );
+        let text_413 = send_archive_http_request(edge.public_addr(), &req_413, &[], false).await;
+        assert!(
+            text_413.starts_with("HTTP/1.1 413"),
+            "expected 413, got: {text_413}"
+        );
 
         live_task.abort();
         edge.shutdown();

@@ -7,10 +7,12 @@ EXTERNAL US public-internet client (matching ComputeSDK Ashburn VA and StarSling
 Azure US runners — NEVER from a local overseas laptop or in-VPC loopback).
 
 Covered Public Benchmark Ecosystems:
-  1. computesdk  — Unmodified upstream `computesdk/benchmarks` across all 7 official
-                   weighted suites (Burst TTI, Pause/Resume, Snapshot, Snapshot Fan-Out,
-                   CPU SHA-256 1C/2C/4C/8C, FS-IO SQLite, DAX 7-phase OpenCode) +
-                   official 5-group Weekly Composite rollup.
+  1. computesdk  — Unmodified upstream `computesdk/benchmarks` across all 18 official
+                   sandbox suites (Burst TTI, Pause/Resume, Snapshot, Snapshot Fan-Out,
+                   CPU SHA-256 1C/2C/4C/8C, FS-IO SQLite, DAX 7-phase OpenCode, Volumes,
+                   Filesystem Snapshot, OS Capabilities, Burst Survival, CPU Burst,
+                   Fidelity, FS API 40K-128M, Rootfs, Soak, OCI Boot TTI, CI Capabilities)
+                   + sequential TTI parity + official 5-group Weekly Composite rollup.
   2. starsling   — StarSling HPC (4C/8G): Better-Auth, Mastra, OpenClaw repo loops,
                    fio 4K (1-job & 4-job) / 1M seq, 50k hardlinks, STREAM triad RAM
                    bandwidth, registry DNS/HTTPS RTTs, IMDS anti-SSRF check.
@@ -122,19 +124,365 @@ def frigazzz_weighted_score(p50_ms: float, success_rate: float, ref_ms: float = 
 
 
 # ---------------------------------------------------------------------------
-# Ecosystem 1: ComputeSDK (Unmodified Upstream 7 Weighted Suites)
+# Ecosystem 1: ComputeSDK (Unmodified Upstream Full 18-Suite Sandbox Harness)
 # ---------------------------------------------------------------------------
 
-COMPUTESDK_SUITES: list[tuple[str, str, list[str]]] = [
-    ("tti_sequential", "benchmarks/sandbox/tti.bench.ts", ["--iterations", "{seq_n}", "--concurrency", "1"]),
-    ("burst_tti", "benchmarks/sandbox/tti.bench.ts", ["--iterations", "{burst_n}", "--concurrency", "{burst_n}"]),
-    ("pause_resume", "benchmarks/stealth/sandbox/sandbox-pause-resume.bench.ts", ["--iterations", "{lifecycle_n}"]),
-    ("snapshot", "benchmarks/stealth/sandbox/sandbox-snapshot.bench.ts", ["--iterations", "{lifecycle_n}"]),
-    ("snapshot_fanout", "benchmarks/stealth/sandbox/sandbox-snapshot-fanout.bench.ts", ["--iterations", "{fanout_n}"]),
-    ("cpu", "benchmarks/stealth/sandbox/cpu.bench.ts", ["--iterations", "{cpu_n}"]),
-    ("filesystem_io", "benchmarks/stealth/sandbox/sandbox-fs-io.bench.ts", ["--iterations", "{fsio_n}"]),
-    ("dax", "benchmarks/sandbox/dax.bench.ts", ["--iterations", "{dax_n}"]),
+# Tuple format: (suite_key, script_rel_path, extra_cli_args, result_dir_hints)
+COMPUTESDK_SUITES: list[tuple[str, str, list[str], tuple[str, ...]]] = [
+    # Core 7 official weekly-composite suites (+ tti_sequential parity)
+    (
+        "tti_sequential",
+        "benchmarks/sandbox/tti.bench.ts",
+        ["--iterations", "{seq_n}", "--concurrency", "1"],
+        ("sandbox_tti", "sandbox-tti", "tti"),
+    ),
+    (
+        "burst_tti",
+        "benchmarks/sandbox/tti.bench.ts",
+        ["--iterations", "{burst_n}", "--concurrency", "{burst_n}"],
+        ("burst_tti", "sandbox_tti", "sandbox-tti", "tti"),
+    ),
+    (
+        "pause_resume",
+        "benchmarks/stealth/sandbox/sandbox-pause-resume.bench.ts",
+        ["--iterations", "{lifecycle_n}"],
+        ("sandbox_pause_resume",),
+    ),
+    (
+        "snapshot",
+        "benchmarks/stealth/sandbox/sandbox-snapshot.bench.ts",
+        ["--iterations", "{lifecycle_n}"],
+        ("sandbox_snapshot",),
+    ),
+    (
+        "snapshot_fanout",
+        "benchmarks/stealth/sandbox/sandbox-snapshot-fanout.bench.ts",
+        ["--iterations", "{fanout_n}"],
+        ("sandbox_snapshot_fanout",),
+    ),
+    (
+        "cpu",
+        "benchmarks/stealth/sandbox/cpu.bench.ts",
+        ["--iterations", "{cpu_n}"],
+        ("cpu", "sandbox_cpu"),
+    ),
+    (
+        "filesystem_io",
+        "benchmarks/stealth/sandbox/sandbox-fs-io.bench.ts",
+        ["--iterations", "{fsio_n}"],
+        ("sandbox_fs_io",),
+    ),
+    (
+        "dax",
+        "benchmarks/sandbox/dax.bench.ts",
+        ["--iterations", "{dax_n}"],
+        ("sandbox-dax", "sandbox_dax", "dax"),
+    ),
+    # Extended 11 stealth/production sandbox suites (total = all 18 official suites)
+    (
+        "volumes",
+        "benchmarks/stealth/sandbox/volumes.bench.ts",
+        ["--iterations", "{volumes_n}"],
+        ("volumes", "sandbox_volumes"),
+    ),
+    (
+        "filesystem_snapshot",
+        "benchmarks/stealth/sandbox/filesystem-snapshot.bench.ts",
+        ["--iterations", "{lifecycle_n}"],
+        ("filesystem_snapshot",),
+    ),
+    (
+        "os_capabilities",
+        "benchmarks/stealth/sandbox/os-capabilities.bench.ts",
+        ["--iterations", "{oscap_n}"],
+        ("os_capabilities",),
+    ),
+    (
+        "burst_survival",
+        "benchmarks/stealth/sandbox/sandbox-burst-survival.bench.ts",
+        ["--iterations", "{survival_n}"],
+        ("sandbox_burst_survival",),
+    ),
+    (
+        "cpu_burst",
+        "benchmarks/stealth/sandbox/sandbox-cpu-burst.bench.ts",
+        ["--iterations", "{cpuburst_n}"],
+        ("sandbox_cpu_burst",),
+    ),
+    (
+        "fidelity",
+        "benchmarks/stealth/sandbox/sandbox-fidelity.bench.ts",
+        ["--iterations", "{fidelity_n}"],
+        ("sandbox_fidelity",),
+    ),
+    (
+        "fs_api",
+        "benchmarks/stealth/sandbox/sandbox-fs-api.bench.ts",
+        ["--rounds", "{fsapi_rounds}"],
+        ("sandbox_fs_api",),
+    ),
+    (
+        "rootfs",
+        "benchmarks/stealth/sandbox/rootfs.bench.ts",
+        ["--iterations", "{rootfs_n}"],
+        ("rootfs", "sandbox_rootfs"),
+    ),
+    (
+        "soak",
+        "benchmarks/stealth/sandbox/sandbox-soak.bench.ts",
+        ["--iterations", "1"],
+        ("sandbox_soak",),
+    ),
+    (
+        "oci_tti",
+        "benchmarks/stealth/sandbox/oci-tti.bench.ts",
+        ["--iterations", "{ocitti_n}"],
+        ("oci_tti",),
+    ),
+    (
+        "ci_capabilities",
+        "benchmarks/stealth/sandbox/sandbox-ci-capabilities.bench.ts",
+        ["--iterations", "1"],
+        ("sandbox_ci_capabilities",),
+    ),
 ]
+
+COMPUTESDK_CORE_KEYS: tuple[str, ...] = (
+    "tti_sequential",
+    "burst_tti",
+    "pause_resume",
+    "snapshot",
+    "snapshot_fanout",
+    "cpu",
+    "filesystem_io",
+    "dax",
+)
+
+COMPUTESDK_OFFICIAL_18_KEYS: tuple[str, ...] = (
+    "burst_tti",
+    "pause_resume",
+    "snapshot",
+    "snapshot_fanout",
+    "cpu",
+    "filesystem_io",
+    "dax",
+    "volumes",
+    "filesystem_snapshot",
+    "os_capabilities",
+    "burst_survival",
+    "cpu_burst",
+    "fidelity",
+    "fs_api",
+    "rootfs",
+    "soak",
+    "oci_tti",
+    "ci_capabilities",
+)
+
+COMPUTESDK_EXTENDED_11_KEYS: tuple[str, ...] = tuple(
+    k for k in COMPUTESDK_OFFICIAL_18_KEYS if k not in COMPUTESDK_CORE_KEYS
+)
+
+
+def resolve_computesdk_suite_selection(
+    selector: str,
+) -> list[tuple[str, str, list[str], tuple[str, ...]]]:
+    """Resolve `--computesdk-suites` selector with fail-closed validation (zero silent skips)."""
+    by_key = {entry[0]: entry for entry in COMPUTESDK_SUITES}
+    raw = (selector or "all").strip().lower()
+    if raw in ("all", "19"):
+        return list(COMPUTESDK_SUITES)
+    if raw in ("official18", "18"):
+        return [by_key[k] for k in COMPUTESDK_OFFICIAL_18_KEYS]
+    if raw in ("core", "weekly", "7"):
+        return [by_key[k] for k in COMPUTESDK_CORE_KEYS]
+    if raw in ("stealth", "extended", "11"):
+        return [by_key[k] for k in COMPUTESDK_EXTENDED_11_KEYS]
+
+    requested = [tok.strip().lower() for tok in raw.split(",") if tok.strip()]
+    if not requested:
+        raise ValueError("--computesdk-suites must not be empty")
+    unknown = [k for k in requested if k not in by_key]
+    if unknown:
+        valid = ", ".join(sorted(by_key.keys()))
+        raise ValueError(f"Unknown ComputeSDK suite key(s): {', '.join(unknown)}. Valid keys: {valid}")
+    seen: set[str] = set()
+    ordered: list[tuple[str, str, list[str], tuple[str, ...]]] = []
+    for k in requested:
+        if k not in seen:
+            seen.add(k)
+            ordered.append(by_key[k])
+    return ordered
+
+
+def _extract_numeric_score(obj: Any) -> float | None:
+    """Recursively inspect a structured ComputeSDK JSON object for a 0..100 score."""
+    if not isinstance(obj, dict):
+        return None
+    for key in (
+        "compositeScore",
+        "composite_score",
+        "overallScore",
+        "overall_score",
+        "score",
+        "score_0_to_100",
+    ):
+        val = obj.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return round(float(val), 2)
+    summary = obj.get("summary")
+    if isinstance(summary, dict):
+        s_val = _extract_numeric_score(summary)
+        if s_val is not None:
+            return s_val
+    return None
+
+
+def _extract_mabox_record_from_json(payload: Any) -> dict[str, Any] | None:
+    """Extract the Mabox provider entry from an upstream ComputeSDK legacy JSON artifact."""
+    if isinstance(payload, dict):
+        if str(payload.get("provider", "")).lower() == "mabox":
+            return payload
+        for container_key in ("providers", "byProvider", "providerResults"):
+            container = payload.get(container_key)
+            if isinstance(container, dict) and isinstance(container.get("mabox"), dict):
+                return container["mabox"]
+            if isinstance(container, list):
+                for item in container:
+                    if isinstance(item, dict) and str(item.get("provider", "")).lower() == "mabox":
+                        return item
+        for list_key in ("results", "summaries", "entries", "participants"):
+            items = payload.get(list_key)
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict) and str(item.get("provider", "")).lower() == "mabox":
+                        return item
+        # Single-provider summary artifact without explicit `provider` key
+        if _extract_numeric_score(payload) is not None or isinstance(payload.get("summary"), dict):
+            return payload
+    elif isinstance(payload, list):
+        for item in payload:
+            if isinstance(item, dict) and str(item.get("provider", "")).lower() == "mabox":
+                return item
+    return None
+
+
+def _summarize_mabox_artifact(record: dict[str, Any]) -> dict[str, Any]:
+    """Keep compact, structured metrics from a Mabox legacy JSON record (dropping raw log blobs)."""
+    out: dict[str, Any] = {}
+    score = _extract_numeric_score(record)
+    if score is not None:
+        out["score_0_to_100"] = score
+    for key in (
+        "provider",
+        "compositeScore",
+        "score",
+        "successRate",
+        "success_rate",
+        "passed",
+        "failed",
+        "total",
+        "iterations",
+        "summary",
+        "metrics",
+        "capabilities",
+        "mechanism",
+        "imageRef",
+        "storageClass",
+        "sizeLabel",
+        "mode",
+        "meta",
+    ):
+        if key in record:
+            val = record[key]
+            # Bound large arrays (e.g., per-iteration stdout dumps) to compact counts/summaries.
+            if key == "iterations" and isinstance(val, list):
+                out["iterations_count"] = len(val)
+            else:
+                out[key] = val
+    if isinstance(record.get("results"), list) and "iterations_count" not in out:
+        out["iterations_count"] = len(record["results"])
+    return out
+
+
+def _snapshot_results_json_mtimes(csdk_dir: Path) -> dict[Path, int]:
+    """Record current `mtime_ns` of JSON result files before launching a ComputeSDK suite."""
+    roots = [csdk_dir / "results", csdk_dir / "benchmarks" / "stealth" / "results"]
+    snap: dict[Path, int] = {}
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for fp in root.rglob("*.json"):
+            if "logs" in fp.parts:
+                continue
+            try:
+                snap[fp] = fp.stat().st_mtime_ns
+            except OSError:
+                pass
+    return snap
+
+
+def _collect_computesdk_suite_artifacts(
+    csdk_dir: Path,
+    before_mtimes: dict[Path, int],
+    dir_hints: tuple[str, ...],
+) -> tuple[float | None, dict[str, Any]]:
+    """Collect newly written/updated JSON artifacts from `results/` and extract Mabox metrics."""
+    roots = [csdk_dir / "results", csdk_dir / "benchmarks" / "stealth" / "results"]
+    changed: list[Path] = []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for fp in root.rglob("*.json"):
+            if "logs" in fp.parts:
+                continue
+            try:
+                mtime = fp.stat().st_mtime_ns
+            except OSError:
+                continue
+            prev = before_mtimes.get(fp)
+            if prev is None or mtime > prev:
+                changed.append(fp)
+
+    if not changed:
+        return None, {}
+
+    def _matches_hint(p: Path) -> bool:
+        rel = p.relative_to(csdk_dir).as_posix().lower()
+        return any(h.lower() in rel for h in dir_hints)
+
+    preferred = [p for p in changed if _matches_hint(p)]
+    selected = sorted(preferred or changed, key=lambda p: p.stat().st_mtime_ns)
+
+    artifacts_by_rel: dict[str, Any] = {}
+    sub_scores: list[float] = []
+    primary_score: float | None = None
+
+    for fp in selected:
+        rel = fp.relative_to(csdk_dir).as_posix()
+        try:
+            payload = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        rec = _extract_mabox_record_from_json(payload)
+        if rec is None:
+            continue
+        compact = _summarize_mabox_artifact(rec)
+        artifacts_by_rel[rel] = compact
+        sc = compact.get("score_0_to_100")
+        if isinstance(sc, (int, float)):
+            sub_scores.append(float(sc))
+            # Prefer non-size-specific/aggregate files as primary score if multiple exist.
+            primary_score = round(float(sc), 2)
+
+    if len(sub_scores) > 1:
+        # Multi-subfile suites (e.g. sandbox_fs_api/{40k,1m,16m,64m,128m}) average evenly.
+        primary_score = round(sum(sub_scores) / len(sub_scores), 2)
+
+    return primary_score, {
+        "artifact_files": list(artifacts_by_rel.keys()),
+        "records": artifacts_by_rel,
+    }
 
 
 def _extract_computesdk_score(stdout: str) -> float | None:
@@ -144,29 +492,69 @@ def _extract_computesdk_score(stdout: str) -> float | None:
         if stripped.startswith("{") and stripped.endswith("}"):
             try:
                 obj = json.loads(stripped)
-                for key in ("compositeScore", "composite_score", "score"):
-                    if isinstance(obj.get(key), (int, float)):
-                        return round(float(obj[key]), 2)
+                score = _extract_numeric_score(obj)
+                if score is not None:
+                    return score
             except Exception:
                 pass
     patterns = [
         r'"compositeScore"\s*:\s*([0-9]+(?:\.[0-9]+)?)',
-        r'(?:composite\s*score|score)\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)',
+        r'"overallScore"\s*:\s*([0-9]+(?:\.[0-9]+)?)',
+        r'(?:composite\s*score|overall\s*score|score)\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)',
+        r'\bmabox\b[^\n]*?\b([0-9]+(?:\.[0-9]+)?)\s*/\s*100\b',
     ]
     for pat in patterns:
-        m = re.search(pat, stdout, re.IGNORECASE)
-        if m:
-            return round(float(m.group(1)), 2)
+        matches = list(re.finditer(pat, stdout, re.IGNORECASE))
+        if matches:
+            return round(float(matches[-1].group(1)), 2)
     return None
 
 
-def _register_mabox_in_providers_ts(providers_file: Path, import_spec: str) -> None:
+def _insert_into_ts_block(
+    file_path: Path,
+    block_marker: str,
+    closing_token: str,
+    present_check: str,
+    entry: str,
+    *,
+    prepend_line: str = "",
+) -> bool:
+    """Idempotently insert `entry` before `closing_token` inside the TS declaration starting at `block_marker`."""
+    if not file_path.is_file():
+        return False
+    text = file_path.read_text(encoding="utf-8")
+    start = text.find(block_marker)
+    if start == -1:
+        raise RuntimeError(f"Could not locate `{block_marker}` in {file_path}")
+    end = text.find(f"\n{closing_token}", start)
+    if end == -1:
+        end = text.find(closing_token, start)
+    else:
+        end += 1  # Keep leading newline before closing_token
+    if end == -1:
+        raise RuntimeError(f"Could not locate closing `{closing_token}` after `{block_marker}` in {file_path}")
+
+    block_body = text[start:end]
+    if present_check in block_body:
+        return False
+
+    insertion = entry if entry.endswith("\n") else entry + "\n"
+    if end > 0 and text[end - 1] != "\n":
+        insertion = "\n" + insertion
+    updated = text[:end] + insertion + text[end:]
+    if prepend_line and prepend_line.strip() not in updated:
+        updated = prepend_line + updated
+    file_path.write_text(updated, encoding="utf-8")
+    return True
+
+
+def _register_mabox_in_providers_ts(providers_file: Path, import_spec: str) -> bool:
     """Idempotently register the local `mabox` adapter inside upstream ComputeSDK providers.ts."""
     if not providers_file.is_file():
-        return
+        return False
     text = providers_file.read_text(encoding="utf-8")
     if "name: 'mabox'" in text or 'name: "mabox"' in text:
-        return
+        return False
     import_line = f"import {{ mabox }} from '{import_spec}';\n"
     entry = (
         "  {\n"
@@ -180,32 +568,89 @@ def _register_mabox_in_providers_ts(providers_file: Path, import_spec: str) -> N
         raise RuntimeError(f"Could not find closing `];` in {providers_file}")
     updated = import_line + text[:idx] + entry + text[idx:]
     providers_file.write_text(updated, encoding="utf-8")
+    return True
 
 
-def _ensure_computesdk_provider_wired(computesdk_dir: Path) -> None:
-    """Verify computesdk/benchmarks exists and wire our latest computesdk_mabox_provider.ts."""
+def _ensure_computesdk_provider_wired(computesdk_dir: Path) -> list[str]:
+    """Verify computesdk/benchmarks exists and idempotently wire `mabox` across all 18-suite registries."""
     if not (computesdk_dir / "package.json").is_file():
         raise RuntimeError(
             f"Unmodified upstream computesdk/benchmarks not found at {computesdk_dir}. "
             "Run `deploy/production/setup-bench-client.sh` on your external US client VM first."
         )
+    wired: list[str] = []
     src = HARNESS_DIR / "computesdk_mabox_provider.ts"
     dst = computesdk_dir / "benchmarks" / "sandbox" / "custom" / "mabox_provider.ts"
     dst.parent.mkdir(parents=True, exist_ok=True)
     dst.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
-    _register_mabox_in_providers_ts(
-        computesdk_dir / "benchmarks" / "sandbox" / "providers.ts",
-        "./custom/mabox_provider.js",
-    )
-    _register_mabox_in_providers_ts(
-        computesdk_dir / "benchmarks" / "stealth" / "sandbox" / "providers.ts",
-        "../../sandbox/custom/mabox_provider.js",
-    )
+    wired.append(dst.relative_to(computesdk_dir).as_posix())
+
+    p1 = computesdk_dir / "benchmarks" / "sandbox" / "providers.ts"
+    if _register_mabox_in_providers_ts(p1, "./custom/mabox_provider.js") or p1.is_file():
+        wired.append(p1.relative_to(computesdk_dir).as_posix())
+
+    p2 = computesdk_dir / "benchmarks" / "stealth" / "sandbox" / "providers.ts"
+    if _register_mabox_in_providers_ts(p2, "../../sandbox/custom/mabox_provider.js") or p2.is_file():
+        wired.append(p2.relative_to(computesdk_dir).as_posix())
+
+    # Register Mabox sizing / capability mappings across all 6 suite-specific upstream tables:
+    table_patches: list[tuple[str, str, str, str, str]] = [
+        (
+            "benchmarks/sandbox/dax.bench.ts",
+            "const DAX_RESOURCE_OPTIONS",
+            "};",
+            "mabox:",
+            "  mabox:        { vcpus: 8, memoryMiB: 16384, timeout: 900_000 },\n",
+        ),
+        (
+            "benchmarks/stealth/sandbox/sizes.ts",
+            "export const PROVIDER_SIZE_OPTIONS",
+            "};",
+            "mabox:",
+            "  mabox: allTiers((c, m) => ({ vcpus: c, memoryMiB: m })),\n",
+        ),
+        (
+            "benchmarks/stealth/sandbox/resource-options.ts",
+            "export const LARGE_RESOURCE_OPTIONS",
+            "};",
+            "mabox:",
+            "  mabox:        { vcpus: 8, memoryMiB: 16384, timeout: 900_000 },\n",
+        ),
+        (
+            "benchmarks/stealth/sandbox/sandbox-cpu-burst.bench.ts",
+            "const CPU_BURST_RESOURCE_OPTIONS",
+            "};",
+            "mabox:",
+            "  mabox: standard({ vcpus: 1, memoryMiB: 2048 }),\n",
+        ),
+        (
+            "benchmarks/stealth/sandbox/volumes-adapters.ts",
+            "const CREATE_MOUNT_PROVIDERS",
+            "];",
+            "provider: 'mabox'",
+            "  { provider: 'mabox', storageClass: 'block' }, // persistent ublk block volume\n",
+        ),
+        (
+            "benchmarks/stealth/sandbox/oci-tti.ts",
+            "export const OCI_PARTICIPANTS",
+            "};",
+            "mabox:",
+            "  mabox: { mechanism: 'image', resolve: image() },\n",
+        ),
+    ]
+    for rel_path, marker, closing, check, entry in table_patches:
+        target = computesdk_dir / rel_path
+        if target.is_file():
+            _insert_into_ts_block(target, marker, closing, check, entry)
+            wired.append(rel_path)
+
+    return wired
 
 
 def run_computesdk_ecosystem(args: argparse.Namespace) -> dict[str, Any]:
     csdk_dir = Path(args.computesdk_dir)
-    _ensure_computesdk_provider_wired(csdk_dir)
+    wired_files = _ensure_computesdk_provider_wired(csdk_dir)
+    selected_suites = resolve_computesdk_suite_selection(args.computesdk_suites)
 
     runner_bin = csdk_dir / "packages" / "benchsdk-runner" / "dist" / "bin.js"
     base_cmd = ["npx", "tsx", str(runner_bin), "run"] if runner_bin.is_file() else ["pnpm", "exec", "tsx"]
@@ -222,8 +667,26 @@ def run_computesdk_ecosystem(args: argparse.Namespace) -> dict[str, Any]:
             "MABOX_NODE_IDS": ",".join(n for n in [args.node_a, args.node_b] if n),
             "MABOX_DEFAULT_VCPU": "2",
             "MABOX_DEFAULT_MEM_MIB": "2048",
+            "MABOX_OCI_MODE": args.oci_mode,
+            "MABOX_SNAPSHOT_MODE": args.snapshot_mode,
         }
     )
+    if args.dax_profile_name:
+        env["MABOX_DAX_PROFILE"] = args.dax_profile_name
+    if args.profiles_json:
+        pjson_path = Path(args.profiles_json)
+        if pjson_path.is_file():
+            env["MABOX_PROFILES_JSON"] = pjson_path.read_text(encoding="utf-8")
+        else:
+            env["MABOX_PROFILES_JSON"] = args.profiles_json
+    if args.profile_map:
+        env["MABOX_PROFILE_MAP"] = args.profile_map
+    if args.computesdk_downtime_ms is not None:
+        env["BENCH_DOWNTIME_MS"] = str(args.computesdk_downtime_ms)
+    if args.computesdk_soak_shift_ms is not None:
+        env["SOAK_SHIFT_MS"] = str(args.computesdk_soak_shift_ms)
+    if args.computesdk_soak_interval_ms is not None:
+        env["SOAK_CHECK_INTERVAL_MS"] = str(args.computesdk_soak_interval_ms)
     if args.ca_cert:
         env["MABOX_TLS_CA_FILE"] = args.ca_cert
     if args.client_cert:
@@ -239,63 +702,137 @@ def run_computesdk_ecosystem(args: argparse.Namespace) -> dict[str, Any]:
         "cpu_n": str(args.computesdk_cpu_n),
         "fsio_n": str(args.computesdk_fsio_n),
         "dax_n": str(args.computesdk_dax_n),
+        "volumes_n": str(args.computesdk_volumes_n),
+        "oscap_n": str(args.computesdk_oscap_n),
+        "survival_n": str(args.computesdk_survival_n),
+        "cpuburst_n": str(args.computesdk_cpuburst_n),
+        "fidelity_n": str(args.computesdk_fidelity_n),
+        "fsapi_rounds": str(args.computesdk_fsapi_rounds),
+        "rootfs_n": str(args.computesdk_rootfs_n),
+        "ocitti_n": str(args.computesdk_ocitti_n),
     }
 
     suite_results: dict[str, Any] = {}
     parsed_scores: dict[str, float | None] = {}
     succeeded_suites = 0
+    failed_suites = 0
+    missing_scripts: list[str] = []
 
-    for suite_key, script_rel, raw_extra in COMPUTESDK_SUITES:
+    for idx, (suite_key, script_rel, raw_extra, dir_hints) in enumerate(selected_suites, 1):
         script_path = csdk_dir / script_rel
         if not script_path.is_file():
+            missing_scripts.append(suite_key)
             suite_results[suite_key] = {
                 "status": "missing_upstream_script",
                 "script": script_rel,
                 "score_0_to_100": None,
             }
             parsed_scores[suite_key] = None
+            print(
+                f"  [computesdk {idx}/{len(selected_suites)}] {suite_key}: MISSING upstream script {script_rel}",
+                flush=True,
+            )
             continue
 
         extra = [tok.format(**fmt_vars) for tok in raw_extra]
         cmd = [*base_cmd, script_rel, "--provider", "mabox", *extra, "--no-ingest"]
-        t0 = time.perf_counter()
-        proc = subprocess.run(
-            cmd,
-            cwd=str(csdk_dir),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=args.computesdk_suite_timeout_s,
+        before_mtimes = _snapshot_results_json_mtimes(csdk_dir)
+        print(
+            f"  [computesdk {idx}/{len(selected_suites)}] running {suite_key} ({script_rel})...",
+            flush=True,
         )
+        t0 = time.perf_counter()
+        timed_out = False
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(csdk_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=args.computesdk_suite_timeout_s,
+            )
+            rc = proc.returncode
+            stdout_txt = proc.stdout or ""
+            stderr_txt = proc.stderr or ""
+        except subprocess.TimeoutExpired as exc:
+            timed_out = True
+            rc = -1
+            stdout_txt = (exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or ""))
+            stderr_txt = (exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or ""))
+
         wall_s = round(time.perf_counter() - t0, 2)
-        score = _extract_computesdk_score(proc.stdout + "\n" + proc.stderr)
-        ok = proc.returncode == 0
+        json_score, parsed_artifacts = _collect_computesdk_suite_artifacts(csdk_dir, before_mtimes, dir_hints)
+        stdout_score = _extract_computesdk_score(stdout_txt + "\n" + stderr_txt)
+        score = json_score if json_score is not None else stdout_score
+        ok = (not timed_out) and rc == 0
         if ok:
             succeeded_suites += 1
+        else:
+            failed_suites += 1
+        status = "passed" if ok else ("timed_out" if timed_out else "failed")
         suite_results[suite_key] = {
-            "status": "passed" if ok else "failed",
+            "status": status,
             "script": script_rel,
-            "returncode": proc.returncode,
+            "command_args": extra,
+            "returncode": rc,
             "wall_s": wall_s,
             "score_0_to_100": score,
-            "stdout_tail": proc.stdout[-2500:],
-            "stderr_tail": proc.stderr[-1200:] if proc.stderr else "",
+            "score_source": "json_artifact" if json_score is not None else ("stdout" if stdout_score is not None else None),
+            "parsed_artifacts": parsed_artifacts or None,
+            "stdout_tail": stdout_txt[-2500:],
+            "stderr_tail": stderr_txt[-1200:] if stderr_txt else "",
         }
         parsed_scores[suite_key] = score if ok else None
+        print(
+            f"  [computesdk {idx}/{len(selected_suites)}] {suite_key}: {status} "
+            f"(rc={rc}, wall={wall_s}s, score={score})",
+            flush=True,
+        )
 
-    parsed_scores["reliability_sr"] = round(100.0 * succeeded_suites / len(COMPUTESDK_SUITES), 2)
+    executed_count = len(selected_suites) - len(missing_scripts)
+    parsed_scores["reliability_sr"] = (
+        round(100.0 * succeeded_suites / len(selected_suites), 2) if selected_suites else 0.0
+    )
+
+    all_18_scores = {k: parsed_scores.get(k) for k in COMPUTESDK_OFFICIAL_18_KEYS}
+    scored_18_vals = [v for v in all_18_scores.values() if v is not None]
+    passed_18_count = sum(
+        1 for k in COMPUTESDK_OFFICIAL_18_KEYS if suite_results.get(k, {}).get("status") == "passed"
+    )
+
     return {
         "upstream_repo": "https://github.com/computesdk/benchmarks",
+        "suite_selector": args.computesdk_suites,
+        "wired_files": wired_files,
+        "suites_requested": len(selected_suites),
+        "suites_executed": executed_count,
+        "suites_passed": succeeded_suites,
+        "suites_failed": failed_suites,
+        "suites_missing": len(missing_scripts),
+        "missing_scripts": missing_scripts,
         "suites": suite_results,
-        "weighted_scores_summary": {k: parsed_scores.get(k) for k in (
-            "burst_tti",
-            "pause_resume",
-            "snapshot",
-            "snapshot_fanout",
-            "cpu",
-            "filesystem_io",
-            "dax",
-        )},
+        "weighted_scores_summary": {
+            k: parsed_scores.get(k)
+            for k in (
+                "burst_tti",
+                "pause_resume",
+                "snapshot",
+                "snapshot_fanout",
+                "cpu",
+                "filesystem_io",
+                "dax",
+            )
+        },
+        "all_18_suite_scores": all_18_scores,
+        "official_18_summary": {
+            "total_official_suites": len(COMPUTESDK_OFFICIAL_18_KEYS),
+            "passed_count": passed_18_count,
+            "scored_count": len(scored_18_vals),
+            "mean_score_0_to_100": (
+                round(sum(scored_18_vals) / len(scored_18_vals), 2) if scored_18_vals else None
+            ),
+        },
         "weekly_composite": computesdk_weekly_composite(parsed_scores),
     }
 
@@ -1127,9 +1664,19 @@ def print_head_to_head_summary(result: dict[str, Any]) -> None:
         cs = suites["computesdk"]
         ws = cs.get("weighted_scores_summary", {})
         wc = cs.get("weekly_composite", {})
+        o18 = cs.get("official_18_summary", {})
         c_live = competitors.get("competitors", {})
-        print("\n[1] ComputeSDK Official Weighted Scores (0-100):")
-        print(f"    Weekly Composite (5 equal groups): {wc.get('weighted_composite_0_to_100')} | groups={wc.get('groups_equal_weight_20pct_each')}")
+        print("\n[1] ComputeSDK Official Scores (0-100):")
+        print(
+            f"    Weekly Composite (5 equal groups): {wc.get('weighted_composite_0_to_100')} | "
+            f"groups={wc.get('groups_equal_weight_20pct_each')}"
+        )
+        print(
+            f"    Full 18-Suite Coverage: executed={cs.get('suites_executed')}/{cs.get('suites_requested')}, "
+            f"passed={cs.get('suites_passed')}, failed={cs.get('suites_failed')}, "
+            f"missing={cs.get('suites_missing')} | official-18 mean={o18.get('mean_score_0_to_100')} "
+            f"({o18.get('scored_count')}/{o18.get('total_official_suites', 18)} scored)"
+        )
         for k, label in (
             ("burst_tti", "Burst TTI"),
             ("pause_resume", "Pause/Resume"),
@@ -1144,6 +1691,16 @@ def print_head_to_head_summary(result: dict[str, Any]) -> None:
             blx_v = c_live.get("blaxel", {}).get("computesdk_live_2026_12_04", {}).get(f"{k}_score")
             mod_v = c_live.get("modal", {}).get("computesdk_live_2026_12_04", {}).get(f"{k}_score")
             print(f"    - {label:<18}: Mabox={m_val}  (Blaxel={blx_v}, Modal={mod_v}, E2B={e2b_v})")
+        ext_suites = cs.get("suites", {})
+        ext_present = [k for k in COMPUTESDK_EXTENDED_11_KEYS if k in ext_suites]
+        if ext_present:
+            print("    Extended 11 Suites:")
+            for k in ext_present:
+                st = ext_suites[k]
+                print(
+                    f"    - {k:<20}: status={st.get('status')} score={st.get('score_0_to_100')} "
+                    f"wall={st.get('wall_s')}s"
+                )
 
     if "starsling" in suites:
         hw = suites["starsling"].get("hardware_and_network", {})
@@ -1211,6 +1768,33 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--tenant", default="bench-all6")
     p.add_argument("--profile-name", default="default", help="Golden Snapshot profile name for 2C/2G creates")
     p.add_argument(
+        "--dax-profile-name",
+        default="",
+        help="Optional explicit 8C/16G Golden Snapshot profile name (e.g. ci-runner; empty auto-discovers via /v1/profiles)",
+    )
+    p.add_argument(
+        "--profiles-json",
+        default="",
+        help="Optional MABOX_PROFILES_JSON overlay file path or inline JSON mapping shapes to golden profiles",
+    )
+    p.add_argument(
+        "--profile-map",
+        default="",
+        help="Optional MABOX_PROFILE_MAP shorthand (e.g. '2x2048=default,8x16384=ci-runner')",
+    )
+    p.add_argument(
+        "--oci-mode",
+        choices=["template", "direct"],
+        default="template",
+        help="OCI Boot mode for oci-tti: 'template' (auto-materialize via /v1/templates + Golden Snapshot) or 'direct' (oci:// passthrough)",
+    )
+    p.add_argument(
+        "--snapshot-mode",
+        choices=["live_disk", "pause"],
+        default="live_disk",
+        help="ComputeSDK snapshot adapter mode: 'live_disk' (zero-freeze LiveDiskSnapshot) or 'pause' (legacy pause checkpoint)",
+    )
+    p.add_argument(
         "--client-network-origin",
         choices=["public_internet", "vpc_internal"],
         default="public_internet",
@@ -1249,6 +1833,11 @@ def parse_args() -> argparse.Namespace:
         help="Comma-separated list of ecosystems to run (default: all 6)",
     )
     p.add_argument("--computesdk-dir", default="/opt/computesdk-benchmarks")
+    p.add_argument(
+        "--computesdk-suites",
+        default="all",
+        help="ComputeSDK suites to run: 'all' (all 18 official + tti_sequential), 'official18', 'core', 'stealth', or comma-separated keys",
+    )
     p.add_argument("--computesdk-suite-timeout-s", type=int, default=1800)
     p.add_argument("--tti-seq-n", type=int, default=10)
     p.add_argument("--tti-burst-n", type=int, default=100)
@@ -1257,6 +1846,32 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--computesdk-cpu-n", type=int, default=3)
     p.add_argument("--computesdk-fsio-n", type=int, default=3)
     p.add_argument("--computesdk-dax-n", type=int, default=3)
+    p.add_argument("--computesdk-volumes-n", type=int, default=2)
+    p.add_argument("--computesdk-oscap-n", type=int, default=1)
+    p.add_argument("--computesdk-survival-n", type=int, default=1)
+    p.add_argument("--computesdk-cpuburst-n", type=int, default=2)
+    p.add_argument("--computesdk-fidelity-n", type=int, default=2)
+    p.add_argument("--computesdk-fsapi-rounds", type=int, default=2)
+    p.add_argument("--computesdk-rootfs-n", type=int, default=2)
+    p.add_argument("--computesdk-ocitti-n", type=int, default=3)
+    p.add_argument(
+        "--computesdk-downtime-ms",
+        type=int,
+        default=None,
+        help="Optional BENCH_DOWNTIME_MS override for pause/resume & snapshot suites",
+    )
+    p.add_argument(
+        "--computesdk-soak-shift-ms",
+        type=int,
+        default=None,
+        help="Optional SOAK_SHIFT_MS override for sandbox-soak",
+    )
+    p.add_argument(
+        "--computesdk-soak-interval-ms",
+        type=int,
+        default=None,
+        help="Optional SOAK_CHECK_INTERVAL_MS override for sandbox-soak",
+    )
     p.add_argument("--forkrl-sizes", default="16,32")
     p.add_argument("--cold-runs", type=int, default=3)
     p.add_argument("--run-saturation", action="store_true", help="Include 75%% host saturation contention test in FrigaZzz")
@@ -1337,7 +1952,10 @@ def main() -> int:
     suites_out: dict[str, Any] = {}
 
     if "computesdk" in ecosystems:
-        print("[1/6] Running ComputeSDK unmodified upstream 7 weighted suites...", flush=True)
+        print(
+            f"[1/6] Running ComputeSDK unmodified upstream suites (selector={args.computesdk_suites})...",
+            flush=True,
+        )
         suites_out["computesdk"] = run_computesdk_ecosystem(args)
 
     if "starsling" in ecosystems:

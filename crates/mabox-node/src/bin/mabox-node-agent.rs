@@ -4306,6 +4306,33 @@ fn parse_bake_golden_args(
     })
 }
 
+/// Upserts `profile` into a JSON array of [`mabox_control::RuntimeProfile`]s on
+/// disk at `out_path`, preserving any previously baked shapes (e.g., `2C/2G`
+/// `default` alongside `8C/16G` `ci-runner`).
+fn merge_profiles_json_overlay(
+    out_path: &std::path::Path,
+    profile: mabox_control::RuntimeProfile,
+) -> Result<Vec<mabox_control::RuntimeProfile>, Box<dyn std::error::Error>> {
+    let mut existing: Vec<mabox_control::RuntimeProfile> = if out_path.is_file() {
+        let raw = std::fs::read_to_string(out_path)?;
+        if raw.trim().is_empty() {
+            Vec::new()
+        } else {
+            serde_json::from_str(&raw)?
+        }
+    } else {
+        Vec::new()
+    };
+    if let Some(slot) = existing.iter_mut().find(|p| p.name == profile.name) {
+        *slot = profile;
+    } else {
+        existing.push(profile);
+    }
+    let encoded = serde_json::to_vec_pretty(&existing)?;
+    std::fs::write(out_path, encoded)?;
+    Ok(existing)
+}
+
 fn bake_golden() -> Result<(), Box<dyn std::error::Error>> {
     let cli_args: Vec<String> = env::args().skip(2).collect();
     let default_rootfs =
@@ -4355,11 +4382,11 @@ fn bake_golden() -> Result<(), Box<dyn std::error::Error>> {
         ready_timeout: Duration::from_secs(parsed.ready_timeout_secs),
     };
     let baked = runtime.bake_golden_snapshot(&request)?;
-    let profiles_overlay = vec![baked.profile.clone()];
-    if let Some(out_path) = &parsed.out_profiles_json {
-        let encoded = serde_json::to_vec_pretty(&profiles_overlay)?;
-        std::fs::write(out_path, encoded)?;
-    }
+    let profiles_overlay = if let Some(out_path) = &parsed.out_profiles_json {
+        merge_profiles_json_overlay(out_path, baked.profile.clone())?
+    } else {
+        vec![baked.profile.clone()]
+    };
     let chunk_count = baked
         .manifest
         .memory_chunk_index
@@ -5244,6 +5271,54 @@ MemAvailable:   12000000 kB
         assert!(
             super::parse_bake_golden_args(&["--unknown".to_owned()], "/rootfs.ext4", 1).is_err()
         );
+    }
+
+    #[test]
+    fn merge_profiles_json_overlay_preserves_multi_shape_golden_entries() {
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-profiles-merge-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("profiles.json");
+        let catalog = mabox_control::ProfileCatalog::builtin();
+        let mut p2 = catalog.get("default").expect("default").clone();
+        p2.default_vcpu_count = 2;
+        p2.default_memory_mib = 2048;
+        let first = super::merge_profiles_json_overlay(&path, p2).expect("write 2c2g");
+        assert_eq!(first.len(), 1);
+
+        let mut p8 = catalog.get("ci-runner").expect("ci-runner").clone();
+        p8.default_vcpu_count = 8;
+        p8.default_memory_mib = 16384;
+        let second = super::merge_profiles_json_overlay(&path, p8.clone()).expect("merge 8c16g");
+        assert_eq!(second.len(), 2);
+        assert!(
+            second
+                .iter()
+                .any(|p| p.name == "default" && p.default_vcpu_count == 2)
+        );
+        assert!(
+            second
+                .iter()
+                .any(|p| p.name == "ci-runner" && p.default_vcpu_count == 8)
+        );
+
+        // Upserting an existing profile name replaces it in place without duplication.
+        p8.default_memory_mib = 32768;
+        let third = super::merge_profiles_json_overlay(&path, p8).expect("upsert 8c32g");
+        assert_eq!(third.len(), 2);
+        assert_eq!(
+            third
+                .iter()
+                .find(|p| p.name == "ci-runner")
+                .map(|p| p.default_memory_mib),
+            Some(32768)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

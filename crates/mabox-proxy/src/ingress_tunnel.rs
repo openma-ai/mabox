@@ -272,6 +272,12 @@ struct StreamSlot {
     /// (`mabox_core::fsm::tunnel::MuxStreamFlowFsm`).
     flow: std::sync::Mutex<mabox_core::fsm::tunnel::MuxStreamFlowState>,
     window_notify: Arc<Notify>,
+    /// Worker-side concurrency/drain guard held while `spawn_worker_backend_splice`
+    /// is still queued in the executor. If `FRAME_RST` or tunnel teardown closes the
+    /// slot before the task starts, `mark_closed` drops this guard synchronously so
+    /// coalesced `[FRAME_OPEN(a), FRAME_RST(a), FRAME_OPEN(b)]` batches never suffer
+    /// spurious `BUSY` rejections.
+    unstarted_guard: std::sync::Mutex<Option<ActiveStreamGuard>>,
 }
 
 impl StreamSlot {
@@ -283,7 +289,37 @@ impl StreamSlot {
                 MAX_STREAM_WINDOW,
             )),
             window_notify: Arc::new(Notify::new()),
+            unstarted_guard: std::sync::Mutex::new(None),
         }
+    }
+
+    fn attach_unstarted_guard(&self, guard: ActiveStreamGuard) {
+        *self
+            .unstarted_guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(guard);
+    }
+
+    fn release_unstarted_guard(&self) {
+        let dropped = self
+            .unstarted_guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        drop(dropped);
+    }
+
+    fn take_unstarted_guard(&self) -> Option<ActiveStreamGuard> {
+        let taken = self
+            .unstarted_guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if self.is_closed() {
+            drop(taken);
+            return None;
+        }
+        taken
     }
 
     fn is_closed(&self) -> bool {
@@ -299,6 +335,7 @@ impl StreamSlot {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .mark_closed();
+        self.release_unstarted_guard();
         if changed {
             self.window_notify.notify_waiters();
         }
@@ -2575,6 +2612,7 @@ where
                 let stream_id = frame.stream_id;
                 let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
                 let slot = Arc::new(StreamSlot::new(inbound_tx));
+                slot.attach_unstarted_guard(active_guard);
                 if streams
                     .pin()
                     .try_insert(stream_id, Arc::clone(&slot))
@@ -2604,7 +2642,6 @@ where
                         inbound_rx,
                         tx_clone,
                         streams_clone,
-                        active_guard,
                     )
                     .await;
                 });
@@ -2878,8 +2915,14 @@ async fn spawn_worker_backend_splice(
     inbound_rx: mpsc::UnboundedReceiver<InboundEvent>,
     outbound_tx: mpsc::Sender<MuxFrame>,
     streams: Arc<ConcurrentHashMap<u32, Arc<StreamSlot>>>,
-    active_guard: ActiveStreamGuard,
 ) {
+    // Claim the concurrency/drain guard only if the stream was not already
+    // reset/closed while queued in the executor (`FRAME_RST` drops it synchronously).
+    let Some(active_guard) = slot.take_unstarted_guard() else {
+        streams.pin().remove(&stream_id);
+        return;
+    };
+
     // Race the async backend dial against mid-dial `FRAME_RST` / tunnel teardown
     // so cancelled dials abort promptly and release `ActiveStreamGuard`.
     let backend_result = tokio::select! {
@@ -3933,5 +3976,115 @@ mod tests {
         assert_eq!(registry.draining_sandboxes_len(), 1);
         assert!(!registry.draining_sandboxes.pin().contains_key("sb-old"));
         assert!(registry.draining_sandboxes.pin().contains_key("sb-fresh"));
+    }
+
+    #[tokio::test]
+    async fn coalesced_open_rst_open_releases_unstarted_concurrency_permit_immediately() {
+        let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind echo");
+        let echo_addr = echo_listener.local_addr().expect("echo addr");
+        let echo_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = echo_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 64];
+                    if let Ok(n) = sock.read(&mut buf).await
+                        && n > 0
+                    {
+                        let _ = sock.write_all(&buf[..n]).await;
+                    }
+                });
+            }
+        });
+
+        let worker_registry = Arc::new(WorkerIngressRegistry::new());
+        worker_registry.register(
+            "sb-coalesced-rst".to_owned(),
+            SandboxIngressTarget::FixedTcp { addr: echo_addr },
+        );
+
+        let (mut peer_io, worker_io) = tokio::io::duplex(256 * 1024);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let worker_task = tokio::spawn(serve_worker_tunnel_connection(
+            worker_io,
+            "worker-coalesced",
+            "default",
+            "tok",
+            Arc::clone(&worker_registry),
+            shutdown_rx,
+        ));
+
+        let auth = read_frame(&mut peer_io)
+            .await
+            .expect("read auth")
+            .expect("auth frame");
+        assert_eq!(auth.frame_type, FRAME_AUTH);
+        write_frame(
+            &mut peer_io,
+            &MuxFrame {
+                frame_type: FRAME_AUTH_OK,
+                stream_id: 0,
+                payload: Bytes::new(),
+            },
+        )
+        .await
+        .expect("write auth ok");
+
+        // Coalesce [FRAME_OPEN(1, max_concurrency=1), FRAME_RST(1), FRAME_OPEN(2, max_concurrency=1)]
+        // into a single TCP/duplex write so the worker's BufReader processes all three frames
+        // consecutively before spawned splice task 1 has been polled.
+        let open_payload = Bytes::from(
+            serde_json::to_vec(&OpenPayload {
+                sandbox_id: "sb-coalesced-rst".to_owned(),
+                guest_port: 8080,
+                max_concurrency: Some(1),
+                fence_token: None,
+            })
+            .expect("encode open"),
+        );
+        let mut batch = BytesMut::new();
+        MuxFrame {
+            frame_type: FRAME_OPEN,
+            stream_id: 1,
+            payload: open_payload.clone(),
+        }
+        .encode_into(&mut batch)
+        .expect("encode open 1");
+        MuxFrame {
+            frame_type: FRAME_RST,
+            stream_id: 1,
+            payload: Bytes::new(),
+        }
+        .encode_into(&mut batch)
+        .expect("encode rst 1");
+        MuxFrame {
+            frame_type: FRAME_OPEN,
+            stream_id: 2,
+            payload: open_payload,
+        }
+        .encode_into(&mut batch)
+        .expect("encode open 2");
+        peer_io
+            .write_all(&batch)
+            .await
+            .expect("write coalesced batch");
+        peer_io.flush().await.expect("flush coalesced batch");
+
+        let reply = timeout(Duration::from_secs(2), read_frame(&mut peer_io))
+            .await
+            .expect("reply timeout")
+            .expect("reply io")
+            .expect("reply frame");
+        assert_eq!(reply.stream_id, 2, "expected reply for stream 2");
+        assert_eq!(
+            reply.frame_type,
+            FRAME_OPEN_OK,
+            "coalesced FRAME_RST(1) must release unstarted permit before FRAME_OPEN(2); got: {}",
+            String::from_utf8_lossy(&reply.payload)
+        );
+
+        let _ = shutdown_tx.send(true);
+        worker_task.abort();
+        echo_task.abort();
     }
 }

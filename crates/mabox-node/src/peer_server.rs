@@ -777,6 +777,9 @@ fn handle_http_connection<S: PeerStreamIo>(
             }
             Err(err) => return Err(err),
         };
+        if state.shutdown.load(Ordering::Acquire) {
+            break;
+        }
         let keep_alive = req.keep_alive
             && req_idx + 1 < MAX_KEEP_ALIVE_REQUESTS_PER_CONN
             && !state.shutdown.load(Ordering::Acquire);

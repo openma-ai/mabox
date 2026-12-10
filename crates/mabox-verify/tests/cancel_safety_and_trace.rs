@@ -483,6 +483,7 @@ async fn real_edge_tunnel_open_stream_cancel_after_every_poll_leaks_zero_slots_o
     let edge_reg_clone = Arc::clone(&edge_registry);
     let edge_accept = tokio::spawn(async move {
         if let Ok((sock, _)) = edge_listener.accept().await {
+            let _ = sock.set_nodelay(true);
             let _ = edge_reg_clone
                 .accept_worker_stream(sock, Some("tok-real-cancel"), Some("default"))
                 .await;
@@ -497,6 +498,7 @@ async fn real_edge_tunnel_open_stream_cancel_after_every_poll_leaks_zero_slots_o
     let worker_sock = tokio::net::TcpStream::connect(edge_addr)
         .await
         .expect("connect edge");
+    let _ = worker_sock.set_nodelay(true);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let worker_task = tokio::spawn(async move {
         let _ = serve_worker_tunnel_connection(

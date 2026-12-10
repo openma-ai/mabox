@@ -411,6 +411,18 @@ pub(crate) mod test_pki {
         PKey::from_rsa(rsa).expect("pkey")
     }
 
+    fn not_before_skew_safe() -> Asn1Time {
+        // Backdate `notBefore` by 1 hour so OpenSSL <-> rustls second-boundary
+        // clock rounding on Windows never rejects freshly minted test certs as
+        // `NotValidYet` (1 second in the future).
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock")
+            .as_secs();
+        let backdated = i64::try_from(now_secs.saturating_sub(3600)).expect("unix timestamp");
+        Asn1Time::from_unix(backdated).expect("nb")
+    }
+
     fn build_ca(cn: &str) -> (X509, PKey<Private>) {
         let key = gen_key();
         let mut name = X509NameBuilder::new().expect("name");
@@ -426,9 +438,7 @@ pub(crate) mod test_pki {
         builder.set_subject_name(&name).expect("subj");
         builder.set_issuer_name(&name).expect("iss");
         builder.set_pubkey(&key).expect("pub");
-        builder
-            .set_not_before(&Asn1Time::days_from_now(0).expect("nb"))
-            .expect("nb");
+        builder.set_not_before(&not_before_skew_safe()).expect("nb");
         builder
             .set_not_after(&Asn1Time::days_from_now(30).expect("na"))
             .expect("na");
@@ -472,9 +482,7 @@ pub(crate) mod test_pki {
             .set_issuer_name(ca_cert.subject_name())
             .expect("iss");
         builder.set_pubkey(&key).expect("pub");
-        builder
-            .set_not_before(&Asn1Time::days_from_now(0).expect("nb"))
-            .expect("nb");
+        builder.set_not_before(&not_before_skew_safe()).expect("nb");
         builder
             .set_not_after(&Asn1Time::days_from_now(30).expect("na"))
             .expect("na");

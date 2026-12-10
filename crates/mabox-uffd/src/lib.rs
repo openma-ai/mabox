@@ -6121,18 +6121,18 @@ mod tests {
             max_batch_pages: 4,
         };
 
-        let source = Arc::new(CountingBatchedSource {
+        let source = CountingBatchedSource {
             inner: VecPageSource(backing),
             batch_calls: AtomicU64::new(0),
             batched_slices: AtomicU64::new(0),
-        });
+        };
         let stats = UffdStats::default();
         let mut scratch = Vec::new();
         let mut ctx = FaultContext {
             region_map: &map,
             bitmaps: &bitmaps,
             removed_bitmaps: Some(&removed_bitmaps),
-            source: source.as_ref(),
+            source: &source,
             max_batch_pages: 1,
             stats: &stats,
             scratch: &mut scratch,

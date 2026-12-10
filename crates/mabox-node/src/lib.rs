@@ -4890,6 +4890,7 @@ impl FirecrackerRuntime {
         let mount_opts = storage_mounts::PrepareMountsOptions {
             kernel_supports_xfs: storage_mounts::kernel_image_supports_xfs(&settings.kernel_image),
             enable_pmem_dax,
+            shared_pmem_cache_dir: Some(self.config.state_dir.join("pmem-cache")),
             ..storage_mounts::PrepareMountsOptions::default()
         };
         let prepared_mounts = match storage_mounts::prepare_firecracker_mounts_with_resolver(
@@ -6205,7 +6206,7 @@ impl FirecrackerRuntime {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn configure_new_vm_with_settings(
         &self,
         socket_path: &Path,

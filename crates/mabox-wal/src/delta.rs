@@ -25,6 +25,11 @@ pub enum BlockDeltaOp {
         /// or when prior image was unavailable).
         is_xor: bool,
         /// LZ4-compressed 4 KiB block (or XOR delta) with prepended uncompressed size.
+        ///
+        /// Serialized as compact Base64 on JSON wire transports (avoiding ~3.5x `[u8]` JSON
+        /// array expansion) while accepting both Base64 strings and legacy `[u8]` arrays on
+        /// deserialize.
+        #[serde(with = "compact_bytes")]
         compressed_data: Vec<u8>,
     },
     /// Discards / zeroes a 4 KiB block (`REQ_OP_DISCARD` / `WRITE_ZEROES`).
@@ -231,6 +236,133 @@ fn compute_ops_crc32c(ops: &[BlockDeltaOp]) -> u32 {
     crc
 }
 
+/// Zero-dependency RFC 4648 Base64 serde codec for [`BlockDeltaOp::WriteLz4::compressed_data`].
+///
+/// Serializes as a compact Base64 string on human-readable transports (`serde_json`, avoiding
+/// ~3.5x `[u8]` JSON array bloat) and raw bytes on binary codecs, while accepting both Base64
+/// strings and legacy `[u8]` arrays on deserialization.
+mod compact_bytes {
+    use std::fmt;
+
+    use serde::de::{self, SeqAccess, Visitor};
+    use serde::{Deserializer, Serializer};
+
+    const B64_ENC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    fn encode_b64(input: &[u8]) -> String {
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        let (chunks, rem) = input.as_chunks::<3>();
+        for c in chunks {
+            let n = (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2]);
+            out.push(B64_ENC[((n >> 18) & 0x3f) as usize] as char);
+            out.push(B64_ENC[((n >> 12) & 0x3f) as usize] as char);
+            out.push(B64_ENC[((n >> 6) & 0x3f) as usize] as char);
+            out.push(B64_ENC[(n & 0x3f) as usize] as char);
+        }
+        match rem {
+            [a] => {
+                let n = u32::from(*a) << 16;
+                out.push(B64_ENC[((n >> 18) & 0x3f) as usize] as char);
+                out.push(B64_ENC[((n >> 12) & 0x3f) as usize] as char);
+                out.push('=');
+                out.push('=');
+            }
+            [a, b] => {
+                let n = (u32::from(*a) << 16) | (u32::from(*b) << 8);
+                out.push(B64_ENC[((n >> 18) & 0x3f) as usize] as char);
+                out.push(B64_ENC[((n >> 12) & 0x3f) as usize] as char);
+                out.push(B64_ENC[((n >> 6) & 0x3f) as usize] as char);
+                out.push('=');
+            }
+            _ => {}
+        }
+        out
+    }
+
+    const fn decode_val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+
+    fn decode_b64(input: &str) -> Result<Vec<u8>, &'static str> {
+        let bytes = input.as_bytes();
+        if !bytes.len().is_multiple_of(4) {
+            return Err("invalid base64 length");
+        }
+        let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+        let (chunks, _) = bytes.as_chunks::<4>();
+        for chunk in chunks {
+            let a = decode_val(chunk[0]).ok_or("invalid base64 byte")?;
+            let b = decode_val(chunk[1]).ok_or("invalid base64 byte")?;
+            out.push((a << 2) | (b >> 4));
+            if chunk[2] == b'=' {
+                if chunk[3] != b'=' {
+                    return Err("invalid base64 padding");
+                }
+                break;
+            }
+            let c = decode_val(chunk[2]).ok_or("invalid base64 byte")?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] == b'=' {
+                break;
+            }
+            let d = decode_val(chunk[3]).ok_or("invalid base64 byte")?;
+            out.push((c << 6) | d);
+        }
+        Ok(out)
+    }
+
+    pub fn serialize<S>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        if serializer.is_human_readable() {
+            serializer.serialize_str(&encode_b64(bytes))
+        } else {
+            serializer.serialize_bytes(bytes)
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct CompactBytesVisitor;
+
+        impl<'de> Visitor<'de> for CompactBytesVisitor {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a base64 string, byte slice, or byte sequence")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                decode_b64(v).map_err(E::custom)
+            }
+
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                Ok(v.to_vec())
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(byte) = seq.next_element::<u8>()? {
+                    out.push(byte);
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_any(CompactBytesVisitor)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,5 +412,27 @@ mod tests {
         let mut tampered = batch;
         tampered.payload_crc32c ^= 0xDEAD_BEEF;
         assert!(tampered.verify_crc().is_err());
+
+        // Compact Base64 serde roundtrip & legacy JSON `[u8]` array backwards compatibility.
+        let json = serde_json::to_string(&op).expect("serialize compact b64");
+        assert!(
+            json.contains("\"compressed_data\":\""),
+            "expected compact base64 string, got: {json}"
+        );
+        let decoded: BlockDeltaOp = serde_json::from_str(&json).expect("deserialize compact b64");
+        assert_eq!(decoded, op);
+
+        let legacy =
+            r#"{"WriteLz4":{"block_index":7,"is_xor":false,"compressed_data":[1,2,3,255]}}"#;
+        let legacy_decoded: BlockDeltaOp =
+            serde_json::from_str(legacy).expect("deserialize legacy byte array");
+        assert_eq!(
+            legacy_decoded,
+            BlockDeltaOp::WriteLz4 {
+                block_index: 7,
+                is_xor: false,
+                compressed_data: vec![1, 2, 3, 255],
+            }
+        );
     }
 }

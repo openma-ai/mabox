@@ -1809,6 +1809,10 @@ mod tests {
     }
 
     impl ArtifactBackend for CountingRemoteBackend {
+        fn contains_blob(&self, digest: &Digest) -> Result<bool, StorageError> {
+            self.inner.contains_blob(digest)
+        }
+
         fn publish_blob(&self, digest: &Digest, source: &Path) -> Result<BlobRef, StorageError> {
             self.puts.fetch_add(1, Ordering::Relaxed);
             self.inner.publish_blob(digest, source)
@@ -2551,6 +2555,157 @@ mod tests {
         assert_eq!(server_stats.requests_total, 33);
 
         server.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn peer_fallback_backend_auto_promotes_tier2_r1_writeback_and_fails_closed_on_underreplicated_r2()
+     {
+        use mabox_core::fsm::checkpoint::tier2_writeback::WriteBackReplication;
+        use mabox_storage::{CacheNodeEndpoint, Tier2WriteBackConfig, Tier2WriteBackStore};
+
+        let dir = temp_dir("tier2-wb-wiring");
+        let remote_root = dir.join("remote-oss");
+        let remote = Arc::new(CountingRemoteBackend::new(
+            remote_root,
+            Duration::from_millis(0),
+        ));
+
+        // 1. Start a Tier-2 CacheOnly PeerArtifactServer with write-back enabled (auto_archive=false
+        //    initially so we prove 0 remote OSS puts happen on the foreground publish hot path!).
+        let tier2_storage = Arc::new(LayerStore::with_backend(
+            dir.join("tier2-cas"),
+            LayerStoreConfig::default(),
+            Arc::clone(&remote) as Arc<dyn ArtifactBackend>,
+        ));
+        let wb_store = Tier2WriteBackStore::open(
+            Arc::clone(&tier2_storage),
+            Tier2WriteBackConfig {
+                default_replication: WriteBackReplication::Single,
+                auto_archive_enabled: false,
+                peer_auth_token: Some("wb-secret".to_owned()),
+                ..Tier2WriteBackConfig::default()
+            },
+        )
+        .expect("open tier2 write-back store");
+        let mut tier2_server = start_peer_artifact_server(
+            Arc::clone(&tier2_storage),
+            PeerServerConfig {
+                listen_addr: "127.0.0.1:0".to_owned(),
+                auth_token: Some("wb-secret".to_owned()),
+                allow_writeback: true,
+                writeback_store: Some(Arc::clone(&wb_store)),
+                ..PeerServerConfig::default()
+            },
+        )
+        .expect("start tier2 writeback server");
+
+        // 2. Compute node A registers the Tier-2 CacheOnly node in PeerHintDirectory (zero extra
+        //    config -> defaults to R=1 write-back!).
+        let hints_a = PeerHintDirectory::new(128);
+        hints_a.set_cache_nodes(&[CacheNodeEndpoint {
+            node_id: "t2-1".to_owned(),
+            peer_url: tier2_server.base_url(),
+        }]);
+        let backend_a = Arc::new(PeerFallbackBackend::new(
+            Some(Arc::clone(&remote) as Arc<dyn ArtifactBackend>),
+            hints_a,
+            PeerClientConfig {
+                auth_token: Some("wb-secret".to_owned()),
+                ..PeerClientConfig::default()
+            },
+        ));
+        let store_a = LayerStore::with_backend(
+            dir.join("node-a-cas"),
+            LayerStoreConfig::default(),
+            Arc::clone(&backend_a) as Arc<dyn ArtifactBackend>,
+        );
+
+        let base_src = dir.join("base.ext4");
+        let writable_src = dir.join("writable.ext4");
+        let vmstate_src = dir.join("vmstate.bin");
+        let mem_src = dir.join("mem.bin");
+        fs::write(&base_src, vec![0x11_u8; 8192]).expect("write base");
+        fs::write(&writable_src, vec![0x22_u8; 8192]).expect("write writable");
+        fs::write(&vmstate_src, vec![0x33_u8; 4096]).expect("write vmstate");
+        fs::write(&mem_src, vec![0x44_u8; 128 * 1024]).expect("write mem");
+
+        let base_ref = store_a.put_file(&base_src).expect("put base");
+        let manifest = store_a
+            .commit_checkpoint(
+                "sb-wb-1",
+                "cp-wb-1",
+                &base_ref.digest,
+                &writable_src,
+                &vmstate_src,
+                &mem_src,
+            )
+            .expect("commit checkpoint via R=1 Tier-2 write-back");
+
+        // Foreground commit MUST have promoted blobs straight to Tier-2 NVMe (0 direct remote puts)!
+        assert!(
+            backend_a.stats().tier2_writeback_publishes >= 3,
+            "expected >=3 tier2 writeback publishes, got {}",
+            backend_a.stats().tier2_writeback_publishes
+        );
+        let mem_digest = &manifest.memory.as_ref().expect("memory ref").digest;
+        assert_eq!(
+            remote.puts.load(Ordering::Relaxed),
+            1,
+            "only the manifest JSON should hit Layer-0 remote on foreground commit"
+        );
+        assert!(
+            !remote.contains_blob(mem_digest).expect("contains_blob"),
+            "memory blob must stay solely on Tier-2 NVMe until background archival"
+        );
+        assert!(wb_store.metrics().dirty_pinned_bytes >= 128 * 1024);
+
+        // 3. Compute node B immediately fetches the memory blob from Tier-2 BEFORE OSS archival!
+        let hints_b = PeerHintDirectory::new(128);
+        hints_b.set_cache_nodes(&[CacheNodeEndpoint {
+            node_id: "t2-1".to_owned(),
+            peer_url: tier2_server.base_url(),
+        }]);
+        let backend_b = PeerFallbackBackend::new(
+            Some(Arc::clone(&remote) as Arc<dyn ArtifactBackend>),
+            hints_b,
+            PeerClientConfig {
+                auth_token: Some("wb-secret".to_owned()),
+                ..PeerClientConfig::default()
+            },
+        );
+        let fetched_mem = dir.join("node-b-mem.bin");
+        let fetched_ref = backend_b
+            .fetch_blob(mem_digest, &fetched_mem)
+            .expect("node B fetches dirty-pinned blob directly from Tier-2");
+        assert_eq!(fetched_ref.bytes, 128 * 1024);
+        assert_eq!(backend_b.stats().peer_blob_hits, 1);
+        assert_eq!(remote.blob_fetches.load(Ordering::Relaxed), 0);
+
+        // 4. Explicit R=2 with only 1 Tier-2 node MUST fail closed (never silently downgrade to R=1)!
+        let backend_r2 =
+            backend_b.with_writeback_replication(WriteBackReplication::Chained { replicas: 2 });
+        let err = backend_r2
+            .publish_blob(mem_digest, &mem_src)
+            .expect_err("R=2 with only 1 Tier-2 node must fail closed");
+        assert!(
+            err.to_string().contains("requires at least 2 cache nodes"),
+            "unexpected error: {err}"
+        );
+
+        // 5. Trigger Tier-2 background OSS archival and verify blob lands in Layer-0 OSS & dirty pin drains!
+        wb_store
+            .archive_all_dirty_now()
+            .expect("archive dirty chunks to OSS");
+        assert!(
+            remote
+                .contains_blob(mem_digest)
+                .expect("archived in remote")
+        );
+        assert_eq!(wb_store.metrics().dirty_pinned_bytes, 0);
+
+        tier2_server.shutdown();
         let _ = fs::remove_dir_all(&dir);
     }
 }

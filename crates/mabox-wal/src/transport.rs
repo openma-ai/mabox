@@ -161,7 +161,8 @@ pub enum WalWireResponse {
     Error(String),
 }
 
-/// Writes one length-prefixed JSON frame over `stream`.
+/// Writes one length-prefixed JSON frame over `stream` in a single contiguous `write_all`
+/// syscall (preventing split 2-packet sends on `TCP_NODELAY` sockets).
 ///
 /// # Errors
 ///
@@ -171,22 +172,21 @@ where
     W: AsyncWriteExt + Unpin,
     T: Serialize,
 {
-    let payload =
-        serde_json::to_vec(msg).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-    if payload.len() > MAX_RPC_FRAME_BYTES {
+    let mut frame = Vec::with_capacity(256);
+    frame.extend_from_slice(&[0_u8; 4]);
+    serde_json::to_writer(&mut frame, msg)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    let payload_len = frame.len().saturating_sub(4);
+    if payload_len > MAX_RPC_FRAME_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!(
-                "RPC frame {} exceeds max {MAX_RPC_FRAME_BYTES}",
-                payload.len()
-            ),
+            format!("RPC frame {payload_len} exceeds max {MAX_RPC_FRAME_BYTES}"),
         ));
     }
-    let len = u32::try_from(payload.len())
+    let len = u32::try_from(payload_len)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "frame length overflow"))?;
-    writer.write_all(&len.to_le_bytes()).await?;
-    writer.write_all(&payload).await?;
-    writer.flush().await?;
+    frame[..4].copy_from_slice(&len.to_le_bytes());
+    writer.write_all(&frame).await?;
     Ok(())
 }
 
@@ -222,12 +222,20 @@ where
     Ok(Some(msg))
 }
 
-/// Persistent single-peer TCP RPC channel with automatic reconnect on broken pipe.
+/// Maximum idle keep-alive sockets retained per `(shard, peer)` RPC channel.
+///
+/// Allows `N == 1` low-concurrency callers to reuse a single warm `TCP_NODELAY` socket with
+/// zero wait while permitting `N > 1` concurrent callers on the same shard to pipeline in
+/// parallel so `openraft` performs zero-wait Adaptive Group Commit.
+const MAX_IDLE_CONNS_PER_CHANNEL: usize = 32;
+
+/// Pooled persistent TCP RPC channel with automatic reconnect on broken pipe and zero
+/// head-of-line serialization across concurrent callers on the same shard.
 #[derive(Clone)]
 pub struct TcpRpcChannel {
     addr: String,
     timeout: Duration,
-    conn: Arc<Mutex<Option<TcpStream>>>,
+    idle: Arc<Mutex<Vec<TcpStream>>>,
 }
 
 impl TcpRpcChannel {
@@ -237,8 +245,21 @@ impl TcpRpcChannel {
         Self {
             addr: addr.into(),
             timeout,
-            conn: Arc::new(Mutex::new(None)),
+            idle: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    async fn connect_fresh(&self) -> io::Result<TcpStream> {
+        let stream = tokio::time::timeout(self.timeout, TcpStream::connect(&self.addr))
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("connect to {} timed out", self.addr),
+                )
+            })??;
+        let _ = stream.set_nodelay(true);
+        Ok(stream)
     }
 
     /// Sends one RPC request and awaits the framed response, retrying once on a
@@ -248,41 +269,42 @@ impl TcpRpcChannel {
     ///
     /// Returns an I/O error if the peer is unreachable or the RPC times out.
     pub async fn call(&self, req: &WalWireRequest) -> io::Result<WalWireResponse> {
-        let mut guard = self.conn.lock().await;
         for attempt in 0..2 {
-            if guard.is_none() {
-                let stream = tokio::time::timeout(self.timeout, TcpStream::connect(&self.addr))
-                    .await
-                    .map_err(|_| {
-                        io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            format!("connect to {} timed out", self.addr),
-                        )
-                    })??;
-                let _ = stream.set_nodelay(true);
-                *guard = Some(stream);
-            }
-            let Some(stream) = guard.as_mut() else {
-                continue;
+            let (mut stream, was_pooled) = if attempt == 0 {
+                let pooled = {
+                    let mut guard = self.idle.lock().await;
+                    guard.pop()
+                };
+                match pooled {
+                    Some(s) => (s, true),
+                    None => (self.connect_fresh().await?, false),
+                }
+            } else {
+                (self.connect_fresh().await?, false)
             };
+
             let exchange = async {
-                write_frame(stream, req).await?;
-                read_frame::<_, WalWireResponse>(stream)
+                write_frame(&mut stream, req).await?;
+                read_frame::<_, WalWireResponse>(&mut stream)
                     .await?
                     .ok_or_else(|| {
                         io::Error::new(io::ErrorKind::UnexpectedEof, "peer closed socket")
                     })
             };
             match tokio::time::timeout(self.timeout, exchange).await {
-                Ok(Ok(resp)) => return Ok(resp),
+                Ok(Ok(resp)) => {
+                    let mut guard = self.idle.lock().await;
+                    if guard.len() < MAX_IDLE_CONNS_PER_CHANNEL {
+                        guard.push(stream);
+                    }
+                    return Ok(resp);
+                }
                 Ok(Err(err)) => {
-                    *guard = None;
-                    if attempt == 1 {
+                    if !was_pooled || attempt == 1 {
                         return Err(err);
                     }
                 }
                 Err(_) => {
-                    *guard = None;
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         format!("RPC to {} timed out", self.addr),

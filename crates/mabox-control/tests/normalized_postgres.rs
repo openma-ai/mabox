@@ -1897,18 +1897,24 @@ fn normalized_postgres_active_active_two_replica_wakeup_reconnect_and_stateless_
 
         // Kill ONLY Replica A's dedicated LISTEN connection on PostgreSQL.
         let app_name_a = format!("mabox-listen-{}", store_a.replica_origin());
-        let mut admin = PostgresStore::connect_dsn(&dsn).expect("admin pg conn");
-        let terminated: i64 = admin
-            .query_one(
-                "SELECT COUNT(*) FROM (\
-                     SELECT pg_terminate_backend(pid) \
-                     FROM pg_stat_activity \
-                     WHERE pid <> pg_backend_pid() AND application_name = $1\
-                 ) AS t",
-                &[&app_name_a],
-            )
-            .expect("terminate replica A LISTEN backend")
-            .get(0);
+        let dsn_for_admin = dsn.clone();
+        let app_name_for_admin = app_name_a.clone();
+        let terminated: i64 = tokio::task::spawn_blocking(move || {
+            let mut admin = PostgresStore::connect_dsn(&dsn_for_admin).expect("admin pg conn");
+            admin
+                .query_one(
+                    "SELECT COUNT(*) FROM (\
+                         SELECT pg_terminate_backend(pid) \
+                         FROM pg_stat_activity \
+                         WHERE pid <> pg_backend_pid() AND application_name = $1\
+                     ) AS t",
+                    &[&app_name_for_admin],
+                )
+                .expect("terminate replica A LISTEN backend")
+                .get(0)
+        })
+        .await
+        .expect("spawn_blocking admin terminate");
         assert!(
             terminated >= 1,
             "expected to terminate replica A LISTEN backend ({app_name_a})"

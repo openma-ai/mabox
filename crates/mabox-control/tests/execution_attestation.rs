@@ -137,6 +137,7 @@ async fn public_keys_endpoint_supports_key_rotation_and_filtering() {
             reattached_sandboxes: Vec::new(),
             preserved_sandboxes: Vec::new(),
             supports_direct_exec: true,
+            in_flight_operation_ids: Vec::new(),
         };
 
     // Heartbeat node-a with v1, then rotate to v2, plus node-b.

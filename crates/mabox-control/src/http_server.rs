@@ -63,9 +63,9 @@ use crate::{
     constant_time_eq, default_harness_arch, extract_peer_identity, generate_api_key,
     generate_sandbox_id, is_default_pool_id, normalize_pool_id, parse_bootstrap_api_keys,
     parse_operation_kind, parse_operation_phase, parse_sandbox_state_wire,
-    resolve_checkpoint_remote_state, resolve_checkpoint_snapshot_kind, tenant_allocated_disk_mib,
-    validate_checkpoint_id, validate_checkpoint_metadata, validate_disk_size_mib,
-    validate_exchange_id, validate_template_id, verify_api_key_against_records, verify_jwt_hs256,
+    tenant_allocated_disk_mib, validate_checkpoint_id, validate_checkpoint_metadata,
+    validate_disk_size_mib, validate_exchange_id, validate_template_id,
+    verify_api_key_against_records, verify_jwt_hs256,
 };
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
@@ -1052,6 +1052,8 @@ struct NodePollRequest {
     preserved_sandboxes: Vec<String>,
     #[serde(default)]
     supports_direct_exec: bool,
+    #[serde(default)]
+    in_flight_operation_ids: Vec<String>,
 }
 
 impl NodePollRequest {
@@ -2853,6 +2855,7 @@ pub struct TypedNodePoll {
     pub reattached_sandboxes: Vec<crate::ReattachedSandbox>,
     pub preserved_sandboxes: Vec<String>,
     pub supports_direct_exec: bool,
+    pub in_flight_operation_ids: Vec<String>,
 }
 
 /// Shared lock-free native HTTP control-plane server.
@@ -3189,6 +3192,7 @@ impl ControlServer {
                 .collect(),
             preserved_sandboxes: req.preserved_sandboxes,
             supports_direct_exec: req.supports_direct_exec,
+            in_flight_operation_ids: req.in_flight_operation_ids,
         };
         poll_repository_async(self.repo.as_ref(), &self.config, &self.runtime, poll).await
     }
@@ -11567,35 +11571,266 @@ fn queued_assign_response(key: &SandboxKey, revision: u64) -> HttpResponse {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn resolve_auto_node(
-    state: &crate::ControlState,
-    runtime: &ServerRuntime,
-    key: &SandboxKey,
-    idempotency_key: &str,
-    strategy: SchedulerStrategy,
-    queue_if_unavailable: bool,
-    override_checkpoint_id: Option<&str>,
-    profiles: &ProfileCatalog,
-    cloud_policy: Option<&crate::CloudIsolationPolicy>,
-) -> Result<Option<NodeId>, HttpResponse> {
-    resolve_auto_node_with_options(
-        state,
-        runtime,
-        key,
-        idempotency_key,
-        strategy,
-        queue_if_unavailable,
-        override_checkpoint_id,
-        None,
-        profiles,
-        cloud_policy,
-    )
+#[derive(Default)]
+struct NarrowCheckpointMeta {
+    remote_state: Option<(crate::CheckpointRef, CheckpointRemoteState)>,
+    snapshot_kind: Option<CheckpointKind>,
+    gpu_compat: Option<mabox_core::fsm::node::GpuCheckpointCompatSpec>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn resolve_auto_node_with_options(
-    state: &crate::ControlState,
+async fn resolve_checkpoint_meta_narrow(
+    repo: &dyn ControlRepository,
+    sandbox: &crate::PersistedSandbox,
+    override_checkpoint_id: Option<&str>,
+    include_gpu_compat: bool,
+) -> Result<NarrowCheckpointMeta, ControlError> {
+    let mut meta = NarrowCheckpointMeta::default();
+    let has_cp = sandbox.checkpoint.is_some() || override_checkpoint_id.is_some();
+    let has_golden = include_gpu_compat && sandbox.policy.template_snapshot.is_some();
+    if !has_cp && !has_golden {
+        return Ok(meta);
+    }
+
+    let mut cp_record: Option<(crate::CheckpointRef, crate::CheckpointRecord)> = None;
+    if let Some(req_id) = override_checkpoint_id {
+        if let Some(rec) = repo
+            .get_checkpoint(&sandbox.tenant, &sandbox.sandbox, req_id)
+            .await?
+        {
+            let cp_ref = crate::CheckpointRef {
+                source_sandbox: rec.sandbox.clone(),
+                checkpoint_id: rec.checkpoint_id.clone(),
+            };
+            cp_record = Some((cp_ref, rec));
+        } else if let Some(sb_cp) = sandbox
+            .checkpoint
+            .as_ref()
+            .filter(|cp| cp.checkpoint_id == req_id)
+            && let Some(rec) = repo
+                .get_checkpoint(&sandbox.tenant, &sb_cp.source_sandbox, &sb_cp.checkpoint_id)
+                .await?
+        {
+            cp_record = Some((sb_cp.clone(), rec));
+        }
+    } else if let Some(sb_cp) = &sandbox.checkpoint
+        && let Some(rec) = repo
+            .get_checkpoint(&sandbox.tenant, &sb_cp.source_sandbox, &sb_cp.checkpoint_id)
+            .await?
+    {
+        cp_record = Some((sb_cp.clone(), rec));
+    }
+
+    if let Some((cp_ref, rec)) = cp_record {
+        meta.snapshot_kind = Some(rec.snapshot_kind);
+        meta.remote_state = Some((cp_ref, rec.remote_state));
+        if include_gpu_compat {
+            meta.gpu_compat = rec.gpu_compat;
+        }
+    }
+
+    if include_gpu_compat
+        && meta.gpu_compat.is_none()
+        && let Some(golden) = &sandbox.policy.template_snapshot
+    {
+        if let Some(rec) = repo
+            .get_checkpoint(
+                &sandbox.tenant,
+                &golden.source_sandbox,
+                &golden.checkpoint_id,
+            )
+            .await?
+            && let Some(compat) = rec.gpu_compat
+        {
+            meta.gpu_compat = Some(compat);
+        } else if let Some(tmpl_id) = sandbox.policy.template.as_deref() {
+            let tmpl = match repo.get_template(&sandbox.tenant, tmpl_id).await? {
+                Some(t) => Some(t),
+                None if sandbox.tenant != "default" => {
+                    repo.get_template("default", tmpl_id).await?
+                }
+                None => None,
+            };
+            if let Some(t) = tmpl
+                && (t.golden_snapshot.as_ref() == Some(golden)
+                    || t.golden_snapshots_by_compat.values().any(|g| g == golden))
+            {
+                meta.gpu_compat = t.golden_gpu_compat;
+            }
+        } else if let Ok(templates) = repo.list_templates(Some(&sandbox.tenant)).await
+            && let Some(t) = templates.into_iter().find(|t| {
+                t.golden_snapshot.as_ref() == Some(golden)
+                    || t.golden_snapshots_by_compat.values().any(|g| g == golden)
+            })
+        {
+            meta.gpu_compat = t.golden_gpu_compat;
+        }
+    }
+    Ok(meta)
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn validate_explicit_target_node_narrow(
+    repo: &dyn ControlRepository,
+    config: &ServerConfig,
+    sb: &crate::PersistedSandbox,
+    explicit_node: &NodeId,
+    override_checkpoint_id: Option<&str>,
+    effective_policy: Option<&SandboxPolicy>,
+    require_memory_compat_only: bool,
+    action_verb: &str,
+    pre_resolved_cp: Option<&NarrowCheckpointMeta>,
+) -> Result<(), ControlError> {
+    let Some(target_node) = repo.get_node(explicit_node.as_str()).await? else {
+        return Ok(());
+    };
+    let target_cap = crate::build_node_capacity_view(&target_node, (0, 0, 0, 0, 0, 0));
+    if target_cap.role.is_cache_only() {
+        return Err(ControlError::InvalidNodeState(format!(
+            "node {explicit_node} has role cache_only and cannot accept {action_verb}"
+        )));
+    }
+    if matches!(
+        target_cap.lifecycle_state,
+        crate::NodeLifecycleState::Cordoned
+            | crate::NodeLifecycleState::Draining
+            | crate::NodeLifecycleState::Drained
+            | crate::NodeLifecycleState::Retired
+    ) || target_cap.preempting
+    {
+        return Err(ControlError::InvalidNodeState(format!(
+            "node {} is {} and cannot accept {action_verb}",
+            explicit_node,
+            if target_cap.preempting {
+                "preempting"
+            } else {
+                target_cap.lifecycle_state.as_str()
+            }
+        )));
+    }
+    let check_policy = effective_policy.unwrap_or(&sb.policy);
+    let include_gpu = check_policy.restore_mode != crate::RestoreMode::Disk;
+    let owned_cp;
+    let cp_meta = if let Some(meta) = pre_resolved_cp {
+        meta
+    } else {
+        owned_cp =
+            resolve_checkpoint_meta_narrow(repo, sb, override_checkpoint_id, include_gpu).await?;
+        &owned_cp
+    };
+    if let Some((cp_ref, remote_state)) = &cp_meta.remote_state {
+        match remote_state {
+            CheckpointRemoteState::Failed { reason } => {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "checkpoint {}/{} remote upload failed: {reason}",
+                    cp_ref.source_sandbox, cp_ref.checkpoint_id
+                )));
+            }
+            CheckpointRemoteState::Uploading { owner_node_id }
+                if owner_node_id != explicit_node.as_str() =>
+            {
+                let verb_ing = if action_verb == "restore" {
+                    "restoring"
+                } else {
+                    "assigning"
+                };
+                return Err(ControlError::InvalidNodeState(format!(
+                    "checkpoint {}/{} is still uploading from owner node {owner_node_id}; awaiting_checkpoint_durability before {verb_ing} on {}",
+                    cp_ref.source_sandbox, cp_ref.checkpoint_id, explicit_node
+                )));
+            }
+            CheckpointRemoteState::LocalOnly { owner_node_id }
+                if owner_node_id != explicit_node.as_str() =>
+            {
+                let cp_key = crate::format_checkpoint_affinity_key(
+                    &cp_ref.source_sandbox,
+                    &cp_ref.checkpoint_id,
+                );
+                let same_pool = target_cap.pool == sb.pool_id();
+                let peer_available = if !same_pool {
+                    false
+                } else if target_cap.cached_artifacts.iter().any(|k| k == &cp_key) {
+                    true
+                } else {
+                    let nodes = repo.list_nodes().await?;
+                    let (now_ms, max_age_ms) = if nodes
+                        .iter()
+                        .any(|n| n.last_heartbeat_unix_ms >= 1_000_000_000_000)
+                    {
+                        (unix_now_ms(), 60_000)
+                    } else {
+                        (0, 0)
+                    };
+                    !crate::healthy_peer_addrs_for_checkpoint_from_nodes(
+                        &nodes,
+                        &cp_ref.source_sandbox,
+                        &cp_ref.checkpoint_id,
+                        Some(owner_node_id.as_str()),
+                        sb.pool_id(),
+                        target_cap.availability_zone.as_deref(),
+                        true,
+                        Some(explicit_node.as_str()),
+                        now_ms,
+                        max_age_ms,
+                    )
+                    .is_empty()
+                };
+                if !peer_available {
+                    let verb_ed = if action_verb == "restore" {
+                        "restored"
+                    } else {
+                        "assigned"
+                    };
+                    return Err(ControlError::InvalidNodeState(format!(
+                        "checkpoint {}/{} is local_only on owner node {owner_node_id} and cannot be {verb_ed} on {}",
+                        cp_ref.source_sandbox, cp_ref.checkpoint_id, explicit_node
+                    )));
+                }
+            }
+            _ => {}
+        }
+    }
+    let check_compat =
+        !require_memory_compat_only || check_policy.restore_mode == crate::RestoreMode::Memory;
+    if check_compat
+        && let Some(req_compat) = check_policy.required_compat_class.as_deref()
+        && !target_cap.supports_compat(Some(req_compat))
+    {
+        return Err(ControlError::IncompatibleRuntimeClass {
+            node: explicit_node.as_str().to_owned(),
+            required_compat_class: req_compat.to_owned(),
+        });
+    }
+    if include_gpu
+        && let Some(gpu_cp) = &cp_meta.gpu_compat
+        && let Err(mismatch) = mabox_core::fsm::node::evaluate_gpu_checkpoint_compat(
+            gpu_cp,
+            &target_cap.gpu_compat_candidate(),
+        )
+    {
+        return Err(ControlError::InvalidNodeState(format!(
+            "node {explicit_node} failed GPU checkpoint compatibility check: {mismatch}"
+        )));
+    }
+    let eff_isolation = check_policy.effective_isolation_requirement();
+    if target_cap
+        .supports_isolation_and_capabilities(
+            &sb.tenant,
+            &eff_isolation,
+            config.cloud_isolation_policy.as_ref(),
+        )
+        .is_none()
+    {
+        return Err(ControlError::InvalidNodeState(format!(
+            "node {} does not satisfy isolation/capability requirements (min_class={}, policy={})",
+            explicit_node, eff_isolation.min_class, eff_isolation.upgrade_policy
+        )));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn resolve_auto_node_narrow_async(
+    repo: &dyn ControlRepository,
     runtime: &ServerRuntime,
     key: &SandboxKey,
     idempotency_key: &str,
@@ -11605,19 +11840,48 @@ fn resolve_auto_node_with_options(
     restore_options: Option<&crate::RestoreOptions>,
     profiles: &ProfileCatalog,
     cloud_policy: Option<&crate::CloudIsolationPolicy>,
+    preloaded_sandbox: Option<&crate::PersistedSandbox>,
+    preloaded_cp_meta: Option<&NarrowCheckpointMeta>,
 ) -> Result<Option<NodeId>, HttpResponse> {
     let now_ms = unix_now_ms();
-    let Some(base_sandbox) = state
-        .sandboxes
-        .iter()
-        .find(|sb| sb.tenant == key.tenant && sb.sandbox == key.sandbox.as_str())
-    else {
-        return Err(error_response(ControlError::NotFound(key.clone())));
+    let (owned_sb, mut capacities) = if let Some(sb) = preloaded_sandbox {
+        let caps = repo
+            .node_capacities()
+            .await
+            .map_err(|err| error_response(ControlError::Store(err)))?;
+        (sb.clone(), caps)
+    } else {
+        let (sb_res, caps_res) = tokio::join!(
+            repo.find_sandbox_by_id(key.sandbox.as_str()),
+            repo.node_capacities()
+        );
+        let sb_opt = sb_res
+            .map_err(|err| error_response(ControlError::Store(err)))?
+            .filter(|sb| sb.tenant == key.tenant);
+        let Some(sb) = sb_opt else {
+            return Err(error_response(ControlError::NotFound(key.clone())));
+        };
+        let caps = caps_res.map_err(|err| error_response(ControlError::Store(err)))?;
+        (sb, caps)
     };
-    let mut effective_sandbox = base_sandbox.clone();
-    let snapshot_kind =
-        resolve_checkpoint_snapshot_kind(state, &effective_sandbox, override_checkpoint_id)
-            .unwrap_or(CheckpointKind::FullMemoryAndDisk);
+    runtime
+        .in_flight_affinity
+        .apply_to_node_capacities(&mut capacities, now_ms);
+
+    let owned_cp;
+    let cp_meta = if let Some(meta) = preloaded_cp_meta {
+        meta
+    } else {
+        owned_cp = resolve_checkpoint_meta_narrow(repo, &owned_sb, override_checkpoint_id, true)
+            .await
+            .map_err(error_response)?;
+        &owned_cp
+    };
+
+    let mut effective_sandbox = owned_sb;
+    let snapshot_kind = cp_meta
+        .snapshot_kind
+        .unwrap_or(CheckpointKind::FullMemoryAndDisk);
     let default_opts = crate::RestoreOptions::default();
     let effective_opts = restore_options.unwrap_or(&default_opts);
     if let Err(err) = effective_opts.validate_and_apply_for_snapshot_kind(
@@ -11630,15 +11894,43 @@ fn resolve_auto_node_with_options(
     let sandbox = &effective_sandbox;
     let preferred_artifacts =
         crate::sandbox_preferred_artifacts(sandbox, override_checkpoint_id, Some(profiles));
-    match state.select_node_for_sandbox_with_policy_and_in_flight(
+    let aa_peers = if let Some(aa) = sandbox.policy.anti_affinity.as_ref() {
+        Some(
+            repo.active_anti_affinity_peers(
+                &sandbox.tenant,
+                aa.normalized_key(),
+                Some(sandbox.sandbox.as_str()),
+            )
+            .await
+            .map_err(|err| error_response(ControlError::Store(err)))?,
+        )
+    } else {
+        None
+    };
+    let nodes_for_peer_check = if matches!(
+        cp_meta.remote_state.as_ref(),
+        Some((_, CheckpointRemoteState::LocalOnly { .. }))
+    ) {
+        repo.list_nodes()
+            .await
+            .map_err(|err| error_response(ControlError::Store(err)))?
+    } else {
+        Vec::new()
+    };
+
+    match crate::select_node_for_sandbox_from_narrow_inputs(
+        &capacities,
+        &nodes_for_peer_check,
         sandbox,
-        override_checkpoint_id,
+        cp_meta.snapshot_kind,
+        cp_meta.gpu_compat.as_ref(),
+        cp_meta.remote_state.as_ref(),
+        aa_peers.as_deref(),
         now_ms,
         60_000,
         strategy,
         &preferred_artifacts,
         cloud_policy,
-        Some(&runtime.in_flight_affinity),
     ) {
         Ok(Some(node)) => {
             runtime
@@ -11649,10 +11941,11 @@ fn resolve_auto_node_with_options(
         Ok(None) => {}
         Err(reason) => return Err(HttpResponse::error(409, reason)),
     }
-    if state
-        .idempotency
-        .iter()
-        .any(|entry| entry.tenant == key.tenant && entry.key == idempotency_key)
+    if repo
+        .lookup_idempotency_sandbox(&key.tenant, idempotency_key)
+        .await
+        .map_err(|err| error_response(ControlError::Store(err)))?
+        .is_some()
         && let Some(existing_node) = sandbox.assigned_node.as_deref()
     {
         return NodeId::new(existing_node.to_owned())
@@ -11773,6 +12066,19 @@ async fn apply_node_event_inner(
         runtime.route_cache.put(sandbox, &record, node.as_str());
         if event.error.is_none()
             && let Some(cp) = &record.checkpoint
+            && (crate::is_peer_migration_checkpoint_id(&cp.checkpoint_id)
+                || repo
+                    .get_checkpoint(tenant, &cp.source_sandbox, &cp.checkpoint_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|rec| {
+                        matches!(
+                            rec.remote_state,
+                            CheckpointRemoteState::LocalOnly { ref owner_node_id }
+                                if owner_node_id != node.as_str()
+                        )
+                    }))
             && let Ok(state) = repo.load_state().await
         {
             finalize_peer_migration_on_running(
@@ -11793,7 +12099,8 @@ async fn apply_node_event_inner(
         if event.error.is_none()
             && record.observed == SandboxState::Paused
             && record.desired == crate::DesiredState::Paused
-            && record.checkpoint.is_some()
+            && let Some(cp) = &record.checkpoint
+            && crate::is_peer_migration_checkpoint_id(&cp.checkpoint_id)
             && let Ok(state) = repo.load_state().await
         {
             advance_peer_migration_on_paused(repo, runtime, &state, tenant, sandbox).await;
@@ -11801,6 +12108,15 @@ async fn apply_node_event_inner(
         if event.error.is_some()
             && record.observed == SandboxState::Failed
             && let Some(cp) = &record.checkpoint
+            && (crate::is_peer_migration_checkpoint_id(&cp.checkpoint_id)
+                || repo
+                    .get_checkpoint(tenant, &cp.source_sandbox, &cp.checkpoint_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|rec| {
+                        matches!(rec.remote_state, CheckpointRemoteState::LocalOnly { .. })
+                    }))
             && let Ok(state) = repo.load_state().await
         {
             recover_failed_peer_migration(
@@ -13280,7 +13596,7 @@ async fn dispatch_repository_async(
             Ok(command) => {
                 let autopause_explicitly_disabled =
                     autopause_explicitly_disabled_in_create_body(body);
-                match command_repository_async(
+                match Box::pin(command_repository_async(
                     repo,
                     audit_store,
                     config,
@@ -13288,7 +13604,7 @@ async fn dispatch_repository_async(
                     command,
                     principal,
                     autopause_explicitly_disabled,
-                )
+                ))
                 .await
                 {
                     Ok(response) => response,
@@ -13300,7 +13616,7 @@ async fn dispatch_repository_async(
         ("POST", "/v1/exec") => match serde_json::from_slice::<ExecRequestBody>(body) {
             Ok(req) => {
                 let command = exec_body_to_command(req);
-                match command_repository_async(
+                match Box::pin(command_repository_async(
                     repo,
                     audit_store,
                     config,
@@ -13308,7 +13624,7 @@ async fn dispatch_repository_async(
                     command,
                     principal,
                     false,
-                )
+                ))
                 .await
                 {
                     Ok(response) => response,
@@ -13797,18 +14113,22 @@ async fn command_repository_async(
             };
             let key = make_key(&tenant, &sandbox)?;
             let node = if node_id == "auto" {
-                let state = repo.load_state().await?;
-                match resolve_auto_node(
-                    &state,
+                match resolve_auto_node_narrow_async(
+                    repo,
                     runtime,
                     &key,
                     &idempotency_key,
                     config.scheduler_strategy,
                     queue_if_unavailable,
                     None,
+                    None,
                     &config.profiles,
                     config.cloud_isolation_policy.as_ref(),
-                ) {
+                    None,
+                    None,
+                )
+                .await
+                {
                     Ok(Some(node)) => node,
                     Ok(None) => {
                         let rev = repo
@@ -13820,129 +14140,23 @@ async fn command_repository_async(
                 }
             } else {
                 let explicit_node = NodeId::new(node_id)?;
-                let state = repo.load_state().await?;
-                if let Some(sb) = state
-                    .sandboxes
-                    .iter()
-                    .find(|s| s.tenant == key.tenant && s.sandbox == key.sandbox.as_str())
-                    && let Some(target_cap) = state
-                        .node_capacities()
-                        .into_iter()
-                        .find(|n| n.id == explicit_node.as_str())
+                if let Some(sb) = repo
+                    .find_sandbox_by_id(key.sandbox.as_str())
+                    .await?
+                    .filter(|s| s.tenant == key.tenant)
                 {
-                    if target_cap.role.is_cache_only() {
-                        return Err(ControlError::InvalidNodeState(format!(
-                            "node {explicit_node} has role cache_only and cannot accept assignment"
-                        )));
-                    }
-                    if matches!(
-                        target_cap.lifecycle_state,
-                        crate::NodeLifecycleState::Cordoned
-                            | crate::NodeLifecycleState::Draining
-                            | crate::NodeLifecycleState::Drained
-                            | crate::NodeLifecycleState::Retired
-                    ) || target_cap.preempting
-                    {
-                        return Err(ControlError::InvalidNodeState(format!(
-                            "node {} is {} and cannot accept assignment",
-                            explicit_node,
-                            if target_cap.preempting {
-                                "preempting"
-                            } else {
-                                target_cap.lifecycle_state.as_str()
-                            }
-                        )));
-                    }
-                    if let Some((cp_ref, remote_state)) =
-                        resolve_checkpoint_remote_state(&state, sb, None)
-                    {
-                        match remote_state {
-                            CheckpointRemoteState::Failed { reason } => {
-                                return Err(ControlError::InvalidNodeState(format!(
-                                    "checkpoint {}/{} remote upload failed: {reason}",
-                                    cp_ref.source_sandbox, cp_ref.checkpoint_id
-                                )));
-                            }
-                            CheckpointRemoteState::Uploading { owner_node_id }
-                                if owner_node_id != explicit_node.as_str() =>
-                            {
-                                return Err(ControlError::InvalidNodeState(format!(
-                                    "checkpoint {}/{} is still uploading from owner node {owner_node_id}; awaiting_checkpoint_durability before assigning on {}",
-                                    cp_ref.source_sandbox, cp_ref.checkpoint_id, explicit_node
-                                )));
-                            }
-                            CheckpointRemoteState::LocalOnly { owner_node_id }
-                                if owner_node_id != explicit_node.as_str() =>
-                            {
-                                let (now_ms, max_age_ms) = if state
-                                    .nodes
-                                    .iter()
-                                    .any(|n| n.last_heartbeat_unix_ms >= 1_000_000_000_000)
-                                {
-                                    (unix_now_ms(), 60_000)
-                                } else {
-                                    (0, 0)
-                                };
-                                let cp_key = crate::format_checkpoint_affinity_key(
-                                    &cp_ref.source_sandbox,
-                                    &cp_ref.checkpoint_id,
-                                );
-                                let same_pool = target_cap.pool == sb.pool_id();
-                                let peer_available = same_pool
-                                    && (target_cap.cached_artifacts.iter().any(|k| k == &cp_key)
-                                        || !state
-                                            .healthy_peer_addrs_for_checkpoint(
-                                                &cp_ref.source_sandbox,
-                                                &cp_ref.checkpoint_id,
-                                                sb.pool_id(),
-                                                Some(explicit_node.as_str()),
-                                                now_ms,
-                                                max_age_ms,
-                                            )
-                                            .is_empty());
-                                if !peer_available {
-                                    return Err(ControlError::InvalidNodeState(format!(
-                                        "checkpoint {}/{} is local_only on owner node {owner_node_id} and cannot be assigned on {}",
-                                        cp_ref.source_sandbox, cp_ref.checkpoint_id, explicit_node
-                                    )));
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    if let Some(req_compat) = sb.policy.required_compat_class.as_deref()
-                        && !target_cap.supports_compat(Some(req_compat))
-                    {
-                        return Err(ControlError::IncompatibleRuntimeClass {
-                            node: explicit_node.as_str().to_owned(),
-                            required_compat_class: req_compat.to_owned(),
-                        });
-                    }
-                    if sb.policy.restore_mode != crate::RestoreMode::Disk
-                        && let Some(gpu_cp) = crate::resolve_checkpoint_gpu_compat(&state, sb, None)
-                        && let Err(mismatch) = mabox_core::fsm::node::evaluate_gpu_checkpoint_compat(
-                            &gpu_cp,
-                            &target_cap.gpu_compat_candidate(),
-                        )
-                    {
-                        return Err(ControlError::InvalidNodeState(format!(
-                            "node {explicit_node} failed GPU checkpoint compatibility check: {mismatch}"
-                        )));
-                    }
-                    let eff_isolation = sb.policy.effective_isolation_requirement();
-                    if target_cap
-                        .supports_isolation_and_capabilities(
-                            &sb.tenant,
-                            &eff_isolation,
-                            config.cloud_isolation_policy.as_ref(),
-                        )
-                        .is_none()
-                    {
-                        return Err(ControlError::InvalidNodeState(format!(
-                            "node {} does not satisfy isolation/capability requirements (min_class={}, policy={})",
-                            explicit_node, eff_isolation.min_class, eff_isolation.upgrade_policy
-                        )));
-                    }
+                    validate_explicit_target_node_narrow(
+                        repo,
+                        config,
+                        &sb,
+                        &explicit_node,
+                        None,
+                        None,
+                        false,
+                        "assignment",
+                        None,
+                    )
+                    .await?;
                 }
                 explicit_node
             };
@@ -14062,16 +14276,19 @@ async fn command_repository_async(
                 disk_size_mib,
                 policy_override,
             };
-            let state = repo.load_state().await?;
+            let restore_sb = repo
+                .find_sandbox_by_id(key.sandbox.as_str())
+                .await?
+                .filter(|s| s.tenant == key.tenant);
             let mut effective_restore_policy: Option<SandboxPolicy> = None;
-            if let Some(sb) = state
-                .sandboxes
-                .iter()
-                .find(|s| s.tenant == key.tenant && s.sandbox == key.sandbox.as_str())
-            {
-                let snapshot_kind =
-                    resolve_checkpoint_snapshot_kind(&state, sb, checkpoint_id.as_deref())
-                        .unwrap_or(CheckpointKind::FullMemoryAndDisk);
+            let mut restore_cp_meta: Option<NarrowCheckpointMeta> = None;
+            if let Some(sb) = restore_sb.as_ref() {
+                let cp_meta =
+                    resolve_checkpoint_meta_narrow(repo, sb, checkpoint_id.as_deref(), true)
+                        .await?;
+                let snapshot_kind = cp_meta
+                    .snapshot_kind
+                    .unwrap_or(CheckpointKind::FullMemoryAndDisk);
                 let mut probe_spec = sb.spec.clone();
                 let mut probe_policy = sb.policy.clone();
                 restore_options.validate_and_apply_for_snapshot_kind(
@@ -14099,7 +14316,7 @@ async fn command_repository_async(
                 let disk_delta = next_disk.saturating_sub(prev_disk);
                 if disk_delta > 0 {
                     if config.max_tenant_disk_mib.is_some() {
-                        let allocated = tenant_allocated_disk_mib(&state, &tenant);
+                        let allocated = repo.tenant_allocated_disk_mib(&tenant).await?;
                         config.check_tenant_disk_quota(&tenant, allocated, disk_delta)?;
                     }
                     if config.max_storage_bytes_per_tenant.is_some()
@@ -14116,10 +14333,11 @@ async fn command_repository_async(
                     }
                 }
                 effective_restore_policy = Some(probe_policy);
+                restore_cp_meta = Some(cp_meta);
             }
             let node = if node_id == "auto" {
-                match resolve_auto_node_with_options(
-                    &state,
+                match resolve_auto_node_narrow_async(
+                    repo,
                     runtime,
                     &key,
                     &idempotency_key,
@@ -14129,145 +14347,30 @@ async fn command_repository_async(
                     (!restore_options.is_empty()).then_some(&restore_options),
                     &config.profiles,
                     config.cloud_isolation_policy.as_ref(),
-                ) {
+                    restore_sb.as_ref(),
+                    restore_cp_meta.as_ref(),
+                )
+                .await
+                {
                     Ok(Some(node)) => node,
                     Ok(None) => return Ok(HttpResponse::error(409, "no schedulable node")),
                     Err(response) => return Ok(response),
                 }
             } else {
                 let explicit_node = NodeId::new(node_id)?;
-                if let Some(sb) = state
-                    .sandboxes
-                    .iter()
-                    .find(|s| s.tenant == key.tenant && s.sandbox == key.sandbox.as_str())
-                    && let Some(target_cap) = state
-                        .node_capacities()
-                        .into_iter()
-                        .find(|n| n.id == explicit_node.as_str())
-                {
-                    let effective_restore_mode = effective_restore_policy.as_ref().map_or_else(
-                        || restore_options.effective_restore_mode(&sb.policy),
-                        |p| p.restore_mode,
-                    );
-                    if target_cap.role.is_cache_only() {
-                        return Err(ControlError::InvalidNodeState(format!(
-                            "node {explicit_node} has role cache_only and cannot accept restore"
-                        )));
-                    }
-                    if matches!(
-                        target_cap.lifecycle_state,
-                        crate::NodeLifecycleState::Cordoned
-                            | crate::NodeLifecycleState::Draining
-                            | crate::NodeLifecycleState::Drained
-                            | crate::NodeLifecycleState::Retired
-                    ) || target_cap.preempting
-                    {
-                        return Err(ControlError::InvalidNodeState(format!(
-                            "node {} is {} and cannot accept restore",
-                            explicit_node,
-                            if target_cap.preempting {
-                                "preempting"
-                            } else {
-                                target_cap.lifecycle_state.as_str()
-                            }
-                        )));
-                    }
-                    if let Some((cp_ref, remote_state)) =
-                        resolve_checkpoint_remote_state(&state, sb, checkpoint_id.as_deref())
-                    {
-                        match remote_state {
-                            CheckpointRemoteState::Failed { reason } => {
-                                return Err(ControlError::InvalidNodeState(format!(
-                                    "checkpoint {}/{} remote upload failed: {reason}",
-                                    cp_ref.source_sandbox, cp_ref.checkpoint_id
-                                )));
-                            }
-                            CheckpointRemoteState::Uploading { owner_node_id }
-                                if owner_node_id != explicit_node.as_str() =>
-                            {
-                                return Err(ControlError::InvalidNodeState(format!(
-                                    "checkpoint {}/{} is still uploading from owner node {owner_node_id}; awaiting_checkpoint_durability before restoring on {}",
-                                    cp_ref.source_sandbox, cp_ref.checkpoint_id, explicit_node
-                                )));
-                            }
-                            CheckpointRemoteState::LocalOnly { owner_node_id }
-                                if owner_node_id != explicit_node.as_str() =>
-                            {
-                                let (now_ms, max_age_ms) = if state
-                                    .nodes
-                                    .iter()
-                                    .any(|n| n.last_heartbeat_unix_ms >= 1_000_000_000_000)
-                                {
-                                    (unix_now_ms(), 60_000)
-                                } else {
-                                    (0, 0)
-                                };
-                                let cp_key = crate::format_checkpoint_affinity_key(
-                                    &cp_ref.source_sandbox,
-                                    &cp_ref.checkpoint_id,
-                                );
-                                let same_pool = target_cap.pool == sb.pool_id();
-                                let peer_available = same_pool
-                                    && (target_cap.cached_artifacts.iter().any(|k| k == &cp_key)
-                                        || !state
-                                            .healthy_peer_addrs_for_checkpoint(
-                                                &cp_ref.source_sandbox,
-                                                &cp_ref.checkpoint_id,
-                                                sb.pool_id(),
-                                                Some(explicit_node.as_str()),
-                                                now_ms,
-                                                max_age_ms,
-                                            )
-                                            .is_empty());
-                                if !peer_available {
-                                    return Err(ControlError::InvalidNodeState(format!(
-                                        "checkpoint {}/{} is local_only on owner node {owner_node_id} and cannot be restored on {}",
-                                        cp_ref.source_sandbox, cp_ref.checkpoint_id, explicit_node
-                                    )));
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    let check_policy = effective_restore_policy.as_ref().unwrap_or(&sb.policy);
-                    if effective_restore_mode == crate::RestoreMode::Memory
-                        && let Some(req_compat) = check_policy.required_compat_class.as_deref()
-                        && !target_cap.supports_compat(Some(req_compat))
-                    {
-                        return Err(ControlError::IncompatibleRuntimeClass {
-                            node: explicit_node.as_str().to_owned(),
-                            required_compat_class: req_compat.to_owned(),
-                        });
-                    }
-                    if effective_restore_mode != crate::RestoreMode::Disk
-                        && let Some(gpu_cp) = crate::resolve_checkpoint_gpu_compat(
-                            &state,
-                            sb,
-                            checkpoint_id.as_deref(),
-                        )
-                        && let Err(mismatch) = mabox_core::fsm::node::evaluate_gpu_checkpoint_compat(
-                            &gpu_cp,
-                            &target_cap.gpu_compat_candidate(),
-                        )
-                    {
-                        return Err(ControlError::InvalidNodeState(format!(
-                            "node {explicit_node} failed GPU checkpoint compatibility check: {mismatch}"
-                        )));
-                    }
-                    let eff_isolation = check_policy.effective_isolation_requirement();
-                    if target_cap
-                        .supports_isolation_and_capabilities(
-                            &sb.tenant,
-                            &eff_isolation,
-                            config.cloud_isolation_policy.as_ref(),
-                        )
-                        .is_none()
-                    {
-                        return Err(ControlError::InvalidNodeState(format!(
-                            "node {} does not satisfy isolation/capability requirements (min_class={}, policy={})",
-                            explicit_node, eff_isolation.min_class, eff_isolation.upgrade_policy
-                        )));
-                    }
+                if let Some(sb) = restore_sb.as_ref() {
+                    validate_explicit_target_node_narrow(
+                        repo,
+                        config,
+                        sb,
+                        &explicit_node,
+                        checkpoint_id.as_deref(),
+                        effective_restore_policy.as_ref(),
+                        true,
+                        "restore",
+                        restore_cp_meta.as_ref(),
+                    )
+                    .await?;
                 }
                 explicit_node
             };
@@ -14300,15 +14403,14 @@ async fn command_repository_async(
                 return Ok(resp);
             }
             let key = make_key(&tenant, &sandbox)?;
-            // Fail closed on state load and reject in-place `resume` onto nodes that
-            // are Cordoned, Draining, Drained, Retired, preempting, or offline so
-            // callers (including EdgeProxy Auto-Resume) immediately fall back to
-            // cross-node `restore` instead of reviving VMs on evacuating hosts.
-            let state = repo.load_state().await?;
-            if let Some(sb) = state
-                .sandboxes
-                .iter()
-                .find(|sb| sb.tenant == key.tenant && sb.sandbox == key.sandbox.as_str())
+            // Fail closed on narrow O(1) lookups and reject in-place `resume` onto
+            // nodes that are Cordoned, Draining, Drained, Retired, preempting, or
+            // offline so callers (including EdgeProxy Auto-Resume) immediately fall
+            // back to cross-node `restore` instead of reviving VMs on evacuating hosts.
+            if let Some(sb) = repo
+                .find_sandbox_by_id(key.sandbox.as_str())
+                .await?
+                .filter(|sb| sb.tenant == key.tenant)
                 && matches!(
                     sb.observed,
                     SandboxStateWire::Paused | SandboxStateWire::Dormant
@@ -14316,7 +14418,7 @@ async fn command_repository_async(
                 && let Some(assigned) = sb.assigned_node.as_deref()
             {
                 let now_ms = unix_now_ms();
-                if let Some(node) = state.nodes.iter().find(|n| n.id == assigned) {
+                if let Some(node) = repo.get_node(assigned).await? {
                     if matches!(
                         node.lifecycle_state,
                         crate::NodeLifecycleState::Cordoned
@@ -14478,12 +14580,11 @@ async fn command_repository_async(
                 disk_size_mib,
                 policy_override: None,
             };
-            let state = repo.load_state().await?;
             if !is_idempotency_replay
-                && let Some(source_sb) = state
-                    .sandboxes
-                    .iter()
-                    .find(|s| s.tenant == source_tenant && s.sandbox == source_sandbox)
+                && let Some(source_sb) = repo
+                    .find_sandbox_by_id(&source_sandbox)
+                    .await?
+                    .filter(|s| s.tenant == source_tenant)
             {
                 let mut eff_spec = source_sb.spec.clone();
                 let mut eff_policy = if let Some(override_policy) = policy_override.as_deref() {
@@ -14498,14 +14599,20 @@ async fn command_repository_async(
                 } else {
                     source_sb.policy.clone()
                 };
-                let snapshot_kind = if source_sb.observed == SandboxStateWire::Dormant
-                    && checkpoint_id.is_none()
-                {
-                    CheckpointKind::DiskOnly
-                } else {
-                    resolve_checkpoint_snapshot_kind(&state, source_sb, checkpoint_id.as_deref())
+                let snapshot_kind =
+                    if source_sb.observed == SandboxStateWire::Dormant && checkpoint_id.is_none() {
+                        CheckpointKind::DiskOnly
+                    } else {
+                        resolve_checkpoint_meta_narrow(
+                            repo,
+                            &source_sb,
+                            checkpoint_id.as_deref(),
+                            false,
+                        )
+                        .await?
+                        .snapshot_kind
                         .unwrap_or(CheckpointKind::FullMemoryAndDisk)
-                };
+                    };
                 restore_options.validate_and_apply_for_snapshot_kind(
                     &mut eff_spec,
                     &mut eff_policy,
@@ -14528,7 +14635,7 @@ async fn command_repository_async(
                 )?;
                 if let Some(requested_disk_mib) = eff_policy.disk_size_mib {
                     if config.max_tenant_disk_mib.is_some() {
-                        let allocated = tenant_allocated_disk_mib(&state, &child_tenant);
+                        let allocated = repo.tenant_allocated_disk_mib(&child_tenant).await?;
                         config.check_tenant_disk_quota(
                             &child_tenant,
                             allocated,
@@ -14882,33 +14989,76 @@ async fn attach_peer_hints_to_commands(
         unix_now_ms()
     };
     let max_age_ms = if effective_now > 0 { 60_000 } else { 0 };
-    let needs_full_migration_state = commands.iter().any(|dispatch| {
-        matches!(
-            dispatch.request.command.kind,
-            NodeCommandKind::Restore { .. } | NodeCommandKind::Snapshot { .. }
-        )
-    });
+    let needs_full_migration_state =
+        commands
+            .iter()
+            .any(|dispatch| match &dispatch.request.command.kind {
+                NodeCommandKind::Restore { checkpoint } => {
+                    crate::is_peer_migration_checkpoint_id(&checkpoint.checkpoint_id)
+                }
+                NodeCommandKind::Snapshot { checkpoint_id } => {
+                    crate::is_peer_migration_checkpoint_id(checkpoint_id)
+                }
+                _ => false,
+            });
     if !needs_full_migration_state {
         let Ok(nodes) = repo.list_nodes().await else {
             return;
         };
+        if nodes.len() <= 1 {
+            return;
+        }
+        let target_node = nodes.iter().find(|n| n.id == target_node_id);
+        let target_az = target_node.and_then(|n| n.availability_zone.as_deref());
         for dispatch in commands.iter_mut() {
-            if matches!(dispatch.request.command.kind, NodeCommandKind::Start) {
-                let sandbox = repo
-                    .find_sandbox_by_id(&dispatch.request.command.sandbox)
-                    .await
-                    .ok()
-                    .flatten()
-                    .filter(|sb| sb.tenant == dispatch.tenant);
-                dispatch.request.peer_hints = crate::resolve_start_peer_hints_from_nodes(
-                    &nodes,
-                    sandbox.as_ref(),
-                    target_node_id,
-                    dispatch,
-                    Some(&config.profiles),
-                    effective_now,
-                    max_age_ms,
-                );
+            match &dispatch.request.command.kind {
+                NodeCommandKind::Start => {
+                    dispatch.request.peer_hints = crate::resolve_start_peer_hints_from_nodes(
+                        &nodes,
+                        None,
+                        target_node_id,
+                        dispatch,
+                        Some(&config.profiles),
+                        effective_now,
+                        max_age_ms,
+                    );
+                }
+                NodeCommandKind::Restore { checkpoint } => {
+                    let target_pool = target_node.map_or_else(
+                        || normalize_pool_id(&dispatch.request.spec.policy.pool),
+                        crate::PersistedNode::pool_id,
+                    );
+                    let cp_rec = repo
+                        .get_checkpoint(
+                            &dispatch.tenant,
+                            &checkpoint.source_sandbox,
+                            &checkpoint.checkpoint_id,
+                        )
+                        .await
+                        .ok()
+                        .flatten();
+                    let pinned_owner = cp_rec
+                        .as_ref()
+                        .and_then(|cp| cp.remote_state.pinned_owner());
+                    let allow_cross_az = dispatch.request.local_only_checkpoint
+                        || cp_rec.as_ref().is_some_and(|cp| {
+                            matches!(cp.remote_state, CheckpointRemoteState::LocalOnly { .. })
+                        });
+                    dispatch.request.peer_hints =
+                        crate::healthy_peer_addrs_for_checkpoint_from_nodes(
+                            &nodes,
+                            &checkpoint.source_sandbox,
+                            &checkpoint.checkpoint_id,
+                            pinned_owner,
+                            target_pool,
+                            target_az,
+                            allow_cross_az,
+                            Some(target_node_id),
+                            effective_now,
+                            max_age_ms,
+                        );
+                }
+                _ => {}
             }
         }
         return;
@@ -15085,9 +15235,22 @@ async fn poll_repository_async(
     } else {
         req.wait_ms.unwrap_or(0).min(MAX_LONG_POLL_WAIT_MS)
     };
+    let in_flight_ids: HashSet<&str> = req
+        .in_flight_operation_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let filter_in_flight = |commands: &mut Vec<crate::NodeDispatch>,
+                            execs: &mut Vec<crate::NodeExecDispatch>| {
+        if !in_flight_ids.is_empty() {
+            commands.retain(|c| !in_flight_ids.contains(c.request.command.operation_id.as_str()));
+            execs.retain(|e| !in_flight_ids.contains(e.request.operation_id.as_str()));
+        }
+    };
     if wait_ms == 0 {
         let _ = runtime.take_db_work_dirty(node.as_str());
-        let (mut commands, execs) = repo.pending_dispatches(&node).await?;
+        let (mut commands, mut execs) = repo.pending_dispatches(&node).await?;
+        filter_in_flight(&mut commands, &mut execs);
         attach_peer_hints_to_commands(repo, config, node.as_str(), &mut commands, req.now_unix_ms)
             .await;
         let template_builds = if is_cache_only {
@@ -15169,7 +15332,8 @@ async fn poll_repository_async(
     }
     if !skip_pre_sleep_db || runtime.has_db_work_dirty(node.as_str()) {
         let _ = runtime.take_db_work_dirty(node.as_str());
-        let (mut commands, execs) = repo.pending_dispatches(&node).await?;
+        let (mut commands, mut execs) = repo.pending_dispatches(&node).await?;
+        filter_in_flight(&mut commands, &mut execs);
         attach_peer_hints_to_commands(repo, config, node.as_str(), &mut commands, req.now_unix_ms)
             .await;
         let template_builds = if is_cache_only {
@@ -15250,7 +15414,8 @@ async fn poll_repository_async(
         }
     }
     let _ = runtime.take_db_work_dirty(node.as_str());
-    let (mut commands, execs) = repo.pending_dispatches(&node).await?;
+    let (mut commands, mut execs) = repo.pending_dispatches(&node).await?;
+    filter_in_flight(&mut commands, &mut execs);
     let wake_now = if req.now_unix_ms >= 1_000_000_000_000 {
         unix_now_ms()
     } else {
@@ -27706,5 +27871,498 @@ mod tests {
         assert_eq!(r_hijack.status, 400);
 
         worker.abort();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines, clippy::similar_names)]
+    async fn lifecycle_hot_path_never_calls_load_state() {
+        use crate::{SandboxStateWire, SqliteStore};
+        use serde_json::Value;
+
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-ctrl-zero-load-state-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(SqliteStore::open(dir.join("control.sqlite")).unwrap());
+        let server = Arc::new(ControlServer::from_repository(store.clone()).unwrap());
+
+        let now = crate::unix_now_ms();
+        // Register two healthy nodes so multi-node peer-hint and auto-scheduler paths exercise fully.
+        for (nid, peer) in [
+            ("node-hot-1", "http://127.0.0.1:9201"),
+            ("node-hot-2", "http://127.0.0.1:9202"),
+        ] {
+            let poll = server
+                .poll_node_all_typed(super::TypedNodePoll {
+                    node_id: nid.to_owned(),
+                    capacity_cpu: 16,
+                    capacity_memory_mib: 32_768,
+                    physical_cpu: 16,
+                    physical_memory_mib: 32_768,
+                    capacity_cpu_millicores: 16_000,
+                    now_unix_ms: now,
+                    wait_ms: Some(0),
+                    peer_advertise_addr: Some(peer.to_owned()),
+                    ..super::TypedNodePoll::default()
+                })
+                .await
+                .expect("register node");
+            assert_eq!(poll.commands.len(), 0);
+        }
+        assert_eq!(store.load_state_call_count(), 0);
+
+        // 1. Create + auto-assign sb-1, poll, and report Running.
+        let create_sb = |sb: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "op": "create",
+                "tenant": "acme",
+                "sandbox": sb,
+                "idempotency_key": format!("create-{sb}"),
+                "now_unix_ms": now,
+                "spec": {
+                    "image_ref": "/rootfs.ext4",
+                    "vcpu_count": 2,
+                    "memory_mib": 1024,
+                    "renewal_window_ms": 10_000
+                }
+            }))
+            .unwrap()
+        };
+        let r_c1 = server
+            .dispatch_async("POST", "/v1/command", None, &create_sb("sb-hot-1"))
+            .await;
+        assert_eq!(r_c1.status, 200);
+        let j_c1: Value = serde_json::from_slice(&r_c1.body).unwrap();
+        let rev1 = j_c1["sandbox"]["revision"].as_u64().unwrap();
+
+        let assign_auto = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "tenant": "acme",
+            "sandbox": "sb-hot-1",
+            "node_id": "auto",
+            "expected_revision": rev1,
+            "idempotency_key": "assign-auto-1"
+        }))
+        .unwrap();
+        let r_a1 = server
+            .dispatch_async("POST", "/v1/command", None, &assign_auto)
+            .await;
+        assert_eq!(
+            r_a1.status,
+            200,
+            "auto assign failed: {}",
+            String::from_utf8_lossy(&r_a1.body)
+        );
+        let j_a1: Value = serde_json::from_slice(&r_a1.body).unwrap();
+        let op1 = j_a1["operation_id"].as_str().unwrap().to_owned();
+        let gen1 = j_a1["generation"].as_u64().unwrap();
+        let fence1 = j_a1["fence_token"].as_u64().unwrap();
+        let sb1_after_assign = server.get_sandbox_typed("acme", "sb-hot-1").await.unwrap();
+        let assigned_node = sb1_after_assign
+            .assigned_node
+            .as_ref()
+            .unwrap()
+            .as_str()
+            .to_owned();
+
+        // Poll assigned node -> triggers `attach_peer_hints_to_commands` on multi-node cluster.
+        let poll1 = server
+            .poll_node_all_typed(super::TypedNodePoll {
+                node_id: assigned_node.clone(),
+                capacity_cpu: 16,
+                capacity_memory_mib: 32_768,
+                physical_cpu: 16,
+                physical_memory_mib: 32_768,
+                capacity_cpu_millicores: 16_000,
+                now_unix_ms: now + 10,
+                wait_ms: Some(0),
+                peer_advertise_addr: Some("http://127.0.0.1:9201".to_owned()),
+                ..super::TypedNodePoll::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(poll1.commands.len(), 1);
+        assert_eq!(poll1.commands[0].request.command.operation_id, op1);
+
+        server
+            .apply_node_event_typed(
+                "acme",
+                "sb-hot-1",
+                &crate::NodeEvent {
+                    operation_id: op1,
+                    sandbox: "sb-hot-1".to_owned(),
+                    observed: SandboxStateWire::Running,
+                    generation: gen1,
+                    fence_token: fence1,
+                    checkpoint: None,
+                    error: None,
+                    attestation: None,
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // 2. Pause -> Snapshotted -> Resume -> Running -> Pause again -> Restore (auto) -> Destroy.
+        let sb1_run = server.get_sandbox_typed("acme", "sb-hot-1").await.unwrap();
+        let pause_req = serde_json::to_vec(&serde_json::json!({
+            "op": "pause",
+            "tenant": "acme",
+            "sandbox": "sb-hot-1",
+            "expected_revision": sb1_run.revision,
+            "idempotency_key": "pause-hot-1",
+            "checkpoint_id": "ckpt-hot-1"
+        }))
+        .unwrap();
+        let r_p1 = server
+            .dispatch_async("POST", "/v1/command", None, &pause_req)
+            .await;
+        assert_eq!(r_p1.status, 200);
+        let j_p1: Value = serde_json::from_slice(&r_p1.body).unwrap();
+        let op_pause = j_p1["operation_id"].as_str().unwrap().to_owned();
+        let sb1_p = server.get_sandbox_typed("acme", "sb-hot-1").await.unwrap();
+        server
+            .apply_node_event_typed(
+                "acme",
+                "sb-hot-1",
+                &crate::NodeEvent {
+                    operation_id: op_pause,
+                    sandbox: "sb-hot-1".to_owned(),
+                    observed: SandboxStateWire::Paused,
+                    generation: sb1_p.runtime_generation,
+                    fence_token: sb1_p.fence_token,
+                    checkpoint: Some(crate::CheckpointRef {
+                        source_sandbox: "sb-hot-1".to_owned(),
+                        checkpoint_id: "ckpt-hot-1".to_owned(),
+                    }),
+                    error: None,
+                    attestation: None,
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Fork child from paused sandbox + auto-assign child.
+        let fork_req = serde_json::to_vec(&serde_json::json!({
+            "op": "fork",
+            "source_tenant": "acme",
+            "source_sandbox": "sb-hot-1",
+            "child_tenant": "acme",
+            "child_sandbox": "sb-hot-child",
+            "idempotency_key": "fork-hot-1",
+            "now_unix_ms": now + 20
+        }))
+        .unwrap();
+        let r_fk = server
+            .dispatch_async("POST", "/v1/command", None, &fork_req)
+            .await;
+        assert_eq!(
+            r_fk.status,
+            200,
+            "fork failed: {}",
+            String::from_utf8_lossy(&r_fk.body)
+        );
+        let j_fk: Value = serde_json::from_slice(&r_fk.body).unwrap();
+        let child_rev = j_fk["sandbox"]["revision"].as_u64().unwrap();
+        let assign_explicit = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "tenant": "acme",
+            "sandbox": "sb-hot-child",
+            "node_id": "node-hot-2",
+            "expected_revision": child_rev,
+            "idempotency_key": "assign-child-explicit"
+        }))
+        .unwrap();
+        let r_ac = server
+            .dispatch_async("POST", "/v1/command", None, &assign_explicit)
+            .await;
+        assert_eq!(
+            r_ac.status,
+            200,
+            "explicit assign child failed: {}",
+            String::from_utf8_lossy(&r_ac.body)
+        );
+
+        // Resume sb-hot-1 in place.
+        let sb1_paused = server.get_sandbox_typed("acme", "sb-hot-1").await.unwrap();
+        let resume_req = serde_json::to_vec(&serde_json::json!({
+            "op": "resume",
+            "tenant": "acme",
+            "sandbox": "sb-hot-1",
+            "expected_revision": sb1_paused.revision,
+            "idempotency_key": "resume-hot-1"
+        }))
+        .unwrap();
+        let r_res = server
+            .dispatch_async("POST", "/v1/command", None, &resume_req)
+            .await;
+        assert_eq!(
+            r_res.status,
+            200,
+            "resume failed: {}",
+            String::from_utf8_lossy(&r_res.body)
+        );
+        let j_res: Value = serde_json::from_slice(&r_res.body).unwrap();
+        let op_res = j_res["operation_id"].as_str().unwrap().to_owned();
+        let sb1_res = server.get_sandbox_typed("acme", "sb-hot-1").await.unwrap();
+        server
+            .apply_node_event_typed(
+                "acme",
+                "sb-hot-1",
+                &crate::NodeEvent {
+                    operation_id: op_res,
+                    sandbox: "sb-hot-1".to_owned(),
+                    observed: SandboxStateWire::Running,
+                    generation: sb1_res.runtime_generation,
+                    fence_token: sb1_res.fence_token,
+                    checkpoint: None,
+                    error: None,
+                    attestation: None,
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Pause again and run `restore` with `node_id: "auto"`.
+        let sb1_run2 = server.get_sandbox_typed("acme", "sb-hot-1").await.unwrap();
+        let pause_req2 = serde_json::to_vec(&serde_json::json!({
+            "op": "pause",
+            "tenant": "acme",
+            "sandbox": "sb-hot-1",
+            "expected_revision": sb1_run2.revision,
+            "idempotency_key": "pause-hot-2",
+            "checkpoint_id": "ckpt-hot-2"
+        }))
+        .unwrap();
+        let r_p2 = server
+            .dispatch_async("POST", "/v1/command", None, &pause_req2)
+            .await;
+        assert_eq!(r_p2.status, 200);
+        let j_p2: Value = serde_json::from_slice(&r_p2.body).unwrap();
+        let op_pause2 = j_p2["operation_id"].as_str().unwrap().to_owned();
+        let sb1_p2 = server.get_sandbox_typed("acme", "sb-hot-1").await.unwrap();
+        server
+            .apply_node_event_typed(
+                "acme",
+                "sb-hot-1",
+                &crate::NodeEvent {
+                    operation_id: op_pause2,
+                    sandbox: "sb-hot-1".to_owned(),
+                    observed: SandboxStateWire::Paused,
+                    generation: sb1_p2.runtime_generation,
+                    fence_token: sb1_p2.fence_token,
+                    checkpoint: Some(crate::CheckpointRef {
+                        source_sandbox: "sb-hot-1".to_owned(),
+                        checkpoint_id: "ckpt-hot-2".to_owned(),
+                    }),
+                    error: None,
+                    attestation: None,
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let sb1_p2_done = server.get_sandbox_typed("acme", "sb-hot-1").await.unwrap();
+        let restore_req = serde_json::to_vec(&serde_json::json!({
+            "op": "restore",
+            "tenant": "acme",
+            "sandbox": "sb-hot-1",
+            "node_id": "auto",
+            "expected_revision": sb1_p2_done.revision,
+            "idempotency_key": "restore-auto-1"
+        }))
+        .unwrap();
+        let r_rst = server
+            .dispatch_async("POST", "/v1/command", None, &restore_req)
+            .await;
+        assert_eq!(
+            r_rst.status,
+            200,
+            "auto restore failed: {}",
+            String::from_utf8_lossy(&r_rst.body)
+        );
+
+        // Poll node-hot-2 (which has pending child Restore/Start command).
+        let _ = server
+            .poll_node_all_typed(super::TypedNodePoll {
+                node_id: "node-hot-2".to_owned(),
+                capacity_cpu: 16,
+                capacity_memory_mib: 32_768,
+                physical_cpu: 16,
+                physical_memory_mib: 32_768,
+                capacity_cpu_millicores: 16_000,
+                now_unix_ms: now + 30,
+                wait_ms: Some(0),
+                peer_advertise_addr: Some("http://127.0.0.1:9202".to_owned()),
+                ..super::TypedNodePoll::default()
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            store.load_state_call_count(),
+            0,
+            "lifecycle hot paths (create/assign/poll/event/pause/fork/resume/restore) must NEVER invoke full-state load_state()"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn node_poll_filters_in_flight_ops_and_wakes_immediately_for_new_burst_assign() {
+        use crate::SqliteStore;
+        use serde_json::Value;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-ctrl-inflight-poll-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(SqliteStore::open(dir.join("control.sqlite")).unwrap());
+        let server = Arc::new(ControlServer::from_repository(store).unwrap());
+
+        let now = crate::unix_now_ms();
+        let _ = server
+            .poll_node_all_typed(super::TypedNodePoll {
+                node_id: "node-burst-1".to_owned(),
+                capacity_cpu: 16,
+                capacity_memory_mib: 32_768,
+                physical_cpu: 16,
+                physical_memory_mib: 32_768,
+                capacity_cpu_millicores: 16_000,
+                now_unix_ms: now,
+                wait_ms: Some(0),
+                ..super::TypedNodePoll::default()
+            })
+            .await
+            .unwrap();
+
+        // Create and assign sb-1 -> op1.
+        let create_and_assign = |srv: Arc<ControlServer>, sb: String| async move {
+            let create = serde_json::to_vec(&serde_json::json!({
+                "op": "create",
+                "tenant": "acme",
+                "sandbox": sb,
+                "idempotency_key": format!("create-{sb}"),
+                "now_unix_ms": crate::unix_now_ms(),
+                "spec": {
+                    "image_ref": "/rootfs.ext4",
+                    "vcpu_count": 2,
+                    "memory_mib": 1024,
+                    "renewal_window_ms": 10_000
+                }
+            }))
+            .unwrap();
+            let c = srv
+                .dispatch_async("POST", "/v1/command", None, &create)
+                .await;
+            assert_eq!(c.status, 200);
+            let cj: Value = serde_json::from_slice(&c.body).unwrap();
+            let rev = cj["sandbox"]["revision"].as_u64().unwrap();
+            let assign = serde_json::to_vec(&serde_json::json!({
+                "op": "assign",
+                "tenant": "acme",
+                "sandbox": sb,
+                "node_id": "node-burst-1",
+                "expected_revision": rev,
+                "idempotency_key": format!("assign-{sb}")
+            }))
+            .unwrap();
+            let a = srv
+                .dispatch_async("POST", "/v1/command", None, &assign)
+                .await;
+            assert_eq!(a.status, 200);
+            let aj: Value = serde_json::from_slice(&a.body).unwrap();
+            aj["operation_id"].as_str().unwrap().to_owned()
+        };
+
+        let op1 = create_and_assign(Arc::clone(&server), "sb-burst-1".to_owned()).await;
+        let initial = server
+            .poll_node_all_typed(super::TypedNodePoll {
+                node_id: "node-burst-1".to_owned(),
+                capacity_cpu: 16,
+                capacity_memory_mib: 32_768,
+                now_unix_ms: now + 5,
+                wait_ms: Some(0),
+                ..super::TypedNodePoll::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(initial.commands.len(), 1);
+        assert_eq!(initial.commands[0].request.command.operation_id, op1);
+
+        // Start a bounded 250ms long-poll declaring `op1` in-flight.
+        let srv_poll = Arc::clone(&server);
+        let op1_for_poll = op1.clone();
+        let poll_started = std::time::Instant::now();
+        let poll_handle = tokio::spawn(async move {
+            srv_poll
+                .poll_node_all_typed(super::TypedNodePoll {
+                    node_id: "node-burst-1".to_owned(),
+                    capacity_cpu: 16,
+                    capacity_memory_mib: 32_768,
+                    now_unix_ms: now + 10,
+                    wait_ms: Some(250),
+                    in_flight_operation_ids: vec![op1_for_poll],
+                    ..super::TypedNodePoll::default()
+                })
+                .await
+                .unwrap()
+        });
+
+        // Wait 25ms so the poll is parked in server-side `select!`, then enqueue `op2`.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let op2 = create_and_assign(Arc::clone(&server), "sb-burst-2".to_owned()).await;
+
+        let woken = poll_handle.await.unwrap();
+        let wake_elapsed = poll_started.elapsed();
+        assert!(
+            wake_elapsed < Duration::from_millis(180),
+            "in-flight long-poll must wake immediately on new burst assign (elapsed={wake_elapsed:?})"
+        );
+        assert_eq!(woken.commands.len(), 1);
+        assert_eq!(
+            woken.commands[0].request.command.operation_id, op2,
+            "already in-flight op1 must be filtered out and only new op2 returned"
+        );
+
+        // When both op1 and op2 are declared in-flight and no new work arrives,
+        // the server parks for `wait_ms` (not spinning) and returns empty commands.
+        let quiet_started = std::time::Instant::now();
+        let quiet = server
+            .poll_node_all_typed(super::TypedNodePoll {
+                node_id: "node-burst-1".to_owned(),
+                capacity_cpu: 16,
+                capacity_memory_mib: 32_768,
+                now_unix_ms: now + 50,
+                wait_ms: Some(60),
+                in_flight_operation_ids: vec![op1, op2],
+                ..super::TypedNodePoll::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(quiet.commands.len(), 0);
+        assert!(
+            quiet_started.elapsed() >= Duration::from_millis(45),
+            "filtered long-poll must park instead of busy-spinning"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

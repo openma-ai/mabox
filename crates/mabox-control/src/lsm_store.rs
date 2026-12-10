@@ -917,6 +917,8 @@ struct LsmBackend {
     exchanges: LockFreeMap<(String, String), Arc<crate::ExchangeRecord>>,
     private_networks: LockFreeMap<(String, String), Arc<crate::PrivateNetworkRecord>>,
     external_audit_sink: LockFreeMap<u8, Arc<dyn crate::AuditStore>>,
+    #[cfg(test)]
+    load_state_calls: AtomicU64,
 }
 
 impl Drop for LsmBackend {
@@ -1519,6 +1521,8 @@ impl LsmStore {
                 exchanges,
                 private_networks,
                 external_audit_sink: LockFreeMap::new(),
+                #[cfg(test)]
+                load_state_calls: AtomicU64::new(0),
             }),
         })
     }
@@ -1733,6 +1737,8 @@ impl LsmStore {
                 exchanges,
                 private_networks,
                 external_audit_sink: LockFreeMap::new(),
+                #[cfg(test)]
+                load_state_calls: AtomicU64::new(0),
             }),
         })
     }
@@ -1911,6 +1917,8 @@ impl LsmStore {
     /// Never fails in-memory, matching [`ControlStore::load`].
     #[allow(clippy::too_many_lines)]
     pub fn load_state(&self) -> Result<ControlState, StoreError> {
+        #[cfg(test)]
+        self.inner.load_state_calls.fetch_add(1, Ordering::Relaxed);
         let mut sandboxes: Vec<(u64, PersistedSandbox)> = self
             .inner
             .sandboxes
@@ -2116,6 +2124,12 @@ impl LsmStore {
     }
 
     /// Lock-free point lookup for one sandbox.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn load_state_call_count(&self) -> u64 {
+        self.inner.load_state_calls.load(Ordering::Relaxed)
+    }
+
     #[must_use]
     pub fn get_sandbox_ref(&self, key: &SandboxKey) -> Option<PersistedSandbox> {
         self.inner

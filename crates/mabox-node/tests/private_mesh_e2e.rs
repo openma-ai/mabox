@@ -111,6 +111,7 @@ fn empty_poll(node_id: &str, mesh_advertise_addr: Option<&str>) -> TypedNodePoll
         role: mabox_protocol::NodeRole::Compute,
         host_zram: None,
         attestation_public_key: None,
+        in_flight_operation_ids: Vec::new(),
     }
 }
 
@@ -383,6 +384,7 @@ impl ControlTransport for InProcessControlTransport {
                 role: request.role,
                 host_zram: request.host_zram,
                 attestation_public_key: None,
+                in_flight_operation_ids: request.in_flight_operation_ids,
             })
             .await
             .map_err(|e| e.to_string())?;

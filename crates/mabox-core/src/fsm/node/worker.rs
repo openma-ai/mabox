@@ -213,10 +213,23 @@ pub const fn evaluate_drain_sandbox_action(
     }
 }
 
+/// Bounded server-side long-poll cap (in milliseconds) while lifecycle or exec
+/// operations are in-flight on the worker.
+///
+/// Pairing this bounded wait with `in_flight_operation_ids` filtering allows
+/// newly assigned commands to wake the worker in `<1 ms` via `notify_node`
+/// instead of sleeping blindly locally for 250 ms, while guaranteeing bounded
+/// heartbeat / completion re-entry.
+pub const IN_FLIGHT_LONG_POLL_CAP_MS: u64 = 250;
+
 /// Immediate-wake override signal for adaptive worker long-polling.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum WorkerPollUrgency {
     Normal,
+    /// Worker currently has in-flight operations; cap server long-poll to
+    /// [`IN_FLIGHT_LONG_POLL_CAP_MS`] so new dispatches wake immediately while
+    /// preserving bounded heartbeat flushing.
+    InFlightWork,
     ImmediateWake,
 }
 
@@ -230,7 +243,10 @@ pub enum WorkerPollActivity {
 
 /// Resolves the worker's next long-poll wait duration in milliseconds.
 ///
-/// - Immediate urgency (`restarted || has_in_flight || preempting`) always returns `Some(0)`.
+/// - Immediate urgency (`restarted || preempting`) always returns `Some(0)`.
+/// - In-flight urgency (`has_in_flight`) caps any configured positive long-poll
+///   duration to [`IN_FLIGHT_LONG_POLL_CAP_MS`] (falling back to `Some(0)` when
+///   long-polling is disabled).
 /// - Explicit `long_poll_ms` overrides adaptive polling.
 /// - Otherwise uses `active_long_poll_ms` (when `> 0`) during active sandboxes
 ///   or within `active_long_poll_grace_ns`, falling back to `None` when idle.
@@ -244,6 +260,12 @@ pub fn evaluate_adaptive_poll_wait_ms(
 ) -> Option<u64> {
     if urgency == WorkerPollUrgency::ImmediateWake {
         return Some(0);
+    }
+    if urgency == WorkerPollUrgency::InFlightWork {
+        let base_wait = long_poll_ms
+            .or_else(|| active_long_poll_ms.filter(|&ms| ms > 0))
+            .unwrap_or(0);
+        return Some(base_wait.min(IN_FLIGHT_LONG_POLL_CAP_MS));
     }
     if let Some(explicit) = long_poll_ms {
         return Some(explicit);
@@ -619,6 +641,46 @@ mod tests {
                 Some(250),
                 10_000,
                 WorkerPollActivity::Idle,
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            evaluate_adaptive_poll_wait_ms(
+                WorkerPollUrgency::InFlightWork,
+                Some(25_000),
+                None,
+                10_000,
+                WorkerPollActivity::ActiveSandboxes,
+            ),
+            Some(IN_FLIGHT_LONG_POLL_CAP_MS)
+        );
+        assert_eq!(
+            evaluate_adaptive_poll_wait_ms(
+                WorkerPollUrgency::InFlightWork,
+                Some(100),
+                None,
+                10_000,
+                WorkerPollActivity::ActiveSandboxes,
+            ),
+            Some(100)
+        );
+        assert_eq!(
+            evaluate_adaptive_poll_wait_ms(
+                WorkerPollUrgency::InFlightWork,
+                None,
+                Some(25_000),
+                10_000,
+                WorkerPollActivity::Idle,
+            ),
+            Some(IN_FLIGHT_LONG_POLL_CAP_MS)
+        );
+        assert_eq!(
+            evaluate_adaptive_poll_wait_ms(
+                WorkerPollUrgency::InFlightWork,
+                None,
+                None,
+                10_000,
+                WorkerPollActivity::ActiveSandboxes,
             ),
             Some(0)
         );

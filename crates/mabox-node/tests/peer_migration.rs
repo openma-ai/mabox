@@ -116,6 +116,7 @@ impl ControlTransport for InProcessControlTransport {
                 cuda_checkpoint_available: request.cuda_checkpoint_available,
                 trusted_tenant_scope: request.trusted_tenant_scope,
                 attestation_public_key: None,
+                in_flight_operation_ids: request.in_flight_operation_ids,
             })
             .await
             .map_err(|error| error.to_string())?;

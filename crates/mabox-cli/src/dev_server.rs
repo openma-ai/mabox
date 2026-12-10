@@ -269,6 +269,7 @@ impl ControlTransport for DirectControlTransport {
                 trusted_tenant_scope: request.trusted_tenant_scope,
                 host_zram: request.host_zram,
                 attestation_public_key: request.attestation_public_key,
+                in_flight_operation_ids: request.in_flight_operation_ids,
             })
             .await
             .map_err(|error| error.to_string())?;

@@ -1772,15 +1772,24 @@ struct PoolState {
     host_table_initialized: bool,
     new_slots: VecDeque<PooledSlot>,
     reused_slots: VecDeque<PooledSlot>,
+    /// Sanitized slots waiting only for their `ready_at` cooldown deadline
+    /// (kept sorted by ascending `ready_at`). Separating sanitization from the
+    /// cooldown timer prevents teardown workers from head-of-line blocking on
+    /// `return_delay_ms` sleeps during burst destroys.
+    cooling_slots: VecDeque<(Instant, PooledSlot)>,
     in_use: BTreeMap<u32, PooledSlot>,
     teardown_queue: VecDeque<TeardownJob>,
     cooling_inflight: usize,
+    refill_inflight: usize,
     shutdown: bool,
     stats: TapSlotPoolStats,
 }
 
 struct TapSlotPoolInner {
     config: TapNetworkConfig,
+    /// Serializes one-time creation of `inet mbx_fw_host` across concurrent
+    /// refill / on-demand threads without holding `state` during subprocess I/O.
+    host_table_init_lock: Mutex<()>,
     state: Mutex<PoolState>,
     refill_cv: Condvar,
     teardown_cv: Condvar,
@@ -1818,15 +1827,22 @@ fn shutdown_pool_inner(inner: &TapSlotPoolInner, workers: &Mutex<Vec<JoinHandle<
     for handle in handles {
         let _ = handle.join();
     }
-    // Destroy any remaining idle pooled slots cleanly on shutdown.
+    // Destroy any remaining idle or cooling pooled slots cleanly on shutdown.
     let leftover: Vec<PooledSlot> = {
         let mut guard = inner
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut items = Vec::with_capacity(guard.new_slots.len() + guard.reused_slots.len());
+        let mut items = Vec::with_capacity(
+            guard.new_slots.len()
+                + guard.reused_slots.len()
+                + guard.cooling_slots.len()
+                + guard.teardown_queue.len(),
+        );
         items.extend(guard.new_slots.drain(..));
         items.extend(guard.reused_slots.drain(..));
+        items.extend(guard.cooling_slots.drain(..).map(|(_, slot)| slot));
+        items.extend(guard.teardown_queue.drain(..).map(|job| job.slot));
         items
     };
     for slot in leftover {
@@ -1876,16 +1892,27 @@ impl TapSlotPool {
         config.validate()?;
         let allocator = TapSlotAllocator::new(&config.subnet_cidr)?;
         let teardown_workers = config.pool.teardown_workers.clamp(1, 16);
+        let refill_workers = if config.pool.new_slots_target == 0 {
+            0
+        } else if config.pool.new_slots_target == 1 {
+            1
+        } else {
+            let nproc = thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+            (nproc / 16).clamp(1, 4).min(config.pool.new_slots_target)
+        };
         let inner = Arc::new(TapSlotPoolInner {
             config,
+            host_table_init_lock: Mutex::new(()),
             state: Mutex::new(PoolState {
                 allocator,
                 host_table_initialized: false,
                 new_slots: VecDeque::new(),
                 reused_slots: VecDeque::new(),
+                cooling_slots: VecDeque::new(),
                 in_use: BTreeMap::new(),
                 teardown_queue: VecDeque::new(),
                 cooling_inflight: 0,
+                refill_inflight: 0,
                 shutdown: false,
                 stats: TapSlotPoolStats::default(),
             }),
@@ -1894,11 +1921,11 @@ impl TapSlotPool {
             ready_cv: Condvar::new(),
         });
 
-        let mut handles = Vec::with_capacity(teardown_workers + 1);
-        if inner.config.pool.new_slots_target > 0 {
+        let mut handles = Vec::with_capacity(teardown_workers + refill_workers);
+        for idx in 0..refill_workers {
             let refill_inner = Arc::clone(&inner);
             if let Ok(handle) = thread::Builder::new()
-                .name("mabox-tap-refill".to_owned())
+                .name(format!("mabox-tap-refill-{idx}"))
                 .spawn(move || refill_worker_loop(&refill_inner))
             {
                 handles.push(handle);
@@ -1937,7 +1964,8 @@ impl TapSlotPool {
         s.cooling_down = guard
             .teardown_queue
             .len()
-            .saturating_add(guard.cooling_inflight);
+            .saturating_add(guard.cooling_inflight)
+            .saturating_add(guard.cooling_slots.len());
         s.in_use = guard.in_use.len();
         s
     }
@@ -2000,7 +2028,11 @@ impl TapSlotPool {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while (!guard.teardown_queue.is_empty() || guard.cooling_inflight > 0) && !guard.shutdown {
+        while (!guard.teardown_queue.is_empty()
+            || guard.cooling_inflight > 0
+            || !guard.cooling_slots.is_empty())
+            && !guard.shutdown
+        {
             let now = Instant::now();
             if now >= deadline {
                 return false;
@@ -2012,7 +2044,9 @@ impl TapSlotPool {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard = next;
         }
-        guard.teardown_queue.is_empty() && guard.cooling_inflight == 0
+        guard.teardown_queue.is_empty()
+            && guard.cooling_inflight == 0
+            && guard.cooling_slots.is_empty()
     }
 
     fn pop_healthy_pooled_slot(&self) -> Option<PooledSlot> {
@@ -2023,15 +2057,24 @@ impl TapSlotPool {
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // Eagerly reap any matured cooled-down slots right at acquire time
+                // without ever blocking acquire on overflow destruction.
+                harvest_ready_for_acquire_locked(
+                    &mut guard,
+                    self.inner.config.pool.reused_slots_capacity,
+                    Instant::now(),
+                );
                 if let Some(slot) = guard.reused_slots.pop_front() {
                     Some((slot, true))
                 } else if let Some(slot) = guard.new_slots.pop_front() {
-                    if guard.new_slots.len() < self.inner.config.pool.new_slots_target {
-                        self.inner.refill_cv.notify_one();
+                    if guard.new_slots.len().saturating_add(guard.refill_inflight)
+                        < self.inner.config.pool.new_slots_target
+                    {
+                        self.inner.refill_cv.notify_all();
                     }
                     Some((slot, false))
                 } else {
-                    self.inner.refill_cv.notify_one();
+                    self.inner.refill_cv.notify_all();
                     None
                 }
             };
@@ -2047,8 +2090,10 @@ impl TapSlotPool {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 guard.allocator.release(slot.attachment.slot);
                 guard.stats.total_destroyed = guard.stats.total_destroyed.saturating_add(1);
-                if guard.new_slots.len() < self.inner.config.pool.new_slots_target {
-                    self.inner.refill_cv.notify_one();
+                if guard.new_slots.len().saturating_add(guard.refill_inflight)
+                    < self.inner.config.pool.new_slots_target
+                {
+                    self.inner.refill_cv.notify_all();
                 }
                 continue;
             }
@@ -2270,6 +2315,19 @@ fn ensure_host_table_once(inner: &TapSlotPoolInner) -> Result<(), String> {
             return Ok(());
         }
     }
+    let _init_guard = inner
+        .host_table_init_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    {
+        let guard = inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.host_table_initialized {
+            return Ok(());
+        }
+    }
     if inner.config.backend == TapBackendKind::LinuxSystem && inner.config.pool.use_netns {
         let base_ruleset = render_host_nft_base_table(&inner.config)?;
         apply_linux_nft_stdin(&base_ruleset, None)?;
@@ -2315,6 +2373,116 @@ fn allocate_and_create_slot(inner: &TapSlotPoolInner) -> Result<PooledSlot, Stri
     })
 }
 
+fn insert_cooling_slot_sorted(
+    cooling_slots: &mut VecDeque<(Instant, PooledSlot)>,
+    ready_at: Instant,
+    slot: PooledSlot,
+) {
+    let pos = cooling_slots
+        .iter()
+        .rposition(|(ts, _)| *ts <= ready_at)
+        .map_or(0, |idx| idx + 1);
+    cooling_slots.insert(pos, (ready_at, slot));
+}
+
+/// Moves matured cooled-down slots into `reused_slots` on the `acquire()` hot
+/// path up to `reused_cap`, leaving any excess slots in `cooling_slots` for the
+/// background teardown workers to destroy asynchronously.
+fn harvest_ready_for_acquire_locked(guard: &mut PoolState, reused_cap: usize, now: Instant) {
+    while guard.reused_slots.len() < reused_cap {
+        let Some((ready_at, _)) = guard.cooling_slots.front() else {
+            break;
+        };
+        if *ready_at > now || guard.shutdown {
+            break;
+        }
+        if let Some((_, mut slot)) = guard.cooling_slots.pop_front()
+            && slot.security.finish_sanitize(true, true)
+        {
+            guard.reused_slots.push_back(slot);
+            guard.stats.total_recycled = guard.stats.total_recycled.saturating_add(1);
+        }
+    }
+}
+
+/// Drains all matured cooled-down slots (`ready_at <= now`, or all slots on
+/// shutdown) into `reused_slots` up to `reused_cap` and returns any overflow
+/// slots to be destroyed outside `inner.state`.
+fn harvest_cooled_slots_locked(
+    guard: &mut PoolState,
+    reused_cap: usize,
+    now: Instant,
+) -> (usize, Vec<PooledSlot>) {
+    let mut recycled = 0usize;
+    let mut overflow = Vec::new();
+    while let Some((ready_at, _)) = guard.cooling_slots.front() {
+        if !guard.shutdown && *ready_at > now {
+            break;
+        }
+        if let Some((_, mut slot)) = guard.cooling_slots.pop_front() {
+            let can_recycle = !guard.shutdown && guard.reused_slots.len() < reused_cap;
+            if slot.security.finish_sanitize(true, can_recycle) {
+                guard.reused_slots.push_back(slot);
+                guard.stats.total_recycled = guard.stats.total_recycled.saturating_add(1);
+                recycled = recycled.saturating_add(1);
+            } else {
+                overflow.push(slot);
+            }
+        }
+    }
+    (recycled, overflow)
+}
+
+fn destroy_slots_outside_lock(inner: &TapSlotPoolInner, slots: Vec<PooledSlot>) {
+    if slots.is_empty() {
+        return;
+    }
+    for slot in &slots {
+        if inner.config.backend == TapBackendKind::LinuxSystem {
+            destroy_pooled_slot_kernel(&slot.attachment);
+        }
+    }
+    let mut guard = inner
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for slot in slots {
+        guard.allocator.release(slot.attachment.slot);
+        guard.stats.total_destroyed = guard.stats.total_destroyed.saturating_add(1);
+    }
+    inner.ready_cv.notify_all();
+}
+
+struct RefillInflightGuard<'a> {
+    inner: &'a TapSlotPoolInner,
+    armed: bool,
+}
+
+impl<'a> RefillInflightGuard<'a> {
+    fn new(inner: &'a TapSlotPoolInner) -> Self {
+        Self { inner, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RefillInflightGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut guard = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.refill_inflight = guard.refill_inflight.saturating_sub(1);
+            self.inner.refill_cv.notify_all();
+            self.inner.ready_cv.notify_all();
+        }
+    }
+}
+
 fn refill_worker_loop(inner: &TapSlotPoolInner) {
     let target = inner.config.pool.new_slots_target;
     loop {
@@ -2323,7 +2491,9 @@ fn refill_worker_loop(inner: &TapSlotPoolInner) {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            while !guard.shutdown && guard.new_slots.len() >= target {
+            while !guard.shutdown
+                && guard.new_slots.len().saturating_add(guard.refill_inflight) >= target
+            {
                 guard = inner
                     .refill_cv
                     .wait(guard)
@@ -2332,13 +2502,17 @@ fn refill_worker_loop(inner: &TapSlotPoolInner) {
             if guard.shutdown {
                 break;
             }
+            guard.refill_inflight = guard.refill_inflight.saturating_add(1);
         }
 
+        let mut inflight_guard = RefillInflightGuard::new(inner);
         if let Ok(slot) = allocate_and_create_slot(inner) {
             let mut guard = inner
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.refill_inflight = guard.refill_inflight.saturating_sub(1);
+            inflight_guard.disarm();
             if guard.shutdown {
                 drop(guard);
                 if inner.config.backend == TapBackendKind::LinuxSystem {
@@ -2350,12 +2524,14 @@ fn refill_worker_loop(inner: &TapSlotPoolInner) {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 g2.allocator.release(slot.attachment.slot);
                 g2.stats.total_destroyed = g2.stats.total_destroyed.saturating_add(1);
+                inner.ready_cv.notify_all();
                 break;
             }
             guard.new_slots.push_back(slot);
             inner.ready_cv.notify_all();
         } else {
-            // Back off briefly if subnet is temporarily exhausted or kernel command failed.
+            // Release our in-flight reservation before backing off on transient failure.
+            drop(inflight_guard);
             let guard = inner
                 .state
                 .lock()
@@ -2373,24 +2549,55 @@ fn refill_worker_loop(inner: &TapSlotPoolInner) {
 #[allow(clippy::too_many_lines)]
 fn teardown_worker_loop(inner: &TapSlotPoolInner) {
     let default_policy = NetworkPolicy::default();
+    let reused_cap = inner.config.pool.reused_slots_capacity;
     loop {
-        let mut job = {
+        let (job_opt, overflow_to_destroy) = {
             let mut guard = inner
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            while guard.teardown_queue.is_empty() && !guard.shutdown {
-                guard = inner
-                    .teardown_cv
-                    .wait(guard)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            loop {
+                let (recycled, overflow) =
+                    harvest_cooled_slots_locked(&mut guard, reused_cap, Instant::now());
+                if recycled > 0 {
+                    inner.ready_cv.notify_all();
+                }
+                if !overflow.is_empty() {
+                    inner.ready_cv.notify_all();
+                    break (None, overflow);
+                }
+                if let Some(job) = guard.teardown_queue.pop_front() {
+                    guard.cooling_inflight = guard.cooling_inflight.saturating_add(1);
+                    break (Some(job), Vec::new());
+                }
+                if guard.shutdown {
+                    break (None, Vec::new());
+                }
+                if let Some((next_ready, _)) = guard.cooling_slots.front() {
+                    let now = Instant::now();
+                    if *next_ready <= now {
+                        continue;
+                    }
+                    let wait_dur = next_ready.saturating_duration_since(now);
+                    let (next, _) = inner
+                        .teardown_cv
+                        .wait_timeout(guard, wait_dur)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard = next;
+                } else {
+                    guard = inner
+                        .teardown_cv
+                        .wait(guard)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
             }
-            if let Some(job) = guard.teardown_queue.pop_front() {
-                guard.cooling_inflight = guard.cooling_inflight.saturating_add(1);
-                job
-            } else {
-                break;
-            }
+        };
+        if !overflow_to_destroy.is_empty() {
+            destroy_slots_outside_lock(inner, overflow_to_destroy);
+            continue;
+        }
+        let Some(mut job) = job_opt else {
+            break;
         };
 
         // 1) Immediately flush conntrack state and reset any custom firewall rules
@@ -2442,61 +2649,63 @@ fn teardown_worker_loop(inner: &TapSlotPoolInner) {
         let kernel_healthy = inner.config.backend != TapBackendKind::LinuxSystem
             || slot_kernel_healthy(&job.slot.attachment);
 
-        // 2) Decide whether to cool down & recycle into `reused_slots_pool` or destroy.
-        let mut should_recycle = !job.slot.security.needs_firewall_reset()
+        // 2) Enqueue sanitized slot into non-blocking `cooling_slots` (or recycle
+        //    immediately if `ready_at` already passed) without sleeping inside the
+        //    worker loop, so all burst destroys are sanitized back-to-back.
+        let should_recycle = !job.slot.security.needs_firewall_reset()
             && !job.slot.security.needs_unfence()
             && kernel_healthy
-            && inner.config.pool.reused_slots_capacity > 0;
-        if should_recycle {
+            && reused_cap > 0;
+        let to_destroy = {
+            let now = Instant::now();
             let mut guard = inner
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            while !guard.shutdown {
-                if guard.reused_slots.len() >= inner.config.pool.reused_slots_capacity {
-                    should_recycle = false;
-                    break;
-                }
-                let now = Instant::now();
+            let (recycled, mut overflow) = harvest_cooled_slots_locked(&mut guard, reused_cap, now);
+            let mut notify_ready = recycled > 0;
+            if should_recycle && !guard.shutdown {
                 if now >= job.ready_at {
-                    break;
+                    let can_recycle_now = guard.reused_slots.len() < reused_cap;
+                    if job
+                        .slot
+                        .security
+                        .finish_sanitize(kernel_healthy, can_recycle_now)
+                    {
+                        guard.reused_slots.push_back(job.slot);
+                        guard.stats.total_recycled = guard.stats.total_recycled.saturating_add(1);
+                        notify_ready = true;
+                    } else {
+                        overflow.push(job.slot);
+                    }
+                } else if guard.cooling_slots.len() < reused_cap {
+                    let prev_front = guard.cooling_slots.front().map(|(ts, _)| *ts);
+                    insert_cooling_slot_sorted(&mut guard.cooling_slots, job.ready_at, job.slot);
+                    // Wake sleeping teardown workers if this slot becomes the earliest deadline.
+                    if prev_front.is_none_or(|front| job.ready_at < front) {
+                        inner.teardown_cv.notify_all();
+                    }
+                } else {
+                    let _ = job.slot.security.finish_sanitize(kernel_healthy, false);
+                    overflow.push(job.slot);
                 }
-                let (next, _) = inner
-                    .teardown_cv
-                    .wait_timeout(guard, job.ready_at.saturating_duration_since(now))
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard = next;
+            } else {
+                let _ = job.slot.security.finish_sanitize(kernel_healthy, false);
+                overflow.push(job.slot);
             }
-            let can_recycle_now = should_recycle
-                && !guard.shutdown
-                && guard.reused_slots.len() < inner.config.pool.reused_slots_capacity;
-            if job
-                .slot
-                .security
-                .finish_sanitize(kernel_healthy, can_recycle_now)
+            guard.cooling_inflight = guard.cooling_inflight.saturating_sub(1);
+            if notify_ready
+                || (guard.teardown_queue.is_empty()
+                    && guard.cooling_inflight == 0
+                    && guard.cooling_slots.is_empty())
             {
-                guard.reused_slots.push_back(job.slot);
-                guard.stats.total_recycled = guard.stats.total_recycled.saturating_add(1);
-                guard.cooling_inflight = guard.cooling_inflight.saturating_sub(1);
                 inner.ready_cv.notify_all();
-                continue;
             }
-        } else {
-            let _ = job.slot.security.finish_sanitize(kernel_healthy, false);
-        }
+            overflow
+        };
 
-        // 3) Pool full, shutdown requested, or firewall reset failed: destroy permanently.
-        if inner.config.backend == TapBackendKind::LinuxSystem {
-            destroy_pooled_slot_kernel(&job.slot.attachment);
-        }
-        let mut guard = inner
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.allocator.release(job.slot.attachment.slot);
-        guard.stats.total_destroyed = guard.stats.total_destroyed.saturating_add(1);
-        guard.cooling_inflight = guard.cooling_inflight.saturating_sub(1);
-        inner.ready_cv.notify_all();
+        // 3) Permanently destroy any excess, unhealthy, or shutdown slots outside `inner.state`.
+        destroy_slots_outside_lock(inner, to_destroy);
     }
 }
 
@@ -3815,5 +4024,131 @@ ens4\t0000800A\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n";
                 "link set dev mbxtap7 mtu 1500 up",
             ]
         );
+    }
+
+    #[test]
+    fn tap_slot_pool_non_blocking_cooldown_avoids_head_of_line_stall() {
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-tap-nonblock-cooldown-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        // 20 released slots with 2 teardown workers and 120ms return delay:
+        // head-of-line blocking would take 20 / 2 * 120ms = 1,200ms;
+        // non-blocking sanitize + shared `cooling_slots` queue drains ALL 20 in ~120ms.
+        let cfg = TapNetworkConfig {
+            enabled: true,
+            backend: TapBackendKind::DryRun,
+            pool: TapPoolConfig {
+                enabled: true,
+                use_netns: true,
+                new_slots_target: 20,
+                reused_slots_capacity: 24,
+                return_delay_ms: 120,
+                teardown_workers: 2,
+            },
+            ..TapNetworkConfig::default()
+        };
+        let pool = TapSlotPool::new(cfg).expect("create pool");
+        assert!(pool.wait_until_new_pool_ready(20, Duration::from_secs(3)));
+
+        let policy = NetworkPolicy {
+            mode: mabox_control::NetworkMode::Tap,
+            default_egress: NetworkAction::Allow,
+            default_ingress: NetworkAction::Deny,
+            ..NetworkPolicy::default()
+        };
+        let mut acquired = Vec::with_capacity(20);
+        for i in 0..20 {
+            let sb_dir = dir.join(format!("sb-{i}"));
+            fs::create_dir_all(&sb_dir).expect("mkdir sb");
+            let att = pool.acquire(&policy, &sb_dir).expect("acquire");
+            acquired.push((att, sb_dir));
+        }
+
+        let release_started = Instant::now();
+        for (att, sb_dir) in &acquired {
+            pool.release(att, sb_dir);
+        }
+        // Must drain well below the 1,200ms head-of-line serialization bound.
+        assert!(
+            pool.wait_until_cooling_drained(Duration::from_millis(650)),
+            "all 20 released slots must finish cooldown in parallel without HOL stall"
+        );
+        let elapsed = release_started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(100),
+            "cooldown safety window must still be respected (elapsed={elapsed:?})"
+        );
+        let stats = pool.stats();
+        assert_eq!(stats.reused_ready, 20);
+        assert_eq!(stats.cooling_down, 0);
+        assert_eq!(stats.conntrack_flushes, 20);
+        assert_eq!(stats.total_destroyed, 0);
+
+        pool.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tap_slot_pool_parallel_refill_never_overshoots_target() {
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-tap-parallel-refill-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let cfg = TapNetworkConfig {
+            enabled: true,
+            backend: TapBackendKind::DryRun,
+            pool: TapPoolConfig {
+                enabled: true,
+                use_netns: true,
+                new_slots_target: 16,
+                reused_slots_capacity: 8,
+                return_delay_ms: 10,
+                teardown_workers: 2,
+            },
+            ..TapNetworkConfig::default()
+        };
+        let pool = TapSlotPool::new(cfg).expect("create pool");
+        assert!(pool.wait_until_new_pool_ready(16, Duration::from_secs(3)));
+        // Brief settle to ensure no extra parallel refill workers overshoot target.
+        thread::sleep(Duration::from_millis(40));
+        let initial = pool.stats();
+        assert_eq!(initial.new_ready, 16);
+        assert_eq!(initial.total_created, 16);
+
+        let policy = NetworkPolicy {
+            mode: mabox_control::NetworkMode::Tap,
+            default_egress: NetworkAction::Allow,
+            default_ingress: NetworkAction::Deny,
+            ..NetworkPolicy::default()
+        };
+        for i in 0..10 {
+            let sb_dir = dir.join(format!("sb-{i}"));
+            fs::create_dir_all(&sb_dir).expect("mkdir sb");
+            let _ = pool.acquire(&policy, &sb_dir).expect("acquire");
+        }
+        assert!(pool.wait_until_new_pool_ready(16, Duration::from_secs(3)));
+        thread::sleep(Duration::from_millis(40));
+        let after = pool.stats();
+        assert_eq!(after.new_ready, 16);
+        assert_eq!(after.total_created, 26);
+
+        pool.shutdown();
+        let guard = pool.inner.state.lock().unwrap();
+        assert_eq!(guard.refill_inflight, 0);
+        drop(guard);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

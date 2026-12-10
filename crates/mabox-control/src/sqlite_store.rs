@@ -1924,6 +1924,12 @@ impl SqliteStore {
         self.inner.load_state()
     }
 
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn load_state_call_count(&self) -> u64 {
+        self.inner.load_state_call_count()
+    }
+
     /// Wait-free sandbox lookup.
     #[must_use]
     pub fn get_sandbox_ref(&self, key: &SandboxKey) -> Option<PersistedSandbox> {

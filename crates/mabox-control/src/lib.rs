@@ -7490,6 +7490,344 @@ pub fn healthy_peer_addrs_for_artifact_in_az_from_capacities(
     out
 }
 
+/// Returns `true` when `checkpoint_id` uses one of the internal peer-migration
+/// checkpoint naming prefixes (`defrag-`, `rebalance-`, `peer-drain-`).
+#[must_use]
+pub fn is_peer_migration_checkpoint_id(checkpoint_id: &str) -> bool {
+    checkpoint_id.starts_with("defrag-")
+        || checkpoint_id.starts_with("rebalance-")
+        || checkpoint_id.starts_with("peer-drain-")
+}
+
+/// Returns healthy same-pool peer artifact server URLs that hold checkpoint
+/// `(source_sandbox, checkpoint_id)` directly from a pre-fetched `nodes` slice
+/// and optional `pinned_owner` without loading full [`ControlState`].
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn healthy_peer_addrs_for_checkpoint_from_nodes(
+    nodes: &[PersistedNode],
+    source_sandbox: &str,
+    checkpoint_id: &str,
+    pinned_owner: Option<&str>,
+    pool: &str,
+    target_az: Option<&str>,
+    allow_cross_az: bool,
+    exclude_node_id: Option<&str>,
+    now_unix_ms: u64,
+    max_heartbeat_age_ms: u64,
+) -> Vec<String> {
+    let target_pool = normalize_pool_id(pool);
+    let cp_key = format_checkpoint_affinity_key(source_sandbox, checkpoint_id);
+
+    let mut candidates: Vec<(bool, bool, bool, u64, &str, &str)> = nodes
+        .iter()
+        .filter_map(|node| {
+            if exclude_node_id == Some(node.id.as_str()) {
+                return None;
+            }
+            if node.pool_id() != target_pool {
+                return None;
+            }
+            let same_az = availability_zones_compatible_for_peer_cache(
+                target_az,
+                node.availability_zone.as_deref(),
+            );
+            if !allow_cross_az && !same_az {
+                return None;
+            }
+            if matches!(
+                node.lifecycle_state,
+                NodeLifecycleState::Drained | NodeLifecycleState::Retired
+            ) {
+                return None;
+            }
+            if max_heartbeat_age_ms > 0
+                && now_unix_ms.saturating_sub(node.last_heartbeat_unix_ms) > max_heartbeat_age_ms
+            {
+                return None;
+            }
+            let addr = node.peer_advertise_addr.as_deref()?;
+            let is_owner = pinned_owner == Some(node.id.as_str());
+            let has_cached = node.cached_artifacts.iter().any(|k| k == &cp_key);
+            if !is_owner && !has_cached {
+                return None;
+            }
+            Some((
+                is_owner,
+                same_az,
+                !node.preempting && node.lifecycle_state == NodeLifecycleState::Active,
+                node.capacity_memory_mib,
+                node.id.as_str(),
+                addr,
+            ))
+        })
+        .collect();
+
+    candidates.sort_by(|left, right| {
+        right
+            .0
+            .cmp(&left.0)
+            .then_with(|| right.1.cmp(&left.1))
+            .then_with(|| right.2.cmp(&left.2))
+            .then_with(|| right.3.cmp(&left.3))
+            .then_with(|| left.4.cmp(right.4))
+    });
+
+    let mut out = Vec::new();
+    for (_, _, _, _, _, addr) in candidates {
+        if !out.iter().any(|existing: &String| existing == addr) {
+            out.push(addr.to_owned());
+            if out.len() >= MAX_PEER_HINTS {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Pure narrow sandbox placement over precomputed `capacities`, optional
+/// `nodes` (used only for `LocalOnly` cross-node peer-cache availability), and
+/// point-looked-up checkpoint/anti-affinity metadata — requiring zero full
+/// [`ControlState`] load.
+///
+/// # Errors
+///
+/// Returns a fail-closed reason string when a checkpoint is still uploading,
+/// permanently failed, or pinned to an unavailable owner node.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn select_node_for_sandbox_from_narrow_inputs(
+    capacities: &[NodeCapacityView],
+    nodes_for_peer_check: &[PersistedNode],
+    sandbox: &PersistedSandbox,
+    snapshot_kind: Option<CheckpointKind>,
+    gpu_cp_compat: Option<&mabox_core::fsm::node::GpuCheckpointCompatSpec>,
+    checkpoint_remote_state: Option<&(CheckpointRef, CheckpointRemoteState)>,
+    anti_affinity_peers: Option<&[mabox_core::fsm::postgres_ha::PlacedPeer]>,
+    now_unix_ms: u64,
+    max_heartbeat_age_ms: u64,
+    strategy: SchedulerStrategy,
+    preferred_artifacts: &[String],
+    cloud_policy: Option<&CloudIsolationPolicy>,
+) -> Result<Option<NodeCapacityView>, String> {
+    let mut req = SchedulingRequirements::from_sandbox(sandbox, cloud_policy);
+    let effective_gpu_cp = if sandbox.policy.restore_mode == RestoreMode::Disk
+        || snapshot_kind
+            .as_ref()
+            .is_some_and(CheckpointKind::is_disk_only)
+    {
+        req.required_compat_class = None;
+        None
+    } else {
+        gpu_cp_compat
+    };
+    if let Some(gpu_cp) = effective_gpu_cp {
+        req.gpu_checkpoint_compat = Some(gpu_cp);
+        if !req
+            .isolation
+            .required_capabilities
+            .contains(&RuntimeCapability::GpuMemoryCheckpoint)
+        {
+            req.isolation
+                .required_capabilities
+                .push(RuntimeCapability::GpuMemoryCheckpoint);
+        }
+    }
+
+    if sandbox.policy.lazy_compute
+        && let Some(source_node) = sandbox.policy.labels.get(DORMANT_FORK_SOURCE_NODE_LABEL)
+        && let Some(owner) = capacities.iter().find(|node| {
+            node.id == *source_node
+                && node.schedulable
+                && (max_heartbeat_age_ms == 0
+                    || now_unix_ms.saturating_sub(node.last_heartbeat_unix_ms)
+                        <= max_heartbeat_age_ms)
+                && node.match_isolation_and_resources(&req).is_some()
+        })
+    {
+        return Ok(Some(owner.clone()));
+    }
+
+    if let Some((cp_ref, remote_state)) = checkpoint_remote_state {
+        match remote_state {
+            CheckpointRemoteState::Failed { reason } => {
+                return Err(format!(
+                    "checkpoint {}/{} remote upload failed: {reason}",
+                    cp_ref.source_sandbox, cp_ref.checkpoint_id
+                ));
+            }
+            CheckpointRemoteState::Uploading { owner_node_id } => {
+                let owner = capacities.iter().find(|node| {
+                    node.id == *owner_node_id
+                        && node.schedulable
+                        && (max_heartbeat_age_ms == 0
+                            || now_unix_ms.saturating_sub(node.last_heartbeat_unix_ms)
+                                <= max_heartbeat_age_ms)
+                        && node.match_isolation_and_resources(&req).is_some()
+                        && req.anti_affinity.is_none_or(|aa| {
+                            matches!(
+                                mabox_core::fsm::postgres_ha::evaluate_anti_affinity_candidate(
+                                    aa,
+                                    &node.id,
+                                    node.availability_zone.as_deref(),
+                                    placement_role_from_node_role(node.role),
+                                    anti_affinity_peers.unwrap_or(&[]),
+                                ),
+                                mabox_core::fsm::postgres_ha::AntiAffinityDecision::Eligible { .. }
+                            )
+                        })
+                });
+                return match owner {
+                    Some(node) => Ok(Some(node.clone())),
+                    None => Err(format!(
+                        "checkpoint {}/{} is still uploading from owner node {owner_node_id}; awaiting_checkpoint_durability",
+                        cp_ref.source_sandbox, cp_ref.checkpoint_id
+                    )),
+                };
+            }
+            CheckpointRemoteState::LocalOnly { owner_node_id } => {
+                let owner = capacities.iter().find(|node| {
+                    node.id == *owner_node_id
+                        && node.schedulable
+                        && (max_heartbeat_age_ms == 0
+                            || now_unix_ms.saturating_sub(node.last_heartbeat_unix_ms)
+                                <= max_heartbeat_age_ms)
+                        && node.match_isolation_and_resources(&req).is_some()
+                        && req.anti_affinity.is_none_or(|aa| {
+                            matches!(
+                                mabox_core::fsm::postgres_ha::evaluate_anti_affinity_candidate(
+                                    aa,
+                                    &node.id,
+                                    node.availability_zone.as_deref(),
+                                    placement_role_from_node_role(node.role),
+                                    anti_affinity_peers.unwrap_or(&[]),
+                                ),
+                                mabox_core::fsm::postgres_ha::AntiAffinityDecision::Eligible { .. }
+                            )
+                        })
+                });
+                if let Some(node) = owner {
+                    return Ok(Some(node.clone()));
+                }
+                let cp_key =
+                    format_checkpoint_affinity_key(&cp_ref.source_sandbox, &cp_ref.checkpoint_id);
+                let has_any_peer = !healthy_peer_addrs_for_checkpoint_from_nodes(
+                    nodes_for_peer_check,
+                    &cp_ref.source_sandbox,
+                    &cp_ref.checkpoint_id,
+                    Some(owner_node_id.as_str()),
+                    sandbox.pool_id(),
+                    None,
+                    true,
+                    None,
+                    now_unix_ms,
+                    max_heartbeat_age_ms,
+                )
+                .is_empty();
+                if has_any_peer
+                    && let Some(peer_target) =
+                        select_node_for_requirements_from_capacities_and_peers(
+                            capacities,
+                            anti_affinity_peers,
+                            &req,
+                            now_unix_ms,
+                            max_heartbeat_age_ms,
+                            strategy,
+                            Some(sandbox.pool_id()),
+                            preferred_artifacts,
+                        )
+                    && (peer_target.cached_artifacts.iter().any(|k| k == &cp_key)
+                        || !healthy_peer_addrs_for_checkpoint_from_nodes(
+                            nodes_for_peer_check,
+                            &cp_ref.source_sandbox,
+                            &cp_ref.checkpoint_id,
+                            Some(owner_node_id.as_str()),
+                            sandbox.pool_id(),
+                            peer_target.availability_zone.as_deref(),
+                            true,
+                            Some(peer_target.id.as_str()),
+                            now_unix_ms,
+                            max_heartbeat_age_ms,
+                        )
+                        .is_empty())
+                {
+                    return Ok(Some(peer_target));
+                }
+                return Err(format!(
+                    "checkpoint {}/{} is local_only on owner node {owner_node_id} and cannot be scheduled on another node (owner unavailable or lacks capacity)",
+                    cp_ref.source_sandbox, cp_ref.checkpoint_id
+                ));
+            }
+            CheckpointRemoteState::Durable => {}
+        }
+    }
+
+    if let Some(node) = select_node_for_requirements_from_capacities_and_peers(
+        capacities,
+        anti_affinity_peers,
+        &req,
+        now_unix_ms,
+        max_heartbeat_age_ms,
+        strategy,
+        Some(sandbox.pool_id()),
+        preferred_artifacts,
+    ) {
+        return Ok(Some(node));
+    }
+    for fallback_pool in &sandbox.policy.fallback_pools {
+        let fb = normalize_pool_id(fallback_pool);
+        if fb == sandbox.pool_id() {
+            continue;
+        }
+        if let Some(node) = select_node_for_requirements_from_capacities_and_peers(
+            capacities,
+            anti_affinity_peers,
+            &req,
+            now_unix_ms,
+            max_heartbeat_age_ms,
+            strategy,
+            Some(fb),
+            preferred_artifacts,
+        ) {
+            return Ok(Some(node));
+        }
+    }
+    if sandbox.policy.restore_mode == RestoreMode::Auto && req.required_compat_class.is_some() {
+        let mut relaxed_req = req;
+        relaxed_req.required_compat_class = None;
+        if let Some(node) = select_node_for_requirements_from_capacities_and_peers(
+            capacities,
+            anti_affinity_peers,
+            &relaxed_req,
+            now_unix_ms,
+            max_heartbeat_age_ms,
+            strategy,
+            Some(sandbox.pool_id()),
+            preferred_artifacts,
+        ) {
+            return Ok(Some(node));
+        }
+        for fallback_pool in &sandbox.policy.fallback_pools {
+            let fb = normalize_pool_id(fallback_pool);
+            if fb == sandbox.pool_id() {
+                continue;
+            }
+            if let Some(node) = select_node_for_requirements_from_capacities_and_peers(
+                capacities,
+                anti_affinity_peers,
+                &relaxed_req,
+                now_unix_ms,
+                max_heartbeat_age_ms,
+                strategy,
+                Some(fb),
+                preferred_artifacts,
+            ) {
+                return Ok(Some(node));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Resolves same-AZ peer cache hints for a `Start` dispatch strictly from
 /// `nodes` and an optional point-looked-up `sandbox` record without loading
 /// full [`ControlState`].
@@ -7524,14 +7862,56 @@ pub fn resolve_start_peer_hints_from_nodes(
             push_key(key);
         }
     } else {
-        if let Some(golden) = &dispatch.request.spec.policy.template_snapshot {
+        let policy = &dispatch.request.spec.policy;
+        if let Some(golden) = &policy.template_snapshot {
             push_key(format_checkpoint_affinity_key(
                 &golden.source_sandbox,
                 &golden.checkpoint_id,
             ));
+        } else if let Some(catalog) = profiles {
+            if let Some(profile_name) = policy.profile.as_deref() {
+                if let Some(golden) = catalog
+                    .get(profile_name)
+                    .and_then(|profile| profile.golden_snapshot.as_ref())
+                {
+                    push_key(format_checkpoint_affinity_key(
+                        &golden.source_sandbox,
+                        &golden.checkpoint_id,
+                    ));
+                }
+            } else if policy.template.is_none()
+                && let Some(default_profile) = catalog.get("default")
+                && let Some(golden) = &default_profile.golden_snapshot
+                && dispatch.request.spec.vcpu_count == default_profile.default_vcpu_count
+                && dispatch.request.spec.memory_mib == default_profile.default_memory_mib
+            {
+                push_key(format_checkpoint_affinity_key(
+                    &golden.source_sandbox,
+                    &golden.checkpoint_id,
+                ));
+            }
+        }
+        if let Some(raw_affinity) = policy.affinity_key.as_deref()
+            && let Some(task_key) = format_task_affinity_key(raw_affinity)
+        {
+            push_key(task_key);
         }
         if let Some(cas_key) = format_cas_affinity_key(&dispatch.request.spec.image_ref) {
             push_key(cas_key);
+        } else if let Some(path_key) =
+            format_rootfs_path_affinity_key(&dispatch.request.spec.image_ref)
+        {
+            push_key(path_key);
+        }
+        if let Some(harness) = &policy.resolved_harness
+            && let Some(cas_key) = format_cas_affinity_key(&harness.artifact_ref)
+        {
+            push_key(cas_key);
+        }
+        if let Some(tmpl_name) = policy.template.as_deref()
+            && !tmpl_name.trim().is_empty()
+        {
+            push_key(format!("tmpl:{}", tmpl_name.trim()));
         }
     }
 
@@ -7783,81 +8163,24 @@ impl ControlState {
         now_unix_ms: u64,
         max_heartbeat_age_ms: u64,
     ) -> Vec<String> {
-        let target_pool = normalize_pool_id(pool);
-        let cp_key = format_checkpoint_affinity_key(source_sandbox, checkpoint_id);
         let pinned_owner = self
             .checkpoints
             .iter()
             .rev()
             .find(|cp| cp.sandbox == source_sandbox && cp.checkpoint_id == checkpoint_id)
             .and_then(|cp| cp.remote_state.pinned_owner());
-
-        let mut candidates: Vec<(bool, bool, bool, u64, &str, &str)> = self
-            .nodes
-            .iter()
-            .filter_map(|node| {
-                if exclude_node_id == Some(node.id.as_str()) {
-                    return None;
-                }
-                if node.pool_id() != target_pool {
-                    return None;
-                }
-                let same_az = availability_zones_compatible_for_peer_cache(
-                    target_az,
-                    node.availability_zone.as_deref(),
-                );
-                if !allow_cross_az && !same_az {
-                    return None;
-                }
-                if matches!(
-                    node.lifecycle_state,
-                    NodeLifecycleState::Drained | NodeLifecycleState::Retired
-                ) {
-                    return None;
-                }
-                if max_heartbeat_age_ms > 0
-                    && now_unix_ms.saturating_sub(node.last_heartbeat_unix_ms)
-                        > max_heartbeat_age_ms
-                {
-                    return None;
-                }
-                let addr = node.peer_advertise_addr.as_deref()?;
-                let is_owner = pinned_owner == Some(node.id.as_str());
-                let has_cached = node.cached_artifacts.iter().any(|k| k == &cp_key);
-                if !is_owner && !has_cached {
-                    return None;
-                }
-                Some((
-                    is_owner,
-                    same_az,
-                    !node.preempting && node.lifecycle_state == NodeLifecycleState::Active,
-                    node.capacity_memory_mib,
-                    node.id.as_str(),
-                    addr,
-                ))
-            })
-            .collect();
-
-        candidates.sort_by(|left, right| {
-            right
-                .0
-                .cmp(&left.0)
-                .then_with(|| right.1.cmp(&left.1))
-                .then_with(|| right.2.cmp(&left.2))
-                .then_with(|| right.3.cmp(&left.3))
-                .then_with(|| left.4.cmp(right.4))
-        });
-
-        let mut out = Vec::new();
-        for (_, _, _, _, _, addr) in candidates {
-            if !out.iter().any(|existing: &String| existing == addr) {
-                out.push(addr.to_owned());
-                if out.len() >= MAX_PEER_HINTS {
-                    break;
-                }
-            }
-        }
-        out
+        healthy_peer_addrs_for_checkpoint_from_nodes(
+            &self.nodes,
+            source_sandbox,
+            checkpoint_id,
+            pinned_owner,
+            pool,
+            target_az,
+            allow_cross_az,
+            exclude_node_id,
+            now_unix_ms,
+            max_heartbeat_age_ms,
+        )
     }
 
     /// Returns healthy same-pool, same-AZ peer artifact server URLs that
@@ -8402,7 +8725,7 @@ impl ControlState {
     ///
     /// Returns a fail-closed reason string when a checkpoint is still uploading,
     /// permanently failed, or pinned to an unavailable owner node.
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     pub fn select_node_for_sandbox_from_capacities(
         &self,
         capacities: &[NodeCapacityView],
@@ -8414,232 +8737,39 @@ impl ControlState {
         preferred_artifacts: &[String],
         cloud_policy: Option<&CloudIsolationPolicy>,
     ) -> Result<Option<NodeCapacityView>, String> {
-        let mut req = SchedulingRequirements::from_sandbox(sandbox, cloud_policy);
+        let snapshot_kind = resolve_checkpoint_snapshot_kind(self, sandbox, override_checkpoint_id);
         let gpu_cp_compat = if sandbox.policy.restore_mode == RestoreMode::Disk
-            || resolve_checkpoint_snapshot_kind(self, sandbox, override_checkpoint_id)
-                .is_some_and(|kind| kind.is_disk_only())
+            || snapshot_kind
+                .as_ref()
+                .is_some_and(CheckpointKind::is_disk_only)
         {
-            req.required_compat_class = None;
             None
         } else {
             resolve_checkpoint_gpu_compat(self, sandbox, override_checkpoint_id)
         };
-        if let Some(ref gpu_cp) = gpu_cp_compat {
-            req.gpu_checkpoint_compat = Some(gpu_cp);
-            if !req
-                .isolation
-                .required_capabilities
-                .contains(&RuntimeCapability::GpuMemoryCheckpoint)
-            {
-                req.isolation
-                    .required_capabilities
-                    .push(RuntimeCapability::GpuMemoryCheckpoint);
-            }
-        }
-
-        if sandbox.policy.lazy_compute
-            && let Some(source_node) = sandbox.policy.labels.get(DORMANT_FORK_SOURCE_NODE_LABEL)
-            && let Some(owner) = capacities.iter().find(|node| {
-                node.id == *source_node
-                    && node.schedulable
-                    && (max_heartbeat_age_ms == 0
-                        || now_unix_ms.saturating_sub(node.last_heartbeat_unix_ms)
-                            <= max_heartbeat_age_ms)
-                    && node.match_isolation_and_resources(&req).is_some()
-            })
-        {
-            return Ok(Some(owner.clone()));
-        }
-
-        if let Some((cp_ref, remote_state)) =
-            resolve_checkpoint_remote_state(self, sandbox, override_checkpoint_id)
-        {
-            match remote_state {
-                CheckpointRemoteState::Failed { reason } => {
-                    return Err(format!(
-                        "checkpoint {}/{} remote upload failed: {reason}",
-                        cp_ref.source_sandbox, cp_ref.checkpoint_id
-                    ));
-                }
-                CheckpointRemoteState::Uploading { owner_node_id } => {
-                    let aa_peers = req.anti_affinity.map(|aa| {
-                        self.active_anti_affinity_peers(
-                            req.tenant,
-                            aa.normalized_key(),
-                            req.exclude_sandbox,
-                        )
-                    });
-                    let owner = capacities.iter().find(|node| {
-                        node.id == owner_node_id
-                            && node.schedulable
-                            && (max_heartbeat_age_ms == 0
-                                || now_unix_ms.saturating_sub(node.last_heartbeat_unix_ms)
-                                    <= max_heartbeat_age_ms)
-                            && node.match_isolation_and_resources(&req).is_some()
-                            && req.anti_affinity.is_none_or(|aa| {
-                                matches!(
-                                    mabox_core::fsm::postgres_ha::evaluate_anti_affinity_candidate(
-                                        aa,
-                                        &node.id,
-                                        node.availability_zone.as_deref(),
-                                        placement_role_from_node_role(node.role),
-                                        aa_peers.as_deref().unwrap_or(&[]),
-                                    ),
-                                    mabox_core::fsm::postgres_ha::AntiAffinityDecision::Eligible { .. }
-                                )
-                            })
-                    });
-                    return match owner {
-                        Some(node) => Ok(Some(node.clone())),
-                        None => Err(format!(
-                            "checkpoint {}/{} is still uploading from owner node {owner_node_id}; awaiting_checkpoint_durability",
-                            cp_ref.source_sandbox, cp_ref.checkpoint_id
-                        )),
-                    };
-                }
-                CheckpointRemoteState::LocalOnly { owner_node_id } => {
-                    let aa_peers = req.anti_affinity.map(|aa| {
-                        self.active_anti_affinity_peers(
-                            req.tenant,
-                            aa.normalized_key(),
-                            req.exclude_sandbox,
-                        )
-                    });
-                    let owner = capacities.iter().find(|node| {
-                        node.id == owner_node_id
-                            && node.schedulable
-                            && (max_heartbeat_age_ms == 0
-                                || now_unix_ms.saturating_sub(node.last_heartbeat_unix_ms)
-                                    <= max_heartbeat_age_ms)
-                            && node.match_isolation_and_resources(&req).is_some()
-                            && req.anti_affinity.is_none_or(|aa| {
-                                matches!(
-                                    mabox_core::fsm::postgres_ha::evaluate_anti_affinity_candidate(
-                                        aa,
-                                        &node.id,
-                                        node.availability_zone.as_deref(),
-                                        placement_role_from_node_role(node.role),
-                                        aa_peers.as_deref().unwrap_or(&[]),
-                                    ),
-                                    mabox_core::fsm::postgres_ha::AntiAffinityDecision::Eligible { .. }
-                                )
-                            })
-                    });
-                    if let Some(node) = owner {
-                        return Ok(Some(node.clone()));
-                    }
-                    let cp_key = format_checkpoint_affinity_key(
-                        &cp_ref.source_sandbox,
-                        &cp_ref.checkpoint_id,
-                    );
-                    if !self
-                        .healthy_peer_addrs_for_checkpoint(
-                            &cp_ref.source_sandbox,
-                            &cp_ref.checkpoint_id,
-                            sandbox.pool_id(),
-                            None,
-                            now_unix_ms,
-                            max_heartbeat_age_ms,
-                        )
-                        .is_empty()
-                        && let Some(peer_target) = self
-                            .select_node_for_requirements_from_capacities(
-                                capacities,
-                                &req,
-                                now_unix_ms,
-                                max_heartbeat_age_ms,
-                                strategy,
-                                Some(sandbox.pool_id()),
-                                preferred_artifacts,
-                            )
-                        && (peer_target.cached_artifacts.iter().any(|k| k == &cp_key)
-                            || !self
-                                .healthy_peer_addrs_for_checkpoint(
-                                    &cp_ref.source_sandbox,
-                                    &cp_ref.checkpoint_id,
-                                    sandbox.pool_id(),
-                                    Some(peer_target.id.as_str()),
-                                    now_unix_ms,
-                                    max_heartbeat_age_ms,
-                                )
-                                .is_empty())
-                    {
-                        return Ok(Some(peer_target));
-                    }
-                    return Err(format!(
-                        "checkpoint {}/{} is local_only on owner node {owner_node_id} and cannot be scheduled on another node (owner unavailable or lacks capacity)",
-                        cp_ref.source_sandbox, cp_ref.checkpoint_id
-                    ));
-                }
-                CheckpointRemoteState::Durable => {}
-            }
-        }
-
-        if let Some(node) = self.select_node_for_requirements_from_capacities(
+        let checkpoint_remote_state =
+            resolve_checkpoint_remote_state(self, sandbox, override_checkpoint_id);
+        let aa_peers = sandbox.policy.anti_affinity.as_ref().map(|aa| {
+            self.active_anti_affinity_peers(
+                &sandbox.tenant,
+                aa.normalized_key(),
+                Some(sandbox.sandbox.as_str()),
+            )
+        });
+        select_node_for_sandbox_from_narrow_inputs(
             capacities,
-            &req,
+            &self.nodes,
+            sandbox,
+            snapshot_kind,
+            gpu_cp_compat.as_ref(),
+            checkpoint_remote_state.as_ref(),
+            aa_peers.as_deref(),
             now_unix_ms,
             max_heartbeat_age_ms,
             strategy,
-            Some(sandbox.pool_id()),
             preferred_artifacts,
-        ) {
-            return Ok(Some(node));
-        }
-        for fallback_pool in &sandbox.policy.fallback_pools {
-            let fb = normalize_pool_id(fallback_pool);
-            if fb == sandbox.pool_id() {
-                continue;
-            }
-            if let Some(node) = self.select_node_for_requirements_from_capacities(
-                capacities,
-                &req,
-                now_unix_ms,
-                max_heartbeat_age_ms,
-                strategy,
-                Some(fb),
-                preferred_artifacts,
-            ) {
-                return Ok(Some(node));
-            }
-        }
-        // Under `RestoreMode::Auto`, if no compat-matched node (e.g. same L0
-        // virtualization tier / CPU template) has capacity, run a second pass
-        // relaxing `required_compat_class` so the worker can perform a clean,
-        // explicitly reported disk-only cold-boot restore instead of failing.
-        if sandbox.policy.restore_mode == RestoreMode::Auto && req.required_compat_class.is_some() {
-            let mut relaxed_req = req;
-            relaxed_req.required_compat_class = None;
-            if let Some(node) = self.select_node_for_requirements_from_capacities(
-                capacities,
-                &relaxed_req,
-                now_unix_ms,
-                max_heartbeat_age_ms,
-                strategy,
-                Some(sandbox.pool_id()),
-                preferred_artifacts,
-            ) {
-                return Ok(Some(node));
-            }
-            for fallback_pool in &sandbox.policy.fallback_pools {
-                let fb = normalize_pool_id(fallback_pool);
-                if fb == sandbox.pool_id() {
-                    continue;
-                }
-                if let Some(node) = self.select_node_for_requirements_from_capacities(
-                    capacities,
-                    &relaxed_req,
-                    now_unix_ms,
-                    max_heartbeat_age_ms,
-                    strategy,
-                    Some(fb),
-                    preferred_artifacts,
-                ) {
-                    return Ok(Some(node));
-                }
-            }
-        }
-        Ok(None)
+            cloud_policy,
+        )
     }
 
     #[must_use]

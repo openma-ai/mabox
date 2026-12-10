@@ -125,6 +125,7 @@ impl ControlTransport for InProcessControlTransport {
                 host_zram: request.host_zram,
                 mesh_advertise_addr: request.mesh_advertise_addr,
                 attestation_public_key: None,
+                in_flight_operation_ids: request.in_flight_operation_ids,
             })
             .await
             .map_err(|error| error.to_string())?;

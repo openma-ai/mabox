@@ -92,6 +92,9 @@ CREATE INDEX IF NOT EXISTS idx_mabox_sandboxes_autopause_due \
 CREATE INDEX IF NOT EXISTS idx_mabox_sandboxes_lease_deadline \
     ON mabox_sandboxes (lease_hard_deadline_unix_ms) \
     WHERE lease_hard_deadline_unix_ms IS NOT NULL;\
+CREATE INDEX IF NOT EXISTS idx_mabox_sandboxes_pending_assignment \
+    ON mabox_sandboxes (insert_order) \
+    WHERE pending_assignment = TRUE AND observed = 'Creating' AND desired = 'Running' AND assigned_node IS NULL;\
 CREATE TABLE IF NOT EXISTS mabox_operations (\
     operation_id TEXT PRIMARY KEY,\
     kind TEXT NOT NULL,\
@@ -3232,6 +3235,25 @@ impl NormalizedPostgresStore {
         &self,
         node_id: &str,
     ) -> Result<Vec<crate::NodePrivateNetworkSync>, ControlError> {
+        // O(1) short-circuit: avoid full 17-table `load_async()` (including
+        // `mabox_exec_results` BYTEA blobs) on every `POST /v1/node/poll` when
+        // no private mesh networks exist in the cluster.
+        {
+            let client = self.get_client().await?;
+            let exists_stmt = client
+                .prepare_cached("SELECT EXISTS (SELECT 1 FROM mabox_private_networks LIMIT 1)")
+                .await
+                .map_err(backend_err)?;
+            let has_networks: bool = client
+                .query_one(&exists_stmt, &[])
+                .await
+                .map_err(backend_err)?
+                .try_get(0)
+                .map_err(backend_err)?;
+            if !has_networks {
+                return Ok(Vec::new());
+            }
+        }
         let state = self.load_async().await?;
         Ok(crate::build_node_private_network_syncs(
             node_id,

@@ -153,6 +153,38 @@ class TestRunAllEcosystemsComputeSdk(unittest.TestCase):
             self.assertEqual(avg_score, 96.0)
             self.assertEqual(len(multi_artifacts["artifact_files"]), 3)
 
+    def test_pgid_timeout_kills_grandchild_holding_stdout_and_node_id_extraction(self) -> None:
+        # Regression guard: a grandchild keeping stdout open must NOT stall timeout cleanup.
+        t0 = time.perf_counter()
+        rc, _out, _err, timed_out = harness._run_cmd_with_pgid_timeout(
+            ["/bin/sh", "-c", "(sleep 30) & wait"],
+            cwd=".",
+            env={},
+            timeout_s=0.4,
+        )
+        elapsed = time.perf_counter() - t0
+        self.assertTrue(timed_out)
+        self.assertEqual(rc, -1)
+        self.assertLess(elapsed, 3.0)
+
+        # `/v1/state` emits `id` (and legacy callers may emit `node_id`).
+        self.assertEqual(
+            harness._extract_registered_node_ids(
+                {"nodes": [{"id": "node-a"}, {"node_id": "node-b"}, {}]}
+            ),
+            {"node-a", "node-b"},
+        )
+
+        # Task JSON parser handles mixed success/failed stdout lines.
+        recs = harness._parse_computesdk_task_records(
+            '  [mabox] Task 1/2: success {"latencyMs": 32, "seqWriteRawMBps": 1717.2}\n'
+            '  [mabox] Task 2/2: failed {"latencyMs": 5000}\n'
+        )
+        self.assertEqual(len(recs), 2)
+        self.assertEqual(recs[0]["status"], "success")
+        self.assertEqual(recs[0]["latencyMs"], 32)
+        self.assertEqual(recs[1]["status"], "error")
+
 
 if __name__ == "__main__":
     unittest.main()

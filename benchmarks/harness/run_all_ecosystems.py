@@ -45,8 +45,10 @@ import os
 import platform
 import re
 import shlex
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -647,6 +649,145 @@ def _ensure_computesdk_provider_wired(computesdk_dir: Path) -> list[str]:
     return wired
 
 
+def _run_cmd_with_pgid_timeout(
+    cmd: list[str],
+    *,
+    cwd: str,
+    env: dict[str, str],
+    timeout_s: float,
+) -> tuple[int, str, str, bool]:
+    """Run a subprocess in its own process group and SIGKILL the whole group on timeout.
+
+    Prevents grandchild processes (e.g. `npx -> tsx -> node`) from inheriting open
+    stdout/stderr pipes and stalling `subprocess.run()` past the configured deadline.
+    """
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=(os.name != "nt"),
+    )
+    try:
+        stdout_txt, stderr_txt = proc.communicate(timeout=timeout_s)
+        return proc.returncode, stdout_txt or "", stderr_txt or "", False
+    except subprocess.TimeoutExpired:
+        if os.name != "nt":
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        else:
+            proc.kill()
+        try:
+            stdout_txt, stderr_txt = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            stdout_txt, stderr_txt = "", ""
+        return -1, stdout_txt or "", stderr_txt or "", True
+
+
+def _parse_computesdk_task_records(stdout_txt: str) -> list[dict[str, Any]]:
+    """Extract per-task JSON records emitted by `@benchsdk/runner` for `mabox`."""
+    records: list[dict[str, Any]] = []
+    idx = 0
+    for line in stdout_txt.splitlines():
+        m = re.search(r"\[mabox\]\s+Task\s+\d+/\d+:\s+(success|failed|error)\s+(\{.*\})", line)
+        if not m:
+            continue
+        raw_status = m.group(1)
+        try:
+            data = json.loads(m.group(2))
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(data, dict):
+            continue
+        rec: dict[str, Any] = {
+            "taskIndex": idx,
+            "status": "success" if raw_status == "success" else "error",
+            "data": data,
+        }
+        if isinstance(data.get("latencyMs"), (int, float)):
+            rec["latencyMs"] = data["latencyMs"]
+        records.append(rec)
+        idx += 1
+    return records
+
+
+def _score_computesdk_stdout_via_runner(
+    csdk_dir: Path,
+    script_rel: str,
+    stdout_txt: str,
+    env: dict[str, str],
+) -> tuple[float | None, dict[str, Any] | None]:
+    """Evaluate parsed `[mabox] Task ...` records using the upstream suite's own `config.scoring`."""
+    records = _parse_computesdk_task_records(stdout_txt)
+    if not records:
+        return None, None
+    tsx_bin = csdk_dir / "node_modules" / ".bin" / "tsx"
+    if not tsx_bin.is_file():
+        return None, None
+    helper = (
+        'import fs from "node:fs";\n'
+        'import path from "node:path";\n'
+        'import { pathToFileURL } from "node:url";\n'
+        'const [scriptPath, recPath, scoringPath] = process.argv.slice(2);\n'
+        'const mod = await import(pathToFileURL(path.resolve(scriptPath)).href);\n'
+        'const scoring = mod?.config?.scoring;\n'
+        'if (!scoring) { console.log("null"); process.exit(0); }\n'
+        'const { scoreParticipantRecords } = await import(pathToFileURL(path.resolve(scoringPath)).href);\n'
+        'const records = JSON.parse(fs.readFileSync(recPath, "utf8"));\n'
+        'const res = scoreParticipantRecords([{ participant: "mabox", records }], scoring);\n'
+        'console.log(JSON.stringify(res?.[0] ?? null));\n'
+    )
+    scoring_ts = csdk_dir / "benchmarks" / "stealth" / "src" / "util" / "scoring.ts"
+    if not scoring_ts.is_file():
+        return None, None
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as rec_f:
+        json.dump(records, rec_f)
+        rec_path = rec_f.name
+    with tempfile.NamedTemporaryFile("w", suffix=".ts", delete=False, encoding="utf-8") as script_f:
+        script_f.write(helper)
+        helper_path = script_f.name
+    try:
+        rc, out, _err, timed_out = _run_cmd_with_pgid_timeout(
+            [str(tsx_bin), helper_path, str(csdk_dir / script_rel), rec_path, str(scoring_ts)],
+            cwd=str(csdk_dir),
+            env=env,
+            timeout_s=30,
+        )
+        if timed_out or rc != 0:
+            return None, None
+        lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+        if not lines:
+            return None, None
+        scored = json.loads(lines[-1])
+        if isinstance(scored, dict) and isinstance(scored.get("compositeScore"), (int, float)):
+            return round(float(scored["compositeScore"]), 2), scored
+        return None, None
+    except Exception:
+        return None, None
+    finally:
+        for tmp_p in (rec_path, helper_path):
+            try:
+                os.unlink(tmp_p)
+            except OSError:
+                pass
+
+
+def _extract_registered_node_ids(state_payload: dict[str, Any]) -> set[str]:
+    """Extract registered worker node IDs from `/v1/state` (`id` or `node_id`)."""
+    out: set[str] = set()
+    for node in state_payload.get("nodes", []):
+        if isinstance(node, dict):
+            nid = node.get("id") or node.get("node_id")
+            if isinstance(nid, str) and nid:
+                out.add(nid)
+    return out
+
+
 def run_computesdk_ecosystem(args: argparse.Namespace) -> dict[str, Any]:
     csdk_dir = Path(args.computesdk_dir)
     wired_files = _ensure_computesdk_provider_wired(csdk_dir)
@@ -742,29 +883,36 @@ def run_computesdk_ecosystem(args: argparse.Namespace) -> dict[str, Any]:
             flush=True,
         )
         t0 = time.perf_counter()
-        timed_out = False
-        try:
-            proc = subprocess.run(
-                cmd,
-                cwd=str(csdk_dir),
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=args.computesdk_suite_timeout_s,
-            )
-            rc = proc.returncode
-            stdout_txt = proc.stdout or ""
-            stderr_txt = proc.stderr or ""
-        except subprocess.TimeoutExpired as exc:
-            timed_out = True
-            rc = -1
-            stdout_txt = (exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or ""))
-            stderr_txt = (exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or ""))
+        rc, stdout_txt, stderr_txt, timed_out = _run_cmd_with_pgid_timeout(
+            cmd,
+            cwd=str(csdk_dir),
+            env=env,
+            timeout_s=args.computesdk_suite_timeout_s,
+        )
 
         wall_s = round(time.perf_counter() - t0, 2)
         json_score, parsed_artifacts = _collect_computesdk_suite_artifacts(csdk_dir, before_mtimes, dir_hints)
         stdout_score = _extract_computesdk_score(stdout_txt + "\n" + stderr_txt)
-        score = json_score if json_score is not None else stdout_score
+        runner_eval_score: float | None = None
+        runner_eval_payload: dict[str, Any] | None = None
+        if json_score is None and stdout_score is None:
+            runner_eval_score, runner_eval_payload = _score_computesdk_stdout_via_runner(
+                csdk_dir, script_rel, stdout_txt, env
+            )
+        score = (
+            json_score
+            if json_score is not None
+            else (stdout_score if stdout_score is not None else runner_eval_score)
+        )
+        score_source = (
+            "json_artifact"
+            if json_score is not None
+            else (
+                "stdout"
+                if stdout_score is not None
+                else ("official_runner_eval" if runner_eval_score is not None else None)
+            )
+        )
         ok = (not timed_out) and rc == 0
         if ok:
             succeeded_suites += 1
@@ -778,15 +926,21 @@ def run_computesdk_ecosystem(args: argparse.Namespace) -> dict[str, Any]:
             "returncode": rc,
             "wall_s": wall_s,
             "score_0_to_100": score,
-            "score_source": "json_artifact" if json_score is not None else ("stdout" if stdout_score is not None else None),
+            "score_source": score_source,
             "parsed_artifacts": parsed_artifacts or None,
+            "official_scored": runner_eval_payload,
             "stdout_tail": stdout_txt[-2500:],
             "stderr_tail": stderr_txt[-1200:] if stderr_txt else "",
         }
         parsed_scores[suite_key] = score if ok else None
+        diag_note = ""
+        if not ok:
+            tail_lines = [ln.strip() for ln in (stderr_txt or stdout_txt).splitlines() if ln.strip()]
+            if tail_lines:
+                diag_note = f" | tail={tail_lines[-1][:140]}"
         print(
             f"  [computesdk {idx}/{len(selected_suites)}] {suite_key}: {status} "
-            f"(rc={rc}, wall={wall_s}s, score={score})",
+            f"(rc={rc}, wall={wall_s}s, score={score}){diag_note}",
             flush=True,
         )
 
@@ -1942,7 +2096,7 @@ def main() -> int:
         profile_name=args.profile_name,
     )
     st = client.state()
-    registered = {n.get("node_id") for n in st.get("nodes", [])}
+    registered = _extract_registered_node_ids(st)
     for req_node in (args.node_a, args.node_b, args.ci_node, args.node_l1):
         if req_node and req_node not in registered:
             print(f"ERROR: worker '{req_node}' not registered in cluster: {sorted(registered)}", file=sys.stderr)

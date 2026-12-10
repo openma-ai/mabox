@@ -27,7 +27,8 @@ pub use backend::{
 pub use bench::{RamDensityBenchConfig, RamDensityBenchReport, run_ram_density_benchmark};
 pub use io_uring_dataplane::{
     DEFAULT_IO_URING_QUEUE_DEPTH, IoUringDataPlane, is_io_uring_dataplane_supported,
-    is_zero_copy_sendfile_supported, zero_copy_send_file_range,
+    is_zero_copy_sendfile_supported, send_tcp_header_more, zero_copy_send_file_range,
+    zero_copy_send_memory_slice,
 };
 pub use lease::{LeaseManager, UblkProviderStats, compute_graph_digest};
 pub use linux_ublk::{

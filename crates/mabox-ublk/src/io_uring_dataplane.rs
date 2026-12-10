@@ -79,6 +79,67 @@ pub fn zero_copy_send_file_range(
     ))
 }
 
+/// Sends a protocol/HTTP header on `tcp_fd` with `MSG_MORE` on Linux so the kernel coalesces
+/// the header with the immediately following `sendfile(2)` or `IORING_OP_SEND_ZC` payload into
+/// the first MSS-sized TCP segment (zero extra `setsockopt(TCP_CORK)` syscalls).
+///
+/// # Errors
+///
+/// Returns [`io::Error`] on socket failure or [`io::ErrorKind::Unsupported`] on non-Linux.
+#[cfg(target_os = "linux")]
+pub fn send_tcp_header_more(tcp_fd: i32, header: &[u8]) -> io::Result<()> {
+    linux_impl::send_all_with_flags(tcp_fd, header, libc::MSG_NOSIGNAL | libc::MSG_MORE)?;
+    Ok(())
+}
+
+/// Cross-platform stub for [`send_tcp_header_more`] returning [`io::ErrorKind::Unsupported`].
+///
+/// # Errors
+///
+/// Always returns [`io::ErrorKind::Unsupported`] on non-Linux targets.
+#[cfg(not(target_os = "linux"))]
+pub fn send_tcp_header_more(_tcp_fd: i32, _header: &[u8]) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "MSG_MORE header coalescing requires Linux",
+    ))
+}
+
+/// Sends an in-memory byte slice over `tcp_fd` using a lazily initialized per-thread Linux
+/// `IoUringDataPlane` (`IORING_OP_SEND_ZC` with full `IORING_CQE_F_NOTIF` draining), falling
+/// back automatically to blocking `send(2)` if the kernel rejects `SEND_ZC`.
+///
+/// # Errors
+///
+/// Returns [`io::Error`] on socket failure or [`io::ErrorKind::Unsupported`] on non-Linux.
+#[cfg(target_os = "linux")]
+pub fn zero_copy_send_memory_slice(tcp_fd: i32, buf: &[u8]) -> io::Result<usize> {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static SEND_ZC_PLANE: RefCell<Option<IoUringDataPlane>> = const { RefCell::new(None) };
+    }
+
+    SEND_ZC_PLANE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let dp = guard.get_or_insert_with(|| IoUringDataPlane::open_with_depth(16));
+        dp.send_zc_all(tcp_fd, buf)
+    })
+}
+
+/// Cross-platform stub for [`zero_copy_send_memory_slice`] returning [`io::ErrorKind::Unsupported`].
+///
+/// # Errors
+///
+/// Always returns [`io::ErrorKind::Unsupported`] on non-Linux targets.
+#[cfg(not(target_os = "linux"))]
+pub fn zero_copy_send_memory_slice(_tcp_fd: i32, _buf: &[u8]) -> io::Result<usize> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "io_uring SEND_ZC requires Linux",
+    ))
+}
+
 /// Reusable per-thread Linux `io_uring` data-plane ring supporting:
 /// - Single-syscall linked `IORING_OP_WRITE` + `IORING_OP_FSYNC` (`IORING_FSYNC_DATASYNC`)
 /// - Single-syscall batched parallel `N × IORING_OP_WRITE` + drained `IORING_OP_FSYNC`
@@ -453,7 +514,11 @@ mod linux_impl {
         Ok(total_sent)
     }
 
-    pub fn send_all_blocking(tcp_fd: i32, mut buf: &[u8]) -> io::Result<usize> {
+    pub fn send_all_blocking(tcp_fd: i32, buf: &[u8]) -> io::Result<usize> {
+        send_all_with_flags(tcp_fd, buf, libc::MSG_NOSIGNAL)
+    }
+
+    pub fn send_all_with_flags(tcp_fd: i32, mut buf: &[u8], flags: i32) -> io::Result<usize> {
         let total = buf.len();
         while !buf.is_empty() {
             // SAFETY: valid buffer slice and socket fd.
@@ -462,7 +527,7 @@ mod linux_impl {
                     tcp_fd,
                     buf.as_ptr().cast::<libc::c_void>(),
                     buf.len(),
-                    libc::MSG_NOSIGNAL,
+                    flags,
                 )
             };
             if n < 0 {

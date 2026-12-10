@@ -1457,3 +1457,125 @@ fn normalized_postgres_wave9_edge_registry_ttl_pool_isolation_and_deregister() {
 
     reset_tables(&dsn);
 }
+
+#[test]
+#[ignore = "requires MABOX_DATABASE_URL pointing to a live PostgreSQL instance"]
+#[allow(clippy::too_many_lines)]
+fn normalized_store_persistent_volumes_v12_rwo_and_terminal_detach() {
+    use mabox_control::{
+        AttachVolumeRequest, CreateVolumeRequest, DetachVolumeRequest, VolumeDriverKind,
+    };
+
+    let schema = TestSchema::new("volumes_v12");
+    let dsn = schema.dsn().to_owned();
+    reset_tables(&dsn);
+
+    let store = NormalizedPostgresStore::new(dsn.clone());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+
+    // 1) Create volume (triggers V12 Expand migration `mabox_volumes`).
+    let created = rt
+        .block_on(store.create_volume_async(&CreateVolumeRequest {
+            tenant: "t-pg-vol".to_owned(),
+            volume_id: "pg-vol-1".to_owned(),
+            driver: VolumeDriverKind::BlockUblk,
+            access_mode: None,
+            size_mib: Some(2048),
+            shared_posix: None,
+            labels: std::collections::BTreeMap::new(),
+            now_unix_ms: 1_000,
+        }))
+        .expect("create pg volume");
+    assert_eq!(created.epoch, 0);
+    assert_eq!(created.size_mib, 2048);
+
+    // 2) Attach Sandbox A -> epoch 1, owner_node recorded.
+    let attached = rt
+        .block_on(store.attach_volume_async(&AttachVolumeRequest {
+            tenant: "t-pg-vol".to_owned(),
+            volume_id: "pg-vol-1".to_owned(),
+            sandbox_id: "sb-pg-a".to_owned(),
+            mount_path: "/mnt/bench-volume".to_owned(),
+            read_only: false,
+            node_id: Some("node-pg-1".to_owned()),
+            now_unix_ms: 2_000,
+        }))
+        .expect("attach sb-pg-a");
+    assert_eq!(attached.epoch, 1);
+    assert_eq!(attached.owner_node.as_deref(), Some("node-pg-1"));
+
+    // 3) Concurrent RWO attach by Sandbox B MUST fail closed with VolumeConflict.
+    let rwo_err = rt
+        .block_on(store.attach_volume_async(&AttachVolumeRequest {
+            tenant: "t-pg-vol".to_owned(),
+            volume_id: "pg-vol-1".to_owned(),
+            sandbox_id: "sb-pg-b".to_owned(),
+            mount_path: "/mnt/bench-volume".to_owned(),
+            read_only: false,
+            node_id: Some("node-pg-1".to_owned()),
+            now_unix_ms: 2_500,
+        }))
+        .expect_err("RWO conflict must reject second writer");
+    assert!(rwo_err.to_string().contains("already attached"));
+
+    // 4) Delete while attached MUST fail closed.
+    let del_busy = rt
+        .block_on(store.delete_volume_async("t-pg-vol", "pg-vol-1"))
+        .expect_err("delete while attached must reject");
+    assert!(del_busy.to_string().contains("while attached"));
+
+    // 5) Terminal sandbox detach clears attachment & bumps epoch to 2.
+    let detached_count = rt
+        .block_on(store.detach_sandbox_volumes_async(
+            "t-pg-vol",
+            "sb-pg-a",
+            Some("node-pg-1"),
+            3_000,
+        ))
+        .expect("terminal detach");
+    assert_eq!(detached_count, 1);
+    let after_detach = rt
+        .block_on(store.get_volume_async("t-pg-vol", "pg-vol-1"))
+        .expect("get after detach")
+        .expect("volume exists");
+    assert_eq!(after_detach.epoch, 2);
+    assert_eq!(after_detach.attachments.len(), 0);
+
+    // 6) Reattach on Sandbox B succeeds (epoch 3), explicit detach (epoch 4), delete succeeds.
+    let reattached = rt
+        .block_on(store.attach_volume_async(&AttachVolumeRequest {
+            tenant: "t-pg-vol".to_owned(),
+            volume_id: "pg-vol-1".to_owned(),
+            sandbox_id: "sb-pg-b".to_owned(),
+            mount_path: "/mnt/bench-volume".to_owned(),
+            read_only: false,
+            node_id: Some("node-pg-1".to_owned()),
+            now_unix_ms: 4_000,
+        }))
+        .expect("reattach sb-pg-b");
+    assert_eq!(reattached.epoch, 3);
+    let _ = rt
+        .block_on(store.detach_volume_async(&DetachVolumeRequest {
+            tenant: "t-pg-vol".to_owned(),
+            volume_id: "pg-vol-1".to_owned(),
+            sandbox_id: "sb-pg-b".to_owned(),
+            node_id: Some("node-pg-1".to_owned()),
+            durable_lsn: None,
+            now_unix_ms: 5_000,
+        }))
+        .expect("explicit detach");
+    let deleted = rt
+        .block_on(store.delete_volume_async("t-pg-vol", "pg-vol-1"))
+        .expect("delete pg volume");
+    assert!(deleted.is_some());
+    assert!(
+        rt.block_on(store.get_volume_async("t-pg-vol", "pg-vol-1"))
+            .expect("get after delete")
+            .is_none()
+    );
+
+    reset_tables(&dsn);
+}

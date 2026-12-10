@@ -929,6 +929,8 @@ def bench_mabox_duck_server_e2e(
 
 
 def main() -> int:
+    if not os.environ.get("HOME"):
+        os.environ["HOME"] = "/root"
     ap = argparse.ArgumentParser(description="Run public OLAP benchmarks for mabox-duck")
     ap.add_argument("--duckdb-bin", default="/usr/local/bin/duckdb")
     ap.add_argument("--server-bin", default="")

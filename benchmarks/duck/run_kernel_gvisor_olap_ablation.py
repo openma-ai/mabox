@@ -398,6 +398,7 @@ def build_guest_rootfs_ext4(
 
     # Write minimal /sbin/init driving boot, security probe, snapshot wait, or TPC-H execution
     init_script = f"""#!/bin/sh
+export HOME=/tmp
 export PATH=/usr/local/bin:/usr/bin:/bin:/sbin
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
@@ -1050,6 +1051,8 @@ def bench_firecracker_kernel_profile(
 
 
 def main() -> int:
+    if not os.environ.get("HOME"):
+        os.environ["HOME"] = "/root"
     ap = argparse.ArgumentParser(description="L0 Bare-Metal 4-tier OLAP & trimmed kernel showdown")
     ap.add_argument("--firecracker-bin", required=True)
     ap.add_argument("--stock-kernel", required=True)

@@ -156,6 +156,8 @@ struct PollView<'a> {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     checkpoint_deletes: Vec<NodeCheckpointDeleteDispatch>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    volume_deletes: Vec<crate::NodeVolumeDeleteDispatch>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     exec_signals: Vec<NodeExecSignalDispatch>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     data_rpcs: Vec<NodeDataRpcDispatch>,
@@ -174,6 +176,7 @@ pub struct TypedPollOutcome {
     pub execs: Vec<crate::NodeExecDispatch>,
     pub template_builds: Vec<NodeTemplateBuildDispatch>,
     pub checkpoint_deletes: Vec<NodeCheckpointDeleteDispatch>,
+    pub volume_deletes: Vec<crate::NodeVolumeDeleteDispatch>,
     pub exec_signals: Vec<NodeExecSignalDispatch>,
     pub data_rpcs: Vec<NodeDataRpcDispatch>,
     pub artifact_prewarms: Vec<crate::NodeArtifactPrewarmDispatch>,
@@ -1404,6 +1407,39 @@ impl LocalCheckpointCleanupHub {
     }
 }
 
+#[derive(Default)]
+struct LocalVolumeCleanupHub {
+    queues: LockFreeMap<String, Arc<std::sync::Mutex<Vec<crate::NodeVolumeDeleteDispatch>>>>,
+}
+
+impl LocalVolumeCleanupHub {
+    fn enqueue(&self, node_id: &str, dispatch: crate::NodeVolumeDeleteDispatch) {
+        let guard = self.queues.pin();
+        let queue = guard
+            .get_or_insert_with(node_id.to_owned(), || {
+                Arc::new(std::sync::Mutex::new(Vec::new()))
+            })
+            .clone();
+        if let Ok(mut items) = queue.lock()
+            && !items.iter().any(|existing| {
+                existing.tenant == dispatch.tenant && existing.volume_id == dispatch.volume_id
+            })
+        {
+            items.push(dispatch);
+        }
+    }
+
+    fn drain_for_node(&self, node_id: &str) -> Vec<crate::NodeVolumeDeleteDispatch> {
+        let guard = self.queues.pin();
+        let Some(queue) = guard.get(node_id) else {
+            return Vec::new();
+        };
+        queue
+            .lock()
+            .map_or_else(|_| Vec::new(), |mut items| std::mem::take(&mut *items))
+    }
+}
+
 struct ServerRuntime {
     heartbeat_cache: LockFreeMap<String, (u64, NodeHeartbeatMetrics)>,
     node_notifiers: LockFreeMap<String, Arc<Notify>>,
@@ -1425,6 +1461,7 @@ struct ServerRuntime {
     template_heat: crate::TemplateHeatTracker,
     artifact_prewarms: crate::ArtifactPrewarmHub,
     local_checkpoint_cleanups: LocalCheckpointCleanupHub,
+    local_volume_cleanups: LocalVolumeCleanupHub,
     prewarm_notify: Arc<Notify>,
     route_cache: SandboxRouteCache,
     direct_execs: DirectExecHub,
@@ -1465,6 +1502,7 @@ impl Default for ServerRuntime {
             template_heat: crate::TemplateHeatTracker::default(),
             artifact_prewarms: crate::ArtifactPrewarmHub::default(),
             local_checkpoint_cleanups: LocalCheckpointCleanupHub::default(),
+            local_volume_cleanups: LocalVolumeCleanupHub::default(),
             prewarm_notify: Arc::new(Notify::new()),
             route_cache: SandboxRouteCache::new(Duration::from_millis(DEFAULT_ROUTE_CACHE_TTL_MS)),
             direct_execs: DirectExecHub::default(),
@@ -8724,10 +8762,24 @@ impl ControlServer {
             return error_response(error);
         }
         match self.repo.delete_volume(tenant, volume_id).await {
-            Ok(Some(deleted)) => HttpResponse::json(
-                200,
-                serde_json::json!({ "deleted": true, "volume": deleted }),
-            ),
+            Ok(Some(deleted)) => {
+                if deleted.driver == crate::VolumeDriverKind::BlockUblk
+                    && let Some(owner_node) = deleted.owner_node.as_deref()
+                {
+                    self.runtime.local_volume_cleanups.enqueue(
+                        owner_node,
+                        crate::NodeVolumeDeleteDispatch {
+                            tenant: deleted.tenant.clone(),
+                            volume_id: deleted.volume_id.clone(),
+                        },
+                    );
+                    self.runtime.notify_node(owner_node);
+                }
+                HttpResponse::json(
+                    200,
+                    serde_json::json!({ "deleted": true, "volume": deleted }),
+                )
+            }
             Ok(None) => {
                 HttpResponse::error(404, format!("volume {tenant}/{volume_id} was not found"))
             }
@@ -13950,6 +14002,7 @@ async fn dispatch_repository_async(
                                 edge_tunnel_addrs,
                                 template_builds: out.template_builds,
                                 checkpoint_deletes: out.checkpoint_deletes,
+                                volume_deletes: out.volume_deletes,
                                 exec_signals: out.exec_signals,
                                 data_rpcs: out.data_rpcs,
                                 artifact_prewarms: out.artifact_prewarms,
@@ -15576,6 +15629,7 @@ async fn poll_repository_async(
         let exec_signals = runtime.exec_signals.drain_for_node(node.as_str());
         let data_rpcs = runtime.data_rpcs.drain_for_node(node.as_str());
         let artifact_prewarms = runtime.artifact_prewarms.drain_for_node(node.as_str());
+        let volume_deletes = runtime.local_volume_cleanups.drain_for_node(node.as_str());
         let private_networks =
             collect_node_private_network_syncs_async(repo, runtime, node.as_str()).await;
         return Ok(TypedPollOutcome {
@@ -15583,6 +15637,7 @@ async fn poll_repository_async(
             execs,
             template_builds,
             checkpoint_deletes,
+            volume_deletes,
             exec_signals,
             data_rpcs,
             artifact_prewarms,
@@ -15610,16 +15665,19 @@ async fn poll_repository_async(
         let checkpoint_deletes = runtime
             .local_checkpoint_cleanups
             .drain_for_node(node.as_str());
+        let volume_deletes = runtime.local_volume_cleanups.drain_for_node(node.as_str());
         if !exec_signals.is_empty()
             || !data_rpcs.is_empty()
             || !artifact_prewarms.is_empty()
             || !checkpoint_deletes.is_empty()
+            || !volume_deletes.is_empty()
         {
             let cache_nodes =
                 runtime.cached_cache_nodes(&pool, requester_az.as_deref(), node.as_str());
             runtime.metrics.inc_zero_db_poll_wakeup();
             return Ok(TypedPollOutcome {
                 checkpoint_deletes,
+                volume_deletes,
                 exec_signals,
                 data_rpcs,
                 artifact_prewarms,
@@ -15659,10 +15717,12 @@ async fn poll_repository_async(
         let exec_signals = runtime.exec_signals.drain_for_node(node.as_str());
         let data_rpcs = runtime.data_rpcs.drain_for_node(node.as_str());
         let artifact_prewarms = runtime.artifact_prewarms.drain_for_node(node.as_str());
+        let volume_deletes = runtime.local_volume_cleanups.drain_for_node(node.as_str());
         if !commands.is_empty()
             || !execs.is_empty()
             || !template_builds.is_empty()
             || !checkpoint_deletes.is_empty()
+            || !volume_deletes.is_empty()
             || !exec_signals.is_empty()
             || !data_rpcs.is_empty()
             || !artifact_prewarms.is_empty()
@@ -15674,6 +15734,7 @@ async fn poll_repository_async(
                 execs,
                 template_builds,
                 checkpoint_deletes,
+                volume_deletes,
                 exec_signals,
                 data_rpcs,
                 artifact_prewarms,
@@ -15693,16 +15754,19 @@ async fn poll_repository_async(
         let checkpoint_deletes = runtime
             .local_checkpoint_cleanups
             .drain_for_node(node.as_str());
+        let volume_deletes = runtime.local_volume_cleanups.drain_for_node(node.as_str());
         if !exec_signals.is_empty()
             || !data_rpcs.is_empty()
             || !artifact_prewarms.is_empty()
             || !checkpoint_deletes.is_empty()
+            || !volume_deletes.is_empty()
         {
             let cache_nodes =
                 runtime.cached_cache_nodes(&pool, requester_az.as_deref(), node.as_str());
             runtime.metrics.inc_zero_db_poll_wakeup();
             return Ok(TypedPollOutcome {
                 checkpoint_deletes,
+                volume_deletes,
                 exec_signals,
                 data_rpcs,
                 artifact_prewarms,
@@ -15745,6 +15809,7 @@ async fn poll_repository_async(
     let exec_signals = runtime.exec_signals.drain_for_node(node.as_str());
     let data_rpcs = runtime.data_rpcs.drain_for_node(node.as_str());
     let artifact_prewarms = runtime.artifact_prewarms.drain_for_node(node.as_str());
+    let volume_deletes = runtime.local_volume_cleanups.drain_for_node(node.as_str());
     let private_networks =
         collect_node_private_network_syncs_async(repo, runtime, node.as_str()).await;
     Ok(TypedPollOutcome {
@@ -15752,6 +15817,7 @@ async fn poll_repository_async(
         execs,
         template_builds,
         checkpoint_deletes,
+        volume_deletes,
         exec_signals,
         data_rpcs,
         artifact_prewarms,
@@ -29116,6 +29182,27 @@ mod tests {
                 .dispatch_async("DELETE", "/v1/volumes/vol-rwo-1?tenant=acme", None, &[])
                 .await;
             assert_eq!(del_ok.status, 200, "{label}: delete after detach");
+
+            // Owning worker `node-vol-b` receives a volume_deletes cleanup dispatch on poll.
+            let poll_cleanup = server
+                .poll_node_all_typed(super::TypedNodePoll {
+                    node_id: "node-vol-b".to_owned(),
+                    capacity_cpu: 16,
+                    capacity_memory_mib: 32_768,
+                    now_unix_ms: crate::unix_now_ms(),
+                    wait_ms: Some(0),
+                    ..super::TypedNodePoll::default()
+                })
+                .await
+                .expect("poll cleanup");
+            assert_eq!(
+                poll_cleanup.volume_deletes,
+                vec![crate::NodeVolumeDeleteDispatch {
+                    tenant: "acme".to_owned(),
+                    volume_id: "vol-rwo-1".to_owned(),
+                }],
+                "{label}: owning node must receive backing volume file delete dispatch"
+            );
 
             let gone = server
                 .dispatch_async("GET", "/v1/volumes/vol-rwo-1?tenant=acme", None, &[])

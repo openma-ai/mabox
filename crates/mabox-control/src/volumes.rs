@@ -24,6 +24,14 @@ pub const MIN_VOLUME_SIZE_MIB: u64 = 64;
 /// Maximum allowed persistent volume size (`1 TiB`).
 pub const MAX_VOLUME_SIZE_MIB: u64 = 1_048_576;
 
+/// Host-side cleanup instruction dispatched to the owning worker node when a
+/// persistent `BlockUblk` volume is deleted via `DELETE /v1/volumes/{id}`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NodeVolumeDeleteDispatch {
+    pub tenant: String,
+    pub volume_id: String,
+}
+
 /// Pluggable configuration seam for the standalone PD-disaggregated RPO=0
 /// full-POSIX distributed filesystem product (`VolumeDriverKind::SharedPosix`,
 /// ADR-022 + ADR-023 + #144/#147).

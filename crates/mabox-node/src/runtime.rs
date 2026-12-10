@@ -2018,6 +2018,31 @@ impl ManagedRuntime {
         }
     }
 
+    /// Removes a deleted persistent volume's local backing image on supported runtimes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedRuntimeError`] on fatal I/O or validation errors.
+    pub fn remove_volume(
+        &self,
+        tenant: &str,
+        volume_id: &str,
+    ) -> Result<bool, ManagedRuntimeError> {
+        match self {
+            Self::Firecracker(runtime) => runtime
+                .remove_volume(tenant, volume_id)
+                .map_err(ManagedRuntimeError::Firecracker),
+            Self::InMemory(_)
+            | Self::AppleVz(_)
+            | Self::GVisor(_)
+            | Self::Crun(_)
+            | Self::Isolate(_)
+            | Self::LinuxNamespace(_)
+            | Self::Wsl(_)
+            | Self::Container(_) => Ok(false),
+        }
+    }
+
     /// Removes only the local checkpoint manifest and temporary migration pin
     /// without touching any remote object store.
     ///

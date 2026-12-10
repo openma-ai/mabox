@@ -3721,6 +3721,20 @@ impl FirecrackerRuntime {
         &self.storage
     }
 
+    /// Removes a deleted persistent `BlockUblk` volume's host backing image.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerRuntimeError::Policy`] if validation or file unlink fails.
+    pub fn remove_volume(
+        &self,
+        tenant: &str,
+        volume_id: &str,
+    ) -> Result<bool, FirecrackerRuntimeError> {
+        storage_mounts::remove_persistent_volume_image(&self.storage, None, tenant, volume_id)
+            .map_err(FirecrackerRuntimeError::Policy)
+    }
+
     /// Removes only the local checkpoint manifest and temporary migration pin
     /// without touching any remote object store, and runs best-effort local GC.
     ///

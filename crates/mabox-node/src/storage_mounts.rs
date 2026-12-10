@@ -322,6 +322,42 @@ fn link_persistent_volume_into_sandbox(vol_path: &Path, sandbox_link: &Path) -> 
     }
 }
 
+/// Removes the persistent `BlockUblk` `ext4` backing image for `(tenant, volume_id)`
+/// from host storage (`MABOX_VOLUMES_DIR` or `<storage_root>/volumes`).
+///
+/// Returns `Ok(true)` if the backing image existed and was unlinked, or
+/// `Ok(false)` if it was already absent.
+///
+/// # Errors
+///
+/// Returns an error if `tenant` or `volume_id` fails path-segment validation
+/// or if unlinking fails with an OS error other than `NotFound`.
+pub fn remove_persistent_volume_image(
+    storage: &LayerStore,
+    volumes_root: Option<&Path>,
+    tenant: &str,
+    volume_id: &str,
+) -> Result<bool, String> {
+    let safe_tenant = sanitize_volume_path_segment(tenant, "tenant")?;
+    let safe_volume_id = sanitize_volume_path_segment(volume_id, "volume_id")?;
+    let opts = PrepareMountsOptions {
+        mke2fs_bin: None,
+        volumes_root: volumes_root.map(Path::to_path_buf),
+    };
+    let root = resolve_volumes_root(storage, &opts);
+    let vol_path = root
+        .join(&safe_tenant)
+        .join(format!("{safe_volume_id}.ext4"));
+    match fs::remove_file(&vol_path) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(format!(
+            "failed to remove persistent volume image {}: {err}",
+            vol_path.display()
+        )),
+    }
+}
+
 /// Locates `resize2fs` on the host across `MABOX_RESIZE2FS_BIN`, standard Linux
 /// sbin paths, Homebrew `e2fsprogs`, and `PATH`.
 #[must_use]
@@ -1639,6 +1675,7 @@ done
 
     #[cfg(unix)]
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn firecracker_prepares_persistent_rwo_volume_preserves_bytes_on_reattach_and_fails_closed_on_shared_posix()
      {
         use std::os::unix::fs::PermissionsExt;
@@ -1751,6 +1788,17 @@ done
         )
         .unwrap_err();
         assert!(err.contains("SharedPosix"));
+
+        // Explicit backing image deletion removes the volume file cleanly and is idempotent.
+        assert!(
+            remove_persistent_volume_image(&storage, Some(&volumes_root), "acme", "bench-vol-1")
+                .expect("remove volume image")
+        );
+        assert!(!backing_vol.exists());
+        assert!(
+            !remove_persistent_volume_image(&storage, Some(&volumes_root), "acme", "bench-vol-1")
+                .expect("idempotent second remove")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -196,11 +196,12 @@ pub use vfs::{
 };
 pub use volumes::{
     AttachVolumeRequest, CreateVolumeRequest, DEFAULT_VOLUME_SIZE_MIB, DetachVolumeRequest,
-    MAX_VOLUME_SIZE_MIB, MIN_VOLUME_SIZE_MIB, SharedPosixVolumeConfig, VolumeAccessMode,
-    VolumeAttachment, VolumeDriverKind, VolumeFsmError, VolumeMountConfig, VolumePhase,
-    VolumeRecord, apply_attach_volume, apply_create_volume, apply_detach_sandbox_from_volume,
-    apply_detach_volume, ensure_volume_deletable, map_volume_fsm_error, validate_volume_id,
-    validate_volume_size_mib, volume_mount_config_from_record,
+    MAX_VOLUME_SIZE_MIB, MIN_VOLUME_SIZE_MIB, NodeVolumeDeleteDispatch, SharedPosixVolumeConfig,
+    VolumeAccessMode, VolumeAttachment, VolumeDriverKind, VolumeFsmError, VolumeMountConfig,
+    VolumePhase, VolumeRecord, apply_attach_volume, apply_create_volume,
+    apply_detach_sandbox_from_volume, apply_detach_volume, ensure_volume_deletable,
+    map_volume_fsm_error, validate_volume_id, validate_volume_size_mib,
+    volume_mount_config_from_record,
 };
 
 /// Minimum configurable sandbox rootfs size in MiB.

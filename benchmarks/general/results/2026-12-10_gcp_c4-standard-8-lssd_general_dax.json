@@ -1,0 +1,621 @@
+{
+  "schema_version": 1,
+  "timestamp_utc": "2026-12-10T06:33:29Z",
+  "host": {
+    "cpu_model": "Intel(R) Xeon(R) 6985P-C CPU @ 2.30GHz",
+    "vcpus": 8,
+    "kernel": "7.0.0-1021-gcp",
+    "firecracker": "Firecracker v1.18.0",
+    "stock_kernel_mib": 38.89,
+    "dax_kernel_mib": 30.5,
+    "workspace_img_mib": 320.0
+  },
+  "experiments": {
+    "exp1_computesdk_kernel_regression": {
+      "stock_6_1": {
+        "compute": {
+          "mode": "exp1_baseline",
+          "kernel": "6.1.102",
+          "probe": {
+            "io_uring_ok": 1,
+            "user_ns_ok": 1,
+            "pmem0_present": 0,
+            "thp": "always [madvise] never"
+          },
+          "dax_mounted": false,
+          "mounts_excerpt": [],
+          "py_hello_ms": 8.52,
+          "openssl_sha256_1c_mb_s": 1891.91,
+          "openssl_sha256_4c_mb_s": 7341.69,
+          "sqlite_normal": {
+            "sync_mode": "NORMAL",
+            "insert_10k_ms": 31.47,
+            "select_20k_ms": 43.21,
+            "update_2k_ms": 9.06,
+            "total_ms": 87.08
+          },
+          "sqlite_full": {
+            "sync_mode": "FULL",
+            "insert_10k_ms": 18.23,
+            "select_20k_ms": 42.8,
+            "update_2k_ms": 9.7,
+            "total_ms": 71.52
+          },
+          "sqlite_rootfs_disk_full": {
+            "sync_mode": "FULL",
+            "insert_10k_ms": 53.58,
+            "select_20k_ms": 43.33,
+            "update_2k_ms": 21.7,
+            "total_ms": 128.59
+          },
+          "mem": {
+            "mem_total_mib": 987.02,
+            "mem_avail_mib": 854.86,
+            "mem_used_mib": 132.16,
+            "cached_mib": 30.92,
+            "buffers_mib": 0.98
+          }
+        },
+        "host_smaps": {
+          "rss_mib": 109.3,
+          "pss_mib": 109.27,
+          "pss_anon_mib": 106.62,
+          "pss_file_mib": 2.64
+        },
+        "boot_and_snapshot": {
+          "cold_boot_tti_ms": 270.94,
+          "snapshot_create_ms": 2900.46,
+          "restore_tti_runs_ms": [
+            152.1,
+            142.78,
+            143.47
+          ],
+          "restore_tti_median_ms": 143.47,
+          "host_pss_at_snap_mib": 66.0
+        }
+      },
+      "general_6_12_dax": {
+        "compute": {
+          "mode": "exp1_baseline",
+          "kernel": "6.12.19",
+          "probe": {
+            "io_uring_ok": 1,
+            "user_ns_ok": 1,
+            "pmem0_present": 0,
+            "thp": "always [madvise] never"
+          },
+          "dax_mounted": false,
+          "mounts_excerpt": [],
+          "py_hello_ms": 16.63,
+          "openssl_sha256_1c_mb_s": 1902.98,
+          "openssl_sha256_4c_mb_s": 7465.69,
+          "sqlite_normal": {
+            "sync_mode": "NORMAL",
+            "insert_10k_ms": 32.03,
+            "select_20k_ms": 43.6,
+            "update_2k_ms": 9.63,
+            "total_ms": 88.54
+          },
+          "sqlite_full": {
+            "sync_mode": "FULL",
+            "insert_10k_ms": 18.72,
+            "select_20k_ms": 43.38,
+            "update_2k_ms": 9.42,
+            "total_ms": 72.36
+          },
+          "sqlite_rootfs_disk_full": {
+            "sync_mode": "FULL",
+            "insert_10k_ms": 52.79,
+            "select_20k_ms": 42.73,
+            "update_2k_ms": 21.78,
+            "total_ms": 127.1
+          },
+          "mem": {
+            "mem_total_mib": 983.5,
+            "mem_avail_mib": 841.73,
+            "mem_used_mib": 141.77,
+            "cached_mib": 29.73,
+            "buffers_mib": 0.97
+          }
+        },
+        "host_smaps": {
+          "rss_mib": 116.28,
+          "pss_mib": 116.25,
+          "pss_anon_mib": 113.6,
+          "pss_file_mib": 2.65
+        },
+        "boot_and_snapshot": {
+          "cold_boot_tti_ms": 309.08,
+          "snapshot_create_ms": 2558.01,
+          "restore_tti_runs_ms": [
+            144.73,
+            139.76,
+            141.08
+          ],
+          "restore_tti_median_ms": 141.08,
+          "host_pss_at_snap_mib": 74.43
+        }
+      }
+    },
+    "exp2_route_a_agent_workspace": {
+      "host_warm_guest_cold": {
+        "virtio_blk": {
+          "dax_mounted": false,
+          "workspace": {
+            "py_cold_import_ms": 368.08,
+            "grep_4000_files_ms": 551.87,
+            "grep_matches": 1,
+            "git_status_ms": 96.65,
+            "bundle_192m_read_ms": 533.55,
+            "bundle_192m_mb_s": 359.85,
+            "write_16m_ms": 45.77,
+            "total_work_ms": 1595.92,
+            "xor_acc": 0,
+            "mem": {
+              "mem_total_mib": 983.5,
+              "mem_avail_mib": 757.67,
+              "mem_used_mib": 225.83,
+              "cached_mib": 267.68,
+              "buffers_mib": 1.95
+            }
+          },
+          "wall_ms": 2011.8,
+          "host_smaps": {
+            "rss_mib": 379.08,
+            "pss_mib": 379.05,
+            "pss_anon_mib": 376.4,
+            "pss_file_mib": 2.65
+          }
+        },
+        "virtio_pmem_dax": {
+          "dax_mounted": true,
+          "workspace": {
+            "py_cold_import_ms": 362.7,
+            "grep_4000_files_ms": 210.96,
+            "grep_matches": 1,
+            "git_status_ms": 92.97,
+            "bundle_192m_read_ms": 489.94,
+            "bundle_192m_mb_s": 391.88,
+            "write_16m_ms": 45.19,
+            "total_work_ms": 1201.76,
+            "xor_acc": 0,
+            "mem": {
+              "mem_total_mib": 983.5,
+              "mem_avail_mib": 803.38,
+              "mem_used_mib": 180.12,
+              "cached_mib": 44.0,
+              "buffers_mib": 1.95
+            }
+          },
+          "wall_ms": 1622.31,
+          "host_smaps": {
+            "rss_mib": 385.04,
+            "pss_mib": 385.02,
+            "pss_anon_mib": 156.42,
+            "pss_file_mib": 228.59
+          }
+        }
+      },
+      "host_cold_guest_cold": {
+        "virtio_blk": {
+          "dax_mounted": false,
+          "workspace": {
+            "py_cold_import_ms": 375.42,
+            "grep_4000_files_ms": 850.24,
+            "grep_matches": 1,
+            "git_status_ms": 95.81,
+            "bundle_192m_read_ms": 522.02,
+            "bundle_192m_mb_s": 367.8,
+            "write_16m_ms": 46.26,
+            "total_work_ms": 1889.75,
+            "xor_acc": 0,
+            "mem": {
+              "mem_total_mib": 983.5,
+              "mem_avail_mib": 779.14,
+              "mem_used_mib": 204.36,
+              "cached_mib": 267.61,
+              "buffers_mib": 1.95
+            }
+          },
+          "wall_ms": 2339.42,
+          "host_smaps": {
+            "rss_mib": 366.44,
+            "pss_mib": 366.41,
+            "pss_anon_mib": 364.01,
+            "pss_file_mib": 2.4
+          }
+        },
+        "virtio_pmem_dax": {
+          "dax_mounted": true,
+          "workspace": {
+            "py_cold_import_ms": 366.17,
+            "grep_4000_files_ms": 255.4,
+            "grep_matches": 1,
+            "git_status_ms": 95.59,
+            "bundle_192m_read_ms": 502.69,
+            "bundle_192m_mb_s": 381.95,
+            "write_16m_ms": 45.5,
+            "total_work_ms": 1265.35,
+            "xor_acc": 0,
+            "mem": {
+              "mem_total_mib": 983.5,
+              "mem_avail_mib": 815.48,
+              "mem_used_mib": 168.02,
+              "cached_mib": 44.0,
+              "buffers_mib": 1.95
+            }
+          },
+          "wall_ms": 1706.12,
+          "host_smaps": {
+            "rss_mib": 383.39,
+            "pss_mib": 383.36,
+            "pss_anon_mib": 155.14,
+            "pss_file_mib": 228.21
+          }
+        }
+      }
+    },
+    "exp3_computesdk_devloop_rootfs": {
+      "3a_virtio_blk_baseline": {
+        "dax_mounted": false,
+        "mounts": [
+          "/dev/vdb /mnt/ws ext4 ro,relatime 0 0",
+          "overlay /mnt/overlay overlay rw,relatime,lowerdir=/mnt/ws,upperdir=/tmp/ovl_upper,workdir=/tmp/ovl_work,uuid=on 0 0",
+          "/dev/vdc /mnt/durable ext4 rw,relatime 0 0"
+        ],
+        "devloop": {
+          "py_start_ms": 157.52,
+          "workspace": {
+            "py_cold_import_ms": 283.68,
+            "grep_4000_files_ms": 518.33,
+            "grep_matches": 1,
+            "git_status_ms": 83.75,
+            "bundle_192m_read_ms": 535.53,
+            "bundle_192m_mb_s": 358.52,
+            "write_16m_ms": 49.05,
+            "total_work_ms": 1470.34,
+            "xor_acc": 0,
+            "mem": {
+              "mem_total_mib": 983.5,
+              "mem_avail_mib": 759.84,
+              "mem_used_mib": 223.66,
+              "cached_mib": 267.61,
+              "buffers_mib": 1.97
+            }
+          },
+          "sqlite_full": {
+            "sync_mode": "FULL",
+            "insert_10k_ms": 66.56,
+            "select_20k_ms": 42.66,
+            "update_2k_ms": 19.73,
+            "total_ms": 137.02
+          },
+          "sqlite_normal": {
+            "sync_mode": "NORMAL",
+            "insert_10k_ms": 24.2,
+            "select_20k_ms": 42.75,
+            "update_2k_ms": 18.73,
+            "total_ms": 90.5
+          },
+          "git_200files_commit_ms": 36.18,
+          "total_devloop_ms": 1891.94,
+          "mem": {
+            "mem_total_mib": 983.5,
+            "mem_avail_mib": 764.21,
+            "mem_used_mib": 219.29,
+            "cached_mib": 278.43,
+            "buffers_mib": 3.37
+          }
+        },
+        "wall_ms": 2298.57,
+        "host_smaps": {
+          "rss_mib": 398.47,
+          "pss_mib": 398.45,
+          "pss_anon_mib": 395.87,
+          "pss_file_mib": 2.57
+        },
+        "boot_and_snapshot": {
+          "cold_boot_tti_ms": 297.33,
+          "snapshot_create_ms": 2559.69,
+          "restore_tti_runs_ms": [
+            138.65,
+            136.85,
+            139.47
+          ],
+          "restore_tti_median_ms": 138.65,
+          "host_pss_at_snap_mib": 73.9
+        }
+      },
+      "3b_pmem_dax_ephemeral_tmpfs": {
+        "dax_mounted": true,
+        "mounts": [
+          "/dev/pmem1 /mnt/ws ext4 ro,relatime,dax=always 0 0",
+          "overlay /mnt/overlay overlay rw,relatime,lowerdir=/mnt/ws,upperdir=/tmp/ovl_upper,workdir=/tmp/ovl_work,uuid=on 0 0"
+        ],
+        "devloop": {
+          "py_start_ms": 206.61,
+          "workspace": {
+            "py_cold_import_ms": 409.97,
+            "grep_4000_files_ms": 211.78,
+            "grep_matches": 1,
+            "git_status_ms": 84.03,
+            "bundle_192m_read_ms": 480.97,
+            "bundle_192m_mb_s": 399.19,
+            "write_16m_ms": 45.05,
+            "total_work_ms": 1231.8,
+            "xor_acc": 0,
+            "mem": {
+              "mem_total_mib": 983.5,
+              "mem_avail_mib": 803.91,
+              "mem_used_mib": 179.59,
+              "cached_mib": 16.25,
+              "buffers_mib": 1.84
+            }
+          },
+          "sqlite_full": {
+            "sync_mode": "FULL",
+            "insert_10k_ms": 31.03,
+            "select_20k_ms": 42.31,
+            "update_2k_ms": 9.7,
+            "total_ms": 86.09
+          },
+          "sqlite_normal": {
+            "sync_mode": "NORMAL",
+            "insert_10k_ms": 18.18,
+            "select_20k_ms": 42.02,
+            "update_2k_ms": 9.32,
+            "total_ms": 70.35
+          },
+          "git_200files_commit_ms": 27.7,
+          "total_devloop_ms": 1622.94,
+          "mem": {
+            "mem_total_mib": 983.5,
+            "mem_avail_mib": 799.99,
+            "mem_used_mib": 183.51,
+            "cached_mib": 23.89,
+            "buffers_mib": 1.85
+          }
+        },
+        "wall_ms": 2020.21,
+        "host_smaps": {
+          "rss_mib": 413.83,
+          "pss_mib": 413.8,
+          "pss_anon_mib": 153.39,
+          "pss_file_mib": 260.4
+        },
+        "boot_and_snapshot": {
+          "cold_boot_tti_ms": 275.22,
+          "snapshot_create_ms": 1798.62,
+          "restore_tti_runs_ms": [
+            193.01,
+            186.07,
+            184.96
+          ],
+          "restore_tti_median_ms": 186.07,
+          "host_pss_at_snap_mib": 78.48
+        }
+      },
+      "3c_pmem_dax_durable_blk": {
+        "dax_mounted": true,
+        "mounts": [
+          "/dev/pmem1 /mnt/ws ext4 ro,relatime,dax=always 0 0",
+          "overlay /mnt/overlay overlay rw,relatime,lowerdir=/mnt/ws,upperdir=/tmp/ovl_upper,workdir=/tmp/ovl_work,uuid=on 0 0",
+          "/dev/vda /mnt/durable ext4 rw,relatime 0 0"
+        ],
+        "devloop": {
+          "py_start_ms": 211.21,
+          "workspace": {
+            "py_cold_import_ms": 408.1,
+            "grep_4000_files_ms": 210.51,
+            "grep_matches": 1,
+            "git_status_ms": 80.1,
+            "bundle_192m_read_ms": 483.5,
+            "bundle_192m_mb_s": 397.1,
+            "write_16m_ms": 48.19,
+            "total_work_ms": 1230.4,
+            "xor_acc": 0,
+            "mem": {
+              "mem_total_mib": 983.5,
+              "mem_avail_mib": 817.14,
+              "mem_used_mib": 166.36,
+              "cached_mib": 16.25,
+              "buffers_mib": 1.87
+            }
+          },
+          "sqlite_full": {
+            "sync_mode": "FULL",
+            "insert_10k_ms": 66.49,
+            "select_20k_ms": 43.44,
+            "update_2k_ms": 21.16,
+            "total_ms": 137.63
+          },
+          "sqlite_normal": {
+            "sync_mode": "NORMAL",
+            "insert_10k_ms": 21.29,
+            "select_20k_ms": 43.26,
+            "update_2k_ms": 17.02,
+            "total_ms": 85.88
+          },
+          "git_200files_commit_ms": 35.49,
+          "total_devloop_ms": 1701.01,
+          "mem": {
+            "mem_total_mib": 983.5,
+            "mem_avail_mib": 825.85,
+            "mem_used_mib": 157.65,
+            "cached_mib": 23.76,
+            "buffers_mib": 3.26
+          }
+        },
+        "wall_ms": 2095.43,
+        "host_smaps": {
+          "rss_mib": 413.17,
+          "pss_mib": 413.15,
+          "pss_anon_mib": 152.62,
+          "pss_file_mib": 260.52
+        },
+        "boot_and_snapshot": null
+      }
+    },
+    "exp4_8vm_density": {
+      "virtio_blk": {
+        "vm_count": 8,
+        "concurrent_wall_s": 8.923,
+        "per_vm_work_p50_ms": 2033.22,
+        "per_vm_work_max_ms": 2074.32,
+        "sum_host_pss_mib": 2766.42,
+        "sum_host_pss_anon_mib": 2763.69,
+        "sum_host_rss_mib": 2784.88,
+        "avg_host_pss_per_vm_mib": 345.8,
+        "sum_guest_cached_mib": 2138.75,
+        "sum_guest_used_mib": 1413.42,
+        "host_mem_avail_delta_mib": 2659.97
+      },
+      "route_a_ws_dax": {
+        "vm_count": 8,
+        "concurrent_wall_s": 2.308,
+        "per_vm_work_p50_ms": 1510.05,
+        "per_vm_work_max_ms": 1531.82,
+        "sum_host_pss_mib": 1223.02,
+        "sum_host_pss_anon_mib": 994.45,
+        "sum_host_rss_mib": 2822.03,
+        "avg_host_pss_per_vm_mib": 152.88,
+        "sum_guest_cached_mib": 349.92,
+        "sum_guest_used_mib": 1104.03,
+        "host_mem_avail_delta_mib": 388.84
+      },
+      "full_pmem_dax": {
+        "vm_count": 8,
+        "concurrent_wall_s": 2.253,
+        "per_vm_work_p50_ms": 1593.82,
+        "per_vm_work_max_ms": 1609.44,
+        "sum_host_pss_mib": 1079.51,
+        "sum_host_pss_anon_mib": 821.88,
+        "sum_host_rss_mib": 2882.04,
+        "avg_host_pss_per_vm_mib": 134.94,
+        "sum_guest_cached_mib": 128.0,
+        "sum_guest_used_mib": 1043.8,
+        "host_mem_avail_delta_mib": 226.65
+      }
+    },
+    "exp5_route_b_vfs_vsock_slab": {
+      "vsock_inline_off": {
+        "sweeps": [
+          {
+            "chunk_bytes": 4096,
+            "count": 8192,
+            "use_slab": 0,
+            "elapsed_s": 1.0662,
+            "throughput_mb_s": 30.01,
+            "p50_us": 129.6,
+            "p99_us": 159.0,
+            "data_mib": 32.0,
+            "vsock_rx_mib": 32.2,
+            "fnv64": 3380123570589847333
+          },
+          {
+            "chunk_bytes": 65536,
+            "count": 2048,
+            "use_slab": 0,
+            "elapsed_s": 0.3528,
+            "throughput_mb_s": 362.85,
+            "p50_us": 167.6,
+            "p99_us": 266.2,
+            "data_mib": 128.0,
+            "vsock_rx_mib": 128.05,
+            "fnv64": 10936035876422755109
+          },
+          {
+            "chunk_bytes": 262144,
+            "count": 512,
+            "use_slab": 0,
+            "elapsed_s": 0.2316,
+            "throughput_mb_s": 552.66,
+            "p50_us": 446.0,
+            "p99_us": 679.0,
+            "data_mib": 128.0,
+            "vsock_rx_mib": 128.01,
+            "fnv64": 6478870820847076133
+          }
+        ],
+        "mem": {
+          "mem_total_mib": 480.61,
+          "mem_avail_mib": 445.49,
+          "mem_used_mib": 35.12,
+          "cached_mib": 14.84,
+          "buffers_mib": 0.33
+        },
+        "host_stats": {
+          "requests": 10752,
+          "slab_reads": 0,
+          "inline_reads": 10752,
+          "releases": 0
+        },
+        "host_smaps": {
+          "rss_mib": 79.55,
+          "pss_mib": 79.54,
+          "pss_anon_mib": 76.89,
+          "pss_file_mib": 2.64
+        }
+      },
+      "pmem_chunk_slab_on": {
+        "sweeps": [
+          {
+            "chunk_bytes": 4096,
+            "count": 8192,
+            "use_slab": 1,
+            "elapsed_s": 0.9953,
+            "throughput_mb_s": 32.15,
+            "p50_us": 122.7,
+            "p99_us": 157.4,
+            "data_mib": 32.0,
+            "vsock_rx_mib": 0.32,
+            "fnv64": 3380123570589847333
+          },
+          {
+            "chunk_bytes": 65536,
+            "count": 2048,
+            "use_slab": 1,
+            "elapsed_s": 0.3354,
+            "throughput_mb_s": 381.6,
+            "p50_us": 158.9,
+            "p99_us": 311.2,
+            "data_mib": 128.0,
+            "vsock_rx_mib": 0.08,
+            "fnv64": 10936035876422755109
+          },
+          {
+            "chunk_bytes": 262144,
+            "count": 512,
+            "use_slab": 1,
+            "elapsed_s": 0.1511,
+            "throughput_mb_s": 846.91,
+            "p50_us": 235.2,
+            "p99_us": 752.3,
+            "data_mib": 128.0,
+            "vsock_rx_mib": 0.02,
+            "fnv64": 6478870820847076133
+          }
+        ],
+        "mem": {
+          "mem_total_mib": 480.61,
+          "mem_avail_mib": 445.26,
+          "mem_used_mib": 35.35,
+          "cached_mib": 14.84,
+          "buffers_mib": 0.33
+        },
+        "host_stats": {
+          "requests": 10752,
+          "slab_reads": 10752,
+          "inline_reads": 0,
+          "releases": 10752
+        },
+        "host_smaps": {
+          "rss_mib": 95.81,
+          "pss_mib": 95.79,
+          "pss_anon_mib": 77.15,
+          "pss_file_mib": 18.64
+        }
+      }
+    }
+  }
+}

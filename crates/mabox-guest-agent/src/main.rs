@@ -615,8 +615,52 @@ fn apply_guest_boot_directives() {
 }
 
 #[cfg(target_os = "linux")]
+fn rootfs_is_readonly_or_pmem() -> bool {
+    if let Ok(cmdline) = std::fs::read_to_string("/proc/cmdline")
+        && cmdline
+            .split_whitespace()
+            .any(|tok| tok.starts_with("root=/dev/pmem") || tok == "ro")
+    {
+        return true;
+    }
+    if let Ok(mounts) = std::fs::read_to_string("/proc/mounts") {
+        for line in mounts.lines() {
+            let mut parts = line.split_whitespace();
+            let _dev = parts.next();
+            let mp = parts.next();
+            let _fstype = parts.next();
+            let opts = parts.next();
+            if mp == Some("/")
+                && opts.is_some_and(|o| {
+                    o.split(',')
+                        .any(|flag| flag == "ro" || flag.starts_with("dax"))
+                })
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
 fn tune_guest_runtime_for_throughput() {
     use nix::mount::MsFlags;
+
+    // NEVER remount a read-only `virtio-pmem` DAX rootfs as read-write!
+    // Firecracker's `virtio_pmem` driver does not call `set_disk_ro()`, so an
+    // rw remount succeeds at the VFS layer and causes a ~44x KVM EPT write-fault
+    // storm whenever user code (e.g. Python `__pycache__`) attempts a write.
+    if rootfs_is_readonly_or_pmem() {
+        let _ = nix::mount::mount(
+            Option::<&str>::None,
+            "/",
+            Option::<&str>::None,
+            MsFlags::MS_REMOUNT | MsFlags::MS_RDONLY | MsFlags::MS_NOATIME | MsFlags::MS_NODIRATIME,
+            Option::<&str>::None,
+        );
+        return;
+    }
 
     // Best-effort remount `/` with noatime/nodiratime + relaxed ext4 commit interval
     // to eliminate atime writes and frequent journal flushes during `pnpm`/`cargo` bursts.

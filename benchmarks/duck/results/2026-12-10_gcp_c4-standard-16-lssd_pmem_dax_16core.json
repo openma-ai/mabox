@@ -1,0 +1,149 @@
+{
+  "provenance": {
+    "captured_utc": "2026-12-10T05:39:08Z",
+    "profile": "exploratory",
+    "provider": "gcp",
+    "region": "us-central1-a",
+    "instance_type": "c4-standard-16-lssd",
+    "virtualization": "l1_nested_kvm",
+    "kernel_host": "7.0.0-1021-gcp",
+    "cpu_model": "Intel(R) Xeon(R) 6985P-C CPU @ 2.30GHz",
+    "host_vcpus": 16,
+    "host_memory_gib": 58.85,
+    "guest_vcpus": 16,
+    "guest_mem_mib": 16384,
+    "duckdb_version": "v2.0.1 (Cyanoptera) 8d78114e90",
+    "firecracker_version": "Firecracker v1.18.0",
+    "trimmed_kernel_mib": 18.81,
+    "git_sha": "6b24c84"
+  },
+  "host_native_16c": {
+    "tpch_sf10": {
+      "cold_total_s": 6.149,
+      "hot_best_total_s": 4.718
+    },
+    "clickbench_100m_duckdb_parquet": {
+      "cold_total_s": 29.745,
+      "hot_best_total_s": 20.364,
+      "cold_geomean_s": 0.2348,
+      "hot_best_geomean_s": 0.1828
+    },
+    "clickbench_100m_mabox_ducklake_pg16": {
+      "load_time_s": 50.526,
+      "parquet_file_count": 26,
+      "cold_total_s": 27.669,
+      "hot_best_total_s": 19.453,
+      "cold_geomean_s": 0.1837,
+      "hot_best_geomean_s": 0.1383
+    }
+  },
+  "firecracker_storage_ablation_tpch_sf10": {
+    "virtio_pmem_dax": {
+      "live_security_probe": {
+        "modules_disabled": "1",
+        "bpf_enosys": "1",
+        "io_uring_enosys": "1",
+        "user_ns_disabled": "1",
+        "thp": "[always]"
+      },
+      "mount_info": {
+        "dev_kind": "pmem",
+        "dax_active": "1",
+        "line": "/dev/pmem0",
+        "ro,relatime,dax": "always"
+      },
+      "host_cold_guest_cold_s": 8.344,
+      "host_warm_guest_cold_s": 7.481,
+      "guest_hot_s": 5.467,
+      "guest_mem_after_cold_mib": {
+        "guest_used_mib": 680.36,
+        "guest_cached_mib": 46.64
+      },
+      "guest_mem_after_warm_wake_mib": {
+        "guest_used_mib": 865.97,
+        "guest_cached_mib": 46.64
+      },
+      "peak_host_rss_mib": 4154.88
+    },
+    "virtio_blk_sync": {
+      "live_security_probe": {
+        "modules_disabled": "1",
+        "bpf_enosys": "1",
+        "io_uring_enosys": "1",
+        "user_ns_disabled": "1",
+        "thp": "[always]"
+      },
+      "mount_info": {
+        "dev_kind": "blk",
+        "dax_active": "0",
+        "line": "/dev/vdb"
+      },
+      "host_cold_guest_cold_s": 8.676,
+      "host_warm_guest_cold_s": 7.644,
+      "guest_hot_s": 5.591,
+      "guest_mem_after_cold_mib": {
+        "guest_used_mib": 1355.77,
+        "guest_cached_mib": 1588.01
+      },
+      "guest_mem_after_warm_wake_mib": {
+        "guest_used_mib": 1200.85,
+        "guest_cached_mib": 1587.38
+      },
+      "peak_host_rss_mib": 4072.8
+    },
+    "virtio_blk_async_ra4m": {
+      "live_security_probe": {
+        "modules_disabled": "1",
+        "bpf_enosys": "1",
+        "io_uring_enosys": "1",
+        "user_ns_disabled": "1",
+        "thp": "[always]"
+      },
+      "mount_info": {
+        "dev_kind": "blk",
+        "dax_active": "0",
+        "line": "/dev/vdb"
+      },
+      "host_cold_guest_cold_s": 9.145,
+      "host_warm_guest_cold_s": 7.635,
+      "guest_hot_s": 5.474,
+      "guest_mem_after_cold_mib": {
+        "guest_used_mib": 1355.73,
+        "guest_cached_mib": 1945.6
+      },
+      "guest_mem_after_warm_wake_mib": {
+        "guest_used_mib": 1266.33,
+        "guest_cached_mib": 1942.4
+      },
+      "peak_host_rss_mib": 4588.47
+    }
+  },
+  "firecracker_pmem_dax_clickbench_100m": {
+    "live_security_probe": {
+      "modules_disabled": "1",
+      "bpf_enosys": "1",
+      "io_uring_enosys": "1",
+      "user_ns_disabled": "1",
+      "thp": "[always]"
+    },
+    "mount_info": {
+      "dev_kind": "pmem",
+      "dax_active": "1",
+      "line": "/dev/pmem0",
+      "ro,relatime,dax": "always"
+    },
+    "cold_total_s": 37.996,
+    "hot_total_s": 23.918,
+    "cold_geomean_s": 0.305,
+    "hot_geomean_s": 0.1981,
+    "guest_mem_after_cold_mib": {
+      "guest_used_mib": 1362.68,
+      "guest_cached_mib": 48.08
+    },
+    "guest_mem_after_hot_mib": {
+      "guest_used_mib": 1152.87,
+      "guest_cached_mib": 48.35
+    },
+    "peak_host_rss_mib": 20876.26
+  }
+}

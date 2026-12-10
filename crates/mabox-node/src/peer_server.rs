@@ -737,6 +737,13 @@ impl PeerStreamIo for TcpStream {
 
 impl PeerStreamIo for rustls::StreamOwned<rustls::ServerConnection, TcpStream> {}
 
+/// Disk payload threshold below which header + body are coalesced into a single `write_all`
+/// syscall (eliminating `sendfile(2)` setup and split 2-packet header sends on `TCP_NODELAY`).
+const SMALL_FILE_INLINE_MAX_BYTES: u64 = 16 * 1024;
+/// In-memory payload threshold at or above which Linux `IORING_OP_SEND_ZC` (with `MSG_MORE`
+/// header coalescing) is auto-promoted instead of user-space copy.
+const LARGE_MEMORY_SEND_ZC_MIN_BYTES: usize = 64 * 1024;
+
 fn peer_zero_copy_enabled() -> bool {
     mabox_ublk::is_zero_copy_sendfile_supported()
         && !std::env::var("MABOX_PEER_DISABLE_ZERO_COPY")
@@ -1082,6 +1089,54 @@ fn connection_header_value(keep_alive: bool) -> &'static str {
     if keep_alive { "keep-alive" } else { "close" }
 }
 
+fn send_file_range_hybrid<S: PeerStreamIo>(
+    stream: &mut S,
+    state: &SharedPeerServerState,
+    file: &mut File,
+    header: &[u8],
+    start: u64,
+    length: u64,
+    allow_zc: bool,
+) -> io::Result<u64> {
+    if state.bandwidth_limiter.is_none() && length < SMALL_FILE_INLINE_MAX_BYTES {
+        let len_usize = usize::try_from(length).unwrap_or(0);
+        let mut frame = Vec::with_capacity(header.len() + len_usize);
+        frame.extend_from_slice(header);
+        let hdr_len = frame.len();
+        frame.resize(hdr_len + len_usize, 0);
+        if start > 0 {
+            file.seek(SeekFrom::Start(start))?;
+        }
+        file.read_exact(&mut frame[hdr_len..])?;
+        stream.write_all(&frame)?;
+        return Ok(length);
+    }
+    if allow_zc
+        && length >= SMALL_FILE_INLINE_MAX_BYTES
+        && let Some(tcp_fd) = stream.try_raw_tcp_fd()
+    {
+        stream.flush()?;
+        if mabox_ublk::send_tcp_header_more(tcp_fd, header).is_ok() {
+            if let Ok(n) = mabox_ublk::zero_copy_send_file_range(file, tcp_fd, start, length) {
+                state
+                    .metrics
+                    .zero_copy_bytes_sent
+                    .fetch_add(n, Ordering::Relaxed);
+                return Ok(n);
+            }
+            if start > 0 {
+                file.seek(SeekFrom::Start(start))?;
+            }
+            return stream_file_bytes(file, stream, length, None);
+        }
+    }
+    stream.write_all(header)?;
+    if start > 0 {
+        file.seek(SeekFrom::Start(start))?;
+    }
+    stream_file_bytes(file, stream, length, state.bandwidth_limiter.as_ref())
+}
+
 fn serve_file_response<S: PeerStreamIo>(
     stream: &mut S,
     state: &SharedPeerServerState,
@@ -1121,26 +1176,15 @@ fn serve_file_response<S: PeerStreamIo>(
              Content-Length: {length}\r\n\
              Connection: {conn}\r\n\r\n"
         );
-        stream.write_all(header.as_bytes())?;
-        let sent = if allow_zc
-            && length >= 4096
-            && let Some(tcp_fd) = stream.try_raw_tcp_fd()
-        {
-            stream.flush()?;
-            if let Ok(n) = mabox_ublk::zero_copy_send_file_range(&file, tcp_fd, start, length) {
-                state
-                    .metrics
-                    .zero_copy_bytes_sent
-                    .fetch_add(n, Ordering::Relaxed);
-                n
-            } else {
-                file.seek(SeekFrom::Start(start))?;
-                stream_file_bytes(&mut file, stream, length, None)?
-            }
-        } else {
-            file.seek(SeekFrom::Start(start))?;
-            stream_file_bytes(&mut file, stream, length, state.bandwidth_limiter.as_ref())?
-        };
+        let sent = send_file_range_hybrid(
+            stream,
+            state,
+            &mut file,
+            header.as_bytes(),
+            start,
+            length,
+            allow_zc,
+        )?;
         stream.flush()?;
         state.metrics.ranges_served.fetch_add(1, Ordering::Relaxed);
         state.metrics.bytes_sent.fetch_add(sent, Ordering::Relaxed);
@@ -1154,36 +1198,22 @@ fn serve_file_response<S: PeerStreamIo>(
          Content-Length: {file_len}\r\n\
          Connection: {conn}\r\n\r\n"
     );
-    stream.write_all(header.as_bytes())?;
-    let sent = if allow_zc
-        && file_len >= 4096
-        && let Some(tcp_fd) = stream.try_raw_tcp_fd()
-    {
-        stream.flush()?;
-        if let Ok(n) = mabox_ublk::zero_copy_send_file_range(&file, tcp_fd, 0, file_len) {
-            state
-                .metrics
-                .zero_copy_bytes_sent
-                .fetch_add(n, Ordering::Relaxed);
-            n
-        } else {
-            stream_file_bytes(&mut file, stream, file_len, None)?
-        }
-    } else {
-        stream_file_bytes(
-            &mut file,
-            stream,
-            file_len,
-            state.bandwidth_limiter.as_ref(),
-        )?
-    };
+    let sent = send_file_range_hybrid(
+        stream,
+        state,
+        &mut file,
+        header.as_bytes(),
+        0,
+        file_len,
+        allow_zc,
+    )?;
     stream.flush()?;
     state.metrics.blobs_served.fetch_add(1, Ordering::Relaxed);
     state.metrics.bytes_sent.fetch_add(sent, Ordering::Relaxed);
     Ok(keep_alive)
 }
 
-fn serve_range_slice_bytes<S: Write>(
+fn serve_range_slice_bytes<S: PeerStreamIo>(
     stream: &mut S,
     state: &SharedPeerServerState,
     start: u64,
@@ -1205,14 +1235,43 @@ fn serve_range_slice_bytes<S: Write>(
          Content-Length: {length}\r\n\
          Connection: {conn}\r\n\r\n"
     );
-    stream.write_all(header.as_bytes())?;
-    let mut cursor = io::Cursor::new(bytes);
-    let sent = stream_file_bytes(
-        &mut cursor,
-        stream,
-        length,
-        state.bandwidth_limiter.as_ref(),
-    )?;
+    let allow_zc = state.bandwidth_limiter.is_none() && peer_zero_copy_enabled();
+    let sent = if state.bandwidth_limiter.is_none() && bytes.len() < LARGE_MEMORY_SEND_ZC_MIN_BYTES
+    {
+        write_coalesced_header_and_body(stream, header.as_bytes(), bytes)?;
+        length
+    } else if allow_zc
+        && bytes.len() >= LARGE_MEMORY_SEND_ZC_MIN_BYTES
+        && let Some(tcp_fd) = stream.try_raw_tcp_fd()
+    {
+        stream.flush()?;
+        if mabox_ublk::send_tcp_header_more(tcp_fd, header.as_bytes()).is_ok() {
+            if let Ok(n) = mabox_ublk::zero_copy_send_memory_slice(tcp_fd, bytes) {
+                let n_u64 = n as u64;
+                state
+                    .metrics
+                    .zero_copy_bytes_sent
+                    .fetch_add(n_u64, Ordering::Relaxed);
+                n_u64
+            } else {
+                stream.write_all(bytes)?;
+                length
+            }
+        } else {
+            stream.write_all(header.as_bytes())?;
+            stream.write_all(bytes)?;
+            length
+        }
+    } else {
+        stream.write_all(header.as_bytes())?;
+        let mut cursor = io::Cursor::new(bytes);
+        stream_file_bytes(
+            &mut cursor,
+            stream,
+            length,
+            state.bandwidth_limiter.as_ref(),
+        )?
+    };
     stream.flush()?;
     state.metrics.ranges_served.fetch_add(1, Ordering::Relaxed);
     state.metrics.bytes_sent.fetch_add(sent, Ordering::Relaxed);
@@ -1592,6 +1651,18 @@ fn stream_file_bytes<R: Read, W: Write>(
     Ok(total_sent)
 }
 
+fn write_coalesced_header_and_body<W: Write>(
+    writer: &mut W,
+    header: &[u8],
+    body: &[u8],
+) -> io::Result<()> {
+    let mut frame = Vec::with_capacity(header.len() + body.len());
+    frame.extend_from_slice(header);
+    frame.extend_from_slice(body);
+    writer.write_all(&frame)?;
+    writer.flush()
+}
+
 fn write_simple_response<W: Write>(
     writer: &mut W,
     status: u16,
@@ -1608,9 +1679,7 @@ fn write_simple_response<W: Write>(
          Connection: {conn}\r\n\r\n",
         body.len()
     );
-    writer.write_all(header.as_bytes())?;
-    writer.write_all(body.as_bytes())?;
-    writer.flush()
+    write_coalesced_header_and_body(writer, header.as_bytes(), body.as_bytes())
 }
 
 fn write_throttled_response<W: Write>(writer: &mut W) -> io::Result<()> {
@@ -1623,9 +1692,7 @@ fn write_throttled_response<W: Write>(writer: &mut W) -> io::Result<()> {
          Connection: close\r\n\r\n",
         body.len()
     );
-    writer.write_all(header.as_bytes())?;
-    writer.write_all(body)?;
-    writer.flush()
+    write_coalesced_header_and_body(writer, header.as_bytes(), body)
 }
 
 fn write_range_not_satisfiable<W: Write>(
@@ -1643,9 +1710,7 @@ fn write_range_not_satisfiable<W: Write>(
          Connection: {conn}\r\n\r\n",
         body.len()
     );
-    writer.write_all(header.as_bytes())?;
-    writer.write_all(body)?;
-    writer.flush()
+    write_coalesced_header_and_body(writer, header.as_bytes(), body)
 }
 
 fn write_json_response<W: Write>(
@@ -1663,9 +1728,7 @@ fn write_json_response<W: Write>(
          Connection: {conn}\r\n\r\n",
         body.len()
     );
-    writer.write_all(header.as_bytes())?;
-    writer.write_all(body)?;
-    writer.flush()
+    write_coalesced_header_and_body(writer, header.as_bytes(), body)
 }
 
 #[cfg(test)]

@@ -1927,6 +1927,115 @@ fn read_http_status_and_headers<R: BufRead>(
     Ok((status, headers))
 }
 
+/// Result of attempting to stream a CAS blob file into a Tier-2 write-back ring.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum FileWriteBackOutcome {
+    /// Committed and dirty-pinned on `replicas_committed` Tier-2 `NVMe` node(s).
+    Committed {
+        bytes: u64,
+        replicas_committed: u8,
+        replica_peers: Vec<String>,
+    },
+    /// Peer returned `404` / `405` / `501` (read-only cache peer without `Tier2WriteBackStore`).
+    UnsupportedByPeer { peer_url: String },
+}
+
+/// Streams a local immutable CAS blob file (`source`) directly to the HRW-ranked Tier-2
+/// `CacheOnly` write-back node(s) (`PUT /v1/peer/writeback/blobs/{digest}`) with zero full-file
+/// RAM buffering (`64 KiB` streaming chunks).
+///
+/// - `WriteBackReplication::Single` (`R = 1`): writes to `ranked[0]`.
+/// - `WriteBackReplication::Chained { replicas: 2..=3 }`: fails closed if fewer than
+///   `target_replicas` Tier-2 nodes are available, otherwise chains `[N1 -> N2 (-> N3)]`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stream_file_to_tier2_writeback(
+    ranked_peers: &[CacheNodeEndpoint],
+    digest: &Digest,
+    source: &Path,
+    replication: WriteBackReplication,
+    auth_token: Option<&str>,
+    tls_client_config: Option<&ClientConfig>,
+    timeout: Duration,
+) -> Result<FileWriteBackOutcome, StorageError> {
+    let target = usize::from(replication.target_replicas());
+    if ranked_peers.len() < target {
+        return Err(StorageError::Backend(format!(
+            "tier2 write-back replication R={target} requires at least {target} cache nodes, got {}",
+            ranked_peers.len()
+        )));
+    }
+    let head = &ranked_peers[0].peer_url;
+    let chain_next: Vec<String> = ranked_peers[1..target]
+        .iter()
+        .map(|ep| ep.peer_url.clone())
+        .collect();
+    let mut replica_peers = Vec::with_capacity(target);
+    replica_peers.push(head.clone());
+    replica_peers.extend(chain_next.iter().cloned());
+
+    let mut file = File::open(source).map_err(StorageError::Io)?;
+    let content_length = file.metadata().map_err(StorageError::Io)?.len();
+    let mut stream = open_writeback_put_stream(
+        head,
+        digest,
+        content_length,
+        replication,
+        &chain_next,
+        "head",
+        auth_token,
+        tls_client_config,
+        timeout,
+    )
+    .map_err(|e| StorageError::Backend(e.to_string()))?;
+
+    let mut buf = vec![0_u8; STREAM_BUF_BYTES];
+    let mut remaining = content_length;
+    let mut write_err: Option<io::Error> = None;
+    while remaining > 0 {
+        let want = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
+        let read = file.read(&mut buf[..want]).map_err(StorageError::Io)?;
+        if read == 0 {
+            return Err(StorageError::Backend(format!(
+                "source blob truncated while streaming {} to tier2 write-back",
+                digest.as_str()
+            )));
+        }
+        if let Err(err) = stream.write_all(&buf[..read]) {
+            write_err = Some(err);
+            break;
+        }
+        remaining = remaining.saturating_sub(read as u64);
+    }
+    if write_err.is_none()
+        && let Err(err) = stream.flush()
+    {
+        write_err = Some(err);
+    }
+
+    match finish_writeback_put_response(stream) {
+        Ok((200 | 201, committed)) => Ok(FileWriteBackOutcome::Committed {
+            bytes: content_length,
+            replicas_committed: committed.max(1),
+            replica_peers,
+        }),
+        Ok((404 | 405 | 501, _)) => Ok(FileWriteBackOutcome::UnsupportedByPeer {
+            peer_url: head.clone(),
+        }),
+        Ok((status, _)) => Err(StorageError::Backend(format!(
+            "tier2 write-back PUT to {head} returned HTTP {status}"
+        ))),
+        Err(resp_err) => {
+            if let Some(err) = write_err {
+                Err(StorageError::Backend(format!(
+                    "tier2 write-back stream write to {head} failed: {err}"
+                )))
+            } else {
+                Err(StorageError::Backend(resp_err.to_string()))
+            }
+        }
+    }
+}
+
 fn finish_writeback_put_response(stream: PeerWireStream) -> Result<(u16, u8), WriteBackError> {
     let mut reader = BufReader::new(stream);
     let (status, headers) = read_http_status_and_headers(&mut reader)?;

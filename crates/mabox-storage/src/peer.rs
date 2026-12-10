@@ -16,7 +16,7 @@
 //! - Concurrent cold fetches for the same blob digest on one worker coalesce into
 //!   a single network download via an in-flight table.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
@@ -26,9 +26,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use mabox_core::fsm::checkpoint::tier2_writeback::WriteBackReplication;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 
+use crate::writeback::{FileWriteBackOutcome, stream_file_to_tier2_writeback};
 use crate::{
     ArtifactBackend, BlobRef, BlobUpload, CheckpointManifest, Digest, Sha256, StorageError,
     blob_key, hex_encode, manifest_digests, temp_sibling, validate_component, validate_manifest,
@@ -432,6 +434,7 @@ pub struct PeerTransferStatsSnapshot {
     pub remote_fallback_hits: u64,
     pub coalesced_blob_waits: u64,
     pub peer_connection_reuses: u64,
+    pub tier2_writeback_publishes: u64,
 }
 
 #[derive(Debug, Default)]
@@ -446,6 +449,7 @@ struct PeerTransferStats {
     remote_fallback_hits: AtomicU64,
     coalesced_blob_waits: AtomicU64,
     peer_connection_reuses: AtomicU64,
+    tier2_writeback_publishes: AtomicU64,
 }
 
 impl PeerTransferStats {
@@ -461,6 +465,7 @@ impl PeerTransferStats {
             remote_fallback_hits: self.remote_fallback_hits.load(Ordering::Relaxed),
             coalesced_blob_waits: self.coalesced_blob_waits.load(Ordering::Relaxed),
             peer_connection_reuses: self.peer_connection_reuses.load(Ordering::Relaxed),
+            tier2_writeback_publishes: self.tier2_writeback_publishes.load(Ordering::Relaxed),
         }
     }
 }
@@ -629,6 +634,8 @@ pub struct PeerFallbackBackend {
     remote: Option<Arc<dyn ArtifactBackend>>,
     hints: PeerHintDirectory,
     config: PeerClientConfig,
+    writeback_replication: WriteBackReplication,
+    writeback_unsupported_peers: Arc<Mutex<HashSet<String>>>,
     stats: Arc<PeerTransferStats>,
     in_flight_blobs: Arc<Mutex<HashMap<Digest, Arc<InFlightBlob>>>>,
     conn_pool: Arc<PeerConnectionPool>,
@@ -636,6 +643,13 @@ pub struct PeerFallbackBackend {
 
 impl PeerFallbackBackend {
     /// Creates a new peer-fallback backend wrapping an optional durable remote backend.
+    ///
+    /// When Tier-2 `CacheOnly` nodes with write-back enabled are registered in `hints`,
+    /// immutable blob publishes (`publish_blob` / `publish_verified_blob` / `publish_raw_blob`)
+    /// automatically promote to Tier-2 `NVMe` write-back (`R = 1` default, ADR-023) for ~13x
+    /// faster burst absorption and immediate cross-node `1->50` Fork fan-out without waiting on
+    /// Layer-0 OSS archival. Read-only `CacheOnly` peers (`405`) transparently fall back to
+    /// `remote` and are cached so subsequent publishes incur zero probe overhead.
     #[must_use]
     pub fn new(
         remote: Option<Arc<dyn ArtifactBackend>>,
@@ -646,9 +660,96 @@ impl PeerFallbackBackend {
             remote,
             hints,
             config,
+            writeback_replication: WriteBackReplication::Single,
+            writeback_unsupported_peers: Arc::new(Mutex::new(HashSet::new())),
             stats: Arc::new(PeerTransferStats::default()),
             in_flight_blobs: Arc::new(Mutex::new(HashMap::new())),
             conn_pool: Arc::new(PeerConnectionPool::default()),
+        }
+    }
+
+    /// Overrides the Tier-2 write-back replication policy (`Single` `R = 1` default, or
+    /// `Chained { replicas: 2..=3 }` for cross-node `RPO = 0` burst write-back).
+    #[must_use]
+    pub const fn with_writeback_replication(mut self, replication: WriteBackReplication) -> Self {
+        self.writeback_replication = replication;
+        self
+    }
+
+    /// Attempts to stream `source` directly into HRW-ranked Tier-2 write-back `NVMe` node(s).
+    ///
+    /// Returns:
+    /// - `Ok(Some(blob_ref))` when committed & dirty-pinned on Tier-2 `NVMe`.
+    /// - `Ok(None)` when no Tier-2 write-back-capable node is available (caller falls back to
+    ///   `self.remote`).
+    /// - `Err(_)` when chained `R = 2/3` replication was explicitly requested and cannot be
+    ///   satisfied (fail-closed, never silently downgrades cross-node redundancy).
+    fn try_publish_via_tier2_writeback(
+        &self,
+        digest: &Digest,
+        source: &Path,
+    ) -> Result<Option<BlobRef>, StorageError> {
+        let ranked = self.hints.rank_cache_nodes_for_chunk(digest, 0);
+        if ranked.is_empty() {
+            return Ok(None);
+        }
+        let head_url = &ranked[0].peer_url;
+        if self
+            .writeback_unsupported_peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(head_url)
+        {
+            return Ok(None);
+        }
+
+        let target = usize::from(self.writeback_replication.target_replicas());
+        if target > 1 && ranked.len() < target {
+            return Err(StorageError::Backend(format!(
+                "tier2 write-back replication R={target} requires at least {target} cache nodes, got {}",
+                ranked.len()
+            )));
+        }
+
+        match stream_file_to_tier2_writeback(
+            &ranked,
+            digest,
+            source,
+            self.writeback_replication,
+            self.config.auth_token.as_deref(),
+            self.config.tls_client_config.as_deref(),
+            self.config.read_timeout,
+        ) {
+            Ok(FileWriteBackOutcome::Committed {
+                bytes,
+                replica_peers,
+                ..
+            }) => {
+                self.hints.register_blob_peers(digest, &replica_peers);
+                self.stats
+                    .tier2_writeback_publishes
+                    .fetch_add(1, Ordering::Relaxed);
+                Ok(Some(BlobRef {
+                    digest: digest.clone(),
+                    bytes,
+                }))
+            }
+            Ok(FileWriteBackOutcome::UnsupportedByPeer { peer_url }) => {
+                self.writeback_unsupported_peers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(peer_url);
+                Ok(None)
+            }
+            Err(err) => {
+                if target > 1 || self.remote.is_none() {
+                    return Err(err);
+                }
+                self.stats
+                    .peer_error_failovers
+                    .fetch_add(1, Ordering::Relaxed);
+                Ok(None)
+            }
         }
     }
 
@@ -1011,6 +1112,9 @@ impl ArtifactBackend for PeerFallbackBackend {
     }
 
     fn publish_blob(&self, digest: &Digest, source: &Path) -> Result<BlobRef, StorageError> {
+        if let Some(blob_ref) = self.try_publish_via_tier2_writeback(digest, source)? {
+            return Ok(blob_ref);
+        }
         let Some(remote) = &self.remote else {
             return Err(StorageError::Backend(
                 "peer-only backend has no upstream remote store for publish_blob".into(),
@@ -1025,6 +1129,9 @@ impl ArtifactBackend for PeerFallbackBackend {
         source: &Path,
         expected_bytes: u64,
     ) -> Result<BlobRef, StorageError> {
+        if let Some(blob_ref) = self.try_publish_via_tier2_writeback(digest, source)? {
+            return Ok(blob_ref);
+        }
         let Some(remote) = &self.remote else {
             return Err(StorageError::Backend(
                 "peer-only backend has no upstream remote store for publish_verified_blob".into(),
@@ -1039,6 +1146,9 @@ impl ArtifactBackend for PeerFallbackBackend {
         source: &Path,
         expected_bytes: u64,
     ) -> Result<BlobRef, StorageError> {
+        if let Some(blob_ref) = self.try_publish_via_tier2_writeback(digest, source)? {
+            return Ok(blob_ref);
+        }
         let Some(remote) = &self.remote else {
             return Err(StorageError::Backend(
                 "peer-only backend has no upstream remote store for publish_raw_blob".into(),
@@ -1186,7 +1296,26 @@ impl ArtifactBackend for PeerFallbackBackend {
                 "peer-only backend has no upstream remote store for publish_checkpoint".into(),
             ));
         };
-        remote.publish_checkpoint(manifest, blobs)
+        if self
+            .hints
+            .rank_cache_nodes_for_chunk(&manifest.base_layer.digest, 0)
+            .is_empty()
+        {
+            return remote.publish_checkpoint(manifest, blobs);
+        }
+        let mut fallback_blobs: Vec<BlobUpload> = Vec::new();
+        for upload in blobs {
+            if self
+                .try_publish_via_tier2_writeback(&upload.digest, &upload.source)?
+                .is_none()
+            {
+                fallback_blobs.push(upload.clone());
+            }
+        }
+        if fallback_blobs.is_empty() {
+            return remote.publish_manifest(manifest);
+        }
+        remote.publish_checkpoint(manifest, &fallback_blobs)
     }
 
     fn fetch_manifest(

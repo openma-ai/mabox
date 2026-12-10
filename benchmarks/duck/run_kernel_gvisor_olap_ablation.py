@@ -30,6 +30,7 @@ import json
 import math
 import os
 import platform
+import select
 import shutil
 import socket
 import statistics
@@ -181,9 +182,11 @@ def generate_tpch_parquet(
     lines = [
         f"SET threads = {threads};",
         "SET memory_limit = '16GB';",
+        f"SET temp_directory = '{out_dir.parent / 'dbgen_tmp'}';",
         "INSTALL tpch; LOAD tpch;",
         f"CALL dbgen(sf={sf});",
     ]
+    (out_dir.parent / "dbgen_tmp").mkdir(parents=True, exist_ok=True)
     for tbl in tables:
         lines.append(
             f"COPY {tbl} TO '{out_dir / (tbl + '.parquet')}' (FORMAT PARQUET, COMPRESSION ZSTD);"
@@ -479,6 +482,24 @@ def build_ext4_from_dir(src_dir: Path, img_path: Path, extra_mib: int = 256) -> 
     return img_path
 
 
+def read_line_with_deadline(stream: Any, deadline: float) -> str | None:
+    """Non-blocking line reader using select.select so Firecracker hangs NEVER deadlock."""
+    fd = stream.fileno()
+    buf = bytearray()
+    while time.perf_counter() < deadline:
+        remaining = max(0.0, deadline - time.perf_counter())
+        r, _, _ = select.select([fd], [], [], min(0.2, remaining))
+        if not r:
+            continue
+        chunk = os.read(fd, 1)
+        if not chunk:
+            return buf.decode("utf-8", errors="replace") if buf else None
+        buf.extend(chunk)
+        if chunk == b"\n":
+            return buf.decode("utf-8", errors="replace")
+    return None
+
+
 def run_firecracker_once(
     fc_bin: str,
     kernel_path: Path,
@@ -500,8 +521,7 @@ def run_firecracker_once(
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
-        bufsize=1,
+        bufsize=0,
     )
     boot_ready_ms = None
     first_exec_ms = None
@@ -557,12 +577,11 @@ def run_firecracker_once(
         assert proc.stdout is not None
         deadline = time.perf_counter() + timeout_s
         while time.perf_counter() < deadline:
-            line = proc.stdout.readline()
-            if not line:
+            line = read_line_with_deadline(proc.stdout, deadline)
+            if line is None:
                 if proc.poll() is not None:
                     break
-                time.sleep(0.002)
-                continue
+                break
             s = line.rstrip("\r\n")
             lines.append(s)
             if s.startswith("BOOT_READY "):
@@ -574,7 +593,15 @@ def run_firecracker_once(
             elif s == "DUCK_FIRST_EXEC_DONE":
                 first_exec_ms = (time.perf_counter() - t_start) * 1000.0
                 host_rss_mib = max(host_rss_mib, read_proc_rss_mib(proc.pid))
-        proc.wait(timeout=15)
+                break
+            elif s == "TPCH_DONE":
+                break
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -583,7 +610,7 @@ def run_firecracker_once(
             os.unlink(sock_path)
 
     total_ms = (time.perf_counter() - t0) * 1000.0
-    stderr_txt = proc.stderr.read() if proc.stderr else ""
+    stderr_txt = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
     return {
         "boot_ready_ms": round(boot_ready_ms, 2) if boot_ready_ms is not None else None,
         "first_exec_ms": round(first_exec_ms, 2) if first_exec_ms is not None else None,
@@ -613,7 +640,6 @@ def bench_firecracker_snapshot_cycle(
     snap_file = snap_dir / "vmstate.snap"
     mem_file = snap_dir / "mem.snap"
 
-    # Copy rootfs so snapshot owns its backing file cleanly
     snap_rootfs = snap_dir / "rootfs.ext4"
     shutil.copy2(rootfs_path, snap_rootfs)
 
@@ -626,8 +652,7 @@ def bench_firecracker_snapshot_cycle(
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
-        bufsize=1,
+        bufsize=0,
     )
     try:
         wait_unix_socket(sock_a)
@@ -651,16 +676,20 @@ def bench_firecracker_snapshot_cycle(
         assert proc_a.stdout is not None
         ready = False
         deadline = time.perf_counter() + 30.0
+        seen_a: list[str] = []
         while time.perf_counter() < deadline:
-            line = proc_a.stdout.readline()
-            if not line:
+            line = read_line_with_deadline(proc_a.stdout, deadline)
+            if line is None:
                 break
+            seen_a.append(line.strip())
             if line.strip() == "SNAPSHOT_READY":
                 ready = True
                 break
         if not ready:
-            raise RuntimeError(f"VM ({tag}) never printed SNAPSHOT_READY")
+            raise RuntimeError(f"VM ({tag}) never printed SNAPSHOT_READY (seen={seen_a[-10:]})")
 
+        # Give guest init 30ms to enter blocking read loop cleanly before Pause
+        time.sleep(0.03)
         host_rss_before_snap = read_proc_rss_mib(proc_a.pid)
         t_snap = time.perf_counter()
         fc_api(sock_a, "PATCH", "/vm", {"state": "Paused"})
@@ -689,11 +718,10 @@ def bench_firecracker_snapshot_cycle(
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
-        bufsize=1,
+        bufsize=0,
     )
     restore_api_ms = 0.0
-    restore_first_exec_ms = 0.0
+    restore_first_exec_ms = None
     try:
         wait_unix_socket(sock_b)
         t_res = time.perf_counter()
@@ -709,20 +737,24 @@ def bench_firecracker_snapshot_cycle(
         )
         restore_api_ms = (time.perf_counter() - t_res) * 1000.0
         assert proc_b.stdin is not None and proc_b.stdout is not None
-        proc_b.stdin.write("RUN_POST_RESTORE\n")
+        deadline = time.perf_counter() + 15.0
+        # Send trigger and retry gently if UART IRQ wasn't armed immediately after resume
+        proc_b.stdin.write(b"RUN_POST_RESTORE\n")
         proc_b.stdin.flush()
-        deadline = time.perf_counter() + 20.0
-        ok = False
+        last_send = time.perf_counter()
         while time.perf_counter() < deadline:
-            line = proc_b.stdout.readline()
-            if not line:
-                break
-            if line.strip() == "SNAPSHOT_RESTORE_EXEC_DONE":
-                restore_first_exec_ms = (time.perf_counter() - t_res) * 1000.0
-                ok = True
-                break
-        if not ok:
-            raise RuntimeError(f"VM ({tag}) snapshot restore never printed SNAPSHOT_RESTORE_EXEC_DONE")
+            line = read_line_with_deadline(proc_b.stdout, min(deadline, time.perf_counter() + 0.5))
+            if line is not None:
+                if line.strip() == "SNAPSHOT_RESTORE_EXEC_DONE":
+                    restore_first_exec_ms = round((time.perf_counter() - t_res) * 1000.0, 2)
+                    break
+            elif time.perf_counter() - last_send >= 0.5 and proc_b.poll() is None:
+                try:
+                    proc_b.stdin.write(b"RUN_POST_RESTORE\n")
+                    proc_b.stdin.flush()
+                    last_send = time.perf_counter()
+                except OSError:
+                    break
     finally:
         proc_b.kill()
         proc_b.wait(timeout=5)
@@ -736,7 +768,7 @@ def bench_firecracker_snapshot_cycle(
         "vmstate_kib": vmstate_kib,
         "snapshot_nonzero_pages_mib": nonzero_mem_mib,
         "restore_api_ms": round(restore_api_ms, 2),
-        "restore_to_duckdb_exec_ms": round(restore_first_exec_ms, 2),
+        "restore_to_duckdb_exec_ms": restore_first_exec_ms,
     }
 
 

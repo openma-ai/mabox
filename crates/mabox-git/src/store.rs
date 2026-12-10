@@ -11,9 +11,10 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-    Attempt, AttemptStatus, ChangeBinding, ChangeRecord, ChangeStatus, ConflictState,
-    ExecutionAttestation, GitHubMirror, GitRefRecord, GitWalEntry, Grant, Intent, MirrorSyncMode,
-    StagedEffect, TrajectoryRecord,
+    Attempt, AttemptStatus, CapabilityLevel, ChangeBinding, ChangeRecord, ChangeReview,
+    ChangeStatus, CommitGuardPolicy, ConflictState, DecisionRecord, DecisionStatus,
+    ExecutionAttestation, GitHubMirror, GitRefRecord, GitWalEntry, Grant, Intent, IntentClaim,
+    MirrorSyncMode, Principal, ReviewDecision, StagedEffect, TrajectoryRecord, VerificationVerdict,
 };
 
 /// Production PostgreSQL 17 DDL for the independent `mabox_git` schema.
@@ -66,6 +67,7 @@ CREATE TABLE IF NOT EXISTS grants (
 CREATE TABLE IF NOT EXISTS intents (
     intent_id           TEXT PRIMARY KEY,
     repo_id             TEXT NOT NULL,
+    parent_intent_id    TEXT,
     external_ref        TEXT NOT NULL,
     title               TEXT NOT NULL,
     description         TEXT NOT NULL,
@@ -75,6 +77,15 @@ CREATE TABLE IF NOT EXISTS intents (
     budget_max_attempts INTEGER NOT NULL,
     created_at_ms       INTEGER NOT NULL,
     FOREIGN KEY (repo_id) REFERENCES github_mirrors(repo_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS intent_claims (
+    intent_id           TEXT PRIMARY KEY,
+    claimant            TEXT NOT NULL,
+    grant_id            TEXT,
+    claimed_at_ms       INTEGER NOT NULL,
+    lease_expires_at_ms INTEGER NOT NULL,
+    FOREIGN KEY (intent_id) REFERENCES intents(intent_id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS attempts (
@@ -148,6 +159,63 @@ CREATE TABLE IF NOT EXISTS repo_policies (
     tenant_id           TEXT NOT NULL DEFAULT 'default',
     export_for_training INTEGER NOT NULL DEFAULT 0,
     updated_at_ms       INTEGER NOT NULL,
+    FOREIGN KEY (repo_id) REFERENCES github_mirrors(repo_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS change_verifications (
+    verdict_id               TEXT PRIMARY KEY,
+    change_id                TEXT NOT NULL,
+    verifier_agent           TEXT NOT NULL,
+    source_checkpoint_id     TEXT,
+    source_git_ref           TEXT,
+    verify_cmd               TEXT NOT NULL,
+    exit_code                INTEGER NOT NULL,
+    passed                   INTEGER NOT NULL,
+    attestation_key_verified INTEGER NOT NULL DEFAULT 0,
+    attestation_json         TEXT,
+    output_summary           TEXT NOT NULL,
+    created_at_ms            INTEGER NOT NULL,
+    FOREIGN KEY (change_id) REFERENCES changes(change_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS change_reviews (
+    review_id         TEXT PRIMARY KEY,
+    change_id         TEXT NOT NULL,
+    reviewer          TEXT NOT NULL,
+    decision          TEXT NOT NULL,
+    comment           TEXT NOT NULL,
+    takeover_acp_diff TEXT,
+    grant_id          TEXT,
+    created_at_ms     INTEGER NOT NULL,
+    FOREIGN KEY (change_id) REFERENCES changes(change_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS decisions (
+    decision_id         TEXT PRIMARY KEY,
+    repo_id             TEXT NOT NULL,
+    change_id           TEXT,
+    intent_id           TEXT,
+    guard_id            TEXT,
+    reason              TEXT NOT NULL,
+    options_json        TEXT NOT NULL DEFAULT '[]',
+    repro_checkpoint_id TEXT,
+    status              TEXT NOT NULL,
+    selected_option     TEXT,
+    resolved_by         TEXT,
+    resolution_note     TEXT,
+    created_at_ms       INTEGER NOT NULL,
+    resolved_at_ms      INTEGER,
+    FOREIGN KEY (repo_id) REFERENCES github_mirrors(repo_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS commit_guards (
+    repo_id                      TEXT PRIMARY KEY,
+    require_verified_attestation INTEGER NOT NULL DEFAULT 0,
+    require_cross_verify         INTEGER NOT NULL DEFAULT 0,
+    require_human_approval       INTEGER NOT NULL DEFAULT 0,
+    protected_paths_json         TEXT NOT NULL DEFAULT '[]',
+    require_prod_deploy_quorum   INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms                INTEGER NOT NULL,
     FOREIGN KEY (repo_id) REFERENCES github_mirrors(repo_id) ON DELETE CASCADE
 );
 ";
@@ -255,6 +323,8 @@ impl SqliteForgeStore {
     fn init_connection(conn: Connection) -> Result<Self, StoreError> {
         conn.execute_batch(SQLITE_SCHEMA_SQL)
             .map_err(|e| map_sqlite(&e))?;
+        // Forward-compatible migration for existing SQLite files created before `parent_intent_id`.
+        let _ = conn.execute("ALTER TABLE intents ADD COLUMN parent_intent_id TEXT", []);
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -659,6 +729,24 @@ impl SqliteForgeStore {
         })
     }
 
+    /// Fetches a persisted [`Grant`] by `grant_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on database or decoding failure.
+    pub fn get_grant(&self, grant_id: &str) -> Result<Option<Grant>, StoreError> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT grant_id, principal_json, ceiling, capabilities_json, issued_at_ms, ttl_ms
+                 FROM grants WHERE grant_id = ?1",
+                params![grant_id],
+                row_to_grant,
+            )
+            .optional()
+            .map_err(|e| map_sqlite(&e))
+        })
+    }
+
     /// Persists an RFC-0004 [`Intent`].
     ///
     /// # Errors
@@ -670,17 +758,20 @@ impl SqliteForgeStore {
         self.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO intents (
-                    intent_id, repo_id, external_ref, title, description, verifiers_json,
+                    intent_id, repo_id, parent_intent_id, external_ref, title, description, verifiers_json,
                     repro_checkpoint_id, owner, budget_max_attempts, created_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                  ON CONFLICT(intent_id) DO UPDATE SET
+                    parent_intent_id = excluded.parent_intent_id,
                     title = excluded.title,
                     description = excluded.description,
                     verifiers_json = excluded.verifiers_json,
-                    repro_checkpoint_id = excluded.repro_checkpoint_id",
+                    repro_checkpoint_id = excluded.repro_checkpoint_id,
+                    budget_max_attempts = excluded.budget_max_attempts",
                 params![
                     intent.intent_id,
                     intent.repo_id,
+                    intent.parent_intent_id,
                     intent.external_ref,
                     intent.title,
                     intent.description,
@@ -693,6 +784,454 @@ impl SqliteForgeStore {
             )
             .map_err(|e| map_sqlite(&e))?;
             Ok(())
+        })
+    }
+
+    /// Fetches an [`Intent`] by `intent_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on database failure.
+    pub fn get_intent(&self, intent_id: &str) -> Result<Option<Intent>, StoreError> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT intent_id, repo_id, parent_intent_id, external_ref, title, description,
+                        verifiers_json, repro_checkpoint_id, owner, budget_max_attempts, created_at_ms
+                 FROM intents WHERE intent_id = ?1",
+                params![intent_id],
+                row_to_intent,
+            )
+            .optional()
+            .map_err(|e| map_sqlite(&e))
+        })
+    }
+
+    /// Lists intents optionally filtered by `repo_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on database failure.
+    pub fn list_intents(&self, repo_id: Option<&str>) -> Result<Vec<Intent>, StoreError> {
+        self.with_conn(|conn| {
+            let mut out = Vec::new();
+            if let Some(rid) = repo_id {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT intent_id, repo_id, parent_intent_id, external_ref, title, description,
+                                verifiers_json, repro_checkpoint_id, owner, budget_max_attempts, created_at_ms
+                         FROM intents WHERE repo_id = ?1 ORDER BY created_at_ms DESC, intent_id ASC",
+                    )
+                    .map_err(|e| map_sqlite(&e))?;
+                let rows = stmt
+                    .query_map(params![rid], row_to_intent)
+                    .map_err(|e| map_sqlite(&e))?;
+                for row in rows {
+                    out.push(row.map_err(|e| map_sqlite(&e))?);
+                }
+            } else {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT intent_id, repo_id, parent_intent_id, external_ref, title, description,
+                                verifiers_json, repro_checkpoint_id, owner, budget_max_attempts, created_at_ms
+                         FROM intents ORDER BY created_at_ms DESC, intent_id ASC",
+                    )
+                    .map_err(|e| map_sqlite(&e))?;
+                let rows = stmt
+                    .query_map([], row_to_intent)
+                    .map_err(|e| map_sqlite(&e))?;
+                for row in rows {
+                    out.push(row.map_err(|e| map_sqlite(&e))?);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Lists direct child sub-intents of `parent_intent_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on database failure.
+    pub fn list_sub_intents(&self, parent_intent_id: &str) -> Result<Vec<Intent>, StoreError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT intent_id, repo_id, parent_intent_id, external_ref, title, description,
+                            verifiers_json, repro_checkpoint_id, owner, budget_max_attempts, created_at_ms
+                     FROM intents WHERE parent_intent_id = ?1 ORDER BY created_at_ms ASC, intent_id ASC",
+                )
+                .map_err(|e| map_sqlite(&e))?;
+            let rows = stmt
+                .query_map(params![parent_intent_id], row_to_intent)
+                .map_err(|e| map_sqlite(&e))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| map_sqlite(&e))?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Upserts an active [`IntentClaim`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on database failure.
+    pub fn upsert_intent_claim(&self, claim: &IntentClaim) -> Result<(), StoreError> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO intent_claims (
+                    intent_id, claimant, grant_id, claimed_at_ms, lease_expires_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(intent_id) DO UPDATE SET
+                    claimant = excluded.claimant,
+                    grant_id = excluded.grant_id,
+                    claimed_at_ms = excluded.claimed_at_ms,
+                    lease_expires_at_ms = excluded.lease_expires_at_ms",
+                params![
+                    claim.intent_id,
+                    claim.claimant,
+                    claim.grant_id,
+                    to_i64(claim.claimed_at_ms),
+                    to_i64(claim.lease_expires_at_ms),
+                ],
+            )
+            .map_err(|e| map_sqlite(&e))?;
+            Ok(())
+        })
+    }
+
+    /// Fetches the current [`IntentClaim`] for `intent_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on database failure.
+    pub fn get_intent_claim(&self, intent_id: &str) -> Result<Option<IntentClaim>, StoreError> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT intent_id, claimant, grant_id, claimed_at_ms, lease_expires_at_ms
+                 FROM intent_claims WHERE intent_id = ?1",
+                params![intent_id],
+                |row| {
+                    Ok(IntentClaim {
+                        intent_id: row.get(0)?,
+                        claimant: row.get(1)?,
+                        grant_id: row.get(2)?,
+                        claimed_at_ms: to_u64(row.get(3)?),
+                        lease_expires_at_ms: to_u64(row.get(4)?),
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| map_sqlite(&e))
+        })
+    }
+
+    /// Persists an independent [`VerificationVerdict`] for a change.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on codec or database failure.
+    pub fn insert_verification(&self, verdict: &VerificationVerdict) -> Result<(), StoreError> {
+        let att_json = verdict
+            .attestation
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| StoreError::Codec(e.to_string()))?;
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO change_verifications (
+                    verdict_id, change_id, verifier_agent, source_checkpoint_id, source_git_ref,
+                    verify_cmd, exit_code, passed, attestation_key_verified, attestation_json,
+                    output_summary, created_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 ON CONFLICT(verdict_id) DO UPDATE SET
+                    exit_code = excluded.exit_code,
+                    passed = excluded.passed,
+                    attestation_key_verified = excluded.attestation_key_verified,
+                    attestation_json = excluded.attestation_json,
+                    output_summary = excluded.output_summary",
+                params![
+                    verdict.verdict_id,
+                    verdict.change_id,
+                    verdict.verifier_agent,
+                    verdict.source_checkpoint_id,
+                    verdict.source_git_ref,
+                    verdict.verify_cmd,
+                    i64::from(verdict.exit_code),
+                    i64::from(verdict.passed),
+                    i64::from(verdict.attestation_key_verified),
+                    att_json,
+                    verdict.output_summary,
+                    to_i64(verdict.created_at_ms),
+                ],
+            )
+            .map_err(|e| map_sqlite(&e))?;
+            Ok(())
+        })
+    }
+
+    /// Lists all independent [`VerificationVerdict`] records for `change_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on database failure.
+    pub fn list_verifications_for_change(
+        &self,
+        change_id: &str,
+    ) -> Result<Vec<VerificationVerdict>, StoreError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT verdict_id, change_id, verifier_agent, source_checkpoint_id, source_git_ref,
+                            verify_cmd, exit_code, passed, attestation_key_verified, attestation_json,
+                            output_summary, created_at_ms
+                     FROM change_verifications WHERE change_id = ?1
+                     ORDER BY created_at_ms ASC, verdict_id ASC",
+                )
+                .map_err(|e| map_sqlite(&e))?;
+            let rows = stmt
+                .query_map(params![change_id], row_to_verification)
+                .map_err(|e| map_sqlite(&e))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| map_sqlite(&e))?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Persists a structured [`ChangeReview`] record.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on database failure.
+    pub fn insert_review(&self, review: &ChangeReview) -> Result<(), StoreError> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO change_reviews (
+                    review_id, change_id, reviewer, decision, comment,
+                    takeover_acp_diff, grant_id, created_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(review_id) DO UPDATE SET
+                    decision = excluded.decision,
+                    comment = excluded.comment,
+                    takeover_acp_diff = excluded.takeover_acp_diff",
+                params![
+                    review.review_id,
+                    review.change_id,
+                    review.reviewer,
+                    review.decision.as_str(),
+                    review.comment,
+                    review.takeover_acp_diff,
+                    review.grant_id,
+                    to_i64(review.created_at_ms),
+                ],
+            )
+            .map_err(|e| map_sqlite(&e))?;
+            Ok(())
+        })
+    }
+
+    /// Lists all [`ChangeReview`] records for `change_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on database failure.
+    pub fn list_reviews_for_change(
+        &self,
+        change_id: &str,
+    ) -> Result<Vec<ChangeReview>, StoreError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT review_id, change_id, reviewer, decision, comment,
+                            takeover_acp_diff, grant_id, created_at_ms
+                     FROM change_reviews WHERE change_id = ?1
+                     ORDER BY created_at_ms ASC, review_id ASC",
+                )
+                .map_err(|e| map_sqlite(&e))?;
+            let rows = stmt
+                .query_map(params![change_id], row_to_review)
+                .map_err(|e| map_sqlite(&e))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| map_sqlite(&e))?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Inserts or updates a [`DecisionRecord`] (`NeedsDecision`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on codec or database failure.
+    pub fn upsert_decision(&self, decision: &DecisionRecord) -> Result<(), StoreError> {
+        let options_json = serde_json::to_string(&decision.options)
+            .map_err(|e| StoreError::Codec(e.to_string()))?;
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO decisions (
+                    decision_id, repo_id, change_id, intent_id, guard_id, reason,
+                    options_json, repro_checkpoint_id, status, selected_option,
+                    resolved_by, resolution_note, created_at_ms, resolved_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                 ON CONFLICT(decision_id) DO UPDATE SET
+                    status = excluded.status,
+                    selected_option = excluded.selected_option,
+                    resolved_by = excluded.resolved_by,
+                    resolution_note = excluded.resolution_note,
+                    resolved_at_ms = excluded.resolved_at_ms",
+                params![
+                    decision.decision_id,
+                    decision.repo_id,
+                    decision.change_id,
+                    decision.intent_id,
+                    decision.guard_id,
+                    decision.reason,
+                    options_json,
+                    decision.repro_checkpoint_id,
+                    decision.status.as_str(),
+                    decision.selected_option,
+                    decision.resolved_by,
+                    decision.resolution_note,
+                    to_i64(decision.created_at_ms),
+                    decision.resolved_at_ms.map(to_i64),
+                ],
+            )
+            .map_err(|e| map_sqlite(&e))?;
+            Ok(())
+        })
+    }
+
+    /// Fetches a [`DecisionRecord`] by `decision_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on database failure.
+    pub fn get_decision(&self, decision_id: &str) -> Result<Option<DecisionRecord>, StoreError> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT decision_id, repo_id, change_id, intent_id, guard_id, reason,
+                        options_json, repro_checkpoint_id, status, selected_option,
+                        resolved_by, resolution_note, created_at_ms, resolved_at_ms
+                 FROM decisions WHERE decision_id = ?1",
+                params![decision_id],
+                row_to_decision,
+            )
+            .optional()
+            .map_err(|e| map_sqlite(&e))
+        })
+    }
+
+    /// Lists [`DecisionRecord`] entries filtered optionally by `repo_id` and `status`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on database failure.
+    pub fn list_decisions(
+        &self,
+        repo_id: Option<&str>,
+        status: Option<DecisionStatus>,
+    ) -> Result<Vec<DecisionRecord>, StoreError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT decision_id, repo_id, change_id, intent_id, guard_id, reason,
+                            options_json, repro_checkpoint_id, status, selected_option,
+                            resolved_by, resolution_note, created_at_ms, resolved_at_ms
+                     FROM decisions ORDER BY created_at_ms DESC, decision_id ASC",
+                )
+                .map_err(|e| map_sqlite(&e))?;
+            let rows = stmt
+                .query_map([], row_to_decision)
+                .map_err(|e| map_sqlite(&e))?;
+            let mut out = Vec::new();
+            for row in rows {
+                let rec = row.map_err(|e| map_sqlite(&e))?;
+                if repo_id.is_some_and(|rid| rec.repo_id != rid) {
+                    continue;
+                }
+                if status.is_some_and(|st| rec.status != st) {
+                    continue;
+                }
+                out.push(rec);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Upserts a repository's declarative [`CommitGuardPolicy`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on codec or database failure.
+    pub fn upsert_commit_guard(&self, policy: &CommitGuardPolicy) -> Result<(), StoreError> {
+        let paths_json = serde_json::to_string(&policy.protected_paths)
+            .map_err(|e| StoreError::Codec(e.to_string()))?;
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO commit_guards (
+                    repo_id, require_verified_attestation, require_cross_verify,
+                    require_human_approval, protected_paths_json, require_prod_deploy_quorum,
+                    updated_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(repo_id) DO UPDATE SET
+                    require_verified_attestation = excluded.require_verified_attestation,
+                    require_cross_verify = excluded.require_cross_verify,
+                    require_human_approval = excluded.require_human_approval,
+                    protected_paths_json = excluded.protected_paths_json,
+                    require_prod_deploy_quorum = excluded.require_prod_deploy_quorum,
+                    updated_at_ms = excluded.updated_at_ms",
+                params![
+                    policy.repo_id,
+                    i64::from(policy.require_verified_attestation),
+                    i64::from(policy.require_cross_verify),
+                    i64::from(policy.require_human_approval),
+                    paths_json,
+                    i64::from(policy.require_prod_deploy_quorum),
+                    to_i64(policy.updated_at_ms),
+                ],
+            )
+            .map_err(|e| map_sqlite(&e))?;
+            Ok(())
+        })
+    }
+
+    /// Fetches a repository's declarative [`CommitGuardPolicy`], if configured.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on database failure.
+    pub fn get_commit_guard(&self, repo_id: &str) -> Result<Option<CommitGuardPolicy>, StoreError> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT repo_id, require_verified_attestation, require_cross_verify,
+                        require_human_approval, protected_paths_json, require_prod_deploy_quorum,
+                        updated_at_ms
+                 FROM commit_guards WHERE repo_id = ?1",
+                params![repo_id],
+                |row| {
+                    let req_att: i64 = row.get(1)?;
+                    let req_cv: i64 = row.get(2)?;
+                    let req_ha: i64 = row.get(3)?;
+                    let paths_raw: String = row.get(4)?;
+                    let req_prod: i64 = row.get(5)?;
+                    Ok(CommitGuardPolicy {
+                        repo_id: row.get(0)?,
+                        require_verified_attestation: req_att != 0,
+                        require_cross_verify: req_cv != 0,
+                        require_human_approval: req_ha != 0,
+                        protected_paths: serde_json::from_str(&paths_raw).unwrap_or_default(),
+                        require_prod_deploy_quorum: req_prod != 0,
+                        updated_at_ms: to_u64(row.get(6)?),
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| map_sqlite(&e))
         })
     }
 
@@ -1328,5 +1867,105 @@ fn row_to_trajectory(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrajectoryReco
         human_diff_cas_ref: row.get(6)?,
         training_opt_in: opt_in != 0,
         created_at_ms: to_u64(row.get(8)?),
+    })
+}
+
+fn row_to_grant(row: &rusqlite::Row<'_>) -> rusqlite::Result<Grant> {
+    let principal_raw: String = row.get(1)?;
+    let ceiling_raw: String = row.get(2)?;
+    let caps_raw: String = row.get(3)?;
+    let principal: Principal = serde_json::from_str(&principal_raw).unwrap_or(Principal::Human {
+        subject: "unknown".to_owned(),
+        tenant: "default".to_owned(),
+    });
+    let ceiling = match ceiling_raw.as_str() {
+        "read" => CapabilityLevel::Read,
+        "stage_write" => CapabilityLevel::StageWrite,
+        "direct_write" => CapabilityLevel::DirectWrite,
+        _ => CapabilityLevel::Deny,
+    };
+    let capabilities = serde_json::from_str(&caps_raw).unwrap_or_default();
+    Ok(Grant {
+        grant_id: row.get(0)?,
+        principal,
+        ceiling,
+        capabilities,
+        issued_at_ms: to_u64(row.get(4)?),
+        ttl_ms: to_u64(row.get(5)?),
+    })
+}
+
+fn row_to_intent(row: &rusqlite::Row<'_>) -> rusqlite::Result<Intent> {
+    let verifiers_raw: String = row.get(6)?;
+    let budget: i64 = row.get(9)?;
+    Ok(Intent {
+        intent_id: row.get(0)?,
+        repo_id: row.get(1)?,
+        parent_intent_id: row.get(2)?,
+        external_ref: row.get(3)?,
+        title: row.get(4)?,
+        description: row.get(5)?,
+        verifiers: serde_json::from_str(&verifiers_raw).unwrap_or_default(),
+        repro_checkpoint_id: row.get(7)?,
+        owner: row.get(8)?,
+        budget_max_attempts: u32::try_from(budget).unwrap_or(1),
+        created_at_ms: to_u64(row.get(10)?),
+    })
+}
+
+fn row_to_verification(row: &rusqlite::Row<'_>) -> rusqlite::Result<VerificationVerdict> {
+    let exit_code: i64 = row.get(6)?;
+    let passed: i64 = row.get(7)?;
+    let key_ok: i64 = row.get(8)?;
+    let att_raw: Option<String> = row.get(9)?;
+    Ok(VerificationVerdict {
+        verdict_id: row.get(0)?,
+        change_id: row.get(1)?,
+        verifier_agent: row.get(2)?,
+        source_checkpoint_id: row.get(3)?,
+        source_git_ref: row.get(4)?,
+        verify_cmd: row.get(5)?,
+        exit_code: i32::try_from(exit_code).unwrap_or(1),
+        passed: passed != 0,
+        attestation_key_verified: key_ok != 0,
+        attestation: att_raw.and_then(|s| serde_json::from_str(&s).ok()),
+        output_summary: row.get(10)?,
+        created_at_ms: to_u64(row.get(11)?),
+    })
+}
+
+fn row_to_review(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChangeReview> {
+    let dec_raw: String = row.get(3)?;
+    Ok(ChangeReview {
+        review_id: row.get(0)?,
+        change_id: row.get(1)?,
+        reviewer: row.get(2)?,
+        decision: ReviewDecision::parse(&dec_raw).unwrap_or(ReviewDecision::Comment),
+        comment: row.get(4)?,
+        takeover_acp_diff: row.get(5)?,
+        grant_id: row.get(6)?,
+        created_at_ms: to_u64(row.get(7)?),
+    })
+}
+
+fn row_to_decision(row: &rusqlite::Row<'_>) -> rusqlite::Result<DecisionRecord> {
+    let opts_raw: String = row.get(6)?;
+    let status_raw: String = row.get(8)?;
+    let resolved_at: Option<i64> = row.get(13)?;
+    Ok(DecisionRecord {
+        decision_id: row.get(0)?,
+        repo_id: row.get(1)?,
+        change_id: row.get(2)?,
+        intent_id: row.get(3)?,
+        guard_id: row.get(4)?,
+        reason: row.get(5)?,
+        options: serde_json::from_str(&opts_raw).unwrap_or_default(),
+        repro_checkpoint_id: row.get(7)?,
+        status: DecisionStatus::parse(&status_raw).unwrap_or(DecisionStatus::Open),
+        selected_option: row.get(9)?,
+        resolved_by: row.get(10)?,
+        resolution_note: row.get(11)?,
+        created_at_ms: to_u64(row.get(12)?),
+        resolved_at_ms: resolved_at.map(to_u64),
     })
 }

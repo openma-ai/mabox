@@ -221,6 +221,73 @@ impl Grant {
         self.ceiling.min(granted)
     }
 
+    /// Enforces that this grant is active at `now_ms` and authorizes at least
+    /// `required` capability on `scope` (fail-closed).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::GrantExpired`] if expired or
+    /// [`DomainError::GrantEscalation`] if effective capability is below `required`.
+    pub fn require_capability(
+        &self,
+        scope: &str,
+        required: CapabilityLevel,
+        now_ms: u64,
+    ) -> Result<(), DomainError> {
+        if !self.is_active_at(now_ms) {
+            return Err(DomainError::GrantExpired);
+        }
+        let eff = self.effective_capability(scope, now_ms);
+        if eff < required {
+            return Err(DomainError::GrantEscalation(format!(
+                "grant {} has {:?} on scope {scope:?}, requires {:?}",
+                self.grant_id, eff, required
+            )));
+        }
+        Ok(())
+    }
+
+    /// Enforces that this grant belongs to a [`Principal::Human`] and satisfies
+    /// `required` capability on `scope` at `now_ms` (fail-closed).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::GrantExpired`] if expired or
+    /// [`DomainError::GrantEscalation`] if the principal is not Human or lacks capability.
+    pub fn require_human_capability(
+        &self,
+        scope: &str,
+        required: CapabilityLevel,
+        now_ms: u64,
+    ) -> Result<&str, DomainError> {
+        self.require_capability(scope, required, now_ms)?;
+        match &self.principal {
+            Principal::Human { subject, .. } => Ok(subject.as_str()),
+            Principal::Agent { harness, .. } => Err(DomainError::GrantEscalation(format!(
+                "scope {scope:?} requires a Human principal; Agent principal ({harness}) denied"
+            ))),
+        }
+    }
+
+    /// Returns remaining milliseconds before this grant expires at `now_ms`.
+    #[must_use]
+    pub const fn remaining_ttl_ms(&self, now_ms: u64) -> u64 {
+        if self.is_active_at(now_ms) {
+            self.expires_at_ms().saturating_sub(now_ms)
+        } else {
+            0
+        }
+    }
+
+    /// Computes effective capability map across all declared scopes at `now_ms`.
+    #[must_use]
+    pub fn effective_capabilities(&self, now_ms: u64) -> BTreeMap<String, CapabilityLevel> {
+        self.capabilities
+            .keys()
+            .map(|scope| (scope.clone(), self.effective_capability(scope, now_ms)))
+            .collect()
+    }
+
     /// Derives a child grant enforcing strict monotonic attenuation:
     /// `child.ceiling <= parent.ceiling`, every child capability `<=` parent effective
     /// capability, and child expiry `<=` parent expiry.
@@ -285,6 +352,8 @@ impl Grant {
 pub struct Intent {
     pub intent_id: String,
     pub repo_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_intent_id: Option<String>,
     pub external_ref: String,
     pub title: String,
     pub description: String,
@@ -295,6 +364,25 @@ pub struct Intent {
     pub owner: String,
     pub budget_max_attempts: u32,
     pub created_at_ms: u64,
+}
+
+/// Active agent claim lease on an [`Intent`] (RFC-0004).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct IntentClaim {
+    pub intent_id: String,
+    pub claimant: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_id: Option<String>,
+    pub claimed_at_ms: u64,
+    pub lease_expires_at_ms: u64,
+}
+
+impl IntentClaim {
+    /// Returns whether the claim lease is still active at `now_ms`.
+    #[must_use]
+    pub const fn is_active_at(&self, now_ms: u64) -> bool {
+        now_ms < self.lease_expires_at_ms
+    }
 }
 
 /// Explicit lifecycle phase for an [`Attempt`].
@@ -655,4 +743,348 @@ pub struct TrajectoryRecord {
     pub human_diff_cas_ref: Option<String>,
     pub training_opt_in: bool,
     pub created_at_ms: u64,
+}
+
+// ============================================================================
+// RFC-0004 Headless Agent-First Protocol Types (Verify, Review, Decision, Guard)
+// ============================================================================
+
+/// Structured independent cross-verification verdict attached to a [`ChangeRecord`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct VerificationVerdict {
+    pub verdict_id: String,
+    pub change_id: String,
+    pub verifier_agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_checkpoint_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_git_ref: Option<String>,
+    pub verify_cmd: String,
+    pub exit_code: i32,
+    pub passed: bool,
+    pub attestation_key_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation: Option<ExecutionAttestation>,
+    pub output_summary: String,
+    pub created_at_ms: u64,
+}
+
+/// Review decision kind recorded on a [`ChangeRecord`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewDecision {
+    Approve,
+    RequestChanges,
+    Comment,
+    Reject,
+}
+
+impl ReviewDecision {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Approve => "approve",
+            Self::RequestChanges => "request_changes",
+            Self::Comment => "comment",
+            Self::Reject => "reject",
+        }
+    }
+
+    /// Parses a persisted review decision string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::InvalidInput`] for unknown decisions.
+    pub fn parse(raw: &str) -> Result<Self, DomainError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "approve" | "approved" => Ok(Self::Approve),
+            "request_changes" | "changes_requested" => Ok(Self::RequestChanges),
+            "comment" => Ok(Self::Comment),
+            "reject" | "rejected" => Ok(Self::Reject),
+            other => Err(DomainError::InvalidInput(format!(
+                "unknown review decision {other:?} (expected approve | request_changes | comment | reject)"
+            ))),
+        }
+    }
+}
+
+/// Structured critique/approval review persisted for a [`ChangeRecord`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ChangeReview {
+    pub review_id: String,
+    pub change_id: String,
+    pub reviewer: String,
+    pub decision: ReviewDecision,
+    pub comment: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub takeover_acp_diff: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_id: Option<String>,
+    pub created_at_ms: u64,
+}
+
+/// Explicit lifecycle state of a [`DecisionRecord`] (`NeedsDecision`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionStatus {
+    #[default]
+    Open,
+    Resolved,
+    Cancelled,
+}
+
+impl DecisionStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Resolved => "resolved",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// Parses a persisted decision status string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::InvalidInput`] for unknown statuses.
+    pub fn parse(raw: &str) -> Result<Self, DomainError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "open" => Ok(Self::Open),
+            "resolved" => Ok(Self::Resolved),
+            "cancelled" | "canceled" => Ok(Self::Cancelled),
+            other => Err(DomainError::InvalidInput(format!(
+                "unknown decision status {other:?}"
+            ))),
+        }
+    }
+}
+
+/// Machine-readable escalation gate (`NeedsDecision`, RFC-0004) requiring
+/// explicit Human resolution before an autonomous commit/deploy proceeds.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DecisionRecord {
+    pub decision_id: String,
+    pub repo_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_id: Option<String>,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repro_checkpoint_id: Option<String>,
+    pub status: DecisionStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_option: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_note: Option<String>,
+    pub created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at_ms: Option<u64>,
+}
+
+/// Declarative per-repository `CommitGuard` policy evaluated fail-closed on
+/// `POST /v1/changes/{id}/merge` and `POST /v1/changes/{id}/deploy`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct CommitGuardPolicy {
+    pub repo_id: String,
+    #[serde(default)]
+    pub require_verified_attestation: bool,
+    #[serde(default)]
+    pub require_cross_verify: bool,
+    #[serde(default)]
+    pub require_human_approval: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protected_paths: Vec<String>,
+    #[serde(default)]
+    pub require_prod_deploy_quorum: bool,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+}
+
+/// Target action evaluated by [`evaluate_commit_guard`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CommitGuardAction {
+    Merge,
+    Deploy { prod: bool },
+}
+
+/// Pure Sans-I/O violation returned when a [`CommitGuardPolicy`] or open
+/// [`DecisionRecord`] blocks autonomous commit/deploy.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CommitGuardViolation {
+    /// An already-open [`DecisionRecord`] blocks this change/intent.
+    ExistingOpenDecision(Box<DecisionRecord>),
+    /// A policy rule fired and requires creating/resolving a `NeedsDecision` gate.
+    GuardTriggered { guard_id: String, reason: String },
+}
+
+/// Pure Sans-I/O `CommitGuard` evaluator.
+///
+/// Low-risk verified changes pass autonomously (`Ok(())`); open decisions or
+/// high-risk policy triggers return `Err(CommitGuardViolation)` fail-closed
+/// unless an authorized Human resolved the corresponding guard with `"approve"`.
+///
+/// # Errors
+///
+/// Returns [`CommitGuardViolation`] when an open decision or guard rule blocks execution.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn evaluate_commit_guard(
+    action: CommitGuardAction,
+    policy: Option<&CommitGuardPolicy>,
+    change: &ChangeRecord,
+    binding: Option<&ChangeBinding>,
+    verifications: &[VerificationVerdict],
+    reviews: &[ChangeReview],
+    decisions: &[DecisionRecord],
+) -> Result<(), CommitGuardViolation> {
+    // 1. Any currently open NeedsDecision linked to this change or intent blocks immediately.
+    if let Some(open) = decisions.iter().find(|d| {
+        d.status == DecisionStatus::Open
+            && (d.change_id.as_deref() == Some(change.change_id.as_str())
+                || (change.intent_id.is_some() && d.intent_id == change.intent_id))
+    }) {
+        return Err(CommitGuardViolation::ExistingOpenDecision(Box::new(
+            open.clone(),
+        )));
+    }
+
+    // 2. Any explicitly rejected NeedsDecision on this change blocks fail-closed.
+    if let Some(rejected) = decisions.iter().find(|d| {
+        d.status == DecisionStatus::Resolved
+            && d.change_id.as_deref() == Some(change.change_id.as_str())
+            && d.selected_option
+                .as_deref()
+                .is_some_and(|opt| opt.eq_ignore_ascii_case("reject"))
+    }) {
+        return Err(CommitGuardViolation::GuardTriggered {
+            guard_id: rejected
+                .guard_id
+                .clone()
+                .unwrap_or_else(|| "decision_rejected".to_owned()),
+            reason: format!(
+                "decision {} was resolved with \"reject\" by {}",
+                rejected.decision_id,
+                rejected.resolved_by.as_deref().unwrap_or("human")
+            ),
+        });
+    }
+
+    let Some(policy) = policy else {
+        return Ok(());
+    };
+
+    let is_guard_approved = |guard_id: &str| {
+        decisions.iter().any(|d| {
+            d.status == DecisionStatus::Resolved
+                && d.change_id.as_deref() == Some(change.change_id.as_str())
+                && d.guard_id.as_deref() == Some(guard_id)
+                && d.selected_option
+                    .as_deref()
+                    .is_some_and(|opt| opt.eq_ignore_ascii_case("approve"))
+        })
+    };
+
+    // 3. Required verified ExecutionAttestation.
+    if policy.require_verified_attestation && !is_guard_approved("require_verified_attestation") {
+        let has_verified_att = binding
+            .and_then(|b| b.attestation.as_ref())
+            .is_some_and(|a| a.exit_code == 0 && !a.signature_hex.trim().is_empty())
+            || verifications
+                .iter()
+                .any(|v| v.passed && v.attestation_key_verified);
+        if !has_verified_att {
+            return Err(CommitGuardViolation::GuardTriggered {
+                guard_id: "require_verified_attestation".to_owned(),
+                reason: format!(
+                    "change {} lacks a verified passing ExecutionAttestation",
+                    change.change_id
+                ),
+            });
+        }
+    }
+
+    // 4. Required independent cross-verification.
+    if policy.require_cross_verify && !is_guard_approved("require_cross_verify") {
+        let has_cross_verify = verifications.iter().any(|v| v.passed);
+        if !has_cross_verify {
+            return Err(CommitGuardViolation::GuardTriggered {
+                guard_id: "require_cross_verify".to_owned(),
+                reason: format!(
+                    "change {} requires an independent passing cross-verification (/v1/changes/{}/verify)",
+                    change.change_id, change.change_id
+                ),
+            });
+        }
+    }
+
+    // 5. Protected paths check (applies to merge & prod deploy).
+    if !policy.protected_paths.is_empty() && !is_guard_approved("protected_paths") {
+        let mut matched: Vec<String> = Vec::new();
+        for effect in &change.staged_effects {
+            if let StagedEffect::GitPatch { files_changed, .. } = effect {
+                for file in files_changed {
+                    let norm_file = file.trim_matches('/');
+                    if policy.protected_paths.iter().any(|pat| {
+                        let norm_pat = pat.trim_matches('/');
+                        !norm_pat.is_empty()
+                            && (norm_file == norm_pat
+                                || norm_file.starts_with(&format!("{norm_pat}/")))
+                    }) && !matched.iter().any(|m| m == norm_file)
+                    {
+                        matched.push(norm_file.to_owned());
+                    }
+                }
+            }
+        }
+        if !matched.is_empty() {
+            return Err(CommitGuardViolation::GuardTriggered {
+                guard_id: "protected_paths".to_owned(),
+                reason: format!(
+                    "change {} modifies protected path(s): {}",
+                    change.change_id,
+                    matched.join(", ")
+                ),
+            });
+        }
+    }
+
+    // 6. Required Human approval review.
+    if policy.require_human_approval && !is_guard_approved("require_human_approval") {
+        let approved = reviews
+            .iter()
+            .any(|r| r.decision == ReviewDecision::Approve);
+        if !approved {
+            return Err(CommitGuardViolation::GuardTriggered {
+                guard_id: "require_human_approval".to_owned(),
+                reason: format!(
+                    "change {} requires an explicit approval review before {:?}",
+                    change.change_id, action
+                ),
+            });
+        }
+    }
+
+    // 7. Production deploy quorum gate.
+    if matches!(action, CommitGuardAction::Deploy { prod: true })
+        && policy.require_prod_deploy_quorum
+        && !is_guard_approved("prod_deploy_quorum")
+    {
+        return Err(CommitGuardViolation::GuardTriggered {
+            guard_id: "prod_deploy_quorum".to_owned(),
+            reason: format!(
+                "production deploy of change {} requires explicit Human quorum approval",
+                change.change_id
+            ),
+        });
+    }
+
+    Ok(())
 }

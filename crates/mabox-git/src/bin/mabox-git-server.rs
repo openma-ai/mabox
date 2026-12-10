@@ -248,6 +248,8 @@ async fn main() -> ExitCode {
         .ok()
         .filter(|v| !v.trim().is_empty())
         .unwrap_or_else(|| format!("http://{}", cfg.addr));
+    let require_grants = env::var("MABOX_GIT_REQUIRE_GRANTS")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
 
     let companion = Arc::new(
         ForgeCompanion::new(
@@ -260,7 +262,8 @@ async fn main() -> ExitCode {
         )
         .with_pack_store(pack_store)
         .with_tenant(cfg.mabox_tenant)
-        .with_public_git_base_url(public_git_base_url),
+        .with_public_git_base_url(public_git_base_url)
+        .with_require_grants(require_grants),
     );
 
     let ui_status = if cfg.ui_disabled {

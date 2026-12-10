@@ -27,8 +27,26 @@ fn resolve_git_endpoint(override_url: Option<&str>) -> String {
         .unwrap_or_else(|| DEFAULT_GIT_ENDPOINT.to_owned())
 }
 
-fn git_client(endpoint: &str, token: Option<String>) -> Result<ApiClient, String> {
-    ApiClient::new(endpoint, token).map_err(|e| e.to_string())
+fn resolve_git_grant(override_grant: Option<&str>) -> Option<String> {
+    if let Some(g) = override_grant.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(g.to_owned());
+    }
+    env::var("MABOX_GIT_GRANT")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+fn git_client(
+    endpoint: &str,
+    token: Option<String>,
+    grant: Option<&str>,
+) -> Result<ApiClient, String> {
+    let client = ApiClient::new(endpoint, token).map_err(|e| e.to_string())?;
+    Ok(match grant.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(g) => client.with_header("X-Mabox-Grant", g),
+        None => client,
+    })
 }
 
 fn percent_encode_segment(raw: &str) -> String {
@@ -48,15 +66,22 @@ fn print_git_help() {
     println!(
         "mabox git — AI-First Executable Forge & GitHub Shadow Companion CLI (RFC-0003)\n\n\
          USAGE\n\
-           mabox git [--git-endpoint URL] <SUBCOMMAND> [OPTIONS]\n\n\
+           mabox git [--git-endpoint URL] [--grant GRANT_ID] <SUBCOMMAND> [OPTIONS]\n\n\
          ENVIRONMENT\n\
-           MABOX_GIT_ENDPOINT    mabox-git-server HTTP endpoint (default {DEFAULT_GIT_ENDPOINT})\n\n\
+           MABOX_GIT_ENDPOINT    mabox-git-server HTTP endpoint (default {DEFAULT_GIT_ENDPOINT})\n\
+           MABOX_GIT_GRANT       Scoped RFC-0004 Grant ID sent as X-Mabox-Grant\n\n\
          SUBCOMMANDS\n\
            status                                       Check mabox-git-server health, mirrors, and active changes\n\
            space <add|ls|bake> [OPTIONS]                Manage standalone cloud-native Living Repo Spaces (zero GitHub dependency)\n\
+           intent <create|ls|get|claim|sub> [OPTIONS]   Manage first-class RFC-0004 Intents (GitHub-free)\n\
+           grant <issue|get|attenuate> [OPTIONS]        Issue, inspect, and monotonically attenuate ZSP Grants\n\
            mirror add <owner/repo> [OPTIONS]            Register a GitHub shadow mirror (`--sync bidirectional|pull_only`, `--branch`, `--local`, `--no-bake`)\n\
            mirror ls                                    List mirrored GitHub repositories & active Golden Snapshots\n\
            run <issue> --harnesses <h1,h2,...> [OPTS]   Fan out N parallel harness attempts on the warm main Golden Snapshot (`--repo`, `--verify`, `--solve-cmd`, `--verify-cmd`, `--pr`)\n\
+           verify <mr> [OPTIONS]                        Run independent cross-verification & attestation check (`--verify-cmd`, `--verifier`)\n\
+           review <mr> [OPTIONS]                        Record critique/approval/takeover diff (`--decision approve|request_changes|comment|reject`, `--comment`)\n\
+           decision <ls|create|resolve> [OPTIONS]       Inspect, escalate, or resolve NeedsDecision gates (Human grant required)\n\
+           guard <get|set> <owner/repo> [OPTIONS]       Inspect or configure declarative CommitGuard policies\n\
            attach <mr> [ACP OPTIONS] [-- <cmd...>]      Bridge directly into `mabox acp` 3-pipe WSS for instant human takeover\n\
            deploy <mr> [OPTIONS]                        Promote verified change (`--prod`, `--canary <pct>`, `--mode auto|isolate|service`, `--domain`)\n\
            merge <mr> [OPTIONS]                         Enqueue change into Speculative CoW Merge Queue (`--verify-cmd`, `--json`)\n\
@@ -70,11 +95,15 @@ pub(crate) async fn cmd_git(
     raw_args: &[String],
 ) -> Result<ExitCode, String> {
     let mut endpoint_override: Option<String> = None;
+    let mut grant_override: Option<String> = None;
     let mut idx = 0;
     while idx < raw_args.len() {
         match raw_args[idx].as_str() {
             "--git-endpoint" => {
                 endpoint_override = Some(take_value(raw_args, &mut idx, "--git-endpoint")?);
+            }
+            "--grant" => {
+                grant_override = Some(take_value(raw_args, &mut idx, "--grant")?);
             }
             "--json" => {
                 globals.json_output = true;
@@ -91,6 +120,7 @@ pub(crate) async fn cmd_git(
     };
 
     let endpoint = resolve_git_endpoint(endpoint_override.as_deref());
+    let grant = resolve_git_grant(grant_override.as_deref());
 
     match subcmd.as_str() {
         "-h" | "--help" | "help" => {
@@ -98,32 +128,56 @@ pub(crate) async fn cmd_git(
             Ok(ExitCode::SUCCESS)
         }
         "status" => {
-            cmd_git_status(globals, &endpoint, args).await?;
+            cmd_git_status(globals, &endpoint, grant.as_deref(), args).await?;
             Ok(ExitCode::SUCCESS)
         }
         "space" => {
-            cmd_git_space(globals, &endpoint, args).await?;
+            cmd_git_space(globals, &endpoint, grant.as_deref(), args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "intent" => {
+            cmd_git_intent(globals, &endpoint, grant.as_deref(), args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "grant" => {
+            cmd_git_grant(globals, &endpoint, grant.as_deref(), args).await?;
             Ok(ExitCode::SUCCESS)
         }
         "mirror" => {
-            cmd_git_mirror(globals, &endpoint, args).await?;
+            cmd_git_mirror(globals, &endpoint, grant.as_deref(), args).await?;
             Ok(ExitCode::SUCCESS)
         }
         "run" => {
-            cmd_git_run(globals, &endpoint, args).await?;
+            cmd_git_run(globals, &endpoint, grant.as_deref(), args).await?;
             Ok(ExitCode::SUCCESS)
         }
-        "attach" => cmd_git_attach(globals, &endpoint, args).await,
+        "verify" => {
+            cmd_git_verify(globals, &endpoint, grant.as_deref(), args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "review" => {
+            cmd_git_review(globals, &endpoint, grant.as_deref(), args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "decision" => {
+            cmd_git_decision(globals, &endpoint, grant.as_deref(), args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "guard" => {
+            cmd_git_guard(globals, &endpoint, grant.as_deref(), args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "attach" => cmd_git_attach(globals, &endpoint, grant.as_deref(), args).await,
         "deploy" => {
-            cmd_git_deploy(globals, &endpoint, args).await?;
+            cmd_git_deploy(globals, &endpoint, grant.as_deref(), args).await?;
             Ok(ExitCode::SUCCESS)
         }
         "merge" => {
-            cmd_git_merge(globals, &endpoint, args).await?;
+            cmd_git_merge(globals, &endpoint, grant.as_deref(), args).await?;
             Ok(ExitCode::SUCCESS)
         }
         "dataset" => {
-            cmd_git_dataset(globals, &endpoint, args).await?;
+            cmd_git_dataset(globals, &endpoint, grant.as_deref(), args).await?;
             Ok(ExitCode::SUCCESS)
         }
         other => Err(format!(
@@ -135,6 +189,7 @@ pub(crate) async fn cmd_git(
 async fn cmd_git_status(
     globals: &GlobalOpts,
     endpoint: &str,
+    grant: Option<&str>,
     args: &[String],
 ) -> Result<(), String> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
@@ -142,7 +197,7 @@ async fn cmd_git_status(
         return Ok(());
     }
     let json_flag = globals.json_output || args.iter().any(|a| a == "--json");
-    let client = git_client(endpoint, globals.token.clone())?;
+    let client = git_client(endpoint, globals.token.clone(), grant)?;
     let health: Value = client
         .get_json("/healthz")
         .await
@@ -189,13 +244,14 @@ async fn cmd_git_status(
 async fn cmd_git_mirror(
     globals: &mut GlobalOpts,
     endpoint: &str,
+    grant: Option<&str>,
     args: &[String],
 ) -> Result<(), String> {
     let Some((action, sub_args)) = args.split_first() else {
         println!("Usage: mabox git mirror <add|ls> [OPTIONS]");
         return Ok(());
     };
-    let client = git_client(endpoint, globals.token.clone())?;
+    let client = git_client(endpoint, globals.token.clone(), grant)?;
 
     match action.as_str() {
         "ls" | "list" => {
@@ -316,13 +372,14 @@ async fn cmd_git_mirror(
 async fn cmd_git_space(
     globals: &mut GlobalOpts,
     endpoint: &str,
+    grant: Option<&str>,
     args: &[String],
 ) -> Result<(), String> {
     let Some((action, sub_args)) = args.split_first() else {
         println!("Usage: mabox git space <add|ls|bake> [OPTIONS]");
         return Ok(());
     };
-    let client = git_client(endpoint, globals.token.clone())?;
+    let client = git_client(endpoint, globals.token.clone(), grant)?;
 
     match action.as_str() {
         "ls" | "list" => {
@@ -497,6 +554,7 @@ async fn cmd_git_space(
 async fn cmd_git_run(
     globals: &mut GlobalOpts,
     endpoint: &str,
+    grant: Option<&str>,
     args: &[String],
 ) -> Result<(), String> {
     let mut issue_id: Option<String> = None;
@@ -566,7 +624,7 @@ async fn cmd_git_run(
         ];
     }
 
-    let client = git_client(endpoint, globals.token.clone())?;
+    let client = git_client(endpoint, globals.token.clone(), grant)?;
     let resolved_repo = if let Some(r) = repo_id {
         r
     } else {
@@ -640,6 +698,7 @@ async fn cmd_git_run(
 async fn cmd_git_attach(
     globals: &mut GlobalOpts,
     endpoint: &str,
+    grant: Option<&str>,
     args: &[String],
 ) -> Result<ExitCode, String> {
     let (flag_slice, cmd_slice) = match args.iter().position(|a| a == "--") {
@@ -684,7 +743,7 @@ async fn cmd_git_attach(
         "missing MR / change reference; usage: `mabox git attach mr/42`".to_owned()
     })?;
 
-    let client = git_client(endpoint, globals.token.clone())?;
+    let client = git_client(endpoint, globals.token.clone(), grant)?;
     let encoded = percent_encode_segment(&mr_ref);
     let target: Value = client
         .get_json(&format!("/v1/changes/{encoded}/attach"))
@@ -752,6 +811,7 @@ pub(crate) fn build_acp_attach_args(
 async fn cmd_git_deploy(
     globals: &mut GlobalOpts,
     endpoint: &str,
+    grant: Option<&str>,
     args: &[String],
 ) -> Result<(), String> {
     let mut mr_ref: Option<String> = None;
@@ -802,7 +862,7 @@ async fn cmd_git_deploy(
         "missing MR / change reference; usage: `mabox git deploy mr/42 --prod`".to_owned()
     })?;
 
-    let client = git_client(endpoint, globals.token.clone())?;
+    let client = git_client(endpoint, globals.token.clone(), grant)?;
     let encoded = percent_encode_segment(&mr_ref);
     let payload = json!({
         "prod": prod,
@@ -847,6 +907,7 @@ async fn cmd_git_deploy(
 async fn cmd_git_merge(
     globals: &mut GlobalOpts,
     endpoint: &str,
+    grant: Option<&str>,
     args: &[String],
 ) -> Result<(), String> {
     let mut mr_ref: Option<String> = None;
@@ -876,7 +937,7 @@ async fn cmd_git_merge(
         "missing MR / change reference; usage: `mabox git merge mr/42`".to_owned()
     })?;
 
-    let client = git_client(endpoint, globals.token.clone())?;
+    let client = git_client(endpoint, globals.token.clone(), grant)?;
     let encoded = percent_encode_segment(&mr_ref);
     let payload = json!({
         "verify_cmd": verify_cmd,
@@ -975,6 +1036,7 @@ pub(crate) fn parse_dataset_export_args(
 async fn cmd_git_dataset(
     globals: &mut GlobalOpts,
     endpoint: &str,
+    grant: Option<&str>,
     args: &[String],
 ) -> Result<(), String> {
     let Some((action, sub_args)) = args.split_first() else {
@@ -998,7 +1060,7 @@ async fn cmd_git_dataset(
         return Ok(());
     };
 
-    let client = git_client(endpoint, globals.token.clone())?;
+    let client = git_client(endpoint, globals.token.clone(), grant)?;
     let payload = json!({
         "tenant_id": parsed.tenant_id,
         "formats": parsed.formats,
@@ -1048,6 +1110,714 @@ async fn cmd_git_dataset(
         }
     }
     Ok(())
+}
+
+fn parse_capability_pairs(raw: &str) -> Result<serde_json::Map<String, Value>, String> {
+    let mut map = serde_json::Map::new();
+    for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let Some((scope, level)) = item.split_once('=') else {
+            return Err(format!(
+                "invalid capability {item:?}; expected scope=deny|read|stage_write|direct_write"
+            ));
+        };
+        let norm = level.trim().to_ascii_lowercase();
+        if !matches!(
+            norm.as_str(),
+            "deny" | "read" | "stage_write" | "direct_write"
+        ) {
+            return Err(format!("invalid capability level {level:?}"));
+        }
+        map.insert(scope.trim().to_owned(), Value::String(norm));
+    }
+    Ok(map)
+}
+
+#[allow(clippy::too_many_lines)]
+async fn cmd_git_intent(
+    globals: &mut GlobalOpts,
+    endpoint: &str,
+    grant: Option<&str>,
+    args: &[String],
+) -> Result<(), String> {
+    let Some((action, sub_args)) = args.split_first() else {
+        println!("Usage: mabox git intent <create|ls|get|claim|sub> [OPTIONS]");
+        return Ok(());
+    };
+    let client = git_client(endpoint, globals.token.clone(), grant)?;
+    match action.as_str() {
+        "ls" | "list" => {
+            let mut repo: Option<String> = None;
+            let mut i = 0;
+            while i < sub_args.len() {
+                match sub_args[i].as_str() {
+                    "--repo" => repo = Some(take_value(sub_args, &mut i, "--repo")?),
+                    "--json" => {
+                        globals.json_output = true;
+                        i += 1;
+                    }
+                    other => return Err(format!("unknown option for `intent ls`: {other}")),
+                }
+            }
+            let path = match repo {
+                Some(r) => format!("/v1/intents?repo_id={}", percent_encode_segment(&r)),
+                None => "/v1/intents".to_owned(),
+            };
+            let resp: Value = client.get_json(&path).await.map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        "get" => {
+            let id = sub_args
+                .first()
+                .ok_or_else(|| "usage: mabox git intent get <intent_id>".to_owned())?;
+            let resp: Value = client
+                .get_json(&format!("/v1/intents/{}", percent_encode_segment(id)))
+                .await
+                .map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        "create" => {
+            let mut repo: Option<String> = None;
+            let mut title: Option<String> = None;
+            let mut description = String::new();
+            let mut verifiers: Vec<String> = Vec::new();
+            let mut budget: Option<u32> = None;
+            let mut owner: Option<String> = None;
+            let mut i = 0;
+            while i < sub_args.len() {
+                match sub_args[i].as_str() {
+                    "--repo" => repo = Some(take_value(sub_args, &mut i, "--repo")?),
+                    "--title" => title = Some(take_value(sub_args, &mut i, "--title")?),
+                    "--description" => {
+                        description = take_value(sub_args, &mut i, "--description")?;
+                    }
+                    "--verifier" => {
+                        verifiers.push(take_value(sub_args, &mut i, "--verifier")?);
+                    }
+                    "--owner" => owner = Some(take_value(sub_args, &mut i, "--owner")?),
+                    "--budget" => {
+                        let raw = take_value(sub_args, &mut i, "--budget")?;
+                        budget = Some(
+                            raw.parse::<u32>()
+                                .map_err(|e| format!("invalid --budget {raw:?}: {e}"))?,
+                        );
+                    }
+                    "--json" => {
+                        globals.json_output = true;
+                        i += 1;
+                    }
+                    other => return Err(format!("unknown option for `intent create`: {other}")),
+                }
+            }
+            let payload = json!({
+                "repo_id": repo.ok_or_else(|| "missing --repo <owner/repo>".to_owned())?,
+                "title": title.ok_or_else(|| "missing --title TEXT".to_owned())?,
+                "description": description,
+                "verifiers": verifiers,
+                "owner": owner,
+                "budget_max_attempts": budget,
+            });
+            let resp: Value = client
+                .post_json("/v1/intents", &payload)
+                .await
+                .map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        "claim" => {
+            let mut intent_id: Option<String> = None;
+            let mut claimant: Option<String> = None;
+            let mut lease_ttl_ms: Option<u64> = None;
+            let mut i = 0;
+            while i < sub_args.len() {
+                match sub_args[i].as_str() {
+                    "--claimant" => claimant = Some(take_value(sub_args, &mut i, "--claimant")?),
+                    "--ttl-ms" => {
+                        let raw = take_value(sub_args, &mut i, "--ttl-ms")?;
+                        lease_ttl_ms = Some(
+                            raw.parse::<u64>()
+                                .map_err(|e| format!("invalid --ttl-ms {raw:?}: {e}"))?,
+                        );
+                    }
+                    "--json" => {
+                        globals.json_output = true;
+                        i += 1;
+                    }
+                    other if !other.starts_with('-') && intent_id.is_none() => {
+                        intent_id = Some(other.to_owned());
+                        i += 1;
+                    }
+                    other => return Err(format!("unknown option for `intent claim`: {other}")),
+                }
+            }
+            let id = intent_id.ok_or_else(|| "missing <intent_id>".to_owned())?;
+            let payload = json!({
+                "claimant": claimant.ok_or_else(|| "missing --claimant NAME".to_owned())?,
+                "lease_ttl_ms": lease_ttl_ms,
+                "grant_id": grant,
+            });
+            let resp: Value = client
+                .post_json(
+                    &format!("/v1/intents/{}/claim", percent_encode_segment(&id)),
+                    &payload,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        "sub" => {
+            let mut parent_id: Option<String> = None;
+            let mut title: Option<String> = None;
+            let mut harness = "agent".to_owned();
+            let mut ceiling = "stage_write".to_owned();
+            let mut caps_raw = "sandbox.exec=stage_write,repo.patch=stage_write".to_owned();
+            let mut ttl_ms: u64 = 600_000;
+            let mut i = 0;
+            while i < sub_args.len() {
+                match sub_args[i].as_str() {
+                    "--title" => title = Some(take_value(sub_args, &mut i, "--title")?),
+                    "--harness" => harness = take_value(sub_args, &mut i, "--harness")?,
+                    "--ceiling" => ceiling = take_value(sub_args, &mut i, "--ceiling")?,
+                    "--caps" => caps_raw = take_value(sub_args, &mut i, "--caps")?,
+                    "--ttl-ms" => {
+                        let raw = take_value(sub_args, &mut i, "--ttl-ms")?;
+                        ttl_ms = raw
+                            .parse::<u64>()
+                            .map_err(|e| format!("invalid --ttl-ms {raw:?}: {e}"))?;
+                    }
+                    "--json" => {
+                        globals.json_output = true;
+                        i += 1;
+                    }
+                    other if !other.starts_with('-') && parent_id.is_none() => {
+                        parent_id = Some(other.to_owned());
+                        i += 1;
+                    }
+                    other => return Err(format!("unknown option for `intent sub`: {other}")),
+                }
+            }
+            let pid = parent_id.ok_or_else(|| "missing <parent_intent_id>".to_owned())?;
+            let caps = parse_capability_pairs(&caps_raw)?;
+            let payload = json!({
+                "title": title.ok_or_else(|| "missing --title TEXT".to_owned())?,
+                "parent_grant_id": grant,
+                "child_principal": {
+                    "kind": "agent",
+                    "harness": harness,
+                    "model": "default",
+                    "version": "latest",
+                    "owner_subject": "human",
+                },
+                "child_ceiling": ceiling,
+                "child_capabilities": caps,
+                "child_ttl_ms": ttl_ms,
+            });
+            let resp: Value = client
+                .post_json(
+                    &format!("/v1/intents/{}/sub-intents", percent_encode_segment(&pid)),
+                    &payload,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown `mabox git intent` action {other:?} (expected create|ls|get|claim|sub)"
+        )),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn cmd_git_grant(
+    globals: &mut GlobalOpts,
+    endpoint: &str,
+    grant: Option<&str>,
+    args: &[String],
+) -> Result<(), String> {
+    let Some((action, sub_args)) = args.split_first() else {
+        println!("Usage: mabox git grant <issue|get|attenuate> [OPTIONS]");
+        return Ok(());
+    };
+    let client = git_client(endpoint, globals.token.clone(), grant)?;
+    match action.as_str() {
+        "get" => {
+            let id = sub_args
+                .first()
+                .ok_or_else(|| "usage: mabox git grant get <grant_id>".to_owned())?;
+            let resp: Value = client
+                .get_json(&format!("/v1/grants/{}", percent_encode_segment(id)))
+                .await
+                .map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        "issue" => {
+            let mut subject = "human".to_owned();
+            let mut tenant = globals.tenant.clone();
+            let mut ceiling = "direct_write".to_owned();
+            let mut caps_raw = "sandbox.exec=stage_write,repo.patch=stage_write,repo.main=direct_write,service.deploy=direct_write,intent.delegate=stage_write,decision.resolve=direct_write,policy.admin=direct_write".to_owned();
+            let mut ttl_ms: u64 = 3_600_000;
+            let mut i = 0;
+            while i < sub_args.len() {
+                match sub_args[i].as_str() {
+                    "--subject" => subject = take_value(sub_args, &mut i, "--subject")?,
+                    "--tenant" => tenant = take_value(sub_args, &mut i, "--tenant")?,
+                    "--ceiling" => ceiling = take_value(sub_args, &mut i, "--ceiling")?,
+                    "--caps" => caps_raw = take_value(sub_args, &mut i, "--caps")?,
+                    "--ttl-ms" => {
+                        let raw = take_value(sub_args, &mut i, "--ttl-ms")?;
+                        ttl_ms = raw
+                            .parse::<u64>()
+                            .map_err(|e| format!("invalid --ttl-ms {raw:?}: {e}"))?;
+                    }
+                    "--json" => {
+                        globals.json_output = true;
+                        i += 1;
+                    }
+                    other => return Err(format!("unknown option for `grant issue`: {other}")),
+                }
+            }
+            let caps = parse_capability_pairs(&caps_raw)?;
+            let payload = json!({
+                "principal": { "kind": "human", "subject": subject, "tenant": tenant },
+                "ceiling": ceiling,
+                "capabilities": caps,
+                "ttl_ms": ttl_ms,
+            });
+            let resp: Value = client
+                .post_json("/v1/grants", &payload)
+                .await
+                .map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        "attenuate" => {
+            let mut parent_id: Option<String> = None;
+            let mut harness = "agent".to_owned();
+            let mut owner = "human".to_owned();
+            let mut ceiling = "stage_write".to_owned();
+            let mut caps_raw = "sandbox.exec=stage_write,repo.patch=stage_write".to_owned();
+            let mut ttl_ms: u64 = 600_000;
+            let mut i = 0;
+            while i < sub_args.len() {
+                match sub_args[i].as_str() {
+                    "--harness" => harness = take_value(sub_args, &mut i, "--harness")?,
+                    "--owner" => owner = take_value(sub_args, &mut i, "--owner")?,
+                    "--ceiling" => ceiling = take_value(sub_args, &mut i, "--ceiling")?,
+                    "--caps" => caps_raw = take_value(sub_args, &mut i, "--caps")?,
+                    "--ttl-ms" => {
+                        let raw = take_value(sub_args, &mut i, "--ttl-ms")?;
+                        ttl_ms = raw
+                            .parse::<u64>()
+                            .map_err(|e| format!("invalid --ttl-ms {raw:?}: {e}"))?;
+                    }
+                    "--json" => {
+                        globals.json_output = true;
+                        i += 1;
+                    }
+                    other if !other.starts_with('-') && parent_id.is_none() => {
+                        parent_id = Some(other.to_owned());
+                        i += 1;
+                    }
+                    other => return Err(format!("unknown option for `grant attenuate`: {other}")),
+                }
+            }
+            let pid = parent_id.ok_or_else(|| "missing <parent_grant_id>".to_owned())?;
+            let caps = parse_capability_pairs(&caps_raw)?;
+            let payload = json!({
+                "principal": {
+                    "kind": "agent",
+                    "harness": harness,
+                    "model": "default",
+                    "version": "latest",
+                    "owner_subject": owner,
+                },
+                "ceiling": ceiling,
+                "capabilities": caps,
+                "ttl_ms": ttl_ms,
+            });
+            let resp: Value = client
+                .post_json(
+                    &format!("/v1/grants/{}/attenuate", percent_encode_segment(&pid)),
+                    &payload,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown `mabox git grant` action {other:?} (expected issue|get|attenuate)"
+        )),
+    }
+}
+
+async fn cmd_git_verify(
+    globals: &mut GlobalOpts,
+    endpoint: &str,
+    grant: Option<&str>,
+    args: &[String],
+) -> Result<(), String> {
+    let mut mr_ref: Option<String> = None;
+    let mut verify_cmd: Option<String> = None;
+    let mut verifier: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--verify-cmd" => verify_cmd = Some(take_value(args, &mut i, "--verify-cmd")?),
+            "--verifier" => verifier = Some(take_value(args, &mut i, "--verifier")?),
+            "--json" => {
+                globals.json_output = true;
+                i += 1;
+            }
+            other if !other.starts_with('-') && mr_ref.is_none() => {
+                mr_ref = Some(other.to_owned());
+                i += 1;
+            }
+            other => return Err(format!("unknown option for `mabox git verify`: {other}")),
+        }
+    }
+    let mr = mr_ref.ok_or_else(|| "usage: mabox git verify <mr> [--verify-cmd CMD]".to_owned())?;
+    let client = git_client(endpoint, globals.token.clone(), grant)?;
+    let payload = json!({
+        "verifier_agent": verifier,
+        "verify_cmd": verify_cmd,
+        "grant_id": grant,
+    });
+    let resp: Value = client
+        .post_json(
+            &format!("/v1/changes/{}/verify", percent_encode_segment(&mr)),
+            &payload,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+async fn cmd_git_review(
+    globals: &mut GlobalOpts,
+    endpoint: &str,
+    grant: Option<&str>,
+    args: &[String],
+) -> Result<(), String> {
+    let mut mr_ref: Option<String> = None;
+    let mut decision = "comment".to_owned();
+    let mut reviewer = "human".to_owned();
+    let mut comment = String::new();
+    let mut takeover_diff: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--decision" => decision = take_value(args, &mut i, "--decision")?,
+            "--reviewer" => reviewer = take_value(args, &mut i, "--reviewer")?,
+            "--comment" => comment = take_value(args, &mut i, "--comment")?,
+            "--takeover-diff" => {
+                takeover_diff = Some(take_value(args, &mut i, "--takeover-diff")?);
+            }
+            "--json" => {
+                globals.json_output = true;
+                i += 1;
+            }
+            other if !other.starts_with('-') && mr_ref.is_none() => {
+                mr_ref = Some(other.to_owned());
+                i += 1;
+            }
+            other => return Err(format!("unknown option for `mabox git review`: {other}")),
+        }
+    }
+    let mr = mr_ref.ok_or_else(|| {
+        "usage: mabox git review <mr> --decision approve|comment|reject".to_owned()
+    })?;
+    let client = git_client(endpoint, globals.token.clone(), grant)?;
+    let payload = json!({
+        "reviewer": reviewer,
+        "decision": decision,
+        "comment": comment,
+        "takeover_acp_diff": takeover_diff,
+        "grant_id": grant,
+    });
+    let resp: Value = client
+        .post_json(
+            &format!("/v1/changes/{}/review", percent_encode_segment(&mr)),
+            &payload,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+async fn cmd_git_decision(
+    globals: &mut GlobalOpts,
+    endpoint: &str,
+    grant: Option<&str>,
+    args: &[String],
+) -> Result<(), String> {
+    let Some((action, sub_args)) = args.split_first() else {
+        println!("Usage: mabox git decision <ls|create|resolve> [OPTIONS]");
+        return Ok(());
+    };
+    let client = git_client(endpoint, globals.token.clone(), grant)?;
+    match action.as_str() {
+        "ls" | "list" => {
+            let mut repo: Option<String> = None;
+            let mut status: Option<String> = None;
+            let mut i = 0;
+            while i < sub_args.len() {
+                match sub_args[i].as_str() {
+                    "--repo" => repo = Some(take_value(sub_args, &mut i, "--repo")?),
+                    "--status" => status = Some(take_value(sub_args, &mut i, "--status")?),
+                    "--json" => {
+                        globals.json_output = true;
+                        i += 1;
+                    }
+                    other => return Err(format!("unknown option for `decision ls`: {other}")),
+                }
+            }
+            let mut params = Vec::new();
+            if let Some(r) = repo {
+                params.push(format!("repo_id={}", percent_encode_segment(&r)));
+            }
+            if let Some(s) = status {
+                params.push(format!("status={}", percent_encode_segment(&s)));
+            }
+            let path = if params.is_empty() {
+                "/v1/decisions".to_owned()
+            } else {
+                format!("/v1/decisions?{}", params.join("&"))
+            };
+            let resp: Value = client.get_json(&path).await.map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        "create" => {
+            let mut repo: Option<String> = None;
+            let mut change_id: Option<String> = None;
+            let mut intent_id: Option<String> = None;
+            let mut reason: Option<String> = None;
+            let mut options: Vec<String> = Vec::new();
+            let mut i = 0;
+            while i < sub_args.len() {
+                match sub_args[i].as_str() {
+                    "--repo" => repo = Some(take_value(sub_args, &mut i, "--repo")?),
+                    "--change" => change_id = Some(take_value(sub_args, &mut i, "--change")?),
+                    "--intent" => intent_id = Some(take_value(sub_args, &mut i, "--intent")?),
+                    "--reason" => reason = Some(take_value(sub_args, &mut i, "--reason")?),
+                    "--option" => options.push(take_value(sub_args, &mut i, "--option")?),
+                    "--json" => {
+                        globals.json_output = true;
+                        i += 1;
+                    }
+                    other => return Err(format!("unknown option for `decision create`: {other}")),
+                }
+            }
+            let payload = json!({
+                "repo_id": repo.ok_or_else(|| "missing --repo <owner/repo>".to_owned())?,
+                "change_id": change_id,
+                "intent_id": intent_id,
+                "reason": reason.ok_or_else(|| "missing --reason TEXT".to_owned())?,
+                "options": options,
+            });
+            let resp: Value = client
+                .post_json("/v1/decisions", &payload)
+                .await
+                .map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        "resolve" => {
+            let mut decision_id: Option<String> = None;
+            let mut option: Option<String> = None;
+            let mut note: Option<String> = None;
+            let mut i = 0;
+            while i < sub_args.len() {
+                match sub_args[i].as_str() {
+                    "--option" => option = Some(take_value(sub_args, &mut i, "--option")?),
+                    "--note" => note = Some(take_value(sub_args, &mut i, "--note")?),
+                    "--json" => {
+                        globals.json_output = true;
+                        i += 1;
+                    }
+                    other if !other.starts_with('-') && decision_id.is_none() => {
+                        decision_id = Some(other.to_owned());
+                        i += 1;
+                    }
+                    other => return Err(format!("unknown option for `decision resolve`: {other}")),
+                }
+            }
+            let id = decision_id.ok_or_else(|| "missing <decision_id>".to_owned())?;
+            let payload = json!({
+                "selected_option": option.ok_or_else(|| "missing --option OPT".to_owned())?,
+                "note": note,
+                "grant_id": grant,
+            });
+            let resp: Value = client
+                .post_json(
+                    &format!("/v1/decisions/{}/resolve", percent_encode_segment(&id)),
+                    &payload,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown `mabox git decision` action {other:?} (expected ls|create|resolve)"
+        )),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn cmd_git_guard(
+    globals: &mut GlobalOpts,
+    endpoint: &str,
+    grant: Option<&str>,
+    args: &[String],
+) -> Result<(), String> {
+    let Some((action, sub_args)) = args.split_first() else {
+        println!("Usage: mabox git guard <get|set> <owner/repo> [OPTIONS]");
+        return Ok(());
+    };
+    let client = git_client(endpoint, globals.token.clone(), grant)?;
+    match action.as_str() {
+        "get" => {
+            let repo = sub_args
+                .first()
+                .ok_or_else(|| "usage: mabox git guard get <owner/repo>".to_owned())?;
+            let Some((owner, name)) = repo.trim().split_once('/') else {
+                return Err(format!("invalid repo slug {repo:?}; expected <owner/repo>"));
+            };
+            let resp: Value = client
+                .get_json(&format!(
+                    "/v1/repos/{}/{}/commit-guard",
+                    percent_encode_segment(owner),
+                    percent_encode_segment(name)
+                ))
+                .await
+                .map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        "set" => {
+            let mut repo: Option<String> = None;
+            let mut require_attestation = false;
+            let mut require_cross_verify = false;
+            let mut require_human_approval = false;
+            let mut require_prod_quorum = false;
+            let mut protected_paths: Vec<String> = Vec::new();
+            let mut i = 0;
+            while i < sub_args.len() {
+                match sub_args[i].as_str() {
+                    "--require-attestation" => {
+                        require_attestation = true;
+                        i += 1;
+                    }
+                    "--require-cross-verify" => {
+                        require_cross_verify = true;
+                        i += 1;
+                    }
+                    "--require-human-approval" => {
+                        require_human_approval = true;
+                        i += 1;
+                    }
+                    "--require-prod-quorum" => {
+                        require_prod_quorum = true;
+                        i += 1;
+                    }
+                    "--protect-path" => {
+                        protected_paths.push(take_value(sub_args, &mut i, "--protect-path")?);
+                    }
+                    "--json" => {
+                        globals.json_output = true;
+                        i += 1;
+                    }
+                    other if !other.starts_with('-') && repo.is_none() => {
+                        repo = Some(other.to_owned());
+                        i += 1;
+                    }
+                    other => return Err(format!("unknown option for `guard set`: {other}")),
+                }
+            }
+            let repo = repo.ok_or_else(|| "missing <owner/repo>".to_owned())?;
+            let Some((owner, name)) = repo.trim().split_once('/') else {
+                return Err(format!("invalid repo slug {repo:?}; expected <owner/repo>"));
+            };
+            let payload = json!({
+                "require_verified_attestation": require_attestation,
+                "require_cross_verify": require_cross_verify,
+                "require_human_approval": require_human_approval,
+                "protected_paths": protected_paths,
+                "require_prod_deploy_quorum": require_prod_quorum,
+                "grant_id": grant,
+            });
+            let resp: Value = client
+                .put_json(
+                    &format!(
+                        "/v1/repos/{}/{}/commit-guard",
+                        percent_encode_segment(owner),
+                        percent_encode_segment(name)
+                    ),
+                    &payload,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown `mabox git guard` action {other:?} (expected get|set)"
+        )),
+    }
 }
 
 #[cfg(test)]

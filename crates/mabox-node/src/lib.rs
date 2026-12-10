@@ -1886,8 +1886,24 @@ impl FirecrackerRuntimeConfig {
     }
 }
 
-struct SnapshotPageSource {
+/// [`PageSource`] adapter over a [`MemorySnapshotView`] with automatic Linux `io_uring`
+/// batched read acceleration (`IORING_OP_READ`, `QD=32`) for cold `NVMe` working-set replay.
+pub struct SnapshotPageSource {
     view: MemorySnapshotView,
+    #[cfg(target_os = "linux")]
+    io_uring: Mutex<Option<mabox_ublk::IoUringDataPlane>>,
+}
+
+impl SnapshotPageSource {
+    /// Creates a new [`SnapshotPageSource`] wrapping `view`.
+    #[must_use]
+    pub const fn new(view: MemorySnapshotView) -> Self {
+        Self {
+            view,
+            #[cfg(target_os = "linux")]
+            io_uring: Mutex::new(None),
+        }
+    }
 }
 
 impl PageSource for SnapshotPageSource {
@@ -1918,6 +1934,97 @@ impl PageSource for SnapshotPageSource {
             Ok(None) => Ok(None),
             Err(error) => Err(io::Error::other(error.to_string())),
         }
+    }
+
+    fn supports_batched_cached_reads(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.view.local_base_file().is_some()
+                && host_allows_io_uring()
+                && mabox_ublk::is_io_uring_dataplane_supported()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    fn try_read_cached_ranges_batch(
+        &self,
+        ops: &mut [(u64, &mut [u8])],
+        out: &mut [Option<PageContent>],
+    ) -> io::Result<()> {
+        if ops.len() <= 1 || !self.supports_batched_cached_reads() {
+            for ((offset, buf), slot) in ops.iter_mut().zip(out.iter_mut()) {
+                *slot = self.try_read_cached_range(*offset, buf)?;
+            }
+            return Ok(());
+        }
+
+        #[cfg(target_os = "linux")]
+        if let Some(base_file) = self.view.local_base_file() {
+            let mut direct_indices: Vec<usize> = Vec::with_capacity(ops.len());
+            let mut fallback_indices: Vec<usize> = Vec::new();
+            for (idx, (offset, buf)) in ops.iter().enumerate() {
+                if !buf.is_empty()
+                    && self
+                        .view
+                        .range_has_no_overlay_extents(*offset, buf.len() as u64)
+                {
+                    direct_indices.push(idx);
+                } else {
+                    fallback_indices.push(idx);
+                }
+            }
+
+            if direct_indices.len() > 1 {
+                let mut ring_guard = self
+                    .io_uring
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let ring = ring_guard.get_or_insert_with(|| {
+                    mabox_ublk::IoUringDataPlane::open_with_depth(
+                        mabox_ublk::DEFAULT_IO_URING_QUEUE_DEPTH,
+                    )
+                });
+                // Build a mutable slice view of the direct-read entries in index order.
+                let mut direct_ops: Vec<(u64, &mut [u8])> =
+                    Vec::with_capacity(direct_indices.len());
+                let mut next_direct = 0_usize;
+                for (idx, (offset, buf)) in ops.iter_mut().enumerate() {
+                    if direct_indices.get(next_direct) == Some(&idx) {
+                        direct_ops.push((*offset, &mut **buf));
+                        next_direct += 1;
+                    }
+                }
+                ring.read_batch(base_file, &mut direct_ops)?;
+                for (&idx, (_, buf)) in direct_indices.iter().zip(direct_ops.iter()) {
+                    let kind = if buf.iter().all(|&b| b == 0) {
+                        PageContent::Zero
+                    } else {
+                        PageContent::Data
+                    };
+                    if let Some(slot) = out.get_mut(idx) {
+                        *slot = Some(kind);
+                    }
+                }
+                drop(direct_ops);
+                drop(ring_guard);
+
+                for idx in fallback_indices {
+                    if let (Some((offset, buf)), Some(slot)) = (ops.get_mut(idx), out.get_mut(idx))
+                    {
+                        *slot = self.try_read_cached_range(*offset, buf)?;
+                    }
+                }
+                return Ok(());
+            }
+        }
+
+        for ((offset, buf), slot) in ops.iter_mut().zip(out.iter_mut()) {
+            *slot = self.try_read_cached_range(*offset, buf)?;
+        }
+        Ok(())
     }
 
     fn is_prefetch_active(&self) -> bool {
@@ -7732,7 +7839,7 @@ impl FirecrackerRuntime {
             let view_for_stats = view.clone();
             match UffdMemoryServer::spawn_with_options(
                 &uffd_socket,
-                Arc::new(SnapshotPageSource { view }),
+                Arc::new(SnapshotPageSource::new(view)),
                 uffd_config,
                 working_set_options,
             ) {

@@ -505,6 +505,38 @@ pub trait PageSource: Send + Sync + 'static {
         }
     }
 
+    /// Returns `true` when this source accelerates multi-range reads via batched I/O
+    /// (for example, Linux `io_uring` `IORING_OP_READ` over a local `NVMe` snapshot file).
+    ///
+    /// When `false`, background working-set replay reads one slice at a time directly into
+    /// the shared scratch buffer with zero extra staging allocation.
+    fn supports_batched_cached_reads(&self) -> bool {
+        false
+    }
+
+    /// Batched non-blocking read used by background working-set replay prefetch.
+    ///
+    /// Implementations backed by local files on Linux override this to submit multiple
+    /// non-contiguous ranges concurrently in a single `io_uring_enter` syscall (`QD=N`),
+    /// saturating cold `NVMe` random read IOPS while foreground demand faults continue
+    /// executing synchronously at lowest P50/P99 latency.
+    ///
+    /// Implementations must populate `out[i]` for every `ops[i]` (`out.len() == ops.len()`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`io::Error`] if reading locally cached bytes fails.
+    fn try_read_cached_ranges_batch(
+        &self,
+        ops: &mut [(u64, &mut [u8])],
+        out: &mut [Option<PageContent>],
+    ) -> io::Result<()> {
+        for ((offset, buf), slot) in ops.iter_mut().zip(out.iter_mut()) {
+            *slot = self.try_read_cached_range(*offset, buf)?;
+        }
+        Ok(())
+    }
+
     /// Returns `true` while an external background storage prefetcher is
     /// actively streaming remote chunks into local cache.
     fn is_prefetch_active(&self) -> bool {
@@ -1730,12 +1762,41 @@ enum ReplayBatchOutcome {
 }
 
 #[cfg(any(target_os = "linux", test))]
+const REPLAY_IO_BATCH_MAX_SLICES: usize = 32;
+#[cfg(any(target_os = "linux", test))]
+const REPLAY_IO_BATCH_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+#[cfg(any(target_os = "linux", test))]
+struct PlannedReplaySlice {
+    region_index: usize,
+    page_index: usize,
+    page_size: usize,
+    page_count: usize,
+    logical_offset: u64,
+    aligned_host_addr: u64,
+    total_bytes: usize,
+    read_bytes: usize,
+}
+
+#[cfg(any(target_os = "linux", test))]
+struct PrefetchedReplaySlice {
+    region_index: usize,
+    page_index: usize,
+    page_size: usize,
+    page_count: usize,
+    aligned_host_addr: u64,
+    content: PageContent,
+    data: Vec<u8>,
+}
+
+#[cfg(any(target_os = "linux", test))]
 struct WorkingSetReplayCursor {
     ranges: Vec<WorkingSetReplayRange>,
     range_idx: usize,
     in_range_offset: usize,
     max_batch_pages: usize,
     waiting_for_cache: bool,
+    prefetched: VecDeque<PrefetchedReplaySlice>,
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1747,11 +1808,12 @@ impl WorkingSetReplayCursor {
             in_range_offset: 0,
             max_batch_pages: plan.max_batch_pages.clamp(1, MAX_PREFETCH_PAGES),
             waiting_for_cache: false,
+            prefetched: VecDeque::new(),
         }
     }
 
     fn has_remaining(&self) -> bool {
-        self.range_idx < self.ranges.len()
+        !self.prefetched.is_empty() || self.range_idx < self.ranges.len()
     }
 
     fn is_waiting_for_cache(&self) -> bool {
@@ -1780,6 +1842,353 @@ impl WorkingSetReplayCursor {
         self.in_range_offset = 0;
     }
 
+    fn plan_next_slice(&mut self, ctx: &FaultContext<'_>) -> Option<PlannedReplaySlice> {
+        let source_logical_bytes = ctx.source.logical_bytes();
+        while let Some(&range) = self.ranges.get(self.range_idx) {
+            if self.in_range_offset >= range.byte_len {
+                self.advance_range();
+                continue;
+            }
+            let remaining_in_range = range.byte_len - self.in_range_offset;
+            let Some(cur_logical_offset) = range
+                .logical_offset
+                .checked_add(u64::try_from(self.in_range_offset).unwrap_or(u64::MAX))
+            else {
+                self.advance_range();
+                continue;
+            };
+            if cur_logical_offset >= source_logical_bytes {
+                self.advance_range();
+                continue;
+            }
+            let Some(fault) = ctx.region_map.resolve_logical_offset(cur_logical_offset) else {
+                self.advance_range();
+                continue;
+            };
+            let Some(bitmap) = ctx.bitmaps.get(fault.region_index) else {
+                self.advance_range();
+                continue;
+            };
+            let page_size = fault.page_size;
+            if bitmap.is_set(fault.page_index) {
+                self.advance_bytes(page_size);
+                continue;
+            }
+            if let Some(removed) = ctx
+                .removed_bitmaps
+                .and_then(|bitmaps| bitmaps.get(fault.region_index))
+                && removed.is_set(fault.page_index)
+            {
+                self.advance_bytes(page_size);
+                continue;
+            }
+
+            let range_pages = remaining_in_range.div_ceil(page_size).max(1);
+            let remaining_in_region = fault.region_pages.saturating_sub(fault.page_index);
+            let page_size_u64 = u64::try_from(page_size).unwrap_or(u64::MAX);
+            let remaining_source = source_logical_bytes.saturating_sub(fault.logical_offset);
+            let full_source_pages =
+                usize::try_from(remaining_source / page_size_u64).unwrap_or(usize::MAX);
+            let (source_cap, partial_source_bytes) = if full_source_pages >= 1 {
+                (full_source_pages, None)
+            } else {
+                let partial = usize::try_from(remaining_source).unwrap_or(page_size);
+                (1, Some(partial))
+            };
+
+            let cap = self
+                .max_batch_pages
+                .min(range_pages)
+                .min(remaining_in_region)
+                .min(source_cap);
+            let mut page_count = bitmap.count_contiguous_unpopulated(fault.page_index, cap);
+            if page_count == 0 {
+                self.advance_bytes(page_size);
+                continue;
+            }
+            if let Some(removed) = ctx
+                .removed_bitmaps
+                .and_then(|bitmaps| bitmaps.get(fault.region_index))
+            {
+                let mut clean_run = 0_usize;
+                while clean_run < page_count && !removed.is_set(fault.page_index + clean_run) {
+                    clean_run += 1;
+                }
+                page_count = clean_run;
+                if page_count == 0 {
+                    self.advance_bytes(page_size);
+                    continue;
+                }
+            }
+
+            let Some(total_bytes) = page_count.checked_mul(page_size) else {
+                self.advance_range();
+                continue;
+            };
+            let read_bytes = partial_source_bytes.unwrap_or(total_bytes);
+            return Some(PlannedReplaySlice {
+                region_index: fault.region_index,
+                page_index: fault.page_index,
+                page_size,
+                page_count,
+                logical_offset: fault.logical_offset,
+                aligned_host_addr: fault.aligned_host_addr,
+                total_bytes,
+                read_bytes,
+            });
+        }
+        None
+    }
+
+    fn refill_prefetch_batch(&mut self, ctx: &FaultContext<'_>) -> bool {
+        let mut planned: Vec<PlannedReplaySlice> = Vec::with_capacity(REPLAY_IO_BATCH_MAX_SLICES);
+        let mut queued_bytes = 0_usize;
+
+        while planned.len() < REPLAY_IO_BATCH_MAX_SLICES && queued_bytes < REPLAY_IO_BATCH_MAX_BYTES
+        {
+            let Some(slice) = self.plan_next_slice(ctx) else {
+                break;
+            };
+            if !planned.is_empty()
+                && queued_bytes.saturating_add(slice.total_bytes) > REPLAY_IO_BATCH_MAX_BYTES
+            {
+                break;
+            }
+            queued_bytes = queued_bytes.saturating_add(slice.total_bytes);
+            self.advance_bytes(slice.total_bytes);
+            planned.push(slice);
+        }
+
+        if planned.is_empty() {
+            return false;
+        }
+
+        let mut bufs: Vec<Vec<u8>> = planned.iter().map(|s| vec![0_u8; s.total_bytes]).collect();
+        let mut outcomes: Vec<Option<PageContent>> = vec![None; planned.len()];
+        let read_res = {
+            let mut ops: Vec<(u64, &mut [u8])> = planned
+                .iter()
+                .zip(bufs.iter_mut())
+                .map(|(s, buf)| (s.logical_offset, &mut buf[..s.read_bytes]))
+                .collect();
+            ctx.source
+                .try_read_cached_ranges_batch(&mut ops, &mut outcomes)
+        };
+
+        if read_res.is_err() {
+            ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+
+        for ((plan, outcome), buf) in planned.into_iter().zip(outcomes).zip(bufs) {
+            match outcome {
+                Some(PageContent::Zero) => {
+                    self.prefetched.push_back(PrefetchedReplaySlice {
+                        region_index: plan.region_index,
+                        page_index: plan.page_index,
+                        page_size: plan.page_size,
+                        page_count: plan.page_count,
+                        aligned_host_addr: plan.aligned_host_addr,
+                        content: PageContent::Zero,
+                        data: Vec::new(),
+                    });
+                }
+                Some(PageContent::Data) => {
+                    self.prefetched.push_back(PrefetchedReplaySlice {
+                        region_index: plan.region_index,
+                        page_index: plan.page_index,
+                        page_size: plan.page_size,
+                        page_count: plan.page_count,
+                        aligned_host_addr: plan.aligned_host_addr,
+                        content: PageContent::Data,
+                        data: buf,
+                    });
+                }
+                None => {}
+            }
+        }
+        !self.prefetched.is_empty()
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn inject_prefetched_slice<O: UffdOps>(
+        &mut self,
+        slice: PrefetchedReplaySlice,
+        ctx: &FaultContext<'_>,
+        ops: &mut O,
+    ) -> ReplayBatchOutcome {
+        let Some(bitmap) = ctx.bitmaps.get(slice.region_index) else {
+            return ReplayBatchOutcome::Progressed;
+        };
+        let removed = ctx
+            .removed_bitmaps
+            .and_then(|bitmaps| bitmaps.get(slice.region_index));
+
+        // Trim any leading pages that were populated by a preempting demand fault or
+        // discarded by `UFFD_EVENT_REMOVE` while this slice waited in the lookahead queue.
+        let mut first_unpop = 0_usize;
+        while first_unpop < slice.page_count {
+            let p = slice.page_index + first_unpop;
+            if bitmap.is_set(p) || removed.is_some_and(|r| r.is_set(p)) {
+                first_unpop += 1;
+            } else {
+                break;
+            }
+        }
+        if first_unpop >= slice.page_count {
+            return ReplayBatchOutcome::Progressed;
+        }
+
+        // Find the longest contiguous clean run starting at `first_unpop`.
+        let mut run_pages = 0_usize;
+        while first_unpop + run_pages < slice.page_count {
+            let p = slice.page_index + first_unpop + run_pages;
+            if bitmap.is_set(p) || removed.is_some_and(|r| r.is_set(p)) {
+                break;
+            }
+            run_pages += 1;
+        }
+        let start_page = slice.page_index + first_unpop;
+        let byte_off = first_unpop.saturating_mul(slice.page_size);
+        let run_bytes = run_pages.saturating_mul(slice.page_size);
+        let host_addr = slice
+            .aligned_host_addr
+            .saturating_add(u64::try_from(byte_off).unwrap_or(u64::MAX));
+
+        // Helper to requeue any remaining tail pages from `next_local_page` onward.
+        let requeue_tail = |queue: &mut VecDeque<PrefetchedReplaySlice>,
+                            next_local_page: usize,
+                            slice: PrefetchedReplaySlice| {
+            if next_local_page < slice.page_count {
+                let rem_pages = slice.page_count - next_local_page;
+                let rem_byte_off = next_local_page.saturating_mul(slice.page_size);
+                let rem_data = if slice.data.is_empty() {
+                    Vec::new()
+                } else {
+                    slice.data[rem_byte_off..].to_vec()
+                };
+                queue.push_front(PrefetchedReplaySlice {
+                    region_index: slice.region_index,
+                    page_index: slice.page_index + next_local_page,
+                    page_size: slice.page_size,
+                    page_count: rem_pages,
+                    aligned_host_addr: slice
+                        .aligned_host_addr
+                        .saturating_add(u64::try_from(rem_byte_off).unwrap_or(u64::MAX)),
+                    content: slice.content,
+                    data: rem_data,
+                });
+            }
+        };
+
+        let result = match slice.content {
+            PageContent::Zero => ops.zero_pages(host_addr, run_bytes),
+            PageContent::Data => {
+                ops.copy_pages(host_addr, &slice.data[byte_off..byte_off + run_bytes])
+            }
+        };
+
+        match result {
+            Ok(()) => {
+                match slice.content {
+                    PageContent::Zero => {
+                        record_replay_zero(bitmap, ctx.stats, start_page, run_pages);
+                    }
+                    PageContent::Data => {
+                        record_replay_copy(bitmap, ctx.stats, start_page, run_pages);
+                    }
+                }
+                requeue_tail(&mut self.prefetched, first_unpop + run_pages, slice);
+                ReplayBatchOutcome::Progressed
+            }
+            Err(UffdOpError::Partial { bytes }) => {
+                match evaluate_partial_op_pages(bytes, slice.page_size, run_pages) {
+                    PartialOpOutcome::MarkPages(n) => {
+                        match slice.content {
+                            PageContent::Zero => {
+                                record_replay_zero(bitmap, ctx.stats, start_page, n);
+                            }
+                            PageContent::Data => {
+                                record_replay_copy(bitmap, ctx.stats, start_page, n);
+                            }
+                        }
+                        requeue_tail(&mut self.prefetched, first_unpop + n, slice);
+                        ReplayBatchOutcome::Progressed
+                    }
+                    PartialOpOutcome::RetryPendingEvents => {
+                        requeue_tail(&mut self.prefetched, first_unpop, slice);
+                        ReplayBatchOutcome::RetryPendingEvents
+                    }
+                }
+            }
+            Err(UffdOpError::AlreadyMapped) => {
+                if run_pages > 1 {
+                    let single_res = match slice.content {
+                        PageContent::Zero => ops.zero_pages(host_addr, slice.page_size),
+                        PageContent::Data => ops.copy_pages(
+                            host_addr,
+                            &slice.data[byte_off..byte_off + slice.page_size],
+                        ),
+                    };
+                    match single_res {
+                        Ok(()) => {
+                            match slice.content {
+                                PageContent::Zero => {
+                                    record_replay_zero(bitmap, ctx.stats, start_page, 1);
+                                }
+                                PageContent::Data => {
+                                    record_replay_copy(bitmap, ctx.stats, start_page, 1);
+                                }
+                            }
+                            requeue_tail(&mut self.prefetched, first_unpop + 1, slice);
+                            return ReplayBatchOutcome::Progressed;
+                        }
+                        Err(UffdOpError::Partial { bytes }) if bytes >= slice.page_size => {
+                            match slice.content {
+                                PageContent::Zero => {
+                                    record_replay_zero(bitmap, ctx.stats, start_page, 1);
+                                }
+                                PageContent::Data => {
+                                    record_replay_copy(bitmap, ctx.stats, start_page, 1);
+                                }
+                            }
+                            requeue_tail(&mut self.prefetched, first_unpop + 1, slice);
+                            return ReplayBatchOutcome::Progressed;
+                        }
+                        Err(UffdOpError::AlreadyMapped) => {
+                            bitmap.set_range(start_page, 1);
+                            requeue_tail(&mut self.prefetched, first_unpop + 1, slice);
+                            return ReplayBatchOutcome::Progressed;
+                        }
+                        Err(UffdOpError::RetryPendingEvents | UffdOpError::Partial { .. }) => {
+                            requeue_tail(&mut self.prefetched, first_unpop, slice);
+                            return ReplayBatchOutcome::RetryPendingEvents;
+                        }
+                        Err(UffdOpError::ProcessExited) => return ReplayBatchOutcome::Exit,
+                        Err(UffdOpError::Io(_)) => {
+                            ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
+                            requeue_tail(&mut self.prefetched, first_unpop + 1, slice);
+                            return ReplayBatchOutcome::Progressed;
+                        }
+                    }
+                }
+                bitmap.set_range(start_page, 1);
+                requeue_tail(&mut self.prefetched, first_unpop + 1, slice);
+                ReplayBatchOutcome::Progressed
+            }
+            Err(UffdOpError::RetryPendingEvents) => {
+                requeue_tail(&mut self.prefetched, first_unpop, slice);
+                ReplayBatchOutcome::RetryPendingEvents
+            }
+            Err(UffdOpError::ProcessExited) => ReplayBatchOutcome::Exit,
+            Err(UffdOpError::Io(_)) => {
+                ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
+                requeue_tail(&mut self.prefetched, first_unpop + run_pages, slice);
+                ReplayBatchOutcome::Progressed
+            }
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn step_one_batch<O: UffdOps>(
         &mut self,
@@ -1787,6 +2196,27 @@ impl WorkingSetReplayCursor {
         ops: &mut O,
     ) -> ReplayBatchOutcome {
         self.waiting_for_cache = false;
+
+        // Hybrid Pareto path: when the PageSource supports batched local I/O (Linux `io_uring`),
+        // drain prefetched slices one-by-one (preserving immediate foreground demand-fault
+        // preemption between every slice) and refill the lookahead ring in a single `QD=32`
+        // `io_uring_enter` syscall whenever it empties.
+        if let Some(slice) = self.prefetched.pop_front() {
+            return self.inject_prefetched_slice(slice, ctx, ops);
+        }
+        if ctx.source.supports_batched_cached_reads() {
+            if self.refill_prefetch_batch(ctx)
+                && let Some(slice) = self.prefetched.pop_front()
+            {
+                return self.inject_prefetched_slice(slice, ctx, ops);
+            }
+            return if self.range_idx < self.ranges.len() {
+                ReplayBatchOutcome::Progressed
+            } else {
+                ReplayBatchOutcome::Completed
+            };
+        }
+
         let source_logical_bytes = ctx.source.logical_bytes();
 
         while let Some(&range) = self.ranges.get(self.range_idx) {
@@ -5604,5 +6034,150 @@ mod tests {
         let snap = stats.snapshot();
         assert_eq!(snap.replay_pages_copied, 4);
         assert_eq!(snap.errors, 0);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn batched_page_source_collapses_scattered_replay_and_preserves_demand_preemption() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use crate::{WorkingSetReplayPlan, WorkingSetReplayRange};
+
+        const BASE: u64 = 0x7000_0000;
+
+        struct CountingBatchedSource {
+            inner: VecPageSource,
+            batch_calls: AtomicU64,
+            batched_slices: AtomicU64,
+        }
+
+        impl PageSource for CountingBatchedSource {
+            fn logical_bytes(&self) -> u64 {
+                self.inner.logical_bytes()
+            }
+
+            fn read_range(&self, offset: u64, buf: &mut [u8]) -> io::Result<PageContent> {
+                self.inner.read_range(offset, buf)
+            }
+
+            fn supports_batched_cached_reads(&self) -> bool {
+                true
+            }
+
+            fn try_read_cached_ranges_batch(
+                &self,
+                ops: &mut [(u64, &mut [u8])],
+                out: &mut [Option<PageContent>],
+            ) -> io::Result<()> {
+                self.batch_calls.fetch_add(1, Ordering::Relaxed);
+                self.batched_slices
+                    .fetch_add(ops.len() as u64, Ordering::Relaxed);
+                for ((offset, buf), slot) in ops.iter_mut().zip(out.iter_mut()) {
+                    *slot = self.inner.try_read_cached_range(*offset, buf)?;
+                }
+                Ok(())
+            }
+        }
+
+        let page = DEFAULT_PAGE_SIZE;
+        let total_pages = 128_usize;
+        let mut backing = vec![0_u8; total_pages * page];
+        for p in 0..total_pages {
+            if p % 2 == 1 {
+                backing[p * page..(p + 1) * page].fill(u8::try_from((p % 250) + 1).unwrap_or(1));
+            }
+        }
+
+        let map = UffdRegionMap::new(vec![GuestRegionUffdMapping {
+            base_host_virt_addr: BASE,
+            size: total_pages * page,
+            offset: 0,
+            page_size: Some(page),
+        }])
+        .expect("region map");
+        let bitmaps: Vec<RegionBitmap> = map
+            .regions()
+            .iter()
+            .map(|r| RegionBitmap::new(r.page_count))
+            .collect();
+        let removed_bitmaps: Vec<RegionBitmap> = map
+            .regions()
+            .iter()
+            .map(|r| RegionBitmap::new(r.page_count))
+            .collect();
+        // Mark page 10 (present in `i * 3 + 1` at i = 3) as UFFD_EVENT_REMOVE'd — replay MUST NOT
+        // resurrect it!
+        removed_bitmaps[0].set_range(10, 1);
+
+        // 20 scattered non-contiguous 1-page working-set ranges: pages 1, 4, 7, 10, ..., 58.
+        let ranges: Vec<WorkingSetReplayRange> = (0..20_usize)
+            .map(|i| WorkingSetReplayRange {
+                logical_offset: ((i * 3 + 1) * page) as u64,
+                byte_len: page,
+            })
+            .collect();
+        let plan = WorkingSetReplayPlan {
+            ranges,
+            max_batch_pages: 4,
+        };
+
+        let source = CountingBatchedSource {
+            inner: VecPageSource(backing),
+            batch_calls: AtomicU64::new(0),
+            batched_slices: AtomicU64::new(0),
+        };
+        let stats = UffdStats::default();
+        let mut scratch = Vec::new();
+        let mut ctx = FaultContext {
+            region_map: &map,
+            bitmaps: &bitmaps,
+            removed_bitmaps: Some(&removed_bitmaps),
+            source: &source,
+            max_batch_pages: 1,
+            stats: &stats,
+            scratch: &mut scratch,
+            recorder: None,
+        };
+        let mut ops = MockUffdOps::default();
+        let shutdown = AtomicBool::new(false);
+        let mut dispatcher = UffdEventDispatcher::with_replay(map.len(), Some(plan));
+
+        // Queue a foreground demand fault on page 7 (which is also inside the replay plan).
+        let mut pending_msgs = VecDeque::from([UffdReadStatus::Message(UffdMsg {
+            event: UFFD_EVENT_PAGEFAULT,
+            reserved1: 0,
+            reserved2: 0,
+            reserved3: 0,
+            arg: [0, BASE + (7 * page) as u64, 0],
+        })]);
+        while dispatcher.has_remaining_replay() || dispatcher.has_pending_faults() {
+            let step = dispatcher.step(
+                || {
+                    Ok(pending_msgs
+                        .pop_front()
+                        .unwrap_or(UffdReadStatus::WouldBlock))
+                },
+                &mut ctx,
+                &mut ops,
+                &shutdown,
+            );
+            assert_ne!(step, DispatchStep::Exit);
+        }
+
+        // All 20 scattered ranges (minus page 7 already demand-resolved and page 10 removed = 18
+        // slices) must have been fetched in ONE single batched I/O call!
+        assert_eq!(source.batch_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(source.batched_slices.load(Ordering::Relaxed), 18);
+        assert!(
+            !bitmaps[0].is_set(10),
+            "removed page 10 must never be resurrected"
+        );
+        assert!(
+            bitmaps[0].is_set(7),
+            "demand fault page 7 must be populated"
+        );
+        // Foreground demand fault on page 7 must have been injected FIRST!
+        assert_eq!(ops.copies[0].0, BASE + (7 * page) as u64);
+        assert_eq!(stats.snapshot().errors, 0);
     }
 }

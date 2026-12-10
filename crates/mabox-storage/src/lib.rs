@@ -2146,6 +2146,35 @@ impl MemorySnapshotView {
         matches!(self.base_source, BaseMemorySource::LazyRemote(_))
     }
 
+    /// Returns the underlying local base memory [`File`] when this snapshot view is backed
+    /// by a local CAS file on Unix (used for Linux `io_uring` batched working-set prefetch).
+    #[cfg(unix)]
+    #[must_use]
+    pub fn local_base_file(&self) -> Option<&File> {
+        match &self.base_source {
+            BaseMemorySource::Local(snapshot) => Some(&snapshot.file),
+            BaseMemorySource::LazyRemote(_) => None,
+        }
+    }
+
+    /// Returns `true` when `[offset, offset + len)` lies within bounds and does not overlap
+    /// any incremental diff extent (so it can be read directly from the local base file).
+    #[must_use]
+    pub fn range_has_no_overlay_extents(&self, offset: u64, len: u64) -> bool {
+        let Some(end) = offset.checked_add(len) else {
+            return false;
+        };
+        if end > self.logical_bytes {
+            return false;
+        }
+        let idx = self
+            .extents
+            .partition_point(|extent| extent.logical_end <= offset);
+        self.extents
+            .get(idx)
+            .is_none_or(|extent| extent.logical_start >= end)
+    }
+
     /// Returns the effective guest-memory [`WorkingSetProfile`] attached to this
     /// checkpoint, if present.
     #[must_use]

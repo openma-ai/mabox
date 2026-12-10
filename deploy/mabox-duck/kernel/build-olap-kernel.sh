@@ -83,6 +83,10 @@ verify_enabled CONFIG_SERIAL_8250_PNP
 verify_enabled CONFIG_BLK_MQ_VIRTIO
 verify_enabled CONFIG_TRANSPARENT_HUGEPAGE
 verify_enabled CONFIG_VIRTIO_BLK
+verify_enabled CONFIG_VIRTIO_PMEM
+verify_enabled CONFIG_BLK_DEV_PMEM
+verify_enabled CONFIG_FS_DAX
+verify_enabled CONFIG_FS_DAX_PMD
 verify_enabled CONFIG_VIRTIO_MMIO
 verify_enabled CONFIG_VIRTIO_VSOCKETS
 verify_enabled CONFIG_EXT4_FS

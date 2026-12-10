@@ -88,6 +88,11 @@ struct OsFilePmemSlabReader {
     #[cfg(not(unix))]
     file: Mutex<std::fs::File>,
     size_bytes: u64,
+    /// `true` when opened with Linux `O_DIRECT` (mandatory on raw `/dev/pmem*`
+    /// block devices so recycled slab slots NEVER read stale guest `bdev` page
+    /// cache bytes!). Requires 4 KiB-aligned offset, length, and destination buffer.
+    #[cfg(target_os = "linux")]
+    direct_io: bool,
 }
 
 impl GuestPmemSlabReader for OsFilePmemSlabReader {
@@ -108,6 +113,32 @@ impl GuestPmemSlabReader for OsFilePmemSlabReader {
                 ),
             ));
         }
+        #[cfg(target_os = "linux")]
+        if self.direct_io {
+            use std::os::unix::fs::FileExt;
+            const ALIGN: usize = 4096;
+            if !offset.is_multiple_of(ALIGN as u64) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("O_DIRECT pmem offset {offset} must be 4 KiB aligned"),
+                ));
+            }
+            if buf.is_empty() {
+                return Ok(());
+            }
+            let aligned_len = buf
+                .len()
+                .checked_add(ALIGN - 1)
+                .map_or(buf.len(), |v| v & !(ALIGN - 1));
+            // 100% safe Rust 4 KiB-aligned bounce slice (`unsafe_code = "forbid"`).
+            let mut raw = vec![0_u8; aligned_len + ALIGN];
+            let misalign = raw.as_ptr().addr() & (ALIGN - 1);
+            let start = (ALIGN - misalign) & (ALIGN - 1);
+            let aligned_slice = &mut raw[start..start + aligned_len];
+            self.file.read_exact_at(aligned_slice, offset)?;
+            buf.copy_from_slice(&aligned_slice[..buf.len()]);
+            return Ok(());
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileExt;
@@ -126,6 +157,29 @@ impl GuestPmemSlabReader for OsFilePmemSlabReader {
 impl GuestPmemSlabOpener for OsFilePmemSlabOpener {
     fn open_readonly(&self, device_path: &str) -> io::Result<Arc<dyn GuestPmemSlabReader>> {
         use std::io::{Seek, SeekFrom};
+        #[cfg(target_os = "linux")]
+        let (mut file, direct_io) = {
+            use std::os::unix::fs::OpenOptionsExt;
+            let is_pmem_dev = device_path.starts_with("/dev/pmem");
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(nix::fcntl::OFlag::O_DIRECT.bits())
+                .open(device_path)
+            {
+                Ok(f) => (f, true),
+                Err(err) if !is_pmem_dev && err.kind() == io::ErrorKind::InvalidInput => {
+                    // Non-block test files on tmpfs may not support O_DIRECT; regular
+                    // `/dev/pmem*` block devices MUST fail closed if O_DIRECT is rejected
+                    // to prevent stale guest `bdev` page-cache reads on recycled slots.
+                    (
+                        std::fs::OpenOptions::new().read(true).open(device_path)?,
+                        false,
+                    )
+                }
+                Err(err) => return Err(err),
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
         let mut file = std::fs::OpenOptions::new().read(true).open(device_path)?;
         let meta_len = file.metadata().map_or(0, |m| m.len());
         // On Linux block devices (`/dev/pmem0`), `metadata().len()` is 0; seeking to EOF
@@ -143,6 +197,8 @@ impl GuestPmemSlabOpener for OsFilePmemSlabOpener {
             #[cfg(not(unix))]
             file: Mutex::new(file),
             size_bytes,
+            #[cfg(target_os = "linux")]
+            direct_io,
         }))
     }
 }

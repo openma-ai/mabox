@@ -23,7 +23,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::autoscaler::{
@@ -1624,6 +1624,8 @@ struct ServerRuntime {
     restore_outcomes: LockFreeMap<(String, String), crate::RestoreOutcome>,
     cache_nodes_cache: LockFreeMap<(String, Option<String>), Vec<crate::CacheNodeInfo>>,
     attestation_keys: LockFreeMap<String, crate::AttestationPublicKey>,
+    pg_wakeup_started: AtomicBool,
+    pg_wakeup_handle: OnceLock<crate::pg_notify::PgNotifyListenerHandle>,
     metrics: Arc<ControlMetrics>,
 }
 
@@ -1666,6 +1668,8 @@ impl Default for ServerRuntime {
             restore_outcomes: LockFreeMap::new(),
             cache_nodes_cache: LockFreeMap::new(),
             attestation_keys: LockFreeMap::new(),
+            pg_wakeup_started: AtomicBool::new(false),
+            pg_wakeup_handle: OnceLock::new(),
             metrics: Arc::new(ControlMetrics::new()),
         }
     }
@@ -1823,6 +1827,12 @@ impl ServerRuntime {
         }
     }
 
+    fn notify_all_templates(&self) {
+        for notify in self.template_notifiers.pin().values() {
+            notify.notify_waiters();
+        }
+    }
+
     fn checkpoint_notifier(&self, tenant: &str, sandbox: &str, checkpoint_id: &str) -> Arc<Notify> {
         let key = (
             tenant.to_owned(),
@@ -1848,6 +1858,16 @@ impl ServerRuntime {
         );
         if let Some(notify) = self.checkpoint_notifiers.pin().remove(&key) {
             notify.notify_waiters();
+        }
+    }
+
+    fn notify_all_checkpoints(&self) {
+        let guard = self.checkpoint_notifiers.pin();
+        let keys: Vec<(String, String, String)> = guard.keys().cloned().collect();
+        for key in keys {
+            if let Some(notify) = guard.remove(&key) {
+                notify.notify_waiters();
+            }
         }
     }
 
@@ -2208,16 +2228,50 @@ impl ServerRuntime {
         let _ = self.step_drain_barrier(mabox_core::fsm::tunnel::DrainBarrierEvent::BeginDrain);
         self.notify_all_nodes();
         self.notify_all_operations();
-        for notify in self.template_notifiers.pin().values() {
-            notify.notify_waiters();
-        }
-        for notify in self.checkpoint_notifiers.pin().values() {
-            notify.notify_waiters();
-        }
+        self.notify_all_templates();
+        self.notify_all_checkpoints();
     }
 
     fn in_flight(&self) -> u64 {
         self.drain_snapshot().active
+    }
+}
+
+impl crate::pg_notify::WakeupSink for ServerRuntime {
+    fn wake_node(&self, node_id: &str) {
+        self.notify_node(node_id);
+    }
+
+    fn wake_all_nodes(&self) {
+        self.notify_all_nodes();
+    }
+
+    fn enqueue_volume_delete(&self, node_id: &str, dispatch: crate::NodeVolumeDeleteDispatch) {
+        self.local_volume_cleanups.enqueue(node_id, dispatch);
+    }
+
+    fn wake_operation(&self, operation_id: &str) {
+        self.notify_operation(operation_id);
+    }
+
+    fn wake_all_operations(&self) {
+        self.notify_all_operations();
+    }
+
+    fn wake_checkpoint(&self, tenant: &str, sandbox: &str, checkpoint_id: &str) {
+        self.notify_checkpoint(tenant, sandbox, checkpoint_id);
+    }
+
+    fn wake_all_checkpoints(&self) {
+        self.notify_all_checkpoints();
+    }
+
+    fn wake_template(&self, tenant: &str, template_id: &str) {
+        self.notify_template(tenant, template_id);
+    }
+
+    fn wake_all_templates(&self) {
+        self.notify_all_templates();
     }
 }
 
@@ -3331,6 +3385,40 @@ impl ControlServer {
         self.runtime.node_notifier(node_id)
     }
 
+    /// Starts this replica's dedicated PostgreSQL `LISTEN/NOTIFY` cross-replica
+    /// wakeup bus task when backed by [`NormalizedPostgresStore`].
+    ///
+    /// Idempotent per `ControlServer` instance: calling this more than once
+    /// returns `None` after the initial listener task has been started.
+    #[must_use]
+    pub fn spawn_postgres_wakeup_listener(
+        &self,
+        shutdown: watch::Receiver<bool>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let (dsn, origin) = self.repo.postgres_notify_config()?;
+        if self
+            .runtime
+            .pg_wakeup_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return None;
+        }
+        let cfg = crate::pg_notify::PgNotifyListenerConfig::new(dsn, Some(origin));
+        let sink: Arc<dyn crate::pg_notify::WakeupSink> =
+            Arc::clone(&self.runtime) as Arc<dyn crate::pg_notify::WakeupSink>;
+        let (handle, join) = crate::pg_notify::spawn_pg_notify_listener(cfg, sink, shutdown);
+        let _ = self.runtime.pg_wakeup_handle.set(handle);
+        Some(join)
+    }
+
+    /// Returns the live PostgreSQL `LISTEN/NOTIFY` wakeup bus handle when the
+    /// listener has been started on a [`NormalizedPostgresStore`] replica.
+    #[must_use]
+    pub fn wakeup_bus_handle(&self) -> Option<crate::pg_notify::PgNotifyListenerHandle> {
+        self.runtime.pg_wakeup_handle.get().cloned()
+    }
+
     /// Executes a typed in-process node poll with zero JSON serialization or
     /// HTTP routing overhead, running the exact same repository & long-poll
     /// logic as `POST /v1/node/poll`.
@@ -3788,8 +3876,8 @@ impl ControlServer {
         tenant: &str,
         network_id: &str,
     ) -> Result<Option<crate::PrivateNetworkRecord>, ControlError> {
-        let svc_state = self.runtime.services.export_state();
-        crate::ensure_private_network_deletable(tenant, network_id, &[], &svc_state.services)?;
+        let services = self.svc_list_services(Some(tenant)).await?;
+        crate::ensure_private_network_deletable(tenant, network_id, &[], &services)?;
         self.repo.delete_private_network(tenant, network_id).await
     }
 
@@ -3823,13 +3911,15 @@ impl ControlServer {
             });
         };
         let state = self.repo.load_state().await?;
-        let svc_state = self.runtime.services.export_state();
         let mut services = state.services;
-        services.extend(svc_state.services);
         let mut revisions = state.service_revisions;
-        revisions.extend(svc_state.revisions);
         let mut replicas = state.service_replicas;
-        replicas.extend(svc_state.replicas);
+        if !self.repo.has_durable_service_store() {
+            let svc_state = self.runtime.services.export_state();
+            services.extend(svc_state.services);
+            revisions.extend(svc_state.revisions);
+            replicas.extend(svc_state.replicas);
+        }
         Ok(crate::build_private_network_endpoints(
             &network,
             &state.sandboxes,
@@ -4381,26 +4471,342 @@ impl ControlServer {
         }
     }
 
+    async fn svc_list_services(
+        &self,
+        tenant: Option<&str>,
+    ) -> Result<Vec<crate::ServiceRecord>, ControlError> {
+        if self.repo.has_durable_service_store() {
+            self.repo.list_services(tenant).await
+        } else {
+            Ok(self.runtime.services.list_services(tenant))
+        }
+    }
+
+    async fn svc_get_service(
+        &self,
+        tenant: &str,
+        service_id: &str,
+    ) -> Result<Option<crate::ServiceRecord>, ControlError> {
+        if self.repo.has_durable_service_store() {
+            self.repo.get_service(tenant, service_id).await
+        } else {
+            Ok(self.runtime.services.get_service(tenant, service_id))
+        }
+    }
+
+    async fn svc_list_revisions(
+        &self,
+        tenant: &str,
+        service_id: &str,
+    ) -> Result<Vec<crate::ServiceRevision>, ControlError> {
+        if self.repo.has_durable_service_store() {
+            self.repo.list_service_revisions(tenant, service_id).await
+        } else {
+            Ok(self.runtime.services.list_revisions(tenant, service_id))
+        }
+    }
+
+    async fn svc_list_replicas(
+        &self,
+        tenant: &str,
+        service_id: &str,
+    ) -> Result<Vec<crate::ServiceReplica>, ControlError> {
+        if self.repo.has_durable_service_store() {
+            self.repo.list_service_replicas(tenant, service_id).await
+        } else {
+            Ok(self.runtime.services.list_replicas(tenant, service_id))
+        }
+    }
+
+    async fn svc_upsert_service(
+        &self,
+        record: crate::ServiceRecord,
+        initial_rev: Option<crate::ServiceRevision>,
+        now_unix_ms: u64,
+    ) -> Result<(crate::ServiceRecord, Option<crate::ServiceRevision>), ControlError> {
+        if self.repo.has_durable_service_store() {
+            self.repo
+                .upsert_service(&record, initial_rev.as_ref(), now_unix_ms)
+                .await
+        } else {
+            self.runtime
+                .services
+                .upsert_service(record, initial_rev, now_unix_ms)
+        }
+    }
+
+    async fn svc_delete_service(
+        &self,
+        tenant: &str,
+        service_id: &str,
+    ) -> Result<Option<crate::ServiceRecord>, ControlError> {
+        if self.repo.has_durable_service_store() {
+            let deleted = self.repo.delete_service(tenant, service_id).await?;
+            if deleted.is_some() {
+                self.runtime
+                    .services
+                    .remove_demand_for_service(tenant, service_id);
+            }
+            Ok(deleted)
+        } else {
+            Ok(self.runtime.services.delete_service(tenant, service_id))
+        }
+    }
+
+    async fn svc_publish_revision(
+        &self,
+        rev: crate::ServiceRevision,
+        now_unix_ms: u64,
+    ) -> Result<crate::ServiceRevision, ControlError> {
+        if self.repo.has_durable_service_store() {
+            self.repo.publish_service_revision(&rev, now_unix_ms).await
+        } else {
+            self.runtime.services.publish_revision(rev, now_unix_ms)
+        }
+    }
+
+    async fn svc_set_traffic(
+        &self,
+        tenant: &str,
+        service_id: &str,
+        targets: Vec<crate::TrafficTarget>,
+        now_unix_ms: u64,
+    ) -> Result<crate::ServiceRecord, ControlError> {
+        if self.repo.has_durable_service_store() {
+            self.repo
+                .set_service_traffic(tenant, service_id, &targets, now_unix_ms)
+                .await
+        } else {
+            self.runtime
+                .services
+                .set_traffic(tenant, service_id, targets, now_unix_ms)
+        }
+    }
+
+    async fn svc_validate_domains_available(
+        &self,
+        tenant: &str,
+        service_id: &str,
+        domains: &[String],
+    ) -> Result<(), ControlError> {
+        if self.repo.has_durable_service_store() {
+            self.repo
+                .validate_service_domains_available(tenant, service_id, domains)
+                .await
+        } else {
+            self.runtime
+                .services
+                .validate_domains_available(tenant, service_id, domains)
+        }
+    }
+
+    async fn svc_promote_revision_with_traffic(
+        &self,
+        caller_scope: &mabox_core::fsm::TenantScope,
+        svc_defaults: crate::ServiceRecord,
+        rev: crate::ServiceRevision,
+        canary_percent: Option<u8>,
+        replace_domains: bool,
+        now_unix_ms: u64,
+    ) -> Result<(crate::ServiceRecord, crate::ServiceRevision), ControlError> {
+        if self.repo.has_durable_service_store() {
+            self.repo
+                .promote_service_revision_with_traffic(
+                    caller_scope,
+                    &svc_defaults,
+                    &rev,
+                    canary_percent,
+                    replace_domains,
+                    now_unix_ms,
+                )
+                .await
+        } else {
+            self.runtime.services.promote_revision_with_traffic(
+                caller_scope,
+                svc_defaults,
+                rev,
+                canary_percent,
+                replace_domains,
+                now_unix_ms,
+            )
+        }
+    }
+
+    async fn svc_upsert_replica(
+        &self,
+        replica: crate::ServiceReplica,
+        now_unix_ms: u64,
+    ) -> Result<crate::ServiceReplica, ControlError> {
+        if self.repo.has_durable_service_store() {
+            self.repo
+                .upsert_service_replica(&replica, now_unix_ms)
+                .await
+        } else {
+            self.runtime.services.upsert_replica(replica, now_unix_ms)
+        }
+    }
+
+    async fn svc_update_replica_health(
+        &self,
+        tenant: &str,
+        sandbox_id: &str,
+        health_state: crate::ReplicaHealthState,
+        node_id: Option<String>,
+        isolation_class: Option<crate::IsolationClass>,
+        now_unix_ms: u64,
+    ) -> Result<Option<crate::ServiceReplica>, ControlError> {
+        if self.repo.has_durable_service_store() {
+            self.repo
+                .update_service_replica_health(
+                    tenant,
+                    sandbox_id,
+                    health_state,
+                    node_id.as_deref(),
+                    isolation_class,
+                    now_unix_ms,
+                )
+                .await
+        } else {
+            Ok(self.runtime.services.update_replica_health(
+                tenant,
+                sandbox_id,
+                health_state,
+                node_id,
+                isolation_class,
+                now_unix_ms,
+            ))
+        }
+    }
+
+    async fn svc_record_replica_activity(
+        &self,
+        tenant: &str,
+        sandbox_id: &str,
+        active_non_parked: u64,
+        waking: u64,
+        now_unix_ms: u64,
+    ) -> bool {
+        if self.repo.has_durable_service_store() {
+            self.repo
+                .record_service_replica_activity(
+                    tenant,
+                    sandbox_id,
+                    active_non_parked,
+                    waking,
+                    now_unix_ms,
+                )
+                .await
+                .unwrap_or(false)
+        } else {
+            self.runtime.services.record_replica_activity(
+                tenant,
+                sandbox_id,
+                active_non_parked,
+                waking,
+                now_unix_ms,
+            )
+        }
+    }
+
+    async fn svc_remove_replica(
+        &self,
+        tenant: &str,
+        sandbox_id: &str,
+        now_unix_ms: u64,
+    ) -> Result<Option<crate::ServiceReplica>, ControlError> {
+        if self.repo.has_durable_service_store() {
+            self.repo
+                .remove_service_replica(tenant, sandbox_id, now_unix_ms)
+                .await
+        } else {
+            Ok(self
+                .runtime
+                .services
+                .remove_replica(tenant, sandbox_id, now_unix_ms))
+        }
+    }
+
+    async fn svc_resolve_service_route(
+        &self,
+        host: &str,
+    ) -> Result<Option<crate::ServiceRouteSnapshot>, ControlError> {
+        if self.repo.has_durable_service_store() {
+            self.repo.resolve_service_route(host).await
+        } else {
+            Ok(self.runtime.services.resolve_service_route(host))
+        }
+    }
+
+    async fn svc_report_scale_demand(
+        &self,
+        tenant: &str,
+        service_id: &str,
+        demand: crate::EdgeScaleDemand,
+        now_unix_ms: u64,
+    ) -> Result<crate::ScaleReconcileDecision, ControlError> {
+        if !self.repo.has_durable_service_store() {
+            return self.runtime.services.report_scale_demand(
+                tenant,
+                service_id,
+                demand,
+                now_unix_ms,
+            );
+        }
+        let revisions = self.repo.list_service_revisions(tenant, service_id).await?;
+        let Some(rev) = revisions
+            .iter()
+            .find(|r| r.revision_id == demand.revision_id)
+        else {
+            return Err(ControlError::InvalidSpec(format!(
+                "revision {:?} not found for service {service_id:?}",
+                demand.revision_id
+            )));
+        };
+        let replicas = self.repo.list_service_replicas(tenant, service_id).await?;
+        let mut ready = 0_u32;
+        let mut active = 0_u32;
+        for rep in &replicas {
+            if rep.revision_id == demand.revision_id {
+                if rep.health_state.is_routable() {
+                    ready = ready.saturating_add(1);
+                }
+                if rep.health_state.is_active_capacity() {
+                    active = active.saturating_add(1);
+                }
+            }
+        }
+        self.runtime.services.record_demand_for_revision(
+            tenant,
+            service_id,
+            &rev.scaling,
+            ready,
+            active,
+            demand,
+            now_unix_ms,
+        )
+    }
+
     async fn handle_delete_service(&self, tenant: &str, service_id: &str) -> HttpResponse {
         let _reconcile_guard = self.runtime.services_reconcile_lock.lock().await;
-        if self
-            .runtime
-            .services
-            .get_service(tenant, service_id)
-            .is_none()
-        {
-            return HttpResponse::error(404, "service not found");
+        match self.svc_get_service(tenant, service_id).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return HttpResponse::error(404, "service not found"),
+            Err(err) => return error_response(err),
         }
         let now_unix_ms = unix_now_ms();
-        let replicas = self.runtime.services.list_replicas(tenant, service_id);
+        let replicas = match self.svc_list_replicas(tenant, service_id).await {
+            Ok(reps) => reps,
+            Err(err) => return error_response(err),
+        };
         for replica in &replicas {
             let _ = self
                 .destroy_service_replica_sandbox(&replica.tenant, &replica.sandbox_id, now_unix_ms)
                 .await;
         }
-        match self.runtime.services.delete_service(tenant, service_id) {
-            Some(deleted) => HttpResponse::json(200, &deleted),
-            None => HttpResponse::error(404, "service not found"),
+        match self.svc_delete_service(tenant, service_id).await {
+            Ok(Some(deleted)) => HttpResponse::json(200, &deleted),
+            Ok(None) => HttpResponse::error(404, "service not found"),
+            Err(err) => error_response(err),
         }
     }
 
@@ -4415,9 +4821,21 @@ impl ControlServer {
     ) -> crate::ServiceReconcileReport {
         let _reconcile_guard = self.runtime.services_reconcile_lock.lock().await;
         let mut report = crate::ServiceReconcileReport::default();
-        if !self.runtime.services.has_any_services() {
-            return report;
-        }
+        let durable_services = self.repo.has_durable_service_store();
+        let mut durable_svc_state = if durable_services {
+            let Ok(snapshot) = self.repo.load_service_store_state().await else {
+                return report;
+            };
+            if snapshot.services.is_empty() {
+                return report;
+            }
+            Some(snapshot)
+        } else {
+            if !self.runtime.services.has_any_services() {
+                return report;
+            }
+            None
+        };
         let Ok(mut state) = self.repo.load_state().await else {
             return report;
         };
@@ -4443,7 +4861,11 @@ impl ControlServer {
                         .map(|iso| (n.id.as_str(), iso))
                 })
                 .collect();
-            for replica in self.runtime.services.all_replicas() {
+            let replicas_snapshot = durable_svc_state.as_ref().map_or_else(
+                || self.runtime.services.all_replicas(),
+                |s| s.replicas.clone(),
+            );
+            for replica in replicas_snapshot {
                 let sb = sandbox_by_key
                     .get(&(replica.tenant.as_str(), replica.sandbox_id.as_str()))
                     .map(|&idx| &state.sandboxes[idx]);
@@ -4487,30 +4909,52 @@ impl ControlServer {
                             .as_deref()
                             .and_then(|nid| node_max_iso.get(nid).copied())
                             .or(Some(replica.isolation_class));
-                        self.runtime.services.update_replica_health(
-                            &replica.tenant,
-                            &replica.sandbox_id,
-                            crate::ReplicaHealthState::Ready,
-                            node_id,
-                            iso,
-                            now_unix_ms,
-                        );
-                        if newly_ready {
-                            report.replicas_promoted_ready =
-                                report.replicas_promoted_ready.saturating_add(1);
+                        if let Ok(Some(updated)) = self
+                            .svc_update_replica_health(
+                                &replica.tenant,
+                                &replica.sandbox_id,
+                                crate::ReplicaHealthState::Ready,
+                                node_id,
+                                iso,
+                                now_unix_ms,
+                            )
+                            .await
+                        {
+                            if let Some(snap) = durable_svc_state.as_mut()
+                                && let Some(slot) = snap.replicas.iter_mut().find(|r| {
+                                    r.tenant == updated.tenant && r.sandbox_id == updated.sandbox_id
+                                })
+                            {
+                                *slot = updated;
+                            }
+                            if newly_ready {
+                                report.replicas_promoted_ready =
+                                    report.replicas_promoted_ready.saturating_add(1);
+                            }
                         }
                     }
                     mabox_core::fsm::service::ReplicaHealthSyncDecision::MarkUnhealthy => {
-                        self.runtime.services.update_replica_health(
-                            &replica.tenant,
-                            &replica.sandbox_id,
-                            crate::ReplicaHealthState::Unhealthy,
-                            None,
-                            None,
-                            now_unix_ms,
-                        );
-                        report.replicas_marked_unhealthy =
-                            report.replicas_marked_unhealthy.saturating_add(1);
+                        if let Ok(Some(updated)) = self
+                            .svc_update_replica_health(
+                                &replica.tenant,
+                                &replica.sandbox_id,
+                                crate::ReplicaHealthState::Unhealthy,
+                                None,
+                                None,
+                                now_unix_ms,
+                            )
+                            .await
+                        {
+                            if let Some(snap) = durable_svc_state.as_mut()
+                                && let Some(slot) = snap.replicas.iter_mut().find(|r| {
+                                    r.tenant == updated.tenant && r.sandbox_id == updated.sandbox_id
+                                })
+                            {
+                                *slot = updated;
+                            }
+                            report.replicas_marked_unhealthy =
+                                report.replicas_marked_unhealthy.saturating_add(1);
+                        }
                     }
                     mabox_core::fsm::service::ReplicaHealthSyncDecision::NoChange => {}
                 }
@@ -4518,11 +4962,38 @@ impl ControlServer {
         }
 
         // Pass 2: evaluate target-state scaling plan.
-        let plan = self.runtime.services.compute_reconcile_plan(
-            now_unix_ms,
-            drain_grace_ms,
-            unhealthy_gc_ms,
-        );
+        let mut plan = if let Some(snap) = durable_svc_state.as_ref() {
+            let mut local_seq = 0_u64;
+            self.runtime.services.compute_reconcile_plan_from_state(
+                snap,
+                || {
+                    local_seq = local_seq.saturating_add(1);
+                    local_seq
+                },
+                now_unix_ms,
+                drain_grace_ms,
+                unhealthy_gc_ms,
+            )
+        } else {
+            self.runtime.services.compute_reconcile_plan(
+                now_unix_ms,
+                drain_grace_ms,
+                unhealthy_gc_ms,
+            )
+        };
+        if durable_services {
+            for action in &mut plan.provision {
+                if let Ok(seq) = self.repo.next_service_replica_seq().await
+                    && seq > 0
+                {
+                    action.sandbox_id = crate::services::format_service_replica_sandbox_id(
+                        &action.service_id,
+                        &action.revision_id,
+                        seq,
+                    );
+                }
+            }
+        }
 
         let mut cached_node_caps: Option<Vec<crate::NodeCapacityView>> = None;
         let mut tenant_disk_cache: std::collections::HashMap<String, u64> =
@@ -4711,9 +5182,7 @@ impl ControlServer {
             let replica_tenant = action.tenant;
             let replica_sandbox_id = action.sandbox_id;
             if self
-                .runtime
-                .services
-                .upsert_replica(
+                .svc_upsert_replica(
                     crate::ServiceReplica {
                         tenant: replica_tenant.clone(),
                         service_id: action.service_id,
@@ -4727,6 +5196,7 @@ impl ControlServer {
                     },
                     now_unix_ms,
                 )
+                .await
                 .is_err()
             {
                 // Service or revision disappeared mid-provision: tear down the
@@ -4744,10 +5214,8 @@ impl ControlServer {
         }
 
         for action in plan.drain {
-            if self
-                .runtime
-                .services
-                .update_replica_health(
+            if matches!(
+                self.svc_update_replica_health(
                     &action.tenant,
                     &action.sandbox_id,
                     crate::ReplicaHealthState::Draining,
@@ -4755,8 +5223,9 @@ impl ControlServer {
                     None,
                     now_unix_ms,
                 )
-                .is_some()
-            {
+                .await,
+                Ok(Some(_))
+            ) {
                 report.replicas_drained = report.replicas_drained.saturating_add(1);
             }
         }
@@ -4765,11 +5234,11 @@ impl ControlServer {
             if self
                 .destroy_service_replica_sandbox(&action.tenant, &action.sandbox_id, now_unix_ms)
                 .await
-                && self
-                    .runtime
-                    .services
-                    .remove_replica(&action.tenant, &action.sandbox_id, now_unix_ms)
-                    .is_some()
+                && matches!(
+                    self.svc_remove_replica(&action.tenant, &action.sandbox_id, now_unix_ms)
+                        .await,
+                    Ok(Some(_))
+                )
             {
                 report.replicas_destroyed = report.replicas_destroyed.saturating_add(1);
             }
@@ -6324,8 +6793,13 @@ impl ControlServer {
             (op.id, false)
         };
 
+        // Explicit multi-replica affinity boundary (Issue #195):
+        // Mid-flight live stdout/stderr chunk streaming (`POST /v1/exec/{id}/chunk`)
+        // uses process-local `LiveExecStreamHub` ring buffers (workers stream chunks
+        // back to the replica they polled), while terminal exec completion & full
+        // stdout/stderr are durably persisted in PostgreSQL and woken cross-replica
+        // via `mabox_op_wake` (`op_notifiers`).
         let state = self.runtime.exec_streams.get_or_create(&op_id_owned);
-        let op_notify = self.runtime.op_notifier(&op_id_owned);
         let (tx, rx) = mpsc::channel::<Bytes>(64);
         let server = Arc::clone(&self);
 
@@ -6343,6 +6817,9 @@ impl ControlServer {
                     let guard = state.lock().unwrap_or_else(PoisonError::into_inner);
                     Arc::clone(&guard.notify)
                 };
+                // Re-acquire `op_notifier` on each iteration because `notify_operation`
+                // and reconnect fail-safe `notify_all_operations` remove the map entry.
+                let op_notify = server.runtime.op_notifier(&op_id_owned);
                 // Arm both notifiers BEFORE inspecting state to avoid missed wakeups.
                 let chunk_notified = notify.notified();
                 tokio::pin!(chunk_notified);
@@ -6832,9 +7309,14 @@ impl ControlServer {
         body: &[u8],
     ) -> HttpResponse {
         let started = Instant::now();
-        let response = self
-            .dispatch_async_with_peer_inner(method, path, authorization, peer_tls, body)
-            .await;
+        let response = Box::pin(self.dispatch_async_with_peer_inner(
+            method,
+            path,
+            authorization,
+            peer_tls,
+            body,
+        ))
+        .await;
         self.runtime
             .metrics
             .record_http_request(method, path, response.status, started.elapsed());
@@ -7050,7 +7532,7 @@ impl ControlServer {
             }
         }
         if method == "GET" && route_path == "/v1/ingress/service-route" {
-            return self.handle_get_service_route(query, &principal);
+            return self.handle_get_service_route(query, &principal).await;
         }
         if method == "POST"
             && let Some(sandbox_id) = route_path
@@ -7070,8 +7552,12 @@ impl ControlServer {
                 Ok(t) => t,
                 Err(err) => return HttpResponse::error(err.status_code(), err.message()),
             };
-            let services = self.runtime.services.list_services(tenant.as_deref());
-            return HttpResponse::json(200, serde_json::json!({ "services": services }));
+            return match self.svc_list_services(tenant.as_deref()).await {
+                Ok(services) => {
+                    HttpResponse::json(200, serde_json::json!({ "services": services }))
+                }
+                Err(err) => error_response(err),
+            };
         }
         if method == "POST" && route_path == "/v1/services" {
             return self.handle_upsert_service(body, &principal).await;
@@ -7082,21 +7568,27 @@ impl ControlServer {
                 && !service_id.contains('/')
                 && method == "POST"
             {
-                return self.handle_publish_service_revision(service_id, body, &principal);
+                return self
+                    .handle_publish_service_revision(service_id, body, &principal)
+                    .await;
             }
             if let Some(service_id) = rest.strip_suffix("/traffic")
                 && !service_id.is_empty()
                 && !service_id.contains('/')
                 && method == "POST"
             {
-                return self.handle_set_service_traffic(service_id, body, &principal);
+                return self
+                    .handle_set_service_traffic(service_id, body, &principal)
+                    .await;
             }
             if let Some(service_id) = rest.strip_suffix("/replicas")
                 && !service_id.is_empty()
                 && !service_id.contains('/')
             {
                 if method == "GET" {
-                    return self.handle_list_service_replicas(service_id, query, &principal);
+                    return self
+                        .handle_list_service_replicas(service_id, query, &principal)
+                        .await;
                 }
                 if method == "POST" {
                     return self
@@ -7121,7 +7613,7 @@ impl ControlServer {
                     Err(err) => return HttpResponse::error(err.status_code(), err.message()),
                 };
                 if method == "GET" {
-                    return self.handle_get_service(&tenant, rest);
+                    return self.handle_get_service(&tenant, rest).await;
                 }
                 if method == "DELETE" {
                     return self.handle_delete_service(&tenant, rest).await;
@@ -9632,11 +10124,7 @@ impl ControlServer {
             created_unix_ms: now,
             updated_unix_ms: now,
         };
-        match self
-            .runtime
-            .services
-            .upsert_service(record, initial_rev, now)
-        {
+        match self.svc_upsert_service(record, initial_rev, now).await {
             Ok((service, revision)) => HttpResponse::json(
                 200,
                 serde_json::json!({ "service": service, "revision": revision }),
@@ -9645,12 +10133,20 @@ impl ControlServer {
         }
     }
 
-    fn handle_get_service(&self, tenant: &str, service_id: &str) -> HttpResponse {
-        let Some(service) = self.runtime.services.get_service(tenant, service_id) else {
-            return HttpResponse::error(404, "service not found");
+    async fn handle_get_service(&self, tenant: &str, service_id: &str) -> HttpResponse {
+        let service = match self.svc_get_service(tenant, service_id).await {
+            Ok(Some(svc)) => svc,
+            Ok(None) => return HttpResponse::error(404, "service not found"),
+            Err(err) => return error_response(err),
         };
-        let revisions = self.runtime.services.list_revisions(tenant, service_id);
-        let replicas = self.runtime.services.list_replicas(tenant, service_id);
+        let revisions = match self.svc_list_revisions(tenant, service_id).await {
+            Ok(revs) => revs,
+            Err(err) => return error_response(err),
+        };
+        let replicas = match self.svc_list_replicas(tenant, service_id).await {
+            Ok(reps) => reps,
+            Err(err) => return error_response(err),
+        };
         HttpResponse::json(
             200,
             serde_json::json!({
@@ -9661,7 +10157,7 @@ impl ControlServer {
         )
     }
 
-    fn handle_publish_service_revision(
+    async fn handle_publish_service_revision(
         &self,
         service_id: &str,
         body: &[u8],
@@ -9711,11 +10207,11 @@ impl ControlServer {
             Err(err) => return HttpResponse::error(err.status_code(), err.message()),
         };
         let now = unix_now_ms();
-        let service_pool = self
-            .runtime
-            .services
-            .get_service(&tenant, service_id)
-            .map_or_else(crate::default_pool_id, |svc| svc.pool);
+        let service_pool = match self.svc_get_service(&tenant, service_id).await {
+            Ok(Some(svc)) => svc.pool,
+            Ok(None) => crate::default_pool_id(),
+            Err(err) => return error_response(err),
+        };
         let mut rev = crate::ServiceRevision {
             tenant,
             service_id: service_id.to_owned(),
@@ -9743,13 +10239,13 @@ impl ControlServer {
         {
             return error_response(err);
         }
-        match self.runtime.services.publish_revision(rev, now) {
+        match self.svc_publish_revision(rev, now).await {
             Ok(published) => HttpResponse::json(201, &published),
             Err(err) => error_response(err),
         }
     }
 
-    fn handle_set_service_traffic(
+    async fn handle_set_service_traffic(
         &self,
         service_id: &str,
         body: &[u8],
@@ -9770,9 +10266,8 @@ impl ControlServer {
             Err(err) => return HttpResponse::error(err.status_code(), err.message()),
         };
         match self
-            .runtime
-            .services
-            .set_traffic(&tenant, service_id, req.traffic, unix_now_ms())
+            .svc_set_traffic(&tenant, service_id, req.traffic, unix_now_ms())
+            .await
         {
             Ok(updated) => HttpResponse::json(200, &updated),
             Err(err) => error_response(err),
@@ -9900,12 +10395,14 @@ impl ControlServer {
         };
 
         let now = unix_now_ms();
-        let existing_service = self.runtime.services.get_service(&tenant, &req.service_id);
-        let existing_rev_count = self
-            .runtime
-            .services
-            .list_revisions(&tenant, &req.service_id)
-            .len();
+        let existing_service = match self.svc_get_service(&tenant, &req.service_id).await {
+            Ok(svc) => svc,
+            Err(err) => return error_response(err),
+        };
+        let existing_rev_count = match self.svc_list_revisions(&tenant, &req.service_id).await {
+            Ok(revs) => revs.len(),
+            Err(err) => return error_response(err),
+        };
         let revision_id = match req.revision_id.as_deref().map(str::trim) {
             Some(id) if !id.is_empty() => id.to_owned(),
             _ => format!("rev-{}-{now}", existing_rev_count.saturating_add(1)),
@@ -9946,10 +10443,9 @@ impl ControlServer {
             domains.push(format!("{}.{}.{}", req.service_id, tenant, suffix));
         }
         if !domains.is_empty()
-            && let Err(err) =
-                self.runtime
-                    .services
-                    .validate_domains_available(&tenant, &req.service_id, &domains)
+            && let Err(err) = self
+                .svc_validate_domains_available(&tenant, &req.service_id, &domains)
+                .await
         {
             return error_response(err);
         }
@@ -10285,14 +10781,17 @@ impl ControlServer {
                     created_unix_ms: now,
                     updated_unix_ms: now,
                 };
-                match self.runtime.services.promote_revision_with_traffic(
-                    &caller_scope,
-                    svc_defaults,
-                    rev,
-                    req.canary_percent,
-                    replace_domains,
-                    now,
-                ) {
+                match self
+                    .svc_promote_revision_with_traffic(
+                        &caller_scope,
+                        svc_defaults,
+                        rev,
+                        req.canary_percent,
+                        replace_domains,
+                        now,
+                    )
+                    .await
+                {
                     Ok((service, revision)) => HttpResponse::json(
                         200,
                         PromoteSandboxResponse {
@@ -10587,14 +11086,17 @@ impl ControlServer {
                     created_unix_ms: now,
                     updated_unix_ms: now,
                 };
-                match self.runtime.services.promote_revision_with_traffic(
-                    &caller_scope,
-                    svc_defaults,
-                    rev,
-                    req.canary_percent,
-                    replace_domains,
-                    now,
-                ) {
+                match self
+                    .svc_promote_revision_with_traffic(
+                        &caller_scope,
+                        svc_defaults,
+                        rev,
+                        req.canary_percent,
+                        replace_domains,
+                        now,
+                    )
+                    .await
+                {
                     Ok((service, revision)) => HttpResponse::json(
                         200,
                         PromoteSandboxResponse {
@@ -10614,7 +11116,7 @@ impl ControlServer {
         }
     }
 
-    fn handle_list_service_replicas(
+    async fn handle_list_service_replicas(
         &self,
         service_id: &str,
         query: Option<&str>,
@@ -10625,16 +11127,15 @@ impl ControlServer {
             Ok(t) => t,
             Err(err) => return HttpResponse::error(err.status_code(), err.message()),
         };
-        if self
-            .runtime
-            .services
-            .get_service(&tenant, service_id)
-            .is_none()
-        {
-            return HttpResponse::error(404, "service not found");
+        match self.svc_get_service(&tenant, service_id).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return HttpResponse::error(404, "service not found"),
+            Err(err) => return error_response(err),
         }
-        let replicas = self.runtime.services.list_replicas(&tenant, service_id);
-        HttpResponse::json(200, serde_json::json!({ "replicas": replicas }))
+        match self.svc_list_replicas(&tenant, service_id).await {
+            Ok(replicas) => HttpResponse::json(200, serde_json::json!({ "replicas": replicas })),
+            Err(err) => error_response(err),
+        }
     }
 
     async fn handle_upsert_service_replica(
@@ -10698,13 +11199,13 @@ impl ControlServer {
             created_unix_ms: now,
             last_active_unix_ms: now,
         };
-        match self.runtime.services.upsert_replica(rep, now) {
+        match self.svc_upsert_replica(rep, now).await {
             Ok(saved) => HttpResponse::json(200, &saved),
             Err(err) => error_response(err),
         }
     }
 
-    fn handle_get_service_route(
+    async fn handle_get_service_route(
         &self,
         query: Option<&str>,
         principal: &AuthPrincipal,
@@ -10712,8 +11213,10 @@ impl ControlServer {
         let Some(host) = parse_query_string(query, "host") else {
             return HttpResponse::error(400, "missing required query parameter 'host'");
         };
-        let Some(snapshot) = self.runtime.services.resolve_service_route(&host) else {
-            return HttpResponse::error(404, "service route not found");
+        let snapshot = match self.svc_resolve_service_route(&host).await {
+            Ok(Some(snap)) => snap,
+            Ok(None) => return HttpResponse::error(404, "service route not found"),
+            Err(err) => return error_response(err),
         };
         if let Err(err) = principal.check_tenant_access(&snapshot.tenant) {
             return HttpResponse::error(err.status_code(), err.message());
@@ -10735,13 +11238,9 @@ impl ControlServer {
                 if let Some(node_id) = sb.assigned_node.as_deref() {
                     self.runtime.record_direct_activity(node_id, &sb.sandbox);
                 }
-                let _ = self.runtime.services.record_replica_activity(
-                    &sb.tenant,
-                    &sb.sandbox,
-                    0,
-                    1,
-                    now,
-                );
+                let _ = self
+                    .svc_record_replica_activity(&sb.tenant, &sb.sandbox, 0, 1, now)
+                    .await;
                 HttpResponse::json(
                     200,
                     serde_json::json!({
@@ -10798,9 +11297,8 @@ impl ControlServer {
             observed_unix_ms: now,
         };
         match self
-            .runtime
-            .services
-            .report_scale_demand(&tenant, service_id, demand, now)
+            .svc_report_scale_demand(&tenant, service_id, demand, now)
+            .await
         {
             Ok(decision) => {
                 if decision.scale_up_delta > 0 {
@@ -16148,7 +16646,7 @@ async fn collect_node_private_network_syncs_async(
     let Ok(mut syncs) = repo.node_private_network_syncs(node_id).await else {
         return Vec::new();
     };
-    if syncs.is_empty() {
+    if syncs.is_empty() || repo.has_durable_service_store() {
         return syncs;
     }
     let svc_state = runtime.services.export_state();
@@ -16749,207 +17247,212 @@ async fn handle_hyper_request_with_peer(
         http.route = %normalized_route
     );
 
-    async move {
-        let (route_path, query) = split_path_and_query(&path_and_query);
-        let release_id = server.config.release_id.as_str();
+    Box::pin(
+        async move {
+            let (route_path, query) = split_path_and_query(&path_and_query);
+            let release_id = server.config.release_id.as_str();
 
-        if method == "GET" && route_path == "/healthz" {
-            server
-                .runtime
-                .metrics
-                .record_http_request(&method, route_path, 200, started.elapsed());
-            return Ok(HttpResponse::static_json(200, HEALTHZ_OK_JSON)
-                .into_hyper(release_id, server.runtime.is_draining()));
-        }
-
-        if matches!(method.as_str(), "GET" | "HEAD")
-            && route_path != "/readyz"
-            && route_path != "/metrics"
-            && route_path != "/v1"
-            && !route_path.starts_with("/v1/")
-            && let Some(console_root) = server.config.console_dir.as_deref()
-        {
-            return Ok(serve_console_asset(
-                console_root,
-                route_path,
-                method == "HEAD",
-                release_id,
-                server.runtime.is_draining(),
-            ));
-        }
-
-        let _in_flight = if route_path == "/readyz" || route_path == "/v1/version" {
-            None
-        } else {
-            Some(InFlightGuard::enter(&server.runtime))
-        };
-
-        let authorization = request
-            .headers()
-            .get(AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        let node_token_header = request
-            .headers()
-            .get("x-mabox-node-token")
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-
-        // Live HTTP/1.1 chunked NDJSON streaming for `GET /v1/exec/{id}/stream`.
-        if method == "GET"
-            && let Some(rest) = route_path.strip_prefix("/v1/exec/")
-            && let Some(op_id) = rest.strip_suffix("/stream")
-            && !op_id.is_empty()
-            && !op_id.contains('/')
-        {
-            let wait_ms = parse_wait_ms(query);
-            let metrics = Arc::clone(&server.runtime.metrics);
-            let resp = server
-                .handle_live_exec_stream_hyper(
-                    op_id,
-                    wait_ms,
-                    authorization.as_deref(),
-                    peer_tls.as_deref(),
-                )
-                .await;
-            metrics.record_http_request(
-                &method,
-                route_path,
-                resp.status().as_u16(),
-                started.elapsed(),
-            );
-            return Ok(resp);
-        }
-
-        // Live HTTP/1.1 chunked tar streaming for `GET /v1/sandboxes/{id}/archive`.
-        if method == "GET"
-            && let Some(rest) = route_path.strip_prefix("/v1/sandboxes/")
-            && let Some(sandbox_id) = rest.strip_suffix("/archive")
-            && !sandbox_id.is_empty()
-            && !sandbox_id.contains('/')
-        {
-            let metrics = Arc::clone(&server.runtime.metrics);
-            let resp = server
-                .handle_live_archive_download_hyper(
-                    sandbox_id,
-                    query,
-                    authorization.as_deref(),
-                    peer_tls.as_deref(),
-                )
-                .await;
-            metrics.record_http_request(
-                &method,
-                route_path,
-                resp.status().as_u16(),
-                started.elapsed(),
-            );
-            return Ok(resp);
-        }
-
-        let is_large_binary_route = route_path.starts_with("/v1/node/data-rpc/")
-            || (method == "PUT"
-                && route_path.starts_with("/v1/sandboxes/")
-                && (route_path.ends_with("/archive") || route_path.ends_with("/fs")));
-        let body_limit = if is_large_binary_route {
-            MAX_ARCHIVE_BODY_BYTES
-        } else {
-            MAX_BODY_BYTES
-        };
-        let read_timeout = if is_large_binary_route {
-            Duration::from_secs(60)
-        } else {
-            Duration::from_secs(10)
-        };
-
-        let body = match tokio::time::timeout(
-            read_timeout,
-            Limited::new(request.into_body(), body_limit).collect(),
-        )
-        .await
-        {
-            Ok(Ok(collected)) => collected.to_bytes(),
-            Ok(Err(error)) => {
+            if method == "GET" && route_path == "/healthz" {
                 server.runtime.metrics.record_http_request(
                     &method,
                     route_path,
-                    400,
+                    200,
                     started.elapsed(),
                 );
-                return Ok(
-                    HttpResponse::error(400, format!("invalid HTTP request body: {error}"))
-                        .into_hyper(release_id, server.runtime.is_draining()),
-                );
-            }
-            Err(_) => {
-                server.runtime.metrics.record_http_request(
-                    &method,
-                    route_path,
-                    408,
-                    started.elapsed(),
-                );
-                return Ok(HttpResponse::error(408, "request body read timed out")
+                return Ok(HttpResponse::static_json(200, HEALTHZ_OK_JSON)
                     .into_hyper(release_id, server.runtime.is_draining()));
             }
-        };
 
-        // Pass worker X-Mabox-Node-Token header directly for raw binary worker data-rpc routes.
-        if let Some(rest) = route_path.strip_prefix("/v1/node/data-rpc/") {
-            if let Err(err) = server
-                .authenticate_request(
-                    &method,
-                    route_path,
-                    authorization.as_deref(),
-                    peer_tls.as_deref(),
-                )
-                .await
-                .and_then(|p| authorize_route(&p, &method, route_path, None))
+            if matches!(method.as_str(), "GET" | "HEAD")
+                && route_path != "/readyz"
+                && route_path != "/metrics"
+                && route_path != "/v1"
+                && !route_path.starts_with("/v1/")
+                && let Some(console_root) = server.config.console_dir.as_deref()
             {
-                let status = err.status_code();
+                return Ok(serve_console_asset(
+                    console_root,
+                    route_path,
+                    method == "HEAD",
+                    release_id,
+                    server.runtime.is_draining(),
+                ));
+            }
+
+            let _in_flight = if route_path == "/readyz" || route_path == "/v1/version" {
+                None
+            } else {
+                Some(InFlightGuard::enter(&server.runtime))
+            };
+
+            let authorization = request
+                .headers()
+                .get(AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let node_token_header = request
+                .headers()
+                .get("x-mabox-node-token")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+
+            // Live HTTP/1.1 chunked NDJSON streaming for `GET /v1/exec/{id}/stream`.
+            if method == "GET"
+                && let Some(rest) = route_path.strip_prefix("/v1/exec/")
+                && let Some(op_id) = rest.strip_suffix("/stream")
+                && !op_id.is_empty()
+                && !op_id.contains('/')
+            {
+                let wait_ms = parse_wait_ms(query);
+                let metrics = Arc::clone(&server.runtime.metrics);
+                let resp = server
+                    .handle_live_exec_stream_hyper(
+                        op_id,
+                        wait_ms,
+                        authorization.as_deref(),
+                        peer_tls.as_deref(),
+                    )
+                    .await;
+                metrics.record_http_request(
+                    &method,
+                    route_path,
+                    resp.status().as_u16(),
+                    started.elapsed(),
+                );
+                return Ok(resp);
+            }
+
+            // Live HTTP/1.1 chunked tar streaming for `GET /v1/sandboxes/{id}/archive`.
+            if method == "GET"
+                && let Some(rest) = route_path.strip_prefix("/v1/sandboxes/")
+                && let Some(sandbox_id) = rest.strip_suffix("/archive")
+                && !sandbox_id.is_empty()
+                && !sandbox_id.contains('/')
+            {
+                let metrics = Arc::clone(&server.runtime.metrics);
+                let resp = server
+                    .handle_live_archive_download_hyper(
+                        sandbox_id,
+                        query,
+                        authorization.as_deref(),
+                        peer_tls.as_deref(),
+                    )
+                    .await;
+                metrics.record_http_request(
+                    &method,
+                    route_path,
+                    resp.status().as_u16(),
+                    started.elapsed(),
+                );
+                return Ok(resp);
+            }
+
+            let is_large_binary_route = route_path.starts_with("/v1/node/data-rpc/")
+                || (method == "PUT"
+                    && route_path.starts_with("/v1/sandboxes/")
+                    && (route_path.ends_with("/archive") || route_path.ends_with("/fs")));
+            let body_limit = if is_large_binary_route {
+                MAX_ARCHIVE_BODY_BYTES
+            } else {
+                MAX_BODY_BYTES
+            };
+            let read_timeout = if is_large_binary_route {
+                Duration::from_secs(60)
+            } else {
+                Duration::from_secs(10)
+            };
+
+            let body = match tokio::time::timeout(
+                read_timeout,
+                Limited::new(request.into_body(), body_limit).collect(),
+            )
+            .await
+            {
+                Ok(Ok(collected)) => collected.to_bytes(),
+                Ok(Err(error)) => {
+                    server.runtime.metrics.record_http_request(
+                        &method,
+                        route_path,
+                        400,
+                        started.elapsed(),
+                    );
+                    return Ok(HttpResponse::error(
+                        400,
+                        format!("invalid HTTP request body: {error}"),
+                    )
+                    .into_hyper(release_id, server.runtime.is_draining()));
+                }
+                Err(_) => {
+                    server.runtime.metrics.record_http_request(
+                        &method,
+                        route_path,
+                        408,
+                        started.elapsed(),
+                    );
+                    return Ok(HttpResponse::error(408, "request body read timed out")
+                        .into_hyper(release_id, server.runtime.is_draining()));
+                }
+            };
+
+            // Pass worker X-Mabox-Node-Token header directly for raw binary worker data-rpc routes.
+            if let Some(rest) = route_path.strip_prefix("/v1/node/data-rpc/") {
+                if let Err(err) = server
+                    .authenticate_request(
+                        &method,
+                        route_path,
+                        authorization.as_deref(),
+                        peer_tls.as_deref(),
+                    )
+                    .await
+                    .and_then(|p| authorize_route(&p, &method, route_path, None))
+                {
+                    let status = err.status_code();
+                    server.runtime.metrics.record_http_request(
+                        &method,
+                        route_path,
+                        status,
+                        started.elapsed(),
+                    );
+                    return Ok(HttpResponse::error(status, err.message())
+                        .into_hyper(release_id, server.runtime.is_draining()));
+                }
+                let resp = server
+                    .handle_worker_data_rpc_route_async(
+                        &method,
+                        rest,
+                        query,
+                        node_token_header.as_deref(),
+                        peer_tls.as_deref(),
+                        &body,
+                    )
+                    .await;
                 server.runtime.metrics.record_http_request(
                     &method,
                     route_path,
-                    status,
+                    resp.status,
                     started.elapsed(),
                 );
-                return Ok(HttpResponse::error(status, err.message())
-                    .into_hyper(release_id, server.runtime.is_draining()));
+                return Ok(resp.into_hyper(release_id, server.runtime.is_draining()));
             }
-            let resp = server
-                .handle_worker_data_rpc_route_async(
+
+            let response = server
+                .dispatch_async_with_peer(
                     &method,
-                    rest,
-                    query,
-                    node_token_header.as_deref(),
+                    &path_and_query,
+                    authorization.as_deref(),
                     peer_tls.as_deref(),
                     &body,
                 )
                 .await;
-            server.runtime.metrics.record_http_request(
-                &method,
-                route_path,
-                resp.status,
-                started.elapsed(),
+            tracing::debug!(
+                status = response.status,
+                latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "http request completed"
             );
-            return Ok(resp.into_hyper(release_id, server.runtime.is_draining()));
+            Ok(response.into_hyper(release_id, server.runtime.is_draining()))
         }
-
-        let response = server
-            .dispatch_async_with_peer(
-                &method,
-                &path_and_query,
-                authorization.as_deref(),
-                peer_tls.as_deref(),
-                &body,
-            )
-            .await;
-        tracing::debug!(
-            status = response.status,
-            latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            "http request completed"
-        );
-        Ok(response.into_hyper(release_id, server.runtime.is_draining()))
-    }
-    .instrument(span)
+        .instrument(span),
+    )
     .await
 }
 
@@ -17094,6 +17597,8 @@ pub async fn serve_on_listener_with_tls(
         }
         None => None,
     };
+
+    let pg_wakeup_task = server.spawn_postgres_wakeup_listener(shutdown.clone());
 
     let reaper_task = if server.config.reaper_interval_ms > 0 {
         let reaper_server = Arc::clone(&server);
@@ -17261,6 +17766,9 @@ pub async fn serve_on_listener_with_tls(
     }
 
     server.begin_drain();
+    if let Some(task) = pg_wakeup_task {
+        task.abort();
+    }
     if let Some(task) = reaper_task {
         task.abort();
     }
@@ -29580,6 +30088,90 @@ mod tests {
         Box::pin(run_volume_suite("lsm", lsm_repo)).await;
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn server_runtime_wakeup_sink_dispatches_cross_replica_volume_delete_and_full_reconnect_wake()
+     {
+        use std::time::Duration;
+
+        use super::ServerRuntime;
+        use crate::pg_notify::{
+            MAX_PG_NOTIFY_PAYLOAD_BYTES, PG_NOTIFY_CHANNEL_NODE, PgWakeItem, WakeupSink,
+            decode_pg_notify_payload, dispatch_decoded_batch, encode_coalesced_payloads,
+        };
+
+        let runtime = ServerRuntime::default();
+        let node_notify = runtime.node_notifier("node-ha-1");
+        let op_notify = runtime.op_notifier("op-ha-1");
+        let ckpt_notify = runtime.checkpoint_notifier("acme", "sb-1", "cp-1");
+        let tpl_notify = runtime.template_notifier("acme", "tpl-1");
+
+        // 1. Cross-replica VolumeDelete on `mabox_node_wake` enqueues cleanup,
+        //    marks DB work dirty, and wakes the parked node notifier.
+        let node_wait = node_notify.notified();
+        tokio::pin!(node_wait);
+        node_wait.as_mut().enable();
+
+        let payloads = encode_coalesced_payloads(
+            Some("replica-b"),
+            &[PgWakeItem::VolumeDelete {
+                node_id: "node-ha-1".to_owned(),
+                tenant: "acme".to_owned(),
+                volume_id: "vol-42".to_owned(),
+            }],
+            MAX_PG_NOTIFY_PAYLOAD_BYTES,
+        );
+        let decoded =
+            decode_pg_notify_payload(PG_NOTIFY_CHANNEL_NODE, &payloads[0]).expect("decoded");
+        assert!(dispatch_decoded_batch(
+            &decoded,
+            Some("replica-a"),
+            &runtime
+        ));
+
+        tokio::time::timeout(Duration::from_millis(200), node_wait)
+            .await
+            .expect("node woken by cross-replica volume delete");
+        assert!(runtime.has_db_work_dirty("node-ha-1"));
+        let drained = runtime.local_volume_cleanups.drain_for_node("node-ha-1");
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].tenant, "acme");
+        assert_eq!(drained[0].volume_id, "vol-42");
+
+        // Clear dirty flag before verifying fail-safe full local wakeup on reconnect.
+        let _ = runtime.take_db_work_dirty("node-ha-1");
+        assert!(!runtime.has_db_work_dirty("node-ha-1"));
+
+        // 2. Fail-safe `wake_all()` on PG reconnect wakes ALL four notifier maps
+        //    and bumps `global_db_work_epoch` so pre-sleep DB skip cannot bypass PG.
+        let n_wait = node_notify.notified();
+        let o_wait = op_notify.notified();
+        let c_wait = ckpt_notify.notified();
+        let t_wait = tpl_notify.notified();
+        tokio::pin!(n_wait);
+        tokio::pin!(o_wait);
+        tokio::pin!(c_wait);
+        tokio::pin!(t_wait);
+        n_wait.as_mut().enable();
+        o_wait.as_mut().enable();
+        c_wait.as_mut().enable();
+        t_wait.as_mut().enable();
+
+        runtime.wake_all();
+
+        tokio::time::timeout(Duration::from_millis(200), async {
+            n_wait.await;
+            o_wait.await;
+            c_wait.await;
+            t_wait.await;
+        })
+        .await
+        .expect("wake_all must wake every parked notifier across all four maps");
+        assert!(
+            runtime.has_db_work_dirty("node-ha-1"),
+            "wake_all must bump global_db_work_epoch so every node re-polls PG"
+        );
     }
 
     #[test]

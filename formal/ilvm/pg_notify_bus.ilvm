@@ -1,0 +1,297 @@
+// First-Principles ILVM v0.7 specification: Active-Active Multi-Replica
+// PostgreSQL `LISTEN/NOTIFY` Cross-Replica Wakeup Bus & Reconnect Recovery
+// (Issue #195, `INV-S24`, `INV-L11`).
+//
+// Universal safety & liveness invariants:
+//   1. Subscribe-before-full-wakeup ordering (`INV_SUBSCRIBE_BEFORE_FULL_WAKEUP`):
+//      entering `Subscribed` advances monotonic `conn_epoch`, resets reconnect
+//      backoff to `0`, and executes fail-safe full local wakeup AFTER `LISTEN`
+//      registration succeeds on PostgreSQL (`reconnect_wakeup_epoch == conn_epoch`).
+//   2. Zero silent wedged waiters (`INV_NO_SILENT_WEDGED_WAITER`): whenever the
+//      listener is `Subscribed` and Replica B has committed work to PostgreSQL
+//      while a worker/client is parked on Replica A, at least one wakeup signal
+//      (pending coalesced notify, wildcard notify, or local dirty wake) is active.
+//   3. Bounded backoff & coalesced payload (`INV_BOUNDED_BACKOFF_AND_COALESCING`):
+//      reconnect backoff attempts stay capped, queued coalesced notifies stay
+//      bounded (collapsing overflow to a compact wildcard `*` payload strictly
+//      <= 8 KB), and oversized payloads are never emitted.
+//   4. Post-effect acknowledgment soundness (`INV_ACK_SOUNDNESS`): acknowledging
+//      `LISTEN` subscription or Replica B's PG commit strictly requires the
+//      underlying effect to have applied cleanly (fail-closed on `Rejected` and
+//      `Ambiguous`), with zero illegal transitions.
+//   5. Liveness (`LIVE_RECONNECT_CONVERGES`, `LIVE_NO_WEDGED_WAITER`,
+//      `LIVE_COMMITTED_WORK_OBSERVED`): under fair scheduling across PG restarts
+//      and missed notifications, disconnected listeners reconnect, parked waiters
+//      always wake, and committed cross-replica work is observed.
+
+module pg_notify_bus version 1
+
+type ConnPhase = enum {
+  Disconnected,
+  Connecting,
+  Subscribed,
+  Stopped,
+}
+
+state PgNotifyBus {
+  conn_phase: ConnPhase = Disconnected,
+  monotonic conn_epoch: u64 = 0,
+  reconnect_wakeup_epoch: u64 = 0,
+  backoff_attempt: u64 = 0,
+  backoff_ready: bool = true,
+  pg_listen_registered: bool = false,
+  listen_acked: bool = false,
+  work_committed_in_pg: bool = false,
+  commit_acked: bool = false,
+  waiter_parked: bool = false,
+  waiter_observed_work: bool = false,
+  local_dirty: bool = false,
+  pending_notify_count: u64 = 0,
+  wildcard_notify_queued: bool = false,
+  notify_oversized_emitted: bool = false,
+  ever_illegal_transition: bool = false,
+}
+
+effects {
+  // Establishes PG TCP/TLS connection and registers `LISTEN` on all 4 channels
+  // (`mabox_node_wake`, `mabox_op_wake`, `mabox_ckpt_wake`, `mabox_tpl_wake`),
+  // followed immediately by fail-safe full local wakeup of all parked waiters.
+  mutating pg_connect_and_listen() -> ()
+    apply {
+      if conn_phase == Connecting && conn_epoch < 2 {
+        conn_epoch = conn_epoch + 1;
+        pg_listen_registered = true;
+        conn_phase = Subscribed;
+        backoff_attempt = 0;
+        backoff_ready = true;
+        // Fail-safe full local wakeup AFTER PG `LISTEN` is established:
+        // marks local dirty and wakes any waiter parked across disconnect/blip.
+        reconnect_wakeup_epoch = conn_epoch;
+        local_dirty = true;
+        waiter_parked = false;
+      }
+    };
+
+  // Replica B commits durable control-plane state in PG and emits bounded
+  // `pg_notify(...)`. PG only queues the ephemeral notify if Replica A is
+  // currently `Subscribed`; otherwise the notify is lost and recovered by
+  // fail-safe full local wakeup upon Replica A's next `Subscribed` transition.
+  mutating pg_commit_and_notify() -> ()
+    apply {
+      work_committed_in_pg = true;
+      if conn_phase == Subscribed && pg_listen_registered == true {
+        if pending_notify_count < 2 {
+          pending_notify_count = pending_notify_count + 1;
+        } else {
+          // Coalesce burst overflow into compact wildcard `*` (<= 8 KB bound).
+          wildcard_notify_queued = true;
+        }
+      }
+    };
+}
+
+invariant INV_SUBSCRIBE_BEFORE_FULL_WAKEUP "Entering Subscribed strictly requires PG LISTEN registration followed by fail-safe full local wakeup at the current connection epoch" {
+  reconnect_wakeup_epoch <= conn_epoch &&
+  (conn_phase == Subscribed => (pg_listen_registered == true && conn_epoch >= 1 && reconnect_wakeup_epoch == conn_epoch && backoff_attempt == 0)) &&
+  (conn_phase != Subscribed => (pg_listen_registered == false && pending_notify_count == 0 && wildcard_notify_queued == false))
+}
+
+invariant INV_NO_SILENT_WEDGED_WAITER "While Subscribed, committed PG work with a parked waiter ALWAYS has an active notify or local dirty wakeup" {
+  (conn_phase == Subscribed && work_committed_in_pg == true && waiter_parked == true && waiter_observed_work == false)
+    => (pending_notify_count > 0 || wildcard_notify_queued == true || local_dirty == true)
+}
+
+invariant INV_BOUNDED_BACKOFF_AND_COALESCING "Reconnect backoff attempts and coalesced notify payloads remain strictly bounded without oversized emissions" {
+  backoff_attempt <= 2 &&
+  pending_notify_count <= 2 &&
+  notify_oversized_emitted == false &&
+  (conn_phase == Stopped => (waiter_parked == false && listen_acked == false))
+}
+
+invariant INV_ACK_SOUNDNESS "Acknowledged LISTEN subscription and PG commits strictly require underlying effects to have applied with zero illegal transitions" {
+  ever_illegal_transition == false &&
+  (listen_acked == true => (conn_phase == Subscribed && pg_listen_registered == true && conn_epoch >= 1 && reconnect_wakeup_epoch == conn_epoch)) &&
+  (commit_acked == true => work_committed_in_pg == true) &&
+  (waiter_observed_work == true => work_committed_in_pg == true)
+}
+
+eventually strong_fair LIVE_RECONNECT_CONVERGES "Disconnected listener eventually reconnects to Subscribed or drains cleanly to Stopped" {
+  conn_phase == Disconnected ~> (conn_phase == Subscribed || conn_phase == Stopped)
+}
+
+eventually strong_fair LIVE_NO_WEDGED_WAITER "A waiter parked while cross-replica work is committed in PG eventually wakes" {
+  (work_committed_in_pg == true && waiter_parked == true) ~> waiter_parked == false
+}
+
+eventually strong_fair LIVE_COMMITTED_WORK_OBSERVED "Committed cross-replica PG work is eventually observed by the replica while running" {
+  (work_committed_in_pg == true && conn_phase != Stopped) ~> (waiter_observed_work == true || conn_phase == Stopped)
+}
+
+// Backoff jitter timer expires, enabling the next reconnect attempt.
+flow backoff_timer_elapsed() requires conn_phase == Disconnected && backoff_ready == false {
+  if conn_phase != Disconnected || backoff_ready == true {
+    ever_illegal_transition = true;
+    return Err("backoff_not_waiting");
+  }
+  backoff_ready = true;
+  return Ok();
+}
+
+// Replica A begins connecting and registering PG `LISTEN` subscriptions.
+flow connect_and_listen() requires conn_phase == Disconnected && backoff_ready == true && conn_epoch < 2 {
+  if conn_phase != Disconnected || backoff_ready == false || conn_epoch >= 2 {
+    ever_illegal_transition = true;
+    return Err("invalid_connect_state");
+  }
+  let start_epoch = conn_epoch;
+  conn_phase = Connecting;
+  listen_acked = false;
+  @listen_subscribe
+  perform pg_connect_and_listen() on {
+    Rejected => {
+      if conn_epoch == start_epoch {
+        conn_phase = Disconnected;
+        pg_listen_registered = false;
+        listen_acked = false;
+        pending_notify_count = 0;
+        wildcard_notify_queued = false;
+        backoff_ready = false;
+        if backoff_attempt < 2 {
+          backoff_attempt = backoff_attempt + 1;
+        }
+      }
+      return Err("listen_rejected");
+    },
+    Ambiguous => {
+      // Fail-closed teardown on uncertain connect/LISTEN outcome, while still
+      // issuing a fail-safe local wakeup so no waiter stays wedged.
+      if conn_epoch == start_epoch || conn_epoch == start_epoch + 1 {
+        conn_phase = Disconnected;
+        pg_listen_registered = false;
+        listen_acked = false;
+        pending_notify_count = 0;
+        wildcard_notify_queued = false;
+        backoff_ready = false;
+        local_dirty = true;
+        waiter_parked = false;
+        if backoff_attempt < 2 {
+          backoff_attempt = backoff_attempt + 1;
+        }
+      }
+      return Err("listen_ambiguous");
+    }
+  };
+  if conn_phase == Subscribed && pg_listen_registered == true {
+    listen_acked = true;
+    return Ok();
+  }
+  if conn_phase == Connecting {
+    listen_acked = true;
+    return Err("listen_not_applied");
+  }
+  return Err("dropped_during_subscribe");
+}
+
+// PostgreSQL restarts or TCP link drops while Replica A is Subscribed (within
+// bounded fault-injection budget `conn_epoch < 2`). Ephemeral PG NOTIFY queue
+// is wiped; Replica A enters Disconnected with backoff armed.
+flow pg_connection_dropped() requires conn_phase == Subscribed && conn_epoch < 2 {
+  if conn_phase != Subscribed || conn_epoch >= 2 {
+    ever_illegal_transition = true;
+    return Err("not_subscribed");
+  }
+  conn_phase = Disconnected;
+  pg_listen_registered = false;
+  listen_acked = false;
+  pending_notify_count = 0;
+  wildcard_notify_queued = false;
+  backoff_ready = false;
+  if backoff_attempt < 2 {
+    backoff_attempt = backoff_attempt + 1;
+  }
+  return Ok();
+}
+
+// Replica B executes a mutating PG write (assign_node, request_node_command,
+// exec, apply_node_event, delete_volume, template/checkpoint event) and emits
+// a bounded coalesced `pg_notify`.
+flow replica_b_mutate_and_notify() requires conn_phase != Stopped {
+  if conn_phase == Stopped {
+    ever_illegal_transition = true;
+    return Err("bus_stopped");
+  }
+  @commit_and_notify
+  perform pg_commit_and_notify() on {
+    Rejected | Ambiguous => {
+      return Err("pg_commit_retry");
+    }
+  };
+  commit_acked = true;
+  return Ok();
+}
+
+// Replica A receives one coalesced or wildcard PG `NOTIFY` frame on its live
+// `LISTEN` connection, marks local dirty, and wakes any parked waiter.
+flow deliver_pg_notify()
+  requires conn_phase == Subscribed && (pending_notify_count > 0 || wildcard_notify_queued == true) {
+  if conn_phase != Subscribed || (pending_notify_count == 0 && wildcard_notify_queued == false) {
+    ever_illegal_transition = true;
+    return Err("no_notify_pending");
+  }
+  if wildcard_notify_queued == true {
+    wildcard_notify_queued = false;
+    pending_notify_count = 0;
+  } else {
+    pending_notify_count = pending_notify_count - 1;
+  }
+  local_dirty = true;
+  waiter_parked = false;
+  return Ok();
+}
+
+// A worker long-poll or client wait-for-operation checks PG, observes no work
+// yet (or drains dirty flag), and either observes committed work immediately
+// or parks waiting for the next local/cross-replica wakeup.
+flow waiter_poll_or_park() requires conn_phase != Stopped && waiter_parked == false {
+  if conn_phase == Stopped || waiter_parked == true {
+    ever_illegal_transition = true;
+    return Err("waiter_cannot_poll");
+  }
+  // Atomically clear local dirty BEFORE checking PG (mirrors `enable() -> check -> park`).
+  local_dirty = false;
+  if work_committed_in_pg == true {
+    waiter_observed_work = true;
+    waiter_parked = false;
+    return Ok();
+  }
+  waiter_parked = true;
+  return Ok();
+}
+
+// If `local_dirty` was set (by PG NOTIFY or reconnect full wakeup) while a
+// waiter is parked, the local Tokio `Notify` immediately unparks it.
+flow local_notify_unpark_waiter() requires conn_phase != Stopped && waiter_parked == true && local_dirty == true {
+  if conn_phase == Stopped || waiter_parked == false || local_dirty == false {
+    ever_illegal_transition = true;
+    return Err("no_local_wakeup");
+  }
+  waiter_parked = false;
+  return Ok();
+}
+
+// Graceful shutdown (`begin_drain`): stops the PG listener and wakes all
+// locally parked waiters so shutdown never hangs.
+flow shutdown_bus() requires conn_phase != Stopped && conn_phase != Connecting {
+  if conn_phase == Stopped || conn_phase == Connecting {
+    ever_illegal_transition = true;
+    return Err("invalid_shutdown");
+  }
+  conn_phase = Stopped;
+  pg_listen_registered = false;
+  listen_acked = false;
+  pending_notify_count = 0;
+  wildcard_notify_queued = false;
+  local_dirty = true;
+  waiter_parked = false;
+  return Ok();
+}

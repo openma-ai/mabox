@@ -205,6 +205,29 @@ pub enum ServiceAuthMode {
     HmacPreview,
 }
 
+impl ServiceAuthMode {
+    /// Canonical lowercase `snake_case` wire identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::BearerToken => "bearer_token",
+            Self::HmacPreview => "hmac_preview",
+        }
+    }
+
+    /// Parses a persisted auth-mode string (defaults fail-closed to `None` on unknown).
+    #[must_use]
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "public" => Some(Self::Public),
+            "bearer_token" => Some(Self::BearerToken),
+            "hmac_preview" => Some(Self::HmacPreview),
+            _ => None,
+        }
+    }
+}
+
 /// Behavior when a revision scales down to zero replicas.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -500,6 +523,29 @@ pub enum ServiceRevisionStatus {
     Inactive,
 }
 
+impl ServiceRevisionStatus {
+    /// Canonical lowercase `snake_case` wire identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Draining => "draining",
+            Self::Inactive => "inactive",
+        }
+    }
+
+    /// Parses a persisted revision status string.
+    #[must_use]
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "active" => Some(Self::Active),
+            "draining" => Some(Self::Draining),
+            "inactive" => Some(Self::Inactive),
+            _ => None,
+        }
+    }
+}
+
 /// Immutable deployment revision belonging to a [`ServiceRecord`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ServiceRevision {
@@ -571,6 +617,33 @@ pub enum ReplicaHealthState {
 }
 
 impl ReplicaHealthState {
+    /// Canonical lowercase `snake_case` wire identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Ready => "ready",
+            Self::Draining => "draining",
+            Self::Unhealthy => "unhealthy",
+            Self::Paused => "paused",
+            Self::Stopped => "stopped",
+        }
+    }
+
+    /// Parses a persisted replica health state string.
+    #[must_use]
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "starting" => Some(Self::Starting),
+            "ready" => Some(Self::Ready),
+            "draining" => Some(Self::Draining),
+            "unhealthy" => Some(Self::Unhealthy),
+            "paused" => Some(Self::Paused),
+            "stopped" => Some(Self::Stopped),
+            _ => None,
+        }
+    }
+
     /// Projects this control-plane health state onto the pure Sans-I/O FVDD
     /// [`mabox_core::fsm::service::PureReplicaHealth`].
     #[must_use]
@@ -1588,57 +1661,64 @@ impl ServiceRegistryHub {
         let inner = self.inner.read().unwrap_or_else(PoisonError::into_inner);
         let svc_key = inner.domains.get(&host)?;
         let svc = inner.services.get(svc_key)?;
+        let revisions: Vec<ServiceRevision> = inner
+            .revisions
+            .values()
+            .filter(|rev| rev.tenant == svc.tenant && rev.service_id == svc.service_id)
+            .cloned()
+            .collect();
+        let replicas: Vec<ServiceReplica> = inner
+            .replicas
+            .values()
+            .filter(|rep| rep.tenant == svc.tenant && rep.service_id == svc.service_id)
+            .cloned()
+            .collect();
+        Some(build_service_route_snapshot(
+            host, svc, &revisions, &replicas,
+        ))
+    }
 
-        let mut revisions = Vec::new();
-        for target in &svc.traffic {
-            let rev_key = (
-                svc.tenant.clone(),
-                svc.service_id.clone(),
-                target.revision_id.clone(),
-            );
-            let Some(rev) = inner.revisions.get(&rev_key) else {
-                continue;
-            };
-            let replicas: Vec<ServiceReplicaEndpoint> = inner
-                .replicas
-                .values()
-                .filter(|rep| {
-                    rep.tenant == svc.tenant
-                        && rep.service_id == svc.service_id
-                        && rep.revision_id == rev.revision_id
-                })
-                .map(|rep| ServiceReplicaEndpoint {
-                    sandbox_id: rep.sandbox_id.clone(),
-                    node_id: rep.node_id.clone(),
-                    isolation_class: rep.isolation_class,
-                    health_state: rep.health_state,
-                    last_active_unix_ms: rep.last_active_unix_ms,
-                })
-                .collect();
-            revisions.push(ServiceRevisionRoute {
-                revision_id: rev.revision_id.clone(),
-                port: rev.port,
-                target_concurrency: rev.scaling.target_concurrency,
-                hard_concurrency: rev.scaling.hard_concurrency,
-                min_replicas: rev.scaling.min_replicas,
-                max_replicas: rev.scaling.max_replicas,
-                cold_start_timeout_ms: rev.scaling.cold_start_timeout_ms,
-                request_timeout_ms: rev.scaling.request_timeout_ms,
-                connection_parking: rev.connection_parking.clone(),
-                replicas,
-            });
+    /// Records one Edge's demand report using authoritative revision/replica
+    /// metadata loaded directly from a durable shared backend (e.g. PostgreSQL)
+    /// rather than relying on process-local `ServiceRegistryHub` maps.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] when `report.edge_id` is empty.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_demand_for_revision(
+        &self,
+        tenant: &str,
+        service_id: &str,
+        scaling: &ServiceScalingPolicy,
+        current_ready_replicas: u32,
+        current_active_replicas: u32,
+        report: EdgeScaleDemand,
+        now_unix_ms: u64,
+    ) -> Result<ScaleReconcileDecision, ControlError> {
+        if report.edge_id.trim().is_empty() {
+            return Err(ControlError::InvalidSpec(
+                "scale demand edge_id must not be empty".into(),
+            ));
         }
+        let mut agg = self.demand.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(agg.record_and_reconcile(
+            tenant,
+            service_id,
+            scaling,
+            current_ready_replicas,
+            current_active_replicas,
+            report,
+            now_unix_ms,
+        ))
+    }
 
-        Some(ServiceRouteSnapshot {
-            tenant: svc.tenant.clone(),
-            service_id: svc.service_id.clone(),
-            pool: svc.pool.clone(),
-            host,
-            route_version: svc.route_version,
-            auth_mode: svc.auth_mode,
-            traffic: svc.traffic.clone(),
-            revisions,
-        })
+    /// Clears process-local demand history for a deleted service.
+    pub fn remove_demand_for_service(&self, tenant: &str, service_id: &str) {
+        self.demand
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove_service(tenant, service_id);
     }
 
     /// Records one Edge's demand report and returns the aggregated target-state
@@ -1810,26 +1890,57 @@ impl ServiceRegistryHub {
     /// Computes scale-up, drain, and destroy reconciliation actions across all
     /// services and revisions (ADR-014 §3.3).
     #[must_use]
-    #[allow(clippy::too_many_lines)]
     pub fn compute_reconcile_plan(
         &self,
         now_unix_ms: u64,
         drain_grace_ms: u64,
         unhealthy_gc_ms: u64,
     ) -> ServiceReconcilePlan {
+        let snapshot = self.export_state();
+        self.compute_reconcile_plan_from_state(
+            &snapshot,
+            || self.next_replica_seq.fetch_add(1, Ordering::Relaxed) + 1,
+            now_unix_ms,
+            drain_grace_ms,
+            unhealthy_gc_ms,
+        )
+    }
+
+    /// Computes scale-up, drain, and destroy reconciliation actions directly
+    /// against an externally loaded authoritative [`ServiceStoreState`] (e.g.
+    /// freshly read from PostgreSQL) using `next_seq` to allocate unique
+    /// replica sandbox suffixes across active-active control-plane replicas.
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn compute_reconcile_plan_from_state<F>(
+        &self,
+        snapshot: &ServiceStoreState,
+        mut next_seq: F,
+        now_unix_ms: u64,
+        drain_grace_ms: u64,
+        unhealthy_gc_ms: u64,
+    ) -> ServiceReconcilePlan
+    where
+        F: FnMut() -> u64,
+    {
         let mut plan = ServiceReconcilePlan::default();
-        let (services, revisions, replicas) = {
-            let inner = self.inner.read().unwrap_or_else(PoisonError::into_inner);
-            (
-                inner.services.clone(),
-                inner.revisions.clone(),
-                inner.replicas.values().cloned().collect::<Vec<_>>(),
-            )
-        };
+        let services: BTreeMap<(&str, &str), &ServiceRecord> = snapshot
+            .services
+            .iter()
+            .map(|svc| ((svc.tenant.as_str(), svc.service_id.as_str()), svc))
+            .collect();
+        let mut revisions: Vec<&ServiceRevision> = snapshot.revisions.iter().collect();
+        revisions.sort_by(|a, b| {
+            (&a.tenant, &a.service_id, &a.revision_id).cmp(&(
+                &b.tenant,
+                &b.service_id,
+                &b.revision_id,
+            ))
+        });
 
         let mut agg = self.demand.lock().unwrap_or_else(PoisonError::into_inner);
-        for rev in revisions.values() {
-            let Some(svc) = services.get(&(rev.tenant.clone(), rev.service_id.clone())) else {
+        for rev in revisions {
+            let Some(&svc) = services.get(&(rev.tenant.as_str(), rev.service_id.as_str())) else {
                 continue;
             };
             let traffic_weight = svc
@@ -1844,7 +1955,8 @@ impl ServiceRegistryHub {
                 0
             };
 
-            let mut rev_replicas: Vec<&ServiceReplica> = replicas
+            let mut rev_replicas: Vec<&ServiceReplica> = snapshot
+                .replicas
                 .iter()
                 .filter(|rep| {
                     rep.tenant == rev.tenant
@@ -1890,7 +2002,7 @@ impl ServiceRegistryHub {
             );
 
             for _ in 0..decision.scale_up_delta {
-                let seq = self.next_replica_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                let seq = next_seq();
                 let sandbox_id =
                     format_service_replica_sandbox_id(&rev.service_id, &rev.revision_id, seq);
                 let isolation = if rev.policy.isolation.is_default() {
@@ -1944,7 +2056,72 @@ impl ServiceRegistryHub {
     }
 }
 
-fn format_service_replica_sandbox_id(service_id: &str, revision_id: &str, seq: u64) -> String {
+/// Builds a versioned [`ServiceRouteSnapshot`] from authoritative service,
+/// revision, and replica records (shared across both in-memory
+/// [`ServiceRegistryHub`] and stateless PostgreSQL queries).
+#[must_use]
+pub fn build_service_route_snapshot(
+    host: String,
+    svc: &ServiceRecord,
+    revisions: &[ServiceRevision],
+    replicas: &[ServiceReplica],
+) -> ServiceRouteSnapshot {
+    let rev_by_id: HashMap<&str, &ServiceRevision> = revisions
+        .iter()
+        .filter(|rev| rev.tenant == svc.tenant && rev.service_id == svc.service_id)
+        .map(|rev| (rev.revision_id.as_str(), rev))
+        .collect();
+    let mut route_revisions = Vec::new();
+    for target in &svc.traffic {
+        let Some(&rev) = rev_by_id.get(target.revision_id.as_str()) else {
+            continue;
+        };
+        let rev_replicas: Vec<ServiceReplicaEndpoint> = replicas
+            .iter()
+            .filter(|rep| {
+                rep.tenant == svc.tenant
+                    && rep.service_id == svc.service_id
+                    && rep.revision_id == rev.revision_id
+            })
+            .map(|rep| ServiceReplicaEndpoint {
+                sandbox_id: rep.sandbox_id.clone(),
+                node_id: rep.node_id.clone(),
+                isolation_class: rep.isolation_class,
+                health_state: rep.health_state,
+                last_active_unix_ms: rep.last_active_unix_ms,
+            })
+            .collect();
+        route_revisions.push(ServiceRevisionRoute {
+            revision_id: rev.revision_id.clone(),
+            port: rev.port,
+            target_concurrency: rev.scaling.target_concurrency,
+            hard_concurrency: rev.scaling.hard_concurrency,
+            min_replicas: rev.scaling.min_replicas,
+            max_replicas: rev.scaling.max_replicas,
+            cold_start_timeout_ms: rev.scaling.cold_start_timeout_ms,
+            request_timeout_ms: rev.scaling.request_timeout_ms,
+            connection_parking: rev.connection_parking.clone(),
+            replicas: rev_replicas,
+        });
+    }
+
+    ServiceRouteSnapshot {
+        tenant: svc.tenant.clone(),
+        service_id: svc.service_id.clone(),
+        pool: svc.pool.clone(),
+        host,
+        route_version: svc.route_version,
+        auth_mode: svc.auth_mode,
+        traffic: svc.traffic.clone(),
+        revisions: route_revisions,
+    }
+}
+
+pub(crate) fn format_service_replica_sandbox_id(
+    service_id: &str,
+    revision_id: &str,
+    seq: u64,
+) -> String {
     let rev_clean: String = revision_id
         .chars()
         .map(|c| {

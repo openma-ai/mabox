@@ -36,6 +36,7 @@
 #   MABOX_MEMORY_OVERCOMMIT_RATIO   Default: 1.5 (1.0 when ci-dedicated)
 #   MABOX_CPU_OVERCOMMIT_RATIO      Default: 1.5 (1.0 when ci-dedicated)
 #   MABOX_BAKE_GOLDEN               true | false (default: false; set true on first L0 node)
+#   MABOX_BAKE_GOLDEN_8C            true | false (default: false; also bake 8C/16G ci-runner Golden Snapshot for DAX/CI)
 #   MABOX_PROFILES_FILE             Pre-baked profiles.json path to load (default: /etc/mabox/profiles.json)
 #   MABOX_ALLOW_LOOP_XFS            true | false (default: false; allow sparse XFS loop on L1 nodes without local NVMe)
 #   MABOX_LOOP_XFS_GIB              Sparse XFS loop size in GiB when MABOX_ALLOW_LOOP_XFS=true (default: 40)
@@ -67,6 +68,7 @@ MABOX_PEER_AUTH_TOKEN="${MABOX_PEER_AUTH_TOKEN:-}"
 MABOX_HOST_PRESET="${MABOX_HOST_PRESET:-balanced}"
 MABOX_NODE_POOL="${MABOX_NODE_POOL:-default}"
 MABOX_BAKE_GOLDEN="${MABOX_BAKE_GOLDEN:-false}"
+MABOX_BAKE_GOLDEN_8C="${MABOX_BAKE_GOLDEN_8C:-false}"
 MABOX_PROFILES_FILE="${MABOX_PROFILES_FILE:-/etc/mabox/profiles.json}"
 MABOX_ALLOW_LOOP_XFS="${MABOX_ALLOW_LOOP_XFS:-false}"
 MABOX_LOOP_XFS_GIB="${MABOX_LOOP_XFS_GIB:-40}"
@@ -210,6 +212,13 @@ stage_artifacts_same_fs() {
         log "Co-locating dev-rootfs.ext4 onto /mnt/mabox/artifacts (same XFS mount as state for 0.2ms reflink)..."
         cp -f "${MABOX_ARTIFACT_SRC_DIR}/dev-rootfs.ext4" "${dst}/dev-rootfs.ext4"
     fi
+    for ga_src in "${MABOX_ARTIFACT_SRC_DIR}/mabox-guest-agent" "${MABOX_BIN_DIR}/mabox-guest-agent"; do
+        if [[ -f "$ga_src" ]]; then
+            cp -f "$ga_src" "${dst}/mabox-guest-agent"
+            chmod +x "${dst}/mabox-guest-agent"
+            break
+        fi
+    done
 }
 
 write_worker_env_and_service() {
@@ -272,22 +281,36 @@ EOF
         fi
     done
 
-    if [[ "$MABOX_BAKE_GOLDEN" == "true" ]]; then
+    if [[ "$MABOX_BAKE_GOLDEN" == "true" || "$MABOX_BAKE_GOLDEN_8C" == "true" ]]; then
         [[ -f /mnt/mabox/artifacts/dev-rootfs.ext4 ]] \
-            || die "MABOX_BAKE_GOLDEN=true requires /mnt/mabox/artifacts/dev-rootfs.ext4"
-        log "Baking default Golden Snapshot (2 vCPU / 2048 MiB, TAP enabled, warmup 'node -v')..."
+            || die "MABOX_BAKE_GOLDEN requires /mnt/mabox/artifacts/dev-rootfs.ext4"
         set -a
         # shellcheck disable=SC1091
         source /etc/mabox/node-agent.env
         set +a
-        "${MABOX_BIN_DIR}/mabox-node-agent" bake-golden \
-            --profile default \
-            --rootfs /mnt/mabox/artifacts/dev-rootfs.ext4 \
-            --vcpu 2 \
-            --memory-mib 2048 \
-            --warmup-cmd "node -v" \
-            --out-profiles-json "$MABOX_PROFILES_FILE"
-        log "Golden Snapshot baked and saved to ${MABOX_PROFILES_FILE}"
+        if [[ "$MABOX_BAKE_GOLDEN" == "true" ]]; then
+            log "Baking default Golden Snapshot (2 vCPU / 2048 MiB, TAP enabled, warmup 'node -v')..."
+            "${MABOX_BIN_DIR}/mabox-node-agent" bake-golden \
+                --profile default \
+                --rootfs /mnt/mabox/artifacts/dev-rootfs.ext4 \
+                --vcpu 2 \
+                --memory-mib 2048 \
+                --warmup-cmd "node -v" \
+                --out-profiles-json "$MABOX_PROFILES_FILE"
+            log "Default 2C/2G Golden Snapshot baked and merged into ${MABOX_PROFILES_FILE}"
+        fi
+        if [[ "$MABOX_BAKE_GOLDEN_8C" == "true" ]]; then
+            log "Baking 8C/16G ci-runner Golden Snapshot (8 vCPU / 16384 MiB, TAP enabled, warmup 'node -v')..."
+            "${MABOX_BIN_DIR}/mabox-node-agent" bake-golden \
+                --profile ci-runner \
+                --sandbox-id golden-ci-8c-16g \
+                --rootfs /mnt/mabox/artifacts/dev-rootfs.ext4 \
+                --vcpu 8 \
+                --memory-mib 16384 \
+                --warmup-cmd "node -v" \
+                --out-profiles-json "$MABOX_PROFILES_FILE"
+            log "8C/16G ci-runner Golden Snapshot baked and merged into ${MABOX_PROFILES_FILE}"
+        fi
     fi
 
     cat > /usr/local/bin/mabox-worker-launch.sh <<EOF

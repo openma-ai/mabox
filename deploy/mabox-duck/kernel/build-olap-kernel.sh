@@ -49,11 +49,12 @@ cp "$CONFIG_FRAGMENT" .olap_allconfig
 make ARCH=x86_64 KCONFIG_ALLCONFIG=.olap_allconfig allnoconfig >/dev/null
 
 # Verify critical security & OLAP invariants in resolved .config before compiling.
+INVARIANT_FAILS=0
 verify_disabled() {
     local sym="$1"
     if grep -q "^${sym}=y" .config || grep -q "^${sym}=m" .config; then
         echo "error: security/trim invariant violated: ${sym} must NOT be enabled" >&2
-        exit 1
+        INVARIANT_FAILS=$((INVARIANT_FAILS + 1))
     fi
 }
 
@@ -61,7 +62,7 @@ verify_enabled() {
     local sym="$1"
     if ! grep -q "^${sym}=y" .config; then
         echo "error: OLAP kernel invariant violated: ${sym} must be enabled (=y)" >&2
-        exit 1
+        INVARIANT_FAILS=$((INVARIANT_FAILS + 1))
     fi
 }
 
@@ -83,6 +84,14 @@ verify_enabled CONFIG_EXT4_FS
 verify_enabled CONFIG_FUSE_FS
 verify_enabled CONFIG_SECCOMP_FILTER
 verify_enabled CONFIG_PREEMPT_NONE
+verify_enabled CONFIG_FUTEX
+verify_enabled CONFIG_POSIX_TIMERS
+verify_enabled CONFIG_EPOLL
+
+if [[ "$INVARIANT_FAILS" -gt 0 ]]; then
+    echo "error: ${INVARIANT_FAILS} kernel config invariant(s) failed" >&2
+    exit 1
+fi
 
 ENABLED_COUNT="$(grep -c '=y$' .config || true)"
 echo "==> Resolved whitelist .config verified (${ENABLED_COUNT} symbols =y, 0 modules)."

@@ -443,6 +443,12 @@ impl MaboxVfsEngine {
         &self.options.mount_name
     }
 
+    /// Owning tenant / trust-domain identifier bound to this mount.
+    #[must_use]
+    pub fn tenant_id(&self) -> &str {
+        &self.options.tenant_id
+    }
+
     /// Guest mount path (`MountSpec::mount_path`).
     #[must_use]
     pub fn mount_path(&self) -> &str {

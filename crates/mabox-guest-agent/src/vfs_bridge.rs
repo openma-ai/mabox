@@ -43,11 +43,115 @@ fn encode_fuse_eio_reply(raw_fuse: &[u8]) -> Option<[u8; 16]> {
     if unique == 0 {
         return None;
     }
+    Some(encode_fuse_error_for_unique(unique, FUSE_POSIX_EIO))
+}
+
+fn encode_fuse_error_for_unique(unique: u64, errno: i32) -> [u8; 16] {
     let mut out = [0_u8; 16];
     out[0..4].copy_from_slice(&16_u32.to_ne_bytes());
-    out[4..8].copy_from_slice(&(-FUSE_POSIX_EIO).to_ne_bytes());
+    out[4..8].copy_from_slice(&(-errno).to_ne_bytes());
     out[8..16].copy_from_slice(&unique.to_ne_bytes());
-    Some(out)
+    out
+}
+
+/// Read-only guest interface to a Firecracker `virtio-pmem` Chunk Slab (`Route B`).
+pub trait GuestPmemSlabReader: Send + Sync {
+    /// Total accessible size of the mapped read-only slab device in bytes.
+    fn size_bytes(&self) -> u64;
+
+    /// Reads exact `buf.len()` bytes starting at `offset` directly from the
+    /// read-only `virtio-pmem` device (`pread` over kernel DAX, zero `unsafe`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if `offset + buf.len()` is out of bounds or I/O fails.
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
+}
+
+/// Factory opening a guest `virtio-pmem` device path read-only during `PmemSlabEnable`.
+pub trait GuestPmemSlabOpener: Send + Sync {
+    /// Opens `device_path` read-only and returns a [`GuestPmemSlabReader`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] when the device does not exist or cannot be opened.
+    fn open_readonly(&self, device_path: &str) -> io::Result<Arc<dyn GuestPmemSlabReader>>;
+}
+
+/// Default OS file-backed read-only opener for `/dev/pmemX` (and regular test slab files).
+#[derive(Debug, Default)]
+pub struct OsFilePmemSlabOpener;
+
+struct OsFilePmemSlabReader {
+    #[cfg(unix)]
+    file: std::fs::File,
+    #[cfg(not(unix))]
+    file: Mutex<std::fs::File>,
+    size_bytes: u64,
+}
+
+impl GuestPmemSlabReader for OsFilePmemSlabReader {
+    fn size_bytes(&self) -> u64 {
+        self.size_bytes
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let end = offset
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "pmem offset overflow"))?;
+        if end > self.size_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "pmem read end {end} exceeds device size {}",
+                    self.size_bytes
+                ),
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            self.file.read_exact_at(buf, offset)
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::{Seek, SeekFrom};
+            let mut guard = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.seek(SeekFrom::Start(offset))?;
+            guard.read_exact(buf)
+        }
+    }
+}
+
+impl GuestPmemSlabOpener for OsFilePmemSlabOpener {
+    fn open_readonly(&self, device_path: &str) -> io::Result<Arc<dyn GuestPmemSlabReader>> {
+        use std::io::{Seek, SeekFrom};
+        let mut file = std::fs::OpenOptions::new().read(true).open(device_path)?;
+        let meta_len = file.metadata().map_or(0, |m| m.len());
+        // On Linux block devices (`/dev/pmem0`), `metadata().len()` is 0; seeking to EOF
+        // queries the exact kernel block device size in bytes using 100% safe Rust.
+        let size_bytes = if meta_len > 0 {
+            meta_len
+        } else {
+            let end = file.seek(SeekFrom::End(0))?;
+            let _ = file.seek(SeekFrom::Start(0));
+            end
+        };
+        Ok(Arc::new(OsFilePmemSlabReader {
+            #[cfg(unix)]
+            file,
+            #[cfg(not(unix))]
+            file: Mutex::new(file),
+            size_bytes,
+        }))
+    }
+}
+
+struct ActiveGuestPmemSlab {
+    reader: Arc<dyn GuestPmemSlabReader>,
+    slot_size_bytes: u32,
+    slot_count: u32,
+    slab_epoch: u64,
 }
 
 /// Abstraction over a single mounted guest `/dev/fuse` file descriptor.
@@ -256,6 +360,8 @@ impl BridgeState {
 /// Firecracker Pause/Snapshot/Resume/Fork/Restore cycles.
 pub struct GuestVfsBridge {
     mounter: Arc<dyn GuestFuseMounter>,
+    slab_opener: Arc<dyn GuestPmemSlabOpener>,
+    pmem_slab: Arc<Mutex<Option<ActiveGuestPmemSlab>>>,
     mounts: Arc<Mutex<HashMap<u32, ActiveGuestMount>>>,
     writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
     state: Arc<(Mutex<BridgeState>, Condvar)>,
@@ -283,8 +389,26 @@ impl GuestVfsBridge {
         max_in_flight: u32,
         disconnect_abort_timeout: Duration,
     ) -> Self {
+        Self::with_slab_opener(
+            mounter,
+            Arc::new(OsFilePmemSlabOpener),
+            max_in_flight,
+            disconnect_abort_timeout,
+        )
+    }
+
+    /// Creates a [`GuestVfsBridge`] with a custom [`GuestPmemSlabOpener`] (Route B).
+    #[must_use]
+    pub fn with_slab_opener(
+        mounter: Arc<dyn GuestFuseMounter>,
+        slab_opener: Arc<dyn GuestPmemSlabOpener>,
+        max_in_flight: u32,
+        disconnect_abort_timeout: Duration,
+    ) -> Self {
         Self {
             mounter,
+            slab_opener,
+            pmem_slab: Arc::new(Mutex::new(None)),
             mounts: Arc::new(Mutex::new(HashMap::new())),
             writer: Arc::new(Mutex::new(None)),
             state: Arc::new((
@@ -526,17 +650,141 @@ impl GuestVfsBridge {
                     }
                     cvar.notify_all();
                 }
+                // Invalidate any pre-restore pmem slab mapping until host sends a
+                // fresh `PmemSlabEnable` with the post-restore `slab_epoch`.
+                *self
+                    .pmem_slab
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = None;
                 self.send_frame(&VfsVsockFrame::PostRestoreAck {
                     restored_mounts,
                     missing_mounts,
                 })
+            }
+            VfsVsockFrame::PmemSlabEnable {
+                slab_device,
+                slot_size_bytes,
+                slot_count,
+                slab_epoch,
+            } => {
+                let required_bytes =
+                    u64::from(slot_count).saturating_mul(u64::from(slot_size_bytes));
+                let ack = if slot_size_bytes == 0 || slot_count == 0 || slab_epoch == 0 {
+                    VfsVsockFrame::PmemSlabEnableAck {
+                        ok: false,
+                        mapped_bytes: 0,
+                        error: Some("invalid pmem slab geometry or epoch".to_owned()),
+                    }
+                } else {
+                    match self.slab_opener.open_readonly(&slab_device) {
+                        Ok(reader) if reader.size_bytes() >= required_bytes => {
+                            let mapped_bytes = reader.size_bytes();
+                            *self
+                                .pmem_slab
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner) =
+                                Some(ActiveGuestPmemSlab {
+                                    reader,
+                                    slot_size_bytes,
+                                    slot_count,
+                                    slab_epoch,
+                                });
+                            VfsVsockFrame::PmemSlabEnableAck {
+                                ok: true,
+                                mapped_bytes,
+                                error: None,
+                            }
+                        }
+                        Ok(reader) => VfsVsockFrame::PmemSlabEnableAck {
+                            ok: false,
+                            mapped_bytes: reader.size_bytes(),
+                            error: Some(format!(
+                                "pmem device {slab_device} size {} < required {required_bytes}",
+                                reader.size_bytes()
+                            )),
+                        },
+                        Err(err) => VfsVsockFrame::PmemSlabEnableAck {
+                            ok: false,
+                            mapped_bytes: 0,
+                            error: Some(format!("open {slab_device} failed: {err}")),
+                        },
+                    }
+                };
+                self.send_frame(&ack)
+            }
+            VfsVsockFrame::FuseReadSlabResponse {
+                mount_id,
+                fuse_unique,
+                slot_id,
+                slot_gen,
+                slab_epoch,
+                data_len,
+            } => {
+                let device = {
+                    let guard = self.mounts.lock().unwrap_or_else(PoisonError::into_inner);
+                    guard.get(&mount_id).map(|m| Arc::clone(&m.device))
+                };
+                let slab_read_result: Result<Vec<u8>, ()> = {
+                    let guard = self
+                        .pmem_slab
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if let Some(slab) = guard.as_ref()
+                        && slab.slab_epoch == slab_epoch
+                        && slot_id < slab.slot_count
+                        && data_len <= slab.slot_size_bytes
+                    {
+                        let total_len = 16_usize + data_len as usize;
+                        let mut reply = vec![0_u8; total_len];
+                        let total_u32 = u32::try_from(total_len).unwrap_or(16);
+                        reply[0..4].copy_from_slice(&total_u32.to_ne_bytes());
+                        reply[4..8].copy_from_slice(&0_i32.to_ne_bytes());
+                        reply[8..16].copy_from_slice(&fuse_unique.to_ne_bytes());
+                        let offset =
+                            u64::from(slot_id).saturating_mul(u64::from(slab.slot_size_bytes));
+                        if slab.reader.read_exact_at(offset, &mut reply[16..]).is_ok() {
+                            Ok(reply)
+                        } else {
+                            Err(())
+                        }
+                    } else {
+                        Err(())
+                    }
+                };
+                if let Some(dev) = device {
+                    if let Ok(reply) = slab_read_result {
+                        let _ = dev.write_response(&reply);
+                    } else {
+                        let eio = encode_fuse_error_for_unique(fuse_unique, FUSE_POSIX_EIO);
+                        let _ = dev.write_response(&eio);
+                    }
+                }
+                // Release the leased slab slot immediately so host can recycle it safely.
+                let _ = self.send_frame(&VfsVsockFrame::PmemSlabRelease {
+                    slot_id,
+                    slot_gen,
+                    slab_epoch,
+                });
+                let effects = {
+                    let (lock, cvar) = &*self.state;
+                    let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    let mut effects = st
+                        .step(GuestVfsBridgeEvent::CompleteFuseRequest)
+                        .unwrap_or_default();
+                    effects.extend(st.drain_expired_quiesce_deadline());
+                    cvar.notify_all();
+                    effects
+                };
+                self.emit_quiesce_effects(&effects)
             }
             // Ignore unexpected guest->host frame types received from peer.
             VfsVsockFrame::FuseRequest { .. }
             | VfsVsockFrame::MountAttachAck { .. }
             | VfsVsockFrame::MountDetachAck { .. }
             | VfsVsockFrame::QuiesceAck { .. }
-            | VfsVsockFrame::PostRestoreAck { .. } => Ok(()),
+            | VfsVsockFrame::PostRestoreAck { .. }
+            | VfsVsockFrame::PmemSlabEnableAck { .. }
+            | VfsVsockFrame::PmemSlabRelease { .. } => Ok(()),
         }
     }
 
@@ -1203,5 +1451,199 @@ mod tests {
             .serve_connection(Cursor::new(stale_restore), SharedBuf::default())
             .expect_err("stale PostRestoreHandshake generation must be rejected");
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn pmem_slab_zero_copy_read_release_and_post_restore_epoch_invalidation() {
+        use std::fs::OpenOptions;
+        use std::io::{Seek, SeekFrom};
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let slab_path = std::env::temp_dir().join(format!(
+            "mabox-guest-pmem-slab-{}-{stamp}.pmem",
+            std::process::id()
+        ));
+        let slot_size: u32 = 262_144;
+        let slot_count: u32 = 8; // 2 MiB aligned
+        let total_size = u64::from(slot_size) * u64::from(slot_count);
+        let payload: Vec<u8> = (0..8192_usize)
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect();
+        {
+            let mut file = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&slab_path)
+                .expect("create temp slab file");
+            file.set_len(total_size).expect("set slab len");
+            file.seek(SeekFrom::Start(u64::from(3_u32) * u64::from(slot_size)))
+                .expect("seek slot 3");
+            file.write_all(&payload).expect("write slot 3 payload");
+            file.flush().expect("flush slab");
+        }
+
+        let mounter = Arc::new(MockFuseMounter::new());
+        let bridge = GuestVfsBridge::with_timeouts(mounter.clone(), 64, Duration::from_secs(5));
+
+        // Session 1: Attach mount 1, enable pmem slab epoch 1, serve zero-copy read from slot 3,
+        // reject mismatched epoch 99 with -EIO, then Quiesce.
+        let mut s1_in = Vec::new();
+        write_vfs_vsock_frame(
+            &mut s1_in,
+            &VfsVsockFrame::MountAttach {
+                mount_id: 1,
+                mount_path: "/mnt/lake".to_owned(),
+                read_only: true,
+            },
+        )
+        .unwrap();
+        write_vfs_vsock_frame(
+            &mut s1_in,
+            &VfsVsockFrame::PmemSlabEnable {
+                slab_device: slab_path.display().to_string(),
+                slot_size_bytes: slot_size,
+                slot_count,
+                slab_epoch: 1,
+            },
+        )
+        .unwrap();
+        write_vfs_vsock_frame(
+            &mut s1_in,
+            &VfsVsockFrame::FuseReadSlabResponse {
+                mount_id: 1,
+                fuse_unique: 0x1234,
+                slot_id: 3,
+                slot_gen: 1,
+                slab_epoch: 1,
+                data_len: 8192,
+            },
+        )
+        .unwrap();
+        // Stale/wrong epoch must synthesize -EIO rather than reading unverified data.
+        write_vfs_vsock_frame(
+            &mut s1_in,
+            &VfsVsockFrame::FuseReadSlabResponse {
+                mount_id: 1,
+                fuse_unique: 0x5678,
+                slot_id: 3,
+                slot_gen: 2,
+                slab_epoch: 99,
+                data_len: 8192,
+            },
+        )
+        .unwrap();
+        write_vfs_vsock_frame(&mut s1_in, &VfsVsockFrame::QuiesceReq { fence_token: 1 }).unwrap();
+
+        let s1_out = SharedBuf::default();
+        bridge
+            .serve_connection(Cursor::new(s1_in), s1_out.clone())
+            .unwrap();
+        let frames1 = decode_all_frames(&s1_out.0.lock().unwrap());
+        assert_eq!(
+            frames1,
+            vec![
+                VfsVsockFrame::MountAttachAck {
+                    mount_id: 1,
+                    ok: true,
+                    error: None,
+                },
+                VfsVsockFrame::PmemSlabEnableAck {
+                    ok: true,
+                    mapped_bytes: total_size,
+                    error: None,
+                },
+                VfsVsockFrame::PmemSlabRelease {
+                    slot_id: 3,
+                    slot_gen: 1,
+                    slab_epoch: 1,
+                },
+                VfsVsockFrame::PmemSlabRelease {
+                    slot_id: 3,
+                    slot_gen: 2,
+                    slab_epoch: 99,
+                },
+                VfsVsockFrame::QuiesceAck {
+                    drained_in_flight: 0,
+                    active_mounts: vec![1],
+                },
+            ]
+        );
+
+        let dev_out = mounter.devices.lock().unwrap()[&1]
+            .outbound
+            .lock()
+            .unwrap()
+            .clone();
+        assert_eq!(dev_out.len(), 2);
+        // Reply 0: 16-byte FUSE header + exact 8192-byte zero-copy slab payload!
+        assert_eq!(dev_out[0].len(), 16 + 8192);
+        assert_eq!(
+            u32::from_ne_bytes(dev_out[0][0..4].try_into().unwrap()),
+            16 + 8192
+        );
+        assert_eq!(i32::from_ne_bytes(dev_out[0][4..8].try_into().unwrap()), 0);
+        assert_eq!(
+            u64::from_ne_bytes(dev_out[0][8..16].try_into().unwrap()),
+            0x1234
+        );
+        assert_eq!(&dev_out[0][16..], payload.as_slice());
+        // Reply 1: mismatched epoch -> -EIO (-5).
+        assert_eq!(dev_out[1].len(), 16);
+        assert_eq!(i32::from_ne_bytes(dev_out[1][4..8].try_into().unwrap()), -5);
+        assert_eq!(
+            u64::from_ne_bytes(dev_out[1][8..16].try_into().unwrap()),
+            0x5678
+        );
+
+        // Session 2 (PostRestoreHandshake): old epoch 1 slab MUST be invalidated until re-enabled!
+        let mut s2_in = Vec::new();
+        write_vfs_vsock_frame(
+            &mut s2_in,
+            &VfsVsockFrame::PostRestoreHandshake {
+                generation: 2,
+                fence_token: 2,
+                expected_mounts: vec![1],
+            },
+        )
+        .unwrap();
+        write_vfs_vsock_frame(
+            &mut s2_in,
+            &VfsVsockFrame::FuseReadSlabResponse {
+                mount_id: 1,
+                fuse_unique: 0x9999,
+                slot_id: 3,
+                slot_gen: 1,
+                slab_epoch: 1,
+                data_len: 8192,
+            },
+        )
+        .unwrap();
+        let s2_out = SharedBuf::default();
+        bridge
+            .serve_connection(Cursor::new(s2_in), s2_out.clone())
+            .unwrap();
+        let dev_out2 = mounter.devices.lock().unwrap()[&1]
+            .outbound
+            .lock()
+            .unwrap()
+            .clone();
+        assert_eq!(dev_out2.len(), 3);
+        assert_eq!(dev_out2[2].len(), 16);
+        assert_eq!(
+            i32::from_ne_bytes(dev_out2[2][4..8].try_into().unwrap()),
+            -5
+        );
+        assert_eq!(
+            u64::from_ne_bytes(dev_out2[2][8..16].try_into().unwrap()),
+            0x9999
+        );
+
+        let _ = std::fs::remove_file(&slab_path);
     }
 }

@@ -219,6 +219,8 @@ pub fn pack_ext4_rootfs(
     let output = Command::new(&mke2fs)
         .arg("-t")
         .arg("ext4")
+        .arg("-b")
+        .arg("4096")
         .arg("-d")
         .arg(rootfs_dir)
         .arg("-L")

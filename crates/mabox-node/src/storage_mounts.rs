@@ -188,6 +188,12 @@ pub struct PrepareMountsOptions {
     /// per-TrustDomain `virtio-pmem` VFS Chunk Slab when `vfs_mounts` are
     /// present (Route B).
     pub enable_pmem_dax: bool,
+    /// Optional host directory on the same filesystem as `sandbox_dir` used to
+    /// cache immutable 2 MiB-aligned read-only `virtio-pmem` images sharded per
+    /// trust domain (`INV-SEC9`). When set, sandboxes in the same trust domain
+    /// `hard_link` to the exact same host `inode` so Linux shares a single
+    /// host page cache (`inode->i_mapping`) across N concurrent microVMs.
+    pub shared_pmem_cache_dir: Option<PathBuf>,
 }
 
 /// Locates `resize2fs` on the host across `MABOX_RESIZE2FS_BIN`, standard Linux
@@ -422,6 +428,107 @@ fn ensure_file_2mib_aligned(path: &Path) -> Result<u64, String> {
         )
     })?;
     Ok(aligned)
+}
+
+static SHARED_PMEM_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn shared_pmem_file_cache_key(src_path: &Path) -> Result<String, String> {
+    let meta = fs::metadata(src_path)
+        .map_err(|err| format!("failed to stat pmem source {}: {err}", src_path.display()))?;
+    let canonical = fs::canonicalize(src_path).unwrap_or_else(|_| src_path.to_path_buf());
+    let (mtime_secs, mtime_nanos) = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or((0_u64, 0_u32), |d| (d.as_secs(), d.subsec_nanos()));
+    let key_material = format!(
+        "pmem-file:{}:{}:{mtime_secs}:{mtime_nanos}",
+        canonical.to_string_lossy(),
+        meta.len()
+    );
+    let digest = Digest::from_bytes(key_material.as_bytes());
+    Ok(format!("file-{}.pmem", &digest.as_str()[..32]))
+}
+
+/// Materializes an immutable 2 MiB-aligned read-only `virtio-pmem` backing file
+/// at `dst_host_path`.
+///
+/// When `shared_cache_dir` is provided, populates a trust-domain-sharded
+/// (`INV-SEC9`) read-only 2 MiB-aligned cache entry via race-safe
+/// create-if-not-exists `hard_link` publication and hard-links `dst_host_path`
+/// to that exact same host `inode`. Concurrent microVMs in the same
+/// trust domain therefore share one Linux host page cache (`inode->i_mapping`)
+/// without mutating source CAS blobs or sharing physical pages across
+/// trust domains.
+///
+/// Falls back transparently to a sandbox-private `clone_file_cow` + 2 MiB
+/// padding when `shared_cache_dir` is `None` or `hard_link` crosses filesystem
+/// boundaries (`EXDEV`).
+fn materialize_pmem_ro_backing(
+    src_path: &Path,
+    dst_host_path: &Path,
+    shared_cache_dir: Option<&Path>,
+    tenant: Option<&str>,
+    cache_filename: &str,
+) -> Result<(), String> {
+    if let Some(cache_root) = shared_cache_dir {
+        let td_scope = tenant
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .unwrap_or("default");
+        let td_hash = Digest::from_bytes(format!("pmem-ro-td:{td_scope}").as_bytes());
+        let td_dir = cache_root.join(format!("td-{}", &td_hash.as_str()[..16]));
+        if fs::create_dir_all(&td_dir).is_ok() {
+            let cached_path = td_dir.join(cache_filename);
+            let already_ready = fs::metadata(&cached_path).is_ok_and(|m| {
+                m.is_file()
+                    && m.len() >= PMEM_ALIGNMENT_BYTES
+                    && m.len().is_multiple_of(PMEM_ALIGNMENT_BYTES)
+            });
+            let cache_populated = if already_ready {
+                true
+            } else {
+                let seq = SHARED_PMEM_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let tmp_path = td_dir.join(format!(
+                    ".{cache_filename}.tmp-{}-{seq}",
+                    std::process::id()
+                ));
+                let staged = clone_file_cow(src_path, &tmp_path)
+                    .map_err(|err| err.to_string())
+                    .and_then(|_| ensure_file_2mib_aligned(&tmp_path).map(|_| ()));
+                if staged.is_ok() {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o444));
+                    }
+                    // Publish with create-if-not-exists `hard_link` so concurrent
+                    // cold-boot racers converge on the exact same winning inode.
+                    let published = match fs::hard_link(&tmp_path, &cached_path) {
+                        Ok(()) => true,
+                        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => true,
+                        Err(_) => false,
+                    };
+                    let _ = fs::remove_file(&tmp_path);
+                    published
+                } else {
+                    let _ = fs::remove_file(&tmp_path);
+                    false
+                }
+            };
+            if cache_populated {
+                let _ = fs::remove_file(dst_host_path);
+                if fs::hard_link(&cached_path, dst_host_path).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    clone_file_cow(src_path, dst_host_path)
+        .map_err(|err| format!("failed to clone pmem image {}: {err}", src_path.display()))?;
+    ensure_file_2mib_aligned(dst_host_path)?;
+    Ok(())
 }
 
 fn validate_cmdline_path(path: &str, label: &str) -> Result<(), String> {
@@ -721,6 +828,15 @@ pub fn prepare_firecracker_mounts_with_resolver(
                 let filename = format!("shadow_{idx}.ext4");
                 let host_path = mounts_dir.join(&filename);
                 let relative_path = format!("mounts/{filename}");
+                let read_only = mount.read_only || mount.write_mode == MountWriteMode::ReadOnly;
+                let (drive_ro, guest_mode) = if read_only {
+                    (true, BlkGuestMountMode::ReadOnly)
+                } else if mount.write_mode == MountWriteMode::Ephemeral {
+                    (true, BlkGuestMountMode::Ephemeral)
+                } else {
+                    (false, BlkGuestMountMode::ReadWrite)
+                };
+                let use_pmem_dax = options.enable_pmem_dax && drive_ro;
 
                 if let Some(cas_hex) = mount.source.strip_prefix("cas://") {
                     let hex = cas_hex.strip_prefix("sha256:").unwrap_or(cas_hex);
@@ -733,14 +849,36 @@ pub fn prepare_firecracker_mounts_with_resolver(
                             mount.name, mount.source
                         )
                     })?;
-                    clone_file_cow(&blob_path, &host_path)
-                        .map_err(|err| format!("failed to clone shadow ext4: {err}"))?;
+                    if use_pmem_dax {
+                        let cache_name = format!("cas-{}.pmem", digest.as_str());
+                        materialize_pmem_ro_backing(
+                            &blob_path,
+                            &host_path,
+                            options.shared_pmem_cache_dir.as_deref(),
+                            tenant,
+                            &cache_name,
+                        )?;
+                    } else {
+                        clone_file_cow(&blob_path, &host_path)
+                            .map_err(|err| format!("failed to clone shadow ext4: {err}"))?;
+                    }
                 } else {
                     let src = Path::new(&mount.source);
                     if src.is_file() {
-                        clone_file_cow(src, &host_path).map_err(|err| {
-                            format!("failed to clone shadow image {}: {err}", src.display())
-                        })?;
+                        if use_pmem_dax {
+                            let cache_name = shared_pmem_file_cache_key(src)?;
+                            materialize_pmem_ro_backing(
+                                src,
+                                &host_path,
+                                options.shared_pmem_cache_dir.as_deref(),
+                                tenant,
+                                &cache_name,
+                            )?;
+                        } else {
+                            clone_file_cow(src, &host_path).map_err(|err| {
+                                format!("failed to clone shadow image {}: {err}", src.display())
+                            })?;
+                        }
                     } else if src.is_dir() {
                         let stage = unique_temp_dir(&mounts_dir, &format!("shadow-stage-{idx}"))?;
                         let copy_res = copy_dir_with_hide_paths(src, &stage, &mount.hide_paths);
@@ -767,6 +905,9 @@ pub fn prepare_firecracker_mounts_with_resolver(
                                 src.display()
                             )
                         })?;
+                        if use_pmem_dax {
+                            ensure_file_2mib_aligned(&host_path)?;
+                        }
                     } else {
                         return Err(format!(
                             "shadow mount {} source {} does not exist",
@@ -775,15 +916,7 @@ pub fn prepare_firecracker_mounts_with_resolver(
                     }
                 }
 
-                let read_only = mount.read_only || mount.write_mode == MountWriteMode::ReadOnly;
-                let (drive_ro, guest_mode) = if read_only {
-                    (true, BlkGuestMountMode::ReadOnly)
-                } else if mount.write_mode == MountWriteMode::Ephemeral {
-                    (true, BlkGuestMountMode::Ephemeral)
-                } else {
-                    (false, BlkGuestMountMode::ReadWrite)
-                };
-                if options.enable_pmem_dax && drive_ro {
+                if use_pmem_dax {
                     // Route A auto-promotion: immutable read-only / ephemeral lowerdir
                     // shadow images promote from `virtio-blk` to 2 MiB-aligned `virtio-pmem` DAX.
                     ensure_file_2mib_aligned(&host_path)?;
@@ -898,14 +1031,36 @@ pub fn prepare_firecracker_mounts_with_resolver(
                         harness.harness_ref, harness.artifact_ref
                     )
                 })?;
-                clone_file_cow(&blob_path, &host_path)
-                    .map_err(|err| format!("failed to clone harness ext4: {err}"))?;
+                if options.enable_pmem_dax {
+                    let cache_name = format!("cas-{}.pmem", digest.as_str());
+                    materialize_pmem_ro_backing(
+                        &blob_path,
+                        &host_path,
+                        options.shared_pmem_cache_dir.as_deref(),
+                        tenant,
+                        &cache_name,
+                    )?;
+                } else {
+                    clone_file_cow(&blob_path, &host_path)
+                        .map_err(|err| format!("failed to clone harness ext4: {err}"))?;
+                }
             } else {
                 let src = Path::new(&harness.artifact_ref);
                 if src.is_file() {
-                    clone_file_cow(src, &host_path).map_err(|err| {
-                        format!("failed to clone harness image {}: {err}", src.display())
-                    })?;
+                    if options.enable_pmem_dax {
+                        let cache_name = shared_pmem_file_cache_key(src)?;
+                        materialize_pmem_ro_backing(
+                            src,
+                            &host_path,
+                            options.shared_pmem_cache_dir.as_deref(),
+                            tenant,
+                            &cache_name,
+                        )?;
+                    } else {
+                        clone_file_cow(src, &host_path).map_err(|err| {
+                            format!("failed to clone harness image {}: {err}", src.display())
+                        })?;
+                    }
                 } else if src.is_dir() {
                     let pack_res = pack_ext4_rootfs(
                         src,
@@ -1258,6 +1413,7 @@ done
         let opts = PrepareMountsOptions {
             mke2fs_bin: Some(mock_mke2fs),
             enable_pmem_dax: false,
+            shared_pmem_cache_dir: None,
         };
 
         // Shadow source directory with `.env` that must be hidden.
@@ -1594,6 +1750,7 @@ done
         let opts = PrepareMountsOptions {
             mke2fs_bin: Some(write_mock_mke2fs_script(&dir)),
             enable_pmem_dax: false,
+            shared_pmem_cache_dir: None,
         };
 
         let mut policy = SandboxPolicy {
@@ -1749,6 +1906,7 @@ done
         let pmem_opts = PrepareMountsOptions {
             mke2fs_bin: None,
             enable_pmem_dax: true,
+            shared_pmem_cache_dir: Some(dir.join("pmem-cache")),
         };
         let prepared = prepare_firecracker_mounts(
             &storage,
@@ -1822,6 +1980,219 @@ done
         assert_eq!(legacy.pmem_devices.len(), 0);
         assert!(legacy.vfs_pmem_slab.is_none());
         assert_eq!(legacy.drives.len(), 4);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn shared_pmem_cache_hardlinks_same_inode_within_trust_domain_and_isolates_across_tenants() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = temp_test_dir("pmem-shared-inode");
+        let storage = LayerStore::new(dir.join("storage"));
+        let cache_dir = dir.join("pmem-cache");
+        let cas_payload = vec![0x5a_u8; 32 * 1024]; // intentionally NOT 2 MiB aligned
+        let cas_blob = storage
+            .put_bytes(&cas_payload)
+            .expect("put unaligned cas blob");
+        let (_, orig_blob_path) = storage
+            .ensure_blob_local(&cas_blob.digest)
+            .expect("orig cas blob path");
+        let orig_blob_len = fs::metadata(&orig_blob_path).expect("orig stat").len();
+        let orig_blob_ino = fs::metadata(&orig_blob_path).expect("orig ino").ino();
+
+        // Also test a local read-only ext4 file source.
+        let local_ext4 = dir.join("shared-template.ext4");
+        fs::write(&local_ext4, vec![0x3c_u8; 64 * 1024]).expect("write local ext4");
+
+        let make_policy = |tenant: &str| {
+            let mut p = SandboxPolicy {
+                mounts: vec![
+                    mabox_control::MountSpec {
+                        name: "cas-ro".to_owned(),
+                        kind: MountKind::Shadow,
+                        source: format!("cas://{}", cas_blob.digest),
+                        mount_path: "/data/cas".to_owned(),
+                        read_only: true,
+                        write_mode: MountWriteMode::ReadOnly,
+                        ..mabox_control::MountSpec::default()
+                    },
+                    mabox_control::MountSpec {
+                        name: "file-ephem".to_owned(),
+                        kind: MountKind::Shadow,
+                        source: local_ext4.to_string_lossy().into_owned(),
+                        mount_path: "/data/local".to_owned(),
+                        read_only: false,
+                        write_mode: MountWriteMode::Ephemeral,
+                        ..mabox_control::MountSpec::default()
+                    },
+                    mabox_control::MountSpec {
+                        name: "cas-rw".to_owned(),
+                        kind: MountKind::Shadow,
+                        source: format!("cas://{}", cas_blob.digest),
+                        mount_path: "/data/rw".to_owned(),
+                        read_only: false,
+                        write_mode: MountWriteMode::ReadWrite,
+                        ..mabox_control::MountSpec::default()
+                    },
+                ],
+                harness: Some("agent@1.0".to_owned()),
+                resolved_harness: Some(mabox_control::ResolvedHarnessSpec {
+                    harness_ref: "agent@1.0".to_owned(),
+                    artifact_ref: format!("cas://{}", cas_blob.digest),
+                    mount_path: mabox_control::DEFAULT_HARNESS_MOUNT_PATH.to_owned(),
+                    bin_rel_path: mabox_control::DEFAULT_HARNESS_BIN_REL_PATH.to_owned(),
+                    override_paths: Vec::new(),
+                    env_defaults: BTreeMap::new(),
+                    acp_command: vec!["agent".to_owned()],
+                }),
+                ..SandboxPolicy::default()
+            };
+            p.labels
+                .insert("mabox.tenant".to_owned(), tenant.to_owned());
+            p
+        };
+
+        let opts = PrepareMountsOptions {
+            mke2fs_bin: None,
+            enable_pmem_dax: true,
+            shared_pmem_cache_dir: Some(cache_dir.clone()),
+        };
+
+        let first_dir = dir.join("sandboxes/alpha-1");
+        let second_dir = dir.join("sandboxes/alpha-2");
+        let other_tenant_dir = dir.join("sandboxes/beta-1");
+        let first = prepare_firecracker_mounts(
+            &storage,
+            &first_dir,
+            &make_policy("tenant-alpha"),
+            &BTreeMap::new(),
+            &opts,
+        )
+        .expect("alpha-1");
+        let second = prepare_firecracker_mounts(
+            &storage,
+            &second_dir,
+            &make_policy("tenant-alpha"),
+            &BTreeMap::new(),
+            &opts,
+        )
+        .expect("alpha-2");
+        let other_tenant = prepare_firecracker_mounts(
+            &storage,
+            &other_tenant_dir,
+            &make_policy("tenant-beta"),
+            &BTreeMap::new(),
+            &opts,
+        )
+        .expect("beta-1");
+
+        // 1. Original CAS blob is NEVER mutated or padded in place.
+        assert_eq!(
+            fs::metadata(&orig_blob_path)
+                .expect("orig stat after")
+                .len(),
+            orig_blob_len
+        );
+        assert_eq!(
+            fs::metadata(&orig_blob_path).expect("orig ino after").ino(),
+            orig_blob_ino
+        );
+
+        // 2. Same TrustDomain (`tenant-alpha`) shares the EXACT SAME host inode across
+        //    sandboxes (and across CAS shadow + CAS harness referencing the same digest!).
+        let first_cas_ino = fs::metadata(&first.pmem_devices[0].host_path)
+            .unwrap()
+            .ino();
+        let second_cas_ino = fs::metadata(&second.pmem_devices[0].host_path)
+            .unwrap()
+            .ino();
+        let first_harness_ino = fs::metadata(&first.pmem_devices[2].host_path)
+            .unwrap()
+            .ino();
+        let second_harness_ino = fs::metadata(&second.pmem_devices[2].host_path)
+            .unwrap()
+            .ino();
+        assert_eq!(
+            first_cas_ino, second_cas_ino,
+            "same-TD CAS shadows must share inode"
+        );
+        assert_eq!(
+            first_cas_ino, first_harness_ino,
+            "same-TD CAS harness with identical digest shares same inode"
+        );
+        assert_eq!(
+            first_harness_ino, second_harness_ino,
+            "same-TD harnesses must share inode"
+        );
+        assert_ne!(
+            first_cas_ino, orig_blob_ino,
+            "must never hardlink raw CAS blob"
+        );
+
+        let first_local_ino = fs::metadata(&first.pmem_devices[1].host_path)
+            .unwrap()
+            .ino();
+        let second_local_ino = fs::metadata(&second.pmem_devices[1].host_path)
+            .unwrap()
+            .ino();
+        assert_eq!(
+            first_local_ino, second_local_ino,
+            "same-TD local read-only/ephemeral ext4 files must share inode"
+        );
+
+        // 3. Cross-TrustDomain (`tenant-alpha` vs `tenant-beta`) MUST have distinct inodes
+        //    (`INV-SEC9`: zero cross-tenant host page-cache sharing).
+        let other_cas_ino = fs::metadata(&other_tenant.pmem_devices[0].host_path)
+            .unwrap()
+            .ino();
+        let other_local_ino = fs::metadata(&other_tenant.pmem_devices[1].host_path)
+            .unwrap()
+            .ino();
+        let other_harness_ino = fs::metadata(&other_tenant.pmem_devices[2].host_path)
+            .unwrap()
+            .ino();
+        assert_ne!(
+            first_cas_ino, other_cas_ino,
+            "cross-TD CAS shadow MUST NOT share inode"
+        );
+        assert_ne!(
+            first_local_ino, other_local_ino,
+            "cross-TD local shadow MUST NOT share inode"
+        );
+        assert_ne!(
+            first_harness_ino, other_harness_ino,
+            "cross-TD harness MUST NOT share inode"
+        );
+
+        // 4. Writable `ReadWrite` shadow stays on virtio-blk with a private distinct inode.
+        let first_rw_ino = fs::metadata(&first.drives[0].host_path).unwrap().ino();
+        let second_rw_ino = fs::metadata(&second.drives[0].host_path).unwrap().ino();
+        assert_ne!(
+            first_rw_ino, second_rw_ino,
+            "mutable rw shadow must have private inode"
+        );
+        assert_ne!(
+            first_rw_ino, first_cas_ino,
+            "mutable rw shadow must not alias ro cache"
+        );
+
+        // 5. Removing first sandbox directory cleans up cleanly and preserves second & cache.
+        fs::remove_dir_all(&first_dir).expect("remove first dir with 0444 hardlinks");
+        assert_eq!(
+            fs::metadata(&second.pmem_devices[0].host_path)
+                .unwrap()
+                .ino(),
+            second_cas_ino
+        );
+        assert_eq!(
+            fs::metadata(&second.pmem_devices[0].host_path)
+                .unwrap()
+                .len(),
+            PMEM_ALIGNMENT_BYTES
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

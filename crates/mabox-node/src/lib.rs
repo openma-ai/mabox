@@ -4623,6 +4623,7 @@ impl FirecrackerRuntime {
             &storage_mounts::PrepareMountsOptions {
                 mke2fs_bin: None,
                 enable_pmem_dax,
+                shared_pmem_cache_dir: Some(self.config.state_dir.join("pmem-cache")),
             },
             &self.secret_resolver,
             tenant,

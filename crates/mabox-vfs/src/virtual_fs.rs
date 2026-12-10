@@ -568,6 +568,7 @@ mod tests {
                 endpoint: None,
                 options: BTreeMap::from([("seed.info.txt".to_owned(), "seeded".to_owned())]),
             }),
+            volume: None,
         };
         mgr.attach_mount_spec(
             "sb-1",

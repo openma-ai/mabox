@@ -150,6 +150,7 @@ pub struct WorkerPollResponse {
     pub edge_tunnel_addrs: Vec<String>,
     pub template_builds: Vec<NodeTemplateBuildDispatch>,
     pub checkpoint_deletes: Vec<NodeCheckpointDeleteDispatch>,
+    pub volume_deletes: Vec<mabox_control::NodeVolumeDeleteDispatch>,
     pub exec_signals: Vec<NodeExecSignalDispatch>,
     pub data_rpcs: Vec<NodeDataRpcDispatch>,
     pub artifact_prewarms: Vec<mabox_control::NodeArtifactPrewarmDispatch>,
@@ -1786,6 +1787,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
                         || !resp.execs.is_empty()
                         || !resp.template_builds.is_empty()
                         || !resp.checkpoint_deletes.is_empty()
+                        || !resp.volume_deletes.is_empty()
                         || !resp.exec_signals.is_empty()
                         || !resp.data_rpcs.is_empty()
                         || !resp.artifact_prewarms.is_empty();
@@ -2228,6 +2230,47 @@ fn dispatch_batch<T: ControlTransport>(
         let ctx = shared.clone();
         tokio::spawn(async move {
             execute_checkpoint_delete_dispatch(ctx, delete, op_id).await;
+        });
+    }
+
+    for vol_del in response.volume_deletes {
+        dispatched_new += 1;
+        let runtime_slot = Arc::clone(&shared.shards[0]);
+        let node_id = shared.node_id.clone();
+        tokio::spawn(async move {
+            let tenant = vol_del.tenant;
+            let volume_id = vol_del.volume_id;
+            let res = tokio::task::spawn_blocking(move || {
+                let guard = runtime_slot.blocking_lock();
+                guard.agent.runtime().remove_volume(&tenant, &volume_id)
+            })
+            .await;
+            match res {
+                Ok(Ok(removed)) => {
+                    tracing::info!(
+                        component = "mabox-node-agent",
+                        node_id = %node_id,
+                        removed,
+                        "processed host volume delete dispatch"
+                    );
+                }
+                Ok(Err(error)) => {
+                    tracing::warn!(
+                        component = "mabox-node-agent",
+                        node_id = %node_id,
+                        error = %error,
+                        "host volume delete dispatch failed"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        component = "mabox-node-agent",
+                        node_id = %node_id,
+                        error = %error,
+                        "host volume delete task panicked"
+                    );
+                }
+            }
         });
     }
 

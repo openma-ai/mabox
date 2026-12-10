@@ -678,9 +678,9 @@ impl LinuxNamespaceRuntime {
                     fs::create_dir_all(dst)?;
                 }
                 MountKind::HostPath => {}
-                MountKind::Block => {
+                MountKind::Block | MountKind::Volume => {
                     return Err(LinuxNamespaceError::Policy(format!(
-                        "block mount {} is only supported on microVM runtimes",
+                        "persistent block/volume mount {} is only supported on microVM runtimes",
                         mount.name
                     )));
                 }

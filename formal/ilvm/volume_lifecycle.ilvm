@@ -1,0 +1,348 @@
+// First-Principles ILVM v0.7 specification: Unified Pluggable `/v1/volumes`
+// Lifecycle, RWO/RWX Driver Exclusivity, Monotonic Epoch Fencing, and
+// Terminal-Sandbox Auto-Detach (Issue #191, Mode A).
+//
+// Universal safety & liveness invariants:
+//   1. `BlockUblk` (RWO) volumes NEVER permit > 1 concurrent attachment
+//      (`INV_RWO_EXCLUSIVITY`).
+//   2. `SharedPosix` (RWX) volumes permit concurrent multi-sandbox attachment
+//      while conserving exact attachment counts (`INV_ATTACH_COUNT_CONSERVATION`).
+//   3. Deleting a volume while attached is strictly unreachable; deleted or
+//      absent volumes reject all attachments (`INV_DELETE_SAFETY`).
+//   4. Monotonic epoch fencing across attach / detach / terminal sandbox
+//      cleanup rejects any stale-epoch write or unattached detach
+//      (`INV_MONOTONIC_FENCING`).
+//   5. Cross-tenant non-interference: a tenant-2 sandbox can NEVER attach or
+//      mutate a tenant-1 volume (`INV_TENANT_ISOLATION`).
+//   6. Post-effect acknowledgment soundness across `Rejected | Ambiguous`
+//      attach, detach, and delete fencing RPCs (`INV_ACK_SOUNDNESS`).
+//   7. Liveness: once an attached sandbox terminates, its attachment is
+//      reconciled and detached cleanly; uncertain RPC states always converge
+//      (`LIVE_TERMINAL_A_DETACHES`, `LIVE_RECONCILE_CONVERGES`).
+
+module volume_lifecycle version 1
+
+type VolPhase = enum {
+  Absent,
+  Available,
+  Attached,
+  Deleted,
+}
+
+type VolDriver = enum {
+  BlockUblk,
+  SharedPosix,
+}
+
+state VolumeLifecycle {
+  phase: VolPhase = Absent,
+  driver: VolDriver = BlockUblk,
+  vol_tenant: u64 = 0,
+  vol_epoch: u64 = 0,
+  attach_count: u64 = 0,
+  sb_a_attached: bool = false,
+  sb_b_attached: bool = false,
+  sb_a_epoch: u64 = 0,
+  sb_b_epoch: u64 = 0,
+  sb_a_terminal: bool = false,
+  needs_reconcile: bool = false,
+  reconcile_while_clean: bool = false,
+  wal_fenced_epoch: u64 = 0,
+  attach_a_acked: bool = false,
+  attach_b_acked: bool = false,
+  detach_a_acked: bool = false,
+  detach_b_acked: bool = false,
+  delete_acked: bool = false,
+  ever_rwo_dual_attach: bool = false,
+  ever_delete_while_attached: bool = false,
+  ever_stale_write: bool = false,
+  ever_cross_tenant_breach: bool = false,
+}
+
+effects {
+  mutating wal_fence_attach_a() -> ()
+    apply {
+      if phase == Available || (phase == Attached && driver == SharedPosix) {
+        if sb_a_attached == false && vol_epoch < 3 {
+          vol_epoch = vol_epoch + 1;
+          wal_fenced_epoch = vol_epoch;
+          sb_a_attached = true;
+          sb_a_epoch = vol_epoch;
+          detach_a_acked = false;
+          attach_count = attach_count + 1;
+          phase = Attached;
+        }
+      }
+    };
+
+  mutating wal_fence_attach_b() -> ()
+    apply {
+      if phase == Available || (phase == Attached && driver == SharedPosix) {
+        if sb_b_attached == false && vol_epoch < 3 {
+          vol_epoch = vol_epoch + 1;
+          wal_fenced_epoch = vol_epoch;
+          sb_b_attached = true;
+          sb_b_epoch = vol_epoch;
+          detach_b_acked = false;
+          attach_count = attach_count + 1;
+          phase = Attached;
+        }
+      }
+    };
+
+  mutating wal_fence_detach_a() -> ()
+    apply {
+      if sb_a_attached == true && vol_epoch < 4 {
+        vol_epoch = vol_epoch + 1;
+        wal_fenced_epoch = vol_epoch;
+        sb_a_attached = false;
+        attach_a_acked = false;
+        attach_count = attach_count - 1;
+        if attach_count == 0 {
+          phase = Available;
+        }
+      }
+    };
+
+  mutating wal_fence_detach_b() -> ()
+    apply {
+      if sb_b_attached == true && vol_epoch < 4 {
+        vol_epoch = vol_epoch + 1;
+        wal_fenced_epoch = vol_epoch;
+        sb_b_attached = false;
+        attach_b_acked = false;
+        attach_count = attach_count - 1;
+        if attach_count == 0 {
+          phase = Available;
+        }
+      }
+    };
+
+  mutating commit_delete() -> ()
+    apply {
+      if phase == Available && attach_count == 0 {
+        phase = Deleted;
+      }
+    };
+}
+
+invariant INV_RWO_EXCLUSIVITY "BlockUblk (RWO) volumes NEVER permit > 1 concurrent attachment" {
+  ever_rwo_dual_attach == false &&
+  (driver == BlockUblk => attach_count <= 1) &&
+  (driver == BlockUblk => !(sb_a_attached == true && sb_b_attached == true))
+}
+
+invariant INV_ATTACH_COUNT_CONSERVATION "Attachment count and phase strictly match live sandbox attachment flags" {
+  attach_count <= 2 &&
+  reconcile_while_clean == false &&
+  (sb_a_terminal == true => sb_a_epoch >= 1) &&
+  ((sb_a_attached == false && sb_b_attached == false) => attach_count == 0) &&
+  ((sb_a_attached == true && sb_b_attached == false) => attach_count == 1) &&
+  ((sb_a_attached == false && sb_b_attached == true) => attach_count == 1) &&
+  ((sb_a_attached == true && sb_b_attached == true) => attach_count == 2) &&
+  (phase == Attached => attach_count >= 1) &&
+  (phase != Attached => attach_count == 0)
+}
+
+invariant INV_DELETE_SAFETY "Deleted and Absent volumes NEVER hold attachments and delete fails closed while attached" {
+  ever_delete_while_attached == false &&
+  ((phase == Absent || phase == Deleted) => (attach_count == 0 && sb_a_attached == false && sb_b_attached == false))
+}
+
+invariant INV_MONOTONIC_FENCING "Attached sandbox epochs never exceed fenced volume epoch and stale writes are rejected" {
+  ever_stale_write == false &&
+  wal_fenced_epoch <= vol_epoch &&
+  (sb_a_attached == true => (sb_a_epoch >= 1 && sb_a_epoch <= wal_fenced_epoch)) &&
+  (sb_b_attached == true => (sb_b_epoch >= 1 && sb_b_epoch <= wal_fenced_epoch)) &&
+  (driver == BlockUblk && sb_a_attached == true => sb_a_epoch == vol_epoch) &&
+  (driver == BlockUblk && sb_b_attached == true => sb_b_epoch == vol_epoch)
+}
+
+invariant INV_TENANT_ISOLATION "Cross-tenant operations never attach or mutate a volume owned by another tenant" {
+  ever_cross_tenant_breach == false &&
+  (phase != Absent => vol_tenant == 1)
+}
+
+invariant INV_ACK_SOUNDNESS "Acknowledged attach, detach, or delete strictly requires the underlying storage/fencing effect to have committed" {
+  (attach_a_acked == true => (phase == Attached && sb_a_attached == true && sb_a_epoch >= 1 && sb_a_epoch <= wal_fenced_epoch)) &&
+  (attach_b_acked == true => (phase == Attached && sb_b_attached == true && sb_b_epoch >= 1 && sb_b_epoch <= wal_fenced_epoch)) &&
+  (detach_a_acked == true => (sb_a_attached == false && sb_a_epoch >= 1 && wal_fenced_epoch > sb_a_epoch)) &&
+  (detach_b_acked == true => (sb_b_attached == false && sb_b_epoch >= 1 && wal_fenced_epoch > sb_b_epoch)) &&
+  (delete_acked == true => (phase == Deleted && attach_count == 0))
+}
+
+eventually strong_fair LIVE_TERMINAL_A_DETACHES "When attached sandbox A becomes terminal, its attachment eventually detaches" {
+  (sb_a_attached == true && sb_a_terminal == true) ~> sb_a_attached == false
+}
+
+eventually strong_fair LIVE_RECONCILE_CONVERGES "Uncertain RPC state eventually reconciles cleanly" {
+  needs_reconcile == true ~> needs_reconcile == false
+}
+
+// Create a BlockUblk (RWO) volume owned by tenant 1.
+flow create_block_volume() requires phase == Absent {
+  phase = Available;
+  driver = BlockUblk;
+  vol_tenant = 1;
+  vol_epoch = 0;
+  wal_fenced_epoch = 0;
+  return Ok();
+}
+
+// Create a SharedPosix (RWX) volume owned by tenant 1.
+flow create_shared_posix_volume() requires phase == Absent {
+  phase = Available;
+  driver = SharedPosix;
+  vol_tenant = 1;
+  vol_epoch = 0;
+  wal_fenced_epoch = 0;
+  return Ok();
+}
+
+// Attach sandbox A (tenant 1) with pre-RPC reconcile latching on Ambiguous.
+flow attach_sandbox_a()
+  requires (phase == Available || (phase == Attached && driver == SharedPosix))
+    && sb_a_attached == false
+    && sb_a_terminal == false
+    && needs_reconcile == false
+    && ((driver == BlockUblk && vol_epoch < 3) || (driver == SharedPosix && vol_epoch < 2)) {
+  if driver == BlockUblk && attach_count >= 1 {
+    ever_rwo_dual_attach = true;
+    return Err("volume_conflict");
+  }
+  needs_reconcile = true;
+  @fence_attach_a
+  perform wal_fence_attach_a() on {
+    Rejected => {
+      needs_reconcile = false;
+      return Err("wal_fence_rejected");
+    },
+    Ambiguous => {
+      return Err("wal_fence_ambiguous");
+    }
+  };
+  needs_reconcile = false;
+  attach_a_acked = true;
+  return Ok();
+}
+
+// Attach sandbox B (tenant 1); rejected fail-closed on RWO conflict when A is attached.
+flow attach_sandbox_b()
+  requires (phase == Available || phase == Attached)
+    && sb_b_attached == false
+    && needs_reconcile == false
+    && ((driver == BlockUblk && vol_epoch < 3) || (driver == SharedPosix && vol_epoch < 2)) {
+  if driver == BlockUblk && attach_count >= 1 {
+    return Err("volume_conflict");
+  }
+  needs_reconcile = true;
+  @fence_attach_b
+  perform wal_fence_attach_b() on {
+    Rejected => {
+      needs_reconcile = false;
+      return Err("wal_fence_rejected");
+    },
+    Ambiguous => {
+      return Err("wal_fence_ambiguous");
+    }
+  };
+  needs_reconcile = false;
+  attach_b_acked = true;
+  return Ok();
+}
+
+// Adversarial cross-tenant attach from tenant 2 MUST fail closed.
+flow attempt_cross_tenant_attach() {
+  if (phase == Available || phase == Attached) && vol_tenant == 2 {
+    ever_cross_tenant_breach = true;
+  }
+  return Err("cross_tenant_access");
+}
+
+// Adversarial stale-epoch flush from detached sandbox A MUST fail closed.
+flow attempt_stale_write_a() requires sb_a_attached == false && sb_a_epoch >= 1 && vol_epoch > sb_a_epoch {
+  if sb_a_epoch < wal_fenced_epoch {
+    return Err("stale_fence");
+  }
+  ever_stale_write = true;
+  return Err("unreachable");
+}
+
+// Sandbox A terminates while attached (destroy / stop / crash).
+flow sandbox_a_terminates() requires sb_a_attached == true && sb_a_terminal == false {
+  sb_a_terminal = true;
+  return Ok();
+}
+
+// Control plane detaches sandbox A (explicit detach or terminal auto-detach).
+flow detach_sandbox_a() requires sb_a_attached == true && needs_reconcile == false && vol_epoch < 4 {
+  needs_reconcile = true;
+  @fence_detach_a
+  perform wal_fence_detach_a() on {
+    Rejected => {
+      needs_reconcile = false;
+      return Err("detach_rejected");
+    },
+    Ambiguous => {
+      return Err("detach_ambiguous");
+    }
+  };
+  needs_reconcile = false;
+  detach_a_acked = true;
+  return Ok();
+}
+
+// Control plane detaches sandbox B.
+flow detach_sandbox_b() requires sb_b_attached == true && needs_reconcile == false && vol_epoch < 4 {
+  needs_reconcile = true;
+  @fence_detach_b
+  perform wal_fence_detach_b() on {
+    Rejected => {
+      needs_reconcile = false;
+      return Err("detach_rejected");
+    },
+    Ambiguous => {
+      return Err("detach_ambiguous");
+    }
+  };
+  needs_reconcile = false;
+  detach_b_acked = true;
+  return Ok();
+}
+
+// Reconcile uncertain RPC outcome by refreshing authoritative state.
+flow reconcile_state() requires needs_reconcile == true {
+  if needs_reconcile == false {
+    reconcile_while_clean = true;
+    return Err("reconcile_not_needed");
+  }
+  if sb_a_attached == false {
+    attach_a_acked = false;
+  }
+  if sb_b_attached == false {
+    attach_b_acked = false;
+  }
+  needs_reconcile = false;
+  return Ok();
+}
+
+// Delete volume: fails closed if attached; commits cleanly only when Available & attach_count == 0.
+flow delete_volume() requires (phase == Available || phase == Attached) && needs_reconcile == false {
+  if attach_count > 0 || phase == Attached {
+    return Err("volume_in_use");
+  }
+  needs_reconcile = true;
+  @commit_delete
+  perform commit_delete() on {
+    Rejected => {
+      needs_reconcile = false;
+      return Err("delete_rejected");
+    },
+    Ambiguous => {
+      return Err("delete_ambiguous");
+    }
+  };
+  needs_reconcile = false;
+  delete_acked = true;
+  return Ok();
+}

@@ -3220,9 +3220,9 @@ impl CrunRuntime {
                         "options": ["rbind", rw_opt, "nosuid", "nodev"]
                     }));
                 }
-                MountKind::Block => {
+                MountKind::Block | MountKind::Volume => {
                     return Err(CrunRuntimeError::UnsupportedOperation(format!(
-                        "block mount {} requires a microVM runtime",
+                        "persistent block/volume mount {} requires a Firecracker microVM runtime",
                         mount.name
                     )));
                 }
@@ -4720,6 +4720,7 @@ mod tests {
             object_store: None,
             oci_image: None,
             virtual_fs: None,
+            volume: None,
         });
         svc_policy.mounts.push(MountSpec {
             name: "scratch-tmp".to_owned(),
@@ -4732,6 +4733,7 @@ mod tests {
             object_store: None,
             oci_image: None,
             virtual_fs: None,
+            volume: None,
         });
 
         let svc_spec = SandboxSpec {

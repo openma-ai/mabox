@@ -476,6 +476,7 @@ impl ControlTransport for HttpControlTransport {
                     edge_tunnel_addrs: resp.edge_tunnel_addrs,
                     template_builds: resp.template_builds,
                     checkpoint_deletes: resp.checkpoint_deletes,
+                    volume_deletes: resp.volume_deletes,
                     exec_signals: resp.exec_signals,
                     data_rpcs: resp.data_rpcs,
                     artifact_prewarms: resp.artifact_prewarms,
@@ -2418,6 +2419,8 @@ struct NodePollResponse {
     template_builds: Vec<mabox_control::NodeTemplateBuildDispatch>,
     #[serde(default)]
     checkpoint_deletes: Vec<mabox_control::NodeCheckpointDeleteDispatch>,
+    #[serde(default)]
+    volume_deletes: Vec<mabox_control::NodeVolumeDeleteDispatch>,
     #[serde(default)]
     exec_signals: Vec<mabox_control::NodeExecSignalDispatch>,
     #[serde(default)]

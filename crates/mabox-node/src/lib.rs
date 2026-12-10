@@ -3721,6 +3721,20 @@ impl FirecrackerRuntime {
         &self.storage
     }
 
+    /// Removes a deleted persistent `BlockUblk` volume's host backing image.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerRuntimeError::Policy`] if validation or file unlink fails.
+    pub fn remove_volume(
+        &self,
+        tenant: &str,
+        volume_id: &str,
+    ) -> Result<bool, FirecrackerRuntimeError> {
+        storage_mounts::remove_persistent_volume_image(&self.storage, None, tenant, volume_id)
+            .map_err(FirecrackerRuntimeError::Policy)
+    }
+
     /// Removes only the local checkpoint manifest and temporary migration pin
     /// without touching any remote object store, and runs best-effort local GC.
     ///
@@ -7040,6 +7054,38 @@ impl RuntimeControl for FirecrackerRuntime {
             .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
         record.lifecycle.mark_destroyed();
         self.evicted_paused.remove(id);
+
+        // Cleanly flush and unmount any attached persistent `MountKind::Volume`
+        // block drives inside the guest BEFORE terminating Firecracker so the
+        // ext4 journal and superblock are cleanly closed for instant reattach.
+        let persistent_volume_paths: Vec<&str> = record
+            .policy
+            .mounts
+            .iter()
+            .filter(|m| m.kind == mabox_control::MountKind::Volume && !m.read_only)
+            .map(|m| m.mount_path.as_str())
+            .collect();
+        if !persistent_volume_paths.is_empty() {
+            let quoted_paths = persistent_volume_paths
+                .iter()
+                .map(|p| format!("'{}'", p.replace('\'', "'\\''")))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let unmount_script = format!(
+                "sync; for p in {quoted_paths}; do umount \"$p\" 2>/dev/null || mount -o remount,ro \"$p\" 2>/dev/null || true; done; sync"
+            );
+            let mut noop = |_: OutputStream, _: &[u8]| {};
+            let _ = record.guest_agent.exec_streaming(
+                0,
+                "/bin/sh".to_owned(),
+                vec!["-c".to_owned(), unmount_script],
+                None,
+                BTreeMap::new(),
+                Some(2_000),
+                None,
+                &mut noop,
+            );
+        }
 
         let mut destroy_proxy_egress: Option<u64> = None;
         if let Err(error) = record.process.terminate() {

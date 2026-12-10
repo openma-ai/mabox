@@ -156,6 +156,8 @@ struct PollView<'a> {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     checkpoint_deletes: Vec<NodeCheckpointDeleteDispatch>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    volume_deletes: Vec<crate::NodeVolumeDeleteDispatch>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     exec_signals: Vec<NodeExecSignalDispatch>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     data_rpcs: Vec<NodeDataRpcDispatch>,
@@ -174,6 +176,7 @@ pub struct TypedPollOutcome {
     pub execs: Vec<crate::NodeExecDispatch>,
     pub template_builds: Vec<NodeTemplateBuildDispatch>,
     pub checkpoint_deletes: Vec<NodeCheckpointDeleteDispatch>,
+    pub volume_deletes: Vec<crate::NodeVolumeDeleteDispatch>,
     pub exec_signals: Vec<NodeExecSignalDispatch>,
     pub data_rpcs: Vec<NodeDataRpcDispatch>,
     pub artifact_prewarms: Vec<crate::NodeArtifactPrewarmDispatch>,
@@ -1404,6 +1407,39 @@ impl LocalCheckpointCleanupHub {
     }
 }
 
+#[derive(Default)]
+struct LocalVolumeCleanupHub {
+    queues: LockFreeMap<String, Arc<std::sync::Mutex<Vec<crate::NodeVolumeDeleteDispatch>>>>,
+}
+
+impl LocalVolumeCleanupHub {
+    fn enqueue(&self, node_id: &str, dispatch: crate::NodeVolumeDeleteDispatch) {
+        let guard = self.queues.pin();
+        let queue = guard
+            .get_or_insert_with(node_id.to_owned(), || {
+                Arc::new(std::sync::Mutex::new(Vec::new()))
+            })
+            .clone();
+        if let Ok(mut items) = queue.lock()
+            && !items.iter().any(|existing| {
+                existing.tenant == dispatch.tenant && existing.volume_id == dispatch.volume_id
+            })
+        {
+            items.push(dispatch);
+        }
+    }
+
+    fn drain_for_node(&self, node_id: &str) -> Vec<crate::NodeVolumeDeleteDispatch> {
+        let guard = self.queues.pin();
+        let Some(queue) = guard.get(node_id) else {
+            return Vec::new();
+        };
+        queue
+            .lock()
+            .map_or_else(|_| Vec::new(), |mut items| std::mem::take(&mut *items))
+    }
+}
+
 struct ServerRuntime {
     heartbeat_cache: LockFreeMap<String, (u64, NodeHeartbeatMetrics)>,
     node_notifiers: LockFreeMap<String, Arc<Notify>>,
@@ -1425,6 +1461,7 @@ struct ServerRuntime {
     template_heat: crate::TemplateHeatTracker,
     artifact_prewarms: crate::ArtifactPrewarmHub,
     local_checkpoint_cleanups: LocalCheckpointCleanupHub,
+    local_volume_cleanups: LocalVolumeCleanupHub,
     prewarm_notify: Arc<Notify>,
     route_cache: SandboxRouteCache,
     direct_execs: DirectExecHub,
@@ -1465,6 +1502,7 @@ impl Default for ServerRuntime {
             template_heat: crate::TemplateHeatTracker::default(),
             artifact_prewarms: crate::ArtifactPrewarmHub::default(),
             local_checkpoint_cleanups: LocalCheckpointCleanupHub::default(),
+            local_volume_cleanups: LocalVolumeCleanupHub::default(),
             prewarm_notify: Arc::new(Notify::new()),
             route_cache: SandboxRouteCache::new(Duration::from_millis(DEFAULT_ROUTE_CACHE_TTL_MS)),
             direct_execs: DirectExecHub::default(),
@@ -6959,6 +6997,55 @@ impl ControlServer {
                 }
             }
         }
+        if method == "GET" && route_path == "/v1/volumes" {
+            let tenant = match principal
+                .resolve_list_tenant(parse_query_string(query, "tenant").as_deref())
+            {
+                Ok(t) => t,
+                Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+            };
+            return match self.repo.list_volumes(tenant.as_deref()).await {
+                Ok(volumes) => HttpResponse::json(200, serde_json::json!({ "volumes": volumes })),
+                Err(error) => error_response(error),
+            };
+        }
+        if method == "POST" && route_path == "/v1/volumes" {
+            return self.handle_create_volume_async(body, &principal).await;
+        }
+        if let Some(rest) = route_path.strip_prefix("/v1/volumes/") {
+            if let Some(volume_id) = rest.strip_suffix("/attach")
+                && !volume_id.is_empty()
+                && !volume_id.contains('/')
+                && method == "POST"
+            {
+                return self
+                    .handle_attach_volume_async(volume_id, body, &principal)
+                    .await;
+            }
+            if let Some(volume_id) = rest.strip_suffix("/detach")
+                && !volume_id.is_empty()
+                && !volume_id.contains('/')
+                && method == "POST"
+            {
+                return self
+                    .handle_detach_volume_async(volume_id, body, &principal)
+                    .await;
+            }
+            if !rest.is_empty() && !rest.contains('/') {
+                let tenant = match principal
+                    .resolve_tenant(parse_query_string(query, "tenant").as_deref())
+                {
+                    Ok(t) => t,
+                    Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+                };
+                if method == "GET" {
+                    return self.handle_get_volume_async(&tenant, rest).await;
+                }
+                if method == "DELETE" {
+                    return self.handle_delete_volume_async(&tenant, rest).await;
+                }
+            }
+        }
         if method == "POST" && route_path == "/v1/checkpoints/event" {
             return self
                 .handle_checkpoint_delete_event_async(body, peer_tls)
@@ -8597,6 +8684,193 @@ impl ControlServer {
         match self.delete_private_network_typed(tenant, network_id).await {
             Ok(Some(deleted)) => HttpResponse::json(200, &deleted),
             Ok(None) => HttpResponse::error(404, "private network not found"),
+            Err(error) => error_response(error),
+        }
+    }
+
+    async fn handle_create_volume_async(
+        &self,
+        body: &[u8],
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        #[derive(Deserialize)]
+        struct CreateVolumeHttpBody {
+            #[serde(default)]
+            tenant: Option<String>,
+            #[serde(default)]
+            volume_id: Option<String>,
+            #[serde(default)]
+            name: Option<String>,
+            #[serde(default)]
+            driver: crate::VolumeDriverKind,
+            #[serde(default)]
+            access_mode: Option<crate::VolumeAccessMode>,
+            #[serde(default)]
+            size_mib: Option<u64>,
+            #[serde(default)]
+            shared_posix: Option<crate::SharedPosixVolumeConfig>,
+            #[serde(default)]
+            labels: BTreeMap<String, String>,
+        }
+        let parsed: CreateVolumeHttpBody = match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(err) => {
+                return HttpResponse::error(400, format!("invalid create volume request: {err}"));
+            }
+        };
+        let tenant = match resolve_request_tenant(principal, parsed.tenant.as_deref()) {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+        let now_unix_ms = unix_now_ms();
+        let volume_id = parsed
+            .volume_id
+            .or(parsed.name)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("vol-{now_unix_ms:x}-{}", rand_suffix_hex()));
+        let req = crate::CreateVolumeRequest {
+            tenant,
+            volume_id,
+            driver: parsed.driver,
+            access_mode: parsed.access_mode,
+            size_mib: parsed.size_mib,
+            shared_posix: parsed.shared_posix,
+            labels: parsed.labels,
+            now_unix_ms,
+        };
+        match self.repo.create_volume(&req).await {
+            Ok(volume) => HttpResponse::json(201, serde_json::json!({ "volume": volume })),
+            Err(error) => error_response(error),
+        }
+    }
+
+    async fn handle_get_volume_async(&self, tenant: &str, volume_id: &str) -> HttpResponse {
+        if let Err(error) = crate::validate_volume_id(volume_id) {
+            return error_response(error);
+        }
+        match self.repo.get_volume(tenant, volume_id).await {
+            Ok(Some(volume)) => HttpResponse::json(200, serde_json::json!({ "volume": volume })),
+            Ok(None) => {
+                HttpResponse::error(404, format!("volume {tenant}/{volume_id} was not found"))
+            }
+            Err(error) => error_response(error),
+        }
+    }
+
+    async fn handle_delete_volume_async(&self, tenant: &str, volume_id: &str) -> HttpResponse {
+        if let Err(error) = crate::validate_volume_id(volume_id) {
+            return error_response(error);
+        }
+        match self.repo.delete_volume(tenant, volume_id).await {
+            Ok(Some(deleted)) => {
+                if deleted.driver == crate::VolumeDriverKind::BlockUblk
+                    && let Some(owner_node) = deleted.owner_node.as_deref()
+                {
+                    self.runtime.local_volume_cleanups.enqueue(
+                        owner_node,
+                        crate::NodeVolumeDeleteDispatch {
+                            tenant: deleted.tenant.clone(),
+                            volume_id: deleted.volume_id.clone(),
+                        },
+                    );
+                    self.runtime.notify_node(owner_node);
+                }
+                HttpResponse::json(
+                    200,
+                    serde_json::json!({ "deleted": true, "volume": deleted }),
+                )
+            }
+            Ok(None) => {
+                HttpResponse::error(404, format!("volume {tenant}/{volume_id} was not found"))
+            }
+            Err(error) => error_response(error),
+        }
+    }
+
+    async fn handle_attach_volume_async(
+        &self,
+        volume_id: &str,
+        body: &[u8],
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        #[derive(Deserialize)]
+        struct AttachVolumeHttpBody {
+            #[serde(default)]
+            tenant: Option<String>,
+            sandbox: String,
+            mount_path: String,
+            #[serde(default)]
+            read_only: bool,
+            #[serde(default)]
+            node_id: Option<String>,
+        }
+        if let Err(error) = crate::validate_volume_id(volume_id) {
+            return error_response(error);
+        }
+        let parsed: AttachVolumeHttpBody = match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(err) => {
+                return HttpResponse::error(400, format!("invalid attach volume request: {err}"));
+            }
+        };
+        let tenant = match resolve_request_tenant(principal, parsed.tenant.as_deref()) {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+        let req = crate::AttachVolumeRequest {
+            tenant,
+            volume_id: volume_id.to_owned(),
+            sandbox_id: parsed.sandbox,
+            mount_path: parsed.mount_path,
+            read_only: parsed.read_only,
+            node_id: parsed.node_id,
+            now_unix_ms: unix_now_ms(),
+        };
+        match self.repo.attach_volume(&req).await {
+            Ok(volume) => HttpResponse::json(200, serde_json::json!({ "volume": volume })),
+            Err(error) => error_response(error),
+        }
+    }
+
+    async fn handle_detach_volume_async(
+        &self,
+        volume_id: &str,
+        body: &[u8],
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        #[derive(Deserialize)]
+        struct DetachVolumeHttpBody {
+            #[serde(default)]
+            tenant: Option<String>,
+            sandbox: String,
+            #[serde(default)]
+            node_id: Option<String>,
+            #[serde(default)]
+            durable_lsn: Option<u64>,
+        }
+        if let Err(error) = crate::validate_volume_id(volume_id) {
+            return error_response(error);
+        }
+        let parsed: DetachVolumeHttpBody = match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(err) => {
+                return HttpResponse::error(400, format!("invalid detach volume request: {err}"));
+            }
+        };
+        let tenant = match resolve_request_tenant(principal, parsed.tenant.as_deref()) {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+        let req = crate::DetachVolumeRequest {
+            tenant,
+            volume_id: volume_id.to_owned(),
+            sandbox_id: parsed.sandbox,
+            node_id: parsed.node_id,
+            durable_lsn: parsed.durable_lsn,
+            now_unix_ms: unix_now_ms(),
+        };
+        match self.repo.detach_volume(&req).await {
+            Ok(volume) => HttpResponse::json(200, serde_json::json!({ "volume": volume })),
             Err(error) => error_response(error),
         }
     }
@@ -12096,6 +12370,24 @@ async fn apply_node_event_inner(
         }
     } else {
         runtime.route_cache.invalidate(sandbox);
+        if matches!(
+            record.observed,
+            SandboxState::Stopped | SandboxState::Failed
+        ) && record
+            .policy
+            .mounts
+            .iter()
+            .any(|m| m.kind == crate::MountKind::Volume)
+        {
+            let _ = repo
+                .detach_sandbox_volumes(
+                    tenant,
+                    sandbox,
+                    record.assigned_node.as_ref().map(NodeId::as_str),
+                    unix_now_ms(),
+                )
+                .await;
+        }
         if event.error.is_none()
             && record.observed == SandboxState::Paused
             && record.desired == crate::DesiredState::Paused
@@ -13710,6 +14002,7 @@ async fn dispatch_repository_async(
                                 edge_tunnel_addrs,
                                 template_builds: out.template_builds,
                                 checkpoint_deletes: out.checkpoint_deletes,
+                                volume_deletes: out.volume_deletes,
                                 exec_signals: out.exec_signals,
                                 data_rpcs: out.data_rpcs,
                                 artifact_prewarms: out.artifact_prewarms,
@@ -14033,13 +14326,47 @@ async fn command_repository_async(
                     u64::from(requested_disk_mib),
                 )?;
             }
+            let attached_volumes = if !is_idempotency_replay
+                && policy
+                    .mounts
+                    .iter()
+                    .any(|m| m.kind == crate::MountKind::Volume)
+            {
+                attach_and_hydrate_create_volumes_async(
+                    repo,
+                    &tenant,
+                    &sandbox,
+                    &mut policy,
+                    now_unix_ms,
+                )
+                .await?
+            } else {
+                Vec::new()
+            };
             let request = CreateRequest {
                 key: make_key(&tenant, &sandbox)?,
                 spec: spec.to_spec()?,
                 idempotency_key: IdempotencyKey::new(idempotency_key)?,
                 now_unix_ms,
             };
-            let op = repo.create_with_policy(&request, &policy).await?;
+            let op = match repo.create_with_policy(&request, &policy).await {
+                Ok(op) => op,
+                Err(err) => {
+                    for vol_id in attached_volumes {
+                        let _ = repo
+                            .detach_volume(&crate::DetachVolumeRequest {
+                                tenant: tenant.clone(),
+                                volume_id: vol_id,
+                                sandbox_id: sandbox.clone(),
+                                node_id: None,
+                                durable_lsn: None,
+                                now_unix_ms,
+                            })
+                            .await;
+                    }
+                    return Err(err);
+                }
+            };
             if let Some(tmpl) = resolved_template.as_ref() {
                 let _ = runtime.template_heat.record_launch(
                     &tmpl.tenant,
@@ -14112,34 +14439,42 @@ async fn command_repository_async(
                 Err(err) => return Ok(HttpResponse::error(err.status_code(), err.message())),
             };
             let key = make_key(&tenant, &sandbox)?;
-            let node = if node_id == "auto" {
-                match resolve_auto_node_narrow_async(
-                    repo,
-                    runtime,
-                    &key,
-                    &idempotency_key,
-                    config.scheduler_strategy,
-                    queue_if_unavailable,
-                    None,
-                    None,
-                    &config.profiles,
-                    config.cloud_isolation_policy.as_ref(),
-                    None,
-                    None,
-                )
-                .await
-                {
-                    Ok(Some(node)) => node,
-                    Ok(None) => {
-                        let rev = repo
-                            .queue_pending_assignment(&key, expected_revision)
-                            .await?;
-                        return Ok(queued_assign_response(&key, rev));
+            let (node, assigned_volume_mounts) = if node_id == "auto" {
+                let (volume_preferred_node, vol_mounts) =
+                    resolve_volume_affinity_node_async(repo, config, &key).await?;
+                let chosen = if let Some(preferred) = volume_preferred_node {
+                    preferred
+                } else {
+                    match resolve_auto_node_narrow_async(
+                        repo,
+                        runtime,
+                        &key,
+                        &idempotency_key,
+                        config.scheduler_strategy,
+                        queue_if_unavailable,
+                        None,
+                        None,
+                        &config.profiles,
+                        config.cloud_isolation_policy.as_ref(),
+                        None,
+                        None,
+                    )
+                    .await
+                    {
+                        Ok(Some(node)) => node,
+                        Ok(None) => {
+                            let rev = repo
+                                .queue_pending_assignment(&key, expected_revision)
+                                .await?;
+                            return Ok(queued_assign_response(&key, rev));
+                        }
+                        Err(response) => return Ok(response),
                     }
-                    Err(response) => return Ok(response),
-                }
+                };
+                (chosen, vol_mounts)
             } else {
                 let explicit_node = NodeId::new(node_id)?;
+                let mut vol_mounts = Vec::new();
                 if let Some(sb) = repo
                     .find_sandbox_by_id(key.sandbox.as_str())
                     .await?
@@ -14157,8 +14492,14 @@ async fn command_repository_async(
                         None,
                     )
                     .await?;
+                    vol_mounts = sb
+                        .policy
+                        .mounts
+                        .into_iter()
+                        .filter(|m| m.kind == crate::MountKind::Volume)
+                        .collect();
                 }
-                explicit_node
+                (explicit_node, vol_mounts)
             };
             let cmd = repo
                 .assign_node(
@@ -14168,6 +14509,16 @@ async fn command_repository_async(
                     &IdempotencyKey::new(idempotency_key)?,
                 )
                 .await?;
+            if !assigned_volume_mounts.is_empty() {
+                record_volume_assignment_node_async(
+                    repo,
+                    &tenant,
+                    &sandbox,
+                    node.as_str(),
+                    &assigned_volume_mounts,
+                )
+                .await;
+            }
             runtime.notify_node(node.as_str());
             Ok(HttpResponse::json(200, &cmd))
         }
@@ -15278,6 +15629,7 @@ async fn poll_repository_async(
         let exec_signals = runtime.exec_signals.drain_for_node(node.as_str());
         let data_rpcs = runtime.data_rpcs.drain_for_node(node.as_str());
         let artifact_prewarms = runtime.artifact_prewarms.drain_for_node(node.as_str());
+        let volume_deletes = runtime.local_volume_cleanups.drain_for_node(node.as_str());
         let private_networks =
             collect_node_private_network_syncs_async(repo, runtime, node.as_str()).await;
         return Ok(TypedPollOutcome {
@@ -15285,6 +15637,7 @@ async fn poll_repository_async(
             execs,
             template_builds,
             checkpoint_deletes,
+            volume_deletes,
             exec_signals,
             data_rpcs,
             artifact_prewarms,
@@ -15312,16 +15665,19 @@ async fn poll_repository_async(
         let checkpoint_deletes = runtime
             .local_checkpoint_cleanups
             .drain_for_node(node.as_str());
+        let volume_deletes = runtime.local_volume_cleanups.drain_for_node(node.as_str());
         if !exec_signals.is_empty()
             || !data_rpcs.is_empty()
             || !artifact_prewarms.is_empty()
             || !checkpoint_deletes.is_empty()
+            || !volume_deletes.is_empty()
         {
             let cache_nodes =
                 runtime.cached_cache_nodes(&pool, requester_az.as_deref(), node.as_str());
             runtime.metrics.inc_zero_db_poll_wakeup();
             return Ok(TypedPollOutcome {
                 checkpoint_deletes,
+                volume_deletes,
                 exec_signals,
                 data_rpcs,
                 artifact_prewarms,
@@ -15361,10 +15717,12 @@ async fn poll_repository_async(
         let exec_signals = runtime.exec_signals.drain_for_node(node.as_str());
         let data_rpcs = runtime.data_rpcs.drain_for_node(node.as_str());
         let artifact_prewarms = runtime.artifact_prewarms.drain_for_node(node.as_str());
+        let volume_deletes = runtime.local_volume_cleanups.drain_for_node(node.as_str());
         if !commands.is_empty()
             || !execs.is_empty()
             || !template_builds.is_empty()
             || !checkpoint_deletes.is_empty()
+            || !volume_deletes.is_empty()
             || !exec_signals.is_empty()
             || !data_rpcs.is_empty()
             || !artifact_prewarms.is_empty()
@@ -15376,6 +15734,7 @@ async fn poll_repository_async(
                 execs,
                 template_builds,
                 checkpoint_deletes,
+                volume_deletes,
                 exec_signals,
                 data_rpcs,
                 artifact_prewarms,
@@ -15395,16 +15754,19 @@ async fn poll_repository_async(
         let checkpoint_deletes = runtime
             .local_checkpoint_cleanups
             .drain_for_node(node.as_str());
+        let volume_deletes = runtime.local_volume_cleanups.drain_for_node(node.as_str());
         if !exec_signals.is_empty()
             || !data_rpcs.is_empty()
             || !artifact_prewarms.is_empty()
             || !checkpoint_deletes.is_empty()
+            || !volume_deletes.is_empty()
         {
             let cache_nodes =
                 runtime.cached_cache_nodes(&pool, requester_az.as_deref(), node.as_str());
             runtime.metrics.inc_zero_db_poll_wakeup();
             return Ok(TypedPollOutcome {
                 checkpoint_deletes,
+                volume_deletes,
                 exec_signals,
                 data_rpcs,
                 artifact_prewarms,
@@ -15447,6 +15809,7 @@ async fn poll_repository_async(
     let exec_signals = runtime.exec_signals.drain_for_node(node.as_str());
     let data_rpcs = runtime.data_rpcs.drain_for_node(node.as_str());
     let artifact_prewarms = runtime.artifact_prewarms.drain_for_node(node.as_str());
+    let volume_deletes = runtime.local_volume_cleanups.drain_for_node(node.as_str());
     let private_networks =
         collect_node_private_network_syncs_async(repo, runtime, node.as_str()).await;
     Ok(TypedPollOutcome {
@@ -15454,6 +15817,7 @@ async fn poll_repository_async(
         execs,
         template_builds,
         checkpoint_deletes,
+        volume_deletes,
         exec_signals,
         data_rpcs,
         artifact_prewarms,
@@ -15706,7 +16070,9 @@ impl HttpResponse {
 
 fn error_response(error: impl std::fmt::Display) -> HttpResponse {
     let message = error.to_string();
-    let status = if message.contains("already exists")
+    let status = if message.contains("cross-tenant") {
+        403
+    } else if message.contains("already exists")
         || message.contains("revision conflict")
         || message.contains("optimistic revision conflict")
         || message.contains("stale")
@@ -15715,12 +16081,16 @@ fn error_response(error: impl std::fmt::Display) -> HttpResponse {
         || message.contains("is being deleted")
         || message.contains("is already attached")
         || message.contains("is attached read-write")
+        || message.contains("cannot delete volume while attached")
+        || message.contains("volume has already been deleted")
+        || message.contains("not attached to this volume")
         || message.contains("does not support required runtime compatibility class")
     {
         409
     } else if (message.starts_with("node ")
         || message.starts_with("exchange ")
-        || message.starts_with("private network "))
+        || message.starts_with("private network ")
+        || message.starts_with("volume "))
         && message.ends_with(" was not found")
     {
         404
@@ -15730,6 +16100,151 @@ fn error_response(error: impl std::fmt::Display) -> HttpResponse {
         400
     };
     HttpResponse::error(status, message)
+}
+
+fn rand_suffix_hex() -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{seq:06x}")
+}
+
+async fn attach_and_hydrate_create_volumes_async(
+    repo: &dyn ControlRepository,
+    tenant: &str,
+    sandbox_id: &str,
+    policy: &mut SandboxPolicy,
+    now_unix_ms: u64,
+) -> Result<Vec<String>, ControlError> {
+    let mut attached = Vec::new();
+    for mount in &mut policy.mounts {
+        if mount.kind != crate::MountKind::Volume {
+            continue;
+        }
+        let Some(cfg) = mount.volume.as_ref() else {
+            return Err(ControlError::InvalidSpec(format!(
+                "mount {:?} of kind volume requires `volume` configuration",
+                mount.name
+            )));
+        };
+        let req = crate::AttachVolumeRequest {
+            tenant: tenant.to_owned(),
+            volume_id: cfg.volume_id.clone(),
+            sandbox_id: sandbox_id.to_owned(),
+            mount_path: mount.mount_path.clone(),
+            read_only: mount.read_only || mount.write_mode == crate::MountWriteMode::ReadOnly,
+            node_id: None,
+            now_unix_ms,
+        };
+        match repo.attach_volume(&req).await {
+            Ok(vol) => {
+                mount.volume = Some(crate::volume_mount_config_from_record(&vol, vol.epoch));
+                attached.push(vol.volume_id);
+            }
+            Err(err) => {
+                for prev_vol_id in attached {
+                    let _ = repo
+                        .detach_volume(&crate::DetachVolumeRequest {
+                            tenant: tenant.to_owned(),
+                            volume_id: prev_vol_id,
+                            sandbox_id: sandbox_id.to_owned(),
+                            node_id: None,
+                            durable_lsn: None,
+                            now_unix_ms,
+                        })
+                        .await;
+                }
+                return Err(err);
+            }
+        }
+    }
+    Ok(attached)
+}
+
+async fn resolve_volume_affinity_node_async(
+    repo: &dyn ControlRepository,
+    config: &ServerConfig,
+    key: &SandboxKey,
+) -> Result<(Option<NodeId>, Vec<crate::MountSpec>), ControlError> {
+    let Some(sb) = repo
+        .find_sandbox_by_id(key.sandbox.as_str())
+        .await?
+        .filter(|s| s.tenant == key.tenant)
+    else {
+        return Ok((None, Vec::new()));
+    };
+    let vol_mounts: Vec<crate::MountSpec> = sb
+        .policy
+        .mounts
+        .iter()
+        .filter(|m| m.kind == crate::MountKind::Volume)
+        .cloned()
+        .collect();
+    if vol_mounts.is_empty() {
+        return Ok((None, Vec::new()));
+    }
+    let Some(vol_id) = vol_mounts.iter().find_map(|m| {
+        m.volume
+            .as_ref()
+            .filter(|v| v.driver == crate::VolumeDriverKind::BlockUblk)
+            .map(|v| v.volume_id.as_str())
+    }) else {
+        return Ok((None, vol_mounts));
+    };
+    let Some(vol) = repo.get_volume(key.tenant.as_str(), vol_id).await? else {
+        return Ok((None, vol_mounts));
+    };
+    let Some(owner_node) = vol.owner_node else {
+        return Ok((None, vol_mounts));
+    };
+    let Ok(node_id) = NodeId::new(owner_node) else {
+        return Ok((None, vol_mounts));
+    };
+    if validate_explicit_target_node_narrow(
+        repo,
+        config,
+        &sb,
+        &node_id,
+        None,
+        None,
+        false,
+        "volume_affinity",
+        None,
+    )
+    .await
+    .is_ok()
+    {
+        return Ok((Some(node_id), vol_mounts));
+    }
+    Ok((None, vol_mounts))
+}
+
+async fn record_volume_assignment_node_async(
+    repo: &dyn ControlRepository,
+    tenant: &str,
+    sandbox_id: &str,
+    node_id: &str,
+    mounts: &[crate::MountSpec],
+) {
+    let now_unix_ms = unix_now_ms();
+    for mount in mounts {
+        if mount.kind != crate::MountKind::Volume {
+            continue;
+        }
+        let Some(cfg) = mount.volume.as_ref() else {
+            continue;
+        };
+        let _ = repo
+            .attach_volume(&crate::AttachVolumeRequest {
+                tenant: tenant.to_owned(),
+                volume_id: cfg.volume_id.clone(),
+                sandbox_id: sandbox_id.to_owned(),
+                mount_path: mount.mount_path.clone(),
+                read_only: mount.read_only || mount.write_mode == crate::MountWriteMode::ReadOnly,
+                node_id: Some(node_id.to_owned()),
+                now_unix_ms,
+            })
+            .await;
+    }
 }
 
 fn console_mime_type(path: &Path) -> &'static str {
@@ -28363,6 +28878,357 @@ mod tests {
             quiet_started.elapsed() >= Duration::from_millis(45),
             "filtered long-poll must park instead of busy-spinning"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines, clippy::similar_names)]
+    async fn volumes_http_lifecycle_rwo_affinity_auto_detach_and_tenant_isolation_across_stores() {
+        use crate::lsm_store::LsmStore;
+        use crate::repository::ControlRepository;
+        use crate::sqlite_store::SqliteStore;
+        use serde_json::Value;
+
+        #[allow(clippy::too_many_lines, clippy::similar_names)]
+        async fn run_volume_suite(label: &str, repo: Arc<dyn ControlRepository>) {
+            let server = Arc::new(ControlServer::from_repository(repo).expect("server"));
+            let now = crate::unix_now_ms();
+
+            // Register two healthy nodes so we can verify `owner_node` placement affinity.
+            for (idx, nid) in ["node-vol-a", "node-vol-b"].iter().enumerate() {
+                let _ = server
+                    .poll_node_all_typed(super::TypedNodePoll {
+                        node_id: (*nid).to_owned(),
+                        capacity_cpu: 16,
+                        capacity_memory_mib: 32_768,
+                        physical_cpu: 16,
+                        physical_memory_mib: 32_768,
+                        capacity_cpu_millicores: 16_000,
+                        now_unix_ms: now + idx as u64,
+                        wait_ms: Some(0),
+                        ..super::TypedNodePoll::default()
+                    })
+                    .await
+                    .expect("register node");
+            }
+
+            // 1. Create volume + idempotent replay + GET + LIST.
+            let create_vol_body = serde_json::to_vec(&serde_json::json!({
+                "tenant": "acme",
+                "volume_id": "vol-rwo-1",
+                "driver": "block_ublk",
+                "size_mib": 2048
+            }))
+            .unwrap();
+            let cv = server
+                .dispatch_async("POST", "/v1/volumes", None, &create_vol_body)
+                .await;
+            assert_eq!(
+                cv.status,
+                201,
+                "{label}: create volume failed: {}",
+                String::from_utf8_lossy(&cv.body)
+            );
+            let create_vol_json: Value = serde_json::from_slice(&cv.body).unwrap();
+            assert_eq!(create_vol_json["volume"]["volume_id"], "vol-rwo-1");
+            assert_eq!(create_vol_json["volume"]["driver"], "block_ublk");
+            assert_eq!(create_vol_json["volume"]["size_mib"], 2048);
+            assert_eq!(create_vol_json["volume"]["epoch"], 0);
+
+            // Idempotent create returns same volume.
+            let cv_dup = server
+                .dispatch_async("POST", "/v1/volumes", None, &create_vol_body)
+                .await;
+            assert!(
+                matches!(cv_dup.status, 200 | 201),
+                "{label}: idempotent create got {}",
+                cv_dup.status
+            );
+
+            // GET & LIST work for owning tenant, 404 for another tenant.
+            let gv = server
+                .dispatch_async("GET", "/v1/volumes/vol-rwo-1?tenant=acme", None, &[])
+                .await;
+            assert_eq!(gv.status, 200, "{label}: get volume");
+            let lv = server
+                .dispatch_async("GET", "/v1/volumes?tenant=acme", None, &[])
+                .await;
+            assert_eq!(lv.status, 200, "{label}: list volumes");
+            let lv_json: Value = serde_json::from_slice(&lv.body).unwrap();
+            assert_eq!(lv_json["volumes"].as_array().unwrap().len(), 1);
+
+            let cross_get = server
+                .dispatch_async("GET", "/v1/volumes/vol-rwo-1?tenant=mallory", None, &[])
+                .await;
+            assert_eq!(cross_get.status, 404, "{label}: cross-tenant get must 404");
+
+            // 2. Create Sandbox A with MountKind::Volume -> auto-attaches & bumps epoch to 1.
+            let make_sb_payload = |sb: &str, tenant: &str| {
+                serde_json::to_vec(&serde_json::json!({
+                    "op": "create",
+                    "tenant": tenant,
+                    "sandbox": sb,
+                    "idempotency_key": format!("create-{tenant}-{sb}"),
+                    "now_unix_ms": crate::unix_now_ms(),
+                    "spec": {
+                        "image_ref": "/rootfs.ext4",
+                        "vcpu_count": 2,
+                        "memory_mib": 1024,
+                        "renewal_window_ms": 10_000
+                    },
+                    "policy": {
+                        "mounts": [{
+                            "name": "data",
+                            "kind": "volume",
+                            "source": "vol-rwo-1",
+                            "mount_path": "/mnt/bench-volume",
+                            "read_only": false,
+                            "write_mode": "read_write",
+                            "volume": {
+                                "volume_id": "vol-rwo-1",
+                                "driver": "block_ublk",
+                                "size_mib": 1024
+                            }
+                        }]
+                    }
+                }))
+                .unwrap()
+            };
+
+            let ca = server
+                .dispatch_async(
+                    "POST",
+                    "/v1/command",
+                    None,
+                    &make_sb_payload("sb-a", "acme"),
+                )
+                .await;
+            assert_eq!(
+                ca.status,
+                200,
+                "{label}: create sb-a failed: {}",
+                String::from_utf8_lossy(&ca.body)
+            );
+            let create_a_json: Value = serde_json::from_slice(&ca.body).unwrap();
+            // Control plane hydrated authoritative size_mib=2048 and epoch=1 onto the mount spec.
+            assert_eq!(
+                create_a_json["sandbox"]["policy"]["mounts"][0]["volume"]["size_mib"],
+                2048
+            );
+            assert_eq!(
+                create_a_json["sandbox"]["policy"]["mounts"][0]["volume"]["epoch"],
+                1
+            );
+
+            // 3. Cross-tenant create referencing acme's volume fails closed (404).
+            let cross_sb = server
+                .dispatch_async(
+                    "POST",
+                    "/v1/command",
+                    None,
+                    &make_sb_payload("sb-evil", "mallory"),
+                )
+                .await;
+            assert_eq!(
+                cross_sb.status, 404,
+                "{label}: cross-tenant volume create must 404"
+            );
+
+            // 4. RWO conflict: creating Sandbox B while Sandbox A holds vol-rwo-1 returns 409!
+            let cb_conflict = server
+                .dispatch_async(
+                    "POST",
+                    "/v1/command",
+                    None,
+                    &make_sb_payload("sb-b-conflict", "acme"),
+                )
+                .await;
+            assert_eq!(
+                cb_conflict.status,
+                409,
+                "{label}: concurrent RWO attach must return 409, got {}: {}",
+                cb_conflict.status,
+                String::from_utf8_lossy(&cb_conflict.body)
+            );
+
+            // 5. Deleting volume while attached returns 409.
+            let del_busy = server
+                .dispatch_async("DELETE", "/v1/volumes/vol-rwo-1?tenant=acme", None, &[])
+                .await;
+            assert_eq!(
+                del_busy.status, 409,
+                "{label}: delete while attached must return 409"
+            );
+
+            // 6. Assign Sandbox A explicitly to `node-vol-b` -> records `owner_node = "node-vol-b"`.
+            let rev_a = create_a_json["sandbox"]["revision"].as_u64().unwrap();
+            let assign_a = serde_json::to_vec(&serde_json::json!({
+                "op": "assign",
+                "tenant": "acme",
+                "sandbox": "sb-a",
+                "node_id": "node-vol-b",
+                "expected_revision": rev_a,
+                "idempotency_key": "assign-sb-a"
+            }))
+            .unwrap();
+            let aa = server
+                .dispatch_async("POST", "/v1/command", None, &assign_a)
+                .await;
+            assert_eq!(aa.status, 200, "{label}: assign sb-a");
+            let assign_a_json: Value = serde_json::from_slice(&aa.body).unwrap();
+            let op_a = assign_a_json["operation_id"].as_str().unwrap().to_owned();
+            let gen_a = assign_a_json["generation"].as_u64().unwrap();
+            let fence_a = assign_a_json["fence_token"].as_u64().unwrap();
+
+            let gv_after_assign = server
+                .dispatch_async("GET", "/v1/volumes/vol-rwo-1?tenant=acme", None, &[])
+                .await;
+            let gv_json: Value = serde_json::from_slice(&gv_after_assign.body).unwrap();
+            assert_eq!(gv_json["volume"]["owner_node"], "node-vol-b");
+            assert_eq!(gv_json["volume"]["epoch"], 1);
+            assert_eq!(
+                gv_json["volume"]["attachments"].as_array().unwrap().len(),
+                1
+            );
+
+            // 7. Terminal `Stopped` event on Sandbox A auto-detaches volume and bumps epoch to 2.
+            let stop_ev = crate::NodeEvent {
+                operation_id: op_a,
+                sandbox: "sb-a".to_owned(),
+                observed: crate::SandboxStateWire::Stopped,
+                generation: gen_a,
+                fence_token: fence_a,
+                checkpoint: None,
+                error: None,
+                attestation: None,
+            };
+            let _ = server
+                .apply_node_event_typed("acme", "sb-a", &stop_ev, None, None)
+                .await
+                .expect("stopped event");
+
+            let gv_detached = server
+                .dispatch_async("GET", "/v1/volumes/vol-rwo-1?tenant=acme", None, &[])
+                .await;
+            let gv_det_json: Value = serde_json::from_slice(&gv_detached.body).unwrap();
+            assert_eq!(
+                gv_det_json["volume"]["epoch"], 2,
+                "{label}: auto-detach bumps epoch"
+            );
+            assert!(
+                gv_det_json["volume"]["attachments"]
+                    .as_array()
+                    .is_none_or(Vec::is_empty),
+                "{label}: attachments cleared on terminal Stopped"
+            );
+
+            // 8. Reattach on Sandbox B with `node_id: "auto"` -> lands on `owner_node = "node-vol-b"`!
+            let cb = server
+                .dispatch_async(
+                    "POST",
+                    "/v1/command",
+                    None,
+                    &make_sb_payload("sb-b", "acme"),
+                )
+                .await;
+            assert_eq!(cb.status, 200, "{label}: reattach on sb-b");
+            let create_b_json: Value = serde_json::from_slice(&cb.body).unwrap();
+            assert_eq!(
+                create_b_json["sandbox"]["policy"]["mounts"][0]["volume"]["epoch"],
+                3
+            );
+            let rev_b = create_b_json["sandbox"]["revision"].as_u64().unwrap();
+            let assign_b = serde_json::to_vec(&serde_json::json!({
+                "op": "assign",
+                "tenant": "acme",
+                "sandbox": "sb-b",
+                "node_id": "auto",
+                "expected_revision": rev_b,
+                "idempotency_key": "assign-sb-b"
+            }))
+            .unwrap();
+            let ab = server
+                .dispatch_async("POST", "/v1/command", None, &assign_b)
+                .await;
+            assert_eq!(ab.status, 200, "{label}: auto-assign sb-b");
+            let get_b = serde_json::to_vec(&serde_json::json!({
+                "op": "get",
+                "tenant": "acme",
+                "sandbox": "sb-b"
+            }))
+            .unwrap();
+            let gb = server
+                .dispatch_async("POST", "/v1/command", None, &get_b)
+                .await;
+            assert_eq!(gb.status, 200, "{label}: get sb-b");
+            let get_b_json: Value = serde_json::from_slice(&gb.body).unwrap();
+            assert_eq!(
+                get_b_json["assigned_node"], "node-vol-b",
+                "{label}: auto-assign must preserve BlockUblk owner_node placement affinity"
+            );
+
+            // 9. Explicit HTTP detach + DELETE succeeds cleanly.
+            let det_body = serde_json::to_vec(&serde_json::json!({
+                "tenant": "acme",
+                "sandbox": "sb-b"
+            }))
+            .unwrap();
+            let det_res = server
+                .dispatch_async("POST", "/v1/volumes/vol-rwo-1/detach", None, &det_body)
+                .await;
+            assert_eq!(det_res.status, 200, "{label}: explicit detach");
+
+            let del_ok = server
+                .dispatch_async("DELETE", "/v1/volumes/vol-rwo-1?tenant=acme", None, &[])
+                .await;
+            assert_eq!(del_ok.status, 200, "{label}: delete after detach");
+
+            // Owning worker `node-vol-b` receives a volume_deletes cleanup dispatch on poll.
+            let poll_cleanup = server
+                .poll_node_all_typed(super::TypedNodePoll {
+                    node_id: "node-vol-b".to_owned(),
+                    capacity_cpu: 16,
+                    capacity_memory_mib: 32_768,
+                    now_unix_ms: crate::unix_now_ms(),
+                    wait_ms: Some(0),
+                    ..super::TypedNodePoll::default()
+                })
+                .await
+                .expect("poll cleanup");
+            assert_eq!(
+                poll_cleanup.volume_deletes,
+                vec![crate::NodeVolumeDeleteDispatch {
+                    tenant: "acme".to_owned(),
+                    volume_id: "vol-rwo-1".to_owned(),
+                }],
+                "{label}: owning node must receive backing volume file delete dispatch"
+            );
+
+            let gone = server
+                .dispatch_async("GET", "/v1/volumes/vol-rwo-1?tenant=acme", None, &[])
+                .await;
+            assert_eq!(gone.status, 404, "{label}: deleted volume must 404");
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-volumes-http-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let sqlite_repo: Arc<dyn ControlRepository> =
+            Arc::new(SqliteStore::open(dir.join("sqlite.db")).unwrap());
+        Box::pin(run_volume_suite("sqlite", sqlite_repo)).await;
+
+        let lsm_repo: Arc<dyn ControlRepository> =
+            Arc::new(LsmStore::open(dir.join("lsm")).unwrap());
+        Box::pin(run_volume_suite("lsm", lsm_repo)).await;
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

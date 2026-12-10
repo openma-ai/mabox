@@ -898,9 +898,9 @@ impl ContainerRuntime {
                         read_only,
                     });
                 }
-                MountKind::Block => {
+                MountKind::Block | MountKind::Volume => {
                     return Err(ContainerRuntimeError::Mount(format!(
-                        "block mount {} is only supported on microVM runtimes",
+                        "persistent block/volume mount {} requires a Linux Firecracker microVM runtime",
                         mount.mount_path
                     )));
                 }

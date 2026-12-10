@@ -423,6 +423,7 @@ pub fn attach_lazy_oci_vfs_lowerdir(
                 .unwrap_or_else(|| OciImageMountConfig::default().max_unpacked_bytes),
         }),
         virtual_fs: None,
+        volume: None,
     };
 
     match vfs_manager.attach_mount_spec(

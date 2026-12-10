@@ -596,6 +596,32 @@ export function mabox(opts: MaboxProviderOptions = {}) {
           return makeSandboxHandle(client, sbId, nodeId);
         }
 
+        const rawVolumes = Array.isArray(createOpts?.volumes) ? createOpts.volumes : [];
+        const volumeMounts = rawVolumes.map((entry: any, idx: number) => {
+          const volumeId =
+            typeof entry?.volume === 'string'
+              ? entry.volume
+              : (entry?.volume?.id ?? entry?.volume?.name ?? entry?.volumeId ?? entry?.id);
+          if (!volumeId || typeof volumeId !== 'string') {
+            throw new Error(`Invalid volume mount entry at index ${idx}: missing volume id`);
+          }
+          const mountPath = entry?.mountPath ?? entry?.path ?? '/mnt/bench-volume';
+          const readOnly = Boolean(entry?.readOnly);
+          return {
+            name: `vol-${idx}`,
+            kind: 'volume',
+            source: volumeId,
+            mount_path: mountPath,
+            read_only: readOnly,
+            write_mode: readOnly ? 'read_only' : 'read_write',
+            volume: {
+              volume_id: volumeId,
+              driver: 'block_ublk',
+              size_mib: 1024,
+            },
+          };
+        });
+
         const createPayload: Record<string, any> = {
           op: 'create',
           tenant: client.tenant,
@@ -612,25 +638,35 @@ export function mabox(opts: MaboxProviderOptions = {}) {
             autopause: { enabled: false, idle_ttl_ms: 600_000, grace_period_ms: 30_000 },
             network: { default_ingress: 'Deny', default_egress: 'Allow', mode: 'tap', rules: [] },
             vaults: [],
-            mounts: [],
+            mounts: volumeMounts,
           },
           idempotency_key: `create-${sbId}-${nowMs}`,
           now_unix_ms: nowMs,
         };
         // Apply Golden Snapshot profile only when shape matches the baked default profile
-        if (client.profile && vcpu === client.defaultVcpu && memMib === client.defaultMemMib) {
+        // and no extra persistent volumes are attached (multi-drive VMs boot cold).
+        if (
+          volumeMounts.length === 0 &&
+          client.profile &&
+          vcpu === client.defaultVcpu &&
+          memMib === client.defaultMemMib
+        ) {
           createPayload.profile = client.profile;
         }
 
         const created = await client.req<any>('POST', '/v1/command', createPayload);
 
         let assignedOpId: string | undefined;
-        if (nodeId) {
+        // When volumes are attached without an explicit caller nodeId, pass `"auto"` so
+        // control-plane volume placement affinity lands reattaches on the volume's owner_node.
+        const assignNodeId =
+          volumeMounts.length > 0 && !createOpts?.nodeId ? 'auto' : nodeId;
+        if (assignNodeId) {
           const assigned = await client.req<any>('POST', '/v1/command', {
             op: 'assign',
             tenant: client.tenant,
             sandbox: sbId,
-            node_id: nodeId,
+            node_id: assignNodeId,
             expected_revision: created.sandbox.revision,
             idempotency_key: `assign-${sbId}-${nowMs}`,
           });
@@ -641,10 +677,60 @@ export function mabox(opts: MaboxProviderOptions = {}) {
         } else {
           await client.waitObserved(sbId, 'Running', 180_000);
         }
-        return makeSandboxHandle(client, sbId, nodeId);
+        return makeSandboxHandle(client, sbId, assignNodeId === 'auto' ? undefined : assignNodeId);
       },
       async destroy(sbId: string) {
         await makeSandboxHandle(client, sbId).destroy();
+      },
+    },
+    volume: {
+      async create(volOpts: { name: string; sizeGiB?: number; sizeMib?: number; driver?: string }) {
+        const sizeMib =
+          volOpts?.sizeMib ??
+          (volOpts?.sizeGiB ? Math.round(volOpts.sizeGiB * 1024) : 2048);
+        const res = await client.req<any>('POST', '/v1/volumes', {
+          tenant: client.tenant,
+          volume_id: volOpts.name,
+          driver: volOpts.driver ?? 'block_ublk',
+          size_mib: sizeMib,
+        });
+        const rec = res?.volume ?? res;
+        return {
+          id: rec?.volume_id ?? volOpts.name,
+          name: rec?.volume_id ?? volOpts.name,
+          sizeMib: rec?.size_mib ?? sizeMib,
+          native: rec,
+        };
+      },
+      async get(idOrName: string) {
+        const res = await client.req<any>(
+          'GET',
+          `/v1/volumes/${encodeURIComponent(idOrName)}?tenant=${encodeURIComponent(client.tenant)}`,
+        );
+        const rec = res?.volume ?? res;
+        return {
+          id: rec?.volume_id ?? idOrName,
+          name: rec?.volume_id ?? idOrName,
+          native: rec,
+        };
+      },
+      async list() {
+        const res = await client.req<any>(
+          'GET',
+          `/v1/volumes?tenant=${encodeURIComponent(client.tenant)}`,
+        );
+        const vols = Array.isArray(res?.volumes) ? res.volumes : [];
+        return vols.map((rec: any) => ({
+          id: rec.volume_id,
+          name: rec.volume_id,
+          native: rec,
+        }));
+      },
+      async delete(idOrName: string) {
+        await client.req<any>(
+          'DELETE',
+          `/v1/volumes/${encodeURIComponent(idOrName)}?tenant=${encodeURIComponent(client.tenant)}`,
+        );
       },
     },
     snapshot: {

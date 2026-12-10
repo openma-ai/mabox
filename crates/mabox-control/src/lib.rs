@@ -62,6 +62,7 @@ pub mod templates;
 pub mod tenant_store;
 pub mod tls;
 pub mod vfs;
+pub mod volumes;
 pub use attestation::{
     ATTESTATION_ALGORITHM_ED25519, ATTESTATION_SCHEMA_VERSION, AttestationKeySet, AttestationKind,
     AttestationPublicKey, AttestationSigner, AttestationVerificationError,
@@ -192,6 +193,15 @@ pub use vfs::{
     VfsInvalidateReport, VfsMountQuotas, VfsRollbackReport, VfsSyncMode, VirtualFsMountConfig,
     normalize_posix_mount_path, validate_object_store_mount_config,
     validate_oci_image_mount_config, validate_vfs_mount_path, validate_virtual_fs_mount_config,
+};
+pub use volumes::{
+    AttachVolumeRequest, CreateVolumeRequest, DEFAULT_VOLUME_SIZE_MIB, DetachVolumeRequest,
+    MAX_VOLUME_SIZE_MIB, MIN_VOLUME_SIZE_MIB, NodeVolumeDeleteDispatch, SharedPosixVolumeConfig,
+    VolumeAccessMode, VolumeAttachment, VolumeDriverKind, VolumeFsmError, VolumeMountConfig,
+    VolumePhase, VolumeRecord, apply_attach_volume, apply_create_volume,
+    apply_detach_sandbox_from_volume, apply_detach_volume, ensure_volume_deletable,
+    map_volume_fsm_error, validate_volume_id, validate_volume_size_mib,
+    volume_mount_config_from_record,
 };
 
 /// Minimum configurable sandbox rootfs size in MiB.
@@ -2228,6 +2238,18 @@ pub fn validate_mount_specs(mounts: &[MountSpec]) -> Result<(), ControlError> {
                 })?;
                 validate_virtual_fs_mount_config(cfg)?;
             }
+            MountKind::Volume => {
+                validate_vfs_mount_path(&mount.mount_path)?;
+                let cfg = mount.volume.as_ref().ok_or_else(|| {
+                    ControlError::InvalidSpec(format!(
+                        "mount {name:?} of kind volume requires `volume` configuration"
+                    ))
+                })?;
+                validate_volume_id(&cfg.volume_id)?;
+                if cfg.size_mib > 0 {
+                    validate_volume_size_mib(cfg.size_mib)?;
+                }
+            }
             MountKind::HostPath | MountKind::Shadow | MountKind::Block => {
                 if mount.source.trim().is_empty() {
                     return Err(ControlError::InvalidSpec(
@@ -2923,6 +2945,9 @@ pub enum MountKind {
     OciImage,
     /// Host-managed virtual filesystem plugin mount (ADR-015).
     VirtualFs,
+    /// First-class persistent volume managed by `/v1/volumes` (Issue #191;
+    /// pluggable `BlockUblk` via `mabox-wal`/`mabox-ublk` or `SharedPosix`).
+    Volume,
 }
 
 /// Write semantics enforced for a sandbox mount.
@@ -2958,6 +2983,9 @@ pub struct MountSpec {
     /// Configuration for `MountKind::VirtualFs` (ADR-015).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub virtual_fs: Option<VirtualFsMountConfig>,
+    /// Configuration for `MountKind::Volume` (Issue #191).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<VolumeMountConfig>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -5655,6 +5683,8 @@ pub struct ControlState {
     pub exchanges: Vec<ExchangeRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub private_networks: Vec<PrivateNetworkRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<VolumeRecord>,
     /// Active and rotated node/control Ed25519 attestation public keys for
     /// offline verification (never contains private key material).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -10665,6 +10695,11 @@ pub enum ControlError {
         tenant: String,
         network_id: String,
     },
+    VolumeNotFound {
+        tenant: String,
+        volume_id: String,
+    },
+    VolumeConflict(String),
     NodeNotFound(NodeId),
     IdempotencyConflict,
     RevisionConflict {
@@ -10689,9 +10724,10 @@ impl fmt::Display for ControlError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Store(error) => error.fmt(formatter),
-            Self::InvalidIdentity(message) | Self::InvalidSpec(message) => {
-                formatter.write_str(message)
-            }
+            Self::InvalidIdentity(message)
+            | Self::InvalidSpec(message)
+            | Self::VolumeConflict(message)
+            | Self::InvalidNodeState(message) => formatter.write_str(message),
             Self::AlreadyExists(key) => write!(formatter, "sandbox {} already exists", key.sandbox),
             Self::NotFound(key) => write!(formatter, "sandbox {} was not found", key.sandbox),
             Self::ExchangeNotFound {
@@ -10702,6 +10738,9 @@ impl fmt::Display for ControlError {
                 formatter,
                 "private network {tenant}/{network_id} was not found"
             ),
+            Self::VolumeNotFound { tenant, volume_id } => {
+                write!(formatter, "volume {tenant}/{volume_id} was not found")
+            }
             Self::NodeNotFound(node) => write!(formatter, "node {node} was not found"),
             Self::IdempotencyConflict => {
                 formatter.write_str("idempotency key was reused with different input")
@@ -10722,7 +10761,6 @@ impl fmt::Display for ControlError {
             Self::MissingCheckpoint(key) => {
                 write!(formatter, "sandbox {} has no checkpoint", key.sandbox)
             }
-            Self::InvalidNodeState(message) => formatter.write_str(message),
             Self::IncompatibleRuntimeClass {
                 node,
                 required_compat_class,
@@ -15290,6 +15328,176 @@ impl<S: ControlStore> ControlPlane<S> {
             &state.service_replicas,
             &state.nodes,
         ))
+    }
+
+    /// Creates (or idempotently returns) a tenant-scoped persistent volume.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on invalid spec, conflict, or storage error.
+    pub fn create_volume(
+        &mut self,
+        request: &CreateVolumeRequest,
+    ) -> Result<VolumeRecord, ControlError> {
+        let mut out: Option<VolumeRecord> = None;
+        self.mutate(|state| {
+            let existing = state
+                .volumes
+                .iter()
+                .find(|v| v.tenant == request.tenant && v.volume_id == request.volume_id);
+            let (record, created_new) = apply_create_volume(existing, request)?;
+            if created_new {
+                state.volumes.push(record.clone());
+            }
+            out = Some(record);
+            Ok(())
+        })?;
+        out.ok_or_else(|| ControlError::Store(StoreError::Backend("missing volume output".into())))
+    }
+
+    /// Fetches one persistent volume by `(tenant, volume_id)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] if state cannot be loaded.
+    pub fn get_volume(
+        &self,
+        tenant: &str,
+        volume_id: &str,
+    ) -> Result<Option<VolumeRecord>, ControlError> {
+        let state = self.state()?;
+        Ok(state
+            .volumes
+            .into_iter()
+            .find(|v| v.tenant == tenant && v.volume_id == volume_id))
+    }
+
+    /// Lists persistent volumes, optionally filtered by `tenant`, newest updated first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] if state cannot be loaded.
+    pub fn list_volumes(&self, tenant: Option<&str>) -> Result<Vec<VolumeRecord>, ControlError> {
+        let state = self.state()?;
+        let mut out: Vec<VolumeRecord> = state
+            .volumes
+            .into_iter()
+            .filter(|v| tenant.is_none_or(|t| v.tenant == t))
+            .collect();
+        out.sort_by(|a, b| {
+            b.updated_unix_ms
+                .cmp(&a.updated_unix_ms)
+                .then_with(|| a.volume_id.cmp(&b.volume_id))
+        });
+        Ok(out)
+    }
+
+    /// Deletes a tenant-scoped persistent volume when no sandbox attachments remain.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::VolumeConflict`] when still attached, or store error.
+    pub fn delete_volume(
+        &mut self,
+        tenant: &str,
+        volume_id: &str,
+    ) -> Result<Option<VolumeRecord>, ControlError> {
+        let mut removed: Option<VolumeRecord> = None;
+        self.mutate(|state| {
+            let Some(pos) = state
+                .volumes
+                .iter()
+                .position(|v| v.tenant == tenant && v.volume_id == volume_id)
+            else {
+                return Ok(());
+            };
+            ensure_volume_deletable(&state.volumes[pos], tenant)?;
+            removed = Some(state.volumes.remove(pos));
+            Ok(())
+        })?;
+        Ok(removed)
+    }
+
+    /// Attaches a tenant-scoped persistent volume to a sandbox, advancing `epoch`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::VolumeNotFound`], [`ControlError::VolumeConflict`], or store error.
+    pub fn attach_volume(
+        &mut self,
+        request: &AttachVolumeRequest,
+    ) -> Result<VolumeRecord, ControlError> {
+        let mut out: Option<VolumeRecord> = None;
+        self.mutate(|state| {
+            let Some(vol) = state
+                .volumes
+                .iter_mut()
+                .find(|v| v.tenant == request.tenant && v.volume_id == request.volume_id)
+            else {
+                return Err(ControlError::VolumeNotFound {
+                    tenant: request.tenant.clone(),
+                    volume_id: request.volume_id.clone(),
+                });
+            };
+            let _ = apply_attach_volume(vol, request)?;
+            out = Some(vol.clone());
+            Ok(())
+        })?;
+        out.ok_or_else(|| ControlError::Store(StoreError::Backend("missing volume output".into())))
+    }
+
+    /// Detaches a sandbox from a persistent volume, advancing `epoch`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::VolumeNotFound`], [`ControlError::VolumeConflict`], or store error.
+    pub fn detach_volume(
+        &mut self,
+        request: &DetachVolumeRequest,
+    ) -> Result<VolumeRecord, ControlError> {
+        let mut out: Option<VolumeRecord> = None;
+        self.mutate(|state| {
+            let Some(vol) = state
+                .volumes
+                .iter_mut()
+                .find(|v| v.tenant == request.tenant && v.volume_id == request.volume_id)
+            else {
+                return Err(ControlError::VolumeNotFound {
+                    tenant: request.tenant.clone(),
+                    volume_id: request.volume_id.clone(),
+                });
+            };
+            apply_detach_volume(vol, request)?;
+            out = Some(vol.clone());
+            Ok(())
+        })?;
+        out.ok_or_else(|| ControlError::Store(StoreError::Backend("missing volume output".into())))
+    }
+
+    /// Detaches all volumes attached to `sandbox_id` upon terminal sandbox transition.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on storage failure.
+    pub fn detach_sandbox_volumes(
+        &mut self,
+        tenant: &str,
+        sandbox_id: &str,
+        node_id: Option<&str>,
+        now_unix_ms: u64,
+    ) -> Result<usize, ControlError> {
+        let mut count = 0usize;
+        self.mutate(|state| {
+            for vol in &mut state.volumes {
+                if vol.tenant == tenant
+                    && apply_detach_sandbox_from_volume(vol, sandbox_id, node_id, now_unix_ms)
+                {
+                    count = count.saturating_add(1);
+                }
+            }
+            Ok(())
+        })?;
+        Ok(count)
     }
 
     /// Returns healthy same-pool, same-AZ Tier-2 `CacheOnly` nodes for worker

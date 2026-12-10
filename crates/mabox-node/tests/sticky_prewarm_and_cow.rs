@@ -122,6 +122,7 @@ impl ControlTransport for InProcessTransport {
             edge_tunnel_addrs: Vec::new(),
             template_builds: out.template_builds,
             checkpoint_deletes: out.checkpoint_deletes,
+            volume_deletes: out.volume_deletes,
             exec_signals: out.exec_signals,
             data_rpcs: out.data_rpcs,
             artifact_prewarms: out.artifact_prewarms,

@@ -3151,7 +3151,350 @@ impl NormalizedPostgresStore {
         Ok(Some(record.0))
     }
 
-    /// Clones a tenant-scoped `PrivateNetwork` into a fresh isolated `target_network_id` in PostgreSQL.
+    /// Creates (or idempotently returns) a tenant-scoped persistent volume in PostgreSQL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on invalid spec, conflict, or DB error.
+    pub async fn create_volume_async(
+        &self,
+        request: &crate::CreateVolumeRequest,
+    ) -> Result<crate::VolumeRecord, ControlError> {
+        let mut client = self.get_client().await?;
+        let tx = client.transaction().await.map_err(backend_err)?;
+        let existing_row = tx
+            .query_opt(
+                "SELECT payload FROM mabox_volumes WHERE tenant_id = $1 AND volume_id = $2 FOR UPDATE",
+                &[&request.tenant, &request.volume_id],
+            )
+            .await
+            .map_err(backend_err)?;
+        let existing = match existing_row {
+            Some(row) => {
+                let payload: Json<crate::VolumeRecord> = row.try_get(0).map_err(backend_err)?;
+                Some(payload.0)
+            }
+            None => None,
+        };
+        let (record, created_new) = crate::apply_create_volume(existing.as_ref(), request)?;
+        if created_new {
+            let driver = match record.driver {
+                crate::VolumeDriverKind::BlockUblk => "block_ublk",
+                crate::VolumeDriverKind::SharedPosix => "shared_posix",
+            };
+            let status = match record.status {
+                crate::VolumePhase::Available => "available",
+                crate::VolumePhase::Attached => "attached",
+                crate::VolumePhase::Deleted => "deleted",
+            };
+            let epoch_i64 = u64_to_i64(record.epoch, "volume.epoch")?;
+            let updated_i64 = u64_to_i64(record.updated_unix_ms, "volume.updated_unix_ms")?;
+            let payload = Json(&record);
+            let _ = tx
+                .execute(
+                    "INSERT INTO mabox_volumes \
+                     (tenant_id, volume_id, driver, status, epoch, updated_unix_ms, payload) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7) \
+                     ON CONFLICT (tenant_id, volume_id) DO UPDATE SET \
+                       driver = EXCLUDED.driver, \
+                       status = EXCLUDED.status, \
+                       epoch = EXCLUDED.epoch, \
+                       updated_unix_ms = EXCLUDED.updated_unix_ms, \
+                       payload = EXCLUDED.payload",
+                    &[
+                        &record.tenant,
+                        &record.volume_id,
+                        &driver,
+                        &status,
+                        &epoch_i64,
+                        &updated_i64,
+                        &payload,
+                    ],
+                )
+                .await
+                .map_err(backend_err)?;
+        }
+        tx.commit().await.map_err(backend_err)?;
+        Ok(record)
+    }
+
+    /// Looks up one persistent volume by `(tenant, volume_id)` in PostgreSQL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on DB error.
+    pub async fn get_volume_async(
+        &self,
+        tenant: &str,
+        volume_id: &str,
+    ) -> Result<Option<crate::VolumeRecord>, ControlError> {
+        let client = self.get_client().await?;
+        let row = client
+            .query_opt(
+                "SELECT payload FROM mabox_volumes WHERE tenant_id = $1 AND volume_id = $2",
+                &[&tenant, &volume_id],
+            )
+            .await
+            .map_err(backend_err)?;
+        match row {
+            Some(r) => {
+                let payload: Json<crate::VolumeRecord> = r.try_get(0).map_err(backend_err)?;
+                Ok(Some(payload.0))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Lists persistent volumes in PostgreSQL, optionally filtered by `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on DB error.
+    pub async fn list_volumes_async(
+        &self,
+        tenant: Option<&str>,
+    ) -> Result<Vec<crate::VolumeRecord>, ControlError> {
+        let client = self.get_client().await?;
+        let rows = if let Some(t) = tenant {
+            client
+                .query(
+                    "SELECT payload FROM mabox_volumes WHERE tenant_id = $1 \
+                     ORDER BY updated_unix_ms DESC, volume_id ASC",
+                    &[&t],
+                )
+                .await
+                .map_err(backend_err)?
+        } else {
+            client
+                .query(
+                    "SELECT payload FROM mabox_volumes \
+                     ORDER BY updated_unix_ms DESC, volume_id ASC",
+                    &[],
+                )
+                .await
+                .map_err(backend_err)?
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let payload: Json<crate::VolumeRecord> = r.try_get(0).map_err(backend_err)?;
+            out.push(payload.0);
+        }
+        Ok(out)
+    }
+
+    /// Deletes a tenant-scoped persistent volume in PostgreSQL when unattached.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::VolumeConflict`] when attached, or DB error.
+    pub async fn delete_volume_async(
+        &self,
+        tenant: &str,
+        volume_id: &str,
+    ) -> Result<Option<crate::VolumeRecord>, ControlError> {
+        let mut client = self.get_client().await?;
+        let tx = client.transaction().await.map_err(backend_err)?;
+        let Some(existing) = tx
+            .query_opt(
+                "SELECT payload FROM mabox_volumes WHERE tenant_id = $1 AND volume_id = $2 FOR UPDATE",
+                &[&tenant, &volume_id],
+            )
+            .await
+            .map_err(backend_err)?
+        else {
+            tx.commit().await.map_err(backend_err)?;
+            return Ok(None);
+        };
+        let record: Json<crate::VolumeRecord> = existing.try_get(0).map_err(backend_err)?;
+        crate::ensure_volume_deletable(&record.0, tenant)?;
+        let _ = tx
+            .execute(
+                "DELETE FROM mabox_volumes WHERE tenant_id = $1 AND volume_id = $2",
+                &[&tenant, &volume_id],
+            )
+            .await
+            .map_err(backend_err)?;
+        tx.commit().await.map_err(backend_err)?;
+        Ok(Some(record.0))
+    }
+
+    /// Attaches a sandbox to a persistent volume in PostgreSQL with row-level `FOR UPDATE` locking.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::VolumeNotFound`], [`ControlError::VolumeConflict`], or DB error.
+    pub async fn attach_volume_async(
+        &self,
+        request: &crate::AttachVolumeRequest,
+    ) -> Result<crate::VolumeRecord, ControlError> {
+        let mut client = self.get_client().await?;
+        let tx = client.transaction().await.map_err(backend_err)?;
+        let Some(existing) = tx
+            .query_opt(
+                "SELECT payload FROM mabox_volumes WHERE tenant_id = $1 AND volume_id = $2 FOR UPDATE",
+                &[&request.tenant, &request.volume_id],
+            )
+            .await
+            .map_err(backend_err)?
+        else {
+            tx.rollback().await.ok();
+            return Err(ControlError::VolumeNotFound {
+                tenant: request.tenant.clone(),
+                volume_id: request.volume_id.clone(),
+            });
+        };
+        let mut record: crate::VolumeRecord = existing
+            .try_get::<_, Json<crate::VolumeRecord>>(0)
+            .map_err(backend_err)?
+            .0;
+        let _ = crate::apply_attach_volume(&mut record, request)?;
+        let status = match record.status {
+            crate::VolumePhase::Available => "available",
+            crate::VolumePhase::Attached => "attached",
+            crate::VolumePhase::Deleted => "deleted",
+        };
+        let epoch_i64 = u64_to_i64(record.epoch, "volume.epoch")?;
+        let updated_i64 = u64_to_i64(record.updated_unix_ms, "volume.updated_unix_ms")?;
+        let payload = Json(&record);
+        let _ = tx
+            .execute(
+                "UPDATE mabox_volumes SET status = $3, epoch = $4, updated_unix_ms = $5, payload = $6 \
+                 WHERE tenant_id = $1 AND volume_id = $2",
+                &[
+                    &record.tenant,
+                    &record.volume_id,
+                    &status,
+                    &epoch_i64,
+                    &updated_i64,
+                    &payload,
+                ],
+            )
+            .await
+            .map_err(backend_err)?;
+        tx.commit().await.map_err(backend_err)?;
+        Ok(record)
+    }
+
+    /// Detaches a sandbox from a persistent volume in PostgreSQL, advancing `epoch`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::VolumeNotFound`], [`ControlError::VolumeConflict`], or DB error.
+    pub async fn detach_volume_async(
+        &self,
+        request: &crate::DetachVolumeRequest,
+    ) -> Result<crate::VolumeRecord, ControlError> {
+        let mut client = self.get_client().await?;
+        let tx = client.transaction().await.map_err(backend_err)?;
+        let Some(existing) = tx
+            .query_opt(
+                "SELECT payload FROM mabox_volumes WHERE tenant_id = $1 AND volume_id = $2 FOR UPDATE",
+                &[&request.tenant, &request.volume_id],
+            )
+            .await
+            .map_err(backend_err)?
+        else {
+            tx.rollback().await.ok();
+            return Err(ControlError::VolumeNotFound {
+                tenant: request.tenant.clone(),
+                volume_id: request.volume_id.clone(),
+            });
+        };
+        let mut record: crate::VolumeRecord = existing
+            .try_get::<_, Json<crate::VolumeRecord>>(0)
+            .map_err(backend_err)?
+            .0;
+        crate::apply_detach_volume(&mut record, request)?;
+        let status = match record.status {
+            crate::VolumePhase::Available => "available",
+            crate::VolumePhase::Attached => "attached",
+            crate::VolumePhase::Deleted => "deleted",
+        };
+        let epoch_i64 = u64_to_i64(record.epoch, "volume.epoch")?;
+        let updated_i64 = u64_to_i64(record.updated_unix_ms, "volume.updated_unix_ms")?;
+        let payload = Json(&record);
+        let _ = tx
+            .execute(
+                "UPDATE mabox_volumes SET status = $3, epoch = $4, updated_unix_ms = $5, payload = $6 \
+                 WHERE tenant_id = $1 AND volume_id = $2",
+                &[
+                    &record.tenant,
+                    &record.volume_id,
+                    &status,
+                    &epoch_i64,
+                    &updated_i64,
+                    &payload,
+                ],
+            )
+            .await
+            .map_err(backend_err)?;
+        tx.commit().await.map_err(backend_err)?;
+        Ok(record)
+    }
+
+    /// Detaches all volumes attached to `sandbox_id` on terminal transition in PostgreSQL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on DB error.
+    pub async fn detach_sandbox_volumes_async(
+        &self,
+        tenant: &str,
+        sandbox_id: &str,
+        node_id: Option<&str>,
+        now_unix_ms: u64,
+    ) -> Result<usize, ControlError> {
+        let mut client = self.get_client().await?;
+        let tx = client.transaction().await.map_err(backend_err)?;
+        let rows = tx
+            .query(
+                "SELECT payload FROM mabox_volumes WHERE tenant_id = $1 AND status = 'attached' FOR UPDATE",
+                &[&tenant],
+            )
+            .await
+            .map_err(backend_err)?;
+        let mut detached = 0usize;
+        for row in rows {
+            let mut record: crate::VolumeRecord = row
+                .try_get::<_, Json<crate::VolumeRecord>>(0)
+                .map_err(backend_err)?
+                .0;
+            if !crate::apply_detach_sandbox_from_volume(
+                &mut record,
+                sandbox_id,
+                node_id,
+                now_unix_ms,
+            ) {
+                continue;
+            }
+            let status = match record.status {
+                crate::VolumePhase::Available => "available",
+                crate::VolumePhase::Attached => "attached",
+                crate::VolumePhase::Deleted => "deleted",
+            };
+            let epoch_i64 = u64_to_i64(record.epoch, "volume.epoch")?;
+            let updated_i64 = u64_to_i64(record.updated_unix_ms, "volume.updated_unix_ms")?;
+            let payload = Json(&record);
+            let _ = tx
+                .execute(
+                    "UPDATE mabox_volumes SET status = $3, epoch = $4, updated_unix_ms = $5, payload = $6 \
+                     WHERE tenant_id = $1 AND volume_id = $2",
+                    &[
+                        &record.tenant,
+                        &record.volume_id,
+                        &status,
+                        &epoch_i64,
+                        &updated_i64,
+                        &payload,
+                    ],
+                )
+                .await
+                .map_err(backend_err)?;
+            detached = detached.saturating_add(1);
+        }
+        tx.commit().await.map_err(backend_err)?;
+        Ok(detached)
+    }
     ///
     /// # Errors
     ///
@@ -5790,6 +6133,16 @@ async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState,
     )
     .await?;
 
+    let volumes = query_all(
+        tx,
+        "SELECT payload FROM mabox_volumes ORDER BY updated_unix_ms DESC, volume_id ASC",
+        |row| {
+            let payload: Json<crate::VolumeRecord> = row.try_get(0).map_err(backend_err)?;
+            Ok(payload.0)
+        },
+    )
+    .await?;
+
     let mut attestation_keys = Vec::new();
     for node in &nodes {
         if let Some(pk) = &node.attestation_public_key {
@@ -5818,6 +6171,7 @@ async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState,
         service_replicas: Vec::new(),
         exchanges,
         private_networks,
+        volumes,
         attestation_keys,
         next_sequence: meta_seq.max(ctrl_seq),
     })

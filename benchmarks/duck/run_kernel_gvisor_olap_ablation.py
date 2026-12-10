@@ -442,19 +442,31 @@ elif [ "$MODE" = "snapshot_wait" ]; then
     done
     reboot -f
 elif [ "$MODE" = "tpch_sf1" ]; then
+    mount -o remount,rw / 2>/dev/null || true
     mount -t ext4 -o ro /dev/vdb /mnt/lake_sf1
+    rm -f /bench/tpch_cold.log /bench/tpch_hot.log
     echo "TPCH_COLD_START"
-    /usr/local/bin/duckdb {no_agent} :memory: < /bench/tpch_sf1.sql
+    /usr/local/bin/duckdb {no_agent} :memory: < /bench/tpch_sf1.sql > /bench/tpch_cold.log 2>&1
     echo "TPCH_HOT_START"
-    /usr/local/bin/duckdb {no_agent} :memory: < /bench/tpch_sf1.sql
+    /usr/local/bin/duckdb {no_agent} :memory: < /bench/tpch_sf1.sql > /bench/tpch_hot.log 2>&1
+    sync
+    umount /mnt/lake_sf1 2>/dev/null || true
+    mount -o remount,ro / 2>/dev/null || true
+    sync
     echo "TPCH_DONE"
     reboot -f
 elif [ "$MODE" = "tpch_sf10" ]; then
+    mount -o remount,rw / 2>/dev/null || true
     mount -t ext4 -o ro /dev/vdb /mnt/lake_sf10
+    rm -f /bench/tpch_cold.log /bench/tpch_hot.log
     echo "TPCH_COLD_START"
-    /usr/local/bin/duckdb {no_agent} :memory: < /bench/tpch_sf10.sql
+    /usr/local/bin/duckdb {no_agent} :memory: < /bench/tpch_sf10.sql > /bench/tpch_cold.log 2>&1
     echo "TPCH_HOT_START"
-    /usr/local/bin/duckdb {no_agent} :memory: < /bench/tpch_sf10.sql
+    /usr/local/bin/duckdb {no_agent} :memory: < /bench/tpch_sf10.sql > /bench/tpch_hot.log 2>&1
+    sync
+    umount /mnt/lake_sf10 2>/dev/null || true
+    mount -o remount,ro / 2>/dev/null || true
+    sync
     echo "TPCH_DONE"
     reboot -f
 fi
@@ -482,22 +494,44 @@ def build_ext4_from_dir(src_dir: Path, img_path: Path, extra_mib: int = 256) -> 
     return img_path
 
 
-def read_line_with_deadline(stream: Any, deadline: float) -> str | None:
-    """Non-blocking line reader using select.select so Firecracker hangs NEVER deadlock."""
-    fd = stream.fileno()
-    buf = bytearray()
-    while time.perf_counter() < deadline:
-        remaining = max(0.0, deadline - time.perf_counter())
-        r, _, _ = select.select([fd], [], [], min(0.2, remaining))
-        if not r:
-            continue
-        chunk = os.read(fd, 1)
-        if not chunk:
-            return buf.decode("utf-8", errors="replace") if buf else None
-        buf.extend(chunk)
-        if chunk == b"\n":
-            return buf.decode("utf-8", errors="replace")
-    return None
+class BufferedLineReader:
+    """Non-blocking buffered line reader using select.select + 4KiB reads."""
+
+    def __init__(self, stream: Any) -> None:
+        self.fd = stream.fileno()
+        self.buf = bytearray()
+        self.eof = False
+
+    def read_line(self, deadline: float) -> str | None:
+        while True:
+            nl = self.buf.find(b"\n")
+            if nl >= 0:
+                line = bytes(self.buf[: nl + 1])
+                del self.buf[: nl + 1]
+                return line.decode("utf-8", errors="replace")
+            if self.eof:
+                if self.buf:
+                    line = bytes(self.buf)
+                    self.buf.clear()
+                    return line.decode("utf-8", errors="replace")
+                return None
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0:
+                return None
+            r, _, _ = select.select([self.fd], [], [], min(0.2, remaining))
+            if not r:
+                continue
+            chunk = os.read(self.fd, 4096)
+            if not chunk:
+                self.eof = True
+                continue
+            self.buf.extend(chunk)
+
+
+def read_ext4_file(rootfs_path: Path, guest_path: str) -> str:
+    """Losslessly reads a file written inside guest ext4 rootfs after clean remount-ro + reboot."""
+    cp = run_cmd(["debugfs", "-R", f"cat {guest_path}", str(rootfs_path)], timeout=30)
+    return cp.stdout
 
 
 def run_firecracker_once(
@@ -575,9 +609,10 @@ def run_firecracker_once(
         fc_api(sock_path, "PUT", "/actions", {"action_type": "InstanceStart"})
 
         assert proc.stdout is not None
+        reader = BufferedLineReader(proc.stdout)
         deadline = time.perf_counter() + timeout_s
         while time.perf_counter() < deadline:
-            line = read_line_with_deadline(proc.stdout, deadline)
+            line = reader.read_line(deadline)
             if line is None:
                 if proc.poll() is not None:
                     break
@@ -674,11 +709,12 @@ def bench_firecracker_snapshot_cycle(
         )
         fc_api(sock_a, "PUT", "/actions", {"action_type": "InstanceStart"})
         assert proc_a.stdout is not None
+        reader_a = BufferedLineReader(proc_a.stdout)
         ready = False
         deadline = time.perf_counter() + 30.0
         seen_a: list[str] = []
         while time.perf_counter() < deadline:
-            line = read_line_with_deadline(proc_a.stdout, deadline)
+            line = reader_a.read_line(deadline)
             if line is None:
                 break
             seen_a.append(line.strip())
@@ -737,13 +773,14 @@ def bench_firecracker_snapshot_cycle(
         )
         restore_api_ms = (time.perf_counter() - t_res) * 1000.0
         assert proc_b.stdin is not None and proc_b.stdout is not None
+        reader_b = BufferedLineReader(proc_b.stdout)
         deadline = time.perf_counter() + 15.0
         # Send trigger and retry gently if UART IRQ wasn't armed immediately after resume
         proc_b.stdin.write(b"RUN_POST_RESTORE\n")
         proc_b.stdin.flush()
         last_send = time.perf_counter()
         while time.perf_counter() < deadline:
-            line = read_line_with_deadline(proc_b.stdout, min(deadline, time.perf_counter() + 0.5))
+            line = reader_b.read_line(min(deadline, time.perf_counter() + 0.5))
             if line is not None:
                 if line.strip() == "SNAPSHOT_RESTORE_EXEC_DONE":
                     restore_first_exec_ms = round((time.perf_counter() - t_res) * 1000.0, 2)
@@ -1036,9 +1073,10 @@ def bench_firecracker_kernel_profile(
     r1 = run_firecracker_once(
         fc_bin, kernel_path, rootfs_path, data_drive=sf1_img, vcpu=vcpu, mem_mib=mem_mib, mode="tpch_sf1", timeout_s=600
     )
-    if "TPCH_HOT_START" not in r1["stdout"]:
-        raise RuntimeError(f"Firecracker ({label}) SF=1 missing TPCH_HOT_START:\n{r1['stdout'][-1500:]}")
-    cold_part, hot_part = r1["stdout"].split("TPCH_HOT_START", 1)
+    if "TPCH_DONE" not in r1["stdout"]:
+        raise RuntimeError(f"Firecracker ({label}) SF=1 missing TPCH_DONE:\n{r1['stdout'][-1500:]}")
+    cold_part = read_ext4_file(rootfs_path, "/bench/tpch_cold.log")
+    hot_part = read_ext4_file(rootfs_path, "/bench/tpch_hot.log")
     sf1_cold = parse_duckdb_batch_times(cold_part, 22)
     sf1_hot = parse_duckdb_batch_times(hot_part, 22)
     log(f"Firecracker ({label}) TPC-H SF=1: cold={sum(sf1_cold):.2f}s, hot={sum(sf1_hot):.2f}s")
@@ -1048,9 +1086,10 @@ def bench_firecracker_kernel_profile(
     r10 = run_firecracker_once(
         fc_bin, kernel_path, rootfs_path, data_drive=sf10_img, vcpu=vcpu, mem_mib=mem_mib, mode="tpch_sf10", timeout_s=1200
     )
-    if "TPCH_HOT_START" not in r10["stdout"]:
-        raise RuntimeError(f"Firecracker ({label}) SF=10 missing TPCH_HOT_START:\n{r10['stdout'][-1500:]}")
-    cold10_part, hot10_part = r10["stdout"].split("TPCH_HOT_START", 1)
+    if "TPCH_DONE" not in r10["stdout"]:
+        raise RuntimeError(f"Firecracker ({label}) SF=10 missing TPCH_DONE:\n{r10['stdout'][-1500:]}")
+    cold10_part = read_ext4_file(rootfs_path, "/bench/tpch_cold.log")
+    hot10_part = read_ext4_file(rootfs_path, "/bench/tpch_hot.log")
     sf10_cold = parse_duckdb_batch_times(cold10_part, 22)
     sf10_hot = parse_duckdb_batch_times(hot10_part, 22)
     log(f"Firecracker ({label}) TPC-H SF=10: cold={sum(sf10_cold):.2f}s, hot={sum(sf10_hot):.2f}s")

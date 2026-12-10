@@ -32,14 +32,14 @@ use tokio_postgres::Client as PgClient;
 use crate::{StoreError, unix_now_ms};
 
 /// Latest schema version defined by this binary.
-pub const CURRENT_SCHEMA_VERSION: u32 = 12;
+pub const CURRENT_SCHEMA_VERSION: u32 = 13;
 /// Lowest database schema version this binary can safely operate against.
 pub const MIN_SUPPORTED_SCHEMA_VERSION: u32 = 1;
 /// Highest database schema version this binary can safely operate against.
 ///
 /// Starting this binary against a database whose highest applied version
 /// exceeds this constant fails closed to prevent silent schema corruption.
-pub const MAX_SUPPORTED_SCHEMA_VERSION: u32 = 12;
+pub const MAX_SUPPORTED_SCHEMA_VERSION: u32 = 13;
 
 /// Deterministic 64-bit PostgreSQL session advisory lock key (`"mabox_mi"`).
 pub const PG_MIGRATION_ADVISORY_LOCK_KEY: i64 = 0x6D61_626F_785F_6D69;
@@ -392,6 +392,16 @@ CREATE TABLE IF NOT EXISTS mabox_volumes (\
 CREATE INDEX IF NOT EXISTS idx_mabox_volumes_tenant_updated \
     ON mabox_volumes (tenant, updated_unix_ms DESC);";
 
+const PG_V13_EXPAND_SQL: &str = "\
+ALTER TABLE mabox_services ADD COLUMN IF NOT EXISTS private_network_id TEXT;\
+ALTER TABLE mabox_services ADD COLUMN IF NOT EXISTS default_anti_affinity_json JSONB;\
+ALTER TABLE mabox_service_revisions ADD COLUMN IF NOT EXISTS health_check_json JSONB NOT NULL DEFAULT '{\"kind\":\"tcp\",\"port\":8080}'::jsonb;\
+ALTER TABLE mabox_service_revisions ADD COLUMN IF NOT EXISTS connection_parking_json JSONB NOT NULL DEFAULT '{}'::jsonb;";
+
+const SQLITE_V13_EXPAND_SQL: &str = "\
+CREATE INDEX IF NOT EXISTS idx_mabox_service_replicas_tenant_service \
+    ON mabox_service_replicas (tenant, service_id);";
+
 /// Returns the ordered catalog of all embedded Expand-Contract schema migrations.
 #[must_use]
 pub fn migration_catalog(
@@ -482,6 +492,13 @@ pub fn migration_catalog(
             phase: MigrationPhase::Expand,
             pg_sql: PG_V12_EXPAND_SQL,
             sqlite_sql: SQLITE_V12_EXPAND_SQL,
+        },
+        SchemaMigration {
+            version: 13,
+            name: "serverless_services_ha_expand",
+            phase: MigrationPhase::Expand,
+            pg_sql: PG_V13_EXPAND_SQL,
+            sqlite_sql: SQLITE_V13_EXPAND_SQL,
         },
     ]
 }
@@ -929,14 +946,14 @@ mod tests {
         assert_eq!(before.current_version, 0);
         assert_eq!(
             before.pending_versions,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
         );
 
         let applied = apply_sqlite_migrations(&conn, TEST_PG_V1, TEST_SQLITE_V1, "0.1.0-test")
             .expect("apply");
         assert_eq!(applied.current_version, CURRENT_SCHEMA_VERSION);
         assert_eq!(applied.pending_versions, Vec::<u32>::new());
-        assert_eq!(applied.applied.len(), 12);
+        assert_eq!(applied.applied.len(), 13);
         assert_eq!(applied.applied[2].name, "abstract_isolation_tiers_expand");
         assert_eq!(applied.applied[2].phase, "expand");
         assert_eq!(applied.applied[3].name, "serverless_services_expand");
@@ -960,6 +977,8 @@ mod tests {
         assert_eq!(applied.applied[10].phase, "expand");
         assert_eq!(applied.applied[11].name, "persistent_volumes_expand");
         assert_eq!(applied.applied[11].phase, "expand");
+        assert_eq!(applied.applied[12].name, "serverless_services_ha_expand");
+        assert_eq!(applied.applied[12].phase, "expand");
 
         // Idempotent re-apply succeeds and keeps identical ledger.
         let again = apply_sqlite_migrations(&conn, TEST_PG_V1, TEST_SQLITE_V1, "0.1.0-test")

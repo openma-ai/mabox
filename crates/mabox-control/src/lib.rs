@@ -50,7 +50,9 @@ pub mod migrations;
 pub mod networks;
 mod normalized_ops;
 mod normalized_postgres;
+mod normalized_services;
 pub mod observability;
+pub mod pg_notify;
 pub mod postgres_ha;
 pub mod prewarm;
 pub mod quotas;
@@ -135,6 +137,15 @@ pub use networks::{
     validate_private_dns_label, validate_private_l4_rule, validate_private_network_id,
 };
 pub use normalized_postgres::{NormalizedPostgresStore, PersistedEdge};
+pub use pg_notify::{
+    DEFAULT_RECONNECT_BASE_MS, DEFAULT_RECONNECT_MAX_MS, DecodedPgNotifyBatch,
+    MAX_PG_NOTIFY_PAYLOAD_BYTES, MAX_RECONNECT_BACKOFF_ATTEMPT, PG_NOTIFY_CHANNEL_CKPT,
+    PG_NOTIFY_CHANNEL_NODE, PG_NOTIFY_CHANNEL_OP, PG_NOTIFY_CHANNEL_TPL, PG_NOTIFY_CHANNELS,
+    PgNotifyBusEffect, PgNotifyBusError, PgNotifyBusEvent, PgNotifyBusFsm, PgNotifyBusState,
+    PgNotifyChannel, PgNotifyConnPhase, PgNotifyListenerConfig, PgNotifyListenerHandle, PgWakeItem,
+    WakeupSink, compute_reconnect_backoff_ms, decode_pg_notify_payload, dispatch_decoded_batch,
+    encode_coalesced_payloads, spawn_pg_notify_listener,
+};
 pub use prewarm::{
     ArtifactPrewarmHub, BatchPrewarmItem, BatchPrewarmItemPlan, BatchPrewarmItemReport,
     BatchPrewarmRequest, BatchPrewarmResponse, InFlightAffinityHub, TemplateHeatTracker,
@@ -165,8 +176,9 @@ pub use services::{
     ServiceReconcilePlan, ServiceReconcileReport, ServiceRecord, ServiceRegistryHub,
     ServiceReplica, ServiceReplicaEndpoint, ServiceRevision, ServiceRevisionRoute,
     ServiceRevisionStatus, ServiceRouteSnapshot, ServiceScalingPolicy, ServiceStoreState,
-    TrafficTarget, normalize_service_domain, sanitize_policy_for_service_promotion,
-    validate_revision_id, validate_service_id, validate_traffic_targets,
+    TrafficTarget, build_service_route_snapshot, normalize_service_domain,
+    sanitize_policy_for_service_promotion, validate_revision_id, validate_service_id,
+    validate_traffic_targets,
 };
 pub use sqlite_store::{SqliteDurability, SqliteStore};
 pub use templates::{

@@ -19,6 +19,7 @@ pub mod guest_vfs;
 pub mod mesh;
 pub mod node;
 pub mod persistence;
+pub mod pg_notify;
 pub mod policy;
 pub mod postgres_ha;
 pub mod rollout;

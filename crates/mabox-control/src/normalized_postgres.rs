@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 #[cfg(test)]
 use std::time::Duration;
@@ -23,6 +23,9 @@ use tokio_postgres::types::Json;
 use tokio_postgres::{Config, IsolationLevel, Row};
 
 use crate::normalized_ops;
+use crate::pg_notify::{
+    PgNotifyChannel, PgWakeItem, emit_pg_notify_items_in_tx, emit_pg_notify_items_on_client,
+};
 use crate::{
     ApiKeyRecord, AuditEvent, CheckpointDeleteEvent, CheckpointKind, CheckpointRecord,
     CheckpointRef, CheckpointStatus, ControlError, ControlState, ControlStore, CreateRequest,
@@ -251,6 +254,7 @@ pub(crate) const SELECT_OPERATION_COLS: &str = "\
 
 struct NormalizedBackend {
     dsn: String,
+    replica_origin: String,
     max_connections: usize,
     pool: OnceLock<Pool>,
     runtime: OnceLock<tokio::runtime::Runtime>,
@@ -292,9 +296,13 @@ impl NormalizedPostgresStore {
     /// Creates a normalized relational store with an explicit pool size cap.
     #[must_use]
     pub fn with_max_connections(dsn: impl Into<String>, max_connections: usize) -> Self {
+        static ORIGIN_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = ORIGIN_SEQ.fetch_add(1, Ordering::Relaxed);
+        let replica_origin = format!("pg-{}-{seq}", std::process::id());
         Self {
             inner: Arc::new(NormalizedBackend {
                 dsn: dsn.into(),
+                replica_origin,
                 max_connections: max_connections.max(1),
                 pool: OnceLock::new(),
                 runtime: OnceLock::new(),
@@ -308,6 +316,13 @@ impl NormalizedPostgresStore {
     #[must_use]
     pub fn dsn(&self) -> &str {
         &self.inner.dsn
+    }
+
+    /// Returns this store instance's unique origin tag embedded in cross-replica
+    /// PostgreSQL `pg_notify` payloads so each replica skips its own self-echo.
+    #[must_use]
+    pub fn replica_origin(&self) -> &str {
+        &self.inner.replica_origin
     }
 
     /// Returns the configured pool concurrency limit.
@@ -1026,7 +1041,7 @@ impl NormalizedPostgresStore {
         }
         let client = self.get_client().await?;
         let ext = self.external_audit_sink();
-        normalized_ops::op_exec(
+        let exec_ref = normalized_ops::op_exec(
             &client,
             key,
             expected_revision,
@@ -1034,7 +1049,17 @@ impl NormalizedPostgresStore {
             request,
             ext.as_deref(),
         )
-        .await
+        .await?;
+        if let Some(node) = &exec_ref.sandbox.assigned_node {
+            emit_pg_notify_items_on_client(
+                &client,
+                PgNotifyChannel::Node,
+                Some(self.replica_origin()),
+                &[PgWakeItem::Node(node.0.clone())],
+            )
+            .await;
+        }
+        Ok(exec_ref)
     }
 
     /// Async lock-free `apply_node_exec_result`.
@@ -1049,7 +1074,16 @@ impl NormalizedPostgresStore {
     ) -> Result<ExecRecord, ControlError> {
         let client = self.get_client().await?;
         let ext = self.external_audit_sink();
-        normalized_ops::op_apply_node_exec_result(&client, key, result, ext.as_deref()).await
+        let record =
+            normalized_ops::op_apply_node_exec_result(&client, key, result, ext.as_deref()).await?;
+        emit_pg_notify_items_on_client(
+            &client,
+            PgNotifyChannel::Operation,
+            Some(self.replica_origin()),
+            &[PgWakeItem::Operation(record.operation_id.clone())],
+        )
+        .await;
+        Ok(record)
     }
 
     /// Async lock-free `reconcile_node_restart`.
@@ -1074,8 +1108,19 @@ impl NormalizedPostgresStore {
     ) -> Result<u64, ControlError> {
         let client = self.get_client().await?;
         let ext = self.external_audit_sink();
-        normalized_ops::op_reconcile_node_restart_at(&client, node, at_unix_ms, ext.as_deref())
-            .await
+        let failed =
+            normalized_ops::op_reconcile_node_restart_at(&client, node, at_unix_ms, ext.as_deref())
+                .await?;
+        if failed > 0 {
+            emit_pg_notify_items_on_client(
+                &client,
+                PgNotifyChannel::Operation,
+                Some(self.replica_origin()),
+                &[PgWakeItem::Wildcard],
+            )
+            .await;
+        }
+        Ok(failed)
     }
 
     /// Async lock-free Track A selective reattach reconciliation (ADR-012).
@@ -1091,14 +1136,24 @@ impl NormalizedPostgresStore {
     ) -> Result<crate::ReattachReconciliationReport, ControlError> {
         let client = self.get_client().await?;
         let ext = self.external_audit_sink();
-        normalized_ops::op_reconcile_node_reattach_at(
+        let report = normalized_ops::op_reconcile_node_reattach_at(
             &client,
             node,
             reattached,
             at_unix_ms,
             ext.as_deref(),
         )
-        .await
+        .await?;
+        if report.failed_closed_count > 0 {
+            emit_pg_notify_items_on_client(
+                &client,
+                PgNotifyChannel::Operation,
+                Some(self.replica_origin()),
+                &[PgWakeItem::Wildcard],
+            )
+            .await;
+        }
+        Ok(report)
     }
 
     /// Async lock-free selective restart reconciliation preserving reattached sandboxes.
@@ -1128,14 +1183,24 @@ impl NormalizedPostgresStore {
     ) -> Result<NodeRestartReconcileReport, ControlError> {
         let client = self.get_client().await?;
         let ext = self.external_audit_sink();
-        normalized_ops::op_reconcile_node_restart_preserving_at(
+        let report = normalized_ops::op_reconcile_node_restart_preserving_at(
             &client,
             node,
             preserved_sandboxes,
             at_unix_ms,
             ext.as_deref(),
         )
-        .await
+        .await?;
+        if report.failed_sandboxes > 0 {
+            emit_pg_notify_items_on_client(
+                &client,
+                PgNotifyChannel::Operation,
+                Some(self.replica_origin()),
+                &[PgWakeItem::Wildcard],
+            )
+            .await;
+        }
+        Ok(report)
     }
 
     /// Async paginated sandbox listing using keyset pagination directly in PostgreSQL.
@@ -1325,7 +1390,7 @@ impl NormalizedPostgresStore {
     ) -> Result<NodeCommand, ControlError> {
         let client = self.get_client().await?;
         let ext = self.external_audit_sink();
-        normalized_ops::op_assign_node(
+        let cmd = normalized_ops::op_assign_node(
             &client,
             key,
             node,
@@ -1334,7 +1399,15 @@ impl NormalizedPostgresStore {
             false,
             ext.as_deref(),
         )
-        .await
+        .await?;
+        emit_pg_notify_items_on_client(
+            &client,
+            PgNotifyChannel::Node,
+            Some(self.replica_origin()),
+            &[PgWakeItem::Node(node.0.clone())],
+        )
+        .await;
+        Ok(cmd)
     }
 
     /// Async lock-free `restore`.
@@ -1443,7 +1516,7 @@ impl NormalizedPostgresStore {
             (checkpoint_id.map(|_| resolved), next_spec, next_policy)
         };
         let ext = self.external_audit_sink();
-        normalized_ops::op_assign_node_with_checkpoint_and_overrides(
+        let cmd = normalized_ops::op_assign_node_with_checkpoint_and_overrides(
             &client,
             key,
             node,
@@ -1455,7 +1528,15 @@ impl NormalizedPostgresStore {
             override_policy.as_ref(),
             ext.as_deref(),
         )
-        .await
+        .await?;
+        emit_pg_notify_items_on_client(
+            &client,
+            PgNotifyChannel::Node,
+            Some(self.replica_origin()),
+            &[PgWakeItem::Node(node.0.clone())],
+        )
+        .await;
+        Ok(cmd)
     }
 
     /// Async lock-free `apply_node_event`.
@@ -1485,8 +1566,32 @@ impl NormalizedPostgresStore {
     ) -> Result<SandboxRecord, ControlError> {
         let client = self.get_client().await?;
         let ext = self.external_audit_sink();
-        normalized_ops::op_apply_node_event_at(&client, key, event, at_unix_ms, ext.as_deref())
-            .await
+        let sb =
+            normalized_ops::op_apply_node_event_at(&client, key, event, at_unix_ms, ext.as_deref())
+                .await?;
+        emit_pg_notify_items_on_client(
+            &client,
+            PgNotifyChannel::Operation,
+            Some(self.replica_origin()),
+            &[PgWakeItem::Operation(event.operation_id.clone())],
+        )
+        .await;
+        if event.error.is_none()
+            && let Some(cp) = &event.checkpoint
+        {
+            emit_pg_notify_items_on_client(
+                &client,
+                PgNotifyChannel::Checkpoint,
+                Some(self.replica_origin()),
+                &[PgWakeItem::Checkpoint {
+                    tenant: key.tenant.clone(),
+                    sandbox: cp.source_sandbox.clone(),
+                    checkpoint_id: cp.checkpoint_id.clone(),
+                }],
+            )
+            .await;
+        }
+        Ok(sb)
     }
 
     /// Async lock-free `execute_defrag_step`: advances pending fenced defragmentation
@@ -2064,6 +2169,24 @@ impl NormalizedPostgresStore {
             )
             .await
             .map_err(backend_err)?;
+        emit_pg_notify_items_in_tx(
+            &tx,
+            PgNotifyChannel::Operation,
+            Some(self.replica_origin()),
+            &[PgWakeItem::Wildcard],
+        )
+        .await;
+        emit_pg_notify_items_in_tx(
+            &tx,
+            PgNotifyChannel::Checkpoint,
+            Some(self.replica_origin()),
+            &[PgWakeItem::Checkpoint {
+                tenant: cp_rec.tenant.clone(),
+                sandbox: cp_rec.sandbox.clone(),
+                checkpoint_id: cp_rec.checkpoint_id.clone(),
+            }],
+        )
+        .await;
         tx.commit().await.map_err(backend_err)?;
         let details = json!({
             "node_id": report.node_id,
@@ -3314,6 +3437,21 @@ impl NormalizedPostgresStore {
             )
             .await
             .map_err(backend_err)?;
+        if record.0.driver == crate::VolumeDriverKind::BlockUblk
+            && let Some(owner_node) = &record.0.owner_node
+        {
+            emit_pg_notify_items_in_tx(
+                &tx,
+                PgNotifyChannel::Node,
+                Some(self.replica_origin()),
+                &[PgWakeItem::VolumeDelete {
+                    node_id: owner_node.clone(),
+                    tenant: record.0.tenant.clone(),
+                    volume_id: record.0.volume_id.clone(),
+                }],
+            )
+            .await;
+        }
         tx.commit().await.map_err(backend_err)?;
         Ok(Some(record.0))
     }
@@ -3871,7 +4009,7 @@ impl NormalizedPostgresStore {
     ) -> Result<OperationRef, ControlError> {
         let client = self.get_client().await?;
         let ext = self.external_audit_sink();
-        normalized_ops::op_request_node_command(
+        let op = normalized_ops::op_request_node_command(
             &client,
             key,
             expected_revision,
@@ -3881,7 +4019,17 @@ impl NormalizedPostgresStore {
             command_kind,
             ext.as_deref(),
         )
-        .await
+        .await?;
+        if let Some(node) = &op.sandbox.assigned_node {
+            emit_pg_notify_items_on_client(
+                &client,
+                PgNotifyChannel::Node,
+                Some(self.replica_origin()),
+                &[PgWakeItem::Node(node.0.clone())],
+            )
+            .await;
+        }
+        Ok(op)
     }
 
     /// Async lock-free `renew_lease`.
@@ -4301,6 +4449,25 @@ impl NormalizedPostgresStore {
             )
             .await
             .map_err(backend_err)?;
+        emit_pg_notify_items_on_client(
+            &client,
+            PgNotifyChannel::Template,
+            Some(self.replica_origin()),
+            &[PgWakeItem::Template {
+                tenant: normalized.tenant.clone(),
+                template_id: normalized.template_id.clone(),
+            }],
+        )
+        .await;
+        if normalized.status == TemplateStatus::Pending {
+            emit_pg_notify_items_on_client(
+                &client,
+                PgNotifyChannel::Node,
+                Some(self.replica_origin()),
+                &[PgWakeItem::Wildcard],
+            )
+            .await;
+        }
         Ok(normalized)
     }
 
@@ -4557,6 +4724,26 @@ impl NormalizedPostgresStore {
             .await
             .map_err(backend_err)?;
         let payload: Json<CheckpointRecord> = row.try_get(0).map_err(backend_err)?;
+        emit_pg_notify_items_on_client(
+            &client,
+            PgNotifyChannel::Checkpoint,
+            Some(self.replica_origin()),
+            &[PgWakeItem::Checkpoint {
+                tenant: payload.0.tenant.clone(),
+                sandbox: payload.0.sandbox.clone(),
+                checkpoint_id: payload.0.checkpoint_id.clone(),
+            }],
+        )
+        .await;
+        if payload.0.status == CheckpointStatus::Deleting {
+            emit_pg_notify_items_on_client(
+                &client,
+                PgNotifyChannel::Node,
+                Some(self.replica_origin()),
+                &[PgWakeItem::Wildcard],
+            )
+            .await;
+        }
         Ok(payload.0)
     }
 
@@ -4894,6 +5081,17 @@ impl NormalizedPostgresStore {
                     &details,
                 )
                 .await?;
+            emit_pg_notify_items_on_client(
+                &client,
+                PgNotifyChannel::Checkpoint,
+                Some(self.replica_origin()),
+                &[PgWakeItem::Checkpoint {
+                    tenant: event.tenant.clone(),
+                    sandbox: event.source_sandbox.clone(),
+                    checkpoint_id: event.checkpoint_id.clone(),
+                }],
+            )
+            .await;
             Ok(Some(removed))
         } else {
             let Some(mut rec) = self
@@ -5596,6 +5794,312 @@ impl NormalizedPostgresStore {
             .collect();
         Ok((commands, execs))
     }
+
+    /// Loads the authoritative Serverless Service snapshot (`mabox_services`,
+    /// `mabox_service_domains`, `mabox_service_revisions`, `mabox_service_replicas`)
+    /// directly from PostgreSQL (O(1) short-circuit when no services exist).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on PostgreSQL error.
+    pub async fn load_service_store_state_async(
+        &self,
+    ) -> Result<crate::ServiceStoreState, StoreError> {
+        let mut client = self.get_client().await?;
+        crate::normalized_services::pg_load_service_store_state(&mut client).await
+    }
+
+    /// Allocates one cluster-unique replica sequence number from PostgreSQL's
+    /// `mabox_control_seq` sequence so concurrent active-active replicas never
+    /// collide on service replica sandbox IDs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on PostgreSQL error.
+    pub async fn next_service_replica_seq_async(&self) -> Result<u64, StoreError> {
+        let client = self.get_client().await?;
+        crate::normalized_services::pg_next_service_replica_seq(&client).await
+    }
+
+    /// Creates or updates a Serverless [`crate::ServiceRecord`] (and optional
+    /// initial [`crate::ServiceRevision`]) atomically in PostgreSQL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation, domain collision, or DB error.
+    pub async fn upsert_service_async(
+        &self,
+        service: &crate::ServiceRecord,
+        initial_revision: Option<&crate::ServiceRevision>,
+        now_unix_ms: u64,
+    ) -> Result<(crate::ServiceRecord, Option<crate::ServiceRevision>), ControlError> {
+        let mut client = self.get_client().await?;
+        crate::normalized_services::pg_upsert_service(
+            &mut client,
+            service,
+            initial_revision,
+            now_unix_ms,
+        )
+        .await
+    }
+
+    /// Fetches one Serverless [`crate::ServiceRecord`] from PostgreSQL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on DB error.
+    pub async fn get_service_async(
+        &self,
+        tenant: &str,
+        service_id: &str,
+    ) -> Result<Option<crate::ServiceRecord>, ControlError> {
+        let mut client = self.get_client().await?;
+        crate::normalized_services::pg_get_service(&mut client, tenant, service_id).await
+    }
+
+    /// Lists Serverless [`crate::ServiceRecord`]s directly from PostgreSQL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on DB error.
+    pub async fn list_services_async(
+        &self,
+        tenant: Option<&str>,
+    ) -> Result<Vec<crate::ServiceRecord>, ControlError> {
+        let mut client = self.get_client().await?;
+        crate::normalized_services::pg_list_services(&mut client, tenant).await
+    }
+
+    /// Lists immutable [`crate::ServiceRevision`]s for `(tenant, service_id)` in PostgreSQL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on DB error.
+    pub async fn list_service_revisions_async(
+        &self,
+        tenant: &str,
+        service_id: &str,
+    ) -> Result<Vec<crate::ServiceRevision>, ControlError> {
+        let client = self.get_client().await?;
+        crate::normalized_services::pg_list_service_revisions(&client, tenant, service_id).await
+    }
+
+    /// Lists managed [`crate::ServiceReplica`]s for `(tenant, service_id)` in PostgreSQL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on DB error.
+    pub async fn list_service_replicas_async(
+        &self,
+        tenant: &str,
+        service_id: &str,
+    ) -> Result<Vec<crate::ServiceReplica>, ControlError> {
+        let client = self.get_client().await?;
+        crate::normalized_services::pg_list_service_replicas(&client, tenant, service_id).await
+    }
+
+    /// Atomically deletes a service and its domains, revisions, and replicas in PostgreSQL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on DB error.
+    pub async fn delete_service_async(
+        &self,
+        tenant: &str,
+        service_id: &str,
+    ) -> Result<Option<crate::ServiceRecord>, ControlError> {
+        let mut client = self.get_client().await?;
+        crate::normalized_services::pg_delete_service(&mut client, tenant, service_id).await
+    }
+
+    /// Publishes an immutable [`crate::ServiceRevision`] directly to PostgreSQL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation, immutability conflict, or DB error.
+    pub async fn publish_service_revision_async(
+        &self,
+        revision: &crate::ServiceRevision,
+        now_unix_ms: u64,
+    ) -> Result<crate::ServiceRevision, ControlError> {
+        let mut client = self.get_client().await?;
+        crate::normalized_services::pg_publish_service_revision(&mut client, revision, now_unix_ms)
+            .await
+    }
+
+    /// Atomically updates traffic weights for a service in PostgreSQL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation or DB error.
+    pub async fn set_service_traffic_async(
+        &self,
+        tenant: &str,
+        service_id: &str,
+        targets: &[crate::TrafficTarget],
+        now_unix_ms: u64,
+    ) -> Result<crate::ServiceRecord, ControlError> {
+        let mut client = self.get_client().await?;
+        crate::normalized_services::pg_set_service_traffic(
+            &mut client,
+            tenant,
+            service_id,
+            targets,
+            now_unix_ms,
+        )
+        .await
+    }
+
+    /// Atomically promotes a new immutable [`crate::ServiceRevision`] with
+    /// weighted/canary traffic cutover directly in PostgreSQL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on tenant mismatch, validation, or DB error.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn promote_service_revision_with_traffic_async(
+        &self,
+        caller_tenant: &mabox_core::fsm::TenantScope,
+        service_defaults: &crate::ServiceRecord,
+        revision: &crate::ServiceRevision,
+        canary_percent: Option<u8>,
+        replace_domains: bool,
+        now_unix_ms: u64,
+    ) -> Result<(crate::ServiceRecord, crate::ServiceRevision), ControlError> {
+        let mut client = self.get_client().await?;
+        crate::normalized_services::pg_promote_service_revision_with_traffic(
+            &mut client,
+            caller_tenant,
+            service_defaults,
+            revision,
+            canary_percent,
+            replace_domains,
+            now_unix_ms,
+        )
+        .await
+    }
+
+    /// Validates that requested custom domains are syntactically valid and not
+    /// owned by another service in PostgreSQL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on malformed domain, collision, or DB error.
+    pub async fn validate_service_domains_available_async(
+        &self,
+        tenant: &str,
+        service_id: &str,
+        domains: &[String],
+    ) -> Result<(), ControlError> {
+        let client = self.get_client().await?;
+        crate::normalized_services::pg_validate_service_domains_available(
+            &client, tenant, service_id, domains,
+        )
+        .await
+    }
+
+    /// Upserts a managed [`crate::ServiceReplica`] directly in PostgreSQL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on missing revision, sandbox conflict, or DB error.
+    pub async fn upsert_service_replica_async(
+        &self,
+        replica: &crate::ServiceReplica,
+        now_unix_ms: u64,
+    ) -> Result<crate::ServiceReplica, ControlError> {
+        let mut client = self.get_client().await?;
+        crate::normalized_services::pg_upsert_service_replica(&mut client, replica, now_unix_ms)
+            .await
+    }
+
+    /// Updates a replica's health/node/isolation directly in PostgreSQL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on DB error.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_service_replica_health_async(
+        &self,
+        tenant: &str,
+        sandbox_id: &str,
+        health_state: crate::ReplicaHealthState,
+        node_id: Option<&str>,
+        isolation_class: Option<crate::IsolationClass>,
+        now_unix_ms: u64,
+    ) -> Result<Option<crate::ServiceReplica>, ControlError> {
+        let mut client = self.get_client().await?;
+        crate::normalized_services::pg_update_service_replica_health(
+            &mut client,
+            tenant,
+            sandbox_id,
+            health_state,
+            node_id,
+            isolation_class,
+            now_unix_ms,
+        )
+        .await
+    }
+
+    /// Records non-parked live activity for a managed replica in PostgreSQL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on DB error.
+    pub async fn record_service_replica_activity_async(
+        &self,
+        tenant: &str,
+        sandbox_id: &str,
+        active_non_parked: u64,
+        waking: u64,
+        now_unix_ms: u64,
+    ) -> Result<bool, ControlError> {
+        let client = self.get_client().await?;
+        crate::normalized_services::pg_record_service_replica_activity(
+            &client,
+            tenant,
+            sandbox_id,
+            active_non_parked,
+            waking,
+            now_unix_ms,
+        )
+        .await
+    }
+
+    /// Removes one managed replica from PostgreSQL and bumps `route_version`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on DB error.
+    pub async fn remove_service_replica_async(
+        &self,
+        tenant: &str,
+        sandbox_id: &str,
+        now_unix_ms: u64,
+    ) -> Result<Option<crate::ServiceReplica>, ControlError> {
+        let mut client = self.get_client().await?;
+        crate::normalized_services::pg_remove_service_replica(
+            &mut client,
+            tenant,
+            sandbox_id,
+            now_unix_ms,
+        )
+        .await
+    }
+
+    /// Resolves a public `Host` header into a versioned
+    /// [`crate::ServiceRouteSnapshot`] directly from PostgreSQL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on DB error.
+    pub async fn resolve_service_route_async(
+        &self,
+        raw_host: &str,
+    ) -> Result<Option<crate::ServiceRouteSnapshot>, ControlError> {
+        let mut client = self.get_client().await?;
+        crate::normalized_services::pg_resolve_service_route(&mut client, raw_host).await
+    }
 }
 
 impl ControlStore for NormalizedPostgresStore {
@@ -6143,6 +6647,8 @@ async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState,
     )
     .await?;
 
+    let svc_state = crate::normalized_services::pg_load_service_store_state_from_tx(tx).await?;
+
     let mut attestation_keys = Vec::new();
     for node in &nodes {
         if let Some(pk) = &node.attestation_public_key {
@@ -6166,9 +6672,9 @@ async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState,
         api_keys,
         releases,
         rollouts,
-        services: Vec::new(),
-        service_revisions: Vec::new(),
-        service_replicas: Vec::new(),
+        services: svc_state.services,
+        service_revisions: svc_state.revisions,
+        service_replicas: svc_state.replicas,
         exchanges,
         private_networks,
         volumes,
@@ -7135,7 +7641,7 @@ pub(crate) fn u64_to_i64(value: u64, field: &str) -> Result<i64, StoreError> {
         .map_err(|_| StoreError::Backend(format!("{field} exceeds PostgreSQL BIGINT")))
 }
 
-fn i64_to_u64(value: i64, field: &str) -> Result<u64, StoreError> {
+pub(crate) fn i64_to_u64(value: i64, field: &str) -> Result<u64, StoreError> {
     u64::try_from(value)
         .map_err(|_| StoreError::Backend(format!("negative PostgreSQL BIGINT for {field}")))
 }

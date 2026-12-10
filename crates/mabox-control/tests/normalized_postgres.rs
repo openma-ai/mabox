@@ -1579,3 +1579,497 @@ fn normalized_store_persistent_volumes_v12_rwo_and_terminal_detach() {
 
     reset_tables(&dsn);
 }
+
+#[test]
+#[ignore = "requires MABOX_DATABASE_URL pointing to a live PostgreSQL instance"]
+#[allow(clippy::too_many_lines)]
+fn normalized_postgres_active_active_two_replica_wakeup_reconnect_and_stateless_services() {
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use mabox_control::http_server::ControlServer;
+    use mabox_control::{
+        AttachVolumeRequest, CreateVolumeRequest, DetachVolumeRequest, VolumeDriverKind,
+    };
+
+    let schema = TestSchema::new("ha_notify_2rep");
+    let dsn = schema.dsn().to_owned();
+    reset_tables(&dsn);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("multi-thread tokio rt");
+
+    rt.block_on(async {
+        let store_a = Arc::new(NormalizedPostgresStore::new(dsn.clone()));
+        let store_b = Arc::new(NormalizedPostgresStore::new(dsn.clone()));
+        assert_ne!(
+            store_a.replica_origin(),
+            store_b.replica_origin(),
+            "distinct replicas must carry distinct pg_notify origins"
+        );
+        store_a.check_ready_async().await.expect("schema ready");
+
+        let replica_a =
+            Arc::new(ControlServer::from_repository(Arc::clone(&store_a) as _).expect("replica A"));
+        let replica_b =
+            Arc::new(ControlServer::from_repository(Arc::clone(&store_b) as _).expect("replica B"));
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let task_a = replica_a
+            .spawn_postgres_wakeup_listener(shutdown_rx.clone())
+            .expect("replica A spawns PG LISTEN task");
+        let task_b = replica_b
+            .spawn_postgres_wakeup_listener(shutdown_rx.clone())
+            .expect("replica B spawns PG LISTEN task");
+
+        let handle_a = replica_a.wakeup_bus_handle().expect("handle A");
+        let handle_b = replica_b.wakeup_bus_handle().expect("handle B");
+        let mut conn_a = handle_a.subscribe_connected();
+        let mut conn_b = handle_b.subscribe_connected();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            conn_a.wait_for(|&c| c).await.expect("A connected");
+            conn_b.wait_for(|&c| c).await.expect("B connected");
+        })
+        .await
+        .expect("both replicas subscribe to PG LISTEN channels");
+
+        // 1) Register worker `node-ha-1` on Replica A (populates mabox_nodes).
+        let node_id = NodeId::new("node-ha-1").expect("node id");
+        let poll_register_body = serde_json::to_vec(&json!({
+            "node_id": "node-ha-1",
+            "capacity_cpu": 8,
+            "capacity_memory_mib": 16_384,
+            "now_unix_ms": 1_000,
+            "wait_ms": 0
+        }))
+        .unwrap();
+        let (st, _) = replica_a
+            .dispatch_json("POST", "/v1/node/poll", None, &poll_register_body)
+            .await;
+        assert_eq!(st, 200);
+
+        // Create sandbox on Replica B.
+        let sb_key = key("tenant-ha", "sb-ha-1");
+        let create_op = store_b
+            .create_with_policy_async(
+                &CreateRequest {
+                    key: sb_key.clone(),
+                    spec: spec_with_leases(None, None),
+                    idempotency_key: IdempotencyKey::new("ha-create-1").unwrap(),
+                    now_unix_ms: 1_500,
+                },
+                &SandboxPolicy::default(),
+            )
+            .await
+            .expect("create sb-ha-1 on replica B");
+        assert_eq!(create_op.sandbox.revision, 1);
+
+        // 2) Park worker `node-ha-1` on Replica A (`wait_ms = 5000`), then
+        //    assign `sb-ha-1` on Replica B -> Replica A MUST wake in < 50 ms!
+        let poll_park_body = serde_json::to_vec(&json!({
+            "node_id": "node-ha-1",
+            "capacity_cpu": 8,
+            "capacity_memory_mib": 16_384,
+            "now_unix_ms": 2_000,
+            "wait_ms": 5_000
+        }))
+        .unwrap();
+        let rep_a_for_poll = Arc::clone(&replica_a);
+        let poll_body_clone = poll_park_body.clone();
+        let parked_poll = tokio::spawn(async move {
+            rep_a_for_poll
+                .dispatch_json("POST", "/v1/node/poll", None, &poll_body_clone)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        let t0 = Instant::now();
+        let assign_cmd = store_b
+            .assign_node_async(
+                &sb_key,
+                &node_id,
+                1,
+                &IdempotencyKey::new("ha-assign-1").unwrap(),
+            )
+            .await
+            .expect("assign on replica B");
+        let (poll_status, poll_bytes) = tokio::time::timeout(Duration::from_secs(2), parked_poll)
+            .await
+            .expect("parked poll completes promptly")
+            .expect("poll task join");
+        let assign_wake_elapsed = t0.elapsed();
+        assert_eq!(poll_status, 200);
+        let poll_json: serde_json::Value = serde_json::from_slice(&poll_bytes).unwrap();
+        assert_eq!(poll_json["commands"].as_array().unwrap().len(), 1);
+        assert!(
+            assign_wake_elapsed < Duration::from_millis(50),
+            "cross-replica assign -> poll wakeup must be < 50 ms, got {assign_wake_elapsed:?}"
+        );
+
+        // 3) Park `GET /v1/operation/{id}?wait_ms=5000` on Replica B, then commit
+        //    `apply_node_event` (`Running`) on Replica A -> Replica B wakes < 50 ms!
+        let op_wait_path = format!("/v1/operation/{}?wait_ms=5000", assign_cmd.operation_id);
+        let rep_b_for_wait = Arc::clone(&replica_b);
+        let op_wait_task = tokio::spawn(async move {
+            rep_b_for_wait
+                .dispatch_json("GET", &op_wait_path, None, &[])
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        let t1 = Instant::now();
+        let running_sb = store_a
+            .apply_node_event_at_async(
+                &sb_key,
+                &NodeEvent {
+                    operation_id: assign_cmd.operation_id.clone(),
+                    sandbox: "sb-ha-1".to_owned(),
+                    generation: assign_cmd.generation,
+                    fence_token: assign_cmd.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                    attestation: None,
+                },
+                2_500,
+            )
+            .await
+            .expect("apply Running event on replica A");
+        let (op_st, op_bytes) = tokio::time::timeout(Duration::from_secs(2), op_wait_task)
+            .await
+            .expect("op waiter completes promptly")
+            .expect("op wait task join");
+        let op_wake_elapsed = t1.elapsed();
+        assert_eq!(op_st, 200);
+        let op_json: serde_json::Value = serde_json::from_slice(&op_bytes).unwrap();
+        assert_eq!(op_json["operation"]["phase"], "Succeeded");
+        assert!(
+            op_wake_elapsed < Duration::from_millis(50),
+            "cross-replica apply_node_event -> op wait must be < 50 ms, got {op_wake_elapsed:?}"
+        );
+
+        // 4) Cross-replica `submit_exec` on Replica B wakes worker parked on Replica A < 50 ms!
+        let rep_a_for_exec_poll = Arc::clone(&replica_a);
+        let exec_poll_body = poll_park_body.clone();
+        let parked_exec_poll = tokio::spawn(async move {
+            rep_a_for_exec_poll
+                .dispatch_json("POST", "/v1/node/poll", None, &exec_poll_body)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        let t2 = Instant::now();
+        let exec_ref = store_b
+            .exec_async(
+                &sb_key,
+                running_sb.revision,
+                &IdempotencyKey::new("ha-exec-1").unwrap(),
+                &ExecRequest {
+                    request_id: 1,
+                    program: "echo".to_owned(),
+                    args: vec!["ha-ok".to_owned()],
+                    cwd: None,
+                    env: std::collections::BTreeMap::new(),
+                    timeout_ms: Some(5_000),
+                },
+            )
+            .await
+            .expect("exec on replica B");
+        let (exec_poll_st, exec_poll_bytes) =
+            tokio::time::timeout(Duration::from_secs(2), parked_exec_poll)
+                .await
+                .expect("exec poll wakes")
+                .expect("join");
+        let exec_wake_elapsed = t2.elapsed();
+        assert_eq!(exec_poll_st, 200);
+        let exec_poll_json: serde_json::Value = serde_json::from_slice(&exec_poll_bytes).unwrap();
+        assert_eq!(exec_poll_json["execs"].as_array().unwrap().len(), 1);
+        assert!(
+            exec_wake_elapsed < Duration::from_millis(50),
+            "cross-replica exec -> poll wakeup must be < 50 ms, got {exec_wake_elapsed:?}"
+        );
+
+        // Complete exec on Replica A so sandbox has no pending execs before reconnect test.
+        let _ = store_a
+            .apply_node_exec_result_async(
+                &sb_key,
+                &NodeExecResult {
+                    operation_id: exec_ref.operation_id,
+                    request_id: 1,
+                    sandbox: "sb-ha-1".to_owned(),
+                    generation: exec_ref.request.generation,
+                    fence_token: exec_ref.request.fence_token,
+                    stdout: b"ha-ok\n".to_vec(),
+                    stderr: Vec::new(),
+                    exit_code: 0,
+                    error: None,
+                    attestation: None,
+                },
+            )
+            .await
+            .expect("exec result");
+
+        // 5) Cross-replica `DELETE /v1/volumes/{id}` on Replica B delivers
+        //    `volume_deletes` to worker `node-ha-1` parked on Replica A < 50 ms!
+        let _ = store_b
+            .create_volume_async(&CreateVolumeRequest {
+                tenant: "tenant-ha".to_owned(),
+                volume_id: "vol-ha-1".to_owned(),
+                driver: VolumeDriverKind::BlockUblk,
+                access_mode: None,
+                size_mib: Some(512),
+                shared_posix: None,
+                labels: std::collections::BTreeMap::new(),
+                now_unix_ms: 3_000,
+            })
+            .await
+            .expect("create volume");
+        let _ = store_b
+            .attach_volume_async(&AttachVolumeRequest {
+                tenant: "tenant-ha".to_owned(),
+                volume_id: "vol-ha-1".to_owned(),
+                sandbox_id: "sb-ha-1".to_owned(),
+                mount_path: "/data".to_owned(),
+                read_only: false,
+                node_id: Some("node-ha-1".to_owned()),
+                now_unix_ms: 3_100,
+            })
+            .await
+            .expect("attach volume");
+        let _ = store_b
+            .detach_volume_async(&DetachVolumeRequest {
+                tenant: "tenant-ha".to_owned(),
+                volume_id: "vol-ha-1".to_owned(),
+                sandbox_id: "sb-ha-1".to_owned(),
+                node_id: Some("node-ha-1".to_owned()),
+                durable_lsn: None,
+                now_unix_ms: 3_200,
+            })
+            .await
+            .expect("detach volume");
+
+        let rep_a_for_vol = Arc::clone(&replica_a);
+        let vol_poll_body = poll_park_body.clone();
+        let parked_vol_poll = tokio::spawn(async move {
+            rep_a_for_vol
+                .dispatch_json("POST", "/v1/node/poll", None, &vol_poll_body)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        let t3 = Instant::now();
+        let (del_st, _) = replica_b
+            .dispatch_json("DELETE", "/v1/volumes/vol-ha-1?tenant=tenant-ha", None, &[])
+            .await;
+        assert_eq!(del_st, 200);
+        let (vol_poll_st, vol_poll_bytes) =
+            tokio::time::timeout(Duration::from_secs(2), parked_vol_poll)
+                .await
+                .expect("volume_deletes poll wakes")
+                .expect("join");
+        let vol_wake_elapsed = t3.elapsed();
+        assert_eq!(vol_poll_st, 200);
+        let vol_poll_json: serde_json::Value = serde_json::from_slice(&vol_poll_bytes).unwrap();
+        let vol_deletes = vol_poll_json["volume_deletes"].as_array().unwrap();
+        assert_eq!(vol_deletes.len(), 1);
+        assert_eq!(vol_deletes[0]["volume_id"], "vol-ha-1");
+        assert!(
+            vol_wake_elapsed < Duration::from_millis(50),
+            "cross-replica volume_deletes wakeup must be < 50 ms, got {vol_wake_elapsed:?}"
+        );
+
+        // 6) Simulate PG restart / listener connection drop on Replica A while a
+        //    worker is parked and Replica B mutates PG -> Replica A MUST reconnect
+        //    and fire fail-safe full local wakeup (zero wedged poll!).
+        let epoch_before = handle_a.conn_epoch();
+        let full_wakes_before = handle_a.full_wakeup_count();
+        let rep_a_for_reconnect = Arc::clone(&replica_a);
+        let reconnect_poll_body = poll_park_body.clone();
+        let parked_reconnect_poll = tokio::spawn(async move {
+            rep_a_for_reconnect
+                .dispatch_json("POST", "/v1/node/poll", None, &reconnect_poll_body)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        // Kill ONLY Replica A's dedicated LISTEN connection on PostgreSQL.
+        let app_name_a = format!("mabox-listen-{}", store_a.replica_origin());
+        let mut admin = PostgresStore::connect_dsn(&dsn).expect("admin pg conn");
+        let terminated: i64 = admin
+            .query_one(
+                "SELECT COUNT(*) FROM (\
+                     SELECT pg_terminate_backend(pid) \
+                     FROM pg_stat_activity \
+                     WHERE pid <> pg_backend_pid() AND application_name = $1\
+                 ) AS t",
+                &[&app_name_a],
+            )
+            .expect("terminate replica A LISTEN backend")
+            .get(0);
+        assert!(
+            terminated >= 1,
+            "expected to terminate replica A LISTEN backend ({app_name_a})"
+        );
+
+        // Immediately queue a Pause command on Replica B while Replica A is disconnected!
+        let latest_sb = store_b
+            .get_public_sandbox_async(&sb_key)
+            .await
+            .expect("latest sb");
+        let _ = store_b
+            .request_node_command_async(
+                &sb_key,
+                latest_sb.revision,
+                &IdempotencyKey::new("ha-pause-after-blip").unwrap(),
+                OperationKind::Pause,
+                DesiredState::Paused,
+                &mabox_control::NodeCommandKind::Pause,
+            )
+            .await
+            .expect("pause on replica B");
+
+        // Replica A reconnects (~50ms jittered backoff) and wakes the parked worker
+        // via fail-safe full local wakeup far before the 5,000 ms long-poll timeout!
+        let (rec_st, rec_bytes) =
+            tokio::time::timeout(Duration::from_secs(2), parked_reconnect_poll)
+                .await
+                .expect("reconnect fail-safe wakeup must unpark worker without waiting 5s")
+                .expect("join");
+        assert_eq!(rec_st, 200);
+        let rec_json: serde_json::Value = serde_json::from_slice(&rec_bytes).unwrap();
+        assert_eq!(rec_json["commands"].as_array().unwrap().len(), 1);
+        assert!(handle_a.conn_epoch() > epoch_before);
+        assert!(handle_a.reconnect_count() >= 1);
+        assert!(handle_a.full_wakeup_count() > full_wakes_before);
+
+        // 7) Stateless active-active Serverless Service CRUD & routing across replicas:
+        //    Create on Replica B -> immediately visible & routable on Replica A!
+        let create_svc_body = serde_json::to_vec(&json!({
+            "tenant": "tenant-ha",
+            "service_id": "ha-api",
+            "domains": ["ha-api.tenant-ha.mabox.dev"],
+            "revision": {
+                "revision_id": "rev-1",
+                "template_id": "tpl-api",
+                "port": 8080,
+                "image_ref": "/rootfs.ext4"
+            }
+        }))
+        .unwrap();
+        let (st_svc_create, _) = replica_b
+            .dispatch_json("POST", "/v1/services", None, &create_svc_body)
+            .await;
+        assert_eq!(st_svc_create, 200);
+
+        // Replica A has an empty local `runtime.services` and MUST read directly from PG!
+        let (st_svc_get, svc_get_bytes) = replica_a
+            .dispatch_json("GET", "/v1/services/ha-api?tenant=tenant-ha", None, &[])
+            .await;
+        assert_eq!(st_svc_get, 200);
+        let svc_get_json: serde_json::Value = serde_json::from_slice(&svc_get_bytes).unwrap();
+        assert_eq!(svc_get_json["service"]["service_id"], "ha-api");
+        assert_eq!(svc_get_json["revisions"].as_array().unwrap().len(), 1);
+
+        let (st_route, route_bytes) = replica_a
+            .dispatch_json(
+                "GET",
+                "/v1/ingress/service-route?host=ha-api.tenant-ha.mabox.dev",
+                None,
+                &[],
+            )
+            .await;
+        assert_eq!(st_route, 200);
+        let route_json: serde_json::Value = serde_json::from_slice(&route_bytes).unwrap();
+        assert_eq!(route_json["service_id"], "ha-api");
+        assert_eq!(route_json["route_version"], 1);
+
+        // Cross-tenant domain hijack from Replica A MUST fail closed against PG!
+        let hijack_body = serde_json::to_vec(&json!({
+            "tenant": "evil-tenant",
+            "service_id": "hijack-api",
+            "domains": ["ha-api.tenant-ha.mabox.dev"]
+        }))
+        .unwrap();
+        let (st_hijack, _) = replica_a
+            .dispatch_json("POST", "/v1/services", None, &hijack_body)
+            .await;
+        assert_eq!(st_hijack, 400);
+
+        // Publish rev-2 and split traffic on Replica A; observe bumped version on Replica B.
+        let rev2_body = serde_json::to_vec(&json!({
+            "tenant": "tenant-ha",
+            "revision_id": "rev-2",
+            "template_id": "tpl-api-v2",
+            "port": 8080,
+            "image_ref": "/rootfs.ext4",
+            "scaling": { "min_replicas": 1, "max_replicas": 4 }
+        }))
+        .unwrap();
+        let (st_rev2, _) = replica_a
+            .dispatch_json("POST", "/v1/services/ha-api/revisions", None, &rev2_body)
+            .await;
+        assert_eq!(st_rev2, 201);
+
+        let traffic_body = serde_json::to_vec(&json!({
+            "tenant": "tenant-ha",
+            "traffic": [
+                { "revision_id": "rev-1", "weight": 50 },
+                { "revision_id": "rev-2", "weight": 50 }
+            ]
+        }))
+        .unwrap();
+        let (st_traffic, _) = replica_a
+            .dispatch_json("POST", "/v1/services/ha-api/traffic", None, &traffic_body)
+            .await;
+        assert_eq!(st_traffic, 200);
+
+        // Run stateless service reconciler on Replica A -> provisions min_replicas=1
+        // for rev-2 directly into PG so Replica B immediately lists the replica!
+        let reconcile_report = replica_a.reconcile_services_tick(5_000).await;
+        assert_eq!(reconcile_report.replicas_provisioned, 1);
+
+        let (st_reps_b, reps_b_bytes) = replica_b
+            .dispatch_json(
+                "GET",
+                "/v1/services/ha-api/replicas?tenant=tenant-ha",
+                None,
+                &[],
+            )
+            .await;
+        assert_eq!(st_reps_b, 200);
+        let reps_b_json: serde_json::Value = serde_json::from_slice(&reps_b_bytes).unwrap();
+        assert_eq!(reps_b_json["replicas"].as_array().unwrap().len(), 1);
+
+        let (st_route_b, route_b_bytes) = replica_b
+            .dispatch_json(
+                "GET",
+                "/v1/ingress/service-route?host=ha-api.tenant-ha.mabox.dev",
+                None,
+                &[],
+            )
+            .await;
+        assert_eq!(st_route_b, 200);
+        let route_b_json: serde_json::Value = serde_json::from_slice(&route_b_bytes).unwrap();
+        assert_eq!(route_b_json["route_version"], 4);
+        assert_eq!(route_b_json["revisions"].as_array().unwrap().len(), 2);
+
+        // Delete service on Replica A -> Replica B sees 404 immediately.
+        let (st_del_svc, _) = replica_a
+            .dispatch_json("DELETE", "/v1/services/ha-api?tenant=tenant-ha", None, &[])
+            .await;
+        assert_eq!(st_del_svc, 200);
+        let (st_gone, _) = replica_b
+            .dispatch_json("GET", "/v1/services/ha-api?tenant=tenant-ha", None, &[])
+            .await;
+        assert_eq!(st_gone, 404);
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task_a).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), task_b).await;
+    });
+
+    reset_tables(&dsn);
+}

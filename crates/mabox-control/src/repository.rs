@@ -59,6 +59,12 @@ pub trait ControlRepository: Send + Sync + fmt::Debug {
     /// `"postgres-normalized"`, `"lsm"`).
     fn backend_name(&self) -> &'static str;
 
+    /// Returns `(dsn, replica_origin)` when this repository supports the
+    /// PostgreSQL `LISTEN/NOTIFY` cross-replica wakeup bus (`NormalizedPostgresStore`).
+    fn postgres_notify_config(&self) -> Option<(String, String)> {
+        None
+    }
+
     /// Verifies that the backing database is reachable and healthy.
     fn check_ready(&self) -> RepoFuture<'_, Result<(), StoreError>>;
 
@@ -809,6 +815,189 @@ pub trait ControlRepository: Send + Sync + fmt::Debug {
         now_unix_ms: u64,
         max_heartbeat_age_ms: u64,
     ) -> RepoFuture<'a, Result<Vec<crate::CacheNodeInfo>, StoreError>>;
+
+    /// Returns `true` when this repository stores Serverless Services
+    /// authoritatively in a shared database (PostgreSQL) rather than relying on
+    /// process-local `runtime.services` (Issue #195).
+    fn has_durable_service_store(&self) -> bool {
+        false
+    }
+
+    /// Loads authoritative Serverless Services, Revisions, and Replicas from
+    /// the shared durable store.
+    fn load_service_store_state(
+        &self,
+    ) -> RepoFuture<'_, Result<crate::ServiceStoreState, StoreError>> {
+        Box::pin(std::future::ready(Ok(crate::ServiceStoreState::default())))
+    }
+
+    /// Allocates a cluster-unique monotonic sequence number for provisioning a
+    /// new service replica sandbox ID.
+    fn next_service_replica_seq(&self) -> RepoFuture<'_, Result<u64, StoreError>> {
+        Box::pin(std::future::ready(Ok(0)))
+    }
+
+    /// Creates or updates a Serverless Service (and optional initial revision).
+    fn upsert_service<'a>(
+        &'a self,
+        _service: &'a crate::ServiceRecord,
+        _initial_revision: Option<&'a crate::ServiceRevision>,
+        _now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<(crate::ServiceRecord, Option<crate::ServiceRevision>), ControlError>>
+    {
+        Box::pin(std::future::ready(Err(ControlError::Store(
+            StoreError::Backend("durable service store not supported by this backend".into()),
+        ))))
+    }
+
+    /// Fetches one Serverless Service by `(tenant, service_id)`.
+    fn get_service<'a>(
+        &'a self,
+        _tenant: &'a str,
+        _service_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::ServiceRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(None)))
+    }
+
+    /// Lists Serverless Services, optionally filtered by `tenant`.
+    fn list_services<'a>(
+        &'a self,
+        _tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<crate::ServiceRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+
+    /// Lists immutable revisions belonging to `(tenant, service_id)`.
+    fn list_service_revisions<'a>(
+        &'a self,
+        _tenant: &'a str,
+        _service_id: &'a str,
+    ) -> RepoFuture<'a, Result<Vec<crate::ServiceRevision>, ControlError>> {
+        Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+
+    /// Lists managed replicas belonging to `(tenant, service_id)`.
+    fn list_service_replicas<'a>(
+        &'a self,
+        _tenant: &'a str,
+        _service_id: &'a str,
+    ) -> RepoFuture<'a, Result<Vec<crate::ServiceReplica>, ControlError>> {
+        Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+
+    /// Deletes a Serverless Service together with its domains, revisions, and replicas.
+    fn delete_service<'a>(
+        &'a self,
+        _tenant: &'a str,
+        _service_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::ServiceRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(None)))
+    }
+
+    /// Publishes an immutable revision to an existing Serverless Service.
+    fn publish_service_revision<'a>(
+        &'a self,
+        _revision: &'a crate::ServiceRevision,
+        _now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<crate::ServiceRevision, ControlError>> {
+        Box::pin(std::future::ready(Err(ControlError::Store(
+            StoreError::Backend("durable service store not supported by this backend".into()),
+        ))))
+    }
+
+    /// Atomically updates traffic weights across revisions of a service.
+    fn set_service_traffic<'a>(
+        &'a self,
+        _tenant: &'a str,
+        _service_id: &'a str,
+        _targets: &'a [crate::TrafficTarget],
+        _now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<crate::ServiceRecord, ControlError>> {
+        Box::pin(std::future::ready(Err(ControlError::Store(
+            StoreError::Backend("durable service store not supported by this backend".into()),
+        ))))
+    }
+
+    /// Atomically promotes a new immutable revision with weighted/canary traffic cutover.
+    #[allow(clippy::too_many_arguments)]
+    fn promote_service_revision_with_traffic<'a>(
+        &'a self,
+        _caller_tenant: &'a mabox_core::fsm::TenantScope,
+        _service_defaults: &'a crate::ServiceRecord,
+        _revision: &'a crate::ServiceRevision,
+        _canary_percent: Option<u8>,
+        _replace_domains: bool,
+        _now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<(crate::ServiceRecord, crate::ServiceRevision), ControlError>> {
+        Box::pin(std::future::ready(Err(ControlError::Store(
+            StoreError::Backend("durable service store not supported by this backend".into()),
+        ))))
+    }
+
+    /// Pre-flight validates that every requested domain is available for `(tenant, service_id)`.
+    fn validate_service_domains_available<'a>(
+        &'a self,
+        _tenant: &'a str,
+        _service_id: &'a str,
+        _domains: &'a [String],
+    ) -> RepoFuture<'a, Result<(), ControlError>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    /// Upserts one managed service replica and bumps the service's `route_version`.
+    fn upsert_service_replica<'a>(
+        &'a self,
+        _replica: &'a crate::ServiceReplica,
+        _now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<crate::ServiceReplica, ControlError>> {
+        Box::pin(std::future::ready(Err(ControlError::Store(
+            StoreError::Backend("durable service store not supported by this backend".into()),
+        ))))
+    }
+
+    /// Updates one replica's health/node/isolation in the durable service store.
+    #[allow(clippy::too_many_arguments)]
+    fn update_service_replica_health<'a>(
+        &'a self,
+        _tenant: &'a str,
+        _sandbox_id: &'a str,
+        _health_state: crate::ReplicaHealthState,
+        _node_id: Option<&'a str>,
+        _isolation_class: Option<crate::IsolationClass>,
+        _now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<Option<crate::ServiceReplica>, ControlError>> {
+        Box::pin(std::future::ready(Ok(None)))
+    }
+
+    /// Records live (non-parked) activity for a managed replica.
+    fn record_service_replica_activity<'a>(
+        &'a self,
+        _tenant: &'a str,
+        _sandbox_id: &'a str,
+        _active_non_parked: u64,
+        _waking: u64,
+        _now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<bool, ControlError>> {
+        Box::pin(std::future::ready(Ok(false)))
+    }
+
+    /// Removes one managed replica and bumps its service's `route_version`.
+    fn remove_service_replica<'a>(
+        &'a self,
+        _tenant: &'a str,
+        _sandbox_id: &'a str,
+        _now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<Option<crate::ServiceReplica>, ControlError>> {
+        Box::pin(std::future::ready(Ok(None)))
+    }
+
+    /// Resolves a public `Host` header into a versioned [`crate::ServiceRouteSnapshot`].
+    fn resolve_service_route<'a>(
+        &'a self,
+        _raw_host: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::ServiceRouteSnapshot>, ControlError>> {
+        Box::pin(std::future::ready(Ok(None)))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -818,6 +1007,10 @@ pub trait ControlRepository: Send + Sync + fmt::Debug {
 impl ControlRepository for NormalizedPostgresStore {
     fn backend_name(&self) -> &'static str {
         "postgres-normalized"
+    }
+
+    fn postgres_notify_config(&self) -> Option<(String, String)> {
+        Some((self.dsn().to_owned(), self.replica_origin().to_owned()))
     }
 
     fn check_ready(&self) -> RepoFuture<'_, Result<(), StoreError>> {
@@ -1666,6 +1859,175 @@ impl ControlRepository for NormalizedPostgresStore {
             now_unix_ms,
             max_heartbeat_age_ms,
         ))
+    }
+
+    fn has_durable_service_store(&self) -> bool {
+        true
+    }
+
+    fn load_service_store_state(
+        &self,
+    ) -> RepoFuture<'_, Result<crate::ServiceStoreState, StoreError>> {
+        Box::pin(self.load_service_store_state_async())
+    }
+
+    fn next_service_replica_seq(&self) -> RepoFuture<'_, Result<u64, StoreError>> {
+        Box::pin(self.next_service_replica_seq_async())
+    }
+
+    fn upsert_service<'a>(
+        &'a self,
+        service: &'a crate::ServiceRecord,
+        initial_revision: Option<&'a crate::ServiceRevision>,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<(crate::ServiceRecord, Option<crate::ServiceRevision>), ControlError>>
+    {
+        Box::pin(self.upsert_service_async(service, initial_revision, now_unix_ms))
+    }
+
+    fn get_service<'a>(
+        &'a self,
+        tenant: &'a str,
+        service_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::ServiceRecord>, ControlError>> {
+        Box::pin(self.get_service_async(tenant, service_id))
+    }
+
+    fn list_services<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<crate::ServiceRecord>, ControlError>> {
+        Box::pin(self.list_services_async(tenant))
+    }
+
+    fn list_service_revisions<'a>(
+        &'a self,
+        tenant: &'a str,
+        service_id: &'a str,
+    ) -> RepoFuture<'a, Result<Vec<crate::ServiceRevision>, ControlError>> {
+        Box::pin(self.list_service_revisions_async(tenant, service_id))
+    }
+
+    fn list_service_replicas<'a>(
+        &'a self,
+        tenant: &'a str,
+        service_id: &'a str,
+    ) -> RepoFuture<'a, Result<Vec<crate::ServiceReplica>, ControlError>> {
+        Box::pin(self.list_service_replicas_async(tenant, service_id))
+    }
+
+    fn delete_service<'a>(
+        &'a self,
+        tenant: &'a str,
+        service_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::ServiceRecord>, ControlError>> {
+        Box::pin(self.delete_service_async(tenant, service_id))
+    }
+
+    fn publish_service_revision<'a>(
+        &'a self,
+        revision: &'a crate::ServiceRevision,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<crate::ServiceRevision, ControlError>> {
+        Box::pin(self.publish_service_revision_async(revision, now_unix_ms))
+    }
+
+    fn set_service_traffic<'a>(
+        &'a self,
+        tenant: &'a str,
+        service_id: &'a str,
+        targets: &'a [crate::TrafficTarget],
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<crate::ServiceRecord, ControlError>> {
+        Box::pin(self.set_service_traffic_async(tenant, service_id, targets, now_unix_ms))
+    }
+
+    fn promote_service_revision_with_traffic<'a>(
+        &'a self,
+        caller_tenant: &'a mabox_core::fsm::TenantScope,
+        service_defaults: &'a crate::ServiceRecord,
+        revision: &'a crate::ServiceRevision,
+        canary_percent: Option<u8>,
+        replace_domains: bool,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<(crate::ServiceRecord, crate::ServiceRevision), ControlError>> {
+        Box::pin(self.promote_service_revision_with_traffic_async(
+            caller_tenant,
+            service_defaults,
+            revision,
+            canary_percent,
+            replace_domains,
+            now_unix_ms,
+        ))
+    }
+
+    fn validate_service_domains_available<'a>(
+        &'a self,
+        tenant: &'a str,
+        service_id: &'a str,
+        domains: &'a [String],
+    ) -> RepoFuture<'a, Result<(), ControlError>> {
+        Box::pin(self.validate_service_domains_available_async(tenant, service_id, domains))
+    }
+
+    fn upsert_service_replica<'a>(
+        &'a self,
+        replica: &'a crate::ServiceReplica,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<crate::ServiceReplica, ControlError>> {
+        Box::pin(self.upsert_service_replica_async(replica, now_unix_ms))
+    }
+
+    fn update_service_replica_health<'a>(
+        &'a self,
+        tenant: &'a str,
+        sandbox_id: &'a str,
+        health_state: crate::ReplicaHealthState,
+        node_id: Option<&'a str>,
+        isolation_class: Option<crate::IsolationClass>,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<Option<crate::ServiceReplica>, ControlError>> {
+        Box::pin(self.update_service_replica_health_async(
+            tenant,
+            sandbox_id,
+            health_state,
+            node_id,
+            isolation_class,
+            now_unix_ms,
+        ))
+    }
+
+    fn record_service_replica_activity<'a>(
+        &'a self,
+        tenant: &'a str,
+        sandbox_id: &'a str,
+        active_non_parked: u64,
+        waking: u64,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<bool, ControlError>> {
+        Box::pin(self.record_service_replica_activity_async(
+            tenant,
+            sandbox_id,
+            active_non_parked,
+            waking,
+            now_unix_ms,
+        ))
+    }
+
+    fn remove_service_replica<'a>(
+        &'a self,
+        tenant: &'a str,
+        sandbox_id: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<Option<crate::ServiceReplica>, ControlError>> {
+        Box::pin(self.remove_service_replica_async(tenant, sandbox_id, now_unix_ms))
+    }
+
+    fn resolve_service_route<'a>(
+        &'a self,
+        raw_host: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::ServiceRouteSnapshot>, ControlError>> {
+        Box::pin(self.resolve_service_route_async(raw_host))
     }
 }
 

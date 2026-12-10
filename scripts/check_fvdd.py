@@ -438,6 +438,7 @@ def check_production_delegation(errors: list[str]) -> int:
         ("crates/mabox-control/src/lsm_store.rs", "evaluate_anti_affinity_candidate"),
         ("crates/mabox-control/src/normalized_ops.rs", "evaluate_anti_affinity_candidate"),
         ("crates/mabox-control/src/postgres_ha.rs", "PgPromotionFsm::transition"),
+        ("crates/mabox-control/src/pg_notify.rs", "PgNotifyBusFsm::step"),
         ("crates/mabox-wal/src/state_machine.rs", "QuorumWalShardFsm::step"),
         ("crates/mabox-ublk/src/quorum_wal.rs", "QuorumWalWriterFsm::step"),
     )

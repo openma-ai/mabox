@@ -9,7 +9,7 @@
 #   - `git`, `curl`, `ca-certificates`, `tar`, `unzip`
 #   - `python3` (`python3-venv`, `python3-pip`), `sqlite3`
 #   - `build-essential` (`gcc`, `g++`, `make`, `libc6-dev`)
-#   - Standard sandbox network/shell utilities (`iproute2`, `iputils-ping`, `jq`, `procps`, `openssh-client`)
+#   - Standard sandbox network/shell utilities (`iproute2`, `iputils-ping`, `iptables`, `kmod`, `jq`, `procps`, `openssh-client`)
 #
 # STRICT ANTI-GAMING CONTRACT:
 #   This image contains ONLY general-purpose developer toolchain packages.
@@ -27,6 +27,7 @@ DEBIAN_MIRROR="${MABOX_DEBIAN_MIRROR:-http://deb.debian.org/debian}"
 NODE_MAJOR="${MABOX_NODE_MAJOR:-22}"
 TARGET_ARCH="${MABOX_TARGET_ARCH:-$(uname -m)}"
 GUEST_AGENT_BIN="${MABOX_GUEST_AGENT_BIN:-}"
+KERNEL_MODULES_DIR="${MABOX_KERNEL_MODULES_DIR:-}"
 BUILD_METHOD="${MABOX_DEV_ROOTFS_METHOD:-auto}"
 DRY_RUN=0
 PRINT_MANIFEST=0
@@ -44,11 +45,41 @@ STANDARD_DEV_APT_PACKAGES=(
     build-essential
     iproute2
     iputils-ping
+    iptables
+    kmod
     jq
     procps
     openssh-client
     gnupg
     xz-utils
+)
+
+# Minimal container runtime kernel modules required by dockerd / containerd /
+# runc inside Firecracker L3 microVMs (matches scripts/build-local-vm-artifacts.sh).
+CONTAINER_RUNTIME_KERNEL_MODULES=(
+    overlay
+    veth
+    bridge
+    br_netfilter
+    nf_conntrack
+    nf_nat
+    nf_tables
+    nft_compat
+    nft_ct
+    nft_nat
+    nft_masq
+    nft_chain_nat
+    ip_tables
+    iptable_filter
+    iptable_nat
+    iptable_raw
+    xt_conntrack
+    xt_MASQUERADE
+    xt_addrtype
+    xt_nat
+    xt_tcpudp
+    xt_comment
+    vxlan
 )
 
 usage() {
@@ -63,8 +94,9 @@ Options:
   --output <path>       Output ext4 file path (default: ./dev-rootfs.ext4)
   --size-mib <int>      Ext4 image size in MiB (default: 4096)
   --arch <arch>         Target arch: x86_64/amd64 or aarch64/arm64
-  --guest-agent <path>  Path to pre-built static Linux mabox-guest-agent binary
-  --method <mode>       Build backend: auto, debootstrap, or docker (default: auto)
+  --guest-agent <path>         Path to pre-built static Linux mabox-guest-agent binary
+  --kernel-modules-dir <path>  Optional Debian/Linux /lib/modules/<kver> tree to stage minimal container modules from
+  --method <mode>              Build backend: auto, debootstrap, or docker (default: auto)
   --print-manifest      Print JSON package & anti-gaming manifest and exit 0
   --dry-run             Validate configuration and print planned actions without building
   -h, --help            Show this help
@@ -87,6 +119,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --guest-agent)
             GUEST_AGENT_BIN="${2:?--guest-agent requires a path}"
+            shift 2
+            ;;
+        --kernel-modules-dir)
+            KERNEL_MODULES_DIR="${2:?--kernel-modules-dir requires a path}"
             shift 2
             ;;
         --method)
@@ -149,6 +185,14 @@ print_manifest_json() {
         fi
         pkgs_json+="\"${pkg}\""
     done
+    local mods_json=""
+    local mod
+    for mod in "${CONTAINER_RUNTIME_KERNEL_MODULES[@]}"; do
+        if [[ -n "$mods_json" ]]; then
+            mods_json+=", "
+        fi
+        mods_json+="\"${mod}\""
+    done
     cat <<EOF
 {
   "schema": "mabox-dev-rootfs-v1",
@@ -158,6 +202,7 @@ print_manifest_json() {
   "init_path": "/sbin/mabox-init",
   "node_major": ${NODE_MAJOR},
   "packages": [${pkgs_json}, "nodejs"],
+  "container_kernel_modules": [${mods_json}],
   "anti_gaming": {
     "pre_cached_benchmark_repos": false,
     "pre_populated_node_modules": false,
@@ -304,12 +349,99 @@ EOF
 fi
 
 # Inject static mabox-guest-agent as PID 1 (`/sbin/mabox-init`) and prepare mount points.
-mkdir -p "${ROOTFS_DIR}/sbin" "${ROOTFS_DIR}/workspace" "${ROOTFS_DIR}/proc" "${ROOTFS_DIR}/sys" "${ROOTFS_DIR}/dev" "${ROOTFS_DIR}/tmp"
+mkdir -p \
+    "${ROOTFS_DIR}/sbin" "${ROOTFS_DIR}/workspace" "${ROOTFS_DIR}/proc" \
+    "${ROOTFS_DIR}/sys" "${ROOTFS_DIR}/sys/fs/cgroup" "${ROOTFS_DIR}/dev" \
+    "${ROOTFS_DIR}/dev/pts" "${ROOTFS_DIR}/run" "${ROOTFS_DIR}/tmp" \
+    "${ROOTFS_DIR}/lib/modules" "${ROOTFS_DIR}/etc/modules-load.d"
 chmod 1777 "${ROOTFS_DIR}/tmp"
 cp "${TMP_WORK}/mabox-guest-agent" "${ROOTFS_DIR}/sbin/mabox-init"
 chmod 0755 "${ROOTFS_DIR}/sbin/mabox-init"
 ln -sf /sbin/mabox-init "${ROOTFS_DIR}/sbin/init"
 printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > "${ROOTFS_DIR}/etc/resolv.conf"
+{
+    echo "# Minimal container runtime kernel modules required by dockerd / containerd / runc"
+    for mod in "${CONTAINER_RUNTIME_KERNEL_MODULES[@]}"; do
+        echo "$mod"
+    done
+} > "${ROOTFS_DIR}/etc/modules-load.d/mabox-containers.conf"
+
+# Optionally stage minimal container runtime kernel modules + transitive deps
+# from a Debian/Linux /lib/modules/<kver> tree cleanly and idempotently.
+if [[ -n "$KERNEL_MODULES_DIR" ]]; then
+    if [[ ! -d "$KERNEL_MODULES_DIR" ]] || [[ ! -f "${KERNEL_MODULES_DIR}/modules.dep" ]]; then
+        echo "error: --kernel-modules-dir must contain modules.dep: ${KERNEL_MODULES_DIR}" >&2
+        exit 1
+    fi
+    KERNEL_MODULES_CSV="$(IFS=,; echo "${CONTAINER_RUNTIME_KERNEL_MODULES[*]}")"
+    python3 - "$KERNEL_MODULES_DIR" "${ROOTFS_DIR}/lib/modules" "$KERNEL_MODULES_CSV" <<'PY'
+import os
+import shutil
+import sys
+
+src_dir, dst_modules_root, wanted_csv = sys.argv[1:4]
+wanted = [m for m in wanted_csv.split(",") if m]
+kver = os.path.basename(os.path.normpath(src_dir))
+dst_dir = os.path.join(dst_modules_root, kver)
+os.makedirs(dst_dir, exist_ok=True)
+
+deps_map = {}
+by_name = {}
+with open(os.path.join(src_dir, "modules.dep"), "r", encoding="utf-8", errors="replace") as fh:
+    for raw_line in fh:
+        line = raw_line.strip()
+        if not line or ":" not in line:
+            continue
+        mod, reqs = line.split(":", 1)
+        mod = mod.strip()
+        deps_map[mod] = [r for r in reqs.strip().split() if r]
+        base = os.path.basename(mod)
+        for suffix in (".ko.gz", ".ko.zst", ".ko.xz", ".ko"):
+            if base.endswith(suffix):
+                short = base[: -len(suffix)]
+                by_name[short] = mod
+                by_name[short.replace("-", "_")] = mod
+                break
+
+order = []
+visited = set()
+def visit(rel: str) -> None:
+    if rel in visited:
+        return
+    visited.add(rel)
+    for parent in reversed(deps_map.get(rel, [])):
+        visit(parent)
+    order.append(rel)
+
+for name in wanted:
+    rel = by_name.get(name) or by_name.get(name.replace("-", "_"))
+    if rel:
+        visit(rel)
+
+staged = set()
+for rel in order:
+    src_mod = os.path.join(src_dir, rel)
+    if not os.path.isfile(src_mod):
+        continue
+    dst_mod = os.path.join(dst_dir, rel)
+    os.makedirs(os.path.dirname(dst_mod), exist_ok=True)
+    shutil.copy2(src_mod, dst_mod)
+    staged.add(rel)
+
+dep_lines = []
+for rel in sorted(staged):
+    reqs = [r for r in deps_map.get(rel, []) if r in staged]
+    dep_lines.append(f"{rel}: {' '.join(reqs)}".rstrip())
+with open(os.path.join(dst_dir, "modules.dep"), "w", encoding="utf-8") as fh:
+    fh.write("\n".join(dep_lines) + ("\n" if dep_lines else ""))
+
+for meta in ("modules.builtin", "modules.order", "modules.alias"):
+    src_meta = os.path.join(src_dir, meta)
+    if os.path.isfile(src_meta):
+        shutil.copy2(src_meta, os.path.join(dst_dir, meta))
+print(f"==> Staged {len(staged)} container runtime kernel modules into /lib/modules/{kver}")
+PY
+fi
 print_manifest_json > "${ROOTFS_DIR}/etc/mabox-rootfs-manifest.json"
 
 # Anti-gaming hygiene verification: refuse to pack if any benchmark repo or cached node_modules leaked in.

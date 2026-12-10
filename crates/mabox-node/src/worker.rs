@@ -828,6 +828,22 @@ struct FastSandboxHandleEntry {
     handle: ConcurrentExecHandle,
     isolation_class: String,
     egress_hosts: EgressHostsReader,
+    hard_deadline_unix_ms: Option<u64>,
+}
+
+impl FastSandboxHandleEntry {
+    const fn is_hard_expired_at(&self, now_unix_ms: u64) -> bool {
+        matches!(self.hard_deadline_unix_ms, Some(deadline) if now_unix_ms >= deadline)
+    }
+}
+
+/// Returns `true` when the control plane permanently fenced out a late
+/// `Start` / `Resume` / `Restore` completion event (for example, when a short
+/// `hard_ttl_ms` expired while the sandbox was still `Creating` and the reaper
+/// bumped `fence_token`).
+fn is_stale_start_event_rejection(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("stale fence") || lower.contains("stale generation")
 }
 
 struct WorkerShared<T> {
@@ -913,12 +929,17 @@ impl<T> WorkerShared<T> {
                 .as_str()
                 .to_owned();
             let egress_hosts = guard.agent().runtime().egress_hosts_reader(&sandbox_id);
+            let hard_deadline_unix_ms = guard
+                .agent()
+                .status(&sandbox_id)
+                .and_then(|s| s.lease.hard_deadline_unix_ms);
             self.cache_fast_handle(
                 sandbox_name,
                 FastSandboxHandleEntry {
                     handle: handle.clone(),
                     isolation_class,
                     egress_hosts,
+                    hard_deadline_unix_ms,
                 },
             );
         }
@@ -2819,12 +2840,24 @@ async fn execute_direct_exec_rpc<T: ControlTransport>(
 
                 let target = if let Some(entry) = ctx.lookup_fast_handle(&sandbox_name) {
                     let pre_hosts = entry.egress_hosts.observed_egress_hosts();
-                    DirectExecTarget::Concurrent {
-                        handle: entry.handle,
-                        iso_class: entry.isolation_class,
-                        egress_hosts: entry.egress_hosts,
-                        pre_hosts,
-                        from_cache: true,
+                    if entry.is_hard_expired_at(started_at_unix_ms) {
+                        ctx.evict_fast_handle(&sandbox_name);
+                        DirectExecTarget::Failed {
+                            payload: DataRpcResultPayload::Error {
+                                status: 409,
+                                message: format!("sandbox {sandbox_name} lease has expired"),
+                            },
+                            iso_class: entry.isolation_class,
+                            pre_hosts,
+                        }
+                    } else {
+                        DirectExecTarget::Concurrent {
+                            handle: entry.handle,
+                            iso_class: entry.isolation_class,
+                            egress_hosts: entry.egress_hosts,
+                            pre_hosts,
+                            from_cache: true,
+                        }
                     }
                 } else {
                     let mut owned_guard = shard.clone().lock_owned().await;
@@ -2843,54 +2876,67 @@ async fn execute_direct_exec_rpc<T: ControlTransport>(
                         .agent()
                         .runtime()
                         .observed_egress_hosts(&sandbox_id);
-                    if owned_guard.agent().sandbox_state(&sandbox_id) == Some(SandboxState::Running)
-                    {
-                        match owned_guard
-                            .agent_mut()
-                            .runtime_mut()
-                            .ensure_slot_resident(&sandbox_id)
-                            .and_then(|_| {
-                                owned_guard
-                                    .agent()
-                                    .runtime()
-                                    .concurrent_exec_handle(&sandbox_id)
-                            }) {
-                            Ok(Some(handle)) => {
-                                if handle.is_cacheable() {
-                                    ctx.cache_fast_handle(
-                                        &sandbox_name,
-                                        FastSandboxHandleEntry {
-                                            handle: handle.clone(),
-                                            isolation_class: iso_class.clone(),
-                                            egress_hosts: egress_hosts.clone(),
-                                        },
-                                    );
+                    match owned_guard.agent().validate_exec_ready(&sandbox_id) {
+                        Ok(()) => {
+                            let hard_deadline_unix_ms = owned_guard
+                                .agent()
+                                .status(&sandbox_id)
+                                .and_then(|s| s.lease.hard_deadline_unix_ms);
+                            match owned_guard
+                                .agent_mut()
+                                .runtime_mut()
+                                .ensure_slot_resident(&sandbox_id)
+                                .and_then(|_| {
+                                    owned_guard
+                                        .agent()
+                                        .runtime()
+                                        .concurrent_exec_handle(&sandbox_id)
+                                }) {
+                                Ok(Some(handle)) => {
+                                    if handle.is_cacheable() {
+                                        ctx.cache_fast_handle(
+                                            &sandbox_name,
+                                            FastSandboxHandleEntry {
+                                                handle: handle.clone(),
+                                                isolation_class: iso_class.clone(),
+                                                egress_hosts: egress_hosts.clone(),
+                                                hard_deadline_unix_ms,
+                                            },
+                                        );
+                                    }
+                                    drop(owned_guard);
+                                    DirectExecTarget::Concurrent {
+                                        handle,
+                                        iso_class,
+                                        egress_hosts,
+                                        pre_hosts,
+                                        from_cache: false,
+                                    }
                                 }
-                                drop(owned_guard);
-                                DirectExecTarget::Concurrent {
-                                    handle,
+                                Ok(None) => DirectExecTarget::SerialFallback {
+                                    owned_guard,
                                     iso_class,
-                                    egress_hosts,
                                     pre_hosts,
-                                    from_cache: false,
-                                }
-                            }
-                            Ok(None) => DirectExecTarget::SerialFallback {
-                                owned_guard,
-                                iso_class,
-                                pre_hosts,
-                            },
-                            Err(error) => DirectExecTarget::Failed {
-                                payload: DataRpcResultPayload::Error {
-                                    status: 404,
-                                    message: error.to_string(),
                                 },
-                                iso_class,
-                                pre_hosts,
-                            },
+                                Err(error) => DirectExecTarget::Failed {
+                                    payload: DataRpcResultPayload::Error {
+                                        status: 404,
+                                        message: error.to_string(),
+                                    },
+                                    iso_class,
+                                    pre_hosts,
+                                },
+                            }
                         }
-                    } else {
-                        DirectExecTarget::Failed {
+                        Err(crate::NodeError::LeaseExpired(_)) => DirectExecTarget::Failed {
+                            payload: DataRpcResultPayload::Error {
+                                status: 409,
+                                message: format!("sandbox {sandbox_name} lease has expired"),
+                            },
+                            iso_class,
+                            pre_hosts,
+                        },
+                        Err(_) => DirectExecTarget::Failed {
                             payload: DataRpcResultPayload::Error {
                                 status: 404,
                                 message: format!(
@@ -2899,7 +2945,7 @@ async fn execute_direct_exec_rpc<T: ControlTransport>(
                             },
                             iso_class,
                             pre_hosts,
-                        }
+                        },
                     }
                 };
 
@@ -3435,12 +3481,17 @@ async fn execute_data_rpc_dispatch<T: ControlTransport>(
                                     .to_owned();
                                 let egress_hosts =
                                     guard.agent().runtime().egress_hosts_reader(&id);
+                                let hard_deadline_unix_ms = guard
+                                    .agent()
+                                    .status(&id)
+                                    .and_then(|s| s.lease.hard_deadline_unix_ms);
                                 ctx.cache_fast_handle(
                                     &dispatch.sandbox,
                                     FastSandboxHandleEntry {
                                         handle: handle.clone(),
                                         isolation_class,
                                         egress_hosts,
+                                        hard_deadline_unix_ms,
                                     },
                                 );
                             }
@@ -4823,12 +4874,17 @@ async fn execute_command_dispatch<T: ControlTransport>(
             && handle.is_cacheable()
         {
             let egress_hosts = node.agent().runtime().egress_hosts_reader(&sb_id);
+            let hard_deadline_unix_ms = node
+                .agent()
+                .status(&sb_id)
+                .and_then(|s| s.lease.hard_deadline_unix_ms);
             fast_handles_for_task.pin().insert(
                 sandbox_key,
                 FastSandboxHandleEntry {
                     handle,
                     isolation_class: backend_isolation_class.clone(),
                     egress_hosts,
+                    hard_deadline_unix_ms,
                 },
             );
         } else {
@@ -4961,6 +5017,15 @@ async fn execute_command_dispatch<T: ControlTransport>(
     } else {
         None
     };
+    let is_start_like = matches!(
+        command.kind,
+        NodeCommandKind::Start | NodeCommandKind::Resume | NodeCommandKind::Restore { .. }
+    );
+    let event_observed_running =
+        event.observed == SandboxStateWire::Running && event.error.is_none();
+    let event_generation = event.generation;
+    let event_fence_token = event.fence_token;
+    let sandbox_name_for_orphan = sandbox_name.clone();
     let posted_ok = match ctx
         .transport
         .post_event_with_metadata(
@@ -4980,7 +5045,67 @@ async fn execute_command_dispatch<T: ControlTransport>(
                 error = %error,
                 "worker event delivery failed"
             );
-            false
+            if is_start_like && event_observed_running && is_stale_start_event_rejection(&error) {
+                // Control plane already fenced this (generation, fence_token) — e.g.,
+                // a short `hard_ttl_ms` expired while the VM was still `Creating`.
+                // Immediately tear down the local VM/TAP slot if no newer fence took over.
+                let orphan_shard = Arc::clone(
+                    &ctx.shards[worker_shard_index(&sandbox_name_for_orphan, ctx.shards.len())],
+                );
+                let owned_guard = orphan_shard.lock_owned().await;
+                let active_fences = Arc::clone(&ctx.active_fences);
+                let fast_handles = Arc::clone(&ctx.fast_handles);
+                let idle_reclaim_states = Arc::clone(&ctx.idle_reclaim_states);
+                let ingress_registry = ctx.ingress_registry.clone();
+                let private_mesh = ctx.private_mesh.clone();
+                let vfs_manager = ctx.vfs_manager.clone();
+                let dormant_handler = ctx.dormant_handler.clone();
+                let dormant_start_ops = Arc::clone(&ctx.dormant_start_ops);
+                let sandbox_attestation_meta = Arc::clone(&ctx.sandbox_attestation_meta);
+                let sb_name = sandbox_name_for_orphan;
+                let _ = tokio::task::spawn_blocking(move || {
+                    let mut node = owned_guard;
+                    let still_same_fence = active_fences.lock().is_ok_and(|fences| {
+                        fences.get(&sb_name).is_some_and(|entry| {
+                            entry.generation == event_generation
+                                && entry.fence_token == event_fence_token
+                        })
+                    });
+                    if !still_same_fence {
+                        return;
+                    }
+                    fast_handles.pin().remove(&sb_name);
+                    if let Ok(mut fences) = active_fences.lock() {
+                        fences.remove(&sb_name);
+                    }
+                    if let Ok(mut meta_map) = sandbox_attestation_meta.lock() {
+                        meta_map.remove(&sb_name);
+                    }
+                    remove_sandbox_idle_state(&idle_reclaim_states, &sb_name);
+                    if let Some(reg) = &ingress_registry {
+                        reg.unregister(&sb_name);
+                    }
+                    if let Some(mesh) = &private_mesh {
+                        mesh.on_sandbox_stopped_immediate(&sb_name);
+                    }
+                    if let Some(vfs) = &vfs_manager {
+                        vfs.teardown_sandbox(&sb_name, Some(event_fence_token));
+                    }
+                    if let Some(handler) = &dormant_handler {
+                        handler.unregister(&sb_name);
+                        if let Ok(mut map) = dormant_start_ops.lock() {
+                            map.remove(&sb_name);
+                        }
+                    }
+                    if let Ok(sb_id) = SandboxId::new(sb_name) {
+                        let _ = node.agent_mut().destroy(&sb_id);
+                    }
+                })
+                .await;
+                true
+            } else {
+                false
+            }
         }
     };
 
@@ -9665,6 +9790,382 @@ mod tests {
                 "paused sandbox must fail closed with 404 after fast-handle eviction, got {after_pause:?}"
             );
         }
+
+        let _ = shutdown_tx.send(true);
+        transport.notify.notify_waiters();
+        let _ = worker_handle.await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn direct_exec_fast_handle_enforces_short_hard_ttl_and_evicts() {
+        let transport = MockTransport::default();
+        let shards: Arc<Vec<NodeShard>> = Arc::new(vec![Arc::new(AsyncMutex::new(
+            LoopbackNode::new(NodeAgent::new(ManagedRuntime::InMemory(Box::new(
+                InMemoryRuntime::new(InMemoryRuntimeConfig {
+                    capacity_vcpus: 4,
+                    capacity_memory_mib: 2048,
+                    fail_every: None,
+                }),
+            )))),
+        ))]);
+        let config = ShardedWorkerConfig {
+            node_id: "ttl-fast-node".to_owned(),
+            pool: DEFAULT_POOL_ID.to_owned(),
+            availability_zone: None,
+            role: mabox_control::NodeRole::Compute,
+            physical_cpu: 4,
+            overcommit: OvercommitConfig::default(),
+            explicit_cpu: Some(4),
+            explicit_memory_mib: Some(2048),
+            fallback_memory_mib: None,
+            scale_explicit_with_overcommit: false,
+            lifecycle_concurrency: 2,
+            exec_concurrency: 4,
+            drain_concurrency: super::DEFAULT_DRAIN_CONCURRENCY,
+            long_poll_ms: Some(100),
+            active_long_poll_ms: None,
+            active_long_poll_grace: Duration::ZERO,
+            idle_poll_initial: Duration::from_millis(10),
+            idle_poll_max: Duration::from_millis(50),
+            local_gc_interval: None,
+            cloud_only: false,
+            cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
+            allowed_rootfs_dirs: Vec::new(),
+            profiles: ProfileCatalog::builtin(),
+            log_prefix: "test-ttl-fast",
+            on_sandbox_started: None,
+            preemption_checker: None,
+            ingress_registry: None,
+            on_edge_tunnel_addrs: None,
+            release_id: String::new(),
+            agent_version: String::new(),
+            supported_compat_classes: Vec::new(),
+            reattach_capable: false,
+            initial_reattached_sandboxes: Vec::new(),
+            preserved_sandboxes: Vec::new(),
+            handover_flag: None,
+            preserve_on_shutdown: false,
+            checkpoint_on_shutdown: false,
+            drain_strategy: None,
+            drain_handoff_timeout: None,
+            peer_advertise_addr: None,
+            peer_hints: None,
+            metrics: None,
+            isolation_classes: Vec::new(),
+            capabilities: Vec::new(),
+            capacity_cpu_millicores: 0,
+            capacity_gpus: 0,
+            gpu_model: None,
+            gpu_vram_mib: 0,
+            cuda_driver_version: None,
+            gpu_arch: None,
+            cuda_checkpoint_available: false,
+            trusted_tenant_scope: None,
+            dormant_handler: None,
+            mesh_advertise_addr: None,
+            private_mesh: None,
+            vfs_manager: None,
+            peer_client_config: None,
+            attestation_signer: None,
+        };
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let worker_handle = tokio::spawn(run_sharded_worker(
+            transport.clone(),
+            Arc::clone(&shards),
+            config,
+            shutdown_rx,
+            Some(ready_tx),
+        ));
+        ready_rx.await.expect("worker registered");
+
+        // Start a sandbox with a short 120ms hard_ttl_ms -> populates fast_handles with hard_deadline.
+        let start_spec = NodeSpec {
+            image_ref: "alpine:latest".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            disk_size_mib: None,
+            hard_ttl_ms: Some(120),
+            lease_ttl_ms: None,
+            renewal_window_ms: 20,
+            policy: SandboxPolicy::default(),
+        };
+        {
+            let mut pending = transport.pending.lock().expect("pending");
+            pending.commands.push(NodeDispatch {
+                tenant: "t1".to_owned(),
+                request: NodeApplyRequest {
+                    command: NodeCommand {
+                        operation_id: "op-start-ttl".to_owned(),
+                        sandbox: "sb-ttl".to_owned(),
+                        kind: NodeCommandKind::Start,
+                        generation: 0,
+                        fence_token: 1,
+                    },
+                    spec: start_spec,
+                    peer_hints: Vec::new(),
+                    local_only_checkpoint: false,
+                    eager_peer_handoff: false,
+                },
+            });
+        }
+        transport.notify.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if !transport.events.lock().expect("events").is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("start delivered");
+
+        // Wait past the 120ms hard_ttl_ms without sending Destroy yet.
+        tokio::time::sleep(Duration::from_millis(180)).await;
+
+        {
+            let mut pending = transport.pending.lock().expect("pending");
+            pending.data_rpcs.push(NodeDataRpcDispatch {
+                rpc_id: "rpc-expired-exec".to_owned(),
+                tenant: "t1".to_owned(),
+                sandbox: "sb-ttl".to_owned(),
+                kind: SandboxDataRpcKind::Exec {
+                    operation_id: "dexec-expired-1".to_owned(),
+                    request_id: 1,
+                    program: "/bin/echo".to_owned(),
+                    args: vec!["must-not-run".to_owned()],
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: Some(5_000),
+                },
+            });
+        }
+        transport.notify.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if !transport
+                    .data_rpc_results
+                    .lock()
+                    .expect("rpc results")
+                    .is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("expired exec rpc completed");
+
+        {
+            let results = transport.data_rpc_results.lock().expect("rpc results");
+            let (_, payload) = results.first().expect("result");
+            match payload {
+                DataRpcResultPayload::Error { status, message } => {
+                    assert_eq!(*status, 409);
+                    assert!(
+                        message.contains("lease has expired"),
+                        "expected lease expired error, got: {message}"
+                    );
+                }
+                other => panic!("expected 409 LeaseExpired error, got {other:?}"),
+            }
+        }
+
+        let _ = shutdown_tx.send(true);
+        transport.notify.notify_waiters();
+        let _ = worker_handle.await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn stale_fence_start_rejection_tears_down_orphaned_sandbox_with_zero_leaks() {
+        #[derive(Clone, Default)]
+        struct StaleRejectTransport {
+            pending: Arc<StdMutex<WorkerPollResponse>>,
+            rejected_events: Arc<StdMutex<Vec<NodeEvent>>>,
+            notify: Arc<Notify>,
+        }
+
+        impl ControlTransport for StaleRejectTransport {
+            fn poll(
+                &self,
+                _request: WorkerPollRequest,
+            ) -> impl std::future::Future<Output = Result<WorkerPollResponse, String>> + Send
+            {
+                let mut guard = self.pending.lock().expect("pending");
+                std::future::ready(Ok(std::mem::take(&mut *guard)))
+            }
+
+            fn post_event(
+                &self,
+                _tenant: String,
+                sandbox: String,
+                event: NodeEvent,
+                _telemetry: SandboxTelemetrySnapshot,
+            ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+                self.rejected_events.lock().expect("events").push(event);
+                std::future::ready(Err(format!(
+                    "HTTP 409 Conflict: stale fence token for sandbox {sandbox}"
+                )))
+            }
+
+            fn post_exec_event(
+                &self,
+                _tenant: String,
+                _sandbox: String,
+                _result: NodeExecResult,
+            ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+                std::future::ready(Ok(()))
+            }
+
+            fn node_notifier(&self, _node_id: &str) -> Option<Arc<Notify>> {
+                Some(Arc::clone(&self.notify))
+            }
+        }
+
+        assert!(super::is_stale_start_event_rejection(
+            "HTTP 409: stale fence token"
+        ));
+        assert!(super::is_stale_start_event_rejection(
+            "stale generation for sb-1"
+        ));
+        assert!(!super::is_stale_start_event_rejection(
+            "connection timed out"
+        ));
+
+        let transport = StaleRejectTransport::default();
+        let shards: Arc<Vec<NodeShard>> = Arc::new(vec![Arc::new(AsyncMutex::new(
+            LoopbackNode::new(NodeAgent::new(ManagedRuntime::InMemory(Box::new(
+                InMemoryRuntime::new(InMemoryRuntimeConfig {
+                    capacity_vcpus: 4,
+                    capacity_memory_mib: 2048,
+                    fail_every: None,
+                }),
+            )))),
+        ))]);
+        let config = ShardedWorkerConfig {
+            node_id: "orphan-cleanup-node".to_owned(),
+            pool: DEFAULT_POOL_ID.to_owned(),
+            availability_zone: None,
+            role: mabox_control::NodeRole::Compute,
+            physical_cpu: 4,
+            overcommit: OvercommitConfig::default(),
+            explicit_cpu: Some(4),
+            explicit_memory_mib: Some(2048),
+            fallback_memory_mib: None,
+            scale_explicit_with_overcommit: false,
+            lifecycle_concurrency: 2,
+            exec_concurrency: 2,
+            drain_concurrency: super::DEFAULT_DRAIN_CONCURRENCY,
+            long_poll_ms: Some(100),
+            active_long_poll_ms: None,
+            active_long_poll_grace: Duration::ZERO,
+            idle_poll_initial: Duration::from_millis(10),
+            idle_poll_max: Duration::from_millis(50),
+            local_gc_interval: None,
+            cloud_only: false,
+            cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
+            allowed_rootfs_dirs: Vec::new(),
+            profiles: ProfileCatalog::builtin(),
+            log_prefix: "test-orphan-cleanup",
+            on_sandbox_started: None,
+            preemption_checker: None,
+            ingress_registry: None,
+            on_edge_tunnel_addrs: None,
+            release_id: String::new(),
+            agent_version: String::new(),
+            supported_compat_classes: Vec::new(),
+            reattach_capable: false,
+            initial_reattached_sandboxes: Vec::new(),
+            preserved_sandboxes: Vec::new(),
+            handover_flag: None,
+            preserve_on_shutdown: false,
+            checkpoint_on_shutdown: false,
+            drain_strategy: None,
+            drain_handoff_timeout: None,
+            peer_advertise_addr: None,
+            peer_hints: None,
+            metrics: None,
+            isolation_classes: Vec::new(),
+            capabilities: Vec::new(),
+            capacity_cpu_millicores: 0,
+            capacity_gpus: 0,
+            gpu_model: None,
+            gpu_vram_mib: 0,
+            cuda_driver_version: None,
+            gpu_arch: None,
+            cuda_checkpoint_available: false,
+            trusted_tenant_scope: None,
+            dormant_handler: None,
+            mesh_advertise_addr: None,
+            private_mesh: None,
+            vfs_manager: None,
+            peer_client_config: None,
+            attestation_signer: None,
+        };
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let worker_handle = tokio::spawn(run_sharded_worker(
+            transport.clone(),
+            Arc::clone(&shards),
+            config,
+            shutdown_rx,
+            Some(ready_tx),
+        ));
+        ready_rx.await.expect("worker registered");
+
+        {
+            let mut pending = transport.pending.lock().expect("pending");
+            pending.commands.push(NodeDispatch {
+                tenant: "t1".to_owned(),
+                request: NodeApplyRequest {
+                    command: NodeCommand {
+                        operation_id: "op-start-orphan".to_owned(),
+                        sandbox: "sb-orphan".to_owned(),
+                        kind: NodeCommandKind::Start,
+                        generation: 0,
+                        fence_token: 1,
+                    },
+                    spec: NodeSpec {
+                        image_ref: "alpine:latest".to_owned(),
+                        vcpu_count: 1,
+                        memory_mib: 256,
+                        disk_size_mib: None,
+                        hard_ttl_ms: Some(100),
+                        lease_ttl_ms: None,
+                        renewal_window_ms: 20,
+                        policy: SandboxPolicy::default(),
+                    },
+                    peer_hints: Vec::new(),
+                    local_only_checkpoint: false,
+                    eager_peer_handoff: false,
+                },
+            });
+        }
+        transport.notify.notify_waiters();
+
+        // Wait for the rejected Start event AND automatic local orphan destroy.
+        let sb_id = mabox_core::SandboxId::new("sb-orphan").expect("id");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let event_seen = !transport.rejected_events.lock().expect("events").is_empty();
+                let cleaned = shards[0]
+                    .lock()
+                    .await
+                    .agent()
+                    .sandbox_state(&sb_id)
+                    .is_none();
+                if event_seen && cleaned {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("worker must automatically tear down stale-fenced sandbox with zero leaks");
 
         let _ = shutdown_tx.send(true);
         transport.notify.notify_waiters();

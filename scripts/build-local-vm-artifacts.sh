@@ -10,6 +10,117 @@ FORCE_REBUILD="${MABOX_FORCE_REBUILD:-0}"
 ALPINE_BRANCH="${MABOX_ALPINE_BRANCH:-v3.20}"
 ALPINE_MIRROR="${MABOX_ALPINE_MIRROR:-https://dl-cdn.alpinelinux.org/alpine}"
 OUTPUT_TARBALL="${MABOX_OUTPUT_TARBALL:-}"
+PRINT_MODULES=0
+
+# Canonical minimal guest kernel modules packed into initramfs.img (and staged
+# under /lib/modules/<kver>/ in rootfs.ext4). Resolved transitively via
+# modules.dep; any module built into vmlinux or arch-specific is skipped cleanly.
+BOOT_KERNEL_MODULES=(
+    virtio_pci
+    virtio_blk
+    virtio_console
+    virtio_balloon
+    virtio_rng
+    virtio_net
+    vsock
+    vmw_vsock_virtio_transport_common
+    vmw_vsock_virtio_transport
+    virtiofs
+    binfmt_misc
+    crc32c_generic
+    crc32c_intel
+    crc32_arm64
+    libcrc32c
+    ext4
+)
+
+CONTAINER_KERNEL_MODULES=(
+    overlay
+    veth
+    bridge
+    br_netfilter
+    nf_conntrack
+    nf_nat
+    nf_tables
+    nft_compat
+    nft_ct
+    nft_nat
+    nft_masq
+    nft_chain_nat
+    ip_tables
+    iptable_filter
+    iptable_nat
+    iptable_raw
+    xt_conntrack
+    xt_MASQUERADE
+    xt_addrtype
+    xt_nat
+    xt_tcpudp
+    xt_comment
+    vxlan
+)
+
+usage() {
+    cat <<'EOF'
+Usage: scripts/build-local-vm-artifacts.sh [options]
+
+Builds local Linux guest VM artifacts (vmlinux, fast-boot initramfs.img with
+minimal container runtime kernel modules, and ext4 rootfs.ext4) natively with
+zero Docker.
+
+Options:
+  --force          Rebuild artifacts even if already present
+  --print-modules  Print JSON manifest of requested kernel modules and exit 0
+  -h, --help       Show this help
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --force)
+            FORCE_REBUILD=1
+            shift
+            ;;
+        --print-modules)
+            PRINT_MODULES=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "error: unknown argument: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+join_json_array() {
+    local out=""
+    local item
+    for item in "$@"; do
+        if [[ -n "$out" ]]; then
+            out+=", "
+        fi
+        out+="\"${item}\""
+    done
+    printf '%s' "$out"
+}
+
+if (( PRINT_MODULES == 1 )); then
+    cat <<EOF
+{
+  "schema": "mabox-vm-kernel-modules-v1",
+  "alpine_branch": "${ALPINE_BRANCH}",
+  "boot_modules": [$(join_json_array "${BOOT_KERNEL_MODULES[@]}")],
+  "container_modules": [$(join_json_array "${CONTAINER_KERNEL_MODULES[@]}")],
+  "all_modules": [$(join_json_array "${BOOT_KERNEL_MODULES[@]}" "${CONTAINER_KERNEL_MODULES[@]}")]
+}
+EOF
+    exit 0
+fi
 
 HOST_OS="$(uname -s)"
 HOST_ARCH="$(uname -m)"
@@ -83,17 +194,24 @@ echo "==> Fetching Alpine ${ALPINE_BRANCH} (${LINUX_ARCH}) kernel, initramfs & r
 APK_CACHE_DIR="${CACHE_DIR}/alpine/${ALPINE_BRANCH}/${LINUX_ARCH}"
 mkdir -p "$APK_CACHE_DIR"
 
+PROD_MODULES_CSV="$(IFS=,; echo "${BOOT_KERNEL_MODULES[*]},${CONTAINER_KERNEL_MODULES[*]}")"
+CONTAINER_MODULES_CSV="$(IFS=,; echo "${CONTAINER_KERNEL_MODULES[*]}")"
+
 python3 - \
     "$ALPINE_MIRROR" \
     "$ALPINE_BRANCH" \
     "$LINUX_ARCH" \
     "$APK_CACHE_DIR" \
     "$TMP_WORK" \
-    "$HOST_OS" <<'PY'
+    "$HOST_OS" \
+    "$PROD_MODULES_CSV" \
+    "$CONTAINER_MODULES_CSV" <<'PY'
 import concurrent.futures
 import gzip
 import hashlib
 import io
+import json
+import lzma
 import os
 import re
 import shutil
@@ -104,7 +222,9 @@ import sys
 import tarfile
 import zlib
 
-mirror, branch, arch, cache_dir, work_dir, host_os = sys.argv[1:7]
+mirror, branch, arch, cache_dir, work_dir, host_os, prod_modules_csv, container_modules_csv = sys.argv[1:9]
+prod_wanted_modules = [m for m in prod_modules_csv.split(",") if m]
+container_wanted_modules = [m for m in container_modules_csv.split(",") if m]
 repo_url = f"{mirror.rstrip('/')}/{branch}/main/{arch}"
 
 def download_file(url: str, dest: str) -> None:
@@ -308,16 +428,24 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
 linux_virt_apk = os.path.join(cache_dir, apk_filename("linux-virt"))
 vmlinuz_bytes = None
 modules_dep = None
+kernel_release = None
+module_meta_blobs = {}
 module_blobs = {}
 for name, _member, payload in iter_apk_entries(linux_virt_apk):
     if name == "boot/vmlinuz-virt" and payload is not None:
         vmlinuz_bytes = payload
-    elif name.startswith("lib/modules/") and name.endswith("/modules.dep") and payload is not None:
-        modules_dep = payload.decode("utf-8", errors="replace")
     elif name.startswith("lib/modules/") and payload is not None:
         parts = name.split("/", 3)
         if len(parts) == 4:
-            module_blobs[parts[3]] = payload
+            if kernel_release is None:
+                kernel_release = parts[2]
+            rel_path = parts[3]
+            if rel_path == "modules.dep":
+                modules_dep = payload.decode("utf-8", errors="replace")
+            elif rel_path in ("modules.builtin", "modules.order", "modules.alias"):
+                module_meta_blobs[rel_path] = payload
+            else:
+                module_blobs[rel_path] = payload
 
 if not vmlinuz_bytes:
     raise RuntimeError("boot/vmlinuz-virt not found in linux-virt apk")
@@ -363,7 +491,7 @@ for line in (modules_dep or "").splitlines():
             by_name[short.replace("-", "_")] = mod
             break
 
-def resolve_modules(wanted: list[str]) -> list[tuple[str, bytes]]:
+def resolve_modules(wanted: list[str]) -> list[tuple[str, str, bytes]]:
     order = []
     visited = set()
     def visit(rel: str):
@@ -386,12 +514,15 @@ def resolve_modules(wanted: list[str]) -> list[tuple[str, bytes]]:
         if base.endswith(".ko.gz"):
             dst_name = base[:-6] + ".ko"
             blob = gzip.decompress(blob)
+        elif base.endswith(".ko.xz"):
+            dst_name = base[:-6] + ".ko"
+            blob = lzma.decompress(blob)
         elif base.endswith(".ko.zst"):
             dst_name = base[:-7] + ".ko"
             blob = subprocess.check_output(["zstd", "-dc"], input=blob)
         else:
             dst_name = base
-        result.append((dst_name, blob))
+        result.append((rel, dst_name, blob))
     return result
 
 # Extract busybox.static
@@ -468,25 +599,8 @@ class CpioBuilder:
         write_rec("TRAILER!!!", 0, b"", 0)
         return gzip.compress(bytes(out), compresslevel=1)
 
-# 3. Build production fast-boot initramfs.img
-prod_mods = resolve_modules([
-    "virtio_pci",
-    "virtio_blk",
-    "virtio_console",
-    "virtio_balloon",
-    "virtio_rng",
-    "vsock",
-    "vmw_vsock_virtio_transport_common",
-    "vmw_vsock_virtio_transport",
-    "virtiofs",
-    "overlay",
-    "binfmt_misc",
-    "crc32c_generic",
-    "crc32c_intel",
-    "crc32_arm64",
-    "libcrc32c",
-    "ext4",
-])
+# 3. Build production fast-boot initramfs.img (virtio + vsock + container runtime modules)
+prod_mods = resolve_modules(prod_wanted_modules)
 
 prod_cpio = CpioBuilder()
 for d in ("bin", "lib/modules", "proc", "sys", "dev", "mnt/root"):
@@ -496,7 +610,7 @@ for applet in ("sh", "mount", "umount", "mkdir", "sleep", "insmod", "switch_root
     prod_cpio.add_symlink(f"bin/{applet}", "busybox")
 
 prod_load_lines = []
-for mod_name, blob in prod_mods:
+for _rel_path, mod_name, blob in prod_mods:
     prod_cpio.add_file(f"lib/modules/{mod_name}", blob, 0o644)
     prod_load_lines.append(f"insmod /lib/modules/{mod_name} 2>/dev/null || true")
 
@@ -523,10 +637,41 @@ with open(prod_initrd_path, "wb") as fh:
     fh.write(prod_cpio.build_gzip())
 print(f"    packed {len(prod_mods)} kernel modules into initramfs.img ({os.path.getsize(prod_initrd_path) // 1024} KiB)")
 
-# 4. Stage offline local APK repository for rootfs assembly (used by both macOS VZ builder and Linux native builder)
+packed_mod_names = [mod_name[:-3] if mod_name.endswith(".ko") else mod_name for _, mod_name, _ in prod_mods]
+with open(os.path.join(work_dir, "packed-modules.json"), "w", encoding="utf-8") as fh:
+    json.dump({"kernel_release": kernel_release, "modules": packed_mod_names}, fh, indent=2)
+
+# 4. Stage offline local APK repository & minimal /lib/modules tree for rootfs assembly
 share_dir = os.path.join(work_dir, "build_share")
 repo_arch_dir = os.path.join(share_dir, "repo", arch)
 os.makedirs(repo_arch_dir, exist_ok=True)
+if kernel_release and prod_mods:
+    staged_mod_root = os.path.join(share_dir, "lib_modules", kernel_release)
+    os.makedirs(staged_mod_root, exist_ok=True)
+    staged_rel_set = set()
+    for rel_path, _mod_name, _blob in prod_mods:
+        raw_mod = module_blobs.get(rel_path)
+        if raw_mod is None:
+            continue
+        dst_mod = os.path.join(staged_mod_root, rel_path)
+        os.makedirs(os.path.dirname(dst_mod), exist_ok=True)
+        with open(dst_mod, "wb") as fh:
+            fh.write(raw_mod)
+        os.chmod(dst_mod, 0o644)
+        staged_rel_set.add(rel_path)
+    filtered_dep_lines = []
+    for rel_path in sorted(staged_rel_set):
+        reqs = [r for r in deps_map.get(rel_path, []) if r in staged_rel_set]
+        filtered_dep_lines.append(f"{rel_path}: {' '.join(reqs)}".rstrip())
+    with open(os.path.join(staged_mod_root, "modules.dep"), "w", encoding="utf-8") as fh:
+        fh.write("\n".join(filtered_dep_lines) + ("\n" if filtered_dep_lines else ""))
+    for meta_name, meta_blob in module_meta_blobs.items():
+        with open(os.path.join(staged_mod_root, meta_name), "wb") as fh:
+            fh.write(meta_blob)
+with open(os.path.join(share_dir, "mabox-containers.conf"), "w", encoding="utf-8") as fh:
+    fh.write("# Minimal container runtime kernel modules preloaded by Mabox\n")
+    for mod in container_wanted_modules:
+        fh.write(f"{mod}\n")
 shutil.copy2(apkindex_path, os.path.join(repo_arch_dir, "APKINDEX.tar.gz"))
 for pkg_name in rootfs_pkgs:
     fname = apk_filename(pkg_name)
@@ -581,7 +726,7 @@ if host_os == "Darwin":
                 b_cpio.add_file(name, payload, member.mode & 0o7777)
 
     b_load_lines = []
-    for mod_name, blob in builder_mods:
+    for _rel_path, mod_name, blob in builder_mods:
         b_cpio.add_file(f"lib/modules/{mod_name}", blob, 0o644)
         b_load_lines.append(f"insmod /lib/modules/{mod_name} 2>/dev/null || true")
 
@@ -617,8 +762,11 @@ if host_os == "Darwin":
         "add alpine-baselayout busybox ca-certificates curl e2fsprogs git iproute2 coreutils\n"
         "run_step umount /mnt/root/proc /mnt/root/dev\n"
         "run_step mkdir -p /mnt/root/dev/pts /mnt/root/tmp /mnt/root/run "
+        "/mnt/root/sys/fs/cgroup /mnt/root/lib/modules /mnt/root/etc/modules-load.d "
         "/mnt/root/etc/mabox /mnt/root/mnt/mabox_stage "
         "/mnt/root/usr/local/bin /mnt/root/sbin /mnt/root/workspace\n"
+        "if [ -d /mnt/build/lib_modules ]; then run_step cp -R /mnt/build/lib_modules/. /mnt/root/lib/modules; fi\n"
+        "if [ -f /mnt/build/mabox-containers.conf ]; then run_step cp /mnt/build/mabox-containers.conf /mnt/root/etc/modules-load.d/mabox-containers.conf; fi\n"
         "run_step cp /mnt/build/mabox-guest-agent /mnt/root/usr/local/bin/mabox-guest-agent\n"
         "run_step chmod 0755 /mnt/root/usr/local/bin/mabox-guest-agent\n"
         "run_step ln -sf /usr/local/bin/mabox-guest-agent /mnt/root/sbin/mabox-init\n"
@@ -752,9 +900,18 @@ elif [[ "$HOST_OS" == "Linux" ]]; then
             --repositories-file "$ROOTFS_DIR/etc/apk/repositories" \
             add alpine-baselayout busybox ca-certificates curl e2fsprogs git iproute2 coreutils >/dev/null
         mkdir -p \
-            "$ROOTFS_DIR/proc" "$ROOTFS_DIR/sys" "$ROOTFS_DIR/dev" "$ROOTFS_DIR/dev/pts" \
-            "$ROOTFS_DIR/tmp" "$ROOTFS_DIR/run" "$ROOTFS_DIR/etc/mabox" "$ROOTFS_DIR/mnt/mabox_stage" \
+            "$ROOTFS_DIR/proc" "$ROOTFS_DIR/sys" "$ROOTFS_DIR/sys/fs/cgroup" \
+            "$ROOTFS_DIR/dev" "$ROOTFS_DIR/dev/pts" \
+            "$ROOTFS_DIR/tmp" "$ROOTFS_DIR/run" "$ROOTFS_DIR/lib/modules" \
+            "$ROOTFS_DIR/etc/modules-load.d" "$ROOTFS_DIR/etc/mabox" \
+            "$ROOTFS_DIR/mnt/mabox_stage" \
             "$ROOTFS_DIR/usr/local/bin" "$ROOTFS_DIR/sbin" "$ROOTFS_DIR/workspace"
+        if [[ -d "$TMP_WORK/build_share/lib_modules" ]]; then
+            cp -a "$TMP_WORK/build_share/lib_modules/." "$ROOTFS_DIR/lib/modules/"
+        fi
+        if [[ -f "$TMP_WORK/build_share/mabox-containers.conf" ]]; then
+            cp "$TMP_WORK/build_share/mabox-containers.conf" "$ROOTFS_DIR/etc/modules-load.d/mabox-containers.conf"
+        fi
         cp "$GUEST_AGENT_BIN" "$ROOTFS_DIR/usr/local/bin/mabox-guest-agent"
         chmod 0755 "$ROOTFS_DIR/usr/local/bin/mabox-guest-agent"
         ln -sf /usr/local/bin/mabox-guest-agent "$ROOTFS_DIR/sbin/mabox-init"
@@ -787,13 +944,13 @@ mv -f "$ARTIFACTS_DIR/vmlinux.tmp" "$ARTIFACTS_DIR/vmlinux"
 mv -f "$ARTIFACTS_DIR/initramfs.img.tmp" "$ARTIFACTS_DIR/initramfs.img"
 mv -f "$ARTIFACTS_DIR/rootfs.ext4.tmp" "$ARTIFACTS_DIR/rootfs.ext4"
 
-python3 - "$ARTIFACTS_DIR" "$LINUX_ARCH" "$ALPINE_BRANCH" <<'PY'
+python3 - "$ARTIFACTS_DIR" "$LINUX_ARCH" "$ALPINE_BRANCH" "$TMP_WORK/packed-modules.json" <<'PY'
 import hashlib
 import json
 import os
 import sys
 
-out_dir, arch, branch = sys.argv[1:4]
+out_dir, arch, branch, packed_mods_path = sys.argv[1:5]
 files = {}
 for name in ("vmlinux", "initramfs.img", "rootfs.ext4"):
     p = os.path.join(out_dir, name)
@@ -802,7 +959,17 @@ for name in ("vmlinux", "initramfs.img", "rootfs.ext4"):
         for chunk in iter(lambda: fh.read(1024 * 1024), b""):
             h.update(chunk)
     files[name] = {"size_bytes": os.path.getsize(p), "sha256": h.hexdigest()}
-manifest = {"arch": arch, "alpine_branch": branch, "files": files}
+packed_info = {}
+if os.path.isfile(packed_mods_path):
+    with open(packed_mods_path, "r", encoding="utf-8") as fh:
+        packed_info = json.load(fh)
+manifest = {
+    "arch": arch,
+    "alpine_branch": branch,
+    "kernel_release": packed_info.get("kernel_release"),
+    "kernel_modules": packed_info.get("modules", []),
+    "files": files,
+}
 tmp = os.path.join(out_dir, "manifest.json.tmp")
 with open(tmp, "w", encoding="utf-8") as fh:
     json.dump(manifest, fh, indent=2)

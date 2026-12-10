@@ -3706,6 +3706,39 @@ impl ProfileCatalog {
     pub fn list(&self) -> Vec<&RuntimeProfile> {
         self.profiles.values().collect()
     }
+
+    /// Finds a Golden-Snapshot-backed profile whose baked `(vcpu_count, memory_mib)`
+    /// shape matches `(vcpu_count, memory_mib)` and whose optional `rootfs_ref`
+    /// matches `image_ref` when set.
+    ///
+    /// Prefers `"default"`, then `"ci-runner"`, then lexicographical profile order
+    /// so multi-shape Golden Snapshot deployments (e.g. `2C/2G` + `8C/16G`)
+    /// auto-promote matching shapes without requiring callers to name a profile.
+    #[must_use]
+    pub fn find_golden_for_shape(
+        &self,
+        vcpu_count: u8,
+        memory_mib: u32,
+        image_ref: Option<&str>,
+    ) -> Option<&RuntimeProfile> {
+        let matches = |profile: &RuntimeProfile| -> bool {
+            profile.golden_snapshot.is_some()
+                && profile.default_vcpu_count == vcpu_count
+                && profile.default_memory_mib == memory_mib
+                && profile
+                    .rootfs_ref
+                    .as_deref()
+                    .is_none_or(|rootfs| image_ref.is_none_or(|img| img == rootfs))
+        };
+        for preferred in ["default", "ci-runner"] {
+            if let Some(profile) = self.profiles.get(preferred)
+                && matches(profile)
+            {
+                return Some(profile);
+            }
+        }
+        self.profiles.values().find(|profile| matches(profile))
+    }
 }
 
 /// One command request sent from a control plane to a node agent.
@@ -19064,6 +19097,54 @@ mod tests {
             )
             .expect("big");
         assert_eq!(big.id, "node-cold");
+    }
+
+    #[test]
+    fn profile_catalog_find_golden_for_shape_matches_multi_shape() {
+        let multi_golden = ProfileCatalog::from_json_overlay(
+            r#"[
+                {
+                    "name": "default",
+                    "description": "2C/2G golden",
+                    "default_vcpu_count": 2,
+                    "default_memory_mib": 2048,
+                    "golden_snapshot": { "source_sandbox": "golden-default", "checkpoint_id": "v1" }
+                },
+                {
+                    "name": "ci-runner",
+                    "description": "8C/16G DAX/CI golden",
+                    "default_vcpu_count": 8,
+                    "default_memory_mib": 16384,
+                    "rootfs_ref": "/mnt/mabox/artifacts/dev-rootfs.ext4",
+                    "golden_snapshot": { "source_sandbox": "golden-ci-8c-16g", "checkpoint_id": "v1" }
+                }
+            ]"#,
+        )
+        .expect("multi-shape golden overlay");
+        assert_eq!(
+            multi_golden
+                .find_golden_for_shape(2, 2048, Some("/mnt/mabox/artifacts/dev-rootfs.ext4"))
+                .map(|p| p.name.as_str()),
+            Some("default")
+        );
+        assert_eq!(
+            multi_golden
+                .find_golden_for_shape(8, 16384, Some("/mnt/mabox/artifacts/dev-rootfs.ext4"))
+                .map(|p| p.name.as_str()),
+            Some("ci-runner")
+        );
+        // Rootfs mismatch must fail closed and never match a foreign golden snapshot.
+        assert!(
+            multi_golden
+                .find_golden_for_shape(8, 16384, Some("/other/rootfs.ext4"))
+                .is_none()
+        );
+        // Unbaked intermediate shape returns None (cold boot).
+        assert!(
+            multi_golden
+                .find_golden_for_shape(4, 8192, Some("/mnt/mabox/artifacts/dev-rootfs.ext4"))
+                .is_none()
+        );
     }
 
     #[test]

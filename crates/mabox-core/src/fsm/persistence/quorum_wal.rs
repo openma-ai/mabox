@@ -1025,4 +1025,34 @@ mod tests {
         corrupt.raft_purged_idx = corrupt.manifest_committed_idx + 1;
         assert!(gen_wal::check_state_invariants(&corrupt).is_err());
     }
+
+    #[test]
+    fn shard_helpers_and_error_display_enforce_boundaries() {
+        assert_eq!(route_volume_to_shard("vol-a", 0), 0);
+        assert_eq!(route_volume_to_shard("vol-a", 1), 0);
+        assert!(route_volume_to_shard("vol-a", 32) < 32);
+
+        let mut shard = QuorumWalShardState::default();
+        assert_eq!(shard.next_fence_epoch("v1"), 2);
+        assert_eq!(shard.pending_archive_range(), None);
+        assert_eq!(shard.safe_purge_watermark(), None);
+
+        shard.committed_raft_index = 5;
+        shard.archived_segment_end = 2;
+        assert_eq!(shard.pending_archive_range(), Some((3, 5)));
+        shard.archived_segment_end = 5;
+        assert_eq!(shard.pending_archive_range(), None);
+
+        shard.manifest_committed_end = 4;
+        shard.purged_raft_index = 2;
+        assert_eq!(shard.safe_purge_watermark(), Some(4));
+        shard.purged_raft_index = 4;
+        assert_eq!(shard.safe_purge_watermark(), None);
+
+        let stale = QuorumWalFsmError::StaleEpoch {
+            provided_epoch: 1,
+            current_epoch: 2,
+        };
+        assert!(stale.to_string().contains("stale volume epoch"));
+    }
 }

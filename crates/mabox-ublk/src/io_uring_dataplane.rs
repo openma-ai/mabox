@@ -288,6 +288,7 @@ fn portable_read_exact_at(file: &File, offset: u64, dst: &mut [u8]) -> io::Resul
 }
 
 #[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
 mod linux_impl {
     use std::fs::File;
     use std::io;
@@ -446,7 +447,7 @@ mod linux_impl {
                     "sendfile reached unexpected EOF",
                 ));
             }
-            let sent = written as u64;
+            let sent = u64::try_from(written).unwrap_or(0);
             remaining = remaining.saturating_sub(sent);
             total_sent = total_sent.saturating_add(sent);
         }
@@ -937,7 +938,7 @@ mod linux_impl {
             let total = buf.len();
             while !buf.is_empty() {
                 let want = u32::try_from(buf.len().min(SEND_ZC_SLICE_MAX))
-                    .unwrap_or(SEND_ZC_SLICE_MAX as u32);
+                    .unwrap_or(u32::try_from(SEND_ZC_SLICE_MAX).unwrap_or(u32::MAX));
                 // SAFETY: `IoUringSqe64` is plain C POD data; `buf` stays alive until BOTH the
                 // completion CQE AND any `IORING_CQE_F_NOTIF` CQE have been drained below.
                 let mut sqe: IoUringSqe64 = unsafe { zeroed() };

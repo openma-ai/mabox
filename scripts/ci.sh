@@ -239,6 +239,7 @@ mutants() {
         --file crates/mabox-core/src/fsm/checkpoint/exchange.rs \
         --file crates/mabox-core/src/fsm/checkpoint/lifecycle.rs \
         --file crates/mabox-core/src/fsm/checkpoint/peer_fetch.rs \
+        --file crates/mabox-core/src/fsm/checkpoint/tier2_writeback.rs \
         --file crates/mabox-core/src/fsm/checkpoint/upload_queue.rs \
         --file crates/mabox-core/src/fsm/guest_vfs/bridge.rs \
         --file crates/mabox-core/src/fsm/guest_vfs/service_proc.rs \
@@ -254,6 +255,7 @@ mutants() {
         --file crates/mabox-core/src/fsm/node/zram.rs \
         --file crates/mabox-core/src/fsm/persistence/dcs_fencing.rs \
         --file crates/mabox-core/src/fsm/persistence/group_commit.rs \
+        --file crates/mabox-core/src/fsm/persistence/quorum_wal.rs \
         --file crates/mabox-core/src/fsm/persistence/schema_migration.rs \
         --file crates/mabox-core/src/fsm/policy.rs \
         --file crates/mabox-core/src/fsm/postgres_ha.rs \

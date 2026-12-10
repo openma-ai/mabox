@@ -1263,7 +1263,11 @@ pub mod linux_impl {
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_lines,
+        clippy::too_many_arguments,
+        clippy::needless_pass_by_value
+    )]
     fn run_ublk_queue_worker(
         dev_id: i32,
         char_path: &Path,
@@ -1818,7 +1822,11 @@ pub mod linux_impl {
         }
     }
 
-    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_lines,
+        clippy::too_many_arguments,
+        clippy::needless_pass_by_value
+    )]
     fn run_ublk_cow_queue_worker(
         dev_id: i32,
         char_path: &Path,

@@ -21,7 +21,12 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUTPUT_ROOTFS="${MABOX_DEV_ROOTFS_OUT:-${ROOT_DIR}/dev-rootfs.ext4}"
-ROOTFS_SIZE_MIB="${MABOX_DEV_ROOTFS_SIZE_MIB:-4096}"
+# Default 16 GiB: the GitHub Actions hosted-runner disk floor (14 GB) is the
+# de-facto baseline coding agents and CI jobs assume (`npm`/`bun install` +
+# native addon builds of large monorepos exhaust 4 GiB). The image is sparse
+# with lazily initialised inode tables/journal, so on-disk and reflink/clone
+# cost stays ~= the used bytes and zero chunks are deduplicated remotely.
+ROOTFS_SIZE_MIB="${MABOX_DEV_ROOTFS_SIZE_MIB:-16384}"
 DEBIAN_SUITE="${MABOX_DEBIAN_SUITE:-bookworm}"
 DEBIAN_MIRROR="${MABOX_DEBIAN_MIRROR:-http://deb.debian.org/debian}"
 NODE_MAJOR="${MABOX_NODE_MAJOR:-22}"
@@ -92,7 +97,7 @@ build-essential, and static mabox-guest-agent as /sbin/mabox-init.
 
 Options:
   --output <path>       Output ext4 file path (default: ./dev-rootfs.ext4)
-  --size-mib <int>      Ext4 image size in MiB (default: 4096)
+  --size-mib <int>      Sparse ext4 image size in MiB (default: 16384)
   --arch <arch>         Target arch: x86_64/amd64 or aarch64/arm64
   --guest-agent <path>         Path to pre-built static Linux mabox-guest-agent binary
   --kernel-modules-dir <path>  Optional Debian/Linux /lib/modules/<kver> tree to stage minimal container modules from
@@ -456,9 +461,9 @@ TMP_IMG="${OUTPUT_ROOTFS}.tmp.$$"
 rm -f "$TMP_IMG"
 truncate -s "${ROOTFS_SIZE_MIB}M" "$TMP_IMG"
 if command -v mke2fs >/dev/null 2>&1; then
-    mke2fs -q -t ext4 -d "$ROOTFS_DIR" -L mabox-dev -F "$TMP_IMG"
+    mke2fs -q -t ext4 -E lazy_itable_init=1,lazy_journal_init=1 -d "$ROOTFS_DIR" -L mabox-dev -F "$TMP_IMG"
 else
-    mkfs.ext4 -q -d "$ROOTFS_DIR" -L mabox-dev -F "$TMP_IMG"
+    mkfs.ext4 -q -E lazy_itable_init=1,lazy_journal_init=1 -d "$ROOTFS_DIR" -L mabox-dev -F "$TMP_IMG"
 fi
 mv -f "$TMP_IMG" "$OUTPUT_ROOTFS"
 echo "==> Done: ${OUTPUT_ROOTFS} ($(du -h "$OUTPUT_ROOTFS" | awk '{print $1}'))"

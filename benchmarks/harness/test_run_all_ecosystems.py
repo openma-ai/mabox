@@ -185,6 +185,32 @@ class TestRunAllEcosystemsComputeSdk(unittest.TestCase):
         self.assertEqual(recs[0]["latencyMs"], 32)
         self.assertEqual(recs[1]["status"], "error")
 
+    def test_failed_lines_without_json_are_recorded_not_dropped(self) -> None:
+        # Real runner output for a DAX install failure: uppercase, no JSON.
+        recs = harness._parse_computesdk_task_records(
+            "  [mabox] Task 1/2: FAILED \u2014 dax_failed: install phase failed (exit code 1)\n"
+            "  [mabox] Task 2/2: FAILED \u2014 dax_failed: install phase failed (exit code 1)\n"
+        )
+        self.assertEqual([r["status"] for r in recs], ["error", "error"])
+        self.assertIn("install phase failed", recs[0]["data"]["error"])
+        # A malformed success line is still skipped (no fabricated success).
+        self.assertEqual(
+            harness._parse_computesdk_task_records("  [mabox] Task 1/1: success not-json\n"), []
+        )
+
+    def test_suite_timeout_floors(self) -> None:
+        import argparse
+
+        args = argparse.Namespace(computesdk_suite_timeout_s=240, computesdk_soak_shift_ms=30_000)
+        self.assertEqual(harness._effective_suite_timeout_s("burst_tti", args), 240)
+        # ci_capabilities waits out a 240 s instance deadline by design.
+        self.assertEqual(harness._effective_suite_timeout_s("ci_capabilities", args), 600)
+        self.assertEqual(harness._effective_suite_timeout_s("soak", args), 240)
+        args.computesdk_soak_shift_ms = 600_000
+        self.assertEqual(harness._effective_suite_timeout_s("soak", args), 780)
+        args.computesdk_suite_timeout_s = 1800
+        self.assertEqual(harness._effective_suite_timeout_s("ci_capabilities", args), 1800)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -689,24 +689,59 @@ def _run_cmd_with_pgid_timeout(
         return -1, stdout_txt or "", stderr_txt or "", True
 
 
+# Suites whose upstream script has an intrinsic minimum runtime: a shorter
+# harness timeout kills a healthy run (e.g. ci_capabilities waits out a 240 s
+# instance deadline by design before scoring it).
+_SUITE_MIN_TIMEOUT_S: dict[str, int] = {
+    "ci_capabilities": 600,
+}
+
+
+def _effective_suite_timeout_s(suite_key: str, args: argparse.Namespace) -> int:
+    """Per-suite timeout: the global cap raised to each suite's intrinsic floor."""
+    timeout_s = int(args.computesdk_suite_timeout_s)
+    floor = _SUITE_MIN_TIMEOUT_S.get(suite_key, 0)
+    if suite_key == "soak" and args.computesdk_soak_shift_ms is not None:
+        # One shift plus create/verify/teardown headroom.
+        floor = max(floor, int(args.computesdk_soak_shift_ms) // 1000 + 180)
+    return max(timeout_s, floor)
+
+
+_TASK_LINE_RE = re.compile(
+    r"\[mabox\]\s+Task\s+\d+/\d+:\s+(success|failed|error)\b\s*(.*)$", re.IGNORECASE
+)
+
+
 def _parse_computesdk_task_records(stdout_txt: str) -> list[dict[str, Any]]:
-    """Extract per-task JSON records emitted by `@benchsdk/runner` for `mabox`."""
+    """Extract per-task records emitted by `@benchsdk/runner` for `mabox`.
+
+    Success lines carry a JSON payload; failure lines look like
+    `Task 1/2: FAILED — dax_failed: <reason>` and carry no JSON, so they are
+    recorded as `error` tasks (never silently dropped) so official scoring
+    applies the suite's own success-rate penalty.
+    """
     records: list[dict[str, Any]] = []
     idx = 0
     for line in stdout_txt.splitlines():
-        m = re.search(r"\[mabox\]\s+Task\s+\d+/\d+:\s+(success|failed|error)\s+(\{.*\})", line)
+        m = _TASK_LINE_RE.search(line)
         if not m:
             continue
-        raw_status = m.group(1)
-        try:
-            data = json.loads(m.group(2))
-        except json.JSONDecodeError:
+        ok = m.group(1).lower() == "success"
+        rest = m.group(2).strip()
+        data: Any = None
+        if rest.startswith("{"):
+            try:
+                data = json.loads(rest)
+            except json.JSONDecodeError:
+                data = None
+        if ok and not isinstance(data, dict):
             continue
-        if not isinstance(data, dict):
-            continue
+        if not ok:
+            reason = rest.lstrip("\u2014-: ").strip()
+            data = data if isinstance(data, dict) else {"error": reason[:500]}
         rec: dict[str, Any] = {
             "taskIndex": idx,
-            "status": "success" if raw_status == "success" else "error",
+            "status": "success" if ok else "error",
             "data": data,
         }
         if isinstance(data.get("latencyMs"), (int, float)):
@@ -748,7 +783,10 @@ def _score_computesdk_stdout_via_runner(
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as rec_f:
         json.dump(records, rec_f)
         rec_path = rec_f.name
-    with tempfile.NamedTemporaryFile("w", suffix=".ts", delete=False, encoding="utf-8") as script_f:
+    # `.mts` forces ESM: a `.ts` helper outside any `"type": "module"` package is
+    # compiled by tsx as CommonJS, where the helper's top-level `await` is a
+    # syntax error (which previously degraded every runner-eval score to None).
+    with tempfile.NamedTemporaryFile("w", suffix=".mts", delete=False, encoding="utf-8") as script_f:
         script_f.write(helper)
         helper_path = script_f.name
     try:
@@ -828,6 +866,9 @@ def run_computesdk_ecosystem(args: argparse.Namespace) -> dict[str, Any]:
         env["SOAK_SHIFT_MS"] = str(args.computesdk_soak_shift_ms)
     if args.computesdk_soak_interval_ms is not None:
         env["SOAK_CHECK_INTERVAL_MS"] = str(args.computesdk_soak_interval_ms)
+    # Upstream sleeps 10 min before creating the soak box to align with its
+    # daily cron; it documents `0` for manual/local runs, which this harness is.
+    env.setdefault("SOAK_ROLLOVER_CREATE_DELAY_MS", "0")
     if args.ca_cert:
         env["MABOX_TLS_CA_FILE"] = args.ca_cert
     if args.client_cert:
@@ -887,7 +928,7 @@ def run_computesdk_ecosystem(args: argparse.Namespace) -> dict[str, Any]:
             cmd,
             cwd=str(csdk_dir),
             env=env,
-            timeout_s=args.computesdk_suite_timeout_s,
+            timeout_s=_effective_suite_timeout_s(suite_key, args),
         )
 
         wall_s = round(time.perf_counter() - t0, 2)
@@ -913,7 +954,11 @@ def run_computesdk_ecosystem(args: argparse.Namespace) -> dict[str, Any]:
                 else ("official_runner_eval" if runner_eval_score is not None else None)
             )
         )
-        ok = (not timed_out) and rc == 0
+        task_records = _parse_computesdk_task_records(stdout_txt)
+        all_tasks_failed = bool(task_records) and not any(
+            r["status"] == "success" for r in task_records
+        )
+        ok = (not timed_out) and rc == 0 and not all_tasks_failed
         if ok:
             succeeded_suites += 1
         else:

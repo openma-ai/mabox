@@ -4397,7 +4397,10 @@ impl FirecrackerRuntime {
         }
         // Auto-promote 2 MiB hugetlbfs for cold-boot persistent-volume VMs when
         // the host has sufficient free 2 MiB hugepages (eliminates ~65k 4 KiB
-        // KVM EPT page-fault VMEXITs during 256 MiB+ volume writes, 2x seqWrite).
+        // KVM EPT page-fault VMEXITs during 256 MiB+ volume writes, ~2x seqWrite).
+        // Also disable `track_dirty_pages` alongside `prefer_uffd`: KVM
+        // dirty-page logging splits 2 MiB EPT mappings back down to 4 KiB
+        // write-protected pages, nullifying hugetlbfs gains.
         if settings.huge_pages.is_none()
             && policy
                 .mounts
@@ -4407,6 +4410,7 @@ impl FirecrackerRuntime {
         {
             settings.huge_pages = Some(HugePagesConfig::Hugetlbfs2M);
             settings.prefer_uffd = false;
+            settings.track_dirty_pages = false;
         }
         settings
     }

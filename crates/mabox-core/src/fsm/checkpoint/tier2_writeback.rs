@@ -744,4 +744,53 @@ mod tests {
         assert_eq!(stale.state, gen2_state);
         assert_eq!(stale.effects, Vec::new());
     }
+
+    #[test]
+    fn guard_helpers_enforce_exact_boundaries() {
+        assert_eq!(WriteBackReplication::Single.target_replicas(), 1);
+        assert_eq!(
+            WriteBackReplication::Chained { replicas: 0 }.target_replicas(),
+            2
+        );
+        assert_eq!(
+            WriteBackReplication::Chained { replicas: 1 }.target_replicas(),
+            2
+        );
+        assert_eq!(
+            WriteBackReplication::Chained { replicas: 2 }.target_replicas(),
+            2
+        );
+        assert_eq!(
+            WriteBackReplication::Chained { replicas: 3 }.target_replicas(),
+            3
+        );
+        assert_eq!(
+            WriteBackReplication::Chained { replicas: 9 }.target_replicas(),
+            3
+        );
+
+        assert!(evaluate_writeback_eviction_guard(false, true).is_ok());
+        assert!(evaluate_writeback_eviction_guard(true, true).is_err());
+        assert!(evaluate_writeback_eviction_guard(false, false).is_err());
+
+        assert_eq!(evaluate_replica_prune_guard(true, 2), Ok(true));
+        assert_eq!(evaluate_replica_prune_guard(true, 1), Ok(false));
+        assert!(evaluate_replica_prune_guard(false, 2).is_err());
+
+        assert!(evaluate_chain_quorum_ack(WriteBackReplication::Single, 1, true).is_ok());
+        assert!(evaluate_chain_quorum_ack(WriteBackReplication::Single, 1, false).is_err());
+        assert!(
+            evaluate_chain_quorum_ack(WriteBackReplication::Chained { replicas: 2 }, 1, true)
+                .is_err()
+        );
+        assert!(
+            evaluate_chain_quorum_ack(WriteBackReplication::Chained { replicas: 2 }, 2, true)
+                .is_ok()
+        );
+
+        assert!(is_orphan_temp_sweep_eligible(100, 100, false));
+        assert!(is_orphan_temp_sweep_eligible(101, 100, false));
+        assert!(!is_orphan_temp_sweep_eligible(99, 100, false));
+        assert!(!is_orphan_temp_sweep_eligible(100, 100, true));
+    }
 }

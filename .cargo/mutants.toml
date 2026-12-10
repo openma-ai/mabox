@@ -5,6 +5,7 @@
 examine_globs = [
     "crates/mabox-core/src/fsm/checkpoint/lifecycle.rs",
     "crates/mabox-core/src/fsm/checkpoint/peer_fetch.rs",
+    "crates/mabox-core/src/fsm/checkpoint/tier2_writeback.rs",
     "crates/mabox-core/src/fsm/checkpoint/upload_queue.rs",
     "crates/mabox-core/src/fsm/guest_vfs/bridge.rs",
     "crates/mabox-core/src/fsm/guest_vfs/service_proc.rs",
@@ -18,6 +19,7 @@ examine_globs = [
     "crates/mabox-core/src/fsm/node/worker.rs",
     "crates/mabox-core/src/fsm/persistence/dcs_fencing.rs",
     "crates/mabox-core/src/fsm/persistence/group_commit.rs",
+    "crates/mabox-core/src/fsm/persistence/quorum_wal.rs",
     "crates/mabox-core/src/fsm/persistence/schema_migration.rs",
     "crates/mabox-core/src/fsm/policy.rs",
     "crates/mabox-core/src/fsm/postgres_ha.rs",

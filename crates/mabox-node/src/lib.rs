@@ -1964,6 +1964,22 @@ fn host_allows_io_uring() -> bool {
     }
 }
 
+fn host_has_free_2m_hugepages(memory_mib: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let required_pages = u64::from(memory_mib).div_ceil(2).saturating_add(16);
+        fs::read_to_string("/sys/kernel/mm/hugepages/hugepages-2048kB/free_hugepages")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .is_some_and(|free| free >= required_pages)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = memory_mib;
+        false
+    }
+}
+
 /// Per-sandbox metering telemetry captured during lifecycle transitions (`pause` / `destroy`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SandboxTelemetrySnapshot {
@@ -4379,6 +4395,19 @@ impl FirecrackerRuntime {
             settings.boot_args =
                 template_builder::apply_init_to_boot_args(&settings.boot_args, init_path);
         }
+        // Auto-promote 2 MiB hugetlbfs for cold-boot persistent-volume VMs when
+        // the host has sufficient free 2 MiB hugepages (eliminates ~65k 4 KiB
+        // KVM EPT page-fault VMEXITs during 256 MiB+ volume writes, 2x seqWrite).
+        if settings.huge_pages.is_none()
+            && policy
+                .mounts
+                .iter()
+                .any(|m| m.kind == mabox_control::MountKind::Volume)
+            && spec.is_some_and(|s| host_has_free_2m_hugepages(s.memory_mib))
+        {
+            settings.huge_pages = Some(HugePagesConfig::Hugetlbfs2M);
+            settings.prefer_uffd = false;
+        }
         settings
     }
 
@@ -4557,12 +4586,16 @@ impl FirecrackerRuntime {
             .labels
             .get("mabox.tenant")
             .map(String::as_str);
+        let mount_opts = storage_mounts::PrepareMountsOptions {
+            kernel_supports_xfs: storage_mounts::kernel_image_supports_xfs(&settings.kernel_image),
+            ..storage_mounts::PrepareMountsOptions::default()
+        };
         let prepared_mounts = match storage_mounts::prepare_firecracker_mounts_with_resolver(
             &self.storage,
             sandbox_dir,
             &normalized_policy,
             &self.config.secret_overrides,
-            &storage_mounts::PrepareMountsOptions::default(),
+            &mount_opts,
             &self.secret_resolver,
             tenant,
         ) {
@@ -5909,13 +5942,28 @@ impl FirecrackerRuntime {
             .map_err(FirecrackerRuntimeError::Api)?;
         for drive in extra_drives {
             // Only disposable ephemeral CoW/shadow drives inherit `Unsafe` cache;
-            // non-ephemeral `ReadWrite` drives always remain `Writeback`.
+            // persistent `/v1/volumes` and non-ephemeral `ReadWrite` drives strictly
+            // enforce `Writeback` so guest `REQ_OP_FLUSH` barriers are never silently
+            // dropped by Firecracker's default `Unsafe` cache mode.
             let drive_cache_type = if drive.is_ephemeral {
                 settings.rootfs_cache_type
-            } else if settings.rootfs_cache_type.is_some() && !drive.is_read_only {
+            } else if (drive.is_persistent_volume || settings.rootfs_cache_type.is_some())
+                && !drive.is_read_only
+            {
                 Some(DriveCacheType::Writeback)
             } else {
                 None
+            };
+            // Keep persistent volumes on Firecracker `Sync` (never `io_uring` `Async`):
+            // empirically verified on PCIe Gen5 NVMe + Linux 7.0 that `IORING_OP_FSYNC`
+            // punts synchronous `VIRTIO_BLK_T_FLUSH` barriers to kernel `io-wq` threads
+            // (~2x slower small-file fsync throughput than `Sync`).
+            let drive_io_engine = if drive.is_persistent_volume {
+                settings
+                    .drive_io_engine
+                    .filter(|engine| *engine == DriveIoEngine::Sync)
+            } else {
+                settings.drive_io_engine
             };
             session
                 .put_drive(&Drive {
@@ -5924,7 +5972,7 @@ impl FirecrackerRuntime {
                     is_root_device: false,
                     is_read_only: drive.is_read_only,
                     cache_type: drive_cache_type,
-                    io_engine: settings.drive_io_engine,
+                    io_engine: drive_io_engine,
                     rate_limiter: settings.drive_rate_limiter.clone(),
                 })
                 .map_err(FirecrackerRuntimeError::Api)?;

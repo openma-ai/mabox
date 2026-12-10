@@ -1,0 +1,58 @@
+{
+  "source_repo": "https://github.com/ClickHouse/ClickBench",
+  "captured_utc": "2026-12-10T00:36:00Z",
+  "notes": "Verbatim official upstream ClickBench (100M-row hits dataset, 43 queries) reference snapshots for MotherDuck (DuckLake) and single-node DuckDB (Parquet). Note that MotherDuck runs carry the upstream 'no-cold' tag because hosted storage caches cannot be dropped between runs.",
+  "baselines": {
+    "motherduck_ducklake_pulse": {
+      "system": "MotherDuck (DuckLake)",
+      "machine": "Motherduck: pulse",
+      "date": "2026-11-15",
+      "source_url": "https://raw.githubusercontent.com/ClickHouse/ClickBench/main/motherduck-ducklake/results/20261115/pulse.json",
+      "queries_ok": 43,
+      "cold_total_s": 415.49,
+      "hot_best_total_s": 349.19,
+      "load_time_s": 3755.058,
+      "tags": ["serverless", "managed", "ducklake", "no-cold"]
+    },
+    "motherduck_ducklake_standard": {
+      "system": "MotherDuck (DuckLake)",
+      "machine": "Motherduck: standard",
+      "date": "2026-11-15",
+      "source_url": "https://raw.githubusercontent.com/ClickHouse/ClickBench/main/motherduck-ducklake/results/20261115/standard.json",
+      "queries_ok": 43,
+      "cold_total_s": 88.97,
+      "hot_best_total_s": 22.73,
+      "load_time_s": 39.054,
+      "startup_time_s": 0.657,
+      "data_size_bytes": 14210909381,
+      "concurrent_qps": 0.635,
+      "tags": ["serverless", "managed", "ducklake", "no-cold"]
+    },
+    "motherduck_ducklake_jumbo": {
+      "system": "MotherDuck (DuckLake)",
+      "machine": "Motherduck: jumbo",
+      "date": "2026-11-15",
+      "source_url": "https://raw.githubusercontent.com/ClickHouse/ClickBench/main/motherduck-ducklake/results/20261115/jumbo.json",
+      "queries_ok": 43,
+      "cold_total_s": 44.22,
+      "hot_best_total_s": 13.24,
+      "load_time_s": 27.901,
+      "startup_time_s": 0.588,
+      "data_size_bytes": 14199089053,
+      "concurrent_qps": 1.833,
+      "tags": ["serverless", "managed", "ducklake", "no-cold"]
+    },
+    "duckdb_parquet_c6a_2xlarge": {
+      "system": "DuckDB (Parquet, single)",
+      "machine": "c6a.2xlarge (8 vCPU / 16 GiB RAM)",
+      "date": "2026-11-10",
+      "source_url": "https://raw.githubusercontent.com/ClickHouse/ClickBench/main/duckdb-parquet/results/20261110/c6a.2xlarge.json",
+      "queries_ok": 43,
+      "cold_total_s": 132.00,
+      "hot_best_total_s": 53.61,
+      "load_time_s": 0.0,
+      "data_size_bytes": 14779976446,
+      "tags": ["embedded", "parquet", "8-vcpu-16gib"]
+    }
+  }
+}

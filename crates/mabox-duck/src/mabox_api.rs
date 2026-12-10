@@ -4,7 +4,7 @@
 //! `mabox-node`, `mabox-storage`, `mabox-proxy`, or `mabox-vfs`. All sandbox
 //! lifecycle and execution calls cross [`MaboxControlClient`] against the real
 //! documented `mabox-control` HTTP routes:
-//! - `POST /v1/command` (`op`: `"create"` | `"pause"` | `"resume"` | `"destroy"`)
+//! - `POST /v1/command` (`op`: `"create"` | `"pause"` | `"resume"` | `"fork"` | `"destroy"`)
 //! - `GET /v1/sandboxes/{sandbox_id}?tenant={tenant}`
 //! - `GET /v1/operation/{operation_id}`
 //! - `POST /v1/exec`
@@ -87,6 +87,17 @@ pub trait MaboxControlClient: Send + Sync {
         sandbox_id: &'a str,
         checkpoint_id: &'a str,
     ) -> BoxFuture<'a, Result<(), MaboxApiError>>;
+
+    /// Forks a child branch sandbox from `source_sandbox_id` via `POST /v1/command`
+    /// (`op: "fork"`). Returns `Ok(None)` if the source sandbox has not been
+    /// materialized yet (lazy scale-to-zero branch creation).
+    fn fork_sandbox<'a>(
+        &'a self,
+        tenant: &'a str,
+        source_sandbox_id: &'a str,
+        child_sandbox_id: &'a str,
+        now_unix_ms: u64,
+    ) -> BoxFuture<'a, Result<Option<SandboxInfo>, MaboxApiError>>;
 
     /// Executes a command inside a running tenant sandbox via `POST /v1/exec`.
     fn exec_in_sandbox<'a>(
@@ -318,6 +329,37 @@ impl MaboxControlClient for HttpMaboxControlClient {
         })
     }
 
+    fn fork_sandbox<'a>(
+        &'a self,
+        tenant: &'a str,
+        source_sandbox_id: &'a str,
+        child_sandbox_id: &'a str,
+        now_unix_ms: u64,
+    ) -> BoxFuture<'a, Result<Option<SandboxInfo>, MaboxApiError>> {
+        Box::pin(async move {
+            let Some(_source) = self.fetch_sandbox(tenant, source_sandbox_id).await? else {
+                return Ok(None);
+            };
+            let payload = json!({
+                "op": "fork",
+                "source_tenant": tenant,
+                "source_sandbox": source_sandbox_id,
+                "child_tenant": tenant,
+                "child_sandbox": child_sandbox_id,
+                "idempotency_key": format!("duck-fork-{source_sandbox_id}-{child_sandbox_id}"),
+                "now_unix_ms": now_unix_ms,
+            });
+            let (status, body) = self.post_json("/v1/command", &payload).await?;
+            if !(200..300).contains(&status) {
+                return Err(MaboxApiError::new(Some(status), body.to_string()));
+            }
+            if let Some(op_id) = body["operation_id"].as_str() {
+                self.wait_operation(op_id).await?;
+            }
+            self.fetch_sandbox(tenant, child_sandbox_id).await
+        })
+    }
+
     fn exec_in_sandbox<'a>(
         &'a self,
         tenant: &'a str,
@@ -360,6 +402,7 @@ struct InMemoryControlState {
     sandboxes: BTreeMap<(String, String), SandboxInfo>,
     wake_calls: u64,
     pause_calls: u64,
+    fork_calls: u64,
     fail_next_wake: bool,
 }
 
@@ -386,6 +429,12 @@ impl InMemoryMaboxControlClient {
     #[must_use]
     pub fn pause_calls(&self) -> u64 {
         self.inner.lock().map_or(0, |g| g.pause_calls)
+    }
+
+    /// Returns total `CoW` sandbox fork invocations observed across tests.
+    #[must_use]
+    pub fn fork_calls(&self) -> u64 {
+        self.inner.lock().map_or(0, |g| g.fork_calls)
     }
 
     /// Returns the observed state of `(tenant, sandbox_id)` if registered.
@@ -454,6 +503,37 @@ impl MaboxControlClient for InMemoryMaboxControlClient {
                 entry.revision = entry.revision.saturating_add(1);
             }
             Ok(())
+        })
+    }
+
+    fn fork_sandbox<'a>(
+        &'a self,
+        tenant: &'a str,
+        source_sandbox_id: &'a str,
+        child_sandbox_id: &'a str,
+        _now_unix_ms: u64,
+    ) -> BoxFuture<'a, Result<Option<SandboxInfo>, MaboxApiError>> {
+        let src_key = (tenant.to_owned(), source_sandbox_id.to_owned());
+        let child_key = (tenant.to_owned(), child_sandbox_id.to_owned());
+        let tenant_owned = tenant.to_owned();
+        let child_owned = child_sandbox_id.to_owned();
+        let state_arc = Arc::clone(&self.inner);
+        Box::pin(async move {
+            let mut guard = state_arc
+                .lock()
+                .map_err(|_| MaboxApiError::new(Some(500), "in-memory control lock poisoned"))?;
+            if !guard.sandboxes.contains_key(&src_key) {
+                return Ok(None);
+            }
+            guard.fork_calls = guard.fork_calls.saturating_add(1);
+            let child = SandboxInfo {
+                sandbox_id: child_owned,
+                tenant: tenant_owned,
+                observed_state: "Paused".to_owned(),
+                revision: 1,
+            };
+            guard.sandboxes.insert(child_key, child.clone());
+            Ok(Some(child))
         })
     }
 

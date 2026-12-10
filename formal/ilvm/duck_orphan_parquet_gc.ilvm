@@ -1,0 +1,124 @@
+// First-Principles ILVM specification for RFC-0005 Phase 2 (`#173`):
+// Trusted Out-of-Band Grace-Window Orphan Parquet Compactor / GC across
+// `main` and `#90` HA PG CoW analytical data branches (`INV-S25`, `INV-L12`,
+// aligned with `ADR-021` `INV-S18`).
+
+module duck_orphan_parquet_gc version 1
+
+type ParquetState = enum { Absent, Streaming, Durable, Deleted }
+type AgeBand = enum { Young, PastGrace }
+type RefLifecycle = enum { Unreferenced, Live, Released }
+
+state DuckOrphanParquetGc {
+  parquet_state: ParquetState = Absent,
+  parquet_age: AgeBand = Young,
+  main_ref: RefLifecycle = Unreferenced,
+  branch_ref: RefLifecycle = Unreferenced,
+  worm_put_acked: bool = false,
+  gc_sweep_acked: bool = false,
+}
+
+effects {
+  mutating upload_parquet_worm() -> ()
+    apply {
+      parquet_state = Durable;
+      parquet_age = Young;
+    };
+
+  mutating gc_delete_orphan_parquet() -> ()
+    apply {
+      parquet_state = Deleted;
+      worm_put_acked = false;
+    };
+}
+
+invariant INV_GC_NEVER_DELETES_LIVE_PARQUET "Trusted orphan GC MUST NEVER delete a Parquet object referenced by main or any CoW branch" {
+  (main_ref == Live => parquet_state == Durable) &&
+  (branch_ref == Live => parquet_state == Durable) &&
+  (main_ref == Released => (parquet_state == Durable || parquet_state == Deleted)) &&
+  (branch_ref == Released => (parquet_state == Durable || parquet_state == Deleted)) &&
+  (branch_ref != Unreferenced => main_ref != Unreferenced) &&
+  (parquet_state == Deleted => (main_ref != Live && branch_ref != Live)) &&
+  (worm_put_acked == true => parquet_state == Durable)
+}
+
+invariant INV_GC_NEVER_DELETES_YOUNG_PARQUET "Trusted orphan GC MUST NEVER delete a Parquet object younger than gc_grace" {
+  (parquet_state == Deleted => parquet_age == PastGrace) &&
+  (gc_sweep_acked == true => (parquet_state == Deleted && main_ref != Live && branch_ref != Live && parquet_age == PastGrace))
+}
+
+eventually strong_fair LIVE_ORPHAN_PARQUET_RECLAIMED "Under fair GC sweeps, every unreferenced durable orphan Parquet past grace eventually converges to Deleted" {
+  (parquet_state == Durable && main_ref != Live && branch_ref != Live && parquet_age == PastGrace) ~> parquet_state == Deleted
+}
+
+// Ambient physical time progression: grace window elapses for existing Parquet objects.
+flow clock_tick_gc_grace() {
+  if parquet_state == Streaming || parquet_state == Durable {
+    parquet_age = PastGrace;
+  }
+  return Ok();
+}
+
+flow start_parquet_stream()
+  requires parquet_state == Absent
+{
+  parquet_state = Streaming;
+  parquet_age = Young;
+  return Ok();
+}
+
+flow finish_parquet_writethrough()
+  requires parquet_state == Streaming
+{
+  @worm_put
+  perform upload_parquet_worm() on {
+    Rejected | Ambiguous => {
+      return Err("worm_put_failed");
+    }
+  };
+  worm_put_acked = true;
+  return Ok();
+}
+
+// Monotonic WORM snapshot reference: a Parquet file is committed to main at most once.
+flow commit_main_reference()
+  requires parquet_state == Durable && main_ref == Unreferenced
+{
+  main_ref = Live;
+  return Ok();
+}
+
+// O(1) PG CoW branch fork pins the parent Parquet file without copying data.
+flow cow_fork_branch_reference()
+  requires parquet_state == Durable && main_ref == Live && branch_ref == Unreferenced
+{
+  branch_ref = Live;
+  return Ok();
+}
+
+flow expire_main_snapshot_ref()
+  requires main_ref == Live
+{
+  main_ref = Released;
+  return Ok();
+}
+
+flow drop_branch_ref()
+  requires branch_ref == Live
+{
+  branch_ref = Released;
+  return Ok();
+}
+
+flow gc_sweep_orphan_parquet()
+  requires parquet_state == Durable && main_ref != Live && branch_ref != Live && parquet_age == PastGrace
+{
+  @gc_delete
+  perform gc_delete_orphan_parquet() on {
+    Rejected | Ambiguous => {
+      return Err("gc_delete_retry");
+    }
+  };
+  gc_sweep_acked = true;
+  return Ok();
+}

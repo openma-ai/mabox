@@ -10,6 +10,9 @@
 //! - `POST /v1/lakes/{lake_id}/branches`
 //! - `POST /v1/lakes/{lake_id}/sessions/pause`
 //! - `GET  /v1/lakes/{lake_id}/mount-spec`
+//! - `POST /v1/lakes/{lake_id}/gc`
+//! - `POST /v1/lakes/{lake_id}/flight/query`
+//! - `GET  /v1/lakes/{lake_id}/flight/info`
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -29,7 +32,7 @@ use tokio::net::TcpListener;
 
 use crate::service::{
     CallerIdentity, CreateBranchRequest, CreateLakeRequest, DuckService, PauseSessionRequest,
-    QueryLakeRequest, ServiceError,
+    QueryLakeRequest, RunOrphanGcRequest, ServiceError,
 };
 
 /// Strict maximum HTTP request body size (8 MiB) to bound memory allocation.
@@ -42,6 +45,8 @@ pub struct ServerOptions {
     pub default_tenant: String,
     /// Optional shared bearer token required on all `/v1/*` routes when set (fail-closed).
     pub auth_token: Option<String>,
+    /// Optional PostgreSQL v3 wire gateway listen address advertised via `/flight/info`.
+    pub pg_wire_listen: Option<String>,
 }
 
 /// Starts serving HTTP requests on an already-bound [`TcpListener`].
@@ -197,8 +202,16 @@ async fn handle_request(
     }
 
     if let Some(rest) = path.strip_prefix("/v1/lakes/")
-        && let Some(resp) =
-            handle_lake_subroute(method, rest, query.as_deref(), req, &caller, service).await
+        && let Some(resp) = handle_lake_subroute(
+            method,
+            rest,
+            query.as_deref(),
+            req,
+            &caller,
+            service,
+            options,
+        )
+        .await
     {
         return resp;
     }
@@ -207,6 +220,7 @@ async fn handle_request(
     error_response(StatusCode::NOT_FOUND, &format!("route not found: {path}"))
 }
 
+#[allow(clippy::too_many_lines)]
 async fn handle_lake_subroute(
     method: Method,
     subpath: &str,
@@ -214,6 +228,7 @@ async fn handle_lake_subroute(
     req: Request<Incoming>,
     caller: &CallerIdentity,
     service: &DuckService,
+    options: &ServerOptions,
 ) -> Option<Response<Full<Bytes>>> {
     let segments: Vec<&str> = subpath.split('/').collect();
     match (method, segments.as_slice()) {
@@ -299,6 +314,56 @@ async fn handle_lake_subroute(
                 },
             )
         }
+        (Method::POST, [lake_id, "gc"]) => {
+            let body = match read_bounded_body(req).await {
+                Ok(b) => b,
+                Err(resp) => return Some(*resp),
+            };
+            let parsed: RunOrphanGcRequest = if body.is_empty() {
+                RunOrphanGcRequest::default()
+            } else {
+                match serde_json::from_slice(&body) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return Some(error_response(
+                            StatusCode::BAD_REQUEST,
+                            &format!("invalid gc JSON: {e}"),
+                        ));
+                    }
+                }
+            };
+            Some(match service.run_orphan_gc(caller, lake_id, parsed).await {
+                Ok(report) => json_response(StatusCode::OK, &report),
+                Err(err) => service_error_response(&err),
+            })
+        }
+        (Method::POST, [lake_id, "flight", "query"]) => {
+            let body = match read_bounded_body(req).await {
+                Ok(b) => b,
+                Err(resp) => return Some(*resp),
+            };
+            let parsed: QueryLakeRequest = match serde_json::from_slice(&body) {
+                Ok(r) => r,
+                Err(e) => {
+                    return Some(error_response(
+                        StatusCode::BAD_REQUEST,
+                        &format!("invalid flight query JSON: {e}"),
+                    ));
+                }
+            };
+            Some(
+                match service.query_columnar(caller, lake_id, parsed).await {
+                    Ok(resp) => json_response(StatusCode::OK, &resp),
+                    Err(err) => service_error_response(&err),
+                },
+            )
+        }
+        (Method::GET, [lake_id, "flight", "info"]) => Some(
+            match service.protocol_info(caller, lake_id, options.pg_wire_listen.clone()) {
+                Ok(info) => json_response(StatusCode::OK, &info),
+                Err(err) => service_error_response(&err),
+            },
+        ),
         _ => None,
     }
 }

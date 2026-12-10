@@ -257,6 +257,7 @@ mutants() {
         --file crates/mabox-core/src/fsm/persistence/group_commit.rs \
         --file crates/mabox-core/src/fsm/persistence/quorum_wal.rs \
         --file crates/mabox-core/src/fsm/persistence/schema_migration.rs \
+        --file crates/mabox-core/src/fsm/pg_notify.rs \
         --file crates/mabox-core/src/fsm/policy.rs \
         --file crates/mabox-core/src/fsm/postgres_ha.rs \
         --file crates/mabox-core/src/fsm/rollout.rs \
@@ -277,6 +278,7 @@ mutants() {
         --file crates/mabox-core/src/fsm/vfs/cache.rs \
         --file crates/mabox-core/src/fsm/vfs/fence.rs \
         --file crates/mabox-core/src/fsm/vfs/staging.rs \
+        --file crates/mabox-core/src/fsm/volume.rs \
         --file crates/mabox-core/src/fsm/workspace.rs \
         --output target/mutants-core \
         -- --locked

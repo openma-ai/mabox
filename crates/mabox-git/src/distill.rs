@@ -18,56 +18,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 
+pub use mabox_core::promote::{
+    DEFAULT_OUTPUT_MANIFEST_PATH as OUTPUT_MANIFEST_PATH, ManifestValidationError,
+    OUTPUT_MANIFEST_SCHEMA_VERSION as OUTPUT_MANIFEST_VERSION, OutputManifest, OutputRuntime,
+    PromoteRoute, PromoteRouteTarget, parse_output_manifest_json, validate_bundle_entry_path,
+    validate_manifest_path, validate_wasm_entry_bytes, validate_workerd_bundle_static,
+};
 use serde::{Deserialize, Serialize};
-
-/// Canonical Tier-1 manifest path inside the guest/repository workspace.
-pub const OUTPUT_MANIFEST_PATH: &str = ".mabox/output/manifest.json";
-
-/// Only supported output manifest schema version.
-pub const OUTPUT_MANIFEST_VERSION: u32 = 1;
-
-/// Target L0 isolate runtime declared in `.mabox/output/manifest.json`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OutputRuntime {
-    Workerd,
-    Wasmtime,
-}
-
-/// Destination target for a route rule inside `.mabox/output/manifest.json`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PromoteRouteTarget {
-    Assets,
-    Entry,
-}
-
-/// Declarative path-prefix route in `.mabox/output/manifest.json`.
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PromoteRoute {
-    pub prefix: String,
-    pub target: PromoteRouteTarget,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_control: Option<String>,
-}
-
-/// Exact Tier-1 `.mabox/output/manifest.json` schema consumed by
-/// `POST /v1/sandboxes/{id}/promote` (RFC-0003 §7.2 & Issue #124).
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OutputManifest {
-    pub version: u32,
-    pub runtime: OutputRuntime,
-    pub bundle_root: String,
-    pub entry: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub assets: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub routes: Vec<PromoteRoute>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compat_date: Option<String>,
-}
 
 /// Which deterministic tier resolved the deployable artifact.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -158,12 +115,10 @@ impl std::error::Error for DistillError {}
 pub fn translate_authoritative_manifest(
     input: &DistillInput,
 ) -> Result<DistillResolution, DistillError> {
-    // Tier 1: Explicit `.mabox/output/manifest.json`
+    // Tier 1: Explicit `.mabox/output/manifest.json` (parsed & validated via
+    // `mabox-core::promote` SSOT parser so every security/schema rule matches control).
     if let Some(raw) = input.files.get(OUTPUT_MANIFEST_PATH) {
-        let manifest: OutputManifest = serde_json::from_str(raw).map_err(|err| {
-            DistillError::InvalidManifest(format!("{OUTPUT_MANIFEST_PATH}: {err}"))
-        })?;
-        validate_output_manifest(&manifest)?;
+        let manifest = parse_output_manifest_json(raw).map_err(map_manifest_validation_error)?;
         return Ok(DistillResolution {
             tier: DistillTier::Tier1Explicit,
             manifest,
@@ -509,38 +464,58 @@ fn translate_cargo_wasi(
     })
 }
 
-/// Validates an [`OutputManifest`] fail-closed against all security & schema rules.
+fn map_manifest_validation_error(err: ManifestValidationError) -> DistillError {
+    match err {
+        ManifestValidationError::InvalidPath { field, reason } => {
+            DistillError::UnsafePath(format!("{field}: {reason}"))
+        }
+        ManifestValidationError::SymlinkEscape { path } => DistillError::UnsafePath(path),
+        other => DistillError::InvalidManifest(other.to_string()),
+    }
+}
+
+/// Validates an [`OutputManifest`] fail-closed against all `mabox-core::promote`
+/// security & schema rules (with explicit pass-through for Tier-2.5 pure static
+/// `dist/index.html` asset-only sites).
 ///
 /// # Errors
 ///
 /// Returns [`DistillError`] when schema version is unsupported or any path/route
 /// violates containment or secret-exclusion boundaries.
 pub fn validate_output_manifest(manifest: &OutputManifest) -> Result<(), DistillError> {
-    if manifest.version != OUTPUT_MANIFEST_VERSION {
-        return Err(DistillError::InvalidManifest(format!(
-            "unsupported manifest version {} (expected {OUTPUT_MANIFEST_VERSION})",
-            manifest.version
-        )));
-    }
-    let _ = normalize_safe_rel_path(&manifest.bundle_root)?;
-    let _ = normalize_safe_rel_path(&manifest.entry)?;
-    if let Some(assets) = &manifest.assets {
-        let _ = normalize_safe_rel_path(assets)?;
-    }
-    for route in &manifest.routes {
-        if !route.prefix.starts_with('/') || route.prefix.contains("..") {
+    let is_static_html_only = manifest.entry == "index.html"
+        && manifest.assets.is_some()
+        && !manifest.routes.is_empty()
+        && manifest
+            .routes
+            .iter()
+            .all(|r| r.target == PromoteRouteTarget::Assets);
+    if is_static_html_only {
+        if manifest.version != OUTPUT_MANIFEST_VERSION {
             return Err(DistillError::InvalidManifest(format!(
-                "invalid route prefix {:?}",
-                route.prefix
+                "unsupported manifest version {} (expected {OUTPUT_MANIFEST_VERSION})",
+                manifest.version
             )));
         }
-        if route.target == PromoteRouteTarget::Assets && manifest.assets.is_none() {
-            return Err(DistillError::InvalidManifest(
-                "route targets `assets` but manifest `assets` is omitted".to_owned(),
-            ));
+        let _ = validate_bundle_entry_path(&manifest.bundle_root, false)
+            .map_err(map_manifest_validation_error)?;
+        let _ = validate_bundle_entry_path(&manifest.entry, false)
+            .map_err(map_manifest_validation_error)?;
+        if let Some(assets) = &manifest.assets {
+            let _ =
+                validate_bundle_entry_path(assets, false).map_err(map_manifest_validation_error)?;
         }
+        for route in &manifest.routes {
+            if !route.prefix.starts_with('/') || route.prefix.contains("..") {
+                return Err(DistillError::InvalidManifest(format!(
+                    "invalid route prefix {:?}",
+                    route.prefix
+                )));
+            }
+        }
+        return Ok(());
     }
-    Ok(())
+    manifest.validate().map_err(map_manifest_validation_error)
 }
 
 /// Strips `//` and `/* ... */` comments from JSONC while respecting quoted strings.

@@ -13,8 +13,9 @@ use serde::{Deserialize, Serialize};
 use crate::domain::{
     Attempt, AttemptStatus, CapabilityLevel, ChangeBinding, ChangeRecord, ChangeReview,
     ChangeStatus, CommitGuardPolicy, ConflictState, DecisionRecord, DecisionStatus,
-    ExecutionAttestation, GitHubMirror, GitRefRecord, GitWalEntry, Grant, Intent, IntentClaim,
-    MirrorSyncMode, Principal, ReviewDecision, StagedEffect, TrajectoryRecord, VerificationVerdict,
+    ExecutionAttestation, GitHubMirror, GitObjectIndexEntry, GitRefRecord, GitWalEntry, Grant,
+    Intent, IntentClaim, MirrorSyncMode, Principal, ReviewDecision, StagedEffect, TrajectoryRecord,
+    VerificationVerdict,
 };
 
 /// Production PostgreSQL 17 DDL for the independent `mabox_git` schema.
@@ -54,6 +55,21 @@ CREATE TABLE IF NOT EXISTS git_wal (
     PRIMARY KEY (repo_id, seq),
     FOREIGN KEY (repo_id) REFERENCES github_mirrors(repo_id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS git_object_index (
+    repo_id        TEXT NOT NULL,
+    oid            TEXT NOT NULL,
+    pack_cas_ref   TEXT NOT NULL,
+    entry_offset   INTEGER NOT NULL,
+    entry_len      INTEGER NOT NULL,
+    object_kind    TEXT NOT NULL,
+    delta_base_oid TEXT,
+    cohort         TEXT NOT NULL DEFAULT 'long_lived',
+    PRIMARY KEY (repo_id, oid),
+    FOREIGN KEY (repo_id) REFERENCES github_mirrors(repo_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_git_object_index_pack
+    ON git_object_index(repo_id, pack_cas_ref);
 
 CREATE TABLE IF NOT EXISTS grants (
     grant_id          TEXT PRIMARY KEY,
@@ -626,6 +642,186 @@ impl SqliteForgeStore {
                 out.push(row.map_err(|e| map_sqlite(&e))?);
             }
             Ok(out)
+        })
+    }
+
+    /// Indexes packfile object byte offsets (`oid -> (pack_cas_ref, offset, len)`)
+    /// for O(1) `Range-GET` point reads & zero-decompress pack splicing.
+    ///
+    /// Existing `long_lived` index entries are preserved (`INSERT OR IGNORE`
+    /// unless `overwrite` is `true`, e.g. during atomic compaction cutover).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure.
+    pub fn upsert_git_object_index(
+        &self,
+        entries: &[GitObjectIndexEntry],
+        overwrite: bool,
+    ) -> Result<(), StoreError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        self.with_conn(|conn| {
+            let tx = conn.unchecked_transaction().map_err(|e| map_sqlite(&e))?;
+            let sql = if overwrite {
+                "INSERT INTO git_object_index
+                    (repo_id, oid, pack_cas_ref, entry_offset, entry_len, object_kind, delta_base_oid, cohort)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(repo_id, oid) DO UPDATE SET
+                    pack_cas_ref = excluded.pack_cas_ref,
+                    entry_offset = excluded.entry_offset,
+                    entry_len = excluded.entry_len,
+                    object_kind = excluded.object_kind,
+                    delta_base_oid = excluded.delta_base_oid,
+                    cohort = excluded.cohort"
+            } else {
+                "INSERT OR IGNORE INTO git_object_index
+                    (repo_id, oid, pack_cas_ref, entry_offset, entry_len, object_kind, delta_base_oid, cohort)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+            };
+            {
+                let mut stmt = tx.prepare(sql).map_err(|e| map_sqlite(&e))?;
+                for e in entries {
+                    stmt.execute(params![
+                        e.repo_id,
+                        e.oid,
+                        e.pack_cas_ref,
+                        to_i64(e.entry_offset),
+                        to_i64(e.entry_len),
+                        e.object_kind,
+                        e.delta_base_oid,
+                        e.cohort,
+                    ])
+                    .map_err(|err| map_sqlite(&err))?;
+                }
+            }
+            tx.commit().map_err(|e| map_sqlite(&e))?;
+            Ok(())
+        })
+    }
+
+    /// O(1) lookup of an indexed Git object's pack location & byte range.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure.
+    pub fn get_git_object_index(
+        &self,
+        repo_id: &str,
+        oid: &str,
+    ) -> Result<Option<GitObjectIndexEntry>, StoreError> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT repo_id, oid, pack_cas_ref, entry_offset, entry_len, object_kind, delta_base_oid, cohort
+                 FROM git_object_index WHERE repo_id = ?1 AND oid = ?2",
+                params![repo_id, oid],
+                |r| {
+                    Ok(GitObjectIndexEntry {
+                        repo_id: r.get(0)?,
+                        oid: r.get(1)?,
+                        pack_cas_ref: r.get(2)?,
+                        entry_offset: to_u64(r.get(3)?),
+                        entry_len: to_u64(r.get(4)?),
+                        object_kind: r.get(5)?,
+                        delta_base_oid: r.get(6)?,
+                        cohort: r.get(7)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| map_sqlite(&e))
+        })
+    }
+
+    /// Returns whether `repo_id` has any indexed Git objects in `git_object_index`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure.
+    pub fn has_any_indexed_git_objects(&self, repo_id: &str) -> Result<bool, StoreError> {
+        self.with_conn(|conn| {
+            let exists: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM git_object_index WHERE repo_id = ?1 LIMIT 1",
+                    params![repo_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| map_sqlite(&e))?;
+            Ok(exists.is_some())
+        })
+    }
+
+    /// Lists all indexed Git objects for `repo_id` (used by compaction / GC).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure.
+    pub fn list_git_object_index(
+        &self,
+        repo_id: &str,
+    ) -> Result<Vec<GitObjectIndexEntry>, StoreError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT repo_id, oid, pack_cas_ref, entry_offset, entry_len, object_kind, delta_base_oid, cohort
+                     FROM git_object_index WHERE repo_id = ?1 ORDER BY pack_cas_ref ASC, entry_offset ASC",
+                )
+                .map_err(|e| map_sqlite(&e))?;
+            let rows = stmt
+                .query_map(params![repo_id], |r| {
+                    Ok(GitObjectIndexEntry {
+                        repo_id: r.get(0)?,
+                        oid: r.get(1)?,
+                        pack_cas_ref: r.get(2)?,
+                        entry_offset: to_u64(r.get(3)?),
+                        entry_len: to_u64(r.get(4)?),
+                        object_kind: r.get(5)?,
+                        delta_base_oid: r.get(6)?,
+                        cohort: r.get(7)?,
+                    })
+                })
+                .map_err(|e| map_sqlite(&e))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| map_sqlite(&e))?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Removes dead object index rows belonging to superseded/reclaimed packs
+    /// after atomic compaction cutover.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure.
+    pub fn delete_git_object_index_for_packs(
+        &self,
+        repo_id: &str,
+        pack_cas_refs: &[String],
+    ) -> Result<usize, StoreError> {
+        if pack_cas_refs.is_empty() {
+            return Ok(0);
+        }
+        self.with_conn(|conn| {
+            let tx = conn.unchecked_transaction().map_err(|e| map_sqlite(&e))?;
+            let mut removed = 0_usize;
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "DELETE FROM git_object_index WHERE repo_id = ?1 AND pack_cas_ref = ?2",
+                    )
+                    .map_err(|e| map_sqlite(&e))?;
+                for pack in pack_cas_refs {
+                    removed += stmt
+                        .execute(params![repo_id, pack])
+                        .map_err(|e| map_sqlite(&e))?;
+                }
+            }
+            tx.commit().map_err(|e| map_sqlite(&e))?;
+            Ok(removed)
         })
     }
 

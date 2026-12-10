@@ -169,6 +169,7 @@ impl MaboxPublicApiClient for Phase2MockMabox {
                     exit_code,
                     signature_hex: "abcdef0123456789".to_owned(),
                     issued_at_ms: 1_700_000_000_000,
+                    signed_envelope: None,
                 }),
             })
         })
@@ -1503,6 +1504,7 @@ fn seed_trajectory(
             exit_code: 0,
             signature_hex: "001122334455".to_owned(),
             issued_at_ms: created_at_ms,
+            signed_envelope: None,
         }),
         created_at_ms,
     )

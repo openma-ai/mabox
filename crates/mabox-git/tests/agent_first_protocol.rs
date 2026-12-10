@@ -198,6 +198,7 @@ impl MaboxPublicApiClient for ProtocolMaboxClient {
                     exit_code: 0,
                     signature_hex: "0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
                     issued_at_ms: 1_700_000_000_000,
+                    signed_envelope: None,
                 }),
             })
         })

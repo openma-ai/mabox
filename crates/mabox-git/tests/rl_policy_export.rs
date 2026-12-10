@@ -183,6 +183,7 @@ impl MaboxPublicApiClient for MultiBranchMabox {
                     exit_code,
                     signature_hex: "ab".repeat(64),
                     issued_at_ms: 1_700_000_000_000,
+                    signed_envelope: None,
                 }),
             })
         })

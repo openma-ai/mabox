@@ -1,9 +1,10 @@
 //! Strict public HTTP/Edge API client boundary to `mabox` (RFC-0003 §3).
 //!
-//! `mabox-git-server` NEVER imports or modifies `mabox-core`, `mabox-control`,
-//! `mabox-node`, `mabox-storage`, `mabox-proxy`, or `mabox-vfs`. Every interaction
-//! crosses this [`MaboxPublicApiClient`] trait targeting `mabox`'s documented
-//! public endpoints:
+//! `mabox-git-server` NEVER imports or modifies `mabox-control`, `mabox-node`,
+//! `mabox-proxy`, or `mabox-vfs`. Every runtime interaction crosses this
+//! [`MaboxPublicApiClient`] trait targeting `mabox`'s documented public endpoints,
+//! while unidirectionally reusing git-agnostic wire/domain contracts from
+//! `mabox-core` and `mabox-protocol`:
 //! - `POST /v1/templates` (including `base_template_id` incremental baking, #123)
 //! - `GET /v1/templates/{id}`
 //! - `POST /v1/command` (sandbox create / checkpoint / pause / resume)
@@ -20,6 +21,8 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub use mabox_core::PromoteMode;
+use mabox_protocol::attestation::{SignedExecutionAttestation, decode_base64_standard};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -179,14 +182,6 @@ pub struct CheckpointResponse {
     pub sandbox_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cas_digest: Option<String>,
-}
-
-/// Promotion mode for `POST /v1/sandboxes/{id}/promote` (#124).
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PromoteMode {
-    Isolate,
-    Service,
 }
 
 /// Request payload for `POST /v1/sandboxes/{id}/promote`.
@@ -1207,6 +1202,33 @@ fn decode_output_stream(val: Option<&Value>) -> String {
 }
 
 fn parse_control_attestation(val: &Value) -> Option<ExecutionAttestation> {
+    // Canonical path: full `mabox_protocol::SignedExecutionAttestation` envelope
+    // returned by `mabox-control` / `mabox-node`, preserving the exact signed
+    // payload for offline cryptographic Ed25519 verification!
+    if let Ok(envelope) = serde_json::from_value::<SignedExecutionAttestation>(val.clone()) {
+        let sig_bytes = decode_base64_standard(&envelope.signature_base64).ok()?;
+        let signature_hex = hex_encode(&sig_bytes);
+        let p = &envelope.payload;
+        let issued_at_ms = if p.finished_at_unix_ms > 0 {
+            p.finished_at_unix_ms
+        } else {
+            p.started_at_unix_ms
+        };
+        return Some(ExecutionAttestation {
+            attestation_id: envelope.payload_sha256.clone(),
+            key_id: envelope.key_id.clone(),
+            algorithm: envelope.algorithm.clone(),
+            template_digest: p.template_digest.clone().unwrap_or_default(),
+            harness_digest: p.harness_digest.clone(),
+            input_checkpoint: p.input_checkpoint_id.clone(),
+            output_checkpoint: p.output_checkpoint_id.clone(),
+            egress_hosts: p.egress_hosts_observed.clone(),
+            exit_code: p.exit_code.unwrap_or(0),
+            signature_hex,
+            issued_at_ms,
+            signed_envelope: Some(envelope),
+        });
+    }
     if let Some(payload) = val.get("payload").and_then(Value::as_object) {
         let key_id = val["key_id"].as_str()?.to_owned();
         let algorithm = val["algorithm"].as_str().unwrap_or("ed25519").to_owned();
@@ -1215,7 +1237,9 @@ fn parse_control_attestation(val: &Value) -> Option<ExecutionAttestation> {
             .unwrap_or_default()
             .to_owned();
         let signature_hex = if let Some(b64) = val["signature_base64"].as_str() {
-            base64_decode(b64).ok().map(|bytes| hex_encode(&bytes))?
+            decode_base64_standard(b64)
+                .ok()
+                .map(|bytes| hex_encode(&bytes))?
         } else {
             val["signature_hex"].as_str()?.to_owned()
         };
@@ -1267,6 +1291,7 @@ fn parse_control_attestation(val: &Value) -> Option<ExecutionAttestation> {
             exit_code,
             signature_hex,
             issued_at_ms,
+            signed_envelope: None,
         });
     }
     serde_json::from_value::<ExecutionAttestation>(val.clone()).ok()
@@ -1424,7 +1449,7 @@ fn parse_attestation_public_keys(raw: &Value) -> Result<Vec<AttestationPublicKey
         let public_key_hex = if let Some(b64) =
             item.get("public_key_base64").and_then(Value::as_str)
         {
-            let bytes = base64_decode(b64).map_err(|e| {
+            let bytes = decode_base64_standard(b64).map_err(|e| {
                 MaboxApiError::new(
                     Some(502),
                     format!("decode attestation public key base64 for {key_id}: {e}"),
@@ -1500,48 +1525,6 @@ fn hex_encode(bytes: &[u8]) -> String {
         let _ = write!(out, "{b:02x}");
     }
     out
-}
-
-fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
-    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if !clean.len().is_multiple_of(4) {
-        return Err("invalid base64 length".to_owned());
-    }
-    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
-    for chunk in clean.as_chunks::<4>().0 {
-        let mut vals = [0_u8; 4];
-        let mut pad = 0_usize;
-        for (i, &b) in chunk.iter().enumerate() {
-            if b == b'=' {
-                pad += 1;
-                vals[i] = 0;
-            } else {
-                vals[i] = match b {
-                    b'A'..=b'Z' => b - b'A',
-                    b'a'..=b'z' => b - b'a' + 26,
-                    b'0'..=b'9' => b - b'0' + 52,
-                    b'+' => 62,
-                    b'/' => 63,
-                    _ => return Err(format!("invalid base64 byte: {b}")),
-                };
-            }
-        }
-        if pad > 2 {
-            return Err("invalid base64 padding".to_owned());
-        }
-        let n = (u32::from(vals[0]) << 18)
-            | (u32::from(vals[1]) << 12)
-            | (u32::from(vals[2]) << 6)
-            | u32::from(vals[3]);
-        out.push(((n >> 16) & 0xFF) as u8);
-        if pad < 2 {
-            out.push(((n >> 8) & 0xFF) as u8);
-        }
-        if pad == 0 {
-            out.push((n & 0xFF) as u8);
-        }
-    }
-    Ok(out)
 }
 
 #[cfg(test)]

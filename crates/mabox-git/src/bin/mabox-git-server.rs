@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use mabox_git::{
     ChblPackCache, DEFAULT_HOT_CACHE_MAX_BYTES, ForgeCompanion, HttpGitHubApiClient,
-    HttpMaboxPublicApiClient, HttpS3ObjectCasStore, LocalDirCasStore, LocalFsObjectCasStore,
+    HttpMaboxPublicApiClient, HttpS3ObjectCasStore, LocalDirCasStore, MaboxStorageObjectCasStore,
     ObjectCasStore, PackStore, ServerOptions, SqliteForgeStore, detect_local_ui_dir, server,
 };
 
@@ -31,6 +31,12 @@ struct ServerConfig {
     cas_bucket: Option<String>,
     cas_prefix: String,
     cas_token: Option<String>,
+    cas_backend: Option<String>,
+    cas_region: String,
+    cas_access_key: Option<String>,
+    cas_secret_key: Option<String>,
+    cas_session_token: Option<String>,
+    cdn_read_base_url: Option<String>,
     pack_cache_max_bytes: u64,
     ui_dir: Option<PathBuf>,
     ui_disabled: bool,
@@ -67,6 +73,30 @@ impl ServerConfig {
             .filter(|v| !v.trim().is_empty());
         let cas_prefix = env::var("MABOX_GIT_CAS_PREFIX").unwrap_or_default();
         let cas_token = env::var("MABOX_GIT_CAS_TOKEN")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        let cas_backend = env::var("MABOX_GIT_CAS_BACKEND")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        let cas_region = env::var("MABOX_GIT_CAS_REGION")
+            .ok()
+            .or_else(|| env::var("AWS_REGION").ok())
+            .or_else(|| env::var("AWS_DEFAULT_REGION").ok())
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "auto".to_owned());
+        let cas_access_key = env::var("MABOX_GIT_CAS_ACCESS_KEY_ID")
+            .ok()
+            .or_else(|| env::var("AWS_ACCESS_KEY_ID").ok())
+            .filter(|v| !v.trim().is_empty());
+        let cas_secret_key = env::var("MABOX_GIT_CAS_SECRET_ACCESS_KEY")
+            .ok()
+            .or_else(|| env::var("AWS_SECRET_ACCESS_KEY").ok())
+            .filter(|v| !v.trim().is_empty());
+        let cas_session_token = env::var("MABOX_GIT_CAS_SESSION_TOKEN")
+            .ok()
+            .or_else(|| env::var("AWS_SESSION_TOKEN").ok())
+            .filter(|v| !v.trim().is_empty());
+        let cdn_read_base_url = env::var("MABOX_GIT_CDN_READ_BASE_URL")
             .ok()
             .filter(|v| !v.trim().is_empty());
         let pack_cache_max_bytes = env::var("MABOX_GIT_PACK_CACHE_MAX_BYTES")
@@ -144,6 +174,12 @@ impl ServerConfig {
             cas_bucket,
             cas_prefix,
             cas_token,
+            cas_backend,
+            cas_region,
+            cas_access_key,
+            cas_secret_key,
+            cas_session_token,
+            cdn_read_base_url,
             pack_cache_max_bytes,
             ui_dir,
             ui_disabled,
@@ -216,18 +252,73 @@ async fn main() -> ExitCode {
 
     let pack_cas: Arc<dyn ObjectCasStore> = match (&cfg.cas_endpoint, &cfg.cas_bucket) {
         (Some(ep), Some(bucket)) => {
-            match HttpS3ObjectCasStore::new(ep, bucket, &cfg.cas_prefix, cfg.cas_token.clone()) {
-                Ok(s3) => Arc::new(s3),
-                Err(err) => {
-                    eprintln!("mabox-git-server: failed to init S3 object CAS: {err}");
-                    return ExitCode::from(1);
+            let is_gcs = cfg
+                .cas_backend
+                .as_deref()
+                .is_some_and(|b| b.eq_ignore_ascii_case("gcs"))
+                || ep.contains("storage.googleapis.com");
+            let use_bearer_proxy =
+                !is_gcs && cfg.cas_token.is_some() && cfg.cas_access_key.is_none();
+            if use_bearer_proxy {
+                match HttpS3ObjectCasStore::new(ep, bucket, &cfg.cas_prefix, cfg.cas_token.clone())
+                {
+                    Ok(s3) => Arc::new(s3),
+                    Err(err) => {
+                        eprintln!("mabox-git-server: failed to init HTTP Bearer object CAS: {err}");
+                        return ExitCode::from(1);
+                    }
+                }
+            } else {
+                // Auto-promote to full `mabox-storage` SigV4 S3 / GCS ADC (+ optional Edge CDN Read-Through).
+                let ep_owned = ep.clone();
+                let bucket_owned = bucket.clone();
+                let region_owned = cfg.cas_region.clone();
+                let access_owned = cfg.cas_access_key.clone();
+                let secret_owned = cfg.cas_secret_key.clone();
+                let session_owned = cfg.cas_session_token.clone();
+                let prefix_owned = cfg.cas_prefix.clone();
+                let cdn_owned = cfg.cdn_read_base_url.clone();
+                let init_res = tokio::task::spawn_blocking(move || {
+                    if is_gcs {
+                        MaboxStorageObjectCasStore::gcs(
+                            &ep_owned,
+                            &bucket_owned,
+                            prefix_owned,
+                            cdn_owned.as_deref(),
+                        )
+                    } else {
+                        MaboxStorageObjectCasStore::s3(
+                            &ep_owned,
+                            &bucket_owned,
+                            &region_owned,
+                            access_owned.as_deref(),
+                            secret_owned.as_deref(),
+                            session_owned.as_deref(),
+                            prefix_owned,
+                            cdn_owned.as_deref(),
+                        )
+                    }
+                })
+                .await;
+                match init_res {
+                    Ok(Ok(store)) => Arc::new(store),
+                    Ok(Err(err)) => {
+                        eprintln!(
+                            "mabox-git-server: failed to init mabox-storage cloud CAS: {err}"
+                        );
+                        return ExitCode::from(1);
+                    }
+                    Err(err) => {
+                        eprintln!("mabox-git-server: cloud CAS init task panicked: {err}");
+                        return ExitCode::from(1);
+                    }
                 }
             }
         }
-        _ => match LocalFsObjectCasStore::open(cfg.state_dir.join("packs-cas")) {
+        _ => match MaboxStorageObjectCasStore::local_fs(cfg.state_dir.join("packs-cas")) {
             Ok(local) => Arc::new(local),
             Err(err) => {
-                eprintln!("mabox-git-server: failed to open local pack CAS: {err}");
+                eprintln!("mabox-git-server: failed to open local mabox-storage pack CAS: {err}");
                 return ExitCode::from(1);
             }
         },

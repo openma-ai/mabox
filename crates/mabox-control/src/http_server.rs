@@ -14,7 +14,7 @@
 //! - Legacy `FileStore` and JSONB `PostgresStore` run behind a lock-free
 //!   bounded `tokio::sync::mpsc` actor channel without mutexes.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::convert::Infallible;
 use std::env;
 use std::fmt;
@@ -92,6 +92,9 @@ const DEFAULT_DATA_RPC_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_SIGNAL_WAIT_MS: u64 = 5_000;
 const DEFAULT_HEARTBEAT_WRITE_INTERVAL_MS: u64 = 15_000;
 const DEFAULT_REAPER_INTERVAL_MS: u64 = 5_000;
+const MAX_TRACKED_HARD_DEADLINES: usize = 65_536;
+const REAPER_CONFLICT_RETRY_MS: u64 = 100;
+const REAPER_ERROR_RETRY_MS: u64 = 250;
 const DEFAULT_PRUNE_BATCH_ROWS: u64 = 1_000;
 const EDGE_HEARTBEAT_TTL_MS: u64 = 45_000;
 const DEFAULT_DRAIN_PRE_STOP_MS: u64 = 5_000;
@@ -1440,6 +1443,150 @@ impl LocalVolumeCleanupHub {
     }
 }
 
+#[derive(Default)]
+struct ReaperDeadlineState {
+    by_sandbox: BTreeMap<(String, String), u64>,
+    by_deadline: BTreeSet<(u64, String, String)>,
+}
+
+/// Bounded earliest-deadline wakeup tracker for short `hard_ttl_ms` leases.
+///
+/// Allows the background reaper task to sleep for the full `reaper_interval_ms`
+/// when idle (zero extra DB load), while waking promptly at the exact
+/// `hard_deadline_unix_ms` of short-lived sandboxes without waiting on a long
+/// periodic sweep interval.
+struct ReaperDeadlineTracker {
+    state: std::sync::Mutex<ReaperDeadlineState>,
+    notify: Arc<Notify>,
+}
+
+impl Default for ReaperDeadlineTracker {
+    fn default() -> Self {
+        Self {
+            state: std::sync::Mutex::new(ReaperDeadlineState::default()),
+            notify: Arc::new(Notify::new()),
+        }
+    }
+}
+
+impl ReaperDeadlineTracker {
+    fn register(&self, tenant: &str, sandbox: &str, deadline_unix_ms: u64) -> bool {
+        let should_notify = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let prev_earliest = guard.by_deadline.first().map(|(d, _, _)| *d);
+            let key = (tenant.to_owned(), sandbox.to_owned());
+            if let Some(&old_deadline) = guard.by_sandbox.get(&key) {
+                if old_deadline == deadline_unix_ms {
+                    return false;
+                }
+                guard
+                    .by_deadline
+                    .remove(&(old_deadline, key.0.clone(), key.1.clone()));
+            } else if guard.by_sandbox.len() >= MAX_TRACKED_HARD_DEADLINES {
+                let latest_deadline = guard.by_deadline.last().map(|(d, _, _)| *d);
+                if latest_deadline.is_some_and(|latest| latest <= deadline_unix_ms) {
+                    return false;
+                }
+                if let Some((_, evicted_tenant, evicted_sandbox)) = guard.by_deadline.pop_last() {
+                    guard.by_sandbox.remove(&(evicted_tenant, evicted_sandbox));
+                }
+            }
+            guard
+                .by_deadline
+                .insert((deadline_unix_ms, key.0.clone(), key.1.clone()));
+            guard.by_sandbox.insert(key, deadline_unix_ms);
+            prev_earliest.is_none_or(|prev| deadline_unix_ms < prev)
+        };
+        if should_notify {
+            self.notify.notify_one();
+        }
+        should_notify
+    }
+
+    fn clear(&self, tenant: &str, sandbox: &str) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = (tenant.to_owned(), sandbox.to_owned());
+        if let Some(old_deadline) = guard.by_sandbox.remove(&key) {
+            guard.by_deadline.remove(&(old_deadline, key.0, key.1));
+        }
+    }
+
+    fn reschedule_if_due(&self, tenant: &str, sandbox: &str, now_unix_ms: u64, next_unix_ms: u64) {
+        let should_notify = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let key = (tenant.to_owned(), sandbox.to_owned());
+            let Some(&old_deadline) = guard.by_sandbox.get(&key) else {
+                return;
+            };
+            if old_deadline > now_unix_ms {
+                return;
+            }
+            let prev_earliest = guard.by_deadline.first().map(|(d, _, _)| *d);
+            guard
+                .by_deadline
+                .remove(&(old_deadline, key.0.clone(), key.1.clone()));
+            guard
+                .by_deadline
+                .insert((next_unix_ms, key.0.clone(), key.1.clone()));
+            guard.by_sandbox.insert(key, next_unix_ms);
+            prev_earliest.is_none_or(|prev| next_unix_ms < prev)
+        };
+        if should_notify {
+            self.notify.notify_one();
+        }
+    }
+
+    fn earliest_deadline_unix_ms(&self) -> Option<u64> {
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.by_deadline.first().map(|(d, _, _)| *d)
+    }
+
+    fn due_keys(&self, now_unix_ms: u64) -> Vec<(String, String)> {
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .by_deadline
+            .iter()
+            .take_while(|(deadline, _, _)| *deadline <= now_unix_ms)
+            .map(|(_, tenant, sandbox)| (tenant.clone(), sandbox.clone()))
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .by_sandbox
+            .len()
+    }
+
+    fn notify_handle(&self) -> Arc<Notify> {
+        Arc::clone(&self.notify)
+    }
+}
+
+/// Pure sleep planner for the background reaper task.
+///
+/// Returns `(sleep_duration, woke_for_hard_deadline)` choosing the earliest of
+/// the periodic sweep remaining budget and the earliest tracked `hard_ttl_ms`
+/// deadline.
+fn compute_reaper_sleep_plan(
+    now_unix_ms: u64,
+    periodic_remaining: Duration,
+    earliest_deadline_unix_ms: Option<u64>,
+) -> (Duration, bool) {
+    if let Some(deadline) = earliest_deadline_unix_ms {
+        if deadline <= now_unix_ms {
+            return (Duration::ZERO, true);
+        }
+        let deadline_wait = Duration::from_millis(deadline.saturating_sub(now_unix_ms));
+        if deadline_wait < periodic_remaining {
+            return (deadline_wait, true);
+        }
+    }
+    (periodic_remaining, false)
+}
+
 struct ServerRuntime {
     heartbeat_cache: LockFreeMap<String, (u64, NodeHeartbeatMetrics)>,
     node_notifiers: LockFreeMap<String, Arc<Notify>>,
@@ -1463,6 +1610,7 @@ struct ServerRuntime {
     local_checkpoint_cleanups: LocalCheckpointCleanupHub,
     local_volume_cleanups: LocalVolumeCleanupHub,
     prewarm_notify: Arc<Notify>,
+    hard_deadlines: ReaperDeadlineTracker,
     route_cache: SandboxRouteCache,
     direct_execs: DirectExecHub,
     direct_exec_rpc_to_op: LockFreeMap<String, String>,
@@ -1504,6 +1652,7 @@ impl Default for ServerRuntime {
             local_checkpoint_cleanups: LocalCheckpointCleanupHub::default(),
             local_volume_cleanups: LocalVolumeCleanupHub::default(),
             prewarm_notify: Arc::new(Notify::new()),
+            hard_deadlines: ReaperDeadlineTracker::default(),
             route_cache: SandboxRouteCache::new(Duration::from_millis(DEFAULT_ROUTE_CACHE_TTL_MS)),
             direct_execs: DirectExecHub::default(),
             direct_exec_rpc_to_op: LockFreeMap::new(),
@@ -1558,6 +1707,39 @@ impl ServerRuntime {
         self.restore_outcomes
             .pin()
             .insert((tenant.to_owned(), sandbox.to_owned()), outcome);
+    }
+
+    fn register_hard_deadline(&self, tenant: &str, sandbox: &str, deadline_unix_ms: u64) {
+        let _ = self
+            .hard_deadlines
+            .register(tenant, sandbox, deadline_unix_ms);
+    }
+
+    fn clear_hard_deadline(&self, tenant: &str, sandbox: &str) {
+        self.hard_deadlines.clear(tenant, sandbox);
+    }
+
+    fn reschedule_hard_deadline(
+        &self,
+        tenant: &str,
+        sandbox: &str,
+        now_unix_ms: u64,
+        next_unix_ms: u64,
+    ) {
+        self.hard_deadlines
+            .reschedule_if_due(tenant, sandbox, now_unix_ms, next_unix_ms);
+    }
+
+    fn earliest_hard_deadline_unix_ms(&self) -> Option<u64> {
+        self.hard_deadlines.earliest_deadline_unix_ms()
+    }
+
+    fn due_hard_deadlines(&self, now_unix_ms: u64) -> Vec<(String, String)> {
+        self.hard_deadlines.due_keys(now_unix_ms)
+    }
+
+    fn reaper_notify(&self) -> Arc<Notify> {
+        self.hard_deadlines.notify_handle()
     }
 
     fn clear_restore_outcome(&self, tenant: &str, sandbox: &str) {
@@ -3030,6 +3212,17 @@ impl ControlServer {
         self.repo.backend_name()
     }
 
+    /// Overrides the periodic background reaper sweep interval in milliseconds
+    /// (`0` disables the background reaper task).
+    ///
+    /// Note that short `hard_ttl_ms` deadlines still wake the reaper promptly
+    /// via the event-driven deadline tracker whenever `interval_ms > 0`.
+    #[must_use]
+    pub const fn with_reaper_interval_ms(mut self, interval_ms: u64) -> Self {
+        self.config.reaper_interval_ms = interval_ms;
+        self
+    }
+
     #[allow(dead_code)]
     fn new(state_path: impl Into<PathBuf>) -> Self {
         let config = ServerConfig::from_mode(false, None);
@@ -3938,6 +4131,85 @@ impl ControlServer {
         })
     }
 
+    async fn run_expired_lease_reaper_tick(&self, now_unix_ms: u64) -> usize {
+        let due = self.runtime.due_hard_deadlines(now_unix_ms);
+        match self.repo.reconcile_expired_leases(now_unix_ms).await {
+            Ok(ops) => {
+                let reaped_count = ops.len();
+                notify_operations(&self.runtime, &ops);
+                let mut reaped_keys = HashSet::with_capacity(ops.len());
+                for op in &ops {
+                    if op.sandbox.desired == DesiredState::Stopped
+                        || matches!(
+                            op.sandbox.observed,
+                            SandboxState::Stopped | SandboxState::Failed
+                        )
+                    {
+                        reaped_keys.insert((
+                            op.sandbox.key.tenant.clone(),
+                            op.sandbox.key.sandbox.as_str().to_owned(),
+                        ));
+                    }
+                }
+                for (tenant, sandbox) in due {
+                    if reaped_keys.contains(&(tenant.clone(), sandbox.clone())) {
+                        continue;
+                    }
+                    let Ok(key) = make_key(&tenant, &sandbox) else {
+                        self.runtime.clear_hard_deadline(&tenant, &sandbox);
+                        continue;
+                    };
+                    match self.repo.get_public_sandbox(&key).await {
+                        Ok(sb)
+                            if sb.desired == DesiredState::Stopped
+                                || matches!(
+                                    sb.observed,
+                                    SandboxState::Stopped | SandboxState::Failed
+                                )
+                                || !sb.lease.is_hard_expired_at(now_unix_ms) =>
+                        {
+                            self.runtime.clear_hard_deadline(&tenant, &sandbox);
+                        }
+                        Err(ControlError::NotFound(_)) => {
+                            self.runtime.clear_hard_deadline(&tenant, &sandbox);
+                        }
+                        Ok(_) => {
+                            // Transient RevisionConflict (e.g., concurrent exec bumped revision)
+                            // prevented reaping on this tick; retry promptly without busy-spinning.
+                            self.runtime.reschedule_hard_deadline(
+                                &tenant,
+                                &sandbox,
+                                now_unix_ms,
+                                now_unix_ms.saturating_add(REAPER_CONFLICT_RETRY_MS),
+                            );
+                        }
+                        Err(_) => {
+                            self.runtime.reschedule_hard_deadline(
+                                &tenant,
+                                &sandbox,
+                                now_unix_ms,
+                                now_unix_ms.saturating_add(REAPER_ERROR_RETRY_MS),
+                            );
+                        }
+                    }
+                }
+                reaped_count
+            }
+            Err(error) => {
+                tracing::error!(error = %error, "lease reaper failed");
+                for (tenant, sandbox) in due {
+                    self.runtime.reschedule_hard_deadline(
+                        &tenant,
+                        &sandbox,
+                        now_unix_ms,
+                        now_unix_ms.saturating_add(REAPER_ERROR_RETRY_MS),
+                    );
+                }
+                0
+            }
+        }
+    }
+
     async fn run_reaper_tick(&self, now_unix_ms: u64) {
         let audit_cutoff = self
             .config
@@ -3953,12 +4225,7 @@ impl ControlServer {
                 tracing::error!(error = %error, "autopause reaper failed");
             }
         }
-        match self.repo.reconcile_expired_leases(now_unix_ms).await {
-            Ok(ops) => notify_operations(&self.runtime, &ops),
-            Err(error) => {
-                tracing::error!(error = %error, "lease reaper failed");
-            }
-        }
+        let _ = self.run_expired_lease_reaper_tick(now_unix_ms).await;
         if (audit_cutoff.is_some() || ops_cutoff.is_some())
             && let Err(error) = self
                 .repo
@@ -4375,6 +4642,13 @@ impl ControlServer {
             let Ok(op) = self.repo.create_with_policy(&create_req, &policy).await else {
                 continue;
             };
+            if let Some(deadline) = op.sandbox.lease.hard_deadline_unix_ms {
+                self.runtime.register_hard_deadline(
+                    op.sandbox.key.tenant.as_str(),
+                    op.sandbox.key.sandbox.as_str(),
+                    deadline,
+                );
+            }
             if !op.replayed
                 && let Some(requested_disk_mib) = policy.disk_size_mib
                 && let Some(allocated) = tenant_disk_cache.get_mut(&action.tenant)
@@ -12373,6 +12647,12 @@ async fn apply_node_event_inner(
         if matches!(
             record.observed,
             SandboxState::Stopped | SandboxState::Failed
+        ) {
+            runtime.clear_hard_deadline(tenant, sandbox);
+        }
+        if matches!(
+            record.observed,
+            SandboxState::Stopped | SandboxState::Failed
         ) && record
             .policy
             .mounts
@@ -13024,6 +13304,27 @@ fn build_exec_stream_response(
 
 fn notify_operations(runtime: &ServerRuntime, operations: &[crate::OperationRef]) {
     for op in operations {
+        if matches!(
+            op.operation.kind,
+            OperationKind::Pause | OperationKind::Destroy
+        ) || op.sandbox.desired == DesiredState::Stopped
+            || op.sandbox.observed != SandboxState::Running
+        {
+            runtime
+                .route_cache
+                .invalidate(op.sandbox.key.sandbox.as_str());
+        }
+        if op.sandbox.desired == DesiredState::Stopped
+            || matches!(
+                op.sandbox.observed,
+                SandboxState::Stopped | SandboxState::Failed
+            )
+        {
+            runtime.clear_hard_deadline(
+                op.sandbox.key.tenant.as_str(),
+                op.sandbox.key.sandbox.as_str(),
+            );
+        }
         if let Some(node) = &op.sandbox.assigned_node {
             runtime.notify_node(node.as_str());
         }
@@ -14367,6 +14668,9 @@ async fn command_repository_async(
                     return Err(err);
                 }
             };
+            if let Some(deadline) = op.sandbox.lease.hard_deadline_unix_ms {
+                runtime.register_hard_deadline(&tenant, &sandbox, deadline);
+            }
             if let Some(tmpl) = resolved_template.as_ref() {
                 let _ = runtime.template_heat.record_launch(
                     &tmpl.tenant,
@@ -14839,6 +15143,7 @@ async fn command_repository_async(
                 )
                 .await?;
             runtime.route_cache.invalidate(&sandbox);
+            runtime.clear_hard_deadline(&tenant, &sandbox);
             if let Some(node) = &op.sandbox.assigned_node {
                 runtime.notify_node(node.as_str());
             }
@@ -15017,7 +15322,16 @@ async fn command_repository_async(
                 &restore_options,
             )
             .await
-            .map(|op| HttpResponse::json(200, OperationView::from_operation(&op)))
+            .map(|op| {
+                if let Some(deadline) = op.sandbox.lease.hard_deadline_unix_ms {
+                    runtime.register_hard_deadline(
+                        op.sandbox.key.tenant.as_str(),
+                        op.sandbox.key.sandbox.as_str(),
+                        deadline,
+                    );
+                }
+                HttpResponse::json(200, OperationView::from_operation(&op))
+            })
         }
         CommandRequest::Get { tenant, sandbox } => {
             let tenant = match resolve_request_tenant(principal, tenant.as_deref()) {
@@ -16783,17 +17097,53 @@ pub async fn serve_on_listener_with_tls(
 
     let reaper_task = if server.config.reaper_interval_ms > 0 {
         let reaper_server = Arc::clone(&server);
-        let interval_ms = server.config.reaper_interval_ms;
+        let interval = Duration::from_millis(server.config.reaper_interval_ms);
         let mut reaper_shutdown = shutdown.clone();
+        let reaper_notify = reaper_server.runtime.reaper_notify();
         Some(tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            ticker.tick().await;
+            let mut next_periodic = tokio::time::Instant::now() + interval;
             loop {
-                tokio::select! {
-                    _ = ticker.tick() => {
-                        reaper_server.run_reaper_tick(unix_now_ms()).await;
+                if *reaper_shutdown.borrow() {
+                    break;
+                }
+                // Arm notification before reading earliest deadline so concurrent
+                // short-TTL sandbox creations can never lose a wakeup.
+                let notified = reaper_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
+                let now_instant = tokio::time::Instant::now();
+                let now_ms = unix_now_ms();
+                let periodic_remaining = next_periodic.saturating_duration_since(now_instant);
+                let earliest = reaper_server.runtime.earliest_hard_deadline_unix_ms();
+                let (sleep_dur, is_deadline_wake) =
+                    compute_reaper_sleep_plan(now_ms, periodic_remaining, earliest);
+
+                if sleep_dur.is_zero() {
+                    if !is_deadline_wake || periodic_remaining.is_zero() {
+                        reaper_server.run_reaper_tick(now_ms).await;
+                        next_periodic = tokio::time::Instant::now() + interval;
+                    } else {
+                        let _ = reaper_server.run_expired_lease_reaper_tick(now_ms).await;
                     }
+                    continue;
+                }
+
+                tokio::select! {
+                    () = tokio::time::sleep(sleep_dur) => {
+                        let wake_now_ms = unix_now_ms();
+                        if tokio::time::Instant::now() >= next_periodic {
+                            reaper_server.run_reaper_tick(wake_now_ms).await;
+                            next_periodic = tokio::time::Instant::now() + interval;
+                        } else if reaper_server
+                            .runtime
+                            .earliest_hard_deadline_unix_ms()
+                            .is_some_and(|d| d <= wake_now_ms)
+                        {
+                            let _ = reaper_server.run_expired_lease_reaper_tick(wake_now_ms).await;
+                        }
+                    }
+                    () = notified => {}
                     changed = reaper_shutdown.changed() => {
                         if changed.is_err() || *reaper_shutdown.borrow() {
                             break;
@@ -29229,6 +29579,257 @@ mod tests {
             Arc::new(LsmStore::open(dir.join("lsm")).unwrap());
         Box::pin(run_volume_suite("lsm", lsm_repo)).await;
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reaper_deadline_tracker_orders_earliest_wakes_and_plans_sleep() {
+        use std::time::Duration;
+
+        let tracker = super::ReaperDeadlineTracker::default();
+        assert_eq!(tracker.earliest_deadline_unix_ms(), None);
+        assert_eq!(tracker.len(), 0);
+
+        // First registration wakes immediately and sets earliest deadline.
+        assert!(tracker.register("t1", "sb-long", 50_000));
+        assert_eq!(tracker.earliest_deadline_unix_ms(), Some(50_000));
+
+        // Later deadline does not need an early wake.
+        assert!(!tracker.register("t1", "sb-later", 90_000));
+        assert_eq!(tracker.earliest_deadline_unix_ms(), Some(50_000));
+
+        // Earlier short-TTL deadline MUST trigger an immediate wakeup!
+        assert!(tracker.register("t1", "sb-short", 12_000));
+        assert_eq!(tracker.earliest_deadline_unix_ms(), Some(12_000));
+        assert_eq!(tracker.len(), 3);
+
+        // Sleep planner chooses short deadline over long 60s periodic sweep.
+        assert_eq!(
+            super::compute_reaper_sleep_plan(10_000, Duration::from_secs(60), Some(12_000)),
+            (Duration::from_millis(2_000), true)
+        );
+        // Overdue deadline sleeps Duration::ZERO and flags deadline wake.
+        assert_eq!(
+            super::compute_reaper_sleep_plan(12_000, Duration::from_secs(60), Some(12_000)),
+            (Duration::ZERO, true)
+        );
+        // Periodic sweep wins when earliest deadline is further away.
+        assert_eq!(
+            super::compute_reaper_sleep_plan(10_000, Duration::from_secs(5), Some(50_000)),
+            (Duration::from_secs(5), false)
+        );
+        // Idle (no tracked deadlines) sleeps for full periodic interval.
+        assert_eq!(
+            super::compute_reaper_sleep_plan(10_000, Duration::from_secs(30), None),
+            (Duration::from_secs(30), false)
+        );
+
+        // Rescheduling due entry advances its retry without clobbering future entries.
+        assert_eq!(
+            tracker.due_keys(12_000),
+            vec![("t1".to_owned(), "sb-short".to_owned())]
+        );
+        tracker.reschedule_if_due("t1", "sb-short", 12_000, 12_100);
+        assert_eq!(tracker.earliest_deadline_unix_ms(), Some(12_100));
+
+        // Clearing short entry exposes next earliest entry.
+        tracker.clear("t1", "sb-short");
+        assert_eq!(tracker.earliest_deadline_unix_ms(), Some(50_000));
+        assert_eq!(tracker.len(), 2);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn short_hard_ttl_wakes_reaper_before_long_periodic_interval_and_dispatches_destroy() {
+        use crate::NodeCommandKind;
+        use serde_json::Value;
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-short-ttl-reaper-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        // Configure a very long periodic sweep (60s) to prove the event-driven
+        // deadline tracker wakes promptly for a short 250ms hard_ttl_ms!
+        let server = Arc::new(
+            ControlServer::open_local_sqlite(dir.join("control.db"))
+                .expect("open sqlite")
+                .with_reaper_interval_ms(60_000),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let srv_handle = tokio::spawn(super::serve_on_listener_with_shutdown(
+            Arc::clone(&server),
+            listener,
+            shutdown_rx,
+        ));
+
+        let now = super::unix_now_ms();
+        let _ = server
+            .poll_node_all_typed(super::TypedNodePoll {
+                node_id: "node-short-ttl".to_owned(),
+                capacity_cpu: 4,
+                capacity_memory_mib: 4096,
+                now_unix_ms: now,
+                restarted: true,
+                wait_ms: Some(0),
+                ..super::TypedNodePoll::default()
+            })
+            .await
+            .expect("register node");
+
+        let create_body = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "acme",
+            "sandbox": "sb-short-ttl",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "hard_ttl_ms": 250,
+                "renewal_window_ms": 50
+            },
+            "idempotency_key": "create-short-ttl",
+            "now_unix_ms": now
+        }))
+        .expect("json");
+        let create_resp = server
+            .dispatch_async("POST", "/v1/command", None, &create_body)
+            .await;
+        assert_eq!(create_resp.status, 200);
+        let created: Value = serde_json::from_slice(&create_resp.body).expect("json");
+        let rev = created["sandbox"]["revision"].as_u64().expect("rev");
+
+        let assign_body = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "tenant": "acme",
+            "sandbox": "sb-short-ttl",
+            "node_id": "node-short-ttl",
+            "expected_revision": rev,
+            "idempotency_key": "assign-short-ttl"
+        }))
+        .expect("json");
+        let assign_resp = server
+            .dispatch_async("POST", "/v1/command", None, &assign_body)
+            .await;
+        assert_eq!(assign_resp.status, 200);
+
+        // Worker polls and receives the Start command.
+        let start_poll = server
+            .poll_node_all_typed(super::TypedNodePoll {
+                node_id: "node-short-ttl".to_owned(),
+                capacity_cpu: 4,
+                capacity_memory_mib: 4096,
+                now_unix_ms: super::unix_now_ms(),
+                wait_ms: Some(0),
+                ..super::TypedNodePoll::default()
+            })
+            .await
+            .expect("poll start");
+        let start_cmd = start_poll
+            .commands
+            .into_iter()
+            .find(|d| matches!(d.request.command.kind, NodeCommandKind::Start))
+            .expect("Start command must be queued");
+
+        // Report Running so the sandbox enters Running state and warms route_cache.
+        let running_event = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "sandbox": "sb-short-ttl",
+            "event": {
+                "operation_id": start_cmd.request.command.operation_id,
+                "sandbox": "sb-short-ttl",
+                "generation": start_cmd.request.command.generation,
+                "fence_token": start_cmd.request.command.fence_token,
+                "observed": "Running"
+            }
+        }))
+        .expect("json");
+        let ev_resp = server
+            .dispatch_async("POST", "/v1/event", None, &running_event)
+            .await;
+        assert_eq!(ev_resp.status, 200);
+        assert!(
+            server
+                .runtime
+                .route_cache
+                .get("sb-short-ttl", "acme")
+                .is_some(),
+            "route_cache should be populated while Running"
+        );
+
+        // Long-poll as the worker: Destroy MUST arrive promptly at ~250ms,
+        // NOT stuck waiting 60s on `reaper_interval_ms`!
+        let wait_started = Instant::now();
+        let destroy_cmd = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let poll = server
+                    .poll_node_all_typed(super::TypedNodePoll {
+                        node_id: "node-short-ttl".to_owned(),
+                        capacity_cpu: 4,
+                        capacity_memory_mib: 4096,
+                        now_unix_ms: super::unix_now_ms(),
+                        wait_ms: Some(1_000),
+                        ..super::TypedNodePoll::default()
+                    })
+                    .await
+                    .expect("poll node");
+                if let Some(cmd) = poll
+                    .commands
+                    .into_iter()
+                    .find(|d| matches!(d.request.command.kind, NodeCommandKind::Destroy))
+                {
+                    break cmd;
+                }
+            }
+        })
+        .await
+        .expect("reaper must wake promptly and dispatch Destroy before 60s periodic interval");
+        assert!(
+            wait_started.elapsed() < Duration::from_secs(3),
+            "Destroy took too long: {:?}",
+            wait_started.elapsed()
+        );
+        assert_eq!(destroy_cmd.request.command.sandbox, "sb-short-ttl");
+        assert!(
+            server
+                .runtime
+                .route_cache
+                .get("sb-short-ttl", "acme")
+                .is_none(),
+            "route_cache must be invalidated as soon as hard-TTL Destroy is queued"
+        );
+
+        // Worker reports Stopped; deadline tracker must have zero residual entries.
+        let stop_event = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "sandbox": "sb-short-ttl",
+            "event": {
+                "operation_id": destroy_cmd.request.command.operation_id,
+                "sandbox": "sb-short-ttl",
+                "generation": destroy_cmd.request.command.generation,
+                "fence_token": destroy_cmd.request.command.fence_token,
+                "observed": "Stopped"
+            }
+        }))
+        .expect("json");
+        let stop_resp = server
+            .dispatch_async("POST", "/v1/event", None, &stop_event)
+            .await;
+        assert_eq!(stop_resp.status, 200);
+        assert_eq!(server.runtime.hard_deadlines.len(), 0);
+
+        let _ = shutdown_tx.send(true);
+        let _ = srv_handle.await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -219,6 +219,26 @@ class MaboxHttpClient {
     }
   }
 
+  async waitOperation(opId: string, timeoutMs = 180_000): Promise<any> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const remaining = deadline - Date.now();
+      const pollWait = Math.min(10_000, Math.max(500, remaining));
+      const st = await this.req<any>(
+        'GET',
+        `/v1/operation/${encodeURIComponent(opId)}?wait_ms=${pollWait}`,
+        undefined,
+        pollWait + 10_000,
+      );
+      const phase = st?.operation?.phase;
+      if (phase === 'Succeeded') return st;
+      if (phase === 'Failed') {
+        throw new Error(`Operation ${opId} failed: ${st?.operation?.error ?? JSON.stringify(st)}`);
+      }
+    }
+    throw new Error(`Timed out waiting for operation ${opId}`);
+  }
+
   async waitObserved(sbId: string, expected: string, timeoutMs = 180_000): Promise<any> {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
@@ -399,7 +419,7 @@ function makeSandboxHandle(client: MaboxHttpClient, sbId: string, assignedNodeId
     const rec = await client.getSandbox(sbId);
     if (!rec) throw new Error(`Sandbox ${sbId} not found`);
     const ckptId = `ckpt-${sbId}-${Date.now()}`;
-    await client.req('POST', '/v1/command', {
+    const op = await client.req<any>('POST', '/v1/command', {
       op: 'pause',
       tenant: client.tenant,
       sandbox: sbId,
@@ -407,34 +427,46 @@ function makeSandboxHandle(client: MaboxHttpClient, sbId: string, assignedNodeId
       idempotency_key: `pause-${ckptId}`,
       checkpoint_id: ckptId,
     });
-    await client.waitObserved(sbId, 'Paused', 180_000);
+    if (op?.operation_id) {
+      await client.waitOperation(op.operation_id, 180_000);
+    } else {
+      await client.waitObserved(sbId, 'Paused', 180_000);
+    }
     return ckptId;
   };
 
   const resumeAndWait = async () => {
     const rec = await client.getSandbox(sbId);
     if (!rec) throw new Error(`Sandbox ${sbId} not found`);
-    await client.req('POST', '/v1/command', {
+    const op = await client.req<any>('POST', '/v1/command', {
       op: 'resume',
       tenant: client.tenant,
       sandbox: sbId,
       expected_revision: rec.revision,
       idempotency_key: `resume-${sbId}-${Date.now()}`,
     });
-    await client.waitObserved(sbId, 'Running', 180_000);
+    if (op?.operation_id) {
+      await client.waitOperation(op.operation_id, 180_000);
+    } else {
+      await client.waitObserved(sbId, 'Running', 180_000);
+    }
   };
 
   const destroy = async () => {
     const rec = await client.getSandbox(sbId);
     if (!rec || rec.observed === 'Stopped' || rec.observed === 'Destroyed') return;
-    await client.req('POST', '/v1/command', {
+    const op = await client.req<any>('POST', '/v1/command', {
       op: 'destroy',
       tenant: client.tenant,
       sandbox: sbId,
       expected_revision: rec.revision,
       idempotency_key: `destroy-${sbId}-${Date.now()}`,
     });
-    await client.waitObserved(sbId, 'Stopped', 30_000).catch(() => {});
+    if (op?.operation_id) {
+      await client.waitOperation(op.operation_id, 30_000).catch(() => {});
+    } else {
+      await client.waitObserved(sbId, 'Stopped', 30_000).catch(() => {});
+    }
   };
 
   const filesystem = {
@@ -544,8 +576,9 @@ export function mabox(opts: MaboxProviderOptions = {}) {
             idempotency_key: `fork-${sbId}-${nowMs}`,
             now_unix_ms: nowMs,
           });
+          let assignedOpId: string | undefined;
           if (nodeId) {
-            await client.req('POST', '/v1/command', {
+            const assigned = await client.req<any>('POST', '/v1/command', {
               op: 'assign',
               tenant: client.tenant,
               sandbox: sbId,
@@ -553,8 +586,13 @@ export function mabox(opts: MaboxProviderOptions = {}) {
               expected_revision: fk.sandbox.revision,
               idempotency_key: `assign-${sbId}-${nowMs}`,
             });
+            assignedOpId = assigned?.operation_id;
           }
-          await client.waitObserved(sbId, 'Running', 180_000);
+          if (assignedOpId) {
+            await client.waitOperation(assignedOpId, 180_000);
+          } else {
+            await client.waitObserved(sbId, 'Running', 180_000);
+          }
           return makeSandboxHandle(client, sbId, nodeId);
         }
 
@@ -586,8 +624,9 @@ export function mabox(opts: MaboxProviderOptions = {}) {
 
         const created = await client.req<any>('POST', '/v1/command', createPayload);
 
+        let assignedOpId: string | undefined;
         if (nodeId) {
-          await client.req('POST', '/v1/command', {
+          const assigned = await client.req<any>('POST', '/v1/command', {
             op: 'assign',
             tenant: client.tenant,
             sandbox: sbId,
@@ -595,8 +634,13 @@ export function mabox(opts: MaboxProviderOptions = {}) {
             expected_revision: created.sandbox.revision,
             idempotency_key: `assign-${sbId}-${nowMs}`,
           });
+          assignedOpId = assigned?.operation_id;
         }
-        await client.waitObserved(sbId, 'Running', 180_000);
+        if (assignedOpId) {
+          await client.waitOperation(assignedOpId, 180_000);
+        } else {
+          await client.waitObserved(sbId, 'Running', 180_000);
+        }
         return makeSandboxHandle(client, sbId, nodeId);
       },
       async destroy(sbId: string) {

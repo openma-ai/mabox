@@ -69,6 +69,7 @@ impl ControlTransport for InProcessTransport {
                     trusted_tenant_scope: request.trusted_tenant_scope,
                     host_zram: request.host_zram,
                     attestation_public_key: request.attestation_public_key,
+                    in_flight_operation_ids: request.in_flight_operation_ids,
                 })
                 .await
                 .map_err(|e| e.to_string())?;

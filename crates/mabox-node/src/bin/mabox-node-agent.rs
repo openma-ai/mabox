@@ -464,6 +464,7 @@ impl ControlTransport for HttpControlTransport {
             trusted_tenant_scope: request.trusted_tenant_scope,
             host_zram: request.host_zram,
             attestation_public_key: request.attestation_public_key,
+            in_flight_operation_ids: request.in_flight_operation_ids,
         };
         let mut guard = self.poll_client.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || {
@@ -2554,6 +2555,8 @@ struct NodePollRequest {
     host_zram: Option<HostZramStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     attestation_public_key: Option<mabox_control::AttestationPublicKey>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    in_flight_operation_ids: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -4962,10 +4965,12 @@ MemAvailable:   12000000 kB
             trusted_tenant_scope: None,
             host_zram: None,
             attestation_public_key: None,
+            in_flight_operation_ids: Vec::new(),
         };
         let short_json = serde_json::to_value(&short_poll).expect("short poll JSON");
         assert!(short_json.get("wait_ms").is_none());
         assert!(short_json.get("supports_direct_exec").is_none());
+        assert!(short_json.get("in_flight_operation_ids").is_none());
 
         let long_poll = NodePollRequest {
             wait_ms: Some(25_000),
@@ -5303,6 +5308,7 @@ MemAvailable:   12000000 kB
             trusted_tenant_scope: None,
             host_zram: None,
             attestation_public_key: None,
+            in_flight_operation_ids: Vec::new(),
         };
         let encoded = serde_json::to_value(&req).expect("serialize poll");
         assert_eq!(encoded["supports_direct_exec"], true);

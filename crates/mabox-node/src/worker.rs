@@ -135,6 +135,11 @@ pub struct WorkerPollRequest {
     pub trusted_tenant_scope: Option<String>,
     pub host_zram: Option<HostZramStatus>,
     pub attestation_public_key: Option<AttestationPublicKey>,
+    /// Lifecycle operation IDs currently executing on this node so the control
+    /// plane can omit them from `pending_dispatches` and park in a bounded
+    /// server-side long-poll (`IN_FLIGHT_LONG_POLL_CAP_MS`) that wakes in `<1ms`
+    /// on newly arriving burst commands instead of forcing a 250ms local sleep.
+    pub in_flight_operation_ids: Vec<String>,
 }
 
 /// Typed poll response returned by a [`ControlTransport`].
@@ -1576,7 +1581,11 @@ pub async fn run_sharded_worker<T: ControlTransport>(
                 u64::try_from(active_ingress_sandboxes.len()).unwrap_or(u64::MAX),
             );
         }
-        let has_in_flight = shared.in_flight.lock().is_ok_and(|guard| !guard.is_empty());
+        let in_flight_operation_ids: Vec<String> = shared
+            .in_flight
+            .lock()
+            .map_or_default(|guard| guard.iter().cloned().collect());
+        let has_in_flight = !in_flight_operation_ids.is_empty();
         let has_active_sandboxes = shared
             .active_fences
             .lock()
@@ -1668,6 +1677,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
                 .attestation_signer
                 .as_ref()
                 .map(|signer| signer.public_key()),
+            in_flight_operation_ids,
         };
 
         let poll_result = if let Some(notify) = &node_notify {
@@ -1734,6 +1744,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
                 Err(error) => Err(error),
             }
         } else {
+            let poll_started = Instant::now();
             let poll_out = tokio::select! {
                 res = transport.poll(poll_req) => Some(res),
                 () = &mut preempt_woken => {
@@ -1771,6 +1782,13 @@ pub async fn run_sharded_worker<T: ControlTransport>(
                     if let Some(tx) = ready_tx.take() {
                         let _ = tx.send(());
                     }
+                    let received_work = !resp.commands.is_empty()
+                        || !resp.execs.is_empty()
+                        || !resp.template_builds.is_empty()
+                        || !resp.checkpoint_deletes.is_empty()
+                        || !resp.exec_signals.is_empty()
+                        || !resp.data_rpcs.is_empty()
+                        || !resp.artifact_prewarms.is_empty();
                     let dispatched = dispatch_batch(&shared, resp);
                     if dispatched > 0 {
                         last_active_at = Some(Instant::now());
@@ -1778,8 +1796,25 @@ pub async fn run_sharded_worker<T: ControlTransport>(
                     } else {
                         let still_in_flight =
                             shared.in_flight.lock().is_ok_and(|guard| !guard.is_empty());
+                        let poll_elapsed = poll_started.elapsed();
                         let sleep_dur = if still_in_flight {
-                            Duration::from_millis(250)
+                            if wait_ms.is_none_or(|ms| ms == 0)
+                                || (received_work && poll_elapsed < Duration::from_millis(50))
+                            {
+                                // Long-poll disabled or legacy control plane that ignored
+                                // `in_flight_operation_ids` and echoed in-flight commands immediately:
+                                // keep the 250ms anti-spin guard (interruptible by `done_notified`).
+                                Duration::from_millis(250)
+                            } else if poll_elapsed < Duration::from_millis(10) {
+                                // Guard against a server/mock returning empty immediately without
+                                // honoring `wait_ms` so we never spin CPU/HTTP.
+                                Duration::from_millis(25)
+                            } else {
+                                // Control plane filtered out in-flight ops and parked server-side
+                                // (`wait_ms <= IN_FLIGHT_LONG_POLL_CAP_MS`); immediately re-enter
+                                // server long-poll so new burst commands wake in <1ms.
+                                Duration::ZERO
+                            }
                         } else if wait_ms.is_some_and(|ms| ms > 0) {
                             Duration::ZERO
                         } else {
@@ -2589,8 +2624,10 @@ fn resolve_adaptive_poll_wait_ms(
     has_active_sandboxes: bool,
     last_active_elapsed: Option<Duration>,
 ) -> Option<u64> {
-    let urgency = if restarted || has_in_flight || preempting {
+    let urgency = if restarted || preempting {
         WorkerPollUrgency::ImmediateWake
+    } else if has_in_flight {
+        WorkerPollUrgency::InFlightWork
     } else {
         WorkerPollUrgency::Normal
     };
@@ -7009,6 +7046,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn adaptive_long_poll_switches_between_active_grace_and_idle_backoff() {
         let grace = Duration::from_secs(60);
         // Immediate poll on restart, in-flight DB op, or Spot preemption.
@@ -7029,6 +7067,20 @@ mod tests {
             super::resolve_adaptive_poll_wait_ms(
                 None,
                 Some(25_000),
+                grace,
+                false,
+                true,
+                false,
+                true,
+                None,
+            ),
+            Some(mabox_core::fsm::node::IN_FLIGHT_LONG_POLL_CAP_MS)
+        );
+        // In-flight work with long-poll disabled falls back to immediate poll (Some(0)).
+        assert_eq!(
+            super::resolve_adaptive_poll_wait_ms(
+                Some(0),
+                None,
                 grace,
                 false,
                 true,

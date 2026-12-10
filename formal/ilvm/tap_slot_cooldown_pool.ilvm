@@ -1,0 +1,408 @@
+// First-Principles ILVM v0.7 specification: Dual-Tier TapSlotPool Non-Blocking
+// Sanitize, Cooldown Harvest, and Bounded Parallel Refill (Issue #183).
+//
+// Universal safety & liveness invariants:
+//   1. No slot may enter `Cooling` or `ReusedReady` before conntrack flush,
+//      firewall reset, and unfence complete (`INV_NO_UNSANITIZED_REUSE`).
+//   2. No slot may enter `ReusedReady` before `return_delay_ms` has elapsed
+//      under ambient physical time (`INV_NO_PREMATURE_COOLDOWN_REUSE`).
+//   3. Concurrent refill workers accounting `new_ready + refill_inflight` MUST
+//      NEVER overshoot `new_target` (`INV_REFILL_TARGET_BOUND`).
+//   4. Harvesting matured cooling slots MUST respect `reused_cap` and cleanly
+//      destroy any excess slots without leaks (`INV_REUSED_CAPACITY_BOUND`).
+//   5. Exact counter conservation and double-allocation exclusion across all
+//      slot lifecycle phases (`INV_COUNTER_CONSERVATION`).
+//   6. Post-effect acknowledgment soundness (`INV_ACK_SOUNDNESS`): returning
+//      Ok from refill, on-demand create, sanitize, or overflow destroy requires
+//      the underlying kernel effect to have actually applied.
+//   7. Non-blocking cooldown liveness: once a sanitized slot's cooldown expires,
+//      it drains into `ReusedReady` or `Free` without head-of-line blocking
+//      (`LIVE_COOLED_SLOT_A_HARVESTED`, `LIVE_COOLED_SLOT_B_HARVESTED`).
+
+module tap_slot_cooldown_pool version 1
+
+type SlotPhase = enum {
+  Free,
+  Refilling,
+  NewReady,
+  InUse,
+  Sanitizing,
+  Cooling,
+  ReusedReady,
+}
+
+state TapSlotCooldownPool {
+  slot_a: SlotPhase = Free,
+  slot_b: SlotPhase = Free,
+  slot_a_kernel_ready: bool = false,
+  slot_b_kernel_ready: bool = false,
+  slot_a_sanitized: bool = false,
+  slot_b_sanitized: bool = false,
+  slot_a_cooled: bool = false,
+  slot_b_cooled: bool = false,
+  new_ready: u64 = 0,
+  refill_inflight: u64 = 0,
+  reused_ready: u64 = 0,
+  cooling_count: u64 = 0,
+  refill_a_acked: bool = false,
+  refill_b_acked: bool = false,
+  ondemand_b_acked: bool = false,
+  sanitize_a_acked: bool = false,
+  sanitize_b_acked: bool = false,
+  destroy_a_acked: bool = false,
+  destroy_b_acked: bool = false,
+  ever_unsanitized_recycle: bool = false,
+  ever_premature_reuse: bool = false,
+  ever_target_overshoot: bool = false,
+  ever_cap_overflow: bool = false,
+  ever_double_alloc: bool = false,
+}
+
+effects {
+  mutating kernel_create_a() -> ()
+    apply {
+      if slot_a == Refilling {
+        slot_a = NewReady;
+        slot_a_kernel_ready = true;
+        refill_inflight = refill_inflight - 1;
+        new_ready = new_ready + 1;
+      }
+    };
+  mutating kernel_create_b() -> ()
+    apply {
+      if slot_b == Refilling {
+        slot_b = NewReady;
+        slot_b_kernel_ready = true;
+        refill_inflight = refill_inflight - 1;
+        new_ready = new_ready + 1;
+      }
+    };
+  mutating kernel_ondemand_b() -> ()
+    apply {
+      if slot_b == Free {
+        slot_b = InUse;
+        slot_b_kernel_ready = true;
+        slot_b_sanitized = false;
+        slot_b_cooled = false;
+      }
+    };
+  mutating kernel_sanitize_a() -> ()
+    apply {
+      if slot_a == Sanitizing {
+        slot_a = Cooling;
+        slot_a_sanitized = true;
+        slot_a_cooled = false;
+        cooling_count = cooling_count + 1;
+      }
+    };
+  mutating kernel_sanitize_b() -> ()
+    apply {
+      if slot_b == Sanitizing {
+        slot_b = Cooling;
+        slot_b_sanitized = true;
+        slot_b_cooled = false;
+        cooling_count = cooling_count + 1;
+      }
+    };
+  mutating kernel_destroy_a() -> ()
+    apply {
+      if slot_a == Cooling {
+        cooling_count = cooling_count - 1;
+      }
+      slot_a = Free;
+      slot_a_kernel_ready = false;
+      slot_a_sanitized = false;
+      slot_a_cooled = false;
+    };
+  mutating kernel_destroy_b() -> ()
+    apply {
+      if slot_b == Cooling {
+        cooling_count = cooling_count - 1;
+      }
+      slot_b = Free;
+      slot_b_kernel_ready = false;
+      slot_b_sanitized = false;
+      slot_b_cooled = false;
+    };
+}
+
+invariant INV_NO_UNSANITIZED_REUSE "No slot may enter Cooling or ReusedReady before sanitization succeeds" {
+  ever_unsanitized_recycle == false &&
+  ((slot_a == Cooling || slot_a == ReusedReady) => (slot_a_sanitized == true && slot_a_kernel_ready == true)) &&
+  ((slot_b == Cooling || slot_b == ReusedReady) => (slot_b_sanitized == true && slot_b_kernel_ready == true))
+}
+
+invariant INV_NO_PREMATURE_COOLDOWN_REUSE "No slot may become ReusedReady before its cooldown timer elapses" {
+  ever_premature_reuse == false &&
+  (slot_a == ReusedReady => slot_a_cooled == true) &&
+  (slot_b == ReusedReady => slot_b_cooled == true)
+}
+
+invariant INV_REFILL_TARGET_BOUND "Parallel refill workers MUST NEVER overshoot new_target (1)" {
+  ever_target_overshoot == false &&
+  new_ready + refill_inflight <= 1
+}
+
+invariant INV_REUSED_CAPACITY_BOUND "Harvested reused slots MUST NEVER exceed reused_cap (1)" {
+  ever_cap_overflow == false &&
+  reused_ready <= 1
+}
+
+invariant INV_COUNTER_CONSERVATION "Pool counters strictly match authoritative slot lifecycle phases and disallow double allocation" {
+  ever_double_alloc == false &&
+  new_ready <= 1 &&
+  refill_inflight <= 1 &&
+  reused_ready <= 1 &&
+  cooling_count <= 2 &&
+  (slot_a == NewReady => (new_ready >= 1 && slot_a_kernel_ready == true)) &&
+  (slot_b == NewReady => (new_ready >= 1 && slot_b_kernel_ready == true)) &&
+  ((slot_a != NewReady && slot_b != NewReady) => new_ready == 0) &&
+  (slot_a == Refilling => refill_inflight >= 1) &&
+  (slot_b == Refilling => refill_inflight >= 1) &&
+  ((slot_a != Refilling && slot_b != Refilling) => refill_inflight == 0) &&
+  (slot_a == ReusedReady => reused_ready >= 1) &&
+  (slot_b == ReusedReady => reused_ready >= 1) &&
+  ((slot_a != ReusedReady && slot_b != ReusedReady) => reused_ready == 0) &&
+  ((slot_a == Cooling && slot_b == Cooling) => cooling_count == 2) &&
+  ((slot_a != Cooling && slot_b != Cooling) => cooling_count == 0)
+}
+
+invariant INV_ACK_SOUNDNESS "Acknowledging any kernel pool transition requires the underlying kernel effect to have applied" {
+  (refill_a_acked == true => (slot_a == NewReady && slot_a_kernel_ready == true)) &&
+  (refill_b_acked == true => (slot_b == NewReady && slot_b_kernel_ready == true)) &&
+  (ondemand_b_acked == true => (slot_b == InUse && slot_b_kernel_ready == true)) &&
+  (sanitize_a_acked == true => (slot_a == Cooling && slot_a_sanitized == true)) &&
+  (sanitize_b_acked == true => (slot_b == Cooling && slot_b_sanitized == true)) &&
+  (destroy_a_acked == true => (slot_a == Free && slot_a_kernel_ready == false)) &&
+  (destroy_b_acked == true => (slot_b == Free && slot_b_kernel_ready == false))
+}
+
+eventually strong_fair LIVE_COOLED_SLOT_A_HARVESTED "Once cooling slot A passes cooldown, it drains into ReusedReady or Free without head-of-line blocking" {
+  (slot_a == Cooling && slot_a_cooled == true) ~> slot_a != Cooling
+}
+
+eventually strong_fair LIVE_COOLED_SLOT_B_HARVESTED "Second cooling slot B also drains cleanly even when reused_cap is full (overflow destroyed)" {
+  (slot_b == Cooling && slot_b_cooled == true) ~> slot_b != Cooling
+}
+
+// Ambient physical time progression: marks any currently cooling slot as past `return_delay_ms`.
+flow clock_tick_cooldown() {
+  if slot_a == Cooling {
+    slot_a_cooled = true;
+  }
+  if slot_b == Cooling {
+    slot_b_cooled = true;
+  }
+  return Ok();
+}
+
+// Background parallel refill worker reserves budget BEFORE kernel creation,
+// and cleans up `refill_inflight` if creation fails or is uncertain.
+flow refill_begin_a() requires slot_a == Free && new_ready + refill_inflight < 1 {
+  if new_ready + refill_inflight >= 1 {
+    ever_target_overshoot = true;
+    return Err("refill_budget_full");
+  }
+  destroy_a_acked = false;
+  slot_a = Refilling;
+  refill_inflight = refill_inflight + 1;
+  @create_a
+  perform kernel_create_a() on {
+    Rejected | Ambiguous => {
+      if slot_a == Refilling {
+        slot_a = Free;
+        slot_a_kernel_ready = false;
+        refill_inflight = refill_inflight - 1;
+      }
+      return Err("kernel_create_failed");
+    }
+  };
+  refill_a_acked = true;
+  return Ok();
+}
+
+flow refill_begin_b() requires slot_b == Free && new_ready + refill_inflight < 1 {
+  if new_ready + refill_inflight >= 1 {
+    ever_target_overshoot = true;
+    return Err("refill_budget_full");
+  }
+  destroy_b_acked = false;
+  slot_b = Refilling;
+  refill_inflight = refill_inflight + 1;
+  @create_b
+  perform kernel_create_b() on {
+    Rejected | Ambiguous => {
+      if slot_b == Refilling {
+        slot_b = Free;
+        slot_b_kernel_ready = false;
+        refill_inflight = refill_inflight - 1;
+      }
+      return Err("kernel_create_failed");
+    }
+  };
+  refill_b_acked = true;
+  return Ok();
+}
+
+// Acquire slot A from ReusedReady or NewReady.
+flow acquire_a_from_pool() requires slot_a == NewReady || slot_a == ReusedReady {
+  if slot_a == ReusedReady {
+    reused_ready = reused_ready - 1;
+  } else {
+    new_ready = new_ready - 1;
+  }
+  refill_a_acked = false;
+  slot_a = InUse;
+  slot_a_sanitized = false;
+  slot_a_cooled = false;
+  return Ok();
+}
+
+// Acquire slot B from pool or on-demand from Free.
+flow acquire_b_from_pool() requires slot_b == NewReady || slot_b == ReusedReady {
+  if slot_b == ReusedReady {
+    reused_ready = reused_ready - 1;
+  } else {
+    new_ready = new_ready - 1;
+  }
+  refill_b_acked = false;
+  slot_b = InUse;
+  slot_b_sanitized = false;
+  slot_b_cooled = false;
+  return Ok();
+}
+
+flow acquire_b_on_demand() requires slot_b == Free {
+  if slot_b != Free {
+    ever_double_alloc = true;
+    return Err("slot_b_busy");
+  }
+  destroy_b_acked = false;
+  @ondemand_create_b
+  perform kernel_ondemand_b() on {
+    Rejected | Ambiguous => {
+      return Err("ondemand_create_failed");
+    }
+  };
+  ondemand_b_acked = true;
+  return Ok();
+}
+
+// Release enters non-blocking sanitization (never sleeps inside teardown worker).
+flow release_a() requires slot_a == InUse {
+  slot_a = Sanitizing;
+  slot_a_sanitized = false;
+  slot_a_cooled = false;
+  @sanitize_a
+  perform kernel_sanitize_a() on {
+    Rejected | Ambiguous => {
+      if slot_a == Sanitizing {
+        slot_a = Free;
+        slot_a_kernel_ready = false;
+        slot_a_sanitized = false;
+        slot_a_cooled = false;
+      }
+      return Err("sanitize_failed_destroyed");
+    }
+  };
+  sanitize_a_acked = true;
+  return Ok();
+}
+
+flow release_b() requires slot_b == InUse {
+  ondemand_b_acked = false;
+  slot_b = Sanitizing;
+  slot_b_sanitized = false;
+  slot_b_cooled = false;
+  @sanitize_b
+  perform kernel_sanitize_b() on {
+    Rejected | Ambiguous => {
+      if slot_b == Sanitizing {
+        slot_b = Free;
+        slot_b_kernel_ready = false;
+        slot_b_sanitized = false;
+        slot_b_cooled = false;
+      }
+      return Err("sanitize_failed_destroyed");
+    }
+  };
+  sanitize_b_acked = true;
+  return Ok();
+}
+
+// Non-blocking O(1) harvest of matured cooling slot A: recycle if capacity allows,
+// else destroy excess without blocking slot B.
+flow harvest_cooled_a() requires slot_a == Cooling && slot_a_cooled == true {
+  if slot_a_sanitized == false {
+    ever_unsanitized_recycle = true;
+    return Err("unsanitized");
+  }
+  if slot_a_cooled == false {
+    ever_premature_reuse = true;
+    return Err("premature");
+  }
+  sanitize_a_acked = false;
+  if reused_ready < 1 {
+    cooling_count = cooling_count - 1;
+    slot_a = ReusedReady;
+    reused_ready = reused_ready + 1;
+    return Ok();
+  }
+  if reused_ready > 1 {
+    ever_cap_overflow = true;
+    return Err("cap_overflow");
+  }
+  @destroy_overflow_a
+  perform kernel_destroy_a() on {
+    Rejected | Ambiguous => {
+      if slot_a == Cooling {
+        cooling_count = cooling_count - 1;
+        slot_a = Free;
+        slot_a_kernel_ready = false;
+        slot_a_sanitized = false;
+        slot_a_cooled = false;
+      }
+      return Err("destroy_retry_closed");
+    }
+  };
+  destroy_a_acked = true;
+  return Ok();
+}
+
+// Non-blocking O(1) harvest of matured cooling slot B.
+flow harvest_cooled_b() requires slot_b == Cooling && slot_b_cooled == true {
+  if slot_b_sanitized == false {
+    ever_unsanitized_recycle = true;
+    return Err("unsanitized");
+  }
+  if slot_b_cooled == false {
+    ever_premature_reuse = true;
+    return Err("premature");
+  }
+  sanitize_b_acked = false;
+  if reused_ready < 1 {
+    cooling_count = cooling_count - 1;
+    slot_b = ReusedReady;
+    reused_ready = reused_ready + 1;
+    return Ok();
+  }
+  if reused_ready > 1 {
+    ever_cap_overflow = true;
+    return Err("cap_overflow");
+  }
+  @destroy_overflow_b
+  perform kernel_destroy_b() on {
+    Rejected | Ambiguous => {
+      if slot_b == Cooling {
+        cooling_count = cooling_count - 1;
+        slot_b = Free;
+        slot_b_kernel_ready = false;
+        slot_b_sanitized = false;
+        slot_b_cooled = false;
+      }
+      return Err("destroy_retry_closed");
+    }
+  };
+  destroy_b_acked = true;
+  return Ok();
+}

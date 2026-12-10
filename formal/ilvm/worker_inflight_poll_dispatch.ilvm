@@ -1,0 +1,263 @@
+// First-Principles ILVM v0.7 specification: Worker In-Flight-Filtered Long-Poll
+// & Non-Spin Wakeup Protocol (Issue #183).
+//
+// Universal safety & liveness invariants:
+//   1. No operation already `InFlight` or `Completed` is ever dispatched or
+//      assigned a second time, and illegal transitions are rejected
+//      (`INV_NO_DOUBLE_DISPATCH`).
+//   2. Poll spin-prevention: when a poll finds no newly assignable work, the
+//      worker MUST NOT hot-spin (`consecutive_empty_polls <= 1`), even against
+//      a legacy server that ignores `in_flight_operation_ids` (`INV_NO_HOT_SPIN`).
+//   3. Post-effect acknowledgment soundness (`INV_ACK_SOUNDNESS`): returning Ok
+//      from control assign or worker event completion requires the underlying DB
+//      mutation to have applied.
+//   4. Wakeup completeness: when `op2` is assigned while `op1` is `InFlight`,
+//      a server supporting `in_flight_operation_ids` filters out `op1`, parks in
+//      short long-poll instead of forcing a 250 ms deaf local sleep, and wakes
+//      immediately on `notify_node` (`LIVE_OP2_DISPATCHED_WHILE_OP1_INFLIGHT`).
+//   5. Dirty flag liveness: once work is assigned, `db_work_dirty` is eventually
+//      drained and cleared (`LIVE_DIRTY_DRAINED`).
+
+module worker_inflight_poll_dispatch version 1
+
+type OpPhase = enum { Absent, AssignedPending, InFlight, Completed }
+type WorkerMode = enum { Idle, Polling, LocalBackoff }
+
+state WorkerInFlightPoll {
+  op1: OpPhase = Absent,
+  op2: OpPhase = Absent,
+  db_work_dirty: bool = false,
+  worker_mode: WorkerMode = Idle,
+  server_filters_inflight: bool = true,
+  consecutive_empty_polls: u64 = 0,
+  assign1_acked: bool = false,
+  assign2_acked: bool = false,
+  event1_acked: bool = false,
+  event2_acked: bool = false,
+  ever_double_dispatched: bool = false,
+  ever_hot_spun: bool = false,
+  ever_deaf_under_filter: bool = false,
+  ever_illegal_transition: bool = false,
+}
+
+effects {
+  mutating assign_op1_db() -> ()
+    apply {
+      if op1 == Absent {
+        op1 = AssignedPending;
+        db_work_dirty = true;
+      }
+    };
+  mutating assign_op2_db() -> ()
+    apply {
+      if op2 == Absent {
+        op2 = AssignedPending;
+        db_work_dirty = true;
+      }
+    };
+  mutating post_event_op1() -> ()
+    apply {
+      if op1 == InFlight {
+        op1 = Completed;
+      }
+    };
+  mutating post_event_op2() -> ()
+    apply {
+      if op2 == InFlight {
+        op2 = Completed;
+      }
+    };
+}
+
+invariant INV_NO_DOUBLE_DISPATCH "Operations follow strictly monotonic Absent -> AssignedPending -> InFlight -> Completed transitions without double dispatch or illegal mode changes" {
+  ever_double_dispatched == false &&
+  ever_illegal_transition == false
+}
+
+invariant INV_NO_HOT_SPIN "Empty polls MUST yield bounded wakeup or local backoff (never hot-spin)" {
+  ever_hot_spun == false &&
+  consecutive_empty_polls <= 1
+}
+
+invariant INV_FILTERED_POLL_NEVER_DEAF_ON_NEW_WORK "When server supports in-flight filtering and new pending work exists, poll never drops into blind local backoff without dispatching it" {
+  ever_deaf_under_filter == false
+}
+
+invariant INV_ACK_SOUNDNESS "Acknowledging assign or completion event requires the underlying DB effect to have applied" {
+  (assign1_acked == true => op1 != Absent) &&
+  (assign2_acked == true => op2 != Absent) &&
+  (event1_acked == true => op1 == Completed) &&
+  (event2_acked == true => op2 == Completed)
+}
+
+eventually strong_fair LIVE_OP1_DISPATCHED "Assigned op1 eventually reaches InFlight or Completed" {
+  op1 == AssignedPending ~> (op1 == InFlight || op1 == Completed)
+}
+
+eventually strong_fair LIVE_OP2_DISPATCHED_WHILE_OP1_INFLIGHT "Assigned op2 eventually reaches InFlight or Completed even while op1 remains InFlight" {
+  (op1 == InFlight && op2 == AssignedPending) ~> (op2 == InFlight || op2 == Completed)
+}
+
+eventually strong_fair LIVE_DIRTY_DRAINED "Server db_work_dirty flag is eventually drained and cleared by worker polling" {
+  db_work_dirty == true ~> db_work_dirty == false
+}
+
+// Allow verifying both modern (filtered) and legacy (unfiltered) servers before any work starts.
+flow toggle_legacy_server_mode() requires op1 == Absent && op2 == Absent && worker_mode == Idle {
+  if op1 != Absent || op2 != Absent || worker_mode != Idle {
+    ever_illegal_transition = true;
+    return Err("mode_locked");
+  }
+  if server_filters_inflight == true {
+    server_filters_inflight = false;
+  } else {
+    server_filters_inflight = true;
+  }
+  return Ok();
+}
+
+// Control plane assigns op1 and marks db_work_dirty + notifies node.
+flow control_assign_op1() requires op1 == Absent {
+  if op1 != Absent {
+    ever_double_dispatched = true;
+    return Err("already_assigned");
+  }
+  @db_assign_op1
+  perform assign_op1_db() on {
+    Rejected | Ambiguous => {
+      return Err("assign_op1_retry");
+    }
+  };
+  assign1_acked = true;
+  return Ok();
+}
+
+// Control plane assigns op2 (potentially while op1 is InFlight!) and marks db_work_dirty.
+flow control_assign_op2() requires op2 == Absent {
+  if op2 != Absent {
+    ever_double_dispatched = true;
+    return Err("already_assigned");
+  }
+  @db_assign_op2
+  perform assign_op2_db() on {
+    Rejected | Ambiguous => {
+      return Err("assign_op2_retry");
+    }
+  };
+  assign2_acked = true;
+  return Ok();
+}
+
+// Worker executes one poll cycle:
+// - Drains `db_work_dirty` atomically before querying DB.
+// - Filters out `InFlight` ops on modern servers (so empty response parks in server long-poll
+//   with `wait_ms > 0` instead of returning stale in-flight ops immediately).
+// - Dispatches any `AssignedPending` ops without double-dispatching.
+// - If `dispatched == 0` with `still_in_flight`: enters `LocalBackoff` on legacy server
+//   (anti-spin) or returns cleanly after server short long-poll timeout on modern server.
+flow worker_poll_cycle() requires worker_mode == Idle {
+  if worker_mode != Idle {
+    ever_illegal_transition = true;
+    return Err("poll_while_busy");
+  }
+  worker_mode = Polling;
+  db_work_dirty = false;
+
+  let dispatched = op1 == AssignedPending || op2 == AssignedPending;
+  if op1 == AssignedPending {
+    op1 = InFlight;
+  }
+  if op2 == AssignedPending {
+    op2 = InFlight;
+  }
+
+  if dispatched == true {
+    consecutive_empty_polls = 0;
+    worker_mode = Idle;
+    return Ok();
+  }
+
+  // No new pending work was found in this poll.
+  let has_inflight = op1 == InFlight || op2 == InFlight;
+  if server_filters_inflight == true {
+    // Modern server filtered out already-in-flight ops and parked in bounded
+    // long-poll (`select!(notify_node, sleep(wait_ms))`), so no blind local sleep
+    // is needed and no spin occurs.
+    if op1 == AssignedPending || op2 == AssignedPending {
+      ever_deaf_under_filter = true;
+      worker_mode = Idle;
+      return Err("missed_pending_under_filter");
+    }
+    consecutive_empty_polls = 0;
+    worker_mode = Idle;
+    return Ok();
+  }
+
+  // Legacy server returned stale in-flight ops (`dispatched == 0` immediately):
+  // guard against spin by entering bounded local backoff until wakeup or timer.
+  if has_inflight == true {
+    if consecutive_empty_polls >= 1 {
+      ever_hot_spun = true;
+      worker_mode = Idle;
+      return Err("hot_spin_detected");
+    }
+    consecutive_empty_polls = consecutive_empty_polls + 1;
+    worker_mode = LocalBackoff;
+    return Ok();
+  }
+
+  consecutive_empty_polls = 0;
+  worker_mode = Idle;
+  return Ok();
+}
+
+// Local backoff wakes via timer or op completion and resets spin counter.
+flow worker_backoff_wake() requires worker_mode == LocalBackoff {
+  if worker_mode != LocalBackoff {
+    ever_illegal_transition = true;
+    return Err("not_in_backoff");
+  }
+  consecutive_empty_polls = 0;
+  worker_mode = Idle;
+  return Ok();
+}
+
+// Background execution task finishes op1 and posts completion event (wakes worker).
+flow worker_complete_op1() requires op1 == InFlight {
+  if op1 != InFlight {
+    ever_illegal_transition = true;
+    return Err("op1_not_inflight");
+  }
+  @event_op1
+  perform post_event_op1() on {
+    Rejected | Ambiguous => {
+      return Err("event_op1_retry");
+    }
+  };
+  event1_acked = true;
+  if worker_mode == LocalBackoff {
+    consecutive_empty_polls = 0;
+    worker_mode = Idle;
+  }
+  return Ok();
+}
+
+// Background execution task finishes op2 and posts completion event (wakes worker).
+flow worker_complete_op2() requires op2 == InFlight {
+  if op2 != InFlight {
+    ever_illegal_transition = true;
+    return Err("op2_not_inflight");
+  }
+  @event_op2
+  perform post_event_op2() on {
+    Rejected | Ambiguous => {
+      return Err("event_op2_retry");
+    }
+  };
+  event2_acked = true;
+  if worker_mode == LocalBackoff {
+    consecutive_empty_polls = 0;
+    worker_mode = Idle;
+  }
+  return Ok();
+}

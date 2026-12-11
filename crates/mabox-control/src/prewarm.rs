@@ -590,6 +590,10 @@ mod tests {
             alias: None,
             version: 1,
             status: TemplateStatus::Ready,
+            active_build_id: None,
+            active_version: Some(1),
+            next_build_version: 2,
+            builds: Vec::new(),
             base_template_id: None,
             spec: TemplateSpec {
                 base_image: "/dev-rootfs.ext4".to_owned(),

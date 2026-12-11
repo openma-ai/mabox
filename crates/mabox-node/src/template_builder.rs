@@ -17,15 +17,17 @@ use mabox_control::{
 };
 use mabox_core::SandboxId;
 use mabox_core::fsm::node::GpuCheckpointCompatSpec;
+use mabox_core::fsm::template_build::find_longest_cached_prefix_index;
 use mabox_oci::{
     BuiltOciRootfs, ErofsPackOptions, Ext4PackOptions, GUEST_INIT_PATH, OciBuildRequest,
-    OciImageConfig, OciPlatform, RegistryAuth, base64_decode, build_rootfs_from_oci,
-    compute_step_cache_key,
+    OciImageConfig, OciPlatform, OciRegistryClient, OciSource, RegistryAuth, base64_decode,
+    build_rootfs_from_oci, compute_step_cache_key, default_oci_cache_dir,
 };
 use mabox_storage::{
     CheckpointManifest, DEFAULT_ROOTFS_WORKING_SET_MAX_BYTES, DEFAULT_WORKING_SET_MAX_BYTES,
     Digest, LayerStore, WorkingSetProfile,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::{CheckpointRef, ExecRequest, RuntimeControl};
 
@@ -328,6 +330,416 @@ pub fn compute_incremental_template_cache_key(
     compute_template_cache_key(&seed, steps)
 }
 
+/// Computes the SHA-256 hex digest of the injected guest-agent binary (or
+/// `"none"` when omitted/unreadable) so guest-agent upgrades cleanly invalidate
+/// cached base images and template builds (ADR-024 Phase 2).
+#[must_use]
+pub fn compute_guest_agent_sha256(guest_agent_bin: Option<&Path>) -> String {
+    let Some(path) = guest_agent_bin else {
+        return "none".to_owned();
+    };
+    let Ok(bytes) = fs::read(path) else {
+        return "none".to_owned();
+    };
+    compute_step_cache_key("guest-agent-bin", &bytes)
+}
+
+/// Computes the scoped base-OCI rootfs cache key (ADR-024 Phase 2):
+/// - Public anonymous OCI images (`is_private_auth == false`) share a global
+///   cross-tenant cache entry keyed by `resolved_oci_digest`.
+/// - Private authenticated OCI images (`is_private_auth == true`) are strictly
+///   scoped to `tenant` and never shared across tenants.
+#[must_use]
+pub fn compute_oci_base_cache_key(
+    tenant: &str,
+    resolved_oci_digest: &str,
+    arch: &str,
+    disk_size_mib: Option<u32>,
+    guest_agent_sha256: &str,
+    is_private_auth: bool,
+) -> String {
+    let scope = if is_private_auth {
+        format!("tenant:{tenant}")
+    } else {
+        "global".to_owned()
+    };
+    let disk = disk_size_mib.map_or_else(|| "auto".to_owned(), |d| d.to_string());
+    let payload = format!(
+        "{scope}|oci|{resolved_oci_digest}|arch={arch}|disk={disk}|ga={guest_agent_sha256}"
+    );
+    compute_step_cache_key("oci-base-v2", payload.as_bytes())
+}
+
+/// Computes the complete tenant-scoped `full_cache_key` for zero-VM millisecond
+/// build short-circuiting (ADR-024 Phase 2).
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn compute_full_template_cache_key(
+    tenant: &str,
+    base_seed: &str,
+    spec: &TemplateSpec,
+    tap_enabled: bool,
+    guest_agent_sha256: &str,
+    compat_class_id: &str,
+) -> String {
+    let steps_key = compute_template_cache_key(base_seed, &spec.steps);
+    let disk = spec
+        .disk_size_mib
+        .map_or_else(|| "auto".to_owned(), |d| d.to_string());
+    let payload = format!(
+        "v2|tenant={tenant}|steps={steps_key}|arch={}|iso={}|vcpu={}|mem={}|disk={disk}|bake={}|gpu={}|tap={tap_enabled}|ga={guest_agent_sha256}|compat={compat_class_id}",
+        spec.arch,
+        spec.effective_isolation_class().as_str(),
+        spec.vcpu_count,
+        spec.memory_mib,
+        spec.bake_snapshot,
+        spec.gpu_count
+    );
+    compute_step_cache_key("full-template-v2", payload.as_bytes())
+}
+
+/// Returns `true` for build steps that mutate guest rootfs state before
+/// `StartCmd`/`ReadyCmd` and are eligible for disk-only `CoW` step caching.
+#[must_use]
+pub const fn is_mutating_cacheable_step(step: &TemplateBuildStep) -> bool {
+    matches!(
+        step,
+        TemplateBuildStep::Run { .. }
+            | TemplateBuildStep::Copy { .. }
+            | TemplateBuildStep::Workdir { .. }
+    )
+}
+
+/// Computes strictly tenant-scoped cumulative step cache keys for all build
+/// steps strictly BEFORE the first `StartCmd` or `ReadyCmd` (preventing live
+/// runtime PIDs or daemon logs from leaking into cached disk checkpoints,
+/// ADR-024 Phase 2).
+///
+/// Each returned tuple is `(step_idx, step_cache_key, is_mutating)`.
+#[must_use]
+pub fn compute_cacheable_step_keys(
+    tenant: &str,
+    base_seed: &str,
+    steps: &[TemplateBuildStep],
+    arch: &str,
+    disk_size_mib: Option<u32>,
+    guest_agent_sha256: &str,
+) -> Vec<(usize, String, bool)> {
+    let disk = disk_size_mib.map_or_else(|| "auto".to_owned(), |d| d.to_string());
+    let mut acc = format!(
+        "step-v2|tenant={tenant}|base={base_seed}|arch={arch}|disk={disk}|ga={guest_agent_sha256}"
+    );
+    let mut out = Vec::new();
+    for (idx, step) in steps.iter().enumerate() {
+        if matches!(
+            step,
+            TemplateBuildStep::StartCmd { .. } | TemplateBuildStep::ReadyCmd { .. }
+        ) {
+            break;
+        }
+        let payload = serde_json::to_vec(step).unwrap_or_default();
+        acc = compute_step_cache_key(&acc, &payload);
+        out.push((idx, acc.clone(), is_mutating_cacheable_step(step)));
+    }
+    out
+}
+
+/// Default bounded LRU capacities for [`TemplateBuildCacheIndex`].
+pub const DEFAULT_MAX_CACHED_BASE_ROOTFS: usize = 128;
+pub const DEFAULT_MAX_CACHED_STEP_CHECKPOINTS: usize = 512;
+pub const DEFAULT_MAX_CACHED_FULL_BUILDS: usize = 256;
+
+/// Cached deterministic OCI base `ext4`/`erofs` rootfs entry (ADR-024 Phase 2).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CachedBaseRootfsEntry {
+    pub resolved_oci_digest: String,
+    pub rootfs_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erofs_digest: Option<String>,
+    #[serde(default)]
+    pub oci_metadata: TemplateOciMetadata,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub init_path: Option<String>,
+    pub last_used_unix_ms: u64,
+}
+
+/// Cached tenant-scoped per-step `DiskOnly` `CoW` checkpoint entry (ADR-024 Phase 2).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CachedStepCheckpointEntry {
+    pub tenant: String,
+    pub source_sandbox: String,
+    pub checkpoint_id: String,
+    pub base_rootfs_digest: String,
+    #[serde(default)]
+    pub oci_metadata: TemplateOciMetadata,
+    pub last_used_unix_ms: u64,
+}
+
+/// Cached tenant-scoped full template build output for zero-VM short-circuiting.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CachedFullBuildEntry {
+    pub tenant: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_oci_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rootfs_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erofs_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erofs_chunk_index_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub golden_snapshot: Option<GoldenSnapshotRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compat_class_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub golden_vcpu_count: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub golden_memory_mib: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub golden_tap_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub golden_gpu_compat: Option<GpuCheckpointCompatSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub init_path: Option<String>,
+    #[serde(default)]
+    pub oci_metadata: TemplateOciMetadata,
+    pub cache_key: String,
+    pub last_used_unix_ms: u64,
+}
+
+impl CachedFullBuildEntry {
+    /// Materializes a [`TemplateBuildOutcome`] from this cached entry.
+    #[must_use]
+    pub fn to_outcome(&self, hit_log: String) -> TemplateBuildOutcome {
+        TemplateBuildOutcome {
+            resolved_oci_digest: self.resolved_oci_digest.clone(),
+            rootfs_digest: self.rootfs_digest.clone(),
+            erofs_digest: self.erofs_digest.clone(),
+            erofs_chunk_index_digest: self.erofs_chunk_index_digest.clone(),
+            golden_snapshot: self.golden_snapshot.clone(),
+            compat_class_id: self.compat_class_id.clone(),
+            golden_vcpu_count: self.golden_vcpu_count,
+            golden_memory_mib: self.golden_memory_mib,
+            golden_tap_enabled: self.golden_tap_enabled,
+            golden_gpu_compat: self.golden_gpu_compat.clone(),
+            init_path: self.init_path.clone(),
+            oci_metadata: self.oci_metadata.clone(),
+            cache_key: Some(self.cache_key.clone()),
+            logs: vec![hit_log],
+        }
+    }
+}
+
+/// Persistent, bounded-LRU local build cache index covering:
+/// 1. Public global & private tenant-scoped deterministic OCI base `ext4`/`erofs` images;
+/// 2. Tenant-scoped per-step `DiskOnly` `CoW` checkpoints;
+/// 3. Tenant-scoped full template build outcomes (`full_cache_key` 0-VM hits).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TemplateBuildCacheIndex {
+    #[serde(default)]
+    pub base_rootfs: BTreeMap<String, CachedBaseRootfsEntry>,
+    #[serde(default)]
+    pub step_checkpoints: BTreeMap<String, CachedStepCheckpointEntry>,
+    #[serde(default)]
+    pub full_builds: BTreeMap<String, CachedFullBuildEntry>,
+}
+
+impl TemplateBuildCacheIndex {
+    /// Loads the cache index from `path` (returning an empty index when absent
+    /// or corrupted so cache corruption fails open to a clean rebuild).
+    #[must_use]
+    pub fn load(path: &Path) -> Self {
+        let Ok(raw) = fs::read(path) else {
+            return Self::default();
+        };
+        serde_json::from_slice(&raw).unwrap_or_default()
+    }
+
+    /// Atomically persists the cache index to `path` via write + rename.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string on I/O or serialization failure.
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("create build cache dir: {e}"))?;
+        }
+        let encoded =
+            serde_json::to_vec_pretty(self).map_err(|e| format!("encode build cache index: {e}"))?;
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        fs::write(&tmp, encoded).map_err(|e| format!("write build cache index tmp: {e}"))?;
+        fs::rename(&tmp, path).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("rename build cache index: {e}")
+        })?;
+        Ok(())
+    }
+
+    /// Inserts or updates a cached OCI base rootfs entry and prunes LRU overflow.
+    pub fn put_base_rootfs(&mut self, key: String, entry: CachedBaseRootfsEntry) {
+        self.base_rootfs.insert(key, entry);
+        Self::prune_lru(&mut self.base_rootfs, DEFAULT_MAX_CACHED_BASE_ROOTFS, |e| {
+            e.last_used_unix_ms
+        });
+    }
+
+    /// Inserts or updates a cached step `DiskOnly` checkpoint entry and prunes LRU overflow.
+    pub fn put_step_checkpoint(&mut self, key: String, entry: CachedStepCheckpointEntry) {
+        self.step_checkpoints.insert(key, entry);
+        Self::prune_lru(
+            &mut self.step_checkpoints,
+            DEFAULT_MAX_CACHED_STEP_CHECKPOINTS,
+            |e| e.last_used_unix_ms,
+        );
+    }
+
+    /// Inserts or updates a cached full build outcome and prunes LRU overflow.
+    pub fn put_full_build(&mut self, key: String, entry: CachedFullBuildEntry) {
+        self.full_builds.insert(key, entry);
+        Self::prune_lru(&mut self.full_builds, DEFAULT_MAX_CACHED_FULL_BUILDS, |e| {
+            e.last_used_unix_ms
+        });
+    }
+
+    /// Looks up a cached OCI base rootfs entry and verifies its CAS blob is
+    /// still resolvable in `storage` (purging stale entries fail-closed).
+    pub fn lookup_verified_base(
+        &mut self,
+        storage: &LayerStore,
+        key: &str,
+        now_unix_ms: u64,
+    ) -> Option<CachedBaseRootfsEntry> {
+        let digest_str = self.base_rootfs.get(key)?.rootfs_digest.clone();
+        let Ok(digest) = Digest::parse(&digest_str) else {
+            self.base_rootfs.remove(key);
+            return None;
+        };
+        if storage.ensure_blob_local(&digest).is_err() {
+            self.base_rootfs.remove(key);
+            return None;
+        }
+        let entry = self.base_rootfs.get_mut(key)?;
+        entry.last_used_unix_ms = now_unix_ms;
+        Some(entry.clone())
+    }
+
+    /// Looks up a tenant-scoped `full_cache_key` hit and verifies every
+    /// referenced CAS blob and Golden Snapshot checkpoint still exists in
+    /// `storage`.
+    pub fn lookup_verified_full(
+        &mut self,
+        storage: &LayerStore,
+        tenant: &str,
+        full_key: &str,
+        now_unix_ms: u64,
+    ) -> Option<CachedFullBuildEntry> {
+        let candidate = self.full_builds.get(full_key)?.clone();
+        if candidate.tenant != tenant {
+            return None;
+        }
+        if let Some(rootfs_hex) = candidate.rootfs_digest.as_deref() {
+            let Ok(digest) = Digest::parse(rootfs_hex) else {
+                self.full_builds.remove(full_key);
+                return None;
+            };
+            if storage.ensure_blob_local(&digest).is_err() {
+                self.full_builds.remove(full_key);
+                return None;
+            }
+        }
+        if let Some(golden) = &candidate.golden_snapshot
+            && storage
+                .load_checkpoint(&golden.source_sandbox, &golden.checkpoint_id)
+                .is_err()
+        {
+            self.full_builds.remove(full_key);
+            return None;
+        }
+        let entry = self.full_builds.get_mut(full_key)?;
+        entry.last_used_unix_ms = now_unix_ms;
+        Some(entry.clone())
+    }
+
+    /// Finds the deepest verified cached mutating step prefix for `tenant`
+    /// using the pure Sans-I/O [`find_longest_cached_prefix_index`] selector.
+    ///
+    /// Returns `(step_idx, CachedStepCheckpointEntry)` when a verified
+    /// `DiskOnly` checkpoint exists in `storage`.
+    pub fn find_longest_verified_step_prefix(
+        &mut self,
+        storage: &LayerStore,
+        tenant: &str,
+        cacheable_steps: &[(usize, String, bool)],
+        now_unix_ms: u64,
+    ) -> Option<(usize, CachedStepCheckpointEntry)> {
+        if cacheable_steps.is_empty() {
+            return None;
+        }
+        let keys: Vec<String> = cacheable_steps
+            .iter()
+            .map(|(_, key, _)| key.clone())
+            .collect();
+        let mut stale_keys = Vec::new();
+        let hit_pos = find_longest_cached_prefix_index(&keys, |key| {
+            let Some((_, _, is_mutating)) = cacheable_steps.iter().find(|(_, k, _)| k == key) else {
+                return false;
+            };
+            if !*is_mutating {
+                return false;
+            }
+            let Some(entry) = self.step_checkpoints.get(key) else {
+                return false;
+            };
+            if entry.tenant != tenant {
+                return false;
+            }
+            if storage
+                .load_checkpoint(&entry.source_sandbox, &entry.checkpoint_id)
+                .is_ok()
+            {
+                true
+            } else {
+                stale_keys.push(key.to_owned());
+                false
+            }
+        });
+        for stale in stale_keys {
+            self.step_checkpoints.remove(&stale);
+        }
+        let pos = hit_pos?;
+        let (step_idx, ref key, _) = cacheable_steps[pos];
+        let entry = self.step_checkpoints.get_mut(key)?;
+        entry.last_used_unix_ms = now_unix_ms;
+        Some((step_idx, entry.clone()))
+    }
+
+    fn prune_lru<V, F>(map: &mut BTreeMap<String, V>, max_entries: usize, ts_fn: F)
+    where
+        F: Fn(&V) -> u64,
+    {
+        if map.len() <= max_entries {
+            return;
+        }
+        let mut items: Vec<(String, u64)> = map.iter().map(|(k, v)| (k.clone(), ts_fn(v))).collect();
+        items.sort_by_key(|(_, ts)| *ts);
+        let drop_count = map.len() - max_entries;
+        for (key, _) in items.into_iter().take(drop_count) {
+            map.remove(&key);
+        }
+    }
+}
+
+/// Optional per-step disk-only cache recording context passed to
+/// [`run_build_steps_with_step_cache_on_runtime`].
+pub struct StepCacheRecorder<'a> {
+    pub tenant: &'a str,
+    pub base_rootfs_digest: &'a str,
+    pub cacheable_steps: &'a [(usize, String, bool)],
+    pub storage: &'a LayerStore,
+    pub cache: &'a mut TemplateBuildCacheIndex,
+    pub now_unix_ms: u64,
+}
+
 /// Marks all locally-referenced CAS digests of `parent` (rootfs, EROFS, and
 /// Golden Snapshot manifest blobs) as template-protected in `storage` so local
 /// CAS GC cannot evict parent chunks while an incremental `CoW` build is in flight.
@@ -476,6 +888,36 @@ pub fn build_isolated_incremental_build_policy_for_host(
     policy
 }
 
+/// Resolves an OCI base image's canonical manifest digest (`sha256:...`)
+/// without unpacking layers or running `mke2fs` (ADR-024 Phase 2), enabling
+/// sub-millisecond `TemplateBuildCacheIndex` base and `full_cache_key` hits
+/// for `oci-layout://` and tagged OCI images.
+#[must_use]
+pub fn resolve_oci_manifest_digest_blocking(
+    spec: &TemplateSpec,
+    cache_dir: Option<PathBuf>,
+) -> Option<String> {
+    let source = OciSource::parse(&spec.base_image).ok()?;
+    let platform = OciPlatform::linux_for_arch(&spec.arch).ok()?;
+    let auth = match spec.registry_auth_ref.as_deref() {
+        Some(secret_ref) => RegistryAuth::from_secret_ref(secret_ref).ok()?,
+        None => match &source {
+            OciSource::Registry(img) => {
+                RegistryAuth::from_docker_config(&img.registry).unwrap_or(RegistryAuth::Anonymous)
+            }
+            OciSource::LocalLayout { .. } => RegistryAuth::Anonymous,
+        },
+    };
+    let effective_cache_dir = cache_dir.unwrap_or_else(default_oci_cache_dir);
+    let client = OciRegistryClient::new(effective_cache_dir).ok()?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    rt.block_on(client.resolve_manifest_digest(&source, &platform, &auth))
+        .ok()
+}
+
 /// Pulls and unpacks an OCI base image into `work_dir` (and optionally packs
 /// `rootfs.ext4`) synchronously from a blocking worker thread.
 ///
@@ -582,7 +1024,6 @@ where
 /// # Errors
 ///
 /// Returns an error string if any step fails or exits with non-zero status.
-#[allow(clippy::too_many_lines)]
 pub fn run_build_steps_on_runtime<R>(
     runtime: &mut R,
     sandbox_id: &SandboxId,
@@ -595,10 +1036,48 @@ where
     R: RuntimeControl,
     R::Error: std::fmt::Display,
 {
+    run_build_steps_with_step_cache_on_runtime(
+        runtime,
+        sandbox_id,
+        steps,
+        0,
+        oci_metadata,
+        next_req_id,
+        logs,
+        None,
+    )
+}
+
+/// Executes `steps[start_step_idx..]` inside a running build sandbox, updating
+/// `oci_metadata` and optionally persisting per-step `DiskOnly` `CoW` checkpoints
+/// into `recorder` via zero-pause [`RuntimeControl::live_disk_snapshot`]
+/// (ADR-024 Phase 2).
+///
+/// Pure metadata `Env` steps skip checkpointing, and steps at or after the
+/// first `StartCmd`/`ReadyCmd` are never persisted into step cache.
+///
+/// # Errors
+///
+/// Returns an error string if any step fails or exits with non-zero status.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+pub fn run_build_steps_with_step_cache_on_runtime<R>(
+    runtime: &mut R,
+    sandbox_id: &SandboxId,
+    steps: &[TemplateBuildStep],
+    start_step_idx: usize,
+    oci_metadata: &mut TemplateOciMetadata,
+    next_req_id: &mut u64,
+    logs: &mut Vec<String>,
+    mut recorder: Option<StepCacheRecorder<'_>>,
+) -> Result<(), String>
+where
+    R: RuntimeControl,
+    R::Error: std::fmt::Display,
+{
     let mut current_env = oci_metadata.env.clone();
     let mut current_workdir = oci_metadata.working_dir.clone();
 
-    for (idx, step) in steps.iter().enumerate() {
+    for (idx, step) in steps.iter().enumerate().skip(start_step_idx) {
         match step {
             TemplateBuildStep::Env { vars } => {
                 for (k, v) in vars {
@@ -768,6 +1247,70 @@ where
                         return Err(format!("ready_cmd `{cmd}` timed out: {last_err}"));
                     }
                     std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+
+        // Capture a zero-pause disk-only CoW step checkpoint after every
+        // mutating pre-StartCmd step so future builds sharing this prefix can
+        // fork directly via `RestoreMode::Disk` (ADR-024 Phase 2).
+        if let Some(rec) = recorder.as_mut()
+            && let Some((_, step_key, true)) =
+                rec.cacheable_steps.iter().find(|(s_idx, _, _)| *s_idx == idx)
+        {
+            let sync_req_id = *next_req_id;
+            *next_req_id = next_req_id.saturating_add(1);
+            let _ = runtime.exec(
+                sandbox_id,
+                &ExecRequest {
+                    request_id: sync_req_id,
+                    program: "/bin/sh".to_owned(),
+                    args: vec!["-c".to_owned(), "sync".to_owned()],
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: Some(15_000),
+                },
+            );
+            let short_hash: String = step_key.chars().take(16).collect();
+            let cp_id = format!("step-{}-{short_hash}", idx + 1);
+            let mut cp_ref = CheckpointRef::new(cp_id.clone());
+            cp_ref.local_only = true;
+            let mut cp_meta = BTreeMap::new();
+            cp_meta.insert("mabox.step_cache_key".to_owned(), step_key.clone());
+            cp_meta.insert("mabox.step_index".to_owned(), idx.to_string());
+            match runtime.live_disk_snapshot(sandbox_id, &cp_ref, &cp_meta) {
+                Ok(()) => {
+                    if let Ok(manifest) = rec.storage.load_checkpoint(sandbox_id.as_str(), &cp_id) {
+                        let mut protect = vec![manifest.base_layer.digest.clone()];
+                        if let Some(delta) = &manifest.writable_delta
+                            && let Some(packed) = &delta.packed_blob
+                        {
+                            protect.push(packed.digest.clone());
+                        }
+                        rec.storage.mark_template_protected(&protect);
+                    }
+                    rec.cache.put_step_checkpoint(
+                        step_key.clone(),
+                        CachedStepCheckpointEntry {
+                            tenant: rec.tenant.to_owned(),
+                            source_sandbox: sandbox_id.as_str().to_owned(),
+                            checkpoint_id: cp_id.clone(),
+                            base_rootfs_digest: rec.base_rootfs_digest.to_owned(),
+                            oci_metadata: oci_metadata.clone(),
+                            last_used_unix_ms: rec.now_unix_ms,
+                        },
+                    );
+                    logs.push(format!(
+                        "step[{}]: cached disk-only CoW checkpoint {}/{cp_id}",
+                        idx + 1,
+                        sandbox_id.as_str()
+                    ));
+                }
+                Err(err) => {
+                    logs.push(format!(
+                        "step[{}]: warning: step checkpoint cache skipped ({err})",
+                        idx + 1
+                    ));
                 }
             }
         }
@@ -1309,6 +1852,341 @@ mod tests {
         let k1 = super::compute_incremental_template_cache_key(&parent_ref, &child_spec.steps);
         let k2 = super::compute_incremental_template_cache_key(&parent_ref, &[]);
         assert_ne!(k1, k2);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn phase2_build_cache_index_scopes_public_vs_private_oci_and_forks_longest_step_prefix() {
+        use std::collections::BTreeMap;
+        use std::fs;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        use mabox_control::{TemplateBuildStep, TemplateOciMetadata, TemplateSpec};
+        use mabox_core::SandboxId;
+        use mabox_storage::LayerStore;
+
+        use crate::{InMemoryRuntime, InMemoryRuntimeConfig, RuntimeControl};
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!(
+            "mabox-phase2-cache-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).expect("mkdir");
+        let store = LayerStore::new(root.join("cas"));
+        let base_path = root.join("base.ext4");
+        fs::write(&base_path, vec![0x55_u8; 256 * 1024]).expect("write base");
+        let base_blob = store.put_file(&base_path).expect("put base");
+
+        let cache_path = root.join("cache/index.json");
+        let mut cache = super::TemplateBuildCacheIndex::default();
+
+        // 1. Public anonymous OCI base key is shared globally across tenants;
+        //    private registry_auth_ref base key is strictly tenant-scoped!
+        let pub_key_a = super::compute_oci_base_cache_key(
+            "tenant-a",
+            "sha256:python312",
+            "amd64",
+            None,
+            "ga-v1",
+            false,
+        );
+        let pub_key_b = super::compute_oci_base_cache_key(
+            "tenant-b",
+            "sha256:python312",
+            "amd64",
+            None,
+            "ga-v1",
+            false,
+        );
+        assert_eq!(pub_key_a, pub_key_b);
+        let priv_key_a = super::compute_oci_base_cache_key(
+            "tenant-a",
+            "sha256:private-app",
+            "amd64",
+            None,
+            "ga-v1",
+            true,
+        );
+        let priv_key_b = super::compute_oci_base_cache_key(
+            "tenant-b",
+            "sha256:private-app",
+            "amd64",
+            None,
+            "ga-v1",
+            true,
+        );
+        assert_ne!(priv_key_a, priv_key_b);
+
+        cache.put_base_rootfs(
+            pub_key_a,
+            super::CachedBaseRootfsEntry {
+                resolved_oci_digest: "sha256:python312".to_owned(),
+                rootfs_digest: base_blob.digest.as_str().to_owned(),
+                erofs_digest: None,
+                oci_metadata: TemplateOciMetadata::default(),
+                init_path: Some("/sbin/mabox-init".to_owned()),
+                last_used_unix_ms: 100,
+            },
+        );
+        // Tenant B hits Tenant A's public anonymous base rootfs!
+        let hit_pub_b = cache
+            .lookup_verified_base(&store, &pub_key_b, 200)
+            .expect("tenant-b hits global public OCI base");
+        assert_eq!(hit_pub_b.rootfs_digest, base_blob.digest.as_str());
+
+        cache.put_base_rootfs(
+            priv_key_a,
+            super::CachedBaseRootfsEntry {
+                resolved_oci_digest: "sha256:private-app".to_owned(),
+                rootfs_digest: base_blob.digest.as_str().to_owned(),
+                erofs_digest: None,
+                oci_metadata: TemplateOciMetadata::default(),
+                init_path: Some("/sbin/mabox-init".to_owned()),
+                last_used_unix_ms: 100,
+            },
+        );
+        // Tenant B MUST NOT hit Tenant A's private authenticated base!
+        assert!(
+            cache
+                .lookup_verified_base(&store, &priv_key_b, 200)
+                .is_none()
+        );
+
+        // 2. Pre-StartCmd step cache keys exclude StartCmd / ReadyCmd and mark Env non-mutating.
+        let steps_v1 = vec![
+            TemplateBuildStep::Env {
+                vars: BTreeMap::from([("APP_ENV".to_owned(), "prod".to_owned())]),
+            },
+            TemplateBuildStep::Run {
+                cmd: "echo step1".to_owned(),
+                cwd: None,
+                env: BTreeMap::new(),
+            },
+            TemplateBuildStep::Run {
+                cmd: "echo step2".to_owned(),
+                cwd: None,
+                env: BTreeMap::new(),
+            },
+            TemplateBuildStep::Run {
+                cmd: "echo step3-v1".to_owned(),
+                cwd: None,
+                env: BTreeMap::new(),
+            },
+            TemplateBuildStep::StartCmd {
+                args: vec!["python3".to_owned(), "srv.py".to_owned()],
+                cwd: None,
+            },
+            TemplateBuildStep::ReadyCmd {
+                cmd: "true".to_owned(),
+                timeout_ms: Some(1_000),
+            },
+        ];
+        let step_keys_v1 = super::compute_cacheable_step_keys(
+            "tenant-a",
+            "sha256:python312",
+            &steps_v1,
+            "amd64",
+            None,
+            "ga-v1",
+        );
+        assert_eq!(
+            step_keys_v1.len(),
+            4,
+            "StartCmd and ReadyCmd must be excluded from disk step cache"
+        );
+        assert!(!step_keys_v1[0].2, "Env step must not checkpoint disk");
+        assert!(step_keys_v1[1].2);
+        assert!(step_keys_v1[2].2);
+        assert!(step_keys_v1[3].2);
+
+        // Execute steps_v1 with step cache recording on InMemoryRuntime.
+        let mut rt = InMemoryRuntime::new(InMemoryRuntimeConfig::default());
+        let sb1 = SandboxId::new("tmpl-build-v1").expect("id");
+        let sb_spec = mabox_core::SandboxSpec {
+            image_ref: format!("cas://{}", base_blob.digest),
+            vcpu_count: 1,
+            memory_mib: 256,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        rt.launch(&sb1, &sb_spec).expect("launch v1");
+        let mut meta_v1 = TemplateOciMetadata::default();
+        let mut req_id = 1_u64;
+        let mut logs_v1 = Vec::new();
+        super::run_build_steps_with_step_cache_on_runtime(
+            &mut rt,
+            &sb1,
+            &steps_v1,
+            0,
+            &mut meta_v1,
+            &mut req_id,
+            &mut logs_v1,
+            Some(super::StepCacheRecorder {
+                tenant: "tenant-a",
+                base_rootfs_digest: base_blob.digest.as_str(),
+                cacheable_steps: &step_keys_v1,
+                storage: &store,
+                cache: &mut cache,
+                now_unix_ms: 300,
+            }),
+        )
+        .expect("run v1 steps");
+
+        // Commit backing DiskOnly checkpoint manifests in LayerStore matching recorded step entries
+        // (InMemoryRuntime keeps checkpoints in memory, so mirror them into `store` to test
+        // `find_longest_verified_step_prefix` verification!).
+        for (_, key, is_mutating) in &step_keys_v1 {
+            if *is_mutating {
+                let entry = cache
+                    .step_checkpoints
+                    .get(key)
+                    .expect("mutating step cached");
+                let _ = store
+                    .commit_disk_only_checkpoint_from_extent_reader(
+                        &entry.source_sandbox,
+                        &entry.checkpoint_id,
+                        &base_blob,
+                        &[],
+                        |_off, _buf| Ok(()),
+                        None,
+                        BTreeMap::new(),
+                        true,
+                    )
+                    .expect("commit backing disk-only checkpoint");
+            }
+        }
+        // Env step must NOT exist in step_checkpoints!
+        assert!(!cache.step_checkpoints.contains_key(&step_keys_v1[0].1));
+
+        // 3. Persist & reload cache index; modify step 4 (index 3) -> longest-prefix hits step 3 (index 2)!
+        cache.save(&cache_path).expect("save cache index");
+        let mut reloaded = super::TemplateBuildCacheIndex::load(&cache_path);
+
+        let mut steps_v2 = steps_v1.clone();
+        steps_v2[3] = TemplateBuildStep::Run {
+            cmd: "echo step3-v2".to_owned(),
+            cwd: None,
+            env: BTreeMap::new(),
+        };
+        let step_keys_v2 = super::compute_cacheable_step_keys(
+            "tenant-a",
+            "sha256:python312",
+            &steps_v2,
+            "amd64",
+            None,
+            "ga-v1",
+        );
+        let (hit_idx, hit_entry) = reloaded
+            .find_longest_verified_step_prefix(&store, "tenant-a", &step_keys_v2, 400)
+            .expect("longest prefix hits step index 2");
+        assert_eq!(hit_idx, 2);
+        assert_eq!(
+            hit_entry.oci_metadata.env.get("APP_ENV").map(String::as_str),
+            Some("prod")
+        );
+
+        // Tenant B with identical steps MUST NOT hit Tenant A's step cache!
+        let step_keys_tenant_b = super::compute_cacheable_step_keys(
+            "tenant-b",
+            "sha256:python312",
+            &steps_v2,
+            "amd64",
+            None,
+            "ga-v1",
+        );
+        assert!(
+            reloaded
+                .find_longest_verified_step_prefix(&store, "tenant-b", &step_keys_tenant_b, 400)
+                .is_none()
+        );
+
+        // Build v2 resumes at `hit_idx + 1` (skips Env, step1, step2) and runs ONLY step3-v2!
+        let sb2 = SandboxId::new("tmpl-build-v2").expect("id2");
+        rt.launch(&sb2, &sb_spec).expect("launch v2");
+        let mut meta_v2 = hit_entry.oci_metadata;
+        let mut logs_v2 = Vec::new();
+        super::run_build_steps_with_step_cache_on_runtime(
+            &mut rt,
+            &sb2,
+            &steps_v2,
+            hit_idx + 1,
+            &mut meta_v2,
+            &mut req_id,
+            &mut logs_v2,
+            None,
+        )
+        .expect("run v2 tail steps");
+        assert!(
+            !logs_v2.iter().any(|l| l.contains("echo step1") || l.contains("echo step2")),
+            "cached prefix steps must be skipped: {logs_v2:?}"
+        );
+        assert!(logs_v2.iter().any(|l| l.contains("echo step3-v2")));
+
+        // 4. Tenant-scoped full_cache_key zero-VM hit verification.
+        let spec_v1 = TemplateSpec {
+            base_image: "python:3.12-slim".to_owned(),
+            base_template_id: None,
+            isolation_class: None,
+            steps: steps_v1,
+            vcpu_count: 1,
+            memory_mib: 512,
+            disk_size_mib: None,
+            arch: "amd64".to_owned(),
+            pool: "default".to_owned(),
+            build_network_allowed_hosts: Vec::new(),
+            registry_auth_ref: None,
+            bake_snapshot: false,
+            profile: None,
+            harness: None,
+            auto_prewarm: false,
+            prewarm_replicas: None,
+            gpu_count: 0,
+        };
+        let full_key_a = super::compute_full_template_cache_key(
+            "tenant-a",
+            "sha256:python312",
+            &spec_v1,
+            false,
+            "ga-v1",
+            "compat-1",
+        );
+        reloaded.put_full_build(
+            full_key_a.clone(),
+            super::CachedFullBuildEntry {
+                tenant: "tenant-a".to_owned(),
+                resolved_oci_digest: Some("sha256:python312".to_owned()),
+                rootfs_digest: Some(base_blob.digest.as_str().to_owned()),
+                erofs_digest: None,
+                erofs_chunk_index_digest: None,
+                golden_snapshot: None,
+                compat_class_id: Some("compat-1".to_owned()),
+                golden_vcpu_count: None,
+                golden_memory_mib: None,
+                golden_tap_enabled: None,
+                golden_gpu_compat: None,
+                init_path: Some("/sbin/mabox-init".to_owned()),
+                oci_metadata: meta_v1,
+                cache_key: full_key_a.clone(),
+                last_used_unix_ms: 500,
+            },
+        );
+        assert!(
+            reloaded
+                .lookup_verified_full(&store, "tenant-a", &full_key_a, 600)
+                .is_some()
+        );
+        assert!(
+            reloaded
+                .lookup_verified_full(&store, "tenant-b", &full_key_a, 600)
+                .is_none(),
+            "full_cache_key must never leak across tenants"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

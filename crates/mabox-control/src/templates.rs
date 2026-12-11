@@ -8,10 +8,15 @@
 use std::collections::BTreeMap;
 
 use mabox_core::IsolationClass;
+use mabox_core::fsm::PureStateMachine;
 use mabox_core::fsm::node::GpuCheckpointCompatSpec;
 use mabox_core::fsm::rollout::{
     IncrementalTemplateParentError, check_template_lineage_acyclic,
     is_template_pinned_by_active_incremental_build, validate_incremental_template_parent,
+};
+use mabox_core::fsm::template_build::{
+    PureBuildEngine, PureTemplateBuildPhase, TemplateBuildEvent as FsmTemplateBuildEvent,
+    TemplateBuildFsm, TemplateBuildFsmError, TemplateBuildState,
 };
 use serde::{Deserialize, Serialize};
 
@@ -342,6 +347,129 @@ impl TemplateSpec {
     }
 }
 
+/// Default TTL before an unstarted Phase 1 (`Waiting` / `Uploading`) build
+/// allocation is reaped as `Cancelled` (`INV-L10`, ADR-024).
+pub const DEFAULT_BUILD_ORPHAN_TTL_MS: u64 = 15 * 60 * 1_000;
+
+/// Default worker lease duration granted when a builder node claims a `Queued`
+/// build (`INV-S23`, `INV-L10`, ADR-024).
+pub const DEFAULT_BUILD_WORKER_LEASE_MS: u64 = 10 * 60 * 1_000;
+
+/// Maximum number of terminal historical builds retained inline on a
+/// [`TemplateRecord`] (active builds and `active_build_id` are never evicted).
+pub const MAX_RETAINED_TEMPLATE_BUILDS: usize = 32;
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_default_build_engine(engine: &PureBuildEngine) -> bool {
+    matches!(engine, PureBuildEngine::NativeSteps)
+}
+
+/// Input parameters for allocating a two-phase [`TemplateBuildRecord`] (ADR-024).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CreateTemplateBuildInput {
+    pub tenant: String,
+    pub template_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    pub spec: TemplateSpec,
+    #[serde(default, skip_serializing_if = "is_default_build_engine")]
+    pub engine: PureBuildEngine,
+    /// When `false` (Phase 1 two-phase API), the build starts in `Waiting` and
+    /// requires an explicit `start` call before workers can claim it. When
+    /// `true` (legacy one-shot `POST /v1/templates`), it immediately transitions
+    /// `Waiting -> Queued`.
+    #[serde(default)]
+    pub auto_start: bool,
+    /// Optional explicit orphan TTL in milliseconds for unstarted `Waiting` builds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orphan_ttl_ms: Option<u64>,
+    /// Optional caller-supplied `build_id` (validated & auto-generated if omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_id: Option<String>,
+}
+
+/// Immutable per-attempt build record for the two-phase `Template/Build`
+/// protocol (ADR-024, `INV-S23`, `INV-L10`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TemplateBuildRecord {
+    pub build_id: String,
+    pub tenant: String,
+    pub template_id: String,
+    pub version: u64,
+    #[serde(default, skip_serializing_if = "is_default_build_engine")]
+    pub engine: PureBuildEngine,
+    pub phase: PureTemplateBuildPhase,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub build_epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_template_id: Option<String>,
+    pub spec: TemplateSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_builder_node: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_expires_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orphan_expires_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_oci_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rootfs_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erofs_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erofs_chunk_index_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_rootfs_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub artifacts_by_format: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub golden_snapshot: Option<GoldenSnapshotRef>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub golden_snapshots_by_compat: BTreeMap<String, GoldenSnapshotRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub golden_vcpu_count: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub golden_memory_mib: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub golden_tap_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub golden_gpu_compat: Option<GpuCheckpointCompatSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub init_path: Option<String>,
+    #[serde(default)]
+    pub oci_metadata: TemplateOciMetadata,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub build_logs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub created_unix_ms: u64,
+    pub updated_unix_ms: u64,
+}
+
+impl TemplateBuildRecord {
+    /// Returns the normalized pool name owning this build.
+    #[must_use]
+    pub fn pool(&self) -> &str {
+        normalize_pool_id(&self.spec.pool)
+    }
+
+    /// Returns the parent template identifier when this build is incremental.
+    #[must_use]
+    pub fn effective_base_template_id(&self) -> Option<&str> {
+        self.base_template_id
+            .as_deref()
+            .or(self.spec.base_template_id.as_deref())
+            .filter(|s| !s.is_empty())
+    }
+}
+
 /// Durable template record managed by the control plane across all repository
 /// backends (PostgreSQL, SQLite, LSM, `FileStore`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -352,6 +480,18 @@ pub struct TemplateRecord {
     pub alias: Option<String>,
     pub version: u64,
     pub status: TemplateStatus,
+    /// Active live two-phase build identifier serving sandbox launches (`INV-S23`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_build_id: Option<String>,
+    /// Active live serving version (`None` until the first `Ready` version exists).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_version: Option<u64>,
+    /// Strictly monotonic next version allocated to new builds (`INV-S23`).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub next_build_version: u64,
+    /// Two-phase build attempts associated with this template (ADR-024).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub builds: Vec<TemplateBuildRecord>,
     /// Resolved canonical parent template ID when incrementally baked from an
     /// existing `Ready` template via `CoW` fork (Issue #123).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -427,6 +567,72 @@ impl TemplateRecord {
     #[must_use]
     pub fn pool(&self) -> &str {
         normalize_pool_id(&self.spec.pool)
+    }
+
+    /// Returns the currently live serving version if this template has ever
+    /// reached `Ready` (either via `active_version` or legacy `status == Ready`).
+    #[must_use]
+    pub fn effective_active_version(&self) -> Option<u64> {
+        self.active_version
+            .or_else(|| (self.status == TemplateStatus::Ready).then_some(self.version))
+    }
+
+    /// Looks up a two-phase build record by `build_id`.
+    #[must_use]
+    pub fn get_build(&self, build_id: &str) -> Option<&TemplateBuildRecord> {
+        self.builds.iter().find(|b| b.build_id == build_id)
+    }
+
+    /// Returns `true` if this template has any queued work claimable by a builder
+    /// in `target_pool`.
+    #[must_use]
+    pub fn has_queued_build_for_pool(&self, target_pool: &str) -> bool {
+        if !self.builds.is_empty() {
+            return self.builds.iter().any(|b| {
+                b.phase == PureTemplateBuildPhase::Queued && b.pool() == target_pool
+            });
+        }
+        self.status == TemplateStatus::Pending && self.pool() == target_pool
+    }
+
+    /// Returns the count of active non-terminal builds on this template for
+    /// tenant quota accounting.
+    #[must_use]
+    pub fn active_build_count(&self) -> u64 {
+        if !self.builds.is_empty() {
+            return self
+                .builds
+                .iter()
+                .filter(|b| !b.phase.is_terminal())
+                .count() as u64;
+        }
+        u64::from(matches!(
+            self.status,
+            TemplateStatus::Pending | TemplateStatus::Building
+        ))
+    }
+
+    /// Keeps all non-terminal builds plus `active_build_id` and at most
+    /// [`MAX_RETAINED_TEMPLATE_BUILDS`] most-recent terminal builds.
+    pub fn prune_retained_builds(&mut self) {
+        let mut terminal_indices: Vec<usize> = self
+            .builds
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| {
+                b.phase.is_terminal()
+                    && self.active_build_id.as_deref() != Some(b.build_id.as_str())
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        if terminal_indices.len() <= MAX_RETAINED_TEMPLATE_BUILDS {
+            return;
+        }
+        let drop_count = terminal_indices.len() - MAX_RETAINED_TEMPLATE_BUILDS;
+        terminal_indices.truncate(drop_count);
+        for idx in terminal_indices.into_iter().rev() {
+            self.builds.remove(idx);
+        }
     }
 
     /// Returns the parent template identifier if this template was incrementally
@@ -687,6 +893,12 @@ pub struct NodeTemplateBuildDispatch {
     pub tenant: String,
     pub template_id: String,
     pub version: u64,
+    /// Two-phase build identifier when dispatched from `TemplateRecord::builds` (ADR-024).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_id: Option<String>,
+    /// Monotonic worker claim epoch for stale-callback fencing (`INV-S23`).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub build_epoch: u64,
     pub spec: TemplateSpec,
     /// Resolved parent `Ready` template artifacts when `spec.base_template_id` is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -734,6 +946,15 @@ pub struct TemplateBuildEvent {
     pub tenant: String,
     pub template_id: String,
     pub version: u64,
+    /// Optional two-phase build identifier (ADR-024).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_id: Option<String>,
+    /// Optional monotonic worker claim epoch (`INV-S23`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_epoch: Option<u64>,
+    /// Optional fine-grained two-phase build phase (e.g. `Publishing`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<PureTemplateBuildPhase>,
     pub node_id: String,
     pub status: TemplateStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -964,7 +1185,8 @@ pub fn normalize_template_record_with_parent(record: &mut TemplateRecord, parent
 }
 
 /// Fails closed when deleting `target_template_id` in `tenant` would invalidate
-/// an active (`Pending` or `Building`) incremental template build referencing it.
+/// an active (`Pending`/`Building` or two-phase `Queued`/`Building`/`Publishing`)
+/// incremental template build referencing it (`INV-S23`, `INV-L10`).
 ///
 /// # Errors
 ///
@@ -975,27 +1197,1005 @@ pub fn check_template_delete_safety(
     target_template_id: &str,
     tenant_templates: &[TemplateRecord],
 ) -> Result<(), ControlError> {
-    if let Some(child) = tenant_templates.iter().find(|t| {
-        t.tenant == tenant
+    for child in tenant_templates {
+        if child.tenant != tenant {
+            continue;
+        }
+        if let Some(pinned_build) = child.builds.iter().find(|b| {
+            b.phase.holds_gc_pins() && b.effective_base_template_id() == Some(target_template_id)
+        }) {
+            return Err(ControlError::InvalidNodeState(format!(
+                "template {tenant}/{target_template_id} is pinned by active incremental build {}/{} (phase={})",
+                child.template_id,
+                pinned_build.build_id,
+                pinned_build.phase.as_str()
+            )));
+        }
+        if child.builds.is_empty()
             && is_template_pinned_by_active_incremental_build(
                 target_template_id,
-                t.effective_base_template_id(),
-                t.status.as_fsm_status(),
+                child.effective_base_template_id(),
+                child.status.as_fsm_status(),
             )
-    }) {
-        return Err(ControlError::InvalidNodeState(format!(
-            "template {tenant}/{target_template_id} is pinned by active incremental build {} (status={})",
-            child.template_id,
-            child.status.as_str()
-        )));
+        {
+            return Err(ControlError::InvalidNodeState(format!(
+                "template {tenant}/{target_template_id} is pinned by active incremental build {} (status={})",
+                child.template_id,
+                child.status.as_str()
+            )));
+        }
     }
     Ok(())
 }
 
+/// Validates a two-phase template build identifier.
+///
+/// # Errors
+///
+/// Returns [`ControlError::InvalidSpec`] when `build_id` is empty, too long, or
+/// contains unsafe characters.
+pub fn validate_build_id(build_id: &str) -> Result<(), ControlError> {
+    validate_template_id(build_id).map_err(|_| {
+        ControlError::InvalidSpec(format!(
+            "invalid build id {build_id:?}: expected 1..=128 ASCII [A-Za-z0-9._-] not starting with '-' or '.'"
+        ))
+    })
+}
+
+fn generate_unique_build_id(
+    existing_builds: &[TemplateBuildRecord],
+    version: u64,
+    now_unix_ms: u64,
+) -> String {
+    let base = format!("bld-v{version}-{now_unix_ms:x}");
+    if !existing_builds.iter().any(|b| b.build_id == base) {
+        return base;
+    }
+    let mut seq = 1_u64;
+    loop {
+        let candidate = format!("{base}-{seq}");
+        if !existing_builds.iter().any(|b| b.build_id == candidate) {
+            return candidate;
+        }
+        seq = seq.saturating_add(1);
+    }
+}
+
+fn project_build_fsm_state(
+    record: &TemplateRecord,
+    build: &TemplateBuildRecord,
+    now_unix_ms: Option<u64>,
+) -> TemplateBuildState {
+    let active_version = record.effective_active_version().unwrap_or(0);
+    let orphan_ttl_expired = matches!(
+        build.phase,
+        PureTemplateBuildPhase::Waiting | PureTemplateBuildPhase::Uploading
+    ) && now_unix_ms.is_some_and(|now| {
+        build
+            .orphan_expires_unix_ms
+            .is_some_and(|expires| now >= expires)
+    });
+    let lease_expired = build.phase == PureTemplateBuildPhase::Building
+        && now_unix_ms.is_some_and(|now| {
+            build
+                .lease_expires_unix_ms
+                .is_some_and(|expires| now >= expires)
+        });
+    TemplateBuildState {
+        phase: Some(build.phase),
+        active_version,
+        pending_version: build.version,
+        build_epoch: build.build_epoch,
+        worker_assigned: build.phase.has_active_worker(),
+        lease_expired,
+        orphan_ttl_expired,
+        pins_held: build.phase.holds_gc_pins(),
+        artifacts_durable: matches!(
+            build.phase,
+            PureTemplateBuildPhase::Publishing | PureTemplateBuildPhase::Ready
+        ),
+    }
+}
+
+fn map_fsm_error(err: TemplateBuildFsmError) -> ControlError {
+    match err {
+        TemplateBuildFsmError::CannotCancelPublishing => ControlError::InvalidNodeState(
+            "cannot cancel template build while atomic publication is in progress".to_owned(),
+        ),
+        other => ControlError::InvalidNodeState(other.to_string()),
+    }
+}
+
+fn resolve_and_normalize_build_spec(
+    tenant: &str,
+    template_id: &str,
+    alias: Option<&str>,
+    spec: &TemplateSpec,
+    tenant_templates: &[TemplateRecord],
+    now_unix_ms: u64,
+) -> Result<(TemplateSpec, Option<String>), ControlError> {
+    let mut normalized_spec = spec.clone();
+    let mut resolved_parent_id = None;
+    if normalized_spec.base_template_id.is_some() {
+        let probe = TemplateRecord {
+            tenant: tenant.to_owned(),
+            template_id: template_id.to_owned(),
+            alias: alias.map(str::to_owned),
+            version: 1,
+            status: TemplateStatus::Pending,
+            active_build_id: None,
+            active_version: None,
+            next_build_version: 2,
+            builds: Vec::new(),
+            base_template_id: normalized_spec.base_template_id.clone(),
+            spec: normalized_spec.clone(),
+            resolved_oci_digest: None,
+            rootfs_digest: None,
+            erofs_digest: None,
+            erofs_chunk_index_digest: None,
+            canonical_rootfs_digest: None,
+            artifacts_by_format: BTreeMap::new(),
+            golden_snapshot: None,
+            golden_snapshots_by_compat: BTreeMap::new(),
+            golden_vcpu_count: None,
+            golden_memory_mib: None,
+            golden_tap_enabled: None,
+            golden_gpu_compat: None,
+            init_path: None,
+            oci_metadata: TemplateOciMetadata::default(),
+            cache_key: None,
+            assigned_builder_node: None,
+            build_logs: Vec::new(),
+            error: None,
+            created_unix_ms: now_unix_ms,
+            updated_unix_ms: now_unix_ms,
+        };
+        if let Some(parent) =
+            resolve_and_validate_incremental_parent(&probe, tenant_templates, true)?
+        {
+            resolved_parent_id = Some(parent.template_id.clone());
+            normalized_spec.base_template_id = Some(parent.template_id.clone());
+            if normalized_spec.isolation_class.is_none() {
+                normalized_spec.isolation_class = parent.spec.isolation_class;
+            }
+            if normalized_spec.base_image.trim().is_empty() {
+                normalized_spec.base_image = parent
+                    .cas_rootfs_ref()
+                    .unwrap_or_else(|| parent.spec.base_image.clone());
+            }
+        }
+    }
+    Ok((normalized_spec, resolved_parent_id))
+}
+
+/// Allocates a new two-phase [`TemplateBuildRecord`] on a new or existing
+/// [`TemplateRecord`] without ever mutating an existing live `Ready` version
+/// (`INV-S23`, ADR-024).
+///
+/// # Errors
+///
+/// Returns [`ControlError::InvalidSpec`] on invalid ids/spec/lineage or
+/// [`ControlError::InvalidNodeState`] when FSM invariants reject allocation.
+#[allow(clippy::too_many_lines)]
+pub fn allocate_template_build_on_record(
+    existing: Option<&TemplateRecord>,
+    input: &CreateTemplateBuildInput,
+    tenant_templates: &[TemplateRecord],
+    now_unix_ms: u64,
+) -> Result<(TemplateRecord, TemplateBuildRecord), ControlError> {
+    validate_template_id(&input.template_id)?;
+    if let Some(alias) = &input.alias {
+        validate_template_id(alias)?;
+    }
+    if let Some(bid) = &input.build_id {
+        validate_build_id(bid)?;
+    }
+    input.spec.validate()?;
+
+    let alias_for_probe = input
+        .alias
+        .as_deref()
+        .or_else(|| existing.and_then(|e| e.alias.as_deref()));
+    let (normalized_spec, resolved_parent_id) = resolve_and_normalize_build_spec(
+        &input.tenant,
+        &input.template_id,
+        alias_for_probe,
+        &input.spec,
+        tenant_templates,
+        now_unix_ms,
+    )?;
+
+    let mut record = if let Some(prev) = existing {
+        let mut cloned = prev.clone();
+        if cloned.active_version.is_none() && cloned.status == TemplateStatus::Ready {
+            cloned.active_version = Some(cloned.version);
+        }
+        if let Some(alias) = &input.alias {
+            cloned.alias = Some(alias.clone());
+        }
+        cloned
+    } else {
+        TemplateRecord {
+            tenant: input.tenant.clone(),
+            template_id: input.template_id.clone(),
+            alias: input.alias.clone(),
+            version: 1,
+            status: TemplateStatus::Pending,
+            active_build_id: None,
+            active_version: None,
+            next_build_version: 1,
+            builds: Vec::new(),
+            base_template_id: resolved_parent_id.clone(),
+            spec: normalized_spec.clone(),
+            resolved_oci_digest: None,
+            rootfs_digest: None,
+            erofs_digest: None,
+            erofs_chunk_index_digest: None,
+            canonical_rootfs_digest: None,
+            artifacts_by_format: BTreeMap::new(),
+            golden_snapshot: None,
+            golden_snapshots_by_compat: BTreeMap::new(),
+            golden_vcpu_count: None,
+            golden_memory_mib: None,
+            golden_tap_enabled: None,
+            golden_gpu_compat: None,
+            init_path: None,
+            oci_metadata: TemplateOciMetadata::default(),
+            cache_key: None,
+            assigned_builder_node: None,
+            build_logs: Vec::new(),
+            error: None,
+            created_unix_ms: now_unix_ms,
+            updated_unix_ms: now_unix_ms,
+        }
+    };
+
+    let max_existing_build_ver = record.builds.iter().map(|b| b.version).max().unwrap_or(0);
+    let active_version = record.effective_active_version().unwrap_or(0);
+    let floor_next = if existing.is_some() {
+        record
+            .version
+            .max(active_version)
+            .max(max_existing_build_ver)
+            .saturating_add(1)
+    } else {
+        1
+    };
+    let next_version = record.next_build_version.max(floor_next).max(1);
+    record.next_build_version = next_version.saturating_add(1);
+
+    let build_id = if let Some(custom_id) = &input.build_id {
+        if record.builds.iter().any(|b| b.build_id == *custom_id) {
+            return Err(ControlError::InvalidNodeState(format!(
+                "template build {}/{}/{custom_id} already exists",
+                input.tenant, input.template_id
+            )));
+        }
+        custom_id.clone()
+    } else {
+        generate_unique_build_id(&record.builds, next_version, now_unix_ms)
+    };
+
+    let fsm_initial = TemplateBuildState::new(active_version);
+    let allocated = TemplateBuildFsm::step(
+        &fsm_initial,
+        &FsmTemplateBuildEvent::Allocate { next_version },
+    )
+    .map_err(map_fsm_error)?
+    .state;
+    TemplateBuildFsm::check_invariants(&allocated).map_err(|msg| {
+        ControlError::InvalidNodeState(format!("template build FSM invariant violation: {msg}"))
+    })?;
+
+    let final_fsm = if input.auto_start {
+        let queued = TemplateBuildFsm::step(&allocated, &FsmTemplateBuildEvent::Enqueue)
+            .map_err(map_fsm_error)?
+            .state;
+        TemplateBuildFsm::check_invariants(&queued).map_err(|msg| {
+            ControlError::InvalidNodeState(format!("template build FSM invariant violation: {msg}"))
+        })?;
+        queued
+    } else {
+        allocated
+    };
+
+    let phase = final_fsm
+        .phase
+        .unwrap_or(PureTemplateBuildPhase::Waiting);
+    let orphan_expires_unix_ms = if phase == PureTemplateBuildPhase::Waiting {
+        let ttl = input
+            .orphan_ttl_ms
+            .unwrap_or(DEFAULT_BUILD_ORPHAN_TTL_MS)
+            .max(1);
+        Some(now_unix_ms.saturating_add(ttl))
+    } else {
+        None
+    };
+
+    let build = TemplateBuildRecord {
+        build_id,
+        tenant: record.tenant.clone(),
+        template_id: record.template_id.clone(),
+        version: next_version,
+        engine: input.engine,
+        phase,
+        build_epoch: 0,
+        base_template_id: resolved_parent_id.clone(),
+        spec: normalized_spec.clone(),
+        assigned_builder_node: None,
+        lease_expires_unix_ms: None,
+        orphan_expires_unix_ms,
+        resolved_oci_digest: None,
+        rootfs_digest: None,
+        erofs_digest: None,
+        erofs_chunk_index_digest: None,
+        canonical_rootfs_digest: None,
+        artifacts_by_format: BTreeMap::new(),
+        golden_snapshot: None,
+        golden_snapshots_by_compat: BTreeMap::new(),
+        golden_vcpu_count: None,
+        golden_memory_mib: None,
+        golden_tap_enabled: None,
+        golden_gpu_compat: None,
+        init_path: None,
+        oci_metadata: TemplateOciMetadata::default(),
+        cache_key: None,
+        build_logs: Vec::new(),
+        error: None,
+        created_unix_ms: now_unix_ms,
+        updated_unix_ms: now_unix_ms,
+    };
+
+    // If this template has NEVER had a live Ready version, mirror the latest
+    // attempt metadata onto the top-level shell for legacy `GET /v1/templates/{id}`
+    // compatibility. When a live Ready version exists, NEVER touch its live
+    // status, version, spec, or artifacts (`INV-S23`).
+    if record.effective_active_version().is_none() {
+        record.version = next_version;
+        record.status = TemplateStatus::Pending;
+        record.base_template_id = resolved_parent_id;
+        record.spec = normalized_spec;
+        record.assigned_builder_node = None;
+        record.error = None;
+        record.updated_unix_ms = now_unix_ms;
+    }
+
+    record.builds.push(build.clone());
+    record.prune_retained_builds();
+    Ok((record, build))
+}
+
+/// Phase 2 (`start`): transitions an allocated `Waiting` / `Uploading` build to
+/// `Queued`, acquiring parent/step-cache GC pins (`INV-S23`, ADR-024).
+///
+/// # Errors
+///
+/// Returns [`ControlError::InvalidSpec`] if the build does not exist, or
+/// [`ControlError::InvalidNodeState`] if expired, already started/terminal, or
+/// if its incremental parent is no longer `Ready`.
+pub fn start_template_build_on_record(
+    record: &mut TemplateRecord,
+    build_id: &str,
+    tenant_templates: &[TemplateRecord],
+    now_unix_ms: u64,
+) -> Result<TemplateBuildRecord, ControlError> {
+    let idx = record
+        .builds
+        .iter()
+        .position(|b| b.build_id == build_id)
+        .ok_or_else(|| {
+            ControlError::InvalidSpec(format!(
+                "template build {}/{}/{build_id} not found",
+                record.tenant, record.template_id
+            ))
+        })?;
+    let fsm_state = project_build_fsm_state(record, &record.builds[idx], Some(now_unix_ms));
+    if fsm_state.orphan_ttl_expired {
+        return Err(ControlError::InvalidNodeState(format!(
+            "template build {}/{}/{build_id} allocation expired before start",
+            record.tenant, record.template_id
+        )));
+    }
+    let next_fsm = TemplateBuildFsm::step(&fsm_state, &FsmTemplateBuildEvent::Enqueue)
+        .map_err(map_fsm_error)?
+        .state;
+    TemplateBuildFsm::check_invariants(&next_fsm).map_err(|msg| {
+        ControlError::InvalidNodeState(format!("template build FSM invariant violation: {msg}"))
+    })?;
+
+    // Re-validate incremental parent readiness at enqueue time (when GC pins are acquired).
+    let (normalized_spec, resolved_parent_id) = resolve_and_normalize_build_spec(
+        &record.tenant,
+        &record.template_id,
+        record.alias.as_deref(),
+        &record.builds[idx].spec,
+        tenant_templates,
+        now_unix_ms,
+    )?;
+
+    let build = &mut record.builds[idx];
+    build.spec = normalized_spec;
+    build.base_template_id = resolved_parent_id;
+    build.phase = next_fsm.phase.unwrap_or(PureTemplateBuildPhase::Queued);
+    build.orphan_expires_unix_ms = None;
+    build.updated_unix_ms = now_unix_ms;
+    let out = build.clone();
+
+    if record.effective_active_version().is_none() {
+        record.status = TemplateStatus::Pending;
+        record.updated_unix_ms = now_unix_ms;
+    }
+    Ok(out)
+}
+
+/// Explicitly cancels a two-phase template build in `Waiting | Uploading | Queued | Building`.
+///
+/// Rejects `Publishing` builds fail-closed with [`ControlError::InvalidNodeState`]
+/// (mapped to HTTP `409 Conflict`, `INV-S23`), and NEVER mutates an existing live
+/// `Ready` template version.
+///
+/// # Errors
+///
+/// Returns [`ControlError::InvalidSpec`] when `build_id` is not found, or
+/// [`ControlError::InvalidNodeState`] when the build is `Publishing`, `Ready`, or `Failed`.
+pub fn cancel_template_build_on_record(
+    record: &mut TemplateRecord,
+    build_id: &str,
+    reason: Option<&str>,
+    now_unix_ms: u64,
+) -> Result<TemplateBuildRecord, ControlError> {
+    let idx = record
+        .builds
+        .iter()
+        .position(|b| b.build_id == build_id)
+        .ok_or_else(|| {
+            ControlError::InvalidSpec(format!(
+                "template build {}/{}/{build_id} not found",
+                record.tenant, record.template_id
+            ))
+        })?;
+    if record.builds[idx].phase == PureTemplateBuildPhase::Cancelled {
+        return Ok(record.builds[idx].clone());
+    }
+    let fsm_state = project_build_fsm_state(record, &record.builds[idx], None);
+    let next_fsm = TemplateBuildFsm::step(&fsm_state, &FsmTemplateBuildEvent::Cancel)
+        .map_err(map_fsm_error)?
+        .state;
+    TemplateBuildFsm::check_invariants(&next_fsm).map_err(|msg| {
+        ControlError::InvalidNodeState(format!("template build FSM invariant violation: {msg}"))
+    })?;
+
+    let build = &mut record.builds[idx];
+    build.phase = next_fsm.phase.unwrap_or(PureTemplateBuildPhase::Cancelled);
+    build.assigned_builder_node = None;
+    build.lease_expires_unix_ms = None;
+    build.orphan_expires_unix_ms = None;
+    build.error = Some(
+        reason
+            .filter(|r| !r.trim().is_empty())
+            .unwrap_or("build cancelled by client")
+            .to_owned(),
+    );
+    build.updated_unix_ms = now_unix_ms;
+    let out = build.clone();
+
+    if record.effective_active_version().is_none()
+        && !record.builds.iter().any(|b| !b.phase.is_terminal())
+    {
+        record.status = TemplateStatus::Failed;
+        record.assigned_builder_node = None;
+        record.error.clone_from(&out.error);
+        record.updated_unix_ms = now_unix_ms;
+    }
+    Ok(out)
+}
+
+/// Claimed build dispatch details produced by [`claim_queued_template_build_on_record`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClaimedTemplateBuild {
+    pub tenant: String,
+    pub template_id: String,
+    pub version: u64,
+    pub build_id: Option<String>,
+    pub build_epoch: u64,
+    pub spec: TemplateSpec,
+    pub base_template_id: Option<String>,
+}
+
+/// Atomically claims the oldest `Queued` two-phase build (or legacy `Pending`
+/// template when `record.builds` is empty) matching `pool` for `node_id`.
+pub fn claim_queued_template_build_on_record(
+    record: &mut TemplateRecord,
+    node_id: &str,
+    pool: &str,
+    now_unix_ms: u64,
+    lease_ms: u64,
+) -> Option<ClaimedTemplateBuild> {
+    let target_pool = normalize_pool_id(pool);
+    if !record.builds.is_empty() {
+        let idx = record.builds.iter().position(|b| {
+            b.phase == PureTemplateBuildPhase::Queued && b.pool() == target_pool
+        })?;
+        let fsm_state = project_build_fsm_state(record, &record.builds[idx], None);
+        let next_fsm = TemplateBuildFsm::step(&fsm_state, &FsmTemplateBuildEvent::Claim).ok()?.state;
+        TemplateBuildFsm::check_invariants(&next_fsm).ok()?;
+
+        let build = &mut record.builds[idx];
+        build.phase = next_fsm.phase.unwrap_or(PureTemplateBuildPhase::Building);
+        build.build_epoch = next_fsm.build_epoch;
+        build.assigned_builder_node = Some(node_id.to_owned());
+        build.lease_expires_unix_ms = Some(now_unix_ms.saturating_add(lease_ms.max(1)));
+        build.updated_unix_ms = now_unix_ms;
+        let dispatched = ClaimedTemplateBuild {
+            tenant: record.tenant.clone(),
+            template_id: record.template_id.clone(),
+            version: build.version,
+            build_id: Some(build.build_id.clone()),
+            build_epoch: build.build_epoch,
+            spec: build.spec.clone(),
+            base_template_id: build.effective_base_template_id().map(str::to_owned),
+        };
+        if record.effective_active_version().is_none() {
+            record.status = TemplateStatus::Building;
+            record.assigned_builder_node = Some(node_id.to_owned());
+            record.updated_unix_ms = now_unix_ms;
+        }
+        return Some(dispatched);
+    }
+
+    // Legacy template record (no embedded `builds` vector).
+    if record.status == TemplateStatus::Pending && record.pool() == target_pool {
+        record.status = TemplateStatus::Building;
+        record.assigned_builder_node = Some(node_id.to_owned());
+        record.updated_unix_ms = now_unix_ms;
+        return Some(ClaimedTemplateBuild {
+            tenant: record.tenant.clone(),
+            template_id: record.template_id.clone(),
+            version: record.version,
+            build_id: None,
+            build_epoch: 0,
+            spec: record.spec.clone(),
+            base_template_id: record.effective_base_template_id().map(str::to_owned),
+        });
+    }
+    None
+}
+
+/// Reaps expired `Waiting`/`Uploading` orphan allocations (-> `Cancelled`) and
+/// expired-lease `Building` jobs (-> `Failed`) on `record`, without touching any
+/// live `Ready` template version (`INV-L10`, ADR-024).
+pub fn reap_expired_template_builds_on_record(
+    record: &mut TemplateRecord,
+    now_unix_ms: u64,
+) -> Vec<TemplateBuildRecord> {
+    let mut reaped = Vec::new();
+    let has_live_active = record.effective_active_version().is_some();
+
+    for idx in 0..record.builds.len() {
+        let phase = record.builds[idx].phase;
+        let expired_orphan = matches!(
+            phase,
+            PureTemplateBuildPhase::Waiting | PureTemplateBuildPhase::Uploading
+        ) && record.builds[idx]
+            .orphan_expires_unix_ms
+            .is_some_and(|exp| now_unix_ms >= exp);
+        let expired_lease = phase == PureTemplateBuildPhase::Building
+            && record.builds[idx]
+                .lease_expires_unix_ms
+                .is_some_and(|exp| now_unix_ms >= exp);
+        if !expired_orphan && !expired_lease {
+            continue;
+        }
+
+        let mut fsm = project_build_fsm_state(record, &record.builds[idx], None);
+        let expire_ev = if expired_orphan {
+            FsmTemplateBuildEvent::ExpireOrphanTtl
+        } else {
+            FsmTemplateBuildEvent::ExpireWorkerLease
+        };
+        let Ok(step1) = TemplateBuildFsm::step(&fsm, &expire_ev) else {
+            continue;
+        };
+        fsm = step1.state;
+        let Ok(step2) = TemplateBuildFsm::step(&fsm, &FsmTemplateBuildEvent::ReapExpired) else {
+            continue;
+        };
+        if TemplateBuildFsm::check_invariants(&step2.state).is_err() {
+            continue;
+        }
+
+        let build = &mut record.builds[idx];
+        build.phase = step2.state.phase.unwrap_or(if expired_orphan {
+            PureTemplateBuildPhase::Cancelled
+        } else {
+            PureTemplateBuildPhase::Failed
+        });
+        build.assigned_builder_node = None;
+        build.lease_expires_unix_ms = None;
+        build.orphan_expires_unix_ms = None;
+        build.error = Some(if expired_orphan {
+            "build allocation expired before start (orphan TTL)".to_owned()
+        } else {
+            "builder worker lease expired before completion".to_owned()
+        });
+        build.updated_unix_ms = now_unix_ms;
+        reaped.push(build.clone());
+    }
+
+    if !reaped.is_empty()
+        && !has_live_active
+        && !record.builds.iter().any(|b| !b.phase.is_terminal())
+    {
+        record.status = TemplateStatus::Failed;
+        record.assigned_builder_node = None;
+        record.error = reaped.last().and_then(|b| b.error.clone());
+        record.updated_unix_ms = now_unix_ms;
+    }
+    if !reaped.is_empty() {
+        record.prune_retained_builds();
+    }
+    reaped
+}
+
+/// Fails any active build on `record` assigned to a lost/restarted worker
+/// `node_id` without ever clobbering an existing live `Ready` template version
+/// (`INV-S23`, `INV-L10`).
+pub fn fail_active_builds_for_node_on_record(
+    record: &mut TemplateRecord,
+    node_id: &str,
+    reason: &str,
+    at_unix_ms: u64,
+) -> bool {
+    let mut changed = false;
+    let has_live_active = record.effective_active_version().is_some();
+
+    if !record.builds.is_empty() {
+        for idx in 0..record.builds.len() {
+            let b_phase = record.builds[idx].phase;
+            let assigned = record.builds[idx].assigned_builder_node.as_deref();
+            if !b_phase.has_active_worker() || assigned != Some(node_id) {
+                continue;
+            }
+            let fsm = project_build_fsm_state(record, &record.builds[idx], None);
+            let epoch = record.builds[idx].build_epoch;
+            let next_fsm = if b_phase == PureTemplateBuildPhase::Building {
+                TemplateBuildFsm::step(&fsm, &FsmTemplateBuildEvent::ExpireWorkerLease)
+                    .and_then(|o| {
+                        TemplateBuildFsm::step(&o.state, &FsmTemplateBuildEvent::ReapExpired)
+                    })
+                    .map(|o| o.state)
+            } else {
+                TemplateBuildFsm::step(&fsm, &FsmTemplateBuildEvent::Fail { epoch })
+                    .map(|o| o.state)
+            };
+            let Ok(next_state) = next_fsm else {
+                continue;
+            };
+            if TemplateBuildFsm::check_invariants(&next_state).is_err() {
+                continue;
+            }
+            let build = &mut record.builds[idx];
+            build.phase = next_state.phase.unwrap_or(PureTemplateBuildPhase::Failed);
+            build.assigned_builder_node = None;
+            build.lease_expires_unix_ms = None;
+            build.orphan_expires_unix_ms = None;
+            build.error = Some(reason.to_owned());
+            build.updated_unix_ms = at_unix_ms;
+            changed = true;
+        }
+        if changed && !has_live_active && !record.builds.iter().any(|b| !b.phase.is_terminal()) {
+            record.status = TemplateStatus::Failed;
+            record.assigned_builder_node = None;
+            record.error = Some(reason.to_owned());
+            record.updated_unix_ms = at_unix_ms;
+        }
+        return changed;
+    }
+
+    if record.status == TemplateStatus::Building
+        && record.assigned_builder_node.as_deref() == Some(node_id)
+    {
+        record.status = TemplateStatus::Failed;
+        record.error = Some(reason.to_owned());
+        record.updated_unix_ms = at_unix_ms;
+        return true;
+    }
+    false
+}
+
+fn apply_event_fields_to_build(build: &mut TemplateBuildRecord, event: &TemplateBuildEvent) {
+    if let Some(digest) = &event.resolved_oci_digest {
+        build.resolved_oci_digest = Some(digest.clone());
+    }
+    if let Some(rootfs) = &event.rootfs_digest {
+        build.rootfs_digest = Some(rootfs.clone());
+    }
+    if let Some(erofs) = &event.erofs_digest {
+        build.erofs_digest = Some(erofs.clone());
+        build
+            .artifacts_by_format
+            .insert("erofs".to_owned(), erofs.clone());
+    }
+    if let Some(erofs_idx) = &event.erofs_chunk_index_digest {
+        build.erofs_chunk_index_digest = Some(erofs_idx.clone());
+        build
+            .artifacts_by_format
+            .insert("erofs_chunk_index".to_owned(), erofs_idx.clone());
+    }
+    if let Some(golden) = &event.golden_snapshot {
+        build.golden_snapshot = Some(golden.clone());
+        if let Some(compat) = event.compat_class_id.as_deref().filter(|s| !s.is_empty()) {
+            build
+                .golden_snapshots_by_compat
+                .insert(compat.to_owned(), golden.clone());
+        }
+        if let Some(vcpu) = event.golden_vcpu_count {
+            build.golden_vcpu_count = Some(vcpu);
+        }
+        if let Some(mem) = event.golden_memory_mib {
+            build.golden_memory_mib = Some(mem);
+        }
+        if let Some(tap) = event.golden_tap_enabled {
+            build.golden_tap_enabled = Some(tap);
+        }
+        if let Some(gpu_compat) = &event.golden_gpu_compat {
+            build.golden_gpu_compat = Some(gpu_compat.clone());
+        }
+    }
+    if let Some(init_path) = &event.init_path {
+        build.init_path = Some(init_path.clone());
+    }
+    if let Some(meta) = &event.oci_metadata {
+        build.oci_metadata = meta.clone();
+    }
+    if let Some(cache_key) = &event.cache_key {
+        build.cache_key = Some(cache_key.clone());
+    }
+    if !event.logs.is_empty() {
+        const MAX_BUILD_LOGS: usize = 500;
+        build.build_logs.extend(event.logs.iter().cloned());
+        if build.build_logs.len() > MAX_BUILD_LOGS {
+            let drain = build.build_logs.len() - MAX_BUILD_LOGS;
+            build.build_logs.drain(..drain);
+        }
+    }
+}
+
+fn promote_ready_build_to_template(
+    record: &mut TemplateRecord,
+    build: &TemplateBuildRecord,
+    at_unix_ms: u64,
+) {
+    let current_active = record.effective_active_version().unwrap_or(0);
+    if build.version < current_active {
+        return;
+    }
+    record.version = build.version;
+    record.status = TemplateStatus::Ready;
+    record.active_build_id = Some(build.build_id.clone());
+    record.active_version = Some(build.version);
+    record.base_template_id.clone_from(&build.base_template_id);
+    record.spec = build.spec.clone();
+    record
+        .resolved_oci_digest
+        .clone_from(&build.resolved_oci_digest);
+    record.rootfs_digest.clone_from(&build.rootfs_digest);
+    record.erofs_digest.clone_from(&build.erofs_digest);
+    record
+        .erofs_chunk_index_digest
+        .clone_from(&build.erofs_chunk_index_digest);
+    record
+        .canonical_rootfs_digest
+        .clone_from(&build.canonical_rootfs_digest);
+    record
+        .artifacts_by_format
+        .clone_from(&build.artifacts_by_format);
+    record.golden_snapshot.clone_from(&build.golden_snapshot);
+    record
+        .golden_snapshots_by_compat
+        .clone_from(&build.golden_snapshots_by_compat);
+    record.golden_vcpu_count = build.golden_vcpu_count;
+    record.golden_memory_mib = build.golden_memory_mib;
+    record.golden_tap_enabled = build.golden_tap_enabled;
+    record
+        .golden_gpu_compat
+        .clone_from(&build.golden_gpu_compat);
+    record.init_path.clone_from(&build.init_path);
+    record.oci_metadata = build.oci_metadata.clone();
+    record.cache_key.clone_from(&build.cache_key);
+    record
+        .assigned_builder_node
+        .clone_from(&build.assigned_builder_node);
+    record.build_logs.clone_from(&build.build_logs);
+    record.error = None;
+    record.updated_unix_ms = at_unix_ms;
+}
+
+#[allow(clippy::too_many_lines)]
+fn apply_two_phase_build_event(
+    record: &mut TemplateRecord,
+    build_idx: usize,
+    event: &TemplateBuildEvent,
+) -> bool {
+    if record.status == TemplateStatus::Deleting {
+        return false;
+    }
+    let build = &record.builds[build_idx];
+    if build.version != event.version {
+        return false;
+    }
+    // Enforce worker identity ownership during active worker execution.
+    if build.phase.has_active_worker()
+        && let Some(owner) = build.assigned_builder_node.as_deref()
+        && owner != event.node_id
+    {
+        return false;
+    }
+    // Resolve incoming fence epoch (strict when supplied; fallback to current
+    // build_epoch only for legacy workers without `build_epoch` wire field).
+    let epoch = event.build_epoch.unwrap_or(build.build_epoch);
+    let target_phase = event.phase.unwrap_or(match event.status {
+        TemplateStatus::Ready => PureTemplateBuildPhase::Ready,
+        TemplateStatus::Failed => PureTemplateBuildPhase::Failed,
+        TemplateStatus::Building => PureTemplateBuildPhase::Building,
+        TemplateStatus::Pending | TemplateStatus::Deleting => return false,
+    });
+
+    // Heartbeat / log progress update while Building.
+    if target_phase == PureTemplateBuildPhase::Building {
+        if build.phase != PureTemplateBuildPhase::Building || epoch != build.build_epoch {
+            return false;
+        }
+        if build
+            .lease_expires_unix_ms
+            .is_some_and(|exp| event.at_unix_ms >= exp)
+        {
+            return false;
+        }
+        let has_live_active = record.effective_active_version().is_some();
+        let build_mut = &mut record.builds[build_idx];
+        build_mut.lease_expires_unix_ms = Some(
+            event
+                .at_unix_ms
+                .saturating_add(DEFAULT_BUILD_WORKER_LEASE_MS),
+        );
+        build_mut.updated_unix_ms = event.at_unix_ms;
+        apply_event_fields_to_build(build_mut, event);
+        if !has_live_active {
+            record.build_logs.clone_from(&build_mut.build_logs);
+            record.updated_unix_ms = event.at_unix_ms;
+        }
+        return true;
+    }
+
+    let fsm_state = project_build_fsm_state(record, build, Some(event.at_unix_ms));
+    let next_fsm = match target_phase {
+        PureTemplateBuildPhase::Publishing => {
+            match TemplateBuildFsm::step(&fsm_state, &FsmTemplateBuildEvent::BeginPublish { epoch })
+            {
+                Ok(out) => out.state,
+                Err(_) => return false,
+            }
+        }
+        PureTemplateBuildPhase::Ready => {
+            if build.phase == PureTemplateBuildPhase::Ready {
+                // Idempotent same-epoch retry is a safe no-op; stale epoch rejected.
+                return false;
+            }
+            let pub_state = if build.phase == PureTemplateBuildPhase::Building {
+                match TemplateBuildFsm::step(
+                    &fsm_state,
+                    &FsmTemplateBuildEvent::BeginPublish { epoch },
+                ) {
+                    Ok(out) => out.state,
+                    Err(_) => return false,
+                }
+            } else {
+                fsm_state
+            };
+            match TemplateBuildFsm::step(&pub_state, &FsmTemplateBuildEvent::CommitReady { epoch })
+            {
+                Ok(out) => out.state,
+                Err(_) => return false,
+            }
+        }
+        PureTemplateBuildPhase::Failed => {
+            if build.phase == PureTemplateBuildPhase::Failed {
+                return false;
+            }
+            match TemplateBuildFsm::step(&fsm_state, &FsmTemplateBuildEvent::Fail { epoch }) {
+                Ok(out) => out.state,
+                Err(_) => return false,
+            }
+        }
+        PureTemplateBuildPhase::Waiting
+        | PureTemplateBuildPhase::Uploading
+        | PureTemplateBuildPhase::Queued
+        | PureTemplateBuildPhase::Building
+        | PureTemplateBuildPhase::Cancelled => return false,
+    };
+
+    if TemplateBuildFsm::check_invariants(&next_fsm).is_err() {
+        return false;
+    }
+
+    let has_live_active = record.effective_active_version().is_some();
+    let new_phase = next_fsm.phase.unwrap_or(target_phase);
+    let build_mut = &mut record.builds[build_idx];
+    build_mut.phase = new_phase;
+    build_mut.updated_unix_ms = event.at_unix_ms;
+    apply_event_fields_to_build(build_mut, event);
+    match new_phase {
+        PureTemplateBuildPhase::Publishing => {
+            build_mut.lease_expires_unix_ms = Some(
+                event
+                    .at_unix_ms
+                    .saturating_add(DEFAULT_BUILD_WORKER_LEASE_MS),
+            );
+        }
+        PureTemplateBuildPhase::Ready => {
+            build_mut.lease_expires_unix_ms = None;
+            build_mut.orphan_expires_unix_ms = None;
+            build_mut.error = None;
+            let ready_snapshot = build_mut.clone();
+            promote_ready_build_to_template(record, &ready_snapshot, event.at_unix_ms);
+            record.prune_retained_builds();
+        }
+        PureTemplateBuildPhase::Failed => {
+            build_mut.lease_expires_unix_ms = None;
+            build_mut.orphan_expires_unix_ms = None;
+            build_mut.assigned_builder_node = None;
+            if let Some(err) = &event.error {
+                build_mut.error = Some(err.clone());
+            }
+            let failed_err = build_mut.error.clone();
+            let failed_logs = build_mut.build_logs.clone();
+            if !has_live_active && !record.builds.iter().any(|b| !b.phase.is_terminal()) {
+                record.status = TemplateStatus::Failed;
+                record.assigned_builder_node = None;
+                record.error = failed_err;
+                record.build_logs = failed_logs;
+                record.updated_unix_ms = event.at_unix_ms;
+            }
+            record.prune_retained_builds();
+        }
+        _ => {}
+    }
+    true
+}
+
 /// Applies a [`TemplateBuildEvent`] onto an existing [`TemplateRecord`],
-/// rejecting mismatched versions, terminal regressions, deleting templates,
-/// and non-owner builder reports fail-closed.
+/// routing two-phase builds through [`TemplateBuildFsm`] (`INV-S23`) and
+/// preserving backward-compatible guards for legacy records and `Ready -> Ready`
+/// multi-compatibility snapshot registration.
+#[allow(clippy::too_many_lines)]
 pub fn apply_template_build_event(record: &mut TemplateRecord, event: &TemplateBuildEvent) -> bool {
+    // 1. Explicit `build_id` always targets a two-phase build record.
+    if let Some(bid) = event.build_id.as_deref() {
+        let Some(idx) = record.builds.iter().position(|b| b.build_id == bid) else {
+            return false;
+        };
+        return apply_two_phase_build_event(record, idx, event);
+    }
+    // 2. Implicit match: an active (or matching-version) two-phase build record.
+    if !record.builds.is_empty() {
+        if let Some(idx) = record
+            .builds
+            .iter()
+            .position(|b| b.version == event.version && !b.phase.is_terminal())
+        {
+            return apply_two_phase_build_event(record, idx, event);
+        }
+        // Reject stale callbacks targeting a Cancelled/Failed build even without build_id.
+        if record
+            .builds
+            .iter()
+            .any(|b| b.version == event.version && b.phase != PureTemplateBuildPhase::Ready)
+        {
+            return false;
+        }
+    }
+    // 3. Legacy single-record path & `Ready -> Ready` multi-compat rebake registration.
     if !mabox_core::fsm::rollout::validate_template_build_event(
         record.version,
         event.version,
@@ -1007,6 +2207,9 @@ pub fn apply_template_build_event(record: &mut TemplateRecord, event: &TemplateB
         return false;
     }
     record.status = event.status;
+    if event.status == TemplateStatus::Ready {
+        record.active_version = Some(record.version);
+    }
     if !event.node_id.is_empty() {
         record.assigned_builder_node = Some(event.node_id.clone());
     }
@@ -1101,6 +2304,10 @@ mod tests {
             alias: None,
             version: 1,
             status: TemplateStatus::Ready,
+            active_build_id: None,
+            active_version: Some(1),
+            next_build_version: 2,
+            builds: Vec::new(),
             base_template_id: None,
             spec: TemplateSpec {
                 base_image: "/dev-rootfs.ext4".to_owned(),
@@ -1204,6 +2411,10 @@ mod tests {
             alias: None,
             version: 2,
             status: TemplateStatus::Building,
+            active_build_id: None,
+            active_version: None,
+            next_build_version: 3,
+            builds: Vec::new(),
             base_template_id: None,
             spec: TemplateSpec {
                 base_image: "/rootfs.ext4".to_owned(),
@@ -1250,6 +2461,9 @@ mod tests {
             tenant: "t1".to_owned(),
             template_id: "tmpl-guard".to_owned(),
             version,
+            build_id: None,
+            build_epoch: None,
+            phase: None,
             node_id: node.to_owned(),
             status,
             resolved_oci_digest: None,
@@ -1317,5 +2531,226 @@ mod tests {
             &mut record,
             &make_event(2, "builder-1", TemplateStatus::Ready)
         ));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn two_phase_build_lifecycle_preserves_live_ready_template_and_fences_workers() {
+        let base_spec = |img: &str| TemplateSpec {
+            base_image: img.to_owned(),
+            base_template_id: None,
+            isolation_class: None,
+            steps: Vec::new(),
+            vcpu_count: 1,
+            memory_mib: 512,
+            disk_size_mib: None,
+            arch: "amd64".to_owned(),
+            pool: "pool-a".to_owned(),
+            build_network_allowed_hosts: Vec::new(),
+            registry_auth_ref: None,
+            bake_snapshot: false,
+            profile: None,
+            harness: None,
+            auto_prewarm: false,
+            prewarm_replicas: None,
+            gpu_count: 0,
+        };
+
+        // Phase 1: allocate v1 (Waiting) -> not claimable until start.
+        let (mut record, b1) = allocate_template_build_on_record(
+            None,
+            &CreateTemplateBuildInput {
+                tenant: "acme".to_owned(),
+                template_id: "py-app".to_owned(),
+                alias: None,
+                spec: base_spec("python:3.12-slim"),
+                engine: PureBuildEngine::NativeSteps,
+                auto_start: false,
+                orphan_ttl_ms: Some(1_000),
+                build_id: Some("bld-v1".to_owned()),
+            },
+            &[],
+            100,
+        )
+        .expect("allocate v1");
+        assert_eq!(b1.phase, PureTemplateBuildPhase::Waiting);
+        assert_eq!(b1.version, 1);
+        assert!(
+            claim_queued_template_build_on_record(&mut record, "n1", "pool-a", 150, 5_000)
+                .is_none(),
+            "Waiting build must not be claimed before start"
+        );
+
+        // Phase 2: start v1 -> Queued -> claim -> Publishing -> non-cancellable -> Ready.
+        let b1_started = start_template_build_on_record(&mut record, "bld-v1", &[], 200)
+            .expect("start v1");
+        assert_eq!(b1_started.phase, PureTemplateBuildPhase::Queued);
+        let d1 = claim_queued_template_build_on_record(&mut record, "n1", "pool-a", 250, 5_000)
+            .expect("claim v1");
+        assert_eq!(d1.build_id.as_deref(), Some("bld-v1"));
+        assert_eq!(d1.build_epoch, 1);
+
+        let pub_ev = TemplateBuildEvent {
+            tenant: "acme".to_owned(),
+            template_id: "py-app".to_owned(),
+            version: 1,
+            build_id: Some("bld-v1".to_owned()),
+            build_epoch: Some(1),
+            phase: Some(PureTemplateBuildPhase::Publishing),
+            node_id: "n1".to_owned(),
+            status: TemplateStatus::Building,
+            resolved_oci_digest: None,
+            rootfs_digest: Some("1".repeat(64)),
+            erofs_digest: None,
+            erofs_chunk_index_digest: None,
+            golden_snapshot: None,
+            compat_class_id: None,
+            golden_vcpu_count: None,
+            golden_memory_mib: None,
+            golden_tap_enabled: None,
+            golden_gpu_compat: None,
+            init_path: None,
+            oci_metadata: None,
+            cache_key: None,
+            logs: Vec::new(),
+            error: None,
+            at_unix_ms: 300,
+        };
+        assert!(apply_template_build_event(&mut record, &pub_ev));
+        // Cancel during Publishing MUST fail closed (INV-S23).
+        assert!(cancel_template_build_on_record(&mut record, "bld-v1", None, 310).is_err());
+
+        // Stale epoch CommitReady rejected fail-closed.
+        let mut stale_ready = pub_ev.clone();
+        stale_ready.phase = Some(PureTemplateBuildPhase::Ready);
+        stale_ready.status = TemplateStatus::Ready;
+        stale_ready.build_epoch = Some(99);
+        assert!(!apply_template_build_event(&mut record, &stale_ready));
+
+        // Valid epoch CommitReady atomically promotes v1.
+        let mut ready_v1 = stale_ready;
+        ready_v1.build_epoch = Some(1);
+        ready_v1.at_unix_ms = 350;
+        assert!(apply_template_build_event(&mut record, &ready_v1));
+        assert_eq!(record.status, TemplateStatus::Ready);
+        assert_eq!(record.version, 1);
+        assert_eq!(record.active_version, Some(1));
+        assert_eq!(record.active_build_id.as_deref(), Some("bld-v1"));
+        assert_eq!(record.rootfs_digest.as_deref(), Some("1".repeat(64).as_str()));
+
+        // Allocate & start v2 while v1 stays live Ready.
+        let (mut record, b2) = allocate_template_build_on_record(
+            Some(&record),
+            &CreateTemplateBuildInput {
+                tenant: "acme".to_owned(),
+                template_id: "py-app".to_owned(),
+                alias: None,
+                spec: base_spec("python:3.13-slim"),
+                engine: PureBuildEngine::NativeSteps,
+                auto_start: true,
+                orphan_ttl_ms: None,
+                build_id: Some("bld-v2".to_owned()),
+            },
+            &[record.clone()],
+            400,
+        )
+        .expect("allocate v2");
+        assert_eq!(b2.version, 2);
+        assert_eq!(b2.phase, PureTemplateBuildPhase::Queued);
+        // Live template stays v1 Ready!
+        assert_eq!(record.status, TemplateStatus::Ready);
+        assert_eq!(record.version, 1);
+        assert_eq!(record.active_build_id.as_deref(), Some("bld-v1"));
+        assert_eq!(record.spec.base_image, "python:3.12-slim");
+
+        // Claim v2, then fail it via worker lease expiry -> v1 STILL live Ready!
+        let d2 = claim_queued_template_build_on_record(&mut record, "n2", "pool-a", 450, 500)
+            .expect("claim v2");
+        assert_eq!(d2.build_id.as_deref(), Some("bld-v2"));
+        let reaped = reap_expired_template_builds_on_record(&mut record, 1_000);
+        assert_eq!(reaped.len(), 1);
+        assert_eq!(reaped[0].phase, PureTemplateBuildPhase::Failed);
+        assert_eq!(record.status, TemplateStatus::Ready);
+        assert_eq!(record.version, 1);
+        assert_eq!(record.active_build_id.as_deref(), Some("bld-v1"));
+        assert_eq!(record.rootfs_digest.as_deref(), Some("1".repeat(64).as_str()));
+
+        // Allocate v3 (Waiting with short orphan TTL) -> reaped to Cancelled.
+        let (mut record, b3) = allocate_template_build_on_record(
+            Some(&record),
+            &CreateTemplateBuildInput {
+                tenant: "acme".to_owned(),
+                template_id: "py-app".to_owned(),
+                alias: None,
+                spec: base_spec("python:3.13-slim"),
+                engine: PureBuildEngine::NativeSteps,
+                auto_start: false,
+                orphan_ttl_ms: Some(100),
+                build_id: Some("bld-v3".to_owned()),
+            },
+            &[record.clone()],
+            1_100,
+        )
+        .expect("allocate v3");
+        assert_eq!(b3.version, 3);
+        let reaped_orphan = reap_expired_template_builds_on_record(&mut record, 1_250);
+        assert_eq!(reaped_orphan.len(), 1);
+        assert_eq!(reaped_orphan[0].phase, PureTemplateBuildPhase::Cancelled);
+        assert_eq!(record.status, TemplateStatus::Ready);
+        assert_eq!(record.version, 1);
+
+        // Allocate & commit v4 -> atomically cuts over live pointer from v1 to v4!
+        let (mut record, b4) = allocate_template_build_on_record(
+            Some(&record),
+            &CreateTemplateBuildInput {
+                tenant: "acme".to_owned(),
+                template_id: "py-app".to_owned(),
+                alias: None,
+                spec: base_spec("python:3.13-slim"),
+                engine: PureBuildEngine::NativeSteps,
+                auto_start: true,
+                orphan_ttl_ms: None,
+                build_id: Some("bld-v4".to_owned()),
+            },
+            &[record.clone()],
+            1_300,
+        )
+        .expect("allocate v4");
+        assert_eq!(b4.version, 4);
+        let d4 = claim_queued_template_build_on_record(&mut record, "n1", "pool-a", 1_350, 5_000)
+            .expect("claim v4");
+        let ready_v4 = TemplateBuildEvent {
+            tenant: "acme".to_owned(),
+            template_id: "py-app".to_owned(),
+            version: 4,
+            build_id: d4.build_id,
+            build_epoch: Some(d4.build_epoch),
+            phase: None, // legacy single-step Building -> Ready also works!
+            node_id: "n1".to_owned(),
+            status: TemplateStatus::Ready,
+            resolved_oci_digest: None,
+            rootfs_digest: Some("4".repeat(64)),
+            erofs_digest: None,
+            erofs_chunk_index_digest: None,
+            golden_snapshot: None,
+            compat_class_id: None,
+            golden_vcpu_count: None,
+            golden_memory_mib: None,
+            golden_tap_enabled: None,
+            golden_gpu_compat: None,
+            init_path: None,
+            oci_metadata: None,
+            cache_key: None,
+            logs: Vec::new(),
+            error: None,
+            at_unix_ms: 1_400,
+        };
+        assert!(apply_template_build_event(&mut record, &ready_v4));
+        assert_eq!(record.status, TemplateStatus::Ready);
+        assert_eq!(record.version, 4);
+        assert_eq!(record.active_version, Some(4));
+        assert_eq!(record.active_build_id.as_deref(), Some("bld-v4"));
+        assert_eq!(record.spec.base_image, "python:3.13-slim");
+        assert_eq!(record.rootfs_digest.as_deref(), Some("4".repeat(64).as_str()));
     }
 }

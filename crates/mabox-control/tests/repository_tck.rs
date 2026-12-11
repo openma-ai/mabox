@@ -468,6 +468,10 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
         alias: Some("python-tck".to_owned()),
         version: 1,
         status: TemplateStatus::Pending,
+        active_build_id: None,
+        active_version: None,
+        next_build_version: 2,
+        builds: Vec::new(),
         base_template_id: None,
         spec: TemplateSpec {
             base_image: "python:3.12-slim".to_owned(),
@@ -555,6 +559,9 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
             tenant: "tenant-tck".to_owned(),
             template_id: "py-tck".to_owned(),
             version: 1,
+            build_id: None,
+            build_epoch: None,
+            phase: None,
             node_id: "builder-1".to_owned(),
             status: TemplateStatus::Ready,
             resolved_oci_digest: Some("sha256:1234".to_owned()),
@@ -658,6 +665,10 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
         alias: None,
         version: 1,
         status: TemplateStatus::Pending,
+        active_build_id: None,
+        active_version: None,
+        next_build_version: 2,
+        builds: Vec::new(),
         base_template_id: Some("python-tck".to_owned()),
         spec: TemplateSpec {
             base_image: String::new(),
@@ -760,6 +771,9 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
             tenant: "tenant-tck".to_owned(),
             template_id: "py-tck-inc".to_owned(),
             version: 1,
+            build_id: None,
+            build_epoch: None,
+            phase: None,
             node_id: "builder-inc".to_owned(),
             status: TemplateStatus::Ready,
             resolved_oci_digest: ready.resolved_oci_digest.clone(),
@@ -803,6 +817,181 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
         .delete_template("tenant-tck", "py-tck-inc")
         .await
         .unwrap_or_else(|e| panic!("[{backend}] delete incremental child: {e}"));
+
+    // 8b. ADR-024 two-phase template builds: zero-downtime rebuild, Publishing
+    // non-cancellability, orphan TTL & worker lease reaping across all backends.
+    let (tmpl_2p, build_v2) = repo
+        .create_template_build(
+            &mabox_control::CreateTemplateBuildInput {
+                tenant: "tenant-tck".to_owned(),
+                template_id: "py-tck".to_owned(),
+                alias: None,
+                spec: TemplateSpec {
+                    base_image: "python:3.13-slim".to_owned(),
+                    base_template_id: None,
+                    isolation_class: None,
+                    steps: Vec::new(),
+                    vcpu_count: 1,
+                    memory_mib: 512,
+                    disk_size_mib: None,
+                    arch: "amd64".to_owned(),
+                    pool: "pool-build".to_owned(),
+                    build_network_allowed_hosts: Vec::new(),
+                    registry_auth_ref: None,
+                    bake_snapshot: false,
+                    profile: None,
+                    harness: None,
+                    auto_prewarm: false,
+                    prewarm_replicas: None,
+                    gpu_count: 0,
+                },
+                engine: mabox_core::fsm::template_build::PureBuildEngine::NativeSteps,
+                auto_start: false,
+                orphan_ttl_ms: Some(500),
+                build_id: Some("tck-bld-v2".to_owned()),
+            },
+            6_700,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] create_template_build v2: {e}"));
+    assert_eq!(tmpl_2p.status, TemplateStatus::Ready);
+    assert_eq!(tmpl_2p.version, 1);
+    assert_eq!(
+        build_v2.phase,
+        mabox_core::fsm::template_build::PureTemplateBuildPhase::Waiting
+    );
+    // Orphan Waiting build reaped after TTL -> Cancelled without touching live v1!
+    let reaped_v2 = repo
+        .reap_expired_template_builds(7_300)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] reap_expired_template_builds: {e}"));
+    assert_eq!(reaped_v2.len(), 1, "[{backend}] expected 1 reaped orphan build");
+    assert_eq!(
+        reaped_v2[0].phase,
+        mabox_core::fsm::template_build::PureTemplateBuildPhase::Cancelled
+    );
+
+    // Allocate v3, start -> claim -> Publishing (cancel rejected!) -> Ready atomic cutover.
+    let (_, build_v3) = repo
+        .create_template_build(
+            &mabox_control::CreateTemplateBuildInput {
+                tenant: "tenant-tck".to_owned(),
+                template_id: "py-tck".to_owned(),
+                alias: None,
+                spec: TemplateSpec {
+                    base_image: "python:3.13-slim".to_owned(),
+                    base_template_id: None,
+                    isolation_class: None,
+                    steps: Vec::new(),
+                    vcpu_count: 1,
+                    memory_mib: 512,
+                    disk_size_mib: None,
+                    arch: "amd64".to_owned(),
+                    pool: "pool-build".to_owned(),
+                    build_network_allowed_hosts: Vec::new(),
+                    registry_auth_ref: None,
+                    bake_snapshot: false,
+                    profile: None,
+                    harness: None,
+                    auto_prewarm: false,
+                    prewarm_replicas: None,
+                    gpu_count: 0,
+                },
+                engine: mabox_core::fsm::template_build::PureBuildEngine::NativeSteps,
+                auto_start: false,
+                orphan_ttl_ms: Some(5_000),
+                build_id: Some("tck-bld-v3".to_owned()),
+            },
+            7_400,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] create_template_build v3: {e}"));
+    assert_eq!(build_v3.version, 3);
+    let (_, started_v3) = repo
+        .start_template_build("tenant-tck", "py-tck", "tck-bld-v3", 7_450)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] start_template_build v3: {e}"));
+    assert_eq!(
+        started_v3.phase,
+        mabox_core::fsm::template_build::PureTemplateBuildPhase::Queued
+    );
+    let claimed_v3 = repo
+        .claim_pending_template_builds("builder-v3", "pool-build", 4, 7_500)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] claim v3: {e}"));
+    assert_eq!(claimed_v3.len(), 1);
+    assert_eq!(claimed_v3[0].build_id.as_deref(), Some("tck-bld-v3"));
+    assert_eq!(claimed_v3[0].build_epoch, 1);
+
+    let _ = repo
+        .apply_template_build_event(&TemplateBuildEvent {
+            tenant: "tenant-tck".to_owned(),
+            template_id: "py-tck".to_owned(),
+            version: 3,
+            build_id: Some("tck-bld-v3".to_owned()),
+            build_epoch: Some(1),
+            phase: Some(mabox_core::fsm::template_build::PureTemplateBuildPhase::Publishing),
+            node_id: "builder-v3".to_owned(),
+            status: TemplateStatus::Building,
+            resolved_oci_digest: None,
+            rootfs_digest: Some("c".repeat(64)),
+            erofs_digest: None,
+            erofs_chunk_index_digest: None,
+            golden_snapshot: None,
+            compat_class_id: None,
+            golden_vcpu_count: None,
+            golden_memory_mib: None,
+            golden_tap_enabled: None,
+            golden_gpu_compat: None,
+            init_path: None,
+            oci_metadata: None,
+            cache_key: None,
+            logs: Vec::new(),
+            error: None,
+            at_unix_ms: 7_550,
+        })
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] publishing v3: {e}"));
+    assert!(
+        repo.cancel_template_build("tenant-tck", "py-tck", "tck-bld-v3", None, 7_560)
+            .await
+            .is_err(),
+        "[{backend}] cancel during Publishing must fail closed"
+    );
+    let promoted = repo
+        .apply_template_build_event(&TemplateBuildEvent {
+            tenant: "tenant-tck".to_owned(),
+            template_id: "py-tck".to_owned(),
+            version: 3,
+            build_id: Some("tck-bld-v3".to_owned()),
+            build_epoch: Some(1),
+            phase: Some(mabox_core::fsm::template_build::PureTemplateBuildPhase::Ready),
+            node_id: "builder-v3".to_owned(),
+            status: TemplateStatus::Ready,
+            resolved_oci_digest: None,
+            rootfs_digest: Some("c".repeat(64)),
+            erofs_digest: None,
+            erofs_chunk_index_digest: None,
+            golden_snapshot: None,
+            compat_class_id: None,
+            golden_vcpu_count: None,
+            golden_memory_mib: None,
+            golden_tap_enabled: None,
+            golden_gpu_compat: None,
+            init_path: None,
+            oci_metadata: None,
+            cache_key: None,
+            logs: Vec::new(),
+            error: None,
+            at_unix_ms: 7_600,
+        })
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] promote v3: {e}"));
+    assert_eq!(promoted.status, TemplateStatus::Ready);
+    assert_eq!(promoted.version, 3);
+    assert_eq!(promoted.active_version, Some(3));
+    assert_eq!(promoted.active_build_id.as_deref(), Some("tck-bld-v3"));
+    assert_eq!(promoted.rootfs_digest.as_deref(), Some("c".repeat(64).as_str()));
 
     // fork_with_policy decouples child policy from parent sandbox.
     let override_policy = SandboxPolicy {
@@ -1854,6 +2043,10 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
         alias: None,
         version: 1,
         status: TemplateStatus::Ready,
+        active_build_id: None,
+        active_version: Some(1),
+        next_build_version: 2,
+        builds: Vec::new(),
         base_template_id: None,
         spec: TemplateSpec {
             base_image: "python:3.12-slim".to_owned(),
@@ -1963,6 +2156,9 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
             tenant: "tenant-tck".to_owned(),
             template_id: "ro-py".to_owned(),
             version: 1,
+            build_id: None,
+            build_epoch: None,
+            phase: None,
             node_id: ro_new.as_str().to_owned(),
             status: TemplateStatus::Ready,
             resolved_oci_digest: None,

@@ -901,6 +901,7 @@ elif [[ "$HOST_OS" == "Linux" ]]; then
         "$TMP_WORK/apk.static" --root "$ROOTFS_DIR" --initdb --no-cache --no-network --allow-untrusted \
             --arch "$LINUX_ARCH" \
             --repositories-file "$ROOTFS_DIR/etc/apk/repositories" \
+            # shellcheck disable=SC2086 # MABOX_EXTRA_ROOTFS_PKGS is an intentionally word-split space-separated package list
             add alpine-baselayout busybox ca-certificates curl e2fsprogs git iproute2 coreutils ${MABOX_EXTRA_ROOTFS_PKGS:-} >/dev/null
         mkdir -p \
             "$ROOTFS_DIR/proc" "$ROOTFS_DIR/sys" "$ROOTFS_DIR/sys/fs/cgroup" \

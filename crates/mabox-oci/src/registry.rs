@@ -252,6 +252,125 @@ impl OciRegistryClient {
         &self.cache_dir
     }
 
+    /// Resolves the canonical platform-specific OCI manifest digest
+    /// (`sha256:...`) without downloading or hashing config/layer blobs.
+    ///
+    /// Used by template build caching (ADR-024 Phase 2) to check base/full
+    /// cache keys in sub-millisecond time before unpacking layers or running
+    /// `mke2fs`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`OciError`] on reference, auth, registry, platform, or
+    /// digest-verification failure.
+    pub async fn resolve_manifest_digest(
+        &self,
+        source: &OciSource,
+        platform: &OciPlatform,
+        auth: &RegistryAuth,
+    ) -> Result<String, OciError> {
+        match source {
+            OciSource::LocalLayout { path, selector } => {
+                let layout_dir = path.clone();
+                let selector = selector.clone();
+                let platform = platform.clone();
+                tokio::task::spawn_blocking(move || {
+                    Self::resolve_local_layout_manifest_digest(
+                        &layout_dir,
+                        selector.as_deref(),
+                        &platform,
+                    )
+                })
+                .await
+                .map_err(|err| {
+                    OciError::Io(io::Error::other(format!("layout resolve join: {err}")))
+                })?
+            }
+            OciSource::Registry(image_ref) => {
+                self.resolve_remote_manifest_digest(image_ref, platform, auth)
+                    .await
+            }
+        }
+    }
+
+    fn resolve_local_layout_manifest_digest(
+        layout_dir: &Path,
+        selector: Option<&str>,
+        platform: &OciPlatform,
+    ) -> Result<String, OciError> {
+        let index_path = layout_dir.join("index.json");
+        let index_bytes = fs::read(&index_path)?;
+        let index: OciIndex = serde_json::from_slice(&index_bytes)?;
+        if index.manifests.is_empty() {
+            return Err(OciError::InvalidReference(format!(
+                "local OCI layout {} has empty index.json",
+                layout_dir.display()
+            )));
+        }
+
+        let selected =
+            select_layout_manifest(&index.manifests, selector, platform).ok_or_else(|| {
+                OciError::PlatformNotFound {
+                    image: layout_dir.display().to_string(),
+                    os: platform.os.clone(),
+                    arch: platform.architecture.clone(),
+                }
+            })?;
+
+        if is_index_media_type(selected.media_type.as_deref()) {
+            let manifest_bytes = read_layout_blob(layout_dir, &selected.digest)?;
+            let nested: OciIndex = serde_json::from_slice(&manifest_bytes)?;
+            let nested_desc =
+                select_platform_descriptor(&nested.manifests, platform).ok_or_else(|| {
+                    OciError::PlatformNotFound {
+                        image: layout_dir.display().to_string(),
+                        os: platform.os.clone(),
+                        arch: platform.architecture.clone(),
+                    }
+                })?;
+            return Ok(nested_desc.digest.clone());
+        }
+
+        Ok(selected.digest.clone())
+    }
+
+    async fn resolve_remote_manifest_digest(
+        &self,
+        image_ref: &OciImageRef,
+        platform: &OciPlatform,
+        auth: &RegistryAuth,
+    ) -> Result<String, OciError> {
+        let bearer_token: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
+        let manifest_url = format!(
+            "{}://{}/v2/{}/manifests/{}",
+            image_ref.scheme(),
+            image_ref.registry,
+            image_ref.repository,
+            image_ref.reference.as_str()
+        );
+        let (manifest_bytes, content_type, manifest_digest) = self
+            .fetch_manifest_bytes(&manifest_url, auth, &bearer_token)
+            .await?;
+        if let crate::OciReferenceKind::Digest(pinned) = &image_ref.reference {
+            verify_bytes_sha256(&manifest_bytes, pinned)?;
+        }
+
+        if is_index_media_type(content_type.as_deref()) || looks_like_index(&manifest_bytes) {
+            let index: OciIndex = serde_json::from_slice(&manifest_bytes)?;
+            let selected =
+                select_platform_descriptor(&index.manifests, platform).ok_or_else(|| {
+                    OciError::PlatformNotFound {
+                        image: image_ref.canonical_ref(),
+                        os: platform.os.clone(),
+                        arch: platform.architecture.clone(),
+                    }
+                })?;
+            return Ok(selected.digest.clone());
+        }
+
+        Ok(manifest_digest)
+    }
+
     /// Pulls an OCI image (from a remote registry or local `oci-layout://`
     /// directory) for `platform`, verifying SHA-256 digests of every blob.
     ///
@@ -1940,5 +2059,41 @@ mod tests {
 
         server_task.abort();
         let _ = fs::remove_dir_all(&cache);
+    }
+
+    #[tokio::test]
+    async fn resolve_manifest_digest_reads_local_layout_without_layer_blobs() {
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-oci-resolve-digest-{}-{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let expected_digest = format!("sha256:{}", "ab".repeat(32));
+        let index_json = serde_json::json!({
+            "schemaVersion": 2,
+            "manifests": [{
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "digest": expected_digest,
+                "size": 123,
+                "platform": { "os": "linux", "architecture": "amd64" }
+            }]
+        });
+        fs::write(
+            dir.join("index.json"),
+            serde_json::to_vec(&index_json).expect("json"),
+        )
+        .expect("write index");
+
+        let client = OciRegistryClient::new(dir.join("cache")).expect("client");
+        let source = OciSource::parse(&format!("oci-layout://{}", dir.display())).expect("source");
+        let platform = OciPlatform::linux_for_arch("amd64").expect("platform");
+        let resolved = client
+            .resolve_manifest_digest(&source, &platform, &RegistryAuth::Anonymous)
+            .await
+            .expect("resolve digest");
+        assert_eq!(resolved, expected_digest);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

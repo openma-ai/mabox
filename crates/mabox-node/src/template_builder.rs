@@ -20,8 +20,8 @@ use mabox_core::fsm::node::GpuCheckpointCompatSpec;
 use mabox_core::fsm::template_build::find_longest_cached_prefix_index;
 use mabox_oci::{
     BuiltOciRootfs, ErofsPackOptions, Ext4PackOptions, GUEST_INIT_PATH, OciBuildRequest,
-    OciImageConfig, OciPlatform, RegistryAuth, base64_decode, build_rootfs_from_oci,
-    compute_step_cache_key,
+    OciImageConfig, OciPlatform, OciRegistryClient, OciSource, RegistryAuth, base64_decode,
+    build_rootfs_from_oci, compute_step_cache_key, default_oci_cache_dir,
 };
 use mabox_storage::{
     CheckpointManifest, DEFAULT_ROOTFS_WORKING_SET_MAX_BYTES, DEFAULT_WORKING_SET_MAX_BYTES,
@@ -886,6 +886,36 @@ pub fn build_isolated_incremental_build_policy_for_host(
     policy.restore_mode = RestoreMode::Disk;
     policy.disk_size_mib = spec.disk_size_mib;
     policy
+}
+
+/// Resolves an OCI base image's canonical manifest digest (`sha256:...`)
+/// without unpacking layers or running `mke2fs` (ADR-024 Phase 2), enabling
+/// sub-millisecond `TemplateBuildCacheIndex` base and `full_cache_key` hits
+/// for `oci-layout://` and tagged OCI images.
+#[must_use]
+pub fn resolve_oci_manifest_digest_blocking(
+    spec: &TemplateSpec,
+    cache_dir: Option<PathBuf>,
+) -> Option<String> {
+    let source = OciSource::parse(&spec.base_image).ok()?;
+    let platform = OciPlatform::linux_for_arch(&spec.arch).ok()?;
+    let auth = match spec.registry_auth_ref.as_deref() {
+        Some(secret_ref) => RegistryAuth::from_secret_ref(secret_ref).ok()?,
+        None => match &source {
+            OciSource::Registry(img) => {
+                RegistryAuth::from_docker_config(&img.registry).unwrap_or(RegistryAuth::Anonymous)
+            }
+            OciSource::LocalLayout { .. } => RegistryAuth::Anonymous,
+        },
+    };
+    let effective_cache_dir = cache_dir.unwrap_or_else(default_oci_cache_dir);
+    let client = OciRegistryClient::new(effective_cache_dir).ok()?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    rt.block_on(client.resolve_manifest_digest(&source, &platform, &auth))
+        .ok()
 }
 
 /// Pulls and unpacks an OCI base image into `work_dir` (and optionally packs

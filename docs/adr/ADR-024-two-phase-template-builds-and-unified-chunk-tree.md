@@ -51,13 +51,13 @@ Instead, `mabox` builds bottom-up on its own storage primitives with a strictly 
    - `DELETE /v1/templates/{id}/builds/{build_id}` — cancel an active build (`409 Conflict` once `Publishing` begins so durable cutover completes atomically).
    - Legacy `POST /v1/templates[?wait_ms=...]` remains supported: internally creates a build job and enqueues it, while preserving existing `Ready` `TemplateRecord` artifacts until the new build commits `Ready` (zero-downtime blue-green pointer cutover).
 3. **Formal Verification Gate (`ILVM` + Pure Sans-I/O FVDD)**:
-   - Modeled in [formal/ilvm/template_build_lifecycle.ilvm](../../formal/ilvm/template_build_lifecycle.ilvm) (`INV-S23`, `INV-L10` in [formal/invariants.md](../../formal/invariants.md)) with 100% mutant kill score and zero `u64_bound_clipped` vacuity.
+   - Modeled in [formal/ilvm/template_build_lifecycle.ilvm](../../formal/ilvm/template_build_lifecycle.ilvm) (`INV-S27`, `INV-L14` in [formal/invariants.md](../../formal/invariants.md)) with 100% mutant kill score and zero `u64_bound_clipped` vacuity.
    - Implemented as pure Sans-I/O `TemplateBuildFsm` in [crates/mabox-core/src/fsm/template_build.rs](../../crates/mabox-core/src/fsm/template_build.rs) with exhaustive BFS verification and negative anti-vacuity tests.
    - Four core invariants proved:
      - `INV_ACTIVE_POINTER_ATOMIC`: `active_build_id` only advances after durable `Publishing -> Ready` completion; `Failed`/`Cancelled`/in-flight builds never corrupt or clear the live active build.
      - `INV_PUBLISH_NON_CANCELLABLE`: Cancellation is forbidden once `Publishing` starts (`409 Conflict`) and cannot race atomic cutover.
      - `INV_MONOTONIC_WORKER_FENCING`: Stale worker events carrying an older `build_epoch` or expired lease are rejected fail-closed.
-     - `INV_PIN_AND_ORPHAN_SAFETY`: Parent/step-cache GC pins remain held throughout `Queued | Building | Publishing` and are released on every terminal exit (`Ready | Failed | Cancelled`), and abandoned `Waiting`/`Uploading` or expired-lease `Building` jobs converge cleanly (`INV-L10`).
+     - `INV_PIN_AND_ORPHAN_SAFETY`: Parent/step-cache GC pins remain held throughout `Queued | Building | Publishing` and are released on every terminal exit (`Ready | Failed | Cancelled`), and abandoned `Waiting`/`Uploading` or expired-lease `Building` jobs converge cleanly (`INV-L14`).
 
 ### Phase 2 — Deterministic Base Cache, `full_cache_key` Short-Circuit & Unified `OCI Layer + Step` CoW Tree
 

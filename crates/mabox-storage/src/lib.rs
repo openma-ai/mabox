@@ -13,6 +13,7 @@ pub mod ext4_reader;
 pub mod overlaybd;
 pub mod pack;
 pub mod peer;
+pub mod telemetry_spool;
 pub mod upload_queue;
 pub mod working_set;
 pub mod writeback;
@@ -7719,9 +7720,10 @@ impl LayerStore {
             if ext.length_bytes == 0 {
                 continue;
             }
-            let end = ext.offset_bytes.checked_add(ext.length_bytes).ok_or_else(|| {
-                StorageError::Backend("disk delta extent offset overflow".into())
-            })?;
+            let end = ext
+                .offset_bytes
+                .checked_add(ext.length_bytes)
+                .ok_or_else(|| StorageError::Backend("disk delta extent offset overflow".into()))?;
             if end > parent_index.logical_bytes {
                 return Err(StorageError::Backend(format!(
                     "disk delta extent [{}..{end}) exceeds logical size {}",
@@ -7731,9 +7733,8 @@ impl LayerStore {
             let mut cur_logical = ext.offset_bytes;
             let mut cur_blob = ext.blob_offset_bytes;
             while cur_logical < end {
-                let chunk_idx = usize::try_from(cur_logical / chunk_size).map_err(|_| {
-                    StorageError::Backend("flat view chunk index overflow".into())
-                })?;
+                let chunk_idx = usize::try_from(cur_logical / chunk_size)
+                    .map_err(|_| StorageError::Backend("flat view chunk index overflow".into()))?;
                 let chunk_start = (chunk_idx as u64) * chunk_size;
                 let in_chunk_off = usize::try_from(cur_logical - chunk_start).map_err(|_| {
                     StorageError::Backend("flat view in-chunk offset overflow".into())
@@ -7788,27 +7789,24 @@ impl LayerStore {
             let mut compressor = zstd::bulk::Compressor::new(3)
                 .map_err(|err| StorageError::Backend(format!("zstd compressor init: {err}")))?;
 
-            let apply_extents =
-                |raw_buf: &mut [u8],
-                 slices: &[(usize, u64, usize)],
-                 delta_file: &mut Option<File>|
-                 -> Result<(), StorageError> {
-                    if slices.is_empty() {
-                        return Ok(());
-                    }
-                    let file = delta_file.as_mut().ok_or_else(|| {
-                        StorageError::Backend(
-                            "disk delta carries extents without packed_blob".into(),
-                        )
-                    })?;
-                    for &(in_chunk_off, blob_off, take) in slices {
-                        file.seek(SeekFrom::Start(blob_off))
-                            .map_err(StorageError::Io)?;
-                        file.read_exact(&mut raw_buf[in_chunk_off..in_chunk_off + take])
-                            .map_err(StorageError::Io)?;
-                    }
-                    Ok(())
-                };
+            let apply_extents = |raw_buf: &mut [u8],
+                                 slices: &[(usize, u64, usize)],
+                                 delta_file: &mut Option<File>|
+             -> Result<(), StorageError> {
+                if slices.is_empty() {
+                    return Ok(());
+                }
+                let file = delta_file.as_mut().ok_or_else(|| {
+                    StorageError::Backend("disk delta carries extents without packed_blob".into())
+                })?;
+                for &(in_chunk_off, blob_off, take) in slices {
+                    file.seek(SeekFrom::Start(blob_off))
+                        .map_err(StorageError::Io)?;
+                    file.read_exact(&mut raw_buf[in_chunk_off..in_chunk_off + take])
+                        .map_err(StorageError::Io)?;
+                }
+                Ok(())
+            };
 
             let (new_chunk_index, uploaded_wire_bytes) = match decision {
                 FlatViewDerivationDecision::DeriveMultiBlob { next_chain_depth } => {
@@ -7819,10 +7817,10 @@ impl LayerStore {
                         cloned.chain_depth = next_chain_depth;
                         (cloned, 0_u64)
                     } else {
-                        let new_blob_id = u16::try_from(parent_index.chunk_index.extra_blobs.len() + 1)
-                            .map_err(|_| {
-                                StorageError::Backend("flat view extra_blobs overflow".into())
-                            })?;
+                        let new_blob_id =
+                            u16::try_from(parent_index.chunk_index.extra_blobs.len() + 1).map_err(
+                                |_| StorageError::Backend("flat view extra_blobs overflow".into()),
+                            )?;
                         let mut new_chunks = parent_index.chunk_index.chunks.clone();
                         for (chunk_idx, slices) in &extents_by_chunk {
                             let existing = new_chunks.get(*chunk_idx).ok_or_else(|| {
@@ -7832,7 +7830,8 @@ impl LayerStore {
                             })?;
                             let raw_len = existing.raw_len;
                             let mut raw_buf = vec![0_u8; raw_len as usize];
-                            parent_lazy.read_exact_at((*chunk_idx as u64) * chunk_size, &mut raw_buf)?;
+                            parent_lazy
+                                .read_exact_at((*chunk_idx as u64) * chunk_size, &mut raw_buf)?;
                             apply_extents(&mut raw_buf, slices, &mut delta_file)?;
                             let mut updated = write_seekable_memory_chunk(
                                 &raw_buf,
@@ -7882,7 +7881,8 @@ impl LayerStore {
                     // single-blob flat view (`chain_depth = 0`, `extra_blobs = []`)
                     // without mutating any historical manifest (`INV-S28`).
                     let mut new_chunks = Vec::with_capacity(parent_index.chunk_index.chunks.len());
-                    for (chunk_idx, existing) in parent_index.chunk_index.chunks.iter().enumerate() {
+                    for (chunk_idx, existing) in parent_index.chunk_index.chunks.iter().enumerate()
+                    {
                         let raw_len = existing.raw_len;
                         let mut raw_buf = vec![0_u8; raw_len as usize];
                         if existing.blob_len > 0 || extents_by_chunk.contains_key(&chunk_idx) {

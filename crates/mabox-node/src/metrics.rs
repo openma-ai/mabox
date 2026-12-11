@@ -532,7 +532,10 @@ impl NodeMetrics {
             out,
             "# HELP mabox_node_template_cache_lookups_total Template build cache lookups by tier and result."
         );
-        let _ = writeln!(out, "# TYPE mabox_node_template_cache_lookups_total counter");
+        let _ = writeln!(
+            out,
+            "# TYPE mabox_node_template_cache_lookups_total counter"
+        );
         let _ = writeln!(
             out,
             "mabox_node_template_cache_lookups_total{{{labels},tier=\"oci_base\",result=\"hit\"}} {}",
@@ -760,6 +763,146 @@ impl NodeMetrics {
 
         out
     }
+
+    /// Collects all worker, template-cache, GDSF ghost-hit, `BuildKit`, and
+    /// storage/GC/OverlayBD lock-free counters as standard OTLP metric samples.
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn otlp_metric_samples(
+        &self,
+        node_id: &str,
+        pool: &str,
+    ) -> Vec<mabox_storage::telemetry_spool::OtlpMetricSample> {
+        use mabox_storage::telemetry_spool::{OtlpMetricSample, current_storage_otlp_samples};
+
+        let base_attrs = |extra: &[(&'static str, &str)]| -> Vec<(&'static str, String)> {
+            let mut attrs = Vec::with_capacity(2 + extra.len());
+            attrs.push(("node", node_id.to_owned()));
+            attrs.push(("pool", pool.to_owned()));
+            for (k, v) in extra {
+                attrs.push((*k, (*v).to_owned()));
+            }
+            attrs
+        };
+
+        let build_snap = node_build_observability_snapshot();
+        let mut samples = vec![
+            OtlpMetricSample::counter(
+                "mabox_node_polls_total",
+                "1",
+                self.polls_total.load(Ordering::Relaxed),
+                base_attrs(&[]),
+            ),
+            OtlpMetricSample::counter(
+                "mabox_node_commands_total",
+                "1",
+                self.commands_total.load(Ordering::Relaxed),
+                base_attrs(&[]),
+            ),
+            OtlpMetricSample::gauge(
+                "mabox_node_active_sandboxes",
+                "1",
+                self.active_sandboxes.load(Ordering::Relaxed),
+                base_attrs(&[]),
+            ),
+            OtlpMetricSample::gauge(
+                "mabox_node_host_memory_used_percent",
+                "1",
+                self.host_memory_used_pct.load(Ordering::Relaxed),
+                base_attrs(&[]),
+            ),
+            OtlpMetricSample::counter(
+                "mabox_node_template_cache_lookups_total",
+                "1",
+                build_snap.cache_oci_base_hits_total,
+                base_attrs(&[("tier", "oci_base"), ("result", "hit")]),
+            ),
+            OtlpMetricSample::counter(
+                "mabox_node_template_cache_lookups_total",
+                "1",
+                build_snap.cache_oci_base_misses_total,
+                base_attrs(&[("tier", "oci_base"), ("result", "miss")]),
+            ),
+            OtlpMetricSample::counter(
+                "mabox_node_template_cache_lookups_total",
+                "1",
+                build_snap.cache_step_prefix_hits_total,
+                base_attrs(&[("tier", "step"), ("result", "hit")]),
+            ),
+            OtlpMetricSample::counter(
+                "mabox_node_template_cache_lookups_total",
+                "1",
+                build_snap.cache_step_prefix_misses_total,
+                base_attrs(&[("tier", "step"), ("result", "miss")]),
+            ),
+            OtlpMetricSample::counter(
+                "mabox_node_template_cache_lookups_total",
+                "1",
+                build_snap.cache_full_build_hits_total,
+                base_attrs(&[("tier", "full"), ("result", "hit")]),
+            ),
+            OtlpMetricSample::counter(
+                "mabox_node_template_cache_lookups_total",
+                "1",
+                build_snap.cache_full_build_misses_total,
+                base_attrs(&[("tier", "full"), ("result", "miss")]),
+            ),
+            OtlpMetricSample::counter(
+                "mabox_node_template_cache_ghost_hits_total",
+                "1",
+                build_snap.cache_ghost_hits_total,
+                base_attrs(&[]),
+            ),
+            OtlpMetricSample::counter(
+                "mabox_node_template_cache_evictions_total",
+                "1",
+                build_snap.cache_evictions_total,
+                base_attrs(&[]),
+            ),
+            OtlpMetricSample::counter(
+                "mabox_node_buildkit_opaque_ingests_total",
+                "1",
+                build_snap.buildkit_opaque_ingests_ok_total,
+                base_attrs(&[("result", "ok")]),
+            ),
+            OtlpMetricSample::counter(
+                "mabox_node_buildkit_opaque_ingests_total",
+                "1",
+                build_snap.buildkit_opaque_ingests_rejected_total,
+                base_attrs(&[("result", "rejected")]),
+            ),
+            OtlpMetricSample::counter(
+                "mabox_node_buildkit_ingest_bytes_total",
+                "By",
+                build_snap.buildkit_ingest_bytes_total,
+                base_attrs(&[]),
+            ),
+        ];
+
+        for mut storage_sample in current_storage_otlp_samples() {
+            storage_sample.attributes.push(("node", node_id.to_owned()));
+            storage_sample.attributes.push(("pool", pool.to_owned()));
+            samples.push(storage_sample);
+        }
+        samples
+    }
+
+    /// Appends one OTLP JSONL snapshot into `spool` (rotating to a sealed local
+    /// segment when `max_segment_bytes` is reached for native [`mabox_storage::ObjectStore`]
+    /// collection).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`mabox_storage::StorageError`] if local spool write fails.
+    pub fn flush_to_otlp_spool(
+        &self,
+        spool: &mabox_storage::telemetry_spool::OtlpDiskSpool,
+        node_id: &str,
+        pool: &str,
+    ) -> Result<Option<std::path::PathBuf>, mabox_storage::StorageError> {
+        let samples = self.otlp_metric_samples(node_id, pool);
+        spool.append_metrics_snapshot(&samples)
+    }
 }
 
 /// Handle to a running background worker `/metrics` & `/healthz` HTTP server.
@@ -975,13 +1118,21 @@ mod tests {
         assert!(raw.contains(
             "mabox_node_zram_effective_density_headroom_ratio{node=\"kvm-1\",pool=\"us-west\",preset=\"agent-density\"}"
         ));
-        assert!(raw.contains("mabox_node_zram_idle_reclaims_total{node=\"kvm-1\",pool=\"us-west\"} 3"));
+        assert!(
+            raw.contains("mabox_node_zram_idle_reclaims_total{node=\"kvm-1\",pool=\"us-west\"} 3")
+        );
         assert!(raw.contains("mabox_node_template_cache_lookups_total{node=\"kvm-1\",pool=\"us-west\",tier=\"oci_base\",result=\"hit\"}"));
-        assert!(raw.contains("mabox_node_template_cache_ghost_hits_total{node=\"kvm-1\",pool=\"us-west\"}"));
+        assert!(raw.contains(
+            "mabox_node_template_cache_ghost_hits_total{node=\"kvm-1\",pool=\"us-west\"}"
+        ));
         assert!(raw.contains("mabox_node_buildkit_opaque_ingests_total{node=\"kvm-1\",pool=\"us-west\",result=\"ok\"}"));
         assert!(raw.contains("mabox_storage_flat_view_derivations_total{node=\"kvm-1\",pool=\"us-west\",mode=\"delta\"}"));
-        assert!(raw.contains("mabox_storage_gc_blobs_total{node=\"kvm-1\",pool=\"us-west\",action=\"deleted\"}"));
-        assert!(raw.contains("mabox_storage_overlaybd_range_fetches_total{node=\"kvm-1\",pool=\"us-west\"}"));
+        assert!(raw.contains(
+            "mabox_storage_gc_blobs_total{node=\"kvm-1\",pool=\"us-west\",action=\"deleted\"}"
+        ));
+        assert!(raw.contains(
+            "mabox_storage_overlaybd_range_fetches_total{node=\"kvm-1\",pool=\"us-west\"}"
+        ));
 
         // Verify GDSF cost-aware eviction retains expensive compact entry over cheap bulky entry
         // and records premature-eviction ghost hits.
@@ -1008,12 +1159,7 @@ mod tests {
             90_000,
             20 * 1024 * 1024,
         );
-        cache.put_step_checkpoint_with_cost(
-            "k-cheap".to_owned(),
-            cheap,
-            20,
-            256 * 1024 * 1024,
-        );
+        cache.put_step_checkpoint_with_cost("k-cheap".to_owned(), cheap, 20, 256 * 1024 * 1024);
         let mut map = std::mem::take(&mut cache.step_checkpoints);
         cache.prune_gdsf(&mut map, 1, |e| e.last_used_unix_ms);
         cache.step_checkpoints = map;
@@ -1034,6 +1180,30 @@ mod tests {
             ghost_after > ghost_before,
             "looking up recently evicted key must increment ghost-hit thrash counter"
         );
+
+        // Verify mabox-native OTLP JSONL local disk spool export captures node + GC/storage metrics.
+        let spool_dir =
+            std::env::temp_dir().join(format!("mabox-node-otlp-spool-{}", std::process::id()));
+        let spool = mabox_storage::telemetry_spool::OtlpDiskSpool::open(
+            mabox_storage::telemetry_spool::OtlpDiskSpoolConfig::new(
+                &spool_dir,
+                "mabox-node",
+                "kvm-1",
+            ),
+        )
+        .expect("open node OTLP spool");
+        let _ = metrics
+            .flush_to_otlp_spool(&spool, "kvm-1", "us-west")
+            .expect("flush OTLP snapshot");
+        let sealed = spool
+            .seal_active()
+            .expect("seal active")
+            .expect("sealed file");
+        let otlp_line = std::fs::read_to_string(&sealed).expect("read OTLP JSONL");
+        assert!(otlp_line.contains("\"resourceMetrics\""));
+        assert!(otlp_line.contains("mabox_node_template_cache_ghost_hits_total"));
+        assert!(otlp_line.contains("mabox_storage_flat_view_derivations_total"));
+        let _ = std::fs::remove_dir_all(&spool_dir);
 
         let mut health_sock = TcpStream::connect(handle.local_addr()).expect("connect healthz");
         health_sock

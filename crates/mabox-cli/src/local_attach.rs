@@ -533,7 +533,15 @@ pub async fn attach_vsock_pipe(
     cwd: Option<String>,
     env_map: BTreeMap<String, String>,
 ) -> Result<ExitCode, String> {
-    let mut stream = connect_vsock_sync(vsock_socket, GUEST_PIPE_VSOCK_PORT)?;
+    // Prefer `GUEST_PIPE_VSOCK_PORT` (1029); fall back to legacy port 1028 only
+    // when connecting to an older cached guest rootfs built before 1028 was
+    // assigned to `GUEST_VFS_VSOCK_PORT`.
+    const LEGACY_GUEST_PIPE_VSOCK_PORT: u32 = 1028;
+    let mut stream = match connect_vsock_sync(vsock_socket, GUEST_PIPE_VSOCK_PORT) {
+        Ok(stream) => stream,
+        Err(primary_err) => connect_vsock_sync(vsock_socket, LEGACY_GUEST_PIPE_VSOCK_PORT)
+            .map_err(|_| primary_err)?,
+    };
     let open = PipeOpenRequest {
         program: program.to_owned(),
         args: args.to_vec(),

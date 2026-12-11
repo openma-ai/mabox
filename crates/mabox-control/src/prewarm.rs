@@ -613,6 +613,7 @@ mod tests {
                 auto_prewarm,
                 prewarm_replicas,
                 gpu_count: 0,
+                dockerfile: None,
             },
             resolved_oci_digest: None,
             rootfs_digest: Some("a".repeat(64)),

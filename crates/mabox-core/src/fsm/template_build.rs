@@ -28,7 +28,9 @@ use crate::fsm::{PureStateMachine, StepOutcome};
 
 /// Build execution engine reserved by the two-phase `Template/Build` protocol
 /// (ADR-024).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum PureBuildEngine {
     /// Native `mabox` OCI / `--base-template` / declarative `TemplateBuildStep`
@@ -212,14 +214,12 @@ impl fmt::Display for TemplateBuildFsmError {
             Self::InvalidVersion => {
                 f.write_str("candidate build version must exceed active_version")
             }
-            Self::CannotCancelPublishing => f.write_str(
-                "build is already publishing; cannot cancel during atomic cutover",
-            ),
+            Self::CannotCancelPublishing => {
+                f.write_str("build is already publishing; cannot cancel during atomic cutover")
+            }
             Self::StaleWorkerEpoch => f.write_str("stale worker build_epoch rejected"),
             Self::WorkerLeaseExpired => f.write_str("worker build lease has expired"),
-            Self::OrphanTtlExpired => {
-                f.write_str("build allocation TTL expired before start")
-            }
+            Self::OrphanTtlExpired => f.write_str("build allocation TTL expired before start"),
         }
     }
 }
@@ -489,6 +489,7 @@ impl PureStateMachine for TemplateBuildFsm {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn check_invariants(state: &Self::State) -> Result<(), &'static str> {
         match state.phase {
             None => {
@@ -529,7 +530,9 @@ impl PureStateMachine for TemplateBuildFsm {
             }
             Some(PureTemplateBuildPhase::Building) => {
                 if state.pending_version <= state.active_version {
-                    return Err("INV_ACTIVE_POINTER_ATOMIC: building build advanced active_version");
+                    return Err(
+                        "INV_ACTIVE_POINTER_ATOMIC: building build advanced active_version",
+                    );
                 }
                 if !state.pins_held
                     || !state.worker_assigned

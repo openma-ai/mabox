@@ -4856,6 +4856,7 @@ mod tests {
             auto_prewarm: false,
             prewarm_replicas: None,
             gpu_count: 0,
+            dockerfile: None,
         };
         let outcome = rt
             .build_template("acme", "py-ci", 1, &tmpl_spec)

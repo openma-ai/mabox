@@ -16,6 +16,7 @@ use mabox_control::{
     SandboxPolicy, TemplateBuildStep, TemplateOciMetadata, TemplateSpec, WorkingSetRef,
 };
 use mabox_core::SandboxId;
+use mabox_core::fsm::flat_rootfs_gc::{GdsfGhostRing, compute_gdsf_priority};
 use mabox_core::fsm::node::GpuCheckpointCompatSpec;
 use mabox_core::fsm::template_build::find_longest_cached_prefix_index;
 use mabox_oci::{
@@ -29,6 +30,10 @@ use mabox_storage::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::metrics::{
+    TemplateCacheTier, record_template_cache_evictions, record_template_cache_ghost_hit,
+    record_template_cache_lookup,
+};
 use crate::{CheckpointRef, ExecRequest, RuntimeControl};
 
 const BUILD_READY_TIMEOUT: Duration = Duration::from_secs(45);
@@ -530,7 +535,20 @@ impl CachedFullBuildEntry {
     }
 }
 
-/// Persistent, bounded-LRU local build cache index covering:
+/// Per-entry **GreedyDual-Size-Frequency (`GDSF`)** cost metadata tracked inside
+/// [`TemplateBuildCacheIndex`] so high-rebuild-cost, compact cache entries
+/// strictly outrank cheap bulky entries during eviction.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GdsfCacheMeta {
+    pub rebuild_cost_ms: u64,
+    pub size_bytes: u64,
+    pub hit_count: u64,
+    pub priority: u64,
+}
+
+const DEFAULT_MAX_GHOST_EVICTIONS: usize = 512;
+
+/// Persistent, **GDSF cost-aware** local build cache index covering:
 /// 1. Public global & private tenant-scoped deterministic OCI base `ext4`/`erofs` images;
 /// 2. Tenant-scoped per-step `DiskOnly` `CoW` checkpoints;
 /// 3. Tenant-scoped full template build outcomes (`full_cache_key` 0-VM hits).
@@ -542,6 +560,18 @@ pub struct TemplateBuildCacheIndex {
     pub step_checkpoints: BTreeMap<String, CachedStepCheckpointEntry>,
     #[serde(default)]
     pub full_builds: BTreeMap<String, CachedFullBuildEntry>,
+    /// Monotonic GDSF inflation waterline `L` preventing stale old-hot keys from
+    /// permanently pinning capacity.
+    #[serde(default)]
+    pub gdsf_inflation_l: u64,
+    /// Optional per-key GDSF cost metadata (`rebuild_cost_ms`, `size_bytes`,
+    /// `hit_count`, `priority`).
+    #[serde(default)]
+    pub gdsf_meta: BTreeMap<String, GdsfCacheMeta>,
+    /// Bounded FIFO ghost list of recently evicted cache keys used to detect
+    /// premature-eviction thrashing (`mabox_node_template_cache_ghost_hits_total`).
+    #[serde(default)]
+    pub ghost_evictions: Vec<String>,
 }
 
 impl TemplateBuildCacheIndex {
@@ -564,8 +594,8 @@ impl TemplateBuildCacheIndex {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("create build cache dir: {e}"))?;
         }
-        let encoded =
-            serde_json::to_vec_pretty(self).map_err(|e| format!("encode build cache index: {e}"))?;
+        let encoded = serde_json::to_vec_pretty(self)
+            .map_err(|e| format!("encode build cache index: {e}"))?;
         let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
         fs::write(&tmp, encoded).map_err(|e| format!("write build cache index tmp: {e}"))?;
         fs::rename(&tmp, path).map_err(|e| {
@@ -575,30 +605,70 @@ impl TemplateBuildCacheIndex {
         Ok(())
     }
 
-    /// Inserts or updates a cached OCI base rootfs entry and prunes LRU overflow.
+    /// Inserts or updates a cached OCI base rootfs entry and prunes GDSF overflow.
     pub fn put_base_rootfs(&mut self, key: String, entry: CachedBaseRootfsEntry) {
+        self.put_base_rootfs_with_cost(key, entry, 1_000, 256 * 1024 * 1024);
+    }
+
+    /// Cost-aware GDSF insertion for OCI base rootfs cache entries.
+    pub fn put_base_rootfs_with_cost(
+        &mut self,
+        key: String,
+        entry: CachedBaseRootfsEntry,
+        rebuild_cost_ms: u64,
+        size_bytes: u64,
+    ) {
+        self.record_gdsf_insert(&key, rebuild_cost_ms, size_bytes);
         self.base_rootfs.insert(key, entry);
-        Self::prune_lru(&mut self.base_rootfs, DEFAULT_MAX_CACHED_BASE_ROOTFS, |e| {
+        let mut map = std::mem::take(&mut self.base_rootfs);
+        self.prune_gdsf(&mut map, DEFAULT_MAX_CACHED_BASE_ROOTFS, |e| {
             e.last_used_unix_ms
         });
+        self.base_rootfs = map;
     }
 
-    /// Inserts or updates a cached step `DiskOnly` checkpoint entry and prunes LRU overflow.
+    /// Inserts or updates a cached step `DiskOnly` checkpoint entry and prunes GDSF overflow.
     pub fn put_step_checkpoint(&mut self, key: String, entry: CachedStepCheckpointEntry) {
-        self.step_checkpoints.insert(key, entry);
-        Self::prune_lru(
-            &mut self.step_checkpoints,
-            DEFAULT_MAX_CACHED_STEP_CHECKPOINTS,
-            |e| e.last_used_unix_ms,
-        );
+        self.put_step_checkpoint_with_cost(key, entry, 5_000, 16 * 1024 * 1024);
     }
 
-    /// Inserts or updates a cached full build outcome and prunes LRU overflow.
-    pub fn put_full_build(&mut self, key: String, entry: CachedFullBuildEntry) {
-        self.full_builds.insert(key, entry);
-        Self::prune_lru(&mut self.full_builds, DEFAULT_MAX_CACHED_FULL_BUILDS, |e| {
+    /// Cost-aware GDSF insertion for per-step `DiskOnly` `CoW` checkpoints.
+    pub fn put_step_checkpoint_with_cost(
+        &mut self,
+        key: String,
+        entry: CachedStepCheckpointEntry,
+        rebuild_cost_ms: u64,
+        size_bytes: u64,
+    ) {
+        self.record_gdsf_insert(&key, rebuild_cost_ms, size_bytes);
+        self.step_checkpoints.insert(key, entry);
+        let mut map = std::mem::take(&mut self.step_checkpoints);
+        self.prune_gdsf(&mut map, DEFAULT_MAX_CACHED_STEP_CHECKPOINTS, |e| {
             e.last_used_unix_ms
         });
+        self.step_checkpoints = map;
+    }
+
+    /// Inserts or updates a cached full build outcome and prunes GDSF overflow.
+    pub fn put_full_build(&mut self, key: String, entry: CachedFullBuildEntry) {
+        self.put_full_build_with_cost(key, entry, 5_000, 64 * 1024 * 1024);
+    }
+
+    /// Cost-aware GDSF insertion for full build outcomes.
+    pub fn put_full_build_with_cost(
+        &mut self,
+        key: String,
+        entry: CachedFullBuildEntry,
+        rebuild_cost_ms: u64,
+        size_bytes: u64,
+    ) {
+        self.record_gdsf_insert(&key, rebuild_cost_ms, size_bytes);
+        self.full_builds.insert(key, entry);
+        let mut map = std::mem::take(&mut self.full_builds);
+        self.prune_gdsf(&mut map, DEFAULT_MAX_CACHED_FULL_BUILDS, |e| {
+            e.last_used_unix_ms
+        });
+        self.full_builds = map;
     }
 
     /// Looks up a cached OCI base rootfs entry and verifies its CAS blob is
@@ -609,15 +679,22 @@ impl TemplateBuildCacheIndex {
         key: &str,
         now_unix_ms: u64,
     ) -> Option<CachedBaseRootfsEntry> {
-        let digest_str = self.base_rootfs.get(key)?.rootfs_digest.clone();
+        let Some(digest_str) = self.base_rootfs.get(key).map(|e| e.rootfs_digest.clone()) else {
+            self.record_miss_and_ghost(TemplateCacheTier::OciBase, key);
+            return None;
+        };
         let Ok(digest) = Digest::parse(&digest_str) else {
             self.base_rootfs.remove(key);
+            self.record_miss_and_ghost(TemplateCacheTier::OciBase, key);
             return None;
         };
         if storage.ensure_blob_local(&digest).is_err() {
             self.base_rootfs.remove(key);
+            self.record_miss_and_ghost(TemplateCacheTier::OciBase, key);
             return None;
         }
+        self.record_gdsf_hit(key);
+        record_template_cache_lookup(TemplateCacheTier::OciBase, true);
         let entry = self.base_rootfs.get_mut(key)?;
         entry.last_used_unix_ms = now_unix_ms;
         Some(entry.clone())
@@ -633,17 +710,23 @@ impl TemplateBuildCacheIndex {
         full_key: &str,
         now_unix_ms: u64,
     ) -> Option<CachedFullBuildEntry> {
-        let candidate = self.full_builds.get(full_key)?.clone();
+        let Some(candidate) = self.full_builds.get(full_key).cloned() else {
+            self.record_miss_and_ghost(TemplateCacheTier::FullBuild, full_key);
+            return None;
+        };
         if candidate.tenant != tenant {
+            record_template_cache_lookup(TemplateCacheTier::FullBuild, false);
             return None;
         }
         if let Some(rootfs_hex) = candidate.rootfs_digest.as_deref() {
             let Ok(digest) = Digest::parse(rootfs_hex) else {
                 self.full_builds.remove(full_key);
+                self.record_miss_and_ghost(TemplateCacheTier::FullBuild, full_key);
                 return None;
             };
             if storage.ensure_blob_local(&digest).is_err() {
                 self.full_builds.remove(full_key);
+                self.record_miss_and_ghost(TemplateCacheTier::FullBuild, full_key);
                 return None;
             }
         }
@@ -653,8 +736,11 @@ impl TemplateBuildCacheIndex {
                 .is_err()
         {
             self.full_builds.remove(full_key);
+            self.record_miss_and_ghost(TemplateCacheTier::FullBuild, full_key);
             return None;
         }
+        self.record_gdsf_hit(full_key);
+        record_template_cache_lookup(TemplateCacheTier::FullBuild, true);
         let entry = self.full_builds.get_mut(full_key)?;
         entry.last_used_unix_ms = now_unix_ms;
         Some(entry.clone())
@@ -681,7 +767,8 @@ impl TemplateBuildCacheIndex {
             .collect();
         let mut stale_keys = Vec::new();
         let hit_pos = find_longest_cached_prefix_index(&keys, |key| {
-            let Some((_, _, is_mutating)) = cacheable_steps.iter().find(|(_, k, _)| k == key) else {
+            let Some((_, _, is_mutating)) = cacheable_steps.iter().find(|(_, k, _)| k == key)
+            else {
                 return false;
             };
             if !*is_mutating {
@@ -706,26 +793,112 @@ impl TemplateBuildCacheIndex {
         for stale in stale_keys {
             self.step_checkpoints.remove(&stale);
         }
-        let pos = hit_pos?;
+        let Some(pos) = hit_pos else {
+            if let Some((_, last_key, _)) = cacheable_steps.last() {
+                self.record_miss_and_ghost(TemplateCacheTier::StepPrefix, last_key);
+            } else {
+                record_template_cache_lookup(TemplateCacheTier::StepPrefix, false);
+            }
+            return None;
+        };
         let (step_idx, ref key, _) = cacheable_steps[pos];
+        self.record_gdsf_hit(key);
+        record_template_cache_lookup(TemplateCacheTier::StepPrefix, true);
         let entry = self.step_checkpoints.get_mut(key)?;
         entry.last_used_unix_ms = now_unix_ms;
         Some((step_idx, entry.clone()))
     }
 
-    fn prune_lru<V, F>(map: &mut BTreeMap<String, V>, max_entries: usize, ts_fn: F)
+    fn record_gdsf_insert(&mut self, key: &str, rebuild_cost_ms: u64, size_bytes: u64) {
+        let prev_hits = self
+            .gdsf_meta
+            .get(key)
+            .map_or(0, |m| m.hit_count)
+            .saturating_add(1);
+        let priority = compute_gdsf_priority(
+            self.gdsf_inflation_l,
+            rebuild_cost_ms,
+            prev_hits,
+            size_bytes,
+        );
+        self.gdsf_meta.insert(
+            key.to_owned(),
+            GdsfCacheMeta {
+                rebuild_cost_ms,
+                size_bytes,
+                hit_count: prev_hits,
+                priority,
+            },
+        );
+    }
+
+    fn record_gdsf_hit(&mut self, key: &str) {
+        let entry = self
+            .gdsf_meta
+            .entry(key.to_owned())
+            .or_insert(GdsfCacheMeta {
+                rebuild_cost_ms: 1_000,
+                size_bytes: 16 * 1024 * 1024,
+                hit_count: 0,
+                priority: 0,
+            });
+        entry.hit_count = entry.hit_count.saturating_add(1);
+        entry.priority = compute_gdsf_priority(
+            self.gdsf_inflation_l,
+            entry.rebuild_cost_ms,
+            entry.hit_count,
+            entry.size_bytes,
+        );
+    }
+
+    fn record_miss_and_ghost(&mut self, tier: TemplateCacheTier, key: &str) {
+        record_template_cache_lookup(tier, false);
+        let mut ring = GdsfGhostRing::new(DEFAULT_MAX_GHOST_EVICTIONS);
+        for evicted in self.ghost_evictions.drain(..) {
+            ring.record_eviction(evicted);
+        }
+        if ring.take_ghost_hit(key) {
+            record_template_cache_ghost_hit();
+        }
+        self.ghost_evictions = ring.into_vec();
+    }
+
+    /// Evicts entries exceeding `max_entries` strictly in ascending
+    /// **GreedyDual-Size-Frequency (`GDSF`)** priority order, advancing
+    /// `gdsf_inflation_l` and recording evicted keys in `ghost_evictions`.
+    pub fn prune_gdsf<V, F>(&mut self, map: &mut BTreeMap<String, V>, max_entries: usize, ts_fn: F)
     where
         F: Fn(&V) -> u64,
     {
         if map.len() <= max_entries {
             return;
         }
-        let mut items: Vec<(String, u64)> = map.iter().map(|(k, v)| (k.clone(), ts_fn(v))).collect();
-        items.sort_by_key(|(_, ts)| *ts);
+        let mut items: Vec<(String, u64, u64)> = map
+            .iter()
+            .map(|(k, v)| {
+                let prio = self.gdsf_meta.get(k).map_or(0, |m| m.priority);
+                (k.clone(), prio, ts_fn(v))
+            })
+            .collect();
+        items.sort_by_key(|(_, prio, ts)| (*prio, *ts));
         let drop_count = map.len() - max_entries;
-        for (key, _) in items.into_iter().take(drop_count) {
+        let mut evicted_count = 0_u64;
+        for (key, prio, _) in items.into_iter().take(drop_count) {
             map.remove(&key);
+            self.gdsf_meta.remove(&key);
+            if prio > self.gdsf_inflation_l {
+                self.gdsf_inflation_l = prio;
+            }
+            if let Some(pos) = self.ghost_evictions.iter().position(|k| k == &key) {
+                self.ghost_evictions.remove(pos);
+            }
+            while self.ghost_evictions.len() >= DEFAULT_MAX_GHOST_EVICTIONS {
+                self.ghost_evictions.remove(0);
+            }
+            self.ghost_evictions.push(key);
+            evicted_count += 1;
         }
+        record_template_cache_evictions(evicted_count);
     }
 }
 
@@ -1255,8 +1428,10 @@ where
         // mutating pre-StartCmd step so future builds sharing this prefix can
         // fork directly via `RestoreMode::Disk` (ADR-024 Phase 2).
         if let Some(rec) = recorder.as_mut()
-            && let Some((_, step_key, true)) =
-                rec.cacheable_steps.iter().find(|(s_idx, _, _)| *s_idx == idx)
+            && let Some((_, step_key, true)) = rec
+                .cacheable_steps
+                .iter()
+                .find(|(s_idx, _, _)| *s_idx == idx)
         {
             let sync_req_id = *next_req_id;
             *next_req_id = next_req_id.saturating_add(1);
@@ -1411,6 +1586,7 @@ mod tests {
             auto_prewarm: false,
             prewarm_replicas: None,
             gpu_count: 0,
+            dockerfile: None,
         };
         let airgapped = build_isolated_build_policy(&spec, Some("/sbin/mabox-init".to_owned()));
         assert_eq!(airgapped.network.default_egress, NetworkAction::Deny);
@@ -1832,6 +2008,7 @@ mod tests {
             auto_prewarm: false,
             prewarm_replicas: None,
             gpu_count: 0,
+            dockerfile: None,
         };
         let inc_policy = super::build_isolated_incremental_build_policy_for_host(
             &child_spec,
@@ -1872,10 +2049,8 @@ mod tests {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let root = std::env::temp_dir().join(format!(
-            "mabox-phase2-cache-{}-{stamp}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("mabox-phase2-cache-{}-{stamp}", std::process::id()));
         fs::create_dir_all(&root).expect("mkdir");
         let store = LayerStore::new(root.join("cas"));
         let base_path = root.join("base.ext4");
@@ -2087,7 +2262,11 @@ mod tests {
             .expect("longest prefix hits step index 2");
         assert_eq!(hit_idx, 2);
         assert_eq!(
-            hit_entry.oci_metadata.env.get("APP_ENV").map(String::as_str),
+            hit_entry
+                .oci_metadata
+                .env
+                .get("APP_ENV")
+                .map(String::as_str),
             Some("prod")
         );
 
@@ -2123,7 +2302,9 @@ mod tests {
         )
         .expect("run v2 tail steps");
         assert!(
-            !logs_v2.iter().any(|l| l.contains("echo step1") || l.contains("echo step2")),
+            !logs_v2
+                .iter()
+                .any(|l| l.contains("echo step1") || l.contains("echo step2")),
             "cached prefix steps must be skipped: {logs_v2:?}"
         );
         assert!(logs_v2.iter().any(|l| l.contains("echo step3-v2")));
@@ -2147,6 +2328,7 @@ mod tests {
             auto_prewarm: false,
             prewarm_replicas: None,
             gpu_count: 0,
+            dockerfile: None,
         };
         let full_key_a = super::compute_full_template_cache_key(
             "tenant-a",

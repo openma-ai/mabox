@@ -145,6 +145,27 @@ fn default_template_arch() -> String {
     }
 }
 
+/// Declarative `Dockerfile` source routed automatically through
+/// `PureBuildEngine::Buildkit` inside an isolated ephemeral microVM
+/// (ADR-024 Phase 4).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DockerfileBuildSpec {
+    /// Inline `Dockerfile` content (or relative path inside `context_ref` when
+    /// `context_ref` is provided and `content` is empty).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub content: String,
+    /// Optional content-addressed build context (`cas://<sha256>` tar/dir)
+    /// uploaded in Phase 1 (`Waiting -> Uploading`), or an absolute local path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_ref: Option<String>,
+    /// Optional multi-stage target stage (`--opt target=<stage>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_stage: Option<String>,
+    /// Optional standard Dockerfile build arguments (`--opt build-arg:K=V`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub build_args: BTreeMap<String, String>,
+}
+
 /// Declarative specification for building or registering a sandbox template.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TemplateSpec {
@@ -212,6 +233,10 @@ pub struct TemplateSpec {
     /// Snapshot baking (`0` = CPU-only template; #93).
     #[serde(default, skip_serializing_if = "crate::is_zero_u8")]
     pub gpu_count: u8,
+    /// Optional `Dockerfile` build source routed automatically through
+    /// `PureBuildEngine::Buildkit` inside an isolated microVM (ADR-024 Phase 4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dockerfile: Option<DockerfileBuildSpec>,
 }
 
 impl TemplateSpec {
@@ -222,6 +247,17 @@ impl TemplateSpec {
         self.isolation_class.unwrap_or(IsolationClass::MicroVm)
     }
 
+    /// Returns the effective build execution engine (`Buildkit` whenever
+    /// [`Self::dockerfile`] is specified, otherwise `NativeSteps`, ADR-024 §3).
+    #[must_use]
+    pub const fn effective_build_engine(&self) -> PureBuildEngine {
+        if self.dockerfile.is_some() {
+            PureBuildEngine::Buildkit
+        } else {
+            PureBuildEngine::NativeSteps
+        }
+    }
+
     /// Validates all fields fail-closed.
     ///
     /// # Errors
@@ -230,7 +266,45 @@ impl TemplateSpec {
     /// or contains disallowed values.
     #[allow(clippy::too_many_lines)]
     pub fn validate(&self) -> Result<(), ControlError> {
-        if let Some(base_id) = &self.base_template_id {
+        if let Some(df) = &self.dockerfile {
+            if df.content.trim().is_empty() && df.context_ref.is_none() {
+                return Err(ControlError::InvalidSpec(
+                    "dockerfile build requires non-empty content or context_ref".to_owned(),
+                ));
+            }
+            if df.content.contains('\0') {
+                return Err(ControlError::InvalidSpec(
+                    "dockerfile content must not contain NUL bytes".to_owned(),
+                ));
+            }
+            if let Some(ctx) = &df.context_ref {
+                let valid_ctx = (ctx.starts_with("cas://") || ctx.starts_with('/'))
+                    && !ctx.contains('\0')
+                    && !ctx.split('/').any(|seg| seg == "..");
+                if !valid_ctx {
+                    return Err(ControlError::InvalidSpec(format!(
+                        "dockerfile context_ref must be cas://<sha256> or a clean absolute path: {ctx:?}"
+                    )));
+                }
+            }
+            if let Some(stage) = &df.target_stage
+                && (stage.trim().is_empty()
+                    || stage
+                        .bytes()
+                        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace()))
+            {
+                return Err(ControlError::InvalidSpec(format!(
+                    "invalid dockerfile target_stage: {stage:?}"
+                )));
+            }
+            for (k, v) in &df.build_args {
+                if k.trim().is_empty() || k.contains('=') || k.contains('\0') || v.contains('\0') {
+                    return Err(ControlError::InvalidSpec(format!(
+                        "invalid dockerfile build_arg key/value: {k:?}"
+                    )));
+                }
+            }
+        } else if let Some(base_id) = &self.base_template_id {
             validate_template_id(base_id)?;
             if !self.base_image.is_empty()
                 && (self.base_image.trim().is_empty()
@@ -588,9 +662,10 @@ impl TemplateRecord {
     #[must_use]
     pub fn has_queued_build_for_pool(&self, target_pool: &str) -> bool {
         if !self.builds.is_empty() {
-            return self.builds.iter().any(|b| {
-                b.phase == PureTemplateBuildPhase::Queued && b.pool() == target_pool
-            });
+            return self
+                .builds
+                .iter()
+                .any(|b| b.phase == PureTemplateBuildPhase::Queued && b.pool() == target_pool);
         }
         self.status == TemplateStatus::Pending && self.pool() == target_pool
     }
@@ -1499,9 +1574,7 @@ pub fn allocate_template_build_on_record(
         allocated
     };
 
-    let phase = final_fsm
-        .phase
-        .unwrap_or(PureTemplateBuildPhase::Waiting);
+    let phase = final_fsm.phase.unwrap_or(PureTemplateBuildPhase::Waiting);
     let orphan_expires_unix_ms = if phase == PureTemplateBuildPhase::Waiting {
         let ttl = input
             .orphan_ttl_ms
@@ -1517,7 +1590,11 @@ pub fn allocate_template_build_on_record(
         tenant: record.tenant.clone(),
         template_id: record.template_id.clone(),
         version: next_version,
-        engine: input.engine,
+        engine: if input.spec.dockerfile.is_some() {
+            PureBuildEngine::Buildkit
+        } else {
+            input.engine
+        },
         phase,
         build_epoch: 0,
         base_template_id: resolved_parent_id.clone(),
@@ -1713,11 +1790,14 @@ pub fn claim_queued_template_build_on_record(
 ) -> Option<ClaimedTemplateBuild> {
     let target_pool = normalize_pool_id(pool);
     if !record.builds.is_empty() {
-        let idx = record.builds.iter().position(|b| {
-            b.phase == PureTemplateBuildPhase::Queued && b.pool() == target_pool
-        })?;
+        let idx = record
+            .builds
+            .iter()
+            .position(|b| b.phase == PureTemplateBuildPhase::Queued && b.pool() == target_pool)?;
         let fsm_state = project_build_fsm_state(record, &record.builds[idx], None);
-        let next_fsm = TemplateBuildFsm::step(&fsm_state, &FsmTemplateBuildEvent::Claim).ok()?.state;
+        let next_fsm = TemplateBuildFsm::step(&fsm_state, &FsmTemplateBuildEvent::Claim)
+            .ok()?
+            .state;
         TemplateBuildFsm::check_invariants(&next_fsm).ok()?;
 
         let build = &mut record.builds[idx];
@@ -2327,6 +2407,7 @@ mod tests {
                 auto_prewarm: false,
                 prewarm_replicas: None,
                 gpu_count: 0,
+                dockerfile: None,
             },
             resolved_oci_digest: None,
             rootfs_digest: Some("a".repeat(64)),
@@ -2434,6 +2515,7 @@ mod tests {
                 auto_prewarm: false,
                 prewarm_replicas: None,
                 gpu_count: 0,
+                dockerfile: None,
             },
             resolved_oci_digest: None,
             rootfs_digest: None,
@@ -2554,6 +2636,7 @@ mod tests {
             auto_prewarm: false,
             prewarm_replicas: None,
             gpu_count: 0,
+            dockerfile: None,
         };
 
         // Phase 1: allocate v1 (Waiting) -> not claimable until start.
@@ -2582,8 +2665,8 @@ mod tests {
         );
 
         // Phase 2: start v1 -> Queued -> claim -> Publishing -> non-cancellable -> Ready.
-        let b1_started = start_template_build_on_record(&mut record, "bld-v1", &[], 200)
-            .expect("start v1");
+        let b1_started =
+            start_template_build_on_record(&mut record, "bld-v1", &[], 200).expect("start v1");
         assert_eq!(b1_started.phase, PureTemplateBuildPhase::Queued);
         let d1 = claim_queued_template_build_on_record(&mut record, "n1", "pool-a", 250, 5_000)
             .expect("claim v1");
@@ -2636,7 +2719,10 @@ mod tests {
         assert_eq!(record.version, 1);
         assert_eq!(record.active_version, Some(1));
         assert_eq!(record.active_build_id.as_deref(), Some("bld-v1"));
-        assert_eq!(record.rootfs_digest.as_deref(), Some("1".repeat(64).as_str()));
+        assert_eq!(
+            record.rootfs_digest.as_deref(),
+            Some("1".repeat(64).as_str())
+        );
 
         // Allocate & start v2 while v1 stays live Ready.
         let (mut record, b2) = allocate_template_build_on_record(
@@ -2673,7 +2759,10 @@ mod tests {
         assert_eq!(record.status, TemplateStatus::Ready);
         assert_eq!(record.version, 1);
         assert_eq!(record.active_build_id.as_deref(), Some("bld-v1"));
-        assert_eq!(record.rootfs_digest.as_deref(), Some("1".repeat(64).as_str()));
+        assert_eq!(
+            record.rootfs_digest.as_deref(),
+            Some("1".repeat(64).as_str())
+        );
 
         // Allocate v3 (Waiting with short orphan TTL) -> reaped to Cancelled.
         let (mut record, b3) = allocate_template_build_on_record(
@@ -2751,6 +2840,9 @@ mod tests {
         assert_eq!(record.active_version, Some(4));
         assert_eq!(record.active_build_id.as_deref(), Some("bld-v4"));
         assert_eq!(record.spec.base_image, "python:3.13-slim");
-        assert_eq!(record.rootfs_digest.as_deref(), Some("4".repeat(64).as_str()));
+        assert_eq!(
+            record.rootfs_digest.as_deref(),
+            Some("4".repeat(64).as_str())
+        );
     }
 }

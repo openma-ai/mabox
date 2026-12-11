@@ -1203,8 +1203,17 @@ pub fn normalize_http_route(raw_path: &str) -> String {
         ["v1", "snapshots", _] => "/v1/snapshots/:id".to_owned(),
         ["v1", "snapshots", _, sub] => format!("/v1/snapshots/:id/{sub}"),
         ["v1", "templates"] => "/v1/templates".to_owned(),
+        ["v1", "templates", "event"] => "/v1/templates/event".to_owned(),
         ["v1", "templates", _] => "/v1/templates/:id".to_owned(),
+        ["v1", "templates", _, "builds"] => "/v1/templates/:id/builds".to_owned(),
+        ["v1", "templates", _, "builds", _] => "/v1/templates/:id/builds/:build_id".to_owned(),
+        ["v1", "templates", _, "builds", _, "start"] => {
+            "/v1/templates/:id/builds/:build_id/start".to_owned()
+        }
         ["v1", "templates", _, sub] => format!("/v1/templates/:id/{sub}"),
+        ["v1", "volumes"] => "/v1/volumes".to_owned(),
+        ["v1", "volumes", _] => "/v1/volumes/:id".to_owned(),
+        ["v1", "volumes", _, sub] => format!("/v1/volumes/:id/{sub}"),
         ["v1", "harnesses"] => "/v1/harnesses".to_owned(),
         ["v1", "harnesses", _] => "/v1/harnesses/:id".to_owned(),
         ["v1", "ingress", "route", _] => "/v1/ingress/route/:id".to_owned(),
@@ -1222,6 +1231,7 @@ pub struct ControlStateMetricsSnapshot {
     pub sandboxes_by_state: BTreeMap<String, u64>,
     pub nodes_by_status: BTreeMap<String, u64>,
     pub operations_by_phase: BTreeMap<String, u64>,
+    pub template_builds_by_phase: BTreeMap<String, u64>,
     pub templates_total: u64,
     pub checkpoints_total: u64,
 }
@@ -1251,6 +1261,12 @@ impl ControlStateMetricsSnapshot {
             let label = format!("{:?}", op.phase).to_ascii_lowercase();
             *out.operations_by_phase.entry(label).or_insert(0) += 1;
         }
+        for tmpl in &state.templates {
+            for build in &tmpl.builds {
+                let label = format!("{:?}", build.phase).to_ascii_lowercase();
+                *out.template_builds_by_phase.entry(label).or_insert(0) += 1;
+            }
+        }
         out
     }
 }
@@ -1269,6 +1285,12 @@ pub struct ControlMetrics {
     route_cache_misses_total: AtomicU64,
     direct_execs_total: AtomicU64,
     zero_db_poll_wakeups_total: AtomicU64,
+    template_builds_allocated_total: AtomicU64,
+    template_builds_ready_total: AtomicU64,
+    template_builds_failed_total: AtomicU64,
+    template_builds_cancelled_total: AtomicU64,
+    template_build_reaped_total: AtomicU64,
+    template_build_publish_conflicts_total: AtomicU64,
 }
 
 impl Default for ControlMetrics {
@@ -1294,6 +1316,12 @@ impl ControlMetrics {
             route_cache_misses_total: AtomicU64::new(0),
             direct_execs_total: AtomicU64::new(0),
             zero_db_poll_wakeups_total: AtomicU64::new(0),
+            template_builds_allocated_total: AtomicU64::new(0),
+            template_builds_ready_total: AtomicU64::new(0),
+            template_builds_failed_total: AtomicU64::new(0),
+            template_builds_cancelled_total: AtomicU64::new(0),
+            template_build_reaped_total: AtomicU64::new(0),
+            template_build_publish_conflicts_total: AtomicU64::new(0),
         }
     }
 
@@ -1371,6 +1399,43 @@ impl ControlMetrics {
     /// Records one worker long-poll wakeup served directly from in-memory data RPCs with 0 DB queries.
     pub fn inc_zero_db_poll_wakeup(&self) {
         self.zero_db_poll_wakeups_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records one allocated two-phase or legacy template build attempt (ADR-024).
+    pub fn inc_template_build_allocated(&self) {
+        self.template_builds_allocated_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records a terminal template build outcome (`ready` or `failed`).
+    pub fn record_template_build_terminal(&self, ready: bool) {
+        if ready {
+            self.template_builds_ready_total
+                .fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.template_builds_failed_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Records one client-cancelled template build.
+    pub fn inc_template_build_cancelled(&self) {
+        self.template_builds_cancelled_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records `count` orphan/expired-lease template builds reaped by control-plane reconciliation.
+    pub fn record_template_builds_reaped(&self, count: usize) {
+        if count > 0 {
+            self.template_build_reaped_total
+                .fetch_add(u64::try_from(count).unwrap_or(0), Ordering::Relaxed);
+        }
+    }
+
+    /// Records one `409 Conflict` cancel rejection during atomic `Publishing` (`INV-S27`).
+    pub fn inc_template_build_publish_conflict(&self) {
+        self.template_build_publish_conflicts_total
             .fetch_add(1, Ordering::Relaxed);
     }
 
@@ -1596,6 +1661,19 @@ impl ControlMetrics {
 
             let _ = writeln!(
                 out,
+                "# HELP mabox_control_template_builds Current number of tracked two-phase template builds by phase."
+            );
+            let _ = writeln!(out, "# TYPE mabox_control_template_builds gauge");
+            for (phase, count) in &snap.template_builds_by_phase {
+                let _ = writeln!(
+                    out,
+                    "mabox_control_template_builds{{phase=\"{}\"}} {count}",
+                    escape_prom_label(phase)
+                );
+            }
+
+            let _ = writeln!(
+                out,
                 "# HELP mabox_control_checkpoints_total Current number of registered checkpoints."
             );
             let _ = writeln!(out, "# TYPE mabox_control_checkpoints_total gauge");
@@ -1605,6 +1683,73 @@ impl ControlMetrics {
                 snap.checkpoints_total
             );
         }
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_control_template_builds_allocated_total Total template build attempts allocated (ADR-024)."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE mabox_control_template_builds_allocated_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "mabox_control_template_builds_allocated_total {}",
+            self.template_builds_allocated_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_control_template_builds_completed_total Terminal template build completions by outcome."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE mabox_control_template_builds_completed_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "mabox_control_template_builds_completed_total{{outcome=\"ready\"}} {}",
+            self.template_builds_ready_total.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "mabox_control_template_builds_completed_total{{outcome=\"failed\"}} {}",
+            self.template_builds_failed_total.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "mabox_control_template_builds_completed_total{{outcome=\"cancelled\"}} {}",
+            self.template_builds_cancelled_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_control_template_build_reaped_total Orphan or expired-lease template builds reaped by reconciliation."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE mabox_control_template_build_reaped_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "mabox_control_template_build_reaped_total {}",
+            self.template_build_reaped_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_control_template_build_publish_conflicts_total Build cancel requests rejected with 409 Conflict during Publishing."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE mabox_control_template_build_publish_conflicts_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "mabox_control_template_build_publish_conflicts_total {}",
+            self.template_build_publish_conflicts_total
+                .load(Ordering::Relaxed)
+        );
 
         let _ = writeln!(
             out,
@@ -1828,6 +1973,23 @@ mod tests {
         assert!(text.contains("mabox_control_sandboxes{state=\"running\"} 7"));
         assert!(text.contains("mabox_control_nodes{status=\"ready\"} 2"));
         assert!(text.contains("mabox_control_operations{phase=\"succeeded\"} 11"));
+        assert!(text.contains("mabox_control_template_builds_allocated_total 0"));
+        assert!(text.contains("mabox_control_template_build_publish_conflicts_total 0"));
+
+        // Verify ADR-024 two-phase build & volume route normalization.
+        assert_eq!(
+            normalize_http_route("/v1/templates/py-api/builds"),
+            "/v1/templates/:id/builds"
+        );
+        assert_eq!(
+            normalize_http_route("/v1/templates/py-api/builds/bld-123"),
+            "/v1/templates/:id/builds/:build_id"
+        );
+        assert_eq!(
+            normalize_http_route("/v1/templates/py-api/builds/bld-123/start?wait_ms=1000"),
+            "/v1/templates/:id/builds/:build_id/start"
+        );
+        assert_eq!(normalize_http_route("/v1/volumes/vol-9"), "/v1/volumes/:id");
     }
 
     #[test]

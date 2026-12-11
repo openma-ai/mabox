@@ -183,14 +183,15 @@ pub use services::{
 pub use sqlite_store::{SqliteDurability, SqliteStore};
 pub use templates::{
     ClaimedTemplateBuild, CreateTemplateBuildInput, DEFAULT_BUILD_ORPHAN_TTL_MS,
-    DEFAULT_BUILD_WORKER_LEASE_MS, MAX_RETAINED_TEMPLATE_BUILDS, NodeArtifactPrewarmDispatch,
-    NodeTemplateBuildDispatch, ResolvedParentTemplate, TemplateBuildEvent, TemplateBuildRecord,
-    TemplateBuildStep, TemplateOciMetadata, TemplateRecord, TemplateSpec, TemplateStatus,
-    allocate_template_build_on_record, apply_template_build_event, cancel_template_build_on_record,
-    check_template_delete_safety, claim_queued_template_build_on_record,
-    fail_active_builds_for_node_on_record, normalize_template_record_with_parent,
-    reap_expired_template_builds_on_record, resolve_and_validate_incremental_parent,
-    start_template_build_on_record, validate_build_id, validate_template_id,
+    DEFAULT_BUILD_WORKER_LEASE_MS, DockerfileBuildSpec, MAX_RETAINED_TEMPLATE_BUILDS,
+    NodeArtifactPrewarmDispatch, NodeTemplateBuildDispatch, ResolvedParentTemplate,
+    TemplateBuildEvent, TemplateBuildRecord, TemplateBuildStep, TemplateOciMetadata,
+    TemplateRecord, TemplateSpec, TemplateStatus, allocate_template_build_on_record,
+    apply_template_build_event, cancel_template_build_on_record, check_template_delete_safety,
+    claim_queued_template_build_on_record, fail_active_builds_for_node_on_record,
+    normalize_template_record_with_parent, reap_expired_template_builds_on_record,
+    resolve_and_validate_incremental_parent, start_template_build_on_record, validate_build_id,
+    validate_template_id,
 };
 pub use tenant_store::{
     ControlRepoTenantAdapter, DisabledTenantStore, PostgresTenantStore, SqliteTenantStore,
@@ -13607,8 +13608,7 @@ impl<S: ControlStore> ControlPlane<S> {
                 .iter_mut()
                 .find(|t| {
                     t.tenant == tenant
-                        && (t.template_id == template_id
-                            || t.alias.as_deref() == Some(template_id))
+                        && (t.template_id == template_id || t.alias.as_deref() == Some(template_id))
                 })
                 .ok_or_else(|| {
                     ControlError::InvalidSpec(format!("template {tenant}/{template_id} not found"))
@@ -13640,8 +13640,7 @@ impl<S: ControlStore> ControlPlane<S> {
                 .iter_mut()
                 .find(|t| {
                     t.tenant == tenant
-                        && (t.template_id == template_id
-                            || t.alias.as_deref() == Some(template_id))
+                        && (t.template_id == template_id || t.alias.as_deref() == Some(template_id))
                 })
                 .ok_or_else(|| {
                     ControlError::InvalidSpec(format!("template {tenant}/{template_id} not found"))

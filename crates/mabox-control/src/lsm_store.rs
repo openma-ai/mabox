@@ -46,7 +46,8 @@ use crate::sqlite_store::{
 use crate::{
     ApiKeyRecord, AuditEvent, CheckpointDeleteEvent, CheckpointDurabilityEvent, CheckpointKind,
     CheckpointRecord, CheckpointRef, CheckpointRemoteState, CheckpointStatus, ControlError,
-    ControlState, ControlStore, CreateRequest, DEFRAG_MIGRATION_PLANNED_ACTION, DefragConfig,
+    ControlState, ControlStore, CreateRequest, CreateTemplateBuildInput,
+    DEFAULT_BUILD_WORKER_LEASE_MS, DEFRAG_MIGRATION_PLANNED_ACTION, DefragConfig,
     DefragExecutionReport, DesiredState, ExecOperationRef, ExecRecord, ExecRequest, IdempotencyKey,
     LeaseRecord, METERING_STATE_TRANSITION_ACTION, NodeApplyRequest, NodeCheckpointDeleteDispatch,
     NodeCommand, NodeCommandKind, NodeDispatch, NodeEvent, NodeExecDispatch, NodeExecRequest,
@@ -58,14 +59,14 @@ use crate::{
     ResolvedParentTemplate, RestoreOptions, STATE_VERSION, SandboxKey, SandboxListFilter,
     SandboxListPage, SandboxPolicy, SandboxRecord, SandboxStateWire, SchedulerStrategy, StoreError,
     TemplateBuildEvent, TemplateBuildRecord, TemplateRecord, TemplateStatus,
-    CreateTemplateBuildInput, DEFAULT_BUILD_WORKER_LEASE_MS, allocate_template_build_on_record,
-    apply_template_build_event, cancel_template_build_on_record, check_template_delete_safety,
-    claim_queued_template_build_on_record, command_is_valid_for_state, decode_operation_cursor,
-    decode_sandbox_cursor, default_pool_id, encode_operation_cursor, encode_sandbox_cursor,
-    extract_live_disk_snapshot_metadata, fail_active_builds_for_node_on_record,
-    is_assignable_sandbox_state, is_default_pool_id, is_lifecycle_command_op,
-    metering_state_transition_details, normalize_pool_id, normalize_template_record_with_parent,
-    operation_matches_filter, reap_expired_template_builds_on_record, requested_audit_action,
+    allocate_template_build_on_record, apply_template_build_event, cancel_template_build_on_record,
+    check_template_delete_safety, claim_queued_template_build_on_record,
+    command_is_valid_for_state, decode_operation_cursor, decode_sandbox_cursor, default_pool_id,
+    encode_operation_cursor, encode_sandbox_cursor, extract_live_disk_snapshot_metadata,
+    fail_active_builds_for_node_on_record, is_assignable_sandbox_state, is_default_pool_id,
+    is_lifecycle_command_op, metering_state_transition_details, normalize_pool_id,
+    normalize_template_record_with_parent, operation_matches_filter,
+    reap_expired_template_builds_on_record, requested_audit_action,
     resolve_and_validate_incremental_parent, sandbox_blocks_node_drain, sandbox_matches_filter,
     start_template_build_on_record, transitioned_audit_action, unix_now_ms, validate_api_key_id,
     validate_api_key_record, validate_checkpoint_id, validate_checkpoint_metadata,
@@ -7266,12 +7267,8 @@ impl LsmStore {
             Ok(None);
         let res = guard.compute(key, |entry| {
             let existing = entry.map(|(_, cur)| cur.as_ref());
-            match allocate_template_build_on_record(
-                existing,
-                input,
-                &tenant_templates,
-                now_unix_ms,
-            ) {
+            match allocate_template_build_on_record(existing, input, &tenant_templates, now_unix_ms)
+            {
                 Ok((updated, build)) => {
                     outcome = Ok(Some((updated.clone(), build)));
                     Operation::Insert(Arc::new(updated))
@@ -7283,7 +7280,13 @@ impl LsmStore {
             }
         });
         match (res, outcome) {
-            (Compute::Inserted(_, updated) | Compute::Updated { new: (_, updated), .. }, Ok(Some((_, build)))) => {
+            (
+                Compute::Inserted(_, updated)
+                | Compute::Updated {
+                    new: (_, updated), ..
+                },
+                Ok(Some((_, build))),
+            ) => {
                 let mut batch = self.inner.new_batch();
                 batch.put_template(updated.as_ref())?;
                 self.inner.commit_batch_with_meta(batch)?;
@@ -7344,7 +7347,12 @@ impl LsmStore {
             }
         });
         match (res, outcome) {
-            (Compute::Updated { new: (_, updated), .. }, Ok(Some(started))) => {
+            (
+                Compute::Updated {
+                    new: (_, updated), ..
+                },
+                Ok(Some(started)),
+            ) => {
                 let mut batch = self.inner.new_batch();
                 batch.put_template(updated.as_ref())?;
                 self.inner.commit_batch_with_meta(batch)?;
@@ -7400,7 +7408,12 @@ impl LsmStore {
             }
         });
         match (res, outcome) {
-            (Compute::Updated { new: (_, updated), .. }, Ok(Some(cancelled))) => {
+            (
+                Compute::Updated {
+                    new: (_, updated), ..
+                },
+                Ok(Some(cancelled)),
+            ) => {
                 let mut batch = self.inner.new_batch();
                 batch.put_template(updated.as_ref())?;
                 self.inner.commit_batch_with_meta(batch)?;

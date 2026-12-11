@@ -14,7 +14,9 @@
 //!   the VFS engine delegate core transition decisions here rather than
 //!   duplicating ad-hoc condition branches.
 
+pub mod buildkit_sandbox;
 pub mod checkpoint;
+pub mod flat_rootfs_gc;
 pub mod guest_vfs;
 pub mod mesh;
 pub mod node;

@@ -12,6 +12,97 @@ use mabox_control::observability::{LatencyHistogram, PROMETHEUS_CONTENT_TYPE, es
 
 use crate::{HostMemoryInfo, HostPreset};
 
+/// Cache tier label for template build cache observability counters.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TemplateCacheTier {
+    OciBase,
+    FullBuild,
+    StepPrefix,
+}
+
+/// Lock-free snapshot of node-side ADR-024 template build cache, GDSF
+/// eviction, ghost-thrash, and `BuildKit` opaque ingestion metrics.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct NodeBuildObservabilitySnapshot {
+    pub cache_oci_base_hits_total: u64,
+    pub cache_oci_base_misses_total: u64,
+    pub cache_full_build_hits_total: u64,
+    pub cache_full_build_misses_total: u64,
+    pub cache_step_prefix_hits_total: u64,
+    pub cache_step_prefix_misses_total: u64,
+    pub cache_ghost_hits_total: u64,
+    pub cache_evictions_total: u64,
+    pub buildkit_opaque_ingests_ok_total: u64,
+    pub buildkit_opaque_ingests_rejected_total: u64,
+    pub buildkit_ingest_bytes_total: u64,
+}
+
+static NODE_CACHE_OCI_BASE_HITS: AtomicU64 = AtomicU64::new(0);
+static NODE_CACHE_OCI_BASE_MISSES: AtomicU64 = AtomicU64::new(0);
+static NODE_CACHE_FULL_HITS: AtomicU64 = AtomicU64::new(0);
+static NODE_CACHE_FULL_MISSES: AtomicU64 = AtomicU64::new(0);
+static NODE_CACHE_STEP_HITS: AtomicU64 = AtomicU64::new(0);
+static NODE_CACHE_STEP_MISSES: AtomicU64 = AtomicU64::new(0);
+static NODE_CACHE_GHOST_HITS: AtomicU64 = AtomicU64::new(0);
+static NODE_CACHE_EVICTIONS: AtomicU64 = AtomicU64::new(0);
+static NODE_BUILDKIT_INGEST_OK: AtomicU64 = AtomicU64::new(0);
+static NODE_BUILDKIT_INGEST_REJECTED: AtomicU64 = AtomicU64::new(0);
+static NODE_BUILDKIT_INGEST_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Records a lock-free template build cache lookup (`hit` or `miss`).
+pub fn record_template_cache_lookup(tier: TemplateCacheTier, hit: bool) {
+    let counter = match (tier, hit) {
+        (TemplateCacheTier::OciBase, true) => &NODE_CACHE_OCI_BASE_HITS,
+        (TemplateCacheTier::OciBase, false) => &NODE_CACHE_OCI_BASE_MISSES,
+        (TemplateCacheTier::FullBuild, true) => &NODE_CACHE_FULL_HITS,
+        (TemplateCacheTier::FullBuild, false) => &NODE_CACHE_FULL_MISSES,
+        (TemplateCacheTier::StepPrefix, true) => &NODE_CACHE_STEP_HITS,
+        (TemplateCacheTier::StepPrefix, false) => &NODE_CACHE_STEP_MISSES,
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Records a premature-eviction ghost hit (`GdsfGhostRing` thrash signal).
+pub fn record_template_cache_ghost_hit() {
+    NODE_CACHE_GHOST_HITS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Records `count` GDSF cache evictions.
+pub fn record_template_cache_evictions(count: u64) {
+    if count > 0 {
+        NODE_CACHE_EVICTIONS.fetch_add(count, Ordering::Relaxed);
+    }
+}
+
+/// Records one `BuildKit` opaque `/dev/vdc` userspace ingestion outcome.
+pub fn record_buildkit_opaque_ingest(ok: bool, ingested_bytes: u64) {
+    if ok {
+        NODE_BUILDKIT_INGEST_OK.fetch_add(1, Ordering::Relaxed);
+        NODE_BUILDKIT_INGEST_BYTES.fetch_add(ingested_bytes, Ordering::Relaxed);
+    } else {
+        NODE_BUILDKIT_INGEST_REJECTED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Returns a lock-free snapshot of node build/cache observability counters.
+#[must_use]
+pub fn node_build_observability_snapshot() -> NodeBuildObservabilitySnapshot {
+    NodeBuildObservabilitySnapshot {
+        cache_oci_base_hits_total: NODE_CACHE_OCI_BASE_HITS.load(Ordering::Relaxed),
+        cache_oci_base_misses_total: NODE_CACHE_OCI_BASE_MISSES.load(Ordering::Relaxed),
+        cache_full_build_hits_total: NODE_CACHE_FULL_HITS.load(Ordering::Relaxed),
+        cache_full_build_misses_total: NODE_CACHE_FULL_MISSES.load(Ordering::Relaxed),
+        cache_step_prefix_hits_total: NODE_CACHE_STEP_HITS.load(Ordering::Relaxed),
+        cache_step_prefix_misses_total: NODE_CACHE_STEP_MISSES.load(Ordering::Relaxed),
+        cache_ghost_hits_total: NODE_CACHE_GHOST_HITS.load(Ordering::Relaxed),
+        cache_evictions_total: NODE_CACHE_EVICTIONS.load(Ordering::Relaxed),
+        buildkit_opaque_ingests_ok_total: NODE_BUILDKIT_INGEST_OK.load(Ordering::Relaxed),
+        buildkit_opaque_ingests_rejected_total: NODE_BUILDKIT_INGEST_REJECTED
+            .load(Ordering::Relaxed),
+        buildkit_ingest_bytes_total: NODE_BUILDKIT_INGEST_BYTES.load(Ordering::Relaxed),
+    }
+}
+
 /// Lock-free worker telemetry counters and latency histograms for `mabox-node-agent`.
 pub struct NodeMetrics {
     started_at: Instant,
@@ -435,6 +526,230 @@ impl NodeMetrics {
             self.zram_idle_reclaims_total.load(Ordering::Relaxed)
         );
 
+        // ADR-024 Build Cache, GDSF Eviction/Ghost Thrash, & BuildKit Opaque Ingest telemetry.
+        let b_snap = node_build_observability_snapshot();
+        let _ = writeln!(
+            out,
+            "# HELP mabox_node_template_cache_lookups_total Template build cache lookups by tier and result."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE mabox_node_template_cache_lookups_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "mabox_node_template_cache_lookups_total{{{labels},tier=\"oci_base\",result=\"hit\"}} {}",
+            b_snap.cache_oci_base_hits_total
+        );
+        let _ = writeln!(
+            out,
+            "mabox_node_template_cache_lookups_total{{{labels},tier=\"oci_base\",result=\"miss\"}} {}",
+            b_snap.cache_oci_base_misses_total
+        );
+        let _ = writeln!(
+            out,
+            "mabox_node_template_cache_lookups_total{{{labels},tier=\"full_build\",result=\"hit\"}} {}",
+            b_snap.cache_full_build_hits_total
+        );
+        let _ = writeln!(
+            out,
+            "mabox_node_template_cache_lookups_total{{{labels},tier=\"full_build\",result=\"miss\"}} {}",
+            b_snap.cache_full_build_misses_total
+        );
+        let _ = writeln!(
+            out,
+            "mabox_node_template_cache_lookups_total{{{labels},tier=\"step_prefix\",result=\"hit\"}} {}",
+            b_snap.cache_step_prefix_hits_total
+        );
+        let _ = writeln!(
+            out,
+            "mabox_node_template_cache_lookups_total{{{labels},tier=\"step_prefix\",result=\"miss\"}} {}",
+            b_snap.cache_step_prefix_misses_total
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_node_template_cache_ghost_hits_total Premature-eviction ghost hits indicating cache thrashing."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE mabox_node_template_cache_ghost_hits_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "mabox_node_template_cache_ghost_hits_total{{{labels}}} {}",
+            b_snap.cache_ghost_hits_total
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_node_template_cache_evictions_total Total GDSF cost-aware template build cache evictions."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE mabox_node_template_cache_evictions_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "mabox_node_template_cache_evictions_total{{{labels}}} {}",
+            b_snap.cache_evictions_total
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_node_buildkit_opaque_ingests_total Untrusted BuildKit /dev/vdc userspace opaque CAS ingests by result."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE mabox_node_buildkit_opaque_ingests_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "mabox_node_buildkit_opaque_ingests_total{{{labels},result=\"ok\"}} {}",
+            b_snap.buildkit_opaque_ingests_ok_total
+        );
+        let _ = writeln!(
+            out,
+            "mabox_node_buildkit_opaque_ingests_total{{{labels},result=\"rejected\"}} {}",
+            b_snap.buildkit_opaque_ingests_rejected_total
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_node_buildkit_ingest_bytes_total Cumulative bytes ingested opaquely from BuildKit /dev/vdc devices."
+        );
+        let _ = writeln!(out, "# TYPE mabox_node_buildkit_ingest_bytes_total counter");
+        let _ = writeln!(
+            out,
+            "mabox_node_buildkit_ingest_bytes_total{{{labels}}} {}",
+            b_snap.buildkit_ingest_bytes_total
+        );
+
+        // ADR-024 Phase 3 Storage, Multi-Blob Flat View, Mark-Sweep GC, & OverlayBD telemetry.
+        let s_snap = mabox_storage::storage_observability_snapshot();
+        let _ = writeln!(
+            out,
+            "# HELP mabox_storage_flat_view_derivations_total Multi-blob flat rootfs view derivations by mode."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE mabox_storage_flat_view_derivations_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "mabox_storage_flat_view_derivations_total{{{labels},mode=\"delta\"}} {}",
+            s_snap.flat_view_derivations_delta_total
+        );
+        let _ = writeln!(
+            out,
+            "mabox_storage_flat_view_derivations_total{{{labels},mode=\"auto_flatten\"}} {}",
+            s_snap.flat_view_derivations_auto_flatten_total
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_storage_flat_view_delta_upload_bytes_total Total wire bytes uploaded for flat-view derivations."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE mabox_storage_flat_view_delta_upload_bytes_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "mabox_storage_flat_view_delta_upload_bytes_total{{{labels}}} {}",
+            s_snap.flat_view_delta_upload_bytes_total
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_storage_flat_view_max_chain_depth High-water mark of multi-blob flat-view chain depth."
+        );
+        let _ = writeln!(out, "# TYPE mabox_storage_flat_view_max_chain_depth gauge");
+        let _ = writeln!(
+            out,
+            "mabox_storage_flat_view_max_chain_depth{{{labels}}} {}",
+            s_snap.flat_view_max_chain_depth
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_storage_gc_runs_total Total remote object-level Mark-Sweep GC runs completed."
+        );
+        let _ = writeln!(out, "# TYPE mabox_storage_gc_runs_total counter");
+        let _ = writeln!(
+            out,
+            "mabox_storage_gc_runs_total{{{labels}}} {}",
+            s_snap.gc_runs_total
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_storage_gc_blobs_total Remote object-level Mark-Sweep GC blob decisions by action."
+        );
+        let _ = writeln!(out, "# TYPE mabox_storage_gc_blobs_total counter");
+        let _ = writeln!(
+            out,
+            "mabox_storage_gc_blobs_total{{{labels},action=\"scanned\"}} {}",
+            s_snap.gc_blobs_scanned_total
+        );
+        let _ = writeln!(
+            out,
+            "mabox_storage_gc_blobs_total{{{labels},action=\"retained\"}} {}",
+            s_snap.gc_blobs_retained_total
+        );
+        let _ = writeln!(
+            out,
+            "mabox_storage_gc_blobs_total{{{labels},action=\"deleted\"}} {}",
+            s_snap.gc_blobs_deleted_total
+        );
+        let _ = writeln!(
+            out,
+            "mabox_storage_gc_blobs_total{{{labels},action=\"skipped_grace\"}} {}",
+            s_snap.gc_blobs_skipped_grace_total
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_storage_overlaybd_range_fetches_total OverlayBD zfile remote Range-GET block fetches."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE mabox_storage_overlaybd_range_fetches_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "mabox_storage_overlaybd_range_fetches_total{{{labels}}} {}",
+            s_snap.overlaybd_range_fetches_total
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_storage_overlaybd_wire_bytes_total Cumulative wire bytes fetched for OverlayBD zfile reads."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE mabox_storage_overlaybd_wire_bytes_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "mabox_storage_overlaybd_wire_bytes_total{{{labels}}} {}",
+            s_snap.overlaybd_wire_bytes_total
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_storage_overlaybd_cache_hits_total OverlayBD zfile local decompressed block cache hits."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE mabox_storage_overlaybd_cache_hits_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "mabox_storage_overlaybd_cache_hits_total{{{labels}}} {}",
+            s_snap.overlaybd_cache_hits_total
+        );
+
         let _ = writeln!(
             out,
             "# HELP mabox_node_uptime_seconds Worker process uptime in seconds."
@@ -447,6 +762,146 @@ impl NodeMetrics {
         );
 
         out
+    }
+
+    /// Collects all worker, template-cache, GDSF ghost-hit, `BuildKit`, and
+    /// storage/GC/OverlayBD lock-free counters as standard OTLP metric samples.
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn otlp_metric_samples(
+        &self,
+        node_id: &str,
+        pool: &str,
+    ) -> Vec<mabox_storage::telemetry_spool::OtlpMetricSample> {
+        use mabox_storage::telemetry_spool::{OtlpMetricSample, current_storage_otlp_samples};
+
+        let base_attrs = |extra: &[(&'static str, &str)]| -> Vec<(&'static str, String)> {
+            let mut attrs = Vec::with_capacity(2 + extra.len());
+            attrs.push(("node", node_id.to_owned()));
+            attrs.push(("pool", pool.to_owned()));
+            for (k, v) in extra {
+                attrs.push((*k, (*v).to_owned()));
+            }
+            attrs
+        };
+
+        let build_snap = node_build_observability_snapshot();
+        let mut samples = vec![
+            OtlpMetricSample::counter(
+                "mabox_node_polls_total",
+                "1",
+                self.polls_total.load(Ordering::Relaxed),
+                base_attrs(&[]),
+            ),
+            OtlpMetricSample::counter(
+                "mabox_node_commands_total",
+                "1",
+                self.commands_total.load(Ordering::Relaxed),
+                base_attrs(&[]),
+            ),
+            OtlpMetricSample::gauge(
+                "mabox_node_active_sandboxes",
+                "1",
+                self.active_sandboxes.load(Ordering::Relaxed),
+                base_attrs(&[]),
+            ),
+            OtlpMetricSample::gauge(
+                "mabox_node_host_memory_used_percent",
+                "1",
+                self.host_memory_used_pct.load(Ordering::Relaxed),
+                base_attrs(&[]),
+            ),
+            OtlpMetricSample::counter(
+                "mabox_node_template_cache_lookups_total",
+                "1",
+                build_snap.cache_oci_base_hits_total,
+                base_attrs(&[("tier", "oci_base"), ("result", "hit")]),
+            ),
+            OtlpMetricSample::counter(
+                "mabox_node_template_cache_lookups_total",
+                "1",
+                build_snap.cache_oci_base_misses_total,
+                base_attrs(&[("tier", "oci_base"), ("result", "miss")]),
+            ),
+            OtlpMetricSample::counter(
+                "mabox_node_template_cache_lookups_total",
+                "1",
+                build_snap.cache_step_prefix_hits_total,
+                base_attrs(&[("tier", "step"), ("result", "hit")]),
+            ),
+            OtlpMetricSample::counter(
+                "mabox_node_template_cache_lookups_total",
+                "1",
+                build_snap.cache_step_prefix_misses_total,
+                base_attrs(&[("tier", "step"), ("result", "miss")]),
+            ),
+            OtlpMetricSample::counter(
+                "mabox_node_template_cache_lookups_total",
+                "1",
+                build_snap.cache_full_build_hits_total,
+                base_attrs(&[("tier", "full"), ("result", "hit")]),
+            ),
+            OtlpMetricSample::counter(
+                "mabox_node_template_cache_lookups_total",
+                "1",
+                build_snap.cache_full_build_misses_total,
+                base_attrs(&[("tier", "full"), ("result", "miss")]),
+            ),
+            OtlpMetricSample::counter(
+                "mabox_node_template_cache_ghost_hits_total",
+                "1",
+                build_snap.cache_ghost_hits_total,
+                base_attrs(&[]),
+            ),
+            OtlpMetricSample::counter(
+                "mabox_node_template_cache_evictions_total",
+                "1",
+                build_snap.cache_evictions_total,
+                base_attrs(&[]),
+            ),
+            OtlpMetricSample::counter(
+                "mabox_node_buildkit_opaque_ingests_total",
+                "1",
+                build_snap.buildkit_opaque_ingests_ok_total,
+                base_attrs(&[("result", "ok")]),
+            ),
+            OtlpMetricSample::counter(
+                "mabox_node_buildkit_opaque_ingests_total",
+                "1",
+                build_snap.buildkit_opaque_ingests_rejected_total,
+                base_attrs(&[("result", "rejected")]),
+            ),
+            OtlpMetricSample::counter(
+                "mabox_node_buildkit_ingest_bytes_total",
+                "By",
+                build_snap.buildkit_ingest_bytes_total,
+                base_attrs(&[]),
+            ),
+        ];
+
+        for mut storage_sample in current_storage_otlp_samples() {
+            storage_sample.attributes.push(("node", node_id.to_owned()));
+            storage_sample.attributes.push(("pool", pool.to_owned()));
+            samples.push(storage_sample);
+        }
+        samples
+    }
+
+    /// Appends one OTLP JSONL snapshot into `spool` (rotating to a sealed local
+    /// segment when `max_segment_bytes` is reached for native [`mabox_storage::ObjectStore`]
+    /// collection).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`mabox_storage::StorageError`] if local spool write fails.
+    pub fn flush_to_otlp_spool(
+        &self,
+        spool: &mabox_storage::telemetry_spool::OtlpDiskSpool,
+        node_id: &str,
+        pool: &str,
+    ) -> Result<Option<std::path::PathBuf>, mabox_storage::StorageError> {
+        let samples = self.otlp_metric_samples(node_id, pool);
+        spool.append_metrics_snapshot(&samples)
     }
 }
 
@@ -589,6 +1044,7 @@ mod tests {
     use super::{NodeMetrics, start_node_metrics_server};
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn node_metrics_server_serves_prometheus_and_healthz() {
         let metrics = Arc::new(NodeMetrics::new());
         metrics.inc_poll();
@@ -665,6 +1121,89 @@ mod tests {
         assert!(
             raw.contains("mabox_node_zram_idle_reclaims_total{node=\"kvm-1\",pool=\"us-west\"} 3")
         );
+        assert!(raw.contains("mabox_node_template_cache_lookups_total{node=\"kvm-1\",pool=\"us-west\",tier=\"oci_base\",result=\"hit\"}"));
+        assert!(raw.contains(
+            "mabox_node_template_cache_ghost_hits_total{node=\"kvm-1\",pool=\"us-west\"}"
+        ));
+        assert!(raw.contains("mabox_node_buildkit_opaque_ingests_total{node=\"kvm-1\",pool=\"us-west\",result=\"ok\"}"));
+        assert!(raw.contains("mabox_storage_flat_view_derivations_total{node=\"kvm-1\",pool=\"us-west\",mode=\"delta\"}"));
+        assert!(raw.contains(
+            "mabox_storage_gc_blobs_total{node=\"kvm-1\",pool=\"us-west\",action=\"deleted\"}"
+        ));
+        assert!(raw.contains(
+            "mabox_storage_overlaybd_range_fetches_total{node=\"kvm-1\",pool=\"us-west\"}"
+        ));
+
+        // Verify GDSF cost-aware eviction retains expensive compact entry over cheap bulky entry
+        // and records premature-eviction ghost hits.
+        let mut cache = crate::template_builder::TemplateBuildCacheIndex::default();
+        let expensive = crate::template_builder::CachedStepCheckpointEntry {
+            tenant: "acme".to_owned(),
+            source_sandbox: "sb-1".to_owned(),
+            checkpoint_id: "step-pip".to_owned(),
+            base_rootfs_digest: "1".repeat(64),
+            oci_metadata: mabox_control::TemplateOciMetadata::default(),
+            last_used_unix_ms: 100, // older timestamp!
+        };
+        let cheap = crate::template_builder::CachedStepCheckpointEntry {
+            tenant: "acme".to_owned(),
+            source_sandbox: "sb-2".to_owned(),
+            checkpoint_id: "step-empty".to_owned(),
+            base_rootfs_digest: "2".repeat(64),
+            oci_metadata: mabox_control::TemplateOciMetadata::default(),
+            last_used_unix_ms: 999, // much newer timestamp!
+        };
+        cache.put_step_checkpoint_with_cost(
+            "k-expensive".to_owned(),
+            expensive,
+            90_000,
+            20 * 1024 * 1024,
+        );
+        cache.put_step_checkpoint_with_cost("k-cheap".to_owned(), cheap, 20, 256 * 1024 * 1024);
+        let mut map = std::mem::take(&mut cache.step_checkpoints);
+        cache.prune_gdsf(&mut map, 1, |e| e.last_used_unix_ms);
+        cache.step_checkpoints = map;
+        assert!(
+            cache.step_checkpoints.contains_key("k-expensive"),
+            "GDSF must retain expensive compact step over newer cheap bulky step"
+        );
+        assert!(!cache.step_checkpoints.contains_key("k-cheap"));
+        assert!(cache.ghost_evictions.contains(&"k-cheap".to_owned()));
+
+        let ghost_before = super::node_build_observability_snapshot().cache_ghost_hits_total;
+        let tmp_cas = mabox_storage::LayerStore::new(
+            std::env::temp_dir().join(format!("mabox-gdsf-ghost-{}", std::process::id())),
+        );
+        let _ = cache.lookup_verified_base(&tmp_cas, "k-cheap", 1_000);
+        let ghost_after = super::node_build_observability_snapshot().cache_ghost_hits_total;
+        assert!(
+            ghost_after > ghost_before,
+            "looking up recently evicted key must increment ghost-hit thrash counter"
+        );
+
+        // Verify mabox-native OTLP JSONL local disk spool export captures node + GC/storage metrics.
+        let spool_dir =
+            std::env::temp_dir().join(format!("mabox-node-otlp-spool-{}", std::process::id()));
+        let spool = mabox_storage::telemetry_spool::OtlpDiskSpool::open(
+            mabox_storage::telemetry_spool::OtlpDiskSpoolConfig::new(
+                &spool_dir,
+                "mabox-node",
+                "kvm-1",
+            ),
+        )
+        .expect("open node OTLP spool");
+        let _ = metrics
+            .flush_to_otlp_spool(&spool, "kvm-1", "us-west")
+            .expect("flush OTLP snapshot");
+        let sealed = spool
+            .seal_active()
+            .expect("seal active")
+            .expect("sealed file");
+        let otlp_line = std::fs::read_to_string(&sealed).expect("read OTLP JSONL");
+        assert!(otlp_line.contains("\"resourceMetrics\""));
+        assert!(otlp_line.contains("mabox_node_template_cache_ghost_hits_total"));
+        assert!(otlp_line.contains("mabox_storage_flat_view_derivations_total"));
+        let _ = std::fs::remove_dir_all(&spool_dir);
 
         let mut health_sock = TcpStream::connect(handle.local_addr()).expect("connect healthz");
         health_sock

@@ -46,28 +46,26 @@ use crate::{
     CheckpointStatus, CommitBarrierRequest, ControlError, ControlRepoAuditAdapter,
     ControlRepoTenantAdapter, ControlRepository, ControlStoreRepository, CreateExchangeRequest,
     CreateRequest, CreateTemplateBuildInput, CreatedApiKey, DEFAULT_EGRESS_QUOTA_WINDOW_MS,
-    DefragConfig,
-    DefragExecutionReport, DesiredState, DirEntry, DisabledAuditStore, DisabledTenantStore,
-    ExchangeDurabilityMode, ExchangePackItem, ExchangePackPartition, ExchangePartitionScheme,
-    ExchangeRangeQuery, ExchangeRangesResponse, ExchangeRecord, ExecRequest, ExecSignal, FileStore,
-    GoldenSnapshotRef, HarnessCatalog, HarnessManifest, IdempotencyKey, JwtConfig, LsmStore,
-    METERING_TELEMETRY_ACTION, NetworkPolicy, NodeCheckpointDeleteDispatch, NodeCommandKind,
-    NodeEvent, NodeExecResult, NodeHeartbeatMetrics, NodeId, NodeSpec, NodeTemplateBuildDispatch,
-    NormalizedPostgresStore, OperationKind, OperationListFilter, OperationLookup, OperationPhase,
-    OutputStream, PeerTlsIdentity, PersistedEdge, PostgresAuditStore, PostgresStore,
-    PostgresTenantStore, ProfileCatalog, RebalanceConfig, RebalanceExecutionReport, Role,
-    RuntimeProfile, SandboxKey, SandboxListFilter, SandboxPolicy, SandboxStateWire,
-    SchedulerStrategy, SealPackRequest, SqliteAuditStore, SqliteStore, SqliteTenantStore,
-    TemplateBuildEvent, TemplateBuildRecord, TemplateOciMetadata, TemplateRecord, TemplateSpec,
-    TemplateStatus,
-    TenantQuotaLimits, TenantQuotaView, TenantRateLimiter, TenantStore, TenantStoreMode,
-    TlsServerOptions, authorize_route, build_rustls_server_config, compute_tenant_quota_usage,
-    constant_time_eq, default_harness_arch, extract_peer_identity, generate_api_key,
-    generate_sandbox_id, is_default_pool_id, normalize_pool_id, parse_bootstrap_api_keys,
-    parse_operation_kind, parse_operation_phase, parse_sandbox_state_wire,
-    tenant_allocated_disk_mib, validate_checkpoint_id, validate_checkpoint_metadata,
-    validate_disk_size_mib, validate_exchange_id, validate_template_id,
-    verify_api_key_against_records, verify_jwt_hs256,
+    DefragConfig, DefragExecutionReport, DesiredState, DirEntry, DisabledAuditStore,
+    DisabledTenantStore, ExchangeDurabilityMode, ExchangePackItem, ExchangePackPartition,
+    ExchangePartitionScheme, ExchangeRangeQuery, ExchangeRangesResponse, ExchangeRecord,
+    ExecRequest, ExecSignal, FileStore, GoldenSnapshotRef, HarnessCatalog, HarnessManifest,
+    IdempotencyKey, JwtConfig, LsmStore, METERING_TELEMETRY_ACTION, NetworkPolicy,
+    NodeCheckpointDeleteDispatch, NodeCommandKind, NodeEvent, NodeExecResult, NodeHeartbeatMetrics,
+    NodeId, NodeSpec, NodeTemplateBuildDispatch, NormalizedPostgresStore, OperationKind,
+    OperationListFilter, OperationLookup, OperationPhase, OutputStream, PeerTlsIdentity,
+    PersistedEdge, PostgresAuditStore, PostgresStore, PostgresTenantStore, ProfileCatalog,
+    RebalanceConfig, RebalanceExecutionReport, Role, RuntimeProfile, SandboxKey, SandboxListFilter,
+    SandboxPolicy, SandboxStateWire, SchedulerStrategy, SealPackRequest, SqliteAuditStore,
+    SqliteStore, SqliteTenantStore, TemplateBuildEvent, TemplateBuildRecord, TemplateOciMetadata,
+    TemplateRecord, TemplateSpec, TemplateStatus, TenantQuotaLimits, TenantQuotaView,
+    TenantRateLimiter, TenantStore, TenantStoreMode, TlsServerOptions, authorize_route,
+    build_rustls_server_config, compute_tenant_quota_usage, constant_time_eq, default_harness_arch,
+    extract_peer_identity, generate_api_key, generate_sandbox_id, is_default_pool_id,
+    normalize_pool_id, parse_bootstrap_api_keys, parse_operation_kind, parse_operation_phase,
+    parse_sandbox_state_wire, tenant_allocated_disk_mib, validate_checkpoint_id,
+    validate_checkpoint_metadata, validate_disk_size_mib, validate_exchange_id,
+    validate_template_id, verify_api_key_against_records, verify_jwt_hs256,
 };
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
@@ -4347,6 +4345,9 @@ impl ControlServer {
         let _ = self.run_expired_lease_reaper_tick(now_unix_ms).await;
         match self.repo.reap_expired_template_builds(now_unix_ms).await {
             Ok(reaped) => {
+                self.runtime
+                    .metrics
+                    .record_template_builds_reaped(reaped.len());
                 for build in reaped {
                     self.runtime
                         .notify_template(&build.tenant, &build.template_id);
@@ -8754,6 +8755,7 @@ impl ControlServer {
                 }
                 Err(error) => return error_response(error),
             };
+            self.runtime.metrics.inc_template_build_allocated();
             self.runtime.notify_all_nodes();
             self.runtime
                 .notify_template(&saved.tenant, &saved.template_id);
@@ -8773,10 +8775,9 @@ impl ControlServer {
             Ok(found) => found,
             Err(error) => return error_response(error),
         };
-        let next_version = existing.as_ref().map_or(1, |t| {
-            t.next_build_version
-                .max(t.version.saturating_add(1))
-        });
+        let next_version = existing
+            .as_ref()
+            .map_or(1, |t| t.next_build_version.max(t.version.saturating_add(1)));
         let created_at = existing.as_ref().map_or(now, |t| t.created_unix_ms);
         let existing_builds = existing.map_or_else(Vec::new, |t| t.builds);
         if req.rootfs_digest.is_none()
@@ -8889,7 +8890,10 @@ impl ControlServer {
         let mut req = match serde_json::from_slice::<CreateTemplateBuildRequest>(body) {
             Ok(req) => req,
             Err(error) => {
-                return HttpResponse::error(400, format!("invalid template build request: {error}"));
+                return HttpResponse::error(
+                    400,
+                    format!("invalid template build request: {error}"),
+                );
             }
         };
         if let Some(top_base) = req.base_template_id.take() {
@@ -8963,6 +8967,7 @@ impl ControlServer {
         };
         match self.repo.create_template_build(&input, now).await {
             Ok((saved, build)) => {
+                self.runtime.metrics.inc_template_build_allocated();
                 self.runtime
                     .notify_template(&saved.tenant, &saved.template_id);
                 HttpResponse::json(202, &build)
@@ -9145,11 +9150,15 @@ impl ControlServer {
             .await
         {
             Ok((saved, cancelled)) => {
+                self.runtime.metrics.inc_template_build_cancelled();
                 self.runtime
                     .notify_template(&saved.tenant, &saved.template_id);
                 HttpResponse::json(200, &cancelled)
             }
-            Err(ControlError::InvalidNodeState(msg)) => HttpResponse::error(409, msg),
+            Err(ControlError::InvalidNodeState(msg)) => {
+                self.runtime.metrics.inc_template_build_publish_conflict();
+                HttpResponse::error(409, msg)
+            }
             Err(ControlError::InvalidSpec(msg)) if msg.contains("not found") => {
                 HttpResponse::error(404, msg)
             }
@@ -9230,6 +9239,11 @@ impl ControlServer {
         }
         match self.repo.apply_template_build_event(&envelope.event).await {
             Ok(updated) => {
+                if envelope.event.status == TemplateStatus::Ready {
+                    self.runtime.metrics.record_template_build_terminal(true);
+                } else if envelope.event.status == TemplateStatus::Failed {
+                    self.runtime.metrics.record_template_build_terminal(false);
+                }
                 record_builder_template_affinity_async(self.repo.as_ref(), &self.runtime, &updated)
                     .await;
                 if updated.status == TemplateStatus::Ready {
@@ -11110,6 +11124,7 @@ impl ControlServer {
                         auto_prewarm: false,
                         prewarm_replicas: None,
                         gpu_count: 0,
+                        dockerfile: None,
                     },
                     resolved_oci_digest: Some(format!("sha256:{}", distilled.bundle_cas_digest)),
                     rootfs_digest: Some(distilled.bundle_cas_digest.clone()),
@@ -11484,6 +11499,7 @@ impl ControlServer {
                         auto_prewarm: false,
                         prewarm_replicas: None,
                         gpu_count: prod_policy.gpu_count,
+                        dockerfile: None,
                     },
                     resolved_oci_digest: None,
                     rootfs_digest: None,
@@ -31095,7 +31111,12 @@ mod tests {
         let resp = server
             .dispatch_async("POST", "/v1/templates/py-2p/builds", None, &alloc_body)
             .await;
-        assert_eq!(resp.status, 202, "body={}", String::from_utf8_lossy(&resp.body));
+        assert_eq!(
+            resp.status,
+            202,
+            "body={}",
+            String::from_utf8_lossy(&resp.body)
+        );
         let b1: Value = serde_json::from_slice(&resp.body).unwrap();
         assert_eq!(b1["build_id"], "bld-v1");
         assert_eq!(b1["phase"], "waiting");
@@ -31118,7 +31139,12 @@ mod tests {
                 b"",
             )
             .await;
-        assert_eq!(resp.status, 202, "body={}", String::from_utf8_lossy(&resp.body));
+        assert_eq!(
+            resp.status,
+            202,
+            "body={}",
+            String::from_utf8_lossy(&resp.body)
+        );
         let b1_started: Value = serde_json::from_slice(&resp.body).unwrap();
         assert_eq!(b1_started["phase"], "queued");
 

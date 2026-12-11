@@ -491,6 +491,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
             auto_prewarm: false,
             prewarm_replicas: None,
             gpu_count: 0,
+            dockerfile: None,
         },
         resolved_oci_digest: None,
         rootfs_digest: None,
@@ -692,6 +693,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
             auto_prewarm: false,
             prewarm_replicas: None,
             gpu_count: 0,
+            dockerfile: None,
         },
         resolved_oci_digest: None,
         rootfs_digest: None,
@@ -844,6 +846,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
                     auto_prewarm: false,
                     prewarm_replicas: None,
                     gpu_count: 0,
+                    dockerfile: None,
                 },
                 engine: mabox_core::fsm::template_build::PureBuildEngine::NativeSteps,
                 auto_start: false,
@@ -865,7 +868,11 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
         .reap_expired_template_builds(7_300)
         .await
         .unwrap_or_else(|e| panic!("[{backend}] reap_expired_template_builds: {e}"));
-    assert_eq!(reaped_v2.len(), 1, "[{backend}] expected 1 reaped orphan build");
+    assert_eq!(
+        reaped_v2.len(),
+        1,
+        "[{backend}] expected 1 reaped orphan build"
+    );
     assert_eq!(
         reaped_v2[0].phase,
         mabox_core::fsm::template_build::PureTemplateBuildPhase::Cancelled
@@ -896,6 +903,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
                     auto_prewarm: false,
                     prewarm_replicas: None,
                     gpu_count: 0,
+                    dockerfile: None,
                 },
                 engine: mabox_core::fsm::template_build::PureBuildEngine::NativeSteps,
                 auto_start: false,
@@ -991,7 +999,10 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
     assert_eq!(promoted.version, 3);
     assert_eq!(promoted.active_version, Some(3));
     assert_eq!(promoted.active_build_id.as_deref(), Some("tck-bld-v3"));
-    assert_eq!(promoted.rootfs_digest.as_deref(), Some("c".repeat(64).as_str()));
+    assert_eq!(
+        promoted.rootfs_digest.as_deref(),
+        Some("c".repeat(64).as_str())
+    );
 
     // fork_with_policy decouples child policy from parent sandbox.
     let override_policy = SandboxPolicy {
@@ -2066,6 +2077,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
             auto_prewarm: false,
             prewarm_replicas: None,
             gpu_count: 0,
+            dockerfile: None,
         },
         resolved_oci_digest: Some("sha256:ro".to_owned()),
         rootfs_digest: Some(sha_a.clone()),

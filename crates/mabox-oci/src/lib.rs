@@ -9,6 +9,7 @@
 mod builder;
 mod erofs;
 mod ext4;
+mod overlaybd;
 mod reference;
 mod registry;
 mod unpack;
@@ -35,6 +36,11 @@ pub use erofs::{
 };
 pub use ext4::{
     Ext4PackOptions, Ext4PackResult, dir_disk_usage_bytes, find_mke2fs_bin, pack_ext4_rootfs,
+};
+pub use overlaybd::{
+    OVERLAYBD_BLOB_DIGEST_ANNOTATION, OVERLAYBD_BLOB_SIZE_ANNOTATION, OVERLAYBD_LAYER_MEDIA_TYPE,
+    OVERLAYBD_ZFILE_MEDIA_TYPE, OverlayBdLayerDescriptor, detect_overlaybd_layers_from_manifest,
+    is_overlaybd_layer,
 };
 pub use reference::{OciImageRef, OciReferenceKind, OciSource};
 pub use registry::{OciRegistryClient, PulledLayer, PulledOciImage, RegistryAuth};

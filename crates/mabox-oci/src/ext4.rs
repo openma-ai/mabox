@@ -347,7 +347,10 @@ mod tests {
             .collect();
         assert!(args.contains(&"^metadata_csum_seed,^has_journal".to_owned()));
         assert!(args.contains(&DETERMINISTIC_EXT4_UUID.to_owned()));
-        assert!(args.iter().any(|a| a.contains(DETERMINISTIC_EXT4_HASH_SEED)));
+        assert!(
+            args.iter()
+                .any(|a| a.contains(DETERMINISTIC_EXT4_HASH_SEED))
+        );
         let envs: Vec<(String, Option<String>)> = cmd
             .get_envs()
             .map(|(k, v)| {

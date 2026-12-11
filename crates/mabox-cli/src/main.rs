@@ -3801,6 +3801,7 @@ fn parse_template_build_args(
         auto_prewarm,
         prewarm_replicas,
         gpu_count: 0,
+        dockerfile: None,
     };
 
     Ok(ParsedTemplateBuild {

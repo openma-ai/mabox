@@ -12,6 +12,7 @@ pub mod bench;
 pub mod io_uring_dataplane;
 pub mod lease;
 pub mod linux_ublk;
+pub mod overlaybd;
 pub mod protocol;
 pub mod quorum_wal;
 pub mod rootfs;
@@ -34,6 +35,7 @@ pub use lease::{LeaseManager, UblkProviderStats, compute_graph_digest};
 pub use linux_ublk::{
     LinuxUblkCowBackend, UBLK_CONTROL_DEV, build_rw_ublk_params, is_ublk_supported,
 };
+pub use overlaybd::OverlayBdCowBlockDevice;
 pub use protocol::{
     AcquireResponse, ErrorResponse, GraphSummary, LAZY_MEMORY_PROTOCOL_VERSION, LeaseSummary,
     ProviderRequest, ProviderStatusReport, ReleaseResponse,

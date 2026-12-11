@@ -236,11 +236,13 @@ mutants() {
         --no-config \
         -j 4 \
         --package mabox-core \
+        --file crates/mabox-core/src/fsm/buildkit_sandbox.rs \
         --file crates/mabox-core/src/fsm/checkpoint/exchange.rs \
         --file crates/mabox-core/src/fsm/checkpoint/lifecycle.rs \
         --file crates/mabox-core/src/fsm/checkpoint/peer_fetch.rs \
         --file crates/mabox-core/src/fsm/checkpoint/tier2_writeback.rs \
         --file crates/mabox-core/src/fsm/checkpoint/upload_queue.rs \
+        --file crates/mabox-core/src/fsm/flat_rootfs_gc.rs \
         --file crates/mabox-core/src/fsm/guest_vfs/bridge.rs \
         --file crates/mabox-core/src/fsm/guest_vfs/service_proc.rs \
         --file crates/mabox-core/src/fsm/mesh.rs \
@@ -268,6 +270,7 @@ mutants() {
         --file crates/mabox-core/src/fsm/service/relay.rs \
         --file crates/mabox-core/src/fsm/shim/lifecycle.rs \
         --file crates/mabox-core/src/fsm/shim/supervisor.rs \
+        --file crates/mabox-core/src/fsm/template_build.rs \
         --file crates/mabox-core/src/fsm/tunnel/dormant_routing.rs \
         --file crates/mabox-core/src/fsm/tunnel/drain.rs \
         --file crates/mabox-core/src/fsm/tunnel/parking.rs \

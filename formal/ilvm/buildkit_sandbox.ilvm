@@ -1,0 +1,214 @@
+// First-Principles ILVM specification: ADR-024 Phase 4 Isolated BuildKit
+// MicroVM, Zero-Credential `mabox-vfs` ObjectStore Cache Prefix Fencing,
+// and Fail-Closed No-Host-Mount `/dev/vdc` Opaque Ingestion (Issue #206,
+// INV-S29, INV-L16).
+
+module buildkit_sandbox version 1
+
+type BuildkitPhase = enum {
+  Idle,
+  Provisioned,
+  RunningBuildkit,
+  IngestingOpaque,
+  Committed,
+  Failed
+}
+
+state BuildkitSandboxFsm {
+  phase: BuildkitPhase = Idle,
+  prefix_tenant_valid: bool = false,
+  imds_blocked: bool = true,
+  run_step_isolated: bool = true,
+  vfs_cache_attached: bool = false,
+  vdc_attached: bool = false,
+  ext4_magic_valid: bool = false,
+  cas_ingested: bool = false,
+
+  // RPC acknowledgment witnesses.
+  provision_acked: bool = false,
+  run_acked: bool = false,
+  ingest_acked: bool = false,
+  commit_acked: bool = false,
+  abort_acked: bool = false,
+
+  // Mandatory fail-closed security latches (must NEVER become true).
+  host_mounted_vdc: bool = false,
+  vm_has_cloud_creds: bool = false,
+  illegal_transition: bool = false,
+}
+
+effects {
+  mutating provision_sandbox() -> ()
+    apply {
+      if phase == Idle && prefix_tenant_valid == true && imds_blocked == true && run_step_isolated == true && vm_has_cloud_creds == false {
+        phase = Provisioned;
+        vfs_cache_attached = true;
+        vdc_attached = true;
+      } else {
+        if phase != Provisioned {
+          illegal_transition = true;
+        }
+      }
+    };
+
+  mutating start_buildctl() -> ()
+    apply {
+      if phase == Provisioned && vfs_cache_attached == true && vdc_attached == true && imds_blocked == true && run_step_isolated == true {
+        phase = RunningBuildkit;
+      } else {
+        if phase != RunningBuildkit {
+          illegal_transition = true;
+        }
+      }
+    };
+
+  // Stop VM & detach VFS cache before host reads opaque bytes from /dev/vdc
+  // (NEVER calling host mount(2)).
+  mutating begin_opaque_ingest() -> ()
+    apply {
+      if phase == RunningBuildkit && vdc_attached == true && host_mounted_vdc == false {
+        phase = IngestingOpaque;
+        vfs_cache_attached = false;
+      } else {
+        if phase != IngestingOpaque {
+          illegal_transition = true;
+        }
+      }
+    };
+
+  mutating commit_opaque_cas() -> ()
+    apply {
+      if phase == IngestingOpaque && ext4_magic_valid == true && host_mounted_vdc == false {
+        cas_ingested = true;
+        vdc_attached = false;
+        vfs_cache_attached = false;
+        phase = Committed;
+      } else {
+        if phase != Committed {
+          illegal_transition = true;
+        }
+      }
+    };
+
+  mutating abort_and_cleanup() -> ()
+    apply {
+      if phase == Provisioned || phase == RunningBuildkit || phase == IngestingOpaque {
+        vdc_attached = false;
+        vfs_cache_attached = false;
+        phase = Failed;
+      } else {
+        if phase != Failed {
+          illegal_transition = true;
+        }
+      }
+    };
+}
+
+invariant INV_HOST_NEVER_MOUNTS_UNTRUSTED_VDC "Host kernel never mounts untrusted /dev/vdc and all transitions stay legal" {
+  host_mounted_vdc == false &&
+  illegal_transition == false
+}
+
+invariant INV_ZERO_CRED_VFS_CACHE_ISOLATION "Build VM carries zero cloud credentials and VFS cache mount enforces tenant prefix, RUN isolation, and IMDS blocking" {
+  vm_has_cloud_creds == false &&
+  (vfs_cache_attached == true => prefix_tenant_valid == true && imds_blocked == true && run_step_isolated == true) &&
+  (provision_acked == true => phase != Idle) &&
+  (run_acked == true => phase != Idle && phase != Provisioned)
+}
+
+invariant INV_COMMIT_REQUIRES_VALID_OPAQUE_INGEST "Commit requires userspace ext4 magic verification and terminal states release /dev/vdc and VFS cache cleanly" {
+  (ext4_magic_valid == true => phase == IngestingOpaque || phase == Committed || phase == Failed) &&
+  (phase == Committed => cas_ingested == true && ext4_magic_valid == true && vdc_attached == false && vfs_cache_attached == false) &&
+  (phase == Failed => vdc_attached == false && vfs_cache_attached == false) &&
+  (ingest_acked == true => phase == IngestingOpaque || phase == Committed || phase == Failed) &&
+  (commit_acked == true => phase == Committed && cas_ingested == true) &&
+  (abort_acked == true => phase == Failed)
+}
+
+eventually strong_fair LIVE_BUILDKIT_SESSION_CONVERGES "Every active BuildKit session converges to Committed or Failed with zero leaked mounts" {
+  (phase == Provisioned || phase == RunningBuildkit || phase == IngestingOpaque)
+    ~> ((phase == Committed || phase == Failed) && vdc_attached == false && vfs_cache_attached == false)
+}
+
+flow validate_tenant_cache_prefix()
+  requires phase == Idle && prefix_tenant_valid == false
+{
+  if phase != Idle || prefix_tenant_valid == true {
+    illegal_transition = true;
+  } else {
+    prefix_tenant_valid = true;
+  }
+  return Ok();
+}
+
+flow provision_buildkit_vm()
+  requires phase == Idle && prefix_tenant_valid == true && imds_blocked == true && run_step_isolated == true && provision_acked == false
+{
+  @provision
+  perform provision_sandbox() on {
+    Rejected | Ambiguous => {
+      return Err("provision_retry");
+    }
+  };
+  provision_acked = true;
+  return Ok();
+}
+
+flow launch_buildctl()
+  requires phase == Provisioned && vfs_cache_attached == true && vdc_attached == true && run_acked == false
+{
+  @run_buildctl
+  perform start_buildctl() on {
+    Rejected | Ambiguous => {
+      return Err("run_retry");
+    }
+  };
+  run_acked = true;
+  return Ok();
+}
+
+flow finish_buildctl_and_detach_cache()
+  requires phase == RunningBuildkit && vdc_attached == true && ingest_acked == false
+{
+  @begin_ingest
+  perform begin_opaque_ingest() on {
+    Rejected | Ambiguous => {
+      return Err("ingest_retry");
+    }
+  };
+  ingest_acked = true;
+  return Ok();
+}
+
+flow verify_ext4_magic_userspace()
+  requires phase == IngestingOpaque && ext4_magic_valid == false
+{
+  ext4_magic_valid = true;
+  return Ok();
+}
+
+flow commit_cas_and_release_vdc()
+  requires phase == IngestingOpaque && ext4_magic_valid == true && commit_acked == false
+{
+  @commit
+  perform commit_opaque_cas() on {
+    Rejected | Ambiguous => {
+      return Err("commit_retry");
+    }
+  };
+  commit_acked = true;
+  return Ok();
+}
+
+flow fail_and_cleanup()
+  requires (phase == Provisioned || phase == RunningBuildkit || phase == IngestingOpaque) && abort_acked == false
+{
+  @abort
+  perform abort_and_cleanup() on {
+    Rejected | Ambiguous => {
+      return Err("abort_retry");
+    }
+  };
+  abort_acked = true;
+  return Ok();
+}

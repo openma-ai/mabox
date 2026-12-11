@@ -3193,6 +3193,7 @@ impl FirecrackerRuntime {
             let mut oci_metadata = TemplateOciMetadata::default();
             let mut init_path = None;
             let mut parent_golden_for_fork: Option<GoldenSnapshotRef> = None;
+            let mut base_blob_from_cache = false;
 
             let base_blob = if let Some(parent) = parent {
                 let host_compat_id = self.host_runtime_compat().compat_class_id;
@@ -3244,14 +3245,21 @@ impl FirecrackerRuntime {
                 }
             } else if template_builder::is_oci_base_image(&spec.base_image) {
                 let is_private_auth = spec.registry_auth_ref.is_some();
-                let pinned_digest = spec
+                let cache_dir = self.config.state_dir.join("oci-cache");
+                let pre_resolved_digest = spec
                     .base_image
                     .split_once("@sha256:")
-                    .map(|(_, hex)| format!("sha256:{hex}"));
-                let cached_base = pinned_digest.as_deref().and_then(|pinned| {
+                    .map(|(_, hex)| format!("sha256:{hex}"))
+                    .or_else(|| {
+                        template_builder::resolve_oci_manifest_digest_blocking(
+                            spec,
+                            Some(cache_dir.clone()),
+                        )
+                    });
+                let cached_base = pre_resolved_digest.as_deref().and_then(|resolved| {
                     let base_cache_key = template_builder::compute_oci_base_cache_key(
                         tenant,
-                        pinned,
+                        resolved,
                         &spec.arch,
                         spec.disk_size_mib,
                         &guest_agent_sha256,
@@ -3269,6 +3277,7 @@ impl FirecrackerRuntime {
                     resolved_oci_digest = Some(hit.resolved_oci_digest);
                     oci_metadata = hit.oci_metadata;
                     init_path = hit.init_path;
+                    base_blob_from_cache = true;
                     logs.push(format!(
                         "OCI base cache hit (scope={}): reused deterministic ext4 {}",
                         if is_private_auth { "tenant" } else { "global" },
@@ -3280,7 +3289,6 @@ impl FirecrackerRuntime {
                         "pulling OCI base image {} (arch={})",
                         spec.base_image, spec.arch
                     ));
-                    let cache_dir = self.config.state_dir.join("oci-cache");
                     let built = template_builder::prepare_oci_rootfs_blocking(
                         spec,
                         &staging_dir,
@@ -3359,7 +3367,8 @@ impl FirecrackerRuntime {
             };
 
             let rootfs_digest = base_blob.digest.as_str().to_owned();
-            if self.config.chunked_lazy_rootfs && self.storage.has_remote() {
+            if !base_blob_from_cache && self.config.chunked_lazy_rootfs && self.storage.has_remote()
+            {
                 match self
                     .storage
                     .build_and_publish_rootfs_chunk_index(&base_blob.digest)

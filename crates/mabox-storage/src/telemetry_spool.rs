@@ -394,6 +394,30 @@ fn otlp_string_attr(key: &str, value: &str) -> Value {
     })
 }
 
+/// Decompresses a `gzip`-encoded OTLP/HTTP request body with a strict output
+/// ceiling (`max_bytes`) to prevent decompression-bomb memory exhaustion.
+///
+/// # Errors
+///
+/// Returns an error string if the stream is corrupt or exceeds `max_bytes`.
+pub fn decompress_gzip_bounded(compressed: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+
+    let decoder = flate2::read::GzDecoder::new(compressed);
+    let mut out = Vec::new();
+    let limit = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
+    decoder
+        .take(limit)
+        .read_to_end(&mut out)
+        .map_err(|err| format!("gzip decode failed: {err}"))?;
+    if out.len() > max_bytes {
+        return Err(format!(
+            "decompressed OTLP payload exceeds limit of {max_bytes} bytes"
+        ));
+    }
+    Ok(out)
+}
+
 /// Decompresses a `zstd`-encoded OTLP/HTTP request body with a strict output
 /// ceiling (`max_bytes`) to prevent decompression-bomb memory exhaustion.
 ///

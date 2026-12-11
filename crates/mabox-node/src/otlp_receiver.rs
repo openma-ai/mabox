@@ -25,9 +25,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use mabox_storage::ObjectStore;
+use mabox_storage::otlp_proto::decode_otlp_protobuf_to_stamped_json_line;
 use mabox_storage::telemetry_spool::{
-    OtlpDiskSpool, OtlpShipReport, OtlpSignal, OtlpVerifiedIdentity, decompress_zstd_bounded,
-    stamp_otlp_json_resource_attributes,
+    OtlpDiskSpool, OtlpShipReport, OtlpSignal, OtlpVerifiedIdentity, decompress_gzip_bounded,
+    decompress_zstd_bounded, stamp_otlp_json_resource_attributes,
 };
 
 use crate::metrics::NodeMetrics;
@@ -89,12 +90,7 @@ pub fn build_sandbox_otlp_env(
     );
     env.insert(
         "OTEL_EXPORTER_OTLP_PROTOCOL".to_owned(),
-        "http/json".to_owned(),
-    );
-    // Avoid wasting guest CPU compressing on local loopback / vsock hops.
-    env.insert(
-        "OTEL_EXPORTER_OTLP_COMPRESSION".to_owned(),
-        "none".to_owned(),
+        "http/protobuf".to_owned(),
     );
     env.insert("OTEL_SERVICE_NAME".to_owned(), service_name.to_owned());
     if let Some(token) = sandbox_token.filter(|t| !t.is_empty()) {
@@ -357,12 +353,14 @@ fn handle_otlp_connection(
         );
     };
 
-    if !content_type.is_empty() && !content_type.contains("json") {
+    let is_protobuf = content_type.contains("protobuf");
+    let is_json = content_type.is_empty() || content_type.contains("json");
+    if !is_protobuf && !is_json {
         OTLP_RX_REJECTED.fetch_add(1, Ordering::Relaxed);
         return write_http_json(
             &mut stream,
             "415 Unsupported Media Type",
-            r#"{"error":"expected application/json OTLP payload"}"#,
+            r#"{"error":"expected application/x-protobuf or application/json OTLP payload"}"#,
         );
     }
 
@@ -388,6 +386,16 @@ fn handle_otlp_connection(
 
     let decoded_body = if content_encoding.is_empty() || content_encoding == "identity" {
         raw_body
+    } else if content_encoding == "gzip" {
+        let Ok(bytes) = decompress_gzip_bounded(&raw_body, max_body_bytes) else {
+            OTLP_RX_REJECTED.fetch_add(1, Ordering::Relaxed);
+            return write_http_json(
+                &mut stream,
+                "400 Bad Request",
+                r#"{"error":"invalid gzip OTLP body"}"#,
+            );
+        };
+        bytes
     } else if content_encoding == "zstd" {
         let Ok(bytes) = decompress_zstd_bounded(&raw_body, max_body_bytes) else {
             OTLP_RX_REJECTED.fetch_add(1, Ordering::Relaxed);
@@ -403,16 +411,21 @@ fn handle_otlp_connection(
         return write_http_json(
             &mut stream,
             "415 Unsupported Media Type",
-            r#"{"error":"unsupported Content-Encoding; use identity or zstd"}"#,
+            r#"{"error":"unsupported Content-Encoding; use identity, gzip, or zstd"}"#,
         );
     };
 
-    let Ok(stamped) = stamp_otlp_json_resource_attributes(signal, &decoded_body, &identity) else {
+    let stamped_result = if is_protobuf {
+        decode_otlp_protobuf_to_stamped_json_line(signal, &decoded_body, &identity)
+    } else {
+        stamp_otlp_json_resource_attributes(signal, &decoded_body, &identity)
+    };
+    let Ok(stamped) = stamped_result else {
         OTLP_RX_REJECTED.fetch_add(1, Ordering::Relaxed);
         return write_http_json(
             &mut stream,
             "400 Bad Request",
-            r#"{"error":"invalid OTLP JSON envelope"}"#,
+            r#"{"error":"invalid OTLP payload"}"#,
         );
     };
 
@@ -427,7 +440,11 @@ fn handle_otlp_connection(
 
     OTLP_RX_ACCEPTED.fetch_add(1, Ordering::Relaxed);
     OTLP_RX_BYTES.fetch_add(u64::try_from(stamped.len()).unwrap_or(0), Ordering::Relaxed);
-    write_http_json(&mut stream, "200 OK", r#"{"partialSuccess":{}}"#)
+    if is_protobuf {
+        write_http_protobuf_ok(&mut stream)
+    } else {
+        write_http_json(&mut stream, "200 OK", r#"{"partialSuccess":{}}"#)
+    }
 }
 
 enum BodyReadError {
@@ -493,6 +510,14 @@ fn write_http_json(stream: &mut TcpStream, status: &str, body: &str) -> io::Resu
     );
     stream.write_all(header.as_bytes())?;
     stream.write_all(body.as_bytes())?;
+    stream.flush()
+}
+
+fn write_http_protobuf_ok(stream: &mut TcpStream) -> io::Result<()> {
+    // Standard OTLP/HTTP protobuf success response: empty Export*ServiceResponse message.
+    stream.write_all(
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/x-protobuf\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )?;
     stream.flush()
 }
 
@@ -659,7 +684,7 @@ mod tests {
         let env = build_sandbox_otlp_env("http://127.0.0.1:4318", "agent-app", Some("tok-sb-99"));
         assert_eq!(
             env.get("OTEL_EXPORTER_OTLP_PROTOCOL").map(String::as_str),
-            Some("http/json")
+            Some("http/protobuf")
         );
         assert_eq!(
             env.get("OTEL_EXPORTER_OTLP_HEADERS").map(String::as_str),
@@ -779,11 +804,20 @@ mod tests {
 
         // 3. Unsupported Content-Type rejected with 415.
         let mut s3 = TcpStream::connect(bound).expect("connect ct");
-        s3.write_all(b"POST /v1/traces HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-protobuf\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+        s3.write_all(b"POST /v1/traces HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
             .expect("write ct");
         let mut resp3 = String::new();
         s3.read_to_string(&mut resp3).expect("read ct");
         assert!(resp3.starts_with("HTTP/1.1 415 Unsupported Media Type"));
+
+        // 4. Empty valid OTLP protobuf accepted with 200 OK application/x-protobuf.
+        let mut s4 = TcpStream::connect(bound).expect("connect proto");
+        s4.write_all(b"POST /v1/traces HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-protobuf\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .expect("write proto");
+        let mut resp4 = String::new();
+        s4.read_to_string(&mut resp4).expect("read proto");
+        assert!(resp4.starts_with("HTTP/1.1 200 OK"));
+        assert!(resp4.contains("Content-Type: application/x-protobuf"));
 
         // 4. Shutdown releases port immediately for SIGUSR2 handover rebind.
         rx.shutdown();

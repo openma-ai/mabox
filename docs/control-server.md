@@ -554,11 +554,14 @@ default `true`):
     after durable upload — requiring **zero external collector daemons** on
     production compute hosts.
   - Set `MABOX_OTLP_LISTEN_ADDR` (e.g. `127.0.0.1:4318`) to accept standard
-    OTLP/HTTP JSON (`POST /v1/{traces,metrics,logs}`, supporting `identity` and
-    `zstd` bodies with a `2 MiB` cap and fail-closed per-sandbox token
-    attribution stripping spoofed `mabox.tenant_id`/`mabox.sandbox_id` labels)
-    into the same local spool. Set `MABOX_SANDBOX_OTLP_ENDPOINT` to auto-inject
-    standard zero-code `OTEL_EXPORTER_OTLP_*` defaults into launched sandboxes.
+    OTLP/HTTP **`application/x-protobuf`** (primary universal default for Python,
+    Go, Java, Rust, and Node.js OTel SDKs) and `application/json`
+    (`POST /v1/{traces,metrics,logs}`, supporting `identity`, `gzip`, and `zstd`
+    bodies with a `2 MiB` cap and fail-closed per-sandbox token attribution
+    stripping spoofed `mabox.tenant_id`/`mabox.sandbox_id` labels) into the same
+    local spool. Set `MABOX_SANDBOX_OTLP_ENDPOINT` to auto-inject standard
+    zero-code `OTEL_EXPORTER_OTLP_*` (`http/protobuf`) defaults into launched
+    sandboxes.
   - Query and analyze shipped homogeneous `.otlp.jsonl` prefixes out of band
     from an isolated `mabox` sandbox (`mabox duck` `read_json_auto(...)` or
     Quickwit) with zero interference on production workers.

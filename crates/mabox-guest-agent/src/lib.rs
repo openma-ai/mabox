@@ -25,7 +25,7 @@ use mabox_protocol::{
 const STREAM_CHUNK_BYTES: usize = 16 * 1024;
 const STREAM_CHANNEL_CAPACITY: usize = 32;
 const MAX_READ_FILE_BYTES: u64 = 512 * 1024;
-const ARCHIVE_CHUNK_BYTES: usize = 64 * 1024;
+const ARCHIVE_CHUNK_BYTES: usize = 256 * 1024;
 const DEFAULT_MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 const DEFAULT_SERVICE_LOG_RING_BYTES: usize = 64 * 1024;
 const DEFAULT_SERVICE_TAIL_LOG_BYTES: usize = 8 * 1024;
@@ -3183,7 +3183,7 @@ impl<'a, W: Write> ArchiveChunkWriter<'a, W> {
         }
         let data = std::mem::take(&mut self.buf);
         self.buf.reserve(ARCHIVE_CHUNK_BYTES);
-        write_and_flush(
+        write_frame(
             self.writer,
             &Frame::new(self.request_id, Payload::ArchiveChunk { data }),
         )
@@ -4399,7 +4399,7 @@ mod tests {
         let dest = dir.path.join("uploaded");
 
         // Build a multi-file tar archive in memory (> ARCHIVE_CHUNK_BYTES to test multi-chunk).
-        let big_payload: Vec<u8> = (0..140_000_usize)
+        let big_payload: Vec<u8> = (0..(super::ARCHIVE_CHUNK_BYTES + 32_768))
             .map(|i| u8::try_from(i % 251).unwrap_or(0))
             .collect();
         let mut tar_bytes = Vec::new();

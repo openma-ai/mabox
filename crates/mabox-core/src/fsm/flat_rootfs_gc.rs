@@ -583,13 +583,7 @@ mod tests {
             GcScanTriggerDecision::TriggerRentBreakeven
         );
         assert_eq!(
-            evaluate_gc_scan_trigger(
-                250_000,
-                750_000,
-                1,
-                50,
-                DEFAULT_GC_DEAD_RATIO_THRESHOLD_BPS
-            ),
+            evaluate_gc_scan_trigger(250_000, 750_000, 1, 50, DEFAULT_GC_DEAD_RATIO_THRESHOLD_BPS),
             GcScanTriggerDecision::TriggerDeadRatio
         );
 

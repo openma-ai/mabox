@@ -153,7 +153,9 @@ impl ZfileJumpEntry {
     /// Returns [`StorageError::Backend`] on length mismatch.
     pub fn decode(bytes: &[u8]) -> Result<Self, StorageError> {
         if bytes.len() != ZFILE_JUMP_ENTRY_BYTES {
-            return Err(StorageError::Backend("invalid zfile jump entry size".into()));
+            return Err(StorageError::Backend(
+                "invalid zfile jump entry size".into(),
+            ));
         }
         Ok(Self {
             logical_block_idx: u64::from_le_bytes(
@@ -331,12 +333,12 @@ impl OverlayBdRangeSource for ArtifactBackendRangeSource {
 
     fn read_blob_range(&self, offset: u64, len: u64) -> Result<Vec<u8>, StorageError> {
         let mut out = Vec::new();
-        let _ = self
-            .backend
-            .fetch_blob_range_verified(&self.digest, offset, len, &mut |bytes| {
-                out = bytes.to_vec();
-                Ok(())
-            })?;
+        let _ =
+            self.backend
+                .fetch_blob_range_verified(&self.digest, offset, len, &mut |bytes| {
+                    out = bytes.to_vec();
+                    Ok(())
+                })?;
         Ok(out)
     }
 }
@@ -491,7 +493,10 @@ impl<S: OverlayBdRangeSource> OverlayBdStackedView<S> {
     ///
     /// Returns [`StorageError`] if `layers` is empty or layers disagree on
     /// `block_bytes`.
-    pub fn new(layers: Vec<ZfileReader<S>>, max_cached_blocks: usize) -> Result<Self, StorageError> {
+    pub fn new(
+        layers: Vec<ZfileReader<S>>,
+        max_cached_blocks: usize,
+    ) -> Result<Self, StorageError> {
         if layers.is_empty() {
             return Err(StorageError::Backend(
                 "OverlayBD stacked view requires at least one layer".into(),
@@ -678,7 +683,8 @@ mod tests {
         assert_eq!(buf, vec![0x11_u8; 4096]);
         view.read_at(4096, &mut buf).expect("read sparse block 1");
         assert_eq!(buf, vec![0_u8; 4096]);
-        view.read_at(8192, &mut buf).expect("read overridden block 2");
+        view.read_at(8192, &mut buf)
+            .expect("read overridden block 2");
         assert_eq!(buf, vec![0x99_u8; 4096]);
         view.read_at(12288, &mut buf).expect("read upper block 3");
         assert_eq!(buf, vec![0x33_u8; 4096]);

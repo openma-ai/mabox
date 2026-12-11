@@ -53,6 +53,7 @@ use nix::unistd::Pid;
 use papaya::HashMap as LockFreeMap;
 use serde::{Deserialize, Serialize};
 
+pub mod buildkit;
 mod container;
 pub mod cpu_pinning;
 pub mod crun;
@@ -65,7 +66,6 @@ pub mod isolate;
 mod linux_ns;
 mod local;
 pub mod metrics;
-pub mod buildkit;
 pub mod peer_server;
 pub mod preemption;
 pub mod private_mesh;
@@ -3913,8 +3913,7 @@ impl FirecrackerRuntime {
                     lease_ttl: Some(Duration::from_secs(600)),
                     renewal_window: Duration::from_secs(30),
                 };
-                let use_disk_fork =
-                    step_prefix_hit.is_some() || parent_golden_for_fork.is_some();
+                let use_disk_fork = step_prefix_hit.is_some() || parent_golden_for_fork.is_some();
                 let build_policy = if use_disk_fork {
                     template_builder::build_isolated_incremental_build_policy_for_host(
                         spec,

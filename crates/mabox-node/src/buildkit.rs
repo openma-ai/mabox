@@ -23,8 +23,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use mabox_control::{
-    DockerfileBuildSpec, MountKind, MountSpec, MountWriteMode, NetworkAction, NetworkPolicy,
-    NetworkMode, ObjectStoreMountConfig, ObjectStorePermissions, SandboxPolicy, TemplateSpec,
+    DockerfileBuildSpec, MountKind, MountSpec, MountWriteMode, NetworkAction, NetworkMode,
+    NetworkPolicy, ObjectStoreMountConfig, ObjectStorePermissions, SandboxPolicy, TemplateSpec,
     VfsSyncMode,
 };
 use mabox_core::fsm::PureStateMachine;
@@ -253,10 +253,7 @@ pub fn build_isolated_buildkit_policy(
 /// zero-credential `/mnt/build-cache` (`type=local`) and direct ext4 export
 /// directory (`/mnt/out_ext4`).
 #[must_use]
-pub fn build_buildctl_args(
-    dockerfile: &DockerfileBuildSpec,
-    use_vfs_cache: bool,
-) -> Vec<String> {
+pub fn build_buildctl_args(dockerfile: &DockerfileBuildSpec, use_vfs_cache: bool) -> Vec<String> {
     let mut args = vec![
         "build".to_owned(),
         "--frontend".to_owned(),
@@ -336,8 +333,7 @@ impl BuildkitExecutionPlan {
         if !policy.secrets.is_empty() {
             return Err("INV-S29 violation: BuildKit VM policy must carry zero secrets".to_owned());
         }
-        if policy.network.allow_private_ips
-            || policy.network.default_egress != NetworkAction::Deny
+        if policy.network.allow_private_ips || policy.network.default_egress != NetworkAction::Deny
         {
             return Err(
                 "INV-S29 violation: BuildKit VM policy must deny default egress and block IMDS"
@@ -401,12 +397,10 @@ pub fn ingest_untrusted_buildkit_ext4_opaque(
         let superblock = validate_untrusted_ext4_superblock_header(&header)
             .map_err(|err| format!("fail-closed userspace ext4 validation failed: {err:?}"))?;
 
-        let verified = BuildkitSandboxFsm::step(
-            fsm_state,
-            &BuildkitSandboxEvent::VerifyExt4MagicUserspace,
-        )
-        .map_err(|err| format!("BuildKit FSM verify ext4 rejected: {err:?}"))?
-        .state;
+        let verified =
+            BuildkitSandboxFsm::step(fsm_state, &BuildkitSandboxEvent::VerifyExt4MagicUserspace)
+                .map_err(|err| format!("BuildKit FSM verify ext4 rejected: {err:?}"))?
+                .state;
         *fsm_state = verified;
 
         let rootfs_blob = storage
@@ -557,10 +551,8 @@ mod tests {
             credential_ref: Some("env://R2_CREDS".to_owned()),
         };
 
-        let dir = std::env::temp_dir().join(format!(
-            "mabox-buildkit-phase4-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("mabox-buildkit-phase4-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
         let vdc_path = dir.join("target-vdc.ext4");
@@ -620,32 +612,31 @@ mod tests {
 
         // 2) Valid ext4 image (real mke2fs when installed, else valid 2 KiB superblock)
         //    ingests opaquely into CAS with zero host mount(2) calls!
-        let (ingest, final_fsm) =
-            run_buildkit_session_with_runner(&plan, &storage, false, |p| {
-                if let Some(mke2fs) = find_mke2fs_bin() {
-                    let rootfs_dir = dir.join("rootfs-src");
-                    fs::create_dir_all(rootfs_dir.join("app")).map_err(|e| e.to_string())?;
-                    fs::write(rootfs_dir.join("app/main.py"), b"print('buildkit')\n")
-                        .map_err(|e| e.to_string())?;
-                    pack_ext4_rootfs(
-                        &rootfs_dir,
-                        &p.target_vdc_host_path,
-                        &Ext4PackOptions {
-                            size_mib: Some(64),
-                            mke2fs_bin: Some(mke2fs),
-                            ..Ext4PackOptions::default()
-                        },
-                    )
+        let (ingest, final_fsm) = run_buildkit_session_with_runner(&plan, &storage, false, |p| {
+            if let Some(mke2fs) = find_mke2fs_bin() {
+                let rootfs_dir = dir.join("rootfs-src");
+                fs::create_dir_all(rootfs_dir.join("app")).map_err(|e| e.to_string())?;
+                fs::write(rootfs_dir.join("app/main.py"), b"print('buildkit')\n")
                     .map_err(|e| e.to_string())?;
-                } else {
-                    let mut raw = vec![0_u8; 64 * 1024];
-                    raw[1024 + 56..1024 + 58].copy_from_slice(&0xEF53_u16.to_le_bytes());
-                    raw[1024 + 24..1024 + 28].copy_from_slice(&2_u32.to_le_bytes());
-                    fs::write(&p.target_vdc_host_path, &raw).map_err(|e| e.to_string())?;
-                }
-                Ok(())
-            })
-            .expect("opaque ext4 ingest");
+                pack_ext4_rootfs(
+                    &rootfs_dir,
+                    &p.target_vdc_host_path,
+                    &Ext4PackOptions {
+                        size_mib: Some(64),
+                        mke2fs_bin: Some(mke2fs),
+                        ..Ext4PackOptions::default()
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+            } else {
+                let mut raw = vec![0_u8; 64 * 1024];
+                raw[1024 + 56..1024 + 58].copy_from_slice(&0xEF53_u16.to_le_bytes());
+                raw[1024 + 24..1024 + 28].copy_from_slice(&2_u32.to_le_bytes());
+                fs::write(&p.target_vdc_host_path, &raw).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })
+        .expect("opaque ext4 ingest");
 
         assert_eq!(ingest.superblock.block_size_bytes, 4096);
         assert!(!ingest.superblock.has_journal);

@@ -381,7 +381,9 @@ mod tests {
             report.states_explored
         );
 
-        assert!(validate_buildkit_cache_prefix("acme", "py-api", "build-cache/acme/py-api/").is_ok());
+        assert!(
+            validate_buildkit_cache_prefix("acme", "py-api", "build-cache/acme/py-api/").is_ok()
+        );
         assert!(
             validate_buildkit_cache_prefix("acme", "py-api", "build-cache/other/py-api/").is_err()
         );

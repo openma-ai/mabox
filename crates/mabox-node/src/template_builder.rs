@@ -594,8 +594,8 @@ impl TemplateBuildCacheIndex {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("create build cache dir: {e}"))?;
         }
-        let encoded =
-            serde_json::to_vec_pretty(self).map_err(|e| format!("encode build cache index: {e}"))?;
+        let encoded = serde_json::to_vec_pretty(self)
+            .map_err(|e| format!("encode build cache index: {e}"))?;
         let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
         fs::write(&tmp, encoded).map_err(|e| format!("write build cache index tmp: {e}"))?;
         fs::rename(&tmp, path).map_err(|e| {
@@ -767,7 +767,8 @@ impl TemplateBuildCacheIndex {
             .collect();
         let mut stale_keys = Vec::new();
         let hit_pos = find_longest_cached_prefix_index(&keys, |key| {
-            let Some((_, _, is_mutating)) = cacheable_steps.iter().find(|(_, k, _)| k == key) else {
+            let Some((_, _, is_mutating)) = cacheable_steps.iter().find(|(_, k, _)| k == key)
+            else {
                 return false;
             };
             if !*is_mutating {
@@ -814,8 +815,12 @@ impl TemplateBuildCacheIndex {
             .get(key)
             .map_or(0, |m| m.hit_count)
             .saturating_add(1);
-        let priority =
-            compute_gdsf_priority(self.gdsf_inflation_l, rebuild_cost_ms, prev_hits, size_bytes);
+        let priority = compute_gdsf_priority(
+            self.gdsf_inflation_l,
+            rebuild_cost_ms,
+            prev_hits,
+            size_bytes,
+        );
         self.gdsf_meta.insert(
             key.to_owned(),
             GdsfCacheMeta {
@@ -828,12 +833,15 @@ impl TemplateBuildCacheIndex {
     }
 
     fn record_gdsf_hit(&mut self, key: &str) {
-        let entry = self.gdsf_meta.entry(key.to_owned()).or_insert(GdsfCacheMeta {
-            rebuild_cost_ms: 1_000,
-            size_bytes: 16 * 1024 * 1024,
-            hit_count: 0,
-            priority: 0,
-        });
+        let entry = self
+            .gdsf_meta
+            .entry(key.to_owned())
+            .or_insert(GdsfCacheMeta {
+                rebuild_cost_ms: 1_000,
+                size_bytes: 16 * 1024 * 1024,
+                hit_count: 0,
+                priority: 0,
+            });
         entry.hit_count = entry.hit_count.saturating_add(1);
         entry.priority = compute_gdsf_priority(
             self.gdsf_inflation_l,
@@ -1420,8 +1428,10 @@ where
         // mutating pre-StartCmd step so future builds sharing this prefix can
         // fork directly via `RestoreMode::Disk` (ADR-024 Phase 2).
         if let Some(rec) = recorder.as_mut()
-            && let Some((_, step_key, true)) =
-                rec.cacheable_steps.iter().find(|(s_idx, _, _)| *s_idx == idx)
+            && let Some((_, step_key, true)) = rec
+                .cacheable_steps
+                .iter()
+                .find(|(s_idx, _, _)| *s_idx == idx)
         {
             let sync_req_id = *next_req_id;
             *next_req_id = next_req_id.saturating_add(1);
@@ -2039,10 +2049,8 @@ mod tests {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let root = std::env::temp_dir().join(format!(
-            "mabox-phase2-cache-{}-{stamp}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("mabox-phase2-cache-{}-{stamp}", std::process::id()));
         fs::create_dir_all(&root).expect("mkdir");
         let store = LayerStore::new(root.join("cas"));
         let base_path = root.join("base.ext4");
@@ -2254,7 +2262,11 @@ mod tests {
             .expect("longest prefix hits step index 2");
         assert_eq!(hit_idx, 2);
         assert_eq!(
-            hit_entry.oci_metadata.env.get("APP_ENV").map(String::as_str),
+            hit_entry
+                .oci_metadata
+                .env
+                .get("APP_ENV")
+                .map(String::as_str),
             Some("prod")
         );
 
@@ -2290,7 +2302,9 @@ mod tests {
         )
         .expect("run v2 tail steps");
         assert!(
-            !logs_v2.iter().any(|l| l.contains("echo step1") || l.contains("echo step2")),
+            !logs_v2
+                .iter()
+                .any(|l| l.contains("echo step1") || l.contains("echo step2")),
             "cached prefix steps must be skipped: {logs_v2:?}"
         );
         assert!(logs_v2.iter().any(|l| l.contains("echo step3-v2")));

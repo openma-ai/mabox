@@ -298,11 +298,7 @@ impl TemplateSpec {
                 )));
             }
             for (k, v) in &df.build_args {
-                if k.trim().is_empty()
-                    || k.contains('=')
-                    || k.contains('\0')
-                    || v.contains('\0')
-                {
+                if k.trim().is_empty() || k.contains('=') || k.contains('\0') || v.contains('\0') {
                     return Err(ControlError::InvalidSpec(format!(
                         "invalid dockerfile build_arg key/value: {k:?}"
                     )));
@@ -666,9 +662,10 @@ impl TemplateRecord {
     #[must_use]
     pub fn has_queued_build_for_pool(&self, target_pool: &str) -> bool {
         if !self.builds.is_empty() {
-            return self.builds.iter().any(|b| {
-                b.phase == PureTemplateBuildPhase::Queued && b.pool() == target_pool
-            });
+            return self
+                .builds
+                .iter()
+                .any(|b| b.phase == PureTemplateBuildPhase::Queued && b.pool() == target_pool);
         }
         self.status == TemplateStatus::Pending && self.pool() == target_pool
     }
@@ -1577,9 +1574,7 @@ pub fn allocate_template_build_on_record(
         allocated
     };
 
-    let phase = final_fsm
-        .phase
-        .unwrap_or(PureTemplateBuildPhase::Waiting);
+    let phase = final_fsm.phase.unwrap_or(PureTemplateBuildPhase::Waiting);
     let orphan_expires_unix_ms = if phase == PureTemplateBuildPhase::Waiting {
         let ttl = input
             .orphan_ttl_ms
@@ -1795,11 +1790,14 @@ pub fn claim_queued_template_build_on_record(
 ) -> Option<ClaimedTemplateBuild> {
     let target_pool = normalize_pool_id(pool);
     if !record.builds.is_empty() {
-        let idx = record.builds.iter().position(|b| {
-            b.phase == PureTemplateBuildPhase::Queued && b.pool() == target_pool
-        })?;
+        let idx = record
+            .builds
+            .iter()
+            .position(|b| b.phase == PureTemplateBuildPhase::Queued && b.pool() == target_pool)?;
         let fsm_state = project_build_fsm_state(record, &record.builds[idx], None);
-        let next_fsm = TemplateBuildFsm::step(&fsm_state, &FsmTemplateBuildEvent::Claim).ok()?.state;
+        let next_fsm = TemplateBuildFsm::step(&fsm_state, &FsmTemplateBuildEvent::Claim)
+            .ok()?
+            .state;
         TemplateBuildFsm::check_invariants(&next_fsm).ok()?;
 
         let build = &mut record.builds[idx];
@@ -2667,8 +2665,8 @@ mod tests {
         );
 
         // Phase 2: start v1 -> Queued -> claim -> Publishing -> non-cancellable -> Ready.
-        let b1_started = start_template_build_on_record(&mut record, "bld-v1", &[], 200)
-            .expect("start v1");
+        let b1_started =
+            start_template_build_on_record(&mut record, "bld-v1", &[], 200).expect("start v1");
         assert_eq!(b1_started.phase, PureTemplateBuildPhase::Queued);
         let d1 = claim_queued_template_build_on_record(&mut record, "n1", "pool-a", 250, 5_000)
             .expect("claim v1");
@@ -2721,7 +2719,10 @@ mod tests {
         assert_eq!(record.version, 1);
         assert_eq!(record.active_version, Some(1));
         assert_eq!(record.active_build_id.as_deref(), Some("bld-v1"));
-        assert_eq!(record.rootfs_digest.as_deref(), Some("1".repeat(64).as_str()));
+        assert_eq!(
+            record.rootfs_digest.as_deref(),
+            Some("1".repeat(64).as_str())
+        );
 
         // Allocate & start v2 while v1 stays live Ready.
         let (mut record, b2) = allocate_template_build_on_record(
@@ -2758,7 +2759,10 @@ mod tests {
         assert_eq!(record.status, TemplateStatus::Ready);
         assert_eq!(record.version, 1);
         assert_eq!(record.active_build_id.as_deref(), Some("bld-v1"));
-        assert_eq!(record.rootfs_digest.as_deref(), Some("1".repeat(64).as_str()));
+        assert_eq!(
+            record.rootfs_digest.as_deref(),
+            Some("1".repeat(64).as_str())
+        );
 
         // Allocate v3 (Waiting with short orphan TTL) -> reaped to Cancelled.
         let (mut record, b3) = allocate_template_build_on_record(
@@ -2836,6 +2840,9 @@ mod tests {
         assert_eq!(record.active_version, Some(4));
         assert_eq!(record.active_build_id.as_deref(), Some("bld-v4"));
         assert_eq!(record.spec.base_image, "python:3.13-slim");
-        assert_eq!(record.rootfs_digest.as_deref(), Some("4".repeat(64).as_str()));
+        assert_eq!(
+            record.rootfs_digest.as_deref(),
+            Some("4".repeat(64).as_str())
+        );
     }
 }

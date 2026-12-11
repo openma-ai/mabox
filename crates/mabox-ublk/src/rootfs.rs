@@ -4475,7 +4475,9 @@ mod tests {
         let mut b0 = vec![0_u8; COW_BLOCK_BYTES];
         let mut b4 = vec![0_u8; COW_BLOCK_BYTES];
         child_dev.read_at(0, &mut b0).expect("read block 0");
-        child_dev.read_at(step_offset, &mut b4).expect("read block 4");
+        child_dev
+            .read_at(step_offset, &mut b4)
+            .expect("read block 4");
         assert_eq!(b0, vec![0xAA_u8; COW_BLOCK_BYTES]);
         assert_eq!(b4, vec![0xBB_u8; COW_BLOCK_BYTES]);
 

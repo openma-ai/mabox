@@ -26,15 +26,15 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     ApiKeyRecord, AuditEvent, CheckpointDeleteEvent, CheckpointRecord, ControlError, ControlPlane,
-    ControlState, ControlStore, CreateRequest, DefragConfig, DefragExecutionReport, DesiredState,
-    ExecOperationRef, ExecRecord, ExecRequest, IdempotencyKey, LsmDurability, LsmStore,
-    NodeCheckpointDeleteDispatch, NodeCommand, NodeCommandKind, NodeDispatch, NodeEvent,
-    NodeExecDispatch, NodeExecResult, NodeHeartbeatMetrics, NodeId, NodeRestartReconcileReport,
-    NodeTemplateBuildDispatch, NormalizedPostgresStore, OperationKind, OperationListFilter,
-    OperationListPage, OperationRef, PersistedEdge, PersistedExecResult, PersistedOperation,
-    PersistedSandbox, PruneStats, RebalanceConfig, RebalanceExecutionReport, SandboxKey,
-    SandboxListFilter, SandboxListPage, SandboxPolicy, SandboxRecord, SchedulerStrategy,
-    SqliteStore, StoreError, CreateTemplateBuildInput, TemplateBuildEvent, TemplateBuildRecord,
+    ControlState, ControlStore, CreateRequest, CreateTemplateBuildInput, DefragConfig,
+    DefragExecutionReport, DesiredState, ExecOperationRef, ExecRecord, ExecRequest, IdempotencyKey,
+    LsmDurability, LsmStore, NodeCheckpointDeleteDispatch, NodeCommand, NodeCommandKind,
+    NodeDispatch, NodeEvent, NodeExecDispatch, NodeExecResult, NodeHeartbeatMetrics, NodeId,
+    NodeRestartReconcileReport, NodeTemplateBuildDispatch, NormalizedPostgresStore, OperationKind,
+    OperationListFilter, OperationListPage, OperationRef, PersistedEdge, PersistedExecResult,
+    PersistedOperation, PersistedSandbox, PruneStats, RebalanceConfig, RebalanceExecutionReport,
+    SandboxKey, SandboxListFilter, SandboxListPage, SandboxPolicy, SandboxRecord,
+    SchedulerStrategy, SqliteStore, StoreError, TemplateBuildEvent, TemplateBuildRecord,
     TemplateRecord,
 };
 
@@ -1517,9 +1517,13 @@ impl ControlRepository for NormalizedPostgresStore {
         reason: Option<&'a str>,
         now_unix_ms: u64,
     ) -> RepoFuture<'a, Result<(TemplateRecord, TemplateBuildRecord), ControlError>> {
-        Box::pin(
-            self.cancel_template_build_async(tenant, template_id, build_id, reason, now_unix_ms),
-        )
+        Box::pin(self.cancel_template_build_async(
+            tenant,
+            template_id,
+            build_id,
+            reason,
+            now_unix_ms,
+        ))
     }
 
     fn reap_expired_template_builds(
@@ -6338,9 +6342,11 @@ impl ControlRepository for ControlStoreRepository {
         now_unix_ms: u64,
     ) -> RepoFuture<'a, Result<(TemplateRecord, TemplateBuildRecord), ControlError>> {
         let input = Box::new(input.clone());
-        Box::pin(self.call_ctrl(move |reply| {
-            ActorRequest::CreateTemplateBuild(input, now_unix_ms, reply)
-        }))
+        Box::pin(
+            self.call_ctrl(move |reply| {
+                ActorRequest::CreateTemplateBuild(input, now_unix_ms, reply)
+            }),
+        )
     }
 
     fn start_template_build<'a>(
@@ -6387,7 +6393,9 @@ impl ControlRepository for ControlStoreRepository {
         now_unix_ms: u64,
     ) -> RepoFuture<'_, Result<Vec<TemplateBuildRecord>, ControlError>> {
         Box::pin(
-            self.call_ctrl(move |reply| ActorRequest::ReapExpiredTemplateBuilds(now_unix_ms, reply)),
+            self.call_ctrl(move |reply| {
+                ActorRequest::ReapExpiredTemplateBuilds(now_unix_ms, reply)
+            }),
         )
     }
 

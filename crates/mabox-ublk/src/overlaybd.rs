@@ -11,10 +11,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
-#[cfg(unix)]
-use std::os::unix::fs::FileExt;
 #[cfg(not(unix))]
 use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
 
 use mabox_storage::overlaybd::{OverlayBdRangeSource, OverlayBdReadStats, OverlayBdStackedView};
 
@@ -234,9 +234,9 @@ impl<S: OverlayBdRangeSource> CowBlockDevice for OverlayBdCowBlockDevice<S> {
         if len == 0 {
             return Ok(());
         }
-        let end = offset
-            .checked_add(len)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "discard offset overflow"))?;
+        let end = offset.checked_add(len).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "discard offset overflow")
+        })?;
         if end > self.logical_bytes() {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,

@@ -364,6 +364,7 @@ impl LiveTestNode {
                 allow_writeback: false,
                 writeback_store: None,
                 vfs_read_cache: None,
+                vfs_metadata_upstream: None,
             },
         )
         .expect("start peer artifact server");

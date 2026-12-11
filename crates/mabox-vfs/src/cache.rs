@@ -6,7 +6,7 @@
 //! require prior backend authorization verification before any cached chunk can
 //! be served to a tenant.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -14,11 +14,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use mabox_control::fsm::vfs::{TenantChunkLruState, TenantScopeAuthTable, is_metadata_cache_fresh};
+use mabox_control::fsm::vfs::{
+    IndexedLruQueue, TenantChunkLruState, TenantScopeAuthTable, is_metadata_cache_fresh,
+};
 use mabox_control::{NvmeCacheDomain, SharedNvmeCacheBudget};
 use ring::digest::{Context as Sha256Context, SHA256};
+use serde::{Deserialize, Serialize};
 
 use crate::VfsError;
+use crate::backend::ListPage;
 
 static CHUNK_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -121,7 +125,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 
 /// Cached metadata entry (either positive object/directory metadata or a
 /// bounded negative dentry cache hit eliminating repeated 404 `HEAD` storms).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum CachedMetadata {
     Object {
         size_bytes: u64,
@@ -132,9 +136,32 @@ pub enum CachedMetadata {
     Negative,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+enum MetadataCacheKey {
+    Object {
+        tenant_id: String,
+        endpoint_hash: String,
+        bucket: String,
+        object_key: String,
+    },
+    ListPage {
+        tenant_id: String,
+        endpoint_hash: String,
+        bucket: String,
+        prefix: String,
+        continuation_token: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug)]
+enum MetadataCacheValue {
+    Entry(CachedMetadata),
+    ListPage(ListPage),
+}
+
 #[derive(Clone, Debug)]
 struct TimedMetadata {
-    value: CachedMetadata,
+    value: MetadataCacheValue,
     inserted_at: Instant,
 }
 
@@ -148,16 +175,14 @@ struct ChunkIndexEntry {
     disk_path: PathBuf,
 }
 
-type MetadataKey = (String, String, String, String);
-
 #[derive(Debug)]
 struct CacheState {
     /// Pure Sans-I/O tenant/prefix authorization table (`INV-SEC1`).
     auth: TenantScopeAuthTable,
-    /// `(tenant_id, endpoint_hash, bucket, object_key)` -> timed metadata / negative dentry.
-    metadata: HashMap<MetadataKey, TimedMetadata>,
-    /// Insertion FIFO queue bounding `metadata` against 404 negative-dentry storms.
-    metadata_order: VecDeque<MetadataKey>,
+    /// Unified metadata cache (`ObjectMeta` HEAD, negative dentries, and `ListPage` responses).
+    metadata: HashMap<MetadataCacheKey, TimedMetadata>,
+    /// Unified `O(log N)` LRU queue bounding ALL metadata entries under `max_metadata_entries`.
+    metadata_lru: IndexedLruQueue<MetadataCacheKey>,
     max_metadata_entries: usize,
     /// `digest_hex` -> chunk disk record.
     chunks: HashMap<String, ChunkIndexEntry>,
@@ -170,7 +195,7 @@ impl CacheState {
         Self {
             auth: TenantScopeAuthTable::default(),
             metadata: HashMap::new(),
-            metadata_order: VecDeque::new(),
+            metadata_lru: IndexedLruQueue::new(),
             max_metadata_entries: max_metadata_entries.max(1),
             chunks: HashMap::new(),
             lru_index: TenantChunkLruState::new(max_disk_bytes),
@@ -204,23 +229,68 @@ pub trait PeerChunkFetcher: Send + Sync + std::fmt::Debug {
     ) -> Result<Option<Vec<u8>>, VfsError>;
 }
 
-/// Telemetry counters for peer chunk read-through on [`TenantReadCache`].
+/// Optional host-side same-AZ Tier-2 HRW metadata & `ListPage` fetcher consulted
+/// by [`crate::MaboxVfsEngine`] on local metadata cache misses before falling back
+/// to origin OSS (Issue #143 Phase 3, reuses #85 `NodeRole::CacheOnly` nodes).
+///
+/// Implementations MUST enforce strict tenant isolation (`INV-SEC1`) and MUST
+/// return `Ok(None)` or `Err(_)` on peer loss, timeout, or `429` throttling so
+/// callers transparently fall back to origin OSS without surfacing peer errors.
+pub trait PeerMetadataFetcher: Send + Sync + std::fmt::Debug {
+    /// Attempts to fetch cached `HEAD` metadata or negative dentry for a single
+    /// object key from a deterministic same-AZ HRW Tier-2 cache peer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VfsError`] on peer timeout, throttle (`429`), or transport error.
+    fn fetch_metadata(
+        &self,
+        tenant_id: &str,
+        endpoint_hash: &str,
+        bucket: &str,
+        object_key: &str,
+        ttl: Duration,
+    ) -> Result<Option<CachedMetadata>, VfsError>;
+
+    /// Attempts to fetch one cached `ListObjectsV2` page from a deterministic
+    /// same-AZ HRW Tier-2 cache peer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VfsError`] on peer timeout, throttle (`429`), or transport error.
+    fn fetch_list_page(
+        &self,
+        tenant_id: &str,
+        endpoint_hash: &str,
+        bucket: &str,
+        prefix: &str,
+        continuation_token: Option<&str>,
+        ttl: Duration,
+    ) -> Result<Option<ListPage>, VfsError>;
+}
+
+/// Telemetry counters for peer chunk & metadata read-through on [`TenantReadCache`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PeerCacheStatsSnapshot {
     pub peer_chunk_hits: u64,
     pub peer_chunk_fallbacks: u64,
+    pub peer_metadata_hits: u64,
+    pub peer_metadata_fallbacks: u64,
 }
 
-/// Shared host-side `NVMe` chunk + metadata + negative-dentry cache with strict
-/// per-tenant isolation and mandatory authorization gating.
+/// Shared host-side `NVMe` chunk + metadata + negative-dentry + `ListPage` cache
+/// with strict per-tenant isolation and mandatory authorization gating.
 #[derive(Debug)]
 pub struct TenantReadCache {
     config: VfsCacheConfig,
     state: Arc<Mutex<CacheState>>,
     nvme_budget: Option<Arc<SharedNvmeCacheBudget>>,
     peer_fetcher: Mutex<Option<Arc<dyn PeerChunkFetcher>>>,
+    peer_metadata_fetcher: Mutex<Option<Arc<dyn PeerMetadataFetcher>>>,
     peer_chunk_hits: AtomicU64,
     peer_chunk_fallbacks: AtomicU64,
+    peer_metadata_hits: AtomicU64,
+    peer_metadata_fallbacks: AtomicU64,
 }
 
 impl TenantReadCache {
@@ -274,8 +344,11 @@ impl TenantReadCache {
             state,
             nvme_budget,
             peer_fetcher: Mutex::new(None),
+            peer_metadata_fetcher: Mutex::new(None),
             peer_chunk_hits: AtomicU64::new(0),
             peer_chunk_fallbacks: AtomicU64::new(0),
+            peer_metadata_hits: AtomicU64::new(0),
+            peer_metadata_fallbacks: AtomicU64::new(0),
         })
     }
 
@@ -316,12 +389,31 @@ impl TenantReadCache {
             .clone()
     }
 
-    /// Returns peer chunk read-through telemetry counters.
+    /// Attaches or clears an optional same-AZ Tier-2 HRW [`PeerMetadataFetcher`].
+    pub fn set_peer_metadata_fetcher(&self, fetcher: Option<Arc<dyn PeerMetadataFetcher>>) {
+        *self
+            .peer_metadata_fetcher
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = fetcher;
+    }
+
+    /// Returns the currently attached [`PeerMetadataFetcher`], if any.
+    #[must_use]
+    pub fn peer_metadata_fetcher(&self) -> Option<Arc<dyn PeerMetadataFetcher>> {
+        self.peer_metadata_fetcher
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Returns peer chunk & metadata read-through telemetry counters.
     #[must_use]
     pub fn peer_stats(&self) -> PeerCacheStatsSnapshot {
         PeerCacheStatsSnapshot {
             peer_chunk_hits: self.peer_chunk_hits.load(Ordering::Relaxed),
             peer_chunk_fallbacks: self.peer_chunk_fallbacks.load(Ordering::Relaxed),
+            peer_metadata_hits: self.peer_metadata_hits.load(Ordering::Relaxed),
+            peer_metadata_fallbacks: self.peer_metadata_fallbacks.load(Ordering::Relaxed),
         }
     }
 
@@ -412,22 +504,29 @@ impl TenantReadCache {
             return None;
         }
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let key = (
-            tenant_id.to_owned(),
-            endpoint_hash.to_owned(),
-            bucket.to_owned(),
-            object_key.to_owned(),
-        );
+        let key = MetadataCacheKey::Object {
+            tenant_id: tenant_id.to_owned(),
+            endpoint_hash: endpoint_hash.to_owned(),
+            bucket: bucket.to_owned(),
+            object_key: object_key.to_owned(),
+        };
         if let Some(entry) = guard.metadata.get(&key) {
             if is_metadata_cache_fresh(entry.inserted_at.elapsed().as_nanos(), ttl.as_nanos()) {
-                return Some(entry.value.clone());
+                if let MetadataCacheValue::Entry(ref meta) = entry.value {
+                    let result = meta.clone();
+                    guard.metadata_lru.move_to_back(&key);
+                    return Some(result);
+                }
+            } else {
+                guard.metadata.remove(&key);
+                guard.metadata_lru.remove_key(&key);
             }
-            guard.metadata.remove(&key);
         }
         None
     }
 
-    /// Inserts or refreshes a metadata / negative-dentry cache entry.
+    /// Inserts or refreshes a metadata / negative-dentry cache entry under the
+    /// unified bounded LRU ceiling (`max_metadata_entries`).
     pub fn put_metadata(
         &self,
         tenant_id: &str,
@@ -436,39 +535,209 @@ impl TenantReadCache {
         object_key: &str,
         value: CachedMetadata,
     ) {
+        let key = MetadataCacheKey::Object {
+            tenant_id: tenant_id.to_owned(),
+            endpoint_hash: endpoint_hash.to_owned(),
+            bucket: bucket.to_owned(),
+            object_key: object_key.to_owned(),
+        };
+        self.insert_metadata_entry(key, MetadataCacheValue::Entry(value));
+    }
+
+    /// Reads a cached `ListObjectsV2` page if unexpired under `ttl`.
+    #[must_use]
+    pub fn get_list_page_with_ttl(
+        &self,
+        tenant_id: &str,
+        endpoint_hash: &str,
+        bucket: &str,
+        prefix: &str,
+        continuation_token: Option<&str>,
+        ttl: Duration,
+    ) -> Option<ListPage> {
+        if ttl.is_zero() {
+            return None;
+        }
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let key = (
-            tenant_id.to_owned(),
-            endpoint_hash.to_owned(),
-            bucket.to_owned(),
-            object_key.to_owned(),
-        );
-        let is_new = guard
+        let key = MetadataCacheKey::ListPage {
+            tenant_id: tenant_id.to_owned(),
+            endpoint_hash: endpoint_hash.to_owned(),
+            bucket: bucket.to_owned(),
+            prefix: prefix.to_owned(),
+            continuation_token: continuation_token.map(ToOwned::to_owned),
+        };
+        if let Some(entry) = guard.metadata.get(&key) {
+            if is_metadata_cache_fresh(entry.inserted_at.elapsed().as_nanos(), ttl.as_nanos()) {
+                if let MetadataCacheValue::ListPage(ref page) = entry.value {
+                    let result = page.clone();
+                    guard.metadata_lru.move_to_back(&key);
+                    return Some(result);
+                }
+            } else {
+                guard.metadata.remove(&key);
+                guard.metadata_lru.remove_key(&key);
+            }
+        }
+        None
+    }
+
+    /// Caches one `ListObjectsV2` page under the unified bounded LRU ceiling
+    /// shared with `ObjectMeta` (`HEAD`) and negative 404 dentries.
+    pub fn put_list_page(
+        &self,
+        tenant_id: &str,
+        endpoint_hash: &str,
+        bucket: &str,
+        prefix: &str,
+        continuation_token: Option<&str>,
+        page: ListPage,
+    ) {
+        let key = MetadataCacheKey::ListPage {
+            tenant_id: tenant_id.to_owned(),
+            endpoint_hash: endpoint_hash.to_owned(),
+            bucket: bucket.to_owned(),
+            prefix: prefix.to_owned(),
+            continuation_token: continuation_token.map(ToOwned::to_owned),
+        };
+        self.insert_metadata_entry(key, MetadataCacheValue::ListPage(page));
+    }
+
+    /// Invalidates all cached `ListPage` entries for a single directory listing
+    /// prefix (called immediately on create/unlink/rename/mkdir/rmdir mutations).
+    pub fn invalidate_list_pages_for_prefix(
+        &self,
+        tenant_id: &str,
+        endpoint_hash: &str,
+        bucket: &str,
+        list_prefix: &str,
+    ) -> u64 {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let to_remove: Vec<MetadataCacheKey> = guard
             .metadata
-            .insert(
-                key.clone(),
-                TimedMetadata {
-                    value,
-                    inserted_at: Instant::now(),
-                },
-            )
-            .is_none();
-        if is_new {
-            guard.metadata_order.push_back(key);
-            while guard.metadata.len() > guard.max_metadata_entries {
-                let Some(oldest) = guard.metadata_order.pop_front() else {
-                    break;
-                };
-                guard.metadata.remove(&oldest);
-            }
-            // Compact stale queue entries if many keys were removed via TTL/invalidation.
-            let max_queue = guard.max_metadata_entries.saturating_mul(2);
-            if guard.metadata_order.len() > max_queue {
-                let state = &mut *guard;
-                state
-                    .metadata_order
-                    .retain(|k| state.metadata.contains_key(k));
-            }
+            .keys()
+            .filter(|k| match k {
+                MetadataCacheKey::ListPage {
+                    tenant_id: t,
+                    endpoint_hash: ep,
+                    bucket: b,
+                    prefix: p,
+                    ..
+                } => t == tenant_id && ep == endpoint_hash && b == bucket && p == list_prefix,
+                MetadataCacheKey::Object { .. } => false,
+            })
+            .cloned()
+            .collect();
+        let count = u64::try_from(to_remove.len()).unwrap_or(u64::MAX);
+        for key in to_remove {
+            guard.metadata.remove(&key);
+            guard.metadata_lru.remove_key(&key);
+        }
+        count
+    }
+
+    /// Returns the total number of unified metadata entries (`HEAD`, negative
+    /// dentries, and `ListPage` entries) currently resident in RAM.
+    #[must_use]
+    pub fn metadata_entry_count(&self) -> usize {
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.metadata.len()
+    }
+
+    fn insert_metadata_entry(&self, key: MetadataCacheKey, value: MetadataCacheValue) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.metadata.insert(
+            key.clone(),
+            TimedMetadata {
+                value,
+                inserted_at: Instant::now(),
+            },
+        );
+        guard.metadata_lru.touch_or_push_back(key);
+        while guard.metadata.len() > guard.max_metadata_entries {
+            let Some(oldest) = guard.metadata_lru.pop_front() else {
+                break;
+            };
+            guard.metadata.remove(&oldest);
+        }
+    }
+
+    /// Attempts to satisfy a local `HEAD` metadata cache miss from the attached
+    /// same-AZ Tier-2 HRW [`PeerMetadataFetcher`] (`INV-SEC1` auth-gated).
+    #[must_use]
+    pub fn try_fetch_peer_metadata(
+        &self,
+        tenant_id: &str,
+        endpoint_hash: &str,
+        bucket: &str,
+        object_key: &str,
+        ttl: Duration,
+        require_auth: bool,
+    ) -> Option<CachedMetadata> {
+        if ttl.is_zero() {
+            return None;
+        }
+        if require_auth
+            && !self.is_prefix_scope_authorized(tenant_id, endpoint_hash, bucket, object_key)
+        {
+            return None;
+        }
+        let fetcher = self.peer_metadata_fetcher()?;
+        if let Ok(Some(meta)) =
+            fetcher.fetch_metadata(tenant_id, endpoint_hash, bucket, object_key, ttl)
+        {
+            self.peer_metadata_hits.fetch_add(1, Ordering::Relaxed);
+            self.put_metadata(tenant_id, endpoint_hash, bucket, object_key, meta.clone());
+            Some(meta)
+        } else {
+            self.peer_metadata_fallbacks.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+    }
+
+    /// Attempts to satisfy a local `ListPage` cache miss from the attached
+    /// same-AZ Tier-2 HRW [`PeerMetadataFetcher`] (`INV-SEC1` auth-gated).
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_fetch_peer_list_page(
+        &self,
+        tenant_id: &str,
+        endpoint_hash: &str,
+        bucket: &str,
+        prefix: &str,
+        continuation_token: Option<&str>,
+        ttl: Duration,
+        require_auth: bool,
+    ) -> Option<ListPage> {
+        if ttl.is_zero() {
+            return None;
+        }
+        if require_auth
+            && !self.is_prefix_scope_authorized(tenant_id, endpoint_hash, bucket, prefix)
+        {
+            return None;
+        }
+        let fetcher = self.peer_metadata_fetcher()?;
+        if let Ok(Some(page)) = fetcher.fetch_list_page(
+            tenant_id,
+            endpoint_hash,
+            bucket,
+            prefix,
+            continuation_token,
+            ttl,
+        ) {
+            self.peer_metadata_hits.fetch_add(1, Ordering::Relaxed);
+            self.put_list_page(
+                tenant_id,
+                endpoint_hash,
+                bucket,
+                prefix,
+                continuation_token,
+                page.clone(),
+            );
+            Some(page)
+        } else {
+            self.peer_metadata_fallbacks.fetch_add(1, Ordering::Relaxed);
+            None
         }
     }
 
@@ -717,18 +986,43 @@ impl TenantReadCache {
         let (evicted_meta, evicted_chunks, evicted_paths, updated_bytes) = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
 
-            let before_meta = guard.metadata.len();
-            guard.metadata.retain(|(t, ep, b, key), _| {
-                if t != tenant_id || ep != endpoint_hash || b != bucket {
-                    return true;
-                }
-                if norm_prefix.is_empty() {
-                    return false;
-                }
-                !key.starts_with(norm_prefix)
-            });
-            let evicted_meta =
-                u64::try_from(before_meta.saturating_sub(guard.metadata.len())).unwrap_or(u64::MAX);
+            let meta_to_evict: Vec<MetadataCacheKey> = guard
+                .metadata
+                .keys()
+                .filter(|k| match k {
+                    MetadataCacheKey::Object {
+                        tenant_id: t,
+                        endpoint_hash: ep,
+                        bucket: b,
+                        object_key: key,
+                    } => {
+                        t == tenant_id
+                            && ep == endpoint_hash
+                            && b == bucket
+                            && (norm_prefix.is_empty() || key.starts_with(norm_prefix))
+                    }
+                    MetadataCacheKey::ListPage {
+                        tenant_id: t,
+                        endpoint_hash: ep,
+                        bucket: b,
+                        prefix: p,
+                        ..
+                    } => {
+                        t == tenant_id
+                            && ep == endpoint_hash
+                            && b == bucket
+                            && (norm_prefix.is_empty()
+                                || p.starts_with(norm_prefix)
+                                || norm_prefix.starts_with(p.as_str()))
+                    }
+                })
+                .cloned()
+                .collect();
+            let evicted_meta = u64::try_from(meta_to_evict.len()).unwrap_or(u64::MAX);
+            for key in meta_to_evict {
+                guard.metadata.remove(&key);
+                guard.metadata_lru.remove_key(&key);
+            }
 
             let to_evict: Vec<String> = guard
                 .chunks
@@ -1019,5 +1313,123 @@ mod tests {
             "[wave1-bench] TenantChunkLruState 10k put + 10k touch: {:.2} ms",
             elapsed.as_secs_f64() * 1000.0
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn unified_metadata_lru_bounds_head_negative_and_list_pages_with_invalidation() {
+        let dir = temp_cache_dir("unified-meta-lru");
+        let mut cfg = VfsCacheConfig::new(&dir);
+        cfg.max_metadata_entries = 4;
+        let cache = TenantReadCache::new(cfg).unwrap();
+        let ep_hash = hash_endpoint("https://s3.example.com");
+        let ttl = Duration::from_secs(60);
+
+        // Insert 2 HEAD entries, 1 negative 404 dentry, and 1 ListPage (fills cap = 4).
+        cache.put_metadata(
+            "t1",
+            &ep_hash,
+            "b1",
+            "dir/a.txt",
+            CachedMetadata::Object {
+                size_bytes: 10,
+                etag: "e1".into(),
+                mtime_secs: 1,
+            },
+        );
+        cache.put_metadata(
+            "t1",
+            &ep_hash,
+            "b1",
+            "dir/missing.txt",
+            CachedMetadata::Negative,
+        );
+        cache.put_list_page(
+            "t1",
+            &ep_hash,
+            "b1",
+            "dir/",
+            None,
+            ListPage {
+                objects: Vec::new(),
+                common_prefixes: Vec::new(),
+                next_continuation_token: Some("tok-1".into()),
+            },
+        );
+        cache.put_list_page(
+            "t1",
+            &ep_hash,
+            "b1",
+            "dir/",
+            Some("tok-1"),
+            ListPage {
+                objects: Vec::new(),
+                common_prefixes: Vec::new(),
+                next_continuation_token: None,
+            },
+        );
+        assert_eq!(cache.metadata_entry_count(), 4);
+
+        // Touch `dir/a.txt` so `dir/missing.txt` becomes the oldest untouched entry.
+        assert!(
+            cache
+                .get_metadata_with_ttl("t1", &ep_hash, "b1", "dir/a.txt", ttl)
+                .is_some()
+        );
+
+        // Inserting a 5th entry (another ListPage under `other/`) MUST evict `dir/missing.txt` (LRU).
+        cache.put_list_page(
+            "t1",
+            &ep_hash,
+            "b1",
+            "other/",
+            None,
+            ListPage {
+                objects: Vec::new(),
+                common_prefixes: Vec::new(),
+                next_continuation_token: None,
+            },
+        );
+        assert_eq!(cache.metadata_entry_count(), 4);
+        assert!(
+            cache
+                .get_metadata_with_ttl("t1", &ep_hash, "b1", "dir/missing.txt", ttl)
+                .is_none()
+        );
+        assert!(
+            cache
+                .get_metadata_with_ttl("t1", &ep_hash, "b1", "dir/a.txt", ttl)
+                .is_some()
+        );
+
+        // `invalidate_list_pages_for_prefix` clears both pages of `dir/` while leaving `other/` and `dir/a.txt`.
+        let evicted_pages = cache.invalidate_list_pages_for_prefix("t1", &ep_hash, "b1", "dir/");
+        assert_eq!(evicted_pages, 2);
+        assert!(
+            cache
+                .get_list_page_with_ttl("t1", &ep_hash, "b1", "dir/", None, ttl)
+                .is_none()
+        );
+        assert!(
+            cache
+                .get_list_page_with_ttl("t1", &ep_hash, "b1", "other/", None, ttl)
+                .is_some()
+        );
+        assert!(
+            cache
+                .get_metadata_with_ttl("t1", &ep_hash, "b1", "dir/a.txt", ttl)
+                .is_some()
+        );
+
+        // `invalidate_prefix` clears matching ListPages as well.
+        let (evicted_meta, _) = cache.invalidate_prefix("t1", &ep_hash, "b1", Some("other/"));
+        assert_eq!(evicted_meta, 1);
+        assert!(
+            cache
+                .get_list_page_with_ttl("t1", &ep_hash, "b1", "other/", None, ttl)
+                .is_none()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

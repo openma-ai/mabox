@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::VfsError;
-use crate::engine::{MaboxVfsEngine, OpenFlags, ROOT_INO, VfsAttr};
+use crate::engine::{MaboxVfsEngine, OpenDirCursor, OpenFlags, ROOT_INO, VfsAttr};
 use crate::error::posix_errno;
 
 /// Maximum `lisafs` message payload size (2 MiB).
@@ -197,6 +197,8 @@ fn encode_error(errno: i32) -> (u16, Vec<u8>) {
     (msg_id::ERROR, code.to_le_bytes().to_vec())
 }
 
+type LisafsDirCursor = Arc<Mutex<(OpenDirCursor, usize)>>;
+
 /// Stateful per-connection `lisafs` session directly backed by [`MaboxVfsEngine`].
 pub struct LisafsSession {
     engine: Arc<MaboxVfsEngine>,
@@ -205,6 +207,14 @@ pub struct LisafsSession {
     control_fds: Mutex<HashMap<u64, u64>>,
     /// `open_fd -> engine_fh`.
     open_fds: Mutex<HashMap<u64, u64>>,
+    /// Streaming directory cursors keyed by `control_fd`: `(cursor, next_offset)`.
+    dir_cursors: Mutex<HashMap<u64, LisafsDirCursor>>,
+}
+
+impl Drop for LisafsSession {
+    fn drop(&mut self) {
+        self.release_all_fds();
+    }
 }
 
 impl std::fmt::Debug for LisafsSession {
@@ -224,16 +234,45 @@ impl LisafsSession {
             next_fd: AtomicU64::new(1),
             control_fds: Mutex::new(HashMap::new()),
             open_fds: Mutex::new(HashMap::new()),
+            dir_cursors: Mutex::new(HashMap::new()),
         }
     }
 
     fn alloc_control_fd(&self, ino: u64) -> u64 {
+        let _ = self.engine.pin_lisafs(ino);
         let fd = self.next_fd.fetch_add(1, Ordering::Relaxed);
         self.control_fds
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(fd, ino);
         fd
+    }
+
+    fn release_all_fds(&self) {
+        let dangling_open: Vec<u64> = self
+            .open_fds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain()
+            .map(|(_, fh)| fh)
+            .collect();
+        for fh in dangling_open {
+            let _ = self.engine.finalize_handle(fh, true);
+        }
+        self.dir_cursors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        let dangling_control: Vec<u64> = self
+            .control_fds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain()
+            .map(|(_, ino)| ino)
+            .collect();
+        for ino in dangling_control {
+            self.engine.unpin_lisafs(ino);
+        }
     }
 
     fn resolve_control_ino(&self, fd: u64) -> Result<u64, i32> {
@@ -308,17 +347,7 @@ impl LisafsSession {
 
         impl Drop for OpenFdCleanup<'_> {
             fn drop(&mut self) {
-                let dangling: Vec<u64> = self
-                    .0
-                    .open_fds
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .drain()
-                    .map(|(_, fh)| fh)
-                    .collect();
-                for fh in dangling {
-                    let _ = self.0.engine.finalize_handle(fh, true);
-                }
+                self.0.release_all_fds();
             }
         }
 
@@ -503,10 +532,18 @@ impl LisafsSession {
                     .finalize_handle(fh, true)
                     .map_err(|err| err.errno())?;
             } else {
-                self.control_fds
+                self.dir_cursors
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .remove(&fd);
+                if let Some(ino) = self
+                    .control_fds
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&fd)
+                {
+                    self.engine.unpin_lisafs(ino);
+                }
             }
         }
         Ok(Vec::new())
@@ -611,23 +648,69 @@ impl LisafsSession {
     fn handle_getdents64(&self, payload: &[u8]) -> Result<Vec<u8>, i32> {
         let mut cur = LisafsCursor::new(payload);
         let dir_fd = cur.read_u64()?;
-        let _count = cur.read_u32()?;
+        let req_count = (cur.read_u32()? as usize).min(MAX_LISAFS_MESSAGE_BYTES);
+        let cap = if req_count == 0 {
+            MAX_LISAFS_MESSAGE_BYTES
+        } else {
+            req_count.max(32)
+        };
         let dir_ino = self.resolve_control_ino(dir_fd)?;
-        let entries = self.engine.readdir(dir_ino).map_err(|err| err.errno())?;
-        let mut out = Vec::with_capacity(4 + entries.len().min(256) * 24);
+        let cursor_arc = {
+            let guard = self
+                .dir_cursors
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(existing) = guard.get(&dir_fd) {
+                Arc::clone(existing)
+            } else {
+                drop(guard);
+                let opened = self
+                    .engine
+                    .open_dir_cursor(dir_ino)
+                    .map_err(|err| err.errno())?;
+                let arc = Arc::new(Mutex::new((opened, 0usize)));
+                self.dir_cursors
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(dir_fd, Arc::clone(&arc));
+                arc
+            }
+        };
+
+        let mut guard = cursor_arc.lock().unwrap_or_else(PoisonError::into_inner);
+        let (ref mut cursor, ref mut offset) = *guard;
+        let parent_rel = cursor.rel_path().to_owned();
+        let mut out = Vec::with_capacity(4 + 256);
         out.extend_from_slice(&0_u32.to_le_bytes());
         let mut written: u32 = 0;
-        for entry in entries {
+        loop {
+            let entry = match self.engine.read_dir_cursor_entry(cursor, *offset) {
+                Ok(Some(e)) => e.clone(),
+                Ok(None) => break,
+                Err(err) => {
+                    if written == 0 {
+                        return Err(err.errno());
+                    }
+                    break;
+                }
+            };
             let entry_wire_len = 8 + 1 + 4 + entry.name.len();
+            if out.len().saturating_add(entry_wire_len) > cap && written > 0 {
+                break;
+            }
             if out.len().saturating_add(entry_wire_len) > MAX_LISAFS_MESSAGE_BYTES {
                 break;
             }
-            out.extend_from_slice(&entry.ino.to_le_bytes());
+            let ino = self
+                .engine
+                .readdir_ino_without_alloc(&parent_rel, &entry.name);
+            out.extend_from_slice(&ino.to_le_bytes());
             // Linux dirent64 d_type: DT_DIR = 4, DT_REG = 8.
             let d_type: u8 = if entry.is_dir { 4 } else { 8 };
             out.push(d_type);
             push_str(&mut out, &entry.name);
             written = written.saturating_add(1);
+            *offset = offset.saturating_add(1);
         }
         out[0..4].copy_from_slice(&written.to_le_bytes());
         Ok(out)
@@ -1042,6 +1125,83 @@ mod tests {
         let mut wire = Vec::new();
         write_lisafs_message(&mut wire, pread_id, &pread_resp)
             .expect("PREAD reply must always fit in a valid lisafs wire frame");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lisafs_control_fd_pins_and_streaming_getdents64_paginate_without_inode_pressure() {
+        let root = std::env::temp_dir().join(format!(
+            "mabox-lisafs-stream-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let store = Arc::new(InMemoryObjectStore::new("https://oss.example.com", "b"));
+        for i in 0..200_u32 {
+            store.seed_object(format!("f-{i:04}.txt"), b"v");
+        }
+        let cache =
+            Arc::new(TenantReadCache::new(VfsCacheConfig::new(root.join("cache"))).unwrap());
+        let cfg = ObjectStoreMountConfig {
+            endpoint: "https://oss.example.com".to_owned(),
+            bucket: "b".to_owned(),
+            quotas: mabox_control::VfsMountQuotas {
+                max_inodes: 8,
+                ..mabox_control::VfsMountQuotas::default()
+            },
+            ..ObjectStoreMountConfig::default()
+        };
+        let engine = Arc::new(
+            MaboxVfsEngine::new(
+                VfsEngineOptions::new("b", "tenant-1", "/mnt/b", root.join("stage"), 1, cfg),
+                store,
+                cache,
+            )
+            .unwrap(),
+        );
+        let session = LisafsSession::new(Arc::clone(&engine));
+        let (mid, mresp) = session.dispatch(msg_id::MOUNT, &[]);
+        assert_eq!(mid, msg_id::MOUNT);
+        let root_fd = u64::from_le_bytes(mresp[0..8].try_into().unwrap());
+
+        // 1) Stream all 200 entries with tiny 256-byte chunks -> resident inodes stay at ROOT_INO (1)!
+        let mut total_entries = 0u32;
+        loop {
+            let mut req = Vec::new();
+            req.extend_from_slice(&root_fd.to_le_bytes());
+            req.extend_from_slice(&256_u32.to_le_bytes());
+            let (id, resp) = session.dispatch(msg_id::GETDENTS64, &req);
+            assert_eq!(id, msg_id::GETDENTS64);
+            let count = u32::from_le_bytes(resp[0..4].try_into().unwrap());
+            if count == 0 {
+                break;
+            }
+            total_entries += count;
+        }
+        assert_eq!(total_entries, 200);
+        assert_eq!(engine.resident_inode_count(), 1);
+
+        // 2) WALK pins the walked inode (`lisafs_pins == 1`), and CLOSE unpins it (`lisafs_pins == 0`).
+        let mut walk_req = Vec::new();
+        walk_req.extend_from_slice(&root_fd.to_le_bytes());
+        walk_req.extend_from_slice(&1_u16.to_le_bytes());
+        push_str(&mut walk_req, "f-0000.txt");
+        let (wid, wresp) = session.dispatch(msg_id::WALK, &walk_req);
+        assert_eq!(wid, msg_id::WALK);
+        let ctrl_fd = u64::from_le_bytes(wresp[2..10].try_into().unwrap());
+        let walked_ino = u64::from_le_bytes(wresp[10..18].try_into().unwrap());
+        assert_eq!(engine.inode_pin_state(walked_ino).unwrap().lisafs_pins, 1);
+
+        let mut close_req = Vec::new();
+        close_req.extend_from_slice(&1_u32.to_le_bytes());
+        close_req.extend_from_slice(&ctrl_fd.to_le_bytes());
+        let (cid, _) = session.dispatch(msg_id::CLOSE, &close_req);
+        assert_eq!(cid, msg_id::CLOSE);
+        assert_eq!(engine.inode_pin_state(walked_ino).unwrap().lisafs_pins, 0);
 
         let _ = std::fs::remove_dir_all(&root);
     }

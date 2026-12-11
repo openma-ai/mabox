@@ -36,10 +36,10 @@ use mabox_node::{
     IsolateRuntimeConfig, LinuxNamespaceConfig, LinuxNamespaceRuntime, LoopbackNode,
     MAX_DRAIN_CONCURRENCY, MacosVmSlotCoordinator, ManagedRuntime, NodeMetricsServerHandle,
     NodeShard, OvercommitConfig, PeerArtifactServerHandle, PeerCasChunkFetcher, PeerClientConfig,
-    PeerFallbackBackend, PeerHintDirectory, PeerServerConfig, PhysicalCoreAllocator,
-    PreemptionProbeChain, PreemptionSeverity, RuntimeBackendKind, RuntimeSelection,
-    SandboxTelemetrySnapshot, ShardedWorkerConfig, WorkerPollRequest, WorkerPollResponse,
-    WslRuntime, WslRuntimeConfig, auto_worker_concurrency, auto_worker_shards,
+    PeerFallbackBackend, PeerHintDirectory, PeerHrwMetadataFetcher, PeerServerConfig,
+    PhysicalCoreAllocator, PreemptionProbeChain, PreemptionSeverity, RuntimeBackendKind,
+    RuntimeSelection, SandboxTelemetrySnapshot, ShardedWorkerConfig, WorkerPollRequest,
+    WorkerPollResponse, WslRuntime, WslRuntimeConfig, auto_worker_concurrency, auto_worker_shards,
     cleanup_sharded_orphans, detect_host_memory, detect_local_host_memory_mib,
     probe_host_runtime_report, probe_lazy_memory_capabilities, reattach_sharded_sandboxes,
     require_firecracker_host, resolve_availability_zone, run_sharded_worker,
@@ -1678,6 +1678,10 @@ fn serve_control(
         vfs.set_peer_chunk_fetcher(Some(Arc::new(PeerCasChunkFetcher::new(
             shared_storage.clone(),
             peer_backend,
+        ))));
+        vfs.set_peer_metadata_fetcher(Some(Arc::new(PeerHrwMetadataFetcher::new(
+            peer_hints.clone(),
+            peer_client_config.clone(),
         ))));
     }
     let reattach_enabled = env::var("MABOX_REATTACH_ON_RESTART").map_or(true, |raw| {

@@ -8,10 +8,12 @@
 
 pub mod cache;
 pub mod fence;
+pub mod inode_table;
 pub mod pmem_slab;
 pub mod staging;
 
 pub use cache::*;
 pub use fence::*;
+pub use inode_table::*;
 pub use pmem_slab::*;
 pub use staging::*;

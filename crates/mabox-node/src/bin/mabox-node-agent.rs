@@ -4538,6 +4538,7 @@ fn build_template_cli() -> Result<(), Box<dyn std::error::Error>> {
         vcpu_count: vcpu,
         memory_mib,
         gpu_count: 0,
+        dockerfile: None,
         disk_size_mib,
         arch,
         pool: env::var("MABOX_NODE_POOL").unwrap_or_else(|_| "default".to_owned()),

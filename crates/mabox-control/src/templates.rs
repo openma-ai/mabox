@@ -145,6 +145,27 @@ fn default_template_arch() -> String {
     }
 }
 
+/// Declarative `Dockerfile` source routed automatically through
+/// `PureBuildEngine::Buildkit` inside an isolated ephemeral microVM
+/// (ADR-024 Phase 4).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DockerfileBuildSpec {
+    /// Inline `Dockerfile` content (or relative path inside `context_ref` when
+    /// `context_ref` is provided and `content` is empty).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub content: String,
+    /// Optional content-addressed build context (`cas://<sha256>` tar/dir)
+    /// uploaded in Phase 1 (`Waiting -> Uploading`), or an absolute local path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_ref: Option<String>,
+    /// Optional multi-stage target stage (`--opt target=<stage>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_stage: Option<String>,
+    /// Optional standard Dockerfile build arguments (`--opt build-arg:K=V`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub build_args: BTreeMap<String, String>,
+}
+
 /// Declarative specification for building or registering a sandbox template.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TemplateSpec {
@@ -212,6 +233,10 @@ pub struct TemplateSpec {
     /// Snapshot baking (`0` = CPU-only template; #93).
     #[serde(default, skip_serializing_if = "crate::is_zero_u8")]
     pub gpu_count: u8,
+    /// Optional `Dockerfile` build source routed automatically through
+    /// `PureBuildEngine::Buildkit` inside an isolated microVM (ADR-024 Phase 4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dockerfile: Option<DockerfileBuildSpec>,
 }
 
 impl TemplateSpec {
@@ -222,6 +247,17 @@ impl TemplateSpec {
         self.isolation_class.unwrap_or(IsolationClass::MicroVm)
     }
 
+    /// Returns the effective build execution engine (`Buildkit` whenever
+    /// [`Self::dockerfile`] is specified, otherwise `NativeSteps`, ADR-024 §3).
+    #[must_use]
+    pub const fn effective_build_engine(&self) -> PureBuildEngine {
+        if self.dockerfile.is_some() {
+            PureBuildEngine::Buildkit
+        } else {
+            PureBuildEngine::NativeSteps
+        }
+    }
+
     /// Validates all fields fail-closed.
     ///
     /// # Errors
@@ -230,7 +266,49 @@ impl TemplateSpec {
     /// or contains disallowed values.
     #[allow(clippy::too_many_lines)]
     pub fn validate(&self) -> Result<(), ControlError> {
-        if let Some(base_id) = &self.base_template_id {
+        if let Some(df) = &self.dockerfile {
+            if df.content.trim().is_empty() && df.context_ref.is_none() {
+                return Err(ControlError::InvalidSpec(
+                    "dockerfile build requires non-empty content or context_ref".to_owned(),
+                ));
+            }
+            if df.content.contains('\0') {
+                return Err(ControlError::InvalidSpec(
+                    "dockerfile content must not contain NUL bytes".to_owned(),
+                ));
+            }
+            if let Some(ctx) = &df.context_ref {
+                let valid_ctx = (ctx.starts_with("cas://") || ctx.starts_with('/'))
+                    && !ctx.contains('\0')
+                    && !ctx.split('/').any(|seg| seg == "..");
+                if !valid_ctx {
+                    return Err(ControlError::InvalidSpec(format!(
+                        "dockerfile context_ref must be cas://<sha256> or a clean absolute path: {ctx:?}"
+                    )));
+                }
+            }
+            if let Some(stage) = &df.target_stage
+                && (stage.trim().is_empty()
+                    || stage
+                        .bytes()
+                        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace()))
+            {
+                return Err(ControlError::InvalidSpec(format!(
+                    "invalid dockerfile target_stage: {stage:?}"
+                )));
+            }
+            for (k, v) in &df.build_args {
+                if k.trim().is_empty()
+                    || k.contains('=')
+                    || k.contains('\0')
+                    || v.contains('\0')
+                {
+                    return Err(ControlError::InvalidSpec(format!(
+                        "invalid dockerfile build_arg key/value: {k:?}"
+                    )));
+                }
+            }
+        } else if let Some(base_id) = &self.base_template_id {
             validate_template_id(base_id)?;
             if !self.base_image.is_empty()
                 && (self.base_image.trim().is_empty()
@@ -1517,7 +1595,11 @@ pub fn allocate_template_build_on_record(
         tenant: record.tenant.clone(),
         template_id: record.template_id.clone(),
         version: next_version,
-        engine: input.engine,
+        engine: if input.spec.dockerfile.is_some() {
+            PureBuildEngine::Buildkit
+        } else {
+            input.engine
+        },
         phase,
         build_epoch: 0,
         base_template_id: resolved_parent_id.clone(),
@@ -2327,6 +2409,7 @@ mod tests {
                 auto_prewarm: false,
                 prewarm_replicas: None,
                 gpu_count: 0,
+                dockerfile: None,
             },
             resolved_oci_digest: None,
             rootfs_digest: Some("a".repeat(64)),
@@ -2434,6 +2517,7 @@ mod tests {
                 auto_prewarm: false,
                 prewarm_replicas: None,
                 gpu_count: 0,
+                dockerfile: None,
             },
             resolved_oci_digest: None,
             rootfs_digest: None,
@@ -2554,6 +2638,7 @@ mod tests {
             auto_prewarm: false,
             prewarm_replicas: None,
             gpu_count: 0,
+            dockerfile: None,
         };
 
         // Phase 1: allocate v1 (Waiting) -> not claimable until start.

@@ -1411,6 +1411,7 @@ mod tests {
             auto_prewarm: false,
             prewarm_replicas: None,
             gpu_count: 0,
+            dockerfile: None,
         };
         let airgapped = build_isolated_build_policy(&spec, Some("/sbin/mabox-init".to_owned()));
         assert_eq!(airgapped.network.default_egress, NetworkAction::Deny);
@@ -1832,6 +1833,7 @@ mod tests {
             auto_prewarm: false,
             prewarm_replicas: None,
             gpu_count: 0,
+            dockerfile: None,
         };
         let inc_policy = super::build_isolated_incremental_build_policy_for_host(
             &child_spec,
@@ -2147,6 +2149,7 @@ mod tests {
             auto_prewarm: false,
             prewarm_replicas: None,
             gpu_count: 0,
+            dockerfile: None,
         };
         let full_key_a = super::compute_full_template_cache_key(
             "tenant-a",

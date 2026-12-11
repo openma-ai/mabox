@@ -1398,6 +1398,7 @@ mod tests {
                 auto_prewarm: false,
                 prewarm_replicas: None,
                 gpu_count: 0,
+                dockerfile: None,
             },
             status: TemplateStatus::Building,
             resolved_oci_digest: None,

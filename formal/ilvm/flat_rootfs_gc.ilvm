@@ -1,0 +1,199 @@
+// First-Principles ILVM specification: ADR-024 Phase 3 Multi-Blob Flat
+// Runtime View, Depth-Bounded Immutable Auto-Flattening, and Crash-Safe
+// Object-Level Mark-Sweep GC (Issue #206, INV-S28, INV-L15).
+
+module flat_rootfs_gc version 1
+
+state FlatRootfsGcFsm {
+  // Abstract chain depth (0..=2 representing 0..=MAX_FLAT_VIEW_CHAIN_DEPTH).
+  chain_depth: u64 = 0,
+  // Highest derivation depth acknowledged to the caller.
+  derive_acked_depth: u64 = 0,
+  // Whether the immutable ancestor delta blob exists in remote CAS.
+  ancestor_present: bool = true,
+  // Whether the active Ready template flat view currently references ancestor.
+  template_refs_ancestor: bool = true,
+  // Whether a running Firecracker VM is actively reading via an older manifest
+  // that references ancestor.
+  vm_reader_active: bool = false,
+  // Whether an in-flight derivation/publish holds a temporary GC pin on ancestor.
+  deriving_pin: bool = false,
+  // Whether the cross-node gc_grace window has elapsed for ancestor.
+  grace_elapsed: bool = false,
+  // Whether a fresh immutable flattened view was published at the depth bound.
+  flattened_published: bool = false,
+
+  // RPC acknowledgment witnesses (must reflect real committed effects).
+  flatten_acked: bool = false,
+  gc_acked: bool = false,
+
+  // Safety violation latches (must remain false in every reachable state).
+  deleted_while_live_or_grace: bool = false,
+  historical_index_mutated: bool = false,
+  depth_overflow: bool = false,
+  refcount_underflow: bool = false,
+}
+
+effects {
+  // Append a new immutable delta blob onto the flat view fenced by `expected_depth`
+  // so exact retries after `Ambiguous`/`Cancel(applied=true)` are strictly idempotent
+  // and can never double-increment past the depth ceiling.
+  mutating derive_flat_view(expected_depth: u64) -> ()
+    apply {
+      if ancestor_present == true && template_refs_ancestor == true && deriving_pin == false {
+        if chain_depth == expected_depth && expected_depth < 2 {
+          chain_depth = expected_depth + 1;
+        } else {
+          if chain_depth != expected_depth + 1 {
+            depth_overflow = true;
+          }
+        }
+      } else {
+        depth_overflow = true;
+      }
+    };
+
+  // At the depth ceiling (chain_depth == 2), materialize a brand-new immutable
+  // single-blob flattened RootfsChunkIndex without mutating historical manifests.
+  mutating flatten_to_fresh_view() -> ()
+    apply {
+      if ancestor_present == true && template_refs_ancestor == true && deriving_pin == false && chain_depth == 2 {
+        chain_depth = 0;
+        template_refs_ancestor = false;
+        flattened_published = true;
+      } else {
+        if flattened_published == false {
+          historical_index_mutated = true;
+        }
+      }
+    };
+
+  // Object-level Mark-Sweep GC deletes the unreferenced ancestor blob strictly
+  // after VM readers, template refs, and derivation pins are zero AND gc_grace elapsed.
+  mutating gc_sweep_ancestor() -> ()
+    apply {
+      if ancestor_present == true
+        && template_refs_ancestor == false
+        && vm_reader_active == false
+        && deriving_pin == false
+        && grace_elapsed == true
+      {
+        ancestor_present = false;
+      } else {
+        if ancestor_present == true {
+          deleted_while_live_or_grace = true;
+        }
+      }
+    };
+}
+
+invariant INV_NO_LIVE_OR_GRACE_BLOB_DELETED "Ancestor blobs are never deleted while live, pinned, VM-referenced, or within gc_grace" {
+  deleted_while_live_or_grace == false &&
+  refcount_underflow == false &&
+  (grace_elapsed == true => template_refs_ancestor == false) &&
+  (ancestor_present == false => template_refs_ancestor == false && vm_reader_active == false && deriving_pin == false && grace_elapsed == true) &&
+  (gc_acked == true => ancestor_present == false)
+}
+
+invariant INV_HISTORICAL_INDEX_IMMUTABLE "Auto-flattening creates a fresh immutable index without mutating historical manifests" {
+  historical_index_mutated == false &&
+  (flattened_published == true => template_refs_ancestor == false && chain_depth == 0) &&
+  (flatten_acked == true => flattened_published == true)
+}
+
+invariant INV_CHAIN_DEPTH_BOUNDED "Flat-view chain depth stays strictly bounded by the auto-flatten ceiling and acked depth never leads durable depth" {
+  depth_overflow == false &&
+  chain_depth <= 2 &&
+  derive_acked_depth <= 2 &&
+  (flattened_published == false => derive_acked_depth <= chain_depth)
+}
+
+eventually strong_fair LIVE_UNREFERENCED_BLOB_RECLAIMED "Unreferenced ancestor blobs past gc_grace with zero readers and pins are eventually reclaimed" {
+  (ancestor_present == true && template_refs_ancestor == false && vm_reader_active == false && deriving_pin == false && grace_elapsed == true)
+    ~> (ancestor_present == false)
+}
+
+flow start_vm_reader()
+  requires ancestor_present == true && template_refs_ancestor == true && vm_reader_active == false
+{
+  vm_reader_active = true;
+  return Ok();
+}
+
+flow stop_vm_reader()
+  requires vm_reader_active == true
+{
+  if vm_reader_active == false {
+    refcount_underflow = true;
+  } else {
+    vm_reader_active = false;
+  }
+  return Ok();
+}
+
+flow acquire_deriving_pin()
+  requires ancestor_present == true && template_refs_ancestor == true && deriving_pin == false
+{
+  deriving_pin = true;
+  return Ok();
+}
+
+flow release_deriving_pin()
+  requires deriving_pin == true
+{
+  if deriving_pin == false {
+    refcount_underflow = true;
+  } else {
+    deriving_pin = false;
+  }
+  return Ok();
+}
+
+flow derive_next_generation()
+  requires ancestor_present == true && template_refs_ancestor == true && deriving_pin == false && chain_depth < 2
+{
+  let d = chain_depth;
+  @derive
+  perform derive_flat_view(d) on {
+    Rejected | Ambiguous => {
+      return Err("derive_retry");
+    }
+  };
+  if derive_acked_depth < d + 1 {
+    derive_acked_depth = d + 1;
+  }
+  return Ok();
+}
+
+flow auto_flatten_at_ceiling()
+  requires ancestor_present == true && template_refs_ancestor == true && deriving_pin == false && chain_depth == 2 && flatten_acked == false
+{
+  @flatten
+  perform flatten_to_fresh_view() on {
+    Rejected | Ambiguous => {
+      return Err("flatten_retry");
+    }
+  };
+  flatten_acked = true;
+  return Ok();
+}
+
+flow expire_grace_window()
+  requires ancestor_present == true && template_refs_ancestor == false && grace_elapsed == false
+{
+  grace_elapsed = true;
+  return Ok();
+}
+
+flow gc_sweep_dead_ancestor()
+  requires ancestor_present == true && template_refs_ancestor == false && vm_reader_active == false && deriving_pin == false && grace_elapsed == true && gc_acked == false
+{
+  @gc_sweep
+  perform gc_sweep_ancestor() on {
+    Rejected | Ambiguous => {
+      return Err("gc_retry");
+    }
+  };
+  gc_acked = true;
+  return Ok();
+}

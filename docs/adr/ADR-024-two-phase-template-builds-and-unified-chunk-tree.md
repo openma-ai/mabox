@@ -1,6 +1,6 @@
 # ADR-024: Two-Phase Template/Build Protocol, Content-Addressed Build Tree & Unified Chunk Pool
 
-- **Status**: Accepted (Phase 1 & Phase 2 Implemented; Phases 3–4 Sequenced)
+- **Status**: Accepted (Phases 1–4 Implemented)
 - **Date**: 2026-12-10
 - **Issues**: `#206` (Master Tracker), `#97` (CI OCI `diff_ids` Prefix `Base ext4 + Derived DiskDeltaRef`), `#123` (Incremental `--base-template` CoW Fork), `#92` (Working-Set Prefetch), `#148` (Tier-2 Write-Back)
 - **Related ADRs**: [ADR-011](ADR-011-oci-template-builder.md), [ADR-014](ADR-014-abstract-isolation-tiers-and-serverless-services.md), [ADR-018](ADR-018-fvdd-sans-io-core-and-verification-matrix.md), [ADR-019](ADR-019-memory-layer-compaction-pareto-frontier.md), [ADR-021](ADR-021-oss-bdp-adaptive-pack-and-generational-gc.md)
@@ -67,21 +67,21 @@ Instead, `mabox` builds bottom-up on its own storage primitives with a strictly 
 - Per-step disk-only `DiskDeltaRef` checkpoints using `LazyCowRootfsDevice` sealed generations (`export_active_dirty_extents` exporting only the current layer/step's 4 KiB dirty blocks, eliminating cumulative delta bloat) with longest-prefix `Fork(RestoreMode::Disk)` resume and object-level Mark-Sweep / LRU GC.
 - Clean separation of pre-`StartCmd` build disk checkpoints from post-`ReadyCmd` `GoldenSnapshot` (preventing runtime logs/PID files from leaking into child templates).
 
-### Phase 3 (Optional Future Storage Optimization) — Multi-Blob Flat Runtime View & Optional OverlayBD Read Adapter
+### Phase 3 — Multi-Blob Flat Runtime View, Object-Level Mark-Sweep GC & Pure-Rust OverlayBD Read Adapter
 
-- Optional flat `blobs[0..k]` multi-delta read view inside `RootfsChunkIndex` so hundreds of derived `Ready` templates share immutable ancestor layer/step delta blobs directly at runtime with $O(1)$ lookup and zero Pack Compaction (strictly object-level Mark-Sweep GC; deep chains `> 16` or hot templates materialize a fresh immutable flattened rootfs blob without mutating any historical manifest).
-- Optional pure-Rust read-only OverlayBD/zfile Referrer adapter implementing `CowBlockDevice` for zero-conversion streaming of pre-accelerated ACR images.
+- Backward-compatible flat multi-blob runtime view inside `RootfsChunkIndex` (`SeekableMemoryChunk::blob_id` + `MemoryChunkIndex::extra_blobs` + `chain_depth`, implemented in `LayerStore::derive_multi_blob_rootfs_chunk_index`) so hundreds of derived `Ready` templates share immutable ancestor layer/step delta blobs directly at runtime with $O(1)$ lookup and zero Pack Compaction (strictly object-level Mark-Sweep GC verified in [formal/ilvm/flat_rootfs_gc.ilvm](../../formal/ilvm/flat_rootfs_gc.ilvm) and [crates/mabox-core/src/fsm/flat_rootfs_gc.rs](../../crates/mabox-core/src/fsm/flat_rootfs_gc.rs), `INV-S28` / `INV-L15`; chains reaching `MAX_FLAT_VIEW_CHAIN_DEPTH = 16` auto-materialize a fresh immutable flattened rootfs blob without mutating any historical manifest).
+- Pure-Rust read-only OverlayBD/`zfile` Referrer adapter (`crates/mabox-oci/src/overlaybd.rs`, `crates/mabox-storage/src/overlaybd.rs`, and `crates/mabox-ublk/src/overlaybd.rs` implementing `CowBlockDevice`) for zero-conversion streaming of pre-accelerated ACR images wrapped with a 4 KiB writable `CoW` overlay.
 - Complementary CI OCI `diff_ids` prefix optimization tracked in `#97`.
 
 ### Phase 4 — Full Dockerfile Support (`BuildEngine::Buildkit` + `mabox-vfs` Zero-Credential Cache)
 
-- **All `Dockerfile` builds route cleanly through `PureBuildEngine::Buildkit`** inside an ephemeral isolated build microVM (no custom half-compatible Dockerfile parser to maintain; 100% compatibility with multi-stage builds, `ARG`, heredocs, `.dockerignore`, and `--mount=type=cache/secret/bind`).
+- **All `Dockerfile` builds route cleanly through `PureBuildEngine::Buildkit`** via optional `TemplateSpec::dockerfile` (`DockerfileBuildSpec`) inside an ephemeral isolated build microVM (no custom half-compatible Dockerfile parser to maintain; 100% compatibility with multi-stage builds, `ARG`, heredocs, `.dockerignore`, and `--mount=type=cache/secret/bind`).
 - **Zero-New-Proxy Cache via Existing `mabox-vfs` (`MountKind::ObjectStore`)**:
   - `buildkitd`'s random-write `cache.db` / `boltdb` stays on the build VM's ephemeral local disk (strictly respecting `AGENTS.md` §1).
-  - BuildKit `--import-cache type=local,src=/mnt/build-cache` / `--export-cache type=local,dest=/mnt/build-cache` targets a host-managed `mabox-vfs` `MountKind::ObjectStore` mount (pure streaming immutable OCI-layout `blobs/sha256/*` + per-template `index.json` under `build-cache/<tenant>/<template_id>/`).
+  - BuildKit `--import-cache type=local,src=/mnt/build-cache` / `--export-cache type=local,dest=/mnt/build-cache` targets a host-managed `mabox-vfs` `MountKind::ObjectStore` mount (`crates/mabox-node/src/buildkit.rs`, pure streaming immutable OCI-layout `blobs/sha256/*` + per-template `index.json` under `build-cache/<tenant>/<template_id>/`).
   - Inherits zero cloud credentials inside the VM (compatible with S3, R2, GCS, OSS, and MinIO without STS), shared host NVMe cache + `#85` AZ Peer CAS + `FUSE_PASSTHROUGH`, and host-enforced tenant prefix isolation + quota limits.
-- **Direct Target `ext4` Export & Fail-Closed Security Invariants**:
-  - BuildKit writes final rootfs directly to an attached target block device (`/dev/vdc`) via `--output type=local,dest=/mnt/out_ext4`, skipping tar compression/extraction, and hands off to `mabox` to bake the `GoldenSnapshot` + `WorkingSetProfile`.
+- **Direct Target `ext4` Export & Fail-Closed Security Invariants** (`INV-S29`, `INV-L16`, verified in [formal/ilvm/buildkit_sandbox.ilvm](../../formal/ilvm/buildkit_sandbox.ilvm) and [crates/mabox-core/src/fsm/buildkit_sandbox.rs](../../crates/mabox-core/src/fsm/buildkit_sandbox.rs)):
+  - BuildKit writes final rootfs directly to an attached target block device (`/dev/vdc`) via `--output type=local,dest=/mnt/out_ext4`, skipping tar compression/extraction, and hands off to `mabox` to validate the ext4 superblock magic (`0xEF53`) strictly in userspace and ingest opaque bytes into CAS.
   - **Three mandatory fail-closed boundaries**: (1) the host kernel **never mounts** `/dev/vdc` from an untrusted build VM (host reads opaque bytes into CAS only; L1 targets use userspace EROFS packing); (2) `RUN` sub-containers are isolated from `/mnt/build-cache` and `AF_VSOCK`; (3) outbound network remains governed by `mabox-proxy` allowlists + unconditional IMDS blocking.
 
 ## 4. Consequences

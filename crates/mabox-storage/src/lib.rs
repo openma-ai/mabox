@@ -10,6 +10,7 @@ pub mod compat;
 pub mod discovery;
 pub mod dormant;
 pub mod ext4_reader;
+pub mod overlaybd;
 pub mod pack;
 pub mod peer;
 pub mod upload_queue;
@@ -51,6 +52,10 @@ pub use ext4_reader::{
     Ext4DirEntry, Ext4Error, Ext4FileData, Ext4RangeFileData, Ext4Reader, Ext4Stat,
 };
 pub use mabox_core::fsm::checkpoint::tier2_writeback::{Tier2ChunkPhase, WriteBackReplication};
+pub use mabox_core::fsm::flat_rootfs_gc::{
+    FlatViewDerivationDecision, MAX_FLAT_VIEW_CHAIN_DEPTH, ObjectGcSweepDecision,
+    evaluate_flat_view_derivation, evaluate_object_gc_sweep,
+};
 pub use mabox_core::{CheckpointKind, NvmeCacheDomain, SharedNvmeCacheBudget};
 pub use pack::{
     ChainedPartitionReader, CoalescedPackSink, CoalescedPackSinkConfig, CoalescedPackSinkStats,
@@ -457,13 +462,21 @@ pub struct DiskDeltaRef {
     pub extents: Vec<DiskDeltaExtent>,
 }
 
-/// One fixed-size slice inside a seekable chunked base-memory blob.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero_u16(value: &u16) -> bool {
+    *value == 0
+}
+
+/// One fixed-size slice inside a seekable chunked base-memory or flat rootfs
+/// blob.
 ///
 /// All-zero chunks omit remote bytes completely (`blob_len == 0`,
 /// `compressed == false`, `raw_sha256 == None`). Non-zero chunks store
 /// either zstd-compressed or raw bytes inside
-/// [`MemoryChunkIndex::chunked_blob`] along with the SHA-256 digest of their
-/// uncompressed bytes for fail-closed per-chunk integrity verification.
+/// [`MemoryChunkIndex::chunked_blob`] (`blob_id == 0`) or
+/// [`MemoryChunkIndex::extra_blobs`]`[blob_id - 1]` (`blob_id > 0`) along with
+/// the SHA-256 digest of their uncompressed bytes for fail-closed per-chunk
+/// integrity verification.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SeekableMemoryChunk {
     pub blob_offset: u64,
@@ -473,10 +486,15 @@ pub struct SeekableMemoryChunk {
     pub compressed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_sha256: Option<Digest>,
+    /// Index into the flat view's immutable blob table (`0` = primary
+    /// `chunked_blob`; `i >= 1` = `extra_blobs[i - 1]`, ADR-024 Phase 3).
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub blob_id: u16,
 }
 
-/// Seekable chunk index describing a single raw CAS blob (`chunked_blob`)
-/// backing cross-node lazy UFFD range fetches of a checkpoint's base memory.
+/// Seekable chunk index describing one or more immutable CAS blobs
+/// (`chunked_blob` plus optional `extra_blobs`) backing cross-node $O(1)$ lazy
+/// range fetches without Pack Compaction (ADR-024 Phase 3).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct MemoryChunkIndex {
     pub chunked_blob: BlobRef,
@@ -486,6 +504,38 @@ pub struct MemoryChunkIndex {
     /// directed sequential replay prefetch on cross-node lazy restores.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_set: Option<WorkingSetProfile>,
+    /// Optional additional immutable delta chunked CAS blobs referenced by
+    /// chunks with `blob_id > 0` (`blob_id == i` maps to `extra_blobs[i - 1]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_blobs: Vec<BlobRef>,
+    /// Multi-blob derivation chain depth (`0` for fresh single-blob views,
+    /// bounded by [`MAX_FLAT_VIEW_CHAIN_DEPTH`] before immutable flattening).
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub chain_depth: u16,
+}
+
+impl MemoryChunkIndex {
+    /// Resolves the immutable [`BlobRef`] backing `blob_id` in $O(1)$ time.
+    #[must_use]
+    pub fn blob_ref_for_id(&self, blob_id: u16) -> Option<&BlobRef> {
+        if blob_id == 0 {
+            Some(&self.chunked_blob)
+        } else {
+            self.extra_blobs.get(usize::from(blob_id - 1))
+        }
+    }
+
+    /// Returns every immutable chunked blob digest referenced by this flat view
+    /// (`chunked_blob` plus all `extra_blobs`) for object-level Mark-Sweep GC.
+    #[must_use]
+    pub fn all_blob_digests(&self) -> Vec<Digest> {
+        let mut out = Vec::with_capacity(1 + self.extra_blobs.len());
+        out.push(self.chunked_blob.digest.clone());
+        for extra in &self.extra_blobs {
+            out.push(extra.digest.clone());
+        }
+        out
+    }
 }
 
 /// Schema version for sidecar [`RootfsChunkIndex`] objects stored under
@@ -539,6 +589,21 @@ impl RootfsChunkIndex {
             .as_ref()
             .or(self.chunk_index.working_set.as_ref())
             .filter(|ws| !ws.is_empty())
+    }
+
+    /// Returns all immutable CAS blob digests referenced by this flat rootfs
+    /// view (`chunked_blob`, every ancestor/delta blob in `extra_blobs`, and
+    /// any packed working-set blob) for object-level Mark-Sweep GC (`INV-S28`).
+    #[must_use]
+    pub fn referenced_blob_digests(&self) -> Vec<Digest> {
+        let mut digests = self.chunk_index.all_blob_digests();
+        if let Some(ws_digest) = self
+            .effective_working_set()
+            .and_then(WorkingSetProfile::packed_blob_digest)
+        {
+            digests.push(ws_digest.clone());
+        }
+        digests
     }
 }
 
@@ -965,6 +1030,7 @@ struct LazyChunkedMemory {
     logical_bytes: u64,
     chunk_bytes: u32,
     chunked_blob_digest: Digest,
+    extra_blob_digests: Box<[Digest]>,
     chunks: Box<[SeekableMemoryChunk]>,
     chunk_states: Box<[AtomicU8]>,
     in_flight_lock: Mutex<()>,
@@ -1048,6 +1114,12 @@ impl LazyChunkedMemory {
             logical_bytes,
             chunk_bytes: chunk_index.chunk_bytes,
             chunked_blob_digest: chunk_index.chunked_blob.digest.clone(),
+            extra_blob_digests: chunk_index
+                .extra_blobs
+                .iter()
+                .map(|b| b.digest.clone())
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
             chunks: chunk_index.chunks.clone().into_boxed_slice(),
             chunk_states,
             in_flight_lock: Mutex::new(()),
@@ -1074,6 +1146,16 @@ impl LazyChunkedMemory {
             bdp_policy: sanitized_policy,
             readahead: DemandReadaheadTracker::new(),
         })
+    }
+
+    fn blob_digest_for_id(&self, blob_id: u16) -> &Digest {
+        if blob_id == 0 {
+            &self.chunked_blob_digest
+        } else {
+            self.extra_blob_digests
+                .get(usize::from(blob_id - 1))
+                .unwrap_or(&self.chunked_blob_digest)
+        }
     }
 
     fn cancel_background_prefetch(&self) {
@@ -1401,6 +1483,7 @@ impl LazyChunkedMemory {
         let mut cursor = 0_usize;
         while cursor < hot_chunk_indices.len() && !self.cancel_prefetch.load(Ordering::Acquire) {
             let mut claimed = Vec::new();
+            let mut batch_blob_id = 0_u16;
             let mut batch_offset = 0_u64;
             let mut prev_end = 0_u64;
 
@@ -1422,7 +1505,8 @@ impl LazyChunkedMemory {
                     break;
                 }
                 if !claimed.is_empty()
-                    && (chunk.blob_offset != prev_end
+                    && (chunk.blob_id != batch_blob_id
+                        || chunk.blob_offset != prev_end
                         || (prev_end - batch_offset).saturating_add(len)
                             > EAGER_PREFETCH_STRIPE_BYTES)
                 {
@@ -1444,6 +1528,7 @@ impl LazyChunkedMemory {
                     continue;
                 }
                 if claimed.is_empty() {
+                    batch_blob_id = chunk.blob_id;
                     batch_offset = chunk.blob_offset;
                 }
                 prev_end = chunk.blob_offset + len;
@@ -1455,7 +1540,12 @@ impl LazyChunkedMemory {
                 let batch_len = prev_end - batch_offset;
                 let count = claimed.len() as u64;
                 if self
-                    .fetch_and_commit_background_batch(&claimed, batch_offset, batch_len)
+                    .fetch_and_commit_background_batch(
+                        batch_blob_id,
+                        &claimed,
+                        batch_offset,
+                        batch_len,
+                    )
                     .is_ok()
                 {
                     self.working_set_chunks_loaded
@@ -1476,6 +1566,7 @@ impl LazyChunkedMemory {
         let mut current: Vec<usize> = Vec::new();
         let mut current_bytes = 0_u64;
         let mut total_bytes = 0_u64;
+        let mut prev_blob_id: Option<u16> = None;
         let mut prev_end: Option<u64> = None;
 
         for (idx, chunk) in self.chunks.iter().enumerate() {
@@ -1486,7 +1577,8 @@ impl LazyChunkedMemory {
             if total_bytes.saturating_add(len) > budget_bytes {
                 break;
             }
-            let contiguous = prev_end.is_some_and(|end| chunk.blob_offset == end);
+            let contiguous = prev_blob_id == Some(chunk.blob_id)
+                && prev_end.is_some_and(|end| chunk.blob_offset == end);
             if !current.is_empty()
                 && (!contiguous || current_bytes.saturating_add(len) > EAGER_PREFETCH_STRIPE_BYTES)
             {
@@ -1496,6 +1588,7 @@ impl LazyChunkedMemory {
             current.push(idx);
             current_bytes = current_bytes.saturating_add(len);
             total_bytes = total_bytes.saturating_add(len);
+            prev_blob_id = Some(chunk.blob_id);
             prev_end = Some(chunk.blob_offset + len);
         }
         if !current.is_empty() {
@@ -1538,6 +1631,7 @@ impl LazyChunkedMemory {
         let mut cursor = 0_usize;
         while cursor < stripe.len() && !self.cancel_prefetch.load(Ordering::Acquire) {
             let mut claimed = Vec::new();
+            let mut batch_blob_id = 0_u16;
             let mut batch_offset = 0_u64;
             let mut prev_end = 0_u64;
 
@@ -1548,7 +1642,9 @@ impl LazyChunkedMemory {
                 if chunk.blob_len == 0 {
                     continue;
                 }
-                if !claimed.is_empty() && chunk.blob_offset != prev_end {
+                if !claimed.is_empty()
+                    && (chunk.blob_id != batch_blob_id || chunk.blob_offset != prev_end)
+                {
                     cursor -= 1;
                     break;
                 }
@@ -1567,6 +1663,7 @@ impl LazyChunkedMemory {
                     continue;
                 }
                 if claimed.is_empty() {
+                    batch_blob_id = chunk.blob_id;
                     batch_offset = chunk.blob_offset;
                 }
                 prev_end = chunk.blob_offset + u64::from(chunk.blob_len);
@@ -1575,13 +1672,19 @@ impl LazyChunkedMemory {
 
             if !claimed.is_empty() {
                 let batch_len = prev_end - batch_offset;
-                let _ = self.fetch_and_commit_background_batch(&claimed, batch_offset, batch_len);
+                let _ = self.fetch_and_commit_background_batch(
+                    batch_blob_id,
+                    &claimed,
+                    batch_offset,
+                    batch_len,
+                );
             }
         }
     }
 
     fn fetch_and_commit_background_batch(
         &self,
+        blob_id: u16,
         claimed: &[usize],
         batch_offset: u64,
         batch_len: u64,
@@ -1595,8 +1698,9 @@ impl LazyChunkedMemory {
         };
         let mut decoded_chunks: Vec<(usize, Vec<u8>)> = Vec::with_capacity(claimed.len());
         let fetch_started = Instant::now();
+        let target_digest = self.blob_digest_for_id(blob_id);
         let _wire_bytes = self.remote.fetch_blob_range_verified(
-            &self.chunked_blob_digest,
+            target_digest,
             batch_offset,
             batch_len,
             &mut |wire_bytes| {
@@ -1633,6 +1737,12 @@ impl LazyChunkedMemory {
         self.logical_bytes == logical_bytes
             && self.chunk_bytes == chunk_index.chunk_bytes
             && self.chunked_blob_digest == chunk_index.chunked_blob.digest
+            && self.extra_blob_digests.len() == chunk_index.extra_blobs.len()
+            && self
+                .extra_blob_digests
+                .iter()
+                .zip(&chunk_index.extra_blobs)
+                .all(|(lhs, rhs)| *lhs == rhs.digest)
             && self.chunks.as_ref() == chunk_index.chunks.as_slice()
     }
 
@@ -1796,7 +1906,7 @@ impl LazyChunkedMemory {
                     // window remain coalesced into one remote Range-GET.
                     continue;
                 }
-                if next_chunk.blob_offset != prev_end {
+                if next_chunk.blob_id != primary.blob_id || next_chunk.blob_offset != prev_end {
                     break;
                 }
                 let next_len = u64::from(next_chunk.blob_len);
@@ -1826,6 +1936,7 @@ impl LazyChunkedMemory {
             let batch_offset = primary.blob_offset;
             let batch_len = prev_end - batch_offset;
             return self.fetch_and_commit_batch(
+                primary.blob_id,
                 &claimed,
                 batch_offset,
                 batch_len,
@@ -1836,8 +1947,10 @@ impl LazyChunkedMemory {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fetch_and_commit_batch(
         &self,
+        blob_id: u16,
         claimed: &[usize],
         batch_offset: u64,
         batch_len: u64,
@@ -1854,8 +1967,9 @@ impl LazyChunkedMemory {
         };
         let mut decoded_chunks: Vec<(usize, Vec<u8>)> = Vec::with_capacity(claimed.len());
         let fetch_started = Instant::now();
+        let target_digest = self.blob_digest_for_id(blob_id);
         let _wire_bytes = self.remote.fetch_blob_range_verified(
-            &self.chunked_blob_digest,
+            target_digest,
             batch_offset,
             batch_len,
             &mut |wire_bytes| {
@@ -2012,6 +2126,7 @@ fn write_seekable_memory_chunk(
             raw_len,
             compressed: false,
             raw_sha256: None,
+            blob_id: 0,
         });
     }
     let raw_sha256 = Digest::from_bytes(slice);
@@ -2031,6 +2146,7 @@ fn write_seekable_memory_chunk(
                 raw_len,
                 compressed: true,
                 raw_sha256: Some(raw_sha256),
+                blob_id: 0,
             })
         }
         _ => {
@@ -2045,6 +2161,7 @@ fn write_seekable_memory_chunk(
                 raw_len,
                 compressed: false,
                 raw_sha256: Some(raw_sha256),
+                blob_id: 0,
             })
         }
     }
@@ -7452,6 +7569,287 @@ impl LayerStore {
         Ok(Some(rootfs_index))
     }
 
+    /// Derives a new immutable $O(1)$ multi-blob flat [`RootfsChunkIndex`] from
+    /// an existing parent flat view plus a child 4 KiB [`DiskDeltaRef`]
+    /// (ADR-024 Phase 3, `INV-S28`).
+    ///
+    /// - When `parent_index.chunk_index.chain_depth < max_chain_depth`, only
+    ///   the dirty chunks touched by `delta.extents` are re-compressed and
+    ///   uploaded as one small immutable delta blob appended to `extra_blobs`;
+    ///   all untouched chunks keep pointing directly into ancestor blobs with
+    ///   $O(1)$ lookup and zero ancestor mutation.
+    /// - When `parent_index.chunk_index.chain_depth >= max_chain_depth`,
+    ///   auto-materializes a brand-new immutable single-blob flattened
+    ///   [`RootfsChunkIndex`] (`extra_blobs = []`, `chain_depth = 0`) without
+    ///   mutating any historical manifest (eliminating running-VM `404/-EIO`
+    ///   hazards completely).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if parent/delta blobs cannot be read or remote
+    /// publication fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn derive_multi_blob_rootfs_chunk_index(
+        &self,
+        parent_rootfs_digest: &Digest,
+        derived_rootfs_digest: &Digest,
+        delta: &DiskDeltaRef,
+        max_chain_depth: u16,
+    ) -> Result<Option<(RootfsChunkIndex, u64)>, StorageError> {
+        let Some(remote) = self.writable_remote() else {
+            return Ok(None);
+        };
+        if !remote.supports_range_fetch() {
+            return Ok(None);
+        }
+        self.ensure_layout()?;
+
+        let Some(parent_lazy) = self.open_lazy_rootfs(parent_rootfs_digest)? else {
+            return Ok(None);
+        };
+        let parent_index = parent_lazy.index().clone();
+        if delta.logical_bytes != parent_index.logical_bytes {
+            return Err(StorageError::Backend(format!(
+                "delta logical_bytes {} does not match parent flat view {}",
+                delta.logical_bytes, parent_index.logical_bytes
+            )));
+        }
+        let chunk_bytes = parent_index.chunk_index.chunk_bytes;
+        let chunk_size = u64::from(chunk_bytes);
+
+        // Group delta extents by owning 256 KiB logical chunk index.
+        let mut extents_by_chunk: BTreeMap<usize, Vec<(usize, u64, usize)>> = BTreeMap::new();
+        for ext in &delta.extents {
+            if ext.length_bytes == 0 {
+                continue;
+            }
+            let end = ext.offset_bytes.checked_add(ext.length_bytes).ok_or_else(|| {
+                StorageError::Backend("disk delta extent offset overflow".into())
+            })?;
+            if end > parent_index.logical_bytes {
+                return Err(StorageError::Backend(format!(
+                    "disk delta extent [{}..{end}) exceeds logical size {}",
+                    ext.offset_bytes, parent_index.logical_bytes
+                )));
+            }
+            let mut cur_logical = ext.offset_bytes;
+            let mut cur_blob = ext.blob_offset_bytes;
+            while cur_logical < end {
+                let chunk_idx = usize::try_from(cur_logical / chunk_size).map_err(|_| {
+                    StorageError::Backend("flat view chunk index overflow".into())
+                })?;
+                let chunk_start = (chunk_idx as u64) * chunk_size;
+                let in_chunk_off = usize::try_from(cur_logical - chunk_start).map_err(|_| {
+                    StorageError::Backend("flat view in-chunk offset overflow".into())
+                })?;
+                let chunk_end = (chunk_start + chunk_size).min(parent_index.logical_bytes);
+                let take = usize::try_from((chunk_end - cur_logical).min(end - cur_logical))
+                    .map_err(|_| StorageError::Backend("flat view extent take overflow".into()))?;
+                extents_by_chunk
+                    .entry(chunk_idx)
+                    .or_default()
+                    .push((in_chunk_off, cur_blob, take));
+                cur_logical += take as u64;
+                cur_blob += take as u64;
+            }
+        }
+
+        let delta_blob_path = if let Some(packed) = &delta.packed_blob {
+            let (_, path) = self.ensure_blob_local(&packed.digest)?;
+            Some(path)
+        } else {
+            None
+        };
+        let mut delta_file = match delta_blob_path {
+            Some(path) => Some(File::open(path).map_err(StorageError::Io)?),
+            None => None,
+        };
+
+        let decision = evaluate_flat_view_derivation(
+            parent_index.chunk_index.chain_depth,
+            max_chain_depth,
+        );
+
+        let tmp_dir = self.root.join("tmp");
+        fs::create_dir_all(&tmp_dir).map_err(StorageError::Io)?;
+        let temp_path = tmp_dir.join(format!(
+            "flat-delta-{}-{}.tmp",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let result = (|| -> Result<(RootfsChunkIndex, u64), StorageError> {
+            let out_file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&temp_path)
+                .map_err(StorageError::Io)?;
+            let mut output = io::BufWriter::with_capacity(256 * 1024, out_file);
+            let mut hasher = Sha256::new();
+            let mut chunked_offset = 0_u64;
+            let mut compressor = zstd::bulk::Compressor::new(3)
+                .map_err(|err| StorageError::Backend(format!("zstd compressor init: {err}")))?;
+
+            let apply_extents =
+                |raw_buf: &mut [u8],
+                 slices: &[(usize, u64, usize)],
+                 delta_file: &mut Option<File>|
+                 -> Result<(), StorageError> {
+                    if slices.is_empty() {
+                        return Ok(());
+                    }
+                    let file = delta_file.as_mut().ok_or_else(|| {
+                        StorageError::Backend(
+                            "disk delta carries extents without packed_blob".into(),
+                        )
+                    })?;
+                    for &(in_chunk_off, blob_off, take) in slices {
+                        file.seek(SeekFrom::Start(blob_off))
+                            .map_err(StorageError::Io)?;
+                        file.read_exact(&mut raw_buf[in_chunk_off..in_chunk_off + take])
+                            .map_err(StorageError::Io)?;
+                    }
+                    Ok(())
+                };
+
+            let (new_chunk_index, uploaded_wire_bytes) = match decision {
+                FlatViewDerivationDecision::DeriveMultiBlob { next_chain_depth } => {
+                    if extents_by_chunk.is_empty() {
+                        // Pure metadata/no-op delta: reuse parent chunks as-is!
+                        let mut cloned = parent_index.chunk_index.clone();
+                        cloned.working_set = None;
+                        cloned.chain_depth = next_chain_depth;
+                        (cloned, 0_u64)
+                    } else {
+                        let new_blob_id = u16::try_from(parent_index.chunk_index.extra_blobs.len() + 1)
+                            .map_err(|_| {
+                                StorageError::Backend("flat view extra_blobs overflow".into())
+                            })?;
+                        let mut new_chunks = parent_index.chunk_index.chunks.clone();
+                        for (chunk_idx, slices) in &extents_by_chunk {
+                            let existing = new_chunks.get(*chunk_idx).ok_or_else(|| {
+                                StorageError::Backend(format!(
+                                    "flat view chunk index {chunk_idx} out of bounds"
+                                ))
+                            })?;
+                            let raw_len = existing.raw_len;
+                            let mut raw_buf = vec![0_u8; raw_len as usize];
+                            parent_lazy.read_exact_at((*chunk_idx as u64) * chunk_size, &mut raw_buf)?;
+                            apply_extents(&mut raw_buf, slices, &mut delta_file)?;
+                            let mut updated = write_seekable_memory_chunk(
+                                &raw_buf,
+                                raw_len,
+                                &mut chunked_offset,
+                                &mut compressor,
+                                &mut output,
+                                &mut hasher,
+                            )?;
+                            if updated.blob_len > 0 {
+                                updated.blob_id = new_blob_id;
+                            }
+                            new_chunks[*chunk_idx] = updated;
+                        }
+                        output.flush().map_err(StorageError::Io)?;
+                        drop(output);
+                        let delta_chunk_digest = Digest(hex_encode(&hasher.finalize()));
+                        let object_path = self.object_path(&delta_chunk_digest);
+                        self.install_object(&temp_path, &object_path)?;
+                        self.promote_hot_without_eviction(&delta_chunk_digest)?;
+                        self.record_verified(&delta_chunk_digest, &object_path, chunked_offset);
+                        remote.publish_raw_blob(
+                            &delta_chunk_digest,
+                            &object_path,
+                            chunked_offset,
+                        )?;
+                        let mut extra_blobs = parent_index.chunk_index.extra_blobs.clone();
+                        extra_blobs.push(BlobRef {
+                            digest: delta_chunk_digest,
+                            bytes: chunked_offset,
+                        });
+                        (
+                            MemoryChunkIndex {
+                                chunked_blob: parent_index.chunk_index.chunked_blob.clone(),
+                                chunk_bytes,
+                                chunks: new_chunks,
+                                working_set: None,
+                                extra_blobs,
+                                chain_depth: next_chain_depth,
+                            },
+                            chunked_offset,
+                        )
+                    }
+                }
+                FlatViewDerivationDecision::AutoFlattenFresh => {
+                    // Depth ceiling reached: materialize a fresh immutable
+                    // single-blob flat view (`chain_depth = 0`, `extra_blobs = []`)
+                    // without mutating any historical manifest (`INV-S28`).
+                    let mut new_chunks = Vec::with_capacity(parent_index.chunk_index.chunks.len());
+                    for (chunk_idx, existing) in parent_index.chunk_index.chunks.iter().enumerate() {
+                        let raw_len = existing.raw_len;
+                        let mut raw_buf = vec![0_u8; raw_len as usize];
+                        if existing.blob_len > 0 || extents_by_chunk.contains_key(&chunk_idx) {
+                            if existing.blob_len > 0 {
+                                parent_lazy
+                                    .read_exact_at((chunk_idx as u64) * chunk_size, &mut raw_buf)?;
+                            }
+                            if let Some(slices) = extents_by_chunk.get(&chunk_idx) {
+                                apply_extents(&mut raw_buf, slices, &mut delta_file)?;
+                            }
+                        }
+                        let chunk = write_seekable_memory_chunk(
+                            &raw_buf,
+                            raw_len,
+                            &mut chunked_offset,
+                            &mut compressor,
+                            &mut output,
+                            &mut hasher,
+                        )?;
+                        new_chunks.push(chunk);
+                    }
+                    output.flush().map_err(StorageError::Io)?;
+                    drop(output);
+                    let flat_digest = Digest(hex_encode(&hasher.finalize()));
+                    let object_path = self.object_path(&flat_digest);
+                    self.install_object(&temp_path, &object_path)?;
+                    self.promote_hot_without_eviction(&flat_digest)?;
+                    self.record_verified(&flat_digest, &object_path, chunked_offset);
+                    remote.publish_raw_blob(&flat_digest, &object_path, chunked_offset)?;
+                    (
+                        MemoryChunkIndex {
+                            chunked_blob: BlobRef {
+                                digest: flat_digest,
+                                bytes: chunked_offset,
+                            },
+                            chunk_bytes,
+                            chunks: new_chunks,
+                            working_set: None,
+                            extra_blobs: Vec::new(),
+                            chain_depth: 0,
+                        },
+                        chunked_offset,
+                    )
+                }
+            };
+
+            let derived_index = RootfsChunkIndex {
+                schema_version: ROOTFS_CHUNK_INDEX_SCHEMA_VERSION,
+                rootfs_digest: derived_rootfs_digest.clone(),
+                logical_bytes: parent_index.logical_bytes,
+                chunk_index: new_chunk_index,
+                working_set: None,
+            };
+            validate_rootfs_chunk_index(&derived_index)?;
+            remote.publish_rootfs_chunk_index(&derived_index)?;
+            let local_index_path = self.rootfs_chunk_index_path(derived_rootfs_digest);
+            let encoded = serde_json::to_vec(&derived_index).map_err(StorageError::Json)?;
+            write_atomic(&local_index_path, &encoded)?;
+            Ok((derived_index, uploaded_wire_bytes))
+        })();
+        if temp_path.exists() {
+            let _ = fs::remove_file(&temp_path);
+        }
+        result.map(Some)
+    }
+
     /// Opens a node-wide shared [`LazyChunkedRootfs`] for `rootfs_digest` when
     /// a remote Range-GET backend and a published [`RootfsChunkIndex`] are
     /// available.
@@ -9858,6 +10256,7 @@ impl LayerStore {
                                         raw_len: chunk_data.raw_len,
                                         compressed: chunk_data.compressed,
                                         raw_sha256: chunk_data.raw_sha256,
+                                        blob_id: 0,
                                     });
                                     next_idx += 1;
                                 }
@@ -9909,6 +10308,8 @@ impl LayerStore {
                 chunk_bytes,
                 chunks,
                 working_set: None,
+                extra_blobs: Vec::new(),
+                chain_depth: 0,
             })
         })();
         if result.is_err() {
@@ -15635,13 +16036,7 @@ impl LayerStore {
         let _ = self;
         for rootfs_index in remote.list_rootfs_chunk_indices()? {
             if live.contains(&rootfs_index.rootfs_digest) {
-                live.insert(rootfs_index.chunk_index.chunked_blob.digest.clone());
-                if let Some(ws_digest) = rootfs_index
-                    .effective_working_set()
-                    .and_then(WorkingSetProfile::packed_blob_digest)
-                {
-                    live.insert(ws_digest.clone());
-                }
+                live.extend(rootfs_index.referenced_blob_digests());
             }
         }
         Ok(())
@@ -17299,24 +17694,29 @@ fn sweep_remote_blobs_with_grace(
     let mut dead = Vec::new();
     for blob in remote.list_blobs_with_metadata()? {
         report.scanned_blobs += 1;
-        if live.contains(&blob.digest) {
-            report.retained_blobs += 1;
-            continue;
-        }
-        if grace_ms > 0 {
-            let within_grace = match blob.last_modified_unix_ms {
-                Some(modified_ms) => modified_ms > cutoff_ms,
+        let is_live = live.contains(&blob.digest);
+        let grace_elapsed = if grace_ms == 0 {
+            true
+        } else {
+            match blob.last_modified_unix_ms {
+                Some(modified_ms) => modified_ms <= cutoff_ms,
                 // Fail closed: if `gc_grace > 0` and remote cannot prove blob
                 // age, do not delete an object that could be in flight.
-                None => true,
-            };
-            if within_grace {
+                None => false,
+            }
+        };
+        match evaluate_object_gc_sweep(is_live, false, false, grace_elapsed) {
+            ObjectGcSweepDecision::KeepLiveOrPinned => {
+                report.retained_blobs += 1;
+            }
+            ObjectGcSweepDecision::KeepWithinGrace => {
                 report.retained_blobs += 1;
                 report.skipped_within_grace += 1;
-                continue;
+            }
+            ObjectGcSweepDecision::DeleteSafe => {
+                dead.push(blob.digest);
             }
         }
-        dead.push(blob.digest);
     }
     if !dead.is_empty() {
         let deleted = remote.remove_blobs_batch(&dead)?;
@@ -18028,14 +18428,21 @@ fn validate_memory_chunk_index(
                     "non-zero memory chunk {idx} must carry raw_sha256"
                 )));
             }
+            let target_blob = index.blob_ref_for_id(chunk.blob_id).ok_or_else(|| {
+                StorageError::Backend(format!(
+                    "memory chunk {idx} references unknown blob_id {} (extra_blobs={})",
+                    chunk.blob_id,
+                    index.extra_blobs.len()
+                ))
+            })?;
             let blob_end = chunk
                 .blob_offset
                 .checked_add(u64::from(chunk.blob_len))
                 .ok_or_else(|| StorageError::Backend("memory chunk blob offset overflow".into()))?;
-            if blob_end > index.chunked_blob.bytes {
+            if blob_end > target_blob.bytes {
                 return Err(StorageError::Backend(format!(
-                    "memory chunk {idx} slice [{}..{blob_end}) exceeds chunked_blob length {}",
-                    chunk.blob_offset, index.chunked_blob.bytes
+                    "memory chunk {idx} slice [{}..{blob_end}) exceeds blob_id {} length {}",
+                    chunk.blob_offset, chunk.blob_id, target_blob.bytes
                 )));
             }
         }
@@ -18071,7 +18478,7 @@ pub fn manifest_digests(manifest: &CheckpointManifest) -> Vec<Digest> {
         digests.push(packed.digest.clone());
     }
     if let Some(chunk_index) = &manifest.memory_chunk_index {
-        digests.push(chunk_index.chunked_blob.digest.clone());
+        digests.extend(chunk_index.all_blob_digests());
         if let Some(ws_digest) = chunk_index
             .working_set
             .as_ref()
@@ -25189,6 +25596,8 @@ mod tests {
             chunk_bytes,
             chunks,
             working_set: None,
+            extra_blobs: Vec::new(),
+            chain_depth: 0,
         };
         let mk_chunk = |blob_offset: u64,
                         blob_len: u32,
@@ -25200,6 +25609,7 @@ mod tests {
             raw_len,
             compressed,
             raw_sha256,
+            blob_id: 0,
         };
 
         // Zero chunk_bytes rejected.
@@ -27657,5 +28067,185 @@ mod tests {
             "truncated zstd stream must fail closed"
         );
         assert!(!corrupt_dst.exists());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn phase3_multi_blob_flat_view_derivation_auto_flatten_and_mark_sweep_gc() {
+        let dir = TestDirectory::new("phase3-flat-view");
+        let remote: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(
+            FilesystemObjectStore::new(dir.path.join("remote")),
+        ));
+        let store = LayerStore::with_backend(
+            dir.path.join("node"),
+            LayerStoreConfig {
+                gc_grace: Duration::ZERO,
+                ..LayerStoreConfig::default()
+            },
+            Arc::clone(&remote),
+        )
+        .with_chunked_lazy_rootfs(true)
+        .with_rootfs_chunk_min_bytes(256 * 1024);
+
+        // Base 4 MiB rootfs (16 x 256 KiB chunks) with distinct byte patterns.
+        let mut base_bytes = vec![0_u8; 4 * 1024 * 1024];
+        for c in 0..16_usize {
+            let start = c * 256 * 1024;
+            for (i, b) in base_bytes[start..start + 8192].iter_mut().enumerate() {
+                *b = u8::try_from((c * 13 + i) & 0xff).expect("u8");
+            }
+        }
+        let base_path = dir.path.join("base.ext4");
+        fs::write(&base_path, &base_bytes).expect("write base");
+        let base_blob = store.put_file(&base_path).expect("put base");
+        let base_idx = store
+            .build_and_publish_rootfs_chunk_index(&base_blob.digest)
+            .expect("publish base")
+            .expect("base index");
+        assert_eq!(base_idx.chunk_index.chain_depth, 0);
+        assert_eq!(base_idx.chunk_index.extra_blobs.len(), 0);
+
+        // Gen 1 delta: mutate only 4 KiB at chunk 3 offset +4096.
+        let delta1_bytes = vec![0xA5_u8; 4096];
+        let delta1_path = dir.path.join("delta1.bin");
+        fs::write(&delta1_path, &delta1_bytes).expect("write d1");
+        let delta1_blob = store.put_file(&delta1_path).expect("put d1");
+        let delta1 = DiskDeltaRef {
+            logical_bytes: base_bytes.len() as u64,
+            block_bytes: 4096,
+            packed_blob: Some(delta1_blob),
+            extents: vec![DiskDeltaExtent {
+                offset_bytes: 3 * 256 * 1024 + 4096,
+                length_bytes: 4096,
+                blob_offset_bytes: 0,
+            }],
+        };
+        let gen1_digest = Digest::from_bytes(b"derived-gen-1");
+        let (gen1_idx, gen1_wire) = store
+            .derive_multi_blob_rootfs_chunk_index(&base_blob.digest, &gen1_digest, &delta1, 2)
+            .expect("derive gen1")
+            .expect("gen1 idx");
+        assert_eq!(gen1_idx.chunk_index.chain_depth, 1);
+        assert_eq!(gen1_idx.chunk_index.extra_blobs.len(), 1);
+        assert!(
+            gen1_wire < base_idx.chunk_index.chunked_blob.bytes,
+            "delta upload ({gen1_wire}) must be strictly smaller than full base ({})",
+            base_idx.chunk_index.chunked_blob.bytes
+        );
+        assert_eq!(gen1_idx.chunk_index.chunks[0].blob_id, 0);
+        assert_eq!(gen1_idx.chunk_index.chunks[3].blob_id, 1);
+
+        // Cold node opens Gen 1 flat view and reads both untouched chunk 0 (blob 0)
+        // and mutated chunk 3 (blob 1) with O(1) lookup!
+        let cold_store = LayerStore::with_backend(
+            dir.path.join("cold-node"),
+            LayerStoreConfig::default(),
+            Arc::clone(&remote),
+        )
+        .with_chunked_lazy_rootfs(true);
+        let lazy_gen1 = cold_store
+            .open_lazy_rootfs(&gen1_digest)
+            .expect("open gen1")
+            .expect("gen1 lazy");
+        let mut read_c0 = vec![0_u8; 4096];
+        lazy_gen1.read_exact_at(0, &mut read_c0).expect("read c0");
+        assert_eq!(read_c0, base_bytes[0..4096]);
+        let mut read_c3 = vec![0_u8; 4096];
+        lazy_gen1
+            .read_exact_at(3 * 256 * 1024 + 4096, &mut read_c3)
+            .expect("read c3");
+        assert_eq!(read_c3, delta1_bytes);
+
+        // Gen 2 delta (depth 1 -> 2), then Gen 3 hits ceiling (max_chain_depth=2)
+        // and auto-flattens to a fresh single-blob view (`chain_depth=0`, `extra_blobs=[]`)
+        // without mutating Gen 1 or Gen 2!
+        let delta2_bytes = vec![0x5B_u8; 4096];
+        let delta2_path = dir.path.join("delta2.bin");
+        fs::write(&delta2_path, &delta2_bytes).expect("write d2");
+        let delta2_blob = store.put_file(&delta2_path).expect("put d2");
+        let delta2 = DiskDeltaRef {
+            logical_bytes: base_bytes.len() as u64,
+            block_bytes: 4096,
+            packed_blob: Some(delta2_blob),
+            extents: vec![DiskDeltaExtent {
+                offset_bytes: 7 * 256 * 1024,
+                length_bytes: 4096,
+                blob_offset_bytes: 0,
+            }],
+        };
+        let gen2_digest = Digest::from_bytes(b"derived-gen-2");
+        let (gen2_idx, _) = store
+            .derive_multi_blob_rootfs_chunk_index(&gen1_digest, &gen2_digest, &delta2, 2)
+            .expect("derive gen2")
+            .expect("gen2 idx");
+        assert_eq!(gen2_idx.chunk_index.chain_depth, 2);
+        assert_eq!(gen2_idx.chunk_index.extra_blobs.len(), 2);
+
+        let delta3_bytes = vec![0xCC_u8; 4096];
+        let delta3_path = dir.path.join("delta3.bin");
+        fs::write(&delta3_path, &delta3_bytes).expect("write d3");
+        let delta3_blob = store.put_file(&delta3_path).expect("put d3");
+        let delta3 = DiskDeltaRef {
+            logical_bytes: base_bytes.len() as u64,
+            block_bytes: 4096,
+            packed_blob: Some(delta3_blob),
+            extents: vec![DiskDeltaExtent {
+                offset_bytes: 11 * 256 * 1024,
+                length_bytes: 4096,
+                blob_offset_bytes: 0,
+            }],
+        };
+        let gen3_digest = Digest::from_bytes(b"derived-gen-3-flattened");
+        let (gen3_idx, _) = store
+            .derive_multi_blob_rootfs_chunk_index(&gen2_digest, &gen3_digest, &delta3, 2)
+            .expect("auto-flatten gen3")
+            .expect("gen3 idx");
+        assert_eq!(gen3_idx.chunk_index.chain_depth, 0);
+        assert_eq!(gen3_idx.chunk_index.extra_blobs.len(), 0);
+
+        // Flattened Gen 3 preserves all cumulative mutations (gen1 + gen2 + gen3 + base).
+        let lazy_gen3 = cold_store
+            .open_lazy_rootfs(&gen3_digest)
+            .expect("open gen3")
+            .expect("gen3 lazy");
+        let mut buf = vec![0_u8; 4096];
+        lazy_gen3
+            .read_exact_at(3 * 256 * 1024 + 4096, &mut buf)
+            .expect("gen3 reads gen1");
+        assert_eq!(buf, delta1_bytes);
+        lazy_gen3
+            .read_exact_at(7 * 256 * 1024, &mut buf)
+            .expect("gen3 reads gen2");
+        assert_eq!(buf, delta2_bytes);
+        lazy_gen3
+            .read_exact_at(11 * 256 * 1024, &mut buf)
+            .expect("gen3 reads gen3");
+        assert_eq!(buf, delta3_bytes);
+
+        // Object-level Mark-Sweep GC protects ALL `extra_blobs` when Gen 2 is live!
+        let mut live_roots = BTreeSet::new();
+        live_roots.insert(gen2_digest.clone());
+        live_roots.extend(gen2_idx.referenced_blob_digests());
+        let gc_report = store
+            .gc_remote_with_authoritative_live_set(&live_roots, SystemTime::now())
+            .expect("gc remote");
+        assert!(
+            gc_report.retained_blobs >= 3,
+            "GC must retain base + gen1 + gen2 blobs referenced by live flat view"
+        );
+        // Verify Gen 2 is still 100% readable after GC!
+        let lazy_gen2_post_gc = LayerStore::with_backend(
+            dir.path.join("cold-node-post-gc"),
+            LayerStoreConfig::default(),
+            Arc::clone(&remote),
+        )
+        .with_chunked_lazy_rootfs(true)
+        .open_lazy_rootfs(&gen2_digest)
+        .expect("open gen2 post-gc")
+        .expect("gen2 post-gc");
+        lazy_gen2_post_gc
+            .read_exact_at(7 * 256 * 1024, &mut buf)
+            .expect("gen2 readable post-gc");
+        assert_eq!(buf, delta2_bytes);
     }
 }

@@ -183,7 +183,7 @@ pub use services::{
 pub use sqlite_store::{SqliteDurability, SqliteStore};
 pub use templates::{
     ClaimedTemplateBuild, CreateTemplateBuildInput, DEFAULT_BUILD_ORPHAN_TTL_MS,
-    DEFAULT_BUILD_WORKER_LEASE_MS, MAX_RETAINED_TEMPLATE_BUILDS, NodeArtifactPrewarmDispatch,
+    DEFAULT_BUILD_WORKER_LEASE_MS, DockerfileBuildSpec, MAX_RETAINED_TEMPLATE_BUILDS, NodeArtifactPrewarmDispatch,
     NodeTemplateBuildDispatch, ResolvedParentTemplate, TemplateBuildEvent, TemplateBuildRecord,
     TemplateBuildStep, TemplateOciMetadata, TemplateRecord, TemplateSpec, TemplateStatus,
     allocate_template_build_on_record, apply_template_build_event, cancel_template_build_on_record,

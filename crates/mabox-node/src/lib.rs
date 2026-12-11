@@ -65,6 +65,7 @@ pub mod isolate;
 mod linux_ns;
 mod local;
 pub mod metrics;
+pub mod buildkit;
 pub mod peer_server;
 pub mod preemption;
 pub mod private_mesh;
@@ -3151,6 +3152,7 @@ impl FirecrackerRuntime {
             auto_prewarm: false,
             prewarm_replicas: None,
             gpu_count: 0,
+            dockerfile: None,
         };
         let oci_blob_cache = self.config.state_dir.join("oci-cache");
         let build_res = (|| -> Result<(BlobRef, String), FirecrackerRuntimeError> {
@@ -3493,6 +3495,121 @@ impl FirecrackerRuntime {
             let guest_agent_bin = template_builder::discover_guest_agent_bin();
             let guest_agent_sha256 =
                 template_builder::compute_guest_agent_sha256(guest_agent_bin.as_deref());
+
+            // Phase 4: Route `Dockerfile` builds cleanly through `BuildEngine::Buildkit`
+            // with tenant-scoped `full_cache_key` short-circuit and fail-closed
+            // opaque `/dev/vdc` ingestion (INV-S29, INV-L16).
+            if let Some(dockerfile) = &spec.dockerfile {
+                let baked_tap_planned = self.config.tap_network.enabled;
+                let planned_compat_id = self
+                    .host_runtime_compat()
+                    .with_vm_shape(
+                        Some(spec.vcpu_count),
+                        Some(spec.memory_mib),
+                        Some(baked_tap_planned),
+                    )
+                    .compat_class_id;
+                let cache_key = buildkit::compute_buildkit_full_cache_key(
+                    tenant,
+                    spec,
+                    dockerfile,
+                    baked_tap_planned,
+                    &guest_agent_sha256,
+                    &planned_compat_id,
+                );
+                if let Some(full_hit) =
+                    build_cache.lookup_verified_full(&self.storage, tenant, &cache_key, now_ms)
+                {
+                    let _ = build_cache.save(&cache_index_path);
+                    let mut outcome = full_hit.to_outcome(format!(
+                        "buildkit full cache hit (tenant={tenant}): reused cached build with 0 build VM boots"
+                    ));
+                    outcome.logs.splice(0..0, logs);
+                    return Ok(outcome);
+                }
+                let vdc_path = staging_dir.join("buildkit-target-vdc.ext4");
+                let plan = buildkit::BuildkitExecutionPlan::from_spec(
+                    tenant,
+                    template_id,
+                    spec,
+                    None,
+                    vdc_path,
+                    baked_tap_planned,
+                    &guest_agent_sha256,
+                    &planned_compat_id,
+                )
+                .map_err(FirecrackerRuntimeError::Policy)?;
+                let (ingest, _) = buildkit::run_buildkit_session_with_runner(
+                    &plan,
+                    &self.storage,
+                    self.config.chunked_lazy_rootfs,
+                    |exec_plan| {
+                        let runner = std::env::var("MABOX_BUILDKIT_RUNNER_CMD").map_err(|_| {
+                            format!(
+                                "BuildEngine::Buildkit plan validated (prefix={}, args={}) but no BuildKit VM runner is configured (set MABOX_BUILDKIT_RUNNER_CMD or attach a BuildKit microVM image)",
+                                exec_plan.cache_prefix,
+                                exec_plan.buildctl_args.join(" ")
+                            )
+                        })?;
+                        let status = Command::new(&runner)
+                            .env("MABOX_BUILDKIT_VDC_OUT", &exec_plan.target_vdc_host_path)
+                            .env("MABOX_BUILDKIT_CACHE_PREFIX", &exec_plan.cache_prefix)
+                            .env("MABOX_BUILDKIT_DOCKERFILE", &dockerfile.content)
+                            .args(&exec_plan.buildctl_args)
+                            .status()
+                            .map_err(|err| format!("spawn BuildKit runner {runner}: {err}"))?;
+                        if !status.success() {
+                            return Err(format!("BuildKit runner {runner} exited with {status}"));
+                        }
+                        Ok(())
+                    },
+                )
+                .map_err(FirecrackerRuntimeError::Policy)?;
+                let rootfs_digest = ingest.rootfs_blob.digest.as_str().to_owned();
+                let init_path = Some(template_builder::default_oci_init_path());
+                let oci_metadata = TemplateOciMetadata::default();
+                build_cache.put_full_build(
+                    cache_key.clone(),
+                    template_builder::CachedFullBuildEntry {
+                        tenant: tenant.to_owned(),
+                        resolved_oci_digest: None,
+                        rootfs_digest: Some(rootfs_digest.clone()),
+                        erofs_digest: None,
+                        erofs_chunk_index_digest: None,
+                        golden_snapshot: None,
+                        compat_class_id: Some(planned_compat_id.clone()),
+                        golden_vcpu_count: None,
+                        golden_memory_mib: None,
+                        golden_tap_enabled: None,
+                        golden_gpu_compat: None,
+                        init_path: init_path.clone(),
+                        oci_metadata: oci_metadata.clone(),
+                        cache_key: cache_key.clone(),
+                        last_used_unix_ms: now_ms,
+                    },
+                );
+                let _ = build_cache.save(&cache_index_path);
+                logs.push(format!(
+                    "buildkit opaque ext4 ingest committed {rootfs_digest} (block_size={}, has_journal={})",
+                    ingest.superblock.block_size_bytes, ingest.superblock.has_journal
+                ));
+                return Ok(TemplateBuildOutcome {
+                    resolved_oci_digest: None,
+                    rootfs_digest: Some(rootfs_digest),
+                    erofs_digest: None,
+                    erofs_chunk_index_digest: None,
+                    golden_snapshot: None,
+                    compat_class_id: Some(planned_compat_id),
+                    golden_vcpu_count: None,
+                    golden_memory_mib: None,
+                    golden_tap_enabled: None,
+                    golden_gpu_compat: None,
+                    init_path,
+                    oci_metadata,
+                    cache_key: Some(cache_key),
+                    logs,
+                });
+            }
 
             let mut resolved_oci_digest = None;
             let mut oci_metadata = TemplateOciMetadata::default();
@@ -13886,6 +14003,7 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
             vcpu_count: 2,
             memory_mib: 2048,
             gpu_count: 0,
+            dockerfile: None,
             disk_size_mib: None,
             arch: "amd64".to_owned(),
             pool: "default".to_owned(),

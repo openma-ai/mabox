@@ -39,12 +39,16 @@ use crate::{
     PersistedOperation, PersistedSandbox, PersistedSpec, PruneStats, RebalanceAction,
     RebalanceConfig, RebalanceExecutionReport, ResolvedParentTemplate, STATE_VERSION, SandboxKey,
     SandboxListFilter, SandboxListPage, SandboxPolicy, SandboxRecord, SandboxStateWire,
-    SchedulerStrategy, StoreError, TemplateBuildEvent, TemplateRecord, TemplateStatus,
-    apply_template_build_event, build_postgres_tls, check_template_delete_safety,
-    decode_operation_cursor, decode_sandbox_cursor, encode_operation_cursor, encode_sandbox_cursor,
-    extract_live_disk_snapshot_metadata, normalize_pool_id, normalize_template_record_with_parent,
-    resolve_and_validate_incremental_parent, unix_now_ms, validate_api_key_id,
-    validate_api_key_record, validate_checkpoint_id, validate_template_id,
+    SchedulerStrategy, StoreError, CreateTemplateBuildInput, DEFAULT_BUILD_WORKER_LEASE_MS,
+    TemplateBuildEvent, TemplateBuildRecord, TemplateRecord, TemplateStatus,
+    allocate_template_build_on_record, apply_template_build_event, build_postgres_tls,
+    cancel_template_build_on_record, check_template_delete_safety,
+    claim_queued_template_build_on_record, decode_operation_cursor, decode_sandbox_cursor,
+    encode_operation_cursor, encode_sandbox_cursor, extract_live_disk_snapshot_metadata,
+    normalize_pool_id, normalize_template_record_with_parent,
+    reap_expired_template_builds_on_record, resolve_and_validate_incremental_parent,
+    start_template_build_on_record, unix_now_ms, validate_api_key_id, validate_api_key_record,
+    validate_checkpoint_id, validate_template_id,
 };
 
 const DEFAULT_MAX_POOL_CONNECTIONS: usize = 32;
@@ -4580,8 +4584,102 @@ impl NormalizedPostgresStore {
         }
     }
 
-    /// Atomically claims up to `max_claims` `Pending` template builds in `pool`
-    /// using `SKIP LOCKED` so concurrent workers never claim the same build.
+    /// Allocates a two-phase [`TemplateBuildRecord`] in `mabox_templates`
+    /// without touching an existing live `Ready` version (`INV-S23`, ADR-024).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation, FSM, or PostgreSQL error.
+    pub async fn create_template_build_async(
+        &self,
+        input: &CreateTemplateBuildInput,
+        now_unix_ms: u64,
+    ) -> Result<(TemplateRecord, TemplateBuildRecord), ControlError> {
+        let tenant_templates = self.list_templates_async(Some(&input.tenant)).await?;
+        let existing = tenant_templates
+            .iter()
+            .find(|t| t.tenant == input.tenant && t.template_id == input.template_id);
+        let (updated, build) =
+            allocate_template_build_on_record(existing, input, &tenant_templates, now_unix_ms)?;
+        let saved = self.upsert_template_async(&updated).await?;
+        Ok((saved, build))
+    }
+
+    /// Starts (enqueues) a Phase 1 `Waiting`/`Uploading` build (`INV-S23`, ADR-024).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when missing, expired/invalid phase, or on PostgreSQL error.
+    pub async fn start_template_build_async(
+        &self,
+        tenant: &str,
+        template_id: &str,
+        build_id: &str,
+        now_unix_ms: u64,
+    ) -> Result<(TemplateRecord, TemplateBuildRecord), ControlError> {
+        let Some(mut record) = self.get_template_async(tenant, template_id).await? else {
+            return Err(ControlError::InvalidSpec(format!(
+                "template {tenant}/{template_id} not found"
+            )));
+        };
+        let tenant_templates = self.list_templates_async(Some(tenant)).await?;
+        let started =
+            start_template_build_on_record(&mut record, build_id, &tenant_templates, now_unix_ms)?;
+        let saved = self.upsert_template_async(&record).await?;
+        Ok((saved, started))
+    }
+
+    /// Explicitly cancels a two-phase build prior to `Publishing` (`INV-S23`, ADR-024).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when missing, `Publishing`/terminal, or on PostgreSQL error.
+    pub async fn cancel_template_build_async(
+        &self,
+        tenant: &str,
+        template_id: &str,
+        build_id: &str,
+        reason: Option<&str>,
+        now_unix_ms: u64,
+    ) -> Result<(TemplateRecord, TemplateBuildRecord), ControlError> {
+        let Some(mut record) = self.get_template_async(tenant, template_id).await? else {
+            return Err(ControlError::InvalidSpec(format!(
+                "template {tenant}/{template_id} not found"
+            )));
+        };
+        let cancelled =
+            cancel_template_build_on_record(&mut record, build_id, reason, now_unix_ms)?;
+        let saved = self.upsert_template_async(&record).await?;
+        Ok((saved, cancelled))
+    }
+
+    /// Reaps expired orphan allocations and expired worker leases (`INV-L10`, ADR-024).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on PostgreSQL error.
+    pub async fn reap_expired_template_builds_async(
+        &self,
+        now_unix_ms: u64,
+    ) -> Result<Vec<TemplateBuildRecord>, ControlError> {
+        let all = self.list_templates_async(None).await?;
+        let mut reaped_all = Vec::new();
+        for mut tmpl in all {
+            if tmpl.builds.is_empty() {
+                continue;
+            }
+            let reaped = reap_expired_template_builds_on_record(&mut tmpl, now_unix_ms);
+            if !reaped.is_empty() {
+                let _ = self.upsert_template_async(&tmpl).await?;
+                reaped_all.extend(reaped);
+            }
+        }
+        Ok(reaped_all)
+    }
+
+    /// Atomically claims up to `max_claims` `Pending`/`Queued` template builds
+    /// in `pool` using `FOR UPDATE SKIP LOCKED` so concurrent workers never
+    /// claim the same build.
     ///
     /// # Errors
     ///
@@ -4596,56 +4694,94 @@ impl NormalizedPostgresStore {
         if max_claims == 0 {
             return Ok(Vec::new());
         }
-        let client = self.get_client().await?;
+        let mut client = self.get_client().await?;
         let target_pool = normalize_pool_id(pool);
         let limit = i64::try_from(max_claims).unwrap_or(16);
-        let now_i64 = u64_to_i64(now_unix_ms, "template.updated_unix_ms")?;
-        let stmt = client
+        let tx = client.transaction().await.map_err(backend_err)?;
+        let select_stmt = tx
             .prepare_cached(
-                "WITH picked AS ( \
-                     SELECT tenant_id, template_id \
-                     FROM mabox_templates \
-                     WHERE pool = $1 AND status = 'pending' \
-                     ORDER BY updated_unix_ms ASC \
-                     LIMIT $2 \
-                     FOR UPDATE SKIP LOCKED \
-                 ) \
-                 UPDATE mabox_templates t \
-                 SET status = 'building', \
-                     updated_unix_ms = $3, \
-                     payload = jsonb_set( \
-                         jsonb_set( \
-                             jsonb_set(t.payload, '{status}', '\"building\"'::jsonb, true), \
-                             '{assigned_builder_node}', to_jsonb($4::text), true \
-                         ), \
-                         '{updated_unix_ms}', to_jsonb($3::bigint), true \
-                     ) \
-                 FROM picked p \
-                 WHERE t.tenant_id = p.tenant_id AND t.template_id = p.template_id \
-                 RETURNING t.payload",
+                "SELECT tenant_id, template_id, payload \
+                 FROM mabox_templates \
+                 WHERE (pool = $1 AND status = 'pending') \
+                    OR EXISTS ( \
+                        SELECT 1 \
+                        FROM jsonb_array_elements(COALESCE(payload->'builds', '[]'::jsonb)) b \
+                        WHERE b->>'phase' = 'queued' \
+                    ) \
+                 ORDER BY updated_unix_ms ASC \
+                 LIMIT $2 \
+                 FOR UPDATE SKIP LOCKED",
             )
             .await
             .map_err(backend_err)?;
-        let rows = client
-            .query(&stmt, &[&target_pool, &limit, &now_i64, &node_id])
+        let rows = tx
+            .query(&select_stmt, &[&target_pool, &limit])
             .await
             .map_err(backend_err)?;
-        let mut out = Vec::with_capacity(rows.len());
+        let update_stmt = tx
+            .prepare_cached(
+                "UPDATE mabox_templates \
+                 SET status = $3, updated_unix_ms = $4, payload = $5 \
+                 WHERE tenant_id = $1 AND template_id = $2",
+            )
+            .await
+            .map_err(backend_err)?;
+        let mut claimed_raw = Vec::new();
         for row in rows {
-            let payload: Json<TemplateRecord> = row.try_get(0).map_err(backend_err)?;
-            let record = payload.0;
-            let parent = if let Some(parent_id) = record.effective_base_template_id() {
-                self.get_template_async(&record.tenant, parent_id)
+            if claimed_raw.len() >= max_claims {
+                break;
+            }
+            let payload: Json<TemplateRecord> = row.try_get(2).map_err(backend_err)?;
+            let mut record = payload.0;
+            let mut dirty = false;
+            while claimed_raw.len() < max_claims {
+                if let Some(dispatch) = claim_queued_template_build_on_record(
+                    &mut record,
+                    node_id,
+                    target_pool,
+                    now_unix_ms,
+                    DEFAULT_BUILD_WORKER_LEASE_MS,
+                ) {
+                    claimed_raw.push(dispatch);
+                    dirty = true;
+                } else {
+                    break;
+                }
+            }
+            if dirty {
+                let status = record.status.as_str();
+                let updated_i64 = u64_to_i64(record.updated_unix_ms, "template.updated_unix_ms")?;
+                tx.execute(
+                    &update_stmt,
+                    &[
+                        &record.tenant,
+                        &record.template_id,
+                        &status,
+                        &updated_i64,
+                        &Json(&record),
+                    ],
+                )
+                .await
+                .map_err(backend_err)?;
+            }
+        }
+        tx.commit().await.map_err(backend_err)?;
+        let mut out = Vec::with_capacity(claimed_raw.len());
+        for raw in claimed_raw {
+            let parent = if let Some(parent_id) = raw.base_template_id.as_deref() {
+                self.get_template_async(&raw.tenant, parent_id)
                     .await?
                     .map(|p| ResolvedParentTemplate::from_record(&p))
             } else {
                 None
             };
             out.push(NodeTemplateBuildDispatch {
-                tenant: record.tenant,
-                template_id: record.template_id,
-                version: record.version,
-                spec: record.spec,
+                tenant: raw.tenant,
+                template_id: raw.template_id,
+                version: raw.version,
+                build_id: raw.build_id,
+                build_epoch: raw.build_epoch,
+                spec: raw.spec,
                 parent,
             });
         }

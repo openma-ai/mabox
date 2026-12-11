@@ -2619,28 +2619,56 @@ async fn fail_pg_building_templates_for_node(
     reason: &str,
     at_unix_ms: u64,
 ) -> Result<(), ControlError> {
-    let upd_i64 = u64_to_i64(at_unix_ms, "template.updated_unix_ms")?;
-    let stmt = client
+    let select_stmt = client
         .prepare_cached(
-            "UPDATE mabox_templates \
-             SET status = 'failed', \
-                 updated_unix_ms = $2, \
-                 payload = jsonb_set(\
-                     jsonb_set(\
-                         jsonb_set(payload, '{status}', '\"failed\"'::jsonb), \
-                         '{error}', to_jsonb($3::text)\
-                     ), \
-                     '{updated_unix_ms}', to_jsonb($2::bigint)\
-                 ) \
-             WHERE status = 'building' \
-               AND payload->>'assigned_builder_node' = $1",
+            "SELECT tenant_id, template_id, payload \
+             FROM mabox_templates \
+             WHERE (status = 'building' AND payload->>'assigned_builder_node' = $1) \
+                OR EXISTS ( \
+                    SELECT 1 \
+                    FROM jsonb_array_elements(COALESCE(payload->'builds', '[]'::jsonb)) b \
+                    WHERE b->>'phase' IN ('building', 'publishing') \
+                      AND b->>'assigned_builder_node' = $1 \
+                )",
         )
         .await
         .map_err(backend_err)?;
-    client
-        .execute(&stmt, &[&node_id, &upd_i64, &reason])
+    let rows = client
+        .query(&select_stmt, &[&node_id])
         .await
         .map_err(backend_err)?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let update_stmt = client
+        .prepare_cached(
+            "UPDATE mabox_templates \
+             SET status = $3, updated_unix_ms = $4, payload = $5 \
+             WHERE tenant_id = $1 AND template_id = $2",
+        )
+        .await
+        .map_err(backend_err)?;
+    for row in rows {
+        let payload: Json<crate::TemplateRecord> = row.try_get(2).map_err(backend_err)?;
+        let mut record = payload.0;
+        if crate::fail_active_builds_for_node_on_record(&mut record, node_id, reason, at_unix_ms) {
+            let status = record.status.as_str();
+            let upd_i64 = u64_to_i64(record.updated_unix_ms, "template.updated_unix_ms")?;
+            client
+                .execute(
+                    &update_stmt,
+                    &[
+                        &record.tenant,
+                        &record.template_id,
+                        &status,
+                        &upd_i64,
+                        &Json(&record),
+                    ],
+                )
+                .await
+                .map_err(backend_err)?;
+        }
+    }
     Ok(())
 }
 

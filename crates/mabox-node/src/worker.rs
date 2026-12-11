@@ -3973,6 +3973,8 @@ async fn execute_template_build_dispatch<T: ControlTransport>(
     let tenant = build.tenant.clone();
     let template_id = build.template_id.clone();
     let version = build.version;
+    let build_id = build.build_id.clone();
+    let build_epoch = (build.build_epoch > 0).then_some(build.build_epoch);
     let spec = build.spec.clone();
     let parent = build.parent.clone();
     let node_id = ctx.node_id.clone();
@@ -3986,6 +3988,9 @@ async fn execute_template_build_dispatch<T: ControlTransport>(
             tenant: tenant.clone(),
             template_id: template_id.clone(),
             version,
+            build_id: build_id.clone(),
+            build_epoch,
+            phase: None,
             node_id: node_id.clone(),
             status: TemplateStatus::Building,
             resolved_oci_digest: None,
@@ -4032,6 +4037,9 @@ async fn execute_template_build_dispatch<T: ControlTransport>(
             tenant: build.tenant,
             template_id: build.template_id,
             version,
+            build_id,
+            build_epoch,
+            phase: None,
             node_id,
             status: TemplateStatus::Ready,
             resolved_oci_digest: outcome.resolved_oci_digest,
@@ -4055,6 +4063,9 @@ async fn execute_template_build_dispatch<T: ControlTransport>(
             tenant: build.tenant,
             template_id: build.template_id,
             version,
+            build_id,
+            build_epoch,
+            phase: None,
             node_id,
             status: TemplateStatus::Failed,
             resolved_oci_digest: None,
@@ -6765,6 +6776,8 @@ mod tests {
                 tenant: "acme".to_owned(),
                 template_id: "py-inmem".to_owned(),
                 version: 1,
+                build_id: None,
+                build_epoch: 0,
                 spec: TemplateSpec {
                     base_image: "python:3.12-slim".to_owned(),
                     base_template_id: None,
@@ -6921,6 +6934,8 @@ mod tests {
                 tenant: "acme".to_owned(),
                 template_id: "py-inc-v2".to_owned(),
                 version: 1,
+                build_id: None,
+                build_epoch: 0,
                 spec: TemplateSpec {
                     base_image: format!("cas://{parent_digest}"),
                     base_template_id: Some("py-base".to_owned()),

@@ -182,11 +182,15 @@ pub use services::{
 };
 pub use sqlite_store::{SqliteDurability, SqliteStore};
 pub use templates::{
-    NodeArtifactPrewarmDispatch, NodeTemplateBuildDispatch, ResolvedParentTemplate,
-    TemplateBuildEvent, TemplateBuildStep, TemplateOciMetadata, TemplateRecord, TemplateSpec,
-    TemplateStatus, apply_template_build_event, check_template_delete_safety,
-    normalize_template_record_with_parent, resolve_and_validate_incremental_parent,
-    validate_template_id,
+    ClaimedTemplateBuild, CreateTemplateBuildInput, DEFAULT_BUILD_ORPHAN_TTL_MS,
+    DEFAULT_BUILD_WORKER_LEASE_MS, MAX_RETAINED_TEMPLATE_BUILDS, NodeArtifactPrewarmDispatch,
+    NodeTemplateBuildDispatch, ResolvedParentTemplate, TemplateBuildEvent, TemplateBuildRecord,
+    TemplateBuildStep, TemplateOciMetadata, TemplateRecord, TemplateSpec, TemplateStatus,
+    allocate_template_build_on_record, apply_template_build_event, cancel_template_build_on_record,
+    check_template_delete_safety, claim_queued_template_build_on_record,
+    fail_active_builds_for_node_on_record, normalize_template_record_with_parent,
+    reap_expired_template_builds_on_record, resolve_and_validate_incremental_parent,
+    start_template_build_on_record, validate_build_id, validate_template_id,
 };
 pub use tenant_store::{
     ControlRepoTenantAdapter, DisabledTenantStore, PostgresTenantStore, SqliteTenantStore,
@@ -13544,8 +13548,130 @@ impl<S: ControlStore> ControlPlane<S> {
         })
     }
 
-    /// Atomically claims up to `max_claims` `Pending` template builds belonging
-    /// to `pool` for `node_id`.
+    /// Allocates a two-phase [`TemplateBuildRecord`] (in `Waiting` or immediately
+    /// `Queued` when `input.auto_start == true`) without touching any live `Ready`
+    /// template artifacts (`INV-S23`, ADR-024).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`], [`ControlError::InvalidNodeState`],
+    /// or [`ControlError::Store`].
+    pub fn create_template_build(
+        &mut self,
+        input: &CreateTemplateBuildInput,
+        now_unix_ms: u64,
+    ) -> Result<(TemplateRecord, TemplateBuildRecord), ControlError> {
+        self.mutate(|state| {
+            let existing = state
+                .templates
+                .iter()
+                .find(|t| t.tenant == input.tenant && t.template_id == input.template_id)
+                .cloned();
+            let (updated, build) = allocate_template_build_on_record(
+                existing.as_ref(),
+                input,
+                &state.templates,
+                now_unix_ms,
+            )?;
+            if let Some(slot) = state
+                .templates
+                .iter_mut()
+                .find(|t| t.tenant == updated.tenant && t.template_id == updated.template_id)
+            {
+                *slot = updated.clone();
+            } else {
+                state.templates.push(updated.clone());
+            }
+            Ok((updated, build))
+        })
+    }
+
+    /// Starts (enqueues) a Phase 1 `Waiting`/`Uploading` template build, acquiring
+    /// parent/step-cache GC pins (`INV-S23`, ADR-024).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`], [`ControlError::InvalidNodeState`],
+    /// or [`ControlError::Store`].
+    pub fn start_template_build(
+        &mut self,
+        tenant: &str,
+        template_id: &str,
+        build_id: &str,
+        now_unix_ms: u64,
+    ) -> Result<(TemplateRecord, TemplateBuildRecord), ControlError> {
+        self.mutate(|state| {
+            let snapshot_templates = state.templates.clone();
+            let tmpl = state
+                .templates
+                .iter_mut()
+                .find(|t| {
+                    t.tenant == tenant
+                        && (t.template_id == template_id
+                            || t.alias.as_deref() == Some(template_id))
+                })
+                .ok_or_else(|| {
+                    ControlError::InvalidSpec(format!("template {tenant}/{template_id} not found"))
+                })?;
+            let started =
+                start_template_build_on_record(tmpl, build_id, &snapshot_templates, now_unix_ms)?;
+            Ok((tmpl.clone(), started))
+        })
+    }
+
+    /// Explicitly cancels a two-phase template build prior to `Publishing`
+    /// (`INV-S23`, ADR-024).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] when missing, [`ControlError::InvalidNodeState`]
+    /// when `Publishing`/terminal (HTTP `409 Conflict`), or [`ControlError::Store`].
+    pub fn cancel_template_build(
+        &mut self,
+        tenant: &str,
+        template_id: &str,
+        build_id: &str,
+        reason: Option<&str>,
+        now_unix_ms: u64,
+    ) -> Result<(TemplateRecord, TemplateBuildRecord), ControlError> {
+        self.mutate(|state| {
+            let tmpl = state
+                .templates
+                .iter_mut()
+                .find(|t| {
+                    t.tenant == tenant
+                        && (t.template_id == template_id
+                            || t.alias.as_deref() == Some(template_id))
+                })
+                .ok_or_else(|| {
+                    ControlError::InvalidSpec(format!("template {tenant}/{template_id} not found"))
+                })?;
+            let cancelled = cancel_template_build_on_record(tmpl, build_id, reason, now_unix_ms)?;
+            Ok((tmpl.clone(), cancelled))
+        })
+    }
+
+    /// Reaps expired `Waiting`/`Uploading` orphan allocations and expired-lease
+    /// `Building` jobs across all templates (`INV-L10`, ADR-024).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] if control state cannot be committed.
+    pub fn reap_expired_template_builds(
+        &mut self,
+        now_unix_ms: u64,
+    ) -> Result<Vec<TemplateBuildRecord>, ControlError> {
+        self.mutate(|state| {
+            let mut reaped = Vec::new();
+            for tmpl in &mut state.templates {
+                reaped.extend(reap_expired_template_builds_on_record(tmpl, now_unix_ms));
+            }
+            Ok(reaped)
+        })
+    }
+
+    /// Atomically claims up to `max_claims` `Pending`/`Queued` template builds
+    /// belonging to `pool` for `node_id`.
     ///
     /// # Errors
     ///
@@ -13557,39 +13683,46 @@ impl<S: ControlStore> ControlPlane<S> {
         max_claims: usize,
         now_unix_ms: u64,
     ) -> Result<Vec<NodeTemplateBuildDispatch>, ControlError> {
-        let target_pool = normalize_pool_id(pool);
         self.mutate(|state| {
-            let mut claimed_indices = Vec::new();
-            for (idx, tmpl) in state.templates.iter_mut().enumerate() {
-                if claimed_indices.len() >= max_claims {
+            let mut claimed_raw = Vec::new();
+            for tmpl in &mut state.templates {
+                while claimed_raw.len() < max_claims {
+                    if let Some(dispatch) = claim_queued_template_build_on_record(
+                        tmpl,
+                        node_id,
+                        pool,
+                        now_unix_ms,
+                        DEFAULT_BUILD_WORKER_LEASE_MS,
+                    ) {
+                        claimed_raw.push(dispatch);
+                    } else {
+                        break;
+                    }
+                }
+                if claimed_raw.len() >= max_claims {
                     break;
                 }
-                if tmpl.status == TemplateStatus::Pending && tmpl.pool() == target_pool {
-                    tmpl.status = TemplateStatus::Building;
-                    tmpl.assigned_builder_node = Some(node_id.to_owned());
-                    tmpl.updated_unix_ms = now_unix_ms;
-                    claimed_indices.push(idx);
-                }
             }
-            let mut claimed = Vec::with_capacity(claimed_indices.len());
-            for idx in claimed_indices {
-                let tmpl = &state.templates[idx];
-                let parent = tmpl.effective_base_template_id().and_then(|parent_id| {
+            let mut claimed = Vec::with_capacity(claimed_raw.len());
+            for raw in claimed_raw {
+                let parent = raw.base_template_id.as_deref().and_then(|parent_id| {
                     state
                         .templates
                         .iter()
                         .find(|t| {
-                            t.tenant == tmpl.tenant
+                            t.tenant == raw.tenant
                                 && (t.template_id == parent_id
                                     || t.alias.as_deref() == Some(parent_id))
                         })
                         .map(ResolvedParentTemplate::from_record)
                 });
                 claimed.push(NodeTemplateBuildDispatch {
-                    tenant: tmpl.tenant.clone(),
-                    template_id: tmpl.template_id.clone(),
-                    version: tmpl.version,
-                    spec: tmpl.spec.clone(),
+                    tenant: raw.tenant,
+                    template_id: raw.template_id,
+                    version: raw.version,
+                    build_id: raw.build_id,
+                    build_epoch: raw.build_epoch,
+                    spec: raw.spec,
                     parent,
                 });
             }
@@ -16194,13 +16327,7 @@ fn fail_building_templates_for_node(
     at_unix_ms: u64,
 ) {
     for template in templates {
-        if template.status == TemplateStatus::Building
-            && template.assigned_builder_node.as_deref() == Some(node_id)
-        {
-            template.status = TemplateStatus::Failed;
-            template.error = Some(reason.to_owned());
-            template.updated_unix_ms = at_unix_ms;
-        }
+        let _ = fail_active_builds_for_node_on_record(template, node_id, reason, at_unix_ms);
     }
 }
 

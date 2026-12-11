@@ -3482,6 +3482,18 @@ impl FirecrackerRuntime {
         fs::create_dir_all(&staging_dir).map_err(FirecrackerRuntimeError::Io)?;
 
         let result: Result<TemplateBuildOutcome, FirecrackerRuntimeError> = (|| {
+            let now_ms = unix_now_ms();
+            let cache_index_path = self
+                .config
+                .state_dir
+                .join("template-build-cache")
+                .join("index.json");
+            let mut build_cache =
+                template_builder::TemplateBuildCacheIndex::load(&cache_index_path);
+            let guest_agent_bin = template_builder::discover_guest_agent_bin();
+            let guest_agent_sha256 =
+                template_builder::compute_guest_agent_sha256(guest_agent_bin.as_deref());
+
             let mut resolved_oci_digest = None;
             let mut oci_metadata = TemplateOciMetadata::default();
             let mut init_path = None;
@@ -3536,36 +3548,92 @@ impl FirecrackerRuntime {
                     )));
                 }
             } else if template_builder::is_oci_base_image(&spec.base_image) {
-                logs.push(format!(
-                    "pulling OCI base image {} (arch={})",
-                    spec.base_image, spec.arch
-                ));
-                let cache_dir = self.config.state_dir.join("oci-cache");
-                let built = template_builder::prepare_oci_rootfs_blocking(
-                    spec,
-                    &staging_dir,
-                    Some(cache_dir),
-                    true,
-                )
-                .map_err(FirecrackerRuntimeError::Policy)?;
-                let ext4_path = built.ext4_path.as_ref().ok_or_else(|| {
-                    FirecrackerRuntimeError::Policy(
-                        "OCI builder did not produce rootfs.ext4".into(),
+                let is_private_auth = spec.registry_auth_ref.is_some();
+                let pinned_digest = spec
+                    .base_image
+                    .split_once("@sha256:")
+                    .map(|(_, hex)| format!("sha256:{hex}"));
+                let cached_base = pinned_digest.as_deref().and_then(|pinned| {
+                    let base_cache_key = template_builder::compute_oci_base_cache_key(
+                        tenant,
+                        pinned,
+                        &spec.arch,
+                        spec.disk_size_mib,
+                        &guest_agent_sha256,
+                        is_private_auth,
+                    );
+                    build_cache.lookup_verified_base(&self.storage, &base_cache_key, now_ms)
+                });
+                if let Some(hit) = cached_base {
+                    let digest = mabox_storage::Digest::parse(&hit.rootfs_digest)
+                        .map_err(FirecrackerRuntimeError::Storage)?;
+                    let (blob, _) = self
+                        .storage
+                        .ensure_blob_local(&digest)
+                        .map_err(FirecrackerRuntimeError::Storage)?;
+                    resolved_oci_digest = Some(hit.resolved_oci_digest);
+                    oci_metadata = hit.oci_metadata;
+                    init_path = hit.init_path;
+                    logs.push(format!(
+                        "OCI base cache hit (scope={}): reused deterministic ext4 {}",
+                        if is_private_auth { "tenant" } else { "global" },
+                        blob.digest
+                    ));
+                    blob
+                } else {
+                    logs.push(format!(
+                        "pulling OCI base image {} (arch={})",
+                        spec.base_image, spec.arch
+                    ));
+                    let cache_dir = self.config.state_dir.join("oci-cache");
+                    let built = template_builder::prepare_oci_rootfs_blocking(
+                        spec,
+                        &staging_dir,
+                        Some(cache_dir),
+                        true,
                     )
-                })?;
-                logs.push(format!(
-                    "unpacked {} layers ({} files, {} whiteouts) -> ext4 ({} bytes)",
-                    built.unpack_report.layers_applied,
-                    built.unpack_report.files_extracted,
-                    built.unpack_report.whiteouts_applied,
-                    built.ext4_bytes.unwrap_or(0)
-                ));
-                resolved_oci_digest = Some(built.resolved_manifest_digest.clone());
-                oci_metadata = template_builder::oci_config_to_metadata(&built.config);
-                init_path = Some(template_builder::default_oci_init_path());
-                self.storage
-                    .put_file(ext4_path)
-                    .map_err(FirecrackerRuntimeError::Storage)?
+                    .map_err(FirecrackerRuntimeError::Policy)?;
+                    let ext4_path = built.ext4_path.as_ref().ok_or_else(|| {
+                        FirecrackerRuntimeError::Policy(
+                            "OCI builder did not produce rootfs.ext4".into(),
+                        )
+                    })?;
+                    logs.push(format!(
+                        "unpacked {} layers ({} files, {} whiteouts) -> ext4 ({} bytes)",
+                        built.unpack_report.layers_applied,
+                        built.unpack_report.files_extracted,
+                        built.unpack_report.whiteouts_applied,
+                        built.ext4_bytes.unwrap_or(0)
+                    ));
+                    resolved_oci_digest = Some(built.resolved_manifest_digest.clone());
+                    oci_metadata = template_builder::oci_config_to_metadata(&built.config);
+                    init_path = Some(template_builder::default_oci_init_path());
+                    let blob = self
+                        .storage
+                        .put_file(ext4_path)
+                        .map_err(FirecrackerRuntimeError::Storage)?;
+                    let base_cache_key = template_builder::compute_oci_base_cache_key(
+                        tenant,
+                        &built.resolved_manifest_digest,
+                        &spec.arch,
+                        spec.disk_size_mib,
+                        &guest_agent_sha256,
+                        is_private_auth,
+                    );
+                    build_cache.put_base_rootfs(
+                        base_cache_key,
+                        template_builder::CachedBaseRootfsEntry {
+                            resolved_oci_digest: built.resolved_manifest_digest,
+                            rootfs_digest: blob.digest.as_str().to_owned(),
+                            erofs_digest: None,
+                            oci_metadata: oci_metadata.clone(),
+                            init_path: init_path.clone(),
+                            last_used_unix_ms: now_ms,
+                        },
+                    );
+                    let _ = build_cache.save(&cache_index_path);
+                    blob
+                }
             } else if let Some(parsed) = parse_cas_ref(&spec.base_image) {
                 let digest = parsed.map_err(FirecrackerRuntimeError::Storage)?;
                 let (blob, _) = self
@@ -3616,27 +3684,86 @@ impl FirecrackerRuntime {
                     }
                 }
             }
-            let cache_key = if let Some(parent) = parent {
-                template_builder::compute_incremental_template_cache_key(parent, &spec.steps)
-            } else {
-                let base_cache_seed = resolved_oci_digest
+            let base_cache_seed = if let Some(parent) = parent {
+                let artifact_seed = parent
+                    .cache_key
                     .as_deref()
-                    .unwrap_or(rootfs_digest.as_str());
-                template_builder::compute_template_cache_key(base_cache_seed, &spec.steps)
+                    .or(parent.rootfs_digest.as_deref())
+                    .or(parent.resolved_oci_digest.as_deref())
+                    .unwrap_or(parent.template_id.as_str());
+                format!(
+                    "parent:{}:v{}:{artifact_seed}",
+                    parent.template_id, parent.version
+                )
+            } else {
+                resolved_oci_digest
+                    .as_deref()
+                    .unwrap_or(rootfs_digest.as_str())
+                    .to_owned()
             };
+            let baked_tap_planned = self.config.tap_network.enabled;
+            let planned_compat_id = self
+                .host_runtime_compat()
+                .with_vm_shape(
+                    Some(spec.vcpu_count),
+                    Some(spec.memory_mib),
+                    Some(baked_tap_planned),
+                )
+                .compat_class_id;
+            let cache_key = template_builder::compute_full_template_cache_key(
+                tenant,
+                &base_cache_seed,
+                spec,
+                baked_tap_planned,
+                &guest_agent_sha256,
+                &planned_compat_id,
+            );
+
+            // Phase 2: Tenant-scoped full_cache_key zero-VM short-circuit!
+            if let Some(full_hit) =
+                build_cache.lookup_verified_full(&self.storage, tenant, &cache_key, now_ms)
+            {
+                let _ = build_cache.save(&cache_index_path);
+                let mut outcome = full_hit.to_outcome(format!(
+                    "template full_cache_key hit (0 VM boot): {cache_key}"
+                ));
+                let mut combined_logs = logs;
+                combined_logs.extend(outcome.logs);
+                outcome.logs = combined_logs;
+                return Ok(outcome);
+            }
+
+            let cacheable_steps = template_builder::compute_cacheable_step_keys(
+                tenant,
+                &base_cache_seed,
+                &spec.steps,
+                &spec.arch,
+                spec.disk_size_mib,
+                &guest_agent_sha256,
+            );
+            let step_prefix_hit = build_cache.find_longest_verified_step_prefix(
+                &self.storage,
+                tenant,
+                &cacheable_steps,
+                now_ms,
+            );
 
             // Apply declarative Env / Workdir steps to metadata even when baking is skipped.
-            for step in &spec.steps {
-                match step {
-                    mabox_control::TemplateBuildStep::Env { vars } => {
-                        for (k, v) in vars {
-                            oci_metadata.env.insert(k.clone(), v.clone());
+            if let Some((_, ref cached_step)) = step_prefix_hit {
+                oci_metadata = cached_step.oci_metadata.clone();
+            } else {
+                for step in &spec.steps {
+                    match step {
+                        mabox_control::TemplateBuildStep::Env { vars } => {
+                            for (k, v) in vars {
+                                oci_metadata.env.insert(k.clone(), v.clone());
+                            }
                         }
+                        mabox_control::TemplateBuildStep::Workdir { path } => {
+                            oci_metadata.working_dir = Some(path.clone());
+                        }
+                        _ => {}
                     }
-                    mabox_control::TemplateBuildStep::Workdir { path } => {
-                        oci_metadata.working_dir = Some(path.clone());
-                    }
-                    _ => {}
                 }
             }
 
@@ -3660,7 +3787,9 @@ impl FirecrackerRuntime {
                     lease_ttl: Some(Duration::from_secs(600)),
                     renewal_window: Duration::from_secs(30),
                 };
-                let build_policy = if parent_golden_for_fork.is_some() {
+                let use_disk_fork =
+                    step_prefix_hit.is_some() || parent_golden_for_fork.is_some();
+                let build_policy = if use_disk_fork {
                     template_builder::build_isolated_incremental_build_policy_for_host(
                         spec,
                         init_path.clone(),
@@ -3675,8 +3804,27 @@ impl FirecrackerRuntime {
                 };
                 let baked_tap =
                     build_policy.network.uses_tap_networking() && self.config.tap_network.enabled;
-
-                if let Some(pg) = &parent_golden_for_fork {
+                let start_step_idx = if let Some((hit_idx, ref cached_step)) = step_prefix_hit {
+                    let step_cp = CheckpointRef::from_source(
+                        cached_step.source_sandbox.clone(),
+                        cached_step.checkpoint_id.clone(),
+                    );
+                    logs.push(format!(
+                        "step cache hit: CoW-forking from step[{}] ({}/{}) via RestoreMode::Disk (skipping {} step(s))",
+                        hit_idx + 1,
+                        cached_step.source_sandbox,
+                        cached_step.checkpoint_id,
+                        hit_idx + 1
+                    ));
+                    self.restore_from_with_spec_and_policy(
+                        &bake_id,
+                        &build_spec,
+                        &cached_step.source_sandbox,
+                        &step_cp,
+                        &build_policy,
+                    )?;
+                    hit_idx.saturating_add(1)
+                } else if let Some(pg) = &parent_golden_for_fork {
                     let parent_cp = CheckpointRef::from_source(
                         pg.source_sandbox.clone(),
                         pg.checkpoint_id.clone(),
@@ -3692,14 +3840,17 @@ impl FirecrackerRuntime {
                         &parent_cp,
                         &build_policy,
                     )?;
+                    0
                 } else {
                     // Temporarily bypass all profile golden snapshots during template cold boot.
                     let saved_goldens = self.take_all_profile_goldens();
                     let launch_res = self.launch_with_policy(&bake_id, &build_spec, &build_policy);
                     self.restore_all_profile_goldens(saved_goldens);
                     launch_res?;
-                }
+                    0
+                };
 
+                let storage_for_steps = self.storage.clone();
                 let run_res: Result<(GoldenSnapshotRef, String), FirecrackerRuntimeError> =
                     (|| {
                         let mut req_id = 1_u64;
@@ -3710,13 +3861,22 @@ impl FirecrackerRuntime {
                             template_builder::default_build_ready_timeout(),
                         )
                         .map_err(FirecrackerRuntimeError::Policy)?;
-                        template_builder::run_build_steps_on_runtime(
+                        template_builder::run_build_steps_with_step_cache_on_runtime(
                             self,
                             &bake_id,
                             &spec.steps,
+                            start_step_idx,
                             &mut oci_metadata,
                             &mut req_id,
                             &mut logs,
+                            Some(template_builder::StepCacheRecorder {
+                                tenant,
+                                base_rootfs_digest: &rootfs_digest,
+                                cacheable_steps: &cacheable_steps,
+                                storage: &storage_for_steps,
+                                cache: &mut build_cache,
+                                now_unix_ms: now_ms,
+                            }),
                         )
                         .map_err(FirecrackerRuntimeError::Policy)?;
                         self.pause(&bake_id)?;
@@ -3806,22 +3966,44 @@ impl FirecrackerRuntime {
                 golden_tap_enabled = Some(baked_tap);
             }
 
-            Ok(TemplateBuildOutcome {
-                resolved_oci_digest,
-                rootfs_digest: Some(rootfs_digest),
+            let outcome = TemplateBuildOutcome {
+                resolved_oci_digest: resolved_oci_digest.clone(),
+                rootfs_digest: Some(rootfs_digest.clone()),
                 erofs_digest: None,
                 erofs_chunk_index_digest: None,
-                golden_snapshot,
-                compat_class_id: golden_compat_class_id,
+                golden_snapshot: golden_snapshot.clone(),
+                compat_class_id: golden_compat_class_id.clone(),
                 golden_vcpu_count,
                 golden_memory_mib,
                 golden_tap_enabled,
                 golden_gpu_compat: None,
-                init_path,
-                oci_metadata,
-                cache_key: Some(cache_key),
+                init_path: init_path.clone(),
+                oci_metadata: oci_metadata.clone(),
+                cache_key: Some(cache_key.clone()),
                 logs,
-            })
+            };
+            build_cache.put_full_build(
+                cache_key.clone(),
+                template_builder::CachedFullBuildEntry {
+                    tenant: tenant.to_owned(),
+                    resolved_oci_digest,
+                    rootfs_digest: Some(rootfs_digest),
+                    erofs_digest: None,
+                    erofs_chunk_index_digest: None,
+                    golden_snapshot,
+                    compat_class_id: golden_compat_class_id,
+                    golden_vcpu_count,
+                    golden_memory_mib,
+                    golden_tap_enabled,
+                    golden_gpu_compat: None,
+                    init_path,
+                    oci_metadata,
+                    cache_key,
+                    last_used_unix_ms: now_ms,
+                },
+            );
+            let _ = build_cache.save(&cache_index_path);
+            Ok(outcome)
         })();
 
         template_builder::cleanup_staging_dir(&staging_dir);
@@ -5191,7 +5373,7 @@ impl FirecrackerRuntime {
         if let Some(dev_res) = lazy_or_local_cow {
             let ublk_attempt = dev_res.and_then(|dev| {
                 if let Some(delta) = prepared.manifest.writable_delta.as_ref() {
-                    dev.apply_disk_delta(&self.storage, delta)
+                    dev.apply_disk_delta_as_sealed_generation(&self.storage, delta)
                         .map_err(|e| format!("apply writable_delta: {e}"))?;
                 }
                 let dev = Arc::new(dev);
@@ -7693,7 +7875,7 @@ impl FirecrackerRuntime {
         if let Some(dev_res) = lazy_or_local_cow {
             let ublk_attempt = dev_res.and_then(|dev| {
                 if let Some(delta) = prepared.manifest.writable_delta.as_ref() {
-                    dev.apply_disk_delta(&self.storage, delta)
+                    dev.apply_disk_delta_as_sealed_generation(&self.storage, delta)
                         .map_err(|e| format!("apply writable_delta: {e}"))?;
                 }
                 let dev = Arc::new(dev);

@@ -47,7 +47,7 @@ use crate::{
     PersistedIdempotency, PersistedNode, PersistedOperation, PersistedSandbox, PruneStats,
     RebalanceConfig, RebalanceExecutionReport, STATE_VERSION, SandboxKey, SandboxListFilter,
     SandboxListPage, SandboxPolicy, SandboxRecord, SandboxStateWire, SchedulerStrategy, StoreError,
-    TemplateBuildEvent, TemplateRecord,
+    TemplateBuildEvent, TemplateBuildRecord, TemplateRecord, CreateTemplateBuildInput,
 };
 
 const MAX_GROUP_COMMIT_BATCH: usize = 256;
@@ -2644,6 +2644,64 @@ impl SqliteStore {
         event: &TemplateBuildEvent,
     ) -> Result<TemplateRecord, ControlError> {
         self.inner.apply_template_build_event(event)
+    }
+
+    /// Allocates a two-phase [`TemplateBuildRecord`] (`INV-S23`, ADR-024).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation, FSM, or SQLite failure.
+    pub fn create_template_build(
+        &self,
+        input: &CreateTemplateBuildInput,
+        now_unix_ms: u64,
+    ) -> Result<(TemplateRecord, TemplateBuildRecord), ControlError> {
+        self.inner.create_template_build(input, now_unix_ms)
+    }
+
+    /// Starts (enqueues) a Phase 1 `Waiting`/`Uploading` build (`INV-S23`, ADR-024).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when missing, invalid phase, or SQLite failure.
+    pub fn start_template_build(
+        &self,
+        tenant: &str,
+        template_id: &str,
+        build_id: &str,
+        now_unix_ms: u64,
+    ) -> Result<(TemplateRecord, TemplateBuildRecord), ControlError> {
+        self.inner
+            .start_template_build(tenant, template_id, build_id, now_unix_ms)
+    }
+
+    /// Explicitly cancels a two-phase build prior to `Publishing` (`INV-S23`, ADR-024).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when missing, `Publishing`/terminal, or SQLite failure.
+    pub fn cancel_template_build(
+        &self,
+        tenant: &str,
+        template_id: &str,
+        build_id: &str,
+        reason: Option<&str>,
+        now_unix_ms: u64,
+    ) -> Result<(TemplateRecord, TemplateBuildRecord), ControlError> {
+        self.inner
+            .cancel_template_build(tenant, template_id, build_id, reason, now_unix_ms)
+    }
+
+    /// Reaps expired orphan allocations and expired worker leases (`INV-L10`, ADR-024).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on SQLite failure.
+    pub fn reap_expired_template_builds(
+        &self,
+        now_unix_ms: u64,
+    ) -> Result<Vec<TemplateBuildRecord>, ControlError> {
+        self.inner.reap_expired_template_builds(now_unix_ms)
     }
 
     /// Lock-free `renew_lease`.

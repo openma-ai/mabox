@@ -2123,6 +2123,51 @@ impl LazyCowRootfsDevice {
         store.replay_disk_delta(delta, |offset, bytes| self.write_at(offset, bytes))
     }
 
+    /// Replays an ancestor [`DiskDeltaRef`] and immediately seals it into an
+    /// immutable read-only overlay generation so subsequent writes land on a
+    /// clean `active` generation (ADR-024 Phase 2).
+    ///
+    /// Calling [`Self::export_active_dirty_extents`] after subsequent step writes
+    /// exports ONLY the newly written 4 KiB blocks for the current build step
+    /// instead of re-exporting all ancestor blocks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if replaying or sealing the generation fails.
+    pub fn apply_disk_delta_as_sealed_generation(
+        &self,
+        store: &LayerStore,
+        delta: &DiskDeltaRef,
+    ) -> Result<u64, StorageError> {
+        self.apply_disk_delta(store, delta)?;
+        let rolled = self.roll_generation().map_err(StorageError::Io)?;
+        let gen_id = rolled.gen_id();
+        drop(rolled);
+        Ok(gen_id)
+    }
+
+    /// Exports ONLY the dirty 4 KiB blocks written in the current `active`
+    /// overlay generation (excluding ancestor `sealed` generations), coalesced
+    /// into sorted, non-overlapping `(offset_bytes, length_bytes)` extents
+    /// clamped to `logical_bytes` (ADR-024 Phase 2).
+    #[must_use]
+    pub fn export_active_dirty_extents(&self) -> Vec<(u64, u64)> {
+        let _write_guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = self
+            .shared
+            .chain
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        coalesce_bitmap_extents(
+            &guard.active.dirty_bitmap,
+            self.shared.total_blocks,
+            self.shared.logical_bytes,
+        )
+    }
+
     /// Exports all dirty 4 KiB blocks across active and sealed generations,
     /// coalesced into sorted, non-overlapping `(offset_bytes, length_bytes)`
     /// extents clamped to `logical_bytes`.
@@ -4355,5 +4400,86 @@ mod tests {
         );
 
         dev.remove_overlay_file();
+    }
+
+    #[test]
+    fn sealed_generation_exports_only_active_step_dirty_extents() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let store = LayerStore::new(root.join("cas"));
+        let base_bytes = vec![0x11_u8; 256 * 1024];
+        let base_path = root.join("base.ext4");
+        fs::write(&base_path, &base_bytes).expect("write base");
+        let base_blob = store.put_file(&base_path).expect("put base");
+
+        // Build a parent DiskDeltaRef covering block 0 (4 KiB).
+        let parent_dev =
+            LazyCowRootfsDevice::from_local_file(&base_path, root.join("parent.overlay"))
+                .expect("parent dev");
+        parent_dev
+            .write_at(0, &vec![0xAA_u8; COW_BLOCK_BYTES])
+            .expect("write parent block 0");
+        let parent_extents = parent_dev.export_dirty_extents();
+        assert_eq!(parent_extents, vec![(0, COW_BLOCK_BYTES as u64)]);
+        let parent_commit = store
+            .commit_disk_only_checkpoint_from_extent_reader(
+                "sb-parent",
+                "cp-step-1",
+                &base_blob,
+                &parent_extents,
+                |offset, buf| parent_dev.read_at(offset, buf),
+                None,
+                std::collections::BTreeMap::new(),
+                true,
+            )
+            .expect("commit parent disk-only delta");
+        let parent_delta = parent_commit
+            .manifest
+            .writable_delta
+            .clone()
+            .expect("parent delta");
+        assert_eq!(base_blob.bytes, 256 * 1024);
+
+        // Child replays parent delta into a sealed generation, then writes only block 4.
+        let child_dev =
+            LazyCowRootfsDevice::from_local_file(&base_path, root.join("child.overlay"))
+                .expect("child dev");
+        let sealed_gen = child_dev
+            .apply_disk_delta_as_sealed_generation(&store, &parent_delta)
+            .expect("seal parent delta");
+        assert_eq!(sealed_gen, 0);
+        assert!(
+            child_dev.export_active_dirty_extents().is_empty(),
+            "active generation must be clean immediately after sealing ancestor delta"
+        );
+
+        let step_offset = (4 * COW_BLOCK_BYTES) as u64;
+        child_dev
+            .write_at(step_offset, &vec![0xBB_u8; COW_BLOCK_BYTES])
+            .expect("write child step block 4");
+
+        // Active-only export returns ONLY block 4 (not parent's block 0!).
+        assert_eq!(
+            child_dev.export_active_dirty_extents(),
+            vec![(step_offset, COW_BLOCK_BYTES as u64)]
+        );
+        // Full export still returns the union (block 0 + block 4) for checkpoint compatibility.
+        assert_eq!(
+            child_dev.export_dirty_extents(),
+            vec![
+                (0, COW_BLOCK_BYTES as u64),
+                (step_offset, COW_BLOCK_BYTES as u64)
+            ]
+        );
+        // Reads see BOTH sealed parent block 0 AND active child block 4!
+        let mut b0 = vec![0_u8; COW_BLOCK_BYTES];
+        let mut b4 = vec![0_u8; COW_BLOCK_BYTES];
+        child_dev.read_at(0, &mut b0).expect("read block 0");
+        child_dev.read_at(step_offset, &mut b4).expect("read block 4");
+        assert_eq!(b0, vec![0xAA_u8; COW_BLOCK_BYTES]);
+        assert_eq!(b4, vec![0xBB_u8; COW_BLOCK_BYTES]);
+
+        parent_dev.remove_overlay_file();
+        child_dev.remove_overlay_file();
     }
 }

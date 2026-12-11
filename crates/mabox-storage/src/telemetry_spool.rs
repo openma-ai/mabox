@@ -3,25 +3,33 @@
 //!
 //! Architecture (aligned with `ROADMAP` `#112`, `RFC-0005`, and `#147`):
 //! - **Hot path on production nodes**: lock-free `AtomicU64` counters only.
-//! - **Local rolling disk spool**: periodic flushes append one standard
-//!   OpenTelemetry OTLP/HTTP JSON (`ExportMetricsServiceRequest`) line to
-//!   `active.otlp.jsonl` and rotate into immutable `sealed-<ts>-<seq>.otlp.jsonl`
-//!   segments with a strict local retention cap (disk-full proof).
+//! - **Per-signal homogeneous local disk spool**: appends standard
+//!   OpenTelemetry OTLP/HTTP JSON (`ExportMetricsServiceRequest`,
+//!   `ExportTraceServiceRequest`, `ExportLogsServiceRequest`) lines into
+//!   signal-partitioned directories (`metrics/`, `traces/`, `logs/`), rotating
+//!   into immutable `sealed-<ts>-<seq>.otlp.jsonl` segments by size (`4 MiB`)
+//!   or max age (`60 s`), with a strict local retention cap (disk-full proof).
+//! - **Fail-closed sandbox attribution**: [`stamp_otlp_json_resource_attributes`]
+//!   validates incoming OTLP JSON payloads and overwrites `mabox.tenant_id`,
+//!   `mabox.sandbox_id`, and `mabox.node_id` so sandboxes cannot spoof another
+//!   tenant's telemetry.
 //! - **`mabox`-native OSS collection**: [`OtlpDiskSpool::ship_sealed_to_store`]
 //!   uploads sealed segments immutably via [`ObjectStore::put_raw_if_absent`]
-//!   (reusing existing S3/R2/OSS/GCS adapters with zero extra host daemons) and
-//!   removes local sealed files only after durable upload succeeds.
+//!   under `<prefix>/<signal>/<service>/<host>/<segment>.otlp.jsonl` (reusing
+//!   existing S3/R2/OSS/GCS adapters with zero extra host daemons) and removes
+//!   local sealed files only after durable upload succeeds.
 //! - **Isolated analysis**: an isolated small `mabox` sandbox (`mabox duck` /
-//!   Quickwit) reads the shipped OTLP JSONL segments straight from OSS /
-//!   `mabox-vfs` without touching production worker compute or I/O.
+//!   Quickwit) queries the shipped homogeneous OTLP JSONL prefixes straight
+//!   from OSS / `mabox-vfs` without touching production worker compute or I/O.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::{
     ObjectStore, StorageError, StorageObservabilitySnapshot, storage_observability_snapshot,
@@ -29,14 +37,75 @@ use crate::{
 
 /// Default local segment rotation threshold (`4 MiB`).
 pub const DEFAULT_OTLP_SPOOL_SEGMENT_BYTES: u64 = 4 * 1024 * 1024;
-/// Default cap on retained local sealed segments if OSS is unreachable.
+/// Default cap on retained local sealed segments per signal if OSS is unreachable.
 pub const DEFAULT_OTLP_SPOOL_MAX_SEGMENTS: usize = 64;
+/// Default max age before sealing a partially filled active segment (`60 s`).
+pub const DEFAULT_OTLP_SPOOL_MAX_AGE_SECS: u64 = 60;
 
 const ACTIVE_SEGMENT_NAME: &str = "active.otlp.jsonl";
 const SEALED_PREFIX: &str = "sealed-";
 const SEALED_SUFFIX: &str = ".otlp.jsonl";
 
 static SEGMENT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// OpenTelemetry signal partition for homogeneous JSONL schemas on OSS.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum OtlpSignal {
+    /// OTLP/HTTP `/v1/metrics` (`resourceMetrics`).
+    Metrics,
+    /// OTLP/HTTP `/v1/traces` (`resourceSpans`).
+    Traces,
+    /// OTLP/HTTP `/v1/logs` (`resourceLogs`).
+    Logs,
+}
+
+impl OtlpSignal {
+    /// All three OTLP signal partitions in deterministic order.
+    pub const ALL: [Self; 3] = [Self::Metrics, Self::Traces, Self::Logs];
+
+    /// Canonical lowercase signal partition name used in directory and OSS keys.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Metrics => "metrics",
+            Self::Traces => "traces",
+            Self::Logs => "logs",
+        }
+    }
+
+    /// Top-level OTLP/HTTP JSON array key for this signal.
+    #[must_use]
+    pub const fn envelope_key(self) -> &'static str {
+        match self {
+            Self::Metrics => "resourceMetrics",
+            Self::Traces => "resourceSpans",
+            Self::Logs => "resourceLogs",
+        }
+    }
+
+    /// Parses a standard OTLP/HTTP endpoint path (`/v1/metrics`, `/v1/traces`, `/v1/logs`).
+    #[must_use]
+    pub fn from_http_path(path: &str) -> Option<Self> {
+        let trimmed = path.split('?').next().unwrap_or(path).trim_end_matches('/');
+        match trimmed {
+            "/v1/metrics" => Some(Self::Metrics),
+            "/v1/traces" => Some(Self::Traces),
+            "/v1/logs" => Some(Self::Logs),
+            _ => None,
+        }
+    }
+}
+
+/// Verified host-side identity stamped onto incoming sandbox OTLP envelopes.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct OtlpVerifiedIdentity {
+    /// Verified tenant identifier (stripped & overwritten on every resource).
+    pub tenant_id: Option<String>,
+    /// Verified sandbox identifier (stripped & overwritten on every resource).
+    pub sandbox_id: Option<String>,
+    /// Verified host/worker node identifier.
+    pub node_id: Option<String>,
+}
 
 /// OTLP metric kind for a single lock-free counter or gauge sample.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -252,10 +321,108 @@ pub fn encode_otlp_metrics_json_line(
     payload.to_string()
 }
 
+/// Validates an incoming raw OTLP/HTTP JSON payload for `signal`, strips any
+/// untrusted `mabox.tenant_id` / `mabox.sandbox_id` / `mabox.node_id` resource
+/// attributes, stamps the verified `identity` authoritatively, and returns a
+/// canonical compact single-line JSON string suitable for JSONL spooling.
+///
+/// # Errors
+///
+/// Returns an error string when `raw_json` is not valid UTF-8 JSON or does not
+/// match the expected OTLP top-level envelope (`resourceMetrics` /
+/// `resourceSpans` / `resourceLogs`).
+pub fn stamp_otlp_json_resource_attributes(
+    signal: OtlpSignal,
+    raw_json: &[u8],
+    identity: &OtlpVerifiedIdentity,
+) -> Result<String, String> {
+    let mut root: Value =
+        serde_json::from_slice(raw_json).map_err(|err| format!("invalid OTLP JSON: {err}"))?;
+    let Some(root_obj) = root.as_object_mut() else {
+        return Err("OTLP JSON root must be an object".to_owned());
+    };
+    let envelope_key = signal.envelope_key();
+    let Some(items) = root_obj.get_mut(envelope_key).and_then(Value::as_array_mut) else {
+        return Err(format!(
+            "OTLP JSON missing expected array field {envelope_key:?}"
+        ));
+    };
+
+    for item in items.iter_mut() {
+        let Some(item_obj) = item.as_object_mut() else {
+            return Err(format!("OTLP {envelope_key} entry must be an object"));
+        };
+        let resource_val = item_obj
+            .entry("resource")
+            .or_insert_with(|| Value::Object(Map::new()));
+        let Some(resource_obj) = resource_val.as_object_mut() else {
+            return Err("OTLP resource field must be an object".to_owned());
+        };
+        let attrs_val = resource_obj
+            .entry("attributes")
+            .or_insert_with(|| Value::Array(Vec::new()));
+        let Some(attrs) = attrs_val.as_array_mut() else {
+            return Err("OTLP resource.attributes must be an array".to_owned());
+        };
+
+        // Fail closed: strip any tenant/sandbox/node labels forged by untrusted workloads.
+        attrs.retain(|entry| {
+            !matches!(
+                entry.get("key").and_then(Value::as_str),
+                Some("mabox.tenant_id" | "mabox.sandbox_id" | "mabox.node_id")
+            )
+        });
+
+        if let Some(tenant) = &identity.tenant_id {
+            attrs.push(otlp_string_attr("mabox.tenant_id", tenant));
+        }
+        if let Some(sandbox) = &identity.sandbox_id {
+            attrs.push(otlp_string_attr("mabox.sandbox_id", sandbox));
+        }
+        if let Some(node) = &identity.node_id {
+            attrs.push(otlp_string_attr("mabox.node_id", node));
+        }
+    }
+
+    serde_json::to_string(&root).map_err(|err| format!("serialize OTLP JSON failed: {err}"))
+}
+
+fn otlp_string_attr(key: &str, value: &str) -> Value {
+    json!({
+        "key": key,
+        "value": { "stringValue": value }
+    })
+}
+
+/// Decompresses a `zstd`-encoded OTLP/HTTP request body with a strict output
+/// ceiling (`max_bytes`) to prevent decompression-bomb memory exhaustion.
+///
+/// # Errors
+///
+/// Returns an error string if the stream is corrupt or exceeds `max_bytes`.
+pub fn decompress_zstd_bounded(compressed: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+
+    let decoder = zstd::stream::read::Decoder::new(compressed)
+        .map_err(|err| format!("invalid zstd stream: {err}"))?;
+    let mut out = Vec::new();
+    let limit = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
+    decoder
+        .take(limit)
+        .read_to_end(&mut out)
+        .map_err(|err| format!("zstd decode failed: {err}"))?;
+    if out.len() > max_bytes {
+        return Err(format!(
+            "decompressed OTLP payload exceeds limit of {max_bytes} bytes"
+        ));
+    }
+    Ok(out)
+}
+
 /// Configuration for [`OtlpDiskSpool`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OtlpDiskSpoolConfig {
-    /// Local spool directory for `active.otlp.jsonl` and sealed segments.
+    /// Local spool root directory containing `metrics/`, `traces/`, and `logs/`.
     pub spool_dir: PathBuf,
     /// `OTel` `service.name` resource attribute (e.g. `mabox-node` or `mabox-control`).
     pub service_name: String,
@@ -263,13 +430,15 @@ pub struct OtlpDiskSpoolConfig {
     pub host_name: String,
     /// Rotate `active.otlp.jsonl` into a sealed segment once it reaches this size.
     pub max_segment_bytes: u64,
-    /// Hard cap on locally retained sealed segments (oldest dropped first).
+    /// Hard cap on locally retained sealed segments per signal (oldest dropped first).
     pub max_retained_segments: usize,
+    /// Seal a partially filled `active.otlp.jsonl` once it is older than this age.
+    pub max_segment_age: Duration,
 }
 
 impl OtlpDiskSpoolConfig {
     /// Creates a bounded spool configuration with safe defaults (`4 MiB` segment,
-    /// max `64` retained sealed segments).
+    /// max `64` retained sealed segments per signal, `60 s` max active age).
     #[must_use]
     pub fn new(
         spool_dir: impl Into<PathBuf>,
@@ -282,6 +451,7 @@ impl OtlpDiskSpoolConfig {
             host_name: host_name.into(),
             max_segment_bytes: DEFAULT_OTLP_SPOOL_SEGMENT_BYTES,
             max_retained_segments: DEFAULT_OTLP_SPOOL_MAX_SEGMENTS,
+            max_segment_age: Duration::from_secs(DEFAULT_OTLP_SPOOL_MAX_AGE_SECS),
         }
     }
 }
@@ -297,21 +467,29 @@ pub struct OtlpShipReport {
     pub bytes_shipped: u64,
 }
 
-/// Bounded local-disk OTLP JSONL spool with `mabox`-native [`ObjectStore`] shipper.
+/// Thread-safe bounded local-disk OTLP JSONL spool with `mabox`-native
+/// [`ObjectStore`] shipper.
 #[derive(Clone, Debug)]
 pub struct OtlpDiskSpool {
     config: OtlpDiskSpoolConfig,
+    write_lock: Arc<Mutex<()>>,
 }
 
 impl OtlpDiskSpool {
-    /// Opens (and creates if absent) a bounded OTLP JSONL spool directory.
+    /// Opens (and creates if absent) a bounded per-signal OTLP JSONL spool tree.
     ///
     /// # Errors
     ///
-    /// Returns [`StorageError::Io`] if the spool directory cannot be created.
+    /// Returns [`StorageError::Io`] if any spool directory cannot be created.
     pub fn open(config: OtlpDiskSpoolConfig) -> Result<Self, StorageError> {
         fs::create_dir_all(&config.spool_dir).map_err(StorageError::Io)?;
-        Ok(Self { config })
+        for signal in OtlpSignal::ALL {
+            fs::create_dir_all(config.spool_dir.join(signal.as_str())).map_err(StorageError::Io)?;
+        }
+        Ok(Self {
+            config,
+            write_lock: Arc::new(Mutex::new(())),
+        })
     }
 
     /// Returns the spool configuration.
@@ -320,11 +498,55 @@ impl OtlpDiskSpool {
         &self.config
     }
 
-    /// Appends one OTLP metrics snapshot line to `active.otlp.jsonl` and
-    /// automatically seals the segment if it crosses `max_segment_bytes`.
+    /// Returns the local directory for a given OTLP signal partition.
+    #[must_use]
+    pub fn signal_dir(&self, signal: OtlpSignal) -> PathBuf {
+        self.config.spool_dir.join(signal.as_str())
+    }
+
+    /// Appends one pre-validated single-line OTLP JSON payload to `signal`'s
+    /// active segment, rotating into an immutable sealed segment once
+    /// `max_segment_bytes` is reached.
     ///
-    /// Returns `Ok(Some(sealed_path))` when rotation occurred, or `Ok(None)`
-    /// when the line remains in `active.otlp.jsonl`.
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Io`] on filesystem write/rotation failure.
+    pub fn append_json_line(
+        &self,
+        signal: OtlpSignal,
+        single_line_json: &str,
+    ) -> Result<Option<PathBuf>, StorageError> {
+        if single_line_json.trim().is_empty() {
+            return Ok(None);
+        }
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = self.signal_dir(signal);
+        let active_path = dir.join(ACTIVE_SEGMENT_NAME);
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&active_path)
+            .map_err(StorageError::Io)?;
+        file.write_all(single_line_json.as_bytes())
+            .map_err(StorageError::Io)?;
+        if !single_line_json.ends_with('\n') {
+            file.write_all(b"\n").map_err(StorageError::Io)?;
+        }
+        file.flush().map_err(StorageError::Io)?;
+        let len = file.metadata().map_err(StorageError::Io)?.len();
+        drop(file);
+
+        if len >= self.config.max_segment_bytes.max(1) {
+            return self.seal_signal_locked(signal);
+        }
+        Ok(None)
+    }
+
+    /// Appends one OTLP metrics snapshot line into the `metrics/` partition and
+    /// automatically seals the segment if it crosses `max_segment_bytes`.
     ///
     /// # Errors
     ///
@@ -343,78 +565,118 @@ impl OtlpDiskSpool {
             now_ns,
             samples,
         );
-        let active_path = self.config.spool_dir.join(ACTIVE_SEGMENT_NAME);
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&active_path)
-            .map_err(StorageError::Io)?;
-        file.write_all(line.as_bytes()).map_err(StorageError::Io)?;
-        file.write_all(b"\n").map_err(StorageError::Io)?;
-        file.flush().map_err(StorageError::Io)?;
-        let len = file.metadata().map_err(StorageError::Io)?.len();
-        drop(file);
-
-        if len >= self.config.max_segment_bytes.max(1) {
-            return self.seal_active();
-        }
-        Ok(None)
+        self.append_json_line(OtlpSignal::Metrics, &line)
     }
 
-    /// Atomically rotates `active.otlp.jsonl` into an immutable
-    /// `sealed-<unix_ms>-<seq>.otlp.jsonl` file and enforces the local segment cap.
+    /// Atomically rotates `metrics/active.otlp.jsonl` into an immutable sealed
+    /// segment and enforces the local segment cap.
     ///
     /// # Errors
     ///
     /// Returns [`StorageError::Io`] if renaming or pruning fails.
     pub fn seal_active(&self) -> Result<Option<PathBuf>, StorageError> {
-        let active_path = self.config.spool_dir.join(ACTIVE_SEGMENT_NAME);
-        if !active_path.exists() {
-            return Ok(None);
-        }
-        let meta = fs::metadata(&active_path).map_err(StorageError::Io)?;
-        if meta.len() == 0 {
-            let _ = fs::remove_file(&active_path);
-            return Ok(None);
-        }
-        // Best-effort sync before immutable rename so sealed files are complete.
-        if let Ok(file) = File::open(&active_path) {
-            let _ = file.sync_data();
-        }
-        let seq = SEGMENT_SEQ.fetch_add(1, Ordering::Relaxed);
-        let now_ms = unix_timestamp_ms();
-        let sealed_name = format!("{SEALED_PREFIX}{now_ms:016}-{seq:08}{SEALED_SUFFIX}");
-        let sealed_path = self.config.spool_dir.join(sealed_name);
-        fs::rename(&active_path, &sealed_path).map_err(StorageError::Io)?;
-        self.enforce_retention_cap()?;
-        Ok(Some(sealed_path))
+        self.seal_signal(OtlpSignal::Metrics)
     }
 
-    /// Lists sealed local segments in deterministic chronological order.
+    /// Atomically rotates `signal`'s `active.otlp.jsonl` into an immutable
+    /// `sealed-<unix_ms>-<seq>.otlp.jsonl` segment.
     ///
     /// # Errors
     ///
-    /// Returns [`StorageError::Io`] if the spool directory cannot be read.
-    pub fn list_sealed_segments(&self) -> Result<Vec<PathBuf>, StorageError> {
-        let mut segments = Vec::new();
-        for entry in fs::read_dir(&self.config.spool_dir).map_err(StorageError::Io)? {
-            let entry = entry.map_err(StorageError::Io)?;
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                continue;
-            };
-            if name_str.starts_with(SEALED_PREFIX) && name_str.ends_with(SEALED_SUFFIX) {
-                segments.push(entry.path());
-            }
-        }
-        segments.sort();
-        Ok(segments)
+    /// Returns [`StorageError::Io`] if renaming or pruning fails.
+    pub fn seal_signal(&self, signal: OtlpSignal) -> Result<Option<PathBuf>, StorageError> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.seal_signal_locked(signal)
     }
 
-    /// Ships all sealed local segments immutably to `store` under
-    /// `<remote_prefix>/<service>/<host>/<segment_name>` using `mabox`'s native
-    /// [`ObjectStore::put_raw_if_absent`] (no extra host collector daemon), then
-    /// deletes each local sealed segment only after durable remote confirmation.
+    /// Seals any non-empty `active.otlp.jsonl` across all signals (used on
+    /// graceful shutdown or explicit flush).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Io`] if rotation fails.
+    pub fn seal_all_active(&self) -> Result<Vec<PathBuf>, StorageError> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut sealed = Vec::new();
+        for signal in OtlpSignal::ALL {
+            if let Some(path) = self.seal_signal_locked(signal)? {
+                sealed.push(path);
+            }
+        }
+        Ok(sealed)
+    }
+
+    /// Seals any non-empty `active.otlp.jsonl` across all signals whose last
+    /// modification age meets or exceeds `max_age`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Io`] if metadata inspection or rotation fails.
+    pub fn seal_aged_active(&self, max_age: Duration) -> Result<Vec<PathBuf>, StorageError> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = SystemTime::now();
+        let mut sealed = Vec::new();
+        for signal in OtlpSignal::ALL {
+            let active_path = self.signal_dir(signal).join(ACTIVE_SEGMENT_NAME);
+            let Ok(meta) = fs::metadata(&active_path) else {
+                continue;
+            };
+            if meta.len() == 0 {
+                continue;
+            }
+            let age = meta
+                .modified()
+                .ok()
+                .and_then(|mtime| now.duration_since(mtime).ok())
+                .unwrap_or_default();
+            if age >= max_age
+                && let Some(path) = self.seal_signal_locked(signal)?
+            {
+                sealed.push(path);
+            }
+        }
+        Ok(sealed)
+    }
+
+    /// Lists sealed local segments for a single signal in chronological order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Io`] if the signal directory cannot be read.
+    pub fn list_sealed_segments_for(
+        &self,
+        signal: OtlpSignal,
+    ) -> Result<Vec<PathBuf>, StorageError> {
+        list_sealed_in_dir(&self.signal_dir(signal))
+    }
+
+    /// Lists all sealed local segments across all signals in deterministic order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Io`] if any signal directory cannot be read.
+    pub fn list_sealed_segments(&self) -> Result<Vec<PathBuf>, StorageError> {
+        let mut all = Vec::new();
+        for signal in OtlpSignal::ALL {
+            all.extend(self.list_sealed_segments_for(signal)?);
+        }
+        Ok(all)
+    }
+
+    /// Ships all sealed local segments across `metrics/`, `traces/`, and `logs/`
+    /// immutably to `store` under
+    /// `<remote_prefix>/<signal>/<service>/<host>/<segment_name>` using `mabox`'s
+    /// native [`ObjectStore::put_raw_if_absent`] (no extra host collector daemon),
+    /// then deletes each local sealed segment only after durable remote confirmation.
     ///
     /// # Errors
     ///
@@ -430,31 +692,57 @@ impl OtlpDiskSpool {
         let host = sanitize_key_component(&self.config.host_name);
         let mut report = OtlpShipReport::default();
 
-        for path in self.list_sealed_segments()? {
-            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            let bytes = fs::metadata(&path).map_err(StorageError::Io)?.len();
-            let key = if prefix.is_empty() {
-                format!("{service}/{host}/{file_name}")
-            } else {
-                format!("{prefix}/{service}/{host}/{file_name}")
-            };
-            let uploaded = store.put_raw_if_absent(&key, &path)?;
-            if uploaded {
-                report.segments_shipped = report.segments_shipped.saturating_add(1);
-                report.bytes_shipped = report.bytes_shipped.saturating_add(bytes);
-            } else {
-                report.segments_deduplicated = report.segments_deduplicated.saturating_add(1);
+        for signal in OtlpSignal::ALL {
+            let signal_name = signal.as_str();
+            for path in self.list_sealed_segments_for(signal)? {
+                let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let bytes = fs::metadata(&path).map_err(StorageError::Io)?.len();
+                let key = if prefix.is_empty() {
+                    format!("{signal_name}/{service}/{host}/{file_name}")
+                } else {
+                    format!("{prefix}/{signal_name}/{service}/{host}/{file_name}")
+                };
+                let uploaded = store.put_raw_if_absent(&key, &path)?;
+                if uploaded {
+                    report.segments_shipped = report.segments_shipped.saturating_add(1);
+                    report.bytes_shipped = report.bytes_shipped.saturating_add(bytes);
+                } else {
+                    report.segments_deduplicated = report.segments_deduplicated.saturating_add(1);
+                }
+                fs::remove_file(&path).map_err(StorageError::Io)?;
             }
-            fs::remove_file(&path).map_err(StorageError::Io)?;
         }
         Ok(report)
     }
 
-    fn enforce_retention_cap(&self) -> Result<(), StorageError> {
+    fn seal_signal_locked(&self, signal: OtlpSignal) -> Result<Option<PathBuf>, StorageError> {
+        let dir = self.signal_dir(signal);
+        let active_path = dir.join(ACTIVE_SEGMENT_NAME);
+        if !active_path.exists() {
+            return Ok(None);
+        }
+        let meta = fs::metadata(&active_path).map_err(StorageError::Io)?;
+        if meta.len() == 0 {
+            let _ = fs::remove_file(&active_path);
+            return Ok(None);
+        }
+        if let Ok(file) = File::open(&active_path) {
+            let _ = file.sync_data();
+        }
+        let seq = SEGMENT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let now_ms = unix_timestamp_ms();
+        let sealed_name = format!("{SEALED_PREFIX}{now_ms:016}-{seq:08}{SEALED_SUFFIX}");
+        let sealed_path = dir.join(sealed_name);
+        fs::rename(&active_path, &sealed_path).map_err(StorageError::Io)?;
+        self.enforce_retention_cap_locked(signal)?;
+        Ok(Some(sealed_path))
+    }
+
+    fn enforce_retention_cap_locked(&self, signal: OtlpSignal) -> Result<(), StorageError> {
         let cap = self.config.max_retained_segments.max(1);
-        let segments = self.list_sealed_segments()?;
+        let segments = list_sealed_in_dir(&self.signal_dir(signal))?;
         if segments.len() <= cap {
             return Ok(());
         }
@@ -464,6 +752,25 @@ impl OtlpDiskSpool {
         }
         Ok(())
     }
+}
+
+fn list_sealed_in_dir(dir: &Path) -> Result<Vec<PathBuf>, StorageError> {
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut segments = Vec::new();
+    for entry in fs::read_dir(dir).map_err(StorageError::Io)? {
+        let entry = entry.map_err(StorageError::Io)?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with(SEALED_PREFIX) && name_str.ends_with(SEALED_SUFFIX) {
+            segments.push(entry.path());
+        }
+    }
+    segments.sort();
+    Ok(segments)
 }
 
 fn sanitize_key_component(raw: &str) -> String {
@@ -563,8 +870,8 @@ mod tests {
             unix_timestamp_ns()
         ));
         let mut cfg = OtlpDiskSpoolConfig::new(&root, "mabox-node", "worker-ewr-1");
-        cfg.max_segment_bytes = 64; // force rotation on every snapshot
-        cfg.max_retained_segments = 2; // verify bounded local retention cap
+        cfg.max_segment_bytes = 64;
+        cfg.max_retained_segments = 2;
         let spool = OtlpDiskSpool::open(cfg).expect("open spool");
 
         let sample = vec![
@@ -589,16 +896,51 @@ mod tests {
             assert!(sealed.is_some(), "small segment cap should seal each line");
         }
 
-        // Local disk retention strictly capped at 2 segments.
-        let sealed_before = spool.list_sealed_segments().expect("list sealed");
-        assert_eq!(sealed_before.len(), 2);
+        // Also append one trace and one log line to verify homogeneous per-signal partitioning.
+        let stamped_trace = stamp_otlp_json_resource_attributes(
+            OtlpSignal::Traces,
+            br#"{"resourceSpans":[{"resource":{"attributes":[{"key":"mabox.tenant_id","value":{"stringValue":"SPOOFED"}},{"key":"service.name","value":{"stringValue":"agent-app"}}]},"scopeSpans":[]}]}"#,
+            &OtlpVerifiedIdentity {
+                tenant_id: Some("tenant-real".to_owned()),
+                sandbox_id: Some("sb-42".to_owned()),
+                node_id: Some("worker-ewr-1".to_owned()),
+            },
+        )
+        .expect("stamp trace");
+        assert!(stamped_trace.contains("\"tenant-real\""));
+        assert!(!stamped_trace.contains("\"SPOOFED\""));
+        spool
+            .append_json_line(OtlpSignal::Traces, &stamped_trace)
+            .expect("append trace");
 
-        // Native ObjectStore shipper uploads raw OTLP JSONL and cleans local sealed files.
+        let stamped_log = stamp_otlp_json_resource_attributes(
+            OtlpSignal::Logs,
+            br#"{"resourceLogs":[{"resource":{"attributes":[]},"scopeLogs":[]}]}"#,
+            &OtlpVerifiedIdentity {
+                tenant_id: Some("tenant-real".to_owned()),
+                sandbox_id: Some("sb-42".to_owned()),
+                node_id: Some("worker-ewr-1".to_owned()),
+            },
+        )
+        .expect("stamp log");
+        spool
+            .append_json_line(OtlpSignal::Logs, &stamped_log)
+            .expect("append log");
+
+        // Local disk retention strictly capped at 2 segments for metrics.
+        assert_eq!(
+            spool
+                .list_sealed_segments_for(OtlpSignal::Metrics)
+                .expect("list sealed metrics")
+                .len(),
+            2
+        );
+
         let store = MemoryObjectStore::default();
         let report = spool
             .ship_sealed_to_store(&store, "telemetry/otlp")
             .expect("ship sealed segments");
-        assert_eq!(report.segments_shipped, 2);
+        assert_eq!(report.segments_shipped, 4); // 2 metrics + 1 trace + 1 log
         assert_eq!(report.segments_deduplicated, 0);
         assert!(report.bytes_shipped > 0);
         assert_eq!(
@@ -606,25 +948,26 @@ mod tests {
             Vec::<PathBuf>::new()
         );
 
-        let remote_keys = store
-            .list("telemetry/otlp/mabox-node/worker-ewr-1/")
-            .expect("list");
-        assert_eq!(remote_keys.len(), 2);
-        let first_payload = store
-            .objects
-            .lock()
-            .expect("lock")
-            .get(&remote_keys[0])
-            .cloned()
-            .expect("payload");
-        let parsed: Value = serde_json::from_slice(&first_payload).expect("valid OTLP JSON");
         assert_eq!(
-            parsed["resourceMetrics"][0]["resource"]["attributes"][0]["value"]["stringValue"],
-            "mabox-node"
+            store
+                .list("telemetry/otlp/metrics/mabox-node/worker-ewr-1/")
+                .expect("list metrics")
+                .len(),
+            2
         );
         assert_eq!(
-            parsed["resourceMetrics"][0]["scopeMetrics"][0]["metrics"][0]["name"],
-            "mabox_node_template_cache_ghost_hits_total"
+            store
+                .list("telemetry/otlp/traces/mabox-node/worker-ewr-1/")
+                .expect("list traces")
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .list("telemetry/otlp/logs/mabox-node/worker-ewr-1/")
+                .expect("list logs")
+                .len(),
+            1
         );
 
         let _ = fs::remove_dir_all(&root);

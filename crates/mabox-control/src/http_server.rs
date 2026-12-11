@@ -45,7 +45,8 @@ use crate::{
     CheckpointDurabilityEvent, CheckpointKind, CheckpointRecord, CheckpointRemoteState,
     CheckpointStatus, CommitBarrierRequest, ControlError, ControlRepoAuditAdapter,
     ControlRepoTenantAdapter, ControlRepository, ControlStoreRepository, CreateExchangeRequest,
-    CreateRequest, CreatedApiKey, DEFAULT_EGRESS_QUOTA_WINDOW_MS, DefragConfig,
+    CreateRequest, CreateTemplateBuildInput, CreatedApiKey, DEFAULT_EGRESS_QUOTA_WINDOW_MS,
+    DefragConfig,
     DefragExecutionReport, DesiredState, DirEntry, DisabledAuditStore, DisabledTenantStore,
     ExchangeDurabilityMode, ExchangePackItem, ExchangePackPartition, ExchangePartitionScheme,
     ExchangeRangeQuery, ExchangeRangesResponse, ExchangeRecord, ExecRequest, ExecSignal, FileStore,
@@ -57,7 +58,8 @@ use crate::{
     PostgresTenantStore, ProfileCatalog, RebalanceConfig, RebalanceExecutionReport, Role,
     RuntimeProfile, SandboxKey, SandboxListFilter, SandboxPolicy, SandboxStateWire,
     SchedulerStrategy, SealPackRequest, SqliteAuditStore, SqliteStore, SqliteTenantStore,
-    TemplateBuildEvent, TemplateOciMetadata, TemplateRecord, TemplateSpec, TemplateStatus,
+    TemplateBuildEvent, TemplateBuildRecord, TemplateOciMetadata, TemplateRecord, TemplateSpec,
+    TemplateStatus,
     TenantQuotaLimits, TenantQuotaView, TenantRateLimiter, TenantStore, TenantStoreMode,
     TlsServerOptions, authorize_route, build_rustls_server_config, compute_tenant_quota_usage,
     constant_time_eq, default_harness_arch, extract_peer_identity, generate_api_key,
@@ -352,6 +354,33 @@ struct CreateTemplateRequest {
 
 const fn default_true() -> bool {
     true
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateTemplateBuildRequest {
+    #[serde(default)]
+    tenant: Option<String>,
+    #[serde(default)]
+    alias: Option<String>,
+    #[serde(default)]
+    base_template_id: Option<String>,
+    spec: TemplateSpec,
+    #[serde(default)]
+    engine: mabox_core::fsm::template_build::PureBuildEngine,
+    #[serde(default)]
+    orphan_ttl_ms: Option<u64>,
+    #[serde(default)]
+    build_id: Option<String>,
+}
+
+#[derive(Serialize)]
+struct TemplateBuildsView {
+    template_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_build_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_version: Option<u64>,
+    builds: Vec<TemplateBuildRecord>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3921,6 +3950,17 @@ impl ControlServer {
                 tracing::error!(error = %error, "lease reaper failed");
             }
         }
+        match self.repo.reap_expired_template_builds(now_unix_ms).await {
+            Ok(reaped) => {
+                for build in reaped {
+                    self.runtime
+                        .notify_template(&build.tenant, &build.template_id);
+                }
+            }
+            Err(error) => {
+                tracing::error!(error = %error, "template build reaper failed");
+            }
+        }
         if (audit_cutoff.is_some() || ops_cutoff.is_some())
             && let Err(error) = self
                 .repo
@@ -6694,6 +6734,61 @@ impl ControlServer {
             return self.handle_template_event_async(body, peer_tls).await;
         }
         if let Some(rest) = route_path.strip_prefix("/v1/templates/")
+            && let Some(template_id) = rest.strip_suffix("/builds")
+            && !template_id.is_empty()
+            && !template_id.contains('/')
+        {
+            if method == "POST" {
+                return self
+                    .handle_post_template_build_async(template_id, query, body, &principal)
+                    .await;
+            }
+            if method == "GET" {
+                return self
+                    .handle_list_template_builds_async(template_id, query, &principal)
+                    .await;
+            }
+        }
+        if let Some(rest) = route_path.strip_prefix("/v1/templates/")
+            && let Some((template_id, tail)) = rest.split_once("/builds/")
+            && !template_id.is_empty()
+            && !template_id.contains('/')
+        {
+            if let Some(build_id) = tail.strip_suffix("/start")
+                && !build_id.is_empty()
+                && !build_id.contains('/')
+            {
+                if method == "POST" {
+                    return self
+                        .handle_start_template_build_async(
+                            template_id,
+                            build_id,
+                            query,
+                            parse_wait_ms(query),
+                            &principal,
+                        )
+                        .await;
+                }
+            } else if !tail.is_empty() && !tail.contains('/') {
+                if method == "GET" {
+                    return self
+                        .handle_get_template_build_async(
+                            template_id,
+                            tail,
+                            query,
+                            parse_wait_ms(query),
+                            &principal,
+                        )
+                        .await;
+                }
+                if method == "DELETE" {
+                    return self
+                        .handle_cancel_template_build_async(template_id, tail, query, &principal)
+                        .await;
+                }
+            }
+        }
+        if let Some(rest) = route_path.strip_prefix("/v1/templates/")
             && let Some(template_id) = rest.strip_suffix("/prewarm")
             && !template_id.is_empty()
             && !template_id.contains('/')
@@ -7644,6 +7739,10 @@ impl ControlServer {
                 alias: req.alias.clone(),
                 version: 1,
                 status: TemplateStatus::Pending,
+                active_build_id: None,
+                active_version: None,
+                next_build_version: 2,
+                builds: Vec::new(),
                 base_template_id: req.spec.base_template_id.clone(),
                 spec: req.spec.clone(),
                 resolved_oci_digest: None,
@@ -7745,28 +7844,61 @@ impl ControlServer {
                 );
             }
         }
+        if req.build {
+            let input = CreateTemplateBuildInput {
+                tenant,
+                template_id: req.template_id.clone(),
+                alias: req.alias,
+                spec: req.spec,
+                engine: mabox_core::fsm::template_build::PureBuildEngine::NativeSteps,
+                auto_start: true,
+                orphan_ttl_ms: None,
+                build_id: None,
+            };
+            let (saved, build) = match self.repo.create_template_build(&input, now).await {
+                Ok(pair) => pair,
+                Err(ControlError::InvalidNodeState(msg)) => return HttpResponse::error(409, msg),
+                Err(ControlError::InvalidSpec(msg)) if msg.contains("not found") => {
+                    return HttpResponse::error(404, msg);
+                }
+                Err(error) => return error_response(error),
+            };
+            self.runtime.notify_all_nodes();
+            self.runtime
+                .notify_template(&saved.tenant, &saved.template_id);
+            if wait_ms > 0 {
+                return self
+                    .wait_for_template_build_then_return_template_async(
+                        &saved.tenant,
+                        &saved.template_id,
+                        &build.build_id,
+                        wait_ms,
+                    )
+                    .await;
+            }
+            return HttpResponse::json(202, &saved);
+        }
         let existing = match self.repo.get_template(&tenant, &req.template_id).await {
             Ok(found) => found,
             Err(error) => return error_response(error),
         };
-        let next_version = existing.as_ref().map_or(1, |t| t.version.saturating_add(1));
+        let next_version = existing.as_ref().map_or(1, |t| {
+            t.next_build_version
+                .max(t.version.saturating_add(1))
+        });
         let created_at = existing.as_ref().map_or(now, |t| t.created_unix_ms);
-        let status = if req.build {
-            TemplateStatus::Pending
-        } else {
-            if req.rootfs_digest.is_none()
-                && req.erofs_digest.is_none()
-                && req.golden_snapshot.is_none()
-                && !req.spec.base_image.starts_with('/')
-                && !req.spec.base_image.starts_with("cas://")
-            {
-                return HttpResponse::error(
-                    400,
-                    "registering a Ready template without build=true requires rootfs_digest, erofs_digest, golden_snapshot, or a cas:///local rootfs base_image",
-                );
-            }
-            TemplateStatus::Ready
-        };
+        let existing_builds = existing.map_or_else(Vec::new, |t| t.builds);
+        if req.rootfs_digest.is_none()
+            && req.erofs_digest.is_none()
+            && req.golden_snapshot.is_none()
+            && !req.spec.base_image.starts_with('/')
+            && !req.spec.base_image.starts_with("cas://")
+        {
+            return HttpResponse::error(
+                400,
+                "registering a Ready template without build=true requires rootfs_digest, erofs_digest, golden_snapshot, or a cas:///local rootfs base_image",
+            );
+        }
         let mut artifacts_by_format = BTreeMap::new();
         if let Some(erofs) = &req.erofs_digest {
             artifacts_by_format.insert("erofs".to_owned(), erofs.clone());
@@ -7779,7 +7911,11 @@ impl ControlServer {
             template_id: req.template_id.clone(),
             alias: req.alias,
             version: next_version,
-            status,
+            status: TemplateStatus::Ready,
+            active_build_id: None,
+            active_version: Some(next_version),
+            next_build_version: next_version.saturating_add(1),
+            builds: existing_builds,
             base_template_id: resolved_parent_id,
             spec: req.spec,
             resolved_oci_digest: req.resolved_oci_digest,
@@ -7807,18 +7943,327 @@ impl ControlServer {
             Ok(saved) => saved,
             Err(error) => return error_response(error),
         };
-        if status == TemplateStatus::Pending {
-            self.runtime.notify_all_nodes();
-            if wait_ms > 0 {
-                return self
-                    .handle_get_template_async(&saved.tenant, &saved.template_id, wait_ms)
-                    .await;
-            }
-            return HttpResponse::json(202, &saved);
-        }
         self.runtime
             .notify_template(&saved.tenant, &saved.template_id);
         HttpResponse::json(200, &saved)
+    }
+
+    async fn wait_for_template_build_then_return_template_async(
+        &self,
+        tenant: &str,
+        template_id: &str,
+        build_id: &str,
+        wait_ms: u64,
+    ) -> HttpResponse {
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(wait_ms.min(MAX_LONG_POLL_WAIT_MS));
+        let notify = self.runtime.template_notifier(tenant, template_id);
+        loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            match self.repo.get_template(tenant, template_id).await {
+                Ok(Some(current)) => {
+                    let done = current
+                        .get_build(build_id)
+                        .is_none_or(|b| b.phase.is_terminal());
+                    if done || tokio::time::Instant::now() >= deadline {
+                        return HttpResponse::json(200, &current);
+                    }
+                    tokio::select! {
+                        () = notified => {}
+                        () = tokio::time::sleep_until(deadline) => {
+                            return match self.repo.get_template(tenant, template_id).await {
+                                Ok(Some(final_tmpl)) => HttpResponse::json(200, &final_tmpl),
+                                Ok(None) => HttpResponse::error(404, "template not found"),
+                                Err(error) => error_response(error),
+                            };
+                        }
+                    }
+                }
+                Ok(None) => return HttpResponse::error(404, "template not found"),
+                Err(error) => return error_response(error),
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn handle_post_template_build_async(
+        &self,
+        template_id: &str,
+        query: Option<&str>,
+        body: &[u8],
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        let mut req = match serde_json::from_slice::<CreateTemplateBuildRequest>(body) {
+            Ok(req) => req,
+            Err(error) => {
+                return HttpResponse::error(400, format!("invalid template build request: {error}"));
+            }
+        };
+        if let Some(top_base) = req.base_template_id.take() {
+            match req.spec.base_template_id.as_deref() {
+                Some(spec_base) if spec_base != top_base => {
+                    return HttpResponse::error(
+                        400,
+                        "conflicting base_template_id in request and spec",
+                    );
+                }
+                None => req.spec.base_template_id = Some(top_base),
+                _ => {}
+            }
+        }
+        let requested_tenant = req
+            .tenant
+            .clone()
+            .or_else(|| parse_query_string(query, "tenant"));
+        if requested_tenant
+            .as_deref()
+            .is_some_and(|t| t.trim().is_empty())
+        {
+            return HttpResponse::error(400, "template tenant must not be empty");
+        }
+        let tenant = match principal.resolve_tenant(requested_tenant.as_deref()) {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+        if let Err(error) = validate_template_id(template_id) {
+            return error_response(error);
+        }
+        if let Some(alias) = &req.alias
+            && let Err(error) = validate_template_id(alias)
+        {
+            return error_response(error);
+        }
+        if let Err(error) = req.spec.validate() {
+            return error_response(error);
+        }
+        let now = unix_now_ms();
+        if let Some(limit) = self.config.max_concurrent_builds_per_tenant {
+            let state = match self.repo.load_state().await {
+                Ok(state) => state,
+                Err(error) => return error_response(ControlError::Store(error)),
+            };
+            let usage = compute_tenant_quota_usage(
+                &state,
+                &tenant,
+                now,
+                self.config.egress_quota_window_ms,
+            );
+            if usage.concurrent_builds >= limit {
+                return HttpResponse::error(
+                    429,
+                    format!(
+                        "tenant {tenant} concurrent template build quota exceeded ({}/{limit})",
+                        usage.concurrent_builds
+                    ),
+                );
+            }
+        }
+        let input = CreateTemplateBuildInput {
+            tenant,
+            template_id: template_id.to_owned(),
+            alias: req.alias,
+            spec: req.spec,
+            engine: req.engine,
+            auto_start: false,
+            orphan_ttl_ms: req.orphan_ttl_ms,
+            build_id: req.build_id,
+        };
+        match self.repo.create_template_build(&input, now).await {
+            Ok((saved, build)) => {
+                self.runtime
+                    .notify_template(&saved.tenant, &saved.template_id);
+                HttpResponse::json(202, &build)
+            }
+            Err(ControlError::InvalidNodeState(msg)) => HttpResponse::error(409, msg),
+            Err(ControlError::InvalidSpec(msg)) if msg.contains("not found") => {
+                HttpResponse::error(404, msg)
+            }
+            Err(error) => error_response(error),
+        }
+    }
+
+    async fn handle_list_template_builds_async(
+        &self,
+        template_id: &str,
+        query: Option<&str>,
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        let tenant = match principal.resolve_tenant(parse_query_string(query, "tenant").as_deref())
+        {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+        match self.repo.get_template(&tenant, template_id).await {
+            Ok(Some(tmpl)) => HttpResponse::json(
+                200,
+                TemplateBuildsView {
+                    template_id: tmpl.template_id,
+                    active_build_id: tmpl.active_build_id,
+                    active_version: tmpl.active_version,
+                    builds: tmpl.builds,
+                },
+            ),
+            Ok(None) => HttpResponse::error(404, "template not found"),
+            Err(error) => error_response(error),
+        }
+    }
+
+    async fn handle_get_template_build_async(
+        &self,
+        template_id: &str,
+        build_id: &str,
+        query: Option<&str>,
+        wait_ms: u64,
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        let tenant = match principal.resolve_tenant(parse_query_string(query, "tenant").as_deref())
+        {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+        self.get_or_wait_template_build_async(&tenant, template_id, build_id, wait_ms)
+            .await
+    }
+
+    async fn get_or_wait_template_build_async(
+        &self,
+        tenant: &str,
+        template_id: &str,
+        build_id: &str,
+        wait_ms: u64,
+    ) -> HttpResponse {
+        let initial_tmpl = match self.repo.get_template(tenant, template_id).await {
+            Ok(Some(tmpl)) => tmpl,
+            Ok(None) => return HttpResponse::error(404, "template not found"),
+            Err(error) => return error_response(error),
+        };
+        let Some(initial_build) = initial_tmpl.get_build(build_id).cloned() else {
+            return HttpResponse::error(404, "template build not found");
+        };
+        if wait_ms == 0 || initial_build.phase.is_terminal() {
+            return HttpResponse::json(200, &initial_build);
+        }
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(wait_ms.min(MAX_LONG_POLL_WAIT_MS));
+        let notify = self
+            .runtime
+            .template_notifier(&initial_tmpl.tenant, &initial_tmpl.template_id);
+        loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            match self
+                .repo
+                .get_template(&initial_tmpl.tenant, &initial_tmpl.template_id)
+                .await
+            {
+                Ok(Some(current_tmpl)) => {
+                    let Some(current_build) = current_tmpl.get_build(build_id).cloned() else {
+                        return HttpResponse::error(404, "template build not found");
+                    };
+                    if current_build.phase.is_terminal() || tokio::time::Instant::now() >= deadline
+                    {
+                        return HttpResponse::json(200, &current_build);
+                    }
+                    tokio::select! {
+                        () = notified => {}
+                        () = tokio::time::sleep_until(deadline) => {
+                            return match self.repo.get_template(&initial_tmpl.tenant, &initial_tmpl.template_id).await {
+                                Ok(Some(final_tmpl)) => match final_tmpl.get_build(build_id) {
+                                    Some(final_build) => HttpResponse::json(200, final_build),
+                                    None => HttpResponse::error(404, "template build not found"),
+                                },
+                                Ok(None) => HttpResponse::error(404, "template not found"),
+                                Err(error) => error_response(error),
+                            };
+                        }
+                    }
+                }
+                Ok(None) => return HttpResponse::error(404, "template not found"),
+                Err(error) => return error_response(error),
+            }
+        }
+    }
+
+    async fn handle_start_template_build_async(
+        &self,
+        template_id: &str,
+        build_id: &str,
+        query: Option<&str>,
+        wait_ms: u64,
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        let tenant = match principal.resolve_tenant(parse_query_string(query, "tenant").as_deref())
+        {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+        match self
+            .repo
+            .start_template_build(&tenant, template_id, build_id, unix_now_ms())
+            .await
+        {
+            Ok((saved, started)) => {
+                self.runtime.notify_all_nodes();
+                self.runtime
+                    .notify_template(&saved.tenant, &saved.template_id);
+                if wait_ms > 0 {
+                    return self
+                        .get_or_wait_template_build_async(
+                            &saved.tenant,
+                            &saved.template_id,
+                            &started.build_id,
+                            wait_ms,
+                        )
+                        .await;
+                }
+                HttpResponse::json(202, &started)
+            }
+            Err(ControlError::InvalidNodeState(msg)) => HttpResponse::error(409, msg),
+            Err(ControlError::InvalidSpec(msg)) if msg.contains("not found") => {
+                HttpResponse::error(404, msg)
+            }
+            Err(error) => error_response(error),
+        }
+    }
+
+    async fn handle_cancel_template_build_async(
+        &self,
+        template_id: &str,
+        build_id: &str,
+        query: Option<&str>,
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        let tenant = match principal.resolve_tenant(parse_query_string(query, "tenant").as_deref())
+        {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+        let reason = parse_query_string(query, "reason");
+        match self
+            .repo
+            .cancel_template_build(
+                &tenant,
+                template_id,
+                build_id,
+                reason.as_deref(),
+                unix_now_ms(),
+            )
+            .await
+        {
+            Ok((saved, cancelled)) => {
+                self.runtime
+                    .notify_template(&saved.tenant, &saved.template_id);
+                HttpResponse::json(200, &cancelled)
+            }
+            Err(ControlError::InvalidNodeState(msg)) => HttpResponse::error(409, msg),
+            Err(ControlError::InvalidSpec(msg)) if msg.contains("not found") => {
+                HttpResponse::error(404, msg)
+            }
+            Err(error) => error_response(error),
+        }
     }
 
     async fn handle_get_template_async(
@@ -9557,6 +10002,10 @@ impl ControlServer {
                     alias: None,
                     version: 1,
                     status: TemplateStatus::Ready,
+                    active_build_id: None,
+                    active_version: Some(1),
+                    next_build_version: 2,
+                    builds: Vec::new(),
                     base_template_id: None,
                     spec: TemplateSpec {
                         base_image: bundle_cas_ref.clone(),
@@ -9924,6 +10373,10 @@ impl ControlServer {
                     alias: None,
                     version: 1,
                     status: TemplateStatus::Ready,
+                    active_build_id: None,
+                    active_version: Some(1),
+                    next_build_version: 2,
+                    builds: Vec::new(),
                     base_template_id: None,
                     spec: TemplateSpec {
                         base_image: sandbox.spec.image_ref.clone(),
@@ -28363,6 +28816,282 @@ mod tests {
             quiet_started.elapsed() >= Duration::from_millis(45),
             "filtered long-poll must park instead of busy-spinning"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn two_phase_template_build_http_api_zero_downtime_and_fencing() {
+        use crate::{SqliteStore, unix_now_ms};
+        use serde_json::{Value, json};
+
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-ctrl-two-phase-build-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(SqliteStore::open(dir.join("control.sqlite")).unwrap());
+        let server = Arc::new(ControlServer::from_repository(store.clone()).unwrap());
+
+        // Phase 1: POST /v1/templates/py-2p/builds allocates Waiting build (not claimable yet).
+        let alloc_body = serde_json::to_vec(&json!({
+            "tenant": "acme",
+            "build_id": "bld-v1",
+            "orphan_ttl_ms": 60000,
+            "spec": {
+                "base_image": "python:3.12-slim",
+                "pool": "pool-build",
+                "bake_snapshot": false
+            }
+        }))
+        .unwrap();
+        let resp = server
+            .dispatch_async("POST", "/v1/templates/py-2p/builds", None, &alloc_body)
+            .await;
+        assert_eq!(resp.status, 202, "body={}", String::from_utf8_lossy(&resp.body));
+        let b1: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(b1["build_id"], "bld-v1");
+        assert_eq!(b1["phase"], "waiting");
+        assert_eq!(b1["version"], 1);
+
+        let claimed_before_start = store
+            .claim_pending_template_builds("builder-1", "pool-build", 4, unix_now_ms())
+            .unwrap();
+        assert!(
+            claimed_before_start.is_empty(),
+            "Waiting build must not be claimed before Phase 2 /start"
+        );
+
+        // Phase 2: POST .../builds/bld-v1/start transitions to Queued.
+        let resp = server
+            .dispatch_async(
+                "POST",
+                "/v1/templates/py-2p/builds/bld-v1/start?tenant=acme",
+                None,
+                b"",
+            )
+            .await;
+        assert_eq!(resp.status, 202, "body={}", String::from_utf8_lossy(&resp.body));
+        let b1_started: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(b1_started["phase"], "queued");
+
+        let claimed = store
+            .claim_pending_template_builds("builder-1", "pool-build", 4, unix_now_ms())
+            .unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].build_id.as_deref(), Some("bld-v1"));
+        assert_eq!(claimed[0].build_epoch, 1);
+
+        // Worker enters Publishing -> DELETE cancel MUST return 409 Conflict (INV-S23).
+        let pub_body = serde_json::to_vec(&json!({
+            "tenant": "acme",
+            "template_id": "py-2p",
+            "version": 1,
+            "build_id": "bld-v1",
+            "build_epoch": 1,
+            "phase": "publishing",
+            "node_id": "builder-1",
+            "status": "building",
+            "rootfs_digest": "1".repeat(64),
+            "at_unix_ms": unix_now_ms()
+        }))
+        .unwrap();
+        let resp = server
+            .dispatch_async("POST", "/v1/templates/event", None, &pub_body)
+            .await;
+        assert_eq!(resp.status, 200);
+
+        let cancel_pub = server
+            .dispatch_async(
+                "DELETE",
+                "/v1/templates/py-2p/builds/bld-v1?tenant=acme",
+                None,
+                b"",
+            )
+            .await;
+        assert_eq!(
+            cancel_pub.status, 409,
+            "cancel during Publishing must return 409 Conflict"
+        );
+
+        // Stale epoch Ready event is ignored; valid epoch Ready promotes v1.
+        let stale_ready = serde_json::to_vec(&json!({
+            "tenant": "acme",
+            "template_id": "py-2p",
+            "version": 1,
+            "build_id": "bld-v1",
+            "build_epoch": 99,
+            "phase": "ready",
+            "node_id": "builder-1",
+            "status": "ready",
+            "rootfs_digest": "9".repeat(64),
+            "at_unix_ms": unix_now_ms()
+        }))
+        .unwrap();
+        let _ = server
+            .dispatch_async("POST", "/v1/templates/event", None, &stale_ready)
+            .await;
+        let get_after_stale = server
+            .dispatch_async("GET", "/v1/templates/py-2p?tenant=acme", None, b"")
+            .await;
+        let t_stale: Value = serde_json::from_slice(&get_after_stale.body).unwrap();
+        assert_ne!(t_stale["status"], "ready");
+
+        let ready_v1 = serde_json::to_vec(&json!({
+            "tenant": "acme",
+            "template_id": "py-2p",
+            "version": 1,
+            "build_id": "bld-v1",
+            "build_epoch": 1,
+            "phase": "ready",
+            "node_id": "builder-1",
+            "status": "ready",
+            "rootfs_digest": "1".repeat(64),
+            "at_unix_ms": unix_now_ms()
+        }))
+        .unwrap();
+        let resp = server
+            .dispatch_async("POST", "/v1/templates/event", None, &ready_v1)
+            .await;
+        assert_eq!(resp.status, 200);
+        let t_live: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(t_live["status"], "ready");
+        assert_eq!(t_live["active_build_id"], "bld-v1");
+        assert_eq!(t_live["active_version"], 1);
+        assert_eq!(t_live["rootfs_digest"], "1".repeat(64));
+
+        // Zero-downtime rebuild via legacy POST /v1/templates (build=true) MUST NOT
+        // overwrite live Ready v1 while v2 is Queued/Building or after cancellation!
+        let legacy_rebuild = serde_json::to_vec(&json!({
+            "tenant": "acme",
+            "template_id": "py-2p",
+            "build": true,
+            "spec": {
+                "base_image": "python:3.13-slim",
+                "pool": "pool-build",
+                "bake_snapshot": false
+            }
+        }))
+        .unwrap();
+        let resp = server
+            .dispatch_async("POST", "/v1/templates", None, &legacy_rebuild)
+            .await;
+        assert_eq!(resp.status, 202);
+        let t_during_v2: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(t_during_v2["status"], "ready");
+        assert_eq!(t_during_v2["active_build_id"], "bld-v1");
+        assert_eq!(t_during_v2["rootfs_digest"], "1".repeat(64));
+
+        // List builds shows both v1 (ready) and v2 (queued); cancel v2 succeeds (200).
+        let list_resp = server
+            .dispatch_async("GET", "/v1/templates/py-2p/builds?tenant=acme", None, b"")
+            .await;
+        assert_eq!(list_resp.status, 200);
+        let list_json: Value = serde_json::from_slice(&list_resp.body).unwrap();
+        assert_eq!(list_json["active_build_id"], "bld-v1");
+        let builds = list_json["builds"].as_array().unwrap();
+        assert_eq!(builds.len(), 2);
+        let v2_id = builds[1]["build_id"].as_str().unwrap().to_owned();
+        assert_eq!(builds[1]["phase"], "queued");
+
+        let cancel_v2 = server
+            .dispatch_async(
+                "DELETE",
+                &format!("/v1/templates/py-2p/builds/{v2_id}?tenant=acme&reason=abort"),
+                None,
+                b"",
+            )
+            .await;
+        assert_eq!(cancel_v2.status, 200);
+        let cancelled_json: Value = serde_json::from_slice(&cancel_v2.body).unwrap();
+        assert_eq!(cancelled_json["phase"], "cancelled");
+
+        // Live v1 remains completely intact after v2 cancellation.
+        let get_live = server
+            .dispatch_async("GET", "/v1/templates/py-2p?tenant=acme", None, b"")
+            .await;
+        let t_still_v1: Value = serde_json::from_slice(&get_live.body).unwrap();
+        assert_eq!(t_still_v1["status"], "ready");
+        assert_eq!(t_still_v1["active_build_id"], "bld-v1");
+        assert_eq!(t_still_v1["rootfs_digest"], "1".repeat(64));
+
+        // Allocate & complete v3 -> atomically flips active pointer to v3!
+        let alloc_v3 = serde_json::to_vec(&json!({
+            "tenant": "acme",
+            "build_id": "bld-v3",
+            "spec": {
+                "base_image": "python:3.13-slim",
+                "pool": "pool-build",
+                "bake_snapshot": false
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/templates/py-2p/builds", None, &alloc_v3)
+                .await
+                .status,
+            202
+        );
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/templates/py-2p/builds/bld-v3/start?tenant=acme",
+                    None,
+                    b"",
+                )
+                .await
+                .status,
+            202
+        );
+        let claimed_v3 = store
+            .claim_pending_template_builds("builder-2", "pool-build", 4, unix_now_ms())
+            .unwrap();
+        assert_eq!(claimed_v3.len(), 1);
+        assert_eq!(claimed_v3[0].build_id.as_deref(), Some("bld-v3"));
+        assert_eq!(claimed_v3[0].version, 3);
+
+        let ready_v3 = serde_json::to_vec(&json!({
+            "tenant": "acme",
+            "template_id": "py-2p",
+            "version": 3,
+            "build_id": "bld-v3",
+            "build_epoch": claimed_v3[0].build_epoch,
+            "node_id": "builder-2",
+            "status": "ready",
+            "rootfs_digest": "3".repeat(64),
+            "at_unix_ms": unix_now_ms()
+        }))
+        .unwrap();
+        let resp_v3 = server
+            .dispatch_async("POST", "/v1/templates/event", None, &ready_v3)
+            .await;
+        assert_eq!(resp_v3.status, 200);
+        let t_v3: Value = serde_json::from_slice(&resp_v3.body).unwrap();
+        assert_eq!(t_v3["status"], "ready");
+        assert_eq!(t_v3["version"], 3);
+        assert_eq!(t_v3["active_version"], 3);
+        assert_eq!(t_v3["active_build_id"], "bld-v3");
+        assert_eq!(t_v3["rootfs_digest"], "3".repeat(64));
+
+        // GET single build returns terminal Ready record.
+        let get_b3 = server
+            .dispatch_async(
+                "GET",
+                "/v1/templates/py-2p/builds/bld-v3?tenant=acme",
+                None,
+                b"",
+            )
+            .await;
+        assert_eq!(get_b3.status, 200);
+        let b3_json: Value = serde_json::from_slice(&get_b3.body).unwrap();
+        assert_eq!(b3_json["phase"], "ready");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

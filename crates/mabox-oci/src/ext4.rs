@@ -14,6 +14,12 @@ const MIB: u64 = 1024 * 1024;
 const DEFAULT_MIN_SIZE_MIB: u32 = 256;
 const DEFAULT_HEADROOM_MIB: u32 = 256;
 const DEFAULT_MAX_SIZE_MIB: u32 = 65_536;
+/// Fixed RFC-4122 deterministic filesystem UUID used when
+/// [`Ext4PackOptions::deterministic`] is enabled (ADR-024 Phase 2).
+pub const DETERMINISTIC_EXT4_UUID: &str = "54656d70-6c61-4765-9000-6d61626f7830";
+/// Fixed ext4 directory `HTree` `hash_seed` UUID paired with
+/// [`DETERMINISTIC_EXT4_UUID`].
+pub const DETERMINISTIC_EXT4_HASH_SEED: &str = "48617368-5365-4564-9000-6d61626f7830";
 
 /// Sizing and tool options for [`pack_ext4_rootfs`].
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -30,6 +36,14 @@ pub struct Ext4PackOptions {
     pub max_size_mib: u32,
     /// Volume label written to the ext4 superblock (default `"mabox-root"`).
     pub label: String,
+    /// When `true` (default), fixes superblock UUID, `HTree` `hash_seed`,
+    /// `root_owner=0:0`, and `E2FSPROGS_FAKE_TIME=0` so identical rootfs trees
+    /// pack to bit-for-bit identical `ext4` CAS blobs (ADR-024 Phase 2).
+    pub deterministic: bool,
+    /// When `true` (default), disables the ext4 `jbd2` journal (`^has_journal`)
+    /// so `CoW` build steps and checkpoints avoid 128 MiB journal ring-buffer
+    /// write amplification (ADR-024 Phase 2).
+    pub disable_journal: bool,
     /// Optional explicit path to `mke2fs`.
     pub mke2fs_bin: Option<PathBuf>,
 }
@@ -42,6 +56,8 @@ impl Default for Ext4PackOptions {
             headroom_mib: DEFAULT_HEADROOM_MIB,
             max_size_mib: DEFAULT_MAX_SIZE_MIB,
             label: "mabox-root".to_owned(),
+            deterministic: true,
+            disable_journal: true,
             mke2fs_bin: None,
         }
     }
@@ -216,23 +232,11 @@ pub fn pack_ext4_rootfs(
         file.set_len(size_bytes)?;
     }
 
-    let output = Command::new(&mke2fs)
-        .arg("-t")
-        .arg("ext4")
-        .arg("-d")
-        .arg(rootfs_dir)
-        .arg("-L")
-        .arg(&options.label)
-        .arg("-O")
-        .arg("^metadata_csum_seed")
-        .arg("-F")
-        .arg("-q")
-        .arg(&temp_path)
-        .output()
-        .map_err(|err| {
-            let _ = fs::remove_file(&temp_path);
-            OciError::Ext4Pack(format!("failed to run {}: {err}", mke2fs.display()))
-        })?;
+    let mut cmd = build_mke2fs_command(&mke2fs, rootfs_dir, &temp_path, options);
+    let output = cmd.output().map_err(|err| {
+        let _ = fs::remove_file(&temp_path);
+        OciError::Ext4Pack(format!("failed to run {}: {err}", mke2fs.display()))
+    })?;
 
     if !output.status.success() {
         let _ = fs::remove_file(&temp_path);
@@ -250,6 +254,39 @@ pub fn pack_ext4_rootfs(
         size_bytes,
         content_bytes,
     })
+}
+
+fn build_mke2fs_command(
+    mke2fs: &Path,
+    rootfs_dir: &Path,
+    target_path: &Path,
+    options: &Ext4PackOptions,
+) -> Command {
+    let mut cmd = Command::new(mke2fs);
+    cmd.arg("-t")
+        .arg("ext4")
+        .arg("-d")
+        .arg(rootfs_dir)
+        .arg("-L")
+        .arg(&options.label);
+    let features = if options.disable_journal {
+        "^metadata_csum_seed,^has_journal"
+    } else {
+        "^metadata_csum_seed"
+    };
+    cmd.arg("-O").arg(features);
+    if options.deterministic {
+        cmd.arg("-U")
+            .arg(DETERMINISTIC_EXT4_UUID)
+            .arg("-E")
+            .arg(format!(
+                "hash_seed={DETERMINISTIC_EXT4_HASH_SEED},root_owner=0:0"
+            ))
+            .env("E2FSPROGS_FAKE_TIME", "0")
+            .env("TZ", "UTC");
+    }
+    cmd.arg("-F").arg("-q").arg(target_path);
+    cmd
 }
 
 fn unique_ext4_temp_path(output_ext4: &Path) -> PathBuf {
@@ -289,5 +326,72 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(a.parent(), target.parent());
         assert_eq!(b.parent(), target.parent());
+    }
+
+    #[test]
+    fn deterministic_mke2fs_command_fixes_uuid_hash_seed_fake_time_and_disables_journal() {
+        let opts = Ext4PackOptions::default();
+        assert!(opts.deterministic);
+        assert!(opts.disable_journal);
+        let cmd = build_mke2fs_command(
+            Path::new("/sbin/mke2fs"),
+            Path::new("/tmp/rootfs"),
+            Path::new("/tmp/out.ext4"),
+            &opts,
+        );
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.contains(&"^metadata_csum_seed,^has_journal".to_owned()));
+        assert!(args.contains(&DETERMINISTIC_EXT4_UUID.to_owned()));
+        assert!(args.iter().any(|a| a.contains(DETERMINISTIC_EXT4_HASH_SEED)));
+        let envs: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(envs.contains(&("E2FSPROGS_FAKE_TIME".to_owned(), Some("0".to_owned()))));
+        assert!(envs.contains(&("TZ".to_owned(), Some("UTC".to_owned()))));
+    }
+
+    #[test]
+    fn pack_ext4_rootfs_is_bit_for_bit_deterministic_when_mke2fs_is_installed() {
+        let Some(mke2fs) = find_mke2fs_bin() else {
+            return;
+        };
+        let base = std::env::temp_dir().join(format!(
+            "mabox-oci-det-ext4-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let rootfs = base.join("rootfs");
+        fs::create_dir_all(rootfs.join("app")).expect("mkdir rootfs");
+        fs::write(rootfs.join("app/hello.txt"), b"deterministic-ext4-v2\n").expect("write file");
+
+        let opts = Ext4PackOptions {
+            size_mib: Some(64),
+            mke2fs_bin: Some(mke2fs),
+            ..Ext4PackOptions::default()
+        };
+        let img_a = base.join("a.ext4");
+        let img_b = base.join("b.ext4");
+        pack_ext4_rootfs(&rootfs, &img_a, &opts).expect("pack a");
+        pack_ext4_rootfs(&rootfs, &img_b, &opts).expect("pack b");
+
+        let bytes_a = fs::read(&img_a).expect("read a");
+        let bytes_b = fs::read(&img_b).expect("read b");
+        assert_eq!(bytes_a.len(), bytes_b.len());
+        assert_eq!(
+            bytes_a, bytes_b,
+            "deterministic mke2fs packs of identical rootfs directories must be bit-for-bit identical"
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 }

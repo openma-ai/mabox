@@ -12,7 +12,7 @@ use mabox_core::fsm::service::{
 use papaya::HashMap as LockFreeMap;
 use serde::{Deserialize, Serialize};
 
-use crate::{ControlState, SandboxStateWire, TemplateStatus, tenant_allocated_disk_mib};
+use crate::{ControlState, SandboxStateWire, TemplateRecord, tenant_allocated_disk_mib};
 
 /// Default rolling window for tenant egress bandwidth quotas (24 hours).
 pub const DEFAULT_EGRESS_QUOTA_WINDOW_MS: u64 = 86_400_000;
@@ -181,11 +181,9 @@ pub fn compute_tenant_quota_usage(
     let concurrent_builds = state
         .templates
         .iter()
-        .filter(|t| {
-            t.tenant == tenant
-                && matches!(t.status, TemplateStatus::Pending | TemplateStatus::Building)
-        })
-        .count() as u64;
+        .filter(|t| t.tenant == tenant)
+        .map(TemplateRecord::active_build_count)
+        .fold(0_u64, u64::saturating_add);
 
     let storage_bytes: u64 = state
         .checkpoints

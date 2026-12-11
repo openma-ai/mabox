@@ -34,7 +34,8 @@ use crate::{
     OperationListPage, OperationRef, PersistedEdge, PersistedExecResult, PersistedOperation,
     PersistedSandbox, PruneStats, RebalanceConfig, RebalanceExecutionReport, SandboxKey,
     SandboxListFilter, SandboxListPage, SandboxPolicy, SandboxRecord, SchedulerStrategy,
-    SqliteStore, StoreError, TemplateBuildEvent, TemplateRecord,
+    SqliteStore, StoreError, CreateTemplateBuildInput, TemplateBuildEvent, TemplateBuildRecord,
+    TemplateRecord,
 };
 
 const LEGACY_REPO_CHANNEL_CAPACITY: usize = 1024;
@@ -468,6 +469,41 @@ pub trait ControlRepository: Send + Sync + fmt::Debug {
         &'a self,
         event: &'a TemplateBuildEvent,
     ) -> RepoFuture<'a, Result<TemplateRecord, ControlError>>;
+
+    /// Allocates a two-phase [`TemplateBuildRecord`] (`Waiting` or `Queued` when
+    /// `input.auto_start == true`) without touching an existing live `Ready`
+    /// template version (`INV-S23`, ADR-024).
+    fn create_template_build<'a>(
+        &'a self,
+        input: &'a CreateTemplateBuildInput,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<(TemplateRecord, TemplateBuildRecord), ControlError>>;
+
+    /// Phase 2 (`start`): enqueues an allocated `Waiting`/`Uploading` build and
+    /// acquires parent/step-cache GC pins (`INV-S23`, ADR-024).
+    fn start_template_build<'a>(
+        &'a self,
+        tenant: &'a str,
+        template_id: &'a str,
+        build_id: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<(TemplateRecord, TemplateBuildRecord), ControlError>>;
+
+    /// Explicitly cancels a build prior to `Publishing` (`INV-S23`, ADR-024).
+    fn cancel_template_build<'a>(
+        &'a self,
+        tenant: &'a str,
+        template_id: &'a str,
+        build_id: &'a str,
+        reason: Option<&'a str>,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<(TemplateRecord, TemplateBuildRecord), ControlError>>;
+
+    /// Reaps expired orphan allocations and expired worker leases (`INV-L10`, ADR-024).
+    fn reap_expired_template_builds(
+        &self,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'_, Result<Vec<TemplateBuildRecord>, ControlError>>;
 
     /// Restores a sandbox from either its latest checkpoint (`None`) or a
     /// specific historical `checkpoint_id` (`Some(...)`).
@@ -1213,6 +1249,44 @@ impl ControlRepository for NormalizedPostgresStore {
         event: &'a TemplateBuildEvent,
     ) -> RepoFuture<'a, Result<TemplateRecord, ControlError>> {
         Box::pin(self.apply_template_build_event_async(event))
+    }
+
+    fn create_template_build<'a>(
+        &'a self,
+        input: &'a CreateTemplateBuildInput,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<(TemplateRecord, TemplateBuildRecord), ControlError>> {
+        Box::pin(self.create_template_build_async(input, now_unix_ms))
+    }
+
+    fn start_template_build<'a>(
+        &'a self,
+        tenant: &'a str,
+        template_id: &'a str,
+        build_id: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<(TemplateRecord, TemplateBuildRecord), ControlError>> {
+        Box::pin(self.start_template_build_async(tenant, template_id, build_id, now_unix_ms))
+    }
+
+    fn cancel_template_build<'a>(
+        &'a self,
+        tenant: &'a str,
+        template_id: &'a str,
+        build_id: &'a str,
+        reason: Option<&'a str>,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<(TemplateRecord, TemplateBuildRecord), ControlError>> {
+        Box::pin(
+            self.cancel_template_build_async(tenant, template_id, build_id, reason, now_unix_ms),
+        )
+    }
+
+    fn reap_expired_template_builds(
+        &self,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'_, Result<Vec<TemplateBuildRecord>, ControlError>> {
+        Box::pin(self.reap_expired_template_builds_async(now_unix_ms))
     }
 
     fn restore_checkpoint<'a>(
@@ -2316,6 +2390,95 @@ impl ControlRepository for LsmStore {
         let event = event.clone();
         Box::pin(run_embedded_write(false, move || {
             store.apply_template_build_event(&event)
+        }))
+    }
+
+    fn create_template_build<'a>(
+        &'a self,
+        input: &'a CreateTemplateBuildInput,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<(TemplateRecord, TemplateBuildRecord), ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(
+                self.create_template_build(input, now_unix_ms),
+            ));
+        }
+        let store = self.clone();
+        let input = input.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.create_template_build(&input, now_unix_ms)
+        }))
+    }
+
+    fn start_template_build<'a>(
+        &'a self,
+        tenant: &'a str,
+        template_id: &'a str,
+        build_id: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<(TemplateRecord, TemplateBuildRecord), ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.start_template_build(
+                tenant,
+                template_id,
+                build_id,
+                now_unix_ms,
+            )));
+        }
+        let store = self.clone();
+        let tenant = tenant.to_owned();
+        let template_id = template_id.to_owned();
+        let build_id = build_id.to_owned();
+        Box::pin(run_embedded_write(false, move || {
+            store.start_template_build(&tenant, &template_id, &build_id, now_unix_ms)
+        }))
+    }
+
+    fn cancel_template_build<'a>(
+        &'a self,
+        tenant: &'a str,
+        template_id: &'a str,
+        build_id: &'a str,
+        reason: Option<&'a str>,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<(TemplateRecord, TemplateBuildRecord), ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.cancel_template_build(
+                tenant,
+                template_id,
+                build_id,
+                reason,
+                now_unix_ms,
+            )));
+        }
+        let store = self.clone();
+        let tenant = tenant.to_owned();
+        let template_id = template_id.to_owned();
+        let build_id = build_id.to_owned();
+        let reason = reason.map(str::to_owned);
+        Box::pin(run_embedded_write(false, move || {
+            store.cancel_template_build(
+                &tenant,
+                &template_id,
+                &build_id,
+                reason.as_deref(),
+                now_unix_ms,
+            )
+        }))
+    }
+
+    fn reap_expired_template_builds(
+        &self,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'_, Result<Vec<TemplateBuildRecord>, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(
+                self.reap_expired_template_builds(now_unix_ms),
+            ));
+        }
+        let store = self.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.reap_expired_template_builds(now_unix_ms)
         }))
     }
 
@@ -3486,6 +3649,68 @@ impl ControlRepository for SqliteStore {
         }))
     }
 
+    fn create_template_build<'a>(
+        &'a self,
+        input: &'a CreateTemplateBuildInput,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<(TemplateRecord, TemplateBuildRecord), ControlError>> {
+        let store = self.clone();
+        let input = input.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.create_template_build(&input, now_unix_ms)
+        }))
+    }
+
+    fn start_template_build<'a>(
+        &'a self,
+        tenant: &'a str,
+        template_id: &'a str,
+        build_id: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<(TemplateRecord, TemplateBuildRecord), ControlError>> {
+        let store = self.clone();
+        let tenant = tenant.to_owned();
+        let template_id = template_id.to_owned();
+        let build_id = build_id.to_owned();
+        Box::pin(run_embedded_write(false, move || {
+            store.start_template_build(&tenant, &template_id, &build_id, now_unix_ms)
+        }))
+    }
+
+    fn cancel_template_build<'a>(
+        &'a self,
+        tenant: &'a str,
+        template_id: &'a str,
+        build_id: &'a str,
+        reason: Option<&'a str>,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<(TemplateRecord, TemplateBuildRecord), ControlError>> {
+        let store = self.clone();
+        let tenant = tenant.to_owned();
+        let template_id = template_id.to_owned();
+        let build_id = build_id.to_owned();
+        let reason = reason.map(str::to_owned);
+        Box::pin(run_embedded_write(false, move || {
+            store.cancel_template_build(
+                &tenant,
+                &template_id,
+                &build_id,
+                reason.as_deref(),
+                now_unix_ms,
+            )
+        }))
+    }
+
+    fn reap_expired_template_builds(
+        &self,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'_, Result<Vec<TemplateBuildRecord>, ControlError>> {
+        let store = self.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.reap_expired_template_builds(now_unix_ms)
+        }))
+    }
+
     fn restore_checkpoint<'a>(
         &'a self,
         key: &'a SandboxKey,
@@ -4181,6 +4406,30 @@ enum ActorRequest {
         Box<TemplateBuildEvent>,
         oneshot::Sender<Result<TemplateRecord, ControlError>>,
     ),
+    CreateTemplateBuild(
+        Box<CreateTemplateBuildInput>,
+        u64,
+        oneshot::Sender<Result<(TemplateRecord, TemplateBuildRecord), ControlError>>,
+    ),
+    StartTemplateBuild(
+        String,
+        String,
+        String,
+        u64,
+        oneshot::Sender<Result<(TemplateRecord, TemplateBuildRecord), ControlError>>,
+    ),
+    CancelTemplateBuild(
+        String,
+        String,
+        String,
+        Option<String>,
+        u64,
+        oneshot::Sender<Result<(TemplateRecord, TemplateBuildRecord), ControlError>>,
+    ),
+    ReapExpiredTemplateBuilds(
+        u64,
+        oneshot::Sender<Result<Vec<TemplateBuildRecord>, ControlError>>,
+    ),
     RestoreCheckpoint(
         SandboxKey,
         NodeId,
@@ -4684,6 +4933,36 @@ fn dispatch_actor_request<S: ControlStore>(plane: &mut ControlPlane<S>, req: Act
         }
         ActorRequest::ApplyTemplateBuildEvent(event, reply) => {
             let _ = reply.send(plane.apply_template_build_event(&event));
+        }
+        ActorRequest::CreateTemplateBuild(input, now_unix_ms, reply) => {
+            let _ = reply.send(plane.create_template_build(&input, now_unix_ms));
+        }
+        ActorRequest::StartTemplateBuild(tenant, template_id, build_id, now_unix_ms, reply) => {
+            let _ = reply.send(plane.start_template_build(
+                &tenant,
+                &template_id,
+                &build_id,
+                now_unix_ms,
+            ));
+        }
+        ActorRequest::CancelTemplateBuild(
+            tenant,
+            template_id,
+            build_id,
+            reason,
+            now_unix_ms,
+            reply,
+        ) => {
+            let _ = reply.send(plane.cancel_template_build(
+                &tenant,
+                &template_id,
+                &build_id,
+                reason.as_deref(),
+                now_unix_ms,
+            ));
+        }
+        ActorRequest::ReapExpiredTemplateBuilds(now_unix_ms, reply) => {
+            let _ = reply.send(plane.reap_expired_template_builds(now_unix_ms));
         }
         ActorRequest::RestoreCheckpoint(
             key,
@@ -5369,6 +5648,65 @@ impl ControlRepository for ControlStoreRepository {
     ) -> RepoFuture<'a, Result<TemplateRecord, ControlError>> {
         let event = Box::new(event.clone());
         Box::pin(self.call_ctrl(move |reply| ActorRequest::ApplyTemplateBuildEvent(event, reply)))
+    }
+
+    fn create_template_build<'a>(
+        &'a self,
+        input: &'a CreateTemplateBuildInput,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<(TemplateRecord, TemplateBuildRecord), ControlError>> {
+        let input = Box::new(input.clone());
+        Box::pin(self.call_ctrl(move |reply| {
+            ActorRequest::CreateTemplateBuild(input, now_unix_ms, reply)
+        }))
+    }
+
+    fn start_template_build<'a>(
+        &'a self,
+        tenant: &'a str,
+        template_id: &'a str,
+        build_id: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<(TemplateRecord, TemplateBuildRecord), ControlError>> {
+        let tenant = tenant.to_owned();
+        let template_id = template_id.to_owned();
+        let build_id = build_id.to_owned();
+        Box::pin(self.call_ctrl(move |reply| {
+            ActorRequest::StartTemplateBuild(tenant, template_id, build_id, now_unix_ms, reply)
+        }))
+    }
+
+    fn cancel_template_build<'a>(
+        &'a self,
+        tenant: &'a str,
+        template_id: &'a str,
+        build_id: &'a str,
+        reason: Option<&'a str>,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<(TemplateRecord, TemplateBuildRecord), ControlError>> {
+        let tenant = tenant.to_owned();
+        let template_id = template_id.to_owned();
+        let build_id = build_id.to_owned();
+        let reason = reason.map(str::to_owned);
+        Box::pin(self.call_ctrl(move |reply| {
+            ActorRequest::CancelTemplateBuild(
+                tenant,
+                template_id,
+                build_id,
+                reason,
+                now_unix_ms,
+                reply,
+            )
+        }))
+    }
+
+    fn reap_expired_template_builds(
+        &self,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'_, Result<Vec<TemplateBuildRecord>, ControlError>> {
+        Box::pin(
+            self.call_ctrl(move |reply| ActorRequest::ReapExpiredTemplateBuilds(now_unix_ms, reply)),
+        )
     }
 
     fn restore_checkpoint<'a>(

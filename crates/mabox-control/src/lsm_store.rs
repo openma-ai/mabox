@@ -57,15 +57,19 @@ use crate::{
     PersistedSpec, PruneStats, RebalanceAction, RebalanceConfig, RebalanceExecutionReport,
     ResolvedParentTemplate, RestoreOptions, STATE_VERSION, SandboxKey, SandboxListFilter,
     SandboxListPage, SandboxPolicy, SandboxRecord, SandboxStateWire, SchedulerStrategy, StoreError,
-    TemplateBuildEvent, TemplateRecord, TemplateStatus, apply_template_build_event,
-    check_template_delete_safety, command_is_valid_for_state, decode_operation_cursor,
+    TemplateBuildEvent, TemplateBuildRecord, TemplateRecord, TemplateStatus,
+    CreateTemplateBuildInput, DEFAULT_BUILD_WORKER_LEASE_MS, allocate_template_build_on_record,
+    apply_template_build_event, cancel_template_build_on_record, check_template_delete_safety,
+    claim_queued_template_build_on_record, command_is_valid_for_state, decode_operation_cursor,
     decode_sandbox_cursor, default_pool_id, encode_operation_cursor, encode_sandbox_cursor,
-    extract_live_disk_snapshot_metadata, is_assignable_sandbox_state, is_default_pool_id,
-    is_lifecycle_command_op, metering_state_transition_details, normalize_pool_id,
-    normalize_template_record_with_parent, operation_matches_filter, requested_audit_action,
+    extract_live_disk_snapshot_metadata, fail_active_builds_for_node_on_record,
+    is_assignable_sandbox_state, is_default_pool_id, is_lifecycle_command_op,
+    metering_state_transition_details, normalize_pool_id, normalize_template_record_with_parent,
+    operation_matches_filter, reap_expired_template_builds_on_record, requested_audit_action,
     resolve_and_validate_incremental_parent, sandbox_blocks_node_drain, sandbox_matches_filter,
-    transitioned_audit_action, unix_now_ms, validate_api_key_id, validate_api_key_record,
-    validate_checkpoint_id, validate_checkpoint_metadata, validate_template_id,
+    start_template_build_on_record, transitioned_audit_action, unix_now_ms, validate_api_key_id,
+    validate_api_key_record, validate_checkpoint_id, validate_checkpoint_metadata,
+    validate_template_id,
 };
 
 use mabox_core::fsm::persistence::{
@@ -6638,13 +6642,8 @@ impl LsmStore {
         let tmpl_g = self.inner.templates.pin();
         let mut updates = Vec::new();
         for (tkey, tmpl) in &tmpl_g {
-            if tmpl.status == TemplateStatus::Building
-                && tmpl.assigned_builder_node.as_deref() == Some(node_id)
-            {
-                let mut next = tmpl.as_ref().clone();
-                next.status = TemplateStatus::Failed;
-                next.error = Some(reason.to_owned());
-                next.updated_unix_ms = at_unix_ms;
+            let mut next = tmpl.as_ref().clone();
+            if fail_active_builds_for_node_on_record(&mut next, node_id, reason, at_unix_ms) {
                 batch.put_template(&next)?;
                 updates.push((tkey.clone(), Arc::new(next)));
             }
@@ -7137,8 +7136,222 @@ impl LsmStore {
         Ok(Some(found))
     }
 
-    /// Atomically claims up to `max_claims` `Pending` templates in `pool` for
-    /// builder worker `node_id`.
+    /// Allocates a two-phase [`TemplateBuildRecord`] atomically via lock-free CAS
+    /// without mutating an existing live `Ready` template version (`INV-S23`, ADR-024).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation, FSM, or commit failure.
+    pub fn create_template_build(
+        &self,
+        input: &CreateTemplateBuildInput,
+        now_unix_ms: u64,
+    ) -> Result<(TemplateRecord, TemplateBuildRecord), ControlError> {
+        let tenant_templates = self.list_templates(Some(&input.tenant));
+        let key = (input.tenant.clone(), input.template_id.clone());
+        let guard = self.inner.templates.pin();
+        let mut outcome: Result<Option<(TemplateRecord, TemplateBuildRecord)>, ControlError> =
+            Ok(None);
+        let res = guard.compute(key, |entry| {
+            let existing = entry.map(|(_, cur)| cur.as_ref());
+            match allocate_template_build_on_record(
+                existing,
+                input,
+                &tenant_templates,
+                now_unix_ms,
+            ) {
+                Ok((updated, build)) => {
+                    outcome = Ok(Some((updated.clone(), build)));
+                    Operation::Insert(Arc::new(updated))
+                }
+                Err(err) => {
+                    outcome = Err(err);
+                    Operation::Abort(())
+                }
+            }
+        });
+        match (res, outcome) {
+            (Compute::Inserted(_, updated) | Compute::Updated { new: (_, updated), .. }, Ok(Some((_, build)))) => {
+                let mut batch = self.inner.new_batch();
+                batch.put_template(updated.as_ref())?;
+                self.inner.commit_batch_with_meta(batch)?;
+                Ok((updated.as_ref().clone(), build))
+            }
+            (_, Err(err)) => Err(err),
+            _ => Err(ControlError::InvalidNodeState(
+                "failed to allocate template build".to_owned(),
+            )),
+        }
+    }
+
+    /// Starts (enqueues) a Phase 1 `Waiting`/`Uploading` build via lock-free CAS
+    /// (`INV-S23`, ADR-024).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when missing, expired/invalid phase, or commit fails.
+    pub fn start_template_build(
+        &self,
+        tenant: &str,
+        template_id: &str,
+        build_id: &str,
+        now_unix_ms: u64,
+    ) -> Result<(TemplateRecord, TemplateBuildRecord), ControlError> {
+        let Some(resolved) = self.get_template(tenant, template_id) else {
+            return Err(ControlError::InvalidSpec(format!(
+                "template {tenant}/{template_id} not found"
+            )));
+        };
+        let tenant_templates = self.list_templates(Some(tenant));
+        let key = (resolved.tenant, resolved.template_id);
+        let guard = self.inner.templates.pin();
+        let mut outcome: Result<Option<TemplateBuildRecord>, ControlError> = Ok(None);
+        let res = guard.compute(key, |entry| {
+            if let Some((_, current)) = entry {
+                let mut next = current.as_ref().clone();
+                match start_template_build_on_record(
+                    &mut next,
+                    build_id,
+                    &tenant_templates,
+                    now_unix_ms,
+                ) {
+                    Ok(started) => {
+                        outcome = Ok(Some(started));
+                        Operation::Insert(Arc::new(next))
+                    }
+                    Err(err) => {
+                        outcome = Err(err);
+                        Operation::Abort(())
+                    }
+                }
+            } else {
+                outcome = Err(ControlError::InvalidSpec(format!(
+                    "template {tenant}/{template_id} not found"
+                )));
+                Operation::Abort(())
+            }
+        });
+        match (res, outcome) {
+            (Compute::Updated { new: (_, updated), .. }, Ok(Some(started))) => {
+                let mut batch = self.inner.new_batch();
+                batch.put_template(updated.as_ref())?;
+                self.inner.commit_batch_with_meta(batch)?;
+                Ok((updated.as_ref().clone(), started))
+            }
+            (_, Err(err)) => Err(err),
+            _ => Err(ControlError::InvalidSpec(format!(
+                "template {tenant}/{template_id} not found"
+            ))),
+        }
+    }
+
+    /// Explicitly cancels a two-phase build prior to `Publishing` via lock-free CAS
+    /// (`INV-S23`, ADR-024).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when missing, `Publishing`/terminal, or commit fails.
+    pub fn cancel_template_build(
+        &self,
+        tenant: &str,
+        template_id: &str,
+        build_id: &str,
+        reason: Option<&str>,
+        now_unix_ms: u64,
+    ) -> Result<(TemplateRecord, TemplateBuildRecord), ControlError> {
+        let Some(resolved) = self.get_template(tenant, template_id) else {
+            return Err(ControlError::InvalidSpec(format!(
+                "template {tenant}/{template_id} not found"
+            )));
+        };
+        let key = (resolved.tenant, resolved.template_id);
+        let guard = self.inner.templates.pin();
+        let mut outcome: Result<Option<TemplateBuildRecord>, ControlError> = Ok(None);
+        let res = guard.compute(key, |entry| {
+            if let Some((_, current)) = entry {
+                let mut next = current.as_ref().clone();
+                match cancel_template_build_on_record(&mut next, build_id, reason, now_unix_ms) {
+                    Ok(cancelled) => {
+                        outcome = Ok(Some(cancelled));
+                        Operation::Insert(Arc::new(next))
+                    }
+                    Err(err) => {
+                        outcome = Err(err);
+                        Operation::Abort(())
+                    }
+                }
+            } else {
+                outcome = Err(ControlError::InvalidSpec(format!(
+                    "template {tenant}/{template_id} not found"
+                )));
+                Operation::Abort(())
+            }
+        });
+        match (res, outcome) {
+            (Compute::Updated { new: (_, updated), .. }, Ok(Some(cancelled))) => {
+                let mut batch = self.inner.new_batch();
+                batch.put_template(updated.as_ref())?;
+                self.inner.commit_batch_with_meta(batch)?;
+                Ok((updated.as_ref().clone(), cancelled))
+            }
+            (_, Err(err)) => Err(err),
+            _ => Err(ControlError::InvalidSpec(format!(
+                "template {tenant}/{template_id} not found"
+            ))),
+        }
+    }
+
+    /// Reaps expired `Waiting`/`Uploading` orphan allocations and expired-lease
+    /// `Building` jobs across all templates (`INV-L10`, ADR-024).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on persistence failure.
+    pub fn reap_expired_template_builds(
+        &self,
+        now_unix_ms: u64,
+    ) -> Result<Vec<TemplateBuildRecord>, ControlError> {
+        let guard = self.inner.templates.pin();
+        let keys: Vec<(String, String)> = guard
+            .iter()
+            .filter(|(_, t)| !t.builds.is_empty())
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut reaped_all = Vec::new();
+        let mut batch = self.inner.new_batch();
+        let mut dirty = false;
+        for key in keys {
+            let mut local_reaped = Vec::new();
+            let res = guard.compute(key, |entry| match entry {
+                Some((_, current)) => {
+                    let mut next = current.as_ref().clone();
+                    let reaped = reap_expired_template_builds_on_record(&mut next, now_unix_ms);
+                    if reaped.is_empty() {
+                        Operation::Abort(())
+                    } else {
+                        local_reaped = reaped;
+                        Operation::Insert(Arc::new(next))
+                    }
+                }
+                None => Operation::Abort(()),
+            });
+            if let Compute::Updated {
+                new: (_, updated), ..
+            } = res
+            {
+                batch.put_template(updated.as_ref())?;
+                dirty = true;
+                reaped_all.extend(local_reaped);
+            }
+        }
+        if dirty {
+            self.inner.commit_batch_with_meta(batch)?;
+        }
+        Ok(reaped_all)
+    }
+
+    /// Atomically claims up to `max_claims` `Pending`/`Queued` template builds
+    /// in `pool` for builder worker `node_id`.
     ///
     /// # Errors
     ///
@@ -7157,44 +7370,60 @@ impl LsmStore {
         let guard = self.inner.templates.pin();
         let candidate_keys: Vec<(String, String)> = guard
             .iter()
-            .filter(|(_, t)| t.status == TemplateStatus::Pending && t.pool() == target_pool)
+            .filter(|(_, t)| t.has_queued_build_for_pool(target_pool))
             .map(|(k, _)| k.clone())
             .collect();
         let mut claimed = Vec::new();
         let mut batch = self.inner.new_batch();
         for key in candidate_keys {
+            while claimed.len() < max_claims {
+                let mut dispatched = None;
+                let res = guard.compute(key.clone(), |entry| match entry {
+                    Some((_, current)) if current.has_queued_build_for_pool(target_pool) => {
+                        let mut next = current.as_ref().clone();
+                        if let Some(d) = claim_queued_template_build_on_record(
+                            &mut next,
+                            node_id,
+                            target_pool,
+                            now_unix_ms,
+                            DEFAULT_BUILD_WORKER_LEASE_MS,
+                        ) {
+                            dispatched = Some(d);
+                            Operation::Insert(Arc::new(next))
+                        } else {
+                            Operation::Abort(())
+                        }
+                    }
+                    _ => Operation::Abort(()),
+                });
+                if let (
+                    Compute::Updated {
+                        new: (_, updated), ..
+                    },
+                    Some(raw),
+                ) = (res, dispatched)
+                {
+                    batch.put_template(updated.as_ref())?;
+                    let parent = raw
+                        .base_template_id
+                        .as_deref()
+                        .and_then(|parent_id| self.get_template(&raw.tenant, parent_id))
+                        .map(|parent_rec| ResolvedParentTemplate::from_record(&parent_rec));
+                    claimed.push(NodeTemplateBuildDispatch {
+                        tenant: raw.tenant,
+                        template_id: raw.template_id,
+                        version: raw.version,
+                        build_id: raw.build_id,
+                        build_epoch: raw.build_epoch,
+                        spec: raw.spec,
+                        parent,
+                    });
+                } else {
+                    break;
+                }
+            }
             if claimed.len() >= max_claims {
                 break;
-            }
-            let res = guard.compute(key.clone(), |entry| match entry {
-                Some((_, current))
-                    if current.status == TemplateStatus::Pending
-                        && current.pool() == target_pool =>
-                {
-                    let mut next = current.as_ref().clone();
-                    next.status = TemplateStatus::Building;
-                    next.assigned_builder_node = Some(node_id.to_owned());
-                    next.updated_unix_ms = now_unix_ms;
-                    Operation::Insert(Arc::new(next))
-                }
-                _ => Operation::Abort(()),
-            });
-            if let Compute::Updated {
-                new: (_, updated), ..
-            } = res
-            {
-                batch.put_template(updated.as_ref())?;
-                let parent = updated
-                    .effective_base_template_id()
-                    .and_then(|parent_id| self.get_template(&updated.tenant, parent_id))
-                    .map(|parent_rec| ResolvedParentTemplate::from_record(&parent_rec));
-                claimed.push(NodeTemplateBuildDispatch {
-                    tenant: updated.tenant.clone(),
-                    template_id: updated.template_id.clone(),
-                    version: updated.version,
-                    spec: updated.spec.clone(),
-                    parent,
-                });
             }
         }
         if !claimed.is_empty() {

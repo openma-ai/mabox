@@ -25,6 +25,7 @@ pub mod rollout;
 pub mod sandbox;
 pub mod service;
 pub mod shim;
+pub mod template_build;
 pub mod trace;
 pub mod tunnel;
 pub mod ublk_gen_roll;

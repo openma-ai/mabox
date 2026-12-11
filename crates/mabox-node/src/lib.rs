@@ -66,6 +66,7 @@ pub mod isolate;
 mod linux_ns;
 mod local;
 pub mod metrics;
+pub mod otlp_receiver;
 pub mod peer_server;
 pub mod preemption;
 pub mod private_mesh;
@@ -95,6 +96,12 @@ pub use exchange_vfs::{
     pack_manifest_to_seal_request,
 };
 pub use metrics::{NodeMetrics, NodeMetricsServerHandle, start_node_metrics_server};
+pub use otlp_receiver::{
+    DEFAULT_OTLP_FLUSH_INTERVAL, DEFAULT_OTLP_MAX_BODY_BYTES, MABOX_OTLP_TOKEN_HEADER,
+    OtlpHttpReceiverHandle, OtlpIngestAuthRegistry, OtlpReceiverStatsSnapshot,
+    OtlpTelemetryWorkerHandle, build_sandbox_otlp_env, otlp_receiver_stats_snapshot,
+    start_otlp_http_receiver, start_otlp_telemetry_worker,
+};
 pub use peer_server::{
     DEFAULT_PEER_MAX_CONCURRENCY, PeerArtifactServerHandle, PeerServerConfig, PeerServerMetrics,
     PeerServerMetricsSnapshot, start_peer_artifact_server,
@@ -2342,6 +2349,19 @@ pub(crate) fn merged_sandbox_default_env(
     proxy_env: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
     let mut merged = policy.template_env.clone();
+    if let Ok(endpoint) = std::env::var("MABOX_SANDBOX_OTLP_ENDPOINT") {
+        let trimmed = endpoint.trim();
+        if !trimmed.is_empty() {
+            let service_name = policy
+                .labels
+                .get("mabox.service")
+                .or_else(|| policy.labels.get("mabox.template"))
+                .map_or("mabox-sandbox", String::as_str);
+            for (k, v) in build_sandbox_otlp_env(trimmed, service_name, None) {
+                merged.entry(k).or_insert(v);
+            }
+        }
+    }
     for (k, v) in proxy_env {
         merged.insert(k.clone(), v.clone());
     }

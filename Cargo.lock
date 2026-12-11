@@ -2468,11 +2468,13 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "fiemap",
+ "flate2",
  "google-cloud-gax",
  "google-cloud-storage",
  "mabox-core",
  "nix 0.31.4",
  "papaya",
+ "prost",
  "reflink-copy",
  "ring",
  "rust-s3",

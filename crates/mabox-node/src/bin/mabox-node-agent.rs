@@ -1831,6 +1831,14 @@ fn serve_control(
         None
     };
 
+    let (otlp_receiver_handle, mut otlp_telemetry_worker_handle) =
+        start_native_otlp_telemetry_from_env(
+            &state_dir,
+            &node_id,
+            &node_pool,
+            Arc::clone(&node_metrics),
+        )?;
+
     let reattached_sandboxes = if reattach_enabled {
         let report = reattach_sharded_sandboxes(&shard_vec, Some(ingress_registry.as_ref()))?;
         node_metrics.record_reattach(report.reattached.len(), report.failed.len());
@@ -2122,7 +2130,11 @@ fn serve_control(
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let listener_handles = Arc::new(StdMutex::new((peer_server_handle, metrics_server_handle)));
+    let listener_handles = Arc::new(StdMutex::new((
+        peer_server_handle,
+        metrics_server_handle,
+        otlp_receiver_handle,
+    )));
     let watcher_listeners = Arc::clone(&listener_handles);
     let handover_watcher_flag = Arc::clone(&handover_flag);
     let report = rt.block_on(async move {
@@ -2164,6 +2176,9 @@ fn serve_control(
         report
     });
     release_handover_listeners(&listener_handles);
+    if let Some(mut worker) = otlp_telemetry_worker_handle.take() {
+        worker.shutdown();
+    }
     if let Ok(mut pool) = tunnel_pool.lock() {
         if handover_flag.load(Ordering::Acquire) {
             let drained = pool.drain_and_shutdown(stream_drain_timeout);
@@ -2184,23 +2199,138 @@ fn serve_control(
     Ok(())
 }
 
+fn start_native_otlp_telemetry_from_env(
+    state_dir: &std::path::Path,
+    node_id: &str,
+    node_pool: &str,
+    node_metrics: Arc<mabox_node::NodeMetrics>,
+) -> Result<
+    (
+        Option<mabox_node::OtlpHttpReceiverHandle>,
+        Option<mabox_node::OtlpTelemetryWorkerHandle>,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    let spool_dir_env = env::var("MABOX_TELEMETRY_SPOOL_DIR")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    let otlp_addr_env = env::var("MABOX_OTLP_LISTEN_ADDR")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    if spool_dir_env.is_none() && otlp_addr_env.is_none() {
+        return Ok((None, None));
+    }
+
+    let spool_dir = spool_dir_env.map_or_else(|| state_dir.join("telemetry-spool"), PathBuf::from);
+    let mut spool_cfg =
+        mabox_storage::telemetry_spool::OtlpDiskSpoolConfig::new(&spool_dir, "mabox-node", node_id);
+    if let Ok(raw) = env::var("MABOX_TELEMETRY_SEGMENT_BYTES")
+        && let Ok(bytes) = raw.trim().parse::<u64>()
+        && bytes > 0
+    {
+        spool_cfg.max_segment_bytes = bytes;
+    }
+    if let Ok(raw) = env::var("MABOX_TELEMETRY_SEAL_INTERVAL_SECS")
+        && let Ok(secs) = raw.trim().parse::<u64>()
+        && secs > 0
+    {
+        spool_cfg.max_segment_age = Duration::from_secs(secs);
+    }
+    let spool = mabox_storage::telemetry_spool::OtlpDiskSpool::open(spool_cfg)?;
+
+    let flush_interval = env::var("MABOX_TELEMETRY_FLUSH_INTERVAL_SECS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .map_or(mabox_node::DEFAULT_OTLP_FLUSH_INTERVAL, Duration::from_secs);
+    let remote_prefix = env::var("MABOX_TELEMETRY_REMOTE_PREFIX")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "telemetry/otlp".to_owned());
+
+    let storage_backend = env::var("MABOX_STORAGE_BACKEND").unwrap_or_else(|_| "local".to_owned());
+    let storage_endpoint = env::var("MABOX_OBJECT_STORE_ENDPOINT").ok();
+    let remote_store =
+        build_remote_raw_object_store(&storage_backend, storage_endpoint.as_deref())?;
+
+    let worker = mabox_node::start_otlp_telemetry_worker(
+        spool.clone(),
+        node_metrics,
+        node_id.to_owned(),
+        node_pool.to_owned(),
+        flush_interval,
+        remote_store.clone(),
+        remote_prefix.clone(),
+    )?;
+    tracing::info!(
+        spool_dir = %spool_dir.display(),
+        remote_shipper = remote_store.is_some(),
+        remote_prefix = %remote_prefix,
+        flush_interval_secs = flush_interval.as_secs(),
+        "mabox-node-agent native OTLP disk spool & shipper started"
+    );
+
+    let receiver = if let Some(raw_addr) = otlp_addr_env {
+        let addr: SocketAddr = raw_addr.parse().map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid MABOX_OTLP_LISTEN_ADDR {raw_addr:?}: {err}"),
+            )
+        })?;
+        // Fail closed on non-loopback binds unless explicitly disabled.
+        let require_auth =
+            env::var("MABOX_OTLP_REQUIRE_AUTH")
+                .ok()
+                .map_or(!addr.ip().is_loopback(), |raw| {
+                    matches!(
+                        raw.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes"
+                    )
+                });
+        let auth = mabox_node::OtlpIngestAuthRegistry::new(node_id, require_auth);
+        let handle = mabox_node::start_otlp_http_receiver(
+            addr,
+            spool,
+            auth,
+            mabox_node::DEFAULT_OTLP_MAX_BODY_BYTES,
+        )?;
+        tracing::info!(
+            address = %handle.local_addr(),
+            require_auth,
+            "mabox-node-agent host OTLP/HTTP (:4318) receiver listening"
+        );
+        Some(handle)
+    } else {
+        None
+    };
+
+    Ok((receiver, Some(worker)))
+}
+
 fn release_handover_listeners(
     listeners: &StdMutex<(
         Option<PeerArtifactServerHandle>,
         Option<NodeMetricsServerHandle>,
+        Option<mabox_node::OtlpHttpReceiverHandle>,
     )>,
 ) {
-    let (peer, metrics) = match listeners.lock() {
-        Ok(mut guard) => (guard.0.take(), guard.1.take()),
+    let (peer, metrics, otlp_rx) = match listeners.lock() {
+        Ok(mut guard) => (guard.0.take(), guard.1.take(), guard.2.take()),
         Err(poisoned) => {
             let mut guard = poisoned.into_inner();
-            (guard.0.take(), guard.1.take())
+            (guard.0.take(), guard.1.take(), guard.2.take())
         }
     };
     if let Some(mut handle) = peer {
         handle.shutdown();
     }
     if let Some(mut handle) = metrics {
+        handle.shutdown();
+    }
+    if let Some(mut handle) = otlp_rx {
         handle.shutdown();
     }
 }
@@ -4025,6 +4155,70 @@ fn runtime_from_storage_backend(
     runtime_from_storage_backend_with_peers(config, backend, endpoint, None, None)
 }
 
+fn build_remote_raw_object_store(
+    backend: &str,
+    endpoint: Option<&str>,
+) -> Result<Option<Arc<dyn mabox_storage::ObjectStore>>, Box<dyn std::error::Error>> {
+    match backend {
+        "local" => Ok(None),
+        "object" => {
+            let endpoint = endpoint.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "MABOX_OBJECT_STORE_ENDPOINT is required for the object backend",
+                )
+            })?;
+            let store: Arc<dyn mabox_storage::ObjectStore> =
+                if let Some(root) = endpoint.strip_prefix("file://") {
+                    Arc::new(FilesystemObjectStore::new_local_fast(root))
+                } else {
+                    let provider = env::var("MABOX_OBJECT_STORE_PROVIDER").map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "MABOX_OBJECT_STORE_PROVIDER is required for a remote object store",
+                        )
+                    })?;
+                    if !matches!(provider.as_str(), "gcs" | "s3" | "oss") {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "MABOX_OBJECT_STORE_PROVIDER must be gcs, s3, or oss",
+                        )
+                        .into());
+                    }
+                    let bucket = env::var("MABOX_OBJECT_STORE_BUCKET").map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "MABOX_OBJECT_STORE_BUCKET is required for a remote object store",
+                        )
+                    })?;
+                    if provider == "gcs" {
+                        Arc::new(GcsObjectStore::new(endpoint, &bucket)?)
+                    } else {
+                        let region = env::var("MABOX_OBJECT_STORE_REGION")
+                            .unwrap_or_else(|_| "us-east-1".to_owned());
+                        let access_key = env::var("MABOX_OBJECT_STORE_ACCESS_KEY_ID").ok();
+                        let secret_key = env::var("MABOX_OBJECT_STORE_SECRET_ACCESS_KEY").ok();
+                        let session_token = env::var("MABOX_OBJECT_STORE_SESSION_TOKEN").ok();
+                        Arc::new(S3ObjectStore::new(
+                            endpoint,
+                            &bucket,
+                            &region,
+                            access_key.as_deref(),
+                            secret_key.as_deref(),
+                            session_token.as_deref(),
+                        )?)
+                    }
+                };
+            Ok(Some(store))
+        }
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unsupported MABOX_STORAGE_BACKEND value: {other}"),
+        )
+        .into()),
+    }
+}
+
 fn build_remote_artifact_backend(
     backend: &str,
     endpoint: Option<&str>,
@@ -5420,7 +5614,7 @@ MemAvailable:   12000000 kB
         )
         .expect("start metrics server");
         let bound = handle.local_addr();
-        let holders = std::sync::Mutex::new((None, Some(handle)));
+        let holders = std::sync::Mutex::new((None, Some(handle), None));
 
         super::release_handover_listeners(&holders);
 

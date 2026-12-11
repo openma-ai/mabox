@@ -9,10 +9,12 @@ license.workspace = true
 
 [dependencies]
 bytes = "1"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 mabox-core = { path = "../mabox-core", version = "0.1.0" }
 google-cloud-storage = "1.22"
 google-cloud-gax = "1.15"
 papaya = "0.2"
+prost = "0.14"
 reflink-copy = "0.1"
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }

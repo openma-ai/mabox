@@ -10,6 +10,7 @@ pub mod compat;
 pub mod discovery;
 pub mod dormant;
 pub mod ext4_reader;
+pub mod otlp_proto;
 pub mod overlaybd;
 pub mod pack;
 pub mod peer;

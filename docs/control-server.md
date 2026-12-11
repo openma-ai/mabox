@@ -538,6 +538,33 @@ default `true`):
     over a non-blocking bounded queue.
   - Incoming W3C `traceparent` HTTP headers are parsed and propagated into spans
     and structured JSON logs (`trace_id`, `parent_span_id`).
+- **`mabox`-Native Zero-Daemon OTLP Disk Spool, `:4318` Receiver & OSS Shipper**:
+  - Set `MABOX_TELEMETRY_SPOOL_DIR` (optional; defaults to `<state_dir>/telemetry-spool`
+    when `MABOX_OTLP_LISTEN_ADDR` is set) on `mabox-node-agent` to periodically
+    flush lock-free node, template-cache, GDSF ghost-hit, BuildKit, and storage/GC/OverlayBD
+    metrics as standard OTLP JSONL into bounded per-signal directories
+    (`metrics/`, `traces/`, `logs/`), sealing active segments at `4 MiB`
+    (`MABOX_TELEMETRY_SEGMENT_BYTES`) or `60 s` (`MABOX_TELEMETRY_SEAL_INTERVAL_SECS`)
+    and capping local disk retention (`64` segments/signal).
+  - When `MABOX_STORAGE_BACKEND=object` is configured, `mabox-node-agent`
+    automatically reuses its native `ObjectStore::put_raw_if_absent` adapter
+    (S3 / Cloudflare R2 / Aliyun OSS / GCS / `file://`) to ship sealed
+    `.otlp.jsonl` segments immutably under `<MABOX_TELEMETRY_REMOTE_PREFIX>/<signal>/<service>/<host>/`
+    (default prefix `telemetry/otlp`) and deletes local sealed segments only
+    after durable upload — requiring **zero external collector daemons** on
+    production compute hosts.
+  - Set `MABOX_OTLP_LISTEN_ADDR` (e.g. `127.0.0.1:4318`) to accept standard
+    OTLP/HTTP **`application/x-protobuf`** (primary universal default for Python,
+    Go, Java, Rust, and Node.js OTel SDKs) and `application/json`
+    (`POST /v1/{traces,metrics,logs}`, supporting `identity`, `gzip`, and `zstd`
+    bodies with a `2 MiB` cap and fail-closed per-sandbox token attribution
+    stripping spoofed `mabox.tenant_id`/`mabox.sandbox_id` labels) into the same
+    local spool. Set `MABOX_SANDBOX_OTLP_ENDPOINT` to auto-inject standard
+    zero-code `OTEL_EXPORTER_OTLP_*` (`http/protobuf`) defaults into launched
+    sandboxes.
+  - Query and analyze shipped homogeneous `.otlp.jsonl` prefixes out of band
+    from an isolated `mabox` sandbox (`mabox duck` `read_json_auto(...)` or
+    Quickwit) with zero interference on production workers.
 
 ## ADR-008 Shared-Memory `ublk` Provider Daemon (`mabox-ublk-daemon`)
 

@@ -176,8 +176,9 @@ pub fn is_commit_ancestor(repo_root: &Path, ancestor: &str, descendant: &str) ->
 }
 
 /// Exports an incremental Git bundle at `bundle_path` containing objects
-/// reachable from `target_ref` (e.g. `HEAD`, `origin/main`) excluding commits
-/// already present in `exclude_commits`.
+/// reachable from `target_commit` (from `target_ref`, e.g. `HEAD`,
+/// `origin/main`, or a bare commit SHA) excluding commits already present in
+/// `exclude_commits`.
 ///
 /// Returns `Ok(true)` if a non-empty bundle was written, or `Ok(false)` if
 /// `target_commit` is already contained within `exclude_commits`.
@@ -203,38 +204,145 @@ pub fn export_incremental_bundle(
         fs::create_dir_all(parent)?;
     }
 
-    // Resolve a symbolic ref name so `git bundle create` always gets a valid ref
-    // header without ever mutating host `.git/refs`.
-    let bundle_ref =
-        resolve_symbolic_ref(repo_root, target_ref).unwrap_or_else(|| target_ref.to_owned());
+    let valid_excludes: Vec<String> = exclude_commits
+        .iter()
+        .filter(|excl| resolve_commit(repo_root, excl).is_ok())
+        .cloned()
+        .collect();
 
-    let mut cmd = git_cmd(repo_root);
-    cmd.args(["bundle", "create", "--quiet"])
-        .arg(bundle_path)
-        .arg(&bundle_ref);
-    for excl in exclude_commits {
-        if resolve_commit(repo_root, excl).is_ok() {
+    // `git bundle create` only packages refs (never bare commit SHAs, which
+    // fail with `Refusing to create empty bundle`). Use the symbolic ref fast
+    // path only when it resolves to a `refs/...` name pointing at the exact
+    // `target_commit`; otherwise bundle through an ephemeral bare git-dir using
+    // `objects/info/alternates` so host `.git/refs` is never mutated.
+    let direct_ref = resolve_symbolic_ref(repo_root, target_ref).filter(|sym| {
+        sym.starts_with("refs/")
+            && resolve_commit(repo_root, sym).ok().as_deref() == Some(target_commit)
+    });
+
+    let out = if let Some(bundle_ref) = direct_ref {
+        let mut cmd = git_cmd(repo_root);
+        cmd.args(["bundle", "create", "--quiet"])
+            .arg(bundle_path)
+            .arg(&bundle_ref);
+        for excl in &valid_excludes {
             cmd.arg(format!("^{excl}"));
         }
-    }
-    let out = cmd.output()?;
+        cmd.output()?
+    } else {
+        create_bundle_via_ephemeral_git_dir(repo_root, target_commit, &valid_excludes, bundle_path)?
+    };
+
     if !out.status.success() {
+        let _ = fs::remove_file(bundle_path);
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-        if stderr.contains("Refusing to create empty bundle") {
-            let _ = fs::remove_file(bundle_path);
-            return Ok(false);
-        }
         return Err(WorkspaceError::Git(format!(
-            "git bundle create for `{target_ref}` failed: {stderr}"
+            "git bundle create for `{target_ref}` ({target_commit}) failed: {stderr}"
         )));
     }
-    Ok(bundle_path.is_file() && fs::metadata(bundle_path).is_ok_and(|m| m.len() > 0))
+    if !(bundle_path.is_file() && fs::metadata(bundle_path).is_ok_and(|m| m.len() > 0)) {
+        let _ = fs::remove_file(bundle_path);
+        return Err(WorkspaceError::Git(format!(
+            "git bundle create for `{target_ref}` ({target_commit}) produced an empty bundle"
+        )));
+    }
+    Ok(true)
+}
+
+struct EphemeralDirGuard(PathBuf);
+
+impl Drop for EphemeralDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn resolve_git_objects_dir(repo_root: &Path) -> Result<PathBuf, WorkspaceError> {
+    let out = git_cmd(repo_root)
+        .args(["rev-parse", "--git-common-dir"])
+        .output()?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(WorkspaceError::Git(format!(
+            "git rev-parse --git-common-dir failed: {stderr}"
+        )));
+    }
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let common = PathBuf::from(raw);
+    let abs_common = if common.is_absolute() {
+        common
+    } else {
+        repo_root.join(common)
+    };
+    let objects_dir = abs_common.join("objects");
+    Ok(fs::canonicalize(&objects_dir).unwrap_or(objects_dir))
+}
+
+fn detect_git_object_format(repo_root: &Path) -> Option<String> {
+    let out = git_cmd(repo_root)
+        .args(["rev-parse", "--show-object-format"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let fmt = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!fmt.is_empty()).then_some(fmt)
+}
+
+fn create_bundle_via_ephemeral_git_dir(
+    repo_root: &Path,
+    target_commit: &str,
+    valid_excludes: &[String],
+    bundle_path: &Path,
+) -> Result<std::process::Output, WorkspaceError> {
+    let objects_dir = resolve_git_objects_dir(repo_root)?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_parent = bundle_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map_or_else(std::env::temp_dir, Path::to_path_buf);
+    let tmp_dir = tmp_parent.join(format!(".mabox-bundle-git-{}-{seq}", std::process::id()));
+    let _guard = EphemeralDirGuard(tmp_dir.clone());
+
+    fs::create_dir_all(tmp_dir.join("objects/info"))?;
+    fs::create_dir_all(tmp_dir.join("refs/mabox"))?;
+    fs::write(tmp_dir.join("HEAD"), "ref: refs/mabox/target\n")?;
+    fs::write(
+        tmp_dir.join("refs/mabox/target"),
+        format!("{target_commit}\n"),
+    )?;
+    if let Some(fmt) = detect_git_object_format(repo_root)
+        && fmt != "sha1"
+    {
+        fs::write(
+            tmp_dir.join("config"),
+            format!(
+                "[core]\n\trepositoryformatversion = 1\n\tbare = true\n[extensions]\n\tobjectFormat = {fmt}\n"
+            ),
+        )?;
+    }
+
+    #[cfg(windows)]
+    let alternates_line = format!("{}\n", objects_dir.to_string_lossy().replace('\\', "/"));
+    #[cfg(not(windows))]
+    let alternates_line = format!("{}\n", objects_dir.display());
+    fs::write(tmp_dir.join("objects/info/alternates"), alternates_line)?;
+
+    let mut cmd = Command::new("git");
+    cmd.args(SAFE_GIT_ARGS)
+        .arg("--git-dir")
+        .arg(&tmp_dir)
+        .args(["bundle", "create", "--quiet"])
+        .arg(bundle_path)
+        .arg("refs/mabox/target");
+    for excl in valid_excludes {
+        cmd.arg(format!("^{excl}"));
+    }
+    Ok(cmd.output()?)
 }
 
 fn resolve_symbolic_ref(repo_root: &Path, rev: &str) -> Option<String> {
-    if rev == "HEAD" {
-        return Some("HEAD".to_owned());
-    }
     let out = git_cmd(repo_root)
         .args(["rev-parse", "--symbolic-full-name", rev])
         .output()
@@ -2071,6 +2179,159 @@ mod tests {
             leftovers.is_empty(),
             "no leftover temp files after clone_disk_image_cow: {leftovers:?}"
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn export_incremental_bundle_supports_bare_sha_detached_head_and_historical_commits() {
+        let base =
+            std::env::temp_dir().join(format!("mabox-ws-bare-sha-bundle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let host = base.join("host");
+        let clone = base.join("clone");
+        let empty = base.join("empty");
+        let bundle_dir = base.join("bundles");
+        fs::create_dir_all(&host).expect("mkdir host");
+        fs::create_dir_all(&empty).expect("mkdir empty");
+        fs::create_dir_all(&bundle_dir).expect("mkdir bundles");
+
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-c", "core.hooksPath=/dev/null", "-C"])
+                .arg(dir)
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} in {} failed: {}",
+                args,
+                dir.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+
+        run_git(&host, &["init", "-q", "-b", "main"]);
+        run_git(&host, &["config", "user.email", "test@mabox.local"]);
+        run_git(&host, &["config", "user.name", "mabox-test"]);
+        fs::write(
+            host.join("a.txt"),
+            b"v1
+",
+        )
+        .expect("write v1");
+        run_git(&host, &["add", "."]);
+        run_git(&host, &["commit", "-qm", "c1"]);
+        let c1 = resolve_commit(&host, "HEAD").expect("c1");
+
+        // Seed a clone containing only c1 (simulating base.ext4).
+        let clone_out = Command::new("git")
+            .args(["clone", "-q"])
+            .arg(&host)
+            .arg(&clone)
+            .output()
+            .expect("git clone");
+        assert!(clone_out.status.success(), "git clone failed");
+
+        // Advance host to c2 and c3 so c2 is a historical bare SHA with no ref.
+        fs::write(
+            host.join("a.txt"),
+            b"v2
+",
+        )
+        .expect("write v2");
+        run_git(&host, &["commit", "-qam", "c2"]);
+        let c2 = resolve_commit(&host, "HEAD").expect("c2");
+
+        fs::write(
+            host.join("a.txt"),
+            b"v3
+",
+        )
+        .expect("write v3");
+        run_git(&host, &["commit", "-qam", "c3"]);
+        let c3 = resolve_commit(&host, "HEAD").expect("c3");
+
+        let refs_before = run_git(&host, &["for-each-ref"]);
+
+        // 1. Historical bare commit SHA (c2) excluding c1 must export a valid non-empty bundle.
+        let b_c2 = bundle_dir.join("c2.bundle");
+        let created = export_incremental_bundle(&host, &c2, &c2, std::slice::from_ref(&c1), &b_c2)
+            .expect("bare SHA c2 bundle");
+        assert!(created, "bare SHA c2 bundle must not be treated as empty");
+        assert!(b_c2.is_file() && fs::metadata(&b_c2).expect("meta").len() > 0);
+
+        run_git(
+            &clone,
+            &[
+                "fetch",
+                "--quiet",
+                "--force",
+                b_c2.to_str().expect("utf8 path"),
+                "+*:refs/mabox/synced/*",
+            ],
+        );
+        run_git(&clone, &["cat-file", "-e", &format!("{c2}^{{commit}}")]);
+
+        // 2. Detached HEAD at c3 excluding c2 must export a valid incremental bundle.
+        run_git(&host, &["checkout", "--quiet", "--detach", &c3]);
+        let b_detached = bundle_dir.join("detached.bundle");
+        let created_detached =
+            export_incremental_bundle(&host, "HEAD", &c3, std::slice::from_ref(&c2), &b_detached)
+                .expect("detached HEAD bundle");
+        assert!(created_detached);
+        run_git(
+            &clone,
+            &[
+                "fetch",
+                "--quiet",
+                "--force",
+                b_detached.to_str().expect("utf8 path"),
+                "+*:refs/mabox/synced/*",
+            ],
+        );
+        run_git(&clone, &["cat-file", "-e", &format!("{c3}^{{commit}}")]);
+
+        // 3. Full self-contained bundle (empty exclude) for bare SHA c3 fetches into an empty repo.
+        run_git(&empty, &["init", "-q"]);
+        let b_full = bundle_dir.join("full-c3.bundle");
+        let created_full =
+            export_incremental_bundle(&host, &c3, &c3, &[], &b_full).expect("full bare SHA bundle");
+        assert!(created_full);
+        run_git(
+            &empty,
+            &[
+                "fetch",
+                "--quiet",
+                "--force",
+                b_full.to_str().expect("utf8 path"),
+                "+*:refs/mabox/synced/*",
+            ],
+        );
+        run_git(&empty, &["cat-file", "-e", &format!("{c3}^{{commit}}")]);
+
+        // 4. Ancestor check still returns Ok(false) without creating a bundle.
+        let b_noop = bundle_dir.join("noop.bundle");
+        let created_noop =
+            export_incremental_bundle(&host, &c1, &c1, std::slice::from_ref(&c2), &b_noop)
+                .expect("ancestor noop");
+        assert!(!created_noop);
+        assert!(!b_noop.exists());
+
+        // Host refs must never be mutated, and ephemeral git dirs must be cleaned up.
+        assert_eq!(run_git(&host, &["for-each-ref"]), refs_before);
+        let leaked: Vec<_> = fs::read_dir(&bundle_dir)
+            .expect("read bundle_dir")
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .contains(".mabox-bundle-git-")
+            })
+            .collect();
+        assert!(leaked.is_empty(), "ephemeral git dir leaked: {leaked:?}");
 
         let _ = fs::remove_dir_all(&base);
     }

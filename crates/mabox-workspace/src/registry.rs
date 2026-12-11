@@ -229,6 +229,13 @@ pub enum WorktreeMode {
     CloudTemplate,
 }
 
+/// Version marker for verified `base-meta.json` `synced_commits` tracking.
+///
+/// Legacy metadata files (`sync_format_version == 0`) could record unverified
+/// commits in `synced_commits` when bare-SHA bundles were skipped; only
+/// `checked_out_commit` is trusted until upgraded to this version.
+pub const BASE_DISK_SYNC_FORMAT_VERSION: u32 = 1;
+
 /// Persistent metadata describing a repository's shared `base.ext4` block image.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct BaseDiskMeta {
@@ -251,6 +258,9 @@ pub struct BaseDiskMeta {
     pub disk_size_bytes: u64,
     #[serde(default)]
     pub updated_at_unix_ms: u64,
+    /// Schema marker for verified `synced_commits` entries (`0` for legacy metadata).
+    #[serde(default)]
+    pub sync_format_version: u32,
 }
 
 impl BaseDiskMeta {
@@ -285,10 +295,12 @@ impl BaseDiskMeta {
         atomic_write_bytes(path, &encoded)
     }
 
-    /// Returns true if `commit` is already known to be inside `base.ext4`.
+    /// Returns true if `commit` is verified to be inside `base.ext4`.
     #[must_use]
     pub fn contains_commit(&self, commit: &str) -> bool {
-        self.checked_out_commit == commit || self.synced_commits.iter().any(|c| c == commit)
+        self.checked_out_commit == commit
+            || (self.sync_format_version >= BASE_DISK_SYNC_FORMAT_VERSION
+                && self.synced_commits.iter().any(|c| c == commit))
     }
 
     /// Records `commit` in `synced_commits` if not already tracked.

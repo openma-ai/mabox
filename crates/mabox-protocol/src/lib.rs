@@ -263,8 +263,19 @@ impl HostZramStatus {
 /// Maximum encoded frame size accepted by either side of the channel.
 ///
 /// Sized at 4 MiB so up to 512 KiB of raw binary bytes encoded as JSON integer
-/// arrays (`FileData` / `WriteFile`) fit comfortably inside one frame.
+/// arrays (`FileData` / `WriteFile`) or multi-hundred-KiB binary `ArchiveChunk`
+/// frames fit comfortably inside one frame.
 pub const MAX_FRAME_BYTES: u32 = 4 * 1024 * 1024;
+
+/// Leading wire-tag byte for compact binary [`Payload::ArchiveChunk`] frames.
+///
+/// Standard JSON frames always begin with `{` (`0x7B`), so tag `0x01` is
+/// unambiguous and keeps decoding 100% backwards-compatible with legacy
+/// JSON-encoded `ArchiveChunk` frames:
+///
+/// `[len: u32 BE][0x01][version: u16 BE][request_id: u64 BE][raw bytes...]`
+pub const BINARY_ARCHIVE_CHUNK_TAG: u8 = 0x01;
+const BINARY_ARCHIVE_CHUNK_HEADER_LEN: usize = 1 + 2 + 8;
 
 /// Standard guest-agent Virtio-VSOCK control/exec/fs port.
 pub const GUEST_AGENT_VSOCK_PORT: u32 = 1024;
@@ -1437,11 +1448,46 @@ pub enum OutputStream {
 
 /// Writes one frame with a four-byte big-endian length prefix.
 ///
+/// [`Payload::ArchiveChunk`] uses the compact raw binary wire format
+/// (`[len: u32 BE][0x01][version: u16 BE][request_id: u64 BE][raw bytes]`) to
+/// avoid ~3.6x JSON integer-array expansion and CPU overhead on large archive
+/// transfers; all other payloads serialize as JSON.
+///
 /// # Errors
 ///
 /// Returns an I/O error when the frame cannot be serialized, exceeds the
 /// configured maximum, or the writer rejects the bytes.
 pub fn write_frame<W: Write>(writer: &mut W, frame: &Frame) -> io::Result<()> {
+    if let Payload::ArchiveChunk { data } = &frame.payload {
+        let payload_len = BINARY_ARCHIVE_CHUNK_HEADER_LEN
+            .checked_add(data.len())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "frame exceeds u32 length limit",
+                )
+            })?;
+        let length = u32::try_from(payload_len).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "frame exceeds u32 length limit",
+            )
+        })?;
+        if length > MAX_FRAME_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "frame exceeds configured maximum",
+            ));
+        }
+        let mut header = [0_u8; 4 + BINARY_ARCHIVE_CHUNK_HEADER_LEN];
+        header[..4].copy_from_slice(&length.to_be_bytes());
+        header[4] = BINARY_ARCHIVE_CHUNK_TAG;
+        header[5..7].copy_from_slice(&frame.version.to_be_bytes());
+        header[7..15].copy_from_slice(&frame.request_id.to_be_bytes());
+        writer.write_all(&header)?;
+        return writer.write_all(data);
+    }
+
     let mut buffer = Vec::with_capacity(256);
     buffer.extend_from_slice(&[0_u8; 4]);
     serde_json::to_writer(&mut buffer, frame).map_err(invalid_data)?;
@@ -1466,6 +1512,9 @@ pub fn write_frame<W: Write>(writer: &mut W, frame: &Frame) -> io::Result<()> {
 /// `Ok(None)` when the peer closes the stream cleanly before the next frame
 /// header.
 ///
+/// Accepts both compact binary [`BINARY_ARCHIVE_CHUNK_TAG`] frames and legacy
+/// JSON-encoded frames.
+///
 /// # Errors
 ///
 /// Returns an I/O error when the input is truncated mid-frame, malformed, too
@@ -1486,7 +1535,35 @@ pub fn read_frame_opt<R: Read>(reader: &mut R) -> io::Result<Option<Frame>> {
 
     let mut encoded = vec![0; length as usize];
     reader.read_exact(&mut encoded)?;
-    let frame: Frame = serde_json::from_slice(&encoded).map_err(invalid_data)?;
+    let frame = if encoded.first() == Some(&BINARY_ARCHIVE_CHUNK_TAG) {
+        if encoded.len() < BINARY_ARCHIVE_CHUNK_HEADER_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated binary archive chunk header",
+            ));
+        }
+        let version = u16::from_be_bytes([encoded[1], encoded[2]]);
+        let request_id = u64::from_be_bytes([
+            encoded[3],
+            encoded[4],
+            encoded[5],
+            encoded[6],
+            encoded[7],
+            encoded[8],
+            encoded[9],
+            encoded[10],
+        ]);
+        let data_len = encoded.len() - BINARY_ARCHIVE_CHUNK_HEADER_LEN;
+        encoded.copy_within(BINARY_ARCHIVE_CHUNK_HEADER_LEN.., 0);
+        encoded.truncate(data_len);
+        Frame {
+            version,
+            request_id,
+            payload: Payload::ArchiveChunk { data: encoded },
+        }
+    } else {
+        serde_json::from_slice(&encoded).map_err(invalid_data)?
+    };
     if !is_supported_version(frame.version) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -2297,5 +2374,46 @@ mod tests {
         let wire = serde_json::to_string(&active).expect("encode zram");
         let decoded: HostZramStatus = serde_json::from_str(&wire).expect("decode zram");
         assert_eq!(decoded, active);
+    }
+
+    #[test]
+    fn archive_chunk_uses_compact_binary_wire_format_and_accepts_legacy_json() {
+        use super::BINARY_ARCHIVE_CHUNK_TAG;
+
+        let raw: Vec<u8> = (0_usize..1024)
+            .map(|i| u8::try_from(i % 251).expect("mod 251 fits in u8"))
+            .collect();
+        let frame = Frame::new(4242, Payload::ArchiveChunk { data: raw.clone() });
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &frame).expect("encode binary archive chunk");
+        // Exact wire length: 4B length prefix + 1B tag + 2B version + 8B req_id + raw data.
+        assert_eq!(wire.len(), 4 + 1 + 2 + 8 + raw.len());
+        assert_eq!(wire[4], BINARY_ARCHIVE_CHUNK_TAG);
+        let decoded = read_frame(&mut wire.as_slice()).expect("decode binary archive chunk");
+        assert_eq!(decoded, frame);
+
+        // Legacy JSON-encoded ArchiveChunk frames still decode transparently.
+        let legacy_json = serde_json::to_vec(&frame).expect("legacy json encode");
+        let mut legacy_wire = Vec::with_capacity(4 + legacy_json.len());
+        let legacy_len = u32::try_from(legacy_json.len()).expect("legacy len fits in u32");
+        legacy_wire.extend_from_slice(&legacy_len.to_be_bytes());
+        legacy_wire.extend_from_slice(&legacy_json);
+        let decoded_legacy =
+            read_frame(&mut legacy_wire.as_slice()).expect("decode legacy json archive chunk");
+        assert_eq!(decoded_legacy, frame);
+
+        // Truncated binary header (< 11 bytes) fails closed.
+        let mut bad_trunc = Vec::new();
+        bad_trunc.extend_from_slice(&5_u32.to_be_bytes());
+        bad_trunc.extend_from_slice(&[BINARY_ARCHIVE_CHUNK_TAG, 0, 1, 0, 0]);
+        assert!(read_frame(&mut bad_trunc.as_slice()).is_err());
+
+        // Unsupported version in binary frame fails closed.
+        let mut bad_ver = Vec::new();
+        bad_ver.extend_from_slice(&11_u32.to_be_bytes());
+        bad_ver.push(BINARY_ARCHIVE_CHUNK_TAG);
+        bad_ver.extend_from_slice(&99_u16.to_be_bytes());
+        bad_ver.extend_from_slice(&1_u64.to_be_bytes());
+        assert!(read_frame(&mut bad_ver.as_slice()).is_err());
     }
 }

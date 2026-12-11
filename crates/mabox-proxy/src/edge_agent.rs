@@ -62,7 +62,9 @@ const GUEST_PROTOCOL_MAX_VERSION: u16 = 2;
 const MAX_GUEST_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_AGENT_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_AGENT_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
-const ARCHIVE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+const ARCHIVE_STREAM_CHUNK_BYTES: usize = 256 * 1024;
+const BINARY_ARCHIVE_CHUNK_TAG: u8 = 0x01;
+const BINARY_ARCHIVE_CHUNK_HEADER_LEN: usize = 1 + 2 + 8;
 const MAX_AGENT_EXEC_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_WS_FRAME_BYTES: usize = 1024 * 1024;
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1823,8 +1825,31 @@ async fn write_http_chunk_bytes(client: &mut TcpStream, bytes: &[u8]) -> io::Res
     let header = format!("{:x}\r\n", bytes.len());
     client.write_all(header.as_bytes()).await?;
     client.write_all(bytes).await?;
-    client.write_all(b"\r\n").await?;
-    client.flush().await
+    client.write_all(b"\r\n").await
+}
+
+async fn write_binary_archive_chunk<S>(mux: &mut S, request_id: u64, chunk: &[u8]) -> io::Result<()>
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    let payload_len = BINARY_ARCHIVE_CHUNK_HEADER_LEN
+        .checked_add(chunk.len())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "frame length overflow"))?;
+    if payload_len > MAX_GUEST_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "guest frame exceeds maximum size",
+        ));
+    }
+    let len = u32::try_from(payload_len)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "frame length overflow"))?;
+    let mut header = [0_u8; 4 + BINARY_ARCHIVE_CHUNK_HEADER_LEN];
+    header[..4].copy_from_slice(&len.to_be_bytes());
+    header[4] = BINARY_ARCHIVE_CHUNK_TAG;
+    header[5..7].copy_from_slice(&GUEST_PROTOCOL_VERSION.to_be_bytes());
+    header[7..15].copy_from_slice(&request_id.to_be_bytes());
+    mux.write_all(&header).await?;
+    mux.write_all(chunk).await
 }
 
 async fn send_archive_chunks<S>(
@@ -1839,20 +1864,15 @@ where
         if chunk.is_empty() {
             continue;
         }
-        let chunk_frame = GuestFrame {
-            version: GUEST_PROTOCOL_VERSION,
-            request_id,
-            payload: GuestPayload::ArchiveChunk {
-                data: chunk.to_vec(),
-            },
-        };
-        write_guest_frame(mux, &chunk_frame).await.map_err(|err| {
-            (
-                502,
-                "Bad Gateway",
-                format!("write archive upload chunk failed: {err}"),
-            )
-        })?;
+        write_binary_archive_chunk(mux, request_id, chunk)
+            .await
+            .map_err(|err| {
+                (
+                    502,
+                    "Bad Gateway",
+                    format!("write archive upload chunk failed: {err}"),
+                )
+            })?;
     }
     Ok(())
 }
@@ -4004,6 +4024,28 @@ async fn write_guest_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     frame: &GuestFrame,
 ) -> io::Result<()> {
+    if let GuestPayload::ArchiveChunk { data } = &frame.payload {
+        let payload_len = BINARY_ARCHIVE_CHUNK_HEADER_LEN
+            .checked_add(data.len())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "frame length overflow"))?;
+        if payload_len > MAX_GUEST_FRAME_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "guest frame exceeds maximum size",
+            ));
+        }
+        let len = u32::try_from(payload_len)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "frame length overflow"))?;
+        let mut header = [0_u8; 4 + BINARY_ARCHIVE_CHUNK_HEADER_LEN];
+        header[..4].copy_from_slice(&len.to_be_bytes());
+        header[4] = BINARY_ARCHIVE_CHUNK_TAG;
+        header[5..7].copy_from_slice(&frame.version.to_be_bytes());
+        header[7..15].copy_from_slice(&frame.request_id.to_be_bytes());
+        writer.write_all(&header).await?;
+        writer.write_all(data).await?;
+        return writer.flush().await;
+    }
+
     let encoded = serde_json::to_vec(frame)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
     if encoded.len() > MAX_GUEST_FRAME_BYTES {
@@ -4037,15 +4079,31 @@ async fn read_guest_frame_untimed<R: AsyncRead + Unpin>(reader: &mut R) -> io::R
             "guest frame exceeds limit",
         ));
     }
-    let mut buf = Vec::with_capacity(len.min(64 * 1024));
-    let mut tmp = vec![0_u8; len.min(16 * 1024)];
-    while buf.len() < len {
-        let to_read = (len - buf.len()).min(tmp.len());
-        reader.read_exact(&mut tmp[..to_read]).await?;
-        buf.extend_from_slice(&tmp[..to_read]);
-    }
-    let frame: GuestFrame = serde_json::from_slice(&buf)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+    let mut buf = vec![0_u8; len];
+    reader.read_exact(&mut buf).await?;
+    let frame = if buf.first() == Some(&BINARY_ARCHIVE_CHUNK_TAG) {
+        if buf.len() < BINARY_ARCHIVE_CHUNK_HEADER_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated binary archive chunk header",
+            ));
+        }
+        let version = u16::from_be_bytes([buf[1], buf[2]]);
+        let request_id = u64::from_be_bytes([
+            buf[3], buf[4], buf[5], buf[6], buf[7], buf[8], buf[9], buf[10],
+        ]);
+        let data_len = buf.len() - BINARY_ARCHIVE_CHUNK_HEADER_LEN;
+        buf.copy_within(BINARY_ARCHIVE_CHUNK_HEADER_LEN.., 0);
+        buf.truncate(data_len);
+        GuestFrame {
+            version,
+            request_id,
+            payload: GuestPayload::ArchiveChunk { data: buf },
+        }
+    } else {
+        serde_json::from_slice(&buf)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?
+    };
     if !(GUEST_PROTOCOL_MIN_VERSION..=GUEST_PROTOCOL_MAX_VERSION).contains(&frame.version) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

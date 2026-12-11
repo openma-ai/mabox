@@ -33,8 +33,9 @@ use crate::git::{
 };
 use crate::patch::{PatchSummary, validate_patch};
 use crate::registry::{
-    BaseDiskMeta, FileLockGuard, StepRecord, WorktreeMode, WorktreeRecord, WorktreeRegistry,
-    WorktreeState, acquire_file_lock, atomic_rename_replace, validate_worktree_name,
+    BASE_DISK_SYNC_FORMAT_VERSION, BaseDiskMeta, FileLockGuard, StepRecord, WorktreeMode,
+    WorktreeRecord, WorktreeRegistry, WorktreeState, acquire_file_lock, atomic_rename_replace,
+    validate_worktree_name,
 };
 
 static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -2656,12 +2657,13 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             warmup_cmd: config.runtime.base_warmup_cmd.clone(),
             disk_size_bytes: DEFAULT_BASE_DISK_BYTES,
             updated_at_unix_ms: unix_now_ms(),
+            sync_format_version: BASE_DISK_SYNC_FORMAT_VERSION,
         };
         meta.save(base_meta_path)?;
         Ok(Some(meta))
     }
 
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     async fn sync_commit_into_base_disk(
         &self,
         config: &WorkspaceConfig,
@@ -2673,26 +2675,93 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
         target_commit: &str,
         advance_checked_out: bool,
     ) -> Result<bool, WorkspaceError> {
+        let legacy_meta = meta.sync_format_version < BASE_DISK_SYNC_FORMAT_VERSION;
+        let mut exclude = if legacy_meta {
+            Vec::new()
+        } else {
+            meta.synced_commits.clone()
+        };
+        if !meta.checked_out_commit.is_empty()
+            && !exclude.iter().any(|c| c == &meta.checked_out_commit)
+        {
+            exclude.push(meta.checked_out_commit.clone());
+        }
+
+        let (updated, healed) = match self
+            .sync_commit_into_base_disk_attempt(
+                config,
+                base_dir,
+                base_disk,
+                target_ref,
+                target_commit,
+                &exclude,
+                advance_checked_out,
+            )
+            .await
+        {
+            Ok(updated) => (updated, legacy_meta),
+            Err(err) if !exclude.is_empty() && is_base_disk_sync_desync_error(&err) => {
+                // Backward-compatible self-heal: if `base-meta.json` lists
+                // commits not actually present in `base.ext4`, retry once with
+                // a self-contained bundle (zero exclusions) and purge stale
+                // entries from `synced_commits`.
+                let updated = self
+                    .sync_commit_into_base_disk_attempt(
+                        config,
+                        base_dir,
+                        base_disk,
+                        target_ref,
+                        target_commit,
+                        &[],
+                        advance_checked_out,
+                    )
+                    .await?;
+                (updated, true)
+            }
+            Err(err) => return Err(err),
+        };
+
+        if healed {
+            meta.synced_commits.clear();
+            if !advance_checked_out && !meta.checked_out_commit.is_empty() {
+                meta.synced_commits.push(meta.checked_out_commit.clone());
+            }
+        }
+        meta.sync_format_version = BASE_DISK_SYNC_FORMAT_VERSION;
+        meta.record_commit(target_commit);
+        if advance_checked_out {
+            target_commit.clone_into(&mut meta.checked_out_commit);
+            meta.warmup_cmd.clone_from(&config.runtime.base_warmup_cmd);
+        }
+        meta.updated_at_unix_ms = unix_now_ms();
+        meta.save(base_meta_path)?;
+        Ok(updated)
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    async fn sync_commit_into_base_disk_attempt(
+        &self,
+        config: &WorkspaceConfig,
+        base_dir: &Path,
+        base_disk: &Path,
+        target_ref: &str,
+        target_commit: &str,
+        exclude: &[String],
+        advance_checked_out: bool,
+    ) -> Result<bool, WorkspaceError> {
         let seq = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let bundle_path = base_dir.join(format!("delta-{pid}-{seq}.bundle"));
 
-        let mut exclude = meta.synced_commits.clone();
-        if !exclude.iter().any(|c| c == &meta.checked_out_commit) {
-            exclude.push(meta.checked_out_commit.clone());
-        }
         let has_bundle = export_incremental_bundle(
             &self.settings.repo_root,
             target_ref,
             target_commit,
-            &exclude,
+            exclude,
             &bundle_path,
         )?;
 
         if !has_bundle && !advance_checked_out {
-            meta.record_commit(target_commit);
-            meta.updated_at_unix_ms = unix_now_ms();
-            meta.save(base_meta_path)?;
             return Ok(false);
         }
 
@@ -2789,6 +2858,11 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                 "  git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.fsync=none fetch --quiet --force /tmp/mabox-delta.bundle '+*:refs/mabox/synced/*'; ",
                 "  rm -f /tmp/mabox-delta.bundle; ",
                 "fi; ",
+                "if ! git -c safe.directory='*' cat-file -e \"$MABOX_TARGET_COMMIT^{commit}\" 2>/dev/null; then ",
+                "  echo \"mabox: target commit missing in base.ext4: $MABOX_TARGET_COMMIT\" >&2; ",
+                "  exit 1; ",
+                "fi; ",
+                "git -c safe.directory='*' update-ref \"refs/mabox/synced/$MABOX_TARGET_COMMIT\" \"$MABOX_TARGET_COMMIT\"; ",
                 "if [ -n \"$MABOX_REMOTE_REF\" ]; then ",
                 "  git -c safe.directory='*' update-ref \"$MABOX_REMOTE_REF\" \"$MABOX_TARGET_COMMIT\" 2>/dev/null || true; ",
                 "fi; ",
@@ -2845,13 +2919,6 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             let _ = fs::remove_file(&staging_disk);
             return Err(err);
         }
-        meta.record_commit(target_commit);
-        if advance_checked_out {
-            target_commit.clone_into(&mut meta.checked_out_commit);
-            meta.warmup_cmd.clone_from(&config.runtime.base_warmup_cmd);
-        }
-        meta.updated_at_unix_ms = unix_now_ms();
-        meta.save(base_meta_path)?;
         Ok(true)
     }
 
@@ -3643,6 +3710,17 @@ fn hide_paths_covered(existing: &[String], required: &[String]) -> bool {
         .all(|req| existing.iter().any(|item| item == req))
 }
 
+fn is_base_disk_sync_desync_error(err: &WorkspaceError) -> bool {
+    let WorkspaceError::Git(msg) = err else {
+        return false;
+    };
+    msg.contains("lacks these prerequisite commits")
+        || msg.contains("target commit missing in base.ext4")
+        || msg.contains("Not a valid object name")
+        || msg.contains("Could not parse object")
+        || msg.contains("bad object")
+}
+
 fn acquire_base_disk_lock(lock_path: &Path) -> Result<FileLockGuard, WorkspaceError> {
     acquire_file_lock(
         lock_path,
@@ -3973,6 +4051,465 @@ mod tests {
             .remove("running-err", true)
             .await
             .expect("remove(force=true) succeeds");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn sync_commit_into_base_disk_heals_poisoned_meta_and_syncs_bare_sha() {
+        use std::sync::{Arc, Mutex};
+
+        struct LocalGitBaseSyncClient {
+            guest_repo: PathBuf,
+            guest_bundle: PathBuf,
+            exec_attempts: Arc<Mutex<Vec<(i32, String)>>>,
+        }
+
+        impl WorkspaceControlClient for LocalGitBaseSyncClient {
+            fn healthz(&self) -> BoxFuture<'_, bool> {
+                Box::pin(async { Ok(true) })
+            }
+
+            fn list_sandboxes<'a>(&'a self, _tenant: &'a str) -> BoxFuture<'a, Vec<SandboxInfo>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+
+            fn get_sandbox<'a>(
+                &'a self,
+                _tenant: &'a str,
+                _sandbox_id: &'a str,
+            ) -> BoxFuture<'a, Option<SandboxInfo>> {
+                Box::pin(async { Ok(None) })
+            }
+
+            fn create_and_start_sandbox(
+                &self,
+                request: CreateSandboxRequest,
+            ) -> BoxFuture<'_, SandboxInfo> {
+                Box::pin(async move {
+                    Ok(SandboxInfo {
+                        tenant: request.tenant,
+                        sandbox: request.sandbox_id,
+                        observed: "Running".to_owned(),
+                        revision: 1,
+                        assigned_node: Some("local".to_owned()),
+                        checkpoint_id: None,
+                    })
+                })
+            }
+
+            fn exec(&self, request: ExecRequest) -> BoxFuture<'_, ExecOutput> {
+                let guest_repo = self.guest_repo.clone();
+                let guest_bundle = self.guest_bundle.clone();
+                let attempts = Arc::clone(&self.exec_attempts);
+                Box::pin(async move {
+                    let raw_script = request.command.last().cloned().unwrap_or_default();
+                    let adapted = raw_script
+                        .replace("cd /repo;", &format!("cd '{}';", guest_repo.display()))
+                        .replace("/tmp/mabox-delta.bundle", &guest_bundle.to_string_lossy())
+                        .replace("umount /repo", "true")
+                        .replace("sync; ", "true; ");
+                    let mut cmd = std::process::Command::new("/bin/sh");
+                    cmd.args(["-lc", &adapted]);
+                    for (k, v) in request.env {
+                        cmd.env(k, v);
+                    }
+                    let out = cmd.output().map_err(WorkspaceError::Io)?;
+                    let exit_code = out.status.code().unwrap_or(1);
+                    let stderr_str = String::from_utf8_lossy(&out.stderr).into_owned();
+                    attempts
+                        .lock()
+                        .expect("lock attempts")
+                        .push((exit_code, stderr_str));
+                    Ok(ExecOutput {
+                        exit_code,
+                        stdout: out.stdout,
+                        stderr: out.stderr,
+                    })
+                })
+            }
+
+            fn pause_sandbox<'a>(
+                &'a self,
+                _tenant: &'a str,
+                _sandbox_id: &'a str,
+                _checkpoint_id: &'a str,
+            ) -> BoxFuture<'a, SandboxInfo> {
+                Box::pin(async { Err(WorkspaceError::ControlPlane("not expected".to_owned())) })
+            }
+
+            fn resume_sandbox<'a>(
+                &'a self,
+                _tenant: &'a str,
+                _sandbox_id: &'a str,
+            ) -> BoxFuture<'a, SandboxInfo> {
+                Box::pin(async { Err(WorkspaceError::ControlPlane("not expected".to_owned())) })
+            }
+
+            fn fork_sandbox(&self, _request: ForkSandboxRequest) -> BoxFuture<'_, SandboxInfo> {
+                Box::pin(async { Err(WorkspaceError::ControlPlane("not expected".to_owned())) })
+            }
+
+            fn restore_sandbox<'a>(
+                &'a self,
+                _tenant: &'a str,
+                _sandbox_id: &'a str,
+                _checkpoint_id: &'a str,
+            ) -> BoxFuture<'a, SandboxInfo> {
+                Box::pin(async { Err(WorkspaceError::ControlPlane("not expected".to_owned())) })
+            }
+
+            fn destroy_sandbox<'a>(
+                &'a self,
+                _tenant: &'a str,
+                _sandbox_id: &'a str,
+            ) -> BoxFuture<'a, ()> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn write_guest_file<'a>(
+                &'a self,
+                _tenant: &'a str,
+                _sandbox_id: &'a str,
+                _path: &'a str,
+                bytes: &'a [u8],
+            ) -> BoxFuture<'a, ()> {
+                let dst = self.guest_bundle.clone();
+                let payload = bytes.to_vec();
+                Box::pin(async move {
+                    fs::write(&dst, &payload)?;
+                    Ok(())
+                })
+            }
+
+            fn read_guest_file<'a>(
+                &'a self,
+                _tenant: &'a str,
+                _sandbox_id: &'a str,
+                _path: &'a str,
+            ) -> BoxFuture<'a, Vec<u8>> {
+                Box::pin(async { Err(WorkspaceError::ControlPlane("not expected".to_owned())) })
+            }
+
+            fn get_template<'a>(
+                &'a self,
+                _tenant: &'a str,
+                _template_id: &'a str,
+            ) -> BoxFuture<'a, Option<TemplateInfo>> {
+                Box::pin(async { Ok(None) })
+            }
+
+            fn rebuild_template<'a>(
+                &'a self,
+                _tenant: &'a str,
+                _template_id: &'a str,
+                _spec: Value,
+            ) -> BoxFuture<'a, TemplateInfo> {
+                Box::pin(async { Err(WorkspaceError::ControlPlane("not expected".to_owned())) })
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "mabox-ws-base-heal-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let host_repo = base.join("host-repo");
+        let guest_repo = base.join("guest-repo");
+        let worktrees_root = base.join("worktrees");
+        let base_dir = base.join("base-dir");
+        fs::create_dir_all(&host_repo).expect("mkdir host_repo");
+        fs::create_dir_all(&worktrees_root).expect("mkdir worktrees");
+        fs::create_dir_all(&base_dir).expect("mkdir base_dir");
+
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "core.hooksPath=/dev/null", "-C"])
+                .arg(dir)
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+
+        run_git(&host_repo, &["init", "-q", "-b", "main"]);
+        run_git(&host_repo, &["config", "user.email", "test@mabox.local"]);
+        run_git(&host_repo, &["config", "user.name", "mabox-test"]);
+        fs::write(
+            host_repo.join("f.txt"),
+            b"c1
+",
+        )
+        .expect("write c1");
+        run_git(&host_repo, &["add", "."]);
+        run_git(&host_repo, &["commit", "-qm", "c1"]);
+        let c1 = run_git(&host_repo, &["rev-parse", "HEAD"]);
+
+        let clone_out = std::process::Command::new("git")
+            .args(["clone", "-q"])
+            .arg(&host_repo)
+            .arg(&guest_repo)
+            .output()
+            .expect("git clone");
+        assert!(clone_out.status.success());
+
+        fs::write(
+            host_repo.join("f.txt"),
+            b"c2
+",
+        )
+        .expect("write c2");
+        run_git(&host_repo, &["commit", "-qam", "c2"]);
+        let c2 = run_git(&host_repo, &["rev-parse", "HEAD"]);
+
+        fs::write(
+            host_repo.join("f.txt"),
+            b"c3
+",
+        )
+        .expect("write c3");
+        run_git(&host_repo, &["commit", "-qam", "c3"]);
+        let c3 = run_git(&host_repo, &["rev-parse", "HEAD"]);
+
+        fs::write(
+            host_repo.join("f.txt"),
+            b"c4
+",
+        )
+        .expect("write c4");
+        run_git(&host_repo, &["commit", "-qam", "c4"]);
+        let c4 = run_git(&host_repo, &["rev-parse", "HEAD"]);
+
+        let base_disk = base_dir.join("base.ext4");
+        let base_meta_path = base_dir.join("base-meta.json");
+        fs::write(&base_disk, b"fake-ext4-image").expect("seed base.ext4");
+
+        // Legacy base-meta.json (sync_format_version == 0) must not trust poisoned
+        // synced_commits entries beyond checked_out_commit.
+        let legacy_meta = BaseDiskMeta {
+            checked_out_commit: c1.clone(),
+            synced_commits: vec![c1.clone(), c2.clone()],
+            hide_paths: Vec::new(),
+            base_exclude: Vec::new(),
+            warmup_cmd: None,
+            disk_size_bytes: DEFAULT_BASE_DISK_BYTES,
+            updated_at_unix_ms: 1,
+            sync_format_version: 0,
+        };
+        assert!(legacy_meta.contains_commit(&c1));
+        assert!(
+            !legacy_meta.contains_commit(&c2),
+            "legacy sync_format_version=0 metadata must not trust unverified synced_commits"
+        );
+
+        // Poison v1 base-meta.json: claim c2 is synced even though guest_repo only has c1.
+        let mut meta = BaseDiskMeta {
+            checked_out_commit: c1.clone(),
+            synced_commits: vec![c1.clone(), c2.clone()],
+            hide_paths: Vec::new(),
+            base_exclude: Vec::new(),
+            warmup_cmd: None,
+            disk_size_bytes: DEFAULT_BASE_DISK_BYTES,
+            updated_at_unix_ms: 1,
+            sync_format_version: BASE_DISK_SYNC_FORMAT_VERSION,
+        };
+        meta.save(&base_meta_path).expect("save poisoned meta");
+
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let client = LocalGitBaseSyncClient {
+            guest_repo: guest_repo.clone(),
+            guest_bundle: base.join("guest-delta.bundle"),
+            exec_attempts: Arc::clone(&attempts),
+        };
+        let engine = WorkspaceEngine::new(
+            client,
+            EngineSettings {
+                repo_root: host_repo.clone(),
+                endpoint: "http://127.0.0.1:1".to_owned(),
+                tenant: "default".to_owned(),
+                worktrees_root,
+                mabox_bin: None,
+                auto_dev: false,
+            },
+        );
+        let config = WorkspaceConfig::default();
+
+        // Sync bare SHA c3: attempt 1 fails with missing prerequisite c2; attempt 2 heals with full bundle.
+        let updated = engine
+            .sync_commit_into_base_disk(
+                &config,
+                &base_dir,
+                &base_disk,
+                &base_meta_path,
+                &mut meta,
+                &c3,
+                &c3,
+                false,
+            )
+            .await
+            .expect("self-healing sync must succeed");
+        assert!(updated);
+        {
+            let recorded = attempts.lock().expect("lock");
+            assert_eq!(
+                recorded.len(),
+                2,
+                "expected 2 attempts (failed incremental + self-heal full), got: {recorded:?}"
+            );
+            assert_ne!(recorded[0].0, 0);
+            assert!(
+                recorded[0].1.contains("lacks these prerequisite commits"),
+                "expected missing prerequisite error on attempt 1, got: {:?}",
+                recorded[0].1
+            );
+            assert_eq!(recorded[1].0, 0);
+        }
+
+        // Guest repo must genuinely contain c3 and pin it under refs/mabox/synced/<c3>.
+        run_git(
+            &guest_repo,
+            &["cat-file", "-e", &format!("{c3}^{{commit}}")],
+        );
+        assert_eq!(
+            run_git(
+                &guest_repo,
+                &["rev-parse", &format!("refs/mabox/synced/{c3}")]
+            ),
+            c3
+        );
+
+        // Healed base-meta.json must drop poisoned c2 and retain [c1, c3].
+        let reloaded = BaseDiskMeta::load(&base_meta_path)
+            .expect("reload meta")
+            .expect("meta present");
+        assert_eq!(reloaded.synced_commits, vec![c1.clone(), c3.clone()]);
+        assert_eq!(reloaded.sync_format_version, BASE_DISK_SYNC_FORMAT_VERSION);
+
+        // Subsequent incremental sync for bare SHA c4 must succeed in a single attempt.
+        attempts.lock().expect("lock").clear();
+        let updated_c4 = engine
+            .sync_commit_into_base_disk(
+                &config,
+                &base_dir,
+                &base_disk,
+                &base_meta_path,
+                &mut meta,
+                &c4,
+                &c4,
+                false,
+            )
+            .await
+            .expect("subsequent incremental bare-SHA sync must succeed");
+        assert!(updated_c4);
+        {
+            let recorded = attempts.lock().expect("lock");
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].0, 0);
+        }
+        assert_eq!(
+            run_git(
+                &guest_repo,
+                &["rev-parse", &format!("refs/mabox/synced/{c4}")]
+            ),
+            c4
+        );
+        // Previously pinned c3 ref must still exist!
+        assert_eq!(
+            run_git(
+                &guest_repo,
+                &["rev-parse", &format!("refs/mabox/synced/{c3}")]
+            ),
+            c3
+        );
+
+        // Verify legacy sync_format_version == 0 upgrade path on a fresh guest_repo
+        // that only has c1, where base-meta.json falsely claims c2 was synced:
+        // syncing bare SHA c2 must succeed in 1 incremental attempt (^c1..c2) and
+        // upgrade sync_format_version to BASE_DISK_SYNC_FORMAT_VERSION.
+        let c1_seed = base.join("c1-seed");
+        fs::create_dir_all(&c1_seed).expect("mkdir c1-seed");
+        run_git(&c1_seed, &["init", "-q", "-b", "main"]);
+        let b_c1 = base.join("c1-only.bundle");
+        assert!(export_incremental_bundle(&host_repo, &c1, &c1, &[], &b_c1).expect("bundle c1"));
+        run_git(
+            &c1_seed,
+            &[
+                "fetch",
+                "--quiet",
+                b_c1.to_str().expect("utf8"),
+                "+*:refs/mabox/synced/*",
+            ],
+        );
+        run_git(&c1_seed, &["reset", "--hard", "--quiet", &c1]);
+
+        let legacy_attempts = Arc::new(Mutex::new(Vec::new()));
+        let legacy_engine = WorkspaceEngine::new(
+            LocalGitBaseSyncClient {
+                guest_repo: c1_seed.clone(),
+                guest_bundle: base.join("legacy-delta.bundle"),
+                exec_attempts: Arc::clone(&legacy_attempts),
+            },
+            EngineSettings {
+                repo_root: host_repo,
+                endpoint: "http://127.0.0.1:1".to_owned(),
+                tenant: "default".to_owned(),
+                worktrees_root: base.join("worktrees-legacy"),
+                mabox_bin: None,
+                auto_dev: false,
+            },
+        );
+        let legacy_base_dir = base.join("legacy-base-dir");
+        fs::create_dir_all(&legacy_base_dir).expect("mkdir legacy base dir");
+        let legacy_disk = legacy_base_dir.join("base.ext4");
+        let legacy_meta_path = legacy_base_dir.join("base-meta.json");
+        fs::write(&legacy_disk, b"fake-ext4").expect("seed legacy disk");
+        let mut legacy = BaseDiskMeta {
+            checked_out_commit: c1.clone(),
+            synced_commits: vec![c1.clone(), c2.clone()],
+            hide_paths: Vec::new(),
+            base_exclude: Vec::new(),
+            warmup_cmd: None,
+            disk_size_bytes: DEFAULT_BASE_DISK_BYTES,
+            updated_at_unix_ms: 1,
+            sync_format_version: 0,
+        };
+        legacy.save(&legacy_meta_path).expect("save legacy meta");
+
+        let legacy_updated = legacy_engine
+            .sync_commit_into_base_disk(
+                &config,
+                &legacy_base_dir,
+                &legacy_disk,
+                &legacy_meta_path,
+                &mut legacy,
+                &c2,
+                &c2,
+                false,
+            )
+            .await
+            .expect("legacy upgrade sync of poisoned bare SHA c2 must succeed");
+        assert!(legacy_updated);
+        {
+            let recorded = legacy_attempts.lock().expect("lock");
+            assert_eq!(
+                recorded.len(),
+                1,
+                "legacy sync should use checked_out_commit-only exclude and succeed on attempt 1: {recorded:?}"
+            );
+            assert_eq!(recorded[0].0, 0);
+        }
+        run_git(&c1_seed, &["cat-file", "-e", &format!("{c2}^{{commit}}")]);
+        assert!(legacy.contains_commit(&c2));
+        assert_eq!(legacy.sync_format_version, BASE_DISK_SYNC_FORMAT_VERSION);
 
         let _ = fs::remove_dir_all(&base);
     }

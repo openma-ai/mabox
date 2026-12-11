@@ -358,14 +358,17 @@ pub struct ZfileReader<S: OverlayBdRangeSource> {
 }
 
 impl<S: OverlayBdRangeSource> ZfileReader<S> {
-    /// Opens a `zfile` by fetching only its 48-byte trailer and jump table
-    /// (zero full-layer download).
+    /// Opens a `zfile` by fetching its trailing window (`min(total, 64 KiB)`)
+    /// in a single Range-GET whenever the jump table + 48-byte trailer fit
+    /// inside 64 KiB (covering up to ~170 MiB layers in 1 RTT instead of 2),
+    /// falling back to a second Range-GET only for larger jump tables.
     ///
     /// # Errors
     ///
     /// Returns [`StorageError`] if the trailer or jump table is corrupt or
     /// out of bounds.
     pub fn open(source: S) -> Result<Self, StorageError> {
+        const TAIL_WINDOW_BYTES: u64 = 64 * 1024;
         let total = source.blob_bytes();
         let trailer_len = ZFILE_TRAILER_BYTES as u64;
         if total < trailer_len {
@@ -373,8 +376,15 @@ impl<S: OverlayBdRangeSource> ZfileReader<S> {
                 "zfile blob length {total} smaller than trailer ({trailer_len})"
             )));
         }
-        let trailer_raw = source.read_blob_range(total - trailer_len, trailer_len)?;
-        let trailer = ZfileTrailer::decode(&trailer_raw)?;
+        let tail_len = total.min(TAIL_WINDOW_BYTES);
+        let tail_start = total - tail_len;
+        let tail_raw = source.read_blob_range(tail_start, tail_len)?;
+        if tail_raw.len() < ZFILE_TRAILER_BYTES {
+            return Err(StorageError::Backend(
+                "zfile tail read returned fewer bytes than trailer".into(),
+            ));
+        }
+        let trailer = ZfileTrailer::decode(&tail_raw[tail_raw.len() - ZFILE_TRAILER_BYTES..])?;
         let table_bytes = trailer
             .jump_table_entries
             .checked_mul(ZFILE_JUMP_ENTRY_BYTES as u64)
@@ -390,8 +400,20 @@ impl<S: OverlayBdRangeSource> ZfileReader<S> {
         }
         let mut jump_table = BTreeMap::new();
         if table_bytes > 0 {
-            let table_raw = source.read_blob_range(trailer.jump_table_offset, table_bytes)?;
-            let (chunks, _) = table_raw.as_chunks::<ZFILE_JUMP_ENTRY_BYTES>();
+            let owned_table;
+            let table_slice: &[u8] = if trailer.jump_table_offset >= tail_start {
+                let rel_start = usize::try_from(trailer.jump_table_offset - tail_start)
+                    .map_err(|_| StorageError::Backend("zfile jump table rel_start".into()))?;
+                let rel_end = usize::try_from(table_end - tail_start)
+                    .map_err(|_| StorageError::Backend("zfile jump table rel_end".into()))?;
+                tail_raw.get(rel_start..rel_end).ok_or_else(|| {
+                    StorageError::Backend("zfile jump table slice out of tail window".into())
+                })?
+            } else {
+                owned_table = source.read_blob_range(trailer.jump_table_offset, table_bytes)?;
+                &owned_table
+            };
+            let (chunks, _) = table_slice.as_chunks::<ZFILE_JUMP_ENTRY_BYTES>();
             for chunk in chunks {
                 let entry = ZfileJumpEntry::decode(chunk)?;
                 let entry_end = entry

@@ -4347,6 +4347,9 @@ impl ControlServer {
         let _ = self.run_expired_lease_reaper_tick(now_unix_ms).await;
         match self.repo.reap_expired_template_builds(now_unix_ms).await {
             Ok(reaped) => {
+                self.runtime
+                    .metrics
+                    .record_template_builds_reaped(reaped.len());
                 for build in reaped {
                     self.runtime
                         .notify_template(&build.tenant, &build.template_id);
@@ -8754,6 +8757,7 @@ impl ControlServer {
                 }
                 Err(error) => return error_response(error),
             };
+            self.runtime.metrics.inc_template_build_allocated();
             self.runtime.notify_all_nodes();
             self.runtime
                 .notify_template(&saved.tenant, &saved.template_id);
@@ -8963,6 +8967,7 @@ impl ControlServer {
         };
         match self.repo.create_template_build(&input, now).await {
             Ok((saved, build)) => {
+                self.runtime.metrics.inc_template_build_allocated();
                 self.runtime
                     .notify_template(&saved.tenant, &saved.template_id);
                 HttpResponse::json(202, &build)
@@ -9145,11 +9150,15 @@ impl ControlServer {
             .await
         {
             Ok((saved, cancelled)) => {
+                self.runtime.metrics.inc_template_build_cancelled();
                 self.runtime
                     .notify_template(&saved.tenant, &saved.template_id);
                 HttpResponse::json(200, &cancelled)
             }
-            Err(ControlError::InvalidNodeState(msg)) => HttpResponse::error(409, msg),
+            Err(ControlError::InvalidNodeState(msg)) => {
+                self.runtime.metrics.inc_template_build_publish_conflict();
+                HttpResponse::error(409, msg)
+            }
             Err(ControlError::InvalidSpec(msg)) if msg.contains("not found") => {
                 HttpResponse::error(404, msg)
             }
@@ -9230,6 +9239,11 @@ impl ControlServer {
         }
         match self.repo.apply_template_build_event(&envelope.event).await {
             Ok(updated) => {
+                if envelope.event.status == TemplateStatus::Ready {
+                    self.runtime.metrics.record_template_build_terminal(true);
+                } else if envelope.event.status == TemplateStatus::Failed {
+                    self.runtime.metrics.record_template_build_terminal(false);
+                }
                 record_builder_template_affinity_async(self.repo.as_ref(), &self.runtime, &updated)
                     .await;
                 if updated.status == TemplateStatus::Ready {

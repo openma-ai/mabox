@@ -53,8 +53,10 @@ pub use ext4_reader::{
 };
 pub use mabox_core::fsm::checkpoint::tier2_writeback::{Tier2ChunkPhase, WriteBackReplication};
 pub use mabox_core::fsm::flat_rootfs_gc::{
-    FlatViewDerivationDecision, MAX_FLAT_VIEW_CHAIN_DEPTH, ObjectGcSweepDecision,
-    evaluate_flat_view_derivation, evaluate_object_gc_sweep,
+    DEFAULT_GC_DEAD_RATIO_THRESHOLD_BPS, FlatViewDerivationDecision, GcScanTriggerDecision,
+    GdsfGhostRing, MAX_FLAT_VIEW_CHAIN_DEPTH, ObjectGcSweepDecision, compute_gdsf_priority,
+    evaluate_flat_view_derivation, evaluate_gc_scan_trigger, evaluate_object_gc_sweep,
+    evaluate_ski_rental_flatten,
 };
 pub use mabox_core::{CheckpointKind, NvmeCacheDomain, SharedNvmeCacheBudget};
 pub use pack::{
@@ -460,6 +462,69 @@ pub struct DiskDeltaRef {
     pub packed_blob: Option<BlobRef>,
     #[serde(default)]
     pub extents: Vec<DiskDeltaExtent>,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+/// Lock-free snapshot of ADR-024 Phase 3 storage observability counters
+/// (multi-blob flat views, object-level Mark-Sweep GC, and `OverlayBD`
+/// streaming reads), exported via `mabox-node-agent` Prometheus `/metrics`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StorageObservabilitySnapshot {
+    pub flat_view_derivations_delta_total: u64,
+    pub flat_view_derivations_auto_flatten_total: u64,
+    pub flat_view_delta_upload_bytes_total: u64,
+    pub flat_view_max_chain_depth: u64,
+    pub gc_runs_total: u64,
+    pub gc_blobs_scanned_total: u64,
+    pub gc_blobs_retained_total: u64,
+    pub gc_blobs_deleted_total: u64,
+    pub gc_blobs_skipped_grace_total: u64,
+    pub overlaybd_range_fetches_total: u64,
+    pub overlaybd_wire_bytes_total: u64,
+    pub overlaybd_cache_hits_total: u64,
+}
+
+static METRIC_FLAT_VIEW_DELTA_TOTAL: AtomicU64 = AtomicU64::new(0);
+static METRIC_FLAT_VIEW_AUTO_FLATTEN_TOTAL: AtomicU64 = AtomicU64::new(0);
+static METRIC_FLAT_VIEW_DELTA_UPLOAD_BYTES_TOTAL: AtomicU64 = AtomicU64::new(0);
+static METRIC_FLAT_VIEW_MAX_CHAIN_DEPTH: AtomicU64 = AtomicU64::new(0);
+static METRIC_GC_RUNS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static METRIC_GC_BLOBS_SCANNED_TOTAL: AtomicU64 = AtomicU64::new(0);
+static METRIC_GC_BLOBS_RETAINED_TOTAL: AtomicU64 = AtomicU64::new(0);
+static METRIC_GC_BLOBS_DELETED_TOTAL: AtomicU64 = AtomicU64::new(0);
+static METRIC_GC_BLOBS_SKIPPED_GRACE_TOTAL: AtomicU64 = AtomicU64::new(0);
+static METRIC_OVERLAYBD_RANGE_FETCHES_TOTAL: AtomicU64 = AtomicU64::new(0);
+static METRIC_OVERLAYBD_WIRE_BYTES_TOTAL: AtomicU64 = AtomicU64::new(0);
+static METRIC_OVERLAYBD_CACHE_HITS_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Returns a lock-free snapshot of process-wide ADR-024 storage & GC metrics.
+#[must_use]
+pub fn storage_observability_snapshot() -> StorageObservabilitySnapshot {
+    StorageObservabilitySnapshot {
+        flat_view_derivations_delta_total: METRIC_FLAT_VIEW_DELTA_TOTAL.load(Ordering::Relaxed),
+        flat_view_derivations_auto_flatten_total: METRIC_FLAT_VIEW_AUTO_FLATTEN_TOTAL
+            .load(Ordering::Relaxed),
+        flat_view_delta_upload_bytes_total: METRIC_FLAT_VIEW_DELTA_UPLOAD_BYTES_TOTAL
+            .load(Ordering::Relaxed),
+        flat_view_max_chain_depth: METRIC_FLAT_VIEW_MAX_CHAIN_DEPTH.load(Ordering::Relaxed),
+        gc_runs_total: METRIC_GC_RUNS_TOTAL.load(Ordering::Relaxed),
+        gc_blobs_scanned_total: METRIC_GC_BLOBS_SCANNED_TOTAL.load(Ordering::Relaxed),
+        gc_blobs_retained_total: METRIC_GC_BLOBS_RETAINED_TOTAL.load(Ordering::Relaxed),
+        gc_blobs_deleted_total: METRIC_GC_BLOBS_DELETED_TOTAL.load(Ordering::Relaxed),
+        gc_blobs_skipped_grace_total: METRIC_GC_BLOBS_SKIPPED_GRACE_TOTAL.load(Ordering::Relaxed),
+        overlaybd_range_fetches_total: METRIC_OVERLAYBD_RANGE_FETCHES_TOTAL.load(Ordering::Relaxed),
+        overlaybd_wire_bytes_total: METRIC_OVERLAYBD_WIRE_BYTES_TOTAL.load(Ordering::Relaxed),
+        overlaybd_cache_hits_total: METRIC_OVERLAYBD_CACHE_HITS_TOTAL.load(Ordering::Relaxed),
+    }
+}
+
+pub(crate) fn record_overlaybd_range_fetch(wire_bytes: u64) {
+    METRIC_OVERLAYBD_RANGE_FETCHES_TOTAL.fetch_add(1, Ordering::Relaxed);
+    METRIC_OVERLAYBD_WIRE_BYTES_TOTAL.fetch_add(wire_bytes, Ordering::Relaxed);
+}
+
+pub(crate) fn record_overlaybd_cache_hit() {
+    METRIC_OVERLAYBD_CACHE_HITS_TOTAL.fetch_add(1, Ordering::Relaxed);
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -7596,6 +7661,37 @@ impl LayerStore {
         delta: &DiskDeltaRef,
         max_chain_depth: u16,
     ) -> Result<Option<(RootfsChunkIndex, u64)>, StorageError> {
+        self.derive_multi_blob_rootfs_chunk_index_adaptive(
+            parent_rootfs_digest,
+            derived_rootfs_digest,
+            delta,
+            max_chain_depth,
+            0,
+        )
+    }
+
+    /// Adaptive **Ski-Rental (2-competitive)** variant of
+    /// [`Self::derive_multi_blob_rootfs_chunk_index`] (`INV-S28`).
+    ///
+    /// Evaluates [`evaluate_ski_rental_flatten`] using the cumulative penalty
+    /// (`accumulated_penalty_bytes` — retained dead ancestor delta bytes plus
+    /// observed cross-blob read overhead) against the estimated flattening cost
+    /// (`parent_index.chunk_index.chunked_blob.bytes`), automatically
+    /// flattening at the 2-competitive breakeven point or hard `max_chain_depth`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if parent/delta blobs cannot be read or remote
+    /// publication fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn derive_multi_blob_rootfs_chunk_index_adaptive(
+        &self,
+        parent_rootfs_digest: &Digest,
+        derived_rootfs_digest: &Digest,
+        delta: &DiskDeltaRef,
+        max_chain_depth: u16,
+        accumulated_penalty_bytes: u64,
+    ) -> Result<Option<(RootfsChunkIndex, u64)>, StorageError> {
         let Some(remote) = self.writable_remote() else {
             return Ok(None);
         };
@@ -7665,9 +7761,12 @@ impl LayerStore {
             None => None,
         };
 
-        let decision = evaluate_flat_view_derivation(
+        let flatten_cost_bytes = parent_index.chunk_index.chunked_blob.bytes;
+        let decision = evaluate_ski_rental_flatten(
             parent_index.chunk_index.chain_depth,
             max_chain_depth,
+            accumulated_penalty_bytes,
+            flatten_cost_bytes,
         );
 
         let tmp_dir = self.root.join("tmp");
@@ -7842,6 +7941,20 @@ impl LayerStore {
             let local_index_path = self.rootfs_chunk_index_path(derived_rootfs_digest);
             let encoded = serde_json::to_vec(&derived_index).map_err(StorageError::Json)?;
             write_atomic(&local_index_path, &encoded)?;
+            match decision {
+                FlatViewDerivationDecision::DeriveMultiBlob { next_chain_depth } => {
+                    METRIC_FLAT_VIEW_DELTA_TOTAL.fetch_add(1, Ordering::Relaxed);
+                    METRIC_FLAT_VIEW_DELTA_UPLOAD_BYTES_TOTAL
+                        .fetch_add(uploaded_wire_bytes, Ordering::Relaxed);
+                    METRIC_FLAT_VIEW_MAX_CHAIN_DEPTH
+                        .fetch_max(u64::from(next_chain_depth), Ordering::Relaxed);
+                }
+                FlatViewDerivationDecision::AutoFlattenFresh => {
+                    METRIC_FLAT_VIEW_AUTO_FLATTEN_TOTAL.fetch_add(1, Ordering::Relaxed);
+                    METRIC_FLAT_VIEW_DELTA_UPLOAD_BYTES_TOTAL
+                        .fetch_add(uploaded_wire_bytes, Ordering::Relaxed);
+                }
+            }
             Ok((derived_index, uploaded_wire_bytes))
         })();
         if temp_path.exists() {
@@ -17722,6 +17835,11 @@ fn sweep_remote_blobs_with_grace(
         let deleted = remote.remove_blobs_batch(&dead)?;
         report.deleted_blobs = u64::try_from(deleted).unwrap_or(u64::MAX);
     }
+    METRIC_GC_RUNS_TOTAL.fetch_add(1, Ordering::Relaxed);
+    METRIC_GC_BLOBS_SCANNED_TOTAL.fetch_add(report.scanned_blobs, Ordering::Relaxed);
+    METRIC_GC_BLOBS_RETAINED_TOTAL.fetch_add(report.retained_blobs, Ordering::Relaxed);
+    METRIC_GC_BLOBS_DELETED_TOTAL.fetch_add(report.deleted_blobs, Ordering::Relaxed);
+    METRIC_GC_BLOBS_SKIPPED_GRACE_TOTAL.fetch_add(report.skipped_within_grace, Ordering::Relaxed);
     Ok(report)
 }
 

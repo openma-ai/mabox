@@ -36,6 +36,7 @@ use mabox_core::fsm::buildkit_sandbox::{
 use mabox_oci::compute_step_cache_key;
 use mabox_storage::{BlobRef, LayerStore, RootfsChunkIndex};
 
+use crate::metrics::record_buildkit_opaque_ingest;
 use crate::template_builder::sanitize_template_path_segment;
 
 /// Guest mount point inside the `BuildKit` daemon namespace backed by host-managed
@@ -425,6 +426,7 @@ pub fn ingest_untrusted_buildkit_ext4_opaque(
         *fsm_state = committed;
         debug_assert_eq!(fsm_state.phase, BuildkitPhase::Committed);
         debug_assert!(!fsm_state.host_mounted_vdc);
+        record_buildkit_opaque_ingest(true, rootfs_blob.bytes);
 
         Ok(BuildkitIngestResult {
             rootfs_blob,
@@ -433,11 +435,13 @@ pub fn ingest_untrusted_buildkit_ext4_opaque(
         })
     })();
 
-    if outcome.is_err()
-        && let Ok(failed) =
+    if outcome.is_err() {
+        record_buildkit_opaque_ingest(false, 0);
+        if let Ok(failed) =
             BuildkitSandboxFsm::step(fsm_state, &BuildkitSandboxEvent::AbortAndCleanup)
-    {
-        *fsm_state = failed.state;
+        {
+            *fsm_state = failed.state;
+        }
     }
     outcome
 }

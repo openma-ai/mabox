@@ -605,6 +605,7 @@ impl<S: OverlayBdRangeSource> OverlayBdStackedView<S> {
                 .cloned()
             {
                 self.cache_hits.fetch_add(1, Ordering::Relaxed);
+                crate::record_overlaybd_cache_hit();
                 copy_block_slice(&cached, in_blk, dst);
                 cursor += take as u64;
                 pos += take;
@@ -617,6 +618,7 @@ impl<S: OverlayBdRangeSource> OverlayBdStackedView<S> {
             self.range_fetches.fetch_add(1, Ordering::Relaxed);
             self.wire_bytes_fetched
                 .fetch_add(wire_len, Ordering::Relaxed);
+            crate::record_overlaybd_range_fetch(wire_len);
             copy_block_slice(&raw, in_blk, dst);
 
             let mut cache = self

@@ -8,6 +8,7 @@
 mod acp_proxy;
 mod apple_routing;
 mod dev_server;
+mod dev_stdio_ws;
 mod duck_cli;
 mod git_cli;
 mod http_client;

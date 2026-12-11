@@ -2232,6 +2232,7 @@ dependencies = [
  "flate2",
  "mabox-control",
  "mabox-core",
+ "mabox-git",
  "mabox-node",
  "mabox-protocol",
  "mabox-workspace",

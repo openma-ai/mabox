@@ -29,7 +29,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use mabox_control::http_server::{ControlServer, TypedNodePoll, serve_on_listener_with_shutdown};
+use mabox_control::http_server::{
+    ControlServer, HttpUpgradeInterceptor, TypedNodePoll,
+    serve_on_listener_with_upgrade_interceptor,
+};
 use mabox_control::{
     CheckpointDeleteEvent, DataRpcResultPayload, ExecSignalEvent, IsolationClass, NodeEvent,
     NodeExecResult, OutputStream, ProfileCatalog, RuntimeCapability, TemplateBuildEvent,
@@ -832,10 +835,11 @@ pub async fn start_dev_server(
     let transport = DirectControlTransport::new(Arc::clone(&server));
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
     let worker_shutdown = shutdown_rx.clone();
+    let worker_shards = Arc::clone(&shards);
     let worker_task = tokio::spawn(async move {
         let _ = run_sharded_worker(
             transport,
-            shards,
+            worker_shards,
             worker_config,
             worker_shutdown,
             Some(ready_tx),
@@ -845,8 +849,23 @@ pub async fn start_dev_server(
     let _ = ready_rx.await;
 
     let http_server = Arc::clone(&server);
+    let stdio_server = Arc::clone(&server);
+    let stdio_shards = Arc::clone(&shards);
+    let upgrade_interceptor: HttpUpgradeInterceptor = Arc::new(move |req| {
+        let srv = Arc::clone(&stdio_server);
+        let sh = Arc::clone(&stdio_shards);
+        Box::pin(crate::dev_stdio_ws::intercept_local_agent_stdio(
+            req, srv, sh,
+        ))
+    });
     let http_task = tokio::spawn(async move {
-        serve_on_listener_with_shutdown(http_server, listener, shutdown_rx).await
+        serve_on_listener_with_upgrade_interceptor(
+            http_server,
+            listener,
+            shutdown_rx,
+            upgrade_interceptor,
+        )
+        .await
     });
 
     Ok(RunningDevServer {
@@ -2193,5 +2212,291 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
             .collect();
         assert!(leftovers.is_empty(), "no temp files should remain");
+    }
+
+    /// Non-mock contract test wiring the real `mabox-git::HttpMaboxPublicApiClient`
+    /// directly against an embedded `mabox dev` (`ControlServer` + `run_sharded_worker`
+    /// + `DormantFsHandler` + Ed25519 `AttestationSigner`) over real loopback HTTP.
+    ///
+    /// Covers every protocol surface audited in Issue #150 so schema drift can never
+    /// silently slip past mock-only unit tests again.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn real_mabox_git_http_client_matches_embedded_control_server_contract() {
+        use mabox_git::{
+            CreateSandboxRequest, ExecCommandRequest, HttpMaboxPublicApiClient, IsolationFloor,
+            LiveSynthesisLimits, MaboxPublicApiClient, PromoteMode, PromoteSandboxRequest,
+            SandboxRuntimePolicy, UpsertServiceRequest, synthesize_live_ref,
+        };
+        use std::collections::BTreeMap;
+
+        let dir = TempDir::new("forge-contract");
+        let mut opts = DevServerOptions::local_defaults(
+            "127.0.0.1:0".to_owned(),
+            dir.0.clone(),
+            "forge-contract-node".to_owned(),
+            RuntimeSelection::InMemory,
+            LocalStoreKind::Sqlite,
+        );
+        opts.capacity_cpu = Some(32);
+        opts.capacity_memory_mib = Some(8192);
+        opts.max_host_memory_pct = 0;
+        let running = start_dev_server(opts).await.expect("start dev server");
+        let endpoint = format!("http://{}", running.addr);
+
+        let git_mabox =
+            HttpMaboxPublicApiClient::new(&endpoint, "default", None).expect("init client");
+        let raw_client = ApiClient::new(&endpoint, None).expect("raw client");
+
+        // 1. GET /v1/attestations/public-keys (base64 -> 64-char hex Ed25519 key).
+        let keys = git_mabox
+            .get_attestation_public_keys()
+            .await
+            .expect("get_attestation_public_keys must decode real public_key_base64");
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].algorithm, "ed25519");
+        assert_eq!(keys[0].public_key_hex.len(), 64);
+
+        // 2. create_sandbox (POST /v1/command create + auto assign + wait Running).
+        let runtime_policy = SandboxRuntimePolicy {
+            min_isolation: IsolationFloor::MicroVm,
+            allow_hosts: vec!["api.example.com".to_owned()],
+            hide_paths: vec![".env".to_owned()],
+            secrets: BTreeMap::new(),
+        };
+        let created = git_mabox
+            .create_sandbox(CreateSandboxRequest {
+                sandbox_id: "sb-forge-contract".to_owned(),
+                template_id: "/rootfs.ext4".to_owned(),
+                harness: None,
+                policy: runtime_policy.clone(),
+                labels: BTreeMap::from([("mabox.git/repo".to_owned(), "acme/toy".to_owned())]),
+            })
+            .await
+            .expect("create_sandbox must match ControlServer schema");
+        assert_eq!(created.sandbox_id, "sb-forge-contract");
+        assert_eq!(created.status, "running");
+
+        // 3. exec_command (POST /v1/exec?wait_ms=... with program/args + nested result & attestation).
+        let exec = git_mabox
+            .exec_command(ExecCommandRequest {
+                sandbox_id: "sb-forge-contract".to_owned(),
+                command: vec!["/bin/echo".to_owned(), "forge-parity-ok".to_owned()],
+                cwd: Some("/".to_owned()),
+                timeout_ms: Some(10_000),
+            })
+            .await
+            .expect("exec_command must match ControlServer /v1/exec contract");
+        assert_eq!(exec.exit_code, 0);
+        assert_eq!(exec.stdout, "forge-parity-ok\n");
+        let att = exec
+            .attestation
+            .expect("real ControlServer exec response must decode signed attestation");
+        assert_eq!(att.key_id, keys[0].key_id);
+        assert_eq!(att.signature_hex.len(), 128);
+        assert_ne!(att.attestation_id, "");
+
+        // 4. upsert_service (POST /v1/services with PascalCase Deny & matching port).
+        let svc = git_mabox
+            .upsert_service(UpsertServiceRequest {
+                service_id: "mr-contract-preview".to_owned(),
+                revision_id: "rev-contract-1".to_owned(),
+                template_id: "tmpl-contract".to_owned(),
+                checkpoint_id: None,
+                domain: "mr-contract.preview.mabox.local".to_owned(),
+                port: 3000,
+                min_isolation: IsolationFloor::MicroVm,
+                min_replicas: 0,
+                max_replicas: 4,
+                scale_to_zero_mode: "pause".to_owned(),
+                policy: runtime_policy,
+            })
+            .await
+            .expect("upsert_service must match ControlServer /v1/services");
+        assert_eq!(svc.service_id, "mr-contract-preview");
+        assert_eq!(svc.min_replicas, 0);
+        assert_eq!(svc.url, "https://mr-contract.preview.mabox.local");
+
+        // 5. promote_sandbox: first 100% release, then 10% canary (must NOT cut over 100%!).
+        let promo1 = git_mabox
+            .promote_sandbox(
+                "sb-forge-contract",
+                PromoteSandboxRequest {
+                    mode: PromoteMode::Service,
+                    service_id: "forge-canary-svc".to_owned(),
+                    domain: Some("forge-canary.preview.mabox.local".to_owned()),
+                    min_isolation: IsolationFloor::MicroVm,
+                    canary_weight_pct: 100,
+                    manifest: None,
+                    static_assets_only: false,
+                },
+            )
+            .await
+            .expect("first promote_sandbox");
+        assert_eq!(promo1.traffic_weight_pct, 100);
+        assert!(promo1.checkpoint_id.is_some());
+
+        let promo2 = git_mabox
+            .promote_sandbox(
+                "sb-forge-contract",
+                PromoteSandboxRequest {
+                    mode: PromoteMode::Service,
+                    service_id: "forge-canary-svc".to_owned(),
+                    domain: Some("forge-canary.preview.mabox.local".to_owned()),
+                    min_isolation: IsolationFloor::MicroVm,
+                    canary_weight_pct: 10,
+                    manifest: None,
+                    static_assets_only: false,
+                },
+            )
+            .await
+            .expect("canary promote_sandbox");
+        assert_eq!(
+            promo2.traffic_weight_pct, 10,
+            "canary_percent must preserve 10% split instead of silently cutting over 100%"
+        );
+        assert_ne!(promo2.revision_id, promo1.revision_id);
+        let svc_check: Value = raw_client
+            .get_json("/v1/services/forge-canary-svc?tenant=default")
+            .await
+            .expect("inspect canary service");
+        let traffic = svc_check["service"]["traffic"]
+            .as_array()
+            .expect("traffic array");
+        assert_eq!(traffic.len(), 2);
+        assert!(
+            traffic
+                .iter()
+                .any(|t| t["revision_id"] == promo1.revision_id && t["weight"] == 90)
+        );
+        assert!(
+            traffic
+                .iter()
+                .any(|t| t["revision_id"] == promo2.revision_id && t["weight"] == 10)
+        );
+
+        // 6. checkpoint_sandbox (POST /v1/command pause with expected_revision + wait Paused).
+        let cp = git_mabox
+            .checkpoint_sandbox("sb-forge-contract", "verified-attempt")
+            .await
+            .expect("checkpoint_sandbox must pause cleanly");
+        assert!(cp.checkpoint_id.contains("verified-attempt"));
+
+        // 7. Real Dormant 0-VM-boot /fs write, /fs/list, /fs read & virtual refs/live/* synthesis.
+        let dormant_create: Value = raw_client
+            .post_json(
+                "/v1/command",
+                &json!({
+                    "op": "create",
+                    "tenant": "default",
+                    "sandbox": "sb-dormant-contract",
+                    "spec": {
+                        "image_ref": "/rootfs.ext4",
+                        "vcpu_count": 1,
+                        "memory_mib": 256,
+                        "renewal_window_ms": 30_000
+                    },
+                    "policy": { "lazy_compute": true },
+                    "idempotency_key": "dormant-create-contract",
+                    "now_unix_ms": unix_now_ms()
+                }),
+            )
+            .await
+            .expect("create dormant sandbox");
+        let dormant_rev = dormant_create["sandbox"]["revision"]
+            .as_u64()
+            .expect("dormant rev");
+        let _: Value = raw_client
+            .post_json(
+                "/v1/command",
+                &json!({
+                    "op": "assign",
+                    "tenant": "default",
+                    "sandbox": "sb-dormant-contract",
+                    "node_id": "auto",
+                    "expected_revision": dormant_rev,
+                    "idempotency_key": "dormant-assign-contract"
+                }),
+            )
+            .await
+            .expect("assign dormant sandbox");
+
+        // Wait until observed == Dormant.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let rec: Value = raw_client
+                .post_json(
+                    "/v1/command",
+                    &json!({
+                        "op": "get",
+                        "tenant": "default",
+                        "sandbox": "sb-dormant-contract"
+                    }),
+                )
+                .await
+                .expect("get dormant");
+            if rec["observed"] == "Dormant" {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for Dormant (observed={})",
+                rec["observed"]
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+
+        // Write a file into the Dormant sandbox's upper layer with 0 VM boot.
+        let http = reqwest::Client::new();
+        let put_resp = http
+            .put(format!(
+                "{endpoint}/v1/sandboxes/sb-dormant-contract/fs?tenant=default&path=%2Fworkspace%2Fsrc%2Fcalc.sh&create_parents=true"
+            ))
+            .header("x-mabox-tenant", "default")
+            .body("#!/bin/sh\necho 5\n")
+            .send()
+            .await
+            .expect("put dormant file");
+        assert_eq!(put_resp.status().as_u16(), 200);
+
+        // Synthesize refs/live/agent-1 through real HttpMaboxPublicApiClient::list_dormant_upper + read_dormant_file!
+        let live = synthesize_live_ref(
+            &git_mabox,
+            "sb-dormant-contract",
+            "agent-1",
+            "/workspace",
+            None,
+            &LiveSynthesisLimits::default(),
+        )
+        .await
+        .expect("synthesize_live_ref must succeed on real Dormant sandbox");
+        assert_eq!(live.ref_name, "refs/live/agent-1");
+        assert_eq!(live.file_count, 1);
+
+        // Verify 0 VM boot: sandbox must STILL be observed == Dormant!
+        let after: Value = raw_client
+            .post_json(
+                "/v1/command",
+                &json!({
+                    "op": "get",
+                    "tenant": "default",
+                    "sandbox": "sb-dormant-contract"
+                }),
+            )
+            .await
+            .expect("get dormant after fs reads");
+        assert_eq!(after["observed"], "Dormant");
+
+        // 8. Verify local /_mabox/agent/{sandbox}/stdio route responds with 426 (not 404!) without Upgrade header.
+        let stdio_no_upgrade = http
+            .get(format!(
+                "{endpoint}/_mabox/agent/sb-forge-contract/stdio?program=sh"
+            ))
+            .send()
+            .await
+            .expect("probe stdio route");
+        assert_eq!(stdio_no_upgrade.status().as_u16(), 426);
+
+        running.shutdown().await;
     }
 }

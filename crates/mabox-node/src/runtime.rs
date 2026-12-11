@@ -2273,14 +2273,14 @@ impl ManagedRuntime {
         }
     }
 
-    /// Returns the host-side Firecracker `vsock` Unix domain socket path for a
-    /// currently running sandbox, when backed by [`FirecrackerRuntime`].
+    /// Returns the host-side Virtio-VSOCK Unix domain socket path for a
+    /// currently running microVM sandbox (`FirecrackerRuntime` or `AppleVzRuntime`).
     #[must_use]
     pub fn sandbox_vsock_path(&self, id: &SandboxId) -> Option<PathBuf> {
         match self {
             Self::Firecracker(runtime) => runtime.sandbox_vsock_path(id),
-            Self::AppleVz(_)
-            | Self::GVisor(_)
+            Self::AppleVz(runtime) => runtime.sandbox_vsock_path(id),
+            Self::GVisor(_)
             | Self::Crun(_)
             | Self::Isolate(_)
             | Self::LinuxNamespace(_)

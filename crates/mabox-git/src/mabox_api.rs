@@ -13,11 +13,12 @@
 //! - `GET /v1/attestations/public-keys`
 //! - `/_mabox/agent/{sandbox}/stdio` (3-pipe ACP takeover WebSocket)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -25,6 +26,11 @@ use serde_json::{Value, json};
 use crate::config::{IsolationFloor, SecretSpec};
 use crate::distill::OutputManifest;
 use crate::domain::ExecutionAttestation;
+
+static API_REQUEST_SEQ: AtomicU64 = AtomicU64::new(1);
+const SANDBOX_STATE_WAIT_TIMEOUT_MS: u64 = 60_000;
+const DORMANT_LIST_MAX_ENTRIES: usize = 16_384;
+const DORMANT_LIST_MAX_DEPTH: usize = 64;
 
 /// Boxed `Send` future alias used on async client traits (avoids adding proc-macro crates).
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -434,6 +440,47 @@ impl HttpMaboxPublicApiClient {
         serde_json::from_slice(&resp_bytes)
             .map_err(|e| MaboxApiError::new(Some(status), format!("decode JSON {url}: {e}")))
     }
+
+    async fn get_sandbox_record(&self, sandbox_id: &str) -> Result<Value, MaboxApiError> {
+        let payload = json!({
+            "op": "get",
+            "tenant": self.tenant,
+            "sandbox": sandbox_id,
+        });
+        self.send_json(reqwest::Method::POST, "/v1/command", Some(&payload))
+            .await
+    }
+
+    async fn wait_for_sandbox_observed(
+        &self,
+        sandbox_id: &str,
+        expected: &str,
+    ) -> Result<Value, MaboxApiError> {
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(SANDBOX_STATE_WAIT_TIMEOUT_MS);
+        loop {
+            let record = self.get_sandbox_record(sandbox_id).await?;
+            let observed = record["observed"].as_str().unwrap_or("Unknown");
+            if observed == expected {
+                return Ok(record);
+            }
+            if observed == "Failed" {
+                return Err(MaboxApiError::new(
+                    Some(500),
+                    format!("sandbox {sandbox_id} entered Failed while waiting for {expected}"),
+                ));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(MaboxApiError::new(
+                    Some(504),
+                    format!(
+                        "timed out waiting for sandbox {sandbox_id} to reach {expected} (observed={observed})"
+                    ),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
 }
 
 impl MaboxPublicApiClient for HttpMaboxPublicApiClient {
@@ -506,6 +553,7 @@ impl MaboxPublicApiClient for HttpMaboxPublicApiClient {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     fn create_sandbox(
         &self,
         req: CreateSandboxRequest,
@@ -515,40 +563,115 @@ impl MaboxPublicApiClient for HttpMaboxPublicApiClient {
                 .policy
                 .secrets
                 .iter()
-                .map(|(name, spec)| {
+                .map(|(env_name, spec)| {
                     json!({
-                        "name": name,
-                        "source_ref": spec.secret_ref,
+                        "env_name": env_name,
+                        "secret_ref": spec.secret_ref,
                         "allowed_hosts": spec.hosts,
                     })
                 })
                 .collect();
-            let payload = json!({
-                "op": "create",
+
+            let template_trimmed = req.template_id.trim();
+            let use_registered_template =
+                !template_trimmed.is_empty() && !template_trimmed.starts_with('/');
+            let image_ref = if template_trimmed.is_empty() {
+                "/rootfs.ext4".to_owned()
+            } else if use_registered_template {
+                format!("template://{template_trimmed}")
+            } else {
+                template_trimmed.to_owned()
+            };
+
+            let mut policy_obj = serde_json::Map::new();
+            if let Some(harness) = req.harness.as_deref().filter(|s| !s.trim().is_empty()) {
+                policy_obj.insert("harness".to_owned(), json!(harness));
+            }
+            if use_registered_template {
+                policy_obj.insert("template".to_owned(), json!(template_trimmed));
+            }
+            policy_obj.insert(
+                "isolation".to_owned(),
+                json!({ "min_class": req.policy.min_isolation }),
+            );
+            policy_obj.insert(
+                "network".to_owned(),
+                json!({
+                    "default_ingress": "Deny",
+                    "default_egress": "Deny",
+                    "allowed_hosts": req.policy.allow_hosts,
+                }),
+            );
+            if !secrets.is_empty() {
+                policy_obj.insert("secrets".to_owned(), Value::Array(secrets));
+            }
+            if !req.labels.is_empty() {
+                policy_obj.insert("labels".to_owned(), json!(req.labels));
+            }
+
+            let mut create_obj = serde_json::Map::new();
+            create_obj.insert("op".to_owned(), json!("create"));
+            create_obj.insert("tenant".to_owned(), json!(self.tenant));
+            create_obj.insert("sandbox".to_owned(), json!(req.sandbox_id));
+            create_obj.insert(
+                "spec".to_owned(),
+                json!({
+                    "image_ref": image_ref,
+                    "vcpu_count": 1,
+                    "memory_mib": 512,
+                    "renewal_window_ms": 30_000,
+                }),
+            );
+            create_obj.insert("policy".to_owned(), Value::Object(policy_obj));
+            create_obj.insert(
+                "idempotency_key".to_owned(),
+                json!(next_idempotency_key("create", &req.sandbox_id)),
+            );
+            create_obj.insert("now_unix_ms".to_owned(), json!(unix_now_ms()));
+            if use_registered_template {
+                create_obj.insert("template".to_owned(), json!(template_trimmed));
+            }
+            if !req.labels.is_empty() {
+                create_obj.insert("labels".to_owned(), json!(req.labels));
+            }
+
+            let created: Value = self
+                .send_json(
+                    reqwest::Method::POST,
+                    "/v1/command",
+                    Some(&Value::Object(create_obj)),
+                )
+                .await?;
+            let rev = created
+                .pointer("/sandbox/revision")
+                .and_then(Value::as_u64)
+                .unwrap_or(1);
+
+            let assign_payload = json!({
+                "op": "assign",
                 "tenant": self.tenant,
                 "sandbox": req.sandbox_id,
-                "template": req.template_id,
-                "policy": {
-                    "harness": req.harness,
-                    "min_isolation": req.policy.min_isolation,
-                    "network": {
-                        "default_ingress": "deny",
-                        "default_egress": "deny",
-                        "allowed_hosts": req.policy.allow_hosts,
-                    },
-                    "secrets": secrets,
-                    "labels": req.labels,
-                }
+                "node_id": "auto",
+                "expected_revision": rev,
+                "idempotency_key": next_idempotency_key("assign", &req.sandbox_id),
             });
-            let _resp: Value = self
-                .send_json(reqwest::Method::POST, "/v1/command", Some(&payload))
+            let _assigned: Value = self
+                .send_json(reqwest::Method::POST, "/v1/command", Some(&assign_payload))
                 .await?;
+
+            let running = self
+                .wait_for_sandbox_observed(&req.sandbox_id, "Running")
+                .await?;
+            let status = running["observed"]
+                .as_str()
+                .unwrap_or("Running")
+                .to_ascii_lowercase();
             Ok(SandboxResponse {
                 sandbox_id: req.sandbox_id,
                 template_id: req.template_id,
                 harness: req.harness,
                 isolation_class: req.policy.min_isolation,
-                status: "running".to_owned(),
+                status,
             })
         })
     }
@@ -558,29 +681,36 @@ impl MaboxPublicApiClient for HttpMaboxPublicApiClient {
         req: ExecCommandRequest,
     ) -> BoxFuture<'_, Result<ExecCommandResponse, MaboxApiError>> {
         Box::pin(async move {
-            let payload = json!({
-                "tenant": self.tenant,
-                "sandbox": req.sandbox_id,
-                "command": req.command,
-                "cwd": req.cwd,
-                "timeout_ms": req.timeout_ms,
-                "wait_ms": req.timeout_ms.unwrap_or(60_000),
-            });
+            let Some((program, args)) = req.command.split_first() else {
+                return Err(MaboxApiError::new(
+                    Some(400),
+                    "exec command must specify a non-empty program",
+                ));
+            };
+            let wait_ms = req.timeout_ms.unwrap_or(60_000).clamp(1_000, 120_000);
+            let request_id = next_request_seq();
+            let mut body_obj = serde_json::Map::new();
+            body_obj.insert("tenant".to_owned(), json!(self.tenant));
+            body_obj.insert("sandbox".to_owned(), json!(req.sandbox_id));
+            body_obj.insert(
+                "idempotency_key".to_owned(),
+                json!(next_idempotency_key("exec", &req.sandbox_id)),
+            );
+            body_obj.insert("request_id".to_owned(), json!(request_id));
+            body_obj.insert("program".to_owned(), json!(program));
+            body_obj.insert("args".to_owned(), json!(args));
+            if let Some(cwd) = req.cwd {
+                body_obj.insert("cwd".to_owned(), json!(cwd));
+            }
+            if let Some(timeout_ms) = req.timeout_ms {
+                body_obj.insert("timeout_ms".to_owned(), json!(timeout_ms));
+            }
+
+            let path = format!("/v1/exec?wait_ms={wait_ms}");
             let raw: Value = self
-                .send_json(reqwest::Method::POST, "/v1/exec", Some(&payload))
+                .send_json(reqwest::Method::POST, &path, Some(&Value::Object(body_obj)))
                 .await?;
-            let exit_code = i32::try_from(raw["exit_code"].as_i64().unwrap_or(0)).unwrap_or(1);
-            let stdout = raw["stdout"].as_str().unwrap_or_default().to_owned();
-            let stderr = raw["stderr"].as_str().unwrap_or_default().to_owned();
-            let attestation = raw
-                .get("attestation")
-                .and_then(|v| serde_json::from_value::<ExecutionAttestation>(v.clone()).ok());
-            Ok(ExecCommandResponse {
-                exit_code,
-                stdout,
-                stderr,
-                attestation,
-            })
+            parse_exec_response(&raw)
         })
     }
 
@@ -592,22 +722,58 @@ impl MaboxPublicApiClient for HttpMaboxPublicApiClient {
         let sb = sandbox_id.to_owned();
         let lbl = label.to_owned();
         Box::pin(async move {
+            let latest = self.get_sandbox_record(&sb).await?;
+            if latest["observed"].as_str() == Some("Paused")
+                && let Some(existing_cp) = latest
+                    .pointer("/checkpoint/checkpoint_id")
+                    .and_then(Value::as_str)
+            {
+                return Ok(CheckpointResponse {
+                    checkpoint_id: existing_cp.to_owned(),
+                    sandbox_id: sb,
+                    cas_digest: latest
+                        .pointer("/checkpoint/cas_digest")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                });
+            }
+
+            let rev = latest["revision"].as_u64().ok_or_else(|| {
+                MaboxApiError::new(
+                    Some(502),
+                    format!("sandbox {sb} record missing revision before pause"),
+                )
+            })?;
+            let cp_id = sanitize_checkpoint_id(&lbl, &sb);
             let payload = json!({
                 "op": "pause",
                 "tenant": self.tenant,
                 "sandbox": sb,
-                "label": lbl,
+                "expected_revision": rev,
+                "idempotency_key": next_idempotency_key("pause", &sb),
+                "checkpoint_id": cp_id,
             });
-            let raw: Value = self
+            let _pause_resp: Value = self
                 .send_json(reqwest::Method::POST, "/v1/command", Some(&payload))
                 .await?;
-            let cp_id = raw["checkpoint_id"]
-                .as_str()
-                .map_or_else(|| format!("cp-{sb}"), str::to_owned);
+            let updated = self.wait_for_sandbox_observed(&sb, "Paused").await?;
+            let actual_cp_id = updated
+                .pointer("/checkpoint/checkpoint_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    MaboxApiError::new(
+                        Some(502),
+                        format!("sandbox {sb} paused without checkpoint_id"),
+                    )
+                })?
+                .to_owned();
             Ok(CheckpointResponse {
-                checkpoint_id: cp_id,
+                checkpoint_id: actual_cp_id,
                 sandbox_id: sb,
-                cas_digest: raw["cas_digest"].as_str().map(str::to_owned),
+                cas_digest: updated
+                    .pointer("/checkpoint/cas_digest")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
             })
         })
     }
@@ -619,34 +785,26 @@ impl MaboxPublicApiClient for HttpMaboxPublicApiClient {
     ) -> BoxFuture<'_, Result<PromoteSandboxResponse, MaboxApiError>> {
         let sb = sandbox_id.to_owned();
         Box::pin(async move {
-            let path = format!("/v1/sandboxes/{sb}/promote?tenant={}", self.tenant);
-            let raw: Value = self
-                .send_json(reqwest::Method::POST, &path, Some(&req))
-                .await?;
-            let revision_id = raw["revision_id"]
-                .as_str()
-                .map_or_else(|| format!("rev-{sb}"), str::to_owned);
-            let url = raw["url"].as_str().map_or_else(
-                || {
-                    req.domain.clone().map_or_else(
-                        || format!("https://{}.mabox.local", req.service_id),
-                        |d| format!("https://{d}"),
-                    )
-                },
-                str::to_owned,
+            let mut body_obj = serde_json::Map::new();
+            body_obj.insert("tenant".to_owned(), json!(self.tenant));
+            body_obj.insert("service_id".to_owned(), json!(req.service_id));
+            body_obj.insert("mode".to_owned(), json!(req.mode));
+            if req.canary_weight_pct < 100 {
+                body_obj.insert("canary_percent".to_owned(), json!(req.canary_weight_pct));
+            }
+            if let Some(domain) = req.domain.as_deref().filter(|d| !d.trim().is_empty()) {
+                body_obj.insert("domains".to_owned(), json!([domain]));
+            }
+            body_obj.insert("min_isolation".to_owned(), json!(req.min_isolation));
+
+            let path = format!(
+                "/v1/sandboxes/{sb}/promote?tenant={}",
+                encode_query_component(&self.tenant)
             );
-            Ok(PromoteSandboxResponse {
-                service_id: raw["service_id"]
-                    .as_str()
-                    .unwrap_or(&req.service_id)
-                    .to_owned(),
-                revision_id,
-                mode: req.mode,
-                url,
-                traffic_weight_pct: req.canary_weight_pct,
-                artifact_cas_digest: raw["artifact_cas_digest"].as_str().map(str::to_owned),
-                checkpoint_id: raw["checkpoint_id"].as_str().map(str::to_owned),
-            })
+            let raw: Value = self
+                .send_json(reqwest::Method::POST, &path, Some(&Value::Object(body_obj)))
+                .await?;
+            parse_promote_response(&raw, &req)
         })
     }
 
@@ -659,21 +817,30 @@ impl MaboxPublicApiClient for HttpMaboxPublicApiClient {
                 "tenant": self.tenant,
                 "service_id": req.service_id,
                 "domains": [req.domain],
+                "default_isolation": {
+                    "min_class": req.min_isolation,
+                },
                 "revision": {
                     "revision_id": req.revision_id,
                     "template_id": req.template_id,
-                    "checkpoint_id": req.checkpoint_id,
                     "port": req.port,
-                    "min_isolation": req.min_isolation,
+                    "health_check": {
+                        "kind": "tcp",
+                        "port": req.port,
+                    },
                     "scaling": {
                         "min_replicas": req.min_replicas,
                         "max_replicas": req.max_replicas,
                         "scale_to_zero_mode": req.scale_to_zero_mode,
                     },
                     "policy": {
+                        "template": req.template_id,
+                        "isolation": {
+                            "min_class": req.min_isolation,
+                        },
                         "network": {
-                            "default_ingress": "deny",
-                            "default_egress": "deny",
+                            "default_ingress": "Deny",
+                            "default_egress": "Deny",
                             "allowed_hosts": req.policy.allow_hosts,
                         }
                     }
@@ -682,14 +849,38 @@ impl MaboxPublicApiClient for HttpMaboxPublicApiClient {
             let raw: Value = self
                 .send_json(reqwest::Method::POST, "/v1/services", Some(&payload))
                 .await?;
-            let url = raw["url"]
-                .as_str()
-                .map_or_else(|| format!("https://{}", req.domain), str::to_owned);
+            let service_id = raw
+                .pointer("/service/service_id")
+                .and_then(Value::as_str)
+                .unwrap_or(&req.service_id)
+                .to_owned();
+            let revision_id = raw
+                .pointer("/revision/revision_id")
+                .and_then(Value::as_str)
+                .unwrap_or(&req.revision_id)
+                .to_owned();
+            let url = raw
+                .pointer("/service/domains/0")
+                .and_then(Value::as_str)
+                .map(|d| {
+                    if d.contains("://") {
+                        d.to_owned()
+                    } else {
+                        format!("https://{d}")
+                    }
+                })
+                .or_else(|| raw["url"].as_str().map(str::to_owned))
+                .unwrap_or_else(|| format!("https://{}", req.domain));
+            let min_replicas = raw
+                .pointer("/revision/scaling/min_replicas")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(req.min_replicas);
             Ok(ServiceResponse {
-                service_id: req.service_id,
-                revision_id: req.revision_id,
+                service_id,
+                revision_id,
                 url,
-                min_replicas: req.min_replicas,
+                min_replicas,
                 isolation_class: req.min_isolation,
             })
         })
@@ -706,10 +897,7 @@ impl MaboxPublicApiClient for HttpMaboxPublicApiClient {
                     None,
                 )
                 .await?;
-            let keys_val = raw.get("keys").unwrap_or(&raw);
-            serde_json::from_value(keys_val.clone()).map_err(|e| {
-                MaboxApiError::new(None, format!("decode attestation public keys: {e}"))
-            })
+            parse_attestation_public_keys(&raw)
         })
     }
 
@@ -719,19 +907,64 @@ impl MaboxPublicApiClient for HttpMaboxPublicApiClient {
         prefix: &str,
     ) -> BoxFuture<'_, Result<Vec<DormantFileEntry>, MaboxApiError>> {
         let sb = sandbox_id.to_owned();
-        let pref = prefix.to_owned();
+        let root_prefix = normalize_abs_prefix(prefix);
         Box::pin(async move {
-            let path = format!(
-                "/v1/sandboxes/{sb}/fs/list?tenant={}&path={}",
-                encode_query_component(&self.tenant),
-                encode_query_component(&pref),
-            );
-            let raw: Value = self
-                .send_json::<Value, Value>(reqwest::Method::GET, &path, None)
-                .await?;
-            let entries_val = raw.get("entries").unwrap_or(&raw);
-            serde_json::from_value(entries_val.clone())
-                .map_err(|e| MaboxApiError::new(None, format!("decode dormant fs list: {e}")))
+            let mut out = Vec::new();
+            let mut queue: VecDeque<(String, String, usize)> = VecDeque::new();
+            queue.push_back((root_prefix, String::new(), 0));
+
+            while let Some((abs_dir, rel_dir, depth)) = queue.pop_front() {
+                if depth > DORMANT_LIST_MAX_DEPTH {
+                    return Err(MaboxApiError::new(
+                        Some(400),
+                        format!("dormant fs traversal exceeded max depth {DORMANT_LIST_MAX_DEPTH}"),
+                    ));
+                }
+                let path = format!(
+                    "/v1/sandboxes/{sb}/fs/list?tenant={}&path={}",
+                    encode_query_component(&self.tenant),
+                    encode_query_component(&abs_dir),
+                );
+                let raw: Value = self
+                    .send_json::<Value, Value>(reqwest::Method::GET, &path, None)
+                    .await?;
+                let entries_val = raw.get("entries").unwrap_or(&raw);
+                let arr = entries_val.as_array().ok_or_else(|| {
+                    MaboxApiError::new(
+                        Some(502),
+                        "decode dormant fs list: expected JSON array in `entries`",
+                    )
+                })?;
+
+                for item in arr {
+                    if let Some(entry) = parse_fs_list_item(item, &rel_dir)? {
+                        let is_control_dir =
+                            item.get("name").is_some() && entry.kind == DormantEntryKind::Dir;
+                        if is_control_dir {
+                            let child_abs = if abs_dir == "/" {
+                                format!("/{}", entry.path)
+                            } else {
+                                format!(
+                                    "{}/{}",
+                                    abs_dir.trim_end_matches('/'),
+                                    item["name"].as_str().unwrap_or_default()
+                                )
+                            };
+                            queue.push_back((child_abs, entry.path.clone(), depth + 1));
+                        }
+                        out.push(entry);
+                        if out.len() > DORMANT_LIST_MAX_ENTRIES {
+                            return Err(MaboxApiError::new(
+                                Some(400),
+                                format!(
+                                    "dormant fs listing exceeded max entries {DORMANT_LIST_MAX_ENTRIES}"
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+            Ok(out)
         })
     }
 
@@ -793,4 +1026,522 @@ fn encode_query_component(raw: &str) -> String {
         }
     }
     out
+}
+
+fn unix_now_ms() -> u64 {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    u64::try_from(ms).unwrap_or(u64::MAX)
+}
+
+fn next_request_seq() -> u64 {
+    API_REQUEST_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+fn next_idempotency_key(prefix: &str, sandbox_id: &str) -> String {
+    let seq = next_request_seq();
+    let now = unix_now_ms();
+    format!("{prefix}-{sandbox_id}-{now}-{seq}")
+}
+
+fn sanitize_checkpoint_id(label: &str, sandbox_id: &str) -> String {
+    let clean: String = label
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+                char::from(b)
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = clean.trim_matches('-');
+    let seq = next_request_seq();
+    if trimmed.is_empty() {
+        format!("cp-{sandbox_id}-{seq}")
+    } else {
+        format!("cp-{trimmed}-{seq}")
+    }
+}
+
+fn normalize_abs_prefix(prefix: &str) -> String {
+    let trimmed = prefix.trim();
+    if trimmed.is_empty() || trimmed == "/" {
+        "/".to_owned()
+    } else if trimmed.starts_with('/') {
+        trimmed.trim_end_matches('/').to_owned()
+    } else {
+        format!("/{}", trimmed.trim_end_matches('/'))
+    }
+}
+
+fn decode_output_stream(val: Option<&Value>) -> String {
+    let Some(v) = val else {
+        return String::new();
+    };
+    if let Some(s) = v.as_str() {
+        return s.to_owned();
+    }
+    if let Some(arr) = v.as_array() {
+        let mut bytes = Vec::with_capacity(arr.len());
+        for item in arr {
+            if let Some(n) = item.as_u64().and_then(|n| u8::try_from(n).ok()) {
+                bytes.push(n);
+            }
+        }
+        return String::from_utf8_lossy(&bytes).into_owned();
+    }
+    String::new()
+}
+
+fn parse_control_attestation(val: &Value) -> Option<ExecutionAttestation> {
+    if let Some(payload) = val.get("payload").and_then(Value::as_object) {
+        let key_id = val["key_id"].as_str()?.to_owned();
+        let algorithm = val["algorithm"].as_str().unwrap_or("ed25519").to_owned();
+        let payload_sha256 = val["payload_sha256"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let signature_hex = if let Some(b64) = val["signature_base64"].as_str() {
+            base64_decode(b64).ok().map(|bytes| hex_encode(&bytes))?
+        } else {
+            val["signature_hex"].as_str()?.to_owned()
+        };
+        let template_digest = payload
+            .get("template_digest")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let harness_digest = payload
+            .get("harness_digest")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let input_checkpoint = payload
+            .get("input_checkpoint_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let output_checkpoint = payload
+            .get("output_checkpoint_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let egress_hosts = payload
+            .get("egress_hosts_observed")
+            .and_then(Value::as_array)
+            .map_or_default(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            });
+        let exit_code = payload
+            .get("exit_code")
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok())
+            .unwrap_or(0);
+        let issued_at_ms = payload
+            .get("finished_at_unix_ms")
+            .and_then(Value::as_u64)
+            .or_else(|| payload.get("started_at_unix_ms").and_then(Value::as_u64))
+            .unwrap_or(0);
+        return Some(ExecutionAttestation {
+            attestation_id: payload_sha256,
+            key_id,
+            algorithm,
+            template_digest,
+            harness_digest,
+            input_checkpoint,
+            output_checkpoint,
+            egress_hosts,
+            exit_code,
+            signature_hex,
+            issued_at_ms,
+        });
+    }
+    serde_json::from_value::<ExecutionAttestation>(val.clone()).ok()
+}
+
+fn parse_exec_response(raw: &Value) -> Result<ExecCommandResponse, MaboxApiError> {
+    let result_obj = raw.get("result").filter(|v| !v.is_null());
+    let phase = raw.get("phase").and_then(Value::as_str);
+    if result_obj.is_none()
+        && let Some(p) = phase
+        && !matches!(p, "Succeeded" | "succeeded")
+    {
+        return Err(MaboxApiError::new(
+            Some(502),
+            format!("exec operation did not complete with result (phase={p})"),
+        ));
+    }
+    let container = result_obj.unwrap_or(raw);
+    if let Some(err_msg) = container.get("error").and_then(Value::as_str)
+        && !err_msg.is_empty()
+        && container.get("exit_code").and_then(Value::as_i64).is_none()
+    {
+        return Err(MaboxApiError::new(Some(502), err_msg));
+    }
+    let exit_code_i64 = container
+        .get("exit_code")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| {
+            MaboxApiError::new(
+                Some(502),
+                "exec response missing `exit_code` (nested `result.exit_code` or top-level)",
+            )
+        })?;
+    let exit_code = i32::try_from(exit_code_i64).unwrap_or(1);
+    let stdout = decode_output_stream(container.get("stdout"));
+    let stderr = decode_output_stream(container.get("stderr"));
+    let attestation = container
+        .get("attestation")
+        .filter(|v| !v.is_null())
+        .and_then(parse_control_attestation);
+
+    Ok(ExecCommandResponse {
+        exit_code,
+        stdout,
+        stderr,
+        attestation,
+    })
+}
+
+fn parse_promote_response(
+    raw: &Value,
+    req: &PromoteSandboxRequest,
+) -> Result<PromoteSandboxResponse, MaboxApiError> {
+    let service_id = raw
+        .pointer("/service/service_id")
+        .and_then(Value::as_str)
+        .or_else(|| raw["service_id"].as_str())
+        .unwrap_or(&req.service_id)
+        .to_owned();
+    let revision_id = raw
+        .pointer("/revision/revision_id")
+        .and_then(Value::as_str)
+        .or_else(|| raw["revision_id"].as_str())
+        .ok_or_else(|| {
+            MaboxApiError::new(Some(502), "promote response missing `revision.revision_id`")
+        })?
+        .to_owned();
+    let url = raw
+        .pointer("/service/domains/0")
+        .and_then(Value::as_str)
+        .map(|d| {
+            if d.contains("://") {
+                d.to_owned()
+            } else {
+                format!("https://{d}")
+            }
+        })
+        .or_else(|| raw["url"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| {
+            req.domain.as_ref().map_or_else(
+                || format!("https://{service_id}.mabox.local"),
+                |d| format!("https://{d}"),
+            )
+        });
+    let traffic_weight_pct = raw
+        .pointer("/service/traffic")
+        .and_then(Value::as_array)
+        .and_then(|entries| {
+            entries.iter().find_map(|entry| {
+                let rev = entry.get("revision_id").and_then(Value::as_str)?;
+                if rev == revision_id {
+                    entry
+                        .get("weight")
+                        .and_then(Value::as_u64)
+                        .and_then(|w| u8::try_from(w).ok())
+                } else {
+                    None
+                }
+            })
+        })
+        .or_else(|| {
+            raw.get("traffic_weight_pct")
+                .and_then(Value::as_u64)
+                .and_then(|w| u8::try_from(w).ok())
+        })
+        .unwrap_or(req.canary_weight_pct);
+    let artifact_cas_digest = raw
+        .pointer("/distill/bundle_cas_digest")
+        .and_then(Value::as_str)
+        .or_else(|| raw["artifact_cas_digest"].as_str())
+        .map(str::to_owned);
+    let checkpoint_id = raw
+        .pointer("/checkpoint/checkpoint_id")
+        .and_then(Value::as_str)
+        .or_else(|| raw["checkpoint_id"].as_str())
+        .map(str::to_owned);
+    let mode = raw
+        .get("mode")
+        .and_then(|v| serde_json::from_value::<PromoteMode>(v.clone()).ok())
+        .unwrap_or(req.mode);
+
+    Ok(PromoteSandboxResponse {
+        service_id,
+        revision_id,
+        mode,
+        url,
+        traffic_weight_pct,
+        artifact_cas_digest,
+        checkpoint_id,
+    })
+}
+
+fn parse_attestation_public_keys(raw: &Value) -> Result<Vec<AttestationPublicKey>, MaboxApiError> {
+    let keys_val = raw.get("keys").unwrap_or(raw);
+    let arr = keys_val.as_array().ok_or_else(|| {
+        MaboxApiError::new(
+            Some(502),
+            "decode attestation public keys: expected JSON array",
+        )
+    })?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let key_id = item
+            .get("key_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                MaboxApiError::new(Some(502), "decode attestation public key: missing `key_id`")
+            })?
+            .to_owned();
+        let algorithm = item
+            .get("algorithm")
+            .and_then(Value::as_str)
+            .unwrap_or("ed25519")
+            .to_owned();
+        let public_key_hex = if let Some(b64) =
+            item.get("public_key_base64").and_then(Value::as_str)
+        {
+            let bytes = base64_decode(b64).map_err(|e| {
+                MaboxApiError::new(
+                    Some(502),
+                    format!("decode attestation public key base64 for {key_id}: {e}"),
+                )
+            })?;
+            hex_encode(&bytes)
+        } else if let Some(hex) = item.get("public_key_hex").and_then(Value::as_str) {
+            hex.to_owned()
+        } else {
+            return Err(MaboxApiError::new(
+                Some(502),
+                format!(
+                    "decode attestation public key {key_id}: missing `public_key_base64` or `public_key_hex`"
+                ),
+            ));
+        };
+        out.push(AttestationPublicKey {
+            key_id,
+            algorithm,
+            public_key_hex,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_fs_list_item(
+    item: &Value,
+    rel_dir: &str,
+) -> Result<Option<DormantFileEntry>, MaboxApiError> {
+    if let Some(name) = item.get("name").and_then(Value::as_str) {
+        if name.is_empty() || name == "." || name == ".." {
+            return Ok(None);
+        }
+        let is_dir = item.get("is_dir").and_then(Value::as_bool).unwrap_or(false);
+        let size_bytes = item.get("size_bytes").and_then(Value::as_u64).unwrap_or(0);
+        let mode = item
+            .get("mode")
+            .and_then(Value::as_u64)
+            .and_then(|m| u32::try_from(m).ok())
+            .unwrap_or_else(|| {
+                if is_dir {
+                    0o040_755
+                } else {
+                    default_file_mode()
+                }
+            });
+        let rel_path = if rel_dir.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{rel_dir}/{name}")
+        };
+        return Ok(Some(DormantFileEntry {
+            path: rel_path,
+            kind: if is_dir {
+                DormantEntryKind::Dir
+            } else {
+                DormantEntryKind::File
+            },
+            size_bytes,
+            mode,
+            symlink_target: None,
+        }));
+    }
+    let legacy: DormantFileEntry = serde_json::from_value(item.clone())
+        .map_err(|e| MaboxApiError::new(Some(502), format!("decode dormant fs entry: {e}")))?;
+    Ok(Some(legacy))
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if !clean.len().is_multiple_of(4) {
+        return Err("invalid base64 length".to_owned());
+    }
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    for chunk in clean.as_chunks::<4>().0 {
+        let mut vals = [0_u8; 4];
+        let mut pad = 0_usize;
+        for (i, &b) in chunk.iter().enumerate() {
+            if b == b'=' {
+                pad += 1;
+                vals[i] = 0;
+            } else {
+                vals[i] = match b {
+                    b'A'..=b'Z' => b - b'A',
+                    b'a'..=b'z' => b - b'a' + 26,
+                    b'0'..=b'9' => b - b'0' + 52,
+                    b'+' => 62,
+                    b'/' => 63,
+                    _ => return Err(format!("invalid base64 byte: {b}")),
+                };
+            }
+        }
+        if pad > 2 {
+            return Err("invalid base64 padding".to_owned());
+        }
+        let n = (u32::from(vals[0]) << 18)
+            | (u32::from(vals[1]) << 12)
+            | (u32::from(vals[2]) << 6)
+            | u32::from(vals[3]);
+        out.push(((n >> 16) & 0xFF) as u8);
+        if pad < 2 {
+            out.push(((n >> 8) & 0xFF) as u8);
+        }
+        if pad == 0 {
+            out.push((n & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{
+        PromoteMode, PromoteSandboxRequest, parse_attestation_public_keys, parse_exec_response,
+        parse_fs_list_item, parse_promote_response,
+    };
+    use crate::config::IsolationFloor;
+    use crate::mabox_api::DormantEntryKind;
+
+    #[test]
+    fn parses_real_control_server_exec_and_attestation_response() {
+        let raw = json!({
+            "operation_id": "dexec-9",
+            "phase": "Succeeded",
+            "result": {
+                "operation_id": "dexec-9",
+                "request_id": 2,
+                "stdout": [80, 65, 83, 83, 10],
+                "stderr": [],
+                "exit_code": 0,
+                "error": null,
+                "attestation": {
+                    "key_id": "ed25519-k1",
+                    "algorithm": "ed25519",
+                    "payload": {
+                        "schema_version": 1,
+                        "kind": "exec",
+                        "template_digest": "/rootfs.ext4",
+                        "harness_digest": null,
+                        "input_checkpoint_id": "cp-in",
+                        "output_checkpoint_id": null,
+                        "egress_hosts_observed": ["api.example.com"],
+                        "exit_code": 0,
+                        "started_at_unix_ms": 1000,
+                        "finished_at_unix_ms": 1007
+                    },
+                    "payload_sha256": "deadbeef",
+                    "signature_base64": "AQIDBA=="
+                }
+            }
+        });
+        let resp = parse_exec_response(&raw).expect("parse exec");
+        assert_eq!(resp.exit_code, 0);
+        assert_eq!(resp.stdout, "PASS\n");
+        let att = resp.attestation.expect("attestation parsed");
+        assert_eq!(att.attestation_id, "deadbeef");
+        assert_eq!(att.key_id, "ed25519-k1");
+        assert_eq!(att.signature_hex, "01020304");
+        assert_eq!(att.egress_hosts, vec!["api.example.com"]);
+        assert_eq!(att.issued_at_ms, 1007);
+    }
+
+    #[test]
+    fn parses_real_control_server_promote_canary_and_isolate_response() {
+        let req = PromoteSandboxRequest {
+            mode: PromoteMode::Service,
+            service_id: "toy-svc".to_owned(),
+            domain: Some("toy-svc.preview.mabox.local".to_owned()),
+            min_isolation: IsolationFloor::MicroVm,
+            canary_weight_pct: 10,
+            manifest: None,
+            static_assets_only: false,
+        };
+        let raw = json!({
+            "mode": "service",
+            "service": {
+                "service_id": "toy-svc",
+                "domains": ["toy-svc.default.preview.mabox.local"],
+                "traffic": [
+                    {"revision_id": "rev-1", "weight": 90},
+                    {"revision_id": "rev-2", "weight": 10}
+                ]
+            },
+            "revision": { "revision_id": "rev-2" },
+            "checkpoint": { "checkpoint_id": "promote-rev-2" }
+        });
+        let parsed = parse_promote_response(&raw, &req).expect("parse promote");
+        assert_eq!(parsed.revision_id, "rev-2");
+        assert_eq!(parsed.traffic_weight_pct, 10);
+        assert_eq!(parsed.url, "https://toy-svc.default.preview.mabox.local");
+        assert_eq!(parsed.checkpoint_id.as_deref(), Some("promote-rev-2"));
+    }
+
+    #[test]
+    fn parses_real_control_server_attestation_public_keys_base64() {
+        let raw = json!({
+            "keys": [{
+                "key_id": "ed25519-abc",
+                "algorithm": "ed25519",
+                "public_key_base64": "AQIDBA=="
+            }]
+        });
+        let keys = parse_attestation_public_keys(&raw).expect("parse keys");
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].key_id, "ed25519-abc");
+        assert_eq!(keys[0].public_key_hex, "01020304");
+    }
+
+    #[test]
+    fn parses_real_control_server_fs_list_items() {
+        let file = json!({"name": "calc.sh", "is_dir": false, "is_file": true, "size_bytes": 42, "mode": 33261});
+        let parsed = parse_fs_list_item(&file, "src")
+            .expect("parse")
+            .expect("entry");
+        assert_eq!(parsed.path, "src/calc.sh");
+        assert_eq!(parsed.kind, DormantEntryKind::File);
+        assert_eq!(parsed.size_bytes, 42);
+        assert_eq!(parsed.mode, 33261);
+    }
 }

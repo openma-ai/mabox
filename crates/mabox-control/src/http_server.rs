@@ -5979,17 +5979,34 @@ impl ControlServer {
         tenant: &str,
         sandbox_id: &str,
     ) -> Result<(crate::SandboxRecord, String), HttpResponse> {
+        self.resolve_sandbox_data_route_uncached(tenant, sandbox_id, false)
+            .await
+    }
+
+    async fn resolve_sandbox_data_route_uncached(
+        &self,
+        tenant: &str,
+        sandbox_id: &str,
+        allow_dormant: bool,
+    ) -> Result<(crate::SandboxRecord, String), HttpResponse> {
         let sandbox = match self.repo.find_sandbox_by_id(sandbox_id).await {
             Ok(Some(sb)) if sb.tenant == tenant => sb,
             Ok(_) => return Err(HttpResponse::error(404, "sandbox not found")),
             Err(error) => return Err(error_response(ControlError::Store(error))),
         };
-        if sandbox.observed != SandboxStateWire::Running {
+        let state_allowed = sandbox.observed == SandboxStateWire::Running
+            || (allow_dormant && sandbox.observed == SandboxStateWire::Dormant);
+        if !state_allowed {
             self.runtime.route_cache.invalidate(sandbox_id);
+            let expected = if allow_dormant {
+                "Running or Dormant for direct fs RPCs"
+            } else {
+                "Running for direct fs/archive RPCs"
+            };
             return Err(HttpResponse::error(
                 409,
                 format!(
-                    "sandbox {sandbox_id} must be Running for direct fs/archive RPCs (observed={:?})",
+                    "sandbox {sandbox_id} must be {expected} (observed={:?})",
                     sandbox.observed
                 ),
             ));
@@ -6001,15 +6018,21 @@ impl ControlServer {
                 format!("sandbox {sandbox_id} has no assigned node"),
             ));
         };
+        let is_running = sandbox.observed == SandboxStateWire::Running;
         let record = sandbox.to_public().map_err(error_response)?;
-        self.runtime.route_cache.put(sandbox_id, &record, &node_id);
+        // Only cache `Running` routes so `Running`-only callers (`exec`, `archive`)
+        // never hit a cached `Dormant` sandbox entry.
+        if is_running {
+            self.runtime.route_cache.put(sandbox_id, &record, &node_id);
+        }
         Ok((record, node_id))
     }
 
-    async fn resolve_running_sandbox_route(
+    async fn resolve_sandbox_data_route(
         &self,
         tenant: &str,
         sandbox_id: &str,
+        allow_dormant: bool,
     ) -> Result<(crate::SandboxRecord, String, bool), HttpResponse> {
         if let Some(cached) = self.runtime.route_cache.get(sandbox_id, tenant) {
             self.runtime.metrics.inc_route_cache_hit();
@@ -6019,9 +6042,18 @@ impl ControlServer {
             self.runtime.metrics.inc_route_cache_miss();
         }
         let (record, node_id) = self
-            .resolve_running_sandbox_route_uncached(tenant, sandbox_id)
+            .resolve_sandbox_data_route_uncached(tenant, sandbox_id, allow_dormant)
             .await?;
         Ok((record, node_id, false))
+    }
+
+    async fn resolve_running_sandbox_route(
+        &self,
+        tenant: &str,
+        sandbox_id: &str,
+    ) -> Result<(crate::SandboxRecord, String, bool), HttpResponse> {
+        self.resolve_sandbox_data_route(tenant, sandbox_id, false)
+            .await
     }
 
     async fn resolve_running_sandbox_node(
@@ -6061,24 +6093,14 @@ impl ControlServer {
             );
         }
 
-        let (_, mut node_id, mut from_cache) = match self
-            .resolve_running_sandbox_route(&tenant, sandbox_id)
-            .await
-        {
-            Ok(resolved) => resolved,
-            Err(resp) => return resp,
-        };
-        let wait_ms = parse_wait_ms_opt(query)
-            .unwrap_or(DEFAULT_DATA_RPC_TIMEOUT_MS)
-            .clamp(1_000, 120_000);
-
-        let (kind, upload_body) = match (method, subpath) {
+        let (kind, upload_body, allow_dormant) = match (method, subpath) {
             ("GET", "/fs") => (
                 SandboxDataRpcKind::FsRead {
                     path,
                     max_bytes: parse_query_u64(query, "max_bytes"),
                 },
                 None,
+                true,
             ),
             ("PUT", "/fs") => {
                 let create_parents = parse_query_bool(query, "create_parents").unwrap_or(false);
@@ -6090,10 +6112,11 @@ impl ControlServer {
                         create_parents,
                     },
                     Some(Bytes::copy_from_slice(body)),
+                    true,
                 )
             }
-            ("GET", "/fs/stat") => (SandboxDataRpcKind::FsStat { path }, None),
-            ("GET", "/fs/list") => (SandboxDataRpcKind::FsList { path }, None),
+            ("GET", "/fs/stat") => (SandboxDataRpcKind::FsStat { path }, None, true),
+            ("GET", "/fs/list") => (SandboxDataRpcKind::FsList { path }, None, true),
             ("PUT", "/archive") => {
                 let create_parents = parse_query_bool(query, "create_parents").unwrap_or(false);
                 let max_bytes = parse_query_u64(query, "max_bytes");
@@ -6104,12 +6127,24 @@ impl ControlServer {
                         max_bytes,
                     },
                     Some(Bytes::copy_from_slice(body)),
+                    false,
                 )
             }
             _ => {
                 return HttpResponse::error(405, "method not allowed for sandbox fs/archive route");
             }
         };
+
+        let (mut record, mut node_id, mut from_cache) = match self
+            .resolve_sandbox_data_route(&tenant, sandbox_id, allow_dormant)
+            .await
+        {
+            Ok(resolved) => resolved,
+            Err(resp) => return resp,
+        };
+        let wait_ms = parse_wait_ms_opt(query)
+            .unwrap_or(DEFAULT_DATA_RPC_TIMEOUT_MS)
+            .clamp(1_000, 120_000);
 
         loop {
             self.runtime.metrics.inc_data_rpc();
@@ -6120,7 +6155,9 @@ impl ControlServer {
                 kind.clone(),
                 upload_body.clone(),
             );
-            self.runtime.record_direct_activity(&node_id, sandbox_id);
+            if record.observed == SandboxState::Running {
+                self.runtime.record_direct_activity(&node_id, sandbox_id);
+            }
             self.runtime.notify_node_data_rpc(&node_id);
 
             match tokio::time::timeout(Duration::from_millis(wait_ms), pending.result_rx).await {
@@ -6173,10 +6210,11 @@ impl ControlServer {
                         self.runtime.route_cache.invalidate(sandbox_id);
                         from_cache = false;
                         match self
-                            .resolve_running_sandbox_route_uncached(&tenant, sandbox_id)
+                            .resolve_sandbox_data_route_uncached(&tenant, sandbox_id, allow_dormant)
                             .await
                         {
-                            Ok((_, fresh_node)) if fresh_node != node_id => {
+                            Ok((fresh_record, fresh_node)) if fresh_node != node_id => {
+                                record = fresh_record;
                                 node_id = fresh_node;
                                 continue;
                             }
@@ -17215,11 +17253,65 @@ fn make_key(tenant: &str, sandbox: &str) -> Result<SandboxKey, ControlError> {
 }
 
 #[allow(clippy::too_many_lines)]
-async fn handle_hyper_request_with_peer(
+async fn handle_hyper_request_with_peer_and_hook(
     server: Arc<ControlServer>,
     request: Request<Incoming>,
     peer_tls: Option<Arc<PeerTlsIdentity>>,
+    hook: Option<HttpUpgradeInterceptor>,
 ) -> Result<Response<ControlResponseBody>, Infallible> {
+    if let Some(interceptor) = hook {
+        let req_meta = InterceptedRequest {
+            method: request.method().as_str().to_owned(),
+            path: request.uri().path().to_owned(),
+            query: request.uri().query().unwrap_or_default().to_owned(),
+            headers: request
+                .headers()
+                .iter()
+                .filter_map(|(k, v)| {
+                    v.to_str()
+                        .ok()
+                        .map(|val| (k.as_str().to_ascii_lowercase(), val.to_owned()))
+                })
+                .collect(),
+        };
+        match interceptor(req_meta).await {
+            InterceptDecision::PassThrough => {}
+            InterceptDecision::Respond {
+                status,
+                content_type,
+                body,
+            } => {
+                let code =
+                    StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                let resp = Response::builder()
+                    .status(code)
+                    .header(CONTENT_TYPE, content_type)
+                    .body(Full::new(Bytes::from(body)).boxed())
+                    .expect("valid intercepted HTTP response");
+                return Ok(resp);
+            }
+            InterceptDecision::Upgrade {
+                response_headers,
+                on_upgraded,
+            } => {
+                let mut builder = Response::builder().status(StatusCode::SWITCHING_PROTOCOLS);
+                for (name, val) in response_headers {
+                    builder = builder.header(name, val);
+                }
+                let on_upgrade = hyper::upgrade::on(request);
+                tokio::spawn(async move {
+                    if let Ok(upgraded) = on_upgrade.await {
+                        let stream: BoxedAsyncStream = Box::new(TokioIo::new(upgraded));
+                        on_upgraded(stream).await;
+                    }
+                });
+                let resp = builder
+                    .body(Full::new(Bytes::new()).boxed())
+                    .expect("valid HTTP 101 upgrade response");
+                return Ok(resp);
+            }
+        }
+    }
     let started = Instant::now();
     let method = request.method().as_str().to_owned();
     let path_and_query = request.uri().path_and_query().map_or_else(
@@ -17575,6 +17667,82 @@ pub async fn serve_on_listener_with_shutdown(
     serve_on_listener_with_tls(server, listener, tls_options, shutdown).await
 }
 
+/// Type-erased upgraded bidirectional async stream handed to a local
+/// HTTP/1.1 upgrade hook (e.g. `mabox dev` `/_mabox/agent/{sandbox}/stdio`).
+pub trait AsyncReadWrite: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> AsyncReadWrite for T {}
+
+/// Boxed bidirectional upgraded stream returned by `hyper::upgrade::on`.
+pub type BoxedAsyncStream = Box<dyn AsyncReadWrite>;
+
+/// Lightweight request metadata passed to an [`HttpUpgradeInterceptor`].
+#[derive(Clone, Debug)]
+pub struct InterceptedRequest {
+    pub method: String,
+    pub path: String,
+    pub query: String,
+    pub headers: Vec<(String, String)>,
+}
+
+/// Callback invoked once `hyper` completes an HTTP/1.1 connection upgrade.
+pub type UpgradedStreamHandler = Box<
+    dyn FnOnce(BoxedAsyncStream) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send,
+>;
+
+/// Decision returned by an [`HttpUpgradeInterceptor`].
+pub enum InterceptDecision {
+    /// Do not intercept; dispatch through standard [`ControlServer`] routes.
+    PassThrough,
+    /// Short-circuit with an HTTP response (e.g. `400`, `404`, `426`, `502`).
+    Respond {
+        status: u16,
+        content_type: &'static str,
+        body: Vec<u8>,
+    },
+    /// Return `101 Switching Protocols` with `response_headers`, then bridge
+    /// the upgraded bidirectional stream via `on_upgraded`.
+    Upgrade {
+        response_headers: Vec<(String, String)>,
+        on_upgraded: UpgradedStreamHandler,
+    },
+}
+
+/// Optional HTTP/1.1 request & WebSocket upgrade interceptor mounted ahead of
+/// standard [`ControlServer`] routing (used by `mabox dev` to serve
+/// `/_mabox/agent/{sandbox}/stdio` on both fresh and keep-alive connections).
+pub type HttpUpgradeInterceptor = Arc<
+    dyn Fn(
+            InterceptedRequest,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = InterceptDecision> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Serves the control HTTP/1.1 API on an already bound listener with an optional
+/// HTTP/1.1 upgrade interceptor (e.g. `mabox dev` local WebSocket stdio bridge).
+///
+/// # Errors
+///
+/// Returns an I/O error when TLS initialization or accepting a connection fails.
+pub async fn serve_on_listener_with_upgrade_interceptor(
+    server: Arc<ControlServer>,
+    listener: TcpListener,
+    shutdown: watch::Receiver<bool>,
+    interceptor: HttpUpgradeInterceptor,
+) -> io::Result<()> {
+    let tls_options = server.config.tls.clone();
+    serve_on_listener_with_tls_and_interceptor(
+        server,
+        listener,
+        tls_options,
+        shutdown,
+        Some(interceptor),
+    )
+    .await
+}
+
 /// Serves the control HTTP/1.1 API with explicit optional native `rustls`
 /// TLS/mTLS server options until `shutdown` transitions to `true`.
 ///
@@ -17582,12 +17750,22 @@ pub async fn serve_on_listener_with_shutdown(
 ///
 /// Returns an I/O error when TLS configuration is invalid or accepting a
 /// connection fails.
-#[allow(clippy::too_many_lines)]
 pub async fn serve_on_listener_with_tls(
     server: Arc<ControlServer>,
     listener: TcpListener,
     tls_options: Option<TlsServerOptions>,
+    shutdown: watch::Receiver<bool>,
+) -> io::Result<()> {
+    serve_on_listener_with_tls_and_interceptor(server, listener, tls_options, shutdown, None).await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn serve_on_listener_with_tls_and_interceptor(
+    server: Arc<ControlServer>,
+    listener: TcpListener,
+    tls_options: Option<TlsServerOptions>,
     mut shutdown: watch::Receiver<bool>,
+    interceptor: Option<HttpUpgradeInterceptor>,
 ) -> io::Result<()> {
     let tls_acceptor = match tls_options {
         Some(opts) => {
@@ -17703,6 +17881,7 @@ pub async fn serve_on_listener_with_tls(
         let conn_server = Arc::clone(&server);
         let mut conn_shutdown = shutdown.clone();
         if let Some(acceptor) = tls_acceptor.clone() {
+            let conn_interceptor = interceptor.clone();
             tokio::spawn(async move {
                 let tls_stream = match acceptor.accept(stream).await {
                     Ok(s) => s,
@@ -17717,12 +17896,14 @@ pub async fn serve_on_listener_with_tls(
                 let service = service_fn(move |req| {
                     let server = Arc::clone(&conn_server);
                     let peer = peer_tls.clone();
-                    handle_hyper_request_with_peer(server, req, peer)
+                    let hook = conn_interceptor.clone();
+                    handle_hyper_request_with_peer_and_hook(server, req, peer, hook)
                 });
                 let conn = http1::Builder::new()
                     .keep_alive(true)
                     .max_buf_size(MAX_HEADER_BYTES)
-                    .serve_connection(io, service);
+                    .serve_connection(io, service)
+                    .with_upgrades();
                 tokio::pin!(conn);
                 let res = tokio::select! {
                     res = &mut conn => res,
@@ -17738,16 +17919,19 @@ pub async fn serve_on_listener_with_tls(
                 }
             });
         } else {
+            let conn_interceptor = interceptor.clone();
             let io = TokioIo::new(stream);
             tokio::spawn(async move {
                 let service = service_fn(move |req| {
                     let server = Arc::clone(&conn_server);
-                    handle_hyper_request_with_peer(server, req, None)
+                    let hook = conn_interceptor.clone();
+                    handle_hyper_request_with_peer_and_hook(server, req, None, hook)
                 });
                 let conn = http1::Builder::new()
                     .keep_alive(true)
                     .max_buf_size(MAX_HEADER_BYTES)
-                    .serve_connection(io, service);
+                    .serve_connection(io, service)
+                    .with_upgrades();
                 tokio::pin!(conn);
                 let res = tokio::select! {
                     res = &mut conn => res,

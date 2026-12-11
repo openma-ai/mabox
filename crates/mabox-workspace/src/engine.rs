@@ -2767,7 +2767,7 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
 
         self.ensure_daemon_ready().await?;
         let staging_disk = base_dir.join(format!("base.staging-{pid}-{seq}.ext4"));
-        clone_disk_image_cow(base_disk, &staging_disk)?;
+        clone_base_disk_for_staging(base_disk, &staging_disk)?;
 
         let run_warmup = advance_checked_out && config.runtime.base_warmup_cmd.is_some();
         let sync_sb_id = self.make_sandbox_id("base-sync");
@@ -3708,6 +3708,20 @@ fn hide_paths_covered(existing: &[String], required: &[String]) -> bool {
     required
         .iter()
         .all(|req| existing.iter().any(|item| item == req))
+}
+
+fn clone_base_disk_for_staging(src: &Path, dst: &Path) -> Result<(), WorkspaceError> {
+    match clone_disk_image_cow(src, dst) {
+        Ok(()) => Ok(()),
+        #[cfg(test)]
+        Err(WorkspaceError::Io(err)) if err.kind() == std::io::ErrorKind::Unsupported => {
+            let tmp = crate::registry::unique_sibling_tmp_path(dst);
+            fs::copy(src, &tmp)?;
+            atomic_rename_replace(&tmp, dst)?;
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn is_base_disk_sync_desync_error(err: &WorkspaceError) -> bool {

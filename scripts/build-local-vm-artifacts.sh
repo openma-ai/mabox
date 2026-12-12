@@ -928,8 +928,26 @@ elif [[ "$HOST_OS" == "Linux" ]]; then
         build_linux_rootfs
     elif command -v unshare >/dev/null 2>&1 && unshare -r true >/dev/null 2>&1; then
         export TMP_WORK ROOTFS_DIR LINUX_ARCH GUEST_AGENT_BIN ROOTFS_SIZE_MIB MKE2FS_BIN
+        export MABOX_EXTRA_ROOTFS_PKGS="${MABOX_EXTRA_ROOTFS_PKGS:-}"
         export -f build_linux_rootfs
         unshare -r bash -euo pipefail -c 'build_linux_rootfs'
+    elif command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
+        # Ubuntu 24.04+ restricts unprivileged userns via AppArmor, so fall back
+        # to passwordless sudo for apk.static chroot scripts and root-owned ext4 packing.
+        export TMP_WORK ROOTFS_DIR LINUX_ARCH GUEST_AGENT_BIN ROOTFS_SIZE_MIB MKE2FS_BIN
+        export MABOX_EXTRA_ROOTFS_PKGS="${MABOX_EXTRA_ROOTFS_PKGS:-}"
+        HOST_UID="$(id -u)"
+        HOST_GID="$(id -g)"
+        {
+            declare -f build_linux_rootfs
+            cat <<'SUDO_EOF'
+build_linux_rootfs
+chown "$1:$2" "$TMP_WORK/rootfs.ext4"
+chown -R "$1:$2" "$ROOTFS_DIR"
+find "$ROOTFS_DIR" -type d -exec chmod u+rwx {} +
+SUDO_EOF
+        } | sudo -n --preserve-env=TMP_WORK,ROOTFS_DIR,LINUX_ARCH,GUEST_AGENT_BIN,ROOTFS_SIZE_MIB,MKE2FS_BIN,MABOX_EXTRA_ROOTFS_PKGS \
+            bash -euo pipefail -s -- "$HOST_UID" "$HOST_GID"
     else
         build_linux_rootfs
     fi

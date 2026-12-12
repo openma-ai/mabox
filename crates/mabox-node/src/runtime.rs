@@ -31,7 +31,7 @@ use mabox_core::{
     normalize_runtime_capabilities, parse_allowed_cloud_isolation_classes,
 };
 use mabox_proxy::ingress_tunnel::SandboxIngressTarget;
-use mabox_storage::GcReport;
+use mabox_storage::{GcReport, RemoteGcReport};
 use mabox_uffd::is_supported as uffd_is_supported;
 use serde::{Deserialize, Serialize};
 
@@ -2016,6 +2016,88 @@ impl ManagedRuntime {
             }),
             Self::Wsl(_) | Self::Container(_) | Self::InMemory(_) => Ok(None),
         }
+    }
+
+    /// Runs grace-windowed cross-node remote object-store GC (`ADR-021`) when
+    /// backed by a CAS layer store with a writable remote backend.
+    ///
+    /// # Errors
+    ///
+    /// Returns any storage GC error from the backing layer store.
+    pub fn run_remote_gc(
+        &self,
+        now: SystemTime,
+    ) -> Result<Option<RemoteGcReport>, ManagedRuntimeError> {
+        let Some(storage) = self.shared_storage() else {
+            return Ok(None);
+        };
+        if !storage.has_remote() {
+            return Ok(None);
+        }
+        storage
+            .gc_remote_at(now)
+            .map(Some)
+            .map_err(|error| match self {
+                Self::AppleVz(_) => {
+                    ManagedRuntimeError::AppleVz(AppleVzRuntimeError::Storage(error))
+                }
+                Self::GVisor(_) => ManagedRuntimeError::GVisor(GVisorRuntimeError::Storage(error)),
+                Self::Crun(_) => ManagedRuntimeError::Crun(CrunRuntimeError::Storage(error)),
+                Self::LinuxNamespace(_) => {
+                    ManagedRuntimeError::LinuxNamespace(LinuxNamespaceError::Storage(error))
+                }
+                Self::Isolate(_) => ManagedRuntimeError::Isolate(IsolateRuntimeError::Io(
+                    io::Error::other(error.to_string()),
+                )),
+                Self::Wsl(_) => ManagedRuntimeError::Wsl(WslRuntimeError::Io(io::Error::other(
+                    error.to_string(),
+                ))),
+                Self::Firecracker(_) | Self::Container(_) | Self::InMemory(_) => {
+                    ManagedRuntimeError::Firecracker(FirecrackerRuntimeError::Storage(error))
+                }
+            })
+    }
+
+    /// Runs `$O(\Delta)$` remote object-store GC using an authoritative cluster
+    /// live digest set (`0` remote manifest GETs) when backed by a CAS layer
+    /// store with a writable remote backend.
+    ///
+    /// # Errors
+    ///
+    /// Returns any storage GC error from the backing layer store.
+    pub fn run_remote_gc_with_authoritative_live_set(
+        &self,
+        authoritative_live: &std::collections::BTreeSet<mabox_storage::Digest>,
+        now: SystemTime,
+    ) -> Result<Option<RemoteGcReport>, ManagedRuntimeError> {
+        let Some(storage) = self.shared_storage() else {
+            return Ok(None);
+        };
+        if !storage.has_remote() {
+            return Ok(None);
+        }
+        storage
+            .gc_remote_with_authoritative_live_set(authoritative_live, now)
+            .map(Some)
+            .map_err(|error| match self {
+                Self::AppleVz(_) => {
+                    ManagedRuntimeError::AppleVz(AppleVzRuntimeError::Storage(error))
+                }
+                Self::GVisor(_) => ManagedRuntimeError::GVisor(GVisorRuntimeError::Storage(error)),
+                Self::Crun(_) => ManagedRuntimeError::Crun(CrunRuntimeError::Storage(error)),
+                Self::LinuxNamespace(_) => {
+                    ManagedRuntimeError::LinuxNamespace(LinuxNamespaceError::Storage(error))
+                }
+                Self::Isolate(_) => ManagedRuntimeError::Isolate(IsolateRuntimeError::Io(
+                    io::Error::other(error.to_string()),
+                )),
+                Self::Wsl(_) => ManagedRuntimeError::Wsl(WslRuntimeError::Io(io::Error::other(
+                    error.to_string(),
+                ))),
+                Self::Firecracker(_) | Self::Container(_) | Self::InMemory(_) => {
+                    ManagedRuntimeError::Firecracker(FirecrackerRuntimeError::Storage(error))
+                }
+            })
     }
 
     /// Removes a deleted persistent volume's local backing image on supported runtimes.

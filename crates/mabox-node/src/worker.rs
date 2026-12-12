@@ -386,6 +386,8 @@ pub struct ShardedWorkerConfig {
     pub idle_poll_initial: Duration,
     pub idle_poll_max: Duration,
     pub local_gc_interval: Option<Duration>,
+    /// Optional interval for grace-windowed remote object-store GC (`gc_remote_at`).
+    pub remote_gc_interval: Option<Duration>,
     pub cloud_only: bool,
     pub cloud_artifact_rootfs: String,
     pub allowed_rootfs_dirs: Vec<PathBuf>,
@@ -1370,6 +1372,8 @@ pub async fn run_sharded_worker<T: ControlTransport>(
     let mut last_pressure_check = Instant::now();
     let mut last_local_gc = Instant::now();
     let local_gc_running = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut last_remote_gc = Instant::now();
+    let remote_gc_running = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut current_idle = config.idle_poll_initial;
     let mut last_active_at: Option<Instant> = None;
 
@@ -1540,6 +1544,54 @@ pub async fn run_sharded_worker<T: ControlTransport>(
                     })
                     .await;
                     cache_dirty.store(true, Ordering::Release);
+                }
+                gc_flag.store(false, std::sync::atomic::Ordering::Release);
+            });
+        }
+
+        if let Some(remote_gc_interval) = config.remote_gc_interval
+            && last_remote_gc.elapsed() >= remote_gc_interval
+            && let Some(first_shard) = shared.shards.first()
+            && remote_gc_running
+                .compare_exchange(
+                    false,
+                    true,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                )
+                .is_ok()
+        {
+            last_remote_gc = Instant::now();
+            let shard_clone = Arc::clone(first_shard);
+            let gc_flag = Arc::clone(&remote_gc_running);
+            let prefix = config.log_prefix;
+            // Spawn grace-windowed remote object-store GC asynchronously so it
+            // never stalls the worker heartbeat loop.
+            tokio::spawn(async move {
+                if let Ok(guard) = shard_clone.try_lock_owned() {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        match guard.agent().runtime().run_remote_gc(SystemTime::now()) {
+                            Ok(Some(report)) => {
+                                tracing::info!(
+                                    component = prefix,
+                                    scanned = report.scanned_blobs,
+                                    deleted = report.deleted_blobs,
+                                    retained = report.retained_blobs,
+                                    skipped_within_grace = report.skipped_within_grace,
+                                    "remote object-store gc completed"
+                                );
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                tracing::warn!(
+                                    component = prefix,
+                                    error = %error,
+                                    "remote object-store gc failed"
+                                );
+                            }
+                        }
+                    })
+                    .await;
                 }
                 gc_flag.store(false, std::sync::atomic::Ordering::Release);
             });
@@ -6521,6 +6573,7 @@ mod tests {
             idle_poll_initial: Duration::from_millis(20),
             idle_poll_max: Duration::from_millis(100),
             local_gc_interval: None,
+            remote_gc_interval: None,
             cloud_only: false,
             cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
             allowed_rootfs_dirs: Vec::new(),
@@ -6718,6 +6771,7 @@ mod tests {
             idle_poll_initial: Duration::from_millis(20),
             idle_poll_max: Duration::from_millis(100),
             local_gc_interval: None,
+            remote_gc_interval: None,
             cloud_only: false,
             cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
             allowed_rootfs_dirs: Vec::new(),
@@ -6877,6 +6931,7 @@ mod tests {
             idle_poll_initial: Duration::from_millis(20),
             idle_poll_max: Duration::from_millis(100),
             local_gc_interval: None,
+            remote_gc_interval: None,
             cloud_only: false,
             cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
             allowed_rootfs_dirs: Vec::new(),
@@ -7061,6 +7116,7 @@ mod tests {
             idle_poll_initial: Duration::from_millis(20),
             idle_poll_max: Duration::from_millis(100),
             local_gc_interval: None,
+            remote_gc_interval: None,
             cloud_only: false,
             cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
             allowed_rootfs_dirs: Vec::new(),
@@ -7228,6 +7284,7 @@ mod tests {
             idle_poll_initial: Duration::from_millis(20),
             idle_poll_max: Duration::from_millis(100),
             local_gc_interval: None,
+            remote_gc_interval: None,
             cloud_only: false,
             cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
             allowed_rootfs_dirs: Vec::new(),
@@ -7505,6 +7562,7 @@ mod tests {
             idle_poll_initial: Duration::from_millis(20),
             idle_poll_max: Duration::from_millis(100),
             local_gc_interval: None,
+            remote_gc_interval: None,
             cloud_only: false,
             cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
             allowed_rootfs_dirs: Vec::new(),
@@ -7736,6 +7794,7 @@ mod tests {
             idle_poll_initial: Duration::from_millis(20),
             idle_poll_max: Duration::from_millis(100),
             local_gc_interval: None,
+            remote_gc_interval: None,
             cloud_only: false,
             cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
             allowed_rootfs_dirs: Vec::new(),
@@ -8032,6 +8091,7 @@ mod tests {
                 idle_poll_initial: Duration::from_millis(10),
                 idle_poll_max: Duration::from_millis(50),
                 local_gc_interval: None,
+                remote_gc_interval: None,
                 cloud_only: false,
                 cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
                 allowed_rootfs_dirs: Vec::new(),
@@ -8158,6 +8218,7 @@ mod tests {
                 idle_poll_initial: Duration::from_millis(10),
                 idle_poll_max: Duration::from_millis(50),
                 local_gc_interval: None,
+                remote_gc_interval: None,
                 cloud_only: false,
                 cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
                 allowed_rootfs_dirs: Vec::new(),
@@ -8327,6 +8388,7 @@ mod tests {
             idle_poll_initial: Duration::from_millis(10),
             idle_poll_max: Duration::from_millis(50),
             local_gc_interval: None,
+            remote_gc_interval: None,
             cloud_only: false,
             cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
             allowed_rootfs_dirs: Vec::new(),
@@ -8524,6 +8586,7 @@ mod tests {
             idle_poll_initial: Duration::from_millis(10),
             idle_poll_max: Duration::from_millis(50),
             local_gc_interval: None,
+            remote_gc_interval: None,
             cloud_only: false,
             cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
             allowed_rootfs_dirs: Vec::new(),
@@ -8918,6 +8981,7 @@ mod tests {
             idle_poll_initial: Duration::from_millis(10),
             idle_poll_max: Duration::from_millis(50),
             local_gc_interval: None,
+            remote_gc_interval: None,
             cloud_only: false,
             cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
             allowed_rootfs_dirs: Vec::new(),
@@ -9045,6 +9109,7 @@ mod tests {
             idle_poll_initial: Duration::from_millis(10),
             idle_poll_max: Duration::from_millis(50),
             local_gc_interval: None,
+            remote_gc_interval: None,
             cloud_only: false,
             cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
             allowed_rootfs_dirs: Vec::new(),
@@ -9193,6 +9258,7 @@ mod tests {
             idle_poll_initial: Duration::from_millis(10),
             idle_poll_max: Duration::from_millis(50),
             local_gc_interval: None,
+            remote_gc_interval: None,
             cloud_only: false,
             cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
             allowed_rootfs_dirs: Vec::new(),
@@ -9653,6 +9719,7 @@ mod tests {
             idle_poll_initial: Duration::from_millis(10),
             idle_poll_max: Duration::from_millis(50),
             local_gc_interval: None,
+            remote_gc_interval: None,
             cloud_only: false,
             cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
             allowed_rootfs_dirs: Vec::new(),
@@ -9959,6 +10026,7 @@ mod tests {
             idle_poll_initial: Duration::from_millis(10),
             idle_poll_max: Duration::from_millis(50),
             local_gc_interval: None,
+            remote_gc_interval: None,
             cloud_only: false,
             cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
             allowed_rootfs_dirs: Vec::new(),
@@ -10196,6 +10264,7 @@ mod tests {
             idle_poll_initial: Duration::from_millis(10),
             idle_poll_max: Duration::from_millis(50),
             local_gc_interval: None,
+            remote_gc_interval: None,
             cloud_only: false,
             cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
             allowed_rootfs_dirs: Vec::new(),
@@ -10300,5 +10369,157 @@ mod tests {
         let _ = shutdown_tx.send(true);
         transport.notify.notify_waiters();
         let _ = worker_handle.await;
+    }
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn issue_222_worker_periodic_remote_gc_sweeps_deleted_wave_orphans() {
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-issue-222-worker-remote-gc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let remote: Arc<dyn mabox_storage::ArtifactBackend> =
+            Arc::new(mabox_storage::ObjectArtifactBackend::new(
+                mabox_storage::FilesystemObjectStore::new(dir.join("remote")),
+            ));
+        let store = mabox_storage::LayerStore::with_backend(
+            dir.join("local"),
+            mabox_storage::LayerStoreConfig {
+                hot_cache_capacity_bytes: 32 * 1024 * 1024,
+                warm_cache_capacity_bytes: 32 * 1024 * 1024,
+                gc_grace: Duration::ZERO,
+            },
+            Arc::clone(&remote),
+        );
+        let base = store.put_bytes(&vec![0x11; 16 * 1024]).expect("put base");
+        let r = dir.join("rootfs.ext4");
+        let v = dir.join("vmstate.bin");
+        let m = dir.join("mem.bin");
+        std::fs::write(&r, vec![0x22; 16 * 1024]).expect("write r");
+        std::fs::write(&v, vec![0x33; 4 * 1024]).expect("write v");
+        std::fs::write(&m, vec![0x44; 32 * 1024]).expect("write m");
+        let cp = store
+            .commit_checkpoint("wave-sb", "wave-cp", &base.digest, &r, &v, &m)
+            .expect("commit cp");
+        let orphan_mem_digest = cp.memory.as_ref().expect("mem").digest.clone();
+        assert!(
+            remote
+                .list_blobs()
+                .expect("list_blobs")
+                .iter()
+                .any(|b| b.digest == orphan_mem_digest),
+            "remote blob should exist before wave delete"
+        );
+        // Simulate wave snapshot deletion (removes manifest + local blobs, leaving remote orphan blob).
+        store
+            .remove_checkpoint_and_reclaim_local("wave-sb", "wave-cp", false)
+            .expect("remove cp");
+
+        let transport = MockTransport::default();
+        let shards = Arc::new(vec![Arc::new(AsyncMutex::new(LoopbackNode::new(
+            NodeAgent::new(ManagedRuntime::InMemory(Box::new(
+                InMemoryRuntime::new(InMemoryRuntimeConfig {
+                    capacity_vcpus: 4,
+                    capacity_memory_mib: 2048,
+                    fail_every: None,
+                })
+                .with_layer_store(store),
+            ))),
+        )))]);
+        let config = ShardedWorkerConfig {
+            node_id: "remote-gc-node".to_owned(),
+            pool: DEFAULT_POOL_ID.to_owned(),
+            availability_zone: None,
+            role: mabox_control::NodeRole::Compute,
+            physical_cpu: 4,
+            overcommit: OvercommitConfig::default(),
+            explicit_cpu: Some(4),
+            explicit_memory_mib: Some(2048),
+            fallback_memory_mib: None,
+            scale_explicit_with_overcommit: false,
+            lifecycle_concurrency: 2,
+            exec_concurrency: 2,
+            drain_concurrency: super::DEFAULT_DRAIN_CONCURRENCY,
+            long_poll_ms: Some(50),
+            active_long_poll_ms: None,
+            active_long_poll_grace: Duration::ZERO,
+            idle_poll_initial: Duration::from_millis(10),
+            idle_poll_max: Duration::from_millis(25),
+            local_gc_interval: None,
+            remote_gc_interval: Some(Duration::from_millis(20)),
+            cloud_only: false,
+            cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
+            allowed_rootfs_dirs: Vec::new(),
+            profiles: ProfileCatalog::builtin(),
+            log_prefix: "test-remote-gc",
+            on_sandbox_started: None,
+            preemption_checker: None,
+            ingress_registry: None,
+            on_edge_tunnel_addrs: None,
+            release_id: String::new(),
+            agent_version: String::new(),
+            supported_compat_classes: Vec::new(),
+            reattach_capable: false,
+            initial_reattached_sandboxes: Vec::new(),
+            preserved_sandboxes: Vec::new(),
+            handover_flag: None,
+            preserve_on_shutdown: false,
+            checkpoint_on_shutdown: false,
+            drain_strategy: None,
+            drain_handoff_timeout: None,
+            peer_advertise_addr: None,
+            peer_hints: None,
+            metrics: None,
+            isolation_classes: Vec::new(),
+            capabilities: Vec::new(),
+            capacity_cpu_millicores: 0,
+            capacity_gpus: 0,
+            gpu_model: None,
+            gpu_vram_mib: 0,
+            cuda_driver_version: None,
+            gpu_arch: None,
+            cuda_checkpoint_available: false,
+            trusted_tenant_scope: None,
+            dormant_handler: None,
+            mesh_advertise_addr: None,
+            private_mesh: None,
+            vfs_manager: None,
+            peer_client_config: None,
+            attestation_signer: None,
+        };
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let worker_handle = tokio::spawn(run_sharded_worker(
+            transport.clone(),
+            Arc::clone(&shards),
+            config,
+            shutdown_rx,
+            Some(ready_tx),
+        ));
+        ready_rx.await.expect("worker registered");
+
+        // Worker periodic remote GC must sweep the unreferenced remote orphan blob automatically.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let still_present = remote
+                    .list_blobs()
+                    .expect("list_blobs")
+                    .iter()
+                    .any(|b| b.digest == orphan_mem_digest);
+                if !still_present {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("periodic worker remote GC must reclaim deleted wave orphan blobs");
+
+        let _ = shutdown_tx.send(true);
+        let _ = worker_handle.await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

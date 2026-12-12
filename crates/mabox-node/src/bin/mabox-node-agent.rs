@@ -65,6 +65,7 @@ const DEFAULT_CONTROL_LONG_POLL_MS: u64 = 25_000;
 const DEFAULT_ACTIVE_LONG_POLL_MS: u64 = 25_000;
 const DEFAULT_ACTIVE_LONG_POLL_GRACE_MS: u64 = 60_000;
 const DEFAULT_LOCAL_GC_INTERVAL_SECS: u64 = 600;
+const DEFAULT_REMOTE_GC_INTERVAL_SECS: u64 = 300;
 const DEFAULT_CACHE_ONLY_PEER_MAX_CONCURRENCY: usize = 128;
 #[cfg(test)]
 const SHUTDOWN_SLEEP_SLICE: Duration = Duration::from_millis(100);
@@ -1551,6 +1552,15 @@ fn serve_control(
         .unwrap_or(DEFAULT_LOCAL_GC_INTERVAL_SECS);
     let local_gc_interval =
         (local_gc_interval_secs > 0).then(|| Duration::from_secs(local_gc_interval_secs));
+    let remote_gc_interval_secs = env::var("MABOX_REMOTE_GC_INTERVAL_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_REMOTE_GC_INTERVAL_SECS);
+    let remote_gc_interval =
+        (remote_gc_interval_secs > 0).then(|| Duration::from_secs(remote_gc_interval_secs));
+    let storage_min_free_bytes = env::var("MABOX_STORAGE_MIN_FREE_BYTES")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok());
     let state_dir = env::var_os("MABOX_STATE_DIR")
         .map_or_else(|| PathBuf::from("/var/lib/mabox"), PathBuf::from);
     let cloud_artifact_rootfs =
@@ -1660,6 +1670,9 @@ fn serve_control(
             .shared_storage()
             .map(|store| store.with_shared_nvme_budget(Arc::clone(&unified_nvme_budget)))
     };
+    if let (Some(store), Some(min_free_bytes)) = (&shared_storage, storage_min_free_bytes) {
+        store.set_host_disk_min_free_bytes(min_free_bytes);
+    }
     let shared_tap_pool = first_runtime.shared_tap_pool();
     let shared_upload_manager = first_runtime.shared_upload_manager();
     let host_vfs_manager = SandboxVfsManager::new_with_shared_nvme_budget(
@@ -2081,6 +2094,7 @@ fn serve_control(
         idle_poll_initial: poll_interval,
         idle_poll_max,
         local_gc_interval,
+        remote_gc_interval,
         cloud_only,
         cloud_artifact_rootfs,
         allowed_rootfs_dirs,

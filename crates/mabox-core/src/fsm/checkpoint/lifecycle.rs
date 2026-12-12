@@ -190,6 +190,89 @@ pub const fn can_evict_local_blob(
     has_remote && !referenced_by_local_only && !pinned_by_upload
 }
 
+/// Default automatic host filesystem free-space safety watermark percentage
+/// (`10%`, capped by [`DEFAULT_HOST_DISK_MIN_FREE_CAP_BYTES`]).
+pub const DEFAULT_HOST_DISK_MIN_FREE_PCT: u8 = 10;
+
+/// Default ceiling (`10 GiB`) for the automatic host filesystem free-space
+/// watermark so multi-TiB volumes do not over-reserve while 20-120 GiB
+/// production hosts always trigger LRU cache eviction well before `ENOSPC`.
+pub const DEFAULT_HOST_DISK_MIN_FREE_CAP_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+
+/// Authoritative pure host filesystem free-space (`statvfs`) watermark
+/// calculation delegated by `mabox-storage` (mirrors
+/// `formal/ilvm/storage_gc_watermark.ilvm` `INV_WATERMARK_EVICTION_SAFE`).
+///
+/// When `explicit_min_free_bytes > 0`, the safety floor is
+/// `min(explicit_min_free_bytes, total_bytes)`. Otherwise, the automatic floor
+/// is `min(total_bytes * min(min_free_pct, 95) / 100, max_auto_free_bytes, total_bytes)`.
+///
+/// Returns the exact number of cached bytes to evict (`0` when `avail_bytes`
+/// already meets or exceeds the safety floor, or when `total_bytes == 0`).
+#[must_use]
+pub const fn compute_host_disk_watermark_reclaim_bytes(
+    total_bytes: u64,
+    avail_bytes: u64,
+    explicit_min_free_bytes: u64,
+    min_free_pct: u8,
+    max_auto_free_bytes: u64,
+) -> u64 {
+    if total_bytes == 0 {
+        return 0;
+    }
+    let target_free = if explicit_min_free_bytes > 0 {
+        if explicit_min_free_bytes < total_bytes {
+            explicit_min_free_bytes
+        } else {
+            total_bytes
+        }
+    } else {
+        let pct = if min_free_pct > 95 { 95 } else { min_free_pct } as u64;
+        let pct_floor = total_bytes.saturating_mul(pct) / 100;
+        let capped = if pct_floor < max_auto_free_bytes {
+            pct_floor
+        } else {
+            max_auto_free_bytes
+        };
+        if capped < total_bytes {
+            capped
+        } else {
+            total_bytes
+        }
+    };
+    target_free.saturating_sub(avail_bytes)
+}
+
+/// Returns `true` when `checkpoint_id` uses one of mabox's system/ephemeral
+/// pause checkpoint prefixes (`pause-`, `autopause-`, `defrag-pause-`,
+/// `rebalance-pause-`, `peer-drain-`).
+#[must_use]
+pub fn is_ephemeral_pause_checkpoint_id(checkpoint_id: &str) -> bool {
+    checkpoint_id.starts_with("pause-")
+        || checkpoint_id.starts_with("autopause-")
+        || checkpoint_id.starts_with("defrag-pause-")
+        || checkpoint_id.starts_with("rebalance-pause-")
+        || checkpoint_id.starts_with("peer-drain-")
+}
+
+/// Authoritative pure destroy-time pause checkpoint reclamation guard
+/// (mirrors `formal/ilvm/storage_gc_watermark.ilvm`
+/// `INV_DESTROY_PAUSE_RECLAIM_SAFE`).
+///
+/// Reclamation is allowed strictly when:
+/// 1. The owning sandbox is destroyed (`sandbox_destroyed == true`),
+/// 2. The checkpoint is an ephemeral pause checkpoint (`is_ephemeral_pause == true`), AND
+/// 3. No template, active sandbox, or in-flight restore externally pins it
+///    (`pinned_externally == false`).
+#[must_use]
+pub const fn should_reclaim_pause_checkpoint_on_destroy(
+    sandbox_destroyed: bool,
+    is_ephemeral_pause: bool,
+    pinned_externally: bool,
+) -> bool {
+    sandbox_destroyed && is_ephemeral_pause && !pinned_externally
+}
+
 /// Pure checkpoint entry in [`CheckpointGcState`].
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub struct PureCheckpointEntry {
@@ -459,6 +542,101 @@ impl PureStateMachine for CheckpointFsm {
 mod tests {
     use super::*;
     use crate::fsm::{PureStateMachine, bfs_verify};
+
+    #[test]
+    fn host_disk_watermark_and_destroy_pause_reclaim_guards() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: u64 = 1024 * 1024;
+
+        // 120 GiB GCP soak host dipping to 7,848 MiB free -> 10 GiB automatic floor triggers eviction.
+        let reclaim = compute_host_disk_watermark_reclaim_bytes(
+            120 * GIB,
+            7_848 * MIB,
+            0,
+            DEFAULT_HOST_DISK_MIN_FREE_PCT,
+            DEFAULT_HOST_DISK_MIN_FREE_CAP_BYTES,
+        );
+        assert_eq!(reclaim, 10 * GIB - 7_848 * MIB);
+
+        // Large 831 GiB host with 17 GiB free -> capped at 10 GiB -> 0 bytes evicted.
+        assert_eq!(
+            compute_host_disk_watermark_reclaim_bytes(
+                831 * GIB,
+                17 * GIB,
+                0,
+                DEFAULT_HOST_DISK_MIN_FREE_PCT,
+                DEFAULT_HOST_DISK_MIN_FREE_CAP_BYTES,
+            ),
+            0
+        );
+
+        // Small 20 GiB VM with 1 GiB free -> 10% = 2 GiB floor -> 1 GiB evicted.
+        assert_eq!(
+            compute_host_disk_watermark_reclaim_bytes(
+                20 * GIB,
+                GIB,
+                0,
+                DEFAULT_HOST_DISK_MIN_FREE_PCT,
+                DEFAULT_HOST_DISK_MIN_FREE_CAP_BYTES,
+            ),
+            GIB
+        );
+
+        // Explicit min_free_bytes override takes precedence over percentage and cap.
+        assert_eq!(
+            compute_host_disk_watermark_reclaim_bytes(
+                100 * GIB,
+                12 * GIB,
+                20 * GIB,
+                DEFAULT_HOST_DISK_MIN_FREE_PCT,
+                DEFAULT_HOST_DISK_MIN_FREE_CAP_BYTES,
+            ),
+            8 * GIB
+        );
+
+        // Zero total or disabled watermark (0% + 0 explicit) never evicts.
+        assert_eq!(
+            compute_host_disk_watermark_reclaim_bytes(0, 0, 10 * GIB, 10, 10 * GIB),
+            0
+        );
+        assert_eq!(
+            compute_host_disk_watermark_reclaim_bytes(100 * GIB, 5 * GIB, 0, 0, 10 * GIB),
+            0
+        );
+
+        // Ephemeral pause checkpoint naming & destroy-time reclaim safety guard.
+        for id in [
+            "pause-op-1",
+            "autopause-t1-sb1-r3",
+            "defrag-pause-sb1-g1-r2",
+            "rebalance-pause-sb1-g1-r2",
+            "peer-drain-sb1",
+        ] {
+            assert!(
+                is_ephemeral_pause_checkpoint_id(id),
+                "expected ephemeral: {id}"
+            );
+        }
+        for id in ["cp-golden", "snap-release-1", "backup-daily", "v1"] {
+            assert!(
+                !is_ephemeral_pause_checkpoint_id(id),
+                "expected standalone snapshot: {id}"
+            );
+        }
+
+        assert!(should_reclaim_pause_checkpoint_on_destroy(
+            true, true, false
+        ));
+        assert!(!should_reclaim_pause_checkpoint_on_destroy(
+            false, true, false
+        ));
+        assert!(!should_reclaim_pause_checkpoint_on_destroy(
+            true, false, false
+        ));
+        assert!(!should_reclaim_pause_checkpoint_on_destroy(
+            true, true, true
+        ));
+    }
 
     #[test]
     fn checkpoint_guards_cover_delete_resolve_pins_and_cas_eviction_boundaries() {

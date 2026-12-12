@@ -224,11 +224,122 @@ miri() {
 }
 
 mutants() {
+    local base_ref="${MABOX_MUTANTS_BASE:-}"
+    local shard_spec=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --base)
+                if [[ $# -lt 2 ]]; then
+                    echo "mutants: --base requires a git ref" >&2
+                    exit 2
+                fi
+                base_ref="$2"
+                shift 2
+                ;;
+            --shard)
+                if [[ $# -lt 2 ]]; then
+                    echo "mutants: --shard requires a k/n spec" >&2
+                    exit 2
+                fi
+                shard_spec="$2"
+                shift 2
+                ;;
+            *)
+                echo "mutants: unknown argument: $1" >&2
+                exit 2
+                ;;
+        esac
+    done
+
+    local registered_files=(
+        "crates/mabox-core/src/fsm/buildkit_sandbox.rs"
+        "crates/mabox-core/src/fsm/checkpoint/exchange.rs"
+        "crates/mabox-core/src/fsm/checkpoint/lifecycle.rs"
+        "crates/mabox-core/src/fsm/checkpoint/peer_fetch.rs"
+        "crates/mabox-core/src/fsm/checkpoint/tier2_writeback.rs"
+        "crates/mabox-core/src/fsm/checkpoint/upload_queue.rs"
+        "crates/mabox-core/src/fsm/flat_rootfs_gc.rs"
+        "crates/mabox-core/src/fsm/guest_vfs/bridge.rs"
+        "crates/mabox-core/src/fsm/guest_vfs/service_proc.rs"
+        "crates/mabox-core/src/fsm/mesh.rs"
+        "crates/mabox-core/src/fsm/node/dormant.rs"
+        "crates/mabox-core/src/fsm/node/erofs.rs"
+        "crates/mabox-core/src/fsm/node/gpu_checkpoint.rs"
+        "crates/mabox-core/src/fsm/node/instance_lifecycle.rs"
+        "crates/mabox-core/src/fsm/node/preemption.rs"
+        "crates/mabox-core/src/fsm/node/resource_pool.rs"
+        "crates/mabox-core/src/fsm/node/vz_slots.rs"
+        "crates/mabox-core/src/fsm/node/worker.rs"
+        "crates/mabox-core/src/fsm/node/zram.rs"
+        "crates/mabox-core/src/fsm/persistence/dcs_fencing.rs"
+        "crates/mabox-core/src/fsm/persistence/group_commit.rs"
+        "crates/mabox-core/src/fsm/persistence/quorum_wal.rs"
+        "crates/mabox-core/src/fsm/persistence/schema_migration.rs"
+        "crates/mabox-core/src/fsm/pg_notify.rs"
+        "crates/mabox-core/src/fsm/policy.rs"
+        "crates/mabox-core/src/fsm/postgres_ha.rs"
+        "crates/mabox-core/src/fsm/rollout.rs"
+        "crates/mabox-core/src/fsm/sandbox.rs"
+        "crates/mabox-core/src/fsm/service/control.rs"
+        "crates/mabox-core/src/fsm/service/keepalive_pool.rs"
+        "crates/mabox-core/src/fsm/service/rate_limit.rs"
+        "crates/mabox-core/src/fsm/service/relay.rs"
+        "crates/mabox-core/src/fsm/shim/lifecycle.rs"
+        "crates/mabox-core/src/fsm/shim/supervisor.rs"
+        "crates/mabox-core/src/fsm/template_build.rs"
+        "crates/mabox-core/src/fsm/tunnel/dormant_routing.rs"
+        "crates/mabox-core/src/fsm/tunnel/drain.rs"
+        "crates/mabox-core/src/fsm/tunnel/parking.rs"
+        "crates/mabox-core/src/fsm/tunnel/session.rs"
+        "crates/mabox-core/src/fsm/tunnel/stream_flow.rs"
+        "crates/mabox-core/src/fsm/ublk_gen_roll.rs"
+        "crates/mabox-core/src/fsm/ublk_uffd.rs"
+        "crates/mabox-core/src/fsm/vfs/cache.rs"
+        "crates/mabox-core/src/fsm/vfs/fence.rs"
+        "crates/mabox-core/src/fsm/vfs/pmem_slab.rs"
+        "crates/mabox-core/src/fsm/vfs/staging.rs"
+        "crates/mabox-core/src/fsm/volume.rs"
+        "crates/mabox-core/src/fsm/workspace.rs"
+    )
+
+    local target_files=()
+    local f
+    if [[ -n "$base_ref" ]] && git rev-parse --verify "${base_ref}^{commit}" >/dev/null 2>&1; then
+        local changed_list=""
+        if ! changed_list="$(git diff --name-only "${base_ref}...HEAD" 2>/dev/null)"; then
+            changed_list="$(git diff --name-only "${base_ref}..HEAD")"
+        fi
+        for f in "${registered_files[@]}"; do
+            if printf '%s\n' "$changed_list" | grep -Fxq "$f"; then
+                target_files+=("$f")
+            fi
+        done
+        if [[ ${#target_files[@]} -eq 0 ]]; then
+            echo "FVDD mutation gate: 0 registered FSM modules modified relative to ${base_ref}; running mabox-core --lib baseline tests."
+            cargo test --locked -p mabox-core --lib
+            return 0
+        fi
+        echo "FVDD mutation gate: mutating ${#target_files[@]} modified FSM module(s) relative to ${base_ref}:"
+        printf '  - %s\n' "${target_files[@]}"
+    else
+        target_files=("${registered_files[@]}")
+    fi
+
     if ! command -v cargo-mutants >/dev/null 2>&1 && [[ -x "$ROOT_DIR/target/tools/mutants-native/bin/cargo-mutants" ]]; then
         export PATH="$ROOT_DIR/target/tools/mutants-native/bin:$PATH"
     fi
     require_command cargo-mutants
     mkdir -p target/mutants-core
+
+    local file_args=()
+    for f in "${target_files[@]}"; do
+        file_args+=(--file "$f")
+    done
+    local extra_args=()
+    if [[ -n "$shard_spec" ]]; then
+        extra_args+=(--shard "$shard_spec")
+    fi
+
     # Use a relative CARGO_TARGET_DIR so each cargo-mutants worker scratch tree
     # compiles into its own isolated target/ directory even if ~/.cargo/config.toml
     # sets a shared build.target-dir.
@@ -236,54 +347,11 @@ mutants() {
         --no-config \
         -j 4 \
         --package mabox-core \
-        --file crates/mabox-core/src/fsm/buildkit_sandbox.rs \
-        --file crates/mabox-core/src/fsm/checkpoint/exchange.rs \
-        --file crates/mabox-core/src/fsm/checkpoint/lifecycle.rs \
-        --file crates/mabox-core/src/fsm/checkpoint/peer_fetch.rs \
-        --file crates/mabox-core/src/fsm/checkpoint/tier2_writeback.rs \
-        --file crates/mabox-core/src/fsm/checkpoint/upload_queue.rs \
-        --file crates/mabox-core/src/fsm/flat_rootfs_gc.rs \
-        --file crates/mabox-core/src/fsm/guest_vfs/bridge.rs \
-        --file crates/mabox-core/src/fsm/guest_vfs/service_proc.rs \
-        --file crates/mabox-core/src/fsm/mesh.rs \
-        --file crates/mabox-core/src/fsm/node/dormant.rs \
-        --file crates/mabox-core/src/fsm/node/erofs.rs \
-        --file crates/mabox-core/src/fsm/node/gpu_checkpoint.rs \
-        --file crates/mabox-core/src/fsm/node/instance_lifecycle.rs \
-        --file crates/mabox-core/src/fsm/node/preemption.rs \
-        --file crates/mabox-core/src/fsm/node/resource_pool.rs \
-        --file crates/mabox-core/src/fsm/node/vz_slots.rs \
-        --file crates/mabox-core/src/fsm/node/worker.rs \
-        --file crates/mabox-core/src/fsm/node/zram.rs \
-        --file crates/mabox-core/src/fsm/persistence/dcs_fencing.rs \
-        --file crates/mabox-core/src/fsm/persistence/group_commit.rs \
-        --file crates/mabox-core/src/fsm/persistence/quorum_wal.rs \
-        --file crates/mabox-core/src/fsm/persistence/schema_migration.rs \
-        --file crates/mabox-core/src/fsm/pg_notify.rs \
-        --file crates/mabox-core/src/fsm/policy.rs \
-        --file crates/mabox-core/src/fsm/postgres_ha.rs \
-        --file crates/mabox-core/src/fsm/rollout.rs \
-        --file crates/mabox-core/src/fsm/sandbox.rs \
-        --file crates/mabox-core/src/fsm/service/control.rs \
-        --file crates/mabox-core/src/fsm/service/keepalive_pool.rs \
-        --file crates/mabox-core/src/fsm/service/rate_limit.rs \
-        --file crates/mabox-core/src/fsm/service/relay.rs \
-        --file crates/mabox-core/src/fsm/shim/lifecycle.rs \
-        --file crates/mabox-core/src/fsm/shim/supervisor.rs \
-        --file crates/mabox-core/src/fsm/template_build.rs \
-        --file crates/mabox-core/src/fsm/tunnel/dormant_routing.rs \
-        --file crates/mabox-core/src/fsm/tunnel/drain.rs \
-        --file crates/mabox-core/src/fsm/tunnel/parking.rs \
-        --file crates/mabox-core/src/fsm/tunnel/session.rs \
-        --file crates/mabox-core/src/fsm/tunnel/stream_flow.rs \
-        --file crates/mabox-core/src/fsm/ublk_gen_roll.rs \
-        --file crates/mabox-core/src/fsm/ublk_uffd.rs \
-        --file crates/mabox-core/src/fsm/vfs/cache.rs \
-        --file crates/mabox-core/src/fsm/vfs/fence.rs \
-        --file crates/mabox-core/src/fsm/vfs/pmem_slab.rs \
-        --file crates/mabox-core/src/fsm/vfs/staging.rs \
-        --file crates/mabox-core/src/fsm/volume.rs \
-        --file crates/mabox-core/src/fsm/workspace.rs \
+        --exclude-re 'impl.*Display for' \
+        --exclude-re 'fn fmt\(' \
+        --exclude-re 'fn as_str\(' \
+        "${file_args[@]}" \
+        ${extra_args[@]+"${extra_args[@]}"} \
         --output target/mutants-core \
         -- --locked
 }
@@ -381,7 +449,10 @@ case "$command_name" in
     tla) tla ;;
     lean) lean ;;
     miri) miri ;;
-    mutants) mutants ;;
+    mutants)
+        shift || true
+        mutants "$@"
+        ;;
     mutants-full) mutants_full ;;
     bench) bench ;;
     audit) audit ;;

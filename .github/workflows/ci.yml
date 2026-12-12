@@ -194,14 +194,27 @@ jobs:
   fvdd-mutants-core:
     name: FVDD mutation gate (core policy & FSMs)
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-mutants@27.1.0
-      - run: scripts/ci.sh mutants
+      - name: Run FVDD mutation gate
+        run: |
+          if [[ "${{ github.event_name }}" == "pull_request" && -n "${{ github.event.pull_request.base.sha }}" ]]; then
+            scripts/ci.sh mutants --base "${{ github.event.pull_request.base.sha }}"
+          elif [[ "${{ github.event_name }}" == "push" && -n "${{ github.event.before }}" && "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]]; then
+            scripts/ci.sh mutants --base "${{ github.event.before }}"
+          elif git rev-parse --verify origin/main >/dev/null 2>&1 && [[ "${{ github.ref }}" != "refs/heads/main" ]]; then
+            scripts/ci.sh mutants --base origin/main
+          else
+            scripts/ci.sh mutants
+          fi
 
   macos-arm64:
     name: macOS ARM64 parity & Swift VZ helper

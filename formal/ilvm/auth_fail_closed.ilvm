@@ -1,0 +1,197 @@
+// First-Principles ILVM specification for Track A P1 Security #223:
+// Fail-closed control-plane authentication across all deployment profiles
+// (Local, Default, Cloud) whenever MABOX_CONTROL_API_TOKEN / JWT / API keys
+// are configured, plus fail-closed Edge Proxy public /metrics & /_mabox/metrics
+// access control with optional dedicated internal metrics listener.
+
+module auth_fail_closed version 1
+
+type DeployProfile = enum { Local, Default, Cloud }
+type CredConfig = enum { Unconfigured, Configured }
+
+state AuthFailClosed {
+  booted: bool = false,
+  profile: DeployProfile = Local,
+  control_cred: CredConfig = Unconfigured,
+  control_auth_enforced: bool = false,
+  control_boot_acked: bool = false,
+  control_authed_served: bool = false,
+  control_authed_acked: bool = false,
+  control_open_served: bool = false,
+  edge_configured: bool = false,
+  edge_rebound: bool = false,
+  edge_cred: CredConfig = Unconfigured,
+  internal_metrics_bound: bool = false,
+  edge_ready_acked: bool = false,
+  edge_public_metrics_served: bool = false,
+  edge_public_metrics_acked: bool = false,
+  edge_internal_metrics_served: bool = false,
+  edge_internal_metrics_acked: bool = false,
+}
+
+effects {
+  mutating apply_control_boot(prof: DeployProfile, cred: CredConfig) -> ()
+    apply {
+      booted = true;
+      profile = prof;
+      control_cred = cred;
+      control_auth_enforced = (cred == Configured || prof == Cloud);
+    };
+
+  mutating serve_control_authed() -> ()
+    apply {
+      control_authed_served = true;
+    };
+
+  mutating apply_edge_bind(cred: CredConfig, separate_listener: bool) -> ()
+    apply {
+      edge_rebound = edge_rebound || (edge_configured && (edge_cred != cred || internal_metrics_bound != separate_listener));
+      edge_configured = true;
+      edge_cred = cred;
+      internal_metrics_bound = separate_listener;
+    };
+
+  mutating serve_edge_public_metrics_authed() -> ()
+    apply {
+      edge_public_metrics_served = true;
+    };
+
+  mutating serve_edge_internal_metrics() -> ()
+    apply {
+      edge_internal_metrics_served = true;
+    };
+}
+
+invariant INV_CONTROL_CRED_NEVER_SILENTLY_IGNORED
+  "Whenever MABOX_CONTROL_API_TOKEN / JWT / API keys are configured in any profile, control auth MUST be enforced and unauth access MUST NEVER be served" {
+  (control_cred == Configured => control_auth_enforced == true) &&
+  (profile == Cloud && booted == true => control_auth_enforced == true) &&
+  (control_open_served == true => (booted == true && control_cred == Unconfigured && profile != Cloud && control_auth_enforced == false))
+}
+
+invariant INV_EDGE_METRICS_FAIL_CLOSED
+  "Public Edge listener MUST NEVER serve /metrics or /_mabox/metrics without configured bearer credentials, edge security posture is immutable once bound, and internal metrics require dedicated listener" {
+  (edge_rebound == false) &&
+  (edge_public_metrics_served == true => (edge_configured == true && edge_cred == Configured)) &&
+  (edge_internal_metrics_served == true => (edge_configured == true && internal_metrics_bound == true))
+}
+
+invariant INV_ACK_SOUNDNESS
+  "Every caller-visible ack requires its underlying mutating checkpoint to have committed" {
+  (control_boot_acked == true => booted == true) &&
+  (control_authed_acked == true => (control_authed_served == true && booted == true && control_cred == Configured && control_auth_enforced == true)) &&
+  (edge_ready_acked == true => edge_configured == true) &&
+  (edge_public_metrics_acked == true => (edge_public_metrics_served == true && edge_configured == true && edge_cred == Configured)) &&
+  (edge_internal_metrics_acked == true => (edge_internal_metrics_served == true && edge_configured == true && internal_metrics_bound == true))
+}
+
+flow boot_control_local_open()
+  requires booted == false
+{
+  @boot_local_open
+  perform apply_control_boot(Local, Unconfigured) on {
+    Rejected | Ambiguous => {
+      return Err("boot_failed");
+    }
+  };
+  control_boot_acked = true;
+  return Ok();
+}
+
+flow boot_control_noncloud_with_token()
+  requires booted == false
+{
+  @boot_noncloud_token
+  perform apply_control_boot(Default, Configured) on {
+    Rejected | Ambiguous => {
+      return Err("boot_failed");
+    }
+  };
+  control_boot_acked = true;
+  return Ok();
+}
+
+flow boot_control_cloud_with_token()
+  requires booted == false
+{
+  @boot_cloud_token
+  perform apply_control_boot(Cloud, Configured) on {
+    Rejected | Ambiguous => {
+      return Err("boot_failed");
+    }
+  };
+  control_boot_acked = true;
+  return Ok();
+}
+
+flow control_request_unauthenticated()
+  requires booted == true && control_auth_enforced == false
+{
+  control_open_served = true;
+  return Ok();
+}
+
+flow control_request_valid_bearer()
+  requires booted == true && control_cred == Configured && control_auth_enforced == true
+{
+  @serve_control
+  perform serve_control_authed() on {
+    Rejected | Ambiguous => {
+      return Err("control_failed");
+    }
+  };
+  control_authed_acked = true;
+  return Ok();
+}
+
+flow bind_edge_with_token_and_internal_metrics()
+  requires edge_configured == false
+{
+  @bind_edge_token
+  perform apply_edge_bind(Configured, true) on {
+    Rejected | Ambiguous => {
+      return Err("edge_bind_failed");
+    }
+  };
+  edge_ready_acked = true;
+  return Ok();
+}
+
+flow bind_edge_without_token()
+  requires edge_configured == false
+{
+  @bind_edge_unconfigured
+  perform apply_edge_bind(Unconfigured, false) on {
+    Rejected | Ambiguous => {
+      return Err("edge_bind_failed");
+    }
+  };
+  edge_ready_acked = true;
+  return Ok();
+}
+
+flow edge_public_metrics_valid_bearer()
+  requires edge_configured == true && edge_cred == Configured
+{
+  @serve_edge_public
+  perform serve_edge_public_metrics_authed() on {
+    Rejected | Ambiguous => {
+      return Err("metrics_failed");
+    }
+  };
+  edge_public_metrics_acked = true;
+  return Ok();
+}
+
+flow edge_internal_metrics_scrape()
+  requires edge_configured == true && internal_metrics_bound == true
+{
+  @serve_edge_internal
+  perform serve_edge_internal_metrics() on {
+    Rejected | Ambiguous => {
+      return Err("metrics_failed");
+    }
+  };
+  edge_internal_metrics_acked = true;
+  return Ok();
+}

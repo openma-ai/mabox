@@ -2574,11 +2574,14 @@ fn merge_create_profile(
 
 impl ServerConfig {
     fn from_mode(cloud_only: bool, artifact_rootfs: Option<PathBuf>) -> Self {
+        let api_token = env::var("MABOX_CONTROL_API_TOKEN")
+            .ok()
+            .filter(|value| !value.trim().is_empty());
+        let require_api_token =
+            mabox_core::fsm::service::evaluate_control_auth_enforcement(false, api_token.is_some());
         Self {
-            api_token: env::var("MABOX_CONTROL_API_TOKEN")
-                .ok()
-                .filter(|value| !value.trim().is_empty()),
-            require_api_token: false,
+            api_token,
+            require_api_token,
             jwt: None,
             bootstrap_api_keys: Vec::new(),
             node_registration_token: env::var("MABOX_NODE_REGISTRATION_TOKEN")
@@ -2648,6 +2651,17 @@ impl ServerConfig {
         }
     }
 
+    fn has_configured_api_credentials(&self) -> bool {
+        self.api_token.is_some() || self.jwt.is_some() || !self.bootstrap_api_keys.is_empty()
+    }
+
+    fn finalize_fail_closed_auth(&mut self) {
+        self.require_api_token = mabox_core::fsm::service::evaluate_control_auth_enforcement(
+            self.require_api_token,
+            self.has_configured_api_credentials(),
+        );
+    }
+
     #[allow(clippy::too_many_lines)]
     fn apply_env_cost_controls(&mut self) -> Result<(), ControlError> {
         if self.cloud_only
@@ -2706,6 +2720,7 @@ impl ServerConfig {
         {
             self.bootstrap_api_keys = parse_bootstrap_api_keys(&raw_keys)?;
         }
+        self.finalize_fail_closed_auth();
         self.tls = TlsServerOptions::from_env().map_err(ControlError::InvalidSpec)?;
         self.node_require_mtls = env_bool("MABOX_NODE_REQUIRE_MTLS");
         self.node_bind_cert_cn = env_bool("MABOX_NODE_BIND_CERT_CN");
@@ -7306,7 +7321,11 @@ impl ControlServer {
         {
             return Ok(AuthPrincipal::admin(peer.subject_label(), "mtls_worker"));
         }
-        if self.config.require_api_token {
+        let require_auth = mabox_core::fsm::service::evaluate_control_auth_enforcement(
+            self.config.require_api_token,
+            self.config.has_configured_api_credentials(),
+        );
+        if require_auth {
             return Err(AuthError::Unauthorized(
                 "invalid control API token".to_owned(),
             ));
@@ -31377,6 +31396,109 @@ mod tests {
         assert_eq!(get_b3.status, 200);
         let b3_json: Value = serde_json::from_slice(&get_b3.body).unwrap();
         assert_eq!(b3_json["phase"], "ready");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn control_api_token_enforces_fail_closed_auth_outside_cloud_profile() {
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-issue-223-auth-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        // Non-cloud (local/default) ServerConfig with api_token configured MUST fail closed.
+        let mut cfg = super::ServerConfig::from_mode(false, None);
+        cfg.api_token = Some("local-secret-token".to_owned());
+        cfg.require_api_token = false;
+        cfg.finalize_fail_closed_auth();
+        assert!(
+            cfg.require_api_token,
+            "configured api_token must enforce require_api_token in non-cloud profiles"
+        );
+
+        let server = ControlServer::build_with_config(
+            dir.join("control.json"),
+            Some(dir.join("control.db")),
+            None,
+            DatabaseSchema::Sqlite,
+            false,
+            cfg,
+        )
+        .expect("build local sqlite server");
+
+        // Unauthenticated GET /v1/sandboxes must return 401 Unauthorized.
+        let unauth = server
+            .dispatch_async("GET", "/v1/sandboxes", None, b"")
+            .await;
+        assert_eq!(unauth.status, 401);
+
+        // Wrong Bearer token must return 401 Unauthorized.
+        let wrong = server
+            .dispatch_async("GET", "/v1/sandboxes", Some("Bearer wrong-token"), b"")
+            .await;
+        assert_eq!(wrong.status, 401);
+
+        // Valid Bearer token must succeed with 200 OK.
+        let authed = server
+            .dispatch_async(
+                "GET",
+                "/v1/sandboxes",
+                Some("Bearer local-secret-token"),
+                b"",
+            )
+            .await;
+        assert_eq!(authed.status, 200);
+
+        // Defense-in-depth: even if require_api_token is manually cleared while api_token or JWT
+        // is present, authenticate_request still fails closed with 401 Unauthorized.
+        let mut jwt_cfg = super::ServerConfig::from_mode(false, None);
+        jwt_cfg.require_api_token = false;
+        jwt_cfg.jwt = Some(super::JwtConfig {
+            secret: "jwt-test-secret".to_owned(),
+            issuer: None,
+            audience: None,
+        });
+        let jwt_server = ControlServer::build_with_config(
+            dir.join("control-jwt.json"),
+            Some(dir.join("control-jwt.db")),
+            None,
+            DatabaseSchema::Sqlite,
+            false,
+            jwt_cfg,
+        )
+        .expect("build jwt server");
+        let jwt_unauth = jwt_server
+            .dispatch_async("GET", "/v1/sandboxes", None, b"")
+            .await;
+        assert_eq!(jwt_unauth.status, 401);
+
+        // Local profile with NO configured credentials remains open for local dev.
+        let mut open_cfg = super::ServerConfig::from_mode(false, None);
+        open_cfg.api_token = None;
+        open_cfg.jwt = None;
+        open_cfg.bootstrap_api_keys.clear();
+        open_cfg.require_api_token = false;
+        open_cfg.finalize_fail_closed_auth();
+        assert!(!open_cfg.require_api_token);
+        let open_server = ControlServer::build_with_config(
+            dir.join("control-open.json"),
+            Some(dir.join("control-open.db")),
+            None,
+            DatabaseSchema::Sqlite,
+            false,
+            open_cfg,
+        )
+        .expect("build open local server");
+        let open_resp = open_server
+            .dispatch_async("GET", "/v1/sandboxes", None, b"")
+            .await;
+        assert_eq!(open_resp.status, 200);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

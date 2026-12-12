@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "module": "auth_fail_closed",
+  "ilvm_version": "v1.0.0",
+  "recorded_at_utc": "2026-12-12T00:00:00Z",
+  "spec_path": "formal/ilvm/auth_fail_closed.ilvm",
+  "rust_fsm_path": "crates/mabox-core/src/fsm/service/control.rs",
+  "paper_tracks": ["ilvm", "runtime"],
+  "issue": 223,
+  "invariants": {
+    "safety": [
+      "INV_CONTROL_CRED_NEVER_SILENTLY_IGNORED",
+      "INV_EDGE_METRICS_FAIL_CLOSED",
+      "INV_ACK_SOUNDNESS"
+    ],
+    "liveness": []
+  },
+  "verification": {
+    "states_explored": 1415,
+    "edges_explored": 5662,
+    "unreachable_checkpoints": 0,
+    "mutant_kill": {
+      "killed": 25,
+      "total": 25
+    }
+  },
+  "bugs_caught_by_ilvm": [
+    {
+      "id": "ILVM-223-1",
+      "summary": "Initial immutability check on apply_edge_bind rejected idempotent crash-retry (Cancel(applied=true)) at @bind_edge_token; ILVM surfaced a 4-step counterexample distinguishing idempotent replay from conflicting security-posture rebind.",
+      "invariant": "INV_EDGE_METRICS_FAIL_CLOSED",
+      "steps": 4
+    }
+  ],
+  "hardware_escaped_bugs": [
+    {
+      "id": "HW-223-1",
+      "summary": "On public HTTPS GCP soak deployment (https://34.186.49.183), GET /metrics and GET /_mabox/metrics on mabox-edge-proxy returned HTTP 200 with 3,579 bytes of internal Prometheus metrics unauthenticated.",
+      "modeling_gap": "Edge proxy /metrics route bypassed bearer auth prior to header parsing without an ILVM/FSM fail-closed gate.",
+      "issue": 223
+    },
+    {
+      "id": "HW-223-2",
+      "summary": "Setting MABOX_CONTROL_API_TOKEN (or JWT/API keys) outside MABOX_PROFILE=cloud was silently ignored because require_api_token was coupled solely to require_database/cloud.",
+      "modeling_gap": "Control-plane bootstrap lacked an invariant tying any configured API credential to fail-closed enforcement across all deployment profiles.",
+      "issue": 223
+    }
+  ],
+  "upstream_ilvm_feedback": [],
+  "repro_command": "ilvm check formal/ilvm/auth_fail_closed.ilvm --mutate && cargo test -p mabox-core -p mabox-control -p mabox-proxy --locked"
+}

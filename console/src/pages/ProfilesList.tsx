@@ -107,7 +107,6 @@ export function ProfilesList() {
                     {p.prefer_uffd && <TagPill mono>uffd</TagPill>}
                     {p.evict_on_pause && <TagPill mono>evict-on-pause</TagPill>}
                     {p.track_dirty_pages && <TagPill mono>dirty-pages</TagPill>}
-                    {p.free_page_reporting && <TagPill mono>free-page-rpt</TagPill>}
                     {p.balloon_mib ? <TagPill mono>balloon:{p.balloon_mib}M</TagPill> : null}
                     {p.drive_io_engine && <TagPill mono>io:{p.drive_io_engine}</TagPill>}
                     {p.rootfs_cache_type && <TagPill mono>cache:{p.rootfs_cache_type}</TagPill>}

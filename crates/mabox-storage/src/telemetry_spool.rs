@@ -63,6 +63,16 @@ impl OtlpSignal {
     /// All three OTLP signal partitions in deterministic order.
     pub const ALL: [Self; 3] = [Self::Metrics, Self::Traces, Self::Logs];
 
+    /// Deterministic array slot index for per-signal metadata tables.
+    #[must_use]
+    const fn index(self) -> usize {
+        match self {
+            Self::Metrics => 0,
+            Self::Traces => 1,
+            Self::Logs => 2,
+        }
+    }
+
     /// Canonical lowercase signal partition name used in directory and OSS keys.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -497,6 +507,9 @@ pub struct OtlpShipReport {
 pub struct OtlpDiskSpool {
     config: OtlpDiskSpoolConfig,
     write_lock: Arc<Mutex<()>>,
+    // Tracks each signal's active segment creation/open time independently of
+    // filesystem mtime so steady appends never starve age-based sealing.
+    active_opened_at: Arc<Mutex<[Option<SystemTime>; 3]>>,
 }
 
 impl OtlpDiskSpool {
@@ -507,12 +520,21 @@ impl OtlpDiskSpool {
     /// Returns [`StorageError::Io`] if any spool directory cannot be created.
     pub fn open(config: OtlpDiskSpoolConfig) -> Result<Self, StorageError> {
         fs::create_dir_all(&config.spool_dir).map_err(StorageError::Io)?;
+        let mut opened_at = [None; 3];
         for signal in OtlpSignal::ALL {
-            fs::create_dir_all(config.spool_dir.join(signal.as_str())).map_err(StorageError::Io)?;
+            let signal_dir = config.spool_dir.join(signal.as_str());
+            fs::create_dir_all(&signal_dir).map_err(StorageError::Io)?;
+            let active_path = signal_dir.join(ACTIVE_SEGMENT_NAME);
+            if let Ok(meta) = fs::metadata(&active_path)
+                && meta.len() > 0
+            {
+                opened_at[signal.index()] = meta.created().ok().or_else(|| meta.modified().ok());
+            }
         }
         Ok(Self {
             config,
             write_lock: Arc::new(Mutex::new(())),
+            active_opened_at: Arc::new(Mutex::new(opened_at)),
         })
     }
 
@@ -540,6 +562,22 @@ impl OtlpDiskSpool {
         signal: OtlpSignal,
         single_line_json: &str,
     ) -> Result<Option<PathBuf>, StorageError> {
+        self.append_json_line_at(signal, single_line_json, SystemTime::now())
+    }
+
+    /// Appends one pre-validated single-line OTLP JSON payload at explicit
+    /// timestamp `now` (recording the active segment's open time only when
+    /// opening a fresh segment, never resetting it on subsequent appends).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Io`] on filesystem write/rotation failure.
+    pub fn append_json_line_at(
+        &self,
+        signal: OtlpSignal,
+        single_line_json: &str,
+        now: SystemTime,
+    ) -> Result<Option<PathBuf>, StorageError> {
         if single_line_json.trim().is_empty() {
             return Ok(None);
         }
@@ -549,6 +587,8 @@ impl OtlpDiskSpool {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = self.signal_dir(signal);
         let active_path = dir.join(ACTIVE_SEGMENT_NAME);
+        let prior_meta = fs::metadata(&active_path).ok();
+        let was_open = prior_meta.as_ref().is_some_and(|m| m.len() > 0);
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -562,6 +602,22 @@ impl OtlpDiskSpool {
         file.flush().map_err(StorageError::Io)?;
         let len = file.metadata().map_err(StorageError::Io)?.len();
         drop(file);
+
+        {
+            let mut opened = self
+                .active_opened_at
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let slot = &mut opened[signal.index()];
+            if !was_open {
+                *slot = Some(now);
+            } else if slot.is_none() {
+                *slot = prior_meta
+                    .as_ref()
+                    .and_then(|m| m.created().ok().or_else(|| m.modified().ok()))
+                    .or(Some(now));
+            }
+        }
 
         if len >= self.config.max_segment_bytes.max(1) {
             return self.seal_signal_locked(signal);
@@ -636,32 +692,61 @@ impl OtlpDiskSpool {
         Ok(sealed)
     }
 
-    /// Seals any non-empty `active.otlp.jsonl` across all signals whose last
-    /// modification age meets or exceeds `max_age`.
+    /// Seals any non-empty `active.otlp.jsonl` across all signals whose
+    /// segment open age (`now - opened_at`) meets or exceeds `max_age`.
     ///
     /// # Errors
     ///
     /// Returns [`StorageError::Io`] if metadata inspection or rotation fails.
     pub fn seal_aged_active(&self, max_age: Duration) -> Result<Vec<PathBuf>, StorageError> {
+        self.seal_aged_active_at(max_age, SystemTime::now())
+    }
+
+    /// Deterministic clock variant of [`Self::seal_aged_active`] evaluating open
+    /// age against `now`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Io`] if metadata inspection or rotation fails.
+    pub fn seal_aged_active_at(
+        &self,
+        max_age: Duration,
+        now: SystemTime,
+    ) -> Result<Vec<PathBuf>, StorageError> {
         let _guard = self
             .write_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = SystemTime::now();
         let mut sealed = Vec::new();
         for signal in OtlpSignal::ALL {
             let active_path = self.signal_dir(signal).join(ACTIVE_SEGMENT_NAME);
             let Ok(meta) = fs::metadata(&active_path) else {
+                self.clear_opened_at(signal);
                 continue;
             };
             if meta.len() == 0 {
+                self.clear_opened_at(signal);
                 continue;
             }
-            let age = meta
-                .modified()
-                .ok()
-                .and_then(|mtime| now.duration_since(mtime).ok())
-                .unwrap_or_default();
+            let opened_at = {
+                let mut opened = self
+                    .active_opened_at
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let slot = &mut opened[signal.index()];
+                if let Some(ts) = *slot {
+                    ts
+                } else {
+                    let fallback = meta
+                        .created()
+                        .ok()
+                        .or_else(|| meta.modified().ok())
+                        .unwrap_or(now);
+                    *slot = Some(fallback);
+                    fallback
+                }
+            };
+            let age = now.duration_since(opened_at).unwrap_or_default();
             if age >= max_age
                 && let Some(path) = self.seal_signal_locked(signal)?
             {
@@ -741,15 +826,25 @@ impl OtlpDiskSpool {
         Ok(report)
     }
 
+    fn clear_opened_at(&self, signal: OtlpSignal) {
+        let mut opened = self
+            .active_opened_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        opened[signal.index()] = None;
+    }
+
     fn seal_signal_locked(&self, signal: OtlpSignal) -> Result<Option<PathBuf>, StorageError> {
         let dir = self.signal_dir(signal);
         let active_path = dir.join(ACTIVE_SEGMENT_NAME);
         if !active_path.exists() {
+            self.clear_opened_at(signal);
             return Ok(None);
         }
         let meta = fs::metadata(&active_path).map_err(StorageError::Io)?;
         if meta.len() == 0 {
             let _ = fs::remove_file(&active_path);
+            self.clear_opened_at(signal);
             return Ok(None);
         }
         if let Ok(file) = File::open(&active_path) {
@@ -760,6 +855,7 @@ impl OtlpDiskSpool {
         let sealed_name = format!("{SEALED_PREFIX}{now_ms:016}-{seq:08}{SEALED_SUFFIX}");
         let sealed_path = dir.join(sealed_name);
         fs::rename(&active_path, &sealed_path).map_err(StorageError::Io)?;
+        self.clear_opened_at(signal);
         self.enforce_retention_cap_locked(signal)?;
         Ok(Some(sealed_path))
     }
@@ -992,6 +1088,113 @@ mod tests {
                 .expect("list logs")
                 .len(),
             1
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn issue_224_seal_aged_active_seals_continuously_appended_segment_by_open_time() {
+        let root = std::env::temp_dir().join(format!(
+            "mabox-issue-224-otlp-open-time-{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let mut cfg = OtlpDiskSpoolConfig::new(&root, "mabox-node", "worker-soak-1");
+        cfg.max_segment_bytes = 4 * 1024 * 1024;
+        let spool = OtlpDiskSpool::open(cfg).expect("open spool");
+
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_770_000_001);
+        let max_age = Duration::from_secs(60);
+
+        for step in 0..4_u64 {
+            let now = t0 + Duration::from_secs(step * 15);
+            let sealed_on_append = spool
+                .append_json_line_at(OtlpSignal::Metrics, r#"{"resourceMetrics":[]}"#, now)
+                .expect("append");
+            assert!(sealed_on_append.is_none());
+            let sealed_by_age = spool
+                .seal_aged_active_at(max_age, now)
+                .expect("seal aged check");
+            assert!(
+                sealed_by_age.is_empty(),
+                "segment opened at t0 must not seal early at +{}s",
+                step * 15
+            );
+        }
+
+        let t60 = t0 + Duration::from_secs(60);
+        let _ = spool
+            .append_json_line_at(OtlpSignal::Metrics, r#"{"resourceMetrics":[]}"#, t60)
+            .expect("append at t60");
+        let sealed = spool
+            .seal_aged_active_at(max_age, t60)
+            .expect("seal at t60");
+        assert_eq!(
+            sealed.len(),
+            1,
+            "continuously appended active segment must seal once open age reaches max_age"
+        );
+        assert_eq!(
+            spool
+                .list_sealed_segments_for(OtlpSignal::Metrics)
+                .expect("list sealed")
+                .len(),
+            1
+        );
+
+        let t75 = t0 + Duration::from_secs(75);
+        let _ = spool
+            .append_json_line_at(OtlpSignal::Metrics, r#"{"resourceMetrics":[]}"#, t75)
+            .expect("append fresh segment");
+        assert_eq!(
+            spool
+                .seal_aged_active_at(max_age, t75 + Duration::from_secs(45))
+                .expect("fresh segment age 45s"),
+            Vec::<PathBuf>::new()
+        );
+        assert_eq!(
+            spool
+                .seal_aged_active_at(max_age, t75 + Duration::from_secs(60))
+                .expect("fresh segment age 60s")
+                .len(),
+            1
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn issue_224_seal_aged_active_wall_clock_steady_appends_not_starved_by_mtime() {
+        let root = std::env::temp_dir().join(format!(
+            "mabox-issue-224-otlp-wallclock-{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let mut cfg = OtlpDiskSpoolConfig::new(&root, "mabox-node", "worker-soak-2");
+        cfg.max_segment_bytes = 4 * 1024 * 1024;
+        let spool = OtlpDiskSpool::open(cfg).expect("open spool");
+
+        let max_age = Duration::from_millis(80);
+        let mut sealed_total = 0usize;
+        for _ in 0..7 {
+            spool
+                .append_json_line(OtlpSignal::Metrics, r#"{"resourceMetrics":[]}"#)
+                .expect("append");
+            sealed_total += spool.seal_aged_active(max_age).expect("seal_aged").len();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        sealed_total += spool
+            .seal_aged_active(max_age)
+            .expect("final seal_aged")
+            .len();
+        assert!(
+            sealed_total >= 1,
+            "steady wall-clock appends must still trigger age-based sealing (got {sealed_total})"
         );
 
         let _ = fs::remove_dir_all(&root);

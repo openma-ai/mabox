@@ -69,7 +69,6 @@ export interface RuntimeProfileView {
   evict_on_pause: boolean;
   prefer_uffd: boolean;
   balloon_mib?: number;
-  free_page_reporting: boolean;
   smt?: boolean;
   drive_io_engine?: ProfileDriveIoEngine;
   rootfs_cache_type?: ProfileDriveCacheType;

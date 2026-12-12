@@ -3176,9 +3176,6 @@ pub struct RuntimeProfile {
     /// Optional virtio-balloon target in MiB.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub balloon_mib: Option<u32>,
-    /// Enables virtio-balloon free-page reporting when `balloon_mib` is set.
-    #[serde(default)]
-    pub free_page_reporting: bool,
     /// Optional default egress action applied when caller leaves default policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_network_egress: Option<NetworkAction>,
@@ -3335,11 +3332,9 @@ impl RuntimeProfile {
                 self.name, self.default_vcpu_count
             )));
         }
-        if self.huge_pages == Some(ProfileHugePages::Size2M)
-            && (self.balloon_mib.is_some() || self.free_page_reporting)
-        {
+        if self.huge_pages == Some(ProfileHugePages::Size2M) && self.balloon_mib.is_some() {
             return Err(ControlError::InvalidSpec(format!(
-                "profile {} cannot combine huge_pages=2m with virtio-balloon or free_page_reporting",
+                "profile {} cannot combine huge_pages=2m with virtio-balloon",
                 self.name
             )));
         }
@@ -3402,7 +3397,6 @@ impl ProfileCatalog {
                 evict_on_pause: true,
                 prefer_uffd: true,
                 balloon_mib: None,
-                free_page_reporting: false,
                 default_network_egress: None,
                 smt: None,
                 drive_io_engine: None,
@@ -3438,7 +3432,6 @@ impl ProfileCatalog {
                 evict_on_pause: true,
                 prefer_uffd: true,
                 balloon_mib: None,
-                free_page_reporting: false,
                 default_network_egress: Some(NetworkAction::Deny),
                 smt: None,
                 drive_io_engine: None,
@@ -3473,7 +3466,6 @@ impl ProfileCatalog {
                 evict_on_pause: true,
                 prefer_uffd: true,
                 balloon_mib: Some(512),
-                free_page_reporting: true,
                 default_network_egress: None,
                 smt: None,
                 drive_io_engine: None,
@@ -3512,7 +3504,6 @@ impl ProfileCatalog {
                 evict_on_pause: true,
                 prefer_uffd: true,
                 balloon_mib: Some(512),
-                free_page_reporting: true,
                 default_network_egress: None,
                 smt: None,
                 drive_io_engine: None,
@@ -3550,7 +3541,6 @@ impl ProfileCatalog {
                 evict_on_pause: true,
                 prefer_uffd: true,
                 balloon_mib: None,
-                free_page_reporting: false,
                 default_network_egress: None,
                 smt: None,
                 drive_io_engine: None,
@@ -3587,7 +3577,6 @@ impl ProfileCatalog {
                 evict_on_pause: true,
                 prefer_uffd: true,
                 balloon_mib: None,
-                free_page_reporting: false,
                 default_network_egress: None,
                 smt: None,
                 drive_io_engine: Some(ProfileDriveIoEngine::Async),
@@ -3627,7 +3616,6 @@ impl ProfileCatalog {
                 evict_on_pause: true,
                 prefer_uffd: true,
                 balloon_mib: None,
-                free_page_reporting: false,
                 default_network_egress: None,
                 smt: None,
                 drive_io_engine: Some(ProfileDriveIoEngine::Async),
@@ -17348,7 +17336,6 @@ mod tests {
         assert!(coding.evict_on_pause);
         assert!(coding.prefer_uffd);
         assert_eq!(coding.balloon_mib, Some(512));
-        assert!(coding.free_page_reporting);
         assert_eq!(coding.drive_io_engine, None);
         assert_eq!(coding.rootfs_cache_type, None);
         assert_eq!(coding.huge_pages, None);
@@ -19325,6 +19312,27 @@ mod tests {
     }
 
     #[test]
+    fn issue_224_runtime_profile_ignores_legacy_free_page_reporting_and_omits_on_serialize() {
+        let overlay = ProfileCatalog::from_json_overlay(
+            r#"[{
+                "name": "legacy-fpr",
+                "description": "Legacy profile containing removed balloon knob",
+                "default_vcpu_count": 2,
+                "default_memory_mib": 1024,
+                "balloon_mib": 256,
+                "free_page_reporting": true
+            }]"#,
+        )
+        .expect("legacy JSON with free_page_reporting must deserialize cleanly");
+        let prof = overlay.get("legacy-fpr").expect("profile present");
+        assert_eq!(prof.balloon_mib, Some(256));
+        let encoded = serde_json::to_value(prof).expect("serialize profile");
+        assert!(
+            encoded.get("free_page_reporting").is_none(),
+            "serialized RuntimeProfile must not expose free_page_reporting knob: {encoded}"
+        );
+    }
+    #[test]
     fn ci_runner_profile_vmm_tuning_and_validation() {
         let catalog = ProfileCatalog::builtin();
         let ci = catalog.get("ci-runner").expect("ci-runner preset");
@@ -19337,7 +19345,6 @@ mod tests {
         assert_eq!(ci.default_autopause_idle_ttl_ms, None);
         assert!(!ci.track_dirty_pages);
         assert_eq!(ci.balloon_mib, None);
-        assert!(!ci.free_page_reporting);
         assert_eq!(ci.drive_io_engine, Some(ProfileDriveIoEngine::Async));
         assert_eq!(ci.rootfs_cache_type, Some(ProfileDriveCacheType::Unsafe));
         assert_eq!(ci.huge_pages, None);

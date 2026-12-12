@@ -141,7 +141,7 @@ enabled, and zero remote checkpoint PUTs) apply
 per-workload CPU/memory/disk ceilings and defaults, default TTL/autopause/egress
 rules, allowlisted `rootfs_ref` overrides, and node-side VMM trimming
 (`kernel_ref`, `boot_args`, `track_dirty_pages`, `evict_on_pause`,
-`prefer_uffd`, `balloon_mib`, `free_page_reporting`, optional `smt`,
+`prefer_uffd`, `balloon_mib`, optional `smt`,
 `drive_io_engine` (`sync`/`async` via `io_uring` with host fallback),
 `rootfs_cache_type` (`writeback`/`unsafe` for disposable rootfs & ephemeral shadow
 drives while non-ephemeral `ReadWrite` drives stay `writeback`), `huge_pages`

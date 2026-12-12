@@ -18471,7 +18471,24 @@ pub async fn bind_and_serve(server: ControlServer, address: &str) -> Result<Sock
         tracing::info!("mabox-control-server received shutdown signal; draining");
         let _ = shutdown_tx.send(true);
     });
-    serve_on_listener_with_shutdown(Arc::new(server), listener, shutdown_rx).await?;
+    let server = Arc::new(server);
+    let _otlp_metrics_exporter =
+        crate::observability::OtlpMetricsConfig::from_env("mabox-control-server").and_then(|cfg| {
+            match crate::observability::start_control_otlp_metrics_exporter(
+                cfg,
+                Arc::clone(&server.runtime.metrics),
+            ) {
+                Ok(handle) => Some(handle),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "disabling control OTLP metrics export"
+                    );
+                    None
+                }
+            }
+        });
+    serve_on_listener_with_shutdown(server, listener, shutdown_rx).await?;
     Ok(local_addr)
 }
 

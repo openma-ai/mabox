@@ -1292,6 +1292,12 @@ pub struct EdgeProxyConfig {
     pub route_cache_ttl: Duration,
     /// Maximum number of sandbox route entries retained in the W-TinyLFU route cache.
     pub route_cache_capacity: usize,
+    /// Optional dedicated internal/admin bind address for unauthenticated
+    /// Prometheus metrics scraping (`MABOX_EDGE_METRICS_ADDR`, e.g.
+    /// `127.0.0.1:9091`). Disabled (`None`) by default; public listener
+    /// `/metrics` and `/_mabox/metrics` always fail closed behind
+    /// `control_api_token`.
+    pub metrics_bind: Option<SocketAddr>,
     /// Optional dynamic service discovery self-registration settings.
     pub registration: Option<EdgeRegistrationConfig>,
 }
@@ -1313,6 +1319,7 @@ impl Default for EdgeProxyConfig {
             auto_resume_timeout: DEFAULT_AUTO_RESUME_TIMEOUT,
             route_cache_ttl: DEFAULT_ROUTE_CACHE_TTL,
             route_cache_capacity: DEFAULT_ROUTE_CACHE_CAPACITY,
+            metrics_bind: None,
             registration: None,
         }
     }
@@ -1859,6 +1866,7 @@ fn parse_port_sandbox_label(label: &str) -> Option<(u16, String)> {
 pub struct EdgeProxyHandle {
     public_addr: SocketAddr,
     tunnel_addr: SocketAddr,
+    metrics_addr: Option<SocketAddr>,
     state: Arc<EdgeProxyState>,
     public_stop_tx: watch::Sender<bool>,
     hb_stop_tx: watch::Sender<bool>,
@@ -1881,8 +1889,16 @@ impl EdgeProxyHandle {
     ) -> Result<Self, ProxyError> {
         let public_listener = TcpListener::bind(public_bind).await?;
         let tunnel_listener = TcpListener::bind(tunnel_bind).await?;
+        let metrics_listener = match config.metrics_bind {
+            Some(addr) => Some(TcpListener::bind(addr).await?),
+            None => None,
+        };
         let public_addr = public_listener.local_addr()?;
         let tunnel_addr = tunnel_listener.local_addr()?;
+        let metrics_addr = match metrics_listener.as_ref() {
+            Some(listener) => Some(listener.local_addr()?),
+            None => None,
+        };
         let release_id = std::env::var("MABOX_RELEASE_ID")
             .ok()
             .map(|v| v.trim().to_owned())
@@ -1977,6 +1993,28 @@ impl EdgeProxyHandle {
             }
         });
 
+        if let Some(metrics_listener) = metrics_listener {
+            let metrics_state = Arc::clone(&state);
+            let mut metrics_shutdown = shutdown_rx.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = metrics_shutdown.changed() => break,
+                        accepted = metrics_listener.accept() => {
+                            let Ok((stream, _)) = accepted else {
+                                continue;
+                            };
+                            let _ = stream.set_nodelay(true);
+                            let st = Arc::clone(&metrics_state);
+                            tokio::spawn(async move {
+                                handle_internal_metrics_connection(stream, st).await;
+                            });
+                        }
+                    }
+                }
+            });
+        }
+
         let (hb_stop_tx, mut hb_stop_rx) = watch::channel(false);
         let hb_handle = if let Some(reg) = state.config.registration.clone() {
             let hb_state = Arc::clone(&state);
@@ -2050,6 +2088,7 @@ impl EdgeProxyHandle {
         Ok(Self {
             public_addr,
             tunnel_addr,
+            metrics_addr,
             state,
             public_stop_tx,
             hb_stop_tx,
@@ -2068,6 +2107,12 @@ impl EdgeProxyHandle {
     #[must_use]
     pub const fn tunnel_addr(&self) -> SocketAddr {
         self.tunnel_addr
+    }
+
+    /// Dedicated internal/admin Prometheus metrics listener address, if configured.
+    #[must_use]
+    pub const fn metrics_addr(&self) -> Option<SocketAddr> {
+        self.metrics_addr
     }
 
     /// Returns the lock-free worker reverse-tunnel registry.
@@ -2228,6 +2273,49 @@ impl Drop for EdgeProxyHandle {
     }
 }
 
+fn extract_bearer_from_headers(headers: &[httparse::Header<'_>]) -> Option<String> {
+    for hdr in headers {
+        if hdr.name.eq_ignore_ascii_case("authorization") {
+            let val = String::from_utf8_lossy(hdr.value);
+            let trimmed = val.trim();
+            if let Some(bearer) = trimmed
+                .strip_prefix("Bearer ")
+                .or_else(|| trimmed.strip_prefix("bearer "))
+            {
+                let token = bearer.trim();
+                if !token.is_empty() {
+                    return Some(token.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn handle_internal_metrics_connection(mut client: TcpStream, state: Arc<EdgeProxyState>) {
+    let Ok(Some(InitialPublicConnection::Http(head_bytes, _))) =
+        read_initial_protocol_or_http_head(&mut client).await
+    else {
+        return;
+    };
+    let mut headers_storage = [httparse::EMPTY_HEADER; MAX_INGRESS_HEADERS];
+    let mut req = httparse::Request::new(&mut headers_storage);
+    let Ok(httparse::Status::Complete(_)) = req.parse(&head_bytes) else {
+        let _ =
+            send_simple_response(&mut client, 400, "Bad Request", "malformed HTTP request").await;
+        return;
+    };
+    let method = req.method.unwrap_or("GET");
+    let path = req.path.unwrap_or("/");
+    if method == "GET" && matches!(path, "/metrics" | "/_mabox/metrics") {
+        let workers = state.tunnels.connected_nodes().len();
+        let body = state.stats.render_prometheus(&state.config.pool, workers);
+        let _ = send_prometheus_response_with_connection(&mut client, &body, false).await;
+    } else {
+        let _ = send_json_response(&mut client, 404, "Not Found", r#"{"error":"not found"}"#).await;
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 async fn handle_public_connection(
     mut client: TcpStream,
@@ -2301,6 +2389,31 @@ async fn handle_public_connection(
         }
 
         if method == "GET" && matches!(path, "/metrics" | "/_mabox/metrics") {
+            let expected_api = state
+                .config
+                .control_api_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty());
+            let presented_bearer = extract_bearer_from_headers(req.headers);
+            let bearer_matches = matches!(
+                (expected_api, presented_bearer.as_deref()),
+                (Some(expected), Some(presented)) if constant_time_str_eq(presented, expected)
+            );
+            if !mabox_core::fsm::service::evaluate_edge_public_metrics_access(
+                expected_api.is_some(),
+                bearer_matches,
+            ) {
+                state.stats.auth_rejections.fetch_add(1, Ordering::Relaxed);
+                let _ = send_json_response(
+                    &mut client,
+                    401,
+                    "Unauthorized",
+                    r#"{"error":"unauthorized: metrics endpoint requires bearer token or dedicated internal metrics listener"}"#,
+                )
+                .await;
+                return;
+            }
             let workers = state.tunnels.connected_nodes().len();
             let body = state.stats.render_prometheus(&state.config.pool, workers);
             let keep = req_wants_keep_alive;
@@ -5445,9 +5558,45 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn edge_proxy_metrics_endpoint_renders_prometheus_format() {
+        // 1. Public listener with NO control_api_token MUST fail closed (401 Unauthorized).
+        let unconfigured_handle = EdgeProxyHandle::bind(
+            "127.0.0.1:0".parse().expect("addr"),
+            "127.0.0.1:0".parse().expect("addr"),
+            EdgeProxyConfig {
+                pool: "us-east-1".to_owned(),
+                ..EdgeProxyConfig::default()
+            },
+            Arc::new(DummyResolver),
+        )
+        .await
+        .expect("bind edge proxy");
+        assert!(unconfigured_handle.metrics_addr().is_none());
+
+        for path in ["/metrics", "/_mabox/metrics"] {
+            let mut stream = TcpStream::connect(unconfigured_handle.public_addr())
+                .await
+                .expect("connect");
+            let req =
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            stream.write_all(req.as_bytes()).await.expect("write");
+            let mut resp = Vec::new();
+            stream.read_to_end(&mut resp).await.expect("read");
+            let text = String::from_utf8(resp).expect("utf8");
+            assert!(
+                text.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+                "unauthenticated public {path} without token must return 401, got: {text}"
+            );
+        }
+
+        // 2. Public listener WITH control_api_token rejects missing/wrong bearer (401)
+        //    and serves Prometheus format (200) on valid Bearer; dedicated internal
+        //    metrics_bind serves Prometheus format (200) without bearer auth.
         let cfg = EdgeProxyConfig {
             pool: "us-east-1".to_owned(),
+            control_api_token: Some("edge-metrics-secret".to_owned()),
+            metrics_bind: Some("127.0.0.1:0".parse().expect("addr")),
             ..EdgeProxyConfig::default()
         };
         let handle = EdgeProxyHandle::bind(
@@ -5458,22 +5607,92 @@ mod tests {
         )
         .await
         .expect("bind edge proxy");
+        let internal_metrics_addr = handle.metrics_addr().expect("internal metrics addr");
 
         for path in ["/metrics", "/_mabox/metrics"] {
-            let mut stream = TcpStream::connect(handle.public_addr())
+            // Public without Authorization -> 401
+            let mut unauth_stream = TcpStream::connect(handle.public_addr())
                 .await
                 .expect("connect");
             let req =
                 format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-            stream.write_all(req.as_bytes()).await.expect("write");
+            unauth_stream
+                .write_all(req.as_bytes())
+                .await
+                .expect("write");
             let mut resp = Vec::new();
-            stream.read_to_end(&mut resp).await.expect("read");
+            unauth_stream.read_to_end(&mut resp).await.expect("read");
+            let text = String::from_utf8(resp).expect("utf8");
+            assert!(
+                text.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+                "unauthenticated public {path} must return 401, got: {text}"
+            );
+
+            // Public with wrong Bearer -> 401
+            let mut wrong_stream = TcpStream::connect(handle.public_addr())
+                .await
+                .expect("connect");
+            let req = format!(
+                "GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong\r\nConnection: close\r\n\r\n"
+            );
+            wrong_stream.write_all(req.as_bytes()).await.expect("write");
+            let mut resp = Vec::new();
+            wrong_stream.read_to_end(&mut resp).await.expect("read");
+            let text = String::from_utf8(resp).expect("utf8");
+            assert!(
+                text.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+                "wrong bearer on public {path} must return 401, got: {text}"
+            );
+
+            // Public with valid Bearer -> 200 OK Prometheus format
+            let mut authed_stream = TcpStream::connect(handle.public_addr())
+                .await
+                .expect("connect");
+            let req = format!(
+                "GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer edge-metrics-secret\r\nConnection: close\r\n\r\n"
+            );
+            authed_stream
+                .write_all(req.as_bytes())
+                .await
+                .expect("write");
+            let mut resp = Vec::new();
+            authed_stream.read_to_end(&mut resp).await.expect("read");
             let text = String::from_utf8(resp).expect("utf8");
             assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
             assert!(text.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8"));
             assert!(text.contains("mabox_edge_requests_total{pool=\"us-east-1\"}"));
             assert!(text.contains("mabox_edge_connected_workers{pool=\"us-east-1\"} 0"));
+
+            // Dedicated internal metrics listener -> 200 OK without auth
+            let mut internal_stream = TcpStream::connect(internal_metrics_addr)
+                .await
+                .expect("connect internal");
+            let req =
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            internal_stream
+                .write_all(req.as_bytes())
+                .await
+                .expect("write");
+            let mut resp = Vec::new();
+            internal_stream.read_to_end(&mut resp).await.expect("read");
+            let text = String::from_utf8(resp).expect("utf8");
+            assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
+            assert!(text.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8"));
+            assert!(text.contains("mabox_edge_connected_workers{pool=\"us-east-1\"} 0"));
         }
+
+        // Dedicated internal metrics listener rejects non-metrics paths with 404.
+        let mut not_found_stream = TcpStream::connect(internal_metrics_addr)
+            .await
+            .expect("connect internal");
+        not_found_stream
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("write");
+        let mut resp = Vec::new();
+        not_found_stream.read_to_end(&mut resp).await.expect("read");
+        let text = String::from_utf8(resp).expect("utf8");
+        assert!(text.starts_with("HTTP/1.1 404 Not Found\r\n"));
     }
 
     #[test]

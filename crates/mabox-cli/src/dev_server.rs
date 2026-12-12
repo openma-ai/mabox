@@ -742,6 +742,7 @@ pub async fn start_dev_server(
         idle_poll_initial: Duration::from_millis(25),
         idle_poll_max: Duration::from_millis(250),
         local_gc_interval: None,
+        remote_gc_interval: None,
         cloud_only: false,
         cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
         allowed_rootfs_dirs: Vec::new(),

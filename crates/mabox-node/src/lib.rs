@@ -4409,12 +4409,20 @@ impl FirecrackerRuntime {
         source_sandbox: &str,
         checkpoint_id: &str,
     ) -> Result<Option<mabox_storage::GcReport>, FirecrackerRuntimeError> {
-        self.storage
-            .remove_checkpoint_local_only(source_sandbox, checkpoint_id)
+        let reclaimed = self
+            .storage
+            .remove_checkpoint_and_reclaim_local(source_sandbox, checkpoint_id, true)
             .map_err(FirecrackerRuntimeError::Storage)?;
         match self.storage.gc(SystemTime::now()) {
-            Ok(report) => Ok(Some(report)),
-            Err(StorageError::GcInProgress) => Ok(None),
+            Ok(mut report) => {
+                report.scanned_blobs = report.scanned_blobs.saturating_add(reclaimed.scanned_blobs);
+                report.deleted_blobs = report.deleted_blobs.saturating_add(reclaimed.deleted_blobs);
+                report.retained_blobs = report
+                    .retained_blobs
+                    .saturating_add(reclaimed.retained_blobs);
+                Ok(Some(report))
+            }
+            Err(StorageError::GcInProgress) => Ok(Some(reclaimed)),
             Err(error) => Err(FirecrackerRuntimeError::Storage(error)),
         }
     }
@@ -4432,12 +4440,20 @@ impl FirecrackerRuntime {
         source_sandbox: &str,
         checkpoint_id: &str,
     ) -> Result<Option<mabox_storage::GcReport>, FirecrackerRuntimeError> {
-        self.storage
-            .remove_checkpoint(source_sandbox, checkpoint_id)
+        let reclaimed = self
+            .storage
+            .remove_checkpoint_and_reclaim_local(source_sandbox, checkpoint_id, false)
             .map_err(FirecrackerRuntimeError::Storage)?;
         match self.storage.gc(SystemTime::now()) {
-            Ok(report) => Ok(Some(report)),
-            Err(StorageError::GcInProgress) => Ok(None),
+            Ok(mut report) => {
+                report.scanned_blobs = report.scanned_blobs.saturating_add(reclaimed.scanned_blobs);
+                report.deleted_blobs = report.deleted_blobs.saturating_add(reclaimed.deleted_blobs);
+                report.retained_blobs = report
+                    .retained_blobs
+                    .saturating_add(reclaimed.retained_blobs);
+                Ok(Some(report))
+            }
+            Err(StorageError::GcInProgress) => Ok(Some(reclaimed)),
             Err(error) => Err(FirecrackerRuntimeError::Storage(error)),
         }
     }
@@ -7964,6 +7980,18 @@ impl RuntimeControl for FirecrackerRuntime {
                         id.as_str()
                     );
                 }
+                if let Err(error) = self
+                    .storage
+                    .reclaim_ephemeral_pause_checkpoints_for_sandbox(
+                        id.as_str(),
+                        &std::collections::BTreeSet::new(),
+                    )
+                {
+                    eprintln!(
+                        "mabox destroy (evicted_paused) failed to reclaim ephemeral pause checkpoints sandbox_id={} error={error}",
+                        id.as_str()
+                    );
+                }
                 self.last_telemetry.insert(
                     id.clone(),
                     SandboxTelemetrySnapshot {
@@ -8077,6 +8105,18 @@ impl RuntimeControl for FirecrackerRuntime {
         if let Err(error) = self.storage.unpin_owner(id.as_str()) {
             eprintln!(
                 "mabox destroy failed to unpin storage owner sandbox_id={} error={error}",
+                id.as_str()
+            );
+        }
+        if let Err(error) = self
+            .storage
+            .reclaim_ephemeral_pause_checkpoints_for_sandbox(
+                id.as_str(),
+                &std::collections::BTreeSet::new(),
+            )
+        {
+            eprintln!(
+                "mabox destroy failed to reclaim ephemeral pause checkpoints sandbox_id={} error={error}",
                 id.as_str()
             );
         }

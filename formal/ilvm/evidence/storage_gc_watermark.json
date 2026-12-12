@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "module": "storage_gc_watermark",
+  "spec_path": "formal/ilvm/storage_gc_watermark.ilvm",
+  "issue": 222,
+  "paper_tracks": ["ilvm", "storage", "runtime"],
+  "ilvm_version": "1.0.0",
+  "verification": {
+    "status": "OK",
+    "states_explored": 372,
+    "edges_explored": 1512,
+    "truncated": false,
+    "u64_bound_clipped": false,
+    "reachable_checkpoints": [
+      "destroy_pause_reclaim",
+      "remote_gc_sweep",
+      "watermark_evict"
+    ],
+    "unreachable_checkpoints": [],
+    "safety_invariants": [
+      "INV_NO_REMOTE_LIVE_OR_GRACE_DELETE",
+      "INV_WATERMARK_EVICTION_SAFE",
+      "INV_DESTROY_PAUSE_RECLAIM_SAFE"
+    ],
+    "liveness_properties": [
+      "LIVE_REMOTE_ORPHAN_RECLAIMED",
+      "LIVE_LOW_HOST_DISK_EVICTS_CACHE",
+      "LIVE_DESTROYED_PAUSE_CKPT_RECLAIMED"
+    ],
+    "mutation_testing": {
+      "killed": 16,
+      "total": 16,
+      "kill_rate_pct": 100.0
+    }
+  },
+  "empirical_origin": {
+    "source": "17h GCP US-East production soak test (30 mixed snapshot/fork/volume waves + Pause/Resume experiments)",
+    "findings": [
+      {
+        "id": "SOAK-222-1",
+        "track": "remote_gc",
+        "symptom": "LayerStore::gc_remote_at / gc_remote_with_authoritative_live_set were never wired into mabox-node-agent production GC loop; GCS bucket retained ~714 MiB of uncollected snapshot delta blobs (788.5 MiB total including 74.66 MiB OTLP) after all 30 waves deleted every sandbox and snapshot.",
+        "fix": "Added ManagedRuntime::run_remote_gc / run_remote_gc_with_authoritative_live_set and scheduled periodic non-blocking remote GC (MABOX_REMOTE_GC_INTERVAL_SECS, default 300s when remote backend is configured) enforcing the cross-node gc_grace window."
+      },
+      {
+        "id": "SOAK-222-2",
+        "track": "host_disk_watermark",
+        "symptom": "Local CAS cache eviction only checked configured NVMe cache byte ceilings and ignored host filesystem free space (statvfs); host disk_free_mb dipped to 7,848 MiB / 120 GiB without triggering fallback cache eviction.",
+        "fix": "Added pure Sans-I/O compute_host_disk_watermark_reclaim_bytes in mabox-core and statvfs watermark guard (LayerStore::enforce_host_disk_watermark, automatic floor min(10% total, 10 GiB) or MABOX_STORAGE_MIN_FREE_BYTES override) wired into cache enforcement and local GC."
+      },
+      {
+        "id": "SOAK-222-3",
+        "track": "destroy_pause_checkpoint_cleanup",
+        "symptom": "Experiment 2b/3 (exp3-1797049029735-3a555f) ran 2 pause->resume cycles followed by destroy; VM exited cleanly but host disk_free_mb dropped by 2.1 GiB (86,509 MiB -> 84,408 MiB) because local pause checkpoint manifests and freshly-written blobs remained retained on disk.",
+        "fix": "Added pure Sans-I/O should_reclaim_pause_checkpoint_on_destroy and is_ephemeral_pause_checkpoint_id in mabox-core, immediate targeted unreferenced-blob reclamation on destroy in LayerStore/FirecrackerRuntime for ephemeral pause checkpoints, and control-plane safety-checked deletion on Stopped events preserving externally pinned templates/snapshots."
+      }
+    ]
+  },
+  "rust_implementation": {
+    "sans_io_fsm": "crates/mabox-core/src/fsm/checkpoint/lifecycle.rs",
+    "storage_engine": "crates/mabox-storage/src/lib.rs",
+    "node_runtime": [
+      "crates/mabox-node/src/lib.rs",
+      "crates/mabox-node/src/runtime.rs",
+      "crates/mabox-node/src/worker.rs",
+      "crates/mabox-node/src/bin/mabox-node-agent.rs"
+    ],
+    "control_plane": "crates/mabox-control/src/http_server.rs"
+  }
+}

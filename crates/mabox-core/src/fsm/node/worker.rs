@@ -296,9 +296,7 @@ pub fn evaluate_adaptive_poll_wait_ms(
         return Some(0);
     }
     if urgency == WorkerPollUrgency::InFlightWork {
-        let base_wait = long_poll_ms
-            .or_else(|| active_long_poll_ms.filter(|&ms| ms > 0))
-            .unwrap_or(0);
+        let base_wait = long_poll_ms.or(active_long_poll_ms).unwrap_or(0);
         return Some(base_wait.min(IN_FLIGHT_LONG_POLL_CAP_MS));
     }
     if let Some(explicit) = long_poll_ms {

@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "module": "post_restore_admission",
+  "ilvm_version": "v1.0.0",
+  "recorded_at_utc": "2026-12-11T00:00:00Z",
+  "spec_path": "formal/ilvm/post_restore_admission.ilvm",
+  "rust_fsm_path": "crates/mabox-core/src/fsm/node/post_restore_admission.rs",
+  "paper_tracks": ["ilvm", "runtime"],
+  "issue": 104,
+  "invariants": {
+    "safety": [
+      "INV-S31 (INV_NO_EXEC_BEFORE_RESEED)",
+      "INV-S32 (INV_FORK_SEED_UNIQUENESS)",
+      "INV-S33 (INV_NO_SILENT_ADMIT_ON_FAILURE)",
+      "INV_NO_STALE_EPOCH_ACK"
+    ],
+    "liveness": [
+      "LIVE_REPLICA_A_ADMITS",
+      "LIVE_REPLICA_B_ADMITS"
+    ]
+  },
+  "bugs_caught_by_ilvm": [
+    {
+      "id": "BUG-104-1",
+      "category": "protocol",
+      "stage": "pre_merge",
+      "counterexample_summary": "mabox-guest-agent mix_host_entropy() only wrote seed bytes to /dev/urandom without issuing Linux ioctl(RNDRESEEDCRNG); on Linux 5.18-6.12 drivers/char/random.c, write(/dev/urandom) mixes input_pool without triggering crng_reseed(), allowing sibling snapshot forks to observe identical ChaCha20 getrandom(2) output immediately after restore."
+    },
+    {
+      "id": "BUG-104-2",
+      "category": "concurrency",
+      "stage": "pre_merge",
+      "counterexample_summary": "FirecrackerRuntime::restore_with_policy spawned sync_clock in a detached background thread when is_lazy_remote was true and ignored all errors (let _ = ...), allowing the first user exec to race ahead of guest clock/entropy reseed."
+    },
+    {
+      "id": "BUG-104-3",
+      "category": "fencing",
+      "stage": "pre_merge",
+      "counterexample_summary": "mabox-node never invoked Payload::PostRestoreHandshake on Firecracker restore/resume or Apple VZ snapshot restore, and never configured Firecracker PUT /entropy (virtio-rng), leaving restored and forked MicroVMs without host CSPRNG entropy injection."
+    }
+  ],
+  "hardware_escaped_bugs": [],
+  "upstream_ilvm_feedback": [],
+  "repro_command": "cargo test -p mabox-core post_restore_admission --locked && python3 scripts/check_fvdd.py"
+}

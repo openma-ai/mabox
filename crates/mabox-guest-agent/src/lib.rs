@@ -1915,14 +1915,44 @@ fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+mod linux_crng {
+    use std::os::fd::RawFd;
+
+    // Linux uapi/linux/random.h: `#define RNDRESEEDCRNG _IO('R', 0x07)` (Linux >= 4.17).
+    // Forces `drivers/char/random.c` to immediately reseed `base_crng` from the
+    // input pool containing the freshly written host CSPRNG seed so sibling
+    // snapshot forks cannot draw correlated ChaCha20 keystreams from getrandom(2).
+    nix::ioctl_none!(rnd_reseed_crng_ioctl, b'R', 0x07);
+
+    pub(super) fn force_reseed_crng(fd: RawFd) -> bool {
+        // SAFETY: `RNDRESEEDCRNG` takes no pointer arguments and operates solely on
+        // the open `/dev/urandom` file descriptor `fd`.
+        match unsafe { rnd_reseed_crng_ioctl(fd) } {
+            // Pre-4.17 kernels without RNDRESEEDCRNG report ENOTTY; unprivileged
+            // non-root unit test runners report EPERM. Inside a guest microVM
+            // where guest-agent runs as root, any other failure fails closed.
+            Ok(_) | Err(nix::errno::Errno::ENOTTY) => true,
+            Err(nix::errno::Errno::EPERM) => !nix::unistd::geteuid().is_root(),
+            Err(_) => false,
+        }
+    }
+}
+
 fn mix_host_entropy(seed: &[u8]) -> bool {
     if seed.is_empty() {
         return false;
     }
     #[cfg(target_os = "linux")]
     {
+        use std::os::fd::AsRawFd;
+
         if let Ok(mut file) = fs::OpenOptions::new().write(true).open("/dev/urandom") {
-            return file.write_all(seed).is_ok();
+            if file.write_all(seed).is_err() {
+                return false;
+            }
+            return linux_crng::force_reseed_crng(file.as_raw_fd());
         }
         false
     }

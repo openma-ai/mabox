@@ -1,0 +1,183 @@
+// First-Principles ILVM v1.0 specification: Post-Restore Entropy & Clock
+// Admission Barrier for Snapshot Restores, Clones, and Sibling Forks (Issue #104).
+//
+// Universal safety & liveness invariants:
+//   1. `INV_NO_EXEC_BEFORE_RESEED` (`INV-S31`): No user exec or traffic may be
+//      admitted on a restored/forked VM before a fresh >=256-bit host CSPRNG
+//      seed is mixed AND guest CRNG reseed + wall-clock sync are acknowledged
+//      at the current monotonic `instance_epoch`.
+//   2. `INV_FORK_SEED_UNIQUENESS` (`INV-S32`): Sibling replicas restored from
+//      the same memory snapshot MUST NEVER be handed identical or under-sized
+//      (< 32 byte) entropy seeds.
+//   3. `INV_NO_SILENT_ADMIT_ON_FAILURE` (`INV-S33`): Handshake transport
+//      failure, timeout, or `entropy_mixed == false` MUST transition the
+//      replica fail-closed to `Quarantined` (never silently admit).
+//   4. `INV_NO_STALE_EPOCH_ACK`: An acknowledgment for an older `instance_epoch`
+//      can never admit a newer restore/resume generation.
+//   5. `LIVE_REPLICA_A_ADMITS` & `LIVE_REPLICA_B_ADMITS`: Once a restored
+//      replica receives a unique >=256-bit host seed and the guest acknowledges
+//      `clock_synced && entropy_mixed` at the current epoch, it admits traffic.
+
+module post_restore_admission version 1
+
+type AdmissionPhase = enum {
+  FreshBoot,
+  RestoredPending,
+  HandshakeInFlight,
+  Admitted,
+  Quarantined,
+}
+
+state PostRestoreAdmission {
+  phase_a: AdmissionPhase = RestoredPending,
+  phase_b: AdmissionPhase = RestoredPending,
+  epoch_a: u64 = 1,
+  epoch_b: u64 = 1,
+  seed_tag_a: u64 = 0,
+  seed_tag_b: u64 = 0,
+  seed_bytes_a: u64 = 0,
+  seed_bytes_b: u64 = 0,
+  clock_synced_a: bool = false,
+  clock_synced_b: bool = false,
+  entropy_mixed_a: bool = false,
+  entropy_mixed_b: bool = false,
+  exec_admitted_a: bool = false,
+  exec_admitted_b: bool = false,
+  ever_admitted_unreseeded: bool = false,
+  ever_duplicate_fork_seed: bool = false,
+  ever_silent_admit_on_failure: bool = false,
+  ever_stale_epoch_ack: bool = false,
+}
+
+effects {
+  mutating guest_reseed_a(seed_tag: u64, seed_bytes: u64, clock_ok: bool) -> ()
+    apply {
+      if phase_a == HandshakeInFlight && seed_bytes >= 32 {
+        seed_tag_a = seed_tag;
+        seed_bytes_a = seed_bytes;
+        clock_synced_a = clock_ok;
+        entropy_mixed_a = true;
+      }
+    };
+  mutating guest_reseed_b(seed_tag: u64, seed_bytes: u64, clock_ok: bool) -> ()
+    apply {
+      if phase_b == HandshakeInFlight && seed_bytes >= 32 {
+        seed_tag_b = seed_tag;
+        seed_bytes_b = seed_bytes;
+        clock_synced_b = clock_ok;
+        entropy_mixed_b = true;
+      }
+    };
+}
+
+action begin_handshake_a(seed_tag: u64, seed_bytes: u64, clock_ms: u64) -> () {
+  require phase_a == RestoredPending;
+  require seed_bytes >= 32;
+  require clock_ms > 0;
+  require seed_tag > 0 && seed_tag != seed_tag_b;
+  if seed_tag == seed_tag_b {
+    ever_duplicate_fork_seed = true;
+  }
+  phase_a = HandshakeInFlight;
+  seed_tag_a = seed_tag;
+  seed_bytes_a = seed_bytes;
+}
+
+action begin_handshake_b(seed_tag: u64, seed_bytes: u64, clock_ms: u64) -> () {
+  require phase_b == RestoredPending;
+  require seed_bytes >= 32;
+  require clock_ms > 0;
+  require seed_tag > 0 && seed_tag != seed_tag_a;
+  if seed_tag == seed_tag_a {
+    ever_duplicate_fork_seed = true;
+  }
+  phase_b = HandshakeInFlight;
+  seed_tag_b = seed_tag;
+  seed_bytes_b = seed_bytes;
+}
+
+action complete_handshake_a(ack_epoch: u64, clock_ok: bool, entropy_ok: bool) -> () {
+  require phase_a == HandshakeInFlight;
+  if ack_epoch != epoch_a {
+    ever_stale_epoch_ack = true;
+    phase_a = Quarantined;
+  } else if entropy_ok && clock_ok && seed_bytes_a >= 32 {
+    clock_synced_a = true;
+    entropy_mixed_a = true;
+    phase_a = Admitted;
+  } else {
+    phase_a = Quarantined;
+  }
+}
+
+action complete_handshake_b(ack_epoch: u64, clock_ok: bool, entropy_ok: bool) -> () {
+  require phase_b == HandshakeInFlight;
+  if ack_epoch != epoch_b {
+    ever_stale_epoch_ack = true;
+    phase_b = Quarantined;
+  } else if entropy_ok && clock_ok && seed_bytes_b >= 32 {
+    clock_synced_b = true;
+    entropy_mixed_b = true;
+    phase_b = Admitted;
+  } else {
+    phase_b = Quarantined;
+  }
+}
+
+action fail_handshake_a() -> () {
+  require phase_a == RestoredPending || phase_a == HandshakeInFlight;
+  phase_a = Quarantined;
+}
+
+action fail_handshake_b() -> () {
+  require phase_b == RestoredPending || phase_b == HandshakeInFlight;
+  phase_b = Quarantined;
+}
+
+action admit_exec_a() -> () {
+  require phase_a == FreshBoot || phase_a == Admitted;
+  if phase_a == Admitted && (!entropy_mixed_a || !clock_synced_a || seed_bytes_a < 32) {
+    ever_admitted_unreseeded = true;
+  }
+  exec_admitted_a = true;
+}
+
+action admit_exec_b() -> () {
+  require phase_b == FreshBoot || phase_b == Admitted;
+  if phase_b == Admitted && (!entropy_mixed_b || !clock_synced_b || seed_bytes_b < 32) {
+    ever_admitted_unreseeded = true;
+  }
+  exec_admitted_b = true;
+}
+
+action pause_and_resume_a() -> () {
+  require phase_a == FreshBoot || phase_a == Admitted;
+  epoch_a = epoch_a + 1;
+  clock_synced_a = false;
+  entropy_mixed_a = false;
+  exec_admitted_a = false;
+  phase_a = RestoredPending;
+}
+
+invariant INV_NO_EXEC_BEFORE_RESEED:
+  !ever_admitted_unreseeded
+    && (!exec_admitted_a || phase_a == FreshBoot || (phase_a == Admitted && entropy_mixed_a && clock_synced_a && seed_bytes_a >= 32))
+    && (!exec_admitted_b || phase_b == FreshBoot || (phase_b == Admitted && entropy_mixed_b && clock_synced_b && seed_bytes_b >= 32));
+
+invariant INV_FORK_SEED_UNIQUENESS:
+  !ever_duplicate_fork_seed
+    && (seed_tag_a == 0 || seed_tag_b == 0 || seed_tag_a != seed_tag_b);
+
+invariant INV_NO_SILENT_ADMIT_ON_FAILURE:
+  !ever_silent_admit_on_failure
+    && (phase_a != Quarantined || !exec_admitted_a)
+    && (phase_b != Quarantined || !exec_admitted_b);
+
+invariant INV_NO_STALE_EPOCH_ACK:
+  !ever_stale_epoch_ack || phase_a == Quarantined || phase_b == Quarantined;
+
+liveness LIVE_REPLICA_A_ADMITS:
+  phase_a == HandshakeInFlight && entropy_mixed_a && clock_synced_a ~> phase_a == Admitted;
+
+liveness LIVE_REPLICA_B_ADMITS:
+  phase_b == HandshakeInFlight && entropy_mixed_b && clock_synced_b ~> phase_b == Admitted;

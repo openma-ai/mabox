@@ -166,6 +166,16 @@ impl FirecrackerClient {
         self.put_json("/vsock", vsock)
     }
 
+    /// Configures the guest virtio-rng entropy device (`PUT /entropy`, Firecracker >= v1.4).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerError`] when the API socket cannot be reached or
+    /// Firecracker rejects the entropy device configuration.
+    pub fn put_entropy(&self, entropy: &EntropyDevice) -> Result<(), FirecrackerError> {
+        self.put_json("/entropy", entropy)
+    }
+
     /// Configures the guest virtio-balloon device before boot.
     ///
     /// # Errors
@@ -520,6 +530,16 @@ impl FirecrackerSession {
     /// Firecracker rejects the device configuration.
     pub fn put_vsock(&mut self, vsock: &Vsock) -> Result<(), FirecrackerError> {
         self.put_json("/vsock", vsock)
+    }
+
+    /// Configures the guest virtio-rng entropy device (`PUT /entropy`, Firecracker >= v1.4).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerError`] when the API socket cannot be reached or
+    /// Firecracker rejects the entropy device configuration.
+    pub fn put_entropy(&mut self, entropy: &EntropyDevice) -> Result<(), FirecrackerError> {
+        self.put_json("/entropy", entropy)
     }
 
     /// Configures the guest virtio-balloon device before boot.
@@ -1074,6 +1094,13 @@ pub struct Vsock {
     pub vsock_id: String,
     pub guest_cid: u32,
     pub uds_path: String,
+}
+
+/// Firecracker guest `virtio-rng` entropy device configuration (`PUT /entropy`).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct EntropyDevice {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_limiter: Option<RateLimiter>,
 }
 
 /// Firecracker virtio-balloon device configuration.
@@ -1885,6 +1912,52 @@ mod tests {
 
         assert_eq!(request_count.load(Ordering::SeqCst), 5);
         assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_and_client_put_entropy_send_exact_rest_payload() {
+        let socket_path = unique_socket_path("ent");
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = UnixListener::bind(&socket_path).expect("socket should bind");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("server accept");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+            let req1 = read_test_http_request(&mut reader).expect("read default entropy");
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                .expect("write 204");
+            let req2 = read_test_http_request(&mut reader).expect("read rate-limited entropy");
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                .expect("write 204");
+            (req1, req2)
+        });
+
+        let mut session = crate::FirecrackerSession::new(&socket_path);
+        session
+            .put_entropy(&crate::EntropyDevice::default())
+            .expect("session default put_entropy should succeed");
+        session
+            .put_entropy(&crate::EntropyDevice {
+                rate_limiter: Some(crate::RateLimiter {
+                    bandwidth: Some(crate::TokenBucket {
+                        size: 4096,
+                        one_time_burst: None,
+                        refill_time: 100,
+                    }),
+                    ops: None,
+                }),
+            })
+            .expect("session rate-limited put_entropy should succeed");
+
+        let ((req1_line, body1), (req2_line, body2)) = server.join().expect("server should join");
+        let _ = std::fs::remove_file(&socket_path);
+        assert!(req1_line.starts_with("PUT /entropy HTTP/1.1"));
+        assert_eq!(body1.as_slice(), b"{}");
+        assert!(req2_line.starts_with("PUT /entropy HTTP/1.1"));
+        let val2: serde_json::Value = serde_json::from_slice(&body2).expect("valid json");
+        assert_eq!(val2["rate_limiter"]["bandwidth"]["size"], 4096);
     }
 
     #[cfg(unix)]

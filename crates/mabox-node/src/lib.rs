@@ -21,10 +21,10 @@ use mabox_control::{
 };
 use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use mabox_firecracker::{
-    BootSource, CpuTemplate, Drive, DriveCacheType, DriveIoEngine, FirecrackerClient,
-    FirecrackerError, FirecrackerSession, MachineConfig, MemoryBackend, MemoryBackendType,
-    NetworkInterface, NetworkOverride, PmemDevice, RateLimiter, SnapshotCreate, SnapshotLoad,
-    SnapshotType, Vsock, VsockOverride, firecracker_version_supports_pmem,
+    BootSource, CpuTemplate, Drive, DriveCacheType, DriveIoEngine, EntropyDevice,
+    FirecrackerClient, FirecrackerError, FirecrackerSession, MachineConfig, MemoryBackend,
+    MemoryBackendType, NetworkInterface, NetworkOverride, PmemDevice, RateLimiter, SnapshotCreate,
+    SnapshotLoad, SnapshotType, Vsock, VsockOverride, firecracker_version_supports_pmem,
 };
 use mabox_protocol::{DirEntry, Frame, OutputStream, Payload, read_frame, write_frame};
 use mabox_proxy::{
@@ -2314,6 +2314,9 @@ struct FirecrackerRecord {
     /// Authoritative pure Sans-I/O execution & egress-fencing phase
     /// (`mabox_core::fsm::node::RuntimeInstanceLifecycleFsm`).
     lifecycle: mabox_core::fsm::node::RuntimeInstancePhase,
+    /// Authoritative pure Sans-I/O post-restore entropy & clock admission
+    /// barrier (`mabox_core::fsm::node::PostRestoreAdmissionFsm`, Issue #104).
+    admission: mabox_core::fsm::node::PostRestoreAdmissionFsm,
 }
 
 impl FirecrackerRecord {
@@ -4267,6 +4270,12 @@ impl FirecrackerRuntime {
             .sandboxes
             .get(id)
             .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
+        if let Err(err) = record.admission.check_exec_admission() {
+            return Err(FirecrackerRuntimeError::Policy(format!(
+                "sandbox {} blocked by post-restore entropy barrier: {err:?}",
+                id.as_str()
+            )));
+        }
         let mut base_env = record.policy.template_env.clone();
         base_env.extend(record.proxy_env.iter().map(|(k, v)| (k.clone(), v.clone())));
         Ok(FirecrackerExecHandle {
@@ -5453,6 +5462,7 @@ impl FirecrackerRuntime {
             cgroup_dir,
             vfs_pmem_slab: prepared_mounts.vfs_pmem_slab,
             lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
+            admission: mabox_core::fsm::node::PostRestoreAdmissionFsm::new_fresh_boot(),
         };
         let _ = self.write_reattach_manifest(id, &record);
         self.evicted_paused.remove(id);
@@ -6036,6 +6046,7 @@ impl FirecrackerRuntime {
                 cgroup_dir: None,
                 vfs_pmem_slab: None,
                 lifecycle,
+                admission: mabox_core::fsm::node::PostRestoreAdmissionFsm::new_fresh_boot(),
             };
             let _ = self.write_reattach_manifest(&id, &record);
             self.sandboxes.insert(id.clone(), record);
@@ -6650,6 +6661,20 @@ impl FirecrackerRuntime {
                     .to_string(),
             })
             .map_err(FirecrackerRuntimeError::Api)?;
+        // Attach Firecracker's virtio-rng entropy device (PUT /entropy, >= v1.4)
+        // for continuous hardware-backed guest entropy; tolerate 400/404 only on
+        // legacy Firecracker binaries lacking the route.
+        if let Err(err) = session.put_entropy(&EntropyDevice::default()) {
+            match &err {
+                FirecrackerError::Api { status, .. } if *status == 400 || *status == 404 => {
+                    tracing::debug!(
+                        status,
+                        "Firecracker binary rejected PUT /entropy; relying on PostRestoreHandshake entropy injection"
+                    );
+                }
+                _ => return Err(FirecrackerRuntimeError::Api(err)),
+            }
+        }
         if let Some(nic) = network_interface {
             session
                 .put_network_interface(nic)
@@ -6910,6 +6935,12 @@ impl RuntimeControl for FirecrackerRuntime {
             .sandboxes
             .get(id)
             .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
+        if let Err(err) = record.admission.check_exec_admission() {
+            return Err(FirecrackerRuntimeError::Policy(format!(
+                "sandbox {} blocked by post-restore entropy barrier: {err:?}",
+                id.as_str()
+            )));
+        }
         let mut merged_env = record.policy.template_env.clone();
         merged_env.extend(
             record
@@ -7702,8 +7733,19 @@ impl RuntimeControl for FirecrackerRuntime {
                 .session
                 .resume()
                 .map_err(FirecrackerRuntimeError::Api)?;
-            let _ = record.guest_agent.sync_clock(unix_now_ms());
             let default_env = merged_sandbox_default_env(&record.policy, &record.proxy_env);
+            let revision_id = record
+                .last_checkpoint
+                .as_ref()
+                .map_or("resume", |cp| cp.id.as_str());
+            record.admission.enter_pending_reseed(false, false);
+            execute_post_restore_barrier(
+                &mut record.admission,
+                &record.guest_agent,
+                id.as_str(),
+                revision_id,
+                &default_env,
+            );
             if !default_env.is_empty() || record.policy.template_workdir.is_some() {
                 let _ = record
                     .guest_agent
@@ -8603,46 +8645,39 @@ impl FirecrackerRuntime {
             });
         let default_env = merged_sandbox_default_env(&normalized_policy, &proxy_env);
         let default_cwd = normalized_policy.template_workdir.clone();
-        let is_lazy_remote = lazy_memory_view
-            .as_ref()
-            .is_some_and(MemorySnapshotView::is_lazy_remote);
-        if is_lazy_remote {
-            let sync_client = guest_agent.clone();
-            let _ = thread::Builder::new()
-                .name("mabox-sync-clock".to_owned())
-                .spawn(move || {
-                    let _ = sync_client.sync_clock(unix_now_ms());
-                    let _ = sync_client.configure_defaults(&default_env, default_cwd.as_deref());
-                    if let Some(script) = tap_rebind_script {
-                        let mut noop = |_: OutputStream, _: &[u8]| {};
-                        let _ = sync_client.exec_streaming(
-                            0,
-                            "/bin/sh".to_owned(),
-                            vec!["-c".to_owned(), script],
-                            None,
-                            BTreeMap::new(),
-                            Some(5_000),
-                            None,
-                            &mut noop,
-                        );
-                    }
-                });
-        } else {
-            let _ = guest_agent.sync_clock(unix_now_ms());
-            let _ = guest_agent.configure_defaults(&default_env, default_cwd.as_deref());
-            if let Some(script) = tap_rebind_script {
-                let mut noop = |_: OutputStream, _: &[u8]| {};
-                let _ = guest_agent.exec_streaming(
-                    0,
-                    "/bin/sh".to_owned(),
-                    vec!["-c".to_owned(), script],
-                    None,
-                    BTreeMap::new(),
-                    Some(5_000),
-                    None,
-                    &mut noop,
-                );
-            }
+        let is_fork_or_clone = checkpoint
+            .source_sandbox
+            .as_deref()
+            .is_some_and(|src| src != id.as_str());
+        let mut admission = mabox_core::fsm::node::PostRestoreAdmissionFsm::new_restored(
+            is_fork_or_clone,
+            1,
+            false,
+        );
+        // INV-S31/S32/S33: Always run PostRestoreHandshake synchronously BEFORE
+        // admitting user exec (even on lazy remote UFFD restores), injecting a
+        // fresh 256-bit host CSPRNG seed, triggering guest RNDRESEEDCRNG, and
+        // syncing CLOCK_REALTIME so sibling forks never share CRNG keystreams.
+        execute_post_restore_barrier(
+            &mut admission,
+            &guest_agent,
+            id.as_str(),
+            checkpoint.id.as_str(),
+            &default_env,
+        );
+        let _ = guest_agent.configure_defaults(&default_env, default_cwd.as_deref());
+        if let Some(script) = tap_rebind_script {
+            let mut noop = |_: OutputStream, _: &[u8]| {};
+            let _ = guest_agent.exec_streaming(
+                0,
+                "/bin/sh".to_owned(),
+                vec!["-c".to_owned(), script],
+                None,
+                BTreeMap::new(),
+                Some(5_000),
+                None,
+                &mut noop,
+            );
         }
         let (balloon_enabled, balloon_mib) = settings.balloon.as_ref().map_or((false, 0), |b| {
             let enabled = b.amount_mib > 0 || b.free_page_reporting == Some(true);
@@ -8676,6 +8711,7 @@ impl FirecrackerRuntime {
             cgroup_dir,
             vfs_pmem_slab: restored_vfs_pmem_slab,
             lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
+            admission,
         };
         let _ = self.write_reattach_manifest(id, &record);
         self.evicted_paused.remove(id);
@@ -9746,6 +9782,56 @@ impl GuestAgentClient {
         }
     }
 
+    /// Synchronous post-restore isolation handshake (ADR-014 §3.4, Issue #104):
+    /// injects per-replica identity env, syncs wall clock, and mixes a fresh
+    /// 256-bit host CSPRNG entropy seed (with immediate guest `RNDRESEEDCRNG`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GuestAgentError`] when the guest channel fails or rejects the RPC.
+    #[allow(clippy::too_many_arguments)]
+    pub fn post_restore_handshake(
+        &self,
+        replica_id: impl Into<String>,
+        revision_id: impl Into<String>,
+        instance_epoch: u64,
+        clock_unix_ms: Option<u64>,
+        entropy_seed_hex: Option<String>,
+        env: BTreeMap<String, String>,
+        post_restore_cmd: Option<Vec<String>>,
+    ) -> Result<PostRestoreHandshakeAck, GuestAgentError> {
+        let frame = Frame::new(
+            0,
+            Payload::PostRestoreHandshake {
+                replica_id: replica_id.into(),
+                revision_id: revision_id.into(),
+                instance_epoch,
+                clock_unix_ms,
+                entropy_seed_hex,
+                env,
+                post_restore_cmd,
+            },
+        );
+        let response = self.single_round_trip(&frame)?;
+        match response.payload {
+            Payload::PostRestoreAck {
+                clock_synced,
+                entropy_mixed,
+                hook_exit_code,
+                replica_id,
+            } => Ok(PostRestoreHandshakeAck {
+                clock_synced,
+                entropy_mixed,
+                hook_exit_code,
+                replica_id,
+            }),
+            Payload::Error { code, message } => Err(GuestAgentError::Remote { code, message }),
+            _ => Err(GuestAgentError::Protocol(
+                "unexpected guest-agent response to post_restore_handshake".to_owned(),
+            )),
+        }
+    }
+
     /// Best-effort configuration of per-sandbox default execution environment
     /// and working directory inside the guest agent so direct data-plane RPCs
     /// (`/exec`, `/pty`, `/stdio`, and raw vsock sessions) inherit
@@ -10307,6 +10393,98 @@ pub struct GuestExecSignalResult {
 pub struct GuestArchiveStats {
     pub total_bytes: u64,
     pub entries: u64,
+}
+
+/// Guest acknowledgment returned by [`GuestAgentClient::post_restore_handshake`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PostRestoreHandshakeAck {
+    pub clock_synced: bool,
+    pub entropy_mixed: bool,
+    pub hook_exit_code: Option<i32>,
+    pub replica_id: String,
+}
+
+/// Generates a fresh 32-byte (256-bit) OS CSPRNG seed encoded as 64 lowercase
+/// hex characters plus a non-zero 64-bit fingerprint for duplicate-seed fencing
+/// (`INV-S32`).
+pub(crate) fn generate_host_entropy_seed() -> Result<(String, usize, u64), String> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut raw = [0_u8; mabox_core::fsm::node::MIN_POST_RESTORE_ENTROPY_BYTES];
+    rustls::crypto::ring::default_provider()
+        .secure_random
+        .fill(&mut raw)
+        .map_err(|err| format!("host CSPRNG failed: {err:?}"))?;
+    let mut hex = String::with_capacity(raw.len() * 2);
+    for byte in raw {
+        hex.push(HEX[(byte >> 4) as usize] as char);
+        hex.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    let raw_fp = u64::from_le_bytes([
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+    ]);
+    let fingerprint = if raw_fp == 0 { 1 } else { raw_fp };
+    Ok((hex, raw.len(), fingerprint))
+}
+
+/// Executes the synchronous post-restore entropy & clock barrier driven by
+/// `PostRestoreAdmissionFsm` (`INV-S31`, `INV-S32`, `INV-S33`). Transitions
+/// fail-closed to `Quarantined` if seed generation, vsock RPC, or guest
+/// entropy mixing fails.
+pub(crate) fn execute_post_restore_barrier(
+    admission: &mut mabox_core::fsm::node::PostRestoreAdmissionFsm,
+    guest_agent: &GuestAgentClient,
+    replica_id: &str,
+    revision_id: &str,
+    env: &BTreeMap<String, String>,
+) {
+    let now_ms = unix_now_ms().max(1);
+    let Ok((seed_hex, seed_len, fingerprint)) = generate_host_entropy_seed() else {
+        admission.fail_handshake();
+        tracing::warn!(
+            sandbox_id = replica_id,
+            "host CSPRNG failed during post-restore barrier; quarantining sandbox"
+        );
+        return;
+    };
+    let Ok(plan) = admission.begin_handshake(seed_len, fingerprint, now_ms) else {
+        admission.fail_handshake();
+        tracing::warn!(
+            sandbox_id = replica_id,
+            "post-restore barrier rejected handshake plan; quarantining sandbox"
+        );
+        return;
+    };
+    match guest_agent.post_restore_handshake(
+        replica_id,
+        revision_id,
+        plan.instance_epoch,
+        Some(plan.clock_unix_ms),
+        Some(seed_hex),
+        env.clone(),
+        None,
+    ) {
+        Ok(ack) => {
+            if let Err(err) = admission.complete_handshake(
+                plan.instance_epoch,
+                ack.clock_synced,
+                ack.entropy_mixed,
+            ) {
+                tracing::warn!(
+                    sandbox_id = replica_id,
+                    error = ?err,
+                    "guest rejected post-restore entropy handshake; sandbox quarantined"
+                );
+            }
+        }
+        Err(err) => {
+            admission.fail_handshake();
+            tracing::warn!(
+                sandbox_id = replica_id,
+                error = %err,
+                "post-restore entropy handshake RPC failed; sandbox quarantined"
+            );
+        }
+    }
 }
 
 /// Errors raised by the host-to-guest agent channel.
@@ -12440,7 +12618,7 @@ mod tests {
         let server_requests = Arc::clone(&request_count);
 
         let server = thread::spawn(move || {
-            while server_requests.load(Ordering::SeqCst) < 5 {
+            while server_requests.load(Ordering::SeqCst) < 6 {
                 let (stream, _) = listener.accept().expect("boot client should connect");
                 server_accepts.fetch_add(1, Ordering::SeqCst);
                 let mut reader = BufReader::new(stream);
@@ -12469,7 +12647,7 @@ mod tests {
                         .get_mut()
                         .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
                         .expect("response");
-                    if server_requests.fetch_add(1, Ordering::SeqCst) + 1 >= 5 {
+                    if server_requests.fetch_add(1, Ordering::SeqCst) + 1 >= 6 {
                         break;
                     }
                 }
@@ -12493,7 +12671,7 @@ mod tests {
         server.join().expect("mock firecracker server should exit");
         let _ = std::fs::remove_file(&socket_path);
 
-        assert_eq!(request_count.load(Ordering::SeqCst), 5);
+        assert_eq!(request_count.load(Ordering::SeqCst), 6);
         assert_eq!(accept_count.load(Ordering::SeqCst), 1);
     }
 
@@ -12595,7 +12773,7 @@ mod tests {
             let server = thread::spawn(move || {
                 let (stream, _) = listener.accept().expect("boot client should connect");
                 let mut reader = BufReader::new(stream);
-                for _ in 0..6_usize {
+                for _ in 0..7_usize {
                     let mut req_line = String::new();
                     let read = reader.read_line(&mut req_line).expect("request line");
                     assert!(read > 0);
@@ -12649,14 +12827,15 @@ mod tests {
             let _ = std::fs::remove_file(&socket_path);
 
             let recorded: Vec<(String, Vec<u8>)> = rx.try_iter().collect();
-            assert_eq!(recorded.len(), 6);
+            assert_eq!(recorded.len(), 7);
             assert!(recorded[2].0.starts_with("PUT /machine-config "));
             let machine_json: serde_json::Value =
                 serde_json::from_slice(&recorded[2].1).expect("machine-config JSON");
             assert_eq!(machine_json["track_dirty_pages"], incremental);
-            assert!(recorded[4].0.starts_with("PUT /balloon "));
+            assert!(recorded[4].0.starts_with("PUT /entropy "));
+            assert!(recorded[5].0.starts_with("PUT /balloon "));
             let balloon_json: serde_json::Value =
-                serde_json::from_slice(&recorded[4].1).expect("balloon JSON");
+                serde_json::from_slice(&recorded[5].1).expect("balloon JSON");
             assert_eq!(
                 balloon_json,
                 serde_json::json!({
@@ -12666,7 +12845,7 @@ mod tests {
                     "free_page_reporting": true
                 })
             );
-            assert!(recorded[5].0.starts_with("PUT /actions "));
+            assert!(recorded[6].0.starts_with("PUT /actions "));
         }
     }
 
@@ -12883,6 +13062,7 @@ mod tests {
                 cgroup_dir: None,
                 vfs_pmem_slab: None,
                 lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
+                admission: mabox_core::fsm::node::PostRestoreAdmissionFsm::new_fresh_boot(),
             },
         );
 
@@ -13036,6 +13216,7 @@ mod tests {
                 cgroup_dir: None,
                 vfs_pmem_slab: None,
                 lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
+                admission: mabox_core::fsm::node::PostRestoreAdmissionFsm::new_fresh_boot(),
             },
         );
 
@@ -13545,7 +13726,7 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         // 1. Air-gapped default sends ZERO /network-interfaces/* requests and NO mabox.net= boot arg.
         let air_api_socket = root.join("fc-air.sock");
         let air_vsock_path = root.join("air.vsock");
-        let air_server = spawn_mock_fc(air_api_socket.clone(), 5); // boot, rootfs, machine, vsock, start
+        let air_server = spawn_mock_fc(air_api_socket.clone(), 6); // boot, rootfs, machine, vsock, entropy, start
         let air_settings = runtime.resolve_vm_settings(&SandboxPolicy::default());
         let _air_session = runtime
             .configure_new_vm_with_settings(
@@ -13647,7 +13828,7 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
 
         let tap_api_socket = root.join("fc-tap.sock");
         let tap_vsock_path = root.join("tap.vsock");
-        let tap_server = spawn_mock_fc(tap_api_socket.clone(), 6); // boot, rootfs, machine, vsock, net, start
+        let tap_server = spawn_mock_fc(tap_api_socket.clone(), 7); // boot, rootfs, machine, vsock, entropy, net, start
         let _tap_session = runtime
             .configure_new_vm_with_settings(
                 &tap_api_socket,
@@ -13814,6 +13995,7 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
                 cgroup_dir: None,
                 vfs_pmem_slab: None,
                 lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
+                admission: mabox_core::fsm::node::PostRestoreAdmissionFsm::new_fresh_boot(),
             },
         );
 
@@ -14714,8 +14896,8 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
             let (mut stream, _) = listener.accept().expect("accept keep-alive");
             let mut recorded = Vec::new();
             let mut buf = Vec::new();
-            // boot-source, rootfs drive, pmem shadow_0, pmem vfs_slab, machine-config, vsock, start = 7 requests
-            for _ in 0..7 {
+            // boot-source, rootfs drive, pmem shadow_0, pmem vfs_slab, machine-config, vsock, entropy, start = 8 requests
+            for _ in 0..8 {
                 loop {
                     if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                         let head = String::from_utf8_lossy(&buf[..pos]).into_owned();
@@ -14797,5 +14979,74 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         assert_eq!(pmem_reqs[1].1["read_only"], true);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn host_entropy_seed_generates_unique_256_bit_hex_and_barrier_enforces_fail_closed() {
+        let (hex_a, len_a, fp_a) = super::generate_host_entropy_seed().expect("seed a");
+        let (hex_b, len_b, fp_b) = super::generate_host_entropy_seed().expect("seed b");
+        assert_eq!(len_a, 32);
+        assert_eq!(len_b, 32);
+        assert_eq!(hex_a.len(), 64);
+        assert_eq!(hex_b.len(), 64);
+        assert_ne!(hex_a, hex_b);
+        assert_ne!(fp_a, 0);
+        assert_ne!(fp_b, 0);
+        assert_ne!(fp_a, fp_b);
+
+        // Unreachable guest-agent socket must fail closed into Quarantined (INV-S31/S33).
+        let dead_client = crate::GuestAgentClient::new("/nonexistent/mabox-dead-vsock.sock", 1024)
+            .with_timeout(Duration::from_millis(50));
+        let mut quarantined =
+            mabox_core::fsm::node::PostRestoreAdmissionFsm::new_restored(true, 1, false);
+        super::execute_post_restore_barrier(
+            &mut quarantined,
+            &dead_client,
+            "sb-fork-dead",
+            "cp-1",
+            &std::collections::BTreeMap::new(),
+        );
+        assert_eq!(
+            quarantined.phase(),
+            mabox_core::fsm::node::PostRestoreAdmissionPhase::Quarantined
+        );
+        assert!(quarantined.check_exec_admission().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn post_restore_barrier_admits_when_live_guest_agent_acks_entropy() {
+        let dir = PathBuf::from(format!("/tmp/mbx-prb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let vsock_path = dir.join("g.sock");
+        let listener = UnixListener::bind(&vsock_path).expect("bind mock vsock");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept vsock");
+            let mut line = String::new();
+            let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+            reader.read_line(&mut line).expect("read CONNECT");
+            assert!(line.starts_with("CONNECT 1024"));
+            stream.write_all(b"OK 1024\n").expect("write OK");
+            stream.flush().expect("flush OK");
+            let agent = mabox_guest_agent::GuestAgent::default();
+            let _ = agent.serve_connection(&mut reader, &mut stream);
+        });
+
+        let client = GuestAgentClient::new(&vsock_path, 1024).with_timeout(Duration::from_secs(2));
+        let mut admission =
+            mabox_core::fsm::node::PostRestoreAdmissionFsm::new_restored(true, 1, false);
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("FOO".to_owned(), "bar".to_owned());
+        super::execute_post_restore_barrier(&mut admission, &client, "sb-fork-live", "cp-1", &env);
+        assert_eq!(
+            admission.phase(),
+            mabox_core::fsm::node::PostRestoreAdmissionPhase::Admitted
+        );
+        assert!(admission.check_exec_admission().is_ok());
+
+        drop(client);
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

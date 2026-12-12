@@ -2850,6 +2850,23 @@ impl AppleVzRuntime {
                 )?;
             }
             let default_env = crate::merged_sandbox_default_env(policy, &proxy_env);
+            if restore_state_path.is_some() {
+                let mut admission =
+                    mabox_core::fsm::node::PostRestoreAdmissionFsm::new_restored(true, 1, false);
+                crate::execute_post_restore_barrier(
+                    &mut admission,
+                    &guest_agent,
+                    id.as_str(),
+                    "vz-restore",
+                    &default_env,
+                );
+                if let Err(err) = admission.check_exec_admission() {
+                    return Err(AppleVzRuntimeError::Control(format!(
+                        "Apple VZ post-restore entropy reseed failed for {}: {err:?}",
+                        id.as_str()
+                    )));
+                }
+            }
             if skip_mounts || !default_env.is_empty() || policy.template_workdir.is_some() {
                 let _ = guest_agent
                     .configure_defaults(&default_env, policy.template_workdir.as_deref());

@@ -1930,11 +1930,10 @@ mod linux_crng {
         // SAFETY: `RNDRESEEDCRNG` takes no pointer arguments and operates solely on
         // the open `/dev/urandom` file descriptor `fd`.
         match unsafe { rnd_reseed_crng_ioctl(fd) } {
-            Ok(_) => true,
             // Pre-4.17 kernels without RNDRESEEDCRNG report ENOTTY; unprivileged
             // non-root unit test runners report EPERM. Inside a guest microVM
             // where guest-agent runs as root, any other failure fails closed.
-            Err(nix::errno::Errno::ENOTTY) => true,
+            Ok(_) | Err(nix::errno::Errno::ENOTTY) => true,
             Err(nix::errno::Errno::EPERM) => !nix::unistd::geteuid().is_root(),
             Err(_) => false,
         }

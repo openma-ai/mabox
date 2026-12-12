@@ -1,0 +1,369 @@
+// First-Principles ILVM v0.7 specification: Bounded VFS InodeTable Refcount,
+// Pin Conservation, FUSE_FORGET / FUSE_BATCH_FORGET, FUSE_PASSTHROUGH Backing-FD
+// Coordination, lisafs Pinning, BarrierSync Dirty Pins, and LRU Eviction (Issue #143).
+//
+// Universal safety & liveness invariants (`INV-S30`, `INV-L17`):
+//   1. `INV_ROOT_AND_COUNT_CONSERVED`: `ROOT_INO` is always resident, resident
+//      count never exceeds `max_inodes` (modeled as 3: root + 2 slots) and
+//      matches exact residency flags.
+//   2. `INV_PINNED_NEVER_EVICTED`: No inode with `nlookup > 0`, `open_handles > 0`,
+//      an active `FUSE_PASSTHROUGH` backing-fd pin, a `BarrierSync` dirty/staged
+//      pin, or a `lisafs` control-fd pin is EVER evicted.
+//   3. `INV_NO_UNDERFLOW_OR_BACKING_LEAK`: `nlookup` and pin counts never underflow,
+//      non-resident slots retain zero residual pins/backings, and `FUSE_PASSTHROUGH`
+//      backing fds remain strictly tied to active open handles and close cleanly.
+//   4. `INV_ENOSPC_ONLY_WHEN_ALL_PINNED`: `-ENOSPC` is returned ONLY when resident
+//      capacity is full AND every non-root resident inode holds an active pin.
+//   5. `LIVE_UNLINKED_UNPINNED_RECLAIMED`: Under strong fairness, every unlinked
+//      inode whose pins drop to zero is eventually reclaimed with zero leaked slots.
+
+module vfs_inode_reclamation version 1
+
+state VfsInodeTable {
+  root_resident: bool = true,
+  slot_a_resident: bool = false,
+  slot_b_resident: bool = false,
+  resident_count: u64 = 1,
+
+  slot_a_nlookup: u64 = 0,
+  slot_b_nlookup: u64 = 0,
+  slot_a_open_handles: u64 = 0,
+  slot_b_open_handles: u64 = 0,
+  slot_a_backing_pin: bool = false,
+  slot_a_dirty_staged: bool = false,
+  slot_b_lisafs_pin: bool = false,
+  slot_a_unlinked: bool = false,
+
+  backing_open_acked: bool = false,
+  evict_a_acked: bool = false,
+  evict_b_acked: bool = false,
+  enospc_returned: bool = false,
+
+  evicted_pinned_or_root: bool = false,
+  refcount_protocol_violation: bool = false,
+  backing_leaked_or_orphaned: bool = false,
+}
+
+effects {
+  mutating kernel_open_backing_a() -> ()
+    apply {
+      if slot_a_resident == true && slot_a_open_handles > 0 && slot_a_backing_pin == false {
+        slot_a_backing_pin = true;
+      } else {
+        if slot_a_backing_pin == false {
+          backing_leaked_or_orphaned = true;
+        }
+      }
+    };
+
+  mutating kernel_close_backing_a() -> ()
+    apply {
+      if slot_a_backing_pin == true {
+        slot_a_backing_pin = false;
+        backing_open_acked = false;
+      }
+    };
+
+  mutating evict_clean_slot_a() -> ()
+    apply {
+      if slot_a_resident == true
+        && slot_a_nlookup == 0
+        && slot_a_open_handles == 0
+        && slot_a_backing_pin == false
+        && slot_a_dirty_staged == false
+      {
+        slot_a_resident = false;
+        slot_a_unlinked = false;
+        resident_count = resident_count - 1;
+        enospc_returned = false;
+      } else {
+        if slot_a_resident == true {
+          evicted_pinned_or_root = true;
+        }
+      }
+    };
+
+  mutating evict_clean_slot_b() -> ()
+    apply {
+      if slot_b_resident == true
+        && slot_b_nlookup == 0
+        && slot_b_open_handles == 0
+        && slot_b_lisafs_pin == false
+      {
+        slot_b_resident = false;
+        resident_count = resident_count - 1;
+        enospc_returned = false;
+      } else {
+        if slot_b_resident == true {
+          evicted_pinned_or_root = true;
+        }
+      }
+    };
+}
+
+invariant INV_ROOT_AND_COUNT_CONSERVED "ROOT_INO is always resident and resident_count exactly tracks resident inodes within max_inodes=3" {
+  root_resident == true &&
+  resident_count >= 1 &&
+  resident_count <= 3 &&
+  ((slot_a_resident == false && slot_b_resident == false) => resident_count == 1) &&
+  ((slot_a_resident == true && slot_b_resident == false) => resident_count == 2) &&
+  ((slot_a_resident == false && slot_b_resident == true) => resident_count == 2) &&
+  ((slot_a_resident == true && slot_b_resident == true) => resident_count == 3)
+}
+
+invariant INV_PINNED_NEVER_EVICTED "Pinned inodes (nlookup, open_handles, backing_fd, dirty_staged, lisafs) are never evicted" {
+  evicted_pinned_or_root == false &&
+  (slot_a_nlookup > 0 => slot_a_resident == true) &&
+  (slot_a_open_handles > 0 => slot_a_resident == true) &&
+  (slot_a_backing_pin == true => (slot_a_resident == true && slot_a_open_handles > 0)) &&
+  (slot_a_dirty_staged == true => slot_a_resident == true) &&
+  (slot_b_nlookup > 0 => slot_b_resident == true) &&
+  (slot_b_open_handles > 0 => slot_b_resident == true) &&
+  (slot_b_lisafs_pin == true => slot_b_resident == true) &&
+  (evict_a_acked == true => slot_a_resident == false) &&
+  (evict_b_acked == true => slot_b_resident == false)
+}
+
+invariant INV_NO_UNDERFLOW_OR_BACKING_LEAK "nlookup and pin counts never underflow and non-resident slots hold zero residual pins or backings" {
+  refcount_protocol_violation == false &&
+  backing_leaked_or_orphaned == false &&
+  slot_a_nlookup <= 2 &&
+  slot_b_nlookup <= 2 &&
+  slot_a_open_handles <= 1 &&
+  slot_b_open_handles <= 1 &&
+  (backing_open_acked == true => (slot_a_backing_pin == true && slot_a_open_handles > 0)) &&
+  (slot_a_unlinked == true => slot_a_resident == true) &&
+  (slot_a_resident == false => (slot_a_nlookup == 0 && slot_a_open_handles == 0 && slot_a_backing_pin == false && slot_a_dirty_staged == false && slot_a_unlinked == false && backing_open_acked == false)) &&
+  (slot_b_resident == false => (slot_b_nlookup == 0 && slot_b_open_handles == 0 && slot_b_lisafs_pin == false))
+}
+
+invariant INV_ENOSPC_ONLY_WHEN_ALL_PINNED "ENOSPC is reported only when capacity is full and every non-root inode is pinned" {
+  enospc_returned == true => (
+    resident_count == 3 &&
+    (slot_a_nlookup > 0 || slot_a_open_handles > 0 || slot_a_backing_pin == true || slot_a_dirty_staged == true) &&
+    (slot_b_nlookup > 0 || slot_b_open_handles > 0 || slot_b_lisafs_pin == true)
+  )
+}
+
+eventually strong_fair LIVE_UNLINKED_UNPINNED_RECLAIMED "Unlinked inodes whose pins all reach zero are eventually reclaimed" {
+  (slot_a_resident == true && slot_a_unlinked == true && slot_a_nlookup == 0 && slot_a_open_handles == 0 && slot_a_backing_pin == false && slot_a_dirty_staged == false)
+    ~> (slot_a_resident == false)
+}
+
+// 1. FUSE_LOOKUP / FUSE_CREATE / FUSE_READDIRPLUS (serialized entry) on slot A.
+flow lookup_or_readdirplus_a()
+  requires slot_a_unlinked == false && slot_a_nlookup < 2
+{
+  if slot_a_resident == false {
+    slot_a_resident = true;
+    resident_count = resident_count + 1;
+    evict_a_acked = false;
+  }
+  slot_a_nlookup = slot_a_nlookup + 1;
+  enospc_returned = false;
+  return Ok();
+}
+
+// 2. FUSE_LOOKUP / FUSE_READDIRPLUS on slot B.
+flow lookup_or_readdirplus_b()
+  requires slot_b_nlookup < 2
+{
+  if slot_b_resident == false {
+    slot_b_resident = true;
+    resident_count = resident_count + 1;
+    evict_b_acked = false;
+  }
+  slot_b_nlookup = slot_b_nlookup + 1;
+  enospc_returned = false;
+  return Ok();
+}
+
+// 3. FUSE_FORGET(slot_a, 1) decrements nlookup without underflow.
+flow fuse_forget_a_one()
+  requires slot_a_resident == true && slot_a_nlookup > 0
+{
+  if slot_a_resident == false || slot_a_nlookup == 0 {
+    refcount_protocol_violation = true;
+  } else {
+    slot_a_nlookup = slot_a_nlookup - 1;
+  }
+  enospc_returned = false;
+  return Ok();
+}
+
+// 4. FUSE_BATCH_FORGET decrements both resident slots in one batch without underflow.
+flow fuse_batch_forget_ab()
+  requires slot_a_resident == true && slot_b_resident == true && slot_a_nlookup > 0 && slot_b_nlookup > 0
+{
+  if slot_a_resident == false || slot_b_resident == false || slot_a_nlookup == 0 || slot_b_nlookup == 0 {
+    refcount_protocol_violation = true;
+  } else {
+    slot_a_nlookup = slot_a_nlookup - 1;
+    slot_b_nlookup = slot_b_nlookup - 1;
+  }
+  enospc_returned = false;
+  return Ok();
+}
+
+// 5. FUSE_OPEN on slot A increments open_handles.
+flow open_handle_a()
+  requires slot_a_resident == true && slot_a_unlinked == false && slot_a_open_handles == 0
+{
+  slot_a_open_handles = 1;
+  enospc_returned = false;
+  return Ok();
+}
+
+// 6. Bind Linux 6.9+ FUSE_PASSTHROUGH backing fd to open handle on slot A.
+flow bind_passthrough_backing_a()
+  requires slot_a_resident == true && slot_a_open_handles > 0 && slot_a_backing_pin == false && backing_open_acked == false
+{
+  @open_backing
+  perform kernel_open_backing_a() on {
+    Rejected | Ambiguous => {
+      return Err("backing_open_failed");
+    }
+  };
+  backing_open_acked = true;
+  enospc_returned = false;
+  return Ok();
+}
+
+// 7. FUSE_RELEASE on slot A closes any active passthrough backing fd strictly before dropping open_handles.
+flow release_handle_a()
+  requires slot_a_resident == true && slot_a_open_handles == 1
+{
+  if slot_a_resident == false || slot_a_open_handles == 0 {
+    refcount_protocol_violation = true;
+    return Err("release_without_open");
+  }
+  if slot_a_backing_pin == true {
+    @close_backing
+    perform kernel_close_backing_a() on {
+      Rejected | Ambiguous => {
+        return Err("backing_close_retry");
+      }
+    };
+  }
+  slot_a_open_handles = 0;
+  enospc_returned = false;
+  return Ok();
+}
+
+// 8. BarrierSync stage dirty mutation pins slot A; flush/rollback clears pin.
+flow stage_dirty_a()
+  requires slot_a_resident == true && slot_a_unlinked == false && slot_a_dirty_staged == false
+{
+  slot_a_dirty_staged = true;
+  enospc_returned = false;
+  return Ok();
+}
+
+flow clear_dirty_a()
+  requires slot_a_resident == true && slot_a_dirty_staged == true
+{
+  if slot_a_resident == false || slot_a_dirty_staged == false {
+    refcount_protocol_violation = true;
+  } else {
+    slot_a_dirty_staged = false;
+  }
+  enospc_returned = false;
+  return Ok();
+}
+
+// 9. lisafs control-fd pin / close lifecycle on slot B.
+flow pin_lisafs_b()
+  requires slot_b_lisafs_pin == false
+{
+  if slot_b_lisafs_pin == true {
+    refcount_protocol_violation = true;
+  } else {
+    if slot_b_resident == false {
+      slot_b_resident = true;
+      resident_count = resident_count + 1;
+      evict_b_acked = false;
+    }
+    slot_b_lisafs_pin = true;
+  }
+  enospc_returned = false;
+  return Ok();
+}
+
+flow unpin_lisafs_b()
+  requires slot_b_resident == true && slot_b_lisafs_pin == true
+{
+  if slot_b_resident == false || slot_b_lisafs_pin == false {
+    refcount_protocol_violation = true;
+  } else {
+    slot_b_lisafs_pin = false;
+  }
+  enospc_returned = false;
+  return Ok();
+}
+
+// 10. Unlink slot A: if pinned, mark unlinked (deferred reclaim); if unpinned, reclaim via evict_clean_slot_a.
+flow unlink_a()
+  requires slot_a_resident == true && slot_a_unlinked == false
+{
+  if slot_a_resident == false || slot_a_unlinked == true {
+    refcount_protocol_violation = true;
+    return Err("invalid_unlink");
+  }
+  if slot_a_nlookup == 0 && slot_a_open_handles == 0 && slot_a_backing_pin == false && slot_a_dirty_staged == false {
+    @reclaim_unlinked_immediate
+    perform evict_clean_slot_a() on {
+      Rejected | Ambiguous => {
+        return Err("evict_retry");
+      }
+    };
+    evict_a_acked = true;
+  } else {
+    slot_a_unlinked = true;
+  }
+  return Ok();
+}
+
+// 11. Reclaim slot A (either deferred unlinked cleanup or LRU eviction before -ENOSPC).
+flow reclaim_clean_a()
+  requires slot_a_resident == true
+    && slot_a_nlookup == 0
+    && slot_a_open_handles == 0
+    && slot_a_backing_pin == false
+    && slot_a_dirty_staged == false
+{
+  @reclaim_a
+  perform evict_clean_slot_a() on {
+    Rejected | Ambiguous => {
+      return Err("evict_retry");
+    }
+  };
+  evict_a_acked = true;
+  return Ok();
+}
+
+// 12. Reclaim clean slot B (LRU eviction before -ENOSPC).
+flow reclaim_clean_b()
+  requires slot_b_resident == true
+    && slot_b_nlookup == 0
+    && slot_b_open_handles == 0
+    && slot_b_lisafs_pin == false
+{
+  @reclaim_b
+  perform evict_clean_slot_b() on {
+    Rejected | Ambiguous => {
+      return Err("evict_retry");
+    }
+  };
+  evict_b_acked = true;
+  return Ok();
+}
+
+// 13. Capacity full allocation attempt when every non-root resident inode is pinned -> -ENOSPC.
+flow allocate_when_all_pinned_enospc()
+  requires resident_count == 3
+    && (slot_a_nlookup > 0 || slot_a_open_handles > 0 || slot_a_backing_pin == true || slot_a_dirty_staged == true)
+    && (slot_b_nlookup > 0 || slot_b_open_handles > 0 || slot_b_lisafs_pin == true)
+{
+  enospc_returned = true;
+  return Err("ENOSPC");
+}

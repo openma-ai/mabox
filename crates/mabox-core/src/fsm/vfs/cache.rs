@@ -316,6 +316,22 @@ impl<K: Ord> IndexedLruQueue<K> {
         true
     }
 
+    /// Returns `true` iff `key` is currently present in the queue in `O(log N)`.
+    #[must_use]
+    pub fn contains(&self, key: &K) -> bool {
+        self.positions.contains_key(key)
+    }
+
+    /// Promotes `key` to the MRU tail if present, or appends it to the MRU tail if absent.
+    pub fn touch_or_push_back(&mut self, key: K)
+    where
+        K: Clone,
+    {
+        if !self.move_to_back(&key) {
+            self.push_back(key);
+        }
+    }
+
     /// Removes `key` from the queue in `O(log N)` index + `O(1)` list time.
     pub fn remove_key(&mut self, key: &K) -> bool {
         let Some(idx) = self.positions.remove(key) else {

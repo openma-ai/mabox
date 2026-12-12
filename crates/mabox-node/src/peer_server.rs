@@ -40,6 +40,69 @@ const MAX_KEEP_ALIVE_REQUESTS_PER_CONN: usize = 1024;
 const MAX_ACCEPT_THREADS_FLOOR: usize = 32;
 const MAX_ACCEPT_THREADS_CEIL: usize = 1024;
 
+const MAX_VFS_META_REQUEST_BYTES: usize = 16 * 1024;
+
+/// JSON request payload for `POST /v1/peer/vfs/metadata` on same-AZ Tier-2
+/// `CacheOnly` nodes (Issue #143 Phase 3).
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PeerVfsMetadataRequest {
+    pub tenant_id: String,
+    pub endpoint_hash: String,
+    pub bucket: String,
+    pub object_key: String,
+    #[serde(default)]
+    pub ttl_ms: u64,
+}
+
+/// JSON request payload for `POST /v1/peer/vfs/list-page` on same-AZ Tier-2
+/// `CacheOnly` nodes (Issue #143 Phase 3).
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PeerVfsListPageRequest {
+    pub tenant_id: String,
+    pub endpoint_hash: String,
+    pub bucket: String,
+    pub prefix: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation_token: Option<String>,
+    #[serde(default)]
+    pub ttl_ms: u64,
+}
+
+/// Optional upstream object-store metadata resolver attached strictly to
+/// dedicated Tier-2 `NodeRole::CacheOnly` nodes (`allow_upstream_fetch == true`)
+/// for per-key `singleflight`-coalesced `HEAD` and `ListObjectsV2` page fills.
+///
+/// Every call is strictly scoped by `tenant_id` (`INV-SEC1`) so two tenants can
+/// never share cached metadata or coalesce across tenant boundaries.
+pub trait VfsMetadataUpstream: Send + Sync {
+    /// Fetches fresh `HEAD` metadata (or [`mabox_vfs::CachedMetadata::Negative`] on 404).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error description when upstream OSS is unavailable.
+    fn fetch_metadata(
+        &self,
+        tenant_id: &str,
+        endpoint_hash: &str,
+        bucket: &str,
+        object_key: &str,
+    ) -> Result<mabox_vfs::CachedMetadata, String>;
+
+    /// Fetches one fresh `ListObjectsV2` page for `(prefix, continuation_token)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error description when upstream OSS is unavailable.
+    fn fetch_list_page(
+        &self,
+        tenant_id: &str,
+        endpoint_hash: &str,
+        bucket: &str,
+        prefix: &str,
+        continuation_token: Option<&str>,
+    ) -> Result<mabox_vfs::ListPage, String>;
+}
+
 /// Configuration for the node-local read-only Peer CAS HTTP/HTTPS server.
 #[derive(Clone)]
 #[allow(clippy::struct_excessive_bools)]
@@ -76,6 +139,10 @@ pub struct PeerServerConfig {
     /// VFS chunks by their full tenant-scoped SHA-256 [`mabox_vfs::TenantChunkKey::digest_hex`]
     /// for same-AZ peer read acceleration (Issue #85).
     pub vfs_read_cache: Option<Arc<TenantReadCache>>,
+    /// Optional upstream VFS metadata resolver attached strictly on dedicated
+    /// Tier-2 `NodeRole::CacheOnly` nodes (`allow_upstream_fetch == true`) for
+    /// singleflight-coalesced `HEAD` and `ListObjectsV2` page caching.
+    pub vfs_metadata_upstream: Option<Arc<dyn VfsMetadataUpstream>>,
     /// Maximum concurrent in-flight blob/manifest transfers before returning `429`.
     pub max_concurrent_transfers: usize,
     /// Optional global outbound bandwidth ceiling across all peer transfers (bytes/sec).
@@ -96,6 +163,7 @@ impl Default for PeerServerConfig {
             allow_writeback: false,
             writeback_store: None,
             vfs_read_cache: None,
+            vfs_metadata_upstream: None,
             max_concurrent_transfers: DEFAULT_PEER_MAX_CONCURRENCY,
             max_bandwidth_bytes_per_sec: None,
             io_timeout: DEFAULT_PEER_IO_TIMEOUT,
@@ -122,6 +190,8 @@ pub struct PeerServerMetricsSnapshot {
     pub writeback_puts: u64,
     pub writeback_prunes: u64,
     pub zero_copy_bytes_sent: u64,
+    pub vfs_metadata_served: u64,
+    pub vfs_list_pages_served: u64,
 }
 
 /// Lock-free runtime counters for the Peer CAS server.
@@ -143,6 +213,8 @@ pub struct PeerServerMetrics {
     writeback_puts: AtomicU64,
     writeback_prunes: AtomicU64,
     zero_copy_bytes_sent: AtomicU64,
+    vfs_metadata_served: AtomicU64,
+    vfs_list_pages_served: AtomicU64,
 }
 
 impl PeerServerMetrics {
@@ -166,6 +238,8 @@ impl PeerServerMetrics {
             writeback_puts: self.writeback_puts.load(Ordering::Relaxed),
             writeback_prunes: self.writeback_prunes.load(Ordering::Relaxed),
             zero_copy_bytes_sent: self.zero_copy_bytes_sent.load(Ordering::Relaxed),
+            vfs_metadata_served: self.vfs_metadata_served.load(Ordering::Relaxed),
+            vfs_list_pages_served: self.vfs_list_pages_served.load(Ordering::Relaxed),
         }
     }
 }
@@ -232,6 +306,19 @@ enum UpstreamFetchKey {
         sandbox_id: String,
         checkpoint_id: String,
     },
+    VfsMetadata {
+        tenant_id: String,
+        endpoint_hash: String,
+        bucket: String,
+        object_key: String,
+    },
+    VfsListPage {
+        tenant_id: String,
+        endpoint_hash: String,
+        bucket: String,
+        prefix: String,
+        continuation_token: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -239,6 +326,8 @@ enum UpstreamFetchOutcome {
     BlobPath(PathBuf),
     RangeBytes(Vec<u8>),
     ManifestBytes(Vec<u8>),
+    VfsMetadataJson(Vec<u8>),
+    VfsListPageJson(Vec<u8>),
     NotFound,
     Failed,
 }
@@ -320,6 +409,7 @@ impl Drop for UpstreamLeaderGuard<'_> {
 struct SharedPeerServerState {
     storage: Arc<LayerStore>,
     vfs_read_cache: Option<Arc<TenantReadCache>>,
+    vfs_metadata_upstream: Option<Arc<dyn VfsMetadataUpstream>>,
     auth_token: Option<String>,
     tls_server_config: Option<Arc<rustls::ServerConfig>>,
     tls_client_auth_required: bool,
@@ -495,6 +585,7 @@ pub fn start_peer_artifact_server(
     let shared = Arc::new(SharedPeerServerState {
         storage,
         vfs_read_cache: config.vfs_read_cache,
+        vfs_metadata_upstream: config.vfs_metadata_upstream,
         auth_token,
         tls_server_config: config.tls_server_config,
         tls_client_auth_required: config.tls_client_auth_required,
@@ -822,7 +913,13 @@ fn handle_parsed_request<S: PeerStreamIo>(
     }
 
     let is_writeback_method = matches!(req.method.as_str(), "PUT" | "DELETE");
+    let is_vfs_meta_post = req.method == "POST"
+        && matches!(
+            req.path.as_str(),
+            "/v1/peer/vfs/metadata" | "/v1/peer/vfs/list-page"
+        );
     if req.method != "GET"
+        && !is_vfs_meta_post
         && (!is_writeback_method || !state.allow_writeback || state.writeback_store.is_none())
     {
         write_simple_response(
@@ -857,6 +954,13 @@ fn handle_parsed_request<S: PeerStreamIo>(
             raw_digest,
             keep_alive,
         );
+    }
+
+    if req.method == "POST" && req.path == "/v1/peer/vfs/metadata" {
+        return handle_vfs_metadata_request(reader, state, req, keep_alive);
+    }
+    if req.method == "POST" && req.path == "/v1/peer/vfs/list-page" {
+        return handle_vfs_list_page_request(reader, state, req, keep_alive);
     }
 
     if req.method != "GET" {
@@ -1029,6 +1133,364 @@ fn is_authorized(req: &ParsedHttpRequest, state: &SharedPeerServerState, is_tls:
         return is_tls;
     }
     state.allow_insecure_no_auth
+}
+
+fn read_bounded_json_body<S: Read + Write, T: serde::de::DeserializeOwned>(
+    reader: &mut BufReader<S>,
+    req: &ParsedHttpRequest,
+) -> io::Result<Option<T>> {
+    let Some(content_length) = req.content_length else {
+        write_simple_response(
+            reader.get_mut(),
+            411,
+            "Length Required",
+            "Content-Length header is required",
+            false,
+        )?;
+        return Ok(None);
+    };
+    let Ok(len) = usize::try_from(content_length) else {
+        write_simple_response(
+            reader.get_mut(),
+            413,
+            "Payload Too Large",
+            "metadata request payload too large",
+            false,
+        )?;
+        return Ok(None);
+    };
+    if len == 0 || len > MAX_VFS_META_REQUEST_BYTES {
+        write_simple_response(
+            reader.get_mut(),
+            if len == 0 { 400 } else { 413 },
+            if len == 0 {
+                "Bad Request"
+            } else {
+                "Payload Too Large"
+            },
+            "invalid metadata request length",
+            false,
+        )?;
+        return Ok(None);
+    }
+    let mut body = vec![0_u8; len];
+    reader.read_exact(&mut body)?;
+    if let Ok(parsed) = serde_json::from_slice::<T>(&body) {
+        Ok(Some(parsed))
+    } else {
+        write_simple_response(
+            reader.get_mut(),
+            400,
+            "Bad Request",
+            "invalid metadata request JSON",
+            false,
+        )?;
+        Ok(None)
+    }
+}
+
+fn is_valid_tenant_scope_fields(tenant_id: &str, endpoint_hash: &str, bucket: &str) -> bool {
+    !tenant_id.trim().is_empty() && !endpoint_hash.trim().is_empty() && !bucket.trim().is_empty()
+}
+
+#[allow(clippy::too_many_lines)]
+fn handle_vfs_metadata_request<S: Read + Write>(
+    reader: &mut BufReader<S>,
+    state: &SharedPeerServerState,
+    req: &ParsedHttpRequest,
+    keep_alive: bool,
+) -> io::Result<bool> {
+    let Some(payload) = read_bounded_json_body::<S, PeerVfsMetadataRequest>(reader, req)? else {
+        return Ok(false);
+    };
+    if !is_valid_tenant_scope_fields(&payload.tenant_id, &payload.endpoint_hash, &payload.bucket)
+        || payload.object_key.is_empty()
+    {
+        write_simple_response(
+            reader.get_mut(),
+            400,
+            "Bad Request",
+            "tenant_id, endpoint_hash, bucket, and object_key are required",
+            false,
+        )?;
+        return Ok(false);
+    }
+    if payload.ttl_ms == 0 {
+        write_simple_response(
+            reader.get_mut(),
+            404,
+            "Not Found",
+            "zero ttl bypasses tier2 metadata cache",
+            keep_alive,
+        )?;
+        return Ok(keep_alive);
+    }
+    let Some(_permit) = TransferPermit::try_acquire(&state.metrics, state.max_concurrent_transfers)
+    else {
+        write_throttled_response(reader.get_mut())?;
+        return Ok(false);
+    };
+
+    let ttl = Duration::from_millis(payload.ttl_ms);
+    if let Some(vfs_cache) = &state.vfs_read_cache
+        && let Some(cached) = vfs_cache.get_metadata_with_ttl(
+            &payload.tenant_id,
+            &payload.endpoint_hash,
+            &payload.bucket,
+            &payload.object_key,
+            ttl,
+        )
+        && let Ok(bytes) = serde_json::to_vec(&cached)
+    {
+        state
+            .metrics
+            .vfs_metadata_served
+            .fetch_add(1, Ordering::Relaxed);
+        state
+            .metrics
+            .bytes_sent
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        write_json_response(reader.get_mut(), 200, "OK", &bytes, keep_alive)?;
+        return Ok(keep_alive);
+    }
+
+    if !state.allow_upstream_fetch {
+        write_simple_response(
+            reader.get_mut(),
+            404,
+            "Not Found",
+            "metadata not present on peer",
+            keep_alive,
+        )?;
+        return Ok(keep_alive);
+    }
+    let Some(upstream) = state.vfs_metadata_upstream.as_ref() else {
+        write_simple_response(
+            reader.get_mut(),
+            404,
+            "Not Found",
+            "metadata not present on peer",
+            keep_alive,
+        )?;
+        return Ok(keep_alive);
+    };
+
+    let key = UpstreamFetchKey::VfsMetadata {
+        tenant_id: payload.tenant_id.clone(),
+        endpoint_hash: payload.endpoint_hash.clone(),
+        bucket: payload.bucket.clone(),
+        object_key: payload.object_key.clone(),
+    };
+    let outcome = coalesced_upstream_fetch(state, key, || {
+        match upstream.fetch_metadata(
+            &payload.tenant_id,
+            &payload.endpoint_hash,
+            &payload.bucket,
+            &payload.object_key,
+        ) {
+            Ok(meta) => {
+                if let Some(vfs_cache) = &state.vfs_read_cache {
+                    vfs_cache.put_metadata(
+                        &payload.tenant_id,
+                        &payload.endpoint_hash,
+                        &payload.bucket,
+                        &payload.object_key,
+                        meta.clone(),
+                    );
+                }
+                match serde_json::to_vec(&meta) {
+                    Ok(bytes) => UpstreamFetchOutcome::VfsMetadataJson(bytes),
+                    Err(_) => UpstreamFetchOutcome::Failed,
+                }
+            }
+            Err(_) => UpstreamFetchOutcome::Failed,
+        }
+    });
+    match outcome {
+        UpstreamFetchOutcome::VfsMetadataJson(bytes) => {
+            state
+                .metrics
+                .vfs_metadata_served
+                .fetch_add(1, Ordering::Relaxed);
+            state
+                .metrics
+                .bytes_sent
+                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            write_json_response(reader.get_mut(), 200, "OK", &bytes, keep_alive)?;
+            Ok(keep_alive)
+        }
+        UpstreamFetchOutcome::NotFound => {
+            write_simple_response(
+                reader.get_mut(),
+                404,
+                "Not Found",
+                "metadata not found upstream",
+                keep_alive,
+            )?;
+            Ok(keep_alive)
+        }
+        _ => {
+            write_simple_response(
+                reader.get_mut(),
+                502,
+                "Bad Gateway",
+                "upstream vfs metadata fetch failed",
+                false,
+            )?;
+            Ok(false)
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn handle_vfs_list_page_request<S: Read + Write>(
+    reader: &mut BufReader<S>,
+    state: &SharedPeerServerState,
+    req: &ParsedHttpRequest,
+    keep_alive: bool,
+) -> io::Result<bool> {
+    let Some(payload) = read_bounded_json_body::<S, PeerVfsListPageRequest>(reader, req)? else {
+        return Ok(false);
+    };
+    if !is_valid_tenant_scope_fields(&payload.tenant_id, &payload.endpoint_hash, &payload.bucket) {
+        write_simple_response(
+            reader.get_mut(),
+            400,
+            "Bad Request",
+            "tenant_id, endpoint_hash, and bucket are required",
+            false,
+        )?;
+        return Ok(false);
+    }
+    if payload.ttl_ms == 0 {
+        write_simple_response(
+            reader.get_mut(),
+            404,
+            "Not Found",
+            "zero ttl bypasses tier2 list-page cache",
+            keep_alive,
+        )?;
+        return Ok(keep_alive);
+    }
+    let Some(_permit) = TransferPermit::try_acquire(&state.metrics, state.max_concurrent_transfers)
+    else {
+        write_throttled_response(reader.get_mut())?;
+        return Ok(false);
+    };
+
+    let ttl = Duration::from_millis(payload.ttl_ms);
+    if let Some(vfs_cache) = &state.vfs_read_cache
+        && let Some(page) = vfs_cache.get_list_page_with_ttl(
+            &payload.tenant_id,
+            &payload.endpoint_hash,
+            &payload.bucket,
+            &payload.prefix,
+            payload.continuation_token.as_deref(),
+            ttl,
+        )
+        && let Ok(bytes) = serde_json::to_vec(&page)
+    {
+        state
+            .metrics
+            .vfs_list_pages_served
+            .fetch_add(1, Ordering::Relaxed);
+        state
+            .metrics
+            .bytes_sent
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        write_json_response(reader.get_mut(), 200, "OK", &bytes, keep_alive)?;
+        return Ok(keep_alive);
+    }
+
+    if !state.allow_upstream_fetch {
+        write_simple_response(
+            reader.get_mut(),
+            404,
+            "Not Found",
+            "list page not present on peer",
+            keep_alive,
+        )?;
+        return Ok(keep_alive);
+    }
+    let Some(upstream) = state.vfs_metadata_upstream.as_ref() else {
+        write_simple_response(
+            reader.get_mut(),
+            404,
+            "Not Found",
+            "list page not present on peer",
+            keep_alive,
+        )?;
+        return Ok(keep_alive);
+    };
+
+    let key = UpstreamFetchKey::VfsListPage {
+        tenant_id: payload.tenant_id.clone(),
+        endpoint_hash: payload.endpoint_hash.clone(),
+        bucket: payload.bucket.clone(),
+        prefix: payload.prefix.clone(),
+        continuation_token: payload.continuation_token.clone(),
+    };
+    let outcome = coalesced_upstream_fetch(state, key, || {
+        match upstream.fetch_list_page(
+            &payload.tenant_id,
+            &payload.endpoint_hash,
+            &payload.bucket,
+            &payload.prefix,
+            payload.continuation_token.as_deref(),
+        ) {
+            Ok(page) => {
+                if let Some(vfs_cache) = &state.vfs_read_cache {
+                    vfs_cache.put_list_page(
+                        &payload.tenant_id,
+                        &payload.endpoint_hash,
+                        &payload.bucket,
+                        &payload.prefix,
+                        payload.continuation_token.as_deref(),
+                        page.clone(),
+                    );
+                }
+                match serde_json::to_vec(&page) {
+                    Ok(bytes) => UpstreamFetchOutcome::VfsListPageJson(bytes),
+                    Err(_) => UpstreamFetchOutcome::Failed,
+                }
+            }
+            Err(_) => UpstreamFetchOutcome::Failed,
+        }
+    });
+    match outcome {
+        UpstreamFetchOutcome::VfsListPageJson(bytes) => {
+            state
+                .metrics
+                .vfs_list_pages_served
+                .fetch_add(1, Ordering::Relaxed);
+            state
+                .metrics
+                .bytes_sent
+                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            write_json_response(reader.get_mut(), 200, "OK", &bytes, keep_alive)?;
+            Ok(keep_alive)
+        }
+        UpstreamFetchOutcome::NotFound => {
+            write_simple_response(
+                reader.get_mut(),
+                404,
+                "Not Found",
+                "list page not found upstream",
+                keep_alive,
+            )?;
+            Ok(keep_alive)
+        }
+        _ => {
+            write_simple_response(
+                reader.get_mut(),
+                502,
+                "Bad Gateway",
+                "upstream vfs list-page fetch failed",
+                false,
+            )?;
+            Ok(false)
+        }
+    }
 }
 
 fn coalesced_upstream_fetch<F>(
@@ -1401,7 +1863,9 @@ fn handle_blob_request<S: PeerStreamIo>(
             }
             UpstreamFetchOutcome::Failed
             | UpstreamFetchOutcome::BlobPath(_)
-            | UpstreamFetchOutcome::ManifestBytes(_) => {
+            | UpstreamFetchOutcome::ManifestBytes(_)
+            | UpstreamFetchOutcome::VfsMetadataJson(_)
+            | UpstreamFetchOutcome::VfsListPageJson(_) => {
                 write_simple_response(
                     stream,
                     502,
@@ -1440,7 +1904,9 @@ fn handle_blob_request<S: PeerStreamIo>(
         }
         UpstreamFetchOutcome::Failed
         | UpstreamFetchOutcome::RangeBytes(_)
-        | UpstreamFetchOutcome::ManifestBytes(_) => {
+        | UpstreamFetchOutcome::ManifestBytes(_)
+        | UpstreamFetchOutcome::VfsMetadataJson(_)
+        | UpstreamFetchOutcome::VfsListPageJson(_) => {
             write_simple_response(
                 stream,
                 502,
@@ -1543,7 +2009,9 @@ fn handle_manifest_request<S: Write>(
                 }
                 UpstreamFetchOutcome::Failed
                 | UpstreamFetchOutcome::BlobPath(_)
-                | UpstreamFetchOutcome::RangeBytes(_) => {
+                | UpstreamFetchOutcome::RangeBytes(_)
+                | UpstreamFetchOutcome::VfsMetadataJson(_)
+                | UpstreamFetchOutcome::VfsListPageJson(_) => {
                     write_simple_response(
                         stream,
                         502,
@@ -2709,6 +3177,372 @@ mod tests {
         assert_eq!(wb_store.metrics().dirty_pinned_bytes, 0);
 
         tier2_server.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn tier2_hrw_metadata_and_list_page_caching_singleflight_tenant_isolation_and_oss_failover() {
+        use std::sync::Barrier;
+
+        use mabox_control::ObjectStoreMountConfig;
+        use mabox_storage::CacheNodeEndpoint;
+        use mabox_vfs::{
+            CachedMetadata, InMemoryObjectStore, ListPage, MaboxVfsEngine, ObjectMeta,
+            TenantReadCache, VfsCacheConfig, VfsEngineOptions, hash_endpoint,
+        };
+
+        struct CountingVfsUpstream {
+            head_calls: AtomicU64,
+            list_calls: AtomicU64,
+            delay: Duration,
+        }
+
+        use super::VfsMetadataUpstream;
+
+        impl VfsMetadataUpstream for CountingVfsUpstream {
+            fn fetch_metadata(
+                &self,
+                tenant_id: &str,
+                _endpoint_hash: &str,
+                _bucket: &str,
+                object_key: &str,
+            ) -> Result<CachedMetadata, String> {
+                self.head_calls.fetch_add(1, Ordering::SeqCst);
+                if !self.delay.is_zero() {
+                    thread::sleep(self.delay);
+                }
+                if object_key.contains("missing") {
+                    Ok(CachedMetadata::Negative)
+                } else {
+                    Ok(CachedMetadata::Object {
+                        size_bytes: if tenant_id == "tenant-a" { 111 } else { 222 },
+                        etag: format!("etag-{tenant_id}-{object_key}"),
+                        mtime_secs: 1_700_000_000,
+                    })
+                }
+            }
+
+            fn fetch_list_page(
+                &self,
+                tenant_id: &str,
+                _endpoint_hash: &str,
+                _bucket: &str,
+                prefix: &str,
+                continuation_token: Option<&str>,
+            ) -> Result<ListPage, String> {
+                self.list_calls.fetch_add(1, Ordering::SeqCst);
+                if !self.delay.is_zero() {
+                    thread::sleep(self.delay);
+                }
+                Ok(ListPage {
+                    objects: vec![ObjectMeta {
+                        key: format!("{prefix}{tenant_id}-file.bin"),
+                        size_bytes: 42,
+                        etag: format!("e-{tenant_id}"),
+                        last_modified_unix_secs: 1_700_000_000,
+                    }],
+                    common_prefixes: Vec::new(),
+                    next_continuation_token: if continuation_token.is_none() {
+                        None
+                    } else {
+                        Some("unexpected".to_owned())
+                    },
+                })
+            }
+        }
+
+        let dir = temp_dir("tier2-hrw-vfs-meta");
+        let upstream = Arc::new(CountingVfsUpstream {
+            head_calls: AtomicU64::new(0),
+            list_calls: AtomicU64::new(0),
+            delay: Duration::from_millis(80),
+        });
+
+        // Start 3 masterless same-AZ Tier-2 CacheOnly nodes.
+        let mut servers = Vec::new();
+        let mut ring = Vec::new();
+        for idx in 0..3 {
+            let store = Arc::new(LayerStore::new(dir.join(format!("t2-store-{idx}"))));
+            let vfs_cache = Arc::new(
+                TenantReadCache::new(VfsCacheConfig::new(dir.join(format!("t2-vfs-{idx}"))))
+                    .expect("tier2 vfs cache"),
+            );
+            let srv = start_peer_artifact_server(
+                store,
+                PeerServerConfig {
+                    listen_addr: "127.0.0.1:0".to_owned(),
+                    auth_token: Some("tier2-meta-tok".to_owned()),
+                    allow_upstream_fetch: true,
+                    vfs_read_cache: Some(vfs_cache),
+                    vfs_metadata_upstream: Some(
+                        Arc::clone(&upstream) as Arc<dyn VfsMetadataUpstream>
+                    ),
+                    max_concurrent_transfers: 32,
+                    ..PeerServerConfig::default()
+                },
+            )
+            .expect("start tier2 node");
+            ring.push(CacheNodeEndpoint {
+                node_id: format!("cache-az1-{idx}"),
+                peer_url: srv.base_url(),
+            });
+            servers.push(srv);
+        }
+
+        let hints = PeerHintDirectory::new(64);
+        hints.set_cache_nodes(&ring);
+        let client_cfg = PeerClientConfig {
+            auth_token: Some("tier2-meta-tok".to_owned()),
+            connect_timeout: Duration::from_millis(500),
+            read_timeout: Duration::from_secs(5),
+            ..PeerClientConfig::default()
+        };
+        let fetcher = Arc::new(crate::PeerHrwMetadataFetcher::new(
+            hints.clone(),
+            client_cfg.clone(),
+        ));
+
+        // 1) HRW determinism & ~1/N minimal movement when 1 of 3 nodes leaves.
+        let mut moved = 0usize;
+        let sample_count = 300usize;
+        let hints_two = PeerHintDirectory::new(64);
+        hints_two.set_cache_nodes(&ring[..2]);
+        let fetcher_two = crate::PeerHrwMetadataFetcher::new(hints_two, client_cfg.clone());
+        for i in 0..sample_count {
+            let k = crate::PeerHrwMetadataFetcher::metadata_hrw_key(
+                "tenant-a",
+                "ep",
+                "bkt",
+                &format!("k-{i}"),
+            );
+            let n3 = fetcher.rank_nodes_for_key(&k);
+            let n2 = fetcher_two.rank_nodes_for_key(&k);
+            assert_eq!(n3.len(), 3);
+            assert_eq!(n2.len(), 2);
+            if n3[0].node_id != n2[0].node_id {
+                moved += 1;
+            }
+        }
+        assert!(
+            (50..=160).contains(&moved),
+            "expected ~1/3 (~100/300) HRW key movement when 1 of 3 nodes leaves, got {moved}"
+        );
+
+        // 2) Singleflight coalescing: 10 concurrent HEAD misses for the same hot key
+        //    must trigger EXACTLY 1 upstream call on the primary HRW owner!
+        let ep = "https://s3.example.test";
+        let ep_hash = hash_endpoint(ep);
+        let barrier = Arc::new(Barrier::new(10));
+        let mut handles = Vec::new();
+        for _ in 0..10 {
+            let b = Arc::clone(&barrier);
+            let f = Arc::clone(&fetcher);
+            let eh = ep_hash.clone();
+            handles.push(thread::spawn(move || {
+                b.wait();
+                mabox_vfs::PeerMetadataFetcher::fetch_metadata(
+                    f.as_ref(),
+                    "tenant-a",
+                    &eh,
+                    "models",
+                    "hot.safetensors",
+                    Duration::from_secs(30),
+                )
+                .unwrap()
+            }));
+        }
+        for h in handles {
+            let res = h.join().unwrap();
+            assert!(matches!(
+                res,
+                Some(CachedMetadata::Object {
+                    size_bytes: 111,
+                    ..
+                })
+            ));
+        }
+        assert_eq!(
+            upstream.head_calls.load(Ordering::SeqCst),
+            1,
+            "10 concurrent HEAD misses for the same hot key must coalesce into 1 upstream call"
+        );
+        let total_coalesced_waits: u64 = servers
+            .iter()
+            .map(|s| s.metrics().snapshot().upstream_coalesced_waits)
+            .sum();
+        assert!(
+            total_coalesced_waits >= 1,
+            "expected >= 1 singleflight coalesced wait"
+        );
+
+        // Repeat lookup hits Tier-2 RAM cache directly (0 additional upstream calls).
+        let cached_again = mabox_vfs::PeerMetadataFetcher::fetch_metadata(
+            fetcher.as_ref(),
+            "tenant-a",
+            &ep_hash,
+            "models",
+            "hot.safetensors",
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        assert!(matches!(
+            cached_again,
+            Some(CachedMetadata::Object {
+                size_bytes: 111,
+                ..
+            })
+        ));
+        assert_eq!(upstream.head_calls.load(Ordering::SeqCst), 1);
+
+        // 3) Singleflight coalescing for ListPage + negative 404 dentry caching.
+        let barrier_lp = Arc::new(Barrier::new(8));
+        let mut lp_handles = Vec::new();
+        for _ in 0..8 {
+            let b = Arc::clone(&barrier_lp);
+            let f = Arc::clone(&fetcher);
+            let eh = ep_hash.clone();
+            lp_handles.push(thread::spawn(move || {
+                b.wait();
+                mabox_vfs::PeerMetadataFetcher::fetch_list_page(
+                    f.as_ref(),
+                    "tenant-a",
+                    &eh,
+                    "models",
+                    "shard/",
+                    None,
+                    Duration::from_secs(30),
+                )
+                .unwrap()
+            }));
+        }
+        for h in lp_handles {
+            let page = h.join().unwrap().expect("list page hit");
+            assert_eq!(page.objects[0].key, "shard/tenant-a-file.bin");
+        }
+        assert_eq!(upstream.list_calls.load(Ordering::SeqCst), 1);
+
+        let neg = mabox_vfs::PeerMetadataFetcher::fetch_metadata(
+            fetcher.as_ref(),
+            "tenant-a",
+            &ep_hash,
+            "models",
+            "missing.bin",
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        assert_eq!(neg, Some(CachedMetadata::Negative));
+
+        // 4) Strict INV-SEC1 tenant isolation:
+        //    Tenant B MUST NOT receive Tenant A's cached metadata (size=111) or ListPage!
+        let local_cache =
+            Arc::new(TenantReadCache::new(VfsCacheConfig::new(dir.join("compute-vfs"))).unwrap());
+        local_cache.set_peer_metadata_fetcher(Some(
+            Arc::clone(&fetcher) as Arc<dyn mabox_vfs::PeerMetadataFetcher>
+        ));
+        // Unverified tenant-b MUST be blocked by local auth gate (zero peer calls!).
+        let calls_before_unauth = upstream.head_calls.load(Ordering::SeqCst);
+        assert!(
+            local_cache
+                .try_fetch_peer_metadata(
+                    "tenant-b",
+                    &ep_hash,
+                    "models",
+                    "hot.safetensors",
+                    Duration::from_secs(30),
+                    true,
+                )
+                .is_none()
+        );
+        assert_eq!(
+            upstream.head_calls.load(Ordering::SeqCst),
+            calls_before_unauth
+        );
+
+        // Authorized tenant-b gets tenant-b's isolated entry (size=222, NEVER tenant-a's 111!).
+        local_cache.mark_scope_authorized("tenant-b", &ep_hash, "models");
+        let meta_b = local_cache
+            .try_fetch_peer_metadata(
+                "tenant-b",
+                &ep_hash,
+                "models",
+                "hot.safetensors",
+                Duration::from_secs(30),
+                true,
+            )
+            .expect("tenant-b isolated metadata");
+        assert!(matches!(
+            meta_b,
+            CachedMetadata::Object {
+                size_bytes: 222,
+                ..
+            }
+        ));
+
+        // 4b) Zero-TTL (`cache_ttl_ms = 0`) strictly bypasses Tier-2 peer cache.
+        let calls_before_zero_ttl = upstream.head_calls.load(Ordering::SeqCst);
+        assert!(
+            local_cache
+                .try_fetch_peer_metadata(
+                    "tenant-a",
+                    &ep_hash,
+                    "models",
+                    "zero-ttl.bin",
+                    Duration::ZERO,
+                    false,
+                )
+                .is_none()
+        );
+        assert_eq!(
+            upstream.head_calls.load(Ordering::SeqCst),
+            calls_before_zero_ttl
+        );
+
+        // 5) Transparent OSS failover when ALL Tier-2 nodes die (zero VFS errors!).
+        for srv in &mut servers {
+            srv.shutdown();
+        }
+        let origin_store = Arc::new(InMemoryObjectStore::new(ep, "models"));
+        origin_store.seed_object("fallback.txt", b"direct-from-oss".to_vec());
+        let compute_cache = Arc::new(
+            TenantReadCache::new(VfsCacheConfig::new(dir.join("compute-failover"))).unwrap(),
+        );
+        compute_cache.set_peer_metadata_fetcher(Some(
+            Arc::clone(&fetcher) as Arc<dyn mabox_vfs::PeerMetadataFetcher>
+        ));
+        let engine = MaboxVfsEngine::new(
+            VfsEngineOptions::new(
+                "models",
+                "tenant-a",
+                "/mnt/models",
+                dir.join("stage-failover"),
+                1,
+                ObjectStoreMountConfig {
+                    endpoint: ep.to_owned(),
+                    bucket: "models".to_owned(),
+                    cache_ttl_ms: 30_000,
+                    ..ObjectStoreMountConfig::default()
+                },
+            ),
+            origin_store.clone(),
+            Arc::clone(&compute_cache),
+        )
+        .unwrap();
+
+        let attr = engine
+            .getattr_by_path("fallback.txt")
+            .expect("transparent OSS failover on dead Tier-2");
+        assert_eq!(attr.size, 15);
+        let entries = engine
+            .readdir_by_path("")
+            .expect("transparent OSS list failover on dead Tier-2");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "fallback.txt");
+        assert!(
+            compute_cache.peer_stats().peer_metadata_fallbacks >= 2,
+            "expected >= 2 transparent OSS fallbacks on dead Tier-2 nodes"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -436,3 +436,305 @@ pub fn pack_manifest_to_seal_request(
         now_unix_ms,
     }
 }
+
+const MAX_PEER_VFS_META_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_PEER_VFS_META_HEADER_BYTES: usize = 16 * 1024;
+/// Maximum HRW Tier-2 candidates probed per miss before transparently failing
+/// over to direct OSS (primary owner + at most one secondary fallback on peer
+/// loss, timeout, or HTTP `429`).
+const MAX_HRW_METADATA_ATTEMPTS: usize = 2;
+
+/// Client-side masterless Rendezvous Hashing (HRW) same-AZ Tier-2 metadata and
+/// `ListPage` fetcher (Issue #143 Phase 3).
+///
+/// Reuses `#85` `NodeRole::CacheOnly` endpoints from [`mabox_storage::PeerHintDirectory`]:
+/// - Computes deterministic tenant-scoped HRW routing via [`mabox_core::rank_cache_nodes_hrw`]
+///   with zero coordinator/master and `~1/N` key churn on node membership changes.
+/// - Enforces strict `INV-SEC1` tenant scoping (every request includes `tenant_id`
+///   and `TenantReadCache` gates calls on tenant prefix authorization).
+/// - Fails over transparently (`Ok(None)`) to direct OSS on empty cache ring,
+///   node loss, connect/read timeout, HTTP `429`, HTTP `404`, or `5xx`.
+#[derive(Clone, Debug)]
+pub struct PeerHrwMetadataFetcher {
+    hints: mabox_storage::PeerHintDirectory,
+    config: mabox_storage::PeerClientConfig,
+}
+
+impl PeerHrwMetadataFetcher {
+    /// Creates a new same-AZ HRW Tier-2 metadata fetcher using the shared
+    /// [`mabox_storage::PeerHintDirectory`] and [`mabox_storage::PeerClientConfig`].
+    #[must_use]
+    pub const fn new(
+        hints: mabox_storage::PeerHintDirectory,
+        config: mabox_storage::PeerClientConfig,
+    ) -> Self {
+        Self { hints, config }
+    }
+
+    /// Computes the deterministic tenant-scoped HRW key for one `HEAD` entry.
+    #[must_use]
+    pub fn metadata_hrw_key(
+        tenant_id: &str,
+        endpoint_hash: &str,
+        bucket: &str,
+        object_key: &str,
+    ) -> String {
+        format!("vfs-meta:{tenant_id}:{endpoint_hash}:{bucket}:{object_key}")
+    }
+
+    /// Computes the deterministic tenant-scoped HRW key for one `ListPage` entry.
+    #[must_use]
+    pub fn list_page_hrw_key(
+        tenant_id: &str,
+        endpoint_hash: &str,
+        bucket: &str,
+        prefix: &str,
+        continuation_token: Option<&str>,
+    ) -> String {
+        format!(
+            "vfs-list:{tenant_id}:{endpoint_hash}:{bucket}:{prefix}:{}",
+            continuation_token.unwrap_or("")
+        )
+    }
+
+    /// Deterministically ranks healthy Tier-2 `CacheOnly` nodes for a metadata
+    /// HRW key using [`mabox_core::rank_cache_nodes_hrw`].
+    #[must_use]
+    pub fn rank_nodes_for_key(&self, hrw_key: &str) -> Vec<mabox_storage::CacheNodeEndpoint> {
+        let nodes = self.hints.cache_nodes();
+        if nodes.is_empty() {
+            return Vec::new();
+        }
+        mabox_core::rank_cache_nodes_hrw(hrw_key, 0, &nodes, |n| n.node_id.as_str())
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
+    fn post_json_peer<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
+        &self,
+        hrw_key: &str,
+        path: &str,
+        body_req: &Req,
+    ) -> Option<Resp> {
+        let ranked = self.rank_nodes_for_key(hrw_key);
+        if ranked.is_empty() {
+            return None;
+        }
+        let body = serde_json::to_vec(body_req).ok()?;
+        for candidate in ranked.into_iter().take(MAX_HRW_METADATA_ATTEMPTS) {
+            match self.send_http_post_json(&candidate.peer_url, path, &body) {
+                Ok(PeerJsonPostResult::Hit(resp_bytes)) => {
+                    if let Ok(parsed) = serde_json::from_slice::<Resp>(&resp_bytes) {
+                        return Some(parsed);
+                    }
+                    // Malformed response: fail over to next candidate or OSS.
+                }
+                Ok(PeerJsonPostResult::Miss) => {
+                    // Primary HRW owner explicitly reported cache miss (404);
+                    // do not fan out to non-owners, fall back directly to OSS.
+                    return None;
+                }
+                Ok(PeerJsonPostResult::RetryableFailure) | Err(()) => {
+                    // Node loss, timeout, 429, or 5xx: try secondary HRW node
+                    // or transparently fail over to direct OSS.
+                }
+            }
+        }
+        None
+    }
+
+    fn send_http_post_json(
+        &self,
+        peer_url: &str,
+        path: &str,
+        body: &[u8],
+    ) -> Result<PeerJsonPostResult, ()> {
+        let (is_tls, host_port) = if let Some(rest) = peer_url.strip_prefix("https://") {
+            (true, rest)
+        } else if let Some(rest) = peer_url.strip_prefix("http://") {
+            (false, rest)
+        } else {
+            return Err(());
+        };
+        let host_only = host_port
+            .strip_prefix('[')
+            .and_then(|rest| rest.split_once(']').map(|(h, _)| h))
+            .or_else(|| host_port.rsplit_once(':').map(|(h, _)| h))
+            .unwrap_or(host_port);
+
+        let mut addrs = std::net::ToSocketAddrs::to_socket_addrs(host_port).map_err(|_| ())?;
+        let mut connected = None;
+        for addr in addrs.by_ref() {
+            if let Ok(stream) =
+                std::net::TcpStream::connect_timeout(&addr, self.config.connect_timeout)
+            {
+                connected = Some(stream);
+                break;
+            }
+        }
+        let stream = connected.ok_or(())?;
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(self.config.read_timeout));
+        let _ = stream.set_write_timeout(Some(self.config.read_timeout));
+
+        let mut req_buf = Vec::with_capacity(256 + body.len());
+        req_buf.extend_from_slice(
+            format!(
+                "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        );
+        if let Some(token) = self.config.auth_token.as_deref() {
+            req_buf.extend_from_slice(format!("Authorization: Bearer {token}\r\n").as_bytes());
+        }
+        req_buf.extend_from_slice(b"\r\n");
+        req_buf.extend_from_slice(body);
+
+        if is_tls {
+            let tls_cfg = self.config.tls_client_config.as_ref().ok_or(())?;
+            let server_name =
+                rustls::pki_types::ServerName::try_from(host_only.to_owned()).map_err(|_| ())?;
+            let conn =
+                rustls::ClientConnection::new(Arc::clone(tls_cfg), server_name).map_err(|_| ())?;
+            let mut tls_stream = rustls::StreamOwned::new(conn, stream);
+            write_and_read_peer_json_response(&mut tls_stream, &req_buf)
+        } else {
+            let mut tcp = stream;
+            write_and_read_peer_json_response(&mut tcp, &req_buf)
+        }
+    }
+}
+
+enum PeerJsonPostResult {
+    Hit(Vec<u8>),
+    Miss,
+    RetryableFailure,
+}
+
+fn write_and_read_peer_json_response<S: Read + std::io::Write>(
+    stream: &mut S,
+    req_bytes: &[u8],
+) -> Result<PeerJsonPostResult, ()> {
+    stream.write_all(req_bytes).map_err(|_| ())?;
+    stream.flush().map_err(|_| ())?;
+
+    let mut reader = std::io::BufReader::new(stream);
+    let mut status_line = String::new();
+    let mut header_bytes = 0usize;
+    let mut line_buf = Vec::new();
+    let read_status =
+        std::io::BufRead::read_until(&mut reader, b'\n', &mut line_buf).map_err(|_| ())?;
+    if read_status == 0 || line_buf.len() > MAX_PEER_VFS_META_HEADER_BYTES {
+        return Err(());
+    }
+    header_bytes += line_buf.len();
+    status_line.push_str(std::str::from_utf8(&line_buf).map_err(|_| ())?);
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or(())?;
+
+    let mut content_length: Option<usize> = None;
+    loop {
+        line_buf.clear();
+        let n = std::io::BufRead::read_until(&mut reader, b'\n', &mut line_buf).map_err(|_| ())?;
+        if n == 0 {
+            break;
+        }
+        header_bytes = header_bytes.saturating_add(n);
+        if header_bytes > MAX_PEER_VFS_META_HEADER_BYTES {
+            return Err(());
+        }
+        let trimmed = std::str::from_utf8(&line_buf)
+            .map_err(|_| ())?
+            .trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-length")
+        {
+            content_length = v.trim().parse::<usize>().ok();
+        }
+    }
+
+    match status_code {
+        200 => {
+            if let Some(len) = content_length {
+                if len > MAX_PEER_VFS_META_RESPONSE_BYTES {
+                    return Err(());
+                }
+                let mut body = vec![0_u8; len];
+                reader.read_exact(&mut body).map_err(|_| ())?;
+                Ok(PeerJsonPostResult::Hit(body))
+            } else {
+                let mut body = Vec::new();
+                reader
+                    .take((MAX_PEER_VFS_META_RESPONSE_BYTES + 1) as u64)
+                    .read_to_end(&mut body)
+                    .map_err(|_| ())?;
+                if body.len() > MAX_PEER_VFS_META_RESPONSE_BYTES {
+                    return Err(());
+                }
+                Ok(PeerJsonPostResult::Hit(body))
+            }
+        }
+        404 => Ok(PeerJsonPostResult::Miss),
+        429 | 500..=599 => Ok(PeerJsonPostResult::RetryableFailure),
+        _ => Err(()),
+    }
+}
+
+impl mabox_vfs::PeerMetadataFetcher for PeerHrwMetadataFetcher {
+    fn fetch_metadata(
+        &self,
+        tenant_id: &str,
+        endpoint_hash: &str,
+        bucket: &str,
+        object_key: &str,
+        ttl: std::time::Duration,
+    ) -> Result<Option<mabox_vfs::CachedMetadata>, VfsError> {
+        let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+        if ttl_ms == 0 {
+            return Ok(None);
+        }
+        let hrw_key = Self::metadata_hrw_key(tenant_id, endpoint_hash, bucket, object_key);
+        let req = crate::peer_server::PeerVfsMetadataRequest {
+            tenant_id: tenant_id.to_owned(),
+            endpoint_hash: endpoint_hash.to_owned(),
+            bucket: bucket.to_owned(),
+            object_key: object_key.to_owned(),
+            ttl_ms,
+        };
+        Ok(self.post_json_peer(&hrw_key, "/v1/peer/vfs/metadata", &req))
+    }
+
+    fn fetch_list_page(
+        &self,
+        tenant_id: &str,
+        endpoint_hash: &str,
+        bucket: &str,
+        prefix: &str,
+        continuation_token: Option<&str>,
+        ttl: std::time::Duration,
+    ) -> Result<Option<mabox_vfs::ListPage>, VfsError> {
+        let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+        if ttl_ms == 0 {
+            return Ok(None);
+        }
+        let hrw_key =
+            Self::list_page_hrw_key(tenant_id, endpoint_hash, bucket, prefix, continuation_token);
+        let req = crate::peer_server::PeerVfsListPageRequest {
+            tenant_id: tenant_id.to_owned(),
+            endpoint_hash: endpoint_hash.to_owned(),
+            bucket: bucket.to_owned(),
+            prefix: prefix.to_owned(),
+            continuation_token: continuation_token.map(ToOwned::to_owned),
+            ttl_ms,
+        };
+        Ok(self.post_json_peer(&hrw_key, "/v1/peer/vfs/list-page", &req))
+    }
+}

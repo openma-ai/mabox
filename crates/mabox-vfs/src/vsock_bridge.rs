@@ -844,4 +844,70 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn vsock_bridge_snapshot_preserves_pinned_live_inodes_under_max_inodes_pressure() {
+        let root = std::env::temp_dir().join(format!(
+            "mabox-vsock-snap-pin-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let store = Arc::new(InMemoryObjectStore::new(
+            "https://oss.example.com",
+            "b-snap",
+        ));
+        for i in 0..10_u32 {
+            store.seed_object(format!("f-{i}.txt"), b"data".to_vec());
+        }
+        let cache =
+            Arc::new(TenantReadCache::new(VfsCacheConfig::new(root.join("cache"))).unwrap());
+        let cfg = ObjectStoreMountConfig {
+            endpoint: "https://oss.example.com".to_owned(),
+            bucket: "b-snap".to_owned(),
+            quotas: mabox_control::VfsMountQuotas {
+                max_inodes: 4,
+                ..mabox_control::VfsMountQuotas::default()
+            },
+            ..ObjectStoreMountConfig::default()
+        };
+        let engine = MaboxVfsEngine::new(
+            VfsEngineOptions::new("b-snap", "tenant-1", "/mnt/b", root.join("stage"), 1, cfg),
+            store.clone(),
+            Arc::clone(&cache),
+        )
+        .unwrap();
+        let live_attr = engine.lookup(ROOT_INO, "f-0.txt").unwrap();
+        engine.inc_nlookup(live_attr.ino, 2);
+        let open_attr = engine.lookup(ROOT_INO, "f-1.txt").unwrap();
+        assert!(engine.pin_open_handle(open_attr.ino).is_ok());
+        let snap = engine.snapshot_state();
+        let snap_live = snap.inodes.iter().find(|e| e.ino == live_attr.ino).unwrap();
+        assert!(snap_live.pinned);
+        assert_eq!(snap_live.nlookup, 2);
+        let snap_open = snap.inodes.iter().find(|e| e.ino == open_attr.ino).unwrap();
+        assert!(snap_open.pinned);
+        assert_eq!(snap_open.nlookup, 0);
+
+        let restored =
+            MaboxVfsEngine::restore_from_snapshot(snap, root.join("stage-restored"), store, cache)
+                .unwrap();
+        let restored_live = restored.inode_pin_state(live_attr.ino).unwrap();
+        assert!(restored_live.is_pinned());
+        assert_eq!(restored_live.nlookup, 2);
+        let restored_open = restored.inode_pin_state(open_attr.ino).unwrap();
+        assert!(restored_open.snapshot_pinned);
+        assert!(restored_open.is_pinned());
+        // Churn remaining non-pinned slots past max_inodes=4: both pinned inodes MUST never be evicted!
+        for i in 2..10_u32 {
+            let a = restored.lookup(ROOT_INO, &format!("f-{i}.txt")).unwrap();
+            restored.inc_nlookup(a.ino, 1);
+            restored.forget(a.ino, 1);
+        }
+        assert_eq!(restored.path_for_inode(live_attr.ino).unwrap(), "f-0.txt");
+        assert_eq!(restored.path_for_inode(open_attr.ino).unwrap(), "f-1.txt");
+        let _ = fs::remove_dir_all(&root);
+    }
 }

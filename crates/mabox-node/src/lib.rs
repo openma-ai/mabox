@@ -92,7 +92,7 @@ pub use dormant_fs::{
     DormantWakePlan, WakeStrategy,
 };
 pub use exchange_vfs::{
-    HostCoalescedSinkTarget, PeerCasChunkFetcher, PeerPackRangeReader,
+    HostCoalescedSinkTarget, PeerCasChunkFetcher, PeerHrwMetadataFetcher, PeerPackRangeReader,
     pack_manifest_to_seal_request,
 };
 pub use metrics::{NodeMetrics, NodeMetricsServerHandle, start_node_metrics_server};
@@ -104,7 +104,8 @@ pub use otlp_receiver::{
 };
 pub use peer_server::{
     DEFAULT_PEER_MAX_CONCURRENCY, PeerArtifactServerHandle, PeerServerConfig, PeerServerMetrics,
-    PeerServerMetricsSnapshot, start_peer_artifact_server,
+    PeerServerMetricsSnapshot, PeerVfsListPageRequest, PeerVfsMetadataRequest, VfsMetadataUpstream,
+    start_peer_artifact_server,
 };
 pub use preemption::{
     AwsImdsPreemptionProbe, AzureImdsPreemptionProbe, DEFAULT_CLOUD_METADATA_ADDR,

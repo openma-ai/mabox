@@ -4,11 +4,11 @@
 //! Used both by the Linux host `/dev/fuse` transport ([`crate::HostFuseMount`])
 //! and (in Phase 2) by the Firecracker `FUSE-over-vsock` bridge (`port 1028`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::engine::{MaboxVfsEngine, OpenFlags, VfsAttr, VfsDirEntry, VfsStatFs};
+use crate::engine::{MaboxVfsEngine, OpenDirCursor, OpenFlags, VfsAttr, VfsDirEntry, VfsStatFs};
 use crate::error::posix_errno;
 
 /// Linux FUSE ABI major version.
@@ -128,15 +128,20 @@ pub struct FuseNegotiatedCaps {
     pub max_write: u32,
 }
 
+type OpenDirEntry = (u64, Arc<Mutex<OpenDirCursor>>);
+
 /// Pure-Rust FUSE ABI 7.38+ request dispatcher backed by [`MaboxVfsEngine`].
 pub struct FuseSession {
     engine: Arc<MaboxVfsEngine>,
     passthrough_binder: Option<Arc<dyn PassthroughBinder>>,
     caps: Mutex<FuseNegotiatedCaps>,
-    /// Tracks open `FUSE_PASSTHROUGH` backing IDs keyed by `fh` so `RELEASE` closes them.
-    passthrough_backings: Mutex<HashMap<u64, i32>>,
-    /// Snapshots of open directory listings (`dh -> Vec<VfsDirEntry>`).
-    open_dirs: Mutex<HashMap<u64, Vec<VfsDirEntry>>>,
+    /// Tracks open `FUSE_PASSTHROUGH` backing IDs keyed by `fh -> (ino, backing_id)`
+    /// so `RELEASE` / `DESTROY` / `Drop` close kernel backing fds and release pins before handle close.
+    passthrough_backings: Mutex<HashMap<u64, (u64, i32)>>,
+    /// Tracks active file handles opened through this session for leak-free `DESTROY`/`Drop`.
+    open_fhs: Mutex<HashSet<u64>>,
+    /// Streaming paginated open directory cursors (`dh -> (dir_ino, cursor)`).
+    open_dirs: Mutex<HashMap<u64, OpenDirEntry>>,
     next_dh: Mutex<u64>,
 }
 
@@ -152,6 +157,7 @@ impl FuseSession {
             passthrough_binder,
             caps: Mutex::new(FuseNegotiatedCaps::default()),
             passthrough_backings: Mutex::new(HashMap::new()),
+            open_fhs: Mutex::new(HashSet::new()),
             open_dirs: Mutex::new(HashMap::new()),
             next_dh: Mutex::new(1),
         }
@@ -164,22 +170,37 @@ impl FuseSession {
     }
 
     fn close_all_session_resources(&self) {
-        let leaked_backings: Vec<i32> = {
+        // Close FUSE_PASSTHROUGH backing fds and unpin them STRICTLY before finalizing handles.
+        let leaked_backings: Vec<(u64, i32)> = {
             let mut guard = self
                 .passthrough_backings
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            guard.drain().map(|(_, id)| id).collect()
+            guard.drain().map(|(_, pair)| pair).collect()
         };
-        if let Some(ref binder) = self.passthrough_binder {
-            for backing_id in leaked_backings {
+        for (ino, backing_id) in leaked_backings {
+            if let Some(ref binder) = self.passthrough_binder {
                 binder.close_backing(backing_id);
             }
+            self.engine.unpin_backing_fd(ino);
         }
-        self.open_dirs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+        let leaked_fhs: Vec<u64> = {
+            let mut guard = self.open_fhs.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.drain().collect()
+        };
+        for fh in leaked_fhs {
+            let _ = self.engine.finalize_handle(fh, true);
+        }
+        let leaked_dir_inos: Vec<u64> = {
+            let mut guard = self
+                .open_dirs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.drain().map(|(_, (dir_ino, _))| dir_ino).collect()
+        };
+        for dir_ino in leaked_dir_inos {
+            self.engine.unpin_open_handle(dir_ino);
+        }
     }
 
     /// Processes a single raw FUSE kernel request frame and returns the raw
@@ -200,7 +221,14 @@ impl FuseSession {
         };
 
         match hdr.opcode {
-            opcode::FUSE_FORGET | opcode::FUSE_BATCH_FORGET => None,
+            opcode::FUSE_FORGET => {
+                self.handle_forget(hdr.nodeid, body);
+                None
+            }
+            opcode::FUSE_BATCH_FORGET => {
+                self.handle_batch_forget(body);
+                None
+            }
             opcode::FUSE_INIT => Some(self.handle_init(hdr.unique, body)),
             opcode::FUSE_DESTROY => {
                 self.close_all_session_resources();
@@ -301,12 +329,43 @@ impl FuseSession {
         encode_ok_reply(unique, &out)
     }
 
+    fn handle_forget(&self, nodeid: u64, body: &[u8]) {
+        // struct fuse_forget_in { uint64_t nlookup; }
+        if let Some(nlookup) = read_u64(body, 0) {
+            self.engine.forget(nodeid, nlookup);
+        }
+    }
+
+    fn handle_batch_forget(&self, body: &[u8]) {
+        // struct fuse_batch_forget_in { uint32_t count; uint32_t dummy; }
+        // followed by count * struct fuse_forget_one { uint64_t nodeid; uint64_t nlookup; }
+        let Some(count) = read_u32(body, 0) else {
+            return;
+        };
+        let available = body.len().saturating_sub(8) / 16;
+        let to_read = (count as usize).min(available);
+        if to_read == 0 {
+            return;
+        }
+        let mut items = Vec::with_capacity(to_read);
+        for i in 0..to_read {
+            let off = 8 + i * 16;
+            if let (Some(nodeid), Some(nlookup)) = (read_u64(body, off), read_u64(body, off + 8)) {
+                items.push((nodeid, nlookup));
+            }
+        }
+        self.engine.batch_forget(&items);
+    }
+
     fn handle_lookup(&self, unique: u64, parent_ino: u64, body: &[u8]) -> Vec<u8> {
         let Some(name) = parse_cstr(body) else {
             return encode_error_reply(unique, posix_errno::EINVAL);
         };
         match self.engine.lookup(parent_ino, name) {
-            Ok(attr) => encode_ok_reply(unique, &encode_entry_out(&attr)),
+            Ok(attr) => {
+                self.engine.inc_nlookup(attr.ino, 1);
+                encode_ok_reply(unique, &encode_entry_out(&attr))
+            }
             Err(err) => encode_error_reply(unique, err.errno()),
         }
     }
@@ -372,7 +431,10 @@ impl FuseSession {
             format!("{parent_rel}/{name}")
         };
         match self.engine.mkdir(&target) {
-            Ok(attr) => encode_ok_reply(unique, &encode_entry_out(&attr)),
+            Ok(attr) => {
+                self.engine.inc_nlookup(attr.ino, 1);
+                encode_ok_reply(unique, &encode_entry_out(&attr))
+            }
             Err(err) => encode_error_reply(unique, err.errno()),
         }
     }
@@ -397,7 +459,10 @@ impl FuseSession {
             format!("{parent_rel}/{name}")
         };
         match self.engine.mknod(&target, mode) {
-            Ok(attr) => encode_ok_reply(unique, &encode_entry_out(&attr)),
+            Ok(attr) => {
+                self.engine.inc_nlookup(attr.ino, 1);
+                encode_ok_reply(unique, &encode_entry_out(&attr))
+            }
             Err(err) => encode_error_reply(unique, err.errno()),
         }
     }
@@ -493,18 +558,26 @@ impl FuseSession {
                     .unwrap_or_else(PoisonError::into_inner)
                     .passthrough_enabled;
                 let mut final_backing_id = backing_id;
+                self.open_fhs
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(opened.fh);
                 if negotiated_pt
                     && !flags.write
                     && let Some(ref backing_path) = opened.passthrough_backing_path
                     && let Some(ref binder) = self.passthrough_binder
                     && let Some(id) = binder.open_backing(backing_path)
                 {
-                    resp_flags |= open_flags::FOPEN_PASSTHROUGH;
-                    final_backing_id = id;
-                    self.passthrough_backings
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .insert(opened.fh, id);
+                    if self.engine.pin_backing_fd(opened.attr.ino).is_ok() {
+                        resp_flags |= open_flags::FOPEN_PASSTHROUGH;
+                        final_backing_id = id;
+                        self.passthrough_backings
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .insert(opened.fh, (opened.attr.ino, id));
+                    } else {
+                        binder.close_backing(id);
+                    }
                 }
                 encode_ok_reply(
                     unique,
@@ -537,6 +610,11 @@ impl FuseSession {
         flags.write = true;
         match self.engine.open_file(&target, flags) {
             Ok(opened) => {
+                self.engine.inc_nlookup(opened.attr.ino, 1);
+                self.open_fhs
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(opened.fh);
                 let mut payload = encode_entry_out(&opened.attr);
                 payload.extend_from_slice(&encode_open_out(opened.fh, 0, 0));
                 encode_ok_reply(unique, &payload)
@@ -600,15 +678,21 @@ impl FuseSession {
         let Some(fh) = read_u64(body, 0) else {
             return encode_error_reply(unique, posix_errno::EINVAL);
         };
-        if let Some(backing_id) = self
+        if let Some((ino, backing_id)) = self
             .passthrough_backings
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&fh)
-            && let Some(ref binder) = self.passthrough_binder
         {
-            binder.close_backing(backing_id);
+            if let Some(ref binder) = self.passthrough_binder {
+                binder.close_backing(backing_id);
+            }
+            self.engine.unpin_backing_fd(ino);
         }
+        self.open_fhs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&fh);
         match self.engine.finalize_handle(fh, true) {
             Ok(()) => encode_ok_reply(unique, &[]),
             Err(err) => encode_error_reply(unique, err.errno()),
@@ -616,8 +700,9 @@ impl FuseSession {
     }
 
     fn handle_opendir(&self, unique: u64, ino: u64) -> Vec<u8> {
-        match self.engine.readdir(ino) {
-            Ok(entries) => {
+        match self.engine.open_dir_cursor(ino) {
+            Ok(cursor) => {
+                let _ = self.engine.pin_open_handle(ino);
                 let dh = {
                     let mut next = self.next_dh.lock().unwrap_or_else(PoisonError::into_inner);
                     let id = *next;
@@ -627,7 +712,7 @@ impl FuseSession {
                 self.open_dirs
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .insert(dh, entries);
+                    .insert(dh, (ino, Arc::new(Mutex::new(cursor))));
                 encode_ok_reply(unique, &encode_open_out(dh, 0, 0))
             }
             Err(err) => encode_error_reply(unique, err.errno()),
@@ -640,37 +725,91 @@ impl FuseSession {
         else {
             return encode_error_reply(unique, posix_errno::EINVAL);
         };
-        let entries = {
+        let cursor_arc = {
             let guard = self
                 .open_dirs
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            guard.get(&dh).cloned().unwrap_or_default()
+            guard.get(&dh).map(|(_, c)| Arc::clone(c))
         };
-        let start = usize::try_from(offset).unwrap_or(entries.len());
+        let Some(cursor_arc) = cursor_arc else {
+            return encode_ok_reply(unique, &[]);
+        };
         let cap = (max_size as usize).min(FUSE_MAX_READAHEAD_BYTES as usize);
+        let Ok(mut idx) = usize::try_from(offset) else {
+            return encode_ok_reply(unique, &[]);
+        };
+        let mut cursor = cursor_arc.lock().unwrap_or_else(PoisonError::into_inner);
+        let parent_rel = cursor.rel_path().to_owned();
         let mut out = Vec::new();
-        for (idx, entry) in entries.iter().enumerate().skip(start) {
-            let next_off = u64::try_from(idx + 1).unwrap_or(u64::MAX);
-            let encoded = if plus {
-                encode_direntplus(entry, next_off)
-            } else {
-                encode_dirent(entry, next_off)
+        loop {
+            let entry = match self.engine.read_dir_cursor_entry(&mut cursor, idx) {
+                Ok(Some(e)) => e.clone(),
+                Ok(None) => break,
+                Err(err) => {
+                    if out.is_empty() {
+                        return encode_error_reply(unique, err.errno());
+                    }
+                    break;
+                }
             };
-            if out.len().saturating_add(encoded.len()) > cap {
+            let wire_len = if plus {
+                direntplus_wire_len(entry.name.len())
+            } else {
+                dirent_wire_len(entry.name.len())
+            };
+            if out.len().saturating_add(wire_len) > cap {
                 break;
             }
+            let ino = if plus {
+                // FUSE_READDIRPLUS allocates/ensures a real inode and increments
+                // kernel nlookup STRICTLY for entries actually serialized into `out`.
+                match self.engine.ensure_child_inode_with_nlookup(
+                    &parent_rel,
+                    &entry.name,
+                    entry.is_dir,
+                ) {
+                    Ok(ino) => ino,
+                    Err(err) => {
+                        if out.is_empty() {
+                            return encode_error_reply(unique, err.errno());
+                        }
+                        break;
+                    }
+                }
+            } else {
+                // Plain FUSE_READDIR avoids inode table pressure for uncached entries.
+                self.engine
+                    .readdir_ino_without_alloc(&parent_rel, &entry.name)
+            };
+            let next_off = u64::try_from(idx + 1).unwrap_or(u64::MAX);
+            let dir_entry = VfsDirEntry {
+                ino,
+                name: entry.name,
+                is_dir: entry.is_dir,
+                size_bytes: entry.size_bytes,
+                mode: entry.mode,
+            };
+            let encoded = if plus {
+                encode_direntplus(&dir_entry, next_off)
+            } else {
+                encode_dirent(&dir_entry, next_off)
+            };
             out.extend_from_slice(&encoded);
+            idx = idx.saturating_add(1);
         }
         encode_ok_reply(unique, &out)
     }
 
     fn handle_releasedir(&self, unique: u64, body: &[u8]) -> Vec<u8> {
-        if let Some(dh) = read_u64(body, 0) {
-            self.open_dirs
+        if let Some(dh) = read_u64(body, 0)
+            && let Some((dir_ino, _)) = self
+                .open_dirs
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .remove(&dh);
+                .remove(&dh)
+        {
+            self.engine.unpin_open_handle(dir_ino);
         }
         encode_ok_reply(unique, &[])
     }
@@ -761,6 +900,15 @@ fn encode_open_out(fh: u64, flags: u32, backing_id: i32) -> Vec<u8> {
     push_u32(&mut out, flags);
     push_i32(&mut out, backing_id);
     out
+}
+
+const fn dirent_wire_len(name_len: usize) -> usize {
+    let raw_len = 24 + name_len;
+    (raw_len + 7) & !7
+}
+
+const fn direntplus_wire_len(name_len: usize) -> usize {
+    128 + dirent_wire_len(name_len)
 }
 
 fn encode_dirent(entry: &VfsDirEntry, next_off: u64) -> Vec<u8> {
@@ -1121,6 +1269,238 @@ mod tests {
         assert_eq!(session.passthrough_backings.lock().unwrap().len(), 1);
         drop(session);
         assert_eq!(*binder.closed.lock().unwrap(), vec![10, 11]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn fuse_forget_batch_forget_readdirplus_nlookup_and_passthrough_pin_coordination() {
+        struct LocalTrackingBinder {
+            next_id: AtomicI32,
+            closed: Mutex<Vec<i32>>,
+        }
+        impl PassthroughBinder for LocalTrackingBinder {
+            fn open_backing(&self, _path: &std::path::Path) -> Option<i32> {
+                Some(self.next_id.fetch_add(1, Ordering::Relaxed))
+            }
+            fn close_backing(&self, backing_id: i32) {
+                self.closed.lock().unwrap().push(backing_id);
+            }
+        }
+        let root = std::env::temp_dir().join(format!(
+            "mabox-fuse-reclaim-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+
+        let store = Arc::new(InMemoryObjectStore::new(
+            "https://oss.example.com",
+            "bucket",
+        ));
+        for i in 0..60_u32 {
+            store.seed_object(format!("item-{i:03}.txt"), b"payload-bytes-123".to_vec());
+        }
+        let cache =
+            Arc::new(TenantReadCache::new(VfsCacheConfig::new(root.join("cache"))).unwrap());
+        let cfg = ObjectStoreMountConfig {
+            endpoint: "https://oss.example.com".into(),
+            bucket: "bucket".into(),
+            permissions: ObjectStorePermissions {
+                allow_create: true,
+                allow_overwrite: true,
+                allow_delete: true,
+                ..ObjectStorePermissions::default()
+            },
+            sync_mode: mabox_control::VfsSyncMode::WriteThrough,
+            quotas: mabox_control::VfsMountQuotas {
+                max_inodes: 16,
+                ..mabox_control::VfsMountQuotas::default()
+            },
+            ..ObjectStoreMountConfig::default()
+        };
+        let engine = Arc::new(
+            MaboxVfsEngine::new(
+                VfsEngineOptions::new("b", "tenant-1", "/mnt/b", root.join("stage"), 1, cfg),
+                store.clone(),
+                cache,
+            )
+            .unwrap(),
+        );
+        let binder = Arc::new(LocalTrackingBinder {
+            next_id: AtomicI32::new(100),
+            closed: Mutex::new(Vec::new()),
+        });
+        let session = FuseSession::new(Arc::clone(&engine), Some(binder.clone()));
+
+        // INIT with passthrough enabled.
+        let mut init_body = Vec::new();
+        push_u32(&mut init_body, 7);
+        push_u32(&mut init_body, 40);
+        push_u32(&mut init_body, 65536);
+        let flags = init_flags::FUSE_INIT_EXT | init_flags::FUSE_PASSTHROUGH;
+        #[allow(clippy::cast_possible_truncation)]
+        push_u32(&mut init_body, (flags & 0xffff_ffff) as u32);
+        #[allow(clippy::cast_possible_truncation)]
+        push_u32(&mut init_body, (flags >> 32) as u32);
+        let _ = session.handle_frame(&make_req(opcode::FUSE_INIT, 1, 0, &init_body));
+
+        // 1) Plain FUSE_READDIR over 60 objects with max_inodes=16 MUST keep resident_inode_count == 1!
+        let opendir_reply = session
+            .handle_frame(&make_req(opcode::FUSE_OPENDIR, 2, ROOT_INO, &[]))
+            .unwrap();
+        let dh = read_u64(&opendir_reply, FUSE_OUT_HEADER_LEN).unwrap();
+        let mut offset = 0_u64;
+        let mut plain_count = 0usize;
+        loop {
+            let mut body = Vec::new();
+            push_u64(&mut body, dh);
+            push_u64(&mut body, offset);
+            push_u32(&mut body, 512);
+            let reply = session
+                .handle_frame(&make_req(opcode::FUSE_READDIR, 3 + offset, ROOT_INO, &body))
+                .unwrap();
+            let payload = &reply[FUSE_OUT_HEADER_LEN..];
+            if payload.is_empty() {
+                break;
+            }
+            let mut pos = 0usize;
+            while pos + 24 <= payload.len() {
+                let next_off = read_u64(payload, pos + 8).unwrap();
+                let name_len = read_u32(payload, pos + 16).unwrap() as usize;
+                let rec_len = (24 + name_len + 7) & !7;
+                pos += rec_len;
+                offset = next_off;
+                plain_count += 1;
+            }
+        }
+        assert_eq!(plain_count, 60);
+        assert_eq!(
+            engine.resident_inode_count(),
+            1,
+            "plain FUSE_READDIR must not allocate inodes"
+        );
+
+        // 2) FUSE_READDIRPLUS with small buffer (fits exactly 2 entries) increments nlookup STRICTLY for serialized entries!
+        let mut rp_body = Vec::new();
+        push_u64(&mut rp_body, dh);
+        push_u64(&mut rp_body, 0);
+        push_u32(&mut rp_body, 360); // each direntplus is ~168 bytes -> fits 2, truncates rest
+        let rp_reply = session
+            .handle_frame(&make_req(opcode::FUSE_READDIRPLUS, 100, ROOT_INO, &rp_body))
+            .unwrap();
+        let rp_payload = &rp_reply[FUSE_OUT_HEADER_LEN..];
+        let mut rp_inos = Vec::new();
+        let mut pos = 0usize;
+        while pos + 128 + 24 <= rp_payload.len() {
+            let nodeid = read_u64(rp_payload, pos).unwrap();
+            let name_len = read_u32(rp_payload, pos + 128 + 16).unwrap() as usize;
+            let rec_len = 128 + ((24 + name_len + 7) & !7);
+            rp_inos.push(nodeid);
+            pos += rec_len;
+        }
+        assert_eq!(
+            rp_inos.len(),
+            2,
+            "expected exactly 2 serialized READDIRPLUS entries"
+        );
+        for &ino in &rp_inos {
+            assert_eq!(engine.inode_pin_state(ino).unwrap().nlookup, 1);
+        }
+        // Only ROOT_INO + the 2 serialized entries should be resident (no over-accounting for truncated entries).
+        assert_eq!(engine.resident_inode_count(), 3);
+
+        // 3) FUSE_BATCH_FORGET releases both entries cleanly (returns None — no FUSE reply).
+        let mut bf_body = Vec::new();
+        push_u32(&mut bf_body, 2);
+        push_u32(&mut bf_body, 0);
+        for &ino in &rp_inos {
+            push_u64(&mut bf_body, ino);
+            push_u64(&mut bf_body, 1);
+        }
+        assert!(
+            session
+                .handle_frame(&make_req(opcode::FUSE_BATCH_FORGET, 101, 0, &bf_body))
+                .is_none()
+        );
+        for &ino in &rp_inos {
+            assert_eq!(engine.inode_pin_state(ino).unwrap().nlookup, 0);
+        }
+
+        // Release directory handle.
+        let mut rel_dir = Vec::new();
+        push_u64(&mut rel_dir, dh);
+        let _ = session.handle_frame(&make_req(opcode::FUSE_RELEASEDIR, 102, ROOT_INO, &rel_dir));
+
+        // 4) FUSE_PASSTHROUGH backing-fd pin keeps inode pinned across FUSE_FORGET + unlink,
+        //    and FUSE_RELEASE unpins backing-fd before closing handle so unlinked inode reclaims!
+        let lookup_reply = session
+            .handle_frame(&make_req(
+                opcode::FUSE_LOOKUP,
+                103,
+                ROOT_INO,
+                b"item-000.txt\0",
+            ))
+            .unwrap();
+        let target_ino = read_u64(&lookup_reply, FUSE_OUT_HEADER_LEN).unwrap();
+        // Warm local cache chunk so next OPEN activates FUSE_PASSTHROUGH.
+        let open1 = session
+            .handle_frame(&make_req(opcode::FUSE_OPEN, 104, target_ino, &[0_u8; 8]))
+            .unwrap();
+        let fh1 = read_u64(&open1, FUSE_OUT_HEADER_LEN).unwrap();
+        let mut rd1 = Vec::new();
+        push_u64(&mut rd1, fh1);
+        push_u64(&mut rd1, 0);
+        push_u32(&mut rd1, 32);
+        let _ = session.handle_frame(&make_req(opcode::FUSE_READ, 105, target_ino, &rd1));
+        let mut rel1 = Vec::new();
+        push_u64(&mut rel1, fh1);
+        let _ = session.handle_frame(&make_req(opcode::FUSE_RELEASE, 106, target_ino, &rel1));
+
+        let open2 = session
+            .handle_frame(&make_req(opcode::FUSE_OPEN, 107, target_ino, &[0_u8; 8]))
+            .unwrap();
+        let fh2 = read_u64(&open2, FUSE_OUT_HEADER_LEN).unwrap();
+        let pin_open = engine.inode_pin_state(target_ino).unwrap();
+        assert_eq!(pin_open.backing_pins, 1);
+        assert_eq!(pin_open.open_handles, 1);
+
+        // Unlink + FUSE_FORGET while passthrough backing fd is still open: inode MUST stay resident!
+        let _ = session.handle_frame(&make_req(
+            opcode::FUSE_UNLINK,
+            108,
+            ROOT_INO,
+            b"item-000.txt\0",
+        ));
+        let mut forget_body = Vec::new();
+        push_u64(&mut forget_body, 1);
+        assert!(
+            session
+                .handle_frame(&make_req(
+                    opcode::FUSE_FORGET,
+                    109,
+                    target_ino,
+                    &forget_body
+                ))
+                .is_none()
+        );
+        let pin_after_forget = engine.inode_pin_state(target_ino).unwrap();
+        assert!(pin_after_forget.unlinked);
+        assert_eq!(pin_after_forget.nlookup, 0);
+        assert_eq!(pin_after_forget.backing_pins, 1);
+
+        // Now FUSE_RELEASE closes backing fd first, then releases open handle -> unlinked inode reclaims!
+        let mut rel2 = Vec::new();
+        push_u64(&mut rel2, fh2);
+        let _ = session.handle_frame(&make_req(opcode::FUSE_RELEASE, 110, target_ino, &rel2));
+        assert!(
+            engine.inode_pin_state(target_ino).is_none(),
+            "unlinked inode must be reclaimed immediately once backing_fd + open_handle + nlookup hit 0"
+        );
+        assert_eq!(*binder.closed.lock().unwrap(), vec![100]);
 
         let _ = fs::remove_dir_all(&root);
     }

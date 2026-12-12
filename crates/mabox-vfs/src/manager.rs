@@ -20,7 +20,7 @@ use mabox_control::{
 
 use crate::VfsError;
 use crate::backend::VfsObjectStore;
-use crate::cache::{PeerChunkFetcher, TenantReadCache, VfsCacheConfig};
+use crate::cache::{PeerChunkFetcher, PeerMetadataFetcher, TenantReadCache, VfsCacheConfig};
 use crate::engine::{MaboxVfsEngine, VfsEngineOptions};
 use crate::exchange::{
     ExchangeSinkVirtualFsPlugin, SealedPackVirtualFsPlugin, exchange_sink_engine_config,
@@ -121,6 +121,12 @@ impl SandboxVfsManager {
     /// shared [`TenantReadCache`] (`Local NVMe -> Same-Pool Peer NVMe -> OSS`).
     pub fn set_peer_chunk_fetcher(&self, fetcher: Option<Arc<dyn PeerChunkFetcher>>) {
         self.read_cache.set_peer_fetcher(fetcher);
+    }
+
+    /// Attaches or clears an optional same-AZ Tier-2 HRW [`PeerMetadataFetcher`]
+    /// on the shared [`TenantReadCache`] (`Local RAM -> Tier-2 HRW Peer -> OSS`).
+    pub fn set_peer_metadata_fetcher(&self, fetcher: Option<Arc<dyn PeerMetadataFetcher>>) {
+        self.read_cache.set_peer_metadata_fetcher(fetcher);
     }
 
     /// Returns the configured fail-closed outbound endpoint SSRF policy.

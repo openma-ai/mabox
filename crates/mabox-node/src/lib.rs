@@ -14995,7 +14995,7 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         assert_ne!(fp_a, fp_b);
 
         // Unreachable guest-agent socket must fail closed into Quarantined (INV-S31/S33).
-        let dead_client = GuestAgentClient::new("/nonexistent/mabox-dead-vsock.sock", 1024)
+        let dead_client = crate::GuestAgentClient::new("/nonexistent/mabox-dead-vsock.sock", 1024)
             .with_timeout(Duration::from_millis(50));
         let mut quarantined =
             mabox_core::fsm::node::PostRestoreAdmissionFsm::new_restored(true, 1, false);

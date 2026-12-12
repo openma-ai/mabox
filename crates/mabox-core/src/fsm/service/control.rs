@@ -242,6 +242,37 @@ pub fn service_claim_tenant_matches(claim_tenant: &str, route_tenant: &str) -> b
     claim_tenant.is_empty() || route_tenant.is_empty() || claim_tenant == route_tenant
 }
 
+/// Pure fail-closed control-plane authentication enforcement policy
+/// (`auth_fail_closed.ilvm`, `INV_CONTROL_CRED_NEVER_SILENTLY_IGNORED`).
+///
+/// Whenever any control-plane API credential (`MABOX_CONTROL_API_TOKEN`,
+/// `MABOX_JWT_SECRET`, or `MABOX_API_KEYS_JSON`) is configured, or auth is
+/// explicitly required by profile/config (`cloud`, `MABOX_REQUIRE_DATABASE`,
+/// `MABOX_REQUIRE_AUTH`), bearer/JWT/API-key authentication MUST be enforced
+/// across every deployment profile (`local`, `default`, `cloud`, etc.).
+#[must_use]
+pub const fn evaluate_control_auth_enforcement(
+    explicit_require_auth: bool,
+    has_configured_credentials: bool,
+) -> bool {
+    explicit_require_auth || has_configured_credentials
+}
+
+/// Pure fail-closed access policy for `/metrics` and `/_mabox/metrics` on the
+/// public Edge Proxy listener (`auth_fail_closed.ilvm`,
+/// `INV_EDGE_METRICS_FAIL_CLOSED`).
+///
+/// Unauthenticated scrapes on `MABOX_EDGE_PUBLIC_ADDR` are never admitted,
+/// even when no bearer token is configured. Operators who want unauthenticated
+/// local scraping must bind a dedicated internal listener (`MABOX_EDGE_METRICS_ADDR`).
+#[must_use]
+pub const fn evaluate_edge_public_metrics_access(
+    has_configured_token: bool,
+    bearer_matches: bool,
+) -> bool {
+    has_configured_token && bearer_matches
+}
+
 /// Canonical pure state modeling `ServerlessServiceControl.tla` for exhaustive
 /// BFS verification of tenant isolation, single-flight reconciliation,
 /// hard-concurrency enforcement, and fail-closed auth.
@@ -1016,5 +1047,21 @@ mod tests {
             ServiceControlFsm::check_invariants(&unauth),
             Err("FailClosedServiceAuth")
         );
+    }
+
+    #[test]
+    fn fail_closed_control_auth_and_edge_public_metrics_policies() {
+        // Control auth stays open only when nothing requires auth and zero credentials exist.
+        assert!(!evaluate_control_auth_enforcement(false, false));
+        // Any configured credential or explicit requirement flips control auth to fail-closed.
+        assert!(evaluate_control_auth_enforcement(true, false));
+        assert!(evaluate_control_auth_enforcement(false, true));
+        assert!(evaluate_control_auth_enforcement(true, true));
+
+        // Edge public /metrics requires BOTH a configured token and a matching bearer.
+        assert!(!evaluate_edge_public_metrics_access(false, false));
+        assert!(!evaluate_edge_public_metrics_access(false, true));
+        assert!(!evaluate_edge_public_metrics_access(true, false));
+        assert!(evaluate_edge_public_metrics_access(true, true));
     }
 }

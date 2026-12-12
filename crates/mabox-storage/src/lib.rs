@@ -3202,7 +3202,11 @@ pub fn copy_file_sparse(src_path: &Path, dst_path: &Path) -> io::Result<u64> {
                 }
             }
             Err(Errno::ENXIO) => None, // Entire file is a sparse hole.
-            Err(Errno::EINVAL | Errno::ENOTSUP | Errno::EOPNOTSUPP) => {
+            Err(errno)
+                if errno == Errno::EINVAL
+                    || errno == Errno::ENOTSUP
+                    || errno == Errno::EOPNOTSUPP =>
+            {
                 drop(dst);
                 let _ = fs::remove_file(dst_path);
                 return fs::copy(src_path, dst_path);

@@ -250,6 +250,7 @@ mutants() {
         --file crates/mabox-core/src/fsm/node/erofs.rs \
         --file crates/mabox-core/src/fsm/node/gpu_checkpoint.rs \
         --file crates/mabox-core/src/fsm/node/instance_lifecycle.rs \
+        --file crates/mabox-core/src/fsm/node/post_restore_admission.rs \
         --file crates/mabox-core/src/fsm/node/preemption.rs \
         --file crates/mabox-core/src/fsm/node/resource_pool.rs \
         --file crates/mabox-core/src/fsm/node/vz_slots.rs \

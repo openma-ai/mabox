@@ -1981,6 +1981,26 @@ impl ManagedRuntime {
         }
     }
 
+    /// Reclaims stale orphaned sandbox directories and writable rootfs copies
+    /// that are not in `active_ids` and are older than `min_age`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend error if the sandbox state directory cannot be scanned.
+    #[allow(clippy::implicit_hasher)]
+    pub fn reclaim_stale_orphan_sandbox_dirs(
+        &self,
+        active_ids: &HashSet<String>,
+        min_age: std::time::Duration,
+    ) -> Result<usize, ManagedRuntimeError> {
+        match self {
+            Self::Firecracker(runtime) => runtime
+                .reclaim_stale_orphan_sandbox_dirs(active_ids, min_age)
+                .map_err(ManagedRuntimeError::Firecracker),
+            _ => Ok(0),
+        }
+    }
+
     /// Runs local storage GC when backed by a CAS layer store.
     ///
     /// # Errors

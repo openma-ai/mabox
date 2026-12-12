@@ -1511,13 +1511,44 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         {
             last_local_gc = Instant::now();
             let shard_clone = Arc::clone(first_shard);
+            let all_shards = Arc::clone(&shared.shards);
+            let in_flight_ref = Arc::clone(&shared.in_flight);
             let gc_flag = Arc::clone(&local_gc_running);
             let cache_dirty = Arc::clone(&shared.cache_scan_dirty);
             let prefix = config.log_prefix;
             // Spawn local GC asynchronously so it never stalls the worker heartbeat loop.
             tokio::spawn(async move {
+                let mut active_ids: HashSet<String> = HashSet::new();
+                let mut all_shards_observed = true;
+                for shard in all_shards.iter() {
+                    if let Ok(guard) = shard.try_lock() {
+                        for id in guard.agent().active_sandbox_ids() {
+                            active_ids.insert(id.as_str().to_owned());
+                        }
+                    } else {
+                        all_shards_observed = false;
+                        break;
+                    }
+                }
+                if let Ok(in_flight) = in_flight_ref.lock() {
+                    for sb in in_flight.iter() {
+                        active_ids.insert(sb.clone());
+                    }
+                }
                 if let Ok(guard) = shard_clone.try_lock_owned() {
                     let _ = tokio::task::spawn_blocking(move || {
+                        let reclaimed_orphans = if all_shards_observed {
+                            guard
+                                .agent()
+                                .runtime()
+                                .reclaim_stale_orphan_sandbox_dirs(
+                                    &active_ids,
+                                    Duration::from_secs(300),
+                                )
+                                .unwrap_or(0)
+                        } else {
+                            0
+                        };
                         match guard.agent().runtime().run_local_gc(SystemTime::now()) {
                             Ok(Some(report)) => {
                                 tracing::info!(
@@ -1525,14 +1556,24 @@ pub async fn run_sharded_worker<T: ControlTransport>(
                                     scanned = report.scanned_blobs,
                                     deleted = report.deleted_blobs,
                                     retained = report.retained_blobs,
+                                    reclaimed_orphan_dirs = reclaimed_orphans,
                                     "local gc completed"
                                 );
                             }
-                            Ok(None) => {}
+                            Ok(None) => {
+                                if reclaimed_orphans > 0 {
+                                    tracing::info!(
+                                        component = prefix,
+                                        reclaimed_orphan_dirs = reclaimed_orphans,
+                                        "reclaimed stale orphan sandbox directories"
+                                    );
+                                }
+                            }
                             Err(error) => {
                                 tracing::warn!(
                                     component = prefix,
                                     error = %error,
+                                    reclaimed_orphan_dirs = reclaimed_orphans,
                                     "local gc failed"
                                 );
                             }
@@ -1941,12 +1982,13 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         .preemption_checker
         .as_ref()
         .is_some_and(|check| check());
-    let mut detached_for_reattach = HashSet::new();
-    if should_prepare_for_upgrade_on_shutdown(
+    let preserving_for_reattach = should_prepare_for_upgrade_on_shutdown(
         config.preserve_on_shutdown,
         host_preempting,
         effective_drain_strategy,
-    ) {
+    );
+    let mut detached_for_reattach = HashSet::new();
+    if preserving_for_reattach {
         let upgrade_report = prepare_for_upgrade_all_shards(&shared.shards).await;
         if !upgrade_report.detached_for_reattach.is_empty()
             || !upgrade_report.marked_fail_closed.is_empty()
@@ -1964,37 +2006,64 @@ pub async fn run_sharded_worker<T: ControlTransport>(
 
     shared.fast_handles.pin().clear();
 
-    let drain_report = drain_all_shards_with_reporting(
-        &shared.shards,
-        &shared.transport,
-        &shared.node_id,
-        &shared.active_fences,
-        upload_manager.as_ref(),
-        shared.layer_store.as_ref(),
-        shared.private_mesh.as_ref(),
-        effective_drain_strategy,
-        config
-            .drain_handoff_timeout
-            .unwrap_or(DEFAULT_DRAIN_HANDOFF_TIMEOUT),
-        effective_drain_concurrency(config.drain_concurrency),
-        &detached_for_reattach,
-        config.log_prefix,
-    )
-    .await;
+    // When every live sandbox has been detached for in-place reattach, skip the
+    // evacuation loop completely so SIGTERM completes well under 5s instead of
+    // blocking on shard drain or 90s remote upload waits.
+    let mut has_non_detached = !preserving_for_reattach;
+    if preserving_for_reattach {
+        for shard in shared.shards.iter() {
+            if let Ok(guard) = shard.try_lock()
+                && guard
+                    .agent()
+                    .active_sandbox_ids()
+                    .iter()
+                    .any(|id| !detached_for_reattach.contains(id.as_str()))
+            {
+                has_non_detached = true;
+                break;
+            }
+        }
+    }
+
+    let shutdown_plan = mabox_core::fsm::node::worker::evaluate_worker_shutdown_reattach_plan(
+        preserving_for_reattach,
+        has_non_detached,
+    );
+    let drain_report = if shutdown_plan.run_evacuation_drain {
+        drain_all_shards_with_reporting(
+            &shared.shards,
+            &shared.transport,
+            &shared.node_id,
+            &shared.active_fences,
+            upload_manager.as_ref(),
+            shared.layer_store.as_ref(),
+            shared.private_mesh.as_ref(),
+            effective_drain_strategy,
+            config
+                .drain_handoff_timeout
+                .unwrap_or(DEFAULT_DRAIN_HANDOFF_TIMEOUT),
+            effective_drain_concurrency(config.drain_concurrency),
+            &detached_for_reattach,
+            config.log_prefix,
+        )
+        .await
+    } else {
+        WorkerDrainReport::default()
+    };
     if let Some(uploader) = &upload_manager {
         let pending_before = uploader.pending_count();
+        let upload_wait = Duration::from_secs(shutdown_plan.upload_flush_timeout_secs);
         if pending_before > 0 {
             tracing::info!(
                 component = config.log_prefix,
                 pending_uploads = pending_before,
+                timeout_secs = upload_wait.as_secs(),
                 "flushing pending background remote checkpoint uploads before shutdown"
             );
         }
         let drain_uploader = uploader.clone();
-        match tokio::task::spawn_blocking(move || {
-            drain_uploader.wait_for_all_drained(Duration::from_secs(90))
-        })
-        .await
+        match tokio::task::spawn_blocking(move || drain_uploader.wait_for_all_drained(upload_wait))
+            .await
         {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
@@ -2139,16 +2208,31 @@ const fn should_prepare_for_upgrade_on_shutdown(
 /// Detaches reattachable live microVMs across all worker shards during a
 /// graceful rolling worker restart.
 pub async fn prepare_for_upgrade_all_shards(shards: &[NodeShard]) -> UpgradeDrainReport {
-    let mut combined = UpgradeDrainReport::default();
+    let mut handles = Vec::with_capacity(shards.len());
     for shard in shards {
-        let mut node = shard.lock().await;
-        let report = node.agent_mut().runtime_mut().prepare_for_upgrade();
-        combined
-            .detached_for_reattach
-            .extend(report.detached_for_reattach);
-        combined
-            .marked_fail_closed
-            .extend(report.marked_fail_closed);
+        let shard = Arc::clone(shard);
+        handles.push(tokio::spawn(async move {
+            let Ok(mut node) = tokio::time::timeout(DRAIN_IN_FLIGHT_WAIT, shard.lock()).await
+            else {
+                tracing::warn!(
+                    timeout_secs = DRAIN_IN_FLIGHT_WAIT.as_secs(),
+                    "timed out acquiring shard lock during rolling upgrade detach"
+                );
+                return UpgradeDrainReport::default();
+            };
+            node.agent_mut().runtime_mut().prepare_for_upgrade()
+        }));
+    }
+    let mut combined = UpgradeDrainReport::default();
+    for handle in handles {
+        if let Ok(report) = handle.await {
+            combined
+                .detached_for_reattach
+                .extend(report.detached_for_reattach);
+            combined
+                .marked_fail_closed
+                .extend(report.marked_fail_closed);
+        }
     }
     combined
 }

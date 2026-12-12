@@ -280,6 +280,7 @@ mutants() {
         --file crates/mabox-core/src/fsm/ublk_uffd.rs \
         --file crates/mabox-core/src/fsm/vfs/cache.rs \
         --file crates/mabox-core/src/fsm/vfs/fence.rs \
+        --file crates/mabox-core/src/fsm/vfs/inode_table.rs \
         --file crates/mabox-core/src/fsm/vfs/pmem_slab.rs \
         --file crates/mabox-core/src/fsm/vfs/staging.rs \
         --file crates/mabox-core/src/fsm/volume.rs \

@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "module": "node_reattach_lifecycle",
+  "ilvm_version": "v1.0.0",
+  "recorded_at_utc": "2026-12-11T00:00:00Z",
+  "spec_path": "formal/ilvm/node_reattach_lifecycle.ilvm",
+  "rust_fsm_path": "crates/mabox-core/src/fsm/node/worker.rs",
+  "paper_tracks": ["ilvm", "runtime"],
+  "issue": 220,
+  "invariants": {
+    "safety": [
+      "INV_NO_ILLEGAL_TRANSITION",
+      "INV_LIVE_VM_ISOLATED_CGROUP",
+      "INV_NO_VM_KILLED_ON_ROLLING_RESTART",
+      "INV_ACK_SOUNDNESS",
+      "INV_REATTACHED_VM_KEEPS_ACTIVE_DISK",
+      "INV_DEAD_VM_NEVER_ACTIVE_AFTER_RECONCILE"
+    ],
+    "liveness": [
+      "LIVE_FAILED_REATTACH_DISK_RECLAIMED"
+    ]
+  },
+  "verification": {
+    "states_explored": 31,
+    "edges_explored": 68,
+    "unreachable_checkpoints": 0,
+    "mutant_kill": {
+      "killed": 17,
+      "total": 17
+    }
+  },
+  "bugs_caught_by_ilvm": [
+    {
+      "id": "BUG-220-SPEC-1",
+      "category": "protocol",
+      "stage": "pre_merge",
+      "counterexample_summary": "Initial ILVM draft had 1/16 mutant kill rate because cgroup migration was assumed pre-satisfied and detach/reclaim acknowledgments were not tied to post-effect invariants; ilvm check --mutate drove explicit @migrate_cgroup admission barrier and INV_ACK_SOUNDNESS to 17/17 (100%) mutant kill."
+    }
+  ],
+  "hardware_escaped_bugs": [
+    {
+      "id": "HW-220-1",
+      "summary": "unattended-upgrades/needrestart sent SIGTERM to mabox-node-agent.service during 17h GCP US-East soak; agent hung 90s waiting on blocking HTTP long-poll and remote upload drain until systemd TimeoutStopSec escalated to SIGKILL.",
+      "modeling_gap": "Prior worker FSM modeled per-sandbox drain decisions but omitted bounded SIGTERM detach fast-path and Tokio spawn_blocking shutdown timeout.",
+      "issue": 220
+    },
+    {
+      "id": "HW-220-2",
+      "summary": "attach_firecracker_cgroup was gated on zram overcommit (> 0), leaving Firecracker VMs inside mabox-node-agent.service's cgroup where KillMode=control-group killed every live VM on restart.",
+      "modeling_gap": "Prior formal specs did not model cgroup v2 process placement as a mandatory pre-admission checkpoint (@migrate_cgroup).",
+      "issue": 220
+    },
+    {
+      "id": "HW-220-3",
+      "summary": "After failed startup reattach (reattached=0, failed=2), cleanup_orphaned_processes deleted only reattach.json and firecracker.pid, permanently leaking ~17 GiB of /state/sandboxes/<id> and storage/writable/<id> directories on disk.",
+      "modeling_gap": "Orphan cleanup only tracked PID/TAP teardown without an invariant requiring Dead VMs to transition OrphanedOnDisk -> Reclaimed.",
+      "issue": 220
+    }
+  ],
+  "upstream_ilvm_feedback": [],
+  "repro_command": "ilvm check formal/ilvm/node_reattach_lifecycle.ilvm --mutate && cargo test -p mabox-core -p mabox-node --locked"
+}

@@ -192,6 +192,40 @@ pub enum WorkerDrainSandboxAction {
     Noop,
 }
 
+/// Pure shutdown drain & upload-flush plan for graceful rolling restart vs host evacuation
+/// (`formal/ilvm/node_reattach_lifecycle.ilvm`, Issue #220).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WorkerShutdownReattachPlan {
+    /// Whether the worker must run the per-sandbox evacuation drain loop.
+    pub run_evacuation_drain: bool,
+    /// Maximum time (in seconds) to wait for pending background remote uploads
+    /// before exiting on `SIGTERM`, bounded strictly below systemd `TimeoutStopSec`.
+    pub upload_flush_timeout_secs: u64,
+}
+
+/// Evaluates the bounded shutdown drain plan after attempting in-place reattach detach.
+///
+/// When `preserving_for_reattach` is active and every live sandbox was successfully
+/// detached (`!has_non_detached`), the worker skips the evacuation loop and caps
+/// background upload wait to 2 seconds so rolling restarts complete rapidly without
+/// triggering systemd `TimeoutStopSec` `SIGKILL`.
+#[must_use]
+pub const fn evaluate_worker_shutdown_reattach_plan(
+    preserving_for_reattach: bool,
+    has_non_detached: bool,
+) -> WorkerShutdownReattachPlan {
+    if preserving_for_reattach && !has_non_detached {
+        WorkerShutdownReattachPlan {
+            run_evacuation_drain: false,
+            upload_flush_timeout_secs: 2,
+        }
+    } else {
+        WorkerShutdownReattachPlan {
+            run_evacuation_drain: true,
+            upload_flush_timeout_secs: 30,
+        }
+    }
+}
 /// Evaluates the exact evacuation action for one sandbox during shard drain.
 #[must_use]
 pub const fn evaluate_drain_sandbox_action(
@@ -603,6 +637,28 @@ mod tests {
             WorkerDrainMode::Peer
         ));
 
+        // Rolling-restart shutdown drain plan (`node_reattach_lifecycle.ilvm`, #220).
+        assert_eq!(
+            evaluate_worker_shutdown_reattach_plan(true, false),
+            WorkerShutdownReattachPlan {
+                run_evacuation_drain: false,
+                upload_flush_timeout_secs: 2,
+            }
+        );
+        assert_eq!(
+            evaluate_worker_shutdown_reattach_plan(true, true),
+            WorkerShutdownReattachPlan {
+                run_evacuation_drain: true,
+                upload_flush_timeout_secs: 30,
+            }
+        );
+        assert_eq!(
+            evaluate_worker_shutdown_reattach_plan(false, false),
+            WorkerShutdownReattachPlan {
+                run_evacuation_drain: true,
+                upload_flush_timeout_secs: 30,
+            }
+        );
         // Per-sandbox drain decision.
         assert_eq!(
             evaluate_drain_sandbox_action(

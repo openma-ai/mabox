@@ -1,0 +1,205 @@
+// First-Principles ILVM v1.0 specification: Lossless SIGTERM Reattach,
+// Firecracker Cgroup Isolation & Failed-Reattach Orphan Disk Reclamation (Issue #220).
+//
+// Models the real production failure cascade from the 17h GCP US-East soak test:
+//   - HW-220-1: SIGTERM blocked on abandoned 25s long-poll / 90s remote upload drain
+//     past systemd TimeoutStopSec -> SIGKILL cascade.
+//   - HW-220-2: attach_firecracker_cgroup gated on zram > 0 left Firecracker VMs
+//     inside mabox-node-agent.service's cgroup (KillMode=control-group killed VMs).
+//   - HW-220-3: cleanup_orphaned_processes deleted only reattach.json/firecracker.pid,
+//     leaking 17 GiB /state/sandboxes/<id> + storage/writable/<id> forever after
+//     failed startup reattach.
+
+module node_reattach_lifecycle version 1
+
+type CgroupPlacement = enum { ServiceCgroup, IsolatedMaboxSlice }
+type AgentPhase = enum { Running, SigtermDetaching, Stopped, Reconciling }
+type VmPhase = enum { Spawning, Live, Detached, Reattached, Dead }
+type DiskState = enum { ActiveOwned, OrphanedOnDisk, Reclaimed }
+
+state NodeReattachLifecycle {
+  cgroup: CgroupPlacement = ServiceCgroup,
+  agent_phase: AgentPhase = Running,
+  vm_phase: VmPhase = Spawning,
+  disk_state: DiskState = ActiveOwned,
+  detach_acked: bool = false,
+  reclaim_acked: bool = false,
+  reattach_failed: bool = false,
+  ever_killed_on_rolling_restart: bool = false,
+  ever_illegal_transition: bool = false,
+}
+
+effects {
+  mutating migrate_vm_to_mabox_slice() -> ()
+    apply {
+      cgroup = IsolatedMaboxSlice;
+    };
+  mutating write_reattach_manifest_and_detach() -> ()
+    apply {
+      if vm_phase == Live {
+        vm_phase = Detached;
+      }
+    };
+  mutating kill_vm_process() -> ()
+    apply {
+      vm_phase = Dead;
+      if disk_state == ActiveOwned {
+        disk_state = OrphanedOnDisk;
+      }
+    };
+  mutating reclaim_orphan_sandbox_dir() -> ()
+    apply {
+      if disk_state == OrphanedOnDisk && vm_phase == Dead {
+        disk_state = Reclaimed;
+      }
+    };
+}
+
+invariant INV_NO_ILLEGAL_TRANSITION "State machine transitions follow strict monotonic spawn -> live -> detach/crash -> reconcile -> reattach/reclaim ordering" {
+  ever_illegal_transition == false
+}
+
+invariant INV_LIVE_VM_ISOLATED_CGROUP "Every admitted Live, Detached, or Reattached VM has been migrated out of mabox-node-agent.service into mabox.slice" {
+  (vm_phase == Live || vm_phase == Detached || vm_phase == Reattached) => cgroup == IsolatedMaboxSlice
+}
+
+invariant INV_NO_VM_KILLED_ON_ROLLING_RESTART "SIGTERM rolling restart with preserve_on_shutdown never kills an admitted reattachable VM" {
+  ever_killed_on_rolling_restart == false
+}
+
+invariant INV_ACK_SOUNDNESS "Acknowledging detach or orphan disk reclamation requires the underlying filesystem/cgroup effect to have actually applied" {
+  (detach_acked == true => (vm_phase == Detached || vm_phase == Reattached)) &&
+  (reclaim_acked == true => (disk_state == Reclaimed && vm_phase == Dead))
+}
+
+invariant INV_REATTACHED_VM_KEEPS_ACTIVE_DISK "A successfully reattached VM always retains its ActiveOwned rootfs directory on disk" {
+  vm_phase == Reattached => disk_state == ActiveOwned
+}
+
+invariant INV_DEAD_VM_NEVER_ACTIVE_AFTER_RECONCILE "Completed startup reconciliation never leaves a Dead VM with ActiveOwned disk state" {
+  !(agent_phase == Running && vm_phase == Dead && disk_state == ActiveOwned)
+}
+
+eventually strong_fair LIVE_FAILED_REATTACH_DISK_RECLAIMED "Any orphaned sandbox directory from crash or failed reattach is deterministically reclaimed by startup cleanup or periodic local GC" {
+  (disk_state == OrphanedOnDisk && vm_phase == Dead) ~> disk_state == Reclaimed
+}
+
+// Step 0: Spawn Firecracker in its own process group and unconditionally migrate PID
+// into sibling mabox.slice/sb-<id> BEFORE admitting VM as Live.
+flow spawn_and_isolate_vm() requires agent_phase == Running && vm_phase == Spawning {
+  if agent_phase != Running || vm_phase != Spawning {
+    ever_illegal_transition = true;
+    return Err("illegal_spawn");
+  }
+  @migrate_cgroup
+  perform migrate_vm_to_mabox_slice() on {
+    Rejected | Ambiguous => {
+      return Err("cgroup_migrate_retry");
+    }
+  };
+  vm_phase = Live;
+  return Ok();
+}
+
+// Scenario A: Normal systemd restart (SIGTERM) with preserve_on_shutdown enabled.
+// Writes reattach.json, detaches Firecracker process (living in mabox.slice),
+// skips evacuation drain, and exits within bounded 2s shutdown timeout.
+flow sigterm_rolling_restart_detach() requires agent_phase == Running && vm_phase == Live {
+  if agent_phase != Running || vm_phase != Live {
+    ever_illegal_transition = true;
+    return Err("illegal_sigterm");
+  }
+  if cgroup != IsolatedMaboxSlice {
+    ever_killed_on_rolling_restart = true;
+    return Err("vm_not_isolated");
+  }
+  agent_phase = SigtermDetaching;
+  @detach_manifest
+  perform write_reattach_manifest_and_detach() on {
+    Rejected | Ambiguous => {
+      agent_phase = Stopped;
+      return Err("manifest_persist_ambiguous");
+    }
+  };
+  detach_acked = true;
+  agent_phase = Stopped;
+  return Ok();
+}
+
+// Scenario B: Sudden VM/host crash (OOM or external kill) leaves an orphaned directory on disk.
+flow vm_crashes_before_restart() requires agent_phase == Running && vm_phase == Live {
+  if agent_phase != Running || vm_phase != Live {
+    ever_illegal_transition = true;
+    return Err("illegal_crash");
+  }
+  @vm_crash
+  perform kill_vm_process() on {
+    Rejected | Ambiguous => {
+      return Err("crash_unobserved");
+    }
+  };
+  if vm_phase != Dead {
+    ever_illegal_transition = true;
+    return Err("crash_not_applied");
+  }
+  agent_phase = Stopped;
+  return Ok();
+}
+
+// Startup phase 1: New mabox-node-agent begins reconciliation.
+flow agent_startup_begin_reconcile() requires agent_phase == Stopped {
+  if agent_phase != Stopped {
+    ever_illegal_transition = true;
+    return Err("illegal_reconcile_start");
+  }
+  agent_phase = Reconciling;
+  return Ok();
+}
+
+// Startup phase 2a: Live detached VM is verified (PID + API socket + vsock health) and reattached.
+flow startup_reattach_live_vm() requires agent_phase == Reconciling && (vm_phase == Detached || vm_phase == Live) {
+  if agent_phase != Reconciling || (vm_phase != Detached && vm_phase != Live) {
+    ever_illegal_transition = true;
+    return Err("illegal_reattach");
+  }
+  reattach_failed = false;
+  vm_phase = Reattached;
+  agent_phase = Running;
+  return Ok();
+}
+
+// Startup phase 2b: Reattach fails (dead PID, corrupt manifest, or active UFFD fail-closed).
+// cleanup_orphaned_processes MUST reclaim both /state/sandboxes/<id> and storage/writable/<id>.
+flow startup_reattach_failed_and_reclaim() requires agent_phase == Reconciling && vm_phase == Dead {
+  if agent_phase != Reconciling || vm_phase != Dead {
+    ever_illegal_transition = true;
+    return Err("illegal_failed_reattach");
+  }
+  reattach_failed = true;
+  @startup_reclaim
+  perform reclaim_orphan_sandbox_dir() on {
+    Rejected | Ambiguous => {
+      agent_phase = Running;
+      return Err("reclaim_deferred_to_gc");
+    }
+  };
+  reclaim_acked = true;
+  agent_phase = Running;
+  return Ok();
+}
+
+// Periodic local GC safety net: reclaims any stale OrphanedOnDisk directory whose VM is Dead.
+flow periodic_local_gc_reclaim() requires agent_phase == Running && disk_state == OrphanedOnDisk && vm_phase == Dead {
+  if agent_phase != Running || disk_state != OrphanedOnDisk || vm_phase != Dead {
+    ever_illegal_transition = true;
+    return Err("illegal_periodic_gc");
+  }
+  @periodic_gc_reclaim
+  perform reclaim_orphan_sandbox_dir() on {
+    Rejected | Ambiguous => {
+      return Err("gc_retry_next_tick");
+    }
+  };
+  reclaim_acked = true;
+  return Ok();
+}

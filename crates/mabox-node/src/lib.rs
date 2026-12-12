@@ -2175,6 +2175,8 @@ pub struct ReattachManifest {
     pub tap_attachment: Option<TapAttachment>,
     #[serde(default)]
     pub egress_fenced: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_dir: Option<PathBuf>,
     pub state: SandboxStateWire,
 }
 
@@ -2335,6 +2337,7 @@ impl FirecrackerRecord {
             policy: self.policy.clone(),
             tap_attachment: self.tap_attachment.clone(),
             egress_fenced: self.lifecycle.is_egress_fenced(),
+            cgroup_dir: self.cgroup_dir.clone(),
             state: if self.lifecycle.is_paused() {
                 SandboxStateWire::Paused
             } else {
@@ -2776,28 +2779,29 @@ impl FirecrackerRuntime {
         sandbox_dir: &Path,
         tap_attachment: Option<&TapAttachment>,
     ) -> io::Result<Child> {
-        if self.config.tap_network.backend == TapBackendKind::LinuxSystem
+        let mut cmd = if self.config.tap_network.backend == TapBackendKind::LinuxSystem
             && let Some(ns) = tap_attachment.and_then(|att| att.netns_name.as_deref())
         {
-            return Command::new("ip")
-                .args(["netns", "exec", ns])
-                .arg(firecracker_bin)
-                .current_dir(sandbox_dir)
-                .arg("--api-sock")
-                .arg(abs_socket_path)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-        }
-        Command::new(firecracker_bin)
-            .current_dir(sandbox_dir)
+            let mut c = Command::new("ip");
+            c.args(["netns", "exec", ns]).arg(firecracker_bin);
+            c
+        } else {
+            Command::new(firecracker_bin)
+        };
+        cmd.current_dir(sandbox_dir)
             .arg("--api-sock")
             .arg(abs_socket_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // Place each Firecracker VMM in its own process group so signals
+            // delivered to mabox-node-agent's process group never terminate live guests.
+            cmd.process_group(0);
+        }
+        cmd.spawn()
     }
 
     /// Overrides the host physical CPU topology used for `pin_physical_cores`
@@ -4597,16 +4601,6 @@ impl FirecrackerRuntime {
         pid: u32,
         guest_memory_mib: u32,
     ) -> Option<PathBuf> {
-        let zram_pool_bytes = self.config.zram_pool_disksize_bytes.unwrap_or_else(|| {
-            crate::engine_kit::probe_host_zram().map_or(0, |z| z.total_disksize_bytes)
-        });
-        let enabled = self
-            .config
-            .zram_overcommit_enabled
-            .unwrap_or(zram_pool_bytes > 0);
-        if !enabled {
-            return None;
-        }
         let cgroup_root = if let Some(explicit) = &self.config.cgroup_v2_root {
             explicit.clone()
         } else {
@@ -4619,39 +4613,52 @@ impl FirecrackerRuntime {
                 return None;
             }
         };
-        let preset = crate::engine_kit::EngineHostPresetConfig::resolve(
-            RuntimeBackendKind::Firecracker,
-            self.config.host_preset,
-        );
-        let high_pct = self
+        let zram_pool_bytes = self.config.zram_pool_disksize_bytes.unwrap_or_else(|| {
+            crate::engine_kit::probe_host_zram().map_or(0, |z| z.total_disksize_bytes)
+        });
+        let apply_zram_limits = self
             .config
-            .cgroup_memory_high_pct
-            .unwrap_or(preset.cgroup_memory_high_pct);
-        let swap_pct = self
-            .config
-            .cgroup_memory_swap_max_pct
-            .unwrap_or(preset.cgroup_memory_swap_max_pct);
-        let guest_bytes = u64::from(guest_memory_mib).saturating_mul(1024 * 1024);
-        let memory_max_bytes =
-            guest_bytes.saturating_add(crate::engine_kit::FIRECRACKER_CGROUP_VMM_OVERHEAD_BYTES);
-        let memory_high_bytes =
-            crate::engine_kit::compute_cgroup_memory_high(guest_bytes, high_pct);
-        let memory_swap_max_bytes = crate::engine_kit::compute_cgroup_memory_swap_max(
-            guest_bytes,
-            swap_pct,
-            zram_pool_bytes,
-        );
-        crate::engine_kit::attach_pid_to_sandbox_cgroup_v2(
-            &cgroup_root,
-            id.as_str(),
-            pid,
+            .zram_overcommit_enabled
+            .unwrap_or(zram_pool_bytes > 0);
+        // Always migrate Firecracker out of mabox-node-agent.service's cgroup into
+        // sibling `mabox.slice/sb-<id>` so service restarts never SIGKILL live VMs,
+        // applying memory/swap caps only when zram overcommit is active.
+        let limits = if apply_zram_limits {
+            let preset = crate::engine_kit::EngineHostPresetConfig::resolve(
+                RuntimeBackendKind::Firecracker,
+                self.config.host_preset,
+            );
+            let high_pct = self
+                .config
+                .cgroup_memory_high_pct
+                .unwrap_or(preset.cgroup_memory_high_pct);
+            let swap_pct = self
+                .config
+                .cgroup_memory_swap_max_pct
+                .unwrap_or(preset.cgroup_memory_swap_max_pct);
+            let guest_bytes = u64::from(guest_memory_mib).saturating_mul(1024 * 1024);
             crate::engine_kit::FirecrackerCgroupV2Limits {
-                memory_max_bytes,
-                memory_high_bytes,
-                memory_swap_max_bytes,
-            },
-        )
-        .ok()
+                memory_max_bytes: guest_bytes
+                    .saturating_add(crate::engine_kit::FIRECRACKER_CGROUP_VMM_OVERHEAD_BYTES),
+                memory_high_bytes: crate::engine_kit::compute_cgroup_memory_high(
+                    guest_bytes,
+                    high_pct,
+                ),
+                memory_swap_max_bytes: crate::engine_kit::compute_cgroup_memory_swap_max(
+                    guest_bytes,
+                    swap_pct,
+                    zram_pool_bytes,
+                ),
+            }
+        } else {
+            crate::engine_kit::FirecrackerCgroupV2Limits {
+                memory_max_bytes: 0,
+                memory_high_bytes: None,
+                memory_swap_max_bytes: None,
+            }
+        };
+        crate::engine_kit::attach_pid_to_sandbox_cgroup_v2(&cgroup_root, id.as_str(), pid, limits)
+            .ok()
     }
 
     /// Proactively inflates `virtio-balloon` and/or triggers `cgroup v2`
@@ -5764,27 +5771,70 @@ impl FirecrackerRuntime {
         let mut cleaned = 0_u32;
         for entry in fs::read_dir(root).map_err(FirecrackerRuntimeError::Io)? {
             let entry = entry.map_err(FirecrackerRuntimeError::Io)?;
+            let sandbox_dir = entry.path();
+            if !sandbox_dir.is_dir() {
+                continue;
+            }
             let dir_name = entry.file_name().to_string_lossy().into_owned();
             if skip_sandboxes.contains(&dir_name) {
                 continue;
             }
-            tap_network::cleanup_orphaned_tap_in_dir(
-                &entry.path(),
-                self.config.tap_network.backend,
-            );
-            let _ = remove_file_if_exists(&entry.path().join(REATTACH_MANIFEST_FILENAME));
-            let pid_path = entry.path().join("firecracker.pid");
-            if !pid_path.is_file() {
-                continue;
-            }
+            let manifest_path = sandbox_dir.join(REATTACH_MANIFEST_FILENAME);
+            let parsed_manifest = fs::read_to_string(&manifest_path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<ReattachManifest>(&raw).ok());
+            let linked_rootfs = fs::read_link(sandbox_dir.join("rootfs.ext4")).ok();
+            let pid_path = sandbox_dir.join("firecracker.pid");
             let pid = fs::read_to_string(&pid_path)
                 .ok()
-                .and_then(|value| value.trim().parse::<u32>().ok());
+                .and_then(|value| value.trim().parse::<u32>().ok())
+                .or_else(|| parsed_manifest.as_ref().map(|m| m.pid));
             if let Some(pid) = pid.filter(|pid| process_is_firecracker(*pid)) {
                 terminate_process(pid);
                 cleaned = cleaned.saturating_add(1);
             }
-            fs::remove_file(pid_path).map_err(FirecrackerRuntimeError::Io)?;
+            tap_network::cleanup_orphaned_tap_in_dir(&sandbox_dir, self.config.tap_network.backend);
+            if let Some(manifest) = parsed_manifest.as_ref() {
+                if let Some(cg) = manifest.cgroup_dir.as_deref() {
+                    crate::engine_kit::remove_sandbox_cgroup_v2(cg);
+                }
+                if manifest.owns_memory_file
+                    && let Some(mem) = manifest.memory_file.as_deref()
+                {
+                    let _ = remove_file_if_exists(mem);
+                }
+                self.cleanup_writable_rootfs(&manifest.writable_rootfs);
+            }
+            if let Some(target) = linked_rootfs.as_deref() {
+                self.cleanup_writable_rootfs(target);
+            }
+            let _ = self.storage.unpin_owner(&dir_name);
+            let _ = remove_file_if_exists(&manifest_path);
+            let _ = remove_file_if_exists(&pid_path);
+            // Reclaim failed-reattach / crashed sandbox directory and any local
+            // rootfs/socket files so startup restarts never leak multi-GiB disks.
+            let _ = remove_dir_all_if_exists(&sandbox_dir);
+        }
+        // Also sweep orphaned writable-layer directories under <storage>/writable/
+        // that belong neither to skipped/reattached sandboxes nor live records.
+        let writable_root = self.storage.root().join("writable");
+        if writable_root.is_dir()
+            && let Ok(entries) = fs::read_dir(&writable_root)
+        {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if skip_sandboxes.contains(&name)
+                    || self.sandboxes.keys().any(|id| id.as_str() == name)
+                {
+                    continue;
+                }
+                let path = entry.path();
+                if path.is_dir() {
+                    let _ = remove_dir_all_if_exists(&path);
+                } else {
+                    let _ = remove_file_if_exists(&path);
+                }
+            }
         }
         let mut preserve_slots = extra_preserve_slots.clone();
         preserve_slots.extend(self.sandboxes.iter().filter_map(|(id, record)| {
@@ -5801,6 +5851,115 @@ impl FirecrackerRuntime {
             &preserve_slots,
         );
         Ok(cleaned)
+    }
+
+    /// Reclaims stale orphaned sandbox directories under `<state_dir>/sandboxes/`
+    /// and `<storage>/writable/` whose IDs are not in `active_ids`, whose Firecracker
+    /// PID is no longer alive, and whose directory mtime is at least `min_age` old.
+    ///
+    /// Called periodically alongside local CAS GC so failed creates or failed
+    /// reattaches never leak multi-GiB local rootfs copies across long runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the sandboxes directory cannot be enumerated.
+    #[allow(clippy::implicit_hasher)]
+    pub fn reclaim_stale_orphan_sandbox_dirs(
+        &self,
+        active_ids: &HashSet<String>,
+        min_age: Duration,
+    ) -> Result<usize, FirecrackerRuntimeError> {
+        let now = SystemTime::now();
+        let mut reclaimed = 0_usize;
+        let root = self.config.state_dir.join("sandboxes");
+        if root.is_dir() {
+            for entry in fs::read_dir(&root).map_err(FirecrackerRuntimeError::Io)? {
+                let entry = entry.map_err(FirecrackerRuntimeError::Io)?;
+                let sandbox_dir = entry.path();
+                if !sandbox_dir.is_dir() {
+                    continue;
+                }
+                let dir_name = entry.file_name().to_string_lossy().into_owned();
+                if active_ids.contains(&dir_name)
+                    || self.sandboxes.keys().any(|id| id.as_str() == dir_name)
+                {
+                    continue;
+                }
+                let is_old_enough = fs::metadata(&sandbox_dir)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|mtime| now.duration_since(mtime).ok())
+                    .is_some_and(|age| age >= min_age);
+                if !is_old_enough {
+                    continue;
+                }
+                let pid_path = sandbox_dir.join("firecracker.pid");
+                let pid = fs::read_to_string(&pid_path)
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u32>().ok());
+                if pid.is_some_and(process_is_firecracker) {
+                    continue;
+                }
+                let manifest_path = sandbox_dir.join(REATTACH_MANIFEST_FILENAME);
+                if let Ok(raw) = fs::read_to_string(&manifest_path)
+                    && let Ok(manifest) = serde_json::from_str::<ReattachManifest>(&raw)
+                {
+                    if process_is_firecracker(manifest.pid) {
+                        continue;
+                    }
+                    if let Some(cg) = manifest.cgroup_dir.as_deref() {
+                        crate::engine_kit::remove_sandbox_cgroup_v2(cg);
+                    }
+                    if manifest.owns_memory_file
+                        && let Some(mem) = manifest.memory_file.as_deref()
+                    {
+                        let _ = remove_file_if_exists(mem);
+                    }
+                    self.cleanup_writable_rootfs(&manifest.writable_rootfs);
+                }
+                if let Ok(target) = fs::read_link(sandbox_dir.join("rootfs.ext4")) {
+                    self.cleanup_writable_rootfs(&target);
+                }
+                tap_network::cleanup_orphaned_tap_in_dir(
+                    &sandbox_dir,
+                    self.config.tap_network.backend,
+                );
+                let _ = self.storage.unpin_owner(&dir_name);
+                if remove_dir_all_if_exists(&sandbox_dir).is_ok() {
+                    reclaimed = reclaimed.saturating_add(1);
+                }
+            }
+        }
+        let writable_root = self.storage.root().join("writable");
+        if writable_root.is_dir()
+            && let Ok(entries) = fs::read_dir(&writable_root)
+        {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if active_ids.contains(&name) || self.sandboxes.keys().any(|id| id.as_str() == name)
+                {
+                    continue;
+                }
+                let path = entry.path();
+                let is_old_enough = fs::metadata(&path)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|mtime| now.duration_since(mtime).ok())
+                    .is_some_and(|age| age >= min_age);
+                if !is_old_enough {
+                    continue;
+                }
+                let removed = if path.is_dir() {
+                    remove_dir_all_if_exists(&path).is_ok()
+                } else {
+                    remove_file_if_exists(&path).is_ok()
+                };
+                if removed {
+                    reclaimed = reclaimed.saturating_add(1);
+                }
+            }
+        }
+        Ok(reclaimed)
     }
 
     /// Scans `<state_dir>/sandboxes/*/reattach.json` and reattaches every live,
@@ -6033,7 +6192,7 @@ impl FirecrackerRuntime {
                 policy: normalized_policy,
                 tap_attachment: manifest.tap_attachment.clone(),
                 cpu_pin_lease: None,
-                cgroup_dir: None,
+                cgroup_dir: manifest.cgroup_dir.clone(),
                 vfs_pmem_slab: None,
                 lifecycle,
             };
@@ -13838,6 +13997,7 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
             tap_attachment: None,
             egress_fenced: false,
             state: SandboxStateWire::Running,
+            cgroup_dir: None,
         };
         std::fs::write(
             uffd_dir.join(super::REATTACH_MANIFEST_FILENAME),
@@ -14382,17 +14542,28 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         crate::engine_kit::remove_sandbox_cgroup_v2(&cg_dir);
         assert!(!cg_dir.exists());
 
-        // 2. Host without zram (disksize == 0) degrades cleanly to no Firecracker cgroup attachment.
+        // 2. Host without zram (disksize == 0) STILL migrates Firecracker PID out of
+        //    mabox-node-agent.service into sibling mabox.slice/sb-<id> for restart
+        //    isolation, without applying memory/swap throttling limits.
         let mut no_zram_cfg =
             super::FirecrackerRuntimeConfig::new("/bin/true", "/tmp/rootfs.ext4", &root);
         no_zram_cfg.cgroup_v2_root = Some(cgroup_root.clone());
         no_zram_cfg.zram_pool_disksize_bytes = Some(0);
         let no_zram_rt = FirecrackerRuntime::new(no_zram_cfg);
-        assert!(
-            no_zram_rt
-                .attach_firecracker_cgroup(&sb, 4242, 512)
-                .is_none()
+        let isolated_cg = no_zram_rt
+            .attach_firecracker_cgroup(&sb, 4242, 512)
+            .expect("must still isolate Firecracker PID into mabox.slice without zram");
+        assert_eq!(
+            std::fs::read_to_string(isolated_cg.join("cgroup.procs"))
+                .expect("cgroup.procs")
+                .trim(),
+            "4242"
         );
+        assert!(!isolated_cg.join("memory.max").exists());
+        assert!(!isolated_cg.join("memory.high").exists());
+        assert!(!isolated_cg.join("memory.swap.max").exists());
+        let _ = std::fs::remove_file(isolated_cg.join("cgroup.procs"));
+        crate::engine_kit::remove_sandbox_cgroup_v2(&isolated_cg);
 
         // 3. HostMemoryInfo backward-compatible serde round-trip with and without `zram`.
         let legacy_json = r#"{"total_mib":16384,"available_mib":8192}"#;
@@ -14795,6 +14966,134 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         assert_eq!(pmem_reqs[1].1["path_on_host"], "mounts/vfs_slab.pmem");
         assert_eq!(pmem_reqs[1].1["root_device"], false);
         assert_eq!(pmem_reqs[1].1["read_only"], true);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn cleanup_orphaned_processes_reclaims_failed_reattach_dirs_and_writable_rootfs() {
+        let root = std::env::temp_dir().join(format!(
+            "mabox-issue220-orphan-reclaim-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let state_dir = root.join("state");
+        let storage_dir = state_dir.join("storage");
+        std::fs::create_dir_all(&state_dir).expect("state dir");
+        std::fs::create_dir_all(&storage_dir).expect("storage dir");
+
+        let cfg = super::FirecrackerRuntimeConfig::new(
+            root.join("firecracker"),
+            root.join("vmlinux"),
+            &state_dir,
+        );
+        let runtime = FirecrackerRuntime::new(cfg);
+
+        // Failed-reattach sandbox directory with a large rootfs copy + manifest + writable dir.
+        let orphan_dir = state_dir.join("sandboxes").join("sb-orphan-220");
+        std::fs::create_dir_all(&orphan_dir).expect("orphan dir");
+        std::fs::write(orphan_dir.join("rootfs.ext4"), b"fake-16gb-rootfs").expect("rootfs");
+        std::fs::write(orphan_dir.join(super::REATTACH_MANIFEST_FILENAME), b"{}")
+            .expect("manifest");
+        let orphan_writable = storage_dir.join("writable").join("sb-orphan-220");
+        std::fs::create_dir_all(&orphan_writable).expect("orphan writable");
+        std::fs::write(orphan_writable.join("rootfs.ext4"), b"fake-writable").expect("writable");
+
+        // Reattached live sandbox directory that MUST be preserved.
+        let live_dir = state_dir.join("sandboxes").join("sb-live-220");
+        std::fs::create_dir_all(&live_dir).expect("live dir");
+        std::fs::write(live_dir.join("rootfs.ext4"), b"live-rootfs").expect("live rootfs");
+        let live_writable = storage_dir.join("writable").join("sb-live-220");
+        std::fs::create_dir_all(&live_writable).expect("live writable");
+        std::fs::write(live_writable.join("rootfs.ext4"), b"live-writable").expect("lw");
+
+        let mut skip = std::collections::HashSet::new();
+        skip.insert("sb-live-220".to_owned());
+        let cleaned = runtime
+            .cleanup_orphaned_processes_skipping(&skip)
+            .expect("orphan cleanup");
+        assert_eq!(
+            cleaned, 0,
+            "no live firecracker process should be reported killed"
+        );
+        assert!(
+            !orphan_dir.exists(),
+            "failed-reattach sandbox dir must be deleted"
+        );
+        assert!(
+            !orphan_writable.exists(),
+            "failed-reattach writable dir must be deleted"
+        );
+        assert!(
+            live_dir.exists(),
+            "reattached sandbox dir must be preserved"
+        );
+        assert!(
+            live_writable.exists(),
+            "reattached writable dir must be preserved"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reclaim_stale_orphan_sandbox_dirs_sweeps_untracked_dirs_and_keeps_active() {
+        let root = std::env::temp_dir().join(format!(
+            "mabox-issue220-stale-gc-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let state_dir = root.join("state");
+        let storage_dir = state_dir.join("storage");
+        std::fs::create_dir_all(&state_dir).expect("state dir");
+        std::fs::create_dir_all(&storage_dir).expect("storage dir");
+
+        let cfg = super::FirecrackerRuntimeConfig::new(
+            root.join("firecracker"),
+            root.join("vmlinux"),
+            &state_dir,
+        );
+        let runtime = FirecrackerRuntime::new(cfg);
+
+        let orphan_sandbox_dir = state_dir.join("sandboxes").join("sb-stale-gc");
+        std::fs::create_dir_all(&orphan_sandbox_dir).expect("stale dir");
+        std::fs::write(orphan_sandbox_dir.join("rootfs.ext4"), b"stale").expect("stale rootfs");
+        let stale_writable = storage_dir.join("writable").join("sb-stale-gc");
+        std::fs::create_dir_all(&stale_writable).expect("stale writable");
+
+        let active_dir = state_dir.join("sandboxes").join("sb-active-gc");
+        std::fs::create_dir_all(&active_dir).expect("active dir");
+        std::fs::write(active_dir.join("rootfs.ext4"), b"active").expect("active rootfs");
+
+        let mut active = std::collections::HashSet::new();
+        active.insert("sb-active-gc".to_owned());
+
+        // High min_age keeps fresh dirs untouched.
+        let skipped = runtime
+            .reclaim_stale_orphan_sandbox_dirs(&active, Duration::from_secs(3600))
+            .expect("high min_age sweep");
+        assert_eq!(skipped, 0);
+        assert!(orphan_sandbox_dir.exists());
+
+        // Zero min_age reclaims untracked stale dirs while keeping active dirs intact.
+        let reclaimed = runtime
+            .reclaim_stale_orphan_sandbox_dirs(&active, Duration::ZERO)
+            .expect("zero min_age sweep");
+        assert!(reclaimed >= 1);
+        assert!(
+            !orphan_sandbox_dir.exists(),
+            "stale orphan sandbox dir must be reclaimed"
+        );
+        assert!(
+            !stale_writable.exists(),
+            "stale orphan writable dir must be reclaimed"
+        );
+        assert!(active_dir.exists(), "active sandbox dir must be preserved");
 
         let _ = std::fs::remove_dir_all(&root);
     }

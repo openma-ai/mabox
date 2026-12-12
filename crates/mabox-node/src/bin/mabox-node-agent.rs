@@ -2175,6 +2175,9 @@ fn serve_control(
         watcher.abort();
         report
     });
+    // Explicitly bound Tokio runtime teardown so an abandoned blocking HTTP
+    // long-poll thread never delays SIGTERM exit past systemd TimeoutStopSec.
+    rt.shutdown_timeout(Duration::from_secs(2));
     release_handover_listeners(&listener_handles);
     if let Some(mut worker) = otlp_telemetry_worker_handle.take() {
         worker.shutdown();

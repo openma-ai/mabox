@@ -501,19 +501,38 @@ pub struct RunningDevServer {
     pub private_mesh: Option<Arc<NodePrivateMeshManager>>,
     pub console_enabled: bool,
     shutdown_tx: watch::Sender<bool>,
-    http_task: tokio::task::JoinHandle<io::Result<()>>,
-    worker_task: tokio::task::JoinHandle<()>,
+    http_task: Option<tokio::task::JoinHandle<io::Result<()>>>,
+    worker_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl RunningDevServer {
     /// Signals graceful shutdown and waits for both HTTP and worker tasks to drain.
-    pub async fn shutdown(self) {
+    pub async fn shutdown(mut self) {
         if let Some(mesh) = &self.private_mesh {
             mesh.shutdown();
         }
         let _ = self.shutdown_tx.send(true);
-        let _ = self.http_task.await;
-        let _ = self.worker_task.await;
+        if let Some(http_task) = self.http_task.take() {
+            let _ = http_task.await;
+        }
+        if let Some(worker_task) = self.worker_task.take() {
+            let _ = worker_task.await;
+        }
+    }
+}
+
+impl Drop for RunningDevServer {
+    fn drop(&mut self) {
+        if let Some(mesh) = &self.private_mesh {
+            mesh.shutdown();
+        }
+        let _ = self.shutdown_tx.send(true);
+        if let Some(http_task) = self.http_task.take() {
+            http_task.abort();
+        }
+        if let Some(worker_task) = self.worker_task.take() {
+            worker_task.abort();
+        }
     }
 }
 
@@ -880,8 +899,8 @@ pub async fn start_dev_server(
         private_mesh,
         console_enabled,
         shutdown_tx,
-        http_task,
-        worker_task,
+        http_task: Some(http_task),
+        worker_task: Some(worker_task),
     })
 }
 
@@ -2498,5 +2517,44 @@ mod tests {
         assert_eq!(stdio_no_upgrade.status().as_u16(), 426);
 
         running.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn dropping_running_dev_server_releases_http_and_private_mesh_ports() {
+        let dir = TempDir::new("drop-releases-ports");
+        let opts = DevServerOptions::local_defaults(
+            "127.0.0.1:0".to_owned(),
+            dir.0.clone(),
+            "drop-dev-node".to_owned(),
+            RuntimeSelection::InMemory,
+            LocalStoreKind::Sqlite,
+        );
+        let running = start_dev_server(opts).await.expect("start dev server");
+        let http_addr = running.addr;
+        let mesh_addr: Option<SocketAddr> = running
+            .private_mesh
+            .as_ref()
+            .map(|mesh| mesh.advertise_addr().parse().expect("parse mesh addr"));
+
+        // Drop without calling `.shutdown().await`.
+        drop(running);
+
+        let mut released = false;
+        for _ in 0..50 {
+            let http_free = TcpListener::bind(http_addr).await.is_ok();
+            let mesh_free = match mesh_addr {
+                Some(addr) => TcpListener::bind(addr).await.is_ok(),
+                None => true,
+            };
+            if http_free && mesh_free {
+                released = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            released,
+            "dropping RunningDevServer must release both HTTP ({http_addr}) and private mesh ({mesh_addr:?}) listeners"
+        );
     }
 }

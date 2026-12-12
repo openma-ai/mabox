@@ -2026,7 +2026,9 @@ mod tests {
         );
         assert_eq!(status, 416);
 
-        let snap = server.metrics().snapshot();
+        let snap = wait_for_peer_metrics(&server, |s| {
+            s.auth_rejected == 2 && s.ranges_served == 1 && s.bytes_sent == 4
+        });
         assert_eq!(snap.auth_rejected, 2);
         assert_eq!(snap.ranges_served, 1);
         assert_eq!(snap.bytes_sent, 4);
@@ -2226,13 +2228,34 @@ mod tests {
         assert!(stats_b.peer_range_hits >= 1);
         assert_eq!(stats_b.remote_fallback_hits, 0);
 
-        let srv_stats = server_a.metrics().snapshot();
+        // Server worker increments served counters immediately after flushing the TCP
+        // response; wait briefly so loopback client read completion cannot race the bump.
+        let srv_stats = wait_for_peer_metrics(&server_a, |s| {
+            s.manifests_served >= 1 && s.blobs_served >= 3 && s.ranges_served >= 1
+        });
         assert!(srv_stats.manifests_served >= 1);
         assert!(srv_stats.blobs_served >= 3);
         assert!(srv_stats.ranges_served >= 1);
 
         server_a.shutdown();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn wait_for_peer_metrics<F>(
+        server: &super::PeerArtifactServerHandle,
+        predicate: F,
+    ) -> super::PeerServerMetricsSnapshot
+    where
+        F: Fn(&super::PeerServerMetricsSnapshot) -> bool,
+    {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let snap = server.metrics().snapshot();
+            if predicate(&snap) || std::time::Instant::now() >= deadline {
+                return snap;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]

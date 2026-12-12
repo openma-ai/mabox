@@ -2448,6 +2448,12 @@ pub struct FirecrackerRuntime {
     /// preventing Route A/B promotion on stock `ComputeSDK` kernels that lack
     /// `/dev/pmemX` drivers.
     kernel_pmem_cache: Mutex<HashMap<PathBuf, bool>>,
+    /// Cached runtime probe of Firecracker `>= v1.11` `free_page_reporting`
+    /// support (`None` when binary does not emit a Firecracker version string).
+    free_page_reporting_bin_supported: std::sync::OnceLock<Option<bool>>,
+    /// Per-custom-kernel cache of whether the uncompressed kernel image
+    /// contains `virtio_balloon\0` for automatic `free_page_reporting`.
+    kernel_balloon_fpr_cache: Mutex<HashMap<PathBuf, bool>>,
 }
 
 impl FirecrackerRuntime {
@@ -2514,6 +2520,8 @@ impl FirecrackerRuntime {
             secret_resolver: SecretResolver::from_env(),
             pmem_dax_supported: std::sync::OnceLock::new(),
             kernel_pmem_cache: Mutex::new(HashMap::new()),
+            free_page_reporting_bin_supported: std::sync::OnceLock::new(),
+            kernel_balloon_fpr_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -2561,6 +2569,8 @@ impl FirecrackerRuntime {
             secret_resolver: SecretResolver::from_env(),
             pmem_dax_supported: std::sync::OnceLock::new(),
             kernel_pmem_cache: Mutex::new(HashMap::new()),
+            free_page_reporting_bin_supported: std::sync::OnceLock::new(),
+            kernel_balloon_fpr_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -2629,6 +2639,8 @@ impl FirecrackerRuntime {
             secret_resolver: SecretResolver::from_env(),
             pmem_dax_supported: std::sync::OnceLock::new(),
             kernel_pmem_cache: Mutex::new(HashMap::new()),
+            free_page_reporting_bin_supported: std::sync::OnceLock::new(),
+            kernel_balloon_fpr_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -2642,6 +2654,39 @@ impl FirecrackerRuntime {
             .get_or_init(|| probe_firecracker_pmem_support(&self.config.firecracker_bin))
     }
 
+    /// Auto-probes whether `virtio-balloon` `free_page_reporting` is supported
+    /// for the configured Firecracker binary (`>= v1.11`) and `kernel_image`.
+    ///
+    /// Default Firecracker artifacts (`is_custom_kernel == false` and binary not
+    /// explicitly older than `v1.11`) enable `free_page_reporting`
+    /// unconditionally; custom Firecracker binaries and custom kernels are
+    /// probed automatically.
+    #[must_use]
+    pub fn supports_free_page_reporting_for(
+        &self,
+        kernel_image: &Path,
+        is_custom_kernel: bool,
+    ) -> bool {
+        let bin_probe = *self.free_page_reporting_bin_supported.get_or_init(|| {
+            probe_firecracker_free_page_reporting_support(&self.config.firecracker_bin)
+        });
+        if bin_probe == Some(false) {
+            return false;
+        }
+        if !is_custom_kernel {
+            return true;
+        }
+        let mut cache = self
+            .kernel_balloon_fpr_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(&supported) = cache.get(kernel_image) {
+            return supported;
+        }
+        let supported = probe_kernel_image_supports_virtio_balloon(kernel_image);
+        cache.insert(kernel_image.to_path_buf(), supported);
+        supported
+    }
     /// Auto-probes whether BOTH the configured Firecracker binary (`>= v1.12`)
     /// AND `kernel_image` (`CONFIG_VIRTIO_PMEM=y` + `CONFIG_BLK_DEV_PMEM=y`)
     /// support `virtio-pmem` DAX. Stock `ComputeSDK` kernels without `virtio_pmem`
@@ -3421,7 +3466,6 @@ impl FirecrackerRuntime {
                 evict_on_pause: true,
                 prefer_uffd: true,
                 balloon_mib: None,
-                free_page_reporting: true,
                 default_network_egress: None,
                 smt: None,
                 drive_io_engine: None,
@@ -4907,15 +4951,34 @@ impl FirecrackerRuntime {
                 .boot_args
                 .clone()
                 .unwrap_or_else(|| self.config.boot_args.clone());
-            let balloon = if profile.balloon_mib.is_some() || profile.free_page_reporting {
+            let huge_pages = profile
+                .huge_pages
+                .map(|hp| match hp {
+                    ProfileHugePages::None => HugePagesConfig::None,
+                    ProfileHugePages::Size2M => HugePagesConfig::Hugetlbfs2M,
+                })
+                .or(self.config.default_huge_pages);
+            let is_custom_kernel = profile.kernel_ref.is_some();
+            let fpr_supported = huge_pages != Some(HugePagesConfig::Hugetlbfs2M)
+                && self.supports_free_page_reporting_for(&kernel_image, is_custom_kernel);
+            let balloon = if huge_pages == Some(HugePagesConfig::Hugetlbfs2M) {
+                None
+            } else if let Some(amount_mib) = profile.balloon_mib {
                 Some(BalloonConfig {
-                    amount_mib: profile.balloon_mib.unwrap_or(0),
+                    amount_mib,
                     deflate_on_oom: true,
                     stats_polling_interval_s: 0,
-                    free_page_reporting: profile.free_page_reporting.then_some(true),
+                    free_page_reporting: fpr_supported.then_some(true),
                 })
             } else if profile.name == "default" {
-                self.config.balloon.clone()
+                self.config.balloon.clone().map(|mut b| {
+                    if b.free_page_reporting.is_none() && fpr_supported {
+                        b.free_page_reporting = Some(true);
+                    } else if !fpr_supported {
+                        b.free_page_reporting = None;
+                    }
+                    b
+                })
             } else {
                 None
             };
@@ -4933,13 +4996,6 @@ impl FirecrackerRuntime {
                 ProfileDriveCacheType::Writeback => DriveCacheType::Writeback,
                 ProfileDriveCacheType::Unsafe => DriveCacheType::Unsafe,
             });
-            let huge_pages = profile
-                .huge_pages
-                .map(|hp| match hp {
-                    ProfileHugePages::None => HugePagesConfig::None,
-                    ProfileHugePages::Size2M => HugePagesConfig::Hugetlbfs2M,
-                })
-                .or(self.config.default_huge_pages);
             // 2 MiB hugetlbfs backing is incompatible with 4 KiB UFFD lazy restore.
             let prefer_uffd = self.config.uffd_lazy_memory
                 && profile.prefer_uffd
@@ -4999,19 +5055,34 @@ impl FirecrackerRuntime {
             } else {
                 None
             };
+            let default_huge_pages = self.config.default_huge_pages;
+            let fpr_supported = default_huge_pages != Some(HugePagesConfig::Hugetlbfs2M)
+                && self.supports_free_page_reporting_for(&self.config.kernel_image, false);
+            let balloon = if default_huge_pages == Some(HugePagesConfig::Hugetlbfs2M) {
+                None
+            } else {
+                self.config.balloon.clone().map(|mut b| {
+                    if b.free_page_reporting.is_none() && fpr_supported {
+                        b.free_page_reporting = Some(true);
+                    } else if !fpr_supported {
+                        b.free_page_reporting = None;
+                    }
+                    b
+                })
+            };
             EffectiveVmSettings {
                 kernel_image: self.config.kernel_image.clone(),
                 boot_args: self.config.boot_args.clone(),
                 track_dirty_pages: self.config.incremental_snapshots,
                 evict_on_pause: self.config.evict_on_pause,
                 prefer_uffd: self.config.uffd_lazy_memory
-                    && self.config.default_huge_pages != Some(HugePagesConfig::Hugetlbfs2M),
-                balloon: self.config.balloon.clone(),
+                    && default_huge_pages != Some(HugePagesConfig::Hugetlbfs2M),
+                balloon,
                 golden_snapshot: default_golden,
                 smt: self.config.pin_physical_cores.then_some(false),
                 drive_io_engine: None,
                 rootfs_cache_type: None,
-                huge_pages: self.config.default_huge_pages,
+                huge_pages: default_huge_pages,
                 drive_rate_limiter: None,
                 pin_physical_cores: self.config.pin_physical_cores,
             }
@@ -8726,6 +8797,86 @@ impl FirecrackerRuntime {
     }
 }
 
+/// Probes `firecracker --version` with a bounded timeout (`250 ms`) to check
+/// whether a custom Firecracker binary supports `free_page_reporting`
+/// (`>= v1.11`). Returns `Some(true/false)` when a Firecracker semver string
+/// is parsed, or `None` when no version line is produced (e.g., default
+/// artifact wrapper or offline mock binary).
+fn probe_firecracker_free_page_reporting_support(firecracker_bin: &Path) -> Option<bool> {
+    let mut child = Command::new(firecracker_bin)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut stdout = String::new();
+                if let Some(mut out) = child.stdout.take() {
+                    let _ = out.read_to_string(&mut stdout);
+                }
+                let first_line = stdout.lines().next()?;
+                return mabox_firecracker::parse_firecracker_version_free_page_reporting(
+                    first_line,
+                );
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// Scans a custom uncompressed Firecracker guest kernel image (`vmlinux` ELF
+/// or `Image`) in bounded 256 KiB streaming chunks to verify `virtio_balloon\0`
+/// is compiled in before enabling `free_page_reporting`.
+fn probe_kernel_image_supports_virtio_balloon(kernel_image: &Path) -> bool {
+    const NEEDLE_VIRTIO_BALLOON: &[u8] = b"virtio_balloon\0";
+    const CHUNK_BYTES: usize = 256 * 1024;
+    const OVERLAP_BYTES: usize = 32;
+
+    let Ok(mut file) = fs::File::open(kernel_image) else {
+        return false;
+    };
+    let mut carry = Vec::with_capacity(OVERLAP_BYTES);
+    let mut buf = vec![0_u8; CHUNK_BYTES];
+    loop {
+        let Ok(n) = file.read(&mut buf) else {
+            return false;
+        };
+        if n == 0 {
+            return false;
+        }
+        let mut window = Vec::with_capacity(carry.len() + n);
+        window.extend_from_slice(&carry);
+        window.extend_from_slice(&buf[..n]);
+        if window
+            .windows(NEEDLE_VIRTIO_BALLOON.len())
+            .any(|w| w == NEEDLE_VIRTIO_BALLOON)
+        {
+            return true;
+        }
+        carry.clear();
+        let keep = window.len().min(OVERLAP_BYTES);
+        carry.extend_from_slice(&window[window.len() - keep..]);
+    }
+}
 /// Probes `firecracker --version` with a bounded timeout (`1 s`) to
 /// determine whether the local Firecracker binary supports `PUT /pmem/{id}`
 /// (`>= v1.12`). Returns `false` when the binary is unavailable, hangs, is
@@ -14643,6 +14794,86 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
                 .golden_snapshot
                 .is_some()
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_224_free_page_reporting_unconditional_for_defaults_and_auto_probed_for_custom() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "mabox-issue-224-fpr-probe-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("mkdir");
+
+        let default_kernel = root.join("vmlinux-default");
+        std::fs::write(&default_kernel, b"default-kernel").expect("write default kernel");
+
+        let custom_kernel_ok = root.join("vmlinux-custom-balloon");
+        std::fs::write(&custom_kernel_ok, b"ELF...virtio_balloon\0...end")
+            .expect("write custom kernel ok");
+
+        let custom_kernel_no = root.join("vmlinux-custom-minimal");
+        std::fs::write(&custom_kernel_no, b"ELF...no-balloon-driver...end")
+            .expect("write custom kernel minimal");
+
+        let fc_new = root.join("fc-1.12.sh");
+        std::fs::write(&fc_new, "#!/bin/sh\necho 'Firecracker v1.12.0'\n").expect("fc new");
+        std::fs::set_permissions(&fc_new, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let fc_old = root.join("fc-1.10.sh");
+        std::fs::write(&fc_old, "#!/bin/sh\necho 'Firecracker v1.10.1'\n").expect("fc old");
+        std::fs::set_permissions(&fc_old, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        // 1. Modern Firecracker + default kernel -> enabled unconditionally.
+        let rt_new = FirecrackerRuntime::new(super::FirecrackerRuntimeConfig::new(
+            &fc_new,
+            &default_kernel,
+            root.join("state-new"),
+        ));
+        assert!(rt_new.supports_free_page_reporting_for(&default_kernel, false));
+        // Custom kernel with virtio_balloon -> auto-probed true.
+        assert!(rt_new.supports_free_page_reporting_for(&custom_kernel_ok, true));
+        // Custom kernel without virtio_balloon -> auto-probed false.
+        assert!(!rt_new.supports_free_page_reporting_for(&custom_kernel_no, true));
+
+        let coding_policy = SandboxPolicy {
+            profile: Some("coding-agent".to_owned()),
+            ..SandboxPolicy::default()
+        };
+        let eff_new = rt_new.resolve_vm_settings(&coding_policy);
+        assert_eq!(
+            eff_new.balloon.as_ref().and_then(|b| b.free_page_reporting),
+            Some(true)
+        );
+
+        // 2. Old Firecracker (< v1.11) -> auto-probed false even on coding-agent.
+        let rt_old = FirecrackerRuntime::new(super::FirecrackerRuntimeConfig::new(
+            &fc_old,
+            &default_kernel,
+            root.join("state-old"),
+        ));
+        assert!(!rt_old.supports_free_page_reporting_for(&default_kernel, false));
+        let eff_old = rt_old.resolve_vm_settings(&coding_policy);
+        assert_eq!(
+            eff_old.balloon.as_ref().and_then(|b| b.free_page_reporting),
+            None
+        );
+
+        // 3. Default non-versioned artifact path -> enabled unconditionally for default kernel.
+        let rt_default = FirecrackerRuntime::new(super::FirecrackerRuntimeConfig::new(
+            PathBuf::from("firecracker-nonexistent-default"),
+            &default_kernel,
+            root.join("state-def"),
+        ));
+        assert!(rt_default.supports_free_page_reporting_for(&default_kernel, false));
 
         let _ = std::fs::remove_dir_all(&root);
     }

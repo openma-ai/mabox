@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "module": "lifecycle_preemption",
+  "ilvm_version": "v1.0.0",
+  "recorded_at_utc": "2026-12-11T00:00:00Z",
+  "spec_path": "formal/ilvm/lifecycle_preemption.ilvm",
+  "rust_fsm_path": "crates/mabox-core/src/fsm/sandbox.rs",
+  "paper_tracks": ["ilvm", "runtime", "storage"],
+  "issue": 221,
+  "invariants": {
+    "safety": [
+      "INV_NO_ILLEGAL_TRANSITION",
+      "INV_CREATE_OP_SETTLED_ON_ACTIVE_OR_STOPPED",
+      "INV_DESTROY_PREEMPTS_RESUME_WITH_STRICT_FENCE",
+      "INV_NO_STALE_RESURRECTION",
+      "INV_ACK_SOUNDNESS"
+    ],
+    "liveness": [
+      "LIVE_DESTROY_EVENTUALLY_STOPS"
+    ]
+  },
+  "verification": {
+    "states_explored": 75,
+    "edges_explored": 242,
+    "unreachable_checkpoints": 0,
+    "mutant_kill": {
+      "killed": 19,
+      "total": 19
+    }
+  },
+  "bugs_caught_by_ilvm": [],
+  "hardware_escaped_bugs": [
+    {
+      "id": "HW-221-1",
+      "summary": "On GCP ext4 hosts without ublk_drv loaded, ReflinkWritableCloneBackend fell back to non-sparse fs::copy, expanding an 857 MiB sparse ext4 rootfs to 16 GiB (~43s per create/resume).",
+      "modeling_gap": "Filesystem hole-preservation is a kernel I/O property outside the control-plane FSM; closed via SEEK_DATA/SEEK_HOLE sparse copy + ublk_drv probe + controlled OFF vs ON ablation.",
+      "issue": 221
+    },
+    {
+      "id": "HW-221-3",
+      "summary": "After Edge Auto-Resume timed out (HTTP 504), the background Resume op remained Running and caused subsequent destroy() calls to fail with HTTP 400 conflicting lifecycle operation.",
+      "modeling_gap": "Prior sandbox FSM rejected all concurrent lifecycle ops symmetrically without modeling Destroy preemption + monotonic fence_token bump.",
+      "issue": 221
+    },
+    {
+      "id": "HW-221-4",
+      "summary": "Create operations were persisted with phase=Pending and never transitioned on assign_node, leaving historical Create records permanently Pending in /v1/operations.",
+      "modeling_gap": "Prior FSM tracked sandbox states but did not assert INV_CREATE_OP_SETTLED_ON_ACTIVE_OR_STOPPED on the Create operation row.",
+      "issue": 221
+    }
+  ],
+  "upstream_ilvm_feedback": [],
+  "repro_command": "ilvm check formal/ilvm/lifecycle_preemption.ilvm --mutate && cargo test -p mabox-core -p mabox-storage -p mabox-control --locked"
+}

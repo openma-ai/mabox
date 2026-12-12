@@ -577,6 +577,201 @@ fn merge_span_fields(data: &mut SpanData, incoming: BTreeMap<String, Value>) {
     }
 }
 
+/// Snapshot of self-process survival gauges (`process_resident_memory_bytes`,
+/// `process_open_fds`) sampled directly from the OS with zero external daemons.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ProcessSurvivalMetrics {
+    /// Current process resident set size (RSS) in bytes (`0` if unavailable on platform).
+    pub resident_memory_bytes: u64,
+    /// Current number of open file descriptors in this process (`0` if unavailable).
+    pub open_fds: u64,
+}
+
+/// Samples current process resident memory bytes and open FD count without
+/// spawning subprocesses or using `unsafe`.
+#[must_use]
+pub fn sample_process_survival_metrics() -> ProcessSurvivalMetrics {
+    #[cfg(target_os = "linux")]
+    {
+        let resident_memory_bytes = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|raw| mabox_core::parse_proc_status_vm_rss_bytes(&raw))
+            .unwrap_or(0);
+        let open_fds = std::fs::read_dir("/proc/self/fd")
+            .ok()
+            .map_or(0, |entries| {
+                u64::try_from(entries.count()).unwrap_or(u64::MAX)
+            });
+        ProcessSurvivalMetrics {
+            resident_memory_bytes,
+            open_fds,
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let open_fds = std::fs::read_dir("/dev/fd").ok().map_or(0, |entries| {
+            u64::try_from(entries.count()).unwrap_or(u64::MAX)
+        });
+        ProcessSurvivalMetrics {
+            resident_memory_bytes: 0,
+            open_fds,
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        ProcessSurvivalMetrics::default()
+    }
+}
+
+/// Configuration for optional periodic OTLP/HTTP JSON metrics export
+/// (`OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT`).
+#[derive(Clone, Debug)]
+pub struct OtlpMetricsConfig {
+    /// Target OTLP/HTTP metrics URL (e.g. `http://127.0.0.1:4318/v1/metrics`).
+    pub metrics_endpoint: String,
+    /// `service.name` resource attribute.
+    pub service_name: String,
+    /// `host.name` resource attribute.
+    pub host_name: String,
+    /// Optional extra HTTP headers parsed from `OTEL_EXPORTER_OTLP_HEADERS`.
+    pub headers: Vec<(String, String)>,
+    /// Periodic export interval (`OTEL_METRIC_EXPORT_INTERVAL` in ms, default `15s`).
+    pub export_interval: Duration,
+}
+
+impl OtlpMetricsConfig {
+    /// Loads optional OTLP metrics configuration from standard OpenTelemetry
+    /// environment variables. Returns `None` when neither
+    /// `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` nor `OTEL_EXPORTER_OTLP_ENDPOINT`
+    /// is set.
+    #[must_use]
+    pub fn from_env(default_service_name: &str) -> Option<Self> {
+        let metrics_endpoint = env::var("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
+                    .ok()
+                    .map(|v| v.trim().trim_end_matches('/').to_owned())
+                    .filter(|v| !v.is_empty())
+                    .map(|base| {
+                        if base.ends_with("/v1/metrics") {
+                            base
+                        } else {
+                            format!("{base}/v1/metrics")
+                        }
+                    })
+            })?;
+
+        let service_name = env::var("OTEL_SERVICE_NAME")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| default_service_name.to_owned());
+
+        let host_name = env::var("HOSTNAME")
+            .ok()
+            .or_else(|| env::var("MABOX_NODE_ID").ok())
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "localhost".to_owned());
+
+        let headers = env::var("OTEL_EXPORTER_OTLP_HEADERS")
+            .ok()
+            .map_or_default(|raw| {
+                raw.split(',')
+                    .filter_map(|pair| {
+                        let (k, v) = pair.split_once('=')?;
+                        let k = k.trim();
+                        let v = v.trim();
+                        if k.is_empty() {
+                            None
+                        } else {
+                            Some((k.to_owned(), v.to_owned()))
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            });
+
+        let export_interval = env::var("OTEL_METRIC_EXPORT_INTERVAL")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .filter(|ms| *ms >= 1000)
+            .map_or(Duration::from_secs(15), Duration::from_millis);
+
+        Some(Self {
+            metrics_endpoint,
+            service_name,
+            host_name,
+            headers,
+            export_interval,
+        })
+    }
+}
+
+/// Handle to a running background OTLP/HTTP JSON metrics exporter thread.
+pub struct OtlpMetricsExporterHandle {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl OtlpMetricsExporterHandle {
+    /// Signals the exporter thread to flush one final metrics payload and exit.
+    pub fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for OtlpMetricsExporterHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Starts a non-blocking background thread that periodically exports
+/// [`ControlMetrics`] (including `process_resident_memory_bytes` and
+/// `process_open_fds`) as standard OTLP/HTTP JSON (`POST /v1/metrics`).
+///
+/// # Errors
+///
+/// Returns an error if `config.metrics_endpoint` cannot be parsed as an HTTP(S) URL.
+pub fn start_control_otlp_metrics_exporter(
+    config: OtlpMetricsConfig,
+    metrics: Arc<ControlMetrics>,
+) -> Result<OtlpMetricsExporterHandle, String> {
+    let parsed = ParsedHttpUrl::parse(&config.metrics_endpoint)?;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let interval = config.export_interval.max(Duration::from_millis(50));
+
+    let join = thread::Builder::new()
+        .name("mabox-ctrl-otlp-metrics".to_owned())
+        .spawn(move || {
+            let mut next_tick = Instant::now();
+            while !stop_flag.load(Ordering::SeqCst) {
+                if Instant::now() >= next_tick {
+                    let payload =
+                        metrics.otlp_metrics_json_payload(&config.service_name, &config.host_name);
+                    let _ = post_otlp_json(&parsed, &config.headers, payload.as_bytes());
+                    next_tick = Instant::now() + interval;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            let payload =
+                metrics.otlp_metrics_json_payload(&config.service_name, &config.host_name);
+            let _ = post_otlp_json(&parsed, &config.headers, payload.as_bytes());
+        })
+        .map_err(|err| format!("spawn control OTLP metrics exporter: {err}"))?;
+
+    Ok(OtlpMetricsExporterHandle {
+        stop,
+        join: Some(join),
+    })
+}
 /// Configuration for optional OTLP/HTTP JSON trace export (`OTEL_EXPORTER_OTLP_ENDPOINT`).
 #[derive(Clone, Debug)]
 pub struct OtlpConfig {
@@ -1762,7 +1957,120 @@ impl ControlMetrics {
             self.started_at.elapsed().as_secs_f64()
         );
 
+        let proc_survival = sample_process_survival_metrics();
+        let _ = writeln!(
+            out,
+            "# HELP process_resident_memory_bytes Resident memory size in bytes."
+        );
+        let _ = writeln!(out, "# TYPE process_resident_memory_bytes gauge");
+        let _ = writeln!(
+            out,
+            "process_resident_memory_bytes {}",
+            proc_survival.resident_memory_bytes
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP process_open_fds Number of open file descriptors."
+        );
+        let _ = writeln!(out, "# TYPE process_open_fds gauge");
+        let _ = writeln!(out, "process_open_fds {}", proc_survival.open_fds);
+
         out
+    }
+
+    /// Encodes current control-plane survival and operational metrics as a
+    /// standard OTLP/HTTP JSON `ExportMetricsServiceRequest` payload.
+    #[must_use]
+    pub fn otlp_metrics_json_payload(&self, service_name: &str, host_name: &str) -> String {
+        let now_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0_u64, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+        let now_ns_str = now_ns.to_string();
+        let proc_survival = sample_process_survival_metrics();
+
+        let gauge = |name: &str, unit: &str, value: u64| {
+            serde_json::json!({
+                "name": name,
+                "unit": unit,
+                "gauge": {
+                    "dataPoints": [{
+                        "timeUnixNano": &now_ns_str,
+                        "asInt": value.to_string(),
+                    }]
+                }
+            })
+        };
+        let counter = |name: &str, unit: &str, value: u64| {
+            serde_json::json!({
+                "name": name,
+                "unit": unit,
+                "sum": {
+                    "aggregationTemporality": 2,
+                    "isMonotonic": true,
+                    "dataPoints": [{
+                        "timeUnixNano": &now_ns_str,
+                        "asInt": value.to_string(),
+                    }]
+                }
+            })
+        };
+
+        let metrics = vec![
+            gauge(
+                "process_resident_memory_bytes",
+                "By",
+                proc_survival.resident_memory_bytes,
+            ),
+            gauge("process_open_fds", "1", proc_survival.open_fds),
+            gauge(
+                "mabox_process_uptime_seconds",
+                "s",
+                self.started_at.elapsed().as_secs(),
+            ),
+            counter(
+                "mabox_control_reattached_sandboxes_total",
+                "1",
+                self.reattached_sandboxes_total.load(Ordering::Relaxed),
+            ),
+            counter(
+                "mabox_control_node_restart_failed_sandboxes_total",
+                "1",
+                self.node_restart_failed_sandboxes_total
+                    .load(Ordering::Relaxed),
+            ),
+            counter(
+                "mabox_control_data_rpcs_total",
+                "1",
+                self.data_rpcs_total.load(Ordering::Relaxed),
+            ),
+            counter(
+                "mabox_control_exec_stream_chunks_total",
+                "1",
+                self.exec_stream_chunks_total.load(Ordering::Relaxed),
+            ),
+            counter(
+                "mabox_control_route_cache_hits_total",
+                "1",
+                self.route_cache_hits_total.load(Ordering::Relaxed),
+            ),
+        ];
+
+        serde_json::json!({
+            "resourceMetrics": [{
+                "resource": {
+                    "attributes": [
+                        { "key": "service.name", "value": { "stringValue": service_name } },
+                        { "key": "host.name", "value": { "stringValue": host_name } }
+                    ]
+                },
+                "scopeMetrics": [{
+                    "scope": { "name": "mabox-control", "version": env!("CARGO_PKG_VERSION") },
+                    "metrics": metrics
+                }]
+            }]
+        })
+        .to_string()
     }
 }
 
@@ -2015,5 +2323,78 @@ mod tests {
         assert!(ack1_rx.recv_timeout(Duration::from_secs(1)).is_ok());
         assert!(ack2_rx.recv_timeout(Duration::from_secs(1)).is_ok());
         assert!(ack3_rx.recv_timeout(Duration::from_secs(1)).is_ok());
+    }
+
+    #[test]
+    fn issue_224_control_survival_metrics_exposed_in_prometheus_and_otlp_export() {
+        use super::{OtlpMetricsConfig, start_control_otlp_metrics_exporter};
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        assert_eq!(
+            mabox_core::parse_proc_status_vm_rss_bytes("Name:\tmabox\nVmRSS:\t  84200 kB\n"),
+            Some(84_200 * 1024)
+        );
+        let metrics = Arc::new(ControlMetrics::new());
+        let prom = metrics.render_prometheus(None);
+        assert!(prom.contains("process_resident_memory_bytes "));
+        assert!(prom.contains("process_open_fds "));
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock otlp");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = mpsc::channel::<String>();
+        let srv = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut raw = Vec::new();
+                let mut chunk = [0_u8; 4096];
+                while let Ok(n) = stream.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&raw[..hdr_end]);
+                        let content_len = headers
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if raw.len() >= hdr_end + 4 + content_len {
+                            break;
+                        }
+                    }
+                }
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                );
+                let _ = tx.send(String::from_utf8_lossy(&raw).into_owned());
+            }
+        });
+
+        let cfg = OtlpMetricsConfig {
+            metrics_endpoint: format!("http://{addr}/v1/metrics"),
+            service_name: "mabox-control-server".to_owned(),
+            host_name: "ctrl-1".to_owned(),
+            headers: Vec::new(),
+            export_interval: Duration::from_millis(50),
+        };
+        let mut handle =
+            start_control_otlp_metrics_exporter(cfg, Arc::clone(&metrics)).expect("start");
+        let req = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("receive OTLP /v1/metrics request");
+        handle.shutdown();
+        let _ = srv.join();
+
+        assert!(req.starts_with("POST /v1/metrics HTTP/1.1"));
+        assert!(req.contains("process_resident_memory_bytes"));
+        assert!(req.contains("process_open_fds"));
+        assert!(req.contains("mabox-control-server"));
     }
 }

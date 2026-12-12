@@ -319,7 +319,36 @@ pub fn is_ublk_supported() -> bool {
     }
 }
 
-/// Native Linux `/dev/ublk-control` + `io_uring` read-only shared-memory backend.
+/// Checks whether `/dev/ublk-control` and `io_uring` are usable, and on Linux
+/// attempts a best-effort non-interactive `modprobe ublk_drv` once when
+/// `/dev/ublk-control` is missing before re-probing (`Issue #221`).
+///
+/// Never fails startup: returns `true` if `ublk_drv` is ready after the probe
+/// or load attempt, and `false` otherwise so callers can emit an actionable
+/// warning before falling back to local writable rootfs clones.
+#[must_use]
+pub fn probe_or_load_ublk_driver() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if is_ublk_supported() {
+            return true;
+        }
+        if !Path::new(UBLK_CONTROL_DEV).exists() {
+            let _ = std::process::Command::new("modprobe")
+                .arg("ublk_drv")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        is_ublk_supported()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        is_ublk_supported()
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 pub mod linux_impl {

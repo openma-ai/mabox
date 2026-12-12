@@ -1,0 +1,69 @@
+{
+  "schema_version": 1,
+  "module": "otlp_spool_sealing",
+  "spec_path": "formal/ilvm/otlp_spool_sealing.ilvm",
+  "issue": 224,
+  "paper_tracks": ["ilvm", "runtime", "storage"],
+  "ilvm_version": "1.0.0",
+  "verification": {
+    "states": 46,
+    "edges": 134,
+    "violations": 0,
+    "safety_invariants": [
+      "INV_STEADY_APPEND_PRESERVES_OPEN_AGE",
+      "INV_NO_EMPTY_SEAL_AND_ACK_SOUND",
+      "INV_NO_LOCAL_UNLINK_WITHOUT_DURABLE_SHIP"
+    ],
+    "liveness_properties": [
+      "LIVE_AGED_ACTIVE_EVENTUALLY_SEALS",
+      "LIVE_SEALED_EVENTUALLY_SHIPS"
+    ],
+    "reachable_checkpoints": [
+      "@append_line",
+      "@seal_active",
+      "@ship_sealed"
+    ],
+    "mutation_testing": {
+      "mutants_total": 10,
+      "mutants_killed": 10,
+      "kill_rate_pct": 100.0
+    }
+  },
+  "pre_implementation_ilvm_catches": [
+    {
+      "id": "ILVM-224-CATCH-1",
+      "invariant": "INV_STEADY_APPEND_PRESERVES_OPEN_AGE",
+      "counterexample_steps": 5,
+      "summary": "Crash-retry (Cancel(applied=true)) on append_active_jsonl when segment already reached Full triggered illegal_transition unless append/seal/ship effects are modeled idempotently under retry."
+    },
+    {
+      "id": "ILVM-224-CATCH-2",
+      "invariant": "INV_NO_LOCAL_UNLINK_WITHOUT_DURABLE_SHIP",
+      "counterexample_steps": 13,
+      "summary": "Re-sealing a second segment cycle without resetting/scoping ship_acked broke the witness coupling between ship_acked and ShippedRemote."
+    }
+  ],
+  "empirical_soak_findings": [
+    {
+      "id": "SOAK-224-1",
+      "severity": "P1",
+      "component": "crates/mabox-storage/src/telemetry_spool.rs::seal_aged_active",
+      "symptom": "Under 17h public HTTPS soak test with steady 15s periodic metric appends, file mtime refreshed on every write, keeping (now - mtime) < max_age indefinitely so active segments never sealed by age.",
+      "fix": "Track per-signal active segment open timestamp (`active_opened_at`) independently of mtime (with birthtime/mtime recovery on open); steady appends preserve opened_at so age-based sealing fires deterministically at max_age."
+    },
+    {
+      "id": "SOAK-224-2",
+      "severity": "P2",
+      "component": "crates/mabox-node/src/metrics.rs, crates/mabox-control/src/observability.rs, crates/mabox-proxy/src/edge_proxy.rs",
+      "symptom": "Self-process RSS (`process_resident_memory_bytes`), open FDs (`process_open_fds`), host free disk (`mabox_node_host_disk_free_bytes`), and TAP pool gauges were missing from built-in Prometheus/OTLP emitters and required an external hostmon script.",
+      "fix": "Expose standard process_resident_memory_bytes and process_open_fds across mabox-node-agent, mabox-control-server, and mabox-edge-proxy (both Prometheus and native OTLP /v1/metrics), plus mabox_node_host_disk_free_bytes and TAP pool metrics on mabox-node-agent."
+    },
+    {
+      "id": "SOAK-224-3",
+      "severity": "P2",
+      "component": "crates/mabox-control/src/lib.rs::RuntimeProfile, crates/mabox-node/src/lib.rs::resolve_vm_settings",
+      "symptom": "User-facing boolean knob `free_page_reporting` in RuntimeProfile violated Mabox zero-config Pareto frontier discipline.",
+      "fix": "Removed `free_page_reporting` from RuntimeProfile schema (backwards-compatible serde ignore), enabled unconditionally for default Firecracker artifacts (when huge_pages != 2M), and auto-probed Firecracker version (>= v1.11) + custom kernel image virtio_balloon capability."
+    }
+  ]
+}

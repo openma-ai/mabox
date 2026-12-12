@@ -210,7 +210,7 @@ pub const DEFAULT_HOST_DISK_MIN_FREE_CAP_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 /// Returns the exact number of cached bytes to evict (`0` when `avail_bytes`
 /// already meets or exceeds the safety floor, or when `total_bytes == 0`).
 #[must_use]
-pub const fn compute_host_disk_watermark_reclaim_bytes(
+pub fn compute_host_disk_watermark_reclaim_bytes(
     total_bytes: u64,
     avail_bytes: u64,
     explicit_min_free_bytes: u64,
@@ -221,24 +221,11 @@ pub const fn compute_host_disk_watermark_reclaim_bytes(
         return 0;
     }
     let target_free = if explicit_min_free_bytes > 0 {
-        if explicit_min_free_bytes < total_bytes {
-            explicit_min_free_bytes
-        } else {
-            total_bytes
-        }
+        explicit_min_free_bytes.min(total_bytes)
     } else {
-        let pct = if min_free_pct > 95 { 95 } else { min_free_pct } as u64;
+        let pct = u64::from(min_free_pct.min(95));
         let pct_floor = total_bytes.saturating_mul(pct) / 100;
-        let capped = if pct_floor < max_auto_free_bytes {
-            pct_floor
-        } else {
-            max_auto_free_bytes
-        };
-        if capped < total_bytes {
-            capped
-        } else {
-            total_bytes
-        }
+        pct_floor.min(max_auto_free_bytes)
     };
     target_free.saturating_sub(avail_bytes)
 }
@@ -592,6 +579,24 @@ mod tests {
                 DEFAULT_HOST_DISK_MIN_FREE_CAP_BYTES,
             ),
             8 * GIB
+        );
+
+        // Explicit override above total_bytes clamps to total_bytes.
+        assert_eq!(
+            compute_host_disk_watermark_reclaim_bytes(
+                100 * GIB,
+                10 * GIB,
+                200 * GIB,
+                DEFAULT_HOST_DISK_MIN_FREE_PCT,
+                DEFAULT_HOST_DISK_MIN_FREE_CAP_BYTES,
+            ),
+            90 * GIB
+        );
+
+        // Automatic percentage above 95% clamps to 95%.
+        assert_eq!(
+            compute_host_disk_watermark_reclaim_bytes(100 * GIB, 10 * GIB, 0, 99, u64::MAX),
+            85 * GIB
         );
 
         // Zero total or disabled watermark (0% + 0 explicit) never evicts.

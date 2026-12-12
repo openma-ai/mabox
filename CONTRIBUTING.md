@@ -26,6 +26,14 @@ Changes that touch the runtime also need an integration-test plan. Tests requiri
 
 Pull requests should explain the user-visible behavior, the security boundary, the state and failure semantics, and the tests that cover them.
 
+## ILVM-first construction and empirical feedback loop
+
+Stateful core code in `mabox` strongly depends on **ILVM** (Formal-Verification-Driven Development, aligned with [ADR-018](docs/adr/ADR-018-fvdd-sans-io-core-and-verification-matrix.md)) and maintains a two-way feedback loop with upstream ILVM (`hrhrng/ilvm`):
+
+1. **Model and verify in ILVM first**: Any non-trivial stateful lifecycle, scheduling, fencing/reconciliation, GC, cache, or adaptive control-loop change must define its state machine, safety invariants (`INV-S*`), and liveness invariants (`INV-L*`) in `formal/ilvm/<module>.ilvm` before or alongside implementing the pure Sans-I/O Rust kernel in `crates/mabox-core/src/fsm/`.
+2. **Close the refinement and mutation gates**: Keep the Rust FSM strictly pure (zero I/O, zero wall-clock nondeterminism), register every new core FSM file in `scripts/ci.sh`'s `mutants` gate, and pass `scripts/fvdd_pr_radar.py` plus the FVDD mutation gate with no surviving core-transition mutants.
+3. **Feed real-world experimental data back to ILVM**: Record concrete downstream findings — real bugs caught by ILVM counterexamples, invariants discovered from real-hardware failures, model-check / solver timings, mutant-kill metrics, and minimal-production-deployment ablation results — and feed reproducible snapshots/metrics back to `hrhrng/ilvm` so ILVM's benchmarks and verifier continuously improve from production `mabox` workloads.
+
 ## Performance and optimization experiment gate
 
 Any pull request that introduces a performance, latency, throughput, memory-density, or auto-tuning optimization **must** be validated with a controlled **OFF vs ON** experiment on a **minimal production deployment** before merge (aligned with [AGENTS.md](AGENTS.md) §1 and [benchmarks/METHODOLOGY.md](benchmarks/METHODOLOGY.md)).

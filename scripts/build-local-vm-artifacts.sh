@@ -943,6 +943,9 @@ elif [[ "$HOST_OS" == "Linux" ]]; then
             cat <<'SUDO_EOF'
 build_linux_rootfs
 chown "$1:$2" "$TMP_WORK/rootfs.ext4"
+# mke2fs has already packed /dev/* device nodes into rootfs.ext4; strip char/block
+# special files from the host namespace copy so unprivileged cp -a cannot hit EPERM.
+find "$ROOTFS_DIR/dev" \( -type c -o -type b \) -delete 2>/dev/null || true
 chown -R "$1:$2" "$ROOTFS_DIR"
 find "$ROOTFS_DIR" -type d -exec chmod u+rwx {} +
 SUDO_EOF

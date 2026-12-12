@@ -287,6 +287,8 @@ pub const GUEST_INGRESS_VSOCK_PORT: u32 = 1026;
 pub const GUEST_PTY_VSOCK_PORT: u32 = 1027;
 /// Standard host-managed VFS `FUSE-over-vsock` bridge port (ADR-015 Phase 2).
 pub const GUEST_VFS_VSOCK_PORT: u32 = 1028;
+/// Standard 3-pipe stdio Virtio-VSOCK port (`mabox pipe` / `mabox wt pipe`) for JSON-RPC / ACP agents.
+pub const GUEST_PIPE_VSOCK_PORT: u32 = 1029;
 
 /// Maximum payload size for a single `FUSE-over-vsock` multiplexed frame (`2 MiB`,
 /// supporting `1 MiB` FUSE reads/writes plus headers).
@@ -299,6 +301,8 @@ pub const VFS_VSOCK_DISCONNECT_ABORT_SECS: u64 = 30;
 
 /// Maximum payload size for a single interactive PTY stream frame (256 KiB).
 pub const MAX_PTY_FRAME_BYTES: u32 = 256 * 1024;
+/// Maximum payload size for a single 3-pipe stdio stream frame (1 MiB).
+pub const MAX_PIPE_FRAME_BYTES: u32 = 1024 * 1024;
 
 /// Handshake request sent on a new [`GUEST_PTY_VSOCK_PORT`] stream before
 /// entering binary PTY framing.
@@ -934,6 +938,138 @@ pub fn read_vfs_vsock_frame_opt<R: Read>(reader: &mut R) -> io::Result<Option<Vf
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unknown VFS vsock frame tag {other}"),
+            ));
+        }
+    };
+    Ok(Some(frame))
+}
+
+/// Handshake request sent on a new [`GUEST_PIPE_VSOCK_PORT`] stream before
+/// entering binary 3-pipe stdio framing.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PipeOpenRequest {
+    pub program: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+}
+
+/// One framed message on a [`GUEST_PIPE_VSOCK_PORT`] 3-pipe stdio stream.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PipeFrame {
+    /// Raw stdin bytes (host -> guest).
+    Stdin(Vec<u8>),
+    /// Raw stdout bytes (guest -> host).
+    Stdout(Vec<u8>),
+    /// Raw stderr bytes (guest -> host).
+    Stderr(Vec<u8>),
+    /// End-of-stdin notification (host -> guest; closes child stdin without killing child).
+    Eof,
+    /// POSIX signal number to deliver to the guest child's process group (host -> guest).
+    Signal(i32),
+    /// Process exit status sent by the guest once the child terminates and pipes drain.
+    Exit(i32),
+    /// Fatal error emitted by the guest before closing the stream.
+    Error(String),
+}
+
+const PIPE_TAG_STDIN: u8 = 1;
+const PIPE_TAG_STDOUT: u8 = 2;
+const PIPE_TAG_STDERR: u8 = 3;
+const PIPE_TAG_EOF: u8 = 4;
+const PIPE_TAG_SIGNAL: u8 = 5;
+const PIPE_TAG_EXIT: u8 = 6;
+const PIPE_TAG_ERROR: u8 = 7;
+
+/// Writes one length-prefixed [`PipeFrame`] (`[tag: u8][len: u32 BE][payload]`).
+///
+/// # Errors
+///
+/// Returns an I/O error if the payload exceeds [`MAX_PIPE_FRAME_BYTES`] or writing fails.
+pub fn write_pipe_frame<W: Write>(writer: &mut W, frame: &PipeFrame) -> io::Result<()> {
+    let (tag, payload): (u8, Vec<u8>) = match frame {
+        PipeFrame::Stdin(bytes) => (PIPE_TAG_STDIN, bytes.clone()),
+        PipeFrame::Stdout(bytes) => (PIPE_TAG_STDOUT, bytes.clone()),
+        PipeFrame::Stderr(bytes) => (PIPE_TAG_STDERR, bytes.clone()),
+        PipeFrame::Eof => (PIPE_TAG_EOF, Vec::new()),
+        PipeFrame::Signal(sig) => (PIPE_TAG_SIGNAL, sig.to_be_bytes().to_vec()),
+        PipeFrame::Exit(code) => (PIPE_TAG_EXIT, code.to_be_bytes().to_vec()),
+        PipeFrame::Error(msg) => (PIPE_TAG_ERROR, msg.as_bytes().to_vec()),
+    };
+    let len = u32::try_from(payload.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "pipe frame exceeds u32::MAX"))?;
+    if len > MAX_PIPE_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("pipe frame size {len} exceeds {MAX_PIPE_FRAME_BYTES} bytes"),
+        ));
+    }
+    let mut wire = Vec::with_capacity(5 + payload.len());
+    wire.push(tag);
+    wire.extend_from_slice(&len.to_be_bytes());
+    wire.extend_from_slice(&payload);
+    writer.write_all(&wire)?;
+    writer.flush()
+}
+
+/// Reads the next [`PipeFrame`], returning `Ok(None)` on clean EOF at a frame boundary.
+///
+/// # Errors
+///
+/// Returns an I/O error when the stream is truncated, malformed, or oversized.
+pub fn read_pipe_frame_opt<R: Read>(reader: &mut R) -> io::Result<Option<PipeFrame>> {
+    let Some(first) = read_first_byte_opt(reader)? else {
+        return Ok(None);
+    };
+    let mut header = [first, 0, 0, 0, 0];
+    reader.read_exact(&mut header[1..])?;
+    let tag = header[0];
+    let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
+    if len > MAX_PIPE_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("pipe frame size {len} exceeds {MAX_PIPE_FRAME_BYTES} bytes"),
+        ));
+    }
+    let mut payload = vec![0_u8; len as usize];
+    if !payload.is_empty() {
+        reader.read_exact(&mut payload)?;
+    }
+    let frame = match tag {
+        PIPE_TAG_STDIN => PipeFrame::Stdin(payload),
+        PIPE_TAG_STDOUT => PipeFrame::Stdout(payload),
+        PIPE_TAG_STDERR => PipeFrame::Stderr(payload),
+        PIPE_TAG_EOF => PipeFrame::Eof,
+        PIPE_TAG_SIGNAL => {
+            if payload.len() != 4 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid pipe signal payload length",
+                ));
+            }
+            PipeFrame::Signal(i32::from_be_bytes([
+                payload[0], payload[1], payload[2], payload[3],
+            ]))
+        }
+        PIPE_TAG_EXIT => {
+            if payload.len() != 4 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid pipe exit payload length",
+                ));
+            }
+            PipeFrame::Exit(i32::from_be_bytes([
+                payload[0], payload[1], payload[2], payload[3],
+            ]))
+        }
+        PIPE_TAG_ERROR => PipeFrame::Error(String::from_utf8_lossy(&payload).into_owned()),
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unknown pipe frame tag {other}"),
             ));
         }
     };
@@ -1949,6 +2085,44 @@ mod tests {
             assert_eq!(&actual, expected);
         }
         assert!(read_pty_frame_opt(&mut cursor).expect("eof").is_none());
+    }
+
+    #[test]
+    fn round_trips_pipe_open_request_and_binary_frames() {
+        use super::{PipeFrame, PipeOpenRequest, read_pipe_frame_opt, write_pipe_frame};
+
+        let open = PipeOpenRequest {
+            program: "/opt/t3-agents/antigravity/antigravity".to_owned(),
+            args: vec!["acp".to_owned()],
+            cwd: Some("/repo".to_owned()),
+            env: BTreeMap::from([("HOME".to_owned(), "/root".to_owned())]),
+        };
+        let open_json = serde_json::to_string(&open).expect("encode pipe open");
+        let open_decoded: PipeOpenRequest =
+            serde_json::from_str(&open_json).expect("decode pipe open");
+        assert_eq!(open_decoded, open);
+
+        let frames = vec![
+            PipeFrame::Stdin(b"{\"jsonrpc\":\"2.0\"}\n".to_vec()),
+            PipeFrame::Stdout(b"{\"id\":1}\n".to_vec()),
+            PipeFrame::Stderr(b"debug log\n".to_vec()),
+            PipeFrame::Eof,
+            PipeFrame::Signal(15),
+            PipeFrame::Exit(0),
+            PipeFrame::Error("spawn failed".to_owned()),
+        ];
+        let mut wire = Vec::new();
+        for frame in &frames {
+            write_pipe_frame(&mut wire, frame).expect("write pipe frame");
+        }
+        let mut cursor = wire.as_slice();
+        for expected in &frames {
+            let actual = read_pipe_frame_opt(&mut cursor)
+                .expect("read pipe frame")
+                .expect("non-eof");
+            assert_eq!(&actual, expected);
+        }
+        assert!(read_pipe_frame_opt(&mut cursor).expect("eof").is_none());
     }
 
     #[test]

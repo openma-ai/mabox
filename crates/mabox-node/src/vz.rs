@@ -2257,6 +2257,7 @@ impl AppleVzRuntime {
     fn policy_uses_builtin_proxy(policy: &SandboxPolicy) -> bool {
         crate::egress_proxy::policy_uses_builtin_proxy(policy)
             || policy.network.default_egress == NetworkAction::Deny
+            || policy.network.allow_private_ips
     }
 
     /// Returns deduplicated, sorted lowercase egress hostnames observed by the
@@ -2374,8 +2375,10 @@ impl AppleVzRuntime {
         proxy_env.insert("HTTPS_PROXY".to_owned(), GUEST_PROXY_ENV_URL.to_owned());
         proxy_env.insert("http_proxy".to_owned(), GUEST_PROXY_ENV_URL.to_owned());
         proxy_env.insert("https_proxy".to_owned(), GUEST_PROXY_ENV_URL.to_owned());
-        proxy_env.insert("NO_PROXY".to_owned(), "127.0.0.1,localhost".to_owned());
-        proxy_env.insert("no_proxy".to_owned(), "127.0.0.1,localhost".to_owned());
+        if !normalized.network.allow_private_ips {
+            proxy_env.insert("NO_PROXY".to_owned(), "127.0.0.1,localhost".to_owned());
+            proxy_env.insert("no_proxy".to_owned(), "127.0.0.1,localhost".to_owned());
+        }
         proxy_env.insert("SSL_CERT_FILE".to_owned(), GUEST_PROXY_CA_PATH.to_owned());
         proxy_env.insert(
             "NODE_EXTRA_CA_CERTS".to_owned(),

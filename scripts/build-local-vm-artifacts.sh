@@ -177,12 +177,13 @@ if ! rustup target list --installed | grep -qx "$MUSL_TARGET"; then
     rustup target add "$MUSL_TARGET"
 fi
 
+CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT_DIR/target}" \
 RUSTFLAGS="-C target-feature=+crt-static -C linker=rust-lld" \
     cargo build --manifest-path "$ROOT_DIR/Cargo.toml" \
         --release --locked -p mabox-guest-agent --target "$MUSL_TARGET"
 
 GUEST_AGENT_BIN="$TMP_WORK/mabox-guest-agent"
-cp "$ROOT_DIR/target/${MUSL_TARGET}/release/mabox-guest-agent" "$GUEST_AGENT_BIN"
+cp "${CARGO_TARGET_DIR:-$ROOT_DIR/target}/${MUSL_TARGET}/release/mabox-guest-agent" "$GUEST_AGENT_BIN"
 chmod 0755 "$GUEST_AGENT_BIN"
 
 if [[ ! -s "$GUEST_AGENT_BIN" ]]; then
@@ -395,6 +396,7 @@ def resolve_closure(roots: list[str]) -> list[str]:
 
 kernel_pkgs = ["linux-virt", "busybox-static"]
 builder_pkgs = resolve_closure(["apk-tools-static", "e2fsprogs"])
+extra_pkgs = [p for p in os.environ.get("MABOX_EXTRA_ROOTFS_PKGS", "").split() if p]
 rootfs_pkgs = resolve_closure([
     "alpine-baselayout",
     "busybox",
@@ -404,6 +406,7 @@ rootfs_pkgs = resolve_closure([
     "git",
     "iproute2",
     "coreutils",
+    *extra_pkgs,
 ])
 
 all_needed = sorted(set(kernel_pkgs + builder_pkgs + rootfs_pkgs))
@@ -759,7 +762,7 @@ if host_os == "Darwin":
         "run_step apk.static --no-progress --root /mnt/root --initdb --no-cache --no-network --allow-untrusted "
         f"--arch {arch} "
         "--repositories-file /mnt/root/etc/apk/repositories "
-        "add alpine-baselayout busybox ca-certificates curl e2fsprogs git iproute2 coreutils\n"
+        f"add {' '.join(['alpine-baselayout', 'busybox', 'ca-certificates', 'curl', 'e2fsprogs', 'git', 'iproute2', 'coreutils', *extra_pkgs])}\n"
         "run_step umount /mnt/root/proc /mnt/root/dev\n"
         "run_step mkdir -p /mnt/root/dev/pts /mnt/root/tmp /mnt/root/run "
         "/mnt/root/sys/fs/cgroup /mnt/root/lib/modules /mnt/root/etc/modules-load.d "
@@ -839,7 +842,7 @@ cfg = {
     "vsock_socket_path": os.path.join(sock_dir, "v.sock"),
     "proxy_vsock_port": 1025,
     "vcpu_count": 2,
-    "memory_mib": 256,
+    "memory_mib": 512,
     "machine_identifier_path": os.path.join(work, "builder-machine-id.bin"),
     "restore_state_path": None,
     "shares": [
@@ -895,10 +898,12 @@ elif [[ "$HOST_OS" == "Linux" ]]; then
     echo "$TMP_WORK/build_share/repo" > "$ROOTFS_DIR/etc/apk/repositories"
 
     build_linux_rootfs() {
+        # MABOX_EXTRA_ROOTFS_PKGS is an intentionally space-separated package list.
+        # shellcheck disable=SC2086
         "$TMP_WORK/apk.static" --root "$ROOTFS_DIR" --initdb --no-cache --no-network --allow-untrusted \
             --arch "$LINUX_ARCH" \
             --repositories-file "$ROOTFS_DIR/etc/apk/repositories" \
-            add alpine-baselayout busybox ca-certificates curl e2fsprogs git iproute2 coreutils >/dev/null
+            add alpine-baselayout busybox ca-certificates curl e2fsprogs git iproute2 coreutils ${MABOX_EXTRA_ROOTFS_PKGS:-} >/dev/null
         mkdir -p \
             "$ROOTFS_DIR/proc" "$ROOTFS_DIR/sys" "$ROOTFS_DIR/sys/fs/cgroup" \
             "$ROOTFS_DIR/dev" "$ROOTFS_DIR/dev/pts" \

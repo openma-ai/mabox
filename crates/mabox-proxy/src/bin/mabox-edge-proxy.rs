@@ -280,6 +280,8 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+        let _otlp_metrics_exporter =
+            handle.start_otlp_metrics_exporter_from_env("mabox-edge-proxy");
         tracing::info!(
             pool = %config.pool,
             public = %handle.public_addr(),

@@ -1803,6 +1803,10 @@ fn serve_control(
         (None, peer_advertise_addr_env)
     };
     let node_metrics = Arc::new(mabox_node::NodeMetrics::new());
+    node_metrics.set_host_disk_probe_path(state_dir.clone());
+    if let Some(pool) = &shared_tap_pool {
+        node_metrics.set_tap_pool(pool.clone());
+    }
     let metrics_server_handle = if let Some(raw_addr) = env::var("MABOX_NODE_METRICS_ADDR")
         .ok()
         .map(|v| v.trim().to_owned())

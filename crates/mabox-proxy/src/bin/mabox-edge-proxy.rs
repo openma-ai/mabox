@@ -230,7 +230,7 @@ fn main() -> ExitCode {
         auto_resume_timeout: Duration::from_secs(
             env_non_empty("MABOX_EDGE_AUTO_RESUME_TIMEOUT_SECS")
                 .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(15),
+                .unwrap_or(30),
         ),
         route_cache_ttl: Duration::from_millis(
             env_non_empty("MABOX_EDGE_ROUTE_CACHE_MS")

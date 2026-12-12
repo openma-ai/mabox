@@ -968,6 +968,14 @@ pub(crate) async fn op_assign_node_with_checkpoint_and_overrides(
                         u.fence_token, \
                         u.checkpoint \
                  FROM updated_sb u\
+             ), settle_create_op AS (\
+                 UPDATE mabox_operations\
+                 SET phase = 'Succeeded'\
+                 WHERE tenant_id = $1\
+                   AND sandbox_id = $2\
+                   AND kind = 'Create'\
+                   AND phase = 'Pending'\
+                   AND EXISTS (SELECT 1 FROM updated_sb)\
              ), ins_idem AS (\
                  INSERT INTO mabox_idempotency_keys (\
                      tenant_id, idempotency_key, operation_id, insert_order\
@@ -1235,6 +1243,7 @@ pub(crate) async fn op_request_node_command(
     let allowed = allowed_observed_states(command_kind);
     let idem_key = idempotency_key.0.as_str();
     let kind_str = operation_kind_to_str(kind);
+    let is_destroy = kind == OperationKind::Destroy;
     let audit_now_ms = unix_now_ms();
     let audit_at = u64_to_i64(audit_now_ms, "audit_event.at_unix_ms")?;
     let audit_action = requested_audit_action(kind);
@@ -1247,7 +1256,20 @@ pub(crate) async fn op_request_node_command(
     let sql = format!(
         "WITH updated_sb AS (\
              UPDATE mabox_sandboxes \
-             SET desired = $3, revision = revision + 1 \
+             SET desired = $3, \
+                 fence_token = CASE \
+                     WHEN $11::boolean AND EXISTS (\
+                         SELECT 1 FROM mabox_operations o \
+                         WHERE o.tenant_id = $1 \
+                           AND o.sandbox_id = $2 \
+                           AND o.generation = mabox_sandboxes.runtime_generation \
+                           AND o.fence_token = mabox_sandboxes.fence_token \
+                           AND o.phase IN ('Pending', 'Running') \
+                           AND o.kind IN ('Pause', 'Snapshot', 'LiveDiskSnapshot', 'Resume')\
+                     ) THEN fence_token + 1 \
+                     ELSE fence_token \
+                 END, \
+                 revision = revision + 1 \
              WHERE tenant_id = $1 \
                AND sandbox_id = $2 \
                AND revision = $4 \
@@ -1260,13 +1282,27 @@ pub(crate) async fn op_request_node_command(
                      AND o.generation = mabox_sandboxes.runtime_generation \
                      AND o.fence_token = mabox_sandboxes.fence_token \
                      AND o.phase IN ('Pending', 'Running') \
-                     AND o.kind IN ('Pause', 'Snapshot', 'LiveDiskSnapshot', 'Resume', 'Destroy')\
+                     AND (\
+                         o.kind = 'Destroy' \
+                         OR (NOT $11::boolean AND o.kind IN ('Pause', 'Snapshot', 'LiveDiskSnapshot', 'Resume'))\
+                     )\
                ) \
                AND NOT EXISTS (\
                    SELECT 1 FROM mabox_idempotency_keys \
                    WHERE tenant_id = $1 AND idempotency_key = $6\
                ) \
              RETURNING {SELECT_SANDBOX_COLS}\
+         ), preempt_ops AS (\
+             UPDATE mabox_operations o \
+             SET phase = 'Failed', error = 'preempted by destroy' \
+             FROM updated_sb u \
+             WHERE $11::boolean \
+               AND o.tenant_id = $1 \
+               AND o.sandbox_id = $2 \
+               AND o.generation = u.runtime_generation \
+               AND o.fence_token < u.fence_token \
+               AND o.phase IN ('Pending', 'Running') \
+               AND o.kind IN ('Pause', 'Snapshot', 'LiveDiskSnapshot', 'Resume')\
          ), seqs AS MATERIALIZED (\
              SELECT nextval('mabox_control_seq') AS op_seq, \
                     nextval('mabox_control_seq') AS audit_seq, \
@@ -1317,6 +1353,7 @@ pub(crate) async fn op_request_node_command(
                     &Json(command_kind),
                     &audit_at,
                     &audit_action,
+                    &is_destroy,
                 ],
             )
             .await
@@ -1411,13 +1448,19 @@ pub(crate) async fn op_request_node_command(
                    AND generation = $3 \
                    AND fence_token = $4 \
                    AND phase IN ('Pending', 'Running') \
-                   AND kind IN ('Pause', 'Snapshot', 'LiveDiskSnapshot', 'Resume', 'Destroy') \
+                   AND (\
+                       kind = 'Destroy' \
+                       OR (NOT $5::boolean AND kind IN ('Pause', 'Snapshot', 'LiveDiskSnapshot', 'Resume'))\
+                   ) \
                  LIMIT 1",
             )
             .await
             .map_err(backend_err)?;
         if client
-            .query_opt(&conflict_stmt, &[&tenant, &sandbox_id, &sb_gen, &sb_fence])
+            .query_opt(
+                &conflict_stmt,
+                &[&tenant, &sandbox_id, &sb_gen, &sb_fence, &is_destroy],
+            )
             .await
             .map_err(backend_err)?
             .is_some()

@@ -3141,13 +3141,11 @@ pub fn ensure_cached_local_base_copy(
 
     let tmp_path = temp_sibling(&cached_path);
     let copy_res = (|| -> io::Result<()> {
-        let mut src = File::open(&canonical)?;
-        let mut dst = File::create(&tmp_path)?;
-        io::copy(&mut src, &mut dst)?;
+        let _ = copy_file_sparse(&canonical, &tmp_path)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mut perms = dst.metadata()?.permissions();
+            let mut perms = fs::metadata(&tmp_path)?.permissions();
             perms.set_mode(0o444);
             fs::set_permissions(&tmp_path, perms)?;
         }
@@ -3161,6 +3159,110 @@ pub fn ensure_cached_local_base_copy(
     Ok(cached_path)
 }
 
+/// Copies `src_path` to `dst_path` while preserving filesystem sparse holes
+/// using `SEEK_DATA` / `SEEK_HOLE` on Unix hosts (`Issue #221`).
+///
+/// On non-reflink filesystems such as `ext4` (where `FICLONE` is unavailable),
+/// `std::fs::copy` reads zeros through every hole and materializes the full
+/// logical file size (e.g., turning an 857 MiB sparse 16 GiB ext4 image into
+/// 16 GiB of allocated disk blocks in ~43s). Preserving holes via `SEEK_DATA` /
+/// `SEEK_HOLE` writes only allocated extents while keeping the exact logical
+/// file size via `set_len`.
+///
+/// Falls back transparently to [`fs::copy`] on non-Unix targets or filesystems
+/// that return `EINVAL` / `ENOTSUP` / `EOPNOTSUPP` for `SEEK_DATA`.
+///
+/// # Errors
+///
+/// Returns any underlying filesystem I/O error.
+pub fn copy_file_sparse(src_path: &Path, dst_path: &Path) -> io::Result<u64> {
+    #[cfg(unix)]
+    {
+        use io::{Read, Seek, SeekFrom, Write};
+        use nix::errno::Errno;
+        use nix::unistd::{Whence, lseek};
+
+        let mut src = File::open(src_path)?;
+        let total_len = src.metadata()?.len();
+        let mut dst = File::create(dst_path)?;
+        if total_len == 0 {
+            return Ok(0);
+        }
+
+        // Probe SEEK_DATA support before mutating the destination length so
+        // filesystems without SEEK_DATA/SEEK_HOLE fall back cleanly to fs::copy.
+        let first_data = match lseek(&src, 0, Whence::SeekData) {
+            Ok(off) => {
+                if let Ok(v) = u64::try_from(off) {
+                    Some(v)
+                } else {
+                    drop(dst);
+                    let _ = fs::remove_file(dst_path);
+                    return fs::copy(src_path, dst_path);
+                }
+            }
+            Err(Errno::ENXIO) => None, // Entire file is a sparse hole.
+            Err(Errno::EINVAL | Errno::ENOTSUP | Errno::EOPNOTSUPP) => {
+                drop(dst);
+                let _ = fs::remove_file(dst_path);
+                return fs::copy(src_path, dst_path);
+            }
+            Err(errno) => return Err(io::Error::from_raw_os_error(errno as i32)),
+        };
+
+        dst.set_len(total_len)?;
+        let Some(mut data_start) = first_data else {
+            return Ok(total_len);
+        };
+
+        let mut buf = vec![0_u8; 1024 * 1024];
+        while data_start < total_len {
+            let start_off = nix::libc::off_t::try_from(data_start)
+                .map_err(|_| io::Error::other("sparse copy offset exceeds off_t"))?;
+            let data_end = match lseek(&src, start_off, Whence::SeekHole) {
+                Ok(off) => u64::try_from(off).unwrap_or(total_len).min(total_len),
+                Err(Errno::ENXIO) => total_len,
+                Err(errno) => return Err(io::Error::from_raw_os_error(errno as i32)),
+            };
+            if data_end > data_start {
+                src.seek(SeekFrom::Start(data_start))?;
+                dst.seek(SeekFrom::Start(data_start))?;
+                let mut remaining = data_end - data_start;
+                while remaining > 0 {
+                    let chunk =
+                        usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
+                    let n = src.read(&mut buf[..chunk])?;
+                    if n == 0 {
+                        break;
+                    }
+                    dst.write_all(&buf[..n])?;
+                    remaining -= n as u64;
+                }
+            }
+            if data_end >= total_len {
+                break;
+            }
+            let next_off = nix::libc::off_t::try_from(data_end)
+                .map_err(|_| io::Error::other("sparse copy offset exceeds off_t"))?;
+            match lseek(&src, next_off, Whence::SeekData) {
+                Ok(off) => {
+                    let next_start = u64::try_from(off).unwrap_or(total_len);
+                    if next_start <= data_start {
+                        break;
+                    }
+                    data_start = next_start;
+                }
+                Err(Errno::ENXIO) => break,
+                Err(errno) => return Err(io::Error::from_raw_os_error(errno as i32)),
+            }
+        }
+        Ok(total_len)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::copy(src_path, dst_path)
+    }
+}
 /// Default [`WritableCloneBackend`] that attempts kernel `FICLONE` / APFS
 /// `clonefile` first and falls back to `fs::copy` (or cached local copy + local
 /// `FICLONE` when `cache_dir` is configured) on unsupported or cross-device
@@ -3221,7 +3323,8 @@ impl WritableCloneBackend for ReflinkWritableCloneBackend {
             }
             Err(_) => {
                 let _ = fs::remove_file(destination);
-                let bytes = fs::copy(&effective_source, destination).map_err(StorageError::Io)?;
+                let bytes =
+                    copy_file_sparse(&effective_source, destination).map_err(StorageError::Io)?;
                 (DiskCloneMode::Copy, bytes)
             }
         };
@@ -28366,5 +28469,79 @@ mod tests {
             .read_exact_at(7 * 256 * 1024, &mut buf)
             .expect("gen2 readable post-gc");
         assert_eq!(buf, delta2_bytes);
+    }
+    #[test]
+    fn copy_file_sparse_preserves_holes_and_exact_bytes() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-sparse-copy-221-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let src_path = dir.join("src-sparse.ext4");
+        let dst_path = dir.join("dst-sparse.ext4");
+
+        // Create a 64 MiB sparse image with two 512 KiB data extents separated by holes.
+        let total_len: u64 = 64 * 1024 * 1024;
+        let ext1_off: u64 = 4 * 1024 * 1024;
+        let ext2_off: u64 = 48 * 1024 * 1024;
+        let ext1_data = vec![0xAB_u8; 512 * 1024];
+        let ext2_data = vec![0xCD_u8; 512 * 1024];
+
+        {
+            let mut f = File::create(&src_path).expect("create src");
+            f.set_len(total_len).expect("set_len");
+            f.seek(SeekFrom::Start(ext1_off)).expect("seek ext1");
+            f.write_all(&ext1_data).expect("write ext1");
+            f.seek(SeekFrom::Start(ext2_off)).expect("seek ext2");
+            f.write_all(&ext2_data).expect("write ext2");
+            f.sync_all().expect("sync src");
+        }
+
+        let copied = copy_file_sparse(&src_path, &dst_path).expect("sparse copy");
+        assert_eq!(copied, total_len);
+
+        let dst_meta = fs::metadata(&dst_path).expect("dst meta");
+        assert_eq!(dst_meta.len(), total_len);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let src_alloc = fs::metadata(&src_path).expect("src meta").blocks() * 512;
+            let dst_alloc = dst_meta.blocks() * 512;
+            assert!(
+                dst_alloc <= src_alloc.saturating_add(1024 * 1024) && dst_alloc < total_len / 2,
+                "expected sparse destination allocation ({dst_alloc} B) to match source ({src_alloc} B) and stay well below full {total_len} B"
+            );
+        }
+
+        // Verify both data extents AND hole regions match byte-for-byte.
+        let mut dst = File::open(&dst_path).expect("open dst");
+        let mut check_hole = vec![0xFF_u8; 64 * 1024];
+        dst.seek(SeekFrom::Start(0)).expect("seek hole 0");
+        dst.read_exact(&mut check_hole).expect("read hole 0");
+        assert!(check_hole.iter().all(|&b| b == 0));
+
+        let mut check_ext1 = vec![0_u8; ext1_data.len()];
+        dst.seek(SeekFrom::Start(ext1_off)).expect("seek ext1");
+        dst.read_exact(&mut check_ext1).expect("read ext1");
+        assert_eq!(check_ext1, ext1_data);
+
+        let mut check_mid_hole = vec![0xFF_u8; 64 * 1024];
+        dst.seek(SeekFrom::Start(20 * 1024 * 1024))
+            .expect("seek mid hole");
+        dst.read_exact(&mut check_mid_hole).expect("read mid hole");
+        assert!(check_mid_hole.iter().all(|&b| b == 0));
+
+        let mut check_ext2 = vec![0_u8; ext2_data.len()];
+        dst.seek(SeekFrom::Start(ext2_off)).expect("seek ext2");
+        dst.read_exact(&mut check_ext2).expect("read ext2");
+        assert_eq!(check_ext2, ext2_data);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

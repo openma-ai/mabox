@@ -784,6 +784,18 @@ fn build_control_backend_runtime(
                 config.overcommit.max_allocated_memory_mib = initial_memory_mib;
             }
             let profiles = config.profiles.clone();
+            let ublk_ready = if config.ublk_lazy_rootfs {
+                let ready = mabox_ublk::probe_or_load_ublk_driver();
+                #[cfg(target_os = "linux")]
+                if emit_banner && !ready {
+                    tracing::warn!(
+                        "ublk_drv kernel module unavailable (/dev/ublk-control missing or io_uring disabled); falling back to sparse SEEK_DATA/SEEK_HOLE rootfs cloning. Run 'sudo modprobe ublk_drv' (and persist via /etc/modules-load.d/mabox-ublk.conf) to enable zero-copy ublk lazy rootfs."
+                    );
+                }
+                ready
+            } else {
+                mabox_ublk::is_ublk_supported()
+            };
             if emit_banner {
                 let preset_name = HostPreset::from_env().map_or("balanced", HostPreset::as_str);
                 eprintln!(
@@ -800,7 +812,7 @@ fn build_control_backend_runtime(
                     capabilities.tun,
                     uffd_is_supported(),
                     config.uffd_lazy_memory,
-                    mabox_ublk::is_ublk_supported(),
+                    ublk_ready,
                     config.ublk_lazy_rootfs,
                     config.chunked_lazy_memory,
                     config.chunked_lazy_rootfs,

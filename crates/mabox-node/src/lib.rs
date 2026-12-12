@@ -2451,7 +2451,7 @@ pub struct FirecrackerRuntime {
     /// preventing Route A/B promotion on stock `ComputeSDK` kernels that lack
     /// `/dev/pmemX` drivers.
     kernel_pmem_cache: Mutex<HashMap<PathBuf, bool>>,
-    /// Cached runtime probe of Firecracker `>= v1.11` `free_page_reporting`
+    /// Cached runtime probe of Firecracker `>= v1.14` `free_page_reporting`
     /// support (`None` when binary does not emit a Firecracker version string).
     free_page_reporting_bin_supported: std::sync::OnceLock<Option<bool>>,
     /// Per-custom-kernel cache of whether the uncompressed kernel image
@@ -2658,10 +2658,10 @@ impl FirecrackerRuntime {
     }
 
     /// Auto-probes whether `virtio-balloon` `free_page_reporting` is supported
-    /// for the configured Firecracker binary (`>= v1.11`) and `kernel_image`.
+    /// for the configured Firecracker binary (`>= v1.14`) and `kernel_image`.
     ///
     /// Default Firecracker artifacts (`is_custom_kernel == false` and binary not
-    /// explicitly older than `v1.11`) enable `free_page_reporting`
+    /// explicitly older than `v1.14`) enable `free_page_reporting`
     /// unconditionally; custom Firecracker binaries and custom kernels are
     /// probed automatically.
     #[must_use]
@@ -6907,9 +6907,29 @@ impl FirecrackerRuntime {
                 clamped.amount_mib = spec.memory_mib.saturating_sub(64).min(spec.memory_mib / 2);
             }
             if clamped.amount_mib > 0 || clamped.free_page_reporting == Some(true) {
-                session
-                    .put_balloon(&clamped)
-                    .map_err(FirecrackerRuntimeError::Api)?;
+                match session.put_balloon(&clamped) {
+                    Ok(()) => {}
+                    Err(FirecrackerError::Api { status: 400, body })
+                        if clamped.free_page_reporting.is_some()
+                            && body.contains("free_page_reporting") =>
+                    {
+                        // Older Firecracker binaries (< v1.14) reject the
+                        // `free_page_reporting` JSON field with HTTP 400; fall
+                        // back cleanly so VM boot never fails when a wrapper
+                        // binary hides its semver from `--version`.
+                        tracing::warn!(
+                            amount_mib = clamped.amount_mib,
+                            "Firecracker rejected balloon free_page_reporting; retrying without it"
+                        );
+                        clamped.free_page_reporting = None;
+                        if clamped.amount_mib > 0 {
+                            session
+                                .put_balloon(&clamped)
+                                .map_err(FirecrackerRuntimeError::Api)?;
+                        }
+                    }
+                    Err(err) => return Err(FirecrackerRuntimeError::Api(err)),
+                }
             }
         }
         session.start().map_err(FirecrackerRuntimeError::Api)?;
@@ -14995,12 +15015,12 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         std::fs::write(&custom_kernel_no, b"ELF...no-balloon-driver...end")
             .expect("write custom kernel minimal");
 
-        let fc_new = root.join("fc-1.12.sh");
-        std::fs::write(&fc_new, "#!/bin/sh\necho 'Firecracker v1.12.0'\n").expect("fc new");
+        let fc_new = root.join("fc-1.14.sh");
+        std::fs::write(&fc_new, "#!/bin/sh\necho 'Firecracker v1.14.0'\n").expect("fc new");
         std::fs::set_permissions(&fc_new, std::fs::Permissions::from_mode(0o755)).expect("chmod");
 
-        let fc_old = root.join("fc-1.10.sh");
-        std::fs::write(&fc_old, "#!/bin/sh\necho 'Firecracker v1.10.1'\n").expect("fc old");
+        let fc_old = root.join("fc-1.11.sh");
+        std::fs::write(&fc_old, "#!/bin/sh\necho 'Firecracker v1.11.0'\n").expect("fc old");
         std::fs::set_permissions(&fc_old, std::fs::Permissions::from_mode(0o755)).expect("chmod");
 
         // 1. Modern Firecracker + default kernel -> enabled unconditionally.
@@ -15025,7 +15045,7 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
             Some(true)
         );
 
-        // 2. Old Firecracker (< v1.11) -> auto-probed false even on coding-agent.
+        // 2. Old Firecracker (< v1.14, e.g. v1.11.0) -> auto-probed false even on coding-agent.
         let rt_old = FirecrackerRuntime::new(super::FirecrackerRuntimeConfig::new(
             &fc_old,
             &default_kernel,
@@ -15045,6 +15065,104 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
             root.join("state-def"),
         ));
         assert!(rt_default.supports_free_page_reporting_for(&default_kernel, false));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_224_put_balloon_falls_back_on_http_400_unknown_free_page_reporting() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::mpsc;
+
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let root = std::env::temp_dir().join(format!("mabox-issue-224-fpr-fallback-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let socket_path = root.join("firecracker.sock");
+        let listener = UnixListener::bind(&socket_path).expect("bind unix socket");
+        let (tx, rx) = mpsc::channel();
+
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept client");
+            let mut reader = BufReader::new(stream);
+            let mut recorded = Vec::new();
+            let mut rejected_once = false;
+            loop {
+                let mut req_line = String::new();
+                let n = reader.read_line(&mut req_line).expect("read req line");
+                if n == 0 {
+                    break;
+                }
+                let mut content_len = 0_usize;
+                loop {
+                    let mut hdr = String::new();
+                    reader.read_line(&mut hdr).expect("read header");
+                    if hdr == "\r\n" || hdr.is_empty() {
+                        break;
+                    }
+                    if let Some(rest) = hdr.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_len = rest.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0_u8; content_len];
+                reader.read_exact(&mut body).expect("read body");
+                let body_str = String::from_utf8_lossy(&body).into_owned();
+                recorded.push((req_line.trim().to_owned(), body_str.clone()));
+                if req_line.starts_with("PUT /balloon ")
+                    && !rejected_once
+                    && body_str.contains("free_page_reporting")
+                {
+                    rejected_once = true;
+                    let err_body = r#"{"fault_message":"unknown field `free_page_reporting`"}"#;
+                    let resp = format!("HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\n\r\n{err_body}", err_body.len());
+                    reader.get_mut().write_all(resp.as_bytes()).expect("write 400");
+                } else {
+                    reader
+                        .get_mut()
+                        .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                        .expect("write 204");
+                    if req_line.starts_with("PUT /actions ") {
+                        break;
+                    }
+                }
+            }
+            tx.send(recorded).expect("send recorded");
+        });
+
+        let mut config = super::FirecrackerRuntimeConfig::new(
+            "/firecracker",
+            "/vmlinux",
+            root.join("state"),
+        );
+        config.balloon = Some(super::BalloonConfig {
+            amount_mib: 64,
+            deflate_on_oom: true,
+            stats_polling_interval_s: 0,
+            free_page_reporting: Some(true),
+        });
+        let runtime = FirecrackerRuntime::new(config);
+        let session = runtime
+            .configure_new_vm(
+                &socket_path,
+                &PathBuf::from("/tmp/rootfs.ext4"),
+                &PathBuf::from("/tmp/guest.vsock"),
+                &spec(),
+            )
+            .expect("configure_new_vm must fall back cleanly when Firecracker rejects free_page_reporting");
+        drop(session);
+        let recorded = rx.recv().expect("recorded");
+        server.join().expect("server exit");
+
+        let balloon_reqs: Vec<&String> = recorded
+            .iter()
+            .filter(|(line, _)| line.starts_with("PUT /balloon "))
+            .map(|(_, body)| body)
+            .collect();
+        assert_eq!(balloon_reqs.len(), 2, "expected initial attempt + retry without free_page_reporting");
+        assert!(balloon_reqs[0].contains("free_page_reporting"));
+        assert!(!balloon_reqs[1].contains("free_page_reporting"));
+        assert!(balloon_reqs[1].contains("\"amount_mib\":64"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

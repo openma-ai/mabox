@@ -3637,10 +3637,39 @@ impl LsmStore {
                 },
             };
 
+            let settled_create_ops: Vec<(String, Arc<Ordered<PersistedOperation>>)> = self
+                .inner
+                .operations
+                .pin()
+                .iter()
+                .filter_map(|(id, op)| {
+                    if op.item.tenant == key.tenant
+                        && op.item.sandbox == key.sandbox.as_str()
+                        && op.item.kind == OperationKind::Create
+                        && op.item.phase == OperationPhase::Pending
+                    {
+                        let mut updated = op.item.clone();
+                        updated.phase = OperationPhase::Succeeded;
+                        Some((
+                            id.clone(),
+                            Arc::new(Ordered {
+                                order: op.order,
+                                item: updated,
+                            }),
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+
             let _ = self.inner.bump_store_revision();
             let mut batch = self.inner.new_batch();
             let persist_result = (|| -> Result<(), StoreError> {
                 batch.put_sandbox(key, new_arc.as_ref())?;
+                for (settled_id, settled_op) in &settled_create_ops {
+                    batch.put_operation(settled_id, settled_op.as_ref())?;
+                }
                 batch.put_operation(&op_id, ordered_op.as_ref())?;
                 batch.put_idempotency(&ordered_idem)?;
                 batch.put_audit_event(order, &audit)?;
@@ -3652,10 +3681,14 @@ impl LsmStore {
             }
 
             self.inner.sync_autopause_index(key, &new_arc.item);
-            self.inner
-                .operations
-                .pin()
-                .insert(op_id.clone(), Arc::clone(&ordered_op));
+            {
+                let ops_pin = self.inner.operations.pin();
+                for (settled_id, settled_op) in &settled_create_ops {
+                    ops_pin.insert(settled_id.clone(), Arc::clone(settled_op));
+                    self.inner.sync_running_op_index(&settled_op.item);
+                }
+                ops_pin.insert(op_id.clone(), Arc::clone(&ordered_op));
+            }
             self.inner.sync_running_op_index(&ordered_op.item);
             self.inner.cache_audit_event(order, audit);
             idem_guard.commit();
@@ -3913,8 +3946,10 @@ impl LsmStore {
                             "sandbox has not been assigned to a node".into(),
                         ));
                     }
-                    let has_conflicting = self.inner.operations.pin().values().any(|op| {
-                        op.item.tenant == key.tenant
+                    let mut has_in_flight_destroy = false;
+                    let mut has_in_flight_other_lifecycle = false;
+                    for op in self.inner.operations.pin().values() {
+                        if op.item.tenant == key.tenant
                             && op.item.sandbox == key.sandbox.as_str()
                             && op.item.generation == current.item.runtime_generation
                             && op.item.fence_token == current.item.fence_token
@@ -3923,14 +3958,33 @@ impl LsmStore {
                                 OperationPhase::Pending | OperationPhase::Running
                             )
                             && is_lifecycle_command_op(op.item.kind)
-                    });
-                    if has_conflicting {
+                        {
+                            if op.item.kind == OperationKind::Destroy {
+                                has_in_flight_destroy = true;
+                            } else {
+                                has_in_flight_other_lifecycle = true;
+                            }
+                        }
+                    }
+                    let preemption = mabox_core::fsm::sandbox::evaluate_lifecycle_op_preemption(
+                        kind == OperationKind::Destroy,
+                        has_in_flight_destroy,
+                        has_in_flight_other_lifecycle,
+                    );
+                    if preemption
+                        == mabox_core::fsm::sandbox::LifecyclePreemptionDecision::RejectConflict
+                    {
                         return Operation::Abort(ControlError::InvalidNodeState(
                             "conflicting lifecycle operation is already in flight for sandbox"
                                 .into(),
                         ));
                     }
                     let mut updated = current.item.clone();
+                    if preemption
+                        == mabox_core::fsm::sandbox::LifecyclePreemptionDecision::PreemptAndBumpFence
+                    {
+                        updated.fence_token = updated.fence_token.saturating_add(1);
+                    }
                     updated.desired = desired;
                     updated.revision = updated.revision.saturating_add(1);
                     Operation::Insert(Arc::new(Ordered {
@@ -3994,10 +4048,50 @@ impl LsmStore {
                 },
             };
 
+            let preempted_ops: Vec<(String, Arc<Ordered<PersistedOperation>>)> =
+                if kind == OperationKind::Destroy && fence_token > old_arc.item.fence_token {
+                    self.inner
+                        .operations
+                        .pin()
+                        .iter()
+                        .filter_map(|(id, op)| {
+                            if op.item.tenant == key.tenant
+                                && op.item.sandbox == key.sandbox.as_str()
+                                && op.item.generation == generation
+                                && op.item.fence_token == old_arc.item.fence_token
+                                && matches!(
+                                    op.item.phase,
+                                    OperationPhase::Pending | OperationPhase::Running
+                                )
+                                && is_lifecycle_command_op(op.item.kind)
+                                && op.item.kind != OperationKind::Destroy
+                            {
+                                let mut failed = op.item.clone();
+                                failed.phase = OperationPhase::Failed;
+                                failed.error = Some("preempted by destroy".to_owned());
+                                Some((
+                                    id.clone(),
+                                    Arc::new(Ordered {
+                                        order: op.order,
+                                        item: failed,
+                                    }),
+                                ))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+
             let _ = self.inner.bump_store_revision();
             let mut batch = self.inner.new_batch();
             let persist_result = (|| -> Result<(), StoreError> {
                 batch.put_sandbox(key, new_arc.as_ref())?;
+                for (preempted_id, preempted_op) in &preempted_ops {
+                    batch.put_operation(preempted_id, preempted_op.as_ref())?;
+                }
                 batch.put_operation(&op_id, ordered_op.as_ref())?;
                 batch.put_idempotency(&ordered_idem)?;
                 batch.put_audit_event(order, &audit)?;
@@ -4008,10 +4102,14 @@ impl LsmStore {
                 return Err(ControlError::Store(error));
             }
 
-            self.inner
-                .operations
-                .pin()
-                .insert(op_id.clone(), Arc::clone(&ordered_op));
+            {
+                let ops_pin = self.inner.operations.pin();
+                for (preempted_id, preempted_op) in &preempted_ops {
+                    ops_pin.insert(preempted_id.clone(), Arc::clone(preempted_op));
+                    self.inner.sync_running_op_index(&preempted_op.item);
+                }
+                ops_pin.insert(op_id.clone(), Arc::clone(&ordered_op));
+            }
             self.inner.sync_running_op_index(&ordered_op.item);
             self.inner.cache_audit_event(order, audit);
             idem_guard.commit();
@@ -10019,6 +10117,321 @@ mod tests {
         let after_replace = store.load_state().expect("after replace");
         assert_eq!(after_replace.autoscaler.lease_holder, "h2");
         assert_eq!(after_replace.autoscaler.lease_expires_at_unix_ms, 50_000);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::similar_names)]
+    fn destroy_preempts_in_flight_resume_and_assign_settles_create_op_both_backends() {
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-issue-221-preempt-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lsm = LsmStore::open(&dir).expect("open lsm");
+        let mut svc = crate::ControlPlane::new(crate::MemoryStore::default());
+
+        let node = NodeId::new("node-221").expect("node");
+        let key = SandboxKey::new("t-221", mabox_core::SandboxId::new("sb-221").expect("sb"))
+            .expect("key");
+        let spec = mabox_core::SandboxSpec {
+            image_ref: "base.ext4".into(),
+            vcpu_count: 2,
+            memory_mib: 1024,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: std::time::Duration::from_secs(5),
+        };
+        let hb_metrics = NodeHeartbeatMetrics {
+            capacity_cpu: 16,
+            capacity_memory_mib: 32768,
+            ..NodeHeartbeatMetrics::default()
+        };
+
+        // --- 1. ControlService (InMemory / File / SQLite core path) ---
+        svc.heartbeat_with_metrics(node.clone(), hb_metrics.clone(), 1_000)
+            .expect("svc hb");
+        let created_svc = svc
+            .create(CreateRequest {
+                key: key.clone(),
+                spec: spec.clone(),
+                idempotency_key: IdempotencyKey::new("c-svc").expect("idem"),
+                now_unix_ms: 1_000,
+            })
+            .expect("svc create");
+        assert_eq!(created_svc.operation.phase, OperationPhase::Pending);
+
+        let start_cmd_svc = svc
+            .assign_node(
+                &key,
+                &node,
+                created_svc.sandbox.revision,
+                IdempotencyKey::new("a-svc").expect("idem"),
+            )
+            .expect("svc assign");
+        let (create_op_after_assign, _) = svc
+            .get_operation(&created_svc.operation_id)
+            .expect("svc create op")
+            .expect("some op");
+        assert_eq!(
+            create_op_after_assign.phase,
+            OperationPhase::Succeeded,
+            "assign_node must settle Pending Create op to Succeeded"
+        );
+        let running_svc = svc
+            .apply_node_event(
+                &key,
+                NodeEvent {
+                    operation_id: start_cmd_svc.operation_id,
+                    sandbox: key.sandbox.as_str().to_owned(),
+                    generation: start_cmd_svc.generation,
+                    fence_token: start_cmd_svc.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                    attestation: None,
+                },
+            )
+            .expect("svc start event");
+        let pause_svc = svc
+            .pause(
+                &key,
+                running_svc.revision,
+                IdempotencyKey::new("p-svc").expect("idem"),
+                "cp-221",
+            )
+            .expect("svc pause");
+        let paused_svc = svc
+            .apply_node_event(
+                &key,
+                NodeEvent {
+                    operation_id: pause_svc.operation_id,
+                    sandbox: key.sandbox.as_str().to_owned(),
+                    generation: pause_svc.operation.generation,
+                    fence_token: pause_svc.operation.fence_token,
+                    observed: SandboxStateWire::Paused,
+                    checkpoint: Some(CheckpointRef {
+                        checkpoint_id: "cp-221".to_owned(),
+                        source_sandbox: key.sandbox.as_str().to_owned(),
+                    }),
+                    error: None,
+                    attestation: None,
+                },
+            )
+            .expect("svc pause event");
+        let resume_svc = svc
+            .resume(
+                &key,
+                paused_svc.revision,
+                IdempotencyKey::new("r-svc").expect("idem"),
+            )
+            .expect("svc resume");
+        let resume_fence_svc = resume_svc.operation.fence_token;
+
+        // Destroy MUST preempt in-flight Resume and bump fence_token by +1.
+        let destroy_svc = svc
+            .destroy(
+                &key,
+                resume_svc.sandbox.revision,
+                IdempotencyKey::new("d-svc").expect("idem"),
+            )
+            .expect("destroy must preempt in-flight resume");
+        assert_eq!(destroy_svc.operation.fence_token, resume_fence_svc + 1);
+        let (preempted_resume, _) = svc
+            .get_operation(&resume_svc.operation_id)
+            .expect("resume op")
+            .expect("some resume op");
+        assert_eq!(preempted_resume.phase, OperationPhase::Failed);
+        assert_eq!(
+            preempted_resume.error.as_deref(),
+            Some("preempted by destroy")
+        );
+
+        // Stale Resume NodeEvent carrying old fence MUST be rejected (`INV-S1`).
+        assert!(
+            svc.apply_node_event(
+                &key,
+                NodeEvent {
+                    operation_id: resume_svc.operation_id.clone(),
+                    sandbox: key.sandbox.as_str().to_owned(),
+                    generation: resume_svc.operation.generation,
+                    fence_token: resume_fence_svc,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                    attestation: None,
+                },
+            )
+            .is_err()
+        );
+
+        // Second concurrent Destroy is still rejected.
+        assert!(
+            svc.destroy(
+                &key,
+                destroy_svc.sandbox.revision,
+                IdempotencyKey::new("d2-svc").expect("idem"),
+            )
+            .is_err()
+        );
+
+        // Authoritative Destroy event settles sandbox to Stopped.
+        let stopped_svc = svc
+            .apply_node_event(
+                &key,
+                NodeEvent {
+                    operation_id: destroy_svc.operation_id,
+                    sandbox: key.sandbox.as_str().to_owned(),
+                    generation: destroy_svc.operation.generation,
+                    fence_token: destroy_svc.operation.fence_token,
+                    observed: SandboxStateWire::Stopped,
+                    checkpoint: None,
+                    error: None,
+                    attestation: None,
+                },
+            )
+            .expect("svc destroy event");
+        assert_eq!(stopped_svc.observed, mabox_core::SandboxState::Stopped);
+
+        // --- 2. LsmStore parity ---
+        lsm.heartbeat_with_metrics(&node, hb_metrics, 1_000)
+            .expect("lsm hb");
+        let created_lsm = lsm
+            .create_with_policy(
+                &CreateRequest {
+                    key: key.clone(),
+                    spec,
+                    idempotency_key: IdempotencyKey::new("c-lsm").expect("idem"),
+                    now_unix_ms: 1_000,
+                },
+                &SandboxPolicy::default(),
+            )
+            .expect("lsm create");
+        assert_eq!(created_lsm.operation.phase, OperationPhase::Pending);
+
+        let start_cmd_lsm = lsm
+            .assign_node(
+                &key,
+                &node,
+                created_lsm.sandbox.revision,
+                &IdempotencyKey::new("a-lsm").expect("idem"),
+            )
+            .expect("lsm assign");
+        let (create_lsm_op, _) = lsm
+            .get_operation_ref(&created_lsm.operation_id)
+            .expect("lsm create op");
+        assert_eq!(create_lsm_op.phase, OperationPhase::Succeeded);
+
+        let running_lsm = lsm
+            .apply_node_event(
+                &key,
+                &NodeEvent {
+                    operation_id: start_cmd_lsm.operation_id,
+                    sandbox: key.sandbox.as_str().to_owned(),
+                    generation: start_cmd_lsm.generation,
+                    fence_token: start_cmd_lsm.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                    attestation: None,
+                },
+            )
+            .expect("lsm start event");
+        let pause_lsm = lsm
+            .request_node_command(
+                &key,
+                running_lsm.revision,
+                &IdempotencyKey::new("p-lsm").expect("idem"),
+                OperationKind::Pause,
+                DesiredState::Paused,
+                &NodeCommandKind::Pause,
+            )
+            .expect("lsm pause");
+        let paused_lsm = lsm
+            .apply_node_event(
+                &key,
+                &NodeEvent {
+                    operation_id: pause_lsm.operation_id,
+                    sandbox: key.sandbox.as_str().to_owned(),
+                    generation: pause_lsm.operation.generation,
+                    fence_token: pause_lsm.operation.fence_token,
+                    observed: SandboxStateWire::Paused,
+                    checkpoint: Some(CheckpointRef {
+                        checkpoint_id: "cp-221-lsm".to_owned(),
+                        source_sandbox: key.sandbox.as_str().to_owned(),
+                    }),
+                    error: None,
+                    attestation: None,
+                },
+            )
+            .expect("lsm pause event");
+        let resume_lsm = lsm
+            .request_node_command(
+                &key,
+                paused_lsm.revision,
+                &IdempotencyKey::new("r-lsm").expect("idem"),
+                OperationKind::Resume,
+                DesiredState::Running,
+                &NodeCommandKind::Resume,
+            )
+            .expect("lsm resume");
+        let resume_fence_lsm = resume_lsm.operation.fence_token;
+
+        let destroy_lsm = lsm
+            .request_node_command(
+                &key,
+                resume_lsm.sandbox.revision,
+                &IdempotencyKey::new("d-lsm").expect("idem"),
+                OperationKind::Destroy,
+                DesiredState::Stopped,
+                &NodeCommandKind::Destroy,
+            )
+            .expect("lsm destroy must preempt in-flight resume");
+        assert_eq!(destroy_lsm.operation.fence_token, resume_fence_lsm + 1);
+        let (preempted_lsm_op, _) = lsm
+            .get_operation_ref(&resume_lsm.operation_id)
+            .expect("lsm resume op");
+        assert_eq!(preempted_lsm_op.phase, OperationPhase::Failed);
+        assert_eq!(
+            preempted_lsm_op.error.as_deref(),
+            Some("preempted by destroy")
+        );
+
+        // Stale Resume event rejected on LSM store too.
+        assert!(
+            lsm.apply_node_event(
+                &key,
+                &NodeEvent {
+                    operation_id: resume_lsm.operation_id,
+                    sandbox: key.sandbox.as_str().to_owned(),
+                    generation: resume_lsm.operation.generation,
+                    fence_token: resume_fence_lsm,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                    attestation: None,
+                },
+            )
+            .is_err()
+        );
+
+        let stopped_lsm = lsm
+            .apply_node_event(
+                &key,
+                &NodeEvent {
+                    operation_id: destroy_lsm.operation_id,
+                    sandbox: key.sandbox.as_str().to_owned(),
+                    generation: destroy_lsm.operation.generation,
+                    fence_token: destroy_lsm.operation.fence_token,
+                    observed: SandboxStateWire::Stopped,
+                    checkpoint: None,
+                    error: None,
+                    attestation: None,
+                },
+            )
+            .expect("lsm destroy event");
+        assert_eq!(stopped_lsm.observed, mabox_core::SandboxState::Stopped);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

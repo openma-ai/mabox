@@ -12315,6 +12315,15 @@ impl<S: ControlStore> ControlPlane<S> {
                 command: Some(command_kind.clone()),
                 error: None,
             };
+            for op in &mut state.operations {
+                if op.tenant == key.tenant
+                    && op.sandbox == key.sandbox.as_str()
+                    && op.kind == OperationKind::Create
+                    && op.phase == OperationPhase::Pending
+                {
+                    op.phase = OperationPhase::Succeeded;
+                }
+            }
             push_operation_requested_audit(state, &operation);
             state.operations.push(operation);
             state.idempotency.push(PersistedIdempotency {
@@ -12580,6 +12589,15 @@ impl<S: ControlStore> ControlPlane<S> {
                 command: Some(command_kind.clone()),
                 error: None,
             };
+            for op in &mut state.operations {
+                if op.tenant == key.tenant
+                    && op.sandbox == key.sandbox.as_str()
+                    && op.kind == OperationKind::Create
+                    && op.phase == OperationPhase::Pending
+                {
+                    op.phase = OperationPhase::Succeeded;
+                }
+            }
             push_operation_requested_audit(state, &operation);
             state.operations.push(operation);
             state.idempotency.push(PersistedIdempotency {
@@ -13017,19 +13035,52 @@ impl<S: ControlStore> ControlPlane<S> {
             }
             let sb_gen = state.sandboxes[sandbox_index].runtime_generation;
             let sb_fence = state.sandboxes[sandbox_index].fence_token;
-            if state.operations.iter().any(|op| {
-                op.tenant == key.tenant
+            let mut has_in_flight_destroy = false;
+            let mut has_in_flight_other_lifecycle = false;
+            for op in &state.operations {
+                if op.tenant == key.tenant
                     && op.sandbox == key.sandbox.as_str()
                     && op.generation == sb_gen
                     && op.fence_token == sb_fence
                     && matches!(op.phase, OperationPhase::Pending | OperationPhase::Running)
                     && is_lifecycle_command_op(op.kind)
-            }) {
+                {
+                    if op.kind == OperationKind::Destroy {
+                        has_in_flight_destroy = true;
+                    } else {
+                        has_in_flight_other_lifecycle = true;
+                    }
+                }
+            }
+            let preemption = mabox_core::fsm::sandbox::evaluate_lifecycle_op_preemption(
+                kind == OperationKind::Destroy,
+                has_in_flight_destroy,
+                has_in_flight_other_lifecycle,
+            );
+            if preemption == mabox_core::fsm::sandbox::LifecyclePreemptionDecision::RejectConflict {
                 return Err(ControlError::InvalidNodeState(
                     "conflicting lifecycle operation is already in flight for sandbox".into(),
                 ));
             }
             let mut updated_sandbox = state.sandboxes[sandbox_index].clone();
+            if preemption
+                == mabox_core::fsm::sandbox::LifecyclePreemptionDecision::PreemptAndBumpFence
+            {
+                for op in &mut state.operations {
+                    if op.tenant == key.tenant
+                        && op.sandbox == key.sandbox.as_str()
+                        && op.generation == sb_gen
+                        && op.fence_token == sb_fence
+                        && matches!(op.phase, OperationPhase::Pending | OperationPhase::Running)
+                        && is_lifecycle_command_op(op.kind)
+                        && op.kind != OperationKind::Destroy
+                    {
+                        op.phase = OperationPhase::Failed;
+                        op.error = Some("preempted by destroy".to_owned());
+                    }
+                }
+                updated_sandbox.fence_token = updated_sandbox.fence_token.saturating_add(1);
+            }
             updated_sandbox.desired = desired;
             updated_sandbox.revision = updated_sandbox.revision.saturating_add(1);
             let public_sandbox = updated_sandbox.to_public()?;
@@ -21512,7 +21563,7 @@ mod tests {
             .expect("hb non-owner");
         assert_eq!(plane.get(&sb_key).expect("sb").last_activity_unix_ms, 1_100);
 
-        // Concurrent conflicting lifecycle command while Pause is Running must fail.
+        // Concurrent non-destroy conflicting lifecycle command while Pause is Running must fail.
         let pause_op = plane
             .pause(
                 &sb_key,
@@ -21522,10 +21573,11 @@ mod tests {
             )
             .expect("pause");
         assert!(matches!(
-            plane.destroy(
+            plane.pause(
                 &sb_key,
                 pause_op.sandbox.revision,
-                IdempotencyKey::new("d-conflict").expect("k"),
+                IdempotencyKey::new("p-conflict").expect("k"),
+                "cp-conflict",
             ),
             Err(ControlError::InvalidNodeState(_))
         ));

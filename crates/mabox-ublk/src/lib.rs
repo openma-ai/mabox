@@ -34,6 +34,7 @@ pub use io_uring_dataplane::{
 pub use lease::{LeaseManager, UblkProviderStats, compute_graph_digest};
 pub use linux_ublk::{
     LinuxUblkCowBackend, UBLK_CONTROL_DEV, build_rw_ublk_params, is_ublk_supported,
+    probe_or_load_ublk_driver,
 };
 pub use overlaybd::OverlayBdCowBlockDevice;
 pub use protocol::{

@@ -4,8 +4,8 @@
 Inspects newly added production Rust lines in a PR diff to catch:
 1. Hard failures:
    - Any newly added `crates/mabox-core/src/fsm/<mod>.rs` module that is NOT
-     registered in `formal/invariants.md`, `scripts/check_fvdd.py`, and
-     `scripts/ci.sh` (`mutants` gate).
+     registered in `formal/invariants.md` (the dynamic mutation gate in
+     `scripts/mutation_plan.py` auto-discovers every non-generated FSM module).
 2. Advisory implicit-state radar signals (written to stdout and
    `$GITHUB_STEP_SUMMARY` when running in GitHub Actions):
    - Production structs adding >= 3 `bool` fields (classic implicit state smell);
@@ -28,7 +28,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 FSM_DIR = ROOT / "crates" / "mabox-core" / "src" / "fsm"
 INVARIANTS_MD = ROOT / "formal" / "invariants.md"
-CI_SH = ROOT / "scripts" / "ci.sh"
+MUTATION_PLAN = ROOT / "scripts" / "mutation_plan.py"
 CHECK_FVDD = ROOT / "scripts" / "check_fvdd.py"
 
 WALL_CLOCK_RE = re.compile(r"\b(?:SystemTime|Instant)::now\s*\(")
@@ -83,12 +83,14 @@ def collect_diff(base_ref: str | None) -> str:
 
 def check_fsm_registration(hard_errors: list[str]) -> None:
     """Every stateful FSM module under crates/mabox-core/src/fsm/ must be wired into
-    the invariants ledger and the cargo-mutants PR gate."""
+    the invariants ledger; scripts/mutation_plan.py auto-discovers them for full-file
+    mutation gating."""
     ledger = INVARIANTS_MD.read_text(encoding="utf-8") if INVARIANTS_MD.is_file() else ""
-    ci_text = CI_SH.read_text(encoding="utf-8") if CI_SH.is_file() else ""
     check_text = CHECK_FVDD.read_text(encoding="utf-8") if CHECK_FVDD.is_file() else ""
     if not check_text:
         hard_errors.append("missing scripts/check_fvdd.py")
+    if not MUTATION_PLAN.is_file():
+        hard_errors.append("missing scripts/mutation_plan.py")
 
     for path in sorted(FSM_DIR.rglob("*.rs")):
         if path.name in ("mod.rs", "trace.rs"):
@@ -105,10 +107,6 @@ def check_fsm_registration(hard_errors: list[str]) -> None:
         if rel not in ledger:
             hard_errors.append(
                 f"{rel}: pure FSM module is not referenced in formal/invariants.md"
-            )
-        if rel not in ci_text:
-            hard_errors.append(
-                f"{rel}: pure FSM module is not listed in scripts/ci.sh mutants gate"
             )
 
 

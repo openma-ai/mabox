@@ -182,6 +182,75 @@ jobs:
           echo "$PWD/target/tools/lean4/bin" >> "$GITHUB_PATH"
       - run: scripts/ci.sh lean
 
+  ilvm-gate:
+    name: ILVM formal specs & PR seam gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Read pinned ILVM version
+        id: ilvm-version
+        run: |
+          version="$(tr -d '[:space:]' < formal/ilvm/ILVM_VERSION)"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        id: ilvm-cache
+        with:
+          path: ~/.cache/mabox-ilvm/${{ steps.ilvm-version.outputs.version }}
+          key: ${{ runner.os }}-${{ runner.arch }}-ilvm-${{ steps.ilvm-version.outputs.version }}
+      - uses: dtolnay/rust-toolchain@1.100.0
+        if: steps.ilvm-cache.outputs.cache-hit != 'true'
+      - name: Install pinned ILVM (${{ steps.ilvm-version.outputs.version }})
+        if: steps.ilvm-cache.outputs.cache-hit != 'true'
+        env:
+          ILVM_VERSION: ${{ steps.ilvm-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          INSTALL_ROOT="$HOME/.cache/mabox-ilvm/${ILVM_VERSION}"
+          BIN_DIR="${INSTALL_ROOT}/bin"
+          mkdir -p "$BIN_DIR"
+          TARGET="x86_64-unknown-linux-gnu"
+          ASSET="ilvm-${TARGET}.tar.gz"
+          BASE_URL="https://github.com/hrhrng/ilvm/releases/download/${ILVM_VERSION}"
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          if curl -fsSL "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}" \
+              && curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"; then
+            (
+              cd "$TMP_DIR"
+              EXPECTED="$(grep " ${ASSET}$" SHA256SUMS.txt | awk '{print $1}')"
+              if [[ -z "$EXPECTED" ]]; then
+                echo "error: missing SHA-256 entry for ${ASSET}" >&2
+                exit 1
+              fi
+              echo "${EXPECTED}  ${ASSET}" | sha256sum -c -
+              tar -xzf "$ASSET"
+            )
+            install -m 0755 "${TMP_DIR}/ilvm" "${BIN_DIR}/ilvm"
+          else
+            echo "Prebuilt release asset for ${ILVM_VERSION} unavailable; compiling pinned tag from source..."
+            cargo install \
+              --git https://github.com/hrhrng/ilvm \
+              --tag "${ILVM_VERSION}" \
+              --locked \
+              --root "${INSTALL_ROOT}" \
+              ilvm-cli
+          fi
+      - name: Expose cached ILVM on PATH
+        run: echo "$HOME/.cache/mabox-ilvm/${{ steps.ilvm-version.outputs.version }}/bin" >> "$GITHUB_PATH"
+      - name: Run ILVM formal spec, mutation, ledger, and PR seam gate
+        run: |
+          if [[ "${{ github.event_name }}" == "pull_request" && -n "${{ github.event.pull_request.base.sha }}" ]]; then
+            scripts/ci.sh ilvm --base "${{ github.event.pull_request.base.sha }}"
+          elif [[ "${{ github.event_name }}" == "push" && -n "${{ github.event.before }}" && "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]]; then
+            scripts/ci.sh ilvm --base "${{ github.event.before }}"
+          elif git rev-parse --verify origin/main >/dev/null 2>&1 && [[ "${{ github.ref }}" != "refs/heads/main" ]]; then
+            scripts/ci.sh ilvm --base origin/main
+          else
+            scripts/ci.sh ilvm --base HEAD~1
+          fi
+
   miri-ub-check:
     name: Miri UB & Stacked Borrows
     runs-on: ubuntu-latest
@@ -193,10 +262,50 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: scripts/ci.sh miri
 
-  fvdd-mutants-core:
-    name: FVDD mutation gate (core policy & FSMs)
+  mutation-plan:
+    name: dynamic mutation plan
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    outputs:
+      has_mutants: ${{ steps.plan.outputs.has_mutants }}
+      merge_base: ${{ steps.plan.outputs.merge_base }}
+      total_mutants: ${{ steps.plan.outputs.total_mutants }}
+      shard_count: ${{ steps.plan.outputs.shard_count }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants@27.1.0
+      - name: Plan dynamic workspace mutation shards
+        id: plan
+        run: |
+          if [[ "${{ github.event_name }}" == "pull_request" && -n "${{ github.event.pull_request.base.sha }}" ]]; then
+            BASE_ARG="${{ github.event.pull_request.base.sha }}"
+          elif [[ "${{ github.event_name }}" == "push" && -n "${{ github.event.before }}" && "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]]; then
+            BASE_ARG="${{ github.event.before }}"
+          elif git rev-parse --verify origin/main >/dev/null 2>&1 && [[ "${{ github.ref }}" != "refs/heads/main" ]]; then
+            BASE_ARG="origin/main"
+          else
+            BASE_ARG="HEAD~1"
+          fi
+          scripts/ci.sh mutants-plan \
+            --base "$BASE_ARG" \
+            --max-mutants-per-shard 40 \
+            --github-output "$GITHUB_OUTPUT" \
+            --summary "$GITHUB_STEP_SUMMARY"
+
+  dynamic-mutation-gate:
+    name: mutation gate (${{ matrix.id }})
+    needs: mutation-plan
+    if: needs.mutation-plan.outputs.has_mutants == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.mutation-plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -206,16 +315,40 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-mutants@27.1.0
-      - name: Run FVDD mutation gate
+      - name: Run sharded mutation gate (${{ matrix.package }} ${{ matrix.mode }} shard ${{ matrix.shard_label }})
         run: |
-          if [[ "${{ github.event_name }}" == "pull_request" && -n "${{ github.event.pull_request.base.sha }}" ]]; then
-            scripts/ci.sh mutants --base "${{ github.event.pull_request.base.sha }}"
-          elif [[ "${{ github.event_name }}" == "push" && -n "${{ github.event.before }}" && "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]]; then
-            scripts/ci.sh mutants --base "${{ github.event.before }}"
-          elif git rev-parse --verify origin/main >/dev/null 2>&1 && [[ "${{ github.ref }}" != "refs/heads/main" ]]; then
-            scripts/ci.sh mutants --base origin/main
+          scripts/ci.sh mutants \
+            --base "${{ needs.mutation-plan.outputs.merge_base }}" \
+            --package "${{ matrix.package }}" \
+            --mode "${{ matrix.mode }}" \
+            --shard "${{ matrix.shard }}"
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: mabox-mutants-${{ matrix.id }}
+          path: target/mutants-dynamic/
+          if-no-files-found: ignore
+
+  fvdd-mutants-core:
+    name: FVDD dynamic mutation gate
+    needs: [mutation-plan, dynamic-mutation-gate]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify mutation gate verdict
+        run: |
+          if [[ "${{ needs.mutation-plan.result }}" != "success" ]]; then
+            echo "error: mutation-plan did not succeed (${{ needs.mutation-plan.result }})" >&2
+            exit 1
+          fi
+          if [[ "${{ needs.mutation-plan.outputs.has_mutants }}" == "true" ]]; then
+            if [[ "${{ needs.dynamic-mutation-gate.result }}" != "success" ]]; then
+              echo "error: dynamic-mutation-gate failed (${{ needs.dynamic-mutation-gate.result }})" >&2
+              exit 1
+            fi
+            echo "PASS: all ${{ needs.mutation-plan.outputs.total_mutants }} mutant(s) killed across ${{ needs.mutation-plan.outputs.shard_count }} shard(s)."
           else
-            scripts/ci.sh mutants
+            echo "PASS: 0 Rust production mutants in diff (fast green no-op)."
           fi
 
   macos-arm64:

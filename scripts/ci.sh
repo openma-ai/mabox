@@ -24,8 +24,10 @@ Core commands
   helm            Lint, render, and preflight Helm profiles
   tla             Run SANY + TLC formal verification over all TLA+ models
   lean            Run Lean 4 unbounded proofs, anti-vacuity check, and Rust<->Lean DRT
+  ilvm            Run ILVM v1.0.0 spec check, 100% --mutate, ledger check, and PR seam diff gate
   miri            Run Miri UB and Stacked Borrows checks on core, protocol, and Kani mirrors
-  mutants         Run cargo-mutants mutation gate across all core stateful FSM modules
+  mutants         Run dynamic workspace-wide diff-scoped mutation gate (core FSM full-file + crate --in-diff)
+  mutants-plan    Plan and emit sharded GitHub Actions matrix for dynamic workspace mutation testing
   mutants-full    Run cargo-mutants across all files configured in .cargo/mutants.toml
   bench           Compile benchmark targets without running them
   all             Run every core command
@@ -216,6 +218,10 @@ lean() {
     scripts/verify-lean.sh
 }
 
+ilvm() {
+    scripts/verify-ilvm.sh "$@"
+}
+
 miri() {
     cargo +nightly miri test --locked -p mabox-core --lib -- \
         --skip exhaustive_bfs --skip queue_membership_and_evictions_match_the_resident_set
@@ -223,141 +229,16 @@ miri() {
     cargo +nightly miri test --locked -p mabox-verify --test kani_proofs
 }
 
+mutants_plan() {
+    python3 scripts/mutation_plan.py plan "$@"
+}
+
 mutants() {
-    local base_ref="${MABOX_MUTANTS_BASE:-}"
-    local shard_spec=""
-    while [[ $# -gt 0 ]]; do
-        case "$1" in
-            --base)
-                if [[ $# -lt 2 ]]; then
-                    echo "mutants: --base requires a git ref" >&2
-                    exit 2
-                fi
-                base_ref="$2"
-                shift 2
-                ;;
-            --shard)
-                if [[ $# -lt 2 ]]; then
-                    echo "mutants: --shard requires a k/n spec" >&2
-                    exit 2
-                fi
-                shard_spec="$2"
-                shift 2
-                ;;
-            *)
-                echo "mutants: unknown argument: $1" >&2
-                exit 2
-                ;;
-        esac
-    done
-
-    local registered_files=(
-        "crates/mabox-core/src/fsm/buildkit_sandbox.rs"
-        "crates/mabox-core/src/fsm/checkpoint/exchange.rs"
-        "crates/mabox-core/src/fsm/checkpoint/lifecycle.rs"
-        "crates/mabox-core/src/fsm/checkpoint/peer_fetch.rs"
-        "crates/mabox-core/src/fsm/checkpoint/tier2_writeback.rs"
-        "crates/mabox-core/src/fsm/checkpoint/upload_queue.rs"
-        "crates/mabox-core/src/fsm/checkpoint/volatile_cache.rs"
-        "crates/mabox-core/src/fsm/evacuate_hydrate.rs"
-        "crates/mabox-core/src/fsm/flat_rootfs_gc.rs"
-        "crates/mabox-core/src/fsm/guest_vfs/bridge.rs"
-        "crates/mabox-core/src/fsm/guest_vfs/service_proc.rs"
-        "crates/mabox-core/src/fsm/mesh.rs"
-        "crates/mabox-core/src/fsm/node/dormant.rs"
-        "crates/mabox-core/src/fsm/node/erofs.rs"
-        "crates/mabox-core/src/fsm/node/gpu_checkpoint.rs"
-        "crates/mabox-core/src/fsm/node/instance_lifecycle.rs"
-        "crates/mabox-core/src/fsm/node/post_restore_admission.rs"
-        "crates/mabox-core/src/fsm/node/preemption.rs"
-        "crates/mabox-core/src/fsm/node/resource_pool.rs"
-        "crates/mabox-core/src/fsm/node/vz_slots.rs"
-        "crates/mabox-core/src/fsm/node/worker.rs"
-        "crates/mabox-core/src/fsm/node/zram.rs"
-        "crates/mabox-core/src/fsm/persistence/dcs_fencing.rs"
-        "crates/mabox-core/src/fsm/persistence/group_commit.rs"
-        "crates/mabox-core/src/fsm/persistence/quorum_wal.rs"
-        "crates/mabox-core/src/fsm/persistence/schema_migration.rs"
-        "crates/mabox-core/src/fsm/pg_notify.rs"
-        "crates/mabox-core/src/fsm/policy.rs"
-        "crates/mabox-core/src/fsm/postgres_ha.rs"
-        "crates/mabox-core/src/fsm/rollout.rs"
-        "crates/mabox-core/src/fsm/sandbox.rs"
-        "crates/mabox-core/src/fsm/service/control.rs"
-        "crates/mabox-core/src/fsm/service/keepalive_pool.rs"
-        "crates/mabox-core/src/fsm/service/rate_limit.rs"
-        "crates/mabox-core/src/fsm/service/relay.rs"
-        "crates/mabox-core/src/fsm/shim/lifecycle.rs"
-        "crates/mabox-core/src/fsm/shim/supervisor.rs"
-        "crates/mabox-core/src/fsm/template_build.rs"
-        "crates/mabox-core/src/fsm/tunnel/dormant_routing.rs"
-        "crates/mabox-core/src/fsm/tunnel/drain.rs"
-        "crates/mabox-core/src/fsm/tunnel/parking.rs"
-        "crates/mabox-core/src/fsm/tunnel/session.rs"
-        "crates/mabox-core/src/fsm/tunnel/stream_flow.rs"
-        "crates/mabox-core/src/fsm/ublk_gen_roll.rs"
-        "crates/mabox-core/src/fsm/ublk_uffd.rs"
-        "crates/mabox-core/src/fsm/vfs/cache.rs"
-        "crates/mabox-core/src/fsm/vfs/fence.rs"
-        "crates/mabox-core/src/fsm/vfs/inode_table.rs"
-        "crates/mabox-core/src/fsm/vfs/pmem_slab.rs"
-        "crates/mabox-core/src/fsm/vfs/staging.rs"
-        "crates/mabox-core/src/fsm/volume.rs"
-        "crates/mabox-core/src/fsm/workspace.rs"
-    )
-
-    local target_files=()
-    local f
-    if [[ -n "$base_ref" ]] && git rev-parse --verify "${base_ref}^{commit}" >/dev/null 2>&1; then
-        local changed_list=""
-        if ! changed_list="$(git diff --name-only "${base_ref}...HEAD" 2>/dev/null)"; then
-            changed_list="$(git diff --name-only "${base_ref}..HEAD")"
-        fi
-        for f in "${registered_files[@]}"; do
-            if printf '%s\n' "$changed_list" | grep -Fxq "$f"; then
-                target_files+=("$f")
-            fi
-        done
-        if [[ ${#target_files[@]} -eq 0 ]]; then
-            echo "FVDD mutation gate: 0 registered FSM modules modified relative to ${base_ref}; running mabox-core --lib baseline tests."
-            cargo test --locked -p mabox-core --lib
-            return 0
-        fi
-        echo "FVDD mutation gate: mutating ${#target_files[@]} modified FSM module(s) relative to ${base_ref}:"
-        printf '  - %s\n' "${target_files[@]}"
+    if [[ $# -eq 0 && -z "${MABOX_MUTANTS_BASE:-}" ]]; then
+        python3 scripts/mutation_plan.py run --all-core-fsms
     else
-        target_files=("${registered_files[@]}")
+        python3 scripts/mutation_plan.py run "$@"
     fi
-
-    if ! command -v cargo-mutants >/dev/null 2>&1 && [[ -x "$ROOT_DIR/target/tools/mutants-native/bin/cargo-mutants" ]]; then
-        export PATH="$ROOT_DIR/target/tools/mutants-native/bin:$PATH"
-    fi
-    require_command cargo-mutants
-    mkdir -p target/mutants-core
-
-    local file_args=()
-    for f in "${target_files[@]}"; do
-        file_args+=(--file "$f")
-    done
-    local extra_args=()
-    if [[ -n "$shard_spec" ]]; then
-        extra_args+=(--shard "$shard_spec")
-    fi
-
-    # Use a relative CARGO_TARGET_DIR so each cargo-mutants worker scratch tree
-    # compiles into its own isolated target/ directory even if ~/.cargo/config.toml
-    # sets a shared build.target-dir.
-    CARGO_TARGET_DIR=target cargo mutants \
-        --no-config \
-        -j 4 \
-        --package mabox-core \
-        --exclude-re 'impl.*Display for' \
-        --exclude-re 'fn fmt\(' \
-        --exclude-re 'fn as_str\(' \
-        "${file_args[@]}" \
-        ${extra_args[@]+"${extra_args[@]}"} \
-        --output target/mutants-core \
-        -- --lib --locked
 }
 
 mutants_full() {
@@ -452,10 +333,18 @@ case "$command_name" in
     helm) helm_chart ;;
     tla) tla ;;
     lean) lean ;;
+    ilvm)
+        shift || true
+        ilvm "$@"
+        ;;
     miri) miri ;;
     mutants)
         shift || true
         mutants "$@"
+        ;;
+    mutants-plan)
+        shift || true
+        mutants_plan "$@"
         ;;
     mutants-full) mutants_full ;;
     bench) bench ;;

@@ -3,11 +3,23 @@
   "module": "otlp_spool_sealing",
   "spec_path": "formal/ilvm/otlp_spool_sealing.ilvm",
   "issue": 224,
+  "pr": 229,
+  "merge_commit": "51270ea3",
+  "followup_prs": [
+    {
+      "pr": 238,
+      "merge_commit": "f83f6b43",
+      "summary": "Real KVM verification on Firecracker v1.11.0 caught free_page_reporting version gate off-by-3 (added upstream in v1.14.0, firecracker#5491); fixed gate to >= (1, 14) + HTTP 400 fallback."
+    }
+  ],
+  "updated_at_utc": "2026-12-12T00:00:00Z",
   "paper_tracks": ["ilvm", "runtime", "storage"],
   "ilvm_version": "1.0.0",
   "verification": {
     "states": 46,
     "edges": 134,
+    "check_wall_ms": 2.5,
+    "mutate_wall_ms": 3.0,
     "violations": 0,
     "safety_invariants": [
       "INV_STEADY_APPEND_PRESERVES_OPEN_AGE",
@@ -43,6 +55,15 @@
       "summary": "Re-sealing a second segment cycle without resetting/scoping ship_acked broke the witness coupling between ship_acked and ShippedRemote."
     }
   ],
+  "hardware_escaped_bugs": [
+    {
+      "id": "HW-224-KVM-1",
+      "stage": "post_merge_live_kvm_verification",
+      "pr": 238,
+      "summary": "PR #229 gated Firecracker virtio-balloon free_page_reporting auto-probe at >= v1.11, whereas upstream Firecracker introduced free_page_reporting in v1.14.0 (firecracker-microvm/firecracker#5491), causing HTTP 400 unknown field 'free_page_reporting' on v1.11.x-v1.13.x VMM binaries.",
+      "modeling_gap": "External hypervisor API schema compatibility across Firecracker minor releases lies outside protocol FSMs; closed by correcting version gate to >= (1, 14) and adding HTTP 400 fallback in FirecrackerRuntime::configure_new_vm, verified live on both Firecracker v1.11.0 (627 ms boot) and v1.18.0 (624 ms boot)."
+    }
+  ],
   "empirical_soak_findings": [
     {
       "id": "SOAK-224-1",
@@ -65,5 +86,94 @@
       "symptom": "User-facing boolean knob `free_page_reporting` in RuntimeProfile violated Mabox zero-config Pareto frontier discipline.",
       "fix": "Removed `free_page_reporting` from RuntimeProfile schema (backwards-compatible serde ignore), enabled unconditionally for default Firecracker artifacts (when huge_pages != 2M), and auto-probed Firecracker version (>= v1.14, PR #5491) + custom kernel image virtio_balloon capability, with HTTP 400 fallback for wrapper binaries. Verified live on GCP c4-standard-8-lssd KVM: Firecracker v1.11.0 safely omits free_page_reporting, while Firecracker v1.18.0 reclaims 253.8 MiB / 256 MiB (99.1%) host RSS within 6s vs 0.0 MiB OFF."
     }
-  ]
+  ],
+  "live_hardware_verification": {
+    "testbeds": [
+      {
+        "name": "vultr_bare_metal_otlp_r2",
+        "provider": "Vultr bare-metal",
+        "instance_type": "vbm-6c-32gb",
+        "region": "atl",
+        "remote_store": "Cloudflare R2 (ephemeral bucket, destroyed post-test)"
+      },
+      {
+        "name": "gcp_kvm_firecracker_matrix",
+        "provider": "GCP",
+        "instance_type": "c4-standard-8-lssd",
+        "zone": "us-central1-a",
+        "kernel": "Linux 7.0.0-1021-gcp",
+        "hypervisors_tested": ["Firecracker v1.11.0", "Firecracker v1.18.0"]
+      }
+    ],
+    "scenarios": [
+      {
+        "name": "continuous_otlp_writes_open_time_sealing_to_r2",
+        "testbed": "vultr_bare_metal_otlp_r2",
+        "write_interval_ms": 300,
+        "duration_s": 7,
+        "requests_accepted": "23/23",
+        "sealed_segments_shipped_to_r2": 7,
+        "breakdown": { "metrics_jsonl": 4, "traces_jsonl": 3 },
+        "outcome": "PASS"
+      },
+      {
+        "name": "daemon_self_survival_and_tap_pool_metrics",
+        "testbed": "vultr_bare_metal_otlp_r2",
+        "daemons_verified": ["mabox-node-agent", "mabox-control-server", "mabox-edge-proxy"],
+        "metrics_verified": [
+          "process_resident_memory_bytes",
+          "process_open_fds",
+          "mabox_node_host_disk_free_bytes",
+          "mabox_node_tap_pool_* (all 6 gauges/counters)"
+        ],
+        "outcome": "PASS"
+      },
+      {
+        "name": "firecracker_version_matrix_boot_compatibility",
+        "testbed": "gcp_kvm_firecracker_matrix",
+        "v1_11_0": {
+          "boot_ms": 627,
+          "free_page_reporting_sent": false,
+          "http_400_errors": 0
+        },
+        "v1_18_0": {
+          "boot_ms": 624,
+          "free_page_reporting_sent": true,
+          "http_400_errors": 0
+        },
+        "outcome": "PASS"
+      }
+    ]
+  },
+  "ablations": [
+    {
+      "id": "ABL-224-FREE-PAGE-REPORTING",
+      "title": "Firecracker virtio-balloon free_page_reporting host RSS reclamation (OFF vs ON)",
+      "methodology": "Live Firecracker v1.18.0 512 MiB microVM on GCP c4-standard-8-lssd KVM; guest allocates and releases a 256 MiB tmpfs spike; host RSS sampled from /proc/<fc_pid>/smaps_rollup.",
+      "guest_vm_memory_mib": 512,
+      "guest_spike_mib": 256,
+      "off": {
+        "config": "free_page_reporting=false",
+        "rss_baseline_mib": 53.3,
+        "rss_peak_mib": 313.0,
+        "rss_post_6s_mib": 313.1,
+        "reclaimed_mib": 0.0,
+        "reclaimed_pct_of_spike": 0.0
+      },
+      "on": {
+        "config": "virtio-balloon amount_mib=0, free_page_reporting=true (auto-probed)",
+        "rss_baseline_mib": 54.1,
+        "rss_peak_mib": 312.8,
+        "rss_post_3s_mib": 63.0,
+        "rss_post_6s_mib": 59.0,
+        "reclaimed_mib": 253.8,
+        "reclaimed_pct_of_spike": 99.1
+      },
+      "delta": {
+        "host_rss_reduction_vs_off_pct": 81.2,
+        "reclaimed_mib_gain": 253.8
+      }
+    }
+  ],
+  "repro_command": "ilvm check formal/ilvm/otlp_spool_sealing.ilvm --mutate && cargo test -p mabox-core -p mabox-storage -p mabox-node -p mabox-control -p mabox-proxy --locked"
 }

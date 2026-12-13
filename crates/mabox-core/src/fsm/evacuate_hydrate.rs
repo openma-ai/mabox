@@ -710,6 +710,302 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
+    fn exhaustive_admission_step_and_invariant_branch_coverage() {
+        // Non-zero constructor preservation.
+        let active = EvacuateHydrateState::new_active(3, 1, 4, true);
+        assert_eq!(active.owner_node, 3);
+        assert_eq!(active.last_owner_node, 3);
+        assert_eq!(active.required_cpu, 4);
+        assert_eq!(active.held_cpu, 4);
+        assert!(evaluate_evacuation_admission(&active, 1, true).is_ok());
+
+        // CPU-only workload with rdma_passthrough is still allowed to evacuate (rdma && required_gpu > 0).
+        let mut cpu_only_rdma = EvacuateHydrateState::new_active(3, 0, 2, true);
+        cpu_only_rdma.rdma_passthrough = true;
+        assert!(evaluate_evacuation_admission(&cpu_only_rdma, 1, true).is_ok());
+
+        // Non-Active evacuation admission fails closed; non-Suspended hydrate admission fails closed.
+        assert_eq!(
+            evaluate_hydrate_admission(&active, 1, 3),
+            Err("hydrate_requires_suspended_phase")
+        );
+
+        // Step transitions + wrong-phase + stale-epoch + missing-option guards.
+        let q_out = EvacuateHydrateFsm::step(
+            &active,
+            &EvacuateHydrateEvent::BeginEvacuate {
+                expected_epoch: 1,
+                target_tier: PureEvacuationTier::Tier2Nvme,
+                tier_supported: true,
+            },
+        )
+        .expect("begin");
+        let q = q_out.state;
+        assert_eq!(
+            evaluate_evacuation_admission(&q, 1, true),
+            Err("evacuate_requires_active_phase")
+        );
+        assert_eq!(
+            EvacuateHydrateFsm::step(
+                &active,
+                &EvacuateHydrateEvent::QuiesceSucceeded { expected_epoch: 1 },
+            ),
+            Err("quiesce_succeeded_requires_quiescing")
+        );
+        assert_eq!(
+            EvacuateHydrateFsm::step(
+                &q,
+                &EvacuateHydrateEvent::QuiesceSucceeded { expected_epoch: 9 },
+            ),
+            Err("stale_lease_epoch")
+        );
+        let mut q_no_tier = q;
+        q_no_tier.target_tier = None;
+        assert_eq!(
+            EvacuateHydrateFsm::step(
+                &q_no_tier,
+                &EvacuateHydrateEvent::QuiesceSucceeded { expected_epoch: 1 },
+            ),
+            Err("missing_target_tier")
+        );
+        assert_eq!(
+            EvacuateHydrateFsm::step(
+                &active,
+                &EvacuateHydrateEvent::QuiesceFailed { expected_epoch: 1 },
+            ),
+            Err("quiesce_failed_requires_quiescing")
+        );
+        assert_eq!(
+            EvacuateHydrateFsm::step(
+                &q,
+                &EvacuateHydrateEvent::QuiesceFailed { expected_epoch: 9 },
+            ),
+            Err("stale_lease_epoch")
+        );
+
+        let d_out = EvacuateHydrateFsm::step(
+            &q,
+            &EvacuateHydrateEvent::QuiesceSucceeded { expected_epoch: 1 },
+        )
+        .expect("quiesce ok");
+        assert_eq!(
+            d_out.effects,
+            vec![EvacuateHydrateEffect::StartDrainState {
+                target_tier: PureEvacuationTier::Tier2Nvme,
+            }]
+        );
+        let d = d_out.state;
+        assert_eq!(
+            EvacuateHydrateFsm::step(
+                &active,
+                &EvacuateHydrateEvent::DrainSucceeded { expected_epoch: 1 },
+            ),
+            Err("drain_succeeded_requires_draining_state")
+        );
+        assert_eq!(
+            EvacuateHydrateFsm::step(
+                &d,
+                &EvacuateHydrateEvent::DrainSucceeded { expected_epoch: 9 },
+            ),
+            Err("stale_lease_epoch")
+        );
+        let mut d_no_tier = d;
+        d_no_tier.target_tier = None;
+        assert_eq!(
+            EvacuateHydrateFsm::step(
+                &d_no_tier,
+                &EvacuateHydrateEvent::DrainSucceeded { expected_epoch: 1 },
+            ),
+            Err("missing_target_tier")
+        );
+        assert_eq!(
+            EvacuateHydrateFsm::step(
+                &active,
+                &EvacuateHydrateEvent::DrainFailed { expected_epoch: 1 },
+            ),
+            Err("drain_failed_requires_draining_state")
+        );
+        assert_eq!(
+            EvacuateHydrateFsm::step(&d, &EvacuateHydrateEvent::DrainFailed { expected_epoch: 9 }),
+            Err("stale_lease_epoch")
+        );
+        let d_roll =
+            EvacuateHydrateFsm::step(&d, &EvacuateHydrateEvent::DrainFailed { expected_epoch: 1 })
+                .expect("drain rollback");
+        assert_eq!(
+            d_roll.effects,
+            vec![EvacuateHydrateEffect::RollbackToActive]
+        );
+
+        let r_out = EvacuateHydrateFsm::step(
+            &d,
+            &EvacuateHydrateEvent::DrainSucceeded { expected_epoch: 1 },
+        )
+        .expect("drain ok");
+        assert_eq!(
+            r_out.effects,
+            vec![EvacuateHydrateEffect::ReleaseComputeSlots {
+                manifest_tier: PureEvacuationTier::Tier2Nvme,
+            }]
+        );
+        let r = r_out.state;
+        assert_eq!(
+            EvacuateHydrateFsm::step(
+                &active,
+                &EvacuateHydrateEvent::ReleaseComputeSucceeded { expected_epoch: 1 },
+            ),
+            Err("release_succeeded_requires_releasing_compute")
+        );
+        assert_eq!(
+            EvacuateHydrateFsm::step(
+                &r,
+                &EvacuateHydrateEvent::ReleaseComputeSucceeded { expected_epoch: 9 },
+            ),
+            Err("stale_lease_epoch")
+        );
+        let mut r_no_manifest = r;
+        r_no_manifest.manifest_tier = None;
+        assert_eq!(
+            EvacuateHydrateFsm::step(
+                &r_no_manifest,
+                &EvacuateHydrateEvent::ReleaseComputeSucceeded { expected_epoch: 1 },
+            ),
+            Err("release_requires_committed_manifest")
+        );
+        assert_eq!(
+            EvacuateHydrateFsm::step(
+                &active,
+                &EvacuateHydrateEvent::ReleaseComputeFailed { expected_epoch: 1 },
+            ),
+            Err("release_failed_requires_releasing_compute")
+        );
+        assert_eq!(
+            EvacuateHydrateFsm::step(
+                &r,
+                &EvacuateHydrateEvent::ReleaseComputeFailed { expected_epoch: 9 },
+            ),
+            Err("stale_lease_epoch")
+        );
+        let fail_out = EvacuateHydrateFsm::step(
+            &r,
+            &EvacuateHydrateEvent::ReleaseComputeFailed { expected_epoch: 1 },
+        )
+        .expect("release failed");
+        assert_eq!(
+            fail_out.effects,
+            vec![EvacuateHydrateEffect::MarkFailedZeroCompute]
+        );
+
+        let susp_out = EvacuateHydrateFsm::step(
+            &r,
+            &EvacuateHydrateEvent::ReleaseComputeSucceeded { expected_epoch: 1 },
+        )
+        .expect("suspend ok");
+        assert_eq!(
+            susp_out.effects,
+            vec![EvacuateHydrateEffect::MarkSuspended {
+                manifest_tier: PureEvacuationTier::Tier2Nvme,
+            }]
+        );
+        let susp = susp_out.state;
+        assert_eq!(susp.last_owner_node, 3);
+
+        // Isolated hydrate admission checks.
+        assert!(evaluate_hydrate_admission(&susp, 1, 7).is_ok());
+        let mut local_only = susp;
+        local_only.cross_node_hydrate = false;
+        assert!(evaluate_hydrate_admission(&local_only, 1, 3).is_ok());
+        let mut no_commit = susp;
+        no_commit.manifest_committed = false;
+        assert_eq!(
+            evaluate_hydrate_admission(&no_commit, 1, 3),
+            Err("hydrate_requires_committed_manifest")
+        );
+        let mut no_tier = susp;
+        no_tier.manifest_tier = None;
+        assert_eq!(
+            evaluate_hydrate_admission(&no_tier, 1, 3),
+            Err("hydrate_requires_committed_manifest")
+        );
+
+        let hyd_out = EvacuateHydrateFsm::step(
+            &susp,
+            &EvacuateHydrateEvent::BeginHydrate {
+                expected_epoch: 1,
+                target_node: 7,
+            },
+        )
+        .expect("begin hydrate");
+        assert_eq!(
+            hyd_out.effects,
+            vec![EvacuateHydrateEffect::StartHydrate {
+                target_node: 7,
+                manifest_tier: PureEvacuationTier::Tier2Nvme,
+            }]
+        );
+        let hyd = hyd_out.state;
+        assert_eq!(
+            EvacuateHydrateFsm::step(
+                &susp,
+                &EvacuateHydrateEvent::HydrateSucceeded { expected_epoch: 1 },
+            ),
+            Err("hydrate_succeeded_requires_hydrating")
+        );
+        assert_eq!(
+            EvacuateHydrateFsm::step(
+                &hyd,
+                &EvacuateHydrateEvent::HydrateSucceeded { expected_epoch: 9 },
+            ),
+            Err("stale_lease_epoch")
+        );
+        let mut hyd_no_target = hyd;
+        hyd_no_target.hydrating_target_node = None;
+        assert_eq!(
+            EvacuateHydrateFsm::step(
+                &hyd_no_target,
+                &EvacuateHydrateEvent::HydrateSucceeded { expected_epoch: 1 },
+            ),
+            Err("missing_hydrating_target_node")
+        );
+        let mut hyd_max_epoch = hyd;
+        hyd_max_epoch.lease_epoch = u64::MAX;
+        assert_eq!(
+            EvacuateHydrateFsm::step(
+                &hyd_max_epoch,
+                &EvacuateHydrateEvent::HydrateSucceeded {
+                    expected_epoch: u64::MAX,
+                },
+            ),
+            Err("lease_epoch_overflow")
+        );
+        assert_eq!(
+            EvacuateHydrateFsm::step(
+                &susp,
+                &EvacuateHydrateEvent::HydrateFailed { expected_epoch: 1 },
+            ),
+            Err("hydrate_failed_requires_hydrating")
+        );
+        assert_eq!(
+            EvacuateHydrateFsm::step(
+                &hyd,
+                &EvacuateHydrateEvent::HydrateFailed { expected_epoch: 9 },
+            ),
+            Err("stale_lease_epoch")
+        );
+        let hyd_roll = EvacuateHydrateFsm::step(
+            &hyd,
+            &EvacuateHydrateEvent::HydrateFailed { expected_epoch: 1 },
+        )
+        .expect("hydrate rollback");
+        assert_eq!(
+            hyd_roll.effects,
+            vec![EvacuateHydrateEffect::RollbackHydrateToSuspended]
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
     fn negative_anti_vacuity_rejects_corrupted_evacuate_hydrate_states() {
         let base = EvacuateHydrateState::new_active(1, 1, 2, true);
         assert!(EvacuateHydrateFsm::check_invariants(&base).is_ok());
@@ -726,38 +1022,124 @@ mod tests {
         over_gpu.held_gpu = 2;
         assert!(EvacuateHydrateFsm::check_invariants(&over_gpu).is_err());
 
-        let mut susp_leaked_gpu = base;
-        susp_leaked_gpu.phase = EvacuateHydratePhase::Suspended;
-        susp_leaked_gpu.held_gpu = 1;
-        susp_leaked_gpu.held_cpu = 0;
-        susp_leaked_gpu.active_nodes = 0;
-        susp_leaked_gpu.owner_node = 0;
-        susp_leaked_gpu.manifest_committed = true;
-        susp_leaked_gpu.manifest_tier = Some(PureEvacuationTier::Tier1Ram);
-        assert!(EvacuateHydrateFsm::check_invariants(&susp_leaked_gpu).is_err());
+        let mut excess_cpu_state = base;
+        excess_cpu_state.held_cpu = 3;
+        assert!(EvacuateHydrateFsm::check_invariants(&excess_cpu_state).is_err());
 
-        let mut susp_no_manifest = base;
-        susp_no_manifest.phase = EvacuateHydratePhase::Suspended;
-        susp_no_manifest.held_gpu = 0;
-        susp_no_manifest.held_cpu = 0;
-        susp_no_manifest.active_nodes = 0;
-        susp_no_manifest.owner_node = 0;
-        assert!(EvacuateHydrateFsm::check_invariants(&susp_no_manifest).is_err());
+        // Active single-field corruptions.
+        for mutate in [
+            (|s: &mut EvacuateHydrateState| s.active_nodes = 0) as fn(&mut EvacuateHydrateState),
+            |s| s.held_gpu = 0,
+            |s| s.held_cpu = 1,
+            |s| s.owner_node = 0,
+        ] {
+            let mut st = base;
+            mutate(&mut st);
+            assert!(EvacuateHydrateFsm::check_invariants(&st).is_err());
+        }
 
-        let mut failed_leaked_cpu = base;
-        failed_leaked_cpu.phase = EvacuateHydratePhase::Failed;
-        failed_leaked_cpu.held_gpu = 0;
-        failed_leaked_cpu.held_cpu = 1;
-        failed_leaked_cpu.active_nodes = 0;
-        failed_leaked_cpu.owner_node = 0;
-        assert!(EvacuateHydrateFsm::check_invariants(&failed_leaked_cpu).is_err());
+        // Quiescing valid + single-field corruptions.
+        let mut quiescing = base;
+        quiescing.phase = EvacuateHydratePhase::Quiescing;
+        quiescing.target_tier = Some(PureEvacuationTier::Tier1Ram);
+        assert!(EvacuateHydrateFsm::check_invariants(&quiescing).is_ok());
+        for mutate in [
+            (|s: &mut EvacuateHydrateState| s.active_nodes = 0) as fn(&mut EvacuateHydrateState),
+            |s| s.held_gpu = 0,
+            |s| s.held_cpu = 1,
+            |s| s.owner_node = 0,
+            |s| s.target_tier = None,
+        ] {
+            let mut st = quiescing;
+            mutate(&mut st);
+            assert!(EvacuateHydrateFsm::check_invariants(&st).is_err());
+        }
 
-        let mut hydrating_active = base;
-        hydrating_active.phase = EvacuateHydratePhase::Hydrating;
-        hydrating_active.manifest_committed = true;
-        hydrating_active.manifest_tier = Some(PureEvacuationTier::Tier1Ram);
-        hydrating_active.hydrating_target_node = Some(2);
-        hydrating_active.active_nodes = 1;
-        assert!(EvacuateHydrateFsm::check_invariants(&hydrating_active).is_err());
+        // DrainingState valid + single-field corruptions.
+        let mut draining = quiescing;
+        draining.phase = EvacuateHydratePhase::DrainingState;
+        draining.active_nodes = 0;
+        assert!(EvacuateHydrateFsm::check_invariants(&draining).is_ok());
+        for mutate in [
+            (|s: &mut EvacuateHydrateState| s.active_nodes = 1) as fn(&mut EvacuateHydrateState),
+            |s| s.held_gpu = 0,
+            |s| s.held_cpu = 1,
+            |s| s.owner_node = 0,
+            |s| s.target_tier = None,
+        ] {
+            let mut st = draining;
+            mutate(&mut st);
+            assert!(EvacuateHydrateFsm::check_invariants(&st).is_err());
+        }
+
+        // ReleasingCompute valid + single-field corruptions.
+        let mut releasing = draining;
+        releasing.phase = EvacuateHydratePhase::ReleasingCompute;
+        releasing.manifest_committed = true;
+        releasing.manifest_tier = Some(PureEvacuationTier::Tier1Ram);
+        assert!(EvacuateHydrateFsm::check_invariants(&releasing).is_ok());
+        for mutate in [
+            (|s: &mut EvacuateHydrateState| s.active_nodes = 1) as fn(&mut EvacuateHydrateState),
+            |s| s.manifest_committed = false,
+            |s| s.manifest_tier = None,
+            |s| s.held_gpu = 0,
+            |s| s.held_cpu = 1,
+        ] {
+            let mut st = releasing;
+            mutate(&mut st);
+            assert!(EvacuateHydrateFsm::check_invariants(&st).is_err());
+        }
+
+        // Suspended valid + single-field corruptions.
+        let mut suspended = releasing;
+        suspended.phase = EvacuateHydratePhase::Suspended;
+        suspended.held_gpu = 0;
+        suspended.held_cpu = 0;
+        suspended.owner_node = 0;
+        suspended.target_tier = None;
+        assert!(EvacuateHydrateFsm::check_invariants(&suspended).is_ok());
+        for mutate in [
+            (|s: &mut EvacuateHydrateState| s.held_gpu = 1) as fn(&mut EvacuateHydrateState),
+            |s| s.held_cpu = 1,
+            |s| s.active_nodes = 1,
+            |s| s.owner_node = 1,
+            |s| s.manifest_committed = false,
+            |s| s.manifest_tier = None,
+        ] {
+            let mut st = suspended;
+            mutate(&mut st);
+            assert!(EvacuateHydrateFsm::check_invariants(&st).is_err());
+        }
+
+        // Hydrating valid + single-field corruptions.
+        let mut hydrating = suspended;
+        hydrating.phase = EvacuateHydratePhase::Hydrating;
+        hydrating.hydrating_target_node = Some(2);
+        assert!(EvacuateHydrateFsm::check_invariants(&hydrating).is_ok());
+        for mutate in [
+            (|s: &mut EvacuateHydrateState| s.active_nodes = 1) as fn(&mut EvacuateHydrateState),
+            |s| s.manifest_committed = false,
+            |s| s.manifest_tier = None,
+            |s| s.hydrating_target_node = None,
+        ] {
+            let mut st = hydrating;
+            mutate(&mut st);
+            assert!(EvacuateHydrateFsm::check_invariants(&st).is_err());
+        }
+
+        // Failed valid + single-field corruptions.
+        let mut failed = suspended;
+        failed.phase = EvacuateHydratePhase::Failed;
+        assert!(EvacuateHydrateFsm::check_invariants(&failed).is_ok());
+        for mutate in [
+            (|s: &mut EvacuateHydrateState| s.held_gpu = 1) as fn(&mut EvacuateHydrateState),
+            |s| s.held_cpu = 1,
+            |s| s.active_nodes = 1,
+            |s| s.owner_node = 1,
+        ] {
+            let mut st = failed;
+            mutate(&mut st);
+            assert!(EvacuateHydrateFsm::check_invariants(&st).is_err());
+        }
     }
 }

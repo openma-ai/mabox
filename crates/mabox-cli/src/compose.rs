@@ -1,0 +1,1579 @@
+//! Declarative multi-service orchestration (`mabox compose`) over `PrivateMesh`
+//! + `MountKind::Volume` + `StartServiceProcess` + `CoW` full-stack snapshots/forks.
+//!
+//! Uses a safe, zero-dependency pure-Rust YAML subset parser (preserving
+//! `deny.toml` and `--locked` without pulling deprecated `unsafe-libyaml`).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use mabox_control::{MountKind, MountSpec, MountWriteMode};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use crate::{
+    CreateFlags, GlobalOpts, READY_TIMEOUT_MS, create_and_start_sandbox,
+    dockerfile::{parse_dockerfile, transpile_dockerfile_native},
+    http_client::ApiClient,
+    next_id, parse_duration_ms, parse_volume_mount_flag, take_value, unix_now_ms,
+    wait_for_operation,
+};
+
+/// Parsed `compose.yaml` / `docker-compose.yml` project model.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ComposeFile {
+    pub project_name: Option<String>,
+    pub services: BTreeMap<String, ComposeService>,
+    pub volumes: BTreeSet<String>,
+}
+
+/// One service entry in a Compose file.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ComposeService {
+    pub image: Option<String>,
+    pub build: Option<ComposeBuildSpec>,
+    pub entrypoint: Option<Vec<String>>,
+    pub command: Option<Vec<String>>,
+    pub environment: BTreeMap<String, String>,
+    pub env_files: Vec<String>,
+    pub ports: Vec<String>,
+    pub volumes: Vec<String>,
+    pub depends_on: BTreeMap<String, DependsOnCondition>,
+    pub healthcheck: Option<ComposeHealthcheck>,
+    pub working_dir: Option<String>,
+    pub labels: BTreeMap<String, String>,
+    pub autopause_idle_ttl_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ComposeBuildSpec {
+    pub context: String,
+    pub dockerfile: String,
+    pub target: Option<String>,
+    pub args: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum DependsOnCondition {
+    #[default]
+    ServiceStarted,
+    ServiceHealthy,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ComposeHealthcheck {
+    pub test: Vec<String>,
+    pub interval_ms: u64,
+    pub timeout_ms: u64,
+    pub retries: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ComposeStackSnapshotManifest {
+    project: String,
+    snapshot_name: String,
+    network_id: String,
+    created_unix_ms: u64,
+    services: BTreeMap<String, ComposeServiceSnapshotEntry>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ComposeServiceSnapshotEntry {
+    sandbox_id: String,
+    checkpoint_id: String,
+    dns_name: String,
+    publish_ports: Vec<String>,
+}
+
+/// Entrypoint for `mabox compose [-f FILE] [-p PROJECT] <up|down|ps|logs|exec|snapshot|fork>`.
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn cmd_compose(
+    globals: &mut GlobalOpts,
+    args: &[String],
+) -> Result<ExitCode, String> {
+    let mut file_path: Option<PathBuf> = None;
+    let mut project_override: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-f" | "--file" => file_path = Some(PathBuf::from(take_value(args, &mut i, "-f")?)),
+            "-p" | "--project-name" => {
+                project_override = Some(take_value(args, &mut i, "-p")?);
+            }
+            "--endpoint" => globals.endpoint = take_value(args, &mut i, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut i, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut i, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                i += 1;
+            }
+            "-h" | "--help" | "help" => {
+                print_compose_help();
+                return Ok(ExitCode::SUCCESS);
+            }
+            _ => break,
+        }
+    }
+
+    let Some((subcmd, sub_args)) = args[i..].split_first() else {
+        print_compose_help();
+        return Ok(ExitCode::SUCCESS);
+    };
+
+    let compose_path = resolve_compose_file(file_path.as_deref())?;
+    let base_dir = compose_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let raw_yaml = fs::read_to_string(&compose_path)
+        .map_err(|e| format!("failed to read {}: {e}", compose_path.display()))?;
+    let compose = parse_compose_yaml(&raw_yaml)?;
+    let project = project_override
+        .or_else(|| compose.project_name.clone())
+        .unwrap_or_else(|| default_project_name(&base_dir));
+
+    match subcmd.as_str() {
+        "up" => {
+            compose_up(globals, &project, &base_dir, &compose, sub_args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "down" => {
+            compose_down(globals, &project, &compose, sub_args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "ps" => {
+            compose_ps(globals, &project, &compose).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "logs" => {
+            compose_logs(globals, &project, &compose, sub_args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "exec" => compose_exec(globals, &project, sub_args).await,
+        "snapshot" | "checkpoint" => {
+            compose_snapshot(globals, &project, &compose, sub_args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "fork" => {
+            compose_fork(globals, &project, &compose, sub_args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        other => Err(format!(
+            "unknown `mabox compose` subcommand {other:?}; run `mabox compose --help`"
+        )),
+    }
+}
+
+fn print_compose_help() {
+    println!(
+        "\
+Usage:
+  mabox compose [-f compose.yaml] [-p PROJECT] <COMMAND>
+
+Commands:
+  up [-d] [--build]          Start all services in DAG order on a shared PrivateMesh
+  down [-v]                  Stop/destroy stack sandboxes (and remove volumes with -v)
+  ps                         List stack services and status
+  logs [SERVICE] [--tail N]  Show service logs
+  exec <SERVICE> <CMD...>    Run a command inside a running compose service
+  snapshot <NAME>            Snapshot all services + CoW volumes as a stack checkpoint
+  fork <NAME> --as <PROJ>    Fork an entire stack (PrivateMesh + VMs + CoW volumes)"
+    );
+}
+
+#[allow(clippy::too_many_lines)]
+async fn compose_up(
+    globals: &GlobalOpts,
+    project: &str,
+    base_dir: &Path,
+    compose: &ComposeFile,
+    _args: &[String],
+) -> Result<(), String> {
+    let order = topological_service_order(&compose.services)?;
+    let client = globals.client()?;
+    let network_id = format!("compose-{project}");
+
+    // 1. Provision shared PrivateMesh network for the project.
+    let _: Result<Value, _> = client
+        .post_json(
+            "/v1/networks",
+            &json!({
+                "tenant": globals.tenant,
+                "network_id": network_id,
+            }),
+        )
+        .await;
+
+    // 2. Provision declared named volumes.
+    for vol_name in &compose.volumes {
+        let qualified = qualify_volume_name(project, vol_name);
+        let _: Result<Value, _> = client
+            .post_json(
+                "/v1/volumes",
+                &json!({
+                    "tenant": globals.tenant,
+                    "volume_id": qualified,
+                }),
+            )
+            .await;
+    }
+
+    // 3. Compute deterministic `MABOX_MESH_PEERS` entries so every service in
+    //    this stack can dial siblings by `<service>:<port>` or
+    //    `<service>.internal:<port>` over zero-NIC loopback -> vsock:1030!
+    let mesh_peers_env = build_compose_mesh_peers_env(&compose.services);
+
+    let mut started = Vec::new();
+    for svc_name in &order {
+        let svc = &compose.services[svc_name];
+        let sandbox_id = compose_sandbox_id(project, svc_name);
+
+        // Wait for `service_healthy` dependencies first.
+        for (dep_name, cond) in &svc.depends_on {
+            if *cond == DependsOnCondition::ServiceHealthy
+                && let Some(dep_svc) = compose.services.get(dep_name)
+                && let Some(hc) = &dep_svc.healthcheck
+            {
+                let dep_sb = compose_sandbox_id(project, dep_name);
+                wait_for_service_health(&client, &globals.tenant, &dep_sb, hc).await?;
+            }
+        }
+
+        let mut flags = CreateFlags {
+            sandbox_id: Some(sandbox_id.clone()),
+            private_network_id: Some(network_id.clone()),
+            private_dns_name: Some(svc_name.clone()),
+            service_mode: true,
+            workdir: svc.working_dir.clone(),
+            autopause_idle_ttl_ms: svc.autopause_idle_ttl_ms,
+            ..CreateFlags::default()
+        };
+
+        // Build or pull image.
+        if let Some(build_spec) = &svc.build {
+            let ctx_dir = base_dir.join(&build_spec.context);
+            let df_path = ctx_dir.join(&build_spec.dockerfile);
+            let df_content = fs::read_to_string(&df_path).map_err(|e| {
+                format!(
+                    "compose service {svc_name}: failed to read Dockerfile {}: {e}",
+                    df_path.display()
+                )
+            })?;
+            let parsed_df = parse_dockerfile(&df_content)?;
+            let transpiled = transpile_dockerfile_native(
+                &parsed_df,
+                &ctx_dir,
+                build_spec.target.as_deref(),
+                &build_spec.args,
+            )?;
+            let tpl_id = format!("compose-{project}-{svc_name}");
+            let _: Value = client
+                .post_json(
+                    &format!("/v1/templates?wait_ms={READY_TIMEOUT_MS}"),
+                    &json!({
+                        "tenant": globals.tenant,
+                        "template_id": tpl_id,
+                        "spec": {
+                            "base_image": transpiled.base_image,
+                            "steps": transpiled.steps,
+                            "vcpu_count": flags.vcpu_count,
+                            "memory_mib": flags.memory_mib,
+                            "bake_snapshot": true,
+                        },
+                    }),
+                )
+                .await
+                .map_err(|e| format!("failed building compose service {svc_name}: {e}"))?;
+            flags.template = Some(tpl_id);
+        } else if let Some(image) = &svc.image {
+            flags.image_ref = image.clone();
+        } else {
+            return Err(format!(
+                "compose service {svc_name:?} must specify either `image` or `build`"
+            ));
+        }
+
+        // Load env_file entries first, then explicit environment overrides.
+        for ef in &svc.env_files {
+            let ef_path = base_dir.join(ef);
+            if let Ok(contents) = fs::read_to_string(&ef_path) {
+                for line in contents.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() || trimmed.starts_with('#') {
+                        continue;
+                    }
+                    if let Some((k, v)) = trimmed.split_once('=') {
+                        flags
+                            .env_vars
+                            .insert(k.trim().to_owned(), strip_quotes(v.trim()));
+                    }
+                }
+            }
+        }
+        for (k, v) in &svc.environment {
+            flags.env_vars.insert(k.clone(), v.clone());
+        }
+        if !mesh_peers_env.is_empty() {
+            flags
+                .env_vars
+                .insert("MABOX_MESH_PEERS".to_owned(), mesh_peers_env.clone());
+        }
+
+        // Compose entrypoint/command overrides.
+        if let Some(ep) = &svc.entrypoint {
+            let mut full = ep.clone();
+            if let Some(cmd) = &svc.command {
+                full.extend(cmd.iter().cloned());
+            }
+            flags.service_cmd = Some(full);
+        } else if let Some(cmd) = &svc.command {
+            flags.service_cmd = Some(cmd.clone());
+        }
+
+        // Publish ports & primary service port.
+        flags.publish_ports = svc.ports.clone();
+        if let Some(first_spec) = svc
+            .ports
+            .first()
+            .and_then(|raw| crate::dev_ingress::parse_publish_ports(raw).into_iter().next())
+        {
+            flags.service_port = Some(first_spec.guest_port);
+        }
+
+        // Mounts (named volumes vs host bind mounts).
+        for (idx, raw_vol) in svc.volumes.iter().enumerate() {
+            let mount = parse_compose_volume_spec(project, base_dir, raw_vol, idx)?;
+            flags.mounts.push(mount);
+        }
+
+        flags.labels = svc.labels.clone();
+        flags
+            .labels
+            .insert("mabox.compose.project".to_owned(), project.to_owned());
+        flags
+            .labels
+            .insert("mabox.compose.service".to_owned(), svc_name.clone());
+
+        let record = create_and_start_sandbox(&client, &globals.tenant, &flags).await?;
+        started.push(json!({
+            "service": svc_name,
+            "sandbox": sandbox_id,
+            "observed": record["observed"],
+            "ports": svc.ports,
+        }));
+        if !globals.json_output {
+            println!("started {svc_name} (sandbox={sandbox_id})");
+        }
+    }
+
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "project": project,
+                "network_id": network_id,
+                "services": started,
+            }))
+            .map_err(|e| e.to_string())?
+        );
+    }
+    Ok(())
+}
+
+async fn compose_down(
+    globals: &GlobalOpts,
+    project: &str,
+    compose: &ComposeFile,
+    args: &[String],
+) -> Result<(), String> {
+    let remove_volumes = args.iter().any(|a| a == "-v" || a == "--volumes");
+    let client = globals.client()?;
+    let mut order = topological_service_order(&compose.services)?;
+    order.reverse();
+
+    for svc_name in &order {
+        let sandbox_id = compose_sandbox_id(project, svc_name);
+        if let Ok(state) = client
+            .get_json::<Value>(&format!(
+                "/v1/state?tenant={}&sandbox={sandbox_id}",
+                globals.tenant
+            ))
+            .await
+        {
+            let rev = state["revision"].as_u64().unwrap_or(1);
+            let _ = client
+                .post_json::<_, Value>(
+                    "/v1/command",
+                    &json!({
+                        "op": "destroy",
+                        "tenant": globals.tenant,
+                        "sandbox": sandbox_id,
+                        "expected_revision": rev,
+                        "idempotency_key": next_id("compose-down"),
+                    }),
+                )
+                .await;
+            if !globals.json_output {
+                println!("stopped {svc_name} (sandbox={sandbox_id})");
+            }
+        }
+    }
+
+    if remove_volumes {
+        for vol in &compose.volumes {
+            let qualified = qualify_volume_name(project, vol);
+            let _ = client
+                .delete_json::<Value>(&format!(
+                    "/v1/volumes/{qualified}?tenant={}",
+                    globals.tenant
+                ))
+                .await;
+        }
+    }
+
+    let network_id = format!("compose-{project}");
+    let _ = client
+        .delete_json::<Value>(&format!(
+            "/v1/networks/{network_id}?tenant={}",
+            globals.tenant
+        ))
+        .await;
+    Ok(())
+}
+
+async fn compose_ps(
+    globals: &GlobalOpts,
+    project: &str,
+    compose: &ComposeFile,
+) -> Result<(), String> {
+    let client = globals.client()?;
+    let mut rows = Vec::new();
+    for svc_name in compose.services.keys() {
+        let sandbox_id = compose_sandbox_id(project, svc_name);
+        let state = client
+            .get_json::<Value>(&format!(
+                "/v1/state?tenant={}&sandbox={sandbox_id}",
+                globals.tenant
+            ))
+            .await
+            .ok();
+        let observed = state
+            .as_ref()
+            .and_then(|s| s["observed"].as_str())
+            .unwrap_or("NotCreated");
+        rows.push(json!({
+            "service": svc_name,
+            "sandbox": sandbox_id,
+            "state": observed,
+            "ports": compose.services[svc_name].ports,
+        }));
+    }
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "project": project, "services": rows }))
+                .map_err(|e| e.to_string())?
+        );
+    } else {
+        println!("{:<18} {:<30} {:<12} PORTS", "SERVICE", "SANDBOX", "STATE");
+        for row in &rows {
+            let ports = row["ports"].as_array().map_or_default(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            });
+            println!(
+                "{:<18} {:<30} {:<12} {}",
+                row["service"].as_str().unwrap_or("-"),
+                row["sandbox"].as_str().unwrap_or("-"),
+                row["state"].as_str().unwrap_or("-"),
+                if ports.is_empty() { "-" } else { &ports },
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn compose_logs(
+    globals: &GlobalOpts,
+    project: &str,
+    compose: &ComposeFile,
+    args: &[String],
+) -> Result<(), String> {
+    let mut target_service: Option<String> = None;
+    let mut tail_bytes: u32 = 32_768;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--tail" => {
+                tail_bytes = take_value(args, &mut i, "--tail")?
+                    .parse::<u32>()
+                    .map_err(|e| format!("invalid --tail: {e}"))?;
+            }
+            other if !other.starts_with('-') && target_service.is_none() => {
+                target_service = Some(other.to_owned());
+                i += 1;
+            }
+            other => return Err(format!("unknown argument for `mabox compose logs`: {other}")),
+        }
+    }
+    let client = globals.client()?;
+    let services: Vec<String> = match target_service {
+        Some(s) => vec![s],
+        None => compose.services.keys().cloned().collect(),
+    };
+    for svc_name in services {
+        let sandbox_id = compose_sandbox_id(project, &svc_name);
+        if let Ok(resp) = client
+            .get_json::<Value>(&format!("/_mabox/agent/{sandbox_id}/logs?tail={tail_bytes}"))
+            .await
+            && let Some(text) = resp["logs"].as_str()
+        {
+            for line in text.lines() {
+                println!("{svc_name} | {line}");
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn compose_exec(
+    globals: &mut GlobalOpts,
+    project: &str,
+    args: &[String],
+) -> Result<ExitCode, String> {
+    let Some((svc_name, cmd_args)) = args.split_first() else {
+        return Err("usage: mabox compose exec <SERVICE> <COMMAND...>".to_owned());
+    };
+    if cmd_args.is_empty() {
+        return Err("usage: mabox compose exec <SERVICE> <COMMAND...>".to_owned());
+    }
+    let sandbox_id = compose_sandbox_id(project, svc_name);
+    let mut forwarded = Vec::with_capacity(cmd_args.len() + 2);
+    forwarded.push(sandbox_id);
+    forwarded.push("--".to_owned());
+    forwarded.extend(cmd_args.iter().cloned());
+    crate::cmd_exec(globals, &forwarded).await
+}
+
+async fn compose_snapshot(
+    globals: &GlobalOpts,
+    project: &str,
+    compose: &ComposeFile,
+    args: &[String],
+) -> Result<(), String> {
+    let snap_name = args
+        .first()
+        .ok_or_else(|| "usage: mabox compose snapshot <SNAPSHOT_NAME>".to_owned())?;
+    let client = globals.client()?;
+    let mut entries = BTreeMap::new();
+    for (svc_name, svc) in &compose.services {
+        let sandbox_id = compose_sandbox_id(project, svc_name);
+        let state: Value = client
+            .get_json(&format!(
+                "/v1/state?tenant={}&sandbox={sandbox_id}",
+                globals.tenant
+            ))
+            .await
+            .map_err(|e| format!("compose snapshot: service {svc_name} not found: {e}"))?;
+        let rev = state["revision"].as_u64().unwrap_or(1);
+        let cp_id = format!("compose-{snap_name}-{svc_name}");
+        let resp: Value = client
+            .post_json(
+                "/v1/command",
+                &json!({
+                    "op": "snapshot",
+                    "tenant": globals.tenant,
+                    "sandbox": sandbox_id,
+                    "checkpoint_id": cp_id,
+                    "expected_revision": rev,
+                    "idempotency_key": next_id("compose-snap"),
+                }),
+            )
+            .await
+            .map_err(|e| format!("failed snapshotting {svc_name}: {e}"))?;
+        if let Some(op_id) = resp["operation_id"].as_str() {
+            wait_for_operation(&client, op_id, READY_TIMEOUT_MS).await?;
+        }
+        entries.insert(
+            svc_name.clone(),
+            ComposeServiceSnapshotEntry {
+                sandbox_id,
+                checkpoint_id: cp_id,
+                dns_name: svc_name.clone(),
+                publish_ports: svc.ports.clone(),
+            },
+        );
+    }
+
+    let manifest = ComposeStackSnapshotManifest {
+        project: project.to_owned(),
+        snapshot_name: snap_name.clone(),
+        network_id: format!("compose-{project}"),
+        created_unix_ms: unix_now_ms(),
+        services: entries,
+    };
+    let manifest_path = compose_snapshot_manifest_path(project, snap_name);
+    if let Some(parent) = manifest_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("failed creating snapshot dir: {e}"))?;
+    }
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("failed writing compose snapshot manifest: {e}"))?;
+
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "snapshotted compose stack {project} as {snap_name} ({} services)",
+            manifest.services.len()
+        );
+    }
+    Ok(())
+}
+
+async fn compose_fork(
+    globals: &GlobalOpts,
+    project: &str,
+    _compose: &ComposeFile,
+    args: &[String],
+) -> Result<(), String> {
+    let mut snap_name: Option<String> = None;
+    let mut new_project: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--as" | "--to" => new_project = Some(take_value(args, &mut i, "--as")?),
+            other if !other.starts_with('-') && snap_name.is_none() => {
+                snap_name = Some(other.to_owned());
+                i += 1;
+            }
+            other => return Err(format!("unknown argument for `mabox compose fork`: {other}")),
+        }
+    }
+    let snap_name =
+        snap_name.ok_or_else(|| "usage: mabox compose fork <SNAPSHOT_NAME> --as <NEW_PROJECT>".to_owned())?;
+    let target_project = new_project.unwrap_or_else(|| format!("{project}-{snap_name}"));
+    let manifest_path = compose_snapshot_manifest_path(project, &snap_name);
+    let manifest: ComposeStackSnapshotManifest = serde_json::from_slice(
+        &fs::read(&manifest_path).map_err(|e| {
+            format!(
+                "compose snapshot {snap_name:?} not found at {}: {e}",
+                manifest_path.display()
+            )
+        })?,
+    )
+    .map_err(|e| format!("corrupt compose snapshot manifest: {e}"))?;
+
+    let client = globals.client()?;
+    let target_network = format!("compose-{target_project}");
+    let _: Result<Value, _> = client
+        .post_json(
+            "/v1/networks",
+            &json!({
+                "tenant": globals.tenant,
+                "network_id": target_network,
+            }),
+        )
+        .await;
+
+    let mut forked = Vec::new();
+    for (svc_name, entry) in &manifest.services {
+        let child_sb = compose_sandbox_id(&target_project, svc_name);
+        let resp: Value = client
+            .post_json(
+                "/v1/command",
+                &json!({
+                    "op": "fork",
+                    "source_tenant": globals.tenant,
+                    "source_sandbox": entry.sandbox_id,
+                    "child_tenant": globals.tenant,
+                    "child_sandbox": child_sb,
+                    "checkpoint_id": entry.checkpoint_id,
+                    "idempotency_key": next_id("compose-fork"),
+                    "now_unix_ms": unix_now_ms(),
+                }),
+            )
+            .await
+            .map_err(|e| format!("failed forking compose service {svc_name}: {e}"))?;
+        let rev = resp["sandbox"]["revision"].as_u64().unwrap_or(1);
+        let assign: Value = client
+            .post_json(
+                "/v1/command",
+                &json!({
+                    "op": "assign",
+                    "tenant": globals.tenant,
+                    "sandbox": child_sb,
+                    "node_id": "auto",
+                    "expected_revision": rev,
+                    "idempotency_key": next_id("compose-fork-assign"),
+                }),
+            )
+            .await
+            .map_err(|e| format!("failed assigning forked service {svc_name}: {e}"))?;
+        if let Some(op_id) = assign["operation_id"].as_str() {
+            wait_for_operation(&client, op_id, READY_TIMEOUT_MS).await?;
+        }
+        forked.push(json!({
+            "service": svc_name,
+            "sandbox": child_sb,
+            "from_checkpoint": entry.checkpoint_id,
+        }));
+        if !globals.json_output {
+            println!("forked {svc_name} -> {child_sb}");
+        }
+    }
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "source_project": project,
+                "target_project": target_project,
+                "network_id": target_network,
+                "services": forked,
+            }))
+            .map_err(|e| e.to_string())?
+        );
+    }
+    Ok(())
+}
+
+async fn wait_for_service_health(
+    client: &ApiClient,
+    tenant: &str,
+    sandbox_id: &str,
+    hc: &ComposeHealthcheck,
+) -> Result<(), String> {
+    let attempts = hc.retries.max(1);
+    let interval = Duration::from_millis(hc.interval_ms.clamp(250, 30_000));
+    let cmd_str = match hc.test.as_slice() {
+        [first, rest @ ..] if first == "CMD-SHELL" => rest.join(" "),
+        [first, rest @ ..] if first == "CMD" => rest.join(" "),
+        all => all.join(" "),
+    };
+    if cmd_str.trim().is_empty() {
+        return Ok(());
+    }
+    for attempt in 1..=attempts {
+        let started = Instant::now();
+        let res = client
+            .post_json::<_, Value>(
+                &format!("/v1/exec?wait_ms={}", hc.timeout_ms.clamp(1_000, 60_000)),
+                &json!({
+                    "tenant": tenant,
+                    "sandbox": sandbox_id,
+                    "program": "/bin/sh",
+                    "args": ["-c", cmd_str],
+                    "timeout_ms": hc.timeout_ms,
+                }),
+            )
+            .await;
+        if let Ok(val) = res
+            && val["exit_code"].as_i64() == Some(0)
+        {
+            return Ok(());
+        }
+        if attempt < attempts {
+            let remaining = interval.saturating_sub(started.elapsed());
+            if !remaining.is_zero() {
+                tokio::time::sleep(remaining).await;
+            }
+        }
+    }
+    Err(format!(
+        "compose healthcheck for sandbox {sandbox_id} did not become healthy after {attempts} attempts"
+    ))
+}
+
+fn compose_sandbox_id(project: &str, service: &str) -> String {
+    let clean = |s: &str| -> String {
+        s.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect()
+    };
+    format!("{}-{}", clean(project), clean(service))
+}
+
+fn qualify_volume_name(project: &str, vol: &str) -> String {
+    format!("{project}_{vol}")
+}
+
+fn compose_snapshot_manifest_path(project: &str, snap_name: &str) -> PathBuf {
+    crate::dev_server::default_local_state_dir()
+        .join("compose-snapshots")
+        .join(project)
+        .join(format!("{snap_name}.json"))
+}
+
+fn default_project_name(dir: &Path) -> String {
+    fs::canonicalize(dir)
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "mabox".to_owned())
+}
+
+fn resolve_compose_file(explicit: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(p) = explicit {
+        return Ok(p.to_path_buf());
+    }
+    for candidate in [
+        "compose.yaml",
+        "compose.yml",
+        "docker-compose.yml",
+        "docker-compose.yaml",
+    ] {
+        let p = PathBuf::from(candidate);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    Err("no compose.yaml / docker-compose.yml found in current directory (pass -f <FILE>)".to_owned())
+}
+
+fn parse_compose_volume_spec(
+    project: &str,
+    base_dir: &Path,
+    raw: &str,
+    idx: usize,
+) -> Result<MountSpec, String> {
+    let parts: Vec<&str> = raw.split(':').collect();
+    if parts.len() < 2 {
+        return Err(format!("invalid compose volume mount {raw:?}"));
+    }
+    let src = parts[0].trim();
+    let dst = parts[1].trim();
+    let read_only = parts
+        .get(2)
+        .is_some_and(|opts| opts.split(',').any(|o| o.trim() == "ro"));
+
+    if src.starts_with('.') || src.starts_with('/') || src.starts_with('~') {
+        let resolved = if src.starts_with('/') {
+            PathBuf::from(src)
+        } else {
+            base_dir.join(src)
+        };
+        Ok(MountSpec {
+            name: format!("bind-{idx}"),
+            source: resolved.display().to_string(),
+            mount_path: dst.to_owned(),
+            read_only,
+            kind: MountKind::HostPath,
+            write_mode: if read_only {
+                MountWriteMode::ReadOnly
+            } else {
+                MountWriteMode::ReadWrite
+            },
+            ..MountSpec::default()
+        })
+    } else {
+        let qualified = qualify_volume_name(project, src);
+        let spec_str = if read_only {
+            format!("{qualified}:{dst}:ro")
+        } else {
+            format!("{qualified}:{dst}")
+        };
+        parse_volume_mount_flag(&spec_str, idx)
+    }
+}
+
+/// Builds deterministic `MABOX_MESH_PEERS` (`<svc>:<port>@127.240.0.<idx>,...`)
+/// covering every service's declared ports (and well-known middleware defaults
+/// for Postgres/Redis/MySQL/MinIO/HTTP when `ports:` is omitted).
+#[must_use]
+pub(crate) fn build_compose_mesh_peers_env(
+    services: &BTreeMap<String, ComposeService>,
+) -> String {
+    let mut entries = Vec::new();
+    for (idx, (svc_name, svc)) in services.iter().enumerate() {
+        let octet = u8::try_from((idx % 250) + 2).unwrap_or(2);
+        let hi = u8::try_from((idx / 250) % 255).unwrap_or(0);
+        let ip = format!("127.240.{hi}.{octet}");
+        let mut ports: BTreeSet<u16> = BTreeSet::new();
+        for raw in &svc.ports {
+            for spec in crate::dev_ingress::parse_publish_ports(raw) {
+                ports.insert(spec.guest_port);
+            }
+        }
+        if ports.is_empty() {
+            let img = svc.image.as_deref().unwrap_or_default().to_ascii_lowercase();
+            if img.contains("postgres") || svc_name.contains("postgres") || svc_name == "db" {
+                ports.insert(5432);
+            } else if img.contains("redis") || svc_name.contains("redis") {
+                ports.insert(6379);
+            } else if img.contains("mysql") || img.contains("mariadb") {
+                ports.insert(3306);
+            } else if img.contains("minio") {
+                ports.insert(9000);
+            } else {
+                ports.insert(8080);
+            }
+        }
+        for port in ports {
+            entries.push(format!("{svc_name}:{port}@{ip}"));
+        }
+    }
+    entries.join(",")
+}
+
+/// Computes a deterministic topological startup order over `depends_on`,
+/// failing closed on unknown dependencies or cycles.
+pub(crate) fn topological_service_order(
+    services: &BTreeMap<String, ComposeService>,
+) -> Result<Vec<String>, String> {
+    let mut in_degree: BTreeMap<String, usize> = BTreeMap::new();
+    let mut dependents: HashMap<String, Vec<String>> = HashMap::new();
+    for name in services.keys() {
+        in_degree.insert(name.clone(), 0);
+    }
+    for (name, svc) in services {
+        for dep in svc.depends_on.keys() {
+            if !services.contains_key(dep) {
+                return Err(format!(
+                    "compose service {name:?} depends_on unknown service {dep:?}"
+                ));
+            }
+            *in_degree.entry(name.clone()).or_insert(0) += 1;
+            dependents.entry(dep.clone()).or_default().push(name.clone());
+        }
+    }
+    let mut queue: VecDeque<String> = in_degree
+        .iter()
+        .filter(|(_, deg)| **deg == 0)
+        .map(|(k, _)| k.clone())
+        .collect();
+    let mut order = Vec::with_capacity(services.len());
+    while let Some(cur) = queue.pop_front() {
+        order.push(cur.clone());
+        if let Some(children) = dependents.get(&cur) {
+            for child in children {
+                if let Some(deg) = in_degree.get_mut(child) {
+                    *deg -= 1;
+                    if *deg == 0 {
+                        queue.push_back(child.clone());
+                    }
+                }
+            }
+        }
+    }
+    if order.len() != services.len() {
+        return Err("compose `depends_on` contains a dependency cycle".to_owned());
+    }
+    Ok(order)
+}
+
+/// Parses a Compose YAML document into [`ComposeFile`].
+#[allow(clippy::too_many_lines)]
+pub(crate) fn parse_compose_yaml(raw: &str) -> Result<ComposeFile, String> {
+    let root = parse_yaml_subset_to_json(raw)?;
+    let obj = root
+        .as_object()
+        .ok_or_else(|| "compose file root must be a YAML mapping".to_owned())?;
+    let project_name = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+
+    let mut volumes = BTreeSet::new();
+    if let Some(vol_map) = obj.get("volumes").and_then(Value::as_object) {
+        for k in vol_map.keys() {
+            volumes.insert(k.clone());
+        }
+    }
+
+    let services_obj = obj
+        .get("services")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "compose file missing `services:` mapping".to_owned())?;
+
+    let mut services = BTreeMap::new();
+    for (svc_name, svc_val) in services_obj {
+        let Some(svc_map) = svc_val.as_object() else {
+            return Err(format!("compose service {svc_name:?} must be a mapping"));
+        };
+        let mut svc = ComposeService {
+            image: svc_map
+                .get("image")
+                .and_then(Value::as_str)
+                .map(interpolate_env_vars),
+            working_dir: svc_map
+                .get("working_dir")
+                .and_then(Value::as_str)
+                .map(interpolate_env_vars),
+            ..ComposeService::default()
+        };
+
+        if let Some(build_val) = svc_map.get("build") {
+            svc.build = Some(parse_compose_build(build_val)?);
+        }
+        if let Some(ep) = svc_map.get("entrypoint") {
+            svc.entrypoint = Some(parse_string_or_vec(ep));
+        }
+        if let Some(cmd) = svc_map.get("command") {
+            svc.command = Some(parse_string_or_vec(cmd));
+        }
+        if let Some(env_val) = svc_map.get("environment") {
+            parse_env_map_or_list(env_val, &mut svc.environment);
+        }
+        if let Some(ef_val) = svc_map.get("env_file") {
+            svc.env_files = parse_string_or_vec(ef_val);
+        }
+        if let Some(ports_val) = svc_map.get("ports").and_then(Value::as_array) {
+            for p in ports_val {
+                if let Some(s) = value_as_scalar_string(p) {
+                    svc.ports.push(interpolate_env_vars(&s));
+                }
+            }
+        }
+        if let Some(vols_val) = svc_map.get("volumes").and_then(Value::as_array) {
+            for v in vols_val {
+                if let Some(s) = value_as_scalar_string(v) {
+                    let expanded = interpolate_env_vars(&s);
+                    if let Some((src, _)) = expanded.split_once(':')
+                        && !src.starts_with('.')
+                        && !src.starts_with('/')
+                        && !src.starts_with('~')
+                    {
+                        volumes.insert(src.to_owned());
+                    }
+                    svc.volumes.push(expanded);
+                }
+            }
+        }
+        if let Some(dep_val) = svc_map.get("depends_on") {
+            match dep_val {
+                Value::Array(arr) => {
+                    for item in arr {
+                        if let Some(dep) = item.as_str() {
+                            svc.depends_on
+                                .insert(dep.to_owned(), DependsOnCondition::ServiceStarted);
+                        }
+                    }
+                }
+                Value::Object(map) => {
+                    for (dep, cfg) in map {
+                        let cond = match cfg.get("condition").and_then(Value::as_str) {
+                            Some("service_healthy") => DependsOnCondition::ServiceHealthy,
+                            _ => DependsOnCondition::ServiceStarted,
+                        };
+                        svc.depends_on.insert(dep.clone(), cond);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(hc_map) = svc_map.get("healthcheck").and_then(Value::as_object) {
+            let test = hc_map
+                .get("test")
+                .map_or_else(Vec::new, parse_string_or_vec);
+            let interval_ms = hc_map
+                .get("interval")
+                .and_then(Value::as_str)
+                .and_then(|s| parse_duration_ms(s).ok())
+                .unwrap_or(2_000);
+            let timeout_ms = hc_map
+                .get("timeout")
+                .and_then(Value::as_str)
+                .and_then(|s| parse_duration_ms(s).ok())
+                .unwrap_or(5_000);
+            let retries = hc_map
+                .get("retries")
+                .and_then(Value::as_u64)
+                .and_then(|r| u32::try_from(r).ok())
+                .unwrap_or(15);
+            if !test.is_empty() {
+                svc.healthcheck = Some(ComposeHealthcheck {
+                    test,
+                    interval_ms,
+                    timeout_ms,
+                    retries,
+                });
+            }
+        }
+        if let Some(lbl_val) = svc_map.get("labels") {
+            parse_env_map_or_list(lbl_val, &mut svc.labels);
+        }
+        if let Some(ap_raw) = svc.labels.get("mabox.autopause").cloned()
+            && let Ok(ms) = parse_duration_ms(&ap_raw)
+        {
+            svc.autopause_idle_ttl_ms = Some(ms);
+        }
+        services.insert(svc_name.clone(), svc);
+    }
+
+    Ok(ComposeFile {
+        project_name,
+        services,
+        volumes,
+    })
+}
+
+fn parse_compose_build(val: &Value) -> Result<ComposeBuildSpec, String> {
+    match val {
+        Value::String(ctx) => Ok(ComposeBuildSpec {
+            context: interpolate_env_vars(ctx),
+            dockerfile: "Dockerfile".to_owned(),
+            target: None,
+            args: BTreeMap::new(),
+        }),
+        Value::Object(map) => {
+            let context = map
+                .get("context")
+                .and_then(Value::as_str)
+                .map_or_else(|| ".".to_owned(), interpolate_env_vars);
+            let dockerfile = map
+                .get("dockerfile")
+                .and_then(Value::as_str)
+                .map_or_else(|| "Dockerfile".to_owned(), interpolate_env_vars);
+            let target = map
+                .get("target")
+                .and_then(Value::as_str)
+                .map(interpolate_env_vars);
+            let mut args = BTreeMap::new();
+            if let Some(a) = map.get("args") {
+                parse_env_map_or_list(a, &mut args);
+            }
+            Ok(ComposeBuildSpec {
+                context,
+                dockerfile,
+                target,
+                args,
+            })
+        }
+        _ => Err("compose `build:` must be a string path or mapping".to_owned()),
+    }
+}
+
+fn parse_string_or_vec(val: &Value) -> Vec<String> {
+    match val {
+        Value::String(s) => vec!["/bin/sh".to_owned(), "-c".to_owned(), interpolate_env_vars(s)],
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(value_as_scalar_string)
+            .map(|s| interpolate_env_vars(&s))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn parse_env_map_or_list(val: &Value, out: &mut BTreeMap<String, String>) {
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                let s = value_as_scalar_string(v).unwrap_or_default();
+                out.insert(k.clone(), interpolate_env_vars(&s));
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                if let Some(s) = value_as_scalar_string(item) {
+                    if let Some((k, v)) = s.split_once('=') {
+                        out.insert(k.trim().to_owned(), interpolate_env_vars(v));
+                    } else if let Ok(env_v) = env::var(s.trim()) {
+                        out.insert(s.trim().to_owned(), env_v);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn value_as_scalar_string(val: &Value) -> Option<String> {
+    match val {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Null => Some(String::new()),
+        _ => None,
+    }
+}
+
+fn interpolate_env_vars(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '$'
+            && i + 1 < chars.len()
+            && chars[i + 1] == '{'
+            && let Some(end) = chars[i + 2..].iter().position(|c| *c == '}')
+        {
+            let expr: String = chars[i + 2..i + 2 + end].iter().collect();
+            if let Some((name, def)) = expr.split_once(":-") {
+                let val = env::var(name)
+                    .ok()
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| def.to_owned());
+                out.push_str(&val);
+            } else if let Some((name, def)) = expr.split_once('-') {
+                let val = env::var(name).unwrap_or_else(|_| def.to_owned());
+                out.push_str(&val);
+            } else if let Ok(val) = env::var(&expr) {
+                out.push_str(&val);
+            }
+            i += 3 + end;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn strip_quotes(s: &str) -> String {
+    let b = s.as_bytes();
+    if b.len() >= 2 && ((b[0] == b'"' && b[b.len() - 1] == b'"') || (b[0] == b'\'' && b[b.len() - 1] == b'\'')) {
+        s[1..s.len() - 1].to_owned()
+    } else {
+        s.to_owned()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-dependency pure-Rust YAML 1.2 subset parser -> serde_json::Value
+// Supports: indent-based mappings & sequences, inline flow arrays `[...]`,
+// inline flow objects `{...}`, quoted/unquoted scalars, booleans, ints, comments.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct YamlLine<'a> {
+    indent: usize,
+    text: &'a str,
+}
+
+/// Parses a Compose-compatible YAML subset into [`serde_json::Value`].
+pub(crate) fn parse_yaml_subset_to_json(raw: &str) -> Result<Value, String> {
+    let mut lines = Vec::new();
+    for line in raw.lines() {
+        let stripped = strip_yaml_comment(line);
+        let trimmed_end = stripped.trim_end();
+        if trimmed_end.trim().is_empty() || trimmed_end.trim() == "---" || trimmed_end.trim() == "..." {
+            continue;
+        }
+        let indent = trimmed_end.bytes().take_while(|b| *b == b' ').count();
+        lines.push(YamlLine {
+            indent,
+            text: &trimmed_end[indent..],
+        });
+    }
+    if lines.is_empty() {
+        return Ok(Value::Object(Map::new()));
+    }
+    let mut pos = 0;
+    parse_yaml_block(&lines, &mut pos, lines[0].indent)
+}
+
+fn parse_yaml_block(lines: &[YamlLine<'_>], pos: &mut usize, min_indent: usize) -> Result<Value, String> {
+    if *pos >= lines.len() {
+        return Ok(Value::Null);
+    }
+    if lines[*pos].text.starts_with("- ") || lines[*pos].text == "-" {
+        parse_yaml_seq(lines, pos, min_indent)
+    } else {
+        parse_yaml_map(lines, pos, min_indent)
+    }
+}
+
+fn parse_yaml_seq(lines: &[YamlLine<'_>], pos: &mut usize, seq_indent: usize) -> Result<Value, String> {
+    let mut arr = Vec::new();
+    while *pos < lines.len() {
+        let line = &lines[*pos];
+        if line.indent < seq_indent {
+            break;
+        }
+        if line.indent > seq_indent {
+            return Err(format!("unexpected YAML indentation near {:?}", line.text));
+        }
+        let Some(rest) = line.text.strip_prefix('-') else {
+            break;
+        };
+        let rest = rest.trim_start();
+        *pos += 1;
+        if rest.is_empty() {
+            if *pos < lines.len() && lines[*pos].indent > seq_indent {
+                let child_indent = lines[*pos].indent;
+                arr.push(parse_yaml_block(lines, pos, child_indent)?);
+            } else {
+                arr.push(Value::Null);
+            }
+        } else if let Some((k, v)) = split_yaml_mapping_kv(rest) {
+            let mut obj = Map::new();
+            let val = if v.is_empty() {
+                if *pos < lines.len() && lines[*pos].indent > seq_indent + 2 {
+                    let ci = lines[*pos].indent;
+                    parse_yaml_block(lines, pos, ci)?
+                } else {
+                    Value::Null
+                }
+            } else {
+                parse_yaml_scalar(v)?
+            };
+            obj.insert(k, val);
+            // Parse any sibling keys indented under this sequence item.
+            let item_indent = seq_indent + 2;
+            while *pos < lines.len() && lines[*pos].indent >= item_indent {
+                let sub_indent = lines[*pos].indent;
+                if let Value::Object(extra) = parse_yaml_map(lines, pos, sub_indent)? {
+                    for (ek, ev) in extra {
+                        obj.insert(ek, ev);
+                    }
+                } else {
+                    break;
+                }
+            }
+            arr.push(Value::Object(obj));
+        } else {
+            arr.push(parse_yaml_scalar(rest)?);
+        }
+    }
+    Ok(Value::Array(arr))
+}
+
+fn parse_yaml_map(lines: &[YamlLine<'_>], pos: &mut usize, map_indent: usize) -> Result<Value, String> {
+    let mut map = Map::new();
+    while *pos < lines.len() {
+        let line = &lines[*pos];
+        if line.indent < map_indent {
+            break;
+        }
+        if line.indent > map_indent {
+            return Err(format!("unexpected YAML indentation near {:?}", line.text));
+        }
+        if line.text.starts_with("- ") || line.text == "-" {
+            break;
+        }
+        let Some((key, val_part)) = split_yaml_mapping_kv(line.text) else {
+            return Err(format!("expected YAML 'key: value' near {:?}", line.text));
+        };
+        *pos += 1;
+        let value = if val_part.is_empty() {
+            if *pos < lines.len() && lines[*pos].indent > map_indent {
+                let child_indent = lines[*pos].indent;
+                parse_yaml_block(lines, pos, child_indent)?
+            } else if *pos < lines.len()
+                && lines[*pos].indent == map_indent
+                && (lines[*pos].text.starts_with("- ") || lines[*pos].text == "-")
+            {
+                parse_yaml_seq(lines, pos, map_indent)?
+            } else {
+                Value::Null
+            }
+        } else {
+            parse_yaml_scalar(val_part)?
+        };
+        map.insert(key, value);
+    }
+    Ok(Value::Object(map))
+}
+
+fn split_yaml_mapping_kv(text: &str) -> Option<(String, &str)> {
+    let bytes = text.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        match b {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b':' if !in_single && !in_double => {
+                let next_is_sep = idx + 1 == bytes.len() || bytes[idx + 1] == b' ' || bytes[idx + 1] == b'\t';
+                if next_is_sep {
+                    let key = strip_quotes(text[..idx].trim());
+                    let val = text[idx + 1..].trim();
+                    return Some((key, val));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_yaml_scalar(raw: &str) -> Result<Value, String> {
+    let s = raw.trim();
+    if s.is_empty() || s == "null" || s == "~" {
+        return Ok(Value::Null);
+    }
+    if s.starts_with('[') && s.ends_with(']') {
+        if let Ok(json_val) = serde_json::from_str::<Value>(s) {
+            return Ok(json_val);
+        }
+        let inner = &s[1..s.len() - 1];
+        let items = split_flow_items(inner)
+            .into_iter()
+            .filter(|i| !i.is_empty())
+            .map(parse_yaml_scalar)
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(Value::Array(items));
+    }
+    if s.starts_with('{') && s.ends_with('}') {
+        if let Ok(json_val) = serde_json::from_str::<Value>(s) {
+            return Ok(json_val);
+        }
+        let inner = &s[1..s.len() - 1];
+        let mut obj = Map::new();
+        for item in split_flow_items(inner) {
+            if let Some((k, v)) = split_yaml_mapping_kv(item) {
+                obj.insert(k, parse_yaml_scalar(v)?);
+            }
+        }
+        return Ok(Value::Object(obj));
+    }
+    if (s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')) {
+        return Ok(Value::String(strip_quotes(s)));
+    }
+    if s == "true" {
+        return Ok(Value::Bool(true));
+    }
+    if s == "false" {
+        return Ok(Value::Bool(false));
+    }
+    if let Ok(i) = s.parse::<i64>() {
+        return Ok(Value::Number(i.into()));
+    }
+    Ok(Value::String(s.to_owned()))
+}
+
+fn split_flow_items(inner: &str) -> Vec<&str> {
+    let mut items = Vec::new();
+    let mut start = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut depth = 0usize;
+    for (idx, b) in inner.bytes().enumerate() {
+        match b {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'[' | b'{' if !in_single && !in_double => depth += 1,
+            b']' | b'}' if !in_single && !in_double => depth = depth.saturating_sub(1),
+            b',' if !in_single && !in_double && depth == 0 => {
+                items.push(inner[start..idx].trim());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if start <= inner.len() {
+        let tail = inner[start..].trim();
+        if !tail.is_empty() {
+            items.push(tail);
+        }
+    }
+    items
+}
+
+fn strip_yaml_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        match b {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'#' if !in_single && !in_double && (idx == 0 || bytes[idx - 1].is_ascii_whitespace()) => {
+                return &line[..idx];
+            }
+            _ => {}
+        }
+    }
+    line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_real_compose_stack_and_orders_dag() {
+        let yaml = r#"
+name: demo
+services:
+  app:
+    build:
+      context: ./app
+      dockerfile: Dockerfile
+    ports:
+      - "8080:8080"
+    environment:
+      DATABASE_URL: postgres://postgres:secret@postgres:5432/app
+      REDIS_URL: redis://redis:6379
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      - POSTGRES_PASSWORD=secret
+      - POSTGRES_DB=app
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      timeout: 5s
+      retries: 10
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+volumes:
+  pgdata:
+"#;
+        let parsed = parse_compose_yaml(yaml).expect("parse compose");
+        assert_eq!(parsed.project_name.as_deref(), Some("demo"));
+        assert!(parsed.volumes.contains("pgdata"));
+        let order = topological_service_order(&parsed.services).expect("topo order");
+        let pos_app = order.iter().position(|s| s == "app").unwrap();
+        let pos_pg = order.iter().position(|s| s == "postgres").unwrap();
+        let pos_redis = order.iter().position(|s| s == "redis").unwrap();
+        assert!(pos_pg < pos_app && pos_redis < pos_app);
+
+        let pg = &parsed.services["postgres"];
+        assert_eq!(pg.image.as_deref(), Some("postgres:16-alpine"));
+        assert_eq!(
+            pg.environment.get("POSTGRES_PASSWORD").map(String::as_str),
+            Some("secret")
+        );
+        assert!(pg.healthcheck.is_some());
+
+        let mesh_peers = build_compose_mesh_peers_env(&parsed.services);
+        assert!(mesh_peers.contains("postgres:5432@127.240.0."));
+        assert!(mesh_peers.contains("redis:6379@127.240.0."));
+    }
+
+    #[test]
+    fn rejects_compose_dependency_cycle() {
+        let yaml = r"
+services:
+  a:
+    image: alpine:3.20
+    depends_on: [b]
+  b:
+    image: alpine:3.20
+    depends_on: [a]
+";
+        let parsed = parse_compose_yaml(yaml).expect("parse");
+        let err = topological_service_order(&parsed.services).expect_err("must detect cycle");
+        assert!(err.contains("cycle"));
+    }
+}

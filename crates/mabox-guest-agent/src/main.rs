@@ -21,14 +21,16 @@ use std::thread;
 use std::time::Duration;
 
 #[cfg(unix)]
-use mabox_guest_agent::GuestAgent;
+use std::collections::HashSet;
+#[cfg(unix)]
+use mabox_guest_agent::{GuestAgent, GuestMeshPeerRoute};
 #[cfg(target_os = "linux")]
 use mabox_protocol::GUEST_VFS_VSOCK_PORT;
 #[cfg(unix)]
 use mabox_protocol::{
     GUEST_AGENT_VSOCK_PORT, GUEST_INGRESS_VSOCK_PORT, GUEST_PIPE_VSOCK_PORT, GUEST_PTY_VSOCK_PORT,
-    HOST_PROXY_VSOCK_PORT, PipeFrame, PipeOpenRequest, PtyFrame, PtyOpenRequest,
-    read_pipe_frame_opt, read_pty_frame_opt, write_pipe_frame, write_pty_frame,
+    HOST_MESH_VSOCK_PORT, HOST_PROXY_VSOCK_PORT, PipeFrame, PipeOpenRequest, PtyFrame,
+    PtyOpenRequest, read_pipe_frame_opt, read_pty_frame_opt, write_pipe_frame, write_pty_frame,
 };
 #[cfg(unix)]
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
@@ -1540,10 +1542,78 @@ fn spawn_pipe_listener() {
 }
 
 #[cfg(unix)]
+fn spawn_mesh_peer_forwarders(
+    bound: &Arc<Mutex<HashSet<(Ipv4Addr, u16)>>>,
+    routes: &[GuestMeshPeerRoute],
+) {
+    for route in routes {
+        let key = (route.loopback_ip, route.port);
+        {
+            let mut guard = bound
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !guard.insert(key) {
+                continue;
+            }
+        }
+        let target_host = route.service_name.clone();
+        let target_port = route.port;
+        let bind_ip = route.loopback_ip;
+        thread::spawn(move || {
+            let Ok(listener) = TcpListener::bind((bind_ip, target_port)) else {
+                return;
+            };
+            for incoming in listener.incoming() {
+                let Ok(tcp) = incoming else {
+                    continue;
+                };
+                let host = target_host.clone();
+                thread::spawn(move || {
+                    let host_addr = VsockAddr::new(VMADDR_CID_HOST, HOST_MESH_VSOCK_PORT);
+                    let Ok(mut vsock_stream) = VsockStream::connect(&host_addr) else {
+                        return;
+                    };
+                    let dial_line = format!("DIAL {host} {target_port}\n");
+                    if vsock_stream.write_all(dial_line.as_bytes()).is_err()
+                        || vsock_stream.flush().is_err()
+                    {
+                        return;
+                    }
+                    let mut reply = Vec::with_capacity(64);
+                    let mut b = [0_u8; 1];
+                    loop {
+                        match vsock_stream.read(&mut b) {
+                            Ok(1) => {
+                                if b[0] == b'\n' {
+                                    break;
+                                }
+                                reply.push(b[0]);
+                                if reply.len() > 256 {
+                                    return;
+                                }
+                            }
+                            _ => return,
+                        }
+                    }
+                    if reply.starts_with(b"OK") {
+                        splice_tcp_and_vsock(tcp, vsock_stream);
+                    }
+                });
+            }
+        });
+    }
+}
+
+#[cfg(unix)]
 fn main() -> io::Result<()> {
     let is_pid1 = bootstrap_pid1_if_needed();
     let listener = VsockListener::bind(&VsockAddr::new(VMADDR_CID_ANY, GUEST_AGENT_VSOCK_PORT))?;
-    let agent = GuestAgent::default();
+    let bound_mesh_listeners: Arc<Mutex<HashSet<(Ipv4Addr, u16)>>> =
+        Arc::new(Mutex::new(HashSet::new()));
+    let mesh_hook_state = Arc::clone(&bound_mesh_listeners);
+    let agent = GuestAgent::default().with_mesh_route_hook(move |routes| {
+        spawn_mesh_peer_forwarders(&mesh_hook_state, routes);
+    });
     spawn_proxy_forwarder();
     spawn_ingress_listener();
     spawn_pty_listener(agent.clone());

@@ -14,6 +14,7 @@ struct ShareConfig: Decodable {
 struct ExtraDiskConfig: Decodable {
     let path: String
     let read_only: Bool
+    let sync_full: Bool?
 }
 
 struct VmConfig: Decodable {
@@ -33,6 +34,7 @@ struct VmConfig: Decodable {
     let ctl_socket_path: String
     let vsock_socket_path: String
     let proxy_vsock_port: UInt32
+    let mesh_vsock_port: UInt32?
     let vcpu_count: Int
     let memory_mib: UInt64
     let machine_identifier_path: String
@@ -478,11 +480,12 @@ func main() {
         storageDevices.append(VZVirtioBlockDeviceConfiguration(attachment: diskAttachment))
         if let extraDisks = config.extra_disks {
             for extra in extraDisks {
+                let syncMode: VZDiskImageSynchronizationMode = (extra.sync_full ?? false) ? .full : .none
                 let extraAttachment = try VZDiskImageStorageDeviceAttachment(
                     url: URL(fileURLWithPath: extra.path),
                     readOnly: extra.read_only,
                     cachingMode: .cached,
-                    synchronizationMode: .none
+                    synchronizationMode: syncMode
                 )
                 storageDevices.append(VZVirtioBlockDeviceConfiguration(attachment: extraAttachment))
             }
@@ -567,12 +570,28 @@ func main() {
     let proxyDelegate = VsockProxyDelegate(targetUdsPath: proxyUdsPath)
     proxyListener.delegate = proxyDelegate
 
+    // Optional guest->host vsock private-mesh listener (default 1030)
+    var meshListener: VZVirtioSocketListener? = nil
+    var meshDelegate: VsockProxyDelegate? = nil
+    if let meshPort = config.mesh_vsock_port, meshPort > 0 {
+        let meshUdsPath = "\(config.vsock_socket_path)_\(meshPort)"
+        let listener = VZVirtioSocketListener()
+        let delegate = VsockProxyDelegate(targetUdsPath: meshUdsPath)
+        listener.delegate = delegate
+        meshListener = listener
+        meshDelegate = delegate
+    }
+    _ = meshDelegate
+
     let setupSem = DispatchSemaphore(value: 0)
     var setupError: Error? = nil
 
     vmQueue.async {
         if let socketDevice = vm.socketDevices.first as? VZVirtioSocketDevice {
             socketDevice.setSocketListener(proxyListener, forPort: config.proxy_vsock_port)
+            if let meshPort = config.mesh_vsock_port, let listener = meshListener {
+                socketDevice.setSocketListener(listener, forPort: meshPort)
+            }
         }
         if let restorePath = config.restore_state_path, !restorePath.isEmpty {
             #if arch(arm64)

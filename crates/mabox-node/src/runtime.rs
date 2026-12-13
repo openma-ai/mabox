@@ -2134,14 +2134,84 @@ impl ManagedRuntime {
             Self::Firecracker(runtime) => runtime
                 .remove_volume(tenant, volume_id)
                 .map_err(ManagedRuntimeError::Firecracker),
+            Self::AppleVz(runtime) => runtime
+                .remove_volume(tenant, volume_id)
+                .map_err(ManagedRuntimeError::AppleVz),
+            Self::LinuxNamespace(runtime) => runtime
+                .remove_volume(tenant, volume_id)
+                .map_err(ManagedRuntimeError::LinuxNamespace),
             Self::InMemory(_)
-            | Self::AppleVz(_)
+            | Self::GVisor(_)
+            | Self::Crun(_)
+            | Self::Isolate(_)
+            | Self::Wsl(_)
+            | Self::Container(_) => Ok(false),
+        }
+    }
+
+    /// Clones a persistent volume's local backing image/directory via `CoW` on supported runtimes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedRuntimeError`] on unsupported runtimes or fatal I/O failure.
+    pub fn clone_volume(
+        &self,
+        tenant: &str,
+        src_volume_id: &str,
+        dst_volume_id: &str,
+    ) -> Result<std::path::PathBuf, ManagedRuntimeError> {
+        match self {
+            Self::Firecracker(runtime) => runtime
+                .clone_volume(tenant, src_volume_id, dst_volume_id)
+                .map_err(ManagedRuntimeError::Firecracker),
+            Self::AppleVz(runtime) => runtime
+                .clone_volume(tenant, src_volume_id, dst_volume_id)
+                .map_err(ManagedRuntimeError::AppleVz),
+            Self::LinuxNamespace(runtime) => runtime
+                .clone_volume(tenant, src_volume_id, dst_volume_id)
+                .map_err(ManagedRuntimeError::LinuxNamespace),
+            Self::InMemory(_)
+            | Self::GVisor(_)
+            | Self::Crun(_)
+            | Self::Isolate(_)
+            | Self::Wsl(_)
+            | Self::Container(_) => Err(ManagedRuntimeError::Firecracker(
+                FirecrackerRuntimeError::Policy(
+                    "persistent volume cloning is unsupported on this runtime".to_owned(),
+                ),
+            )),
+        }
+    }
+
+    /// Queries the supervised OCI service process status and tail stdout/stderr logs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedRuntimeError`] when unsupported or the guest RPC fails.
+    pub fn get_service_process_status(
+        &self,
+        id: &SandboxId,
+        tail_log_bytes: u32,
+    ) -> Result<mabox_protocol::ServiceProcessStatus, ManagedRuntimeError> {
+        match self {
+            Self::Firecracker(runtime) => runtime
+                .get_service_process_status(id, tail_log_bytes)
+                .map_err(ManagedRuntimeError::Firecracker),
+            Self::AppleVz(runtime) => runtime
+                .get_service_process_status(id, tail_log_bytes)
+                .map_err(ManagedRuntimeError::AppleVz),
+            Self::InMemory(_)
             | Self::GVisor(_)
             | Self::Crun(_)
             | Self::Isolate(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
-            | Self::Container(_) => Ok(false),
+            | Self::Container(_) => Err(ManagedRuntimeError::Firecracker(
+                FirecrackerRuntimeError::Policy(
+                    "service process status query requires a Firecracker or Apple VZ microVM"
+                        .to_owned(),
+                ),
+            )),
         }
     }
 
@@ -2602,8 +2672,10 @@ impl ManagedRuntime {
             Self::Isolate(runtime) => runtime
                 .ingress_endpoint(id)
                 .map(|endpoint| endpoint.ingress_target),
-            Self::AppleVz(_)
-            | Self::LinuxNamespace(_)
+            Self::AppleVz(runtime) => runtime
+                .sandbox_vsock_path(id)
+                .map(SandboxIngressTarget::firecracker_vsock),
+            Self::LinuxNamespace(_)
             | Self::Wsl(_)
             | Self::Container(_)
             | Self::InMemory(_) => None,

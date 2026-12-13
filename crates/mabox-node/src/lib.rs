@@ -26,7 +26,9 @@ use mabox_firecracker::{
     NetworkInterface, NetworkOverride, PmemDevice, RateLimiter, SnapshotCreate, SnapshotLoad,
     SnapshotType, Vsock, VsockOverride, firecracker_version_supports_pmem,
 };
-use mabox_protocol::{DirEntry, Frame, OutputStream, Payload, read_frame, write_frame};
+use mabox_protocol::{
+    DirEntry, Frame, OutputStream, Payload, ServiceProcessStatus, read_frame, write_frame,
+};
 use mabox_proxy::{
     AuditCallback, EgressProxyServer, IngressForwarderHandle, MULTIPLEXED_INGRESS_VSOCK_PORT,
     ProxyAuditEvent, ProxyDecision, ProxyError, ProxyServerHandle, ProxyStatsSnapshot,
@@ -2371,6 +2373,65 @@ pub(crate) fn merged_sandbox_default_env(
     merged
 }
 
+/// Returns `true` when `policy` requests automatic supervised OCI service
+/// launch (`Payload::StartServiceProcess`) after guest boot.
+#[must_use]
+pub(crate) fn policy_requests_oci_service(policy: &SandboxPolicy) -> bool {
+    policy.labels.contains_key("mabox.service_id")
+        || policy
+            .labels
+            .get("mabox.run_oci_entrypoint")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
+        || policy
+            .labels
+            .get("mabox.service_cmd")
+            .is_some_and(|v| !v.trim().is_empty())
+}
+
+/// Launches the OCI `ENTRYPOINT`/`CMD` (or explicit `mabox.service_cmd` JSON
+/// argv override) via `Payload::StartServiceProcess` inside the guest agent.
+pub(crate) fn maybe_start_oci_service_process(
+    client: &GuestAgentClient,
+    policy: &SandboxPolicy,
+    default_env: &BTreeMap<String, String>,
+) -> Result<Option<u32>, GuestAgentError> {
+    if !policy_requests_oci_service(policy) {
+        return Ok(None);
+    }
+    let port = policy
+        .labels
+        .get("mabox.service_port")
+        .and_then(|raw| raw.trim().parse::<u16>().ok())
+        .filter(|p| *p > 0);
+    let (program, args) = if let Some(raw_cmd) = policy
+        .labels
+        .get("mabox.service_cmd")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok(argv) = serde_json::from_str::<Vec<String>>(raw_cmd) {
+            if let Some((first, rest)) = argv.split_first() {
+                (first.clone(), rest.to_vec())
+            } else {
+                (String::new(), Vec::new())
+            }
+        } else {
+            ("/bin/sh".to_owned(), vec!["-c".to_owned(), raw_cmd.to_owned()])
+        }
+    } else {
+        (String::new(), Vec::new())
+    };
+    let pid = client.start_service_process(
+        13,
+        program,
+        args,
+        policy.template_workdir.clone(),
+        default_env.clone(),
+        port,
+    )?;
+    Ok(Some(pid))
+}
+
 #[derive(Clone, Debug)]
 struct EvictedPausedRecord {
     checkpoint: CheckpointRef,
@@ -4398,6 +4459,51 @@ impl FirecrackerRuntime {
             .map_err(FirecrackerRuntimeError::Policy)
     }
 
+    /// Performs an O(1) `CoW` clone of a persistent volume backing image within the same tenant.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerRuntimeError::Policy`] if validation or cloning fails.
+    pub fn clone_volume(
+        &self,
+        tenant: &str,
+        src_volume_id: &str,
+        dst_volume_id: &str,
+    ) -> Result<PathBuf, FirecrackerRuntimeError> {
+        let volumes_root = std::env::var_os("MABOX_VOLUMES_DIR")
+            .filter(|v| !v.is_empty())
+            .map_or_else(|| self.storage.root().join("volumes"), PathBuf::from);
+        storage_mounts::clone_persistent_volume_image(
+            &volumes_root,
+            tenant,
+            src_volume_id,
+            dst_volume_id,
+        )
+        .map_err(FirecrackerRuntimeError::Policy)
+    }
+
+    /// Queries the supervised OCI service process status and tail logs from a
+    /// running Firecracker sandbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerRuntimeError`] if the sandbox is missing or the
+    /// guest agent RPC fails.
+    pub fn get_service_process_status(
+        &self,
+        id: &SandboxId,
+        tail_log_bytes: u32,
+    ) -> Result<ServiceProcessStatus, FirecrackerRuntimeError> {
+        let record = self
+            .sandboxes
+            .get(id)
+            .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
+        record
+            .guest_agent
+            .get_service_process_status(0, Some(tail_log_bytes as usize))
+            .map_err(FirecrackerRuntimeError::Guest)
+    }
+
     /// Removes only the local checkpoint manifest and temporary migration pin
     /// without touching any remote object store, and runs best-effort local GC.
     ///
@@ -5511,12 +5617,24 @@ impl FirecrackerRuntime {
             .with_boot_ready_window(Duration::from_secs(10));
         let default_env = merged_sandbox_default_env(&normalized_policy, &proxy_env);
         let default_cwd = normalized_policy.template_workdir.clone();
-        if !default_env.is_empty() || default_cwd.is_some() {
+        let should_start_service = policy_requests_oci_service(&normalized_policy);
+        if !default_env.is_empty() || default_cwd.is_some() || should_start_service {
             let sync_client = guest_agent.clone();
+            let service_policy = normalized_policy.clone();
             let _ = thread::Builder::new()
                 .name("mabox-guest-defaults".to_owned())
                 .spawn(move || {
-                    let _ = sync_client.configure_defaults(&default_env, default_cwd.as_deref());
+                    if !default_env.is_empty() || default_cwd.is_some() {
+                        let _ = sync_client
+                            .configure_defaults(&default_env, default_cwd.as_deref());
+                    }
+                    if should_start_service {
+                        let _ = maybe_start_oci_service_process(
+                            &sync_client,
+                            &service_policy,
+                            &default_env,
+                        );
+                    }
                 });
         }
         let record = FirecrackerRecord {
@@ -8643,6 +8761,48 @@ impl FirecrackerRuntime {
             return Err(FirecrackerRuntimeError::Io(error));
         }
 
+        // Re-link any persistent `MountKind::Volume` images into `<sandbox_dir>/mounts/volume_{idx}.img`
+        // so Firecracker's `PUT /snapshot/load` finds the attached virtio-blk drives.
+        {
+            let volumes_root = std::env::var_os("MABOX_VOLUMES_DIR")
+                .filter(|v| !v.is_empty())
+                .map_or_else(|| self.storage.root().join("volumes"), PathBuf::from);
+            let tenant = normalized_policy
+                .labels
+                .get("mabox.tenant")
+                .map_or("default", String::as_str);
+            for (idx, mount) in normalized_policy.mounts.iter().enumerate() {
+                if mount.kind != mabox_control::MountKind::Volume {
+                    continue;
+                }
+                if let Some(vol_cfg) = &mount.volume {
+                    let safe_tenant =
+                        storage_mounts::sanitize_volume_path_segment(tenant, "tenant")
+                            .map_err(FirecrackerRuntimeError::Policy)?;
+                    let safe_vol = storage_mounts::sanitize_volume_path_segment(
+                        &vol_cfg.volume_id,
+                        "volume_id",
+                    )
+                    .map_err(FirecrackerRuntimeError::Policy)?;
+                    let backing = storage_mounts::resolve_persistent_volume_backing_path(
+                        &volumes_root,
+                        &safe_tenant,
+                        &safe_vol,
+                    );
+                    if backing.is_file() {
+                        let mounts_dir = sandbox_dir.join("mounts");
+                        let _ = fs::create_dir_all(&mounts_dir);
+                        let link_path = mounts_dir.join(format!("volume_{idx}.img"));
+                        let _ = fs::remove_file(&link_path);
+                        if fs::hard_link(&backing, &link_path).is_err() {
+                            #[cfg(unix)]
+                            let _ = std::os::unix::fs::symlink(&backing, &link_path);
+                        }
+                    }
+                }
+            }
+        }
+
         let has_vfs_mounts = normalized_policy.mounts.iter().any(|m| {
             matches!(
                 m.kind,
@@ -10143,6 +10303,95 @@ impl GuestAgentClient {
             Payload::Error { code, message } => Err(GuestAgentError::Remote { code, message }),
             _ => Err(GuestAgentError::Protocol(
                 "unexpected guest-agent response to configure_defaults".to_owned(),
+            )),
+        }
+    }
+
+    /// Starts the supervised OCI service process inside the guest microVM.
+    ///
+    /// Passing an empty `program` instructs `mabox-guest-agent` to resolve
+    /// `entrypoint` + `cmd` from `/etc/mabox/image-config.json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GuestAgentError`] when the guest channel fails or rejects the RPC.
+    pub fn start_service_process(
+        &self,
+        request_id: u64,
+        program: impl Into<String>,
+        args: Vec<String>,
+        cwd: Option<String>,
+        env: BTreeMap<String, String>,
+        port: Option<u16>,
+    ) -> Result<u32, GuestAgentError> {
+        let frame = Frame::new(
+            request_id,
+            Payload::StartServiceProcess {
+                program: program.into(),
+                args,
+                cwd,
+                env,
+                port,
+            },
+        );
+        let response = self.single_round_trip(&frame)?;
+        match response.payload {
+            Payload::ServiceProcessStarted { pid } => Ok(pid),
+            Payload::Error { code, message } => Err(GuestAgentError::Remote { code, message }),
+            _ => Err(GuestAgentError::Protocol(
+                "unexpected guest-agent response to start_service_process".to_owned(),
+            )),
+        }
+    }
+
+    /// Queries the supervised OCI service process status and tail stdout/stderr logs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GuestAgentError`] when the guest channel fails or rejects the RPC.
+    pub fn get_service_process_status(
+        &self,
+        request_id: u64,
+        tail_log_bytes: Option<usize>,
+    ) -> Result<ServiceProcessStatus, GuestAgentError> {
+        let frame = Frame::new(
+            request_id,
+            Payload::GetServiceProcessStatus { tail_log_bytes },
+        );
+        let response = self.single_round_trip(&frame)?;
+        match response.payload {
+            Payload::ServiceProcessStatusReport(status) => Ok(status),
+            Payload::Error { code, message } => Err(GuestAgentError::Remote { code, message }),
+            _ => Err(GuestAgentError::Protocol(
+                "unexpected guest-agent response to get_service_process_status".to_owned(),
+            )),
+        }
+    }
+
+    /// Stops the supervised OCI service process inside the guest microVM.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GuestAgentError`] when the guest channel fails or rejects the RPC.
+    pub fn stop_service_process(
+        &self,
+        request_id: u64,
+        signal: mabox_protocol::ExecSignal,
+        grace_ms: u64,
+    ) -> Result<(Option<i32>, bool), GuestAgentError> {
+        let frame = Frame::new(
+            request_id,
+            Payload::StopServiceProcess { signal, grace_ms },
+        );
+        let response = self.single_round_trip(&frame)?;
+        match response.payload {
+            Payload::ServiceProcessExited {
+                exit_code,
+                oom_killed,
+            } => Ok((exit_code, oom_killed)),
+            Payload::Error { code, message } => Err(GuestAgentError::Remote { code, message }),
+            _ => Err(GuestAgentError::Protocol(
+                "unexpected guest-agent response to stop_service_process".to_owned(),
             )),
         }
     }

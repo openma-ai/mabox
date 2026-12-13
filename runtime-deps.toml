@@ -1,0 +1,33 @@
+# Single source of truth for mabox runtime binary and kernel baselines.
+#
+# Consumed by:
+# - scripts/build-firecracker-kernel.sh (pinned guest kernel + Firecracker config ref)
+# - scripts/build-local-vm-artifacts.sh (pinned Alpine branch)
+# - scripts/build-release-bundle.sh & .github/workflows/release.yml (unified prebuilt bundle)
+# - scripts/install.sh & deploy/production/setup-worker-metal.sh (prebuilt verified install)
+# - crates/mabox-firecracker, crates/mabox-node, crates/mabox-cli (`mabox doctor`)
+#   (verified in unit tests so Rust constants and this manifest cannot drift).
+
+[firecracker]
+version = "1.18.0"
+min_supported = "1.10.0"
+min_full_feature = "1.14.0"
+sha256_x86_64 = "1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd"
+sha256_aarch64 = "2a6130ff0338901ff9d7fbd73ce046c6b1c6123889dc84a34d678aa53bd0c0c2"
+
+[guest_kernel]
+version = "6.1.155"
+firecracker_config_ref = "v1.18.0"
+min_supported = "5.10.0"
+min_full_feature = "6.1.0"
+
+[host_kernel]
+min_supported = "5.15.0"
+min_full_feature = "6.1.0"
+recommended = "6.12.0"
+fuse_passthrough_min = "6.9.0"
+ublk_min = "6.0.0"
+uffdio_continue_min = "5.13.0"
+
+[alpine_rootfs]
+branch = "v3.20"

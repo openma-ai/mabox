@@ -26,6 +26,9 @@
 #   MABOX_OBJECT_STORE_BUCKET       Real cloud bucket name
 #
 # Optional env vars:
+#   MABOX_BUNDLE_VERSION            Prebuilt GitHub Release tag (e.g. v0.2.0) to fetch & verify
+#                                   mabox-bundle-<tag>-linux-<arch>.tar.gz (zero compilation!)
+#   MABOX_BUNDLE_URL                Direct URL or local path to a prebuilt mabox-bundle tarball
 #   MABOX_BIN_DIR                   Directory with mabox binaries (default: /opt/mabox/bin)
 #   MABOX_ARTIFACT_SRC_DIR          Source directory with firecracker/vmlinux/dev-rootfs.ext4 (default: /opt/mabox/artifacts)
 #   MABOX_OBJECT_STORE_REGION       Cloud region (default: us-east-1 for s3)
@@ -54,6 +57,8 @@ die() {
 
 [[ "$(id -u)" -eq 0 ]] || die "must run as root"
 
+MABOX_BUNDLE_VERSION="${MABOX_BUNDLE_VERSION:-}"
+MABOX_BUNDLE_URL="${MABOX_BUNDLE_URL:-}"
 MABOX_BIN_DIR="${MABOX_BIN_DIR:-/opt/mabox/bin}"
 MABOX_ARTIFACT_SRC_DIR="${MABOX_ARTIFACT_SRC_DIR:-/opt/mabox/artifacts}"
 MABOX_NODE_ID="${MABOX_NODE_ID:-}"
@@ -97,8 +102,61 @@ if [[ -z "$MABOX_OBJECT_STORE_ENDPOINT" ]]; then
     fi
 fi
 
+install_prebuilt_bundle_if_configured() {
+    local bundle_src="$MABOX_BUNDLE_URL"
+    if [[ -z "$bundle_src" && -n "$MABOX_BUNDLE_VERSION" ]]; then
+        local arch
+        case "$(uname -m)" in
+            x86_64|amd64) arch="x86_64" ;;
+            aarch64|arm64) arch="aarch64" ;;
+            *) die "unsupported host architecture for prebuilt bundle: $(uname -m)" ;;
+        esac
+        bundle_src="https://github.com/openma-ai/mabox/releases/download/${MABOX_BUNDLE_VERSION}/mabox-bundle-${MABOX_BUNDLE_VERSION}-linux-${arch}.tar.gz"
+    fi
+    [[ -n "$bundle_src" ]] || return 0
+
+    log "Installing unified prebuilt bundle from ${bundle_src}..."
+    local tmp_dir tarball
+    tmp_dir="$(mktemp -d)"
+    tarball="${tmp_dir}/mabox-bundle.tar.gz"
+    if [[ -f "$bundle_src" ]]; then
+        cp "$bundle_src" "$tarball"
+        if [[ -f "${bundle_src}.sha256" ]]; then
+            local expected actual
+            expected="$(awk '{print $1}' "${bundle_src}.sha256")"
+            actual="$(sha256sum "$tarball" | awk '{print $1}')"
+            [[ "$expected" == "$actual" ]] || die "bundle SHA-256 mismatch: expected ${expected}, got ${actual}"
+        fi
+    else
+        curl -fsSL "$bundle_src" -o "$tarball"
+        if curl -fsSL "${bundle_src}.sha256" -o "${tarball}.sha256" 2>/dev/null; then
+            local expected actual
+            expected="$(awk '{print $1}' "${tarball}.sha256")"
+            actual="$(sha256sum "$tarball" | awk '{print $1}')"
+            [[ "$expected" == "$actual" ]] || die "bundle SHA-256 mismatch: expected ${expected}, got ${actual}"
+        fi
+    fi
+
+    mkdir -p "$MABOX_BIN_DIR" "$MABOX_ARTIFACT_SRC_DIR" "${tmp_dir}/unpacked"
+    tar -xzf "$tarball" -C "${tmp_dir}/unpacked"
+    if [[ -d "${tmp_dir}/unpacked/bin" ]]; then
+        install -m 0755 "${tmp_dir}/unpacked/bin/"* "$MABOX_BIN_DIR/"
+    fi
+    if [[ -d "${tmp_dir}/unpacked/artifacts" ]]; then
+        cp -a "${tmp_dir}/unpacked/artifacts/." "$MABOX_ARTIFACT_SRC_DIR/"
+        [[ -f "${MABOX_ARTIFACT_SRC_DIR}/firecracker" ]] && chmod 0755 "${MABOX_ARTIFACT_SRC_DIR}/firecracker"
+        if [[ -f "${MABOX_ARTIFACT_SRC_DIR}/rootfs.ext4" && ! -f "${MABOX_ARTIFACT_SRC_DIR}/dev-rootfs.ext4" ]]; then
+            ln -sf "${MABOX_ARTIFACT_SRC_DIR}/rootfs.ext4" "${MABOX_ARTIFACT_SRC_DIR}/dev-rootfs.ext4"
+        fi
+    fi
+    rm -rf "$tmp_dir"
+    log "Installed unified prebuilt binaries into ${MABOX_BIN_DIR} and artifacts into ${MABOX_ARTIFACT_SRC_DIR}"
+}
+
+install_prebuilt_bundle_if_configured
+
 for bin in mabox-node-agent mabox-ublk-daemon mabox-vm-shim; do
-    [[ -x "${MABOX_BIN_DIR}/${bin}" ]] || die "missing executable ${MABOX_BIN_DIR}/${bin}"
+    [[ -x "${MABOX_BIN_DIR}/${bin}" ]] || die "missing executable ${MABOX_BIN_DIR}/${bin} (set MABOX_BUNDLE_VERSION or MABOX_BUNDLE_URL to fetch prebuilt binaries)"
 done
 
 for pem in /etc/mabox/certs/ca.pem "/etc/mabox/certs/${MABOX_NODE_ID}.pem" "/etc/mabox/certs/${MABOX_NODE_ID}.key"; do
@@ -114,6 +172,37 @@ install_host_packages() {
 }
 
 verify_kernel_devices() {
+    local kver k_maj k_min
+    kver="$(uname -r)"
+    k_maj="$(echo "$kver" | cut -d. -f1)"
+    k_min="$(echo "$kver" | cut -d. -f2 | sed 's/[^0-9].*//')"
+    if (( k_maj < 5 || (k_maj == 5 && k_min < 15) )); then
+        die "host Linux kernel ${kver} is below minimum supported 5.15 (recommended 6.12 LTS; see runtime-deps.toml)"
+    elif (( k_maj < 6 || (k_maj == 6 && k_min < 1) )); then
+        log "WARNING: host kernel ${kver} is below full-feature baseline 6.1 (recommended 6.12 LTS); ublk_drv and io_uring SEND_ZC unavailable"
+    elif (( k_maj == 6 && k_min < 9 )); then
+        log "Host kernel ${kver} meets full-feature baseline (>= 6.1); upgrade to >= 6.9 (6.12 LTS recommended) to unlock FUSE_PASSTHROUGH"
+    else
+        log "Verified host Linux kernel ${kver} (>= 6.9, all kernel fast paths including FUSE_PASSTHROUGH supported)"
+    fi
+
+    if [[ -x "${MABOX_ARTIFACT_SRC_DIR}/firecracker" ]]; then
+        local fc_line fc_ver fc_maj fc_min
+        fc_line="$("${MABOX_ARTIFACT_SRC_DIR}/firecracker" --version 2>/dev/null | head -n1 || true)"
+        fc_ver="$(echo "$fc_line" | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -n1 || true)"
+        if [[ -n "$fc_ver" ]]; then
+            fc_maj="$(echo "$fc_ver" | cut -d. -f1)"
+            fc_min="$(echo "$fc_ver" | cut -d. -f2)"
+            if (( fc_maj < 1 || (fc_maj == 1 && fc_min < 10) )); then
+                die "Firecracker v${fc_ver} is below minimum supported v1.10.0 (recommended v1.18.0; see runtime-deps.toml)"
+            elif (( fc_maj == 1 && fc_min < 14 )); then
+                log "WARNING: Firecracker v${fc_ver} is below full-feature baseline v1.14.0 (recommended v1.18.0); free_page_reporting/pmem/sync_snapshot_files may degrade"
+            else
+                log "Verified Firecracker v${fc_ver} (>= v1.14.0 full-feature baseline)"
+            fi
+        fi
+    fi
+
     log "Loading KVM, vhost_vsock, tun, and ublk_drv kernel modules..."
     modprobe kvm 2>/dev/null || true
     modprobe kvm_intel 2>/dev/null || true

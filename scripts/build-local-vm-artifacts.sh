@@ -3,11 +3,28 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+RUNTIME_DEPS_FILE="${ROOT_DIR}/runtime-deps.toml"
+DEFAULT_ALPINE_BRANCH="v3.20"
+if [[ -f "$RUNTIME_DEPS_FILE" ]]; then
+    _alpine_from_manifest="$(awk '
+        $0 ~ /^[[:space:]]*\[alpine_rootfs\][[:space:]]*$/ { in_sec = 1; next }
+        $0 ~ /^[[:space:]]*\[/ { in_sec = 0; next }
+        in_sec && $0 ~ /^[[:space:]]*branch[[:space:]]*=/ {
+            sub(/^[^=]*=/, "", $0)
+            gsub(/^[[:space:]]*"|"[[:space:]]*$/, "", $0)
+            print $0
+            exit
+        }
+    ' "$RUNTIME_DEPS_FILE")"
+    if [[ -n "$_alpine_from_manifest" ]]; then
+        DEFAULT_ALPINE_BRANCH="$_alpine_from_manifest"
+    fi
+fi
 ARTIFACTS_DIR="${MABOX_ARTIFACTS_DIR:-${HOME}/.mabox/artifacts}"
 CACHE_DIR="${MABOX_CACHE_DIR:-${HOME}/.mabox/cache}"
 ROOTFS_SIZE_MIB="${MABOX_ROOTFS_SIZE_MIB:-512}"
 FORCE_REBUILD="${MABOX_FORCE_REBUILD:-0}"
-ALPINE_BRANCH="${MABOX_ALPINE_BRANCH:-v3.20}"
+ALPINE_BRANCH="${MABOX_ALPINE_BRANCH:-${DEFAULT_ALPINE_BRANCH}}"
 ALPINE_MIRROR="${MABOX_ALPINE_MIRROR:-https://dl-cdn.alpinelinux.org/alpine}"
 OUTPUT_TARBALL="${MABOX_OUTPUT_TARBALL:-}"
 PRINT_MODULES=0

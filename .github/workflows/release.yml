@@ -1,4 +1,4 @@
-name: Release CLI
+name: Release CLI & Unified Production Bundle
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag to build and publish (e.g. v0.1.0)
+        description: Release tag to build and publish (e.g. v0.2.0)
         required: true
 
 permissions:
@@ -92,21 +92,77 @@ jobs:
             ${{ runner.temp }}/dist/mabox-*.tar.gz
             ${{ runner.temp }}/dist/mabox-*.tar.gz.sha256
 
+  build-linux-bundle:
+    name: Build unified Linux production bundle (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+            gnu_target: x86_64-unknown-linux-gnu
+            musl_target: x86_64-unknown-linux-musl
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            gnu_target: aarch64-unknown-linux-gnu
+            musl_target: aarch64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          targets: ${{ matrix.gnu_target }},${{ matrix.musl_target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux bundle & guest kernel build prerequisites
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            build-essential pkg-config libssl-dev libelf-dev bc flex bison \
+            e2fsprogs cpio xz-utils zstd curl python3
+      - name: Resolve release tag
+        id: tag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "value=${TAG}" >> "$GITHUB_OUTPUT"
+      - name: Build unified production bundle (binaries + Firecracker + vmlinux + rootfs)
+        env:
+          TAG: ${{ steps.tag.outputs.value }}
+        run: |
+          ./scripts/build-release-bundle.sh --tag "$TAG" --out "${RUNNER_TEMP}/bundle-dist"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mabox-bundle-linux-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/bundle-dist/mabox-bundle-*.tar.gz
+            ${{ runner.temp }}/bundle-dist/mabox-bundle-*.tar.gz.sha256
+            ${{ runner.temp }}/bundle-dist/bundle-manifest-linux-*.json
+
   publish:
-    name: Publish CLI binaries to GitHub Release
-    needs: build-cli
+    name: Publish CLI & unified bundles to GitHub Release
+    needs: [build-cli, build-linux-bundle]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
-      - name: Combine CLI SHA256SUMS
+      - name: Combine CLI and bundle SHA256SUMS
         run: |
           set -euo pipefail
           cd dist
-          cat mabox-*.tar.gz.sha256 > CLI_SHA256SUMS
-          cat CLI_SHA256SUMS
+          cat mabox-v*.tar.gz.sha256 2>/dev/null || true
+          ls -1 mabox-*.tar.gz.sha256 | grep -v '^mabox-bundle-' | xargs cat > CLI_SHA256SUMS
+          cat mabox-bundle-*.tar.gz.sha256 > BUNDLE_SHA256SUMS
+          cat CLI_SHA256SUMS BUNDLE_SHA256SUMS
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -115,17 +171,17 @@ jobs:
           TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
+          ASSETS=(
+            dist/mabox-*.tar.gz
+            dist/mabox-*.tar.gz.sha256
+            dist/bundle-manifest-linux-*.json
+            dist/CLI_SHA256SUMS
+            dist/BUNDLE_SHA256SUMS
+          )
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" \
-              dist/mabox-*.tar.gz \
-              dist/mabox-*.tar.gz.sha256 \
-              dist/CLI_SHA256SUMS \
-              --clobber
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
           else
-            gh release create "$TAG" \
-              dist/mabox-*.tar.gz \
-              dist/mabox-*.tar.gz.sha256 \
-              dist/CLI_SHA256SUMS \
+            gh release create "$TAG" "${ASSETS[@]}" \
               --target "$TARGET_SHA" \
               --title "mabox ${TAG}" \
               --generate-notes

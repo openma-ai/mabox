@@ -865,12 +865,216 @@ pub struct FirecrackerVersionInfo {
 }
 
 impl FirecrackerVersionInfo {
+    /// Returns the full capability matrix negotiated from this VMM version.
+    #[must_use]
+    pub fn capabilities(&self) -> FirecrackerCapabilities {
+        FirecrackerCapabilities::from_version_str(&self.firecracker_version)
+    }
+
     /// Returns `true` when the reported Firecracker VMM version supports
     /// `PUT /pmem/{id}` (`virtio-pmem` + DAX, introduced in Firecracker v1.12).
     #[must_use]
     pub fn supports_virtio_pmem(&self) -> bool {
-        firecracker_version_supports_pmem(&self.firecracker_version)
+        self.capabilities().virtio_pmem
     }
+}
+
+/// Pinned recommended Firecracker VMM release (kept in lockstep with `runtime-deps.toml`).
+pub const RECOMMENDED_FIRECRACKER_VERSION: (u32, u32, u32) = (1, 18, 0);
+/// Hard minimum supported Firecracker VMM release (kept in lockstep with `runtime-deps.toml`).
+pub const MIN_SUPPORTED_FIRECRACKER_VERSION: (u32, u32, u32) = (1, 10, 0);
+/// Minimum Firecracker VMM release supporting all production features (`PUT /entropy`,
+/// `PUT /pmem/{id}`, `sync_snapshot_files`, and `free_page_reporting`).
+pub const MIN_FULL_FEATURE_FIRECRACKER_VERSION: (u32, u32, u32) = (1, 14, 0);
+
+/// Pinned Firecracker guest kernel version (kept in lockstep with `runtime-deps.toml`).
+pub const RECOMMENDED_GUEST_KERNEL_VERSION: (u32, u32, u32) = (6, 1, 155);
+/// Hard minimum supported Linux host kernel version (kept in lockstep with `runtime-deps.toml`).
+pub const MIN_SUPPORTED_HOST_KERNEL_VERSION: (u32, u32, u32) = (5, 15, 0);
+/// Minimum Linux host kernel version supporting `ublk_drv`, `io_uring SEND_ZC`, and
+/// `UFFDIO_CONTINUE` (kept in lockstep with `runtime-deps.toml`).
+pub const MIN_FULL_FEATURE_HOST_KERNEL_VERSION: (u32, u32, u32) = (6, 1, 0);
+/// Recommended LTS Linux host kernel version unlocking every feature including
+/// `FUSE_PASSTHROUGH` (`>= 6.9`, kept in lockstep with `runtime-deps.toml`).
+pub const RECOMMENDED_HOST_KERNEL_VERSION: (u32, u32, u32) = (6, 12, 0);
+/// Minimum Linux host kernel version for `FUSE_PASSTHROUGH` (`>= 6.9`).
+pub const FUSE_PASSTHROUGH_HOST_KERNEL_MIN: (u32, u32, u32) = (6, 9, 0);
+/// Minimum Linux host kernel version for `ublk_drv` and `io_uring SEND_ZC` (`>= 6.0`).
+pub const UBLK_HOST_KERNEL_MIN: (u32, u32, u32) = (6, 0, 0);
+/// Minimum Linux host kernel version for `UFFDIO_CONTINUE` (`>= 5.13`).
+pub const UFFDIO_CONTINUE_HOST_KERNEL_MIN: (u32, u32, u32) = (5, 13, 0);
+
+/// Extracts the first `(major, minor, patch)` semver-like version triple from a
+/// CLI version string or Linux `osrelease` string (for example `"Firecracker v1.18.0"`,
+/// `"1.14.0"`, `"6.8.0-151-generic"`, or `"6.12"`).
+#[must_use]
+pub fn parse_semver_triple(raw: &str) -> Option<(u32, u32, u32)> {
+    for token in raw.split_whitespace() {
+        let trimmed = token.trim_start_matches(['v', 'V']);
+        let mut parts = trimmed.split('.');
+        let Some(major_str) = parts.next() else {
+            continue;
+        };
+        let Some(minor_str) = parts.next() else {
+            continue;
+        };
+        if major_str.is_empty() || !major_str.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let minor_digits: String = minor_str.chars().take_while(char::is_ascii_digit).collect();
+        if minor_digits.is_empty() {
+            continue;
+        }
+        let patch_digits: String = parts
+            .next()
+            .map_or_default(|p| p.chars().take_while(char::is_ascii_digit).collect());
+        let Ok(major) = major_str.parse::<u32>() else {
+            continue;
+        };
+        let Ok(minor) = minor_digits.parse::<u32>() else {
+            continue;
+        };
+        let patch = if patch_digits.is_empty() {
+            0
+        } else {
+            patch_digits.parse::<u32>().unwrap_or(0)
+        };
+        return Some((major, minor, patch));
+    }
+    None
+}
+
+/// Unified Firecracker VMM capability matrix derived from a single version probe.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct FirecrackerCapabilities {
+    /// Parsed `(major, minor, patch)` version when reported by the binary.
+    pub version: Option<(u32, u32, u32)>,
+    /// True iff `version >= MIN_SUPPORTED_FIRECRACKER_VERSION` (`1.10.0`).
+    pub meets_min_supported: bool,
+    /// True iff `version >= MIN_FULL_FEATURE_FIRECRACKER_VERSION` (`1.14.0`).
+    pub meets_full_feature: bool,
+    /// `PUT /entropy` (`virtio-rng`, Firecracker `>= 1.4`).
+    pub entropy_device: bool,
+    /// `PUT /pmem/{id}` (`virtio-pmem` + DAX, Firecracker `>= 1.12`).
+    pub virtio_pmem: bool,
+    /// `PUT /snapshot/create` `sync_snapshot_files` field (Firecracker `>= 1.12`).
+    pub sync_snapshot_files: bool,
+    /// `PUT /balloon` `free_page_reporting` field (Firecracker `>= 1.14`).
+    pub free_page_reporting: bool,
+}
+
+impl FirecrackerCapabilities {
+    /// Derives the Firecracker capability matrix from a parsed `(major, minor, patch)` version.
+    #[must_use]
+    pub const fn from_version(version: (u32, u32, u32)) -> Self {
+        let (major, minor, _patch) = version;
+        Self {
+            version: Some(version),
+            meets_min_supported: version_at_least(version, MIN_SUPPORTED_FIRECRACKER_VERSION),
+            meets_full_feature: version_at_least(version, MIN_FULL_FEATURE_FIRECRACKER_VERSION),
+            entropy_device: major > 1 || (major == 1 && minor >= 4),
+            virtio_pmem: major > 1 || (major == 1 && minor >= 12),
+            sync_snapshot_files: major > 1 || (major == 1 && minor >= 12),
+            free_page_reporting: major > 1 || (major == 1 && minor >= 14),
+        }
+    }
+
+    /// Parses a Firecracker version string (such as `"Firecracker v1.18.0\n..."` or `"1.11.0"`)
+    /// into a [`FirecrackerCapabilities`] matrix.
+    ///
+    /// When no semver token is present (for example a custom wrapper binary), `version` is `None`
+    /// and all version-gated optional features fail closed (`false`).
+    #[must_use]
+    pub fn from_version_str(raw: &str) -> Self {
+        let first_line = raw.lines().next().unwrap_or(raw);
+        parse_semver_triple(first_line).map_or_else(Self::default, Self::from_version)
+    }
+
+    /// Formats the parsed version as `"vX.Y.Z"` or `"unknown"`.
+    #[must_use]
+    pub fn version_label(&self) -> String {
+        self.version.map_or_else(
+            || "unknown".to_owned(),
+            |(maj, min, pat)| format!("v{maj}.{min}.{pat}"),
+        )
+    }
+}
+
+/// Host Linux kernel version and feature compliance snapshot derived from `/proc/sys/kernel/osrelease`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct HostKernelCapabilities {
+    /// Parsed `(major, minor, patch)` kernel version on Linux, or `None` on non-Linux hosts.
+    pub version: Option<(u32, u32, u32)>,
+    /// True iff `version >= MIN_SUPPORTED_HOST_KERNEL_VERSION` (`5.15.0`).
+    pub meets_min_supported: bool,
+    /// True iff `version >= MIN_FULL_FEATURE_HOST_KERNEL_VERSION` (`6.1.0`).
+    pub meets_full_feature: bool,
+    /// True iff `version >= RECOMMENDED_HOST_KERNEL_VERSION` (`6.12.0`).
+    pub meets_recommended: bool,
+    /// True iff `version >= 5.13.0` (`UFFDIO_CONTINUE` shared lazy memory).
+    pub supports_uffdio_continue: bool,
+    /// True iff `version >= 6.0.0` (`ublk_drv` zero-copy `CoW` rootfs & `io_uring SEND_ZC`).
+    pub supports_ublk_and_send_zc: bool,
+    /// True iff `version >= 6.9.0` (`FUSE_PASSTHROUGH` cached zero-copy reads).
+    pub supports_fuse_passthrough: bool,
+}
+
+impl HostKernelCapabilities {
+    /// Derives host kernel capabilities from a parsed `(major, minor, patch)` version.
+    #[must_use]
+    pub const fn from_version(version: (u32, u32, u32)) -> Self {
+        Self {
+            version: Some(version),
+            meets_min_supported: version_at_least(version, MIN_SUPPORTED_HOST_KERNEL_VERSION),
+            meets_full_feature: version_at_least(version, MIN_FULL_FEATURE_HOST_KERNEL_VERSION),
+            meets_recommended: version_at_least(version, RECOMMENDED_HOST_KERNEL_VERSION),
+            supports_uffdio_continue: version_at_least(version, UFFDIO_CONTINUE_HOST_KERNEL_MIN),
+            supports_ublk_and_send_zc: version_at_least(version, UBLK_HOST_KERNEL_MIN),
+            supports_fuse_passthrough: version_at_least(version, FUSE_PASSTHROUGH_HOST_KERNEL_MIN),
+        }
+    }
+
+    /// Parses a Linux `osrelease` string (such as `"6.8.0-151-generic"` or `"6.12.9-lts"`).
+    #[must_use]
+    pub fn from_osrelease(raw: &str) -> Self {
+        parse_semver_triple(raw).map_or_else(Self::default, Self::from_version)
+    }
+
+    /// Probes the current host Linux kernel from `/proc/sys/kernel/osrelease`.
+    #[must_use]
+    pub fn probe_current() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::read_to_string("/proc/sys/kernel/osrelease")
+                .map(|s| Self::from_osrelease(&s))
+                .unwrap_or_default()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self::default()
+        }
+    }
+
+    /// Formats the parsed version as `"X.Y.Z"` or `"unknown"`.
+    #[must_use]
+    pub fn version_label(&self) -> String {
+        self.version.map_or_else(
+            || "unknown".to_owned(),
+            |(maj, min, pat)| format!("{maj}.{min}.{pat}"),
+        )
+    }
+}
+
+const fn version_at_least(actual: (u32, u32, u32), required: (u32, u32, u32)) -> bool {
+    if actual.0 != required.0 {
+        return actual.0 > required.0;
+    }
+    if actual.1 != required.1 {
+        return actual.1 > required.1;
+    }
+    actual.2 >= required.2
 }
 
 /// Parses a Firecracker version string (e.g. `"1.14.0"` or `"Firecracker v1.18.0"`)
@@ -879,42 +1083,24 @@ impl FirecrackerVersionInfo {
 /// when no semver token is present.
 #[must_use]
 pub fn parse_firecracker_version_free_page_reporting(raw: &str) -> Option<bool> {
-    for token in raw.split_whitespace() {
-        let trimmed = token.trim_start_matches(['v', 'V']);
-        let mut parts = trimmed.split('.');
-        let Some(major_str) = parts.next() else {
-            continue;
-        };
-        let Some(minor_str) = parts.next() else {
-            continue;
-        };
-        let minor_digits: String = minor_str.chars().take_while(char::is_ascii_digit).collect();
-        if let (Ok(major), Ok(minor)) = (major_str.parse::<u32>(), minor_digits.parse::<u32>()) {
-            return Some((major, minor) >= (1, 14));
-        }
-    }
-    None
+    let caps = FirecrackerCapabilities::from_version_str(raw);
+    caps.version.map(|_| caps.free_page_reporting)
 }
 
 /// Parses a Firecracker version string (e.g., `"1.18.0"`, `"v1.12.1"`, or
 /// `"Firecracker v1.18.0"`) and returns `true` iff `(major, minor) >= (1, 12)`.
 #[must_use]
 pub fn firecracker_version_supports_pmem(raw: &str) -> bool {
-    for token in raw.split_whitespace() {
-        let trimmed = token.trim_start_matches(['v', 'V']);
-        let mut parts = trimmed.split('.');
-        let Some(major_str) = parts.next() else {
-            continue;
-        };
-        let Some(minor_str) = parts.next() else {
-            continue;
-        };
-        let minor_digits: String = minor_str.chars().take_while(char::is_ascii_digit).collect();
-        if let (Ok(major), Ok(minor)) = (major_str.parse::<u32>(), minor_digits.parse::<u32>()) {
-            return (major, minor) >= (1, 12);
-        }
-    }
-    false
+    FirecrackerCapabilities::from_version_str(raw).virtio_pmem
+}
+
+/// Parses a Firecracker version string and returns `Some(true)` if `PUT /snapshot/create`
+/// accepts `sync_snapshot_files` (`>= v1.12`), `Some(false)` if older (`v1.11.x`), or
+/// `None` when no semver token is present.
+#[must_use]
+pub fn parse_firecracker_version_sync_snapshot_files(raw: &str) -> Option<bool> {
+    let caps = FirecrackerCapabilities::from_version_str(raw);
+    caps.version.map(|_| caps.sync_snapshot_files)
 }
 
 /// Portable Firecracker static CPU template used to pin CPUID/MSR features
@@ -2965,5 +3151,105 @@ mod tests {
 
         server.join().expect("server join");
         let _ = std::fs::remove_file(&socket_path);
+    }
+
+    #[test]
+    fn unified_firecracker_and_host_kernel_capabilities_match_runtime_deps_toml() {
+        let toml_text = include_str!("../../../runtime-deps.toml");
+        let lookup = |section: &str, key: &str| -> String {
+            let mut in_sec = false;
+            for line in toml_text.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                    in_sec = &trimmed[1..trimmed.len() - 1] == section;
+                    continue;
+                }
+                if in_sec
+                    && let Some((k, v)) = trimmed.split_once('=')
+                    && k.trim() == key
+                {
+                    return v.trim().trim_matches('"').to_owned();
+                }
+            }
+            panic!("missing {section}.{key} in runtime-deps.toml");
+        };
+
+        assert_eq!(
+            super::parse_semver_triple(&lookup("firecracker", "version")),
+            Some(super::RECOMMENDED_FIRECRACKER_VERSION)
+        );
+        assert_eq!(
+            super::parse_semver_triple(&lookup("firecracker", "min_supported")),
+            Some(super::MIN_SUPPORTED_FIRECRACKER_VERSION)
+        );
+        assert_eq!(
+            super::parse_semver_triple(&lookup("firecracker", "min_full_feature")),
+            Some(super::MIN_FULL_FEATURE_FIRECRACKER_VERSION)
+        );
+        assert_eq!(
+            super::parse_semver_triple(&lookup("guest_kernel", "version")),
+            Some(super::RECOMMENDED_GUEST_KERNEL_VERSION)
+        );
+        assert_eq!(
+            super::parse_semver_triple(&lookup("host_kernel", "min_supported")),
+            Some(super::MIN_SUPPORTED_HOST_KERNEL_VERSION)
+        );
+        assert_eq!(
+            super::parse_semver_triple(&lookup("host_kernel", "min_full_feature")),
+            Some(super::MIN_FULL_FEATURE_HOST_KERNEL_VERSION)
+        );
+        assert_eq!(
+            super::parse_semver_triple(&lookup("host_kernel", "recommended")),
+            Some(super::RECOMMENDED_HOST_KERNEL_VERSION)
+        );
+        assert_eq!(
+            super::parse_semver_triple(&lookup("host_kernel", "fuse_passthrough_min")),
+            Some(super::FUSE_PASSTHROUGH_HOST_KERNEL_MIN)
+        );
+        assert_eq!(
+            super::parse_semver_triple(&lookup("host_kernel", "ublk_min")),
+            Some(super::UBLK_HOST_KERNEL_MIN)
+        );
+        assert_eq!(
+            super::parse_semver_triple(&lookup("host_kernel", "uffdio_continue_min")),
+            Some(super::UFFDIO_CONTINUE_HOST_KERNEL_MIN)
+        );
+
+        let v111 = super::FirecrackerCapabilities::from_version_str("Firecracker v1.11.0\n");
+        assert!(v111.meets_min_supported);
+        assert!(!v111.meets_full_feature);
+        assert!(v111.entropy_device);
+        assert!(!v111.virtio_pmem);
+        assert!(!v111.sync_snapshot_files);
+        assert!(!v111.free_page_reporting);
+
+        let v112 = super::FirecrackerCapabilities::from_version_str("1.12.1");
+        assert!(v112.virtio_pmem);
+        assert!(v112.sync_snapshot_files);
+        assert!(!v112.free_page_reporting);
+
+        let v118 = super::FirecrackerCapabilities::from_version_str("Firecracker v1.18.0");
+        assert!(v118.meets_min_supported);
+        assert!(v118.meets_full_feature);
+        assert!(v118.entropy_device);
+        assert!(v118.virtio_pmem);
+        assert!(v118.sync_snapshot_files);
+        assert!(v118.free_page_reporting);
+        assert_eq!(v118.version_label(), "v1.18.0");
+
+        let k68 = super::HostKernelCapabilities::from_osrelease("6.8.0-151-generic");
+        assert!(k68.meets_min_supported);
+        assert!(k68.meets_full_feature);
+        assert!(!k68.meets_recommended);
+        assert!(k68.supports_uffdio_continue);
+        assert!(k68.supports_ublk_and_send_zc);
+        assert!(!k68.supports_fuse_passthrough);
+
+        let k612 = super::HostKernelCapabilities::from_osrelease("6.12.9-lts");
+        assert!(k612.meets_recommended);
+        assert!(k612.supports_fuse_passthrough);
     }
 }

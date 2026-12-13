@@ -839,7 +839,11 @@ fn find_binary_on_path(binary_name: &str) -> Option<PathBuf> {
 pub struct HostRuntimeReport {
     pub os: String,
     pub arch: String,
+    #[serde(default)]
+    pub host_kernel: mabox_firecracker::HostKernelCapabilities,
     pub firecracker: FirecrackerHostReport,
+    #[serde(default)]
+    pub firecracker_caps: mabox_firecracker::FirecrackerCapabilities,
     pub firecracker_artifacts_configured: bool,
     pub uffd_supported: bool,
     pub lazy_memory: LazyMemoryReport,
@@ -913,6 +917,14 @@ pub fn probe_host_runtime_report() -> HostRuntimeReport {
     let firecracker_bin = env::var_os("MABOX_FIRECRACKER_BIN")
         .map(PathBuf::from)
         .filter(|path| path.is_file());
+    let firecracker_caps = firecracker_bin
+        .as_deref()
+        .map(crate::probe_firecracker_capabilities)
+        .or_else(|| {
+            find_binary_on_path("firecracker").map(|p| crate::probe_firecracker_capabilities(&p))
+        })
+        .unwrap_or_default();
+    let host_kernel = mabox_firecracker::HostKernelCapabilities::probe_current();
     let kernel_image = env::var_os("MABOX_KERNEL_IMAGE")
         .map(PathBuf::from)
         .filter(|path| path.is_file());
@@ -937,7 +949,9 @@ pub fn probe_host_runtime_report() -> HostRuntimeReport {
     HostRuntimeReport {
         os: env::consts::OS.to_owned(),
         arch: env::consts::ARCH.to_owned(),
+        host_kernel,
         firecracker: host.into(),
+        firecracker_caps,
         firecracker_artifacts_configured,
         uffd_supported: uffd_is_supported(),
         lazy_memory: lazy.into(),
@@ -3076,11 +3090,13 @@ mod tests {
         HostRuntimeReport {
             os: "macos".to_owned(),
             arch: "aarch64".to_owned(),
+            host_kernel: mabox_firecracker::HostKernelCapabilities::default(),
             firecracker: FirecrackerHostReport {
                 kvm,
                 vsock: false,
                 tun: false,
             },
+            firecracker_caps: mabox_firecracker::FirecrackerCapabilities::default(),
             firecracker_artifacts_configured: artifacts,
             uffd_supported: false,
             lazy_memory: LazyMemoryReport {

@@ -19,19 +19,50 @@
 
 set -euo pipefail
 
-KERNEL_VERSION="${MABOX_KERNEL_VERSION:-6.1.155}"
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+RUNTIME_DEPS_FILE="${ROOT_DIR}/runtime-deps.toml"
+
+read_runtime_dep() {
+    local section="$1" key="$2" default_val="$3"
+    if [[ ! -f "$RUNTIME_DEPS_FILE" ]]; then
+        printf '%s' "$default_val"
+        return
+    fi
+    local val
+    val="$(awk -v sec="[$section]" -v k="$key" '
+        $0 ~ /^[[:space:]]*#/ || $0 ~ /^[[:space:]]*$/ { next }
+        $0 ~ /^[[:space:]]*\[.*\][[:space:]]*$/ { in_sec = ($0 == sec); next }
+        in_sec {
+            split($0, a, "=")
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", a[1])
+            if (a[1] == k) {
+                sub(/^[^=]*=/, "", $0)
+                gsub(/^[[:space:]]*"|"[[:space:]]*$/, "", $0)
+                print $0
+                exit
+            }
+        }
+    ' "$RUNTIME_DEPS_FILE")"
+    printf '%s' "${val:-$default_val}"
+}
+
+DEFAULT_KERNEL_VERSION="$(read_runtime_dep guest_kernel version 6.1.155)"
+DEFAULT_FC_CONFIG_REF="$(read_runtime_dep guest_kernel firecracker_config_ref v1.18.0)"
+
+KERNEL_VERSION="${MABOX_KERNEL_VERSION:-${DEFAULT_KERNEL_VERSION}}"
 TARGET_ARCH="${MABOX_TARGET_ARCH:-$(uname -m)}"
 # HOME may be unset under service managers / remote exec agents (set -u).
 USER_HOME="${HOME:-$( (getent passwd "$(id -u)" 2>/dev/null || true) | cut -d: -f6)}"
 OUT_DIR="${MABOX_KERNEL_OUT_DIR:-${USER_HOME:-/tmp}/.mabox/artifacts}"
 JOBS="${MABOX_KERNEL_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}"
-FIRECRACKER_CONFIG_REF="${MABOX_FIRECRACKER_CONFIG_REF:-main}"
+FIRECRACKER_CONFIG_REF="${MABOX_FIRECRACKER_CONFIG_REF:-${DEFAULT_FC_CONFIG_REF}}"
 PRINT_OPTIONS=0
 
-# Container runtime options required by dockerd / containerd / runc / podman,
-# Docker bridge networking (NAT, MASQUERADE, DNAT port publishing, embedded DNS
-# redirect, conntrack, FORWARD filtering), rootless/fuse-overlayfs and tun.
+# Required mabox microVM + container runtime options:
+# - virtio-rng (#104), virtio-pmem + DAX, virtio-balloon (#224/#238), FUSE/virtiofs (#143)
+# - dockerd / containerd / runc / podman, bridge NAT/MASQUERADE/conntrack, overlayfs, tun.
 CONTAINER_KERNEL_OPTIONS=(
+    HW_RANDOM_VIRTIO VIRTIO_PMEM BLK_DEV_PMEM FS_DAX VIRTIO_BALLOON VIRTIO_FS
     NAMESPACES NET_NS PID_NS IPC_NS UTS_NS USER_NS CGROUPS CGROUP_BPF BPF_SYSCALL
     POSIX_MQUEUE KEYS SECCOMP OVERLAY_FS FUSE_FS TUN VETH BRIDGE BRIDGE_NETFILTER
     VXLAN MACVLAN IPVLAN DUMMY

@@ -41,9 +41,9 @@ use mabox_node::{
     RuntimeSelection, SandboxTelemetrySnapshot, ShardedWorkerConfig, WorkerPollRequest,
     WorkerPollResponse, WslRuntime, WslRuntimeConfig, auto_worker_concurrency, auto_worker_shards,
     cleanup_sharded_orphans, detect_host_memory, detect_local_host_memory_mib,
-    probe_host_runtime_report, probe_lazy_memory_capabilities, reattach_sharded_sandboxes,
-    require_firecracker_host, resolve_availability_zone, run_sharded_worker,
-    start_peer_artifact_server,
+    probe_firecracker_capabilities, probe_host_runtime_report, probe_lazy_memory_capabilities,
+    reattach_sharded_sandboxes, require_firecracker_host, resolve_availability_zone,
+    run_sharded_worker, start_peer_artifact_server,
 };
 #[cfg(test)]
 use mabox_node::{CheckpointRef, RuntimeControl};
@@ -180,18 +180,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "preflight" => {
             let capabilities = require_firecracker_host()?;
             let lazy = probe_lazy_memory_capabilities();
-            println!(
-                "{{\"kvm\":{},\"vsock\":{},\"tun\":{},\"uffd\":{},\"lazy_memory\":{{\"ublk\":{},\"io_uring\":{},\"soft_dirty\":{},\"process_vm_readv\":{},\"nvme\":{}}}}}",
-                capabilities.kvm,
-                capabilities.vsock,
-                capabilities.tun,
-                uffd_is_supported(),
-                lazy.ublk,
-                lazy.io_uring,
-                lazy.soft_dirty,
-                lazy.process_vm_readv,
-                lazy.nvme
-            );
+            let host_kernel = mabox_firecracker::HostKernelCapabilities::probe_current();
+            let firecracker_caps = env::var_os("MABOX_FIRECRACKER_BIN")
+                .map(PathBuf::from)
+                .filter(|p| p.is_file())
+                .map_or_default(|p| probe_firecracker_capabilities(&p));
+            let payload = serde_json::json!({
+                "kvm": capabilities.kvm,
+                "vsock": capabilities.vsock,
+                "tun": capabilities.tun,
+                "uffd": uffd_is_supported(),
+                "lazy_memory": {
+                    "ublk": lazy.ublk,
+                    "io_uring": lazy.io_uring,
+                    "soft_dirty": lazy.soft_dirty,
+                    "process_vm_readv": lazy.process_vm_readv,
+                    "nvme": lazy.nvme,
+                },
+                "host_kernel": host_kernel,
+                "firecracker_caps": firecracker_caps,
+            });
+            println!("{payload}");
         }
         "probe" => {
             let report = probe_host_runtime_report();
@@ -765,6 +774,42 @@ fn build_control_backend_runtime(
         RuntimeBackendKind::Firecracker => {
             let capabilities = require_firecracker_host()?;
             let firecracker_bin = required_path("MABOX_FIRECRACKER_BIN")?;
+            let fc_caps = probe_firecracker_capabilities(&firecracker_bin);
+            if fc_caps.version.is_some() && !fc_caps.meets_min_supported {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!(
+                        "Firecracker {} is below minimum supported v{}.{}.{} (recommended v{}.{}.{}; see runtime-deps.toml)",
+                        fc_caps.version_label(),
+                        mabox_firecracker::MIN_SUPPORTED_FIRECRACKER_VERSION.0,
+                        mabox_firecracker::MIN_SUPPORTED_FIRECRACKER_VERSION.1,
+                        mabox_firecracker::MIN_SUPPORTED_FIRECRACKER_VERSION.2,
+                        mabox_firecracker::RECOMMENDED_FIRECRACKER_VERSION.0,
+                        mabox_firecracker::RECOMMENDED_FIRECRACKER_VERSION.1,
+                        mabox_firecracker::RECOMMENDED_FIRECRACKER_VERSION.2,
+                    ),
+                )
+                .into());
+            }
+            if fc_caps.version.is_some() && !fc_caps.meets_full_feature {
+                tracing::warn!(
+                    firecracker_version = %fc_caps.version_label(),
+                    pmem = fc_caps.virtio_pmem,
+                    sync_snapshot_files = fc_caps.sync_snapshot_files,
+                    free_page_reporting = fc_caps.free_page_reporting,
+                    "Firecracker binary is below full-feature baseline v1.14.0 (recommended v1.18.0); optional features will auto-degrade"
+                );
+            }
+            let host_kernel = mabox_firecracker::HostKernelCapabilities::probe_current();
+            if host_kernel.version.is_some() && !host_kernel.meets_full_feature {
+                tracing::warn!(
+                    host_kernel = %host_kernel.version_label(),
+                    meets_min_supported = host_kernel.meets_min_supported,
+                    ublk_send_zc = host_kernel.supports_ublk_and_send_zc,
+                    fuse_passthrough = host_kernel.supports_fuse_passthrough,
+                    "Host Linux kernel is below full-feature baseline 6.1 (recommended 6.12 LTS); some kernel fast paths are unavailable"
+                );
+            }
             let kernel_image = required_path("MABOX_KERNEL_IMAGE")?;
             let mut config =
                 runtime_config(firecracker_bin, kernel_image, state_dir.to_path_buf())?;

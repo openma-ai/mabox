@@ -22,9 +22,9 @@ use mabox_control::{
 use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use mabox_firecracker::{
     BootSource, CpuTemplate, Drive, DriveCacheType, DriveIoEngine, EntropyDevice,
-    FirecrackerClient, FirecrackerError, FirecrackerSession, MachineConfig, MemoryBackend,
-    MemoryBackendType, NetworkInterface, NetworkOverride, PmemDevice, RateLimiter, SnapshotCreate,
-    SnapshotLoad, SnapshotType, Vsock, VsockOverride, firecracker_version_supports_pmem,
+    FirecrackerCapabilities, FirecrackerClient, FirecrackerError, FirecrackerSession,
+    MachineConfig, MemoryBackend, MemoryBackendType, NetworkInterface, NetworkOverride, PmemDevice,
+    RateLimiter, SnapshotCreate, SnapshotLoad, SnapshotType, Vsock, VsockOverride,
 };
 use mabox_protocol::{DirEntry, Frame, OutputStream, Payload, read_frame, write_frame};
 use mabox_proxy::{
@@ -2447,17 +2447,15 @@ pub struct FirecrackerRuntime {
     cpu_allocator: PhysicalCoreAllocator,
     apply_os_cpu_affinity: bool,
     secret_resolver: SecretResolver,
-    /// Cached runtime probe of Firecracker `>= v1.12` `PUT /pmem/{id}` support
-    /// (zero-config auto-promotion for Route A DAX mounts & Route B VFS slab).
-    pmem_dax_supported: std::sync::OnceLock<bool>,
+    /// Cached unified runtime probe of Firecracker VMM capabilities from a single
+    /// `firecracker --version` invocation (`PUT /entropy`, `PUT /pmem/{id}`,
+    /// `sync_snapshot_files`, `free_page_reporting`).
+    firecracker_caps: std::sync::OnceLock<FirecrackerCapabilities>,
     /// Per-kernel-image cache of whether the uncompressed `vmlinux`/`Image`
     /// binary has `CONFIG_VIRTIO_PMEM=y` + `CONFIG_BLK_DEV_PMEM=y` compiled in,
     /// preventing Route A/B promotion on stock `ComputeSDK` kernels that lack
     /// `/dev/pmemX` drivers.
     kernel_pmem_cache: Mutex<HashMap<PathBuf, bool>>,
-    /// Cached runtime probe of Firecracker `>= v1.14` `free_page_reporting`
-    /// support (`None` when binary does not emit a Firecracker version string).
-    free_page_reporting_bin_supported: std::sync::OnceLock<Option<bool>>,
     /// Per-custom-kernel cache of whether the uncompressed kernel image
     /// contains `virtio_balloon\0` for automatic `free_page_reporting`.
     kernel_balloon_fpr_cache: Mutex<HashMap<PathBuf, bool>>,
@@ -2525,9 +2523,8 @@ impl FirecrackerRuntime {
             cpu_allocator: PhysicalCoreAllocator::detect_host(),
             apply_os_cpu_affinity: true,
             secret_resolver: SecretResolver::from_env(),
-            pmem_dax_supported: std::sync::OnceLock::new(),
+            firecracker_caps: std::sync::OnceLock::new(),
             kernel_pmem_cache: Mutex::new(HashMap::new()),
-            free_page_reporting_bin_supported: std::sync::OnceLock::new(),
             kernel_balloon_fpr_cache: Mutex::new(HashMap::new()),
         }
     }
@@ -2574,9 +2571,8 @@ impl FirecrackerRuntime {
             cpu_allocator: PhysicalCoreAllocator::detect_host(),
             apply_os_cpu_affinity: true,
             secret_resolver: SecretResolver::from_env(),
-            pmem_dax_supported: std::sync::OnceLock::new(),
+            firecracker_caps: std::sync::OnceLock::new(),
             kernel_pmem_cache: Mutex::new(HashMap::new()),
-            free_page_reporting_bin_supported: std::sync::OnceLock::new(),
             kernel_balloon_fpr_cache: Mutex::new(HashMap::new()),
         }
     }
@@ -2644,11 +2640,19 @@ impl FirecrackerRuntime {
             cpu_allocator: PhysicalCoreAllocator::detect_host(),
             apply_os_cpu_affinity: true,
             secret_resolver: SecretResolver::from_env(),
-            pmem_dax_supported: std::sync::OnceLock::new(),
+            firecracker_caps: std::sync::OnceLock::new(),
             kernel_pmem_cache: Mutex::new(HashMap::new()),
-            free_page_reporting_bin_supported: std::sync::OnceLock::new(),
             kernel_balloon_fpr_cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Returns the cached unified [`FirecrackerCapabilities`] probed from a single
+    /// `firecracker --version` invocation.
+    #[must_use]
+    pub fn firecracker_capabilities(&self) -> FirecrackerCapabilities {
+        *self
+            .firecracker_caps
+            .get_or_init(|| probe_firecracker_capabilities(&self.config.firecracker_bin))
     }
 
     /// Auto-probes whether the configured Firecracker binary supports
@@ -2656,9 +2660,19 @@ impl FirecrackerRuntime {
     /// `virtio-pmem` DAX promotion.
     #[must_use]
     pub fn supports_virtio_pmem_dax(&self) -> bool {
-        *self
-            .pmem_dax_supported
-            .get_or_init(|| probe_firecracker_pmem_support(&self.config.firecracker_bin))
+        let disabled = std::env::var("MABOX_DISABLE_PMEM_DAX")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+        !disabled && self.firecracker_capabilities().virtio_pmem
+    }
+
+    /// Auto-probes whether `PUT /snapshot/create` accepts `sync_snapshot_files`
+    /// (`>= v1.12`). Binaries that do not emit a Firecracker version string
+    /// (for example mock/test shims) default to `true` and still fall back
+    /// automatically on HTTP 400.
+    #[must_use]
+    pub fn supports_sync_snapshot_files(&self) -> bool {
+        let caps = self.firecracker_capabilities();
+        caps.version.is_none() || caps.sync_snapshot_files
     }
 
     /// Auto-probes whether `virtio-balloon` `free_page_reporting` is supported
@@ -2674,10 +2688,8 @@ impl FirecrackerRuntime {
         kernel_image: &Path,
         is_custom_kernel: bool,
     ) -> bool {
-        let bin_probe = *self.free_page_reporting_bin_supported.get_or_init(|| {
-            probe_firecracker_free_page_reporting_support(&self.config.firecracker_bin)
-        });
-        if bin_probe == Some(false) {
+        let caps = self.firecracker_capabilities();
+        if caps.version.is_some() && !caps.free_page_reporting {
             return false;
         }
         if !is_custom_kernel {
@@ -7351,6 +7363,7 @@ impl RuntimeControl for FirecrackerRuntime {
             snapshot_result,
             elapsed,
         ) = {
+            let sync_snapshot_files = self.supports_sync_snapshot_files().then_some(false);
             let record = self
                 .sandboxes
                 .get_mut(id)
@@ -7363,24 +7376,37 @@ impl RuntimeControl for FirecrackerRuntime {
             let incremental =
                 settings.track_dirty_pages && record.last_checkpoint.is_some() && !has_ublk_rootfs;
             let snapshot_started_at = Instant::now();
-            let snapshot_result = record
-                .session
-                .create_snapshot(&SnapshotCreate {
-                    snapshot_type: if incremental {
-                        SnapshotType::Diff
-                    } else {
-                        SnapshotType::Full
-                    },
-                    snapshot_path: snapshot_path.display().to_string(),
-                    mem_file_path: mem_file_path.display().to_string(),
-                    // The storage import below hashes and fsyncs each snapshot file
-                    // before publishing the checkpoint manifest. Avoid paying for
-                    // Firecracker's redundant fsync while the sandbox is paused.
-                    // The checkpoint only becomes visible after the durable CAS
-                    // import and manifest commit complete.
-                    sync_snapshot_files: Some(false),
-                })
-                .map_err(FirecrackerRuntimeError::Api);
+            let mut snapshot_req = SnapshotCreate {
+                snapshot_type: if incremental {
+                    SnapshotType::Diff
+                } else {
+                    SnapshotType::Full
+                },
+                snapshot_path: snapshot_path.display().to_string(),
+                mem_file_path: mem_file_path.display().to_string(),
+                // The storage import below hashes and fsyncs each snapshot file
+                // before publishing the checkpoint manifest. Avoid paying for
+                // Firecracker's redundant fsync while the sandbox is paused on
+                // Firecracker >= v1.12; omit on older binaries (v1.11.x).
+                sync_snapshot_files,
+            };
+            let snapshot_result = match record.session.create_snapshot(&snapshot_req) {
+                Ok(()) => Ok(()),
+                Err(FirecrackerError::Api { status: 400, body })
+                    if snapshot_req.sync_snapshot_files.is_some()
+                        && body.contains("sync_snapshot_files") =>
+                {
+                    tracing::debug!(
+                        "Firecracker rejected sync_snapshot_files on PUT /snapshot/create; retrying without it"
+                    );
+                    snapshot_req.sync_snapshot_files = None;
+                    record
+                        .session
+                        .create_snapshot(&snapshot_req)
+                        .map_err(FirecrackerRuntimeError::Api)
+                }
+                Err(err) => Err(FirecrackerRuntimeError::Api(err)),
+            };
             let ublk_cow_snapshot = if snapshot_result.is_ok()
                 && let Some(ublk) = record.ublk_rootfs.as_ref()
             {
@@ -9013,47 +9039,44 @@ impl FirecrackerRuntime {
     }
 }
 
-/// Probes `firecracker --version` with a bounded timeout (`250 ms`) to check
-/// whether a custom Firecracker binary supports `free_page_reporting`
-/// (`>= v1.11`). Returns `Some(true/false)` when a Firecracker semver string
-/// is parsed, or `None` when no version line is produced (e.g., default
-/// artifact wrapper or offline mock binary).
-fn probe_firecracker_free_page_reporting_support(firecracker_bin: &Path) -> Option<bool> {
-    let mut child = Command::new(firecracker_bin)
+/// Probes `firecracker --version` with a bounded timeout (`1 s`) and returns
+/// the unified [`FirecrackerCapabilities`] matrix for `firecracker_bin`.
+#[must_use]
+pub fn probe_firecracker_capabilities(firecracker_bin: &Path) -> FirecrackerCapabilities {
+    let Ok(mut child) = Command::new(firecracker_bin)
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .ok()?;
+    else {
+        return FirecrackerCapabilities::default();
+    };
     let deadline = Instant::now() + Duration::from_secs(1);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
                 if !status.success() {
-                    return None;
+                    return FirecrackerCapabilities::default();
                 }
                 let mut stdout = String::new();
                 if let Some(mut out) = child.stdout.take() {
                     let _ = out.read_to_string(&mut stdout);
                 }
-                let first_line = stdout.lines().next()?;
-                return mabox_firecracker::parse_firecracker_version_free_page_reporting(
-                    first_line,
-                );
+                return FirecrackerCapabilities::from_version_str(&stdout);
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return None;
+                    return FirecrackerCapabilities::default();
                 }
                 thread::sleep(Duration::from_millis(5));
             }
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+                return FirecrackerCapabilities::default();
             }
         }
     }
@@ -9097,58 +9120,24 @@ fn probe_kernel_image_supports_virtio_balloon(kernel_image: &Path) -> bool {
 /// determine whether the local Firecracker binary supports `PUT /pmem/{id}`
 /// (`>= v1.12`). Returns `false` when the binary is unavailable, hangs, is
 /// older than `1.12`, or `MABOX_DISABLE_PMEM_DAX=1`.
+#[cfg(test)]
 fn probe_firecracker_pmem_support(firecracker_bin: &Path) -> bool {
     let disabled = std::env::var("MABOX_DISABLE_PMEM_DAX")
         .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
     if disabled {
         return false;
     }
-    let Ok(mut child) = Command::new(firecracker_bin)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return false;
-    };
-    let deadline = Instant::now() + Duration::from_secs(1);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return false;
-                }
-                let mut stdout = String::new();
-                if let Some(mut out) = child.stdout.take() {
-                    let _ = out.read_to_string(&mut stdout);
-                }
-                return parse_firecracker_cli_version_supports_pmem(&stdout);
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return false;
-                }
-                thread::sleep(Duration::from_millis(5));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return false;
-            }
-        }
-    }
+    probe_firecracker_capabilities(firecracker_bin).virtio_pmem
 }
 
+#[cfg(test)]
 fn parse_firecracker_cli_version_supports_pmem(stdout: &str) -> bool {
     let Some(first_line) = stdout.lines().next() else {
         return false;
     };
     first_line
         .split_whitespace()
-        .any(firecracker_version_supports_pmem)
+        .any(mabox_firecracker::firecracker_version_supports_pmem)
 }
 
 /// Scans an uncompressed Firecracker guest kernel image (`vmlinux` ELF on
@@ -15444,10 +15433,18 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         std::fs::write(&fc_new, "#!/bin/sh\necho 'Firecracker v1.18.0'\n").unwrap();
         std::fs::set_permissions(&fc_new, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(super::probe_firecracker_pmem_support(&fc_new));
+        let rt_new =
+            FirecrackerRuntime::new(super::FirecrackerRuntimeConfig::new(&fc_new, &root, &root));
+        assert!(rt_new.supports_sync_snapshot_files());
+        assert!(rt_new.firecracker_capabilities().meets_full_feature);
 
         let fc_old = root.join("fc-1.11.sh");
         std::fs::write(&fc_old, "#!/bin/sh\necho 'Firecracker v1.11.0'\n").unwrap();
         std::fs::set_permissions(&fc_old, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let rt_old =
+            FirecrackerRuntime::new(super::FirecrackerRuntimeConfig::new(&fc_old, &root, &root));
+        assert!(!rt_old.supports_sync_snapshot_files());
+        assert!(!rt_old.firecracker_capabilities().meets_full_feature);
         assert!(!super::probe_firecracker_pmem_support(&fc_old));
 
         // Verify `configure_new_vm_with_settings` issues `PUT /pmem/{id}` for both Route A and Route B!

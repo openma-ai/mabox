@@ -206,7 +206,7 @@ impl InodeTableState {
 
     /// Promotes a clean unpinned non-root inode to the MRU tail on access.
     pub fn touch(&mut self, ino: u64) {
-        if ino != VFS_ROOT_INO && self.evictable_lru.contains(&ino) {
+        if ino != VFS_ROOT_INO {
             self.evictable_lru.move_to_back(&ino);
         }
     }
@@ -827,5 +827,265 @@ mod tests {
         assert_eq!(tbl.forget(2, 1), Some(2));
         assert!(!tbl.contains(2));
         tbl.check_invariants().unwrap();
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn inode_table_accessors_pins_fsm_and_anti_vacuity_invariants() {
+        // Every individual pin field alone makes InodePinState::is_pinned() true.
+        assert!(!InodePinState::default().is_pinned());
+        assert!(
+            InodePinState {
+                nlookup: 1,
+                ..InodePinState::default()
+            }
+            .is_pinned()
+        );
+        assert!(
+            InodePinState {
+                open_handles: 1,
+                ..InodePinState::default()
+            }
+            .is_pinned()
+        );
+        assert!(
+            InodePinState {
+                backing_pins: 1,
+                ..InodePinState::default()
+            }
+            .is_pinned()
+        );
+        assert!(
+            InodePinState {
+                lisafs_pins: 1,
+                ..InodePinState::default()
+            }
+            .is_pinned()
+        );
+        assert!(
+            InodePinState {
+                staged_dirty: true,
+                ..InodePinState::default()
+            }
+            .is_pinned()
+        );
+        assert!(
+            InodePinState {
+                snapshot_pinned: true,
+                ..InodePinState::default()
+            }
+            .is_pinned()
+        );
+
+        // Basic accessors: max_inodes, len, is_empty, evictable_len, last_enospc, pin_state, is_pinned.
+        assert_eq!(InodeTableState::new(0).max_inodes(), 1);
+        let mut tbl = InodeTableState::new(6);
+        assert_eq!(tbl.max_inodes(), 6);
+        assert_eq!(tbl.len(), 1);
+        assert!(!tbl.is_empty());
+        assert_eq!(tbl.evictable_len(), 0);
+        assert!(!tbl.last_enospc());
+        assert_eq!(tbl.pin_state(999), None);
+        assert!(tbl.is_pinned(VFS_ROOT_INO));
+        assert!(!tbl.is_pinned(999));
+        assert_eq!(tbl.pinned_non_root_inodes(), Vec::<u64>::new());
+
+        // Admit clean and pinned inodes; verify admit() OR-merges staged_dirty & snapshot_pinned
+        // and enforces backing_pins <= open_handles cleanly.
+        assert_eq!(tbl.admit(2, InodePinState::default()), Ok(None));
+        assert_eq!(
+            tbl.admit(
+                3,
+                InodePinState {
+                    open_handles: 1,
+                    backing_pins: 0,
+                    ..InodePinState::default()
+                },
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            tbl.admit(
+                4,
+                InodePinState {
+                    open_handles: 0,
+                    backing_pins: 1,
+                    ..InodePinState::default()
+                },
+            ),
+            Err(InodeTableError::BackingRequiresOpenHandle)
+        );
+        assert_eq!(tbl.len(), 3);
+        assert_eq!(tbl.evictable_len(), 1);
+        assert!(!tbl.is_pinned(2));
+        assert!(tbl.is_pinned(3));
+        assert_eq!(tbl.pinned_non_root_inodes(), vec![3]);
+
+        // Re-admitting inode 2 with staged_dirty + snapshot_pinned OR-merges flags and pins it.
+        assert_eq!(
+            tbl.admit(
+                2,
+                InodePinState {
+                    staged_dirty: true,
+                    snapshot_pinned: true,
+                    ..InodePinState::default()
+                },
+            ),
+            Ok(None)
+        );
+        let st2 = tbl.pin_state(2).unwrap();
+        assert!(st2.staged_dirty);
+        assert!(st2.snapshot_pinned);
+        assert!(tbl.is_pinned(2));
+        assert_eq!(tbl.pinned_non_root_inodes(), vec![2, 3]);
+        // Re-admitting with false flags preserves existing true flags (|=, not &=).
+        assert_eq!(tbl.admit(2, InodePinState::default()), Ok(None));
+        let st2_again = tbl.pin_state(2).unwrap();
+        assert!(st2_again.staged_dirty);
+        assert!(st2_again.snapshot_pinned);
+
+        // Clear staged_dirty / snapshot_pinned on root (no-op) and on unlinked inode 2.
+        assert_eq!(tbl.set_staged_dirty(VFS_ROOT_INO, true), None);
+        assert!(!tbl.pin_state(VFS_ROOT_INO).unwrap().staged_dirty);
+        assert_eq!(tbl.set_snapshot_pinned(VFS_ROOT_INO, true), None);
+        assert!(!tbl.pin_state(VFS_ROOT_INO).unwrap().snapshot_pinned);
+        assert_eq!(tbl.mark_unlinked(2), None);
+        assert_eq!(tbl.set_staged_dirty(2, false), None);
+        assert!(!tbl.pin_state(2).unwrap().staged_dirty);
+        assert_eq!(tbl.set_snapshot_pinned(2, false), Some(2));
+        assert!(!tbl.contains(2));
+
+        // Direct set_staged_dirty(false) reclamation when it is the final pin.
+        assert_eq!(tbl.admit(10, InodePinState::default()), Ok(None));
+        assert_eq!(tbl.set_staged_dirty(10, true), None);
+        assert!(tbl.pin_state(10).unwrap().staged_dirty);
+        assert_eq!(tbl.mark_unlinked(10), None);
+        assert_eq!(tbl.set_staged_dirty(10, false), Some(10));
+        assert!(!tbl.contains(10));
+
+        // inc_nlookup / forget root & zero-delta guards.
+        assert_eq!(tbl.inc_nlookup(VFS_ROOT_INO, 2), Ok(()));
+        assert_eq!(tbl.pin_state(VFS_ROOT_INO).unwrap().nlookup, 0);
+        assert_eq!(tbl.inc_nlookup(999, 0), Ok(()));
+        assert_eq!(tbl.forget(VFS_ROOT_INO, 1), None);
+        tbl.check_invariants().unwrap();
+
+        // forget with delta == 0 must not alter LRU order; evict_oldest_clean evicts oldest clean.
+        assert_eq!(tbl.admit(11, InodePinState::default()), Ok(None));
+        assert_eq!(tbl.admit(12, InodePinState::default()), Ok(None));
+        assert_eq!(tbl.evictable_len(), 2);
+        assert_eq!(tbl.forget(11, 0), None);
+        assert_eq!(tbl.evict_oldest_clean(), Some(11));
+        assert!(!tbl.contains(11));
+        assert_eq!(tbl.evict_oldest_clean(), Some(12));
+        assert_eq!(tbl.evict_oldest_clean(), None);
+
+        // batch_forget reclaims multiple unlinked inodes in order.
+        assert_eq!(
+            tbl.admit(
+                20,
+                InodePinState {
+                    nlookup: 1,
+                    ..InodePinState::default()
+                },
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            tbl.admit(
+                21,
+                InodePinState {
+                    nlookup: 1,
+                    ..InodePinState::default()
+                },
+            ),
+            Ok(None)
+        );
+        assert_eq!(tbl.mark_unlinked(20), None);
+        assert_eq!(tbl.mark_unlinked(21), None);
+        assert_eq!(tbl.batch_forget(&[(20, 1), (21, 1)]), vec![20, 21]);
+        assert!(!tbl.contains(20));
+        assert!(!tbl.contains(21));
+
+        // inc_lisafs_pin & dec_lisafs_pin: root guard, missing inode, underflow, decrement, reclaim.
+        assert_eq!(tbl.inc_lisafs_pin(VFS_ROOT_INO), Ok(()));
+        assert_eq!(tbl.pin_state(VFS_ROOT_INO).unwrap().lisafs_pins, 0);
+        assert_eq!(tbl.inc_lisafs_pin(999), Err(InodeTableError::NotResident));
+        assert_eq!(tbl.dec_lisafs_pin(VFS_ROOT_INO), Ok(None));
+        assert_eq!(tbl.dec_lisafs_pin(999), Ok(None));
+
+        assert_eq!(tbl.admit(30, InodePinState::default()), Ok(None));
+        assert_eq!(
+            tbl.dec_lisafs_pin(30),
+            Err(InodeTableError::RefcountUnderflow)
+        );
+        assert_eq!(tbl.inc_lisafs_pin(30), Ok(()));
+        assert_eq!(tbl.inc_lisafs_pin(30), Ok(()));
+        assert_eq!(tbl.pin_state(30).unwrap().lisafs_pins, 2);
+        assert_eq!(tbl.mark_unlinked(30), None);
+        assert_eq!(tbl.dec_lisafs_pin(30), Ok(None));
+        assert_eq!(tbl.pin_state(30).unwrap().lisafs_pins, 1);
+        assert_eq!(tbl.dec_lisafs_pin(30), Ok(Some(30)));
+        assert!(!tbl.contains(30));
+
+        // remove_if_unpinned: root=false, absent=false, pinned=false, clean=true.
+        assert!(!tbl.remove_if_unpinned(VFS_ROOT_INO));
+        assert!(tbl.contains(VFS_ROOT_INO));
+        assert!(!tbl.remove_if_unpinned(999));
+        assert!(!tbl.remove_if_unpinned(3));
+        assert!(tbl.contains(3));
+        assert_eq!(tbl.admit(40, InodePinState::default()), Ok(None));
+        assert!(tbl.remove_if_unpinned(40));
+        assert!(!tbl.contains(40));
+
+        // InodeTableFsm::step(Lookup) on a new inode must set nlookup = 1.
+        let lookup_step = InodeTableFsm::step(
+            &InodeTableState::new(3),
+            &InodeTableAction::Lookup { ino: 2 },
+        )
+        .unwrap();
+        assert_eq!(lookup_step.state.pin_state(2).unwrap().nlookup, 1);
+        assert!(lookup_step.state.is_pinned(2));
+        assert_eq!(InodeTableFsm::check_invariants(&lookup_step.state), Ok(()));
+
+        // Anti-vacuity checks on check_invariants() via both InodeTableState and InodeTableFsm.
+        let mut empty = InodeTableState::new(3);
+        empty.entries.clear();
+        assert!(empty.is_empty());
+        assert!(empty.check_invariants().is_err());
+        assert!(InodeTableFsm::check_invariants(&empty).is_err());
+
+        let mut enospc_with_free_slots = InodeTableState::new(3);
+        enospc_with_free_slots.last_enospc = true;
+        assert!(enospc_with_free_slots.check_invariants().is_err());
+        assert!(InodeTableFsm::check_invariants(&enospc_with_free_slots).is_err());
+
+        let mut enospc_with_evictable = InodeTableState::new(2);
+        assert_eq!(
+            enospc_with_evictable.admit(2, InodePinState::default()),
+            Ok(None)
+        );
+        enospc_with_evictable.last_enospc = true;
+        assert!(enospc_with_evictable.check_invariants().is_err());
+        assert!(InodeTableFsm::check_invariants(&enospc_with_evictable).is_err());
+
+        let mut valid_enospc = InodeTableState::new(2);
+        assert_eq!(
+            valid_enospc.admit(
+                2,
+                InodePinState {
+                    nlookup: 1,
+                    ..InodePinState::default()
+                },
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            valid_enospc.admit(3, InodePinState::default()),
+            Err(InodeTableError::NoSpaceAllPinned)
+        );
+        assert!(valid_enospc.last_enospc());
+        assert_eq!(valid_enospc.check_invariants(), Ok(()));
+        assert_eq!(InodeTableFsm::check_invariants(&valid_enospc), Ok(()));
     }
 }

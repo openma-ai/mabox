@@ -1037,4 +1037,134 @@ mod tests {
             Err("NoZeroByteDomainEntries")
         );
     }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn indexed_lru_queue_and_tenant_limit_edge_cases() {
+        fn hash_of<T: Hash>(value: &T) -> u64 {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            value.hash(&mut hasher);
+            hasher.finish()
+        }
+
+        let mut q = IndexedLruQueue::<u8>::new();
+        assert!(q.is_empty());
+        assert_eq!(q.front(), None);
+        assert_eq!(q.iter().size_hint(), (0, Some(0)));
+
+        q.push_back(10);
+        q.push_back(20);
+        q.push_back(30);
+        assert!(!q.is_empty());
+        assert_eq!(q.front(), Some(&10));
+
+        // Verify exact size_hint() decrements by 1 on every next() step.
+        let mut it = q.iter();
+        assert_eq!(it.size_hint(), (3, Some(3)));
+        assert_eq!(it.next(), Some(&10));
+        assert_eq!(it.size_hint(), (2, Some(2)));
+        assert_eq!(it.next(), Some(&20));
+        assert_eq!(it.size_hint(), (1, Some(1)));
+        assert_eq!(it.next(), Some(&30));
+        assert_eq!(it.size_hint(), (0, Some(0)));
+        assert_eq!(it.next(), None);
+
+        // pop_front() removes the position index entry for unique keys.
+        assert_eq!(q.pop_front(), Some(10));
+        assert!(!q.contains(&10));
+        assert_eq!(q.front(), Some(&20));
+        assert_eq!(q.pop_front(), Some(20));
+        assert_eq!(q.pop_front(), Some(30));
+        assert!(q.is_empty());
+        assert_eq!(q.front(), None);
+
+        // When duplicate entries exist in the slab, pop_front() preserves the newer position.
+        let mut dup = IndexedLruQueue::<u8>::new();
+        dup.push_back(10);
+        dup.push_back(20);
+        dup.push_back(10);
+        assert_eq!(dup.pop_front(), Some(10));
+        assert!(dup.contains(&10));
+
+        // Canonical PartialEq, PartialOrd, Ord, and Hash across distinct slab histories.
+        let mut q12_a = IndexedLruQueue::<u8>::new();
+        q12_a.push_back(1);
+        q12_a.push_back(2);
+
+        let mut q12_b = IndexedLruQueue::<u8>::new();
+        q12_b.push_back(99);
+        q12_b.push_back(1);
+        q12_b.push_back(2);
+        assert_eq!(q12_b.pop_front(), Some(99));
+
+        let mut q21 = IndexedLruQueue::<u8>::new();
+        q21.push_back(2);
+        q21.push_back(1);
+
+        let mut q1 = IndexedLruQueue::<u8>::new();
+        q1.push_back(1);
+
+        assert_eq!(q12_a, q12_b);
+        assert_ne!(q12_a, q21);
+        assert_ne!(q12_a, q1);
+        assert_eq!(q12_a.partial_cmp(&q12_b), Some(CmpOrdering::Equal));
+        assert_eq!(q12_a.partial_cmp(&q21), Some(CmpOrdering::Less));
+        assert_eq!(q21.partial_cmp(&q12_a), Some(CmpOrdering::Greater));
+        assert_eq!(hash_of(&q12_a), hash_of(&q12_b));
+        assert_ne!(hash_of(&q12_a), hash_of(&q21));
+
+        // TenantChunkLruState::evict_to_limit boundary conditions (<, ==, >).
+        let mut lru = TenantChunkLruState::<u8>::new(20);
+        lru.put(1, 4);
+        lru.put(2, 4);
+        lru.put(3, 4);
+        assert_eq!(lru.total_disk_bytes, 12);
+        assert_eq!(lru.evict_to_limit(20), Vec::<u8>::new());
+        assert_eq!(lru.total_disk_bytes, 12);
+        assert_eq!(lru.evict_to_limit(12), Vec::<u8>::new());
+        assert_eq!(lru.total_disk_bytes, 12);
+        assert_eq!(lru.evict_to_limit(8), vec![1]);
+        assert_eq!(lru.total_disk_bytes, 8);
+        assert_eq!(lru.evict_to_limit(0), vec![2, 3]);
+        assert_eq!(lru.total_disk_bytes, 0);
+
+        // TenantChunkLruState::set_max_disk_bytes boundary conditions on both bytes and len > 1.
+        let mut single = TenantChunkLruState::<u8>::new(20);
+        single.put(1, 10);
+        assert_eq!(single.set_max_disk_bytes(5), Vec::<u8>::new());
+        assert_eq!(single.max_disk_bytes, 5);
+        assert_eq!(single.sizes.len(), 1);
+        assert_eq!(single.total_disk_bytes, 10);
+
+        let mut pair = TenantChunkLruState::<u8>::new(20);
+        pair.put(1, 4);
+        pair.put(2, 6);
+        assert_eq!(pair.set_max_disk_bytes(20), Vec::<u8>::new());
+        assert_eq!(pair.sizes.len(), 2);
+        assert_eq!(pair.set_max_disk_bytes(10), Vec::<u8>::new());
+        assert_eq!(pair.sizes.len(), 2);
+        assert_eq!(pair.set_max_disk_bytes(6), vec![1]);
+        assert_eq!(pair.sizes.len(), 1);
+        assert_eq!(pair.total_disk_bytes, 6);
+
+        let mut triple = TenantChunkLruState::<u8>::new(20);
+        triple.put(1, 4);
+        triple.put(2, 4);
+        triple.put(3, 4);
+        assert_eq!(triple.set_max_disk_bytes(2), vec![1, 2]);
+        assert_eq!(triple.sizes.len(), 1);
+        assert_eq!(triple.total_disk_bytes, 4);
+        assert!(triple.sizes.contains_key(&3));
+
+        // NvmeCachePoolState::reclaim_plan excludes active_domain even when it is the
+        // largest domain, and excludes zero-byte peer entries even when deficit remains.
+        let mut pool = NvmeCachePoolState::new(5);
+        pool.set_domain_bytes(NvmeCacheDomain::LayerStore, 2);
+        let plan = pool.set_domain_bytes(NvmeCacheDomain::VfsChunks, 10);
+        assert_eq!(plan, vec![(NvmeCacheDomain::LayerStore, 2)]);
+
+        pool.domain_bytes.insert(NvmeCacheDomain::OciLayers, 0);
+        let plan_with_zero_peer = pool.reclaim_plan(NvmeCacheDomain::VfsChunks);
+        assert_eq!(plan_with_zero_peer, vec![(NvmeCacheDomain::LayerStore, 2)]);
+    }
 }

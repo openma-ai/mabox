@@ -297,6 +297,7 @@ mutants() {
         "crates/mabox-core/src/fsm/ublk_uffd.rs"
         "crates/mabox-core/src/fsm/vfs/cache.rs"
         "crates/mabox-core/src/fsm/vfs/fence.rs"
+        "crates/mabox-core/src/fsm/vfs/inode_table.rs"
         "crates/mabox-core/src/fsm/vfs/pmem_slab.rs"
         "crates/mabox-core/src/fsm/vfs/staging.rs"
         "crates/mabox-core/src/fsm/volume.rs"
@@ -354,7 +355,7 @@ mutants() {
         "${file_args[@]}" \
         ${extra_args[@]+"${extra_args[@]}"} \
         --output target/mutants-core \
-        -- --locked
+        -- --lib --locked
 }
 
 mutants_full() {

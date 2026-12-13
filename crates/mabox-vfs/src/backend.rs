@@ -7,11 +7,12 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ring::digest::{Context as Sha256Context, SHA256};
+use serde::{Deserialize, Serialize};
 
 use crate::VfsError;
 
 /// Metadata for one object stored in an external object store.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ObjectMeta {
     pub key: String,
     pub size_bytes: u64,
@@ -20,7 +21,7 @@ pub struct ObjectMeta {
 }
 
 /// One paginated directory/prefix listing response (`ListObjectsV2` semantics).
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ListPage {
     pub objects: Vec<ObjectMeta>,
     /// Virtual subdirectory prefixes returned by delimiter-grouped listing

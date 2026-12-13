@@ -43,13 +43,13 @@ pub use backend::{
 };
 pub use cache::{
     CachedMetadata, DEFAULT_CACHE_CHUNK_BYTES, DEFAULT_CACHE_MAX_DISK_BYTES,
-    PeerCacheStatsSnapshot, PeerChunkFetcher, TenantChunkKey, TenantReadCache, VfsCacheConfig,
-    hash_endpoint,
+    DEFAULT_MAX_METADATA_ENTRIES, MIN_CACHE_CHUNK_BYTES, PeerCacheStatsSnapshot, PeerChunkFetcher,
+    PeerMetadataFetcher, TenantChunkKey, TenantReadCache, VfsCacheConfig, hash_endpoint,
 };
 pub use engine::{
-    DEFAULT_STREAMING_PART_BYTES, MaboxVfsEngine, OpenFileResult, OpenFlags, ROOT_INO,
-    STATFS_BLOCK_SIZE, VfsAttr, VfsDirEntry, VfsEngineOptions, VfsEngineSnapshot,
-    VfsInodeSnapshotEntry, VfsStatFs,
+    DEFAULT_LIST_PAGE_KEYS, DEFAULT_STREAMING_PART_BYTES, MaboxVfsEngine, OpenDirCursor,
+    OpenFileResult, OpenFlags, ROOT_INO, STATFS_BLOCK_SIZE, StreamDirEntry, VfsAttr, VfsDirEntry,
+    VfsEngineOptions, VfsEngineSnapshot, VfsInodeSnapshotEntry, VfsStatFs, synthetic_readdir_ino,
 };
 pub use error::{VfsError, posix_errno};
 pub use exchange::{

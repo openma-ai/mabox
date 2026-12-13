@@ -21,8 +21,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mabox_control::fsm::vfs::{
-    PureStagedEntry, PureVfsDiffKind, VfsStagingError, VfsStagingState, WriteHandleError,
-    WriteHandleFinalizeAction, WriteHandlePhase,
+    InodePinState, InodeTableError, InodeTableState, PureStagedEntry, PureVfsDiffKind,
+    VfsStagingError, VfsStagingState, WriteHandleError, WriteHandleFinalizeAction,
+    WriteHandlePhase,
 };
 use mabox_control::{
     MAX_OBJECT_KEY_BYTES, ObjectStoreMountConfig, VfsDiffEntry, VfsDiffKind, VfsDiffReport,
@@ -38,6 +39,70 @@ type PendingMultipartBatch = (String, Option<MultipartUploadHandle>, Vec<(u32, V
 
 /// Canonical FUSE root inode number.
 pub const ROOT_INO: u64 = 1;
+
+/// Default S3/OSS `ListObjectsV2` page size used by streaming directory cursors.
+pub const DEFAULT_LIST_PAGE_KEYS: usize = 1000;
+
+/// One lightweight directory entry yielded by [`OpenDirCursor`] without forcing
+/// eager inode table allocation on plain `FUSE_READDIR`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StreamDirEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+    pub mode: u32,
+}
+
+/// Streaming paginated directory cursor (`opendir` / `readdir` / `readdirplus` / `getdents64`).
+///
+/// Opening a cursor validates directory existence and authorization without
+/// draining any remote `ListObjectsV2` pages. Remote pages are fetched
+/// incrementally on demand (at most one page at a time), already-consumed
+/// entries are dropped as the guest's read offset advances so host RAM stays
+/// `O(page_size)`, and plain `FUSE_READDIR` avoids inode table pressure.
+#[derive(Clone, Debug)]
+pub struct OpenDirCursor {
+    dir_ino: u64,
+    rel_path: String,
+    list_prefix: String,
+    next_continuation_token: Option<String>,
+    remote_started: bool,
+    remote_exhausted: bool,
+    local_overlay: BTreeMap<String, (bool, u64)>,
+    staged_deletes: BTreeSet<String>,
+    local_overlay_drained: bool,
+    base_offset: usize,
+    buffered: VecDeque<StreamDirEntry>,
+    last_remote_name: Option<String>,
+}
+
+impl OpenDirCursor {
+    /// Directory inode associated with this cursor.
+    #[must_use]
+    pub const fn dir_ino(&self) -> u64 {
+        self.dir_ino
+    }
+
+    /// Mount-relative path of the open directory.
+    #[must_use]
+    pub fn rel_path(&self) -> &str {
+        &self.rel_path
+    }
+}
+
+/// Deterministic non-zero synthetic inode for plain `FUSE_READDIR` entries that
+/// are not currently resident in the bounded `InodeTable`. Bit 63 is set so
+/// synthetic hashes never collide with sequential real inodes (`1..2^63`).
+#[must_use]
+pub fn synthetic_readdir_ino(rel_path: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in rel_path.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let masked = (hash & 0x7fff_ffff_ffff_ffff).max(2);
+    (1_u64 << 63) | masked
+}
 /// Default streaming Multipart part threshold (`8 MiB`, safely above S3's 5 MiB minimum).
 pub const DEFAULT_STREAMING_PART_BYTES: usize = 8 * 1024 * 1024;
 /// Logical block size reported by `statfs`.
@@ -133,6 +198,16 @@ pub struct OpenFileResult {
     pub passthrough_backing_path: Option<PathBuf>,
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 /// Serializable entry in a persisted virtual `InodeTable` (`vfs_state.json`,
 /// ADR-015 Phase 2) so open guest FDs survive Pause/Resume/Fork/Cross-Node Restore.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -142,6 +217,13 @@ pub struct VfsInodeSnapshotEntry {
     pub is_dir: bool,
     #[serde(default)]
     pub created_in_session: bool,
+    /// Whether this inode held an active pin when snapshotted (preserved across
+    /// pause/resume so live guest FDs/dentries are never prematurely evicted).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pinned: bool,
+    /// Kernel FUSE lookup refcount preserved across pause/resume snapshots.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub nlookup: u64,
 }
 
 /// Serializable snapshot of one [`MaboxVfsEngine`]'s virtual inode mapping and
@@ -246,12 +328,13 @@ fn map_staging_error(err: VfsStagingError, src_rel: &str) -> VfsError {
 
 #[derive(Debug)]
 enum OpenHandle {
-    Read { rel_path: String },
+    Read { ino: u64, rel_path: String },
     Write(Box<ActiveWriteHandle>),
 }
 
 #[derive(Debug)]
 struct ActiveWriteHandle {
+    ino: u64,
     rel_path: String,
     full_key: String,
     kind: VfsDiffKind,
@@ -281,6 +364,8 @@ struct EngineState {
     next_fh: u64,
     ino_to_node: HashMap<u64, InodeRecord>,
     path_to_ino: HashMap<String, u64>,
+    /// Authoritative pure Sans-I/O bounded inode pin/refcount/LRU eviction FSM (`INV-S30`).
+    inode_table: InodeTableState,
     /// Local virtual empty directories created via `mkdir`.
     local_dirs: BTreeSet<String>,
     /// Active open file handles (`fh -> OpenHandle`).
@@ -413,6 +498,9 @@ impl MaboxVfsEngine {
         let active_fence_token = options.active_fence_token;
         let max_staging_bytes = options.config.quotas.max_staging_bytes;
         let max_dirty_files = options.config.quotas.max_dirty_files;
+        let max_inodes = usize::try_from(options.config.quotas.max_inodes)
+            .unwrap_or(usize::MAX)
+            .max(1);
         Ok(Self {
             options,
             endpoint_hash,
@@ -426,6 +514,7 @@ impl MaboxVfsEngine {
                 next_fh: 1,
                 ino_to_node,
                 path_to_ino,
+                inode_table: InodeTableState::new(max_inodes),
                 local_dirs: BTreeSet::new(),
                 handles: HashMap::new(),
                 staging: VfsStagingState::new(max_staging_bytes, max_dirty_files),
@@ -469,11 +558,16 @@ impl MaboxVfsEngine {
         let mut inodes: Vec<VfsInodeSnapshotEntry> = guard
             .ino_to_node
             .iter()
-            .map(|(&ino, rec)| VfsInodeSnapshotEntry {
-                ino,
-                rel_path: rec.rel_path.clone(),
-                is_dir: rec.is_dir,
-                created_in_session: guard.staging.session_created_paths.contains(&rec.rel_path),
+            .map(|(&ino, rec)| {
+                let pin_state = guard.inode_table.pin_state(ino).unwrap_or_default();
+                VfsInodeSnapshotEntry {
+                    ino,
+                    rel_path: rec.rel_path.clone(),
+                    is_dir: rec.is_dir,
+                    created_in_session: guard.staging.session_created_paths.contains(&rec.rel_path),
+                    pinned: ino != ROOT_INO && pin_state.is_pinned(),
+                    nlookup: pin_state.nlookup,
+                }
             })
             .collect();
         inodes.sort_by_key(|e| e.ino);
@@ -516,6 +610,11 @@ impl MaboxVfsEngine {
             guard.path_to_ino.clear();
             guard.staging.session_created_paths.clear();
             guard.local_dirs.clear();
+            let configured_max = usize::try_from(engine.options.config.quotas.max_inodes)
+                .unwrap_or(usize::MAX)
+                .max(1);
+            guard.inode_table =
+                InodeTableState::new(configured_max.max(snapshot.inodes.len().max(1)));
             let mut max_entry_ino = ROOT_INO;
             for entry in snapshot.inodes {
                 max_entry_ino = max_entry_ino.max(entry.ino);
@@ -533,6 +632,14 @@ impl MaboxVfsEngine {
                         is_dir: entry.is_dir,
                     },
                 );
+                if entry.ino != ROOT_INO {
+                    let initial = InodePinState {
+                        nlookup: entry.nlookup,
+                        snapshot_pinned: entry.pinned && entry.nlookup == 0,
+                        ..InodePinState::default()
+                    };
+                    let _ = guard.inode_table.admit(entry.ino, initial);
+                }
             }
             guard.next_ino = snapshot
                 .next_ino
@@ -663,33 +770,76 @@ impl MaboxVfsEngine {
         guard.ensure_not_fenced()
     }
 
+    fn purge_evicted_inode_locked(guard: &mut EngineState, evicted_ino: u64) {
+        if evicted_ino == ROOT_INO {
+            return;
+        }
+        if let Some(rec) = guard.ino_to_node.remove(&evicted_ino)
+            && guard.path_to_ino.get(&rec.rel_path).copied() == Some(evicted_ino)
+        {
+            guard.path_to_ino.remove(&rec.rel_path);
+        }
+    }
+
+    fn remove_handle_locked(guard: &mut EngineState, fh: u64) {
+        let Some(handle) = guard.handles.remove(&fh) else {
+            return;
+        };
+        let ino = match handle {
+            OpenHandle::Read { ino, .. } => ino,
+            OpenHandle::Write(w) => w.ino,
+        };
+        if let Ok(Some(reclaimed)) = guard.inode_table.dec_open_handle(ino) {
+            Self::purge_evicted_inode_locked(guard, reclaimed);
+        }
+    }
+
+    fn set_staged_dirty_by_path_locked(guard: &mut EngineState, rel_path: &str, dirty: bool) {
+        let Some(&ino) = guard.path_to_ino.get(rel_path) else {
+            return;
+        };
+        if let Some(reclaimed) = guard.inode_table.set_staged_dirty(ino, dirty) {
+            Self::purge_evicted_inode_locked(guard, reclaimed);
+        }
+    }
+
+    fn record_upload_timestamp_locked(
+        guard: &mut EngineState,
+        max_uploads_per_minute: Option<u32>,
+    ) {
+        if max_uploads_per_minute.is_none() {
+            guard.upload_timestamps.clear();
+            return;
+        }
+        let now = Instant::now();
+        if let Some(cutoff) = now.checked_sub(Duration::from_secs(60)) {
+            while guard.upload_timestamps.front().is_some_and(|t| *t < cutoff) {
+                guard.upload_timestamps.pop_front();
+            }
+        }
+        guard.upload_timestamps.push_back(now);
+    }
+
     fn reclaim_inode_locked(guard: &mut EngineState, rel_path: &str) {
         if rel_path.is_empty() {
             return;
         }
-        let has_open_handle = guard.handles.values().any(|h| match h {
-            OpenHandle::Read { rel_path: p } => p == rel_path,
-            OpenHandle::Write(w) => w.rel_path == rel_path,
-        });
-        if has_open_handle {
-            return;
-        }
         if let Some(ino) = guard.path_to_ino.remove(rel_path)
             && ino != ROOT_INO
+            && let Some(reclaimed) = guard.inode_table.mark_unlinked(ino)
         {
-            guard.ino_to_node.remove(&ino);
+            guard.ino_to_node.remove(&reclaimed);
         }
     }
 
     fn update_inodes_on_rename_locked(
-        &self,
         guard: &mut EngineState,
         src_rel: &str,
         dst_rel: &str,
     ) -> Result<(), VfsError> {
         Self::reclaim_inode_locked(guard, dst_rel);
         let src_has_open = guard.handles.values().any(|h| match h {
-            OpenHandle::Read { rel_path: p } => p == src_rel,
+            OpenHandle::Read { rel_path: p, .. } => p == src_rel,
             OpenHandle::Write(w) => w.rel_path == src_rel,
         });
         if !src_has_open
@@ -701,14 +851,14 @@ impl MaboxVfsEngine {
                 rec.is_dir = false;
             }
             guard.path_to_ino.insert(dst_rel.to_owned(), src_ino);
+            guard.inode_table.touch(src_ino);
             return Ok(());
         }
-        let _ = self.ensure_inode_locked(guard, dst_rel, false)?;
+        let _ = Self::ensure_inode_locked(guard, dst_rel, false)?;
         Ok(())
     }
 
     fn ensure_inode_locked(
-        &self,
         guard: &mut EngineState,
         rel_path: &str,
         is_dir: bool,
@@ -717,16 +867,27 @@ impl MaboxVfsEngine {
             if let Some(rec) = guard.ino_to_node.get_mut(&ino) {
                 rec.is_dir = is_dir;
             }
+            guard.inode_table.touch(ino);
             return Ok(ino);
         }
-        let current_count = u64::try_from(guard.ino_to_node.len()).unwrap_or(u64::MAX);
-        if current_count >= self.options.config.quotas.max_inodes {
-            return Err(VfsError::NoSpace(format!(
-                "inode quota exceeded ({current_count} >= {})",
-                self.options.config.quotas.max_inodes
-            )));
-        }
         let ino = guard.next_ino;
+        match guard.inode_table.admit(ino, InodePinState::default()) {
+            Ok(Some(evicted_ino)) => {
+                Self::purge_evicted_inode_locked(guard, evicted_ino);
+            }
+            Ok(None) => {}
+            Err(InodeTableError::NoSpaceAllPinned) => {
+                return Err(VfsError::NoSpace(format!(
+                    "inode quota exceeded: all {} resident inodes are pinned",
+                    guard.inode_table.max_inodes()
+                )));
+            }
+            Err(err) => {
+                return Err(VfsError::InvalidInput(format!(
+                    "inode admission failed: {err:?}"
+                )));
+            }
+        }
         guard.next_ino = guard.next_ino.saturating_add(1);
         guard.path_to_ino.insert(rel_path.to_owned(), ino);
         guard.ino_to_node.insert(
@@ -737,6 +898,114 @@ impl MaboxVfsEngine {
             },
         );
         Ok(ino)
+    }
+
+    /// Increments the FUSE kernel lookup refcount (`nlookup`) on `ino`.
+    pub fn inc_nlookup(&self, ino: u64, delta: u64) {
+        if ino == ROOT_INO || delta == 0 {
+            return;
+        }
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = guard.inode_table.inc_nlookup(ino, delta);
+    }
+
+    /// Decrements `nlookup` on `ino` (`FUSE_FORGET`) and immediately reclaims
+    /// the inode if it was unlinked and all pins have dropped to zero.
+    pub fn forget(&self, ino: u64, nlookup: u64) {
+        if ino == ROOT_INO || nlookup == 0 {
+            return;
+        }
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(reclaimed) = guard.inode_table.forget(ino, nlookup) {
+            Self::purge_evicted_inode_locked(&mut guard, reclaimed);
+        }
+    }
+
+    /// Applies `FUSE_BATCH_FORGET` over `(ino, nlookup)` pairs.
+    pub fn batch_forget(&self, items: &[(u64, u64)]) {
+        if items.is_empty() {
+            return;
+        }
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        for reclaimed in guard.inode_table.batch_forget(items) {
+            Self::purge_evicted_inode_locked(&mut guard, reclaimed);
+        }
+    }
+
+    /// Pins an open handle (e.g. open directory handle) on `ino`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VfsError::NotFound`] if `ino` is not resident.
+    pub fn pin_open_handle(&self, ino: u64) -> Result<(), VfsError> {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .inode_table
+            .inc_open_handle(ino)
+            .map_err(|_| VfsError::NotFound(format!("inode {ino}")))
+    }
+
+    /// Unpins an open handle (e.g. closed directory handle) on `ino`.
+    pub fn unpin_open_handle(&self, ino: u64) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Ok(Some(reclaimed)) = guard.inode_table.dec_open_handle(ino) {
+            Self::purge_evicted_inode_locked(&mut guard, reclaimed);
+        }
+    }
+
+    /// Acquires a Linux 6.9+ `FUSE_PASSTHROUGH` backing-fd pin on `ino` (#101).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VfsError::NotFound`] if `ino` has no active open handle.
+    pub fn pin_backing_fd(&self, ino: u64) -> Result<(), VfsError> {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.inode_table.inc_backing_pin(ino).map_err(|_| {
+            VfsError::NotFound(format!("backing pin requires open handle on inode {ino}"))
+        })
+    }
+
+    /// Releases a `FUSE_PASSTHROUGH` backing-fd pin on `ino`.
+    pub fn unpin_backing_fd(&self, ino: u64) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Ok(Some(reclaimed)) = guard.inode_table.dec_backing_pin(ino) {
+            Self::purge_evicted_inode_locked(&mut guard, reclaimed);
+        }
+    }
+
+    /// Acquires a `lisafs` control-fd / walk pin on `ino`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VfsError::NotFound`] if `ino` is not resident.
+    pub fn pin_lisafs(&self, ino: u64) -> Result<(), VfsError> {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .inode_table
+            .inc_lisafs_pin(ino)
+            .map_err(|_| VfsError::NotFound(format!("inode {ino}")))
+    }
+
+    /// Releases a `lisafs` control-fd / walk pin on `ino`.
+    pub fn unpin_lisafs(&self, ino: u64) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Ok(Some(reclaimed)) = guard.inode_table.dec_lisafs_pin(ino) {
+            Self::purge_evicted_inode_locked(&mut guard, reclaimed);
+        }
+    }
+
+    /// Returns the number of currently resident inodes (including `ROOT_INO`).
+    #[must_use]
+    pub fn resident_inode_count(&self) -> usize {
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.inode_table.len()
+    }
+
+    /// Returns the current [`InodePinState`] for `ino`, if resident.
+    #[must_use]
+    pub fn inode_pin_state(&self, ino: u64) -> Option<InodePinState> {
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.inode_table.pin_state(ino)
     }
 
     /// Resolves an inode number back to its mount-relative path.
@@ -825,7 +1094,7 @@ impl MaboxVfsEngine {
                         let size = *size_bytes;
                         let mtime = *mtime_secs;
                         let etag = base_etag.clone();
-                        let ino = self.ensure_inode_locked(&mut guard, &rel_path, false)?;
+                        let ino = Self::ensure_inode_locked(&mut guard, &rel_path, false)?;
                         Ok(VfsAttr {
                             ino,
                             size,
@@ -845,7 +1114,7 @@ impl MaboxVfsEngine {
                 }
                 _ => None,
             }) {
-                let ino = self.ensure_inode_locked(&mut guard, &rel_path, false)?;
+                let ino = Self::ensure_inode_locked(&mut guard, &rel_path, false)?;
                 return Ok(VfsAttr {
                     ino,
                     size: live_size,
@@ -859,7 +1128,7 @@ impl MaboxVfsEngine {
             if guard.local_dirs.contains(&rel_path)
                 || Self::has_staged_descendant_locked(&guard, &rel_path)
             {
-                let ino = self.ensure_inode_locked(&mut guard, &rel_path, true)?;
+                let ino = Self::ensure_inode_locked(&mut guard, &rel_path, true)?;
                 return Ok(VfsAttr {
                     ino,
                     size: 0,
@@ -874,20 +1143,34 @@ impl MaboxVfsEngine {
 
         self.ensure_authorized()?;
 
-        // 2) Check metadata / negative dentry cache honoring per-mount `cache_ttl_ms`
-        // (`0` always revalidates with remote OSS while retaining ETag-verified NVMe chunk hits).
-        if let Some(cached) = self.cache.get_metadata_with_ttl(
-            &self.options.tenant_id,
-            &self.endpoint_hash,
-            self.backend.bucket_name(),
-            &full_key,
-            Duration::from_millis(self.options.config.cache_ttl_ms),
-        ) {
+        // 2) Check local metadata / negative dentry cache (and optional Tier-2 HRW peer)
+        // honoring per-mount `cache_ttl_ms` (`0` always revalidates with remote OSS).
+        let ttl = Duration::from_millis(self.options.config.cache_ttl_ms);
+        let cached = self
+            .cache
+            .get_metadata_with_ttl(
+                &self.options.tenant_id,
+                &self.endpoint_hash,
+                self.backend.bucket_name(),
+                &full_key,
+                ttl,
+            )
+            .or_else(|| {
+                self.cache.try_fetch_peer_metadata(
+                    &self.options.tenant_id,
+                    &self.endpoint_hash,
+                    self.backend.bucket_name(),
+                    &full_key,
+                    ttl,
+                    self.backend.requires_auth_gate(),
+                )
+            });
+        if let Some(cached) = cached {
             return match cached {
                 CachedMetadata::Negative => Err(VfsError::NotFound(rel_path)),
                 CachedMetadata::Directory => {
                     let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    let ino = self.ensure_inode_locked(&mut guard, &rel_path, true)?;
+                    let ino = Self::ensure_inode_locked(&mut guard, &rel_path, true)?;
                     Ok(VfsAttr {
                         ino,
                         size: 0,
@@ -904,7 +1187,7 @@ impl MaboxVfsEngine {
                     mtime_secs,
                 } => {
                     let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    let ino = self.ensure_inode_locked(&mut guard, &rel_path, false)?;
+                    let ino = Self::ensure_inode_locked(&mut guard, &rel_path, false)?;
                     Ok(VfsAttr {
                         ino,
                         size: size_bytes,
@@ -941,7 +1224,7 @@ impl MaboxVfsEngine {
                 CachedMetadata::Directory,
             );
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let ino = self.ensure_inode_locked(&mut guard, &rel_path, true)?;
+            let ino = Self::ensure_inode_locked(&mut guard, &rel_path, true)?;
             return Ok(VfsAttr {
                 ino,
                 size: 0,
@@ -966,7 +1249,7 @@ impl MaboxVfsEngine {
                 },
             );
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let ino = self.ensure_inode_locked(&mut guard, &rel_path, false)?;
+            let ino = Self::ensure_inode_locked(&mut guard, &rel_path, false)?;
             return Ok(VfsAttr {
                 ino,
                 size: meta.size_bytes,
@@ -996,6 +1279,374 @@ impl MaboxVfsEngine {
         }) || guard.local_dirs.iter().any(|d| d.starts_with(&prefix))
     }
 
+    fn list_prefix_for_dir(&self, dir_rel: &str) -> Result<String, VfsError> {
+        if dir_rel.is_empty() {
+            Ok(self.normalized_prefix.clone())
+        } else {
+            Ok(format!("{}/", self.full_key(dir_rel)?))
+        }
+    }
+
+    fn invalidate_parent_list_pages(&self, rel_path: &str) {
+        let parent_rel = rel_path.rsplit_once('/').map_or("", |(p, _)| p);
+        if let Ok(list_prefix) = self.list_prefix_for_dir(parent_rel) {
+            let _ = self.cache.invalidate_list_pages_for_prefix(
+                &self.options.tenant_id,
+                &self.endpoint_hash,
+                self.backend.bucket_name(),
+                &list_prefix,
+            );
+        }
+    }
+
+    fn invalidate_dir_list_pages(&self, dir_rel: &str) {
+        if let Ok(list_prefix) = self.list_prefix_for_dir(dir_rel) {
+            let _ = self.cache.invalidate_list_pages_for_prefix(
+                &self.options.tenant_id,
+                &self.endpoint_hash,
+                self.backend.bucket_name(),
+                &list_prefix,
+            );
+        }
+    }
+
+    fn fetch_list_page_cached(
+        &self,
+        list_prefix: &str,
+        continuation: Option<&str>,
+    ) -> Result<crate::backend::ListPage, VfsError> {
+        let ttl = Duration::from_millis(self.options.config.cache_ttl_ms);
+        if let Some(page) = self.cache.get_list_page_with_ttl(
+            &self.options.tenant_id,
+            &self.endpoint_hash,
+            self.backend.bucket_name(),
+            list_prefix,
+            continuation,
+            ttl,
+        ) {
+            return Ok(page);
+        }
+        if let Some(page) = self.cache.try_fetch_peer_list_page(
+            &self.options.tenant_id,
+            &self.endpoint_hash,
+            self.backend.bucket_name(),
+            list_prefix,
+            continuation,
+            ttl,
+            self.backend.requires_auth_gate(),
+        ) {
+            return Ok(page);
+        }
+
+        let page = self.backend.list_prefix(
+            list_prefix,
+            Some("/"),
+            continuation,
+            DEFAULT_LIST_PAGE_KEYS,
+        )?;
+        if !ttl.is_zero() {
+            self.cache.put_list_page(
+                &self.options.tenant_id,
+                &self.endpoint_hash,
+                self.backend.bucket_name(),
+                list_prefix,
+                continuation,
+                page.clone(),
+            );
+            for obj in &page.objects {
+                if obj.key == list_prefix {
+                    continue;
+                }
+                self.cache.put_metadata(
+                    &self.options.tenant_id,
+                    &self.endpoint_hash,
+                    self.backend.bucket_name(),
+                    &obj.key,
+                    CachedMetadata::Object {
+                        size_bytes: obj.size_bytes,
+                        etag: obj.etag.clone(),
+                        mtime_secs: obj.last_modified_unix_secs,
+                    },
+                );
+            }
+        }
+        Ok(page)
+    }
+
+    fn snapshot_dir_local_overlay(
+        &self,
+        rel_path: &str,
+    ) -> (BTreeMap<String, (bool, u64)>, BTreeSet<String>) {
+        let child_prefix = if rel_path.is_empty() {
+            String::new()
+        } else {
+            format!("{rel_path}/")
+        };
+        let mut local_overlay: BTreeMap<String, (bool, u64)> = BTreeMap::new();
+        let mut staged_deletes: BTreeSet<String> = BTreeSet::new();
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        for local_dir in &guard.local_dirs {
+            if let Some(rest) = local_dir.strip_prefix(&child_prefix)
+                && !rest.is_empty()
+            {
+                let first = rest.split('/').next().unwrap_or("");
+                if !first.is_empty() {
+                    local_overlay.insert(first.to_owned(), (true, 0));
+                }
+            }
+        }
+        for (staged_path, mutation) in &guard.staging.staged {
+            let Some(rest) = staged_path.strip_prefix(&child_prefix) else {
+                continue;
+            };
+            if rest.is_empty() {
+                continue;
+            }
+            if let Some((subdir, _)) = rest.split_once('/') {
+                if matches!(mutation, PureStagedEntry::Write { .. }) {
+                    local_overlay.insert(subdir.to_owned(), (true, 0));
+                }
+                continue;
+            }
+            match mutation {
+                PureStagedEntry::Write { size_bytes, .. } => {
+                    staged_deletes.remove(rest);
+                    local_overlay.insert(rest.to_owned(), (false, *size_bytes));
+                }
+                PureStagedEntry::Delete { .. } => {
+                    local_overlay.remove(rest);
+                    staged_deletes.insert(rest.to_owned());
+                }
+            }
+        }
+        (local_overlay, staged_deletes)
+    }
+
+    /// Opens a streaming paginated [`OpenDirCursor`] for `dir_ino` without
+    /// draining any remote `ListObjectsV2` pages.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VfsError::NotFound`], [`VfsError::NotADirectory`], or authorization errors.
+    pub fn open_dir_cursor(&self, dir_ino: u64) -> Result<OpenDirCursor, VfsError> {
+        let rel_path = self.path_for_inode(dir_ino)?;
+        self.open_dir_cursor_by_path(dir_ino, &rel_path)
+    }
+
+    fn open_dir_cursor_by_path(
+        &self,
+        dir_ino: u64,
+        raw_rel_path: &str,
+    ) -> Result<OpenDirCursor, VfsError> {
+        let rel_path = normalize_rel_path(raw_rel_path)?;
+        if !rel_path.is_empty() {
+            let attr = self.getattr_by_path(&rel_path)?;
+            if !attr.is_dir {
+                return Err(VfsError::NotADirectory(rel_path));
+            }
+        }
+        self.ensure_authorized()?;
+        let list_prefix = self.list_prefix_for_dir(&rel_path)?;
+        let (local_overlay, staged_deletes) = self.snapshot_dir_local_overlay(&rel_path);
+        Ok(OpenDirCursor {
+            dir_ino,
+            rel_path,
+            list_prefix,
+            next_continuation_token: None,
+            remote_started: false,
+            remote_exhausted: false,
+            local_overlay,
+            staged_deletes,
+            local_overlay_drained: false,
+            base_offset: 0,
+            buffered: VecDeque::new(),
+            last_remote_name: None,
+        })
+    }
+
+    fn reset_dir_cursor(&self, cursor: &mut OpenDirCursor) {
+        let (local_overlay, staged_deletes) = self.snapshot_dir_local_overlay(&cursor.rel_path);
+        cursor.next_continuation_token = None;
+        cursor.remote_started = false;
+        cursor.remote_exhausted = false;
+        cursor.local_overlay = local_overlay;
+        cursor.staged_deletes = staged_deletes;
+        cursor.local_overlay_drained = false;
+        cursor.base_offset = 0;
+        cursor.buffered.clear();
+        cursor.last_remote_name = None;
+    }
+
+    fn advance_dir_cursor_page(&self, cursor: &mut OpenDirCursor) -> Result<bool, VfsError> {
+        if !cursor.remote_exhausted {
+            let token = if cursor.remote_started {
+                cursor.next_continuation_token.as_deref()
+            } else {
+                None
+            };
+            cursor.remote_started = true;
+            let page = self.fetch_list_page_cached(&cursor.list_prefix, token)?;
+            cursor.next_continuation_token = page.next_continuation_token;
+            if cursor.next_continuation_token.is_none() {
+                cursor.remote_exhausted = true;
+            }
+
+            let mut page_entries: BTreeMap<String, (bool, u64)> = BTreeMap::new();
+            for obj in page.objects {
+                if obj.key == cursor.list_prefix {
+                    continue;
+                }
+                let Some(name) = obj.key.strip_prefix(&cursor.list_prefix) else {
+                    continue;
+                };
+                if name.is_empty() || name.contains('/') {
+                    continue;
+                }
+                page_entries
+                    .entry(name.to_owned())
+                    .or_insert((false, obj.size_bytes));
+            }
+            for cp in page.common_prefixes {
+                let Some(rest) = cp.strip_prefix(&cursor.list_prefix) else {
+                    continue;
+                };
+                let name = rest.trim_end_matches('/');
+                if name.is_empty() || name.contains('/') {
+                    continue;
+                }
+                if let Some((was_dir, _)) = page_entries.get(name)
+                    && !was_dir
+                {
+                    tracing::warn!(
+                        mount = %self.options.mount_name,
+                        entry = %name,
+                        "wild-bucket collision during readdir: directory overrides file"
+                    );
+                }
+                page_entries.insert(name.to_owned(), (true, 0));
+            }
+
+            for (name, (mut is_dir, mut size_bytes)) in page_entries {
+                if cursor.last_remote_name.as_deref() == Some(name.as_str()) {
+                    if is_dir
+                        && let Some(prev) = cursor.buffered.back_mut()
+                        && prev.name == name
+                    {
+                        prev.is_dir = true;
+                        prev.size_bytes = 0;
+                        prev.mode = 0o040_755;
+                    }
+                    continue;
+                }
+                if cursor.staged_deletes.contains(&name) {
+                    continue;
+                }
+                if let Some((ov_dir, ov_size)) = cursor.local_overlay.remove(&name) {
+                    is_dir = ov_dir;
+                    size_bytes = ov_size;
+                }
+                cursor.last_remote_name = Some(name.clone());
+                cursor.buffered.push_back(StreamDirEntry {
+                    name,
+                    is_dir,
+                    size_bytes,
+                    mode: if is_dir { 0o040_755 } else { 0o100_644 },
+                });
+            }
+            return Ok(true);
+        }
+
+        if !cursor.local_overlay_drained {
+            cursor.local_overlay_drained = true;
+            let remaining = std::mem::take(&mut cursor.local_overlay);
+            for (name, (is_dir, size_bytes)) in remaining {
+                cursor.buffered.push_back(StreamDirEntry {
+                    name,
+                    is_dir,
+                    size_bytes,
+                    mode: if is_dir { 0o040_755 } else { 0o100_644 },
+                });
+            }
+            return Ok(!cursor.buffered.is_empty());
+        }
+
+        Ok(false)
+    }
+
+    /// Peeks the logical directory entry at `offset` on `cursor`, fetching remote
+    /// `ListObjectsV2` pages lazily on demand and dropping entries strictly prior
+    /// to `offset` so host memory remains bounded by `O(page_size)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns backend errors if fetching the next remote page fails.
+    pub fn read_dir_cursor_entry<'a>(
+        &self,
+        cursor: &'a mut OpenDirCursor,
+        offset: usize,
+    ) -> Result<Option<&'a StreamDirEntry>, VfsError> {
+        if offset < cursor.base_offset {
+            self.reset_dir_cursor(cursor);
+        }
+        let drop_count = offset
+            .saturating_sub(cursor.base_offset)
+            .min(cursor.buffered.len());
+        if drop_count > 0 {
+            cursor.buffered.drain(..drop_count);
+            cursor.base_offset = cursor.base_offset.saturating_add(drop_count);
+        }
+
+        while offset >= cursor.base_offset.saturating_add(cursor.buffered.len()) {
+            let made_progress = self.advance_dir_cursor_page(cursor)?;
+            let skip = offset
+                .saturating_sub(cursor.base_offset)
+                .min(cursor.buffered.len());
+            if skip > 0 {
+                cursor.buffered.drain(..skip);
+                cursor.base_offset = cursor.base_offset.saturating_add(skip);
+            }
+            if !made_progress && offset >= cursor.base_offset.saturating_add(cursor.buffered.len())
+            {
+                return Ok(None);
+            }
+        }
+
+        Ok(cursor.buffered.get(offset - cursor.base_offset))
+    }
+
+    /// Resolves an inode number for plain `FUSE_READDIR` / `lisafs GETDENTS64`
+    /// WITHOUT allocating or pinning a new `InodeTable` entry when absent.
+    #[must_use]
+    pub fn readdir_ino_without_alloc(&self, parent_rel: &str, name: &str) -> u64 {
+        let child_rel = join_rel(parent_rel, name);
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .path_to_ino
+            .get(&child_rel)
+            .copied()
+            .unwrap_or_else(|| synthetic_readdir_ino(&child_rel))
+    }
+
+    /// Ensures a real resident inode exists for `(parent_rel, name)` AND
+    /// atomically increments `nlookup += 1` (used strictly for serialized
+    /// `FUSE_READDIRPLUS` entries).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VfsError::NoSpace`] if every resident non-root inode is pinned.
+    pub fn ensure_child_inode_with_nlookup(
+        &self,
+        parent_rel: &str,
+        name: &str,
+        is_dir: bool,
+    ) -> Result<u64, VfsError> {
+        let child_rel = join_rel(parent_rel, name);
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let ino = Self::ensure_inode_locked(&mut guard, &child_rel, is_dir)?;
+        let _ = guard.inode_table.inc_nlookup(ino, 1);
+        Ok(ino)
+    }
+
     /// Lists merged directory entries at `dir_ino` (paginated remote
     /// `CommonPrefixes` + objects merged with local staged writes/deletes).
     ///
@@ -1012,134 +1663,26 @@ impl MaboxVfsEngine {
     /// # Errors
     ///
     /// Returns [`VfsError::NotFound`], [`VfsError::NotADirectory`], or backend/quota errors.
-    #[allow(clippy::too_many_lines)]
     pub fn readdir_by_path(&self, raw_rel_path: &str) -> Result<Vec<VfsDirEntry>, VfsError> {
-        let rel_path = normalize_rel_path(raw_rel_path)?;
-        if !rel_path.is_empty() {
-            let attr = self.getattr_by_path(&rel_path)?;
-            if !attr.is_dir {
-                return Err(VfsError::NotADirectory(rel_path));
-            }
+        let mut cursor = self.open_dir_cursor_by_path(ROOT_INO, raw_rel_path)?;
+        let rel_path = cursor.rel_path.clone();
+        let mut raw_entries = Vec::new();
+        let mut idx = 0usize;
+        while let Some(entry) = self.read_dir_cursor_entry(&mut cursor, idx)? {
+            raw_entries.push(entry.clone());
+            idx += 1;
         }
-        self.ensure_authorized()?;
-
-        let list_prefix = if rel_path.is_empty() {
-            self.normalized_prefix.clone()
-        } else {
-            format!("{}/", self.full_key(&rel_path)?)
-        };
-
-        // Paginate across all remote pages.
-        let mut entries_map: BTreeMap<String, (bool, u64, Option<ObjectMeta>)> = BTreeMap::new();
-        let mut continuation: Option<String> = None;
-        loop {
-            let page =
-                self.backend
-                    .list_prefix(&list_prefix, Some("/"), continuation.as_deref(), 1000)?;
-            for obj in page.objects {
-                if obj.key == list_prefix {
-                    continue;
-                }
-                let Some(name) = obj.key.strip_prefix(&list_prefix) else {
-                    continue;
-                };
-                if name.is_empty() || name.contains('/') {
-                    continue;
-                }
-                entries_map
-                    .entry(name.to_owned())
-                    .or_insert((false, obj.size_bytes, Some(obj)));
-            }
-            for cp in page.common_prefixes {
-                let Some(rest) = cp.strip_prefix(&list_prefix) else {
-                    continue;
-                };
-                let name = rest.trim_end_matches('/');
-                if name.is_empty() || name.contains('/') {
-                    continue;
-                }
-                // Wild-bucket rule: directory overrides same-name file.
-                if let Some((was_dir, _, _)) = entries_map.get(name)
-                    && !was_dir
-                {
-                    tracing::warn!(
-                        mount = %self.options.mount_name,
-                        entry = %name,
-                        "wild-bucket collision during readdir: directory overrides file"
-                    );
-                }
-                entries_map.insert(name.to_owned(), (true, 0, None));
-            }
-            if let Some(next_tok) = page.next_continuation_token {
-                continuation = Some(next_tok);
-            } else {
-                break;
-            }
-        }
-
-        // Overlay local directories and BarrierSync staged creates/overwrites/deletes.
-        let child_prefix = if rel_path.is_empty() {
-            String::new()
-        } else {
-            format!("{rel_path}/")
-        };
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        for local_dir in &guard.local_dirs {
-            if let Some(rest) = local_dir.strip_prefix(&child_prefix)
-                && !rest.is_empty()
-            {
-                let first = rest.split('/').next().unwrap_or("");
-                if !first.is_empty() {
-                    entries_map.insert(first.to_owned(), (true, 0, None));
-                }
-            }
-        }
-        for (staged_path, mutation) in &guard.staging.staged {
-            let Some(rest) = staged_path.strip_prefix(&child_prefix) else {
-                continue;
-            };
-            if rest.is_empty() {
-                continue;
-            }
-            if let Some((subdir, _)) = rest.split_once('/') {
-                if matches!(mutation, PureStagedEntry::Write { .. }) {
-                    entries_map.insert(subdir.to_owned(), (true, 0, None));
-                }
-                continue;
-            }
-            match mutation {
-                PureStagedEntry::Write { size_bytes, .. } => {
-                    entries_map.insert(rest.to_owned(), (false, *size_bytes, None));
-                }
-                PureStagedEntry::Delete { .. } => {
-                    entries_map.remove(rest);
-                }
-            }
-        }
-
-        let mut out = Vec::with_capacity(entries_map.len());
-        for (name, (is_dir, size_bytes, maybe_meta)) in entries_map {
-            let child_rel = join_rel(&rel_path, &name);
-            let ino = self.ensure_inode_locked(&mut guard, &child_rel, is_dir)?;
-            if let Some(meta) = maybe_meta {
-                self.cache.put_metadata(
-                    &self.options.tenant_id,
-                    &self.endpoint_hash,
-                    self.backend.bucket_name(),
-                    &meta.key,
-                    CachedMetadata::Object {
-                        size_bytes: meta.size_bytes,
-                        etag: meta.etag,
-                        mtime_secs: meta.last_modified_unix_secs,
-                    },
-                );
-            }
+        let mut out = Vec::with_capacity(raw_entries.len());
+        for entry in raw_entries {
+            let child_rel = join_rel(&rel_path, &entry.name);
+            let ino = Self::ensure_inode_locked(&mut guard, &child_rel, entry.is_dir)?;
             out.push(VfsDirEntry {
                 ino,
-                name,
-                is_dir,
-                size_bytes,
-                mode: if is_dir { 0o040_755 } else { 0o100_644 },
+                name: entry.name,
+                is_dir: entry.is_dir,
+                size_bytes: entry.size_bytes,
+                mode: entry.mode,
             });
         }
         Ok(out)
@@ -1169,15 +1712,18 @@ impl MaboxVfsEngine {
         let full_key = self.full_key(&rel_path)?;
 
         if !flags.write {
-            let attr = self.getattr_by_path(&rel_path)?;
+            let mut attr = self.getattr_by_path(&rel_path)?;
             if attr.is_dir {
                 return Err(VfsError::IsADirectory(rel_path));
             }
             let passthrough_backing_path = self.try_passthrough_path(&rel_path, &full_key, &attr);
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let ino = Self::ensure_inode_locked(&mut guard, &rel_path, false)?;
+            attr.ino = ino;
+            let _ = guard.inode_table.inc_open_handle(ino);
             let fh = guard.next_fh;
             guard.next_fh = guard.next_fh.saturating_add(1);
-            guard.handles.insert(fh, OpenHandle::Read { rel_path });
+            guard.handles.insert(fh, OpenHandle::Read { ino, rel_path });
             return Ok(OpenFileResult {
                 fh,
                 attr,
@@ -1352,7 +1898,7 @@ impl MaboxVfsEngine {
             .charge_open_handle_bytes(preload_len)
             .map_err(|err| map_staging_error(err, &rel_path))?;
 
-        let ino = match self.ensure_inode_locked(&mut guard, &rel_path, false) {
+        let ino = match Self::ensure_inode_locked(&mut guard, &rel_path, false) {
             Ok(ino) => ino,
             Err(err) => {
                 guard.staging.release_open_handle_bytes(preload_len);
@@ -1375,9 +1921,11 @@ impl MaboxVfsEngine {
         };
         guard.peak_write_buffer_bytes = guard.peak_write_buffer_bytes.max(buffer.len());
 
+        let _ = guard.inode_table.inc_open_handle(ino);
         guard.handles.insert(
             fh,
             OpenHandle::Write(Box::new(ActiveWriteHandle {
+                ino,
                 rel_path,
                 full_key,
                 kind,
@@ -1452,7 +2000,7 @@ impl MaboxVfsEngine {
         let rel_path = {
             let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             match guard.handles.get(&fh) {
-                Some(OpenHandle::Read { rel_path }) => rel_path.clone(),
+                Some(OpenHandle::Read { rel_path, .. }) => rel_path.clone(),
                 Some(OpenHandle::Write(w)) => w.rel_path.clone(),
                 None => return Err(VfsError::InvalidInput(format!("unknown file handle {fh}"))),
             }
@@ -1813,7 +2361,7 @@ impl MaboxVfsEngine {
             match handle {
                 OpenHandle::Read { .. } => {
                     if remove_handle {
-                        guard.handles.remove(&fh);
+                        Self::remove_handle_locked(&mut guard, fh);
                     }
                     return Ok(());
                 }
@@ -1821,7 +2369,7 @@ impl MaboxVfsEngine {
                     match writer.phase.begin_finalize(is_fenced_out) {
                         WriteHandleFinalizeAction::AlreadyFinalizedNoOp => {
                             if remove_handle {
-                                guard.handles.remove(&fh);
+                                Self::remove_handle_locked(&mut guard, fh);
                             }
                             return Ok(());
                         }
@@ -1831,7 +2379,7 @@ impl MaboxVfsEngine {
                             writer.charged_staging_bytes = 0;
                             let stage_file = writer.staging_file.take();
                             if remove_handle {
-                                guard.handles.remove(&fh);
+                                Self::remove_handle_locked(&mut guard, fh);
                             }
                             guard.staging.release_open_handle_bytes(charged);
                             drop(guard);
@@ -1851,7 +2399,7 @@ impl MaboxVfsEngine {
                             let stage_file = writer.staging_file.take();
                             writer.charged_staging_bytes = 0;
                             if remove_handle {
-                                guard.handles.remove(&fh);
+                                Self::remove_handle_locked(&mut guard, fh);
                             }
                             guard.staging.release_open_handle_bytes(charged);
                             drop(guard);
@@ -1878,11 +2426,8 @@ impl MaboxVfsEngine {
                         let base_etag = writer.base_etag.clone();
                         let created_in_session = writer.created_in_session;
                         writer.charged_staging_bytes = 0;
-                        if remove_handle {
-                            guard.handles.remove(&fh);
-                        }
                         let stage_path_for_cleanup = staging_path.clone();
-                        match guard.staging.commit_write_handle(
+                        let commit_res = guard.staging.commit_write_handle(
                             rel_path.clone(),
                             kind,
                             staging_path,
@@ -1891,14 +2436,22 @@ impl MaboxVfsEngine {
                             base_etag,
                             created_in_session,
                             unix_now_secs(),
-                        ) {
+                        );
+                        match commit_res {
                             Ok(old_file) => {
+                                Self::set_staged_dirty_by_path_locked(&mut guard, &rel_path, true);
+                                if remove_handle {
+                                    Self::remove_handle_locked(&mut guard, fh);
+                                }
                                 if let Some(old_path) = old_file {
                                     let _ = fs::remove_file(old_path);
                                 }
                                 return Ok(());
                             }
                             Err(err) => {
+                                if remove_handle {
+                                    Self::remove_handle_locked(&mut guard, fh);
+                                }
                                 guard.staging.release_open_handle_bytes(charged);
                                 drop(guard);
                                 let _ = fs::remove_file(stage_path_for_cleanup);
@@ -1941,7 +2494,7 @@ impl MaboxVfsEngine {
                         }
                     };
                     if remove_handle {
-                        guard.handles.remove(&fh);
+                        Self::remove_handle_locked(&mut guard, fh);
                     }
                     commit
                 }
@@ -1993,9 +2546,12 @@ impl MaboxVfsEngine {
 
         match result {
             Ok(meta) => {
-                guard.upload_timestamps.push_back(Instant::now());
+                Self::record_upload_timestamp_locked(
+                    &mut guard,
+                    self.options.config.quotas.max_uploads_per_minute,
+                );
                 if created_in_session {
-                    guard.staging.session_created_paths.insert(rel_path);
+                    guard.staging.session_created_paths.insert(rel_path.clone());
                 }
                 self.cache.put_metadata(
                     &self.options.tenant_id,
@@ -2008,6 +2564,7 @@ impl MaboxVfsEngine {
                         mtime_secs: meta.last_modified_unix_secs,
                     },
                 );
+                self.invalidate_parent_list_pages(&rel_path);
                 Ok(())
             }
             Err(err) => Err(err),
@@ -2039,8 +2596,10 @@ impl MaboxVfsEngine {
         }
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         guard.ensure_not_fenced()?;
-        let ino = self.ensure_inode_locked(&mut guard, &rel_path, true)?;
-        guard.local_dirs.insert(rel_path);
+        let ino = Self::ensure_inode_locked(&mut guard, &rel_path, true)?;
+        guard.local_dirs.insert(rel_path.clone());
+        self.invalidate_parent_list_pages(&rel_path);
+        self.invalidate_dir_list_pages(&rel_path);
         Ok(VfsAttr {
             ino,
             size: 0,
@@ -2120,6 +2679,7 @@ impl MaboxVfsEngine {
                     )));
                 }
                 if let Some(path) = guard.staging.discard_uncommitted_create(&rel_path) {
+                    Self::set_staged_dirty_by_path_locked(&mut guard, &rel_path, false);
                     Self::reclaim_inode_locked(&mut guard, &rel_path);
                     let _ = fs::remove_file(path);
                     return Ok(());
@@ -2163,6 +2723,7 @@ impl MaboxVfsEngine {
             &full_key,
             CachedMetadata::Negative,
         );
+        self.invalidate_parent_list_pages(&rel_path);
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         guard.staging.session_created_paths.remove(&rel_path);
         Self::reclaim_inode_locked(&mut guard, &rel_path);
@@ -2211,14 +2772,16 @@ impl MaboxVfsEngine {
                 self.options.mount_name, rel_path
             )));
         }
-        let entries = self.readdir_by_path(&rel_path)?;
-        if !entries.is_empty() {
+        let mut cursor = self.open_dir_cursor_by_path(ROOT_INO, &rel_path)?;
+        if self.read_dir_cursor_entry(&mut cursor, 0)?.is_some() {
             return Err(VfsError::DirectoryNotEmpty(rel_path));
         }
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         guard.ensure_not_fenced()?;
         guard.local_dirs.remove(&rel_path);
         Self::reclaim_inode_locked(&mut guard, &rel_path);
+        self.invalidate_parent_list_pages(&rel_path);
+        self.invalidate_dir_list_pages(&rel_path);
         Ok(())
     }
 
@@ -2358,7 +2921,8 @@ impl MaboxVfsEngine {
             if let Some(old_dst_file) = replaced_dst_file {
                 let _ = fs::remove_file(old_dst_file);
             }
-            self.update_inodes_on_rename_locked(&mut guard, &src_rel, &dst_rel)?;
+            Self::update_inodes_on_rename_locked(&mut guard, &src_rel, &dst_rel)?;
+            Self::set_staged_dirty_by_path_locked(&mut guard, &dst_rel, true);
             return Ok(());
         }
 
@@ -2390,12 +2954,14 @@ impl MaboxVfsEngine {
                 mtime_secs: copied.last_modified_unix_secs,
             },
         );
+        self.invalidate_parent_list_pages(&src_rel);
+        self.invalidate_parent_list_pages(&dst_rel);
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let was_session = guard.staging.session_created_paths.remove(&src_rel);
         if was_session && dst_existing.is_none() {
             guard.staging.session_created_paths.insert(dst_rel.clone());
         }
-        self.update_inodes_on_rename_locked(&mut guard, &src_rel, &dst_rel)?;
+        Self::update_inodes_on_rename_locked(&mut guard, &src_rel, &dst_rel)?;
         Ok(())
     }
 
@@ -2479,9 +3045,13 @@ impl MaboxVfsEngine {
     #[must_use]
     pub fn rollback(&self) -> VfsRollbackReport {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let staged_paths: Vec<String> = guard.staging.staged.keys().cloned().collect();
         let outcome = guard.staging.rollback_all();
         for staging_file in outcome.removed_files {
             let _ = fs::remove_file(staging_file);
+        }
+        for path in staged_paths {
+            Self::set_staged_dirty_by_path_locked(&mut guard, &path, false);
         }
         for path in outcome.reclaimed_session_paths {
             Self::reclaim_inode_locked(&mut guard, &path);
@@ -2632,6 +3202,7 @@ impl MaboxVfsEngine {
                         if let Some(sf) = maybe_file {
                             let _ = fs::remove_file(sf);
                         }
+                        Self::set_staged_dirty_by_path_locked(&mut guard, &rel_path, false);
                         self.cache.put_metadata(
                             &self.options.tenant_id,
                             &self.endpoint_hash,
@@ -2643,8 +3214,12 @@ impl MaboxVfsEngine {
                                 mtime_secs: meta.last_modified_unix_secs,
                             },
                         );
+                        self.invalidate_parent_list_pages(&rel_path);
                     }
-                    guard.upload_timestamps.push_back(Instant::now());
+                    Self::record_upload_timestamp_locked(
+                        &mut guard,
+                        self.options.config.quotas.max_uploads_per_minute,
+                    );
                     report.uploaded_files += 1;
                     report.uploaded_bytes = report.uploaded_bytes.saturating_add(size_bytes);
                 }
@@ -2662,6 +3237,7 @@ impl MaboxVfsEngine {
                         .ack_flushed_entry(&rel_path, mutation_seq)
                         .is_some()
                     {
+                        Self::set_staged_dirty_by_path_locked(&mut guard, &rel_path, false);
                         self.cache.put_metadata(
                             &self.options.tenant_id,
                             &self.endpoint_hash,
@@ -2669,6 +3245,7 @@ impl MaboxVfsEngine {
                             &full_key,
                             CachedMetadata::Negative,
                         );
+                        self.invalidate_parent_list_pages(&rel_path);
                     }
                     report.deleted_files += 1;
                     if soft {
@@ -3464,6 +4041,194 @@ mod tests {
             engine.direct_write_file(&name, b"x", false).unwrap();
             engine.unlink(&name).unwrap();
         }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn bounded_inode_table_lru_evicts_clean_unpinned_and_upload_timestamps_bounded() {
+        let cfg = ObjectStoreMountConfig {
+            endpoint: "https://oss.example.com".into(),
+            bucket: "bucket-a".into(),
+            permissions: ObjectStorePermissions {
+                allow_create: true,
+                allow_overwrite: true,
+                ..ObjectStorePermissions::default()
+            },
+            sync_mode: VfsSyncMode::WriteThrough,
+            quotas: VfsMountQuotas {
+                max_inodes: 16,
+                max_uploads_per_minute: None,
+                ..VfsMountQuotas::default()
+            },
+            ..ObjectStoreMountConfig::default()
+        };
+        let (store, engine, root) = build_engine("inode-lru-evict", cfg, 64 * 1024);
+
+        // 1) Seed 100 objects and look them up + forget them under `max_inodes = 16`: zero ENOSPC!
+        for i in 0..100_u32 {
+            store.seed_object(format!("obj-{i:03}.txt"), b"hello".to_vec());
+        }
+        for i in 0..100_u32 {
+            let attr = engine.lookup(ROOT_INO, &format!("obj-{i:03}.txt")).unwrap();
+            engine.inc_nlookup(attr.ino, 1);
+            engine.forget(attr.ino, 1);
+            assert!(
+                engine.resident_inode_count() <= 16,
+                "resident inodes {} must never exceed max_inodes=16",
+                engine.resident_inode_count()
+            );
+        }
+
+        // 2) Pin all 15 non-root slots -> 16th distinct lookup MUST fail deterministically with -ENOSPC.
+        let mut pinned_inos = Vec::new();
+        for i in 0..15_u32 {
+            let attr = engine.lookup(ROOT_INO, &format!("obj-{i:03}.txt")).unwrap();
+            engine.inc_nlookup(attr.ino, 1);
+            pinned_inos.push(attr.ino);
+        }
+        assert_eq!(engine.resident_inode_count(), 16);
+        let err = engine.lookup(ROOT_INO, "obj-099.txt").unwrap_err();
+        assert!(matches!(err, VfsError::NoSpace(_)));
+        assert_eq!(err.errno(), crate::posix_errno::ENOSPC);
+
+        // Releasing 1 pin immediately unblocks the next lookup via LRU eviction.
+        engine.forget(pinned_inos[0], 1);
+        let recovered = engine.lookup(ROOT_INO, "obj-099.txt").unwrap();
+        assert!(recovered.ino > ROOT_INO);
+        for ino in pinned_inos.into_iter().skip(1) {
+            engine.forget(ino, 1);
+        }
+
+        // 3) `upload_timestamps` must remain empty (zero unbounded growth) when `max_uploads_per_minute == None`.
+        for i in 0..40_u32 {
+            engine
+                .direct_write_file(&format!("up-{i:02}.bin"), b"data", false)
+                .unwrap();
+        }
+        let ts_len = engine
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upload_timestamps
+            .len();
+        assert_eq!(
+            ts_len, 0,
+            "upload_timestamps must not accumulate when max_uploads_per_minute is None"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn streaming_readdir_10k_objects_stays_bounded_with_small_max_inodes_and_merges_overlays() {
+        let cfg = ObjectStoreMountConfig {
+            endpoint: "https://oss.example.com".into(),
+            bucket: "bucket-large".into(),
+            permissions: ObjectStorePermissions {
+                allow_create: true,
+                allow_overwrite: true,
+                allow_delete: true,
+                ..ObjectStorePermissions::default()
+            },
+            sync_mode: VfsSyncMode::BarrierSync,
+            cache_ttl_ms: 60_000,
+            quotas: VfsMountQuotas {
+                max_inodes: 32,
+                ..VfsMountQuotas::default()
+            },
+            ..ObjectStoreMountConfig::default()
+        };
+        let (store, engine, root) = build_engine("stream-10k", cfg, 64 * 1024);
+
+        for i in 0..10_000_u32 {
+            store.seed_object(format!("f-{i:05}.bin"), b"x".to_vec());
+        }
+        let lists_before = store.stats().list_calls;
+
+        // `open_dir_cursor` MUST NOT drain any remote `ListObjectsV2` pages!
+        let mut cursor = engine.open_dir_cursor(ROOT_INO).unwrap();
+        assert_eq!(
+            store.stats().list_calls,
+            lists_before,
+            "opendir must not eagerly fetch remote ListObjectsV2 pages"
+        );
+        assert_eq!(engine.resident_inode_count(), 1);
+
+        // Stream all 10,000 entries lazily with `max_inodes = 32` -> resident inodes stay at 1!
+        let mut seen = 0usize;
+        let parent_rel = cursor.rel_path().to_owned();
+        while let Some(entry) = engine.read_dir_cursor_entry(&mut cursor, seen).unwrap() {
+            let _ino = engine.readdir_ino_without_alloc(&parent_rel, &entry.name);
+            seen += 1;
+        }
+        assert_eq!(seen, 10_000);
+        assert_eq!(
+            engine.resident_inode_count(),
+            1,
+            "streaming readdir without allocation must keep inode table at ROOT_INO only"
+        );
+        let lists_after_first_pass = store.stats().list_calls;
+        assert!(
+            lists_after_first_pass >= 10,
+            "expected >= 10 paginated ListObjectsV2 calls for 10k objects, got {lists_after_first_pass}"
+        );
+
+        // Second pass hits cached `ListPage` entries in `TenantReadCache` (zero new remote lists!).
+        let mut cursor2 = engine.open_dir_cursor(ROOT_INO).unwrap();
+        let mut seen2 = 0usize;
+        while engine
+            .read_dir_cursor_entry(&mut cursor2, seen2)
+            .unwrap()
+            .is_some()
+        {
+            seen2 += 1;
+        }
+        assert_eq!(seen2, 10_000);
+        assert_eq!(
+            store.stats().list_calls,
+            lists_after_first_pass,
+            "second readdir pass within TTL must be served entirely from cached ListPages"
+        );
+
+        // Staged write + staged delete + mkdir overlay merges cleanly across streaming pages.
+        engine
+            .direct_write_file("zzz-new.txt", b"overlay", false)
+            .unwrap();
+        engine.unlink("f-00000.bin").unwrap();
+        engine.mkdir("sub-empty").unwrap();
+        let mut cursor3 = engine.open_dir_cursor(ROOT_INO).unwrap();
+        let mut has_new = false;
+        let mut has_deleted = false;
+        let mut has_dir = false;
+        let mut idx = 0usize;
+        while let Some(entry) = engine.read_dir_cursor_entry(&mut cursor3, idx).unwrap() {
+            if entry.name == "zzz-new.txt" {
+                has_new = true;
+            }
+            if entry.name == "f-00000.bin" {
+                has_deleted = true;
+            }
+            if entry.name == "sub-empty" && entry.is_dir {
+                has_dir = true;
+            }
+            idx += 1;
+        }
+        assert!(has_new);
+        assert!(!has_deleted);
+        assert!(has_dir);
+
+        // `rmdir` on a non-empty directory fails fast on the first page (1 list call, not all pages).
+        for i in 0..2_500_u32 {
+            store.seed_object(format!("bigdir/k-{i:04}.txt"), b"v".to_vec());
+        }
+        let lists_before_rmdir = store.stats().list_calls;
+        let err = engine.rmdir("bigdir").unwrap_err();
+        assert!(matches!(err, VfsError::DirectoryNotEmpty(_)));
+        assert!(
+            store.stats().list_calls - lists_before_rmdir <= 2,
+            "rmdir emptiness check must short-circuit after first page"
+        );
+
         let _ = fs::remove_dir_all(root);
     }
 

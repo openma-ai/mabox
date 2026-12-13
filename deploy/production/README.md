@@ -50,6 +50,18 @@ Never drive benchmarks from a local developer laptop (especially cross-Pacific l
 
 ## Quick Start
 
+### 0. Stage Prebuilt CI Binaries & Guest VM Assets (Zero On-Host Compile)
+
+Instead of compiling Rust, `vmlinux`, and `dev-rootfs.ext4` on a billed bare-metal server, fetch the verified bundles built by [`.github/workflows/prebuilt-prod-artifacts.yml`](../../.github/workflows/prebuilt-prod-artifacts.yml) into `/opt/mabox/bin` and `/opt/mabox/artifacts`:
+
+```bash
+# From a GitHub Release tag (public repo, no auth required):
+sudo MABOX_RELEASE_TAG=nightly deploy/production/fetch-prebuilt-artifacts.sh
+
+# Or directly from a GitHub Actions workflow run ID:
+sudo MABOX_GH_RUN_ID=<run-id> deploy/production/fetch-prebuilt-artifacts.sh
+```
+
 ### 1. Control Plane + Public HTTPS Edge (`ctrl`)
 
 ```bash

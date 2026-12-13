@@ -222,7 +222,7 @@ stage_artifacts_same_fs() {
 }
 
 write_worker_env_and_service() {
-    install -d -m 0750 /etc/mabox
+    install -d -m 0755 /etc/mabox
 
     local arch boot_args
     arch="$(uname -m)"

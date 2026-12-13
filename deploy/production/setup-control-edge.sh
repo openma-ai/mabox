@@ -162,7 +162,8 @@ EOF
         mint_client_cert "$wid" "$wid"
     done
 
-    # Allow Caddy (runs as user caddy) to read public server cert + internal client cert
+    # Allow Caddy (runs as user caddy) to traverse /etc/mabox and read public server cert + internal client cert
+    chmod 0755 /etc/mabox
     if id caddy >/dev/null 2>&1; then
         chgrp caddy "${cert_dir}" "${cert_dir}/server.pem" "${cert_dir}/server.key" \
             "${cert_dir}/client.pem" "${cert_dir}/client.key" "${cert_dir}/ca.pem"
@@ -218,7 +219,8 @@ SQL
 
 write_systemd_services() {
     log "Writing /etc/mabox/control-server.env and /etc/mabox/edge-proxy.env..."
-    install -d -m 0750 /etc/mabox /var/lib/mabox
+    install -d -m 0755 /etc/mabox
+    install -d -m 0750 /var/lib/mabox
 
     cat > /etc/mabox/control-server.env <<EOF
 MABOX_CONTROL_ADDR="0.0.0.0:8443"

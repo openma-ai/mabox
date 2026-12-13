@@ -639,4 +639,35 @@ mod tests {
         assert!(report.rejected_transitions >= 20);
         assert!(!report.truncated);
     }
+
+    #[test]
+    fn check_invariants_rejects_corrupted_admitted_states() {
+        let mut base = PostRestoreAdmissionFsm::new_restored(true, 1, true);
+        base.begin_handshake(32, 0xfeed, 1_700_000_000_000)
+            .expect("begin handshake");
+        base.complete_handshake(1, true, true)
+            .expect("complete handshake");
+        assert_eq!(base.check_invariants(), Ok(()));
+        assert_eq!(PostRestoreAdmissionMachine::check_invariants(&base), Ok(()));
+
+        let mut no_entropy = base;
+        no_entropy.last_entropy_mixed = false;
+        assert!(no_entropy.check_invariants().is_err());
+        assert!(PostRestoreAdmissionMachine::check_invariants(&no_entropy).is_err());
+
+        let mut small_seed = base;
+        small_seed.last_entropy_bytes = MIN_POST_RESTORE_ENTROPY_BYTES - 1;
+        assert!(small_seed.check_invariants().is_err());
+        assert!(PostRestoreAdmissionMachine::check_invariants(&small_seed).is_err());
+
+        let mut no_clock = base;
+        no_clock.last_clock_synced = false;
+        assert!(no_clock.check_invariants().is_err());
+        assert!(PostRestoreAdmissionMachine::check_invariants(&no_clock).is_err());
+
+        let mut no_fp = base;
+        no_fp.last_seed_fingerprint = None;
+        assert!(no_fp.check_invariants().is_err());
+        assert!(PostRestoreAdmissionMachine::check_invariants(&no_fp).is_err());
+    }
 }

@@ -99,16 +99,16 @@ pub const DEFAULT_SLOT_RETURN_DELAY_MS: u64 = 3_000;
 pub const DEFAULT_TEARDOWN_WORKERS: usize = 4;
 
 /// Computes the default `new_slots_pool` target from host logical CPU count
-/// (`(nproc / 2).clamp(32, 64)`).
+/// (`nproc.clamp(32, 128)`), matching concurrent host worker capacity so burst
+/// launches avoid synchronous `ip`/`nft` subprocess serialization.
 #[must_use]
 pub const fn auto_new_slots_pool_size(nproc: usize) -> usize {
-    let half = nproc / 2;
-    if half < DEFAULT_NEW_SLOTS_POOL_SIZE {
+    if nproc < DEFAULT_NEW_SLOTS_POOL_SIZE {
         DEFAULT_NEW_SLOTS_POOL_SIZE
-    } else if half > 64 {
-        64
+    } else if nproc > 128 {
+        128
     } else {
-        half
+        nproc
     }
 }
 
@@ -1898,7 +1898,7 @@ impl TapSlotPool {
             1
         } else {
             let nproc = thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
-            (nproc / 16).clamp(1, 4).min(config.pool.new_slots_target)
+            (nproc / 8).clamp(2, 8).min(config.pool.new_slots_target)
         };
         let inner = Arc::new(TapSlotPoolInner {
             config,
@@ -3809,8 +3809,9 @@ ens4\t0000800A\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n";
         let orphans = parse_orphan_slot_ids(&netns, &netdevs, &preserve);
         assert_eq!(orphans, vec![1, 9, 12]);
         assert_eq!(auto_new_slots_pool_size(8), 32);
-        assert_eq!(auto_new_slots_pool_size(96), 48);
-        assert_eq!(auto_new_slots_pool_size(192), 64);
+        assert_eq!(auto_new_slots_pool_size(64), 64);
+        assert_eq!(auto_new_slots_pool_size(96), 96);
+        assert_eq!(auto_new_slots_pool_size(192), 128);
     }
 
     #[test]

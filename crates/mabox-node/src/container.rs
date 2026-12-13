@@ -1042,9 +1042,8 @@ impl ContainerRuntime {
             parent.map_or("none", |p| p.template_id.as_str()),
             spec.steps.len()
         )];
-        let safe_tenant = template_builder::sanitize_template_path_segment(tenant);
-        let safe_template = template_builder::sanitize_template_path_segment(template_id);
-        let bake_sandbox_name = format!("tmpl-{safe_tenant}-{safe_template}-v{version}");
+        let bake_sandbox_name =
+            template_builder::format_template_bake_sandbox_name(tenant, template_id, version);
         let bake_id = SandboxId::new(bake_sandbox_name.clone())
             .map_err(|e| ContainerRuntimeError::Policy(e.to_string()))?;
         let checkpoint_id = format!("golden-v{version}");

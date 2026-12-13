@@ -61,6 +61,12 @@ pub struct RuntimeCompatFingerprint {
     /// Optional flag indicating whether the baked snapshot contains a `virtio-net` TAP NIC (`eth0`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tap_enabled: Option<bool>,
+    /// Optional guest memory hugepages mode baked into the checkpoint's `vm_state`
+    /// (e.g. `Some("2m")` for 2 MiB `hugetlbfs`, or `None` for standard 4 KiB pages).
+    /// Firecracker forbids flipping hugepage granularity between snapshot creation
+    /// and restore, and 2 MiB snapshots strictly require `MemoryBackendType::Uffd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub huge_pages: Option<String>,
     /// Optional NVIDIA GPU compute architecture (e.g. `"sm_89"`, `"sm_90"`) captured in a GPU checkpoint (ADR-012 / #93).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_arch: Option<String>,
@@ -154,6 +160,7 @@ impl RuntimeCompatFingerprint {
             vcpu_count: None,
             memory_mib: None,
             tap_enabled: None,
+            huge_pages: None,
             gpu_arch: None,
             gpu_driver_major: None,
             gpu_driver_minor: None,
@@ -253,6 +260,35 @@ impl RuntimeCompatFingerprint {
         self.memory_mib = memory_mib;
         self.tap_enabled = tap_enabled;
         self
+    }
+
+    /// Records the baked guest memory hugepages mode onto this compatibility
+    /// fingerprint (`Some("2m")` for 2 MiB `hugetlbfs`, `None` for 4 KiB pages).
+    #[must_use]
+    pub fn with_huge_pages(mut self, huge_pages: Option<&str>) -> Self {
+        self.huge_pages = huge_pages.and_then(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                None
+            } else if trimmed.eq_ignore_ascii_case("2m")
+                || trimmed.eq_ignore_ascii_case("2mb")
+                || trimmed.eq_ignore_ascii_case("2mib")
+                || trimmed.eq_ignore_ascii_case("hugetlbfs2m")
+            {
+                Some("2m".to_owned())
+            } else {
+                Some(trimmed.to_ascii_lowercase())
+            }
+        });
+        self
+    }
+
+    /// Returns `true` when this checkpoint was baked with 2 MiB `hugetlbfs` guest RAM.
+    #[must_use]
+    pub fn is_huge_pages_2m(&self) -> bool {
+        self.huge_pages
+            .as_deref()
+            .is_some_and(|raw| raw.eq_ignore_ascii_case("2m"))
     }
 
     /// Computes a deterministic 16-hex compatibility class identifier for O(1)
@@ -856,5 +892,43 @@ mod tests {
             serde_json::from_str(legacy_json).expect("legacy fingerprint must parse");
         assert!(!decoded.has_gpu_checkpoint_state());
         assert!(decoded.gpu_compat_spec().is_none());
+        assert!(!decoded.is_huge_pages_2m());
+        assert_eq!(decoded.huge_pages, None);
+    }
+
+    #[test]
+    fn huge_pages_compat_normalizes_and_preserves_legacy_compat_class() {
+        let base = RuntimeCompatFingerprint::new(
+            "x86_64",
+            "firecracker",
+            "1.18.0",
+            "1.18",
+            "T2S",
+            "abcd",
+            1,
+        )
+        .with_virtualization_tier("l0");
+        let hp_none = base.clone().with_huge_pages(Some("none"));
+        assert_eq!(hp_none.huge_pages, None);
+        assert!(!hp_none.is_huge_pages_2m());
+        assert_eq!(hp_none.compat_class_id, base.compat_class_id);
+        let encoded_none = serde_json::to_string(&hp_none).expect("serialize 4k compat");
+        assert!(
+            !encoded_none.contains("huge_pages"),
+            "None huge_pages must be omitted for backwards compatibility"
+        );
+
+        let hp_2m = base.clone().with_huge_pages(Some("2M"));
+        assert_eq!(hp_2m.huge_pages.as_deref(), Some("2m"));
+        assert!(hp_2m.is_huge_pages_2m());
+        assert_eq!(
+            hp_2m.compat_class_id, base.compat_class_id,
+            "2M shape tag must preserve binary slot compat_class_id"
+        );
+        let encoded_2m = serde_json::to_string(&hp_2m).expect("serialize 2m compat");
+        let decoded_2m: RuntimeCompatFingerprint =
+            serde_json::from_str(&encoded_2m).expect("deserialize 2m compat");
+        assert!(decoded_2m.is_huge_pages_2m());
+        assert_eq!(decoded_2m.huge_pages.as_deref(), Some("2m"));
     }
 }

@@ -4481,6 +4481,54 @@ fn remote_precompression_enabled() -> bool {
         .is_ok_and(|value| value.eq_ignore_ascii_case("true"))
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum BakeGoldenHugePagesMode {
+    #[default]
+    Auto,
+    None,
+    Size2M,
+}
+
+fn parse_bake_golden_huge_pages_mode(raw: &str) -> Result<BakeGoldenHugePagesMode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(BakeGoldenHugePagesMode::Auto),
+        "none" | "4k" | "4kib" | "off" | "false" => Ok(BakeGoldenHugePagesMode::None),
+        "2m" | "2mb" | "2mib" | "hugetlbfs2m" => Ok(BakeGoldenHugePagesMode::Size2M),
+        other => Err(format!(
+            "invalid --huge-pages {other:?} (expected auto, none, or 2m)"
+        )),
+    }
+}
+
+fn resolve_bake_golden_huge_pages(
+    mode: BakeGoldenHugePagesMode,
+    memory_mib: u32,
+    host_default: Option<HugePagesConfig>,
+    host_has_free_2m: bool,
+) -> Result<Option<HugePagesConfig>, String> {
+    match mode {
+        BakeGoldenHugePagesMode::None => Ok(Some(HugePagesConfig::None)),
+        BakeGoldenHugePagesMode::Size2M => {
+            if !host_has_free_2m {
+                return Err(format!(
+                    "--huge-pages 2m requires at least {} free 2 MiB hugepages in /sys/kernel/mm/hugepages/hugepages-2048kB/free_hugepages (configure vm.nr_hugepages first)",
+                    u64::from(memory_mib).div_ceil(2).saturating_add(16)
+                ));
+            }
+            Ok(Some(HugePagesConfig::Hugetlbfs2M))
+        }
+        BakeGoldenHugePagesMode::Auto => {
+            if (host_default == Some(HugePagesConfig::Hugetlbfs2M) || memory_mib >= 4096)
+                && host_has_free_2m
+            {
+                Ok(Some(HugePagesConfig::Hugetlbfs2M))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct BakeGoldenCliArgs {
     profile: String,
@@ -4492,6 +4540,7 @@ struct BakeGoldenCliArgs {
     warmup_cmd: Option<String>,
     ready_timeout_secs: u64,
     out_profiles_json: Option<PathBuf>,
+    huge_pages: BakeGoldenHugePagesMode,
 }
 
 fn parse_bake_golden_args(
@@ -4508,6 +4557,7 @@ fn parse_bake_golden_args(
     let mut warmup_cmd: Option<String> = None;
     let mut ready_timeout_secs = 30_u64;
     let mut out_profiles_json: Option<PathBuf> = None;
+    let mut huge_pages = BakeGoldenHugePagesMode::Auto;
 
     let mut idx = 0;
     while idx < args.len() {
@@ -4545,9 +4595,13 @@ fn parse_bake_golden_args(
             "--out-profiles-json" => {
                 out_profiles_json = Some(PathBuf::from(next_val(&mut idx, "--out-profiles-json")?));
             }
+            "--huge-pages" => {
+                let raw = next_val(&mut idx, "--huge-pages")?;
+                huge_pages = parse_bake_golden_huge_pages_mode(&raw)?;
+            }
             "-h" | "--help" => {
                 return Err(
-                    "usage: mabox-node-agent bake-golden [--profile default] [--rootfs /rootfs.ext4] [--vcpu 1] [--memory-mib 256] [--sandbox-id golden-default] [--checkpoint-id golden-<ts>] [--warmup-cmd <sh>] [--ready-timeout-secs 30] [--out-profiles-json <path>]".to_owned()
+                    "usage: mabox-node-agent bake-golden [--profile default] [--rootfs /rootfs.ext4] [--vcpu 1] [--memory-mib 256] [--sandbox-id golden-default] [--checkpoint-id golden-<ts>] [--warmup-cmd <sh>] [--ready-timeout-secs 30] [--huge-pages auto|none|2m] [--out-profiles-json <path>]".to_owned()
                 );
             }
             other => return Err(format!("unknown bake-golden flag: {other}")),
@@ -4579,6 +4633,7 @@ fn parse_bake_golden_args(
         warmup_cmd,
         ready_timeout_secs,
         out_profiles_json,
+        huge_pages,
     })
 }
 
@@ -4622,10 +4677,17 @@ fn bake_golden() -> Result<(), Box<dyn std::error::Error>> {
     let state_dir = env::var_os("MABOX_STATE_DIR")
         .map_or_else(|| PathBuf::from("/var/lib/mabox"), PathBuf::from);
     let mut config = runtime_config(firecracker_bin, kernel_image, state_dir)?;
-    // Ensure dirty tracking and chunked lazy UFFD indexing are enabled on baked
-    // golden snapshots so cloned sandboxes support incremental checkpoints and
-    // cross-node Range-GET UFFD out of the box.
-    config.incremental_snapshots = true;
+    let resolved_huge_pages = resolve_bake_golden_huge_pages(
+        parsed.huge_pages,
+        parsed.memory_mib,
+        config.default_huge_pages,
+        mabox_node::host_has_free_2m_hugepages(parsed.memory_mib),
+    )
+    .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+    // Enable dirty tracking on 4 KiB golden snapshots so cloned sandboxes
+    // support incremental checkpoints; disable dirty tracking on 2 MiB
+    // `hugetlbfs` snapshots so KVM keeps 2 MiB EPT mappings intact (#248).
+    config.incremental_snapshots = resolved_huge_pages != Some(HugePagesConfig::Hugetlbfs2M);
     config.chunked_lazy_memory = true;
     config.chunked_lazy_rootfs = true;
     config.golden_working_set_capture = Some(mabox_node::WorkingSetCaptureConfig::default());
@@ -4656,6 +4718,7 @@ fn bake_golden() -> Result<(), Box<dyn std::error::Error>> {
         policy: bake_policy,
         warmup_command,
         ready_timeout: Duration::from_secs(parsed.ready_timeout_secs),
+        huge_pages: resolved_huge_pages,
     };
     let baked = runtime.bake_golden_snapshot(&request)?;
     let profiles_overlay = if let Some(out_path) = &parsed.out_profiles_json {
@@ -4676,6 +4739,7 @@ fn bake_golden() -> Result<(), Box<dyn std::error::Error>> {
     let output = serde_json::json!({
         "profile_name": baked.profile_name,
         "golden_snapshot": baked.golden_snapshot,
+        "huge_pages": baked.manifest.runtime_compat.as_ref().and_then(|c| c.huge_pages.as_deref()),
         "cold_boot_ready_ms": baked.cold_boot_ready_ms,
         "pause_commit_ms": baked.pause_commit_ms,
         "bake_total_ms": baked.bake_total_ms,
@@ -5547,6 +5611,90 @@ MemAvailable:   12000000 kB
         );
         assert!(
             super::parse_bake_golden_args(&["--unknown".to_owned()], "/rootfs.ext4", 1).is_err()
+        );
+        assert_eq!(defaults.huge_pages, super::BakeGoldenHugePagesMode::Auto);
+    }
+
+    #[test]
+    fn bake_golden_huge_pages_arg_parsing_and_auto_resolution() {
+        let hp_2m = super::parse_bake_golden_args(
+            &["--huge-pages".to_owned(), "2m".to_owned()],
+            "/rootfs.ext4",
+            1,
+        )
+        .expect("--huge-pages 2m should parse");
+        assert_eq!(hp_2m.huge_pages, super::BakeGoldenHugePagesMode::Size2M);
+
+        let hp_none = super::parse_bake_golden_args(
+            &["--huge-pages".to_owned(), "none".to_owned()],
+            "/rootfs.ext4",
+            1,
+        )
+        .expect("--huge-pages none should parse");
+        assert_eq!(hp_none.huge_pages, super::BakeGoldenHugePagesMode::None);
+        assert!(
+            super::parse_bake_golden_args(
+                &["--huge-pages".to_owned(), "1g".to_owned()],
+                "/rootfs.ext4",
+                1
+            )
+            .is_err()
+        );
+
+        assert_eq!(
+            super::resolve_bake_golden_huge_pages(
+                super::BakeGoldenHugePagesMode::Auto,
+                2048,
+                None,
+                true
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            super::resolve_bake_golden_huge_pages(
+                super::BakeGoldenHugePagesMode::Auto,
+                4096,
+                None,
+                true
+            ),
+            Ok(Some(mabox_node::HugePagesConfig::Hugetlbfs2M))
+        );
+        assert_eq!(
+            super::resolve_bake_golden_huge_pages(
+                super::BakeGoldenHugePagesMode::Auto,
+                4096,
+                None,
+                false
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            super::resolve_bake_golden_huge_pages(
+                super::BakeGoldenHugePagesMode::Auto,
+                2048,
+                Some(mabox_node::HugePagesConfig::Hugetlbfs2M),
+                true
+            ),
+            Ok(Some(mabox_node::HugePagesConfig::Hugetlbfs2M))
+        );
+        assert!(
+            super::resolve_bake_golden_huge_pages(
+                super::BakeGoldenHugePagesMode::Size2M,
+                4096,
+                None,
+                false
+            )
+            .is_err(),
+            "explicit --huge-pages 2m must fail closed when host lacks free 2 MiB hugepages"
+        );
+        assert_eq!(
+            super::resolve_bake_golden_huge_pages(
+                super::BakeGoldenHugePagesMode::None,
+                8192,
+                Some(mabox_node::HugePagesConfig::Hugetlbfs2M),
+                true
+            ),
+            Ok(Some(mabox_node::HugePagesConfig::None))
         );
     }
 

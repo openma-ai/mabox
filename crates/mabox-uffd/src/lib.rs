@@ -21,7 +21,7 @@ use std::io;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -37,6 +37,86 @@ use serde::{Deserialize, Serialize};
 
 /// Default guest memory page size in bytes (4 KiB).
 pub const DEFAULT_PAGE_SIZE: usize = 4096;
+
+/// Standard 2 MiB `hugetlbfs` hugepage size in bytes.
+pub const HUGEPAGE_SIZE_2M: usize = 2 * 1024 * 1024;
+
+/// Maximum byte budget per fault batch for hugepage regions (`page_size > DEFAULT_PAGE_SIZE`).
+///
+/// Caps a 2 MiB `hugetlbfs` region to at most `2` pages (`4 MiB`) per demand fault or replay
+/// batch instead of `16 * 2 MiB = 32 MiB` latency spikes.
+pub const MAX_HUGEPAGE_BATCH_BYTES: usize = 4 * 1024 * 1024;
+
+/// Returns the effective contiguous page batch limit for a region with `page_size` bytes.
+///
+/// - Standard 4 KiB regions use `max_batch_pages.clamp(1, MAX_PREFETCH_PAGES)`.
+/// - Hugepage regions (`page_size > DEFAULT_PAGE_SIZE`) are capped by total byte budget
+///   (`max(1, MAX_HUGEPAGE_BATCH_BYTES / page_size)`), keeping 2 MiB fault batches bounded
+///   to `1..=2` pages (`2..=4 MiB`).
+#[must_use]
+pub fn effective_batch_pages_for_page_size(max_batch_pages: usize, page_size: usize) -> usize {
+    let clamped = max_batch_pages.clamp(1, MAX_PREFETCH_PAGES);
+    if page_size > DEFAULT_PAGE_SIZE {
+        let budget_pages = (MAX_HUGEPAGE_BATCH_BYTES / page_size).max(1);
+        clamped.min(budget_pages)
+    } else {
+        clamped
+    }
+}
+
+/// Returns `true` when zero-page faults for `page_size` must be resolved via `UFFDIO_COPY`
+/// from a reusable zero buffer instead of `UFFDIO_ZEROPAGE`.
+///
+/// Linux `hugetlbfs` mappings reject `UFFDIO_ZEROPAGE` with `EINVAL`; routing hugepage
+/// zero faults directly through `UFFDIO_COPY` avoids wasted syscalls and guarantees
+/// zero `UFFDIO_ZEROPAGE` attempts on hugepage regions.
+#[must_use]
+pub const fn requires_copy_for_zero_page(page_size: usize) -> bool {
+    page_size > DEFAULT_PAGE_SIZE
+}
+
+fn shared_zero_slice(len: usize) -> Option<&'static [u8]> {
+    static ZERO_BUF: OnceLock<Box<[u8]>> = OnceLock::new();
+    if len > MAX_HUGEPAGE_BATCH_BYTES {
+        return None;
+    }
+    let buf = ZERO_BUF.get_or_init(|| vec![0_u8; MAX_HUGEPAGE_BATCH_BYTES].into_boxed_slice());
+    Some(&buf[..len])
+}
+
+fn is_zeropage_unsupported_error(err: &io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    if err.raw_os_error() == Some(libc::EINVAL) {
+        return true;
+    }
+    err.kind() == io::ErrorKind::InvalidInput
+}
+
+fn copy_zero_pages<O: UffdOps>(ops: &mut O, dst: u64, len: usize) -> Result<(), UffdOpError> {
+    if let Some(zeros) = shared_zero_slice(len) {
+        ops.copy_pages(dst, zeros)
+    } else {
+        let zeros = vec![0_u8; len];
+        ops.copy_pages(dst, &zeros)
+    }
+}
+
+fn execute_zero_pages<O: UffdOps>(
+    ops: &mut O,
+    dst: u64,
+    len: usize,
+    page_size: usize,
+) -> Result<(), UffdOpError> {
+    if requires_copy_for_zero_page(page_size) {
+        return copy_zero_pages(ops, dst, len);
+    }
+    match ops.zero_pages(dst, len) {
+        Err(UffdOpError::Io(ref err)) if is_zeropage_unsupported_error(err) => {
+            copy_zero_pages(ops, dst, len)
+        }
+        other => other,
+    }
+}
 
 /// Default logical chunk granularity (256 KiB) used by [`WorkingSetRecorder`]
 /// matching `mabox-storage`'s `DEFAULT_MEMORY_CHUNK_BYTES`.
@@ -615,7 +695,7 @@ impl WorkingSetRecorder {
     #[must_use]
     pub fn with_page_size(max_working_set_bytes: u64, chunk_bytes: u32, page_size: u32) -> Self {
         let page_size = page_size.max(1);
-        let chunk_bytes = chunk_bytes.max(page_size);
+        let chunk_bytes = chunk_bytes.max(1);
         let max_pages =
             usize::try_from(max_working_set_bytes.div_ceil(u64::from(page_size))).unwrap_or(0);
         let max_chunks =
@@ -639,8 +719,13 @@ impl WorkingSetRecorder {
             return;
         }
         let page_size_u64 = u64::from(self.page_size);
+        let chunk_bytes_u64 = u64::from(self.chunk_bytes);
         let aligned_page = (logical_offset / page_size_u64) * page_size_u64;
-        let chunk_idx = u32::try_from(aligned_page / u64::from(self.chunk_bytes)).ok();
+        let first_chunk = aligned_page / chunk_bytes_u64;
+        let last_chunk_excl = aligned_page
+            .saturating_add(page_size_u64)
+            .div_ceil(chunk_bytes_u64)
+            .max(first_chunk.saturating_add(1));
 
         let mut inner = self
             .inner
@@ -650,11 +735,15 @@ impl WorkingSetRecorder {
         if inner.page_offsets.len() < self.max_pages && inner.seen_pages.insert(aligned_page) {
             inner.page_offsets.push(aligned_page);
         }
-        if let Some(ci) = chunk_idx
-            && inner.chunk_indices.len() < self.max_chunks
-            && inner.seen_chunks.insert(ci)
-        {
-            inner.chunk_indices.push(ci);
+        for raw_ci in first_chunk..last_chunk_excl {
+            if inner.chunk_indices.len() >= self.max_chunks {
+                break;
+            }
+            if let Ok(ci) = u32::try_from(raw_ci)
+                && inner.seen_chunks.insert(ci)
+            {
+                inner.chunk_indices.push(ci);
+            }
         }
         if inner.page_offsets.len() >= self.max_pages
             && inner.chunk_indices.len() >= self.max_chunks
@@ -1087,7 +1176,7 @@ pub fn plan_fault_batch(
         });
     }
 
-    let clamped_batch = max_batch_pages.clamp(1, MAX_PREFETCH_PAGES);
+    let clamped_batch = effective_batch_pages_for_page_size(max_batch_pages, fault.page_size);
     let remaining_in_region = fault.region_pages.saturating_sub(fault.page_index);
     let page_size_u64 = u64::try_from(fault.page_size).unwrap_or(u64::MAX);
 
@@ -1512,7 +1601,7 @@ fn apply_zero_batch<O: UffdOps>(
 ) -> Result<FaultResolution, UffdError> {
     let fault = plan.fault;
     let total_bytes = plan.byte_len();
-    match ops.zero_pages(fault.aligned_host_addr, total_bytes) {
+    match execute_zero_pages(ops, fault.aligned_host_addr, total_bytes, fault.page_size) {
         Ok(()) => {
             record_zero_success(bitmap, stats, fault, plan.page_count);
             Ok(FaultResolution::Zeroed {
@@ -1537,7 +1626,12 @@ fn apply_zero_batch<O: UffdOps>(
         Err(UffdOpError::RetryPendingEvents) => Err(UffdError::RetryPendingEvents),
         Err(UffdOpError::AlreadyMapped) => {
             if plan.page_count > 1 {
-                match ops.zero_pages(fault.aligned_host_addr, fault.page_size) {
+                match execute_zero_pages(
+                    ops,
+                    fault.aligned_host_addr,
+                    fault.page_size,
+                    fault.page_size,
+                ) {
                     Ok(()) => {
                         record_zero_success(bitmap, stats, fault, 1);
                         return Ok(FaultResolution::Zeroed {
@@ -1896,8 +1990,7 @@ impl WorkingSetReplayCursor {
                 (1, Some(partial))
             };
 
-            let cap = self
-                .max_batch_pages
+            let cap = effective_batch_pages_for_page_size(self.max_batch_pages, page_size)
                 .min(range_pages)
                 .min(remaining_in_region)
                 .min(source_cap);
@@ -2082,7 +2175,7 @@ impl WorkingSetReplayCursor {
         };
 
         let result = match slice.content {
-            PageContent::Zero => ops.zero_pages(host_addr, run_bytes),
+            PageContent::Zero => execute_zero_pages(ops, host_addr, run_bytes, slice.page_size),
             PageContent::Data => {
                 ops.copy_pages(host_addr, &slice.data[byte_off..byte_off + run_bytes])
             }
@@ -2124,7 +2217,9 @@ impl WorkingSetReplayCursor {
             Err(UffdOpError::AlreadyMapped) => {
                 if run_pages > 1 {
                     let single_res = match slice.content {
-                        PageContent::Zero => ops.zero_pages(host_addr, slice.page_size),
+                        PageContent::Zero => {
+                            execute_zero_pages(ops, host_addr, slice.page_size, slice.page_size)
+                        }
                         PageContent::Data => ops.copy_pages(
                             host_addr,
                             &slice.data[byte_off..byte_off + slice.page_size],
@@ -2272,8 +2367,7 @@ impl WorkingSetReplayCursor {
                 (1, Some(partial))
             };
 
-            let cap = self
-                .max_batch_pages
+            let cap = effective_batch_pages_for_page_size(self.max_batch_pages, page_size)
                 .min(range_pages)
                 .min(remaining_in_region)
                 .min(source_cap);
@@ -2332,69 +2426,77 @@ impl WorkingSetReplayCursor {
             };
 
             match content {
-                PageContent::Zero => match ops.zero_pages(fault.aligned_host_addr, total_bytes) {
-                    Ok(()) => {
-                        record_replay_zero(bitmap, ctx.stats, fault.page_index, page_count);
-                        self.advance_bytes(total_bytes);
-                        return ReplayBatchOutcome::Progressed;
-                    }
-                    Err(UffdOpError::Partial { bytes }) => {
-                        match evaluate_partial_op_pages(bytes, page_size, page_count) {
-                            PartialOpOutcome::MarkPages(n) => {
-                                record_replay_zero(bitmap, ctx.stats, fault.page_index, n);
-                                self.advance_bytes(n.saturating_mul(page_size));
-                                return ReplayBatchOutcome::Progressed;
-                            }
-                            PartialOpOutcome::RetryPendingEvents => {
-                                return ReplayBatchOutcome::RetryPendingEvents;
-                            }
+                PageContent::Zero => {
+                    match execute_zero_pages(ops, fault.aligned_host_addr, total_bytes, page_size) {
+                        Ok(()) => {
+                            record_replay_zero(bitmap, ctx.stats, fault.page_index, page_count);
+                            self.advance_bytes(total_bytes);
+                            return ReplayBatchOutcome::Progressed;
                         }
-                    }
-                    Err(UffdOpError::AlreadyMapped) => {
-                        if page_count > 1 {
-                            match ops.zero_pages(fault.aligned_host_addr, page_size) {
-                                Ok(()) => {
-                                    record_replay_zero(bitmap, ctx.stats, fault.page_index, 1);
-                                    self.advance_bytes(page_size);
+                        Err(UffdOpError::Partial { bytes }) => {
+                            match evaluate_partial_op_pages(bytes, page_size, page_count) {
+                                PartialOpOutcome::MarkPages(n) => {
+                                    record_replay_zero(bitmap, ctx.stats, fault.page_index, n);
+                                    self.advance_bytes(n.saturating_mul(page_size));
                                     return ReplayBatchOutcome::Progressed;
                                 }
-                                Err(UffdOpError::Partial { bytes }) if bytes >= page_size => {
-                                    record_replay_zero(bitmap, ctx.stats, fault.page_index, 1);
-                                    self.advance_bytes(page_size);
-                                    return ReplayBatchOutcome::Progressed;
-                                }
-                                Err(UffdOpError::AlreadyMapped) => {
-                                    bitmap.set_range(fault.page_index, 1);
-                                    self.advance_bytes(page_size);
-                                    return ReplayBatchOutcome::Progressed;
-                                }
-                                Err(
-                                    UffdOpError::RetryPendingEvents | UffdOpError::Partial { .. },
-                                ) => return ReplayBatchOutcome::RetryPendingEvents,
-                                Err(UffdOpError::ProcessExited) => {
-                                    return ReplayBatchOutcome::Exit;
-                                }
-                                Err(UffdOpError::Io(_)) => {
-                                    ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
-                                    self.advance_bytes(page_size);
-                                    return ReplayBatchOutcome::Progressed;
+                                PartialOpOutcome::RetryPendingEvents => {
+                                    return ReplayBatchOutcome::RetryPendingEvents;
                                 }
                             }
                         }
-                        bitmap.set_range(fault.page_index, 1);
-                        self.advance_bytes(page_size);
-                        return ReplayBatchOutcome::Progressed;
+                        Err(UffdOpError::AlreadyMapped) => {
+                            if page_count > 1 {
+                                match execute_zero_pages(
+                                    ops,
+                                    fault.aligned_host_addr,
+                                    page_size,
+                                    page_size,
+                                ) {
+                                    Ok(()) => {
+                                        record_replay_zero(bitmap, ctx.stats, fault.page_index, 1);
+                                        self.advance_bytes(page_size);
+                                        return ReplayBatchOutcome::Progressed;
+                                    }
+                                    Err(UffdOpError::Partial { bytes }) if bytes >= page_size => {
+                                        record_replay_zero(bitmap, ctx.stats, fault.page_index, 1);
+                                        self.advance_bytes(page_size);
+                                        return ReplayBatchOutcome::Progressed;
+                                    }
+                                    Err(UffdOpError::AlreadyMapped) => {
+                                        bitmap.set_range(fault.page_index, 1);
+                                        self.advance_bytes(page_size);
+                                        return ReplayBatchOutcome::Progressed;
+                                    }
+                                    Err(
+                                        UffdOpError::RetryPendingEvents
+                                        | UffdOpError::Partial { .. },
+                                    ) => return ReplayBatchOutcome::RetryPendingEvents,
+                                    Err(UffdOpError::ProcessExited) => {
+                                        return ReplayBatchOutcome::Exit;
+                                    }
+                                    Err(UffdOpError::Io(_)) => {
+                                        ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
+                                        self.advance_bytes(page_size);
+                                        return ReplayBatchOutcome::Progressed;
+                                    }
+                                }
+                            }
+                            bitmap.set_range(fault.page_index, 1);
+                            self.advance_bytes(page_size);
+                            return ReplayBatchOutcome::Progressed;
+                        }
+                        Err(UffdOpError::RetryPendingEvents) => {
+                            return ReplayBatchOutcome::RetryPendingEvents;
+                        }
+                        Err(UffdOpError::ProcessExited) => return ReplayBatchOutcome::Exit,
+                        Err(UffdOpError::Io(_)) => {
+                            ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
+                            self.advance_bytes(total_bytes);
+                            return ReplayBatchOutcome::Progressed;
+                        }
                     }
-                    Err(UffdOpError::RetryPendingEvents) => {
-                        return ReplayBatchOutcome::RetryPendingEvents;
-                    }
-                    Err(UffdOpError::ProcessExited) => return ReplayBatchOutcome::Exit,
-                    Err(UffdOpError::Io(_)) => {
-                        ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
-                        self.advance_bytes(total_bytes);
-                        return ReplayBatchOutcome::Progressed;
-                    }
-                },
+                }
                 PageContent::Data => {
                     match ops.copy_pages(fault.aligned_host_addr, &ctx.scratch[..total_bytes]) {
                         Ok(()) => {
@@ -6179,5 +6281,242 @@ mod tests {
         // Foreground demand fault on page 7 must have been injected FIRST!
         assert_eq!(ops.copies[0].0, BASE + (7 * page) as u64);
         assert_eq!(stats.snapshot().errors, 0);
+    }
+
+    #[test]
+    fn hugepage_2m_zero_fault_uses_copy_never_zeropage_and_caps_prefetch_by_bytes() {
+        use super::{
+            DEFAULT_PREFETCH_PAGES, HUGEPAGE_SIZE_2M, effective_batch_pages_for_page_size,
+        };
+
+        const BASE: u64 = 0x4000_0000;
+        let two_mib = HUGEPAGE_SIZE_2M;
+        let total_pages = 16_usize; // 32 MiB region
+        let map = UffdRegionMap::new(vec![GuestRegionUffdMapping {
+            base_host_virt_addr: BASE,
+            size: total_pages * two_mib,
+            offset: 0,
+            page_size: Some(two_mib),
+        }])
+        .expect("2 MiB region map");
+        let bitmaps = RegionBitmap::for_regions(&map);
+        let source = ZeroPageSource {
+            logical_bytes: u64::try_from(total_pages * two_mib).expect("u64"),
+        };
+        let stats = UffdStats::new();
+        let mut ops = MockUffdOps::default();
+
+        // Even with max_batch_pages = 16 (32 MiB uncapped), byte-capping MUST
+        // bound 2 MiB fault batches to 2 hugepages (4 MiB).
+        assert_eq!(effective_batch_pages_for_page_size(16, two_mib), 2);
+        assert_eq!(effective_batch_pages_for_page_size(1, two_mib), 1);
+        assert_eq!(
+            effective_batch_pages_for_page_size(16, DEFAULT_PAGE_SIZE),
+            16
+        );
+
+        let plan = plan_fault_batch(
+            &map,
+            &bitmaps,
+            BASE + 1234,
+            DEFAULT_PREFETCH_PAGES,
+            source.logical_bytes(),
+        )
+        .expect("plan 2 MiB batch");
+        assert_eq!(plan.page_count, 2);
+        assert_eq!(plan.byte_len(), 2 * two_mib);
+
+        let resolution = resolve_fault_with_ops(
+            &map,
+            &bitmaps,
+            &source,
+            &mut ops,
+            &stats,
+            BASE + 1234,
+            DEFAULT_PREFETCH_PAGES,
+        )
+        .expect("2 MiB zero fault should resolve via UFFDIO_COPY");
+        assert_eq!(
+            resolution,
+            FaultResolution::Zeroed {
+                addr: BASE,
+                pages: 2,
+                page_size: two_mib,
+            }
+        );
+        assert!(
+            ops.zeros.is_empty(),
+            "hugetlbfs 2 MiB region must NEVER issue UFFDIO_ZEROPAGE"
+        );
+        assert_eq!(ops.copies.len(), 1);
+        assert_eq!(ops.copies[0].0, BASE);
+        assert_eq!(ops.copies[0].1.len(), 2 * two_mib);
+        assert!(ops.copies[0].1.iter().all(|&b| b == 0));
+
+        // EEXIST on a 2-page 2 MiB zero batch must retry single 2 MiB page via UFFDIO_COPY.
+        ops.fail_copy_already_mapped_count = 1;
+        let retry_res = resolve_fault_with_ops(
+            &map,
+            &bitmaps,
+            &source,
+            &mut ops,
+            &stats,
+            BASE + (2 * two_mib) as u64,
+            DEFAULT_PREFETCH_PAGES,
+        )
+        .expect("EEXIST retry on 2 MiB zero batch should succeed");
+        assert_eq!(
+            retry_res,
+            FaultResolution::Zeroed {
+                addr: BASE + (2 * two_mib) as u64,
+                pages: 1,
+                page_size: two_mib,
+            }
+        );
+        assert!(
+            ops.zeros.is_empty(),
+            "EEXIST fallback on 2 MiB hugetlbfs must also NEVER issue UFFDIO_ZEROPAGE"
+        );
+        assert_eq!(ops.copies.last().expect("single copy").1.len(), two_mib);
+        let snap = stats.snapshot();
+        assert_eq!(snap.pages_zeroed, 3);
+        assert_eq!(snap.prefetch_pages, 1);
+        assert_eq!(snap.errors, 0);
+    }
+
+    #[test]
+    fn zeropage_einval_falls_back_to_copy_zero_pages_on_4k_region() {
+        struct EinvalZeroOps {
+            inner: MockUffdOps,
+            zero_attempts: usize,
+        }
+        impl UffdOps for EinvalZeroOps {
+            fn copy_pages(&mut self, dst: u64, data: &[u8]) -> Result<(), UffdOpError> {
+                self.inner.copy_pages(dst, data)
+            }
+            fn zero_pages(&mut self, _dst: u64, _len: usize) -> Result<(), UffdOpError> {
+                self.zero_attempts += 1;
+                Err(UffdOpError::Io(io::Error::from(
+                    io::ErrorKind::InvalidInput,
+                )))
+            }
+            fn wake_pages(&mut self, dst: u64, len: usize) -> Result<(), UffdOpError> {
+                self.inner.wake_pages(dst, len)
+            }
+        }
+
+        const BASE: u64 = 0x2000_0000;
+        let map = UffdRegionMap::new(vec![GuestRegionUffdMapping {
+            base_host_virt_addr: BASE,
+            size: 4 * DEFAULT_PAGE_SIZE,
+            offset: 0,
+            page_size: Some(DEFAULT_PAGE_SIZE),
+        }])
+        .expect("4 KiB region map");
+        let bitmaps = RegionBitmap::for_regions(&map);
+        let source = ZeroPageSource {
+            logical_bytes: (4 * DEFAULT_PAGE_SIZE) as u64,
+        };
+        let stats = UffdStats::new();
+        let mut ops = EinvalZeroOps {
+            inner: MockUffdOps::default(),
+            zero_attempts: 0,
+        };
+
+        let res = resolve_fault_with_ops(&map, &bitmaps, &source, &mut ops, &stats, BASE, 2)
+            .expect("EINVAL from UFFDIO_ZEROPAGE should fall back to UFFDIO_COPY");
+        assert_eq!(
+            res,
+            FaultResolution::Zeroed {
+                addr: BASE,
+                pages: 2,
+                page_size: DEFAULT_PAGE_SIZE,
+            }
+        );
+        assert_eq!(ops.zero_attempts, 1);
+        assert_eq!(ops.inner.copies.len(), 1);
+        assert_eq!(ops.inner.copies[0].0, BASE);
+        assert_eq!(ops.inner.copies[0].1.len(), 2 * DEFAULT_PAGE_SIZE);
+        assert!(ops.inner.copies[0].1.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn working_set_recorder_and_replay_support_2m_hugepages_without_zeropage() {
+        use super::{
+            DEFAULT_PREFETCH_PAGES, DEFAULT_WORKING_SET_CHUNK_BYTES, HUGEPAGE_SIZE_2M,
+            WorkingSetRecorder, WorkingSetReplayPlan, WorkingSetReplayRange,
+        };
+
+        const BASE: u64 = 0x8000_0000;
+        let two_mib = HUGEPAGE_SIZE_2M;
+        let recorder = WorkingSetRecorder::with_page_size(
+            64 * 1024 * 1024,
+            DEFAULT_WORKING_SET_CHUNK_BYTES,
+            u32::try_from(two_mib).expect("u32"),
+        );
+        // Touch inside 2 MiB page #1 (offset 2 MiB + 4096): must align page_offset to 2 MiB
+        // and record all 8 underlying 256 KiB storage chunks [8..16).
+        recorder.record_page((two_mib + 4096) as u64);
+        let trace = recorder.snapshot();
+        assert_eq!(trace.chunk_bytes, DEFAULT_WORKING_SET_CHUNK_BYTES);
+        assert_eq!(trace.page_size, u32::try_from(two_mib).expect("u32"));
+        assert_eq!(trace.page_offsets, vec![two_mib as u64]);
+        assert_eq!(trace.chunk_indices, vec![8, 9, 10, 11, 12, 13, 14, 15]);
+
+        // Replay an 8 MiB (4 x 2 MiB) all-zero working-set range on a 2 MiB hugetlbfs region:
+        // must never invoke UFFDIO_ZEROPAGE and must cap each replay copy batch to <= 4 MiB.
+        let map = UffdRegionMap::new(vec![GuestRegionUffdMapping {
+            base_host_virt_addr: BASE,
+            size: 8 * two_mib,
+            offset: 0,
+            page_size: Some(two_mib),
+        }])
+        .expect("2 MiB region map");
+        let bitmaps = RegionBitmap::for_regions(&map);
+        let source = ZeroPageSource {
+            logical_bytes: (8 * two_mib) as u64,
+        };
+        let stats = UffdStats::new();
+        let mut scratch = Vec::new();
+        let mut ctx = FaultContext {
+            region_map: &map,
+            bitmaps: &bitmaps,
+            removed_bitmaps: None,
+            source: &source,
+            stats: &stats,
+            recorder: None,
+            max_batch_pages: DEFAULT_PREFETCH_PAGES,
+            scratch: &mut scratch,
+        };
+        let plan = WorkingSetReplayPlan {
+            ranges: vec![WorkingSetReplayRange {
+                logical_offset: 0,
+                byte_len: 4 * two_mib,
+            }],
+            max_batch_pages: DEFAULT_PREFETCH_PAGES,
+        };
+        let mut dispatcher = UffdEventDispatcher::with_replay(map.len(), Some(plan));
+        let mut ops = MockUffdOps::default();
+        let shutdown = AtomicBool::new(false);
+        while dispatcher.has_remaining_replay() {
+            let step = dispatcher.step(
+                || Ok(UffdReadStatus::WouldBlock),
+                &mut ctx,
+                &mut ops,
+                &shutdown,
+            );
+            assert_ne!(step, DispatchStep::Exit);
+        }
+        assert!(
+            ops.zeros.is_empty(),
+            "2 MiB working-set replay must NEVER issue UFFDIO_ZEROPAGE"
+        );
+        assert_eq!(
+            ops.copies.len(),
+            2,
+            "4 x 2 MiB range must split into 2 x 4 MiB batches"
+        );
+        assert!(ops.copies.iter().all(|(_, data)| data.len() == 2 * two_mib));
+        assert_eq!(stats.snapshot().replay_pages_zeroed, 4);
     }
 }

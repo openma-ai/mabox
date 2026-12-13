@@ -2159,6 +2159,7 @@ fn ficlone_cow_disk_isolation_and_golden_bake_oracle() {
                 vec!["-c".to_owned(), "echo warm".to_owned()],
             )),
             ready_timeout: Duration::from_secs(5),
+            huge_pages: None,
         })
         .expect("bake_golden_snapshot should succeed");
     fc_bake_srv.join().expect("fc bake mock joined");
@@ -2221,6 +2222,199 @@ fn ficlone_cow_disk_isolation_and_golden_bake_oracle() {
         clone_rootfs_target.display()
     );
     runtime2.destroy(&cloned_id).expect("destroy cloned vm");
+    fs::remove_dir_all(&root).expect("cleanup temp dir");
+}
+
+#[allow(clippy::too_many_lines)]
+#[test]
+fn bake_golden_2m_hugetlbfs_stamps_compat_and_gates_4k_vs_2m_restore() {
+    use mabox_control::{ProfileCatalog, ProfileHugePages};
+    use mabox_node::GoldenBakeRequest;
+    use mabox_protocol::{Frame, Payload, read_frame, write_frame};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::mpsc;
+    use std::thread;
+
+    let root = unique_temp_dir("bake-golden-2m");
+    let state_dir = root.join("state");
+    let fake_fc = write_fake_firecracker(&root);
+    let rootfs = root.join("rootfs.ext4");
+    fs::write(&rootfs, vec![0x42_u8; 64 * 1024]).expect("write rootfs");
+
+    let mut cfg = FirecrackerRuntimeConfig::new(&fake_fc, "/vmlinux", &state_dir);
+    cfg.chunked_lazy_memory = true;
+    cfg.incremental_snapshots = true;
+    cfg.uffd_lazy_memory = true;
+    let mut runtime = FirecrackerRuntime::new(cfg);
+
+    let bake_dir = state_dir.join("sandboxes").join("golden-ci-2m");
+    let bake_sock = bake_dir.join("firecracker.sock");
+    let bake_pid = bake_dir.join("firecracker.pid");
+    let bake_pid_for_vsock = bake_pid.clone();
+    let guest_vsock_path = bake_dir.join("guest.vsock");
+
+    let (fc_bake_tx, fc_bake_rx) = mpsc::channel();
+    let fc_bake_srv = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !bake_pid.is_file() {
+            assert!(Instant::now() < deadline, "timed out waiting for bake pid");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let listener = UnixListener::bind(&bake_sock).expect("bind bake fc socket");
+        let (stream, _) = listener.accept().expect("accept bake fc");
+        let mut reader = BufReader::new(stream);
+        let mut captured: Vec<(String, String)> = Vec::new();
+        while let Some((req_line, body)) = read_http_request(&mut reader) {
+            if req_line.starts_with("PUT /snapshot/create ") {
+                let payload: serde_json::Value =
+                    serde_json::from_slice(&body).expect("snapshot json");
+                let snap = payload["snapshot_path"].as_str().expect("snapshot_path");
+                let mem_path = payload["mem_file_path"].as_str().expect("mem_file_path");
+                fs::write(snap, b"baked-golden-2m-vmstate").expect("write snap");
+                fs::write(mem_path, vec![0_u8; 2 * 1024 * 1024]).expect("write baked 2m mem");
+            }
+            captured.push((
+                req_line.clone(),
+                String::from_utf8_lossy(&body).into_owned(),
+            ));
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .expect("write 204");
+            if req_line.starts_with("PUT /snapshot/create ") {
+                break;
+            }
+        }
+        let _ = fc_bake_tx.send(captured);
+    });
+
+    let vsock_srv = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !bake_pid_for_vsock.is_file() {
+            assert!(Instant::now() < deadline, "timed out waiting for bake pid");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let listener = UnixListener::bind(&guest_vsock_path).expect("bind bake vsock");
+        let (mut stream, _) = listener.accept().expect("accept vsock");
+        let mut reader = BufReader::new(stream.try_clone().expect("clone vsock"));
+        let mut connect_line = String::new();
+        reader
+            .read_line(&mut connect_line)
+            .expect("read CONNECT line");
+        assert!(connect_line.starts_with("CONNECT 1024"));
+        stream.write_all(b"OK 1024\n").expect("write vsock OK");
+        let frame = read_frame(&mut reader).expect("read guest exec frame");
+        let req_id = frame.request_id;
+        assert!(matches!(frame.payload, Payload::Exec { .. }));
+        write_frame(
+            &mut stream,
+            &Frame::new(
+                req_id,
+                Payload::ExecFinished {
+                    exit_code: 0,
+                    oom_killed: false,
+                },
+            ),
+        )
+        .expect("write ExecFinished");
+    });
+
+    let spec = SandboxSpec {
+        image_ref: rootfs.display().to_string(),
+        vcpu_count: 4,
+        memory_mib: 8192,
+        hard_ttl: Some(Duration::from_secs(3600)),
+        lease_ttl: Some(Duration::from_secs(600)),
+        renewal_window: Duration::from_secs(30),
+    };
+    let baked = runtime
+        .bake_golden_snapshot(&GoldenBakeRequest {
+            profile_name: "ci-runner".to_owned(),
+            sandbox_id: "golden-ci-2m".to_owned(),
+            checkpoint_id: "v1-2m".to_owned(),
+            spec: spec.clone(),
+            policy: SandboxPolicy::default(),
+            warmup_command: None,
+            ready_timeout: Duration::from_secs(5),
+            huge_pages: Some(mabox_node::HugePagesConfig::Hugetlbfs2M),
+        })
+        .expect("2 MiB golden bake should succeed");
+    fc_bake_srv.join().expect("fc bake mock joined");
+    vsock_srv.join().expect("vsock mock joined");
+    let bake_reqs = fc_bake_rx.recv().expect("captured bake requests");
+
+    let mc_body = bake_reqs
+        .iter()
+        .find(|(line, _)| line.starts_with("PUT /machine-config "))
+        .map(|(_, body)| body.as_str())
+        .expect("PUT /machine-config must be sent");
+    let mc_json: serde_json::Value = serde_json::from_str(mc_body).expect("machine-config JSON");
+    assert_eq!(mc_json["huge_pages"], "2M");
+    assert_eq!(mc_json["track_dirty_pages"], false);
+    assert!(
+        !bake_reqs
+            .iter()
+            .any(|(line, _)| line.starts_with("PUT /balloon ")),
+        "2 MiB hugetlbfs bake must not configure virtio-balloon"
+    );
+
+    assert_eq!(
+        baked
+            .manifest
+            .runtime_compat
+            .as_ref()
+            .and_then(|c| c.huge_pages.as_deref()),
+        Some("2m"),
+        "manifest runtime_compat must record huge_pages=2m"
+    );
+    assert_eq!(baked.profile.huge_pages, Some(ProfileHugePages::Size2M));
+    assert!(!baked.profile.track_dirty_pages);
+    assert_eq!(baked.profile.balloon_mib, None);
+    assert!(baked.profile.prefer_uffd);
+
+    // An explicit 4 KiB profile pointing at the 2 MiB golden snapshot MUST NOT restore
+    // it (Firecracker forbids 2M -> 4K format flipping) and must fall back to cold boot.
+    let mut mismatched_profile = baked.profile.clone();
+    mismatched_profile.name = "explicit-4k".to_owned();
+    mismatched_profile.huge_pages = Some(ProfileHugePages::None);
+
+    let mut cfg2 = FirecrackerRuntimeConfig::new(&fake_fc, "/vmlinux", &state_dir);
+    let mut catalog = ProfileCatalog::builtin();
+    catalog
+        .upsert(mismatched_profile)
+        .expect("upsert explicit-4k profile");
+    cfg2.profiles = catalog;
+    let mut runtime2 = FirecrackerRuntime::new(cfg2);
+    let sb_id = SandboxId::new("fallback-4k-sb").expect("valid id");
+    let sb_dir = state_dir.join("sandboxes").join("fallback-4k-sb");
+    let (sb_srv, sb_rx) = spawn_mock_fc_server(
+        sb_dir.join("firecracker.sock"),
+        sb_dir.join("firecracker.pid"),
+        "PUT /actions ",
+    );
+    let policy_4k = SandboxPolicy {
+        profile: Some("explicit-4k".to_owned()),
+        ..SandboxPolicy::default()
+    };
+    runtime2
+        .launch_with_policy(&sb_id, &spec, &policy_4k)
+        .expect("mismatched 4K profile should cleanly fall back to cold boot");
+    sb_srv.join().expect("cold-boot mock joined");
+    let sb_reqs = sb_rx.recv().expect("captured cold-boot requests");
+    assert!(
+        sb_reqs
+            .iter()
+            .any(|(line, _)| line.starts_with("PUT /boot-source ")),
+        "4K profile against 2M golden snapshot must fall back to cold boot, got: {sb_reqs:?}"
+    );
+    assert!(
+        !sb_reqs
+            .iter()
+            .any(|(line, _)| line.starts_with("PUT /snapshot/load ")),
+        "4K profile must never load a 2M golden snapshot"
+    );
+    runtime2.destroy(&sb_id).expect("destroy fallback vm");
     fs::remove_dir_all(&root).expect("cleanup temp dir");
 }
 

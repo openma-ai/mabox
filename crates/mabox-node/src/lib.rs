@@ -40,8 +40,8 @@ use mabox_storage::{
     parse_cas_ref,
 };
 use mabox_uffd::{
-    DEFAULT_PAGE_SIZE, DEFAULT_PREFETCH_PAGES, PageContent, PageSource, UffdMemoryServer,
-    UffdServerConfig, UffdServerHandle, UffdStatsSnapshot, UffdWorkingSetOptions,
+    DEFAULT_PAGE_SIZE, DEFAULT_PREFETCH_PAGES, HUGEPAGE_SIZE_2M, PageContent, PageSource,
+    UffdMemoryServer, UffdServerConfig, UffdServerHandle, UffdStatsSnapshot, UffdWorkingSetOptions,
     WorkingSetRecorder, WorkingSetReplayPlan,
 };
 #[cfg(unix)]
@@ -2080,7 +2080,11 @@ fn host_allows_io_uring() -> bool {
     }
 }
 
-fn host_has_free_2m_hugepages(memory_mib: u32) -> bool {
+/// Returns `true` when the Linux host has enough free 2 MiB `hugetlbfs` hugepages
+/// (`/sys/kernel/mm/hugepages/hugepages-2048kB/free_hugepages`) to safely back
+/// `memory_mib` MiB of guest RAM plus a 16-page (32 MiB) safety margin.
+#[must_use]
+pub fn host_has_free_2m_hugepages(memory_mib: u32) -> bool {
     #[cfg(target_os = "linux")]
     {
         let required_pages = u64::from(memory_mib).div_ceil(2).saturating_add(16);
@@ -2093,6 +2097,49 @@ fn host_has_free_2m_hugepages(memory_mib: u32) -> bool {
     {
         let _ = memory_mib;
         false
+    }
+}
+
+const fn huge_pages_compat_tag(huge_pages: Option<HugePagesConfig>) -> Option<&'static str> {
+    match huge_pages {
+        Some(HugePagesConfig::Hugetlbfs2M) => Some("2m"),
+        None | Some(HugePagesConfig::None) => None,
+    }
+}
+
+/// Pure fail-closed admission check for restoring a snapshot with `snapshot_is_2m`
+/// hugepage backing under `requested_huge_pages`.
+///
+/// Firecracker forbids flipping guest page granularity (`4 KiB` <-> `2 MiB`) across
+/// snapshot creation and restore, requires `MemoryBackendType::Uffd` for 2 MiB
+/// `hugetlbfs` snapshots, and will crash with `SIGBUS` if the host `hugetlbfs`
+/// pool is exhausted.
+///
+/// # Errors
+///
+/// Returns a machine-readable incompatibility reason when the restore must be
+/// rejected or fall back to cold boot.
+pub fn check_huge_pages_restore_compat(
+    snapshot_is_2m: bool,
+    requested_huge_pages: Option<HugePagesConfig>,
+    host_has_free_2m: bool,
+    uffd_supported: bool,
+) -> Result<(), &'static str> {
+    if snapshot_is_2m {
+        if requested_huge_pages == Some(HugePagesConfig::None) {
+            return Err("huge_pages_mismatch");
+        }
+        if !uffd_supported {
+            return Err("uffd_required_for_2m_hugepages");
+        }
+        if !host_has_free_2m {
+            return Err("insufficient_2m_hugepages");
+        }
+        Ok(())
+    } else if requested_huge_pages == Some(HugePagesConfig::Hugetlbfs2M) {
+        Err("huge_pages_mismatch")
+    } else {
+        Ok(())
     }
 }
 
@@ -2122,6 +2169,9 @@ pub struct GoldenBakeRequest {
     pub warmup_command: Option<(String, Vec<String>)>,
     /// Maximum wall-clock wait for guest-agent readiness after cold boot.
     pub ready_timeout: Duration,
+    /// Optional guest memory hugepages mode (`Some(HugePagesConfig::Hugetlbfs2M)` for
+    /// 2 MiB `hugetlbfs` Golden Snapshots, or `None` for standard 4 KiB Golden Snapshots).
+    pub huge_pages: Option<HugePagesConfig>,
 }
 
 /// Output of [`FirecrackerRuntime::bake_golden_snapshot`].
@@ -2300,6 +2350,7 @@ struct FirecrackerRecord {
     proxy_env: BTreeMap<String, String>,
     balloon_enabled: bool,
     balloon_mib: u32,
+    huge_pages: Option<HugePagesConfig>,
     lazy_memory_provider: Option<UnixLazyMemoryProvider>,
     lazy_memory_lease: Option<LazyMemoryLease>,
     pid_path: PathBuf,
@@ -3311,9 +3362,18 @@ impl FirecrackerRuntime {
         // at a previous golden snapshot.
         bake_policy.profile = None;
         let saved_goldens = self.take_all_profile_goldens();
+        let saved_default_huge_pages = self.config.default_huge_pages;
+        let saved_incremental_snapshots = self.config.incremental_snapshots;
+        self.config.default_huge_pages = request.huge_pages;
+        if request.huge_pages == Some(HugePagesConfig::Hugetlbfs2M) {
+            // KVM dirty-page logging splits 2 MiB EPT mappings back down to 4 KiB.
+            self.config.incremental_snapshots = false;
+        }
 
         let launch_res = self.launch_with_policy(&sandbox_id, &bake_spec, &bake_policy);
 
+        self.config.default_huge_pages = saved_default_huge_pages;
+        self.config.incremental_snapshots = saved_incremental_snapshots;
         self.restore_all_profile_goldens(saved_goldens);
         launch_res?;
 
@@ -3381,11 +3441,14 @@ impl FirecrackerRuntime {
                     &request.checkpoint_id,
                     Duration::from_secs(120),
                 )?;
-                let golden_compat = self.host_runtime_compat().with_vm_shape(
-                    Some(request.spec.vcpu_count),
-                    Some(request.spec.memory_mib),
-                    Some(baked_tap_enabled),
-                );
+                let golden_compat = self
+                    .host_runtime_compat()
+                    .with_vm_shape(
+                        Some(request.spec.vcpu_count),
+                        Some(request.spec.memory_mib),
+                        Some(baked_tap_enabled),
+                    )
+                    .with_huge_pages(huge_pages_compat_tag(request.huge_pages));
                 let manifest = self
                     .storage
                     .stamp_checkpoint_compat(
@@ -3499,6 +3562,13 @@ impl FirecrackerRuntime {
         profile.default_vcpu_count = request.spec.vcpu_count;
         profile.default_memory_mib = request.spec.memory_mib;
         profile.prefer_uffd = true;
+        if request.huge_pages == Some(HugePagesConfig::Hugetlbfs2M) {
+            profile.huge_pages = Some(ProfileHugePages::Size2M);
+            profile.track_dirty_pages = false;
+            profile.balloon_mib = None;
+        } else if request.huge_pages == Some(HugePagesConfig::None) {
+            profile.huge_pages = None;
+        }
         profile.golden_snapshot = Some(golden_snapshot.clone());
 
         Ok(GoldenBakeResult {
@@ -4098,11 +4168,18 @@ impl FirecrackerRuntime {
                             &checkpoint_id,
                             Duration::from_secs(120),
                         )?;
-                        let compat = self.host_runtime_compat().with_vm_shape(
-                            Some(spec.vcpu_count),
-                            Some(spec.memory_mib),
-                            Some(baked_tap),
-                        );
+                        let baked_huge_pages = self
+                            .sandboxes
+                            .get(&bake_id)
+                            .and_then(|record| record.huge_pages);
+                        let compat = self
+                            .host_runtime_compat()
+                            .with_vm_shape(
+                                Some(spec.vcpu_count),
+                                Some(spec.memory_mib),
+                                Some(baked_tap),
+                            )
+                            .with_huge_pages(huge_pages_compat_tag(baked_huge_pages));
                         let compat_id = compat.compat_class_id.clone();
                         let manifest = self
                             .storage
@@ -4248,10 +4325,22 @@ impl FirecrackerRuntime {
         let probe_id = SandboxId::new(probe_name)
             .map_err(|err| FirecrackerRuntimeError::Policy(err.to_string()))?;
         let checkpoint_ref = CheckpointRef::from_source(source_sandbox, checkpoint_id);
+        let probe_page_size = if self
+            .storage
+            .load_checkpoint(source_sandbox, checkpoint_id)
+            .ok()
+            .and_then(|manifest| manifest.runtime_compat)
+            .is_some_and(|compat| compat.is_huge_pages_2m())
+        {
+            HUGEPAGE_SIZE_2M
+        } else {
+            DEFAULT_PAGE_SIZE
+        };
 
-        let uffd_recorder = Arc::new(WorkingSetRecorder::new(
+        let uffd_recorder = Arc::new(WorkingSetRecorder::with_page_size(
             capture.max_memory_bytes,
             DEFAULT_MEMORY_CHUNK_BYTES,
+            u32::try_from(probe_page_size).unwrap_or(4096),
         ));
         let rootfs_recorder = Arc::new(mabox_ublk::RootfsWorkingSetRecorder::new(
             capture.max_rootfs_bytes,
@@ -5025,10 +5114,14 @@ impl FirecrackerRuntime {
                 ProfileDriveCacheType::Writeback => DriveCacheType::Writeback,
                 ProfileDriveCacheType::Unsafe => DriveCacheType::Unsafe,
             });
-            // 2 MiB hugetlbfs backing is incompatible with 4 KiB UFFD lazy restore.
-            let prefer_uffd = self.config.uffd_lazy_memory
-                && profile.prefer_uffd
-                && huge_pages != Some(HugePagesConfig::Hugetlbfs2M);
+            // `mabox-uffd` natively handles both 4 KiB and 2 MiB `hugetlbfs` regions
+            // (with `UFFDIO_COPY` zero-page fallback and byte-capped prefetch, #248);
+            // Firecracker in fact requires UFFD to restore 2 MiB snapshots.
+            let prefer_uffd = self.config.uffd_lazy_memory && profile.prefer_uffd;
+            // KVM dirty-page logging unconditionally splits 2 MiB EPT mappings back
+            // down to 4 KiB write-protected pages, nullifying hugetlbfs gains.
+            let track_dirty_pages =
+                profile.track_dirty_pages && huge_pages != Some(HugePagesConfig::Hugetlbfs2M);
             let drive_rate_limiter = RateLimiter::from_disk_limits(
                 profile.disk_bandwidth_mib_s,
                 profile.disk_iops_limit,
@@ -5044,7 +5137,7 @@ impl FirecrackerRuntime {
             EffectiveVmSettings {
                 kernel_image,
                 boot_args,
-                track_dirty_pages: profile.track_dirty_pages,
+                track_dirty_pages,
                 evict_on_pause: profile.evict_on_pause,
                 prefer_uffd,
                 balloon,
@@ -5102,10 +5195,10 @@ impl FirecrackerRuntime {
             EffectiveVmSettings {
                 kernel_image: self.config.kernel_image.clone(),
                 boot_args: self.config.boot_args.clone(),
-                track_dirty_pages: self.config.incremental_snapshots,
-                evict_on_pause: self.config.evict_on_pause,
-                prefer_uffd: self.config.uffd_lazy_memory
+                track_dirty_pages: self.config.incremental_snapshots
                     && default_huge_pages != Some(HugePagesConfig::Hugetlbfs2M),
+                evict_on_pause: self.config.evict_on_pause,
+                prefer_uffd: self.config.uffd_lazy_memory,
                 balloon,
                 golden_snapshot: default_golden,
                 smt: self.config.pin_physical_cores.then_some(false),
@@ -5137,8 +5230,8 @@ impl FirecrackerRuntime {
             && spec.is_some_and(|s| host_has_free_2m_hugepages(s.memory_mib))
         {
             settings.huge_pages = Some(HugePagesConfig::Hugetlbfs2M);
-            settings.prefer_uffd = false;
             settings.track_dirty_pages = false;
+            settings.balloon = None;
         }
         settings
     }
@@ -5219,6 +5312,23 @@ impl FirecrackerRuntime {
             if compat.tap_enabled.unwrap_or(false) != wants_tap {
                 return Err("tap_network_mismatch");
             }
+            let settings = self.resolve_vm_settings_for_spec(policy, Some(spec));
+            let snapshot_is_2m = compat.is_huge_pages_2m();
+            let (host_has_free_2m, uffd_ready) = if cfg!(target_os = "linux") {
+                (
+                    host_has_free_2m_hugepages(spec.memory_mib),
+                    mabox_uffd::is_supported(),
+                )
+            } else {
+                // Non-Linux hosts only run mock Firecracker harnesses without KVM/hugetlbfs.
+                (true, true)
+            };
+            check_huge_pages_restore_compat(
+                snapshot_is_2m,
+                settings.huge_pages,
+                host_has_free_2m,
+                uffd_ready,
+            )?;
         } else if wants_tap {
             // Legacy golden snapshot with no metadata was baked airgapped (no eth0).
             return Err("tap_network_mismatch");
@@ -5276,6 +5386,26 @@ impl FirecrackerRuntime {
         if compat.tap_enabled.is_some_and(|baked| baked != wants_tap) {
             return Err("tap_network_mismatch");
         }
+        let settings = self.resolve_vm_settings_for_spec(policy, spec_opt);
+        let snapshot_is_2m = compat.is_huge_pages_2m();
+        let required_mem_mib = spec_opt
+            .map(|s| s.memory_mib)
+            .or(compat.memory_mib)
+            .unwrap_or(512);
+        let (host_has_free_2m, uffd_ready) = if cfg!(target_os = "linux") {
+            (
+                host_has_free_2m_hugepages(required_mem_mib),
+                mabox_uffd::is_supported(),
+            )
+        } else {
+            (true, true)
+        };
+        check_huge_pages_restore_compat(
+            snapshot_is_2m,
+            settings.huge_pages,
+            host_has_free_2m,
+            uffd_ready,
+        )?;
         Ok(())
     }
 
@@ -5558,6 +5688,7 @@ impl FirecrackerRuntime {
             proxy_env,
             balloon_enabled,
             balloon_mib,
+            huge_pages: settings.huge_pages,
             lazy_memory_provider: None,
             lazy_memory_lease: None,
             pid_path,
@@ -6294,6 +6425,7 @@ impl FirecrackerRuntime {
                 proxy_env,
                 balloon_enabled: manifest.balloon_enabled,
                 balloon_mib: manifest.balloon_mib,
+                huge_pages: None,
                 lazy_memory_provider: None,
                 lazy_memory_lease: None,
                 pid_path,
@@ -7360,6 +7492,7 @@ impl RuntimeControl for FirecrackerRuntime {
             spec_memory_mib,
             spec_image_ref,
             tap_enabled,
+            record_huge_pages,
             snapshot_result,
             elapsed,
         ) = {
@@ -7429,6 +7562,7 @@ impl RuntimeControl for FirecrackerRuntime {
                 record.spec.as_ref().map(|spec| spec.memory_mib),
                 record.spec.as_ref().map(|spec| spec.image_ref.clone()),
                 record.tap_attachment.is_some(),
+                record.huge_pages,
                 snapshot_result,
                 snapshot_started_at.elapsed(),
             )
@@ -7444,9 +7578,10 @@ impl RuntimeControl for FirecrackerRuntime {
             "firecracker_snapshot",
             elapsed,
         );
-        let snapshot_compat =
-            self.host_runtime_compat()
-                .with_vm_shape(spec_vcpu, spec_memory_mib, Some(tap_enabled));
+        let snapshot_compat = self
+            .host_runtime_compat()
+            .with_vm_shape(spec_vcpu, spec_memory_mib, Some(tap_enabled))
+            .with_huge_pages(huge_pages_compat_tag(record_huge_pages));
         let commit_started_at = Instant::now();
         let mut promoted_base_layer: Option<Digest> = None;
         let cow_snapshot = if let Some((base_ref, device, dirty_extents)) = ublk_cow_snapshot {
@@ -8432,6 +8567,9 @@ impl FirecrackerRuntime {
         let writable_rootfs = prepared.writable_rootfs.clone();
         let base_layer = prepared.manifest.base_layer.digest.clone();
         let checkpoint_compat = prepared.manifest.runtime_compat.clone();
+        let snapshot_is_2m = checkpoint_compat
+            .as_ref()
+            .is_some_and(mabox_storage::RuntimeCompatFingerprint::is_huge_pages_2m);
         let mut tap_attachment =
             match self.provision_sandbox_tap(&normalized_policy.network, &sandbox_dir) {
                 Ok(att) => att,
@@ -8489,7 +8627,10 @@ impl FirecrackerRuntime {
 
         let memory_materialization_started_at = Instant::now();
         let lazy_memory_ready = probe_lazy_memory_capabilities().lazy_restore_ready();
+        // 2 MiB `hugetlbfs` snapshots strictly require `MemoryBackendType::Uffd`;
+        // external file-backed lazy memory providers cannot serve `hugetlbfs` pages.
         if !is_probe
+            && !snapshot_is_2m
             && let Some(socket_path) = self
                 .config
                 .lazy_memory_socket
@@ -8558,7 +8699,7 @@ impl FirecrackerRuntime {
 
         if let Some(prepared_ref) = remaining_prepared.as_ref()
             && !use_shared_local_file
-            && (is_probe || settings.prefer_uffd)
+            && (is_probe || settings.prefer_uffd || snapshot_is_2m)
             && mabox_uffd::is_supported()
         {
             let view = match self
@@ -8584,6 +8725,11 @@ impl FirecrackerRuntime {
                 },
                 ..UffdServerConfig::default()
             };
+            let replay_page_size = if snapshot_is_2m {
+                HUGEPAGE_SIZE_2M
+            } else {
+                DEFAULT_PAGE_SIZE
+            };
             let replay_plan = if is_probe {
                 None
             } else {
@@ -8595,7 +8741,7 @@ impl FirecrackerRuntime {
                             ws.chunk_bytes,
                             &ws.hot_chunk_indices,
                             &ws.hot_page_offsets,
-                            DEFAULT_PAGE_SIZE,
+                            replay_page_size,
                         )
                     })
                     .filter(|plan| !plan.is_empty())
@@ -8648,6 +8794,20 @@ impl FirecrackerRuntime {
         }
 
         if let Some(prepared) = remaining_prepared.take() {
+            if snapshot_is_2m && cfg!(target_os = "linux") {
+                if let Some(mut proxy) = egress_proxy.take() {
+                    proxy.shutdown();
+                }
+                if let Some(att) = tap_attachment.take() {
+                    self.release_sandbox_tap(&att, &sandbox_dir);
+                }
+                let _ = self.storage.abort_prepared_checkpoint(&prepared);
+                let _ = fs::remove_file(sandbox_dir.join("policy.json"));
+                self.cleanup_writable_rootfs(&writable_rootfs);
+                return Err(FirecrackerRuntimeError::Policy(
+                    "2 MiB hugetlbfs snapshot restore requires UFFD memory backend (MemoryBackendType::File cannot back hugetlbfs pages)".to_owned(),
+                ));
+            }
             let mat_result: Result<(), FirecrackerRuntimeError> =
                 if prepared.manifest.memory_layers.is_empty() {
                     self.storage
@@ -8878,7 +9038,7 @@ impl FirecrackerRuntime {
                         backend_path: abs_memory_backend_path.display().to_string(),
                         backend_type: memory_backend_type,
                     },
-                    track_dirty_pages: Some(settings.track_dirty_pages),
+                    track_dirty_pages: Some(settings.track_dirty_pages && !snapshot_is_2m),
                     resume_vm: Some(false),
                     vsock_override: Some(VsockOverride {
                         uds_path: abs_vsock_path.display().to_string(),
@@ -9015,8 +9175,9 @@ impl FirecrackerRuntime {
             lazy_memory_view,
             egress_proxy,
             proxy_env,
-            balloon_enabled,
-            balloon_mib,
+            balloon_enabled: balloon_enabled && !snapshot_is_2m,
+            balloon_mib: if snapshot_is_2m { 0 } else { balloon_mib },
+            huge_pages: snapshot_is_2m.then_some(HugePagesConfig::Hugetlbfs2M),
             lazy_memory_provider,
             lazy_memory_lease,
             pid_path,
@@ -11822,13 +11983,23 @@ fn ensure_lease_allows_work<E>(id: &SandboxId, record: &SandboxRecord) -> Result
 /// Returns `true` when restoring `manifest` should bypass per-VM `UFFDIO_COPY`
 /// and map the immutable local CAS base memory file directly via `MemoryBackendType::File`
 /// so multiple microVMs share clean template pages through the Linux OS page cache.
+///
+/// Always returns `false` for 2 MiB `hugetlbfs` snapshots because Firecracker strictly
+/// requires `MemoryBackendType::Uffd` to restore `hugetlbfs`-backed memory.
 #[must_use]
 pub fn should_use_shared_local_memory_file(
     prefer_shared_local_memory: bool,
     manifest: &CheckpointManifest,
     base_memory_is_local: bool,
 ) -> bool {
-    prefer_shared_local_memory && manifest.memory_layers.is_empty() && base_memory_is_local
+    let snapshot_is_2m = manifest
+        .runtime_compat
+        .as_ref()
+        .is_some_and(mabox_storage::RuntimeCompatFingerprint::is_huge_pages_2m);
+    !snapshot_is_2m
+        && prefer_shared_local_memory
+        && manifest.memory_layers.is_empty()
+        && base_memory_is_local
 }
 
 fn compute_posix_base_identity_digest(base_path: &Path, logical_bytes: u64) -> Digest {
@@ -13411,6 +13582,7 @@ mod tests {
                 proxy_env: std::collections::BTreeMap::new(),
                 balloon_enabled: false,
                 balloon_mib: 0,
+                huge_pages: None,
                 lazy_memory_provider: None,
                 lazy_memory_lease: None,
                 pid_path,
@@ -13565,6 +13737,7 @@ mod tests {
                 proxy_env: std::collections::BTreeMap::new(),
                 balloon_enabled: false,
                 balloon_mib: 0,
+                huge_pages: None,
                 lazy_memory_provider: None,
                 lazy_memory_lease: None,
                 pid_path: pid_path.clone(),
@@ -14344,6 +14517,7 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
                 proxy_env,
                 balloon_enabled: false,
                 balloon_mib: 0,
+                huge_pages: None,
                 lazy_memory_provider: None,
                 lazy_memory_lease: None,
                 pid_path: pid_path.clone(),
@@ -14537,7 +14711,8 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
             Some(super::HugePagesConfig::Hugetlbfs2M)
         );
 
-        // Verify host default_huge_pages flows into resolve_profile_settings and disables incompatible UFFD.
+        // Verify host default_huge_pages flows into resolve_profile_settings, keeps UFFD
+        // enabled for 2 MiB hugetlbfs restore (#248), and disables dirty-page tracking + balloon.
         let mut cfg =
             super::FirecrackerRuntimeConfig::new("/bin/true", "/vmlinux", std::env::temp_dir());
         cfg.uffd_lazy_memory = true;
@@ -14549,9 +14724,102 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
             settings.huge_pages,
             Some(super::HugePagesConfig::Hugetlbfs2M)
         );
-        assert!(!settings.prefer_uffd);
+        assert!(settings.prefer_uffd);
+        assert!(!settings.track_dirty_pages);
+        assert!(settings.balloon.is_none());
         assert!(settings.pin_physical_cores);
         assert_eq!(settings.smt, Some(false));
+    }
+
+    #[test]
+    fn huge_pages_2m_restore_compat_and_shared_local_file_bypass_matrix() {
+        use super::{
+            HugePagesConfig, check_huge_pages_restore_compat, should_use_shared_local_memory_file,
+        };
+        use mabox_storage::{BlobRef, CheckpointManifest, Digest, RuntimeCompatFingerprint};
+
+        // 2 MiB snapshot admission matrix:
+        assert_eq!(
+            check_huge_pages_restore_compat(true, Some(HugePagesConfig::Hugetlbfs2M), true, true),
+            Ok(())
+        );
+        assert_eq!(
+            check_huge_pages_restore_compat(true, None, true, true),
+            Ok(())
+        );
+        assert_eq!(
+            check_huge_pages_restore_compat(true, Some(HugePagesConfig::None), true, true),
+            Err("huge_pages_mismatch")
+        );
+        assert_eq!(
+            check_huge_pages_restore_compat(true, Some(HugePagesConfig::Hugetlbfs2M), true, false),
+            Err("uffd_required_for_2m_hugepages")
+        );
+        assert_eq!(
+            check_huge_pages_restore_compat(true, Some(HugePagesConfig::Hugetlbfs2M), false, true),
+            Err("insufficient_2m_hugepages")
+        );
+        // 4 KiB snapshot admission matrix:
+        assert_eq!(
+            check_huge_pages_restore_compat(false, None, false, false),
+            Ok(())
+        );
+        assert_eq!(
+            check_huge_pages_restore_compat(false, Some(HugePagesConfig::None), false, false),
+            Ok(())
+        );
+        assert_eq!(
+            check_huge_pages_restore_compat(false, Some(HugePagesConfig::Hugetlbfs2M), true, true),
+            Err("huge_pages_mismatch")
+        );
+
+        // `should_use_shared_local_memory_file` MUST return false for 2 MiB snapshots
+        // so Firecracker restores through `MemoryBackendType::Uffd`, never `File`.
+        let blob = BlobRef {
+            digest: Digest::from_bytes(b"mem"),
+            bytes: 4096,
+        };
+        let mut manifest_4k = CheckpointManifest {
+            schema_version: 1,
+            sandbox_id: "sb-4k".to_owned(),
+            checkpoint_id: "cp-1".to_owned(),
+            snapshot_kind: mabox_storage::CheckpointKind::FullMemoryAndDisk,
+            base_layer: blob.clone(),
+            writable_layer: blob.clone(),
+            writable_delta: None,
+            vm_state: Some(blob.clone()),
+            memory: Some(blob),
+            memory_chunk_index: None,
+            memory_layers: Vec::new(),
+            working_set: None,
+            runtime_compat: Some(
+                RuntimeCompatFingerprint::new(
+                    "x86_64",
+                    "firecracker",
+                    "1.18",
+                    "1.18",
+                    "T2S",
+                    "",
+                    1,
+                )
+                .with_huge_pages(None),
+            ),
+            metadata: std::collections::BTreeMap::new(),
+            created_at_unix_ms: 1,
+        };
+        assert!(should_use_shared_local_memory_file(
+            true,
+            &manifest_4k,
+            true
+        ));
+        manifest_4k.runtime_compat = Some(
+            RuntimeCompatFingerprint::new("x86_64", "firecracker", "1.18", "1.18", "T2S", "", 1)
+                .with_huge_pages(Some("2m")),
+        );
+        assert!(
+            !should_use_shared_local_memory_file(true, &manifest_4k, true),
+            "2 MiB hugetlbfs snapshot must bypass MemoryBackendType::File shared local mmap"
+        );
     }
 
     #[test]

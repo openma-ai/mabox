@@ -15071,15 +15071,24 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
 
     #[cfg(unix)]
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn issue_224_put_balloon_falls_back_on_http_400_unknown_free_page_reporting() {
         use std::io::{BufRead, BufReader, Read, Write};
         use std::os::unix::net::UnixListener;
         use std::sync::mpsc;
 
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
-        let root = std::env::temp_dir().join(format!("mabox-issue-224-fpr-fallback-{}-{nanos}", std::process::id()));
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        // Keep UDS path well under macOS SUN_LEN (104 bytes).
+        let root = PathBuf::from("/tmp").join(format!(
+            "mbx-fpr-{}-{}",
+            std::process::id(),
+            nanos % 1_000_000_000
+        ));
         std::fs::create_dir_all(&root).expect("mkdir");
-        let socket_path = root.join("firecracker.sock");
+        let socket_path = root.join("fc.sock");
         let listener = UnixListener::bind(&socket_path).expect("bind unix socket");
         let (tx, rx) = mpsc::channel();
 
@@ -15115,8 +15124,14 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
                 {
                     rejected_once = true;
                     let err_body = r#"{"fault_message":"unknown field `free_page_reporting`"}"#;
-                    let resp = format!("HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\n\r\n{err_body}", err_body.len());
-                    reader.get_mut().write_all(resp.as_bytes()).expect("write 400");
+                    let resp = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\n\r\n{err_body}",
+                        err_body.len()
+                    );
+                    reader
+                        .get_mut()
+                        .write_all(resp.as_bytes())
+                        .expect("write 400");
                 } else {
                     reader
                         .get_mut()
@@ -15130,11 +15145,8 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
             tx.send(recorded).expect("send recorded");
         });
 
-        let mut config = super::FirecrackerRuntimeConfig::new(
-            "/firecracker",
-            "/vmlinux",
-            root.join("state"),
-        );
+        let mut config =
+            super::FirecrackerRuntimeConfig::new("/firecracker", "/vmlinux", root.join("state"));
         config.balloon = Some(super::BalloonConfig {
             amount_mib: 64,
             deflate_on_oom: true,
@@ -15149,7 +15161,9 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
                 &PathBuf::from("/tmp/guest.vsock"),
                 &spec(),
             )
-            .expect("configure_new_vm must fall back cleanly when Firecracker rejects free_page_reporting");
+            .expect(
+                "configure_new_vm must fall back cleanly when Firecracker rejects free_page_reporting",
+            );
         drop(session);
         let recorded = rx.recv().expect("recorded");
         server.join().expect("server exit");
@@ -15159,7 +15173,11 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
             .filter(|(line, _)| line.starts_with("PUT /balloon "))
             .map(|(_, body)| body)
             .collect();
-        assert_eq!(balloon_reqs.len(), 2, "expected initial attempt + retry without free_page_reporting");
+        assert_eq!(
+            balloon_reqs.len(),
+            2,
+            "expected initial attempt + retry without free_page_reporting"
+        );
         assert!(balloon_reqs[0].contains("free_page_reporting"));
         assert!(!balloon_reqs[1].contains("free_page_reporting"));
         assert!(balloon_reqs[1].contains("\"amount_mib\":64"));

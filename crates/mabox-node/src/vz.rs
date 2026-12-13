@@ -20,7 +20,7 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
@@ -1250,6 +1250,10 @@ impl VzExecHandle {
 #[derive(Debug)]
 struct ManagedVzSandbox {
     child: Child,
+    /// Parent write-end of the piped `stdin` passed to `mabox-vz-helper`.
+    /// Kept open for the exact lifetime of the managed VM so that any parent
+    /// exit, panic, crash, or `SIGKILL` immediately delivers EOF to the helper.
+    parent_stdin: Option<ChildStdin>,
     guest_os: VzGuestOs,
     sandbox_dir: PathBuf,
     sock_dir: PathBuf,
@@ -2819,10 +2823,11 @@ impl AppleVzRuntime {
         let mut child = Command::new(&helper_bin)
             .arg("--config")
             .arg(&cfg_path)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::from(stderr_log))
             .spawn()?;
+        let parent_stdin = child.stdin.take();
 
         let _ = fs::write(sandbox_dir.join("vz.pid"), child.id().to_string());
 
@@ -2890,6 +2895,7 @@ impl AppleVzRuntime {
         })();
 
         if let Err(error) = boot_result {
+            drop(parent_stdin);
             let _ = child.kill();
             let _ = child.wait();
             if let Some(mut handle) = proxy_handle {
@@ -2901,6 +2907,7 @@ impl AppleVzRuntime {
 
         Ok(ManagedVzSandbox {
             child,
+            parent_stdin,
             guest_os,
             sandbox_dir,
             sock_dir,
@@ -3969,6 +3976,9 @@ fn stop_managed_vm(sandbox: &mut ManagedVzSandbox) {
         handle.shutdown();
     }
     let _ = send_ctl_command(&sandbox.ctl_socket, r#"{"cmd":"stop"}"#);
+    // Close the watchdog stdin pipe after the graceful stop RPC so that even
+    // if the control socket was unreachable, the helper tears down immediately.
+    drop(sandbox.parent_stdin.take());
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         match sandbox.child.try_wait() {
@@ -5146,5 +5156,289 @@ mod tests {
         assert_eq!(stats.active_slots, 1);
         assert_eq!(stats.evictions_total, 1);
         assert_eq!(stats.active_sandboxes, vec![sb_evictor.as_str().to_owned()]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn vz_helper_swift_compiles_cleanly_and_parent_death_watchdogs_terminate_promptly() {
+        use nix::sys::signal::{Signal, kill};
+        use nix::unistd::Pid;
+
+        struct CleanupGuard {
+            dir: PathBuf,
+            pids: Vec<i32>,
+        }
+
+        impl Drop for CleanupGuard {
+            fn drop(&mut self) {
+                for &pid in &self.pids {
+                    if pid > 1 {
+                        let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
+                    }
+                }
+                let _ = fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        if !Path::new("/usr/bin/swiftc").is_file() {
+            return;
+        }
+
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = env::temp_dir().join(format!(
+            "mabox-vz-watchdog-test-{}-{uniq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        let mut guard = CleanupGuard {
+            dir: dir.clone(),
+            pids: Vec::new(),
+        };
+
+        // 1. Verify embedded vz_helper.swift compiles cleanly with zero warnings/errors
+        //    and --probe works normally.
+        let real_swift = dir.join("vz_helper.swift");
+        let real_bin = dir.join("mabox-vz-helper");
+        fs::write(&real_swift, VZ_HELPER_SWIFT_SOURCE).expect("write vz_helper.swift");
+        let compile = Command::new("swiftc")
+            .args(["-O", "-framework", "Virtualization"])
+            .arg(&real_swift)
+            .arg("-o")
+            .arg(&real_bin)
+            .stdin(Stdio::null())
+            .output()
+            .expect("invoke swiftc");
+        assert!(
+            compile.status.success(),
+            "swiftc failed: {}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        assert!(
+            compile.stderr.is_empty(),
+            "vz_helper.swift produced compiler warnings: {}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+
+        let probe = Command::new(&real_bin)
+            .arg("--probe")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run --probe");
+        assert!(probe.status.success(), "--probe must succeed");
+        let probe_json: serde_json::Value =
+            serde_json::from_slice(&probe.stdout).expect("parse --probe JSON");
+        assert!(probe_json.get("supported").is_some());
+
+        // 2. Compile a watchdog test harness reusing the exact installParentDeathWatchdogs()
+        //    implementation from vz_helper.swift by replacing only the trailing `main()` call.
+        let stripped = VZ_HELPER_SWIFT_SOURCE
+            .trim_end()
+            .strip_suffix("main()")
+            .expect("vz_helper.swift ends with main()");
+        let harness_source = format!(
+            r#"{stripped}
+func testWatchdogMain() {{
+    let args = CommandLine.arguments
+    if args.count == 6 && args[1] == "--spawn-parent" {{
+        let mode = args[2]
+        let pidFile = args[3]
+        let readyFile = args[4]
+        let reasonFile = args[5]
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: args[0])
+        child.arguments = ["--watch", readyFile, reasonFile]
+        var pipeHolder: Pipe? = nil
+        if mode == "pipe" {{
+            let pipe = Pipe()
+            child.standardInput = pipe
+            pipeHolder = pipe
+        }} else {{
+            child.standardInput = FileHandle.nullDevice
+        }}
+        do {{
+            try child.run()
+            try "\(child.processIdentifier)\n".write(
+                toFile: pidFile,
+                atomically: true,
+                encoding: .utf8
+            )
+        }} catch {{
+            fputs("spawn failed: \(error)\n", stderr)
+            exit(1)
+        }}
+        withExtendedLifetime(pipeHolder) {{
+            while true {{
+                sleep(60)
+            }}
+        }}
+    }}
+    guard args.count == 4 && args[1] == "--watch" else {{
+        exit(2)
+    }}
+    let readyFile = args[2]
+    let reasonFile = args[3]
+    let initialParentPid = getppid()
+    let q = DispatchQueue(label: "mabox.vz.watchdog.test")
+    var triggered = false
+    let handles = installParentDeathWatchdogs(initialParentPid: initialParentPid, queue: q) {{ reason in
+        if triggered {{ return }}
+        triggered = true
+        try? "WATCHDOG \(reason)\n".write(toFile: reasonFile, atomically: true, encoding: .utf8)
+        exit(0)
+    }}
+    try? "READY\n".write(toFile: readyFile, atomically: true, encoding: .utf8)
+    withExtendedLifetime(handles) {{
+        dispatchMain()
+    }}
+}}
+
+testWatchdogMain()
+"#
+        );
+        let harness_swift = dir.join("watchdog_harness.swift");
+        let harness_bin = dir.join("watchdog_harness");
+        fs::write(&harness_swift, harness_source).expect("write watchdog harness");
+        let harness_compile = Command::new("swiftc")
+            .args(["-O", "-framework", "Virtualization"])
+            .arg(&harness_swift)
+            .arg("-o")
+            .arg(&harness_bin)
+            .stdin(Stdio::null())
+            .output()
+            .expect("compile watchdog harness");
+        assert!(
+            harness_compile.status.success(),
+            "harness swiftc failed: {}",
+            String::from_utf8_lossy(&harness_compile.stderr)
+        );
+
+        let run_sigkill_case = |mode: &str, guard: &mut CleanupGuard| -> String {
+            let pid_file = dir.join(format!("{mode}.pid"));
+            let ready_file = dir.join(format!("{mode}.ready"));
+            let reason_file = dir.join(format!("{mode}.reason"));
+
+            let mut parent = Command::new(&harness_bin)
+                .args(["--spawn-parent", mode])
+                .arg(&pid_file)
+                .arg(&ready_file)
+                .arg(&reason_file)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn parent launcher");
+            let parent_pid = i32::try_from(parent.id()).expect("parent pid fits i32");
+            guard.pids.push(parent_pid);
+
+            let wait_deadline = Instant::now() + Duration::from_secs(5);
+            while !ready_file.is_file() || !pid_file.is_file() {
+                assert!(
+                    Instant::now() < wait_deadline,
+                    "timed out waiting for {mode} watchdog to become ready"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            let child_pid: i32 = fs::read_to_string(&pid_file)
+                .expect("read child pid")
+                .trim()
+                .parse()
+                .expect("parse child pid");
+            guard.pids.push(child_pid);
+
+            // Confirm the watchdog stays alive while the parent is alive.
+            thread::sleep(Duration::from_millis(100));
+            assert!(
+                kill(Pid::from_raw(child_pid), None).is_ok(),
+                "{mode} watchdog exited prematurely while parent was still alive"
+            );
+
+            // Abruptly SIGKILL the parent process (cannot run Drop or signal handlers).
+            parent.kill().expect("SIGKILL parent");
+            let _ = parent.wait();
+
+            // Verify the orphaned child terminates promptly via the watchdog.
+            let exit_deadline = Instant::now() + Duration::from_secs(3);
+            let mut exited = false;
+            while Instant::now() < exit_deadline {
+                if kill(Pid::from_raw(child_pid), None).is_err() {
+                    exited = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            assert!(
+                exited,
+                "{mode} watchdog (pid={child_pid}) lingered as an orphan after parent SIGKILL"
+            );
+            fs::read_to_string(&reason_file).unwrap_or_default()
+        };
+
+        let pipe_reason = run_sigkill_case("pipe", &mut guard);
+        assert!(
+            pipe_reason.starts_with("WATCHDOG "),
+            "expected watchdog trigger on pipe parent SIGKILL, got {pipe_reason:?}"
+        );
+
+        let devnull_reason = run_sigkill_case("devnull", &mut guard);
+        assert!(
+            devnull_reason.starts_with("WATCHDOG parent-pid-"),
+            "expected parent-pid exit watchdog trigger on devnull parent SIGKILL, got {devnull_reason:?}"
+        );
+
+        // 3. Direct pipe-EOF test while parent process stays alive (proves stdin-eof
+        //    independently of parent process exit and immune to PID reuse).
+        let eof_ready = dir.join("direct-eof.ready");
+        let eof_reason = dir.join("direct-eof.reason");
+        let mut eof_child = Command::new(&harness_bin)
+            .args(["--watch"])
+            .arg(&eof_ready)
+            .arg(&eof_reason)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn direct-eof watchdog");
+        let eof_pid = i32::try_from(eof_child.id()).expect("eof pid fits i32");
+        guard.pids.push(eof_pid);
+        let eof_stdin = eof_child.stdin.take().expect("piped stdin");
+
+        let ready_deadline = Instant::now() + Duration::from_secs(5);
+        while !eof_ready.is_file() {
+            assert!(
+                Instant::now() < ready_deadline,
+                "timed out waiting for direct-eof watchdog"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        thread::sleep(Duration::from_millis(100));
+        assert!(
+            eof_child.try_wait().expect("try_wait").is_none(),
+            "direct-eof watchdog exited prematurely while stdin pipe was still open"
+        );
+
+        drop(eof_stdin);
+        let eof_deadline = Instant::now() + Duration::from_secs(3);
+        let mut eof_status = None;
+        while Instant::now() < eof_deadline {
+            if let Some(status) = eof_child.try_wait().expect("try_wait after eof") {
+                eof_status = Some(status);
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            eof_status.is_some_and(|s| s.success()),
+            "direct-eof watchdog did not exit cleanly on stdin EOF: {eof_status:?}"
+        );
+        let eof_reason_text = fs::read_to_string(&eof_reason).unwrap_or_default();
+        assert_eq!(
+            eof_reason_text.trim(),
+            "WATCHDOG stdin-eof",
+            "expected explicit stdin-eof trigger, got {eof_reason_text:?}"
+        );
     }
 }

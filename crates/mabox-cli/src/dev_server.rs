@@ -905,7 +905,7 @@ pub async fn start_dev_server(
     })
 }
 
-/// Runs `mabox dev` until `Ctrl-C` / `SIGTERM` (or idle auto-exit when
+/// Runs `mabox dev` until `Ctrl-C` / `SIGTERM` / `SIGHUP` (or idle auto-exit when
 /// `options.auto_exit_idle_secs` is set), printing connection details unless
 /// `options.quiet` is enabled.
 ///
@@ -1214,16 +1214,28 @@ async fn wait_for_shutdown_signal() {
     {
         let mut sigterm =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-        match sigterm.as_mut() {
-            Some(term) => {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    _ = term.recv() => {}
+        let mut sighup =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+        let wait_term = async {
+            match sigterm.as_mut() {
+                Some(term) => {
+                    let _ = term.recv().await;
                 }
+                None => std::future::pending::<()>().await,
             }
-            None => {
-                let _ = tokio::signal::ctrl_c().await;
+        };
+        let wait_hup = async {
+            match sighup.as_mut() {
+                Some(hup) => {
+                    let _ = hup.recv().await;
+                }
+                None => std::future::pending::<()>().await,
             }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            () = wait_term => {}
+            () = wait_hup => {}
         }
     }
     #[cfg(not(unix))]
@@ -2557,5 +2569,25 @@ mod tests {
             released,
             "dropping RunningDevServer must release both HTTP ({http_addr}) and private mesh ({mesh_addr:?}) listeners"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wait_for_shutdown_signal_handles_sighup_gracefully() {
+        // Spawn the shutdown waiter so Tokio installs the SIGHUP handler before
+        // we deliver SIGHUP to this process.
+        let waiter = tokio::spawn(wait_for_shutdown_signal());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let status = std::process::Command::new("kill")
+            .args(["-HUP", &std::process::id().to_string()])
+            .status()
+            .expect("invoke kill -HUP");
+        assert!(status.success(), "kill -HUP failed: {status}");
+
+        tokio::time::timeout(Duration::from_secs(3), waiter)
+            .await
+            .expect("wait_for_shutdown_signal must resolve promptly on SIGHUP")
+            .expect("waiter task must not panic");
     }
 }

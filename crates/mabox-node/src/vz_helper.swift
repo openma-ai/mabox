@@ -266,18 +266,106 @@ final class VsockProxyDelegate: NSObject, VZVirtioSocketListenerDelegate {
     }
 }
 
+// MARK: - Parent-Death Watchdogs
+
+struct WatchdogHandles {
+    let stdinSource: DispatchSourceRead?
+    let parentProcessSource: DispatchSourceProcess?
+}
+
+/// Installs redundant parent-death watchdogs so `mabox-vz-helper` can never
+/// linger as an orphan VM if its parent crashes, panics, or receives `SIGKILL`:
+/// 1. Pipe/socket `stdin` EOF monitor (immune to PID reuse and startup races).
+/// 2. Parent PID `.exit` kqueue process monitor with immediate `getppid()`
+///    re-check to close the startup race window.
+func installParentDeathWatchdogs(
+    initialParentPid: pid_t,
+    queue: DispatchQueue,
+    onParentDeath: @escaping (String) -> Void
+) -> WatchdogHandles {
+    var stdinSource: DispatchSourceRead? = nil
+    var stdinStat = stat()
+    if fstat(STDIN_FILENO, &stdinStat) == 0 {
+        let mode = stdinStat.st_mode & S_IFMT
+        if mode == S_IFIFO || mode == S_IFSOCK {
+            let flags = fcntl(STDIN_FILENO, F_GETFL)
+            if flags >= 0 {
+                _ = fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK)
+            }
+            let src = DispatchSource.makeReadSource(fileDescriptor: STDIN_FILENO, queue: queue)
+            src.setEventHandler {
+                var buf = [UInt8](repeating: 0, count: 64)
+                while true {
+                    let n = Darwin.read(STDIN_FILENO, &buf, buf.count)
+                    if n == 0 {
+                        src.cancel()
+                        onParentDeath("stdin-eof")
+                        return
+                    }
+                    if n < 0 {
+                        let err = errno
+                        if err == EINTR {
+                            continue
+                        }
+                        if err == EAGAIN || err == EWOULDBLOCK {
+                            return
+                        }
+                        src.cancel()
+                        onParentDeath("stdin-error-\(err)")
+                        return
+                    }
+                }
+            }
+            src.resume()
+            stdinSource = src
+        }
+    }
+
+    var parentProcessSource: DispatchSourceProcess? = nil
+    if initialParentPid > 1 {
+        let procSrc = DispatchSource.makeProcessSource(
+            identifier: initialParentPid,
+            eventMask: .exit,
+            queue: queue
+        )
+        procSrc.setEventHandler {
+            procSrc.cancel()
+            onParentDeath("parent-pid-\(initialParentPid)-exit")
+        }
+        procSrc.resume()
+        parentProcessSource = procSrc
+
+        // Close startup race: if parent already exited before the process source
+        // was registered, our ppid will have changed (typically to launchd PID 1).
+        if getppid() != initialParentPid {
+            procSrc.cancel()
+            onParentDeath("parent-pid-\(initialParentPid)-reparented")
+        }
+    }
+
+    return WatchdogHandles(
+        stdinSource: stdinSource,
+        parentProcessSource: parentProcessSource
+    )
+}
+
 // MARK: - VM Delegate
 
 final class VmLifecycleDelegate: NSObject, VZVirtualMachineDelegate {
     let ctlSocketPath: String
     let vsockSocketPath: String
+    let isShuttingDown: () -> Bool
 
-    init(ctlSocketPath: String, vsockSocketPath: String) {
+    init(ctlSocketPath: String, vsockSocketPath: String, isShuttingDown: @escaping () -> Bool) {
         self.ctlSocketPath = ctlSocketPath
         self.vsockSocketPath = vsockSocketPath
+        self.isShuttingDown = isShuttingDown
     }
 
     func guestDidStop(_ virtualMachine: VZVirtualMachine) {
+        if isShuttingDown() {
+            return
+        }
         unlink(ctlSocketPath)
         unlink(vsockSocketPath)
         exit(0)
@@ -285,6 +373,9 @@ final class VmLifecycleDelegate: NSObject, VZVirtualMachineDelegate {
 
     func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: Error) {
         fputs("mabox-vz-helper: VM stopped with error: \(error.localizedDescription)\n", stderr)
+        if isShuttingDown() {
+            return
+        }
         unlink(ctlSocketPath)
         unlink(vsockSocketPath)
         exit(1)
@@ -353,6 +444,7 @@ func parseConfigPath() -> String? {
 
 func main() {
     signal(SIGPIPE, SIG_IGN)
+    let initialParentPid = getppid()
 
     guard let configPath = parseConfigPath() else {
         fputs("usage: mabox-vz-helper [--probe | --config <config.json>]\n", stderr)
@@ -554,12 +646,83 @@ func main() {
     }
 
     let vmQueue = DispatchQueue(label: "mabox.vz.vm")
+    let shutdownFallbackQueue = DispatchQueue(label: "mabox.vz.shutdown.fallback")
     let vm = VZVirtualMachine(configuration: vzConfig, queue: vmQueue)
+    var isShuttingDown = false
+
+    func cleanupSockets() {
+        unlink(config.ctl_socket_path)
+        unlink(config.vsock_socket_path)
+    }
+
+    func shutdownVmAndExit(reason: String, beforeExit: ((String) -> Void)? = nil) {
+        vmQueue.async {
+            if isShuttingDown {
+                beforeExit?(jsonResponse(ok: true, state: "stopping"))
+                return
+            }
+            isShuttingDown = true
+            fputs("mabox-vz-helper: shutting down (\(reason))\n", stderr)
+            cleanupSockets()
+
+            // Bounded hard fallback so a wedged vm.stop() can never strand an orphan VM.
+            shutdownFallbackQueue.asyncAfter(deadline: .now() + .seconds(2)) {
+                fputs("mabox-vz-helper: hard exit fallback after timeout (\(reason))\n", stderr)
+                cleanupSockets()
+                _exit(0)
+            }
+
+            let finish: (String) -> Void = { reply in
+                beforeExit?(reply)
+                cleanupSockets()
+                exit(0)
+            }
+
+            if vm.canStop {
+                vm.stop { err in
+                    if let err = err {
+                        fputs("mabox-vz-helper: vm.stop error (\(reason)): \(err.localizedDescription)\n", stderr)
+                        finish(jsonResponse(ok: false, error: err.localizedDescription))
+                    } else {
+                        finish(jsonResponse(ok: true, state: "stopped"))
+                    }
+                }
+            } else {
+                finish(jsonResponse(ok: true, state: vmStateName(vm.state)))
+            }
+        }
+    }
+
     let vmDelegate = VmLifecycleDelegate(
         ctlSocketPath: config.ctl_socket_path,
-        vsockSocketPath: config.vsock_socket_path
+        vsockSocketPath: config.vsock_socket_path,
+        isShuttingDown: { isShuttingDown }
     )
     vm.delegate = vmDelegate
+
+    // Install SIGTERM / SIGINT and parent-death watchdogs before starting the VM
+    // so parent death during startup/restore also tears down cleanly.
+    signal(SIGTERM, SIG_IGN)
+    let termSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: vmQueue)
+    termSrc.setEventHandler {
+        shutdownVmAndExit(reason: "SIGTERM")
+    }
+    termSrc.resume()
+
+    signal(SIGINT, SIG_IGN)
+    let intSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: vmQueue)
+    intSrc.setEventHandler {
+        shutdownVmAndExit(reason: "SIGINT")
+    }
+    intSrc.resume()
+
+    let watchdogs = installParentDeathWatchdogs(
+        initialParentPid: initialParentPid,
+        queue: vmQueue,
+        onParentDeath: { reason in
+            shutdownVmAndExit(reason: reason)
+        }
+    )
 
     // Bind guest->host vsock proxy listener on proxy_vsock_port (default 1025)
     let proxyUdsPath = "\(config.vsock_socket_path)_\(config.proxy_vsock_port)"
@@ -712,9 +875,18 @@ func main() {
                 continue
             }
 
+            if cmd.cmd == "stop" {
+                let stopSem = DispatchSemaphore(value: 0)
+                shutdownVmAndExit(reason: "ctl-stop") { stopReply in
+                    _ = writeString(fd: clientFd, text: stopReply)
+                    stopSem.signal()
+                }
+                stopSem.wait()
+                break
+            }
+
             let sem = DispatchSemaphore(value: 0)
             var reply = jsonResponse(ok: false, error: "unhandled command")
-            var shouldExit = false
 
             vmQueue.async {
                 switch cmd.cmd {
@@ -794,22 +966,6 @@ func main() {
                     }
                     sem.signal()
 
-                case "stop":
-                    shouldExit = true
-                    if vm.canStop {
-                        vm.stop { err in
-                            if let err = err {
-                                reply = jsonResponse(ok: false, error: err.localizedDescription)
-                            } else {
-                                reply = jsonResponse(ok: true, state: "stopped")
-                            }
-                            sem.signal()
-                        }
-                    } else {
-                        reply = jsonResponse(ok: true, state: vmStateName(vm.state))
-                        sem.signal()
-                    }
-
                 default:
                     reply = jsonResponse(ok: false, error: "unknown cmd: \(cmd.cmd)")
                     sem.signal()
@@ -818,51 +974,11 @@ func main() {
 
             sem.wait()
             _ = writeString(fd: clientFd, text: reply)
-            if shouldExit {
-                unlink(config.ctl_socket_path)
-                unlink(config.vsock_socket_path)
-                exit(0)
-            }
         }
     }
-
-    // Handle SIGTERM / SIGINT cleanly
-    let termSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: vmQueue)
-    signal(SIGTERM, SIG_IGN)
-    termSrc.setEventHandler {
-        if vm.canStop {
-            vm.stop { _ in
-                unlink(config.ctl_socket_path)
-                unlink(config.vsock_socket_path)
-                exit(0)
-            }
-        } else {
-            unlink(config.ctl_socket_path)
-            unlink(config.vsock_socket_path)
-            exit(0)
-        }
-    }
-    termSrc.resume()
-
-    let intSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: vmQueue)
-    signal(SIGINT, SIG_IGN)
-    intSrc.setEventHandler {
-        if vm.canStop {
-            vm.stop { _ in
-                unlink(config.ctl_socket_path)
-                unlink(config.vsock_socket_path)
-                exit(0)
-            }
-        } else {
-            unlink(config.ctl_socket_path)
-            unlink(config.vsock_socket_path)
-            exit(0)
-        }
-    }
-    intSrc.resume()
 
     // Keep references alive for the process lifetime.
-    withExtendedLifetime((vmDelegate, proxyListener, proxyDelegate, termSrc, intSrc)) {
+    withExtendedLifetime((vmDelegate, proxyListener, proxyDelegate, termSrc, intSrc, watchdogs)) {
         dispatchMain()
     }
 }

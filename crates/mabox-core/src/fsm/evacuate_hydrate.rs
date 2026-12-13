@@ -1020,11 +1020,17 @@ mod tests {
 
         let mut over_gpu = base;
         over_gpu.held_gpu = 2;
-        assert!(EvacuateHydrateFsm::check_invariants(&over_gpu).is_err());
+        assert_eq!(
+            EvacuateHydrateFsm::check_invariants(&over_gpu),
+            Err("INV-S33: held compute exceeds required allocation")
+        );
 
         let mut excess_cpu_state = base;
         excess_cpu_state.held_cpu = 3;
-        assert!(EvacuateHydrateFsm::check_invariants(&excess_cpu_state).is_err());
+        assert_eq!(
+            EvacuateHydrateFsm::check_invariants(&excess_cpu_state),
+            Err("INV-S33: held compute exceeds required allocation")
+        );
 
         // Active single-field corruptions.
         for mutate in [

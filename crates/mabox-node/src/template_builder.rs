@@ -642,11 +642,14 @@ impl TemplateBuildCacheIndex {
     ) {
         self.record_gdsf_insert(&key, rebuild_cost_ms, size_bytes);
         self.base_rootfs.insert(key, entry);
-        let mut map = std::mem::take(&mut self.base_rootfs);
-        self.prune_gdsf(&mut map, DEFAULT_MAX_CACHED_BASE_ROOTFS, |e| {
-            e.last_used_unix_ms
-        });
-        self.base_rootfs = map;
+        Self::prune_gdsf_map(
+            &mut self.base_rootfs,
+            &mut self.gdsf_meta,
+            &mut self.gdsf_inflation_l,
+            &mut self.ghost_evictions,
+            DEFAULT_MAX_CACHED_BASE_ROOTFS,
+            |e| e.last_used_unix_ms,
+        );
     }
 
     /// Inserts or updates a cached step `DiskOnly` checkpoint entry and prunes GDSF overflow.
@@ -664,11 +667,14 @@ impl TemplateBuildCacheIndex {
     ) {
         self.record_gdsf_insert(&key, rebuild_cost_ms, size_bytes);
         self.step_checkpoints.insert(key, entry);
-        let mut map = std::mem::take(&mut self.step_checkpoints);
-        self.prune_gdsf(&mut map, DEFAULT_MAX_CACHED_STEP_CHECKPOINTS, |e| {
-            e.last_used_unix_ms
-        });
-        self.step_checkpoints = map;
+        Self::prune_gdsf_map(
+            &mut self.step_checkpoints,
+            &mut self.gdsf_meta,
+            &mut self.gdsf_inflation_l,
+            &mut self.ghost_evictions,
+            DEFAULT_MAX_CACHED_STEP_CHECKPOINTS,
+            |e| e.last_used_unix_ms,
+        );
     }
 
     /// Inserts or updates a cached full build outcome and prunes GDSF overflow.
@@ -686,11 +692,14 @@ impl TemplateBuildCacheIndex {
     ) {
         self.record_gdsf_insert(&key, rebuild_cost_ms, size_bytes);
         self.full_builds.insert(key, entry);
-        let mut map = std::mem::take(&mut self.full_builds);
-        self.prune_gdsf(&mut map, DEFAULT_MAX_CACHED_FULL_BUILDS, |e| {
-            e.last_used_unix_ms
-        });
-        self.full_builds = map;
+        Self::prune_gdsf_map(
+            &mut self.full_builds,
+            &mut self.gdsf_meta,
+            &mut self.gdsf_inflation_l,
+            &mut self.ghost_evictions,
+            DEFAULT_MAX_CACHED_FULL_BUILDS,
+            |e| e.last_used_unix_ms,
+        );
     }
 
     /// Looks up a cached OCI base rootfs entry and verifies its CAS blob is
@@ -707,11 +716,13 @@ impl TemplateBuildCacheIndex {
         };
         let Ok(digest) = Digest::parse(&digest_str) else {
             self.base_rootfs.remove(key);
+            self.remove_gdsf_meta_if_unreferenced(key);
             self.record_miss_and_ghost(TemplateCacheTier::OciBase, key);
             return None;
         };
         if storage.ensure_blob_local(&digest).is_err() {
             self.base_rootfs.remove(key);
+            self.remove_gdsf_meta_if_unreferenced(key);
             self.record_miss_and_ghost(TemplateCacheTier::OciBase, key);
             return None;
         }
@@ -743,11 +754,13 @@ impl TemplateBuildCacheIndex {
         if let Some(rootfs_hex) = candidate.rootfs_digest.as_deref() {
             let Ok(digest) = Digest::parse(rootfs_hex) else {
                 self.full_builds.remove(full_key);
+                self.remove_gdsf_meta_if_unreferenced(full_key);
                 self.record_miss_and_ghost(TemplateCacheTier::FullBuild, full_key);
                 return None;
             };
             if storage.ensure_blob_local(&digest).is_err() {
                 self.full_builds.remove(full_key);
+                self.remove_gdsf_meta_if_unreferenced(full_key);
                 self.record_miss_and_ghost(TemplateCacheTier::FullBuild, full_key);
                 return None;
             }
@@ -758,6 +771,7 @@ impl TemplateBuildCacheIndex {
                 .is_err()
         {
             self.full_builds.remove(full_key);
+            self.remove_gdsf_meta_if_unreferenced(full_key);
             self.record_miss_and_ghost(TemplateCacheTier::FullBuild, full_key);
             return None;
         }
@@ -814,6 +828,7 @@ impl TemplateBuildCacheIndex {
         });
         for stale in stale_keys {
             self.step_checkpoints.remove(&stale);
+            self.remove_gdsf_meta_if_unreferenced(&stale);
         }
         let Some(pos) = hit_pos else {
             if let Some((_, last_key, _)) = cacheable_steps.last() {
@@ -885,11 +900,40 @@ impl TemplateBuildCacheIndex {
         self.ghost_evictions = ring.into_vec();
     }
 
+    fn remove_gdsf_meta_if_unreferenced(&mut self, key: &str) {
+        if !self.base_rootfs.contains_key(key)
+            && !self.step_checkpoints.contains_key(key)
+            && !self.full_builds.contains_key(key)
+        {
+            self.gdsf_meta.remove(key);
+        }
+    }
+
     /// Evicts entries exceeding `max_entries` strictly in ascending
     /// **GreedyDual-Size-Frequency (`GDSF`)** priority order, advancing
     /// `gdsf_inflation_l` and recording evicted keys in `ghost_evictions`.
     pub fn prune_gdsf<V, F>(&mut self, map: &mut BTreeMap<String, V>, max_entries: usize, ts_fn: F)
     where
+        F: Fn(&V) -> u64,
+    {
+        Self::prune_gdsf_map(
+            map,
+            &mut self.gdsf_meta,
+            &mut self.gdsf_inflation_l,
+            &mut self.ghost_evictions,
+            max_entries,
+            ts_fn,
+        );
+    }
+
+    fn prune_gdsf_map<V, F>(
+        map: &mut BTreeMap<String, V>,
+        gdsf_meta: &mut BTreeMap<String, GdsfCacheMeta>,
+        gdsf_inflation_l: &mut u64,
+        ghost_evictions: &mut Vec<String>,
+        max_entries: usize,
+        ts_fn: F,
+    ) where
         F: Fn(&V) -> u64,
     {
         if map.len() <= max_entries {
@@ -898,7 +942,7 @@ impl TemplateBuildCacheIndex {
         let mut items: Vec<(String, u64, u64)> = map
             .iter()
             .map(|(k, v)| {
-                let prio = self.gdsf_meta.get(k).map_or(0, |m| m.priority);
+                let prio = gdsf_meta.get(k).map_or(0, |m| m.priority);
                 (k.clone(), prio, ts_fn(v))
             })
             .collect();
@@ -907,17 +951,17 @@ impl TemplateBuildCacheIndex {
         let mut evicted_count = 0_u64;
         for (key, prio, _) in items.into_iter().take(drop_count) {
             map.remove(&key);
-            self.gdsf_meta.remove(&key);
-            if prio > self.gdsf_inflation_l {
-                self.gdsf_inflation_l = prio;
+            gdsf_meta.remove(&key);
+            if prio > *gdsf_inflation_l {
+                *gdsf_inflation_l = prio;
             }
-            if let Some(pos) = self.ghost_evictions.iter().position(|k| k == &key) {
-                self.ghost_evictions.remove(pos);
+            if let Some(pos) = ghost_evictions.iter().position(|k| k == &key) {
+                ghost_evictions.remove(pos);
             }
-            while self.ghost_evictions.len() >= DEFAULT_MAX_GHOST_EVICTIONS {
-                self.ghost_evictions.remove(0);
+            while ghost_evictions.len() >= DEFAULT_MAX_GHOST_EVICTIONS {
+                ghost_evictions.remove(0);
             }
-            self.ghost_evictions.push(key);
+            ghost_evictions.push(key);
             evicted_count += 1;
         }
         record_template_cache_evictions(evicted_count);
@@ -2437,5 +2481,107 @@ mod tests {
             worst_sock,
             worst_sock.len()
         );
+    }
+
+    #[test]
+    fn stale_purge_removes_orphaned_gdsf_meta_across_all_tiers() {
+        use super::{
+            CachedBaseRootfsEntry, CachedFullBuildEntry, CachedStepCheckpointEntry,
+            TemplateBuildCacheIndex, TemplateOciMetadata,
+        };
+        use mabox_storage::LayerStore;
+        use std::fs;
+
+        let root =
+            std::env::temp_dir().join(format!("mabox-tmpl-gdsf-purge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let store = LayerStore::open_local_fs(root.join("storage"));
+        let mut cache = TemplateBuildCacheIndex::default();
+
+        // 1. Stale base_rootfs entry whose CAS blob does not exist.
+        cache.put_base_rootfs(
+            "base-stale".to_owned(),
+            CachedBaseRootfsEntry {
+                rootfs_digest: "0000000000000000000000000000000000000000000000000000000000000000"
+                    .to_owned(),
+                erofs_digest: None,
+                init_path: None,
+                resolved_oci_digest: "sha256:stale-base".to_owned(),
+                oci_metadata: TemplateOciMetadata::default(),
+                last_used_unix_ms: 100,
+            },
+        );
+        // 2. Stale full_build entry whose rootfs CAS blob does not exist.
+        cache.put_full_build(
+            "full-stale".to_owned(),
+            CachedFullBuildEntry {
+                tenant: "tenant-a".to_owned(),
+                resolved_oci_digest: Some("sha256:stale-full".to_owned()),
+                rootfs_digest: Some(
+                    "1111111111111111111111111111111111111111111111111111111111111111".to_owned(),
+                ),
+                erofs_digest: None,
+                erofs_chunk_index_digest: None,
+                golden_snapshot: None,
+                compat_class_id: None,
+                golden_vcpu_count: None,
+                golden_memory_mib: None,
+                golden_tap_enabled: None,
+                golden_gpu_compat: None,
+                init_path: None,
+                oci_metadata: TemplateOciMetadata::default(),
+                cache_key: "full-stale".to_owned(),
+                last_used_unix_ms: 100,
+            },
+        );
+        // 3. Stale step_checkpoint entry whose checkpoint does not exist.
+        cache.put_step_checkpoint(
+            "step-stale".to_owned(),
+            CachedStepCheckpointEntry {
+                tenant: "tenant-a".to_owned(),
+                base_rootfs_digest:
+                    "2222222222222222222222222222222222222222222222222222222222222222".to_owned(),
+                source_sandbox: "sb-missing".to_owned(),
+                checkpoint_id: "cp-missing".to_owned(),
+                oci_metadata: TemplateOciMetadata::default(),
+                last_used_unix_ms: 100,
+            },
+        );
+        assert_eq!(cache.gdsf_meta.len(), 3);
+
+        assert!(
+            cache
+                .lookup_verified_base(&store, "base-stale", 200)
+                .is_none()
+        );
+        assert!(
+            cache
+                .lookup_verified_full(&store, "tenant-a", "full-stale", 200)
+                .is_none()
+        );
+        assert!(
+            cache
+                .find_longest_verified_step_prefix(
+                    &store,
+                    "tenant-a",
+                    &[(0, "step-stale".to_owned(), true)],
+                    200,
+                )
+                .is_none()
+        );
+
+        assert!(
+            cache.base_rootfs.is_empty()
+                && cache.full_builds.is_empty()
+                && cache.step_checkpoints.is_empty(),
+            "all stale entries must be purged from tier maps"
+        );
+        assert!(
+            cache.gdsf_meta.is_empty(),
+            "stale purge must also remove orphaned gdsf_meta entries, remaining={:?}",
+            cache.gdsf_meta.keys().collect::<Vec<_>>()
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

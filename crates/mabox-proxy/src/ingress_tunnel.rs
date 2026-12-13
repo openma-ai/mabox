@@ -413,6 +413,25 @@ fn send_control_frame_best_effort(tx: &mpsc::Sender<MuxFrame>, frame: MuxFrame) 
     }
 }
 
+/// Explicit half-duplex read-side state machine for [`MuxStream`].
+/// Eliminates illegal combinations where a closed read half still retains a
+/// pending close-wait future.
+enum MuxReadHalf {
+    Ready,
+    WaitingClose(Pin<Box<tokio::sync::futures::OwnedNotified>>),
+    Closed,
+}
+
+/// Explicit half-duplex write-side state machine for [`MuxStream`].
+/// Eliminates illegal ghost states such as `write_closed && write_credit_wait.is_some()`
+/// or simultaneously awaiting both channel permit reservation and credit notification.
+enum MuxWriteHalf {
+    Ready,
+    ReservingPermit(ReservePermitFuture),
+    WaitingCredit(Pin<Box<tokio::sync::futures::OwnedNotified>>),
+    Closed,
+}
+
 /// A zero-copy bidirectional multiplexed stream implementing Tokio's
 /// [`AsyncRead`] and [`AsyncWrite`] directly over `MaboxMux` credit-controlled
 /// channels without intermediate `DuplexStream` copies or per-stream pump tasks.
@@ -423,19 +442,22 @@ pub struct MuxStream {
     outbound_tx: mpsc::Sender<MuxFrame>,
     inbound_rx: mpsc::UnboundedReceiver<InboundEvent>,
     read_buf: Bytes,
-    read_closed: bool,
-    write_closed: bool,
-    read_close_wait: Option<Pin<Box<tokio::sync::futures::OwnedNotified>>>,
-    write_credit_wait: Option<Pin<Box<tokio::sync::futures::OwnedNotified>>>,
-    write_reserve: Option<ReservePermitFuture>,
+    read_half: MuxReadHalf,
+    write_half: MuxWriteHalf,
 }
 
 impl fmt::Debug for MuxStream {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MuxStream")
             .field("stream_id", &self.stream_id)
-            .field("read_closed", &self.read_closed)
-            .field("write_closed", &self.write_closed)
+            .field(
+                "read_closed",
+                &matches!(self.read_half, MuxReadHalf::Closed),
+            )
+            .field(
+                "write_closed",
+                &matches!(self.write_half, MuxWriteHalf::Closed),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -455,18 +477,14 @@ impl MuxStream {
             outbound_tx,
             inbound_rx,
             read_buf: Bytes::new(),
-            read_closed: false,
-            write_closed: false,
-            read_close_wait: None,
-            write_credit_wait: None,
-            write_reserve: None,
+            read_half: MuxReadHalf::Ready,
+            write_half: MuxWriteHalf::Ready,
         }
     }
 
     fn finish_read_half(&mut self) {
-        if !self.read_closed {
-            self.read_closed = true;
-            self.read_close_wait = None;
+        if !matches!(self.read_half, MuxReadHalf::Closed) {
+            self.read_half = MuxReadHalf::Closed;
             if self.slot.close_half() {
                 self.streams.pin().remove(&self.stream_id);
             }
@@ -474,10 +492,8 @@ impl MuxStream {
     }
 
     fn finish_write_half(&mut self) {
-        if !self.write_closed {
-            self.write_closed = true;
-            self.write_credit_wait = None;
-            self.write_reserve = None;
+        if !matches!(self.write_half, MuxWriteHalf::Closed) {
+            self.write_half = MuxWriteHalf::Closed;
             if self.slot.close_half() {
                 self.streams.pin().remove(&self.stream_id);
             }
@@ -487,7 +503,7 @@ impl MuxStream {
 
 impl Drop for MuxStream {
     fn drop(&mut self) {
-        if !self.write_closed {
+        if !matches!(self.write_half, MuxWriteHalf::Closed) {
             let fin = MuxFrame {
                 frame_type: FRAME_FIN,
                 stream_id: self.stream_id,
@@ -496,7 +512,7 @@ impl Drop for MuxStream {
             send_control_frame_best_effort(&self.outbound_tx, fin);
             self.finish_write_half();
         }
-        if !self.read_closed {
+        if !matches!(self.read_half, MuxReadHalf::Closed) {
             if !self.slot.is_closed() {
                 self.slot.mark_closed();
                 let rst = MuxFrame {
@@ -540,7 +556,7 @@ impl AsyncRead for MuxStream {
                 return Poll::Ready(Ok(()));
             }
 
-            if self.read_closed {
+            if matches!(self.read_half, MuxReadHalf::Closed) {
                 return Poll::Ready(Ok(()));
             }
 
@@ -564,9 +580,12 @@ impl AsyncRead for MuxStream {
                         self.finish_read_half();
                         return Poll::Ready(Ok(()));
                     }
-                    let mut fut = self.read_close_wait.take().unwrap_or_else(|| {
-                        Box::pin(Arc::clone(&self.slot.window_notify).notified_owned())
-                    });
+                    let mut fut = match std::mem::replace(&mut self.read_half, MuxReadHalf::Ready) {
+                        MuxReadHalf::WaitingClose(existing) => existing,
+                        MuxReadHalf::Ready | MuxReadHalf::Closed => {
+                            Box::pin(Arc::clone(&self.slot.window_notify).notified_owned())
+                        }
+                    };
                     fut.as_mut().enable();
                     if self.slot.is_closed() {
                         self.finish_read_half();
@@ -575,7 +594,7 @@ impl AsyncRead for MuxStream {
                     if fut.as_mut().poll(cx).is_ready() {
                         continue;
                     }
-                    self.read_close_wait = Some(fut);
+                    self.read_half = MuxReadHalf::WaitingClose(fut);
                     return Poll::Pending;
                 }
             }
@@ -590,7 +609,7 @@ impl AsyncWrite for MuxStream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         loop {
-            if self.write_closed || self.slot.is_closed() {
+            if matches!(self.write_half, MuxWriteHalf::Closed) || self.slot.is_closed() {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
                     "mux stream closed",
@@ -602,8 +621,9 @@ impl AsyncWrite for MuxStream {
 
             // Acquire channel permit BEFORE spending flow-control credit so
             // cancellation or channel backpressure never leaks stream credit.
-            let permit = if let Some(mut fut) = self.write_reserve.take() {
-                match fut.as_mut().poll(cx) {
+            let mut prior_credit_wait = None;
+            let permit = match std::mem::replace(&mut self.write_half, MuxWriteHalf::Ready) {
+                MuxWriteHalf::ReservingPermit(mut fut) => match fut.as_mut().poll(cx) {
                     Poll::Ready(Ok(p)) => p,
                     Poll::Ready(Err(_)) => {
                         self.slot.mark_closed();
@@ -613,31 +633,35 @@ impl AsyncWrite for MuxStream {
                         )));
                     }
                     Poll::Pending => {
-                        self.write_reserve = Some(fut);
+                        self.write_half = MuxWriteHalf::ReservingPermit(fut);
                         return Poll::Pending;
                     }
-                }
-            } else {
-                match self.outbound_tx.clone().try_reserve_owned() {
-                    Ok(p) => p,
-                    Err(mpsc::error::TrySendError::Closed(_)) => {
-                        self.slot.mark_closed();
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::BrokenPipe,
-                            "mux tunnel closed",
-                        )));
+                },
+                other => {
+                    if let MuxWriteHalf::WaitingCredit(w) = other {
+                        prior_credit_wait = Some(w);
                     }
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        self.write_reserve =
-                            Some(Box::pin(self.outbound_tx.clone().reserve_owned()));
-                        continue;
+                    match self.outbound_tx.clone().try_reserve_owned() {
+                        Ok(p) => p,
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            self.slot.mark_closed();
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "mux tunnel closed",
+                            )));
+                        }
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            self.write_half = MuxWriteHalf::ReservingPermit(Box::pin(
+                                self.outbound_tx.clone().reserve_owned(),
+                            ));
+                            continue;
+                        }
                     }
                 }
             };
 
             let grant = self.slot.take_credit(buf.len());
             if grant > 0 {
-                self.write_credit_wait = None;
                 permit.send(MuxFrame {
                     frame_type: FRAME_DATA,
                     stream_id: self.stream_id,
@@ -654,9 +678,7 @@ impl AsyncWrite for MuxStream {
                     "mux stream closed",
                 )));
             }
-            let mut fut = self
-                .write_credit_wait
-                .take()
+            let mut fut = prior_credit_wait
                 .unwrap_or_else(|| Box::pin(Arc::clone(&self.slot.window_notify).notified_owned()));
             fut.as_mut().enable();
             if self.slot.is_closed() {
@@ -671,7 +693,7 @@ impl AsyncWrite for MuxStream {
             if fut.as_mut().poll(cx).is_ready() {
                 continue;
             }
-            self.write_credit_wait = Some(fut);
+            self.write_half = MuxWriteHalf::WaitingCredit(fut);
             return Poll::Pending;
         }
     }
@@ -681,31 +703,32 @@ impl AsyncWrite for MuxStream {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.write_closed {
+        if matches!(self.write_half, MuxWriteHalf::Closed) {
             return Poll::Ready(Ok(()));
         }
-        let permit = if let Some(mut fut) = self.write_reserve.take() {
-            match fut.as_mut().poll(cx) {
+        let permit = match std::mem::replace(&mut self.write_half, MuxWriteHalf::Ready) {
+            MuxWriteHalf::ReservingPermit(mut fut) => match fut.as_mut().poll(cx) {
                 Poll::Ready(Ok(p)) => Some(p),
                 Poll::Ready(Err(_)) => None,
                 Poll::Pending => {
-                    self.write_reserve = Some(fut);
+                    self.write_half = MuxWriteHalf::ReservingPermit(fut);
                     return Poll::Pending;
                 }
-            }
-        } else {
-            match self.outbound_tx.clone().try_reserve_owned() {
-                Ok(p) => Some(p),
-                Err(mpsc::error::TrySendError::Closed(_)) => None,
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    let mut fut: ReservePermitFuture =
-                        Box::pin(self.outbound_tx.clone().reserve_owned());
-                    match fut.as_mut().poll(cx) {
-                        Poll::Ready(Ok(p)) => Some(p),
-                        Poll::Ready(Err(_)) => None,
-                        Poll::Pending => {
-                            self.write_reserve = Some(fut);
-                            return Poll::Pending;
+            },
+            MuxWriteHalf::Ready | MuxWriteHalf::WaitingCredit(_) | MuxWriteHalf::Closed => {
+                match self.outbound_tx.clone().try_reserve_owned() {
+                    Ok(p) => Some(p),
+                    Err(mpsc::error::TrySendError::Closed(_)) => None,
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        let mut fut: ReservePermitFuture =
+                            Box::pin(self.outbound_tx.clone().reserve_owned());
+                        match fut.as_mut().poll(cx) {
+                            Poll::Ready(Ok(p)) => Some(p),
+                            Poll::Ready(Err(_)) => None,
+                            Poll::Pending => {
+                                self.write_half = MuxWriteHalf::ReservingPermit(fut);
+                                return Poll::Pending;
+                            }
                         }
                     }
                 }

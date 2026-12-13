@@ -1,0 +1,369 @@
+{
+  "schema_version": 1,
+  "study_id": "issue-255-noncore-ilvm-stateful-audit",
+  "issue_url": "https://github.com/openma-ai/mabox/issues/255",
+  "recorded_at_utc": "2026-12-13T15:30:00Z",
+  "paper_tracks": [
+    "ilvm_cav2027_rq5",
+    "ilvm_oopsla_r2_case_study",
+    "mabox_systems_paper",
+    "ilvm_mind_b_track_b3_rlvr"
+  ],
+  "oracle": {
+    "tool": "ilvm",
+    "version": "1.0.0",
+    "frozen_binary_unchanged": true,
+    "ilvm_repo_modified": false,
+    "mabox_core_modified": false,
+    "scan_command": "ilvm fsm-scan crates --ast --format json",
+    "fsm_check_command_template": "ilvm fsm-check <file> --type <TypeName> --format json",
+    "spec_check_command": "ilvm check formal/ilvm/acp_session_fsm.ilvm --format json",
+    "spec_mutate_command": "ilvm check formal/ilvm/acp_session_fsm.ilvm --mutate"
+  },
+  "git_provenance": {
+    "baseline_ref": "main (at branch creation)",
+    "baseline_sha": "d9b4645da8318cff24441d01bd2a2f4280fec003",
+    "branch": "refactor/issue-255-noncore-ilvm-stateful-audit"
+  },
+  "corpus_before_after": {
+    "before": {
+      "files_scanned": 288,
+      "rust_files": 287,
+      "parse_errors": 0,
+      "total_high_findings": 82,
+      "core_high_findings": 12,
+      "noncore_high_findings": 70,
+      "noncore_structural_bug_findings": 7,
+      "noncore_implicit_fsm_findings": 63,
+      "noncore_by_kind": {
+        "ASYMMETRIC_CLEANUP": 1,
+        "EARLY_RETURN_STATE_TEAR": 3,
+        "MISSING_TEARDOWN_CLEANUP": 3,
+        "IMPLICIT_FSM": 63
+      }
+    },
+    "after": {
+      "files_scanned": 288,
+      "rust_files": 287,
+      "parse_errors": 0,
+      "total_high_findings": 73,
+      "core_high_findings": 12,
+      "noncore_high_findings": 61,
+      "noncore_structural_bug_findings": 1,
+      "noncore_implicit_fsm_findings": 60,
+      "noncore_by_kind": {
+        "MISSING_TEARDOWN_CLEANUP": 1,
+        "IMPLICIT_FSM": 60
+      }
+    },
+    "delta": {
+      "noncore_high_findings_removed": 9,
+      "noncore_high_findings_added": 0,
+      "noncore_structural_bug_findings_removed": 6,
+      "noncore_structural_bug_findings_remaining_honest_fp": 1,
+      "noncore_implicit_fsm_findings_removed": 3
+    }
+  },
+  "structural_findings_audit_summary": {
+    "total_audited": 7,
+    "confirmed_real_bug": 5,
+    "structural_debt_reduced": 1,
+    "false_positive": 1,
+    "true_bug_precision_pct": 71.4,
+    "actionable_precision_pct": 85.7,
+    "red_to_green_regression_tests_added": 5
+  },
+  "structural_findings": [
+    {
+      "id": "SF-1",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "signal_score": 92,
+      "file": "crates/mabox-node/src/template_builder.rs",
+      "baseline_line": 556,
+      "type_name": "TemplateBuildCacheIndex",
+      "method_names": [
+        "put_base_rootfs",
+        "put_step_checkpoint",
+        "put_full_build"
+      ],
+      "fields": ["gdsf_meta"],
+      "verdict": "CONFIRMED_REAL_BUG",
+      "technical_analysis": "ILVM flagged gdsf_meta cleanup asymmetry on TemplateBuildCacheIndex (triggered by std::mem::take in put_*_with_cost). Auditing gdsf_meta cleanup across the struct immediately uncovered a genuine permanent leak in all three stale-entry purge paths (lookup_verified_base, lookup_verified_full, find_longest_verified_step_prefix): removing stale keys from base_rootfs, full_builds, or step_checkpoints never removed their entries from gdsf_meta. Because prune_gdsf only iterates keys present in the tier maps, leaked gdsf_meta entries persisted indefinitely in memory and cache_index.json and corrupted hit_count/GDSF priority if a purged key was later rebuilt.",
+      "fix_summary": "Added remove_gdsf_meta_if_unreferenced and invoked it on every stale purge across lookup_verified_base, lookup_verified_full, and find_longest_verified_step_prefix; replaced std::mem::take in put_*_with_cost with direct in-place prune_gdsf_map.",
+      "regression_test": "mabox-node::template_builder::tests::stale_purge_removes_orphaned_gdsf_meta_across_all_tiers",
+      "red_before_fix_observed": "stale purge must also remove orphaned gdsf_meta entries, remaining=[\"base-stale\", \"full-stale\", \"step-stale\"]",
+      "green_after_fix": true,
+      "resolved_in_after_scan": true
+    },
+    {
+      "id": "SF-2",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "signal_score": 84,
+      "file": "crates/mabox-storage/src/pack.rs",
+      "baseline_line": 284,
+      "type_name": "ChainedPartitionReader",
+      "method_names": ["read"],
+      "fields": ["current_file", "current_hasher"],
+      "verdict": "CONFIRMED_REAL_BUG",
+      "technical_analysis": "ChainedPartitionReader::read mutated self.current_hasher = Some(Sha256::new()) before calling File::open(path)?, tearing the happy-path invariant (has_current_hasher => has_current_file, independently confirmed by ilvm fsm-check FAULT_BROKEN_INVARIANT) whenever opening a staging file failed. Additionally, finish_current_segment returned Err(InvalidData) on truncated files without dropping the open File handle or transitioning the reader into a fail-closed terminal error state.",
+      "fix_summary": "Replaced the three loose fields (current_file, current_hasher, current_bytes_read) with explicit enum ChainedPartitionState { Idle, Open(ActivePartitionSegment), Failed }. File::open now executes before entering Open, and non-Interrupted I/O or size-mismatch errors drop the active file handle and transition to Failed.",
+      "regression_test": "mabox-storage::pack::tests::chained_partition_reader_does_not_tear_state_on_open_or_truncation_error",
+      "red_before_fix_observed": "failed File::open must not leave torn hasher state without an open file",
+      "green_after_fix": true,
+      "resolved_in_after_scan": true
+    },
+    {
+      "id": "SF-3",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "signal_score": 82,
+      "file": "crates/mabox-storage/src/compat.rs",
+      "baseline_line": 606,
+      "type_name": "RuntimeSlotRegistry",
+      "method_names": ["stage_slot"],
+      "fields": ["slots"],
+      "verdict": "CONFIRMED_REAL_BUG",
+      "technical_analysis": "RuntimeSlotRegistry::stage_slot inserted the new slot into self.slots BEFORE calling self.prune_excess_slots(...)? If fs::remove_dir_all failed while evicting the oldest slot (e.g., EACCES/busy directory), stage_slot returned Err while leaving the uncommitted slot inserted in self.slots and violating the self.slots.len() <= self.retained_slots cap.",
+      "fix_summary": "Moved excess-slot pruning (prune_excess_slots_to) before self.slots.insert(...), cleaning up the newly staged slot directory if eviction fails, so self.slots is only mutated infallibly after pruning succeeds.",
+      "regression_test": "mabox-storage::compat::tests::stage_slot_does_not_mutate_slots_when_prune_fails",
+      "red_before_fix_observed": "assertion `left == right` failed: failed prune must not leave registry above retained_slots cap (left: 3, right: 2)",
+      "green_after_fix": true,
+      "resolved_in_after_scan": true
+    },
+    {
+      "id": "SF-4",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "signal_score": 80,
+      "file": "crates/mabox-control/src/http_server.rs",
+      "baseline_line": 2677,
+      "type_name": "ServerConfig",
+      "method_names": ["apply_env_cost_controls"],
+      "fields": [
+        "cloud_isolation_policy",
+        "direct_exec_enabled",
+        "jwt",
+        "metrics_require_auth",
+        "node_bind_cert_cn",
+        "node_require_mtls",
+        "require_api_token",
+        "require_generated_sandbox_id",
+        "tls"
+      ],
+      "verdict": "STRUCTURAL_DEBT_REDUCED",
+      "technical_analysis": "ServerConfig::apply_env_cost_controls(&mut self) genuinely mutated 9 security/TLS/auth fields across multiple fallible `?` parses and the MABOX_NODE_REQUIRE_MTLS validation check. However, all 4 callers are internal_only constructors that immediately propagate `?` and drop the local ServerConfig on error, so no torn config was reachable through public APIs at runtime. Honestly classified as STRUCTURAL_DEBT_REDUCED rather than CONFIRMED_REAL_BUG.",
+      "fix_summary": "Converted apply_env_cost_controls(&mut self) -> Result<(), ControlError> into consuming with_env_cost_controls(mut self) -> Result<Self, ControlError> and moved all fallible environment parsing and validation into local variables before committing fields atomically, making observation of a partially mutated ServerConfig statically impossible.",
+      "regression_test": null,
+      "red_before_fix_observed": null,
+      "green_after_fix": true,
+      "resolved_in_after_scan": true
+    },
+    {
+      "id": "SF-5",
+      "kind": "MISSING_TEARDOWN_CLEANUP",
+      "signal_score": 82,
+      "file": "crates/mabox-node/src/gvisor.rs",
+      "baseline_line": 2488,
+      "type_name": "GVisorRuntime",
+      "method_names": [],
+      "fields": ["evicted_paused", "sandboxes"],
+      "verdict": "CONFIRMED_REAL_BUG",
+      "technical_analysis": "GVisorRuntime stored live runsc containers, network slots, bundle directories, and shared GPU device reservations (shared_allocated_gpus: Arc<Mutex<BTreeSet<String>>>) in self.sandboxes without implementing Drop (unlike sibling runtimes AppleVzRuntime, LinuxNamespaceRuntime, WslRuntime, and ContainerRuntime). Dropping GVisorRuntime without explicit destroy() permanently leaked shared GPU allocations, bundle directories, and live runsc processes. In addition, prepare_for_upgrade() iterated &self.sandboxes without draining detached records.",
+      "fix_summary": "Updated GVisorRuntime::prepare_for_upgrade() to drain self.sandboxes (detaching proxy-less containers for Track A 0ms hot-upgrade reattach and shutting down fail-closed proxy handles), and added impl Drop for GVisorRuntime to destroy any remaining non-detached sandboxes and evicted_paused entries.",
+      "regression_test": "mabox-node::gvisor::tests::drop_releases_live_sandboxes_and_shared_gpus_when_not_upgrading",
+      "red_before_fix_observed": "dropping GVisorRuntime must release shared GPU allocations",
+      "green_after_fix": true,
+      "resolved_in_after_scan": true
+    },
+    {
+      "id": "SF-6",
+      "kind": "MISSING_TEARDOWN_CLEANUP",
+      "signal_score": 80,
+      "file": "crates/mabox-node/src/lib.rs",
+      "baseline_line": 2485,
+      "type_name": "FirecrackerRuntime",
+      "method_names": [],
+      "fields": ["sandboxes"],
+      "verdict": "CONFIRMED_REAL_BUG",
+      "technical_analysis": "FirecrackerRuntime::prepare_for_upgrade() already drained self.sandboxes to detach live VMs for Track A 0ms hot-upgrade reattach, and FirecrackerProcess intentionally omits Drop to allow detachment. However, FirecrackerRuntime itself lacked impl Drop, so dropping FirecrackerRuntime without calling prepare_for_upgrade() leaked every live spawned Firecracker Child process, TAP slot, cgroup directory, and sandbox directory.",
+      "fix_summary": "Added impl Drop for FirecrackerRuntime to destroy every sandbox remaining in self.sandboxes (while preserving Track A 0ms hot-upgrade reattach since prepare_for_upgrade() drains self.sandboxes first).",
+      "regression_test": "mabox-node::tests::drop_terminates_live_firecracker_child_when_not_prepared_for_upgrade",
+      "red_before_fix_observed": "dropping FirecrackerRuntime without prepare_for_upgrade must terminate live child VMM",
+      "green_after_fix": true,
+      "resolved_in_after_scan": true
+    },
+    {
+      "id": "SF-7",
+      "kind": "MISSING_TEARDOWN_CLEANUP",
+      "signal_score": 80,
+      "file": "crates/mabox-vfs/src/exchange.rs",
+      "baseline_line": 302,
+      "type_name": "BoundedPrefetchCache",
+      "method_names": [],
+      "fields": ["entries"],
+      "verdict": "FALSE_POSITIVE",
+      "technical_analysis": "BoundedPrefetchCache stores pure heap-allocated Arc<[u8]> byte slices in entries: HashMap<String, Arc<[u8]>> alongside an owned local byte-count scalar total_bytes: usize. ILVM v1.0.0's AST heuristic matched the eviction block `if let Some(removed) = self.entries.remove(&oldest) { self.total_bytes = self.total_bytes.saturating_sub(removed.len()); }` as an effectful resource release on remove. Rust's standard RAII Drop releases all Arc<[u8]> buffers with zero leaks. Intentionally left untouched rather than adding dead Drop boilerplate.",
+      "fix_summary": null,
+      "regression_test": null,
+      "red_before_fix_observed": null,
+      "green_after_fix": null,
+      "resolved_in_after_scan": false
+    }
+  ],
+  "implicit_fsm_batch1_remediation": [
+    {
+      "file": "crates/mabox-protocol/src/acp.rs",
+      "type_name": "AcpSessionFsm",
+      "verdict": "STRUCTURAL_DEBT_REDUCED",
+      "refactoring": "Folded (state, active_replay_init_id, active_replay_load_id, idle_since_ms) into data-carrying enum AcpSessionPhase, folded (needs_replay_on_connect, cached_initialize_request) into enum InitHandshakeCache { Uncached, Ready(Value), NeedsReplay(Value) }, grouped session metadata into AcpSessionMetadata, and added standalone verified contract formal/ilvm/acp_session_fsm.ilvm without moving any code into mabox-core.",
+      "before": {
+        "fsm_scan_flagged": true,
+        "signal_score": 46,
+        "cartesian_states": 7168,
+        "reachable_idle_states": 348,
+        "ghost_state_ratio": 0.9515,
+        "mutually_exclusive_groups": [
+          ["has_active_replay_init_id", "has_active_replay_load_id"]
+        ],
+        "fsm_check_violations": ["STATE_SPACE_EXPLOSION", "GHOST_STATE_RATIO"]
+      },
+      "after": {
+        "fsm_scan_flagged": true,
+        "signal_score": 46,
+        "cartesian_states": 56,
+        "reachable_idle_states": 12,
+        "ghost_state_ratio": 0.7857,
+        "mutually_exclusive_groups": [],
+        "fsm_check_violations": []
+      },
+      "cartesian_state_reduction_factor": 128.0
+    },
+    {
+      "file": "crates/mabox-proxy/src/ingress_tunnel.rs",
+      "type_name": "MuxStream",
+      "verdict": "STRUCTURAL_DEBT_REDUCED",
+      "refactoring": "Replaced five coupled booleans/options (read_closed, write_closed, read_close_wait, write_credit_wait, write_reserve) with two explicit half-duplex enums MuxReadHalf { Ready, WaitingClose(..), Closed } and MuxWriteHalf { Ready, ReservingPermit(..), WaitingCredit(..), Closed }.",
+      "before": {
+        "fsm_scan_flagged": true,
+        "signal_score": 44,
+        "cartesian_states": 32,
+        "reachable_idle_states": 10,
+        "ghost_state_ratio": 0.6875,
+        "mutually_exclusive_groups": [
+          ["has_write_credit_wait", "write_closed"]
+        ],
+        "fsm_check_violations": []
+      },
+      "after": {
+        "fsm_scan_flagged": false,
+        "signal_score": null,
+        "cartesian_states": 12,
+        "reachable_idle_states": 8,
+        "ghost_state_ratio": 0.3333,
+        "mutually_exclusive_groups": [],
+        "fsm_check_violations": []
+      },
+      "cartesian_state_reduction_factor": 2.67
+    },
+    {
+      "file": "crates/mabox-storage/src/pack.rs",
+      "type_name": "ChainedPartitionReader",
+      "verdict": "CONFIRMED_REAL_BUG",
+      "refactoring": "Folded (current_file, current_hasher, current_bytes_read) into explicit enum ChainedPartitionState { Idle, Open(ActivePartitionSegment), Failed }, eliminating both EARLY_RETURN_STATE_TEAR and IMPLICIT_FSM plus all three fsm-check violations.",
+      "before": {
+        "fsm_scan_flagged": true,
+        "signal_score": 42,
+        "cartesian_states": 4,
+        "reachable_idle_states": 3,
+        "ghost_state_ratio": 0.25,
+        "mutually_exclusive_groups": [],
+        "fsm_check_violations": [
+          "TERMINAL_RESURRECTION",
+          "INVARIANT_VIOLATION",
+          "FAULT_BROKEN_INVARIANT"
+        ]
+      },
+      "after": {
+        "fsm_scan_flagged": false,
+        "signal_score": null,
+        "cartesian_states": 3,
+        "reachable_idle_states": 3,
+        "ghost_state_ratio": 0.0,
+        "mutually_exclusive_groups": [],
+        "fsm_check_violations": []
+      },
+      "cartesian_state_reduction_factor": 1.33
+    },
+    {
+      "file": "crates/mabox-storage/src/writeback.rs",
+      "type_name": "ArchiveQueue",
+      "verdict": "STRUCTURAL_DEBT_REDUCED",
+      "refactoring": "Converted ArchiveQueue from struct { pending, in_queue, shutdown } into explicit enum ArchiveQueue { Running(DedupDigestQueue), Draining(DedupDigestQueue), Closed } so post-close enqueues and non-empty closed queues are unrepresentable.",
+      "before": {
+        "fsm_scan_flagged": true,
+        "signal_score": 42,
+        "cartesian_states": 8,
+        "reachable_idle_states": 1,
+        "ghost_state_ratio": 0.875,
+        "mutually_exclusive_groups": [],
+        "fsm_check_violations": []
+      },
+      "after": {
+        "fsm_scan_flagged": false,
+        "signal_score": null,
+        "cartesian_states": null,
+        "reachable_idle_states": null,
+        "ghost_state_ratio": 0.0,
+        "mutually_exclusive_groups": [],
+        "fsm_check_violations": []
+      },
+      "cartesian_state_reduction_factor": null
+    }
+  ],
+  "standalone_ilvm_specs_added": [
+    {
+      "spec_path": "formal/ilvm/acp_session_fsm.ilvm",
+      "backed_noncore_rust_file": "crates/mabox-protocol/src/acp.rs",
+      "backed_type": "AcpSessionFsm",
+      "states_explored": 47,
+      "edges_explored": 155,
+      "truncated": false,
+      "u64_bound_clipped": false,
+      "safety_invariants": [
+        "INV_ACP_NO_MID_TURN_PAUSE",
+        "INV_ACP_REPLAY_REQUIRES_INIT",
+        "INV_ACP_CLOSED_ABSORBING",
+        "INV_ACP_ACK_SOUNDNESS"
+      ],
+      "liveness_properties": [
+        "LIVE_ACP_RECONNECT_CONVERGES"
+      ],
+      "reachable_checkpoints": [
+        "idle_pause",
+        "mid_turn_disconnect",
+        "replay_init",
+        "replay_load"
+      ],
+      "unreachable_checkpoints": [],
+      "mutants_killed": 20,
+      "mutants_total": 20,
+      "mutant_kill_rate_pct": 100.0,
+      "pre_merge_spec_catch": "ILVM Ambiguous(applied=true) exploration caught that emit_mid_turn_disconnect_error() left replay_completed_acked=true if cleared only after the perform checkpoint; fixed atomically inside the effect apply block."
+    }
+  ],
+  "escape_boundary_and_upstream_ilvm_feedback": [
+    {
+      "kind": "precision_fp_boundary",
+      "finding_id": "SF-7",
+      "summary": "MISSING_TEARDOWN_CLEANUP fired on BoundedPrefetchCache (HashMap<String, Arc<[u8]>>) because AST-level matching treated `self.total_bytes = self.total_bytes.saturating_sub(removed.len())` inside `if let Some(removed) = self.entries.remove(...)` as an effectful external resource release. Type-aware filtering of standard owned value types (`Arc<[u8]>`, `Vec<u8>`, `String`, primitives) and local scalar mutations would eliminate this FP class."
+    },
+    {
+      "kind": "precision_heuristic_indirection",
+      "finding_id": "SF-1",
+      "summary": "ASYMMETRIC_CLEANUP on TemplateBuildCacheIndex initially triggered on std::mem::take in put_*_with_cost, while the true bug was missing gdsf_meta.remove(key) across the three lookup_verified_* / find_longest_verified_step_prefix stale-purge paths. Tracking per-key `.remove(k)` symmetry across coupled maps (not only bulk `.clear()` / `mem::take`) would pinpoint stale-purge key leaks directly."
+    },
+    {
+      "kind": "intentional_non_fsm_architectures",
+      "finding_id": null,
+      "summary": "Remaining non-core IMPLICIT_FSM findings include intentional lock-free hot-path synchronization primitives (e.g., DcsEngine's AtomicU8+Notify, RootfsWorkingSetRecorder/WorkingSetRecorder's genuinely orthogonal stopped/budget_reached AtomicBools, and barrier/condvar waiter slots) as well as multi-collection host runtimes already delegating lifecycle transitions to mabox-core::fsm. These should not be degraded into coarse locks or forced into mabox-core."
+    }
+  ]
+}

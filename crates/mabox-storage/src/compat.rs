@@ -575,6 +575,7 @@ impl RuntimeSlotRegistry {
                 format!("invalid compat_class_id {:?}", compat.compat_class_id),
             )));
         }
+        let existed_before = self.slots.contains_key(&compat.compat_class_id);
         let slot_dir = self.root.join(&compat.compat_class_id);
         fs::create_dir_all(&slot_dir).map_err(StorageError::Io)?;
         let firecracker_dst = slot_dir.join(SLOT_FIRECRACKER_FILE);
@@ -602,8 +603,21 @@ impl RuntimeSlotRegistry {
         fs::write(&meta_tmp, encoded).map_err(StorageError::Io)?;
         fs::rename(&meta_tmp, &meta_dst).map_err(StorageError::Io)?;
 
+        // Prune excess slots before inserting into `self.slots` so an eviction error
+        // never leaves an uncommitted slot in memory or violates `retained_slots`.
+        let max_before_insert = if existed_before {
+            self.retained_slots
+        } else {
+            self.retained_slots.saturating_sub(1)
+        };
+        if let Err(err) = self.prune_excess_slots_to(&compat.compat_class_id, max_before_insert) {
+            if !existed_before {
+                let _ = fs::remove_dir_all(&slot_dir);
+            }
+            return Err(err);
+        }
+
         self.slots.insert(compat.compat_class_id, slot.clone());
-        self.prune_excess_slots(&slot.compat.compat_class_id)?;
         Ok(slot)
     }
 
@@ -626,8 +640,12 @@ impl RuntimeSlotRegistry {
         self.slots.values().collect()
     }
 
-    fn prune_excess_slots(&mut self, keep_class_id: &str) -> Result<(), StorageError> {
-        while self.slots.len() > self.retained_slots {
+    fn prune_excess_slots_to(
+        &mut self,
+        keep_class_id: &str,
+        max_slots: usize,
+    ) -> Result<(), StorageError> {
+        while self.slots.len() > max_slots {
             let oldest_key = self
                 .slots
                 .iter()
@@ -930,5 +948,86 @@ mod tests {
             serde_json::from_str(&encoded_2m).expect("deserialize 2m compat");
         assert!(decoded_2m.is_huge_pages_2m());
         assert_eq!(decoded_2m.huge_pages.as_deref(), Some("2m"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_slot_does_not_mutate_slots_when_prune_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_dir("stage-prune-rollback");
+        let src_dir = root.join("src");
+        fs::create_dir_all(&src_dir).expect("mkdir src");
+        let fc_src = src_dir.join("firecracker");
+        let k_src = src_dir.join("vmlinux");
+        fs::write(&fc_src, b"fc-bin-bytes").expect("write fc");
+        fs::write(&k_src, b"kernel-bytes").expect("write kernel");
+        let fc_digest = compute_file_sha256(&fc_src).expect("hash fc");
+        let k_digest = compute_file_sha256(&k_src).expect("hash k");
+
+        let slots_root = root.join("slots");
+        let mut reg = RuntimeSlotRegistry::open(&slots_root, 2).expect("open registry");
+        let c1 = RuntimeCompatFingerprint::new(
+            "x86_64",
+            "firecracker",
+            "1.10.0",
+            "1.10",
+            "T2S",
+            "k1",
+            1,
+        );
+        let c2 = RuntimeCompatFingerprint::new(
+            "x86_64",
+            "firecracker",
+            "1.11.0",
+            "1.11",
+            "T2S",
+            "k2",
+            1,
+        );
+        let c3 = RuntimeCompatFingerprint::new(
+            "x86_64",
+            "firecracker",
+            "1.12.0",
+            "1.12",
+            "T2S",
+            "k3",
+            1,
+        );
+
+        reg.stage_slot("rel-1", c1.clone(), &fc_src, &fc_digest, &k_src, &k_digest)
+            .expect("stage slot 1");
+        // Ensure slot 1 is strictly older than slot 2 so prune selects slot 1.
+        if let Some(s1) = reg.slots.get_mut(&c1.compat_class_id) {
+            s1.staged_unix_ms = 1;
+        }
+        reg.stage_slot("rel-2", c2.clone(), &fc_src, &fc_digest, &k_src, &k_digest)
+            .expect("stage slot 2");
+        if let Some(s2) = reg.slots.get_mut(&c2.compat_class_id) {
+            s2.staged_unix_ms = 2;
+        }
+
+        // Make slot 1 directory read-only so `fs::remove_dir_all` fails with EACCES.
+        let slot1_dir = slots_root.join(&c1.compat_class_id);
+        fs::set_permissions(&slot1_dir, fs::Permissions::from_mode(0o555)).expect("chmod 555");
+
+        let res = reg.stage_slot("rel-3", c3.clone(), &fc_src, &fc_digest, &k_src, &k_digest);
+
+        // Restore writable perms before asserting so temp cleanup always succeeds.
+        let _ = fs::set_permissions(&slot1_dir, fs::Permissions::from_mode(0o755));
+
+        if res.is_err() {
+            assert_eq!(
+                reg.slots().len(),
+                2,
+                "failed prune must not leave registry above retained_slots cap"
+            );
+            assert!(
+                reg.resolve(&c3.compat_class_id).is_none(),
+                "failed stage_slot must not leave uncommitted slot in memory"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

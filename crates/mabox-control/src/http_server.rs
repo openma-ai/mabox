@@ -2665,16 +2665,84 @@ impl ServerConfig {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn apply_env_cost_controls(&mut self) -> Result<(), ControlError> {
-        if self.cloud_only
+    fn with_env_cost_controls(mut self) -> Result<Self, ControlError> {
+        // Parse and validate every fallible env setting into locals first so a
+        // validation failure never leaves a partially-mutated `ServerConfig`.
+        let cloud_isolation_policy = if self.cloud_only
             || env::var("MABOX_ALLOWED_CLOUD_ISOLATION_CLASSES").is_ok_and(|v| !v.trim().is_empty())
         {
-            self.cloud_isolation_policy =
-                Some(crate::CloudIsolationPolicy::from_env().map_err(ControlError::InvalidSpec)?);
-        }
-        self.allowed_rootfs_dirs = crate::parse_allowed_rootfs_dirs(
+            Some(crate::CloudIsolationPolicy::from_env().map_err(ControlError::InvalidSpec)?)
+        } else {
+            None
+        };
+        let allowed_rootfs_dirs = crate::parse_allowed_rootfs_dirs(
             env::var("MABOX_ALLOWED_ROOTFS_DIRS").ok().as_deref(),
         )?;
+        let bootstrap_api_keys = if let Some(raw_keys) = env::var("MABOX_API_KEYS_JSON")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+        {
+            Some(parse_bootstrap_api_keys(&raw_keys)?)
+        } else {
+            None
+        };
+        let tls = TlsServerOptions::from_env().map_err(ControlError::InvalidSpec)?;
+        let node_require_mtls = env_bool("MABOX_NODE_REQUIRE_MTLS");
+        let node_bind_cert_cn = env_bool("MABOX_NODE_BIND_CERT_CN");
+        if node_require_mtls
+            && tls
+                .as_ref()
+                .and_then(|t| t.client_ca_file.as_ref())
+                .is_none()
+        {
+            return Err(ControlError::InvalidSpec(
+                "MABOX_NODE_REQUIRE_MTLS requires MABOX_TLS_CLIENT_CA_FILE".to_owned(),
+            ));
+        }
+        let strategy_raw = env::var("MABOX_SCHEDULER_STRATEGY").ok();
+        let scheduler_strategy =
+            SchedulerStrategy::parse(strategy_raw.as_deref()).map_err(ControlError::InvalidSpec)?;
+        let profiles = ProfileCatalog::from_env()?;
+        let harnesses = LockFreeHarnessRegistry::from_catalog(&HarnessCatalog::from_env()?);
+        let autoscaler_enabled = env::var("MABOX_AUTOSCALER_ENABLED").is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        });
+        let autoscaler = if autoscaler_enabled {
+            let resolved = worker_driver_from_env(None).map_err(ControlError::InvalidSpec)?;
+            let policy = AutoscalerPolicy::from_env(&resolved.hint_machine_type);
+            let default_dry_run = env::var("MABOX_AUTOSCALER_DRY_RUN").is_ok_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            });
+            let lease_ttl_ms =
+                env_u64("MABOX_AUTOSCALER_LEASE_TTL_MS").unwrap_or(DEFAULT_AUTOSCALER_LEASE_TTL_MS);
+            let host = env::var("K_REVISION")
+                .or_else(|_| env::var("HOSTNAME"))
+                .unwrap_or_else(|_| "control".to_owned());
+            let lease_holder = format!("{host}-pid{}", std::process::id());
+            Some(EmbeddedAutoscalerConfig {
+                enabled: true,
+                policy,
+                instance_prefix: resolved.instance_prefix,
+                lease_holder,
+                lease_ttl_ms,
+                default_dry_run,
+                driver: resolved.driver,
+            })
+        } else {
+            None
+        };
+
+        // All fallible parsing & validation succeeded — commit atomically.
+        if let Some(policy) = cloud_isolation_policy {
+            self.cloud_isolation_policy = Some(policy);
+        }
+        self.allowed_rootfs_dirs = allowed_rootfs_dirs;
         self.max_vcpu = env_u8("MABOX_MAX_VCPU").filter(|&v| v > 0);
         self.max_memory_mib = env_u32("MABOX_MAX_MEMORY_MIB").filter(|&v| v > 0);
         self.max_disk_size_mib = env_u32("MABOX_MAX_DISK_SIZE_MIB").filter(|&v| v > 0);
@@ -2716,27 +2784,13 @@ impl ServerConfig {
                     .map(|v| v.trim().to_owned())
                     .filter(|v| !v.is_empty()),
             });
-        if let Some(raw_keys) = env::var("MABOX_API_KEYS_JSON")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-        {
-            self.bootstrap_api_keys = parse_bootstrap_api_keys(&raw_keys)?;
+        if let Some(keys) = bootstrap_api_keys {
+            self.bootstrap_api_keys = keys;
         }
         self.finalize_fail_closed_auth();
-        self.tls = TlsServerOptions::from_env().map_err(ControlError::InvalidSpec)?;
-        self.node_require_mtls = env_bool("MABOX_NODE_REQUIRE_MTLS");
-        self.node_bind_cert_cn = env_bool("MABOX_NODE_BIND_CERT_CN");
-        if self.node_require_mtls
-            && self
-                .tls
-                .as_ref()
-                .and_then(|t| t.client_ca_file.as_ref())
-                .is_none()
-        {
-            return Err(ControlError::InvalidSpec(
-                "MABOX_NODE_REQUIRE_MTLS requires MABOX_TLS_CLIENT_CA_FILE".to_owned(),
-            ));
-        }
+        self.tls = tls;
+        self.node_require_mtls = node_require_mtls;
+        self.node_bind_cert_cn = node_bind_cert_cn;
         self.heartbeat_write_interval_ms = env_u64("MABOX_HEARTBEAT_WRITE_INTERVAL_MS")
             .unwrap_or(DEFAULT_HEARTBEAT_WRITE_INTERVAL_MS);
         self.reaper_interval_ms =
@@ -2755,44 +2809,14 @@ impl ServerConfig {
             env_u64("MABOX_ROUTE_CACHE_TTL_MS").unwrap_or(DEFAULT_ROUTE_CACHE_TTL_MS);
         self.node_db_poll_interval_ms =
             env_u64("MABOX_NODE_DB_POLL_INTERVAL_MS").unwrap_or(DEFAULT_NODE_DB_POLL_INTERVAL_MS);
-        let strategy_raw = env::var("MABOX_SCHEDULER_STRATEGY").ok();
-        self.scheduler_strategy =
-            SchedulerStrategy::parse(strategy_raw.as_deref()).map_err(ControlError::InvalidSpec)?;
+        self.scheduler_strategy = scheduler_strategy;
         self.migration_transport = crate::MigrationTransport::from_env();
-        self.profiles = ProfileCatalog::from_env()?;
-        self.harnesses = LockFreeHarnessRegistry::from_catalog(&HarnessCatalog::from_env()?);
-        let autoscaler_enabled = env::var("MABOX_AUTOSCALER_ENABLED").is_ok_and(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        });
-        if autoscaler_enabled {
-            let resolved = worker_driver_from_env(None).map_err(ControlError::InvalidSpec)?;
-            let policy = AutoscalerPolicy::from_env(&resolved.hint_machine_type);
-            let default_dry_run = env::var("MABOX_AUTOSCALER_DRY_RUN").is_ok_and(|v| {
-                matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "1" | "true" | "yes" | "on"
-                )
-            });
-            let lease_ttl_ms =
-                env_u64("MABOX_AUTOSCALER_LEASE_TTL_MS").unwrap_or(DEFAULT_AUTOSCALER_LEASE_TTL_MS);
-            let host = env::var("K_REVISION")
-                .or_else(|_| env::var("HOSTNAME"))
-                .unwrap_or_else(|_| "control".to_owned());
-            let lease_holder = format!("{host}-pid{}", std::process::id());
-            self.autoscaler = Some(EmbeddedAutoscalerConfig {
-                enabled: true,
-                policy,
-                instance_prefix: resolved.instance_prefix,
-                lease_holder,
-                lease_ttl_ms,
-                default_dry_run,
-                driver: resolved.driver,
-            });
+        self.profiles = profiles;
+        self.harnesses = harnesses;
+        if let Some(autoscaler) = autoscaler {
+            self.autoscaler = Some(autoscaler);
         }
-        Ok(())
+        Ok(self)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -3237,8 +3261,8 @@ impl ControlServer {
         config.node_registration_token = env::var("MABOX_NODE_REGISTRATION_TOKEN")
             .ok()
             .filter(|value| !value.trim().is_empty());
-        config
-            .apply_env_cost_controls()
+        let config = config
+            .with_env_cost_controls()
             .map_err(|error| error.to_string())?;
         let runtime = Arc::new(ServerRuntime::from_config(&config));
         let tenant_store: Arc<dyn TenantStore> =
@@ -3363,8 +3387,8 @@ impl ControlServer {
         config.node_registration_token = env::var("MABOX_NODE_REGISTRATION_TOKEN")
             .ok()
             .filter(|value| !value.trim().is_empty());
-        config
-            .apply_env_cost_controls()
+        let config = config
+            .with_env_cost_controls()
             .map_err(|error| error.to_string())?;
         Self::build_with_config(
             sqlite_path.clone(),
@@ -3395,8 +3419,8 @@ impl ControlServer {
         config.node_registration_token = env::var("MABOX_NODE_REGISTRATION_TOKEN")
             .ok()
             .filter(|value| !value.trim().is_empty());
-        config
-            .apply_env_cost_controls()
+        let config = config
+            .with_env_cost_controls()
             .map_err(|error| error.to_string())?;
         let state_path = lsm_dir.join("control-state.json");
         Self::build_with_config(
@@ -4065,8 +4089,8 @@ impl ControlServer {
         config.require_api_token = require_database;
         config.node_registration_token = node_registration_token;
         config.require_node_registration_token = require_database;
-        config
-            .apply_env_cost_controls()
+        let config = config
+            .with_env_cost_controls()
             .map_err(|error| error.to_string())?;
         let has_api_auth = config.api_token.is_some()
             || config.jwt.is_some()

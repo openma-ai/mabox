@@ -2254,6 +2254,60 @@ impl ManagedRuntime {
         }
     }
 
+    /// Prepares a checkpoint bundle directory for sparse cross-plane export
+    /// (materializes `LayerStore` artifacts on Firecracker; uses existing
+    /// checkpoint directory on Apple VZ).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedRuntimeError`] if the checkpoint cannot be loaded or
+    /// the runtime does not support checkpoint export.
+    pub fn prepare_migration_checkpoint_export(
+        &self,
+        source_sandbox: &str,
+        checkpoint_id: &str,
+        include_vmstate: bool,
+    ) -> Result<PathBuf, ManagedRuntimeError> {
+        match self {
+            Self::AppleVz(runtime) => Ok(runtime.migration_checkpoint_dir(source_sandbox, checkpoint_id)),
+            Self::Firecracker(runtime) => runtime
+                .prepare_migration_checkpoint_export(source_sandbox, checkpoint_id, include_vmstate)
+                .map_err(ManagedRuntimeError::Firecracker),
+            _ => Err(ManagedRuntimeError::Firecracker(
+                FirecrackerRuntimeError::Policy(
+                    "checkpoint bundle export is unsupported on this runtime".to_owned(),
+                ),
+            )),
+        }
+    }
+
+    /// Commits an imported checkpoint bundle directory into the runtime's
+    /// native checkpoint store (`LayerStore` on Firecracker; directory-native
+    /// on Apple VZ).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedRuntimeError`] if storage import fails.
+    pub fn finalize_migration_checkpoint_import(
+        &self,
+        target_sandbox: &str,
+        checkpoint_id: &str,
+        cp_dir: &std::path::Path,
+        is_memory: bool,
+    ) -> Result<(), ManagedRuntimeError> {
+        match self {
+            Self::AppleVz(_) => Ok(()),
+            Self::Firecracker(runtime) => runtime
+                .finalize_migration_checkpoint_import(target_sandbox, checkpoint_id, cp_dir, is_memory)
+                .map_err(ManagedRuntimeError::Firecracker),
+            _ => Err(ManagedRuntimeError::Firecracker(
+                FirecrackerRuntimeError::Policy(
+                    "checkpoint bundle import is unsupported on this runtime".to_owned(),
+                ),
+            )),
+        }
+    }
+
     /// Queries the supervised OCI service process status and tail stdout/stderr logs.
     ///
     /// # Errors

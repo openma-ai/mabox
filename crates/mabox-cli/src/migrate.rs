@@ -449,9 +449,17 @@ pub(crate) async fn intercept_migration_route(
         if req.method == "GET" && parts.as_slice() == [parts[0], parts[1], "manifest"] {
             let mode_str = query.get("mode").map_or("disk", String::as_str);
             let include_vmstate = mode_str.eq_ignore_ascii_case("memory");
-            let cp_dir = match resolve_checkpoint_dir(&state, &sandbox_id, &cp_id).await {
-                Ok(p) => p,
-                Err(err) => return decision_err(400, err),
+            let cp_dir = {
+                let shard = &state.shards[0];
+                let guard = shard.lock().await;
+                match guard.agent().runtime().prepare_migration_checkpoint_export(
+                    &sandbox_id,
+                    &cp_id,
+                    include_vmstate,
+                ) {
+                    Ok(p) => p,
+                    Err(err) => return decision_err(400, err.to_string()),
+                }
             };
             if !cp_dir.is_dir() {
                 return decision_err(
@@ -682,6 +690,9 @@ pub(crate) async fn intercept_migration_route(
                             );
                         };
                         let tenant_for_meta = tenant.clone();
+                        let policy_for_meta = policy.clone();
+                        let image_ref_for_meta = image_ref.clone();
+                        let final_dir_for_runtime = staged.final_dir.clone();
                         let commit_res = tokio::task::spawn_blocking(move || {
                             for (_, sf) in staged.files {
                                 if let Err(err) = sf.commit() {
@@ -689,23 +700,59 @@ pub(crate) async fn intercept_migration_route(
                                     return Err(err);
                                 }
                             }
-                            // Normalize imported `checkpoint.json` for target tenant & disk-only mode.
+                            // Normalize (or synthesize for cross-hypervisor Firecracker -> AppleVz)
+                            // `checkpoint.json` for target tenant & disk-only mode.
                             let cp_json_path = staged.staging_dir.join("checkpoint.json");
-                            if cp_json_path.is_file()
-                                && let Ok(raw) = fs::read(&cp_json_path)
-                                && let Ok(mut meta_val) = serde_json::from_slice::<Value>(&raw)
-                            {
-                                if !is_memory {
-                                    meta_val["has_vmstate"] = Value::Bool(false);
-                                    meta_val["snapshot_kind"] = json!("disk_only");
+                            if cp_json_path.is_file() {
+                                if let Ok(raw) = fs::read(&cp_json_path)
+                                    && let Ok(mut meta_val) = serde_json::from_slice::<Value>(&raw)
+                                {
+                                    if !is_memory {
+                                        meta_val["has_vmstate"] = Value::Bool(false);
+                                        meta_val["snapshot_kind"] = json!("disk_only");
+                                    }
+                                    if let Some(lbls) = meta_val["policy"]["labels"].as_object_mut()
+                                    {
+                                        lbls.insert(
+                                            "mabox.tenant".to_owned(),
+                                            Value::String(tenant_for_meta),
+                                        );
+                                    }
+                                    if let Ok(encoded) = serde_json::to_vec_pretty(&meta_val) {
+                                        let _ = fs::write(&cp_json_path, encoded);
+                                    }
                                 }
-                                if let Some(lbls) = meta_val["policy"]["labels"].as_object_mut() {
-                                    lbls.insert(
-                                        "mabox.tenant".to_owned(),
-                                        Value::String(tenant_for_meta),
-                                    );
-                                }
-                                if let Ok(encoded) = serde_json::to_vec_pretty(&meta_val) {
+                            } else {
+                                let volume_disks: Vec<Value> = policy_for_meta
+                                    .mounts
+                                    .iter()
+                                    .filter(|m| m.kind == MountKind::Volume)
+                                    .enumerate()
+                                    .map(|(idx, m)| {
+                                        json!({
+                                            "file_name": format!("vol_{idx}.img"),
+                                            "mount_path": m.mount_path,
+                                            "read_only": m.read_only,
+                                            "sync_full": !m.read_only,
+                                        })
+                                    })
+                                    .collect();
+                                let synth = json!({
+                                    "spec": {
+                                        "image_ref": image_ref_for_meta,
+                                        "vcpu_count": u8::try_from(vcpu_count).unwrap_or(1),
+                                        "memory_mib": u32::try_from(memory_mib).unwrap_or(512),
+                                    },
+                                    "policy": policy_for_meta,
+                                    "has_vmstate": false,
+                                    "has_data_disk": false,
+                                    "volume_disks": volume_disks,
+                                    "host_shares": [],
+                                    "arch": std::env::consts::ARCH,
+                                    "kernel_fingerprint": "",
+                                    "snapshot_kind": "disk_only",
+                                });
+                                if let Ok(encoded) = serde_json::to_vec_pretty(&synth) {
                                     let _ = fs::write(&cp_json_path, encoded);
                                 }
                             }
@@ -725,6 +772,27 @@ pub(crate) async fn intercept_migration_route(
                                 return json_err(422, format!("checkpoint commit failed: {err}"));
                             }
                             Err(err) => return json_err(500, format!("commit task failed: {err}")),
+                        }
+
+                        // Import into runtime-native checkpoint store (LayerStore on Firecracker).
+                        {
+                            let shard = &st.shards[0];
+                            let guard = shard.lock().await;
+                            if let Err(err) = guard
+                                .agent()
+                                .runtime()
+                                .finalize_migration_checkpoint_import(
+                                    &sandbox_id,
+                                    &cp_id,
+                                    &final_dir_for_runtime,
+                                    is_memory,
+                                )
+                            {
+                                return json_err(
+                                    500,
+                                    format!("failed importing checkpoint into runtime: {err}"),
+                                );
+                            }
                         }
 
                         // Create target sandbox record in ControlServer (Pending, revision 1).
@@ -853,6 +921,8 @@ fn scan_checkpoint_bundle(
     let mut candidates = vec!["checkpoint.json", "rootfs.ext4", "rootfs.img", "machine-id.bin", "data.ext4"];
     if include_vmstate {
         candidates.push("vmstate.vz");
+        candidates.push("fc_vmstate.bin");
+        candidates.push("fc_mem.bin");
     }
     let mut manifests = Vec::new();
     for name in candidates {

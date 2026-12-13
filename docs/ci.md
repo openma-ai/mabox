@@ -15,8 +15,10 @@ scripts/ci.sh verify
 scripts/ci.sh helm
 scripts/ci.sh tla
 scripts/ci.sh lean
+scripts/ci.sh ilvm
 scripts/ci.sh miri
-scripts/ci.sh mutants
+scripts/ci.sh mutants --base origin/main
+scripts/ci.sh mutants-plan --base origin/main
 ```
 
 `all` runs formatting, compilation, FVDD structural purity checks (`scripts/check_fvdd.py`), Clippy, documentation, local-link checks,
@@ -44,15 +46,46 @@ confirms anti-vacuity by rejecting `NegativeCheck.lean`, and executes 4,000-vect
 Random Testing (DRT) comparing the Rust pure policy core (`crates/mabox-core/src/fsm/policy.rs`)
 bit-for-bit against the Lean 4 executable oracle.
 
+The ILVM formal & PR seam gate (`ilvm-gate`, `scripts/ci.sh ilvm`) pins the
+`hrhrng/ilvm` version in [formal/ilvm/ILVM_VERSION](../formal/ilvm/ILVM_VERSION),
+verifies every auto-discovered `formal/ilvm/*.ilvm` model with both `ilvm check`
+(`status: OK`, `truncated: false`, `u64_bound_clipped: false`) and
+`ilvm check --mutate` (100% mutant kill), validates [formal/invariants.md](../formal/invariants.md),
+and executes `ilvm diff . --base <base_sha> --format seam` across the entire
+workspace so stateful regressions outside `mabox-core` (`IMPLICIT_FSM`,
+`ASYMMETRIC_CLEANUP`, `MISSING_TEARDOWN_CLEANUP`, `EARLY_RETURN_STATE_TEAR`,
+`ASYNC_AWAIT_CANCEL_UNSAFE`) fail closed in under two seconds.
+
 The Miri UB gate (`miri-ub-check`, `scripts/ci.sh miri`) runs Rust Nightly Miri with strict
 Stacked Borrows and leak detection over `mabox-core`, `mabox-protocol`, and `mabox-verify`
-Kani mirror harnesses. The mutation testing gate (`fvdd-mutants-core`, `scripts/ci.sh mutants`)
-runs `cargo-mutants` over the core policy, tunnel, and guest-VFS FSMs to prove every mutated
-security guard is killed by tests.
+Kani mirror harnesses.
 
-Nightly and manual deep verification runs in `.github/workflows/fvdd-deep.yml`, covering
+The dynamic workspace mutation gate (`mutation-plan` + `dynamic-mutation-gate` +
+`fvdd-mutants-core`, backed by `scripts/mutation_plan.py` and `scripts/ci.sh mutants`)
+replaces static file allowlists with a two-tier diff-scoped planner:
+
+- **Tier 1 (`core-fsm`, full-file rigor)**: Any modified non-generated pure Sans-I/O
+  FSM under `crates/mabox-core/src/fsm/` is auto-discovered and mutated across the
+  entire file.
+- **Tier 2 (`in-diff`, PR-diff rigor across workspace crates)**: Every other modified
+  production Rust crate (`mabox-protocol`, `mabox-storage`, `mabox-node`, `mabox-vfs`,
+  `mabox-ublk`, `mabox-control`, `mabox-wal`, `mabox-proxy`, `mabox-dcs`, `mabox-duck`,
+  `mabox-git`, `mabox-oci`, `mabox-firecracker`, `mabox-guest-agent`, `mabox-workspace`,
+  `mabox-cli`, `mabox-daemon`) is mutated on PR-touched lines via `cargo mutants --in-diff`
+  (excluding `benchmarks/`, `examples/`, `mabox-verify`, `mabox-vm-shim`, `mabox-uffd`,
+  `mabox-pause`, and `Display`/`fmt`/`as_str` helpers) and dynamically sharded into
+  chunks of `<= 40` mutants (`--shard k/N`) for parallel execution. Diffs touching
+  zero mutable production lines exit cleanly as a fast no-op.
+- **Narrow skip rule**: Real-kernel or cloud-I/O glue functions that cannot be
+  meaningfully exercised in offline unit/integration tests may be annotated with
+  `#[cfg_attr(mutants, mutants::skip)]` **only** with a mandatory adjacent justification
+  comment explaining why the side effect is untestable offline and which integration/TLA+/ILVM
+  gate covers it.
+
+Nightly and weekly deep verification runs in `.github/workflows/fvdd-deep.yml`, covering
 coverage-guided `Bolero` + `libFuzzer` parser fuzzing, `Kani` bounded symbolic model checking,
-full `.cargo/mutants.toml` mutation testing across all 8 FSM/isolation files, and live
+full `.cargo/mutants.toml` mutation testing, a weekly non-blocking workspace crate mutation
+sweep (`weekly-workspace-mutation-sweep`), and live
 PostgreSQL 16 normalized-schema repository TCK tests. All numbered invariants are tracked in
 [formal/invariants.md](../formal/invariants.md) and [ADR-018](adr/ADR-018-fvdd-sans-io-core-and-verification-matrix.md).
 

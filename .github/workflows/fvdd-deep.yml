@@ -4,6 +4,8 @@ on:
   schedule:
     # Nightly deep formal verification & fuzzing lane at 04:00 UTC.
     - cron: "0 4 * * *"
+    # Weekly non-blocking workspace crate mutation sweep (Sunday 06:00 UTC).
+    - cron: "0 6 * * 0"
   workflow_dispatch:
     inputs:
       fuzz_seconds:
@@ -16,6 +18,11 @@ on:
         required: false
         default: "2000"
         type: string
+      run_workspace_sweep:
+        description: "Run weekly non-core workspace crate mutation sweep"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -27,6 +34,7 @@ concurrency:
 jobs:
   bolero-libfuzzer:
     name: Bolero coverage-guided libFuzzer
+    if: github.event.schedule != '0 6 * * 0'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -55,6 +63,7 @@ jobs:
 
   dst-swarm-simulation:
     name: High-seed DST + Swarm simulation
+    if: github.event.schedule != '0 6 * * 0'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -68,6 +77,7 @@ jobs:
 
   kani-symbolic:
     name: Kani bounded symbolic model checker
+    if: github.event.schedule != '0 6 * * 0'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -82,6 +92,7 @@ jobs:
 
   full-mutants-fsm:
     name: Full FSM & isolation mutation testing
+    if: github.event.schedule != '0 6 * * 0'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -101,6 +112,7 @@ jobs:
 
   postgres16-elle-tck:
     name: PostgreSQL 16 live normalized TCK & isolation checks
+    if: github.event.schedule != '0 6 * * 0'
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -126,3 +138,52 @@ jobs:
         run: |
           cargo test --locked -p mabox-control --lib normalized_postgres:: -- --ignored --nocapture
           cargo test --locked -p mabox-control --test repository_tck tck_normalized_postgres_store_when_configured -- --nocapture
+
+  weekly-workspace-mutation-sweep:
+    name: Weekly workspace mutation sweep (${{ matrix.package }})
+    if: github.event.schedule == '0 6 * * 0' || (github.event_name == 'workflow_dispatch' && inputs.run_workspace_sweep == true)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        package:
+          - mabox-protocol
+          - mabox-wal
+          - mabox-dcs
+          - mabox-proxy
+          - mabox-vfs
+          - mabox-storage
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants@27.1.0
+      - name: Run weekly full-crate mutation sweep (${{ matrix.package }})
+        run: |
+          mkdir -p "target/mutants-weekly/${{ matrix.package }}"
+          CARGO_TARGET_DIR=target cargo mutants \
+            --no-config \
+            -j 4 \
+            --timeout-multiplier 3.0 \
+            --minimum-test-timeout 30 \
+            --package "${{ matrix.package }}" \
+            --exclude 'benchmarks/**' \
+            --exclude 'examples/**' \
+            --exclude '**/benches/**' \
+            --exclude '**/examples/**' \
+            --exclude '**/tests/**' \
+            --exclude-re 'impl.*Display for' \
+            --exclude-re 'fn fmt\(' \
+            --exclude-re 'fn as_str\(' \
+            --output "target/mutants-weekly/${{ matrix.package }}" \
+            -- --lib --locked
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mabox-mutants-weekly-${{ matrix.package }}
+          path: target/mutants-weekly/${{ matrix.package }}/mutants.out
+          if-no-files-found: ignore

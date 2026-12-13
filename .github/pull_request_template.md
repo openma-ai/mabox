@@ -17,8 +17,8 @@
 
 - [ ] N/A — strictly stateless / docs / build script only
 - [ ] Formal spec added/updated under `formal/ilvm/<module>.ilvm` (pinned to `formal/ilvm/ILVM_VERSION`)
-- [ ] Pure Sans-I/O Rust FSM in `crates/mabox-core/src/fsm/` registered in `scripts/ci.sh` `mutants` gate
-- [ ] `python3 scripts/fvdd_pr_radar.py` and FVDD mutation gate pass
+- [ ] Pure Sans-I/O Rust FSM in `crates/mabox-core/src/fsm/` registered in `formal/invariants.md` (auto-discovered by `scripts/mutation_plan.py`)
+- [ ] `python3 scripts/fvdd_pr_radar.py`, `scripts/ci.sh ilvm`, and dynamic `scripts/ci.sh mutants --base origin/main` pass
 - [ ] Structured evidence recorded in `formal/ilvm/evidence/<module>.json` (including any pre-merge bugs/counterexamples caught by ILVM — do not discard pre-merge catches!)
 - [ ] Upstream `hrhrng/ilvm` feedback needed? (Yes -> link issue/note; No -> N/A)
 

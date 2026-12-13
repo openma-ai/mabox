@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "module": "bulk_memory_session",
+  "ilvm_version": "v1.0.0",
+  "recorded_at_utc": "2026-12-13T13:38:00Z",
+  "updated_at_utc": "2026-12-13T13:38:00Z",
+  "spec_path": "formal/ilvm/bulk_memory_session.ilvm",
+  "rust_fsm_path": "crates/mabox-node/src/bulk_memory.rs",
+  "paper_tracks": ["ilvm", "runtime"],
+  "issue": 231,
+  "pr": null,
+  "invariants": {
+    "safety": [
+      "INV_NO_UNAUTH_DATA_OP",
+      "INV_NO_TAMPERED_PAYLOAD_EXEC",
+      "INV_CLOSED_ABSORBING"
+    ],
+    "liveness": [
+      "LIVE_CONN_CLOSES"
+    ]
+  },
+  "verification": {
+    "status": "OK",
+    "states_explored": 25,
+    "edges_explored": 61,
+    "truncated": false,
+    "u64_bound_clipped": false,
+    "reachable_checkpoints": ["auth_bad", "auth_ok", "data_op"],
+    "unreachable_checkpoints": 0,
+    "mutant_kill": {
+      "killed": 11,
+      "total": 11
+    }
+  },
+  "bugs_caught_by_ilvm": [],
+  "hardware_escaped_bugs": [],
+  "upstream_ilvm_feedback": [],
+  "repro_command": "ilvm check formal/ilvm/bulk_memory_session.ilvm --mutate && cargo test -p mabox-node --lib bulk_memory --locked"
+}

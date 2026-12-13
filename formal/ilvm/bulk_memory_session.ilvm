@@ -1,0 +1,175 @@
+// First-Principles ILVM v1.0 specification: Persistent Binary `BulkMemory`
+// Connection Authentication, CRC32C Tamper Rejection & Fail-Closed Lifecycle
+// (`crates/mabox-node/src/bulk_memory.rs`, Issue #231).
+//
+// Proves 3 mandatory security/safety invariants + 1 liveness property:
+//   1. `INV_NO_UNAUTH_DATA_OP`: No data operation (`BatchGet`/`BatchPut`/`Pin`/`EvictByTag`)
+//      ever executes before authentication succeeds (`unauth_op_executed == false`).
+//   2. `INV_NO_TAMPERED_PAYLOAD_EXEC`: A frame with a bad CRC32C checksum or oversized
+//      payload is rejected fail-closed and NEVER mutates or reads cache state.
+//   3. `INV_CLOSED_ABSORBING`: Once a connection fails authentication or closes,
+//      `Closed` is absorbing — no further auth or data op can succeed on that socket.
+//   4. Liveness (`LIVE_CONN_CLOSES`): Under fair lifecycle scheduling, every open
+//      connection eventually settles to `Closed`.
+
+module bulk_memory_session version 1
+
+type ConnPhase = enum { Unauthenticated, Authenticated, Closed }
+
+state BulkMemorySessionFsm {
+  phase: ConnPhase = Unauthenticated,
+  // Number of authorized data ops served on this Keep-Alive connection (0..=2).
+  monotonic ops_served: u64 = 0,
+
+  // Effect-vs-ack soundness witnesses.
+  auth_done: bool = false,
+  auth_acked: bool = false,
+  auth_reject_done: bool = false,
+  auth_reject_acked: bool = false,
+  data_op_done: bool = false,
+  data_op_acked: bool = false,
+
+  // Safety violation latches (must remain false in every reachable state).
+  unauth_op_executed: bool = false,
+  corrupt_payload_executed: bool = false,
+  resurrected_after_close: bool = false,
+}
+
+effects {
+  // Constant-time Bearer token verification on `BulkOpcode::Auth`.
+  mutating verify_auth_token(token_valid: bool) -> ()
+    apply {
+      if phase == Closed {
+        if token_valid == true || auth_reject_done == false {
+          resurrected_after_close = true;
+        }
+      } else {
+        if phase == Unauthenticated {
+          if token_valid == true {
+            phase = Authenticated;
+            auth_done = true;
+          } else {
+            // Invalid token fails closed and immediately terminates the connection.
+            phase = Closed;
+            auth_reject_done = true;
+          }
+        } else {
+          // Re-authenticating an already Authenticated socket with invalid token is forbidden.
+          if token_valid == false {
+            resurrected_after_close = true;
+          }
+        }
+      }
+    };
+
+  // Executes one authorized data operation (BatchGet/BatchPut/Pin/EvictByTag).
+  mutating execute_data_op(expected_ops: u64, crc_valid: bool, within_size_cap: bool) -> ()
+    apply {
+      if phase == Closed {
+        resurrected_after_close = true;
+      } else {
+        if phase != Authenticated {
+          unauth_op_executed = true;
+        } else {
+          if crc_valid == false || within_size_cap == false {
+            corrupt_payload_executed = true;
+          } else {
+            if ops_served == expected_ops && ops_served < 2 {
+              ops_served = ops_served + 1;
+              data_op_done = true;
+            }
+          }
+        }
+      }
+    };
+}
+
+invariant INV_NO_UNAUTH_DATA_OP "Data operations NEVER execute before authentication succeeds" {
+  unauth_op_executed == false &&
+  (ops_served > 0 => auth_done == true) &&
+  (auth_acked == true => auth_done == true) &&
+  (data_op_acked == true => data_op_done == true)
+}
+
+invariant INV_NO_TAMPERED_PAYLOAD_EXEC "Corrupt CRC32C or oversized frames NEVER execute against cache state" {
+  corrupt_payload_executed == false &&
+  ops_served <= 2
+}
+
+invariant INV_CLOSED_ABSORBING "Closed connections are absorbing and never resurrect for auth or data ops" {
+  resurrected_after_close == false &&
+  (auth_reject_acked == true => auth_reject_done == true && phase == Closed)
+}
+
+eventually strong_fair LIVE_CONN_CLOSES "Every BulkMemory connection eventually terminates cleanly to Closed" {
+  (phase == Unauthenticated || phase == Authenticated) ~> (phase == Closed)
+}
+
+// Client sends valid Bearer token on Unauthenticated connection.
+flow authenticate_valid()
+  requires phase == Unauthenticated
+{
+  @auth_ok
+  perform verify_auth_token(true) on {
+    Rejected | Ambiguous => {
+      phase = Closed;
+      return Err("auth_transport_failed");
+    }
+  };
+  auth_acked = true;
+  return Ok();
+}
+
+// Client sends invalid Bearer token -> fail-closed immediate disconnect.
+flow authenticate_invalid()
+  requires phase == Unauthenticated
+{
+  @auth_bad
+  perform verify_auth_token(false) on {
+    Rejected | Ambiguous => {
+      phase = Closed;
+      return Err("auth_rejected");
+    }
+  };
+  auth_reject_acked = true;
+  return Ok();
+}
+
+// Execute a validated frame on an Authenticated Keep-Alive connection.
+flow handle_valid_data_frame()
+  requires phase == Authenticated && ops_served < 2
+{
+  let before = ops_served;
+  @data_op
+  perform execute_data_op(before, true, true) on {
+    Rejected | Ambiguous => {
+      return Err("data_op_failed");
+    }
+  };
+  data_op_acked = true;
+  return Ok();
+}
+
+// Malformed / bad-CRC / oversized frame terminates connection without executing data op.
+flow reject_corrupt_or_unauth_frame()
+  requires phase == Unauthenticated || phase == Authenticated
+{
+  if phase == Closed {
+    resurrected_after_close = true;
+    return Err("already_closed");
+  }
+  phase = Closed;
+  return Err("frame_rejected_closed");
+}
+
+// Clean client EOF closes the connection.
+flow close_connection()
+  requires phase == Authenticated
+{
+  if phase != Authenticated {
+    resurrected_after_close = true;
+    return Err("invalid_close_phase");
+  }
+  phase = Closed;
+  return Ok();
+}

@@ -329,11 +329,16 @@ if [[ "$METHOD" == "debootstrap" ]]; then
         apt-get update
         apt-get install -y --no-install-recommends nodejs
         npm install -g pnpm@10
-        BUN_INSTALL=/usr/local curl -fsSL https://bun.sh/install | bash
-        RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo \
-            curl -fsSL https://sh.rustup.rs | sh -s -- -y \
+        curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local bash
+        curl -fsSL https://sh.rustup.rs | RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo \
+            sh -s -- -y \
             --default-toolchain stable --profile minimal --component rustfmt,clippy --no-modify-path
         chmod -R a+rX /usr/local/rustup /usr/local/cargo
+        test -x /usr/local/bin/bun
+        test -x /usr/local/cargo/bin/cargo
+        test -x /usr/local/cargo/bin/rustc
+        command -v pnpm >/dev/null
+        command -v fio >/dev/null
         apt-get clean
         rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* /root/.npm /root/.cache /root/.bun \
             /usr/local/share/.cache /usr/local/cargo/registry /usr/local/cargo/git
@@ -357,11 +362,16 @@ RUN apt-get update \\
     && apt-get update \\
     && apt-get install -y --no-install-recommends nodejs \\
     && npm install -g pnpm@10 \\
-    && BUN_INSTALL=/usr/local curl -fsSL https://bun.sh/install | bash \\
-    && RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo \\
-       curl -fsSL https://sh.rustup.rs | sh -s -- -y \\
+    && curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local bash \\
+    && curl -fsSL https://sh.rustup.rs | RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo \\
+       sh -s -- -y \\
        --default-toolchain stable --profile minimal --component rustfmt,clippy --no-modify-path \\
     && chmod -R a+rX /usr/local/rustup /usr/local/cargo \\
+    && test -x /usr/local/bin/bun \\
+    && test -x /usr/local/cargo/bin/cargo \\
+    && test -x /usr/local/cargo/bin/rustc \\
+    && command -v pnpm >/dev/null \\
+    && command -v fio >/dev/null \\
     && apt-get clean \\
     && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* /root/.npm /root/.cache /root/.bun /usr/local/share/.cache /usr/local/cargo/registry /usr/local/cargo/git
 EOF

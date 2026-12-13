@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "module": "evacuation_budget_rollback",
+  "ilvm_version": "v1.0.0",
+  "recorded_at_utc": "2026-12-13T13:38:00Z",
+  "updated_at_utc": "2026-12-13T13:38:00Z",
+  "spec_path": "formal/ilvm/evacuation_budget_rollback.ilvm",
+  "rust_fsm_path": "crates/mabox-node/src/evacuate_hydrate.rs",
+  "paper_tracks": ["ilvm", "runtime"],
+  "issue": 232,
+  "pr": null,
+  "invariants": {
+    "safety": [
+      "INV_BUDGET_OVERRUN_ROLLS_BACK",
+      "INV_PINNED_SLAB_RAII_CONSERVATION",
+      "INV_SLAB_PRESENT_FOR_SUSPENDED_GPU"
+    ],
+    "liveness": [
+      "LIVE_INFLIGHT_SETTLES",
+      "LIVE_SUSPENDED_RELEASES_SLAB"
+    ]
+  },
+  "verification": {
+    "status": "OK",
+    "states_explored": 77,
+    "edges_explored": 218,
+    "truncated": false,
+    "u64_bound_clipped": false,
+    "reachable_checkpoints": ["commit_susp", "hydrate_drop"],
+    "unreachable_checkpoints": 0,
+    "mutant_kill": {
+      "killed": 11,
+      "total": 11
+    }
+  },
+  "bugs_caught_by_ilvm": [],
+  "hardware_escaped_bugs": [],
+  "upstream_ilvm_feedback": [],
+  "repro_command": "ilvm check formal/ilvm/evacuation_budget_rollback.ilvm --mutate && cargo test -p mabox-node --lib evacuate_hydrate --locked"
+}

@@ -2183,6 +2183,77 @@ impl ManagedRuntime {
         }
     }
 
+    /// Returns the normalized migration runtime kind used by Issue #243
+    /// cross-control-plane capability negotiation (`INV-SEC11`).
+    #[must_use]
+    pub const fn migration_runtime_kind(
+        &self,
+    ) -> mabox_core::fsm::cross_plane_migration::MigrationRuntimeKind {
+        use mabox_core::fsm::cross_plane_migration::MigrationRuntimeKind;
+        match self {
+            Self::Firecracker(_) => MigrationRuntimeKind::Firecracker,
+            Self::AppleVz(_) => MigrationRuntimeKind::AppleVz,
+            Self::LinuxNamespace(_) => MigrationRuntimeKind::LinuxNs,
+            Self::Wsl(_) => MigrationRuntimeKind::Wsl,
+            Self::GVisor(_) | Self::Crun(_) | Self::Isolate(_) | Self::Container(_) => {
+                MigrationRuntimeKind::Container
+            }
+            Self::InMemory(_) => MigrationRuntimeKind::InMemory,
+        }
+    }
+
+    /// Resolves the host backing file path for a persistent `MountKind::Volume`
+    /// image for sparse cross-plane migration export/import.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedRuntimeError`] on invalid volume identifiers or
+    /// unsupported runtimes.
+    pub fn migration_volume_path(
+        &self,
+        tenant: &str,
+        volume_id: &str,
+    ) -> Result<PathBuf, ManagedRuntimeError> {
+        match self {
+            Self::AppleVz(runtime) => runtime
+                .migration_volume_path(tenant, volume_id)
+                .map_err(ManagedRuntimeError::AppleVz),
+            Self::Firecracker(runtime) => runtime
+                .migration_volume_path(tenant, volume_id)
+                .map_err(ManagedRuntimeError::Firecracker),
+            _ => Err(ManagedRuntimeError::Firecracker(
+                FirecrackerRuntimeError::Policy(
+                    "persistent block volume export/import is unsupported on this runtime"
+                        .to_owned(),
+                ),
+            )),
+        }
+    }
+
+    /// Resolves the local checkpoint directory for cross-plane migration
+    /// bundle export/import.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedRuntimeError`] on unsupported runtimes.
+    pub fn migration_checkpoint_dir(
+        &self,
+        source_sandbox: &str,
+        checkpoint_id: &str,
+    ) -> Result<PathBuf, ManagedRuntimeError> {
+        match self {
+            Self::AppleVz(runtime) => Ok(runtime.migration_checkpoint_dir(source_sandbox, checkpoint_id)),
+            Self::Firecracker(runtime) => {
+                Ok(runtime.migration_checkpoint_dir(source_sandbox, checkpoint_id))
+            }
+            _ => Err(ManagedRuntimeError::Firecracker(
+                FirecrackerRuntimeError::Policy(
+                    "checkpoint bundle export/import is unsupported on this runtime".to_owned(),
+                ),
+            )),
+        }
+    }
+
     /// Queries the supervised OCI service process status and tail stdout/stderr logs.
     ///
     /// # Errors

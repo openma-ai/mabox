@@ -1,0 +1,100 @@
+{
+  "schema_version": 1,
+  "module": "cross_plane_migration",
+  "ilvm_version": "v1.0.0",
+  "recorded_at_utc": "2026-12-13T08:35:00Z",
+  "updated_at_utc": "2026-12-13T08:35:00Z",
+  "spec_path": "formal/ilvm/cross_plane_migration.ilvm",
+  "rust_fsm_path": "crates/mabox-core/src/fsm/cross_plane_migration.rs",
+  "paper_tracks": ["ilvm", "runtime", "storage"],
+  "issue": 243,
+  "invariants": {
+    "safety": [
+      "INV_SINGLE_WRITER_NO_SPLIT_BRAIN",
+      "INV_COMPAT_GATE_FAIL_CLOSED",
+      "INV_VERIFIED_TRANSFER_BEFORE_HYDRATE",
+      "INV_COMMIT_MONOTONIC_AND_RPO_ZERO",
+      "INV_ACK_SOUNDNESS"
+    ],
+    "liveness": [
+      "LIVE_MIGRATION_CONVERGES",
+      "LIVE_RECONCILE_CONVERGES"
+    ]
+  },
+  "verification": {
+    "states_explored": 316,
+    "edges_explored": 687,
+    "truncated": false,
+    "u64_bound_clipped": false,
+    "unreachable_checkpoints": 0,
+    "check_wall_ms": 5.9,
+    "mutate_wall_ms": 9.7,
+    "mutant_kill": {
+      "killed": 20,
+      "total": 20
+    }
+  },
+  "bugs_caught_by_ilvm": [
+    {
+      "id": "ILVM-243-SPEC-1",
+      "summary": "Initial mutation run killed 19/20 mutants (95%): M_DROP_REQ_detect_same_hypervisor survived because rebinding target hypervisor capabilities mid-migration (phase != SourceActive) did not violate a capability-immutability invariant. Adding capability_rebound to INV_COMPAT_GATE_FAIL_CLOSED closed mid-flight capability mutation and achieved 20/20 (100%, 0 equivalent).",
+      "invariant": "INV_COMPAT_GATE_FAIL_CLOSED",
+      "steps": 0
+    }
+  ],
+  "hardware_escaped_bugs": [
+    {
+      "id": "HW-243-VZ-1",
+      "summary": "On live two-plane Apple Silicon dev servers, acquiring shards[0].lock().await in start_dev_server after spawning run_sharded_worker risked startup lock contention; deriving MigrationRuntimeKind directly from RuntimeBackendKind eliminated startup locking completely.",
+      "modeling_gap": "Startup actor/mutex ordering in impure CLI bootstrap shell.",
+      "issue": 243
+    }
+  ],
+  "live_hardware_verification": {
+    "testbed": {
+      "provider": "Apple Silicon Local Hardware (macOS arm64)",
+      "hypervisor": "Two independent Apple Virtualization.framework control planes (`plane-a` :18951 & `plane-b` :18952, separate SQLite + VZ state dirs)"
+    },
+    "scenarios": [
+      {
+        "name": "two_plane_live_memory_and_volume_migration",
+        "direction": "plane-a -> plane-b",
+        "mode": "memory (auto-negotiated)",
+        "logical_bytes": 1159206375,
+        "transferred_bytes": 123475431,
+        "sparse_savings_pct": 89.35,
+        "elapsed_ms": 4305,
+        "verified_state": {
+          "rootfs": "rootfs-ok-243",
+          "persistent_ext4_volume": "vol-ok-243",
+          "guest_ram_tmpfs": "ram-tmpfs-alive-243"
+        },
+        "source_fenced": true,
+        "outcome": "PASS"
+      },
+      {
+        "name": "two_plane_disk_only_round_trip_migration",
+        "direction": "plane-b -> plane-a",
+        "mode": "disk",
+        "logical_bytes": 1140852199,
+        "transferred_bytes": 105121255,
+        "sparse_savings_pct": 90.79,
+        "elapsed_ms": 2947,
+        "verified_state": {
+          "rootfs": "rootfs-ok-243",
+          "persistent_ext4_volume": "vol-ok-243",
+          "roundtrip_volume_write": "disk-roundtrip-243"
+        },
+        "source_fenced": true,
+        "outcome": "PASS"
+      },
+      {
+        "name": "pre_hydrate_failure_rpo_zero_rollback",
+        "observed": "Target create 400 error triggered automatic FSM RollbackToSource + source resume with zero data loss",
+        "outcome": "PASS"
+      }
+    ]
+  },
+  "upstream_ilvm_feedback": [],
+  "repro_command": "ilvm check formal/ilvm/cross_plane_migration.ilvm --mutate && cargo test -p mabox-core --lib cross_plane_migration --locked && cargo test -p mabox-node --lib migration::tests --locked && cargo test -p mabox-cli --bin mabox migrate::tests --locked"
+}

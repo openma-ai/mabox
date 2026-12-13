@@ -4,18 +4,18 @@ This directory archives machine-readable verification evidence, pre-merge model-
 
 ## 1. Repository-Wide Formal Corpus (`hrhrng/ilvm` Track)
 
-Measured with real `ilvm 1.0.0` (`ilvm check <spec>` and `ilvm check <spec> --mutate`) across all 23 production specs in `formal/ilvm/`:
+Measured with real `ilvm 1.0.0` (`ilvm check <spec>` and `ilvm check <spec> --mutate`) across all 24 production specs in `formal/ilvm/`:
 
 | Corpus Metric | Measured Value |
 | :--- | ---: |
-| Total `.ilvm` specs verified | **23 / 23** (100%) |
-| Non-comment `.ilvm` LOC | **4,751** |
-| Formal properties verified | **137** (100 safety invariants + 37 liveness properties) |
-| Reachable state space explored | **24,624 states / 93,439 edges** (0 violations, 0 truncated, 0 `u64_bound_clipped`, 0 unreachable checkpoints) |
-| Mutation testing kill rate (`--mutate`) | **391 / 391 (100.0%)** |
-| Total wall-clock time (`ilvm check`) | **393.2 ms** (median 6.1 ms/spec) |
-| Total wall-clock time (`ilvm check --mutate`) | **456.9 ms** (median 7.7 ms/spec) |
-| Accompanying formal & Sans-I/O artifacts | 37 TLA+ files (`formal/tla/`), 9 Lean 4 files (`formal/lean/`), 72 pure Sans-I/O Rust FSM files (`crates/mabox-core/src/fsm/`) |
+| Total `.ilvm` specs verified | **24 / 24** (100%) |
+| Non-comment `.ilvm` LOC | **5,070** |
+| Formal properties verified | **144** (105 safety invariants + 39 liveness properties) |
+| Reachable state space explored | **24,940 states / 94,126 edges** (0 violations, 0 truncated, 0 `u64_bound_clipped`, 0 unreachable checkpoints) |
+| Mutation testing kill rate (`--mutate`) | **411 / 411 (100.0%)** |
+| Total wall-clock time (`ilvm check`) | **437.3 ms** (median 6.1 ms/spec) |
+| Total wall-clock time (`ilvm check --mutate`) | **476.5 ms** (median 7.9 ms/spec) |
+| Accompanying formal & Sans-I/O artifacts | 37 TLA+ files (`formal/tla/`), 9 Lean 4 files (`formal/lean/`), 73 pure Sans-I/O Rust FSM files (`crates/mabox-core/src/fsm/`) |
 
 ### Track A 17h-Soak Campaign (`#220`–`#224`, PRs `#225`–`#230` & `#238`)
 
@@ -28,13 +28,14 @@ Measured with real `ilvm 1.0.0` (`ilvm check <spec>` and `ilvm check <spec> --mu
 | [`otlp_spool_sealing`](./otlp_spool_sealing.json) | `#224` / `#229`, `#238` | `ilvm`, `runtime`, `storage` | 144 | 3 + 2 | 46 / 134 | **10 / 10** | 3.0 ms | `ILVM-224-CATCH-1` (5-step), `ILVM-224-CATCH-2` (13-step) | 3 soak bugs + `HW-224-KVM-1` (PR `#238`) |
 | **5-Module Subtotal** | **5 issues / 7 PRs** | — | **849** | **20 + 7** | **1,939 / 7,618** | **87 / 87 (100%)** | **35.4 ms** | **4 pre-merge catches** | **14 soak + 1 live-KVM escape fixed** |
 
-### Stateful FaaS Across Anywhere (`#240`, PR `#241`)
+### Stateful FaaS Across Anywhere & Cross-Plane Migration (`#240`, `#243`)
 
 | Module | Issue / PR | Paper Tracks | LOC | Safety + Liveness | States / Edges | Mutants Killed | Check + Mutate | Pre-Merge ILVM Catches | Live Apple Silicon VZ Escapes |
 | :--- | :---: | :--- | ---: | :---: | ---: | :---: | ---: | :---: | :---: |
 | [`local_volume_and_container_lifecycle`](./local_volume_and_container_lifecycle.json) | `#240` / `#241` | `ilvm`, `runtime`, `storage` | 285 | 5 + 2 | 114 / 327 | **19 / 19** | 6.5 ms | `ILVM-240-SPEC-1` (13/18 -> 19/19), `ILVM-240-1` (4-step `Cancel(applied=true)`) | `HW-240-VZ-1` (VZ disk-lock / stale-rev stop), `HW-240-VZ-2` (BusyBox `blkid` exit-0 blank disk) |
 | [`vsock_mesh_and_compose_stack`](./vsock_mesh_and_compose_stack.json) | `#240` / `#241` | `ilvm`, `runtime`, `storage` | 400 | 5 + 2 | 7,632 / 27,843 | **29 / 29** | 125.2 ms | `ILVM-240-SPEC-2` (9/24 -> 29/29, caught `M_AMB_AS_OK_begin_wake`), `ILVM-240-2` (4-step `Cancel(applied=true)`) | — |
-| **2-Module Subtotal** | **1 issue / 1 PR** | — | **685** | **10 + 4** | **7,746 / 28,170** | **48 / 48 (100%)** | **131.7 ms** | **4 pre-merge catches** | **2 live Apple VZ escapes fixed** |
+| [`cross_plane_migration`](./cross_plane_migration.json) | `#243` | `ilvm`, `runtime`, `storage` | 319 | 5 + 2 | 316 / 687 | **20 / 20** | 9.7 ms | `ILVM-243-SPEC-1` (19/20 -> 20/20, caught mid-flight capability rebind) | `HW-243-VZ-1` (lock-free migration runtime kind init) |
+| **3-Module Subtotal** | **2 issues** | — | **1,004** | **15 + 6** | **8,062 / 28,857** | **68 / 68 (100%)** | **141.4 ms** | **5 pre-merge catches** | **3 live Apple VZ escapes fixed** |
 
 ### Boundary Between Formal Verification and Hardware Verification
 
@@ -77,11 +78,14 @@ All ablations ran on real bare-metal / KVM hardware (`GCP c4-standard-8-lssd`, I
 - **`#223` Fail-Closed Multi-Profile Auth (Vultr Bare-Metal)**: `mabox-control-server` (`MABOX_PROFILE=local` + token) returned `401 / 401 / 200` (no auth / bad auth / valid Bearer); `mabox-edge-proxy` public `:18081` gated `/metrics` & `/_mabox/metrics` (`401` unauth, `200` Bearer) while internal `:19091` served `/metrics` (`200`).
 - **`#224` + `#238` Continuous OTLP Spool Sealing & Firecracker Matrix (Vultr + R2, GCP KVM)**: 23/23 continuous writes every 300 ms for 7 s sealed by `active_opened_at` and shipped 7 `.otlp.jsonl` segments (4 metrics, 3 traces) to R2; all 3 daemons exposed `process_resident_memory_bytes` + `process_open_fds` and node-agent exposed `mabox_node_host_disk_free_bytes` + 6 TAP pool metrics; Firecracker `v1.11.0` (`627 ms` boot, `free_page_reporting` omitted) and `v1.18.0` (`624 ms` boot, `free_page_reporting: true`) both passed with zero HTTP 400 errors.
 - **`#240` Stateful FaaS Across Anywhere on Live Apple Silicon `Virtualization.framework` (macOS arm64 + Docker CLI v29.9.3 + Docker Compose v5.7.1)**: `mabox dev --runtime apple-vz --docker-sock` booted a 2-service Linux `6.12.120-0-virt aarch64` microVM stack (`1.7 s` / `1.9 s` cold boot; `0.2 s` / `0.5 s` recreate), auto-formatted a 3.9 GiB persistent `ext4` volume on `/dev/vdb` mounted at `/data`, persisted user data across full `docker compose down` -> `up -d` with zero VZ disk-lock conflicts (`HW-240-VZ-1`) and zero reformat (`HW-240-VZ-2`), and cleaned up all containers, volumes, and networks on `docker compose down -v`.
+- **`#243` Live Two-Control-Plane Apple Silicon Same-Arch Migration (`plane-a` :18951 ↔ `plane-b` :18952)**:
+  - `--mode auto` (`memory`): migrated `1.16 GB` logical state (`rootfs.ext4` + 64 MiB persistent `ext4` volume + `vmstate.vz`) in `4.31 s` sending only `117.8 MiB` (`89.3%` sparse savings, SHA-256 verified); guest RAM `/dev/shm/ram-alive.txt`, rootfs `/etc/rootfs-marker.txt`, and persistent volume `/data/vol-marker.txt` all survived intact on `plane-b` while `plane-a` was fenced (`source_fenced: true`).
+  - `--mode disk` round-trip (`plane-b` → `plane-a`): migrated `1.14 GB` logical state in `2.95 s` sending only `100.2 MiB` (`90.8%` sparse savings); rootfs and persistent volume round-trip markers survived intact.
 
 ## 4. Reproducing All Verification Numbers
 
 ```bash
-# 1. Verify all 23 formal/ilvm specs with mutation testing (~0.46s total with ilvm 1.0.0)
+# 1. Verify all 24 formal/ilvm specs with mutation testing (~0.48s total with ilvm 1.0.0)
 for spec in formal/ilvm/*.ilvm; do
   ilvm check "$spec" --mutate
 done

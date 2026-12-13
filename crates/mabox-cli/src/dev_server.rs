@@ -915,12 +915,45 @@ pub async fn start_dev_server(
     let http_server = Arc::clone(&server);
     let stdio_server = Arc::clone(&server);
     let stdio_shards = Arc::clone(&shards);
+    let migration_runtime_kind = match backend_kind {
+        RuntimeBackendKind::Firecracker => {
+            mabox_core::fsm::cross_plane_migration::MigrationRuntimeKind::Firecracker
+        }
+        RuntimeBackendKind::AppleVz => {
+            mabox_core::fsm::cross_plane_migration::MigrationRuntimeKind::AppleVz
+        }
+        RuntimeBackendKind::LinuxNamespace => {
+            mabox_core::fsm::cross_plane_migration::MigrationRuntimeKind::LinuxNs
+        }
+        RuntimeBackendKind::Wsl => {
+            mabox_core::fsm::cross_plane_migration::MigrationRuntimeKind::Wsl
+        }
+        RuntimeBackendKind::InMemory => {
+            mabox_core::fsm::cross_plane_migration::MigrationRuntimeKind::InMemory
+        }
+        RuntimeBackendKind::GVisor
+        | RuntimeBackendKind::Crun
+        | RuntimeBackendKind::Isolate
+        | RuntimeBackendKind::Container => {
+            mabox_core::fsm::cross_plane_migration::MigrationRuntimeKind::Container
+        }
+    };
+    let migration_state = Arc::new(crate::migrate::MigrationServerState::new(
+        Arc::clone(&server),
+        Arc::clone(&shards),
+        options.node_id.clone(),
+        migration_runtime_kind,
+    ));
     let upgrade_interceptor: HttpUpgradeInterceptor = Arc::new(move |req| {
         let srv = Arc::clone(&stdio_server);
         let sh = Arc::clone(&stdio_shards);
-        Box::pin(crate::dev_stdio_ws::intercept_local_agent_stdio(
-            req, srv, sh,
-        ))
+        let mig = Arc::clone(&migration_state);
+        Box::pin(async move {
+            if req.path.starts_with("/v1/migration/") {
+                return crate::migrate::intercept_migration_route(req, mig).await;
+            }
+            crate::dev_stdio_ws::intercept_local_agent_stdio(req, srv, sh).await
+        })
     });
     let http_task = tokio::spawn(async move {
         serve_on_listener_with_upgrade_interceptor(

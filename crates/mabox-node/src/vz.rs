@@ -3137,6 +3137,32 @@ impl AppleVzRuntime {
             .join(sanitize_component(checkpoint_id))
     }
 
+    pub(crate) fn migration_checkpoint_dir(
+        &self,
+        source_sandbox: &str,
+        checkpoint_id: &str,
+    ) -> PathBuf {
+        self.checkpoint_dir(source_sandbox, checkpoint_id)
+    }
+
+    pub(crate) fn migration_volume_path(
+        &self,
+        tenant: &str,
+        volume_id: &str,
+    ) -> Result<PathBuf, AppleVzRuntimeError> {
+        let safe_tenant = crate::storage_mounts::sanitize_volume_path_segment(tenant, "tenant")
+            .map_err(AppleVzRuntimeError::Policy)?;
+        let safe_vol =
+            crate::storage_mounts::sanitize_volume_path_segment(volume_id, "volume_id")
+                .map_err(AppleVzRuntimeError::Policy)?;
+        let volumes_root = self.volumes_root();
+        Ok(crate::storage_mounts::resolve_persistent_volume_backing_path(
+            &volumes_root,
+            &safe_tenant,
+            &safe_vol,
+        ))
+    }
+
     /// Removes a persisted `AppleVz` checkpoint directory and CAS manifest, then
     /// runs best-effort local/remote GC to reclaim unreferenced blobs.
     ///
@@ -3287,9 +3313,6 @@ impl AppleVzRuntime {
         let mut restored_volume_disks = Vec::new();
         for (idx, snap_disk) in meta.volume_disks.iter().enumerate() {
             let cp_vol = cp_dir.join(&snap_disk.file_name);
-            if !cp_vol.is_file() {
-                continue;
-            }
             let matching_policy_vol = policy
                 .mounts
                 .iter()
@@ -3311,13 +3334,17 @@ impl AppleVzRuntime {
                 );
                 if live_path.is_file() {
                     live_path
-                } else {
+                } else if cp_vol.is_file() {
                     if let Some(parent) = live_path.parent() {
                         fs::create_dir_all(parent)?;
                     }
                     let _ = clone_file_cow(&cp_vol, &live_path)?;
                     live_path
+                } else {
+                    continue;
                 }
+            } else if !cp_vol.is_file() {
+                continue;
             } else if is_fork
                 && let Some(vol_cfg) = matching_policy_vol.and_then(|m| m.volume.as_ref())
                 && let (Ok(st), Ok(sv)) = (

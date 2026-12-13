@@ -4,25 +4,26 @@
   "base_commit": "05da5e63",
   "ilvm_version": "1.0.0",
   "repository_formal_inventory": {
-    "ilvm_specs": 23,
-    "ilvm_non_comment_loc": 4751,
-    "ilvm_safety_invariants": 100,
-    "ilvm_liveness_properties": 37,
-    "ilvm_total_properties": 137,
-    "ilvm_states_explored": 24624,
-    "ilvm_edges_explored": 93439,
-    "ilvm_mutants_killed": 391,
-    "ilvm_mutants_total": 391,
+    "ilvm_specs": 24,
+    "ilvm_non_comment_loc": 5070,
+    "ilvm_safety_invariants": 105,
+    "ilvm_liveness_properties": 39,
+    "ilvm_total_properties": 144,
+    "ilvm_states_explored": 24940,
+    "ilvm_edges_explored": 94126,
+    "ilvm_mutants_killed": 411,
+    "ilvm_mutants_total": 411,
     "ilvm_mutant_kill_rate_pct": 100.0,
-    "ilvm_check_total_wall_ms": 393.2,
-    "ilvm_check_mutate_total_wall_ms": 456.9,
+    "ilvm_check_total_wall_ms": 437.3,
+    "ilvm_check_mutate_total_wall_ms": 476.5,
     "tla_files": 37,
     "lean4_files": 9,
-    "sans_io_rust_fsm_modules": 72
+    "sans_io_rust_fsm_modules": 73
   },
   "ilvm_corpus_specs": [
     { "spec": "auth_fail_closed.ilvm", "loc": 172, "safety": 3, "liveness": 0, "states": 1415, "edges": 5662, "mutants_killed": 25, "mutants_total": 25, "check_ms": 13.1, "mutate_ms": 18.6, "track_a_soak_issue": 223 },
     { "spec": "buildkit_sandbox.ilvm", "loc": 185, "safety": 3, "liveness": 1, "states": 140, "edges": 355, "mutants_killed": 17, "mutants_total": 17, "check_ms": 3.7, "mutate_ms": 4.5 },
+    { "spec": "cross_plane_migration.ilvm", "loc": 319, "safety": 5, "liveness": 2, "states": 316, "edges": 687, "mutants_killed": 20, "mutants_total": 20, "check_ms": 5.9, "mutate_ms": 9.7, "issue": 243 },
     { "spec": "demand_readahead_bdp.ilvm", "loc": 129, "safety": 6, "liveness": 1, "states": 4284, "edges": 22140, "mutants_killed": 8, "mutants_total": 8, "check_ms": 74.1, "mutate_ms": 75.2 },
     { "spec": "duck_orphan_parquet_gc.ilvm", "loc": 101, "safety": 2, "liveness": 1, "states": 49, "edges": 130, "mutants_killed": 11, "mutants_total": 11, "check_ms": 3.1, "mutate_ms": 3.3 },
     { "spec": "duck_pg_wire_parking.ilvm", "loc": 159, "safety": 3, "liveness": 1, "states": 56, "edges": 148, "mutants_killed": 17, "mutants_total": 17, "check_ms": 2.6, "mutate_ms": 3.8 },
@@ -85,23 +86,23 @@
     ]
   },
   "stateful_faas_anywhere_campaign": {
-    "issue": 240,
+    "issues": [240, 243],
     "pr": 241,
     "aggregate_verification": {
-      "specs": 2,
-      "loc": 685,
-      "safety_invariants": 10,
-      "liveness_properties": 4,
-      "states_explored": 7746,
-      "edges_explored": 28170,
-      "mutants_killed": 48,
-      "mutants_total": 48,
+      "specs": 3,
+      "loc": 1004,
+      "safety_invariants": 15,
+      "liveness_properties": 6,
+      "states_explored": 8062,
+      "edges_explored": 28857,
+      "mutants_killed": 68,
+      "mutants_total": 68,
       "mutant_kill_rate_pct": 100.0,
-      "check_wall_ms": 123.6,
-      "mutate_wall_ms": 131.7
+      "check_wall_ms": 129.5,
+      "mutate_wall_ms": 141.4
     },
-    "pre_merge_ilvm_catches": 4,
-    "live_apple_vz_escapes_fixed": 2
+    "pre_merge_ilvm_catches": 5,
+    "live_apple_vz_escapes_fixed": 3
   },
   "paper_track_rollups": {
     "ilvm": {

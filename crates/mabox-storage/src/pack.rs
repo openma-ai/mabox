@@ -254,7 +254,7 @@ impl ChainedPartitionReader {
                 ),
             ));
         }
-        let hasher = self.current_hasher.take().unwrap_or_else(Sha256::new);
+        let hasher = self.current_hasher.take().unwrap_or_default();
         let digest = Digest(hex_encode(&hasher.finalize()));
         self.completed
             .lock()

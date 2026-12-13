@@ -68,6 +68,7 @@ pub mod isolate;
 mod linux_ns;
 mod local;
 pub mod metrics;
+pub mod migration;
 pub mod otlp_receiver;
 pub mod peer_server;
 pub mod preemption;
@@ -4457,6 +4458,35 @@ impl FirecrackerRuntime {
     ) -> Result<bool, FirecrackerRuntimeError> {
         storage_mounts::remove_persistent_volume_image(&self.storage, None, tenant, volume_id)
             .map_err(FirecrackerRuntimeError::Policy)
+    }
+
+    pub(crate) fn migration_volume_path(
+        &self,
+        tenant: &str,
+        volume_id: &str,
+    ) -> Result<PathBuf, FirecrackerRuntimeError> {
+        let safe_tenant = storage_mounts::sanitize_volume_path_segment(tenant, "tenant")
+            .map_err(FirecrackerRuntimeError::Policy)?;
+        let safe_vol = storage_mounts::sanitize_volume_path_segment(volume_id, "volume_id")
+            .map_err(FirecrackerRuntimeError::Policy)?;
+        let volumes_root = self.storage.root().join("volumes");
+        Ok(storage_mounts::resolve_persistent_volume_backing_path(
+            &volumes_root,
+            &safe_tenant,
+            &safe_vol,
+        ))
+    }
+
+    pub(crate) fn migration_checkpoint_dir(
+        &self,
+        source_sandbox: &str,
+        checkpoint_id: &str,
+    ) -> PathBuf {
+        self.storage
+            .root()
+            .join("migration-checkpoints")
+            .join(source_sandbox)
+            .join(checkpoint_id)
     }
 
     /// Performs an O(1) `CoW` clone of a persistent volume backing image within the same tenant.

@@ -398,6 +398,8 @@ def check_production_delegation(errors: list[str]) -> int:
         ("crates/mabox-cli/src/docker_api.rs", "evaluate_docker_host_config_admission"),
         ("crates/mabox-cli/src/docker_api.rs", "evaluate_stop_ack_barrier"),
         ("crates/mabox-cli/src/compose.rs", "evaluate_compose_topological_order"),
+        ("crates/mabox-cli/src/migrate.rs", "evaluate_migration_compat"),
+        ("crates/mabox-cli/src/migrate.rs", "CrossPlaneMigrationFsm::step"),
         ("crates/mabox-node/src/crun.rs", "RuntimeInstancePhase"),
         ("crates/mabox-node/src/crun.rs", "evaluate_crun_rootfs_strategy"),
         ("crates/mabox-node/src/gvisor.rs", "RuntimeInstancePhase"),

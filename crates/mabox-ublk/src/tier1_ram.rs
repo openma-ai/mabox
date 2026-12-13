@@ -496,90 +496,93 @@ impl Drop for UnpinnedPoolGuard {
 }
 
 #[cfg(target_os = "linux")]
-struct PinnedBacking {
-    ptr: *mut u8,
-    len: usize,
-    map_len: usize,
-    mlocked: bool,
-}
+#[allow(unsafe_code)]
+mod linux_pinned {
+    use super::PINNED_SLAB_ALIGNMENT;
 
-#[cfg(target_os = "linux")]
-// SAFETY: `PinnedBacking` owns a unique anonymous `mmap` region with exclusive access.
-unsafe impl Send for PinnedBacking {}
-#[cfg(target_os = "linux")]
-// SAFETY: Immutable references only expose `&[u8]` reads; mutation requires `&mut self`.
-unsafe impl Sync for PinnedBacking {}
+    pub(super) struct PinnedBacking {
+        ptr: *mut u8,
+        len: usize,
+        map_len: usize,
+        mlocked: bool,
+    }
 
-#[cfg(target_os = "linux")]
-impl PinnedBacking {
-    fn allocate(len: usize, try_mlock: bool) -> Result<Self, String> {
-        let map_len = len
-            .checked_add(PINNED_SLAB_ALIGNMENT - 1)
-            .map(|v| v & !(PINNED_SLAB_ALIGNMENT - 1))
-            .ok_or_else(|| "pinned slab size overflow".to_owned())?
-            .max(PINNED_SLAB_ALIGNMENT);
+    // SAFETY: `PinnedBacking` owns a unique anonymous `mmap` region with exclusive access.
+    unsafe impl Send for PinnedBacking {}
+    // SAFETY: Immutable references only expose `&[u8]` reads; mutation requires `&mut self`.
+    unsafe impl Sync for PinnedBacking {}
 
-        // SAFETY: Anonymous private RW mapping with zeroed pages from the kernel.
-        let raw = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                map_len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        if raw == libc::MAP_FAILED {
-            return Err(format!(
-                "mmap({map_len}) failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
+    impl PinnedBacking {
+        pub(super) fn allocate(len: usize, try_mlock: bool) -> Result<Self, String> {
+            let map_len = len
+                .checked_add(PINNED_SLAB_ALIGNMENT - 1)
+                .map(|v| v & !(PINNED_SLAB_ALIGNMENT - 1))
+                .ok_or_else(|| "pinned slab size overflow".to_owned())?
+                .max(PINNED_SLAB_ALIGNMENT);
 
-        let mut mlocked = false;
-        if try_mlock {
-            // SAFETY: `raw` is a valid page-aligned mapping of `map_len` bytes.
-            if unsafe { libc::mlock(raw, map_len) } == 0 {
-                mlocked = true;
+            // SAFETY: Anonymous private RW mapping with zeroed pages from the kernel.
+            let raw = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    map_len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if raw == libc::MAP_FAILED {
+                return Err(format!(
+                    "mmap({map_len}) failed: {}",
+                    std::io::Error::last_os_error()
+                ));
             }
+
+            let mut mlocked = false;
+            if try_mlock {
+                // SAFETY: `raw` is a valid page-aligned mapping of `map_len` bytes.
+                if unsafe { libc::mlock(raw, map_len) } == 0 {
+                    mlocked = true;
+                }
+            }
+
+            Ok(Self {
+                ptr: raw.cast::<u8>(),
+                len,
+                map_len,
+                mlocked,
+            })
         }
 
-        Ok(Self {
-            ptr: raw.cast::<u8>(),
-            len,
-            map_len,
-            mlocked,
-        })
+        pub(super) const fn mlock_active(&self) -> bool {
+            self.mlocked
+        }
+
+        pub(super) fn as_slice(&self) -> &[u8] {
+            // SAFETY: `ptr` is valid and zero-initialized for `len <= map_len` bytes until Drop.
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+
+        pub(super) fn as_mut_slice(&mut self) -> &mut [u8] {
+            // SAFETY: `&mut self` guarantees exclusive access to `ptr[..len]`.
+            unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+        }
     }
 
-    #[allow(clippy::unused_self)]
-    const fn mlock_active(&self) -> bool {
-        self.mlocked
-    }
-
-    fn as_slice(&self) -> &[u8] {
-        // SAFETY: `ptr` is valid and zero-initialized for `len <= map_len` bytes until Drop.
-        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
-    }
-
-    fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: `&mut self` guarantees exclusive access to `ptr[..len]`.
-        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    impl Drop for PinnedBacking {
+        fn drop(&mut self) {
+            if self.mlocked {
+                // SAFETY: Matches the exact `(ptr, map_len)` previously locked with `mlock`.
+                let _ = unsafe { libc::munlock(self.ptr.cast::<libc::c_void>(), self.map_len) };
+            }
+            // SAFETY: Matches the exact `(ptr, map_len)` returned by `mmap`.
+            let _ = unsafe { libc::munmap(self.ptr.cast::<libc::c_void>(), self.map_len) };
+        }
     }
 }
 
 #[cfg(target_os = "linux")]
-impl Drop for PinnedBacking {
-    fn drop(&mut self) {
-        if self.mlocked {
-            // SAFETY: Matches the exact `(ptr, map_len)` previously locked with `mlock`.
-            let _ = unsafe { libc::munlock(self.ptr.cast::<libc::c_void>(), self.map_len) };
-        }
-        // SAFETY: Matches the exact `(ptr, map_len)` returned by `mmap`.
-        let _ = unsafe { libc::munmap(self.ptr.cast::<libc::c_void>(), self.map_len) };
-    }
-}
+use linux_pinned::PinnedBacking;
 
 #[cfg(not(target_os = "linux"))]
 struct PinnedBacking {

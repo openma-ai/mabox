@@ -63,18 +63,19 @@ use super::{
 pub const DEFAULT_WORKER_SHARDS: usize = 64;
 
 /// Auto-derives consistent-hash shard count from host logical CPU count
-/// (`(nproc / 6).clamp(4, 32)`), matching ADR-013 zero-config Pareto defaults.
+/// (`(nproc / 2).clamp(4, 64)`), minimizing per-shard lock contention during
+/// high-concurrency sandbox bursts while keeping memory overhead bounded.
 #[must_use]
 pub fn auto_worker_shards(nproc: usize) -> usize {
-    (nproc / 6).clamp(4, 32)
+    (nproc / 2).clamp(4, 64)
 }
 
 /// Auto-derives concurrent lifecycle operation budget from host logical CPU
-/// count (`(nproc / 2).clamp(8, 64)`), matching ADR-013 zero-config Pareto
-/// defaults.
+/// count (`nproc.clamp(8, 128)`), saturating host parallelism during burst
+/// creation without unbounded thread-pool oversubscription.
 #[must_use]
 pub fn auto_worker_concurrency(nproc: usize) -> usize {
-    (nproc / 2).clamp(8, 64)
+    nproc.clamp(8, 128)
 }
 
 /// Default bounded parallelism for graceful / Spot preemption shard draining.

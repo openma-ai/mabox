@@ -220,16 +220,43 @@ verify_kernel_devices() {
         log "WARNING: /dev/ublk-control unavailable on kernel $(uname -r); lazy ublk rootfs will fall back cleanly"
     fi
 
+    # Auto-reserve a modest 2 MiB hugetlbfs pool on large (>= 64 GiB) bare-metal
+    # workers so Firecracker can auto-promote 2 MiB EPT mappings on large cold-boot
+    # and persistent-volume microVMs without starving 4 KiB RAM headroom.
+    local hugepages_mib="${MABOX_HUGEPAGES_2M_MIB:-auto}"
+    local nr_hugepages=0
+    if [[ "$hugepages_mib" == "auto" ]]; then
+        local total_ram_kib total_ram_mib
+        total_ram_kib="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)"
+        total_ram_mib=$((total_ram_kib / 1024))
+        if (( total_ram_mib >= 65536 )); then
+            # 15% of host RAM, capped at 24 GiB (fits an 8C/16G + 4C/8G VM simultaneously).
+            local pct_mib=$(( (total_ram_mib * 15) / 100 ))
+            if (( pct_mib > 24576 )); then
+                pct_mib=24576
+            fi
+            nr_hugepages=$(( pct_mib / 2 ))
+        fi
+    elif [[ "$hugepages_mib" =~ ^[0-9]+$ ]] && (( hugepages_mib > 0 )); then
+        nr_hugepages=$(( hugepages_mib / 2 ))
+    fi
+
     # Enable IPv4 forwarding + generous socket/conntrack limits for 100+ concurrent TAP microVMs
-    cat > /etc/sysctl.d/99-mabox-worker.conf <<'EOF'
+    cat > /etc/sysctl.d/99-mabox-worker.conf <<EOF
 net.ipv4.ip_forward = 1
 net.core.somaxconn = 16384
 net.netfilter.nf_conntrack_max = 524288
 fs.inotify.max_user_instances = 8192
 fs.inotify.max_user_watches = 524288
 vm.max_map_count = 1048576
+$(if (( nr_hugepages > 0 )); then echo "vm.nr_hugepages = ${nr_hugepages}"; fi)
 EOF
     sysctl --system >/dev/null 2>&1 || true
+    if (( nr_hugepages > 0 )); then
+        local alloc_hp
+        alloc_hp="$(cat /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages 2>/dev/null || echo 0)"
+        log "Configured 2 MiB hugetlbfs pool: requested=${nr_hugepages} allocated=${alloc_hp} ($((alloc_hp * 2)) MiB)"
+    fi
 }
 
 provision_nvme_xfs() {

@@ -285,6 +285,28 @@ pub fn sanitize_template_path_segment(raw: &str) -> String {
     }
 }
 
+/// Maximum byte length of a human-readable template build sandbox name before
+/// switching to a fixed-width hash digest. Keeping the sandbox ID <= 28 bytes
+/// ensures derived Unix domain socket paths (`<state_dir>/sandboxes/<id>/guest.vsock_1025`)
+/// stay comfortably below OS `SUN_LEN` limits (104 bytes macOS / 108 bytes Linux).
+const MAX_READABLE_BAKE_SANDBOX_LEN: usize = 28;
+
+/// Formats a deterministic, `SUN_LEN`-safe temporary sandbox ID used while
+/// baking a template version's Golden Snapshot.
+#[must_use]
+pub fn format_template_bake_sandbox_name(tenant: &str, template_id: &str, version: u64) -> String {
+    let safe_tenant = sanitize_template_path_segment(tenant);
+    let safe_template = sanitize_template_path_segment(template_id);
+    let readable = format!("tmpl-{safe_tenant}-{safe_template}-v{version}");
+    if readable.len() <= MAX_READABLE_BAKE_SANDBOX_LEN {
+        return readable;
+    }
+    let key = format!("{tenant}\0{template_id}");
+    let digest = mabox_storage::Digest::from_bytes(key.as_bytes());
+    let short_hash = &digest.as_str()[..12];
+    format!("tmpl-{short_hash}-v{version}")
+}
+
 /// Converts [`OciImageConfig`] into the control-plane [`TemplateOciMetadata`].
 #[must_use]
 pub fn oci_config_to_metadata(cfg: &OciImageConfig) -> TemplateOciMetadata {
@@ -2371,5 +2393,49 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn format_template_bake_sandbox_name_bounds_unix_socket_length() {
+        // Short tenant + template preserves human-readable form.
+        assert_eq!(
+            super::format_template_bake_sandbox_name("acme", "py-base", 1),
+            "tmpl-acme-py-base-v1"
+        );
+
+        // Long OCI template names collapse deterministically well below SUN_LEN.
+        let long_a = super::format_template_bake_sandbox_name(
+            "computesdk-bench",
+            "oci-ubuntu-24-04-19a0a084-2c-2048m",
+            1,
+        );
+        let long_a_repeat = super::format_template_bake_sandbox_name(
+            "computesdk-bench",
+            "oci-ubuntu-24-04-19a0a084-2c-2048m",
+            1,
+        );
+        let long_b = super::format_template_bake_sandbox_name(
+            "computesdk-bench",
+            "oci-ubuntu-24-04-19a0a084-4c-8192m",
+            1,
+        );
+        assert_eq!(long_a, long_a_repeat);
+        assert_ne!(long_a, long_b);
+        assert!(long_a.starts_with("tmpl-"));
+        assert!(long_a.ends_with("-v1"));
+        assert!(long_a.len() <= 24, "unexpectedly long bake name: {long_a}");
+        assert!(
+            mabox_core::SandboxId::new(long_a.clone()).is_ok(),
+            "bake name must be a valid SandboxId: {long_a}"
+        );
+        // Full Linux socket path with a generous 40-byte state_dir must remain < 104B (macOS/Linux SUN_LEN).
+        let worst_sock =
+            format!("/var/lib/mabox/production/worker/state/sandboxes/{long_a}/guest.vsock_1025");
+        assert!(
+            worst_sock.len() < 104,
+            "socket path {} ({}B) risks exceeding SUN_LEN",
+            worst_sock,
+            worst_sock.len()
+        );
     }
 }

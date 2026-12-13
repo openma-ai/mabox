@@ -2321,16 +2321,15 @@ impl ManagedRuntime {
                             .clone()
                             .or_else(|| Some(cache_key.clone()))
                     };
-                    let safe_tenant =
-                        crate::template_builder::sanitize_template_path_segment(tenant);
-                    let safe_template =
-                        crate::template_builder::sanitize_template_path_segment(template_id);
                     let golden_snapshot =
                         spec.bake_snapshot
                             .then(|| mabox_control::GoldenSnapshotRef {
-                                source_sandbox: format!(
-                                    "tmpl-{safe_tenant}-{safe_template}-v{version}"
-                                ),
+                                source_sandbox:
+                                    crate::template_builder::format_template_bake_sandbox_name(
+                                        tenant,
+                                        template_id,
+                                        version,
+                                    ),
                                 checkpoint_id: format!("golden-v{version}"),
                                 working_set: None,
                             });

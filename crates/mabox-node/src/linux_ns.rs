@@ -412,7 +412,8 @@ impl LinuxNamespaceRuntime {
             self.config.default_rootfs_dir.clone()
         };
 
-        let bake_sandbox_name = format!("tmpl-{safe_tenant}-{safe_template}-v{version}");
+        let bake_sandbox_name =
+            template_builder::format_template_bake_sandbox_name(tenant, template_id, version);
         let bake_id = SandboxId::new(bake_sandbox_name.clone())
             .map_err(|e| LinuxNamespaceError::CommandFailed(e.to_string()))?;
         let checkpoint_id = format!("golden-v{version}");

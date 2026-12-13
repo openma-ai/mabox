@@ -2080,6 +2080,28 @@ fn host_allows_io_uring() -> bool {
     }
 }
 
+/// Minimum guest RAM (MiB) for automatic 2 MiB hugetlbfs and async `io_uring`
+/// rootfs promotion on cold-boot microVMs without a Golden Snapshot.
+const AUTO_HUGEPAGES_MIN_MEMORY_MIB: u32 = 4096;
+
+fn should_auto_promote_2m_hugepages(
+    settings: &EffectiveVmSettings,
+    policy: &SandboxPolicy,
+    spec: Option<&SandboxSpec>,
+    host_has_free_pages: bool,
+) -> bool {
+    if settings.huge_pages.is_some() || !host_has_free_pages {
+        return false;
+    }
+    let has_volume = policy
+        .mounts
+        .iter()
+        .any(|m| m.kind == mabox_control::MountKind::Volume);
+    let is_large_cold_boot = settings.golden_snapshot.is_none()
+        && spec.is_some_and(|s| s.memory_mib >= AUTO_HUGEPAGES_MIN_MEMORY_MIB);
+    has_volume || is_large_cold_boot
+}
+
 /// Returns `true` when the Linux host has enough free 2 MiB `hugetlbfs` hugepages
 /// (`/sys/kernel/mm/hugepages/hugepages-2048kB/free_hugepages`) to safely back
 /// `memory_mib` MiB of guest RAM plus a 16-page (32 MiB) safety margin.
@@ -4054,7 +4076,11 @@ impl FirecrackerRuntime {
             let mut golden_memory_mib = None;
             let mut golden_tap_enabled = None;
             if needs_vm_build {
-                let bake_sandbox_name = format!("tmpl-{safe_tenant}-{safe_template}-v{version}");
+                let bake_sandbox_name = template_builder::format_template_bake_sandbox_name(
+                    tenant,
+                    template_id,
+                    version,
+                );
                 let bake_id = SandboxId::new(bake_sandbox_name.clone())
                     .map_err(|e| FirecrackerRuntimeError::Policy(e.to_string()))?;
                 let checkpoint_id = format!("golden-v{version}");
@@ -5216,22 +5242,34 @@ impl FirecrackerRuntime {
             settings.boot_args =
                 template_builder::apply_init_to_boot_args(&settings.boot_args, init_path);
         }
-        // Auto-promote 2 MiB hugetlbfs for cold-boot persistent-volume VMs when
-        // the host has sufficient free 2 MiB hugepages (eliminates ~65k 4 KiB
-        // KVM EPT page-fault VMEXITs during 256 MiB+ volume writes, ~2x seqWrite).
-        // Also disable `track_dirty_pages` alongside `prefer_uffd`: KVM
-        // dirty-page logging splits 2 MiB EPT mappings back down to 4 KiB
-        // write-protected pages, nullifying hugetlbfs gains.
-        if settings.huge_pages.is_none()
-            && policy
-                .mounts
-                .iter()
-                .any(|m| m.kind == mabox_control::MountKind::Volume)
-            && spec.is_some_and(|s| host_has_free_2m_hugepages(s.memory_mib))
-        {
+        // Auto-promote 2 MiB hugetlbfs for cold-boot persistent-volume VMs and
+        // large (>= 4 GiB) cold-boot VMs without a Golden Snapshot when the host
+        // has sufficient free 2 MiB hugepages (eliminates tens of thousands of
+        // 4 KiB KVM EPT page-fault VMEXITs and TLB misses).
+        // Also disable `track_dirty_pages` and `balloon`: KVM dirty-page
+        // logging splits 2 MiB EPT mappings back down to 4 KiB write-protected
+        // pages, and Firecracker disallows virtio-balloon with 2 MiB hugetlbfs
+        // (while 2 MiB UFFD restore remains supported).
+        if should_auto_promote_2m_hugepages(
+            &settings,
+            policy,
+            spec,
+            spec.is_some_and(|s| host_has_free_2m_hugepages(s.memory_mib)),
+        ) {
             settings.huge_pages = Some(HugePagesConfig::Hugetlbfs2M);
             settings.track_dirty_pages = false;
             settings.balloon = None;
+        }
+        // Auto-promote io_uring Async block I/O for large (>= 4 GiB) cold-boot
+        // VMs whose rootfs uses Firecracker's default Unsafe cache (never when
+        // Writeback is requested; persistent volumes stay on Sync in put_drive).
+        if settings.drive_io_engine.is_none()
+            && settings.golden_snapshot.is_none()
+            && settings.rootfs_cache_type != Some(DriveCacheType::Writeback)
+            && spec.is_some_and(|s| s.memory_mib >= AUTO_HUGEPAGES_MIN_MEMORY_MIB)
+            && host_allows_io_uring()
+        {
+            settings.drive_io_engine = Some(DriveIoEngine::Async);
         }
         settings
     }
@@ -14629,17 +14667,17 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
 
         // Worker shards & concurrency auto-sizing from host nproc.
         assert_eq!(super::auto_worker_shards(1), 4);
-        assert_eq!(super::auto_worker_shards(16), 4);
-        assert_eq!(super::auto_worker_shards(48), 8);
-        assert_eq!(super::auto_worker_shards(96), 16);
-        assert_eq!(super::auto_worker_shards(192), 32);
-        assert_eq!(super::auto_worker_shards(512), 32);
+        assert_eq!(super::auto_worker_shards(16), 8);
+        assert_eq!(super::auto_worker_shards(48), 24);
+        assert_eq!(super::auto_worker_shards(64), 32);
+        assert_eq!(super::auto_worker_shards(128), 64);
+        assert_eq!(super::auto_worker_shards(512), 64);
 
         assert_eq!(super::auto_worker_concurrency(1), 8);
-        assert_eq!(super::auto_worker_concurrency(16), 8);
-        assert_eq!(super::auto_worker_concurrency(48), 24);
-        assert_eq!(super::auto_worker_concurrency(96), 48);
-        assert_eq!(super::auto_worker_concurrency(192), 64);
+        assert_eq!(super::auto_worker_concurrency(16), 16);
+        assert_eq!(super::auto_worker_concurrency(48), 48);
+        assert_eq!(super::auto_worker_concurrency(64), 64);
+        assert_eq!(super::auto_worker_concurrency(192), 128);
 
         // Disk-backed CAS hot/warm auto-sizing with overrides.
         assert_eq!(
@@ -14820,6 +14858,91 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
             !should_use_shared_local_memory_file(true, &manifest_4k, true),
             "2 MiB hugetlbfs snapshot must bypass MemoryBackendType::File shared local mmap"
         );
+    }
+
+    #[test]
+    fn hugepages_auto_promotion_targets_large_cold_boot_and_volumes_only() {
+        let cfg =
+            super::FirecrackerRuntimeConfig::new("/bin/true", "/vmlinux", std::env::temp_dir());
+        let rt = FirecrackerRuntime::new(cfg);
+        let policy = SandboxPolicy::default();
+        let base_settings = rt.resolve_vm_settings(&policy);
+        assert_eq!(base_settings.huge_pages, None);
+
+        let small_spec = SandboxSpec {
+            image_ref: "/rootfs.ext4".to_owned(),
+            vcpu_count: 2,
+            memory_mib: 2048,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        let large_spec = SandboxSpec {
+            vcpu_count: 8,
+            memory_mib: 16384,
+            ..small_spec.clone()
+        };
+
+        // 2C/2G cold boot without volume must NOT consume scarce 2M hugepages.
+        assert!(!super::should_auto_promote_2m_hugepages(
+            &base_settings,
+            &policy,
+            Some(&small_spec),
+            true,
+        ));
+        // 8C/16G cold boot without Golden Snapshot auto-promotes when host has free 2M pages.
+        assert!(super::should_auto_promote_2m_hugepages(
+            &base_settings,
+            &policy,
+            Some(&large_spec),
+            true,
+        ));
+        // Without free host 2M hugepages, auto-promotion stays off.
+        assert!(!super::should_auto_promote_2m_hugepages(
+            &base_settings,
+            &policy,
+            Some(&large_spec),
+            false,
+        ));
+        // Golden Snapshot restore never promotes to 2M hugetlbfs (incompatible with UFFD/file restore).
+        let mut golden_settings = rt.resolve_vm_settings(&policy);
+        golden_settings.golden_snapshot = Some(mabox_control::GoldenSnapshotRef {
+            source_sandbox: "golden-ci-8c-16g".to_owned(),
+            checkpoint_id: "v1".to_owned(),
+            working_set: None,
+        });
+        assert!(!super::should_auto_promote_2m_hugepages(
+            &golden_settings,
+            &policy,
+            Some(&large_spec),
+            true,
+        ));
+        // Explicit HugePagesConfig::None is respected.
+        let mut explicit_none = rt.resolve_vm_settings(&policy);
+        explicit_none.huge_pages = Some(super::HugePagesConfig::None);
+        assert!(!super::should_auto_promote_2m_hugepages(
+            &explicit_none,
+            &policy,
+            Some(&large_spec),
+            true,
+        ));
+        // Persistent volume auto-promotes even for smaller VMs.
+        let mut vol_policy = SandboxPolicy::default();
+        vol_policy.mounts.push(mabox_control::MountSpec {
+            name: "data".to_owned(),
+            source: "vol-1".to_owned(),
+            mount_path: "/data".to_owned(),
+            read_only: false,
+            kind: mabox_control::MountKind::Volume,
+            write_mode: mabox_control::MountWriteMode::ReadWrite,
+            ..mabox_control::MountSpec::default()
+        });
+        assert!(super::should_auto_promote_2m_hugepages(
+            &base_settings,
+            &vol_policy,
+            Some(&small_spec),
+            true,
+        ));
     }
 
     #[test]

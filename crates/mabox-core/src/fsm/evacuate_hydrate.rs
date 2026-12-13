@@ -1,0 +1,763 @@
+//! Pure Sans-I/O Unified Domain-Agnostic Workload `Evacuate <-> Hydrate` Migration FSM
+//! (`INV-S33`, `INV-L20`, `formal/ilvm/evacuate_hydrate.ilvm`, Issue #232).
+//!
+//! Unifies four workload migration scenarios under one 4-step control-plane lifecycle
+//! with zero LLM/RL/PyTorch business logic inside `mabox-control`:
+//! - `Active -> Quiescing -> DrainingState -> ReleasingCompute -> Suspended(manifest_ref)`
+//! - `Suspended(manifest_ref) -> Hydrating(target_node) -> Active`
+//!
+//! Enforces:
+//! - `INV-S33 (Zero Compute Held When Suspended)`: `Suspended` and `Failed` ALWAYS hold
+//!   `held_gpu == 0 && held_cpu == 0 && active_nodes == 0`, and `Suspended` requires a
+//!   durably committed `manifest_ref`.
+//! - `INV-S33 (Monotonic Lease Epoch & Zero Split-Brain)`: `active_nodes <= 1` at all times;
+//!   every `Hydrate` commit advances `lease_epoch` strictly monotonically and fences stale epochs.
+//! - `INV-S33 (Fail-Safe Rollback)`: Any timeout or failure during `Quiescing` or `DrainingState`
+//!   cleanly rolls back to `Active` retaining compute slots without leaking GPUs or corrupting
+//!   `manifest_ref`; any failure during `Hydrating` releases target compute slots and returns
+//!   cleanly to `Suspended`.
+//! - `INV-S33 (Gang & RDMA Mutual Exclusion)`: Refuses evacuation fail-closed for an individual
+//!   rank inside an active Multi-Node Gang or when `RdmaPassthrough` is active on a GPU workload.
+
+use crate::fsm::{PureStateMachine, StepOutcome};
+
+/// Target state storage tier for `Evacuate -> DrainState`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum PureEvacuationTier {
+    /// Host RAM (`Tier-1` Pinned DMA slab or Unpinned elastic pool).
+    #[default]
+    Tier1Ram,
+    /// Local / AZ `NVMe` (`Tier-2` `VolatileCache` or `WriteBack` ring).
+    Tier2Nvme,
+    /// Object Storage (`Tier-3` OSS / R2 / S3 / GCS).
+    Tier3Oss,
+}
+
+/// Phase of the unified 4-step `Evacuate <-> Hydrate` lifecycle.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum EvacuateHydratePhase {
+    #[default]
+    Active,
+    Quiescing,
+    DrainingState,
+    ReleasingCompute,
+    Suspended,
+    Hydrating,
+    Failed,
+}
+
+/// Pure Sans-I/O state mirroring `formal/ilvm/evacuate_hydrate.ilvm`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct EvacuateHydrateState {
+    pub phase: EvacuateHydratePhase,
+    pub required_gpu: u8,
+    pub required_cpu: u8,
+    pub held_gpu: u8,
+    pub held_cpu: u8,
+    pub active_nodes: u8,
+    pub owner_node: u32,
+    pub last_owner_node: u32,
+    pub lease_epoch: u64,
+    pub manifest_committed: bool,
+    pub manifest_tier: Option<PureEvacuationTier>,
+    pub target_tier: Option<PureEvacuationTier>,
+    pub hydrating_target_node: Option<u32>,
+    pub in_active_gang: bool,
+    pub rdma_passthrough: bool,
+    pub cross_node_hydrate: bool,
+}
+
+impl EvacuateHydrateState {
+    /// Creates an initial `Active` workload state owned by `owner_node` (`>= 1`).
+    #[must_use]
+    #[allow(clippy::similar_names)]
+    pub const fn new_active(
+        owner_node: u32,
+        required_gpu: u8,
+        required_cpu: u8,
+        cross_node_hydrate: bool,
+    ) -> Self {
+        let node = if owner_node == 0 { 1 } else { owner_node };
+        let cpu = if required_cpu == 0 { 1 } else { required_cpu };
+        Self {
+            phase: EvacuateHydratePhase::Active,
+            required_gpu,
+            required_cpu: cpu,
+            held_gpu: required_gpu,
+            held_cpu: cpu,
+            active_nodes: 1,
+            owner_node: node,
+            last_owner_node: node,
+            lease_epoch: 1,
+            manifest_committed: false,
+            manifest_tier: None,
+            target_tier: None,
+            hydrating_target_node: None,
+            in_active_gang: false,
+            rdma_passthrough: false,
+            cross_node_hydrate,
+        }
+    }
+}
+
+/// Events driving [`EvacuateHydrateFsm`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum EvacuateHydrateEvent {
+    /// Start Step 1 (`Quiesce`) toward `target_tier` under `expected_epoch`.
+    BeginEvacuate {
+        expected_epoch: u64,
+        target_tier: PureEvacuationTier,
+        tier_supported: bool,
+    },
+    /// Step 1 (`Quiesce`) completed: ingress drained, ready for `DrainState`.
+    QuiesceSucceeded { expected_epoch: u64 },
+    /// Step 1 (`Quiesce`) failed or timed out: fail-safe rollback to `Active`.
+    QuiesceFailed { expected_epoch: u64 },
+    /// Step 2 (`DrainState`) committed `manifest_ref` to `target_tier`.
+    DrainSucceeded { expected_epoch: u64 },
+    /// Step 2 (`DrainState`) failed or exceeded `drain_budget_ms`: fail-safe rollback to `Active`.
+    DrainFailed { expected_epoch: u64 },
+    /// Step 3 (`ReleaseCompute`) verified `held_gpu == 0 && held_cpu == 0` -> `Suspended`.
+    ReleaseComputeSucceeded { expected_epoch: u64 },
+    /// Step 3 (`ReleaseCompute`) hit an unrecoverable host failure -> fail closed to `Failed`.
+    ReleaseComputeFailed { expected_epoch: u64 },
+    /// Begin Step 4 (`Hydrate`) onto `target_node` (`>= 1`) under `expected_epoch`.
+    BeginHydrate {
+        expected_epoch: u64,
+        target_node: u32,
+    },
+    /// Step 4 (`Hydrate`) restored state and re-attached ingress -> `Active` at `lease_epoch + 1`.
+    HydrateSucceeded { expected_epoch: u64 },
+    /// Step 4 (`Hydrate`) failed or timed out -> release target slots and return to `Suspended`.
+    HydrateFailed { expected_epoch: u64 },
+}
+
+/// Side-effect intents emitted by [`EvacuateHydrateFsm`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EvacuateHydrateEffect {
+    StartQuiesce {
+        target_tier: PureEvacuationTier,
+    },
+    StartDrainState {
+        target_tier: PureEvacuationTier,
+    },
+    RollbackToActive,
+    ReleaseComputeSlots {
+        manifest_tier: PureEvacuationTier,
+    },
+    MarkSuspended {
+        manifest_tier: PureEvacuationTier,
+    },
+    MarkFailedZeroCompute,
+    StartHydrate {
+        target_node: u32,
+        manifest_tier: PureEvacuationTier,
+    },
+    ActivateHydrated {
+        owner_node: u32,
+        new_lease_epoch: u64,
+    },
+    RollbackHydrateToSuspended,
+}
+
+/// Pure admission guard for starting `Evacuate` (`INV-S33`).
+///
+/// Fails closed on non-`Active` phase, stale epoch, individual rank in an active Multi-Node Gang,
+/// `RdmaPassthrough` mutual exclusion on GPU workloads, or unsupported target tier.
+///
+/// # Errors
+///
+/// Returns a static rejection reason when evacuation is forbidden in `state`.
+pub const fn evaluate_evacuation_admission(
+    state: &EvacuateHydrateState,
+    expected_epoch: u64,
+    tier_supported: bool,
+) -> Result<(), &'static str> {
+    if state.phase as u8 != EvacuateHydratePhase::Active as u8 {
+        return Err("evacuate_requires_active_phase");
+    }
+    if expected_epoch != state.lease_epoch {
+        return Err("stale_lease_epoch");
+    }
+    if state.in_active_gang {
+        return Err("evacuate_forbidden_for_active_gang_rank");
+    }
+    if state.rdma_passthrough && state.required_gpu > 0 {
+        return Err("rdma_passthrough_gpu_checkpoint_mutual_exclusion");
+    }
+    if !tier_supported {
+        return Err("evacuation_target_tier_unsupported");
+    }
+    Ok(())
+}
+
+/// Pure admission guard for starting `Hydrate` (`INV-S33`).
+///
+/// Fails closed on non-`Suspended` phase, stale epoch, missing manifest, invalid `target_node == 0`,
+/// or cross-node target when `cross_node_hydrate == false`.
+///
+/// # Errors
+///
+/// Returns a static rejection reason when hydration is forbidden in `state`.
+pub const fn evaluate_hydrate_admission(
+    state: &EvacuateHydrateState,
+    expected_epoch: u64,
+    target_node: u32,
+) -> Result<(), &'static str> {
+    if state.phase as u8 != EvacuateHydratePhase::Suspended as u8 {
+        return Err("hydrate_requires_suspended_phase");
+    }
+    if expected_epoch != state.lease_epoch {
+        return Err("stale_lease_epoch");
+    }
+    if !state.manifest_committed || state.manifest_tier.is_none() {
+        return Err("hydrate_requires_committed_manifest");
+    }
+    if target_node == 0 {
+        return Err("hydrate_requires_valid_target_node");
+    }
+    if !state.cross_node_hydrate && target_node != state.last_owner_node {
+        return Err("cross_node_hydrate_disallowed_by_profile");
+    }
+    Ok(())
+}
+
+/// Pure Sans-I/O unified `Evacuate <-> Hydrate` state machine (`INV-S33`, `INV-L20`).
+pub struct EvacuateHydrateFsm;
+
+impl PureStateMachine for EvacuateHydrateFsm {
+    type State = EvacuateHydrateState;
+    type Event = EvacuateHydrateEvent;
+    type Effect = EvacuateHydrateEffect;
+    type Error = &'static str;
+
+    #[allow(clippy::too_many_lines)]
+    fn step(
+        state: &Self::State,
+        event: &Self::Event,
+    ) -> Result<StepOutcome<Self::State, Self::Effect>, Self::Error> {
+        let mut next = *state;
+        let effect = match *event {
+            EvacuateHydrateEvent::BeginEvacuate {
+                expected_epoch,
+                target_tier,
+                tier_supported,
+            } => {
+                evaluate_evacuation_admission(state, expected_epoch, tier_supported)?;
+                next.phase = EvacuateHydratePhase::Quiescing;
+                next.target_tier = Some(target_tier);
+                EvacuateHydrateEffect::StartQuiesce { target_tier }
+            }
+            EvacuateHydrateEvent::QuiesceSucceeded { expected_epoch } => {
+                if state.phase != EvacuateHydratePhase::Quiescing {
+                    return Err("quiesce_succeeded_requires_quiescing");
+                }
+                if expected_epoch != state.lease_epoch {
+                    return Err("stale_lease_epoch");
+                }
+                let Some(target_tier) = state.target_tier else {
+                    return Err("missing_target_tier");
+                };
+                next.active_nodes = 0;
+                next.phase = EvacuateHydratePhase::DrainingState;
+                EvacuateHydrateEffect::StartDrainState { target_tier }
+            }
+            EvacuateHydrateEvent::QuiesceFailed { expected_epoch } => {
+                if state.phase != EvacuateHydratePhase::Quiescing {
+                    return Err("quiesce_failed_requires_quiescing");
+                }
+                if expected_epoch != state.lease_epoch {
+                    return Err("stale_lease_epoch");
+                }
+                next.phase = EvacuateHydratePhase::Active;
+                next.active_nodes = 1;
+                next.target_tier = None;
+                EvacuateHydrateEffect::RollbackToActive
+            }
+            EvacuateHydrateEvent::DrainSucceeded { expected_epoch } => {
+                if state.phase != EvacuateHydratePhase::DrainingState {
+                    return Err("drain_succeeded_requires_draining_state");
+                }
+                if expected_epoch != state.lease_epoch {
+                    return Err("stale_lease_epoch");
+                }
+                let Some(tier) = state.target_tier else {
+                    return Err("missing_target_tier");
+                };
+                next.manifest_committed = true;
+                next.manifest_tier = Some(tier);
+                next.phase = EvacuateHydratePhase::ReleasingCompute;
+                EvacuateHydrateEffect::ReleaseComputeSlots {
+                    manifest_tier: tier,
+                }
+            }
+            EvacuateHydrateEvent::DrainFailed { expected_epoch } => {
+                if state.phase != EvacuateHydratePhase::DrainingState {
+                    return Err("drain_failed_requires_draining_state");
+                }
+                if expected_epoch != state.lease_epoch {
+                    return Err("stale_lease_epoch");
+                }
+                next.phase = EvacuateHydratePhase::Active;
+                next.active_nodes = 1;
+                next.target_tier = None;
+                EvacuateHydrateEffect::RollbackToActive
+            }
+            EvacuateHydrateEvent::ReleaseComputeSucceeded { expected_epoch } => {
+                if state.phase != EvacuateHydratePhase::ReleasingCompute {
+                    return Err("release_succeeded_requires_releasing_compute");
+                }
+                if expected_epoch != state.lease_epoch {
+                    return Err("stale_lease_epoch");
+                }
+                let Some(tier) = state.manifest_tier else {
+                    return Err("release_requires_committed_manifest");
+                };
+                next.held_gpu = 0;
+                next.held_cpu = 0;
+                next.active_nodes = 0;
+                next.last_owner_node = state.owner_node;
+                next.owner_node = 0;
+                next.target_tier = None;
+                next.phase = EvacuateHydratePhase::Suspended;
+                EvacuateHydrateEffect::MarkSuspended {
+                    manifest_tier: tier,
+                }
+            }
+            EvacuateHydrateEvent::ReleaseComputeFailed { expected_epoch } => {
+                if state.phase != EvacuateHydratePhase::ReleasingCompute {
+                    return Err("release_failed_requires_releasing_compute");
+                }
+                if expected_epoch != state.lease_epoch {
+                    return Err("stale_lease_epoch");
+                }
+                next.held_gpu = 0;
+                next.held_cpu = 0;
+                next.active_nodes = 0;
+                next.owner_node = 0;
+                next.target_tier = None;
+                next.phase = EvacuateHydratePhase::Failed;
+                EvacuateHydrateEffect::MarkFailedZeroCompute
+            }
+            EvacuateHydrateEvent::BeginHydrate {
+                expected_epoch,
+                target_node,
+            } => {
+                evaluate_hydrate_admission(state, expected_epoch, target_node)?;
+                let Some(manifest_tier) = state.manifest_tier else {
+                    return Err("hydrate_requires_committed_manifest");
+                };
+                next.phase = EvacuateHydratePhase::Hydrating;
+                next.hydrating_target_node = Some(target_node);
+                EvacuateHydrateEffect::StartHydrate {
+                    target_node,
+                    manifest_tier,
+                }
+            }
+            EvacuateHydrateEvent::HydrateSucceeded { expected_epoch } => {
+                if state.phase != EvacuateHydratePhase::Hydrating {
+                    return Err("hydrate_succeeded_requires_hydrating");
+                }
+                if expected_epoch != state.lease_epoch {
+                    return Err("stale_lease_epoch");
+                }
+                let Some(target_node) = state.hydrating_target_node else {
+                    return Err("missing_hydrating_target_node");
+                };
+                let Some(next_epoch) = state.lease_epoch.checked_add(1) else {
+                    return Err("lease_epoch_overflow");
+                };
+                next.lease_epoch = next_epoch;
+                next.held_gpu = state.required_gpu;
+                next.held_cpu = state.required_cpu;
+                next.owner_node = target_node;
+                next.last_owner_node = target_node;
+                next.active_nodes = 1;
+                next.hydrating_target_node = None;
+                next.phase = EvacuateHydratePhase::Active;
+                EvacuateHydrateEffect::ActivateHydrated {
+                    owner_node: target_node,
+                    new_lease_epoch: next_epoch,
+                }
+            }
+            EvacuateHydrateEvent::HydrateFailed { expected_epoch } => {
+                if state.phase != EvacuateHydratePhase::Hydrating {
+                    return Err("hydrate_failed_requires_hydrating");
+                }
+                if expected_epoch != state.lease_epoch {
+                    return Err("stale_lease_epoch");
+                }
+                next.held_gpu = 0;
+                next.held_cpu = 0;
+                next.active_nodes = 0;
+                next.owner_node = 0;
+                next.hydrating_target_node = None;
+                next.phase = EvacuateHydratePhase::Suspended;
+                EvacuateHydrateEffect::RollbackHydrateToSuspended
+            }
+        };
+
+        Self::check_invariants(&next)?;
+        Ok(StepOutcome {
+            state: next,
+            effects: vec![effect],
+        })
+    }
+
+    fn check_invariants(state: &Self::State) -> Result<(), &'static str> {
+        if state.lease_epoch == 0 {
+            return Err("INV-S33: lease_epoch must be >= 1");
+        }
+        if state.active_nodes > 1 {
+            return Err("INV-S33: split-brain active_nodes > 1");
+        }
+        if state.held_gpu > state.required_gpu || state.held_cpu > state.required_cpu {
+            return Err("INV-S33: held compute exceeds required allocation");
+        }
+        match state.phase {
+            EvacuateHydratePhase::Active => {
+                if state.active_nodes != 1
+                    || state.held_gpu != state.required_gpu
+                    || state.held_cpu != state.required_cpu
+                    || state.owner_node == 0
+                {
+                    return Err("INV-S33: Active workload must hold compute on valid owner_node");
+                }
+            }
+            EvacuateHydratePhase::Quiescing => {
+                if state.active_nodes != 1
+                    || state.held_gpu != state.required_gpu
+                    || state.held_cpu != state.required_cpu
+                    || state.owner_node == 0
+                    || state.target_tier.is_none()
+                {
+                    return Err("INV-S33: Quiescing state corrupted");
+                }
+            }
+            EvacuateHydratePhase::DrainingState => {
+                if state.active_nodes != 0
+                    || state.held_gpu != state.required_gpu
+                    || state.held_cpu != state.required_cpu
+                    || state.owner_node == 0
+                    || state.target_tier.is_none()
+                {
+                    return Err("INV-S33: DrainingState must be quiesced with compute held");
+                }
+            }
+            EvacuateHydratePhase::ReleasingCompute => {
+                if state.active_nodes != 0
+                    || !state.manifest_committed
+                    || state.manifest_tier.is_none()
+                    || state.held_gpu != state.required_gpu
+                    || state.held_cpu != state.required_cpu
+                {
+                    return Err("INV-S33: ReleasingCompute requires committed manifest");
+                }
+            }
+            EvacuateHydratePhase::Suspended => {
+                if state.held_gpu != 0
+                    || state.held_cpu != 0
+                    || state.active_nodes != 0
+                    || state.owner_node != 0
+                    || !state.manifest_committed
+                    || state.manifest_tier.is_none()
+                {
+                    return Err(
+                        "INV-S33: Suspended workload must hold 0 GPU/CPU with committed manifest",
+                    );
+                }
+            }
+            EvacuateHydratePhase::Hydrating => {
+                if state.active_nodes != 0
+                    || !state.manifest_committed
+                    || state.manifest_tier.is_none()
+                    || state.hydrating_target_node.is_none()
+                {
+                    return Err("INV-S33: Hydrating requires committed manifest and target node");
+                }
+            }
+            EvacuateHydratePhase::Failed => {
+                if state.held_gpu != 0
+                    || state.held_cpu != 0
+                    || state.active_nodes != 0
+                    || state.owner_node != 0
+                {
+                    return Err("INV-S33: Failed workload must release all GPU/CPU slots");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fsm::bfs_verify;
+
+    #[test]
+    fn bfs_exhaustively_verifies_evacuate_hydrate_invariants() {
+        let initial = EvacuateHydrateState::new_active(1, 1, 2, true);
+        let stats = bfs_verify::<EvacuateHydrateFsm, _>(
+            initial,
+            |s| {
+                let mut evs = vec![
+                    EvacuateHydrateEvent::BeginEvacuate {
+                        expected_epoch: s.lease_epoch,
+                        target_tier: PureEvacuationTier::Tier1Ram,
+                        tier_supported: true,
+                    },
+                    EvacuateHydrateEvent::BeginEvacuate {
+                        expected_epoch: s.lease_epoch,
+                        target_tier: PureEvacuationTier::Tier2Nvme,
+                        tier_supported: true,
+                    },
+                    EvacuateHydrateEvent::QuiesceSucceeded {
+                        expected_epoch: s.lease_epoch,
+                    },
+                    EvacuateHydrateEvent::QuiesceFailed {
+                        expected_epoch: s.lease_epoch,
+                    },
+                    EvacuateHydrateEvent::DrainSucceeded {
+                        expected_epoch: s.lease_epoch,
+                    },
+                    EvacuateHydrateEvent::DrainFailed {
+                        expected_epoch: s.lease_epoch,
+                    },
+                    EvacuateHydrateEvent::ReleaseComputeSucceeded {
+                        expected_epoch: s.lease_epoch,
+                    },
+                    EvacuateHydrateEvent::ReleaseComputeFailed {
+                        expected_epoch: s.lease_epoch,
+                    },
+                    EvacuateHydrateEvent::HydrateFailed {
+                        expected_epoch: s.lease_epoch,
+                    },
+                ];
+                if s.lease_epoch < 2 {
+                    evs.push(EvacuateHydrateEvent::BeginHydrate {
+                        expected_epoch: s.lease_epoch,
+                        target_node: 2,
+                    });
+                    evs.push(EvacuateHydrateEvent::HydrateSucceeded {
+                        expected_epoch: s.lease_epoch,
+                    });
+                }
+                evs
+            },
+            50_000,
+        )
+        .expect("exhaustive BFS must uphold all INV-S33 invariants");
+        assert!(!stats.truncated);
+        assert!(stats.states_explored >= 15);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn evacuate_hydrate_happy_path_rollbacks_and_security_fences() {
+        let mut st = EvacuateHydrateState::new_active(0, 1, 0, true);
+        assert_eq!(st.owner_node, 1);
+        assert_eq!(st.required_cpu, 1);
+
+        // Gang rank & RdmaPassthrough fail closed.
+        let mut gang = st;
+        gang.in_active_gang = true;
+        assert_eq!(
+            evaluate_evacuation_admission(&gang, 1, true),
+            Err("evacuate_forbidden_for_active_gang_rank")
+        );
+        let mut rdma = st;
+        rdma.rdma_passthrough = true;
+        assert_eq!(
+            evaluate_evacuation_admission(&rdma, 1, true),
+            Err("rdma_passthrough_gpu_checkpoint_mutual_exclusion")
+        );
+        assert_eq!(
+            evaluate_evacuation_admission(&st, 1, false),
+            Err("evacuation_target_tier_unsupported")
+        );
+        assert_eq!(
+            evaluate_evacuation_admission(&st, 99, true),
+            Err("stale_lease_epoch")
+        );
+
+        // Quiesce rollback returns cleanly to Active.
+        let out = EvacuateHydrateFsm::step(
+            &st,
+            &EvacuateHydrateEvent::BeginEvacuate {
+                expected_epoch: 1,
+                target_tier: PureEvacuationTier::Tier1Ram,
+                tier_supported: true,
+            },
+        )
+        .expect("begin");
+        assert_eq!(
+            out.effects,
+            vec![EvacuateHydrateEffect::StartQuiesce {
+                target_tier: PureEvacuationTier::Tier1Ram,
+            }]
+        );
+        let rolled = EvacuateHydrateFsm::step(
+            &out.state,
+            &EvacuateHydrateEvent::QuiesceFailed { expected_epoch: 1 },
+        )
+        .expect("quiesce rollback");
+        assert_eq!(rolled.state.phase, EvacuateHydratePhase::Active);
+        assert_eq!(rolled.state.held_gpu, 1);
+
+        // Drain rollback returns cleanly to Active.
+        let q = EvacuateHydrateFsm::step(
+            &st,
+            &EvacuateHydrateEvent::BeginEvacuate {
+                expected_epoch: 1,
+                target_tier: PureEvacuationTier::Tier2Nvme,
+                tier_supported: true,
+            },
+        )
+        .expect("begin 2")
+        .state;
+        let d = EvacuateHydrateFsm::step(
+            &q,
+            &EvacuateHydrateEvent::QuiesceSucceeded { expected_epoch: 1 },
+        )
+        .expect("quiesce ok")
+        .state;
+        let d_roll =
+            EvacuateHydrateFsm::step(&d, &EvacuateHydrateEvent::DrainFailed { expected_epoch: 1 })
+                .expect("drain rollback");
+        assert_eq!(d_roll.state.phase, EvacuateHydratePhase::Active);
+        assert!(!d_roll.state.manifest_committed);
+
+        // Full Evacuate -> Suspended -> Hydrate rollback -> Hydrate cross-node success.
+        let r = EvacuateHydrateFsm::step(
+            &d,
+            &EvacuateHydrateEvent::DrainSucceeded { expected_epoch: 1 },
+        )
+        .expect("drain ok")
+        .state;
+        let failed_rel = EvacuateHydrateFsm::step(
+            &r,
+            &EvacuateHydrateEvent::ReleaseComputeFailed { expected_epoch: 1 },
+        )
+        .expect("release failed closed");
+        assert_eq!(failed_rel.state.phase, EvacuateHydratePhase::Failed);
+        assert_eq!(failed_rel.state.held_gpu, 0);
+        assert_eq!(failed_rel.state.held_cpu, 0);
+
+        st = EvacuateHydrateFsm::step(
+            &r,
+            &EvacuateHydrateEvent::ReleaseComputeSucceeded { expected_epoch: 1 },
+        )
+        .expect("suspended")
+        .state;
+        assert_eq!(st.phase, EvacuateHydratePhase::Suspended);
+        assert_eq!(st.held_gpu, 0);
+        assert_eq!(st.held_cpu, 0);
+        assert_eq!(st.owner_node, 0);
+
+        // Disallowed cross-node hydrate fails closed when cross_node_hydrate == false.
+        let mut local_only = st;
+        local_only.cross_node_hydrate = false;
+        assert_eq!(
+            evaluate_hydrate_admission(&local_only, 1, 2),
+            Err("cross_node_hydrate_disallowed_by_profile")
+        );
+        assert_eq!(
+            evaluate_hydrate_admission(&st, 1, 0),
+            Err("hydrate_requires_valid_target_node")
+        );
+        assert_eq!(
+            evaluate_hydrate_admission(&st, 99, 2),
+            Err("stale_lease_epoch")
+        );
+
+        // Hydrate failure rolls back to Suspended with 0 held compute.
+        let hyd = EvacuateHydrateFsm::step(
+            &st,
+            &EvacuateHydrateEvent::BeginHydrate {
+                expected_epoch: 1,
+                target_node: 2,
+            },
+        )
+        .expect("begin hydrate")
+        .state;
+        let hyd_roll = EvacuateHydrateFsm::step(
+            &hyd,
+            &EvacuateHydrateEvent::HydrateFailed { expected_epoch: 1 },
+        )
+        .expect("hydrate rollback");
+        assert_eq!(hyd_roll.state.phase, EvacuateHydratePhase::Suspended);
+        assert_eq!(hyd_roll.state.held_gpu, 0);
+
+        // Hydrate succeeds on node 2 and bumps monotonic lease_epoch 1 -> 2.
+        let active2 = EvacuateHydrateFsm::step(
+            &hyd,
+            &EvacuateHydrateEvent::HydrateSucceeded { expected_epoch: 1 },
+        )
+        .expect("hydrate ok");
+        assert_eq!(
+            active2.effects,
+            vec![EvacuateHydrateEffect::ActivateHydrated {
+                owner_node: 2,
+                new_lease_epoch: 2,
+            }]
+        );
+        assert_eq!(active2.state.owner_node, 2);
+        assert_eq!(active2.state.lease_epoch, 2);
+        assert_eq!(active2.state.held_gpu, 1);
+        assert_eq!(active2.state.active_nodes, 1);
+    }
+
+    #[test]
+    fn negative_anti_vacuity_rejects_corrupted_evacuate_hydrate_states() {
+        let base = EvacuateHydrateState::new_active(1, 1, 2, true);
+        assert!(EvacuateHydrateFsm::check_invariants(&base).is_ok());
+
+        let mut bad_epoch = base;
+        bad_epoch.lease_epoch = 0;
+        assert!(EvacuateHydrateFsm::check_invariants(&bad_epoch).is_err());
+
+        let mut split_brain = base;
+        split_brain.active_nodes = 2;
+        assert!(EvacuateHydrateFsm::check_invariants(&split_brain).is_err());
+
+        let mut over_gpu = base;
+        over_gpu.held_gpu = 2;
+        assert!(EvacuateHydrateFsm::check_invariants(&over_gpu).is_err());
+
+        let mut susp_leaked_gpu = base;
+        susp_leaked_gpu.phase = EvacuateHydratePhase::Suspended;
+        susp_leaked_gpu.held_gpu = 1;
+        susp_leaked_gpu.held_cpu = 0;
+        susp_leaked_gpu.active_nodes = 0;
+        susp_leaked_gpu.owner_node = 0;
+        susp_leaked_gpu.manifest_committed = true;
+        susp_leaked_gpu.manifest_tier = Some(PureEvacuationTier::Tier1Ram);
+        assert!(EvacuateHydrateFsm::check_invariants(&susp_leaked_gpu).is_err());
+
+        let mut susp_no_manifest = base;
+        susp_no_manifest.phase = EvacuateHydratePhase::Suspended;
+        susp_no_manifest.held_gpu = 0;
+        susp_no_manifest.held_cpu = 0;
+        susp_no_manifest.active_nodes = 0;
+        susp_no_manifest.owner_node = 0;
+        assert!(EvacuateHydrateFsm::check_invariants(&susp_no_manifest).is_err());
+
+        let mut failed_leaked_cpu = base;
+        failed_leaked_cpu.phase = EvacuateHydratePhase::Failed;
+        failed_leaked_cpu.held_gpu = 0;
+        failed_leaked_cpu.held_cpu = 1;
+        failed_leaked_cpu.active_nodes = 0;
+        failed_leaked_cpu.owner_node = 0;
+        assert!(EvacuateHydrateFsm::check_invariants(&failed_leaked_cpu).is_err());
+
+        let mut hydrating_active = base;
+        hydrating_active.phase = EvacuateHydratePhase::Hydrating;
+        hydrating_active.manifest_committed = true;
+        hydrating_active.manifest_tier = Some(PureEvacuationTier::Tier1Ram);
+        hydrating_active.hydrating_target_node = Some(2);
+        hydrating_active.active_nodes = 1;
+        assert!(EvacuateHydrateFsm::check_invariants(&hydrating_active).is_err());
+    }
+}

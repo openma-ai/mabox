@@ -1853,6 +1853,122 @@ pub enum BulkTransportKind {
     Rdma,
 }
 
+/// Ordered target state storage tier for unified `Evacuate <-> Hydrate` (Issue #232).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvacuationTier {
+    /// Host RAM (`Tier-1` Pinned DMA slab or Unpinned elastic pool).
+    #[default]
+    Tier1Ram,
+    /// Local / AZ `NVMe` (`Tier-2` `VolatileCache` or `WriteBack` ring).
+    Tier2Nvme,
+    /// Object storage (`Tier-3` OSS / R2 / S3 / GCS).
+    Tier3Oss,
+}
+
+/// Optional cooperative quiesce/resume hook for `L1 crun` or batch workloads (Issue #232).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct EvacuationHook {
+    /// Cooperative HTTP endpoint invoked during `Quiesce` (e.g. `"http://127.0.0.1:8000/sleep?level=1"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiesce_http: Option<String>,
+    /// Cooperative HTTP endpoint invoked during `Hydrate` (e.g. `"http://127.0.0.1:8000/wake_up"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_http: Option<String>,
+    /// Optional POSIX signal sent during graceful drain (e.g. `"SIGTERM"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graceful_signal: Option<String>,
+}
+
+const fn default_drain_budget_ms() -> u64 {
+    5_000
+}
+
+fn default_supported_evacuation_tiers() -> Vec<EvacuationTier> {
+    vec![
+        EvacuationTier::Tier1Ram,
+        EvacuationTier::Tier2Nvme,
+        EvacuationTier::Tier3Oss,
+    ]
+}
+
+const fn default_cross_node_hydrate() -> bool {
+    true
+}
+
+/// Domain-agnostic, omitted-by-default workload evacuation & hydration contract (Issue #232).
+///
+/// Contains zero LLM, RL, or `PyTorch` concepts (`AGENTS.md` §2).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct EvacuationProfile {
+    /// Maximum wall-clock budget for `Quiesce + DrainState` in milliseconds
+    /// (e.g., Spot 30s = `25_000`, interactive scale-to-zero = `5_000`).
+    #[serde(default = "default_drain_budget_ms")]
+    pub drain_budget_ms: u64,
+    /// Ordered allowed target tiers for `DrainState`.
+    #[serde(default = "default_supported_evacuation_tiers")]
+    pub supported_tiers: Vec<EvacuationTier>,
+    /// Whether a `Suspended(manifest_ref)` workload may hydrate onto a different host.
+    #[serde(default = "default_cross_node_hydrate")]
+    pub cross_node_hydrate: bool,
+    /// Numeric priority class used by the scheduler when reclaiming GPU/CPU capacity
+    /// (lower values are preempted first).
+    #[serde(default)]
+    pub preemption_priority: i32,
+    /// Optional cooperative HTTP or signal hook.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook: Option<EvacuationHook>,
+}
+
+impl Default for EvacuationProfile {
+    fn default() -> Self {
+        Self {
+            drain_budget_ms: default_drain_budget_ms(),
+            supported_tiers: default_supported_evacuation_tiers(),
+            cross_node_hydrate: default_cross_node_hydrate(),
+            preemption_priority: 0,
+            hook: None,
+        }
+    }
+}
+
+impl EvacuationProfile {
+    /// Returns `true` when `tier` is allowed by this profile.
+    #[must_use]
+    pub fn supports_tier(&self, tier: EvacuationTier) -> bool {
+        self.supported_tiers.contains(&tier)
+    }
+
+    /// Validates profile bounds fail-closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `drain_budget_ms == 0`, `supported_tiers` is empty, or an HTTP hook
+    /// does not start with `http://` or `https://`.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.drain_budget_ms == 0 {
+            return Err("evacuation drain_budget_ms must be > 0".to_owned());
+        }
+        if self.supported_tiers.is_empty() {
+            return Err("evacuation supported_tiers must not be empty".to_owned());
+        }
+        if let Some(hook) = &self.hook {
+            for (name, url) in [
+                ("quiesce_http", hook.quiesce_http.as_deref()),
+                ("resume_http", hook.resume_http.as_deref()),
+            ] {
+                if let Some(raw) = url
+                    && !raw.starts_with("http://")
+                    && !raw.starts_with("https://")
+                {
+                    return Err(format!("{name} must use http:// or https:// scheme"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;

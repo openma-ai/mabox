@@ -259,6 +259,7 @@ mutants() {
         "crates/mabox-core/src/fsm/checkpoint/tier2_writeback.rs"
         "crates/mabox-core/src/fsm/checkpoint/upload_queue.rs"
         "crates/mabox-core/src/fsm/checkpoint/volatile_cache.rs"
+        "crates/mabox-core/src/fsm/evacuate_hydrate.rs"
         "crates/mabox-core/src/fsm/flat_rootfs_gc.rs"
         "crates/mabox-core/src/fsm/guest_vfs/bridge.rs"
         "crates/mabox-core/src/fsm/guest_vfs/service_proc.rs"

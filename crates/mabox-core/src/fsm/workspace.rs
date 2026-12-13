@@ -1976,6 +1976,7 @@ mod tests {
         assert!(is_base_disk_orphan_name("clean-src-74537-2"));
         assert!(is_base_disk_orphan_name(".staging-clean-src-74537-2-1"));
         assert!(is_base_disk_orphan_name("seed-src-74537-2"));
+        assert!(is_base_disk_orphan_name(".staging-seed-src-74537-2-1"));
         assert!(is_base_disk_orphan_name("delta-74537-2.bundle"));
         assert!(is_base_disk_orphan_name("base-meta.json.tmp.74537.1"));
         assert!(!is_base_disk_orphan_name("base.ext4"));
@@ -1998,6 +1999,10 @@ mod tests {
             "wt-00000000-base-init-12345-4",
             "a794cb75"
         ));
+        assert!(!is_orphan_base_builder_sandbox(
+            "other-a794cb75-base-init-12345-5",
+            "a794cb75"
+        ));
 
         assert_eq!(
             select_base_disk_seed_strategy(true, false),
@@ -2010,6 +2015,208 @@ mod tests {
         assert_eq!(
             select_base_disk_seed_strategy(false, false),
             BaseDiskSeedStrategy::SeedTar
+        );
+        assert_eq!(
+            select_base_disk_seed_strategy(false, true),
+            BaseDiskSeedStrategy::SeedTar
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn base_disk_lifecycle_fsm_covers_all_guards_and_transitions() {
+        let unlocked = BaseDiskLifecycleState::default();
+        let locked = BaseDiskLifecycleFsm::step(&unlocked, &BaseDiskLifecycleEvent::AcquireLock)
+            .unwrap()
+            .state;
+        let staged = BaseDiskLifecycleFsm::step(
+            &locked,
+            &BaseDiskLifecycleEvent::StageSeed(BaseDiskSeedStrategy::HostMke2fsPrepacked),
+        )
+        .unwrap()
+        .state;
+        let validated =
+            BaseDiskLifecycleFsm::step(&staged, &BaseDiskLifecycleEvent::ValidateBuilderOutput)
+                .unwrap();
+        assert_eq!(
+            validated.effects,
+            vec![BaseDiskLifecycleEffect::SuperblockValidated]
+        );
+        assert_eq!(
+            validated.state.stage,
+            BaseDiskBuildStage::Validated {
+                strategy: BaseDiskSeedStrategy::HostMke2fsPrepacked
+            }
+        );
+
+        // AcquireLock rejects already-locked/staged/validated states.
+        for s in [locked, staged, validated.state] {
+            assert_eq!(
+                BaseDiskLifecycleFsm::step(&s, &BaseDiskLifecycleEvent::AcquireLock),
+                Err(BaseDiskLifecycleError::LockAlreadyHeld)
+            );
+        }
+
+        // DestroyOrphanBuilderVm & SweepOrphanStaging require Locked and exact orphan state.
+        for s in [unlocked, staged, validated.state] {
+            assert_eq!(
+                BaseDiskLifecycleFsm::step(&s, &BaseDiskLifecycleEvent::DestroyOrphanBuilderVm),
+                Err(BaseDiskLifecycleError::LockRequired)
+            );
+            assert_eq!(
+                BaseDiskLifecycleFsm::step(&s, &BaseDiskLifecycleEvent::SweepOrphanStaging),
+                Err(BaseDiskLifecycleError::LockRequired)
+            );
+            assert_eq!(
+                BaseDiskLifecycleFsm::step(
+                    &s,
+                    &BaseDiskLifecycleEvent::StageSeed(BaseDiskSeedStrategy::SeedTar)
+                ),
+                Err(BaseDiskLifecycleError::LockRequired)
+            );
+        }
+        assert_eq!(
+            BaseDiskLifecycleFsm::step(&locked, &BaseDiskLifecycleEvent::DestroyOrphanBuilderVm),
+            Err(BaseDiskLifecycleError::NoOrphanVmPresent)
+        );
+        assert_eq!(
+            BaseDiskLifecycleFsm::step(&locked, &BaseDiskLifecycleEvent::SweepOrphanStaging),
+            Err(BaseDiskLifecycleError::NoOrphanStagingPresent)
+        );
+        let locked_vm_only = BaseDiskLifecycleState {
+            stage: BaseDiskBuildStage::Locked,
+            orphans: BaseDiskOrphanState::VmOnly,
+            published: BaseDiskPublishState::Unpublished,
+        };
+        assert_eq!(
+            BaseDiskLifecycleFsm::step(
+                &locked_vm_only,
+                &BaseDiskLifecycleEvent::SweepOrphanStaging
+            ),
+            Err(BaseDiskLifecycleError::OrphanVmStillRunning)
+        );
+        let vm_only_cleared = BaseDiskLifecycleFsm::step(
+            &locked_vm_only,
+            &BaseDiskLifecycleEvent::DestroyOrphanBuilderVm,
+        )
+        .unwrap();
+        assert_eq!(vm_only_cleared.state.orphans, BaseDiskOrphanState::Clean);
+        assert_eq!(
+            vm_only_cleared.effects,
+            vec![BaseDiskLifecycleEffect::OrphanBuilderVmDestroyed]
+        );
+
+        // ValidateBuilderOutput only accepts Staged.
+        for s in [unlocked, locked, validated.state] {
+            assert_eq!(
+                BaseDiskLifecycleFsm::step(&s, &BaseDiskLifecycleEvent::ValidateBuilderOutput),
+                Err(BaseDiskLifecycleError::InvalidStageTransition)
+            );
+        }
+
+        // AtomicPublish requires Validated + Clean, transitions to Locked + Published.
+        for s in [unlocked, locked, staged] {
+            assert_eq!(
+                BaseDiskLifecycleFsm::step(&s, &BaseDiskLifecycleEvent::AtomicPublish),
+                Err(BaseDiskLifecycleError::InvalidStageTransition)
+            );
+        }
+        let corrupt_validated = BaseDiskLifecycleState {
+            stage: BaseDiskBuildStage::Validated {
+                strategy: BaseDiskSeedStrategy::SeedTar,
+            },
+            orphans: BaseDiskOrphanState::StagingOnly,
+            published: BaseDiskPublishState::Unpublished,
+        };
+        assert_eq!(
+            BaseDiskLifecycleFsm::check_invariants(&corrupt_validated),
+            Err("INV-S30:NoStagingWhileOrphansPresent")
+        );
+        assert_eq!(
+            BaseDiskLifecycleFsm::step(&corrupt_validated, &BaseDiskLifecycleEvent::AtomicPublish),
+            Err(BaseDiskLifecycleError::OrphansMustBeSweptFirst)
+        );
+        let published =
+            BaseDiskLifecycleFsm::step(&validated.state, &BaseDiskLifecycleEvent::AtomicPublish)
+                .unwrap();
+        assert_eq!(published.state.stage, BaseDiskBuildStage::Locked);
+        assert_eq!(published.state.published, BaseDiskPublishState::Published);
+        assert_eq!(
+            published.effects,
+            vec![BaseDiskLifecycleEffect::BaseDiskPublished]
+        );
+
+        // ReleaseLock requires Locked + Clean, rejects Unlocked/Staged/Validated and any orphans.
+        for s in [unlocked, staged, validated.state] {
+            assert_eq!(
+                BaseDiskLifecycleFsm::step(&s, &BaseDiskLifecycleEvent::ReleaseLock),
+                Err(BaseDiskLifecycleError::InvalidStageTransition)
+            );
+        }
+        for orphan_state in [
+            BaseDiskOrphanState::StagingOnly,
+            BaseDiskOrphanState::VmOnly,
+            BaseDiskOrphanState::VmAndStaging,
+        ] {
+            let dirty_locked = BaseDiskLifecycleState {
+                stage: BaseDiskBuildStage::Locked,
+                orphans: orphan_state,
+                published: BaseDiskPublishState::Unpublished,
+            };
+            assert_eq!(
+                BaseDiskLifecycleFsm::step(&dirty_locked, &BaseDiskLifecycleEvent::ReleaseLock),
+                Err(BaseDiskLifecycleError::OrphansMustBeSweptFirst)
+            );
+        }
+        let released =
+            BaseDiskLifecycleFsm::step(&published.state, &BaseDiskLifecycleEvent::ReleaseLock)
+                .unwrap();
+        assert_eq!(released.state.stage, BaseDiskBuildStage::Unlocked);
+        assert_eq!(released.state.published, BaseDiskPublishState::Published);
+        assert_eq!(
+            released.effects,
+            vec![BaseDiskLifecycleEffect::FlockReleased]
+        );
+
+        // AbortStagedCleanly accepts Staged and Validated, rejects Unlocked and Locked.
+        for s in [unlocked, locked] {
+            assert_eq!(
+                BaseDiskLifecycleFsm::step(&s, &BaseDiskLifecycleEvent::AbortStagedCleanly),
+                Err(BaseDiskLifecycleError::InvalidStageTransition)
+            );
+        }
+        for s in [staged, validated.state] {
+            let aborted =
+                BaseDiskLifecycleFsm::step(&s, &BaseDiskLifecycleEvent::AbortStagedCleanly)
+                    .unwrap();
+            assert_eq!(aborted.state.stage, BaseDiskBuildStage::Unlocked);
+            assert_eq!(aborted.state.orphans, BaseDiskOrphanState::Clean);
+            assert_eq!(
+                aborted.effects,
+                vec![BaseDiskLifecycleEffect::FlockReleased]
+            );
+        }
+
+        // SigkillCallerMidBuild rejects Unlocked/Locked, sets StagingOnly from Validated.
+        for s in [unlocked, locked] {
+            assert_eq!(
+                BaseDiskLifecycleFsm::step(&s, &BaseDiskLifecycleEvent::SigkillCallerMidBuild),
+                Err(BaseDiskLifecycleError::InvalidStageTransition)
+            );
+        }
+        let killed_validated = BaseDiskLifecycleFsm::step(
+            &validated.state,
+            &BaseDiskLifecycleEvent::SigkillCallerMidBuild,
+        )
+        .unwrap();
+        assert_eq!(killed_validated.state.stage, BaseDiskBuildStage::Unlocked);
+        assert_eq!(
+            killed_validated.state.orphans,
+            BaseDiskOrphanState::StagingOnly
+        );
+        assert_eq!(
+            killed_validated.effects,
+            vec![BaseDiskLifecycleEffect::OrphansLeftForNextHolder]
         );
     }
 }

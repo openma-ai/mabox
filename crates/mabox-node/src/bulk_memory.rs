@@ -801,7 +801,7 @@ fn encode_header(hdr: BulkFrameHeader) -> [u8; BULK_FRAME_HEADER_BYTES] {
     out
 }
 
-fn read_frame_tcp(stream: &mut TcpStream) -> io::Result<Option<(BulkFrameHeader, Vec<u8>)>> {
+fn read_header_tcp(stream: &mut TcpStream) -> io::Result<Option<BulkFrameHeader>> {
     let mut raw_hdr = [0_u8; BULK_FRAME_HEADER_BYTES];
     match stream.read_exact(&mut raw_hdr) {
         Ok(()) => {}
@@ -845,30 +845,45 @@ fn read_frame_tcp(stream: &mut TcpStream) -> io::Result<Option<(BulkFrameHeader,
             ),
         ));
     }
-    let mut payload = vec![0_u8; payload_len];
-    if payload_len > 0 {
-        stream.read_exact(&mut payload)?;
-    }
-    if (flags & BULK_FLAG_HAS_CRC32C) != 0 {
-        let actual = crc32c_castagnoli(&payload);
-        if actual != crc32c {
+    Ok(Some(BulkFrameHeader {
+        opcode,
+        priority,
+        flags,
+        req_id,
+        payload_len,
+        crc32c,
+    }))
+}
+
+fn read_frame_tcp(stream: &mut TcpStream) -> io::Result<Option<(BulkFrameHeader, Vec<u8>)>> {
+    let Some(hdr) = read_header_tcp(stream)? else {
+        return Ok(None);
+    };
+    let mut payload = Vec::with_capacity(hdr.payload_len);
+    if hdr.payload_len > 0 {
+        stream
+            .take(hdr.payload_len as u64)
+            .read_to_end(&mut payload)?;
+        if payload.len() != hdr.payload_len {
             return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("BulkMemory CRC32C mismatch: expected={crc32c:#x}, actual={actual:#x}"),
+                io::ErrorKind::UnexpectedEof,
+                "truncated BulkMemory frame payload",
             ));
         }
     }
-    Ok(Some((
-        BulkFrameHeader {
-            opcode,
-            priority,
-            flags,
-            req_id,
-            payload_len,
-            crc32c,
-        },
-        payload,
-    )))
+    if (hdr.flags & BULK_FLAG_HAS_CRC32C) != 0 {
+        let actual = crc32c_castagnoli(&payload);
+        if actual != hdr.crc32c {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "BulkMemory CRC32C mismatch: expected={:#x}, actual={actual:#x}",
+                    hdr.crc32c
+                ),
+            ));
+        }
+    }
+    Ok(Some((hdr, payload)))
 }
 
 fn write_frame_tcp_paced(
@@ -941,6 +956,7 @@ fn write_frame_tcp_paced(
 /// # Errors
 ///
 /// Returns an I/O error if socket reads/writes fail.
+#[allow(clippy::too_many_lines)]
 pub fn handle_bulk_tcp_connection(
     mut stream: TcpStream,
     state: &SharedBulkMemoryState,
@@ -1011,6 +1027,26 @@ pub fn handle_bulk_tcp_connection(
         }
 
         let _qos_guard = state.qos.enter(hdr.priority);
+        // Zero-copy streaming fast path for untampered LAN `BatchGet` (eliminates
+        // intermediate multi-MiB response `Vec` assembly and per-chunk `.to_vec()` copies).
+        if hdr.opcode == BulkOpcode::BatchGet && (hdr.flags & BULK_FLAG_HAS_CRC32C) == 0 {
+            match handle_streaming_batch_get(&mut stream, state, hdr, &payload) {
+                Ok(()) => continue,
+                Err(StreamBatchError::Io(e)) => return Err(e),
+                Err(StreamBatchError::Protocol(msg)) => {
+                    send_response(
+                        &mut stream,
+                        state,
+                        hdr.req_id,
+                        hdr.priority,
+                        BulkOpcode::ResponseErr,
+                        msg.as_bytes(),
+                        0,
+                    )?;
+                    continue;
+                }
+            }
+        }
         let resp = dispatch_bulk_request(state, hdr, &payload);
         match resp {
             Ok(body) => {
@@ -1038,6 +1074,196 @@ pub fn handle_bulk_tcp_connection(
         }
     }
 
+    Ok(())
+}
+
+enum StreamBatchError {
+    Io(io::Error),
+    Protocol(String),
+}
+
+enum BulkBlobData {
+    Shared(Arc<[u8]>),
+    Owned(Vec<u8>),
+}
+
+impl BulkBlobData {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Shared(b) => b,
+            Self::Owned(v) => v,
+        }
+    }
+}
+
+fn resolve_key_shared(
+    state: &SharedBulkMemoryState,
+    key: &str,
+) -> Result<Option<BulkBlobData>, String> {
+    if let Some(mem) = &state.tier1_hot
+        && let Some(buf) = mem.get(key)
+    {
+        return Ok(Some(BulkBlobData::Shared(buf)));
+    }
+    if let Some(vc) = &state.volatile_cache
+        && let Some(buf) = vc.get(key).map_err(|e| e.to_string())?
+    {
+        return Ok(Some(BulkBlobData::Owned(buf)));
+    }
+    if let Some(store) = &state.layer_store
+        && let Ok(digest) = Digest::parse(key)
+        && let Some(path) = store.local_object_path(&digest)
+        && let Ok(buf) = std::fs::read(&path)
+    {
+        return Ok(Some(BulkBlobData::Owned(buf)));
+    }
+    Ok(None)
+}
+
+fn write_slice_paced_or_zc(
+    stream: &mut TcpStream,
+    data: &[u8],
+    priority: BulkPriorityClass,
+    qos: &BulkQosScheduler,
+    prefer_send_zc: bool,
+) -> io::Result<u64> {
+    if data.is_empty() {
+        return Ok(0);
+    }
+    let uncapped_fast = qos
+        .config
+        .policy_for(priority)
+        .max_bytes_per_sec()
+        .is_none()
+        && priority != BulkPriorityClass::Background;
+
+    if uncapped_fast {
+        #[cfg(target_os = "linux")]
+        if prefer_send_zc && data.len() >= 64 * 1024 {
+            use std::os::fd::AsRawFd;
+            let fd = stream.as_raw_fd();
+            if let Ok(sent) = zero_copy_send_memory_slice(fd, data)
+                && sent == data.len()
+            {
+                qos.pace_slice(priority, data.len());
+                return Ok(data.len() as u64);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = prefer_send_zc;
+        qos.pace_slice(priority, data.len());
+        stream.write_all(data)?;
+        return Ok(0);
+    }
+
+    let mut offset = 0_usize;
+    while offset < data.len() {
+        let end = (offset + QOS_PACING_SLICE_BYTES).min(data.len());
+        let slice = &data[offset..end];
+        qos.pace_slice(priority, slice.len());
+        stream.write_all(slice)?;
+        offset = end;
+    }
+    Ok(0)
+}
+
+fn handle_streaming_batch_get(
+    stream: &mut TcpStream,
+    state: &SharedBulkMemoryState,
+    hdr: BulkFrameHeader,
+    payload: &[u8],
+) -> Result<(), StreamBatchError> {
+    state.metrics.batch_gets.fetch_add(1, Ordering::Relaxed);
+    let mut cursor = payload;
+    let count = read_u32(&mut cursor).map_err(StreamBatchError::Protocol)?;
+    let mut items: Vec<Option<BulkBlobData>> = Vec::with_capacity(count as usize);
+    let mut payload_len = 4_usize;
+    for _ in 0..count {
+        let key = read_string_u16(&mut cursor).map_err(StreamBatchError::Protocol)?;
+        let maybe_blob = resolve_key_shared(state, &key).map_err(StreamBatchError::Protocol)?;
+        payload_len = payload_len
+            .checked_add(1)
+            .ok_or_else(|| StreamBatchError::Protocol("BatchGet length overflow".to_owned()))?;
+        if let Some(ref b) = maybe_blob {
+            let blen = b.as_slice().len();
+            let _ = u32::try_from(blen)
+                .map_err(|_| StreamBatchError::Protocol("payload exceeds u32".to_owned()))?;
+            payload_len = payload_len
+                .checked_add(4 + blen)
+                .ok_or_else(|| StreamBatchError::Protocol("BatchGet length overflow".to_owned()))?;
+        }
+        items.push(maybe_blob);
+    }
+    if payload_len > MAX_BULK_FRAME_PAYLOAD_BYTES {
+        return Err(StreamBatchError::Protocol(format!(
+            "BatchGet response {payload_len} exceeds limit {MAX_BULK_FRAME_PAYLOAD_BYTES}"
+        )));
+    }
+
+    let resp_hdr = BulkFrameHeader {
+        opcode: BulkOpcode::ResponseOk,
+        priority: hdr.priority,
+        flags: 0,
+        req_id: hdr.req_id,
+        payload_len,
+        crc32c: 0,
+    };
+    let mut prefix = [0_u8; BULK_FRAME_HEADER_BYTES + 4];
+    prefix[..BULK_FRAME_HEADER_BYTES].copy_from_slice(&encode_header(resp_hdr));
+    prefix[BULK_FRAME_HEADER_BYTES..].copy_from_slice(&count.to_be_bytes());
+    stream.write_all(&prefix).map_err(StreamBatchError::Io)?;
+
+    let mut zc_total = 0_u64;
+    for maybe_blob in &items {
+        if let Some(blob) = maybe_blob {
+            let slice = blob.as_slice();
+            let mut item_hdr = [0_u8; 5];
+            item_hdr[0] = 1;
+            let len_u32 = u32::try_from(slice.len()).unwrap_or(u32::MAX);
+            item_hdr[1..5].copy_from_slice(&len_u32.to_be_bytes());
+            #[cfg(target_os = "linux")]
+            if state.prefer_send_zc
+                && slice.len() >= 64 * 1024
+                && state
+                    .qos
+                    .config
+                    .policy_for(hdr.priority)
+                    .max_bytes_per_sec()
+                    .is_none()
+                && hdr.priority != BulkPriorityClass::Background
+            {
+                use std::os::fd::AsRawFd;
+                let _ = send_tcp_header_more(stream.as_raw_fd(), &item_hdr);
+            } else {
+                stream.write_all(&item_hdr).map_err(StreamBatchError::Io)?;
+            }
+            #[cfg(not(target_os = "linux"))]
+            stream.write_all(&item_hdr).map_err(StreamBatchError::Io)?;
+
+            let zc = write_slice_paced_or_zc(
+                stream,
+                slice,
+                hdr.priority,
+                &state.qos,
+                state.prefer_send_zc,
+            )
+            .map_err(StreamBatchError::Io)?;
+            zc_total = zc_total.saturating_add(zc);
+        } else {
+            stream.write_all(&[0_u8]).map_err(StreamBatchError::Io)?;
+        }
+    }
+
+    state.metrics.bytes_sent.fetch_add(
+        (BULK_FRAME_HEADER_BYTES + payload_len) as u64,
+        Ordering::Relaxed,
+    );
+    if zc_total > 0 {
+        state
+            .metrics
+            .zero_copy_bytes_sent
+            .fetch_add(zc_total, Ordering::Relaxed);
+    }
     Ok(())
 }
 
@@ -1377,6 +1603,7 @@ impl BulkMemoryClient {
     /// # Errors
     ///
     /// Returns an I/O error on wire failure or server error.
+    #[allow(clippy::too_many_lines)]
     pub fn batch_get(
         &mut self,
         keys: &[&str],
@@ -1389,7 +1616,91 @@ impl BulkMemoryClient {
         for k in keys {
             write_string_u16(&mut body, k)?;
         }
-        let flags = u8::from(self.verify_crc32c) * BULK_FLAG_HAS_CRC32C;
+
+        // Zero-copy streaming client path when CRC32C is disabled (trusted AZ LAN):
+        // avoids allocating a giant intermediate frame buffer and copying every chunk twice.
+        if !self.verify_crc32c {
+            let req_id = self.next_req_id;
+            self.next_req_id = self.next_req_id.wrapping_add(1);
+            let hdr = BulkFrameHeader {
+                opcode: BulkOpcode::BatchGet,
+                priority,
+                flags: 0,
+                req_id,
+                payload_len: body.len(),
+                crc32c: 0,
+            };
+            write_frame_tcp_paced(&mut self.stream, hdr, &body, None, false)?;
+
+            let resp_hdr = read_header_tcp(&mut self.stream)?.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "BulkMemory peer closed connection before replying",
+                )
+            })?;
+            if resp_hdr.req_id != req_id {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "BulkMemory response req_id mismatch: expected={req_id}, got={}",
+                        resp_hdr.req_id
+                    ),
+                ));
+            }
+            if resp_hdr.opcode == BulkOpcode::ResponseErr {
+                let mut err_buf = vec![0_u8; resp_hdr.payload_len];
+                if !err_buf.is_empty() {
+                    self.stream.read_exact(&mut err_buf)?;
+                }
+                return Err(io::Error::other(
+                    String::from_utf8_lossy(&err_buf).into_owned(),
+                ));
+            }
+            if resp_hdr.opcode != BulkOpcode::ResponseOk {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "unexpected BulkMemory response opcode {:?}",
+                        resp_hdr.opcode
+                    ),
+                ));
+            }
+            let mut count_bytes = [0_u8; 4];
+            self.stream.read_exact(&mut count_bytes)?;
+            let resp_count = u32::from_be_bytes(count_bytes) as usize;
+            let mut out = Vec::with_capacity(resp_count);
+            for _ in 0..resp_count {
+                let mut found = [0_u8; 1];
+                self.stream.read_exact(&mut found)?;
+                if found[0] == 0 {
+                    out.push(None);
+                } else {
+                    let mut len_bytes = [0_u8; 4];
+                    self.stream.read_exact(&mut len_bytes)?;
+                    let item_len = u32::from_be_bytes(len_bytes) as usize;
+                    if item_len > MAX_BULK_FRAME_PAYLOAD_BYTES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "BulkMemory item exceeds max frame size",
+                        ));
+                    }
+                    let mut buf = Vec::with_capacity(item_len);
+                    (&mut self.stream)
+                        .take(item_len as u64)
+                        .read_to_end(&mut buf)?;
+                    if buf.len() != item_len {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "truncated BulkMemory streaming BatchGet item",
+                        ));
+                    }
+                    out.push(Some(buf));
+                }
+            }
+            return Ok(out);
+        }
+
+        let flags = BULK_FLAG_HAS_CRC32C;
         let resp = self.roundtrip(BulkOpcode::BatchGet, priority, flags, &body)?;
         let mut cur = resp.as_slice();
         let resp_count =

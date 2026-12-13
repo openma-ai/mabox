@@ -53,7 +53,7 @@ ABLATIONS_DIR = ROOT / "benchmarks" / "results" / "ablations"
 VALIDATE_RESULT_PY = ROOT / "benchmarks" / "harness" / "validate_result.py"
 
 MUTATE_SUMMARY_RE = re.compile(
-    r"mutate\s+`[^`]+`:\s+(\d+)/(\d+)\s+mutants killed\s+\((\d+)%\)"
+    r"mutate\s+`[^`]+`:\s+(\d+)/(\d+)\s+(?:non-equivalent\s+)?mutants killed\s+\((\d+)%"
 )
 FORBIDDEN_HINT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("TODO(ilvm)", re.compile(r"\b(?:TODO|FIXME)\s*\(\s*ilvm\s*\)", re.IGNORECASE)),

@@ -1,7 +1,7 @@
 // First-Principles ILVM specification: Worktree `base.ext4` OS-Flock Mutual
 // Exclusion, Crash/SIGKILL Orphan Recovery (Builder VM + Staging Disks),
 // Fast Seed Packing (`mke2fs -d` / `seed.tar`), and Atomic Publication
-// (INV-S30, INV-L18).
+// (INV-S33, INV-L20).
 
 module base_disk_lifecycle version 1
 

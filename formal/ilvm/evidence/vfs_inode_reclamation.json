@@ -23,11 +23,15 @@
   },
   "verification": {
     "status": "OK",
+    "states_explored": 1550,
+    "edges_explored": 8174,
+    "unreachable_checkpoints": 0,
     "mutant_kill": {
       "killed": 25,
       "total": 25
     }
   },
+  "bugs_caught_by_ilvm": [],
   "hardware_escaped_bugs": [
     {
       "id": "HW-143-FUSE-1",

@@ -7,6 +7,7 @@ on:
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
+      - "runtime-deps.toml"
       - "crates/**"
       - "scripts/build-dev-rootfs.sh"
       - "scripts/build-firecracker-kernel.sh"
@@ -126,12 +127,12 @@ jobs:
           tar -xzf "${RUNNER_TEMP}/bins/mabox-prod-bins-linux-x86_64.tar.gz" \
             -C "${RUNNER_TEMP}/guest-bin" ./mabox-guest-agent
           chmod 0755 "${RUNNER_TEMP}/guest-bin/mabox-guest-agent"
-      - name: Cache Firecracker guest vmlinux by kernel build script hash
+      - name: Cache Firecracker guest vmlinux by kernel build script and runtime-deps hash
         id: kernel-cache
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/kernel-out
-          key: fc-vmlinux-x86_64-${{ hashFiles('scripts/build-firecracker-kernel.sh') }}
+          key: fc-vmlinux-x86_64-${{ hashFiles('scripts/build-firecracker-kernel.sh', 'runtime-deps.toml') }}
       - name: Install kernel & rootfs build dependencies
         run: |
           set -euo pipefail
@@ -147,13 +148,23 @@ jobs:
             --arch x86_64 \
             --out "${RUNNER_TEMP}/kernel-out" \
             --jobs "$(nproc)"
-      - name: Download latest Firecracker release binary (x86_64)
+      - name: Download pinned Firecracker release binary (x86_64) from runtime-deps.toml
         run: |
           set -euo pipefail
-          FC_TAG="$(curl -fsSL https://api.github.com/repos/firecracker-microvm/firecracker/releases/latest | jq -r .tag_name)"
-          echo "Downloading Firecracker ${FC_TAG}..."
-          curl -fsSL "https://github.com/firecracker-microvm/firecracker/releases/download/${FC_TAG}/firecracker-${FC_TAG}-x86_64.tgz" \
-            | tar -xz -C "${RUNNER_TEMP}"
+          read -r FC_VER FC_SHA256 < <(python3 -c '
+          import tomllib
+          with open("runtime-deps.toml", "rb") as f:
+              fc = tomllib.load(f)["firecracker"]
+          print(fc["version"], fc["sha256_x86_64"])
+          ')
+          FC_TAG="v${FC_VER#v}"
+          TGZ="${RUNNER_TEMP}/firecracker-${FC_TAG}-x86_64.tgz"
+          echo "Downloading pinned Firecracker ${FC_TAG}..."
+          curl -fsSL --retry 3 --retry-delay 2 \
+            "https://github.com/firecracker-microvm/firecracker/releases/download/${FC_TAG}/firecracker-${FC_TAG}-x86_64.tgz" \
+            -o "${TGZ}"
+          echo "${FC_SHA256}  ${TGZ}" | sha256sum -c -
+          tar -xzf "${TGZ}" -C "${RUNNER_TEMP}"
           install -m 0755 "${RUNNER_TEMP}/release-${FC_TAG}-x86_64/firecracker-${FC_TAG}-x86_64" \
             "${RUNNER_TEMP}/assets/firecracker"
           "${RUNNER_TEMP}/assets/firecracker" --version

@@ -47,57 +47,69 @@ pub(crate) fn default_docker_sock_path() -> PathBuf {
     std::env::temp_dir().join("mabox-docker.sock")
 }
 
-/// Validates Docker `HostConfig` against `mabox` fail-closed security boundaries.
+/// Validates Docker `HostConfig` against `mabox` fail-closed security boundaries
+/// by delegating to the verified pure FSM [`mabox_core::fsm::local_volume_container::evaluate_docker_host_config_admission`] (`INV-SEC10`).
 ///
 /// Explicitly rejects `--privileged`, `--pid=host`, `--ipc=host`, `--uts=host`,
-/// `--network=host`, `--cap-add`, and Docker-in-Docker socket mounts (`docker.sock`).
+/// `--network=host`, `--device`, `--cap-add`, and Docker-in-Docker socket mounts (`docker.sock`).
 pub(crate) fn validate_docker_host_config(host_cfg: &Value) -> Result<(), (u16, String)> {
-    if host_cfg.get("Privileged").and_then(Value::as_bool) == Some(true) {
-        return Err((
-            501,
-            "privileged containers (--privileged) are unsupported on mabox microVMs (fail-closed)"
-                .to_owned(),
-        ));
-    }
-    for (field, label) in [
-        ("PidMode", "--pid=host"),
-        ("IpcMode", "--ipc=host"),
-        ("UTSMode", "--uts=host"),
-        ("NetworkMode", "--network=host"),
-    ] {
-        if let Some(mode) = host_cfg.get(field).and_then(Value::as_str)
-            && mode.eq_ignore_ascii_case("host")
-        {
-            return Err((
-                501,
-                format!(
-                    "host namespace mode ({label}) is unsupported on mabox microVMs (fail-closed)"
-                ),
-            ));
-        }
-    }
-    if let Some(caps) = host_cfg.get("CapAdd").and_then(Value::as_array)
-        && !caps.is_empty()
-    {
+    use mabox_core::fsm::local_volume_container::{
+        DockerHostConfigPosture, evaluate_docker_host_config_admission,
+    };
+
+    let binds_docker_socket = host_cfg
+        .get("Binds")
+        .and_then(Value::as_array)
+        .is_some_and(|binds| {
+            binds.iter().filter_map(Value::as_str).any(|bind| {
+                bind.split_once(':').is_some_and(|(src, _)| {
+                    let lower = src.to_ascii_lowercase();
+                    lower.ends_with("docker.sock") || lower.contains("/docker.sock")
+                })
+            })
+        });
+    let has_host_devices = host_cfg
+        .get("Devices")
+        .and_then(Value::as_array)
+        .is_some_and(|devs| !devs.is_empty());
+    let caps = host_cfg.get("CapAdd").and_then(Value::as_array);
+    let requests_sys_admin_cap = caps.is_some_and(|arr| {
+        arr.iter().filter_map(Value::as_str).any(|c| {
+            let up = c.trim().to_ascii_uppercase();
+            up == "SYS_ADMIN" || up == "CAP_SYS_ADMIN" || up == "ALL"
+        })
+    });
+
+    let posture = DockerHostConfigPosture {
+        privileged: host_cfg.get("Privileged").and_then(Value::as_bool) == Some(true),
+        network_mode: host_cfg
+            .get("NetworkMode")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        pid_mode: host_cfg
+            .get("PidMode")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        ipc_mode: host_cfg
+            .get("IpcMode")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        uts_mode: host_cfg
+            .get("UTSMode")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        has_host_devices,
+        binds_docker_socket,
+        requests_sys_admin_cap,
+    };
+    evaluate_docker_host_config_admission(&posture).map_err(|err| (501, err.to_string()))?;
+
+    if caps.is_some_and(|arr| !arr.is_empty()) {
         return Err((
             501,
             "adding Linux capabilities (--cap-add) is unsupported on mabox microVMs (fail-closed)"
                 .to_owned(),
         ));
-    }
-    if let Some(binds) = host_cfg.get("Binds").and_then(Value::as_array) {
-        for bind in binds.iter().filter_map(Value::as_str) {
-            if let Some((src, _)) = bind.split_once(':') {
-                let lower = src.to_ascii_lowercase();
-                if lower.ends_with("docker.sock") || lower.contains("/docker.sock") {
-                    return Err((
-                        501,
-                        "Docker-in-Docker socket passthrough (docker.sock bind mount) is unsupported (fail-closed)"
-                            .to_owned(),
-                    ));
-                }
-            }
-        }
     }
     Ok(())
 }
@@ -1499,11 +1511,14 @@ async fn handle_container_stop(state: &Arc<DockerShimState>, id_or_name: &str) -
     };
     state.ingress_manager.unbind_sandbox(&sandbox_id).await;
 
+    let mut destroy_rev = 0u64;
+    let mut destroy_terminal = true;
     if let Ok(sb) = state
         .control_server
         .get_sandbox_typed(&tenant, &sandbox_id)
         .await
     {
+        destroy_rev = sb.revision;
         let destroy_body = json!({
             "op": "destroy",
             "tenant": tenant,
@@ -1520,6 +1535,7 @@ async fn handle_container_stop(state: &Arc<DockerShimState>, id_or_name: &str) -
         if let Ok(dval) = serde_json::from_slice::<Value>(&destroy_raw)
             && let Some(op_id) = dval["operation_id"].as_str()
         {
+            destroy_terminal = false;
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
             while tokio::time::Instant::now() < deadline {
                 let (ost, oraw) = state
@@ -1540,6 +1556,7 @@ async fn handle_container_stop(state: &Arc<DockerShimState>, id_or_name: &str) -
                         .as_str()
                         .unwrap_or_default();
                     if matches!(phase, "Succeeded" | "Failed" | "Cancelled") {
+                        destroy_terminal = true;
                         break;
                     }
                 }
@@ -1549,6 +1566,7 @@ async fn handle_container_stop(state: &Arc<DockerShimState>, id_or_name: &str) -
     }
     // Explicitly detach any mounted persistent volumes so immediate `docker compose down -v`
     // or immediate recreate (`down` -> `up`) never races async terminal-state detachment.
+    let mut all_volumes_detached = true;
     for mount in &mounts {
         if mount.kind == MountKind::Volume
             && let Some(vol) = &mount.volume
@@ -1559,7 +1577,7 @@ async fn handle_container_stop(state: &Arc<DockerShimState>, id_or_name: &str) -
             })
             .to_string()
             .into_bytes();
-            let _ = state
+            let (detach_status, _) = state
                 .control_server
                 .dispatch_json(
                     "POST",
@@ -1568,7 +1586,18 @@ async fn handle_container_stop(state: &Arc<DockerShimState>, id_or_name: &str) -
                     &detach_body,
                 )
                 .await;
+            if !(detach_status == 200 || detach_status == 404 || detach_status == 409) {
+                all_volumes_detached = false;
+            }
         }
+    }
+    if let Err(err) = mabox_core::fsm::local_volume_container::evaluate_stop_ack_barrier(
+        destroy_rev,
+        destroy_rev,
+        destroy_terminal,
+        all_volumes_detached,
+    ) {
+        return DockerHttpResponse::error(500, format!("stop barrier not satisfied: {err}"));
     }
 
     let auto_remove = {

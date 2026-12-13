@@ -1,0 +1,469 @@
+// First-Principles ILVM v1.0 specification for Issue #240:
+// Zero-sudo vsock:1030 PrivateMesh Relay, Single-Flight Auto-Wake,
+// Compose Dependency Health-Gate DAG, and Disjoint RWO Volume Stack Fork.
+//
+// Universal safety & liveness invariants:
+//   1. Compose `depends_on: service_healthy` barrier: dependent `app` NEVER
+//      starts while `db` is still `Stopped` or `Starting`
+//      (`INV_COMPOSE_DAG_HEALTH_GATE`).
+//   2. Single-flight auto-wake coalescing on `vsock:1030` `DIAL` and local
+//      host ingress: concurrent callers against a `Paused` peer coalesce onto
+//      at most one in-flight wake (`Resume` if assigned, `Restore` fallback if
+//      dormant/unassigned) (`INV_MESH_SINGLE_FLIGHT_AUTOWAKE`).
+//   3. Fail-closed mesh tenant/network isolation & relay binding: cross-tenant
+//      or cross-network dials NEVER succeed, and a forwarded flow strictly
+//      requires a bound vsock relay and a `Healthy` target
+//      (`INV_MESH_FAIL_CLOSED_ISOLATION`).
+//   4. Stack fork RWO volume disjointness: forking a compose stack ALWAYS
+//      branches attached RWO volumes onto a distinct child volume ID so parent
+//      and fork NEVER collide on the same RWO disk lock
+//      (`INV_STACK_FORK_VOLUME_BRANCH_DISJOINT`).
+//   5. Post-effect acknowledgment soundness across `Rejected | Ambiguous |
+//      Cancel(applied=true)` control-plane RPCs (`INV_ACK_SOUNDNESS`).
+//   6. Liveness: waking peers always converge (`Healthy` or `Paused` rollback),
+//      and uncertain wake/fork RPCs reconcile cleanly
+//      (`LIVE_PAUSED_PEER_AUTOWAKES`, `LIVE_RECONCILE_CONVERGES`).
+
+module vsock_mesh_and_compose_stack version 1
+
+type ServicePhase = enum {
+  Stopped,
+  Starting,
+  Healthy,
+  Paused,
+  Waking,
+}
+
+type AppPhase = enum {
+  Stopped,
+  Running,
+}
+
+state VsockMeshComposeStack {
+  db_phase: ServicePhase = Stopped,
+  app_phase: AppPhase = Stopped,
+  relay_bound: bool = false,
+  wake_inflight: bool = false,
+  wake_waiters: u64 = 0,
+  wake_rounds: u64 = 0,
+  flow_served: bool = false,
+  db_boot_acked: bool = false,
+  db_healthy_acked: bool = false,
+  app_started_acked: bool = false,
+  autopause_acked: bool = false,
+  wake_started_acked: bool = false,
+  wake_settled_acked: bool = false,
+  flow_acked: bool = false,
+  cross_tenant_dial_served: bool = false,
+  app_started_before_db_healthy: bool = false,
+  illegal_transition_fault: bool = false,
+  parent_vol_id: u64 = 1,
+  fork_vol_id: u64 = 0,
+  stack_forked: bool = false,
+  fork_acked: bool = false,
+  needs_reconcile: bool = false,
+  reconcile_while_clean: bool = false,
+}
+
+effects {
+  mutating apply_db_boot() -> ()
+    apply {
+      if db_phase == Stopped {
+        db_phase = Starting;
+        relay_bound = true;
+      } else {
+        if !(db_phase == Starting && relay_bound == true && db_boot_acked == false) {
+          illegal_transition_fault = true;
+        }
+      }
+    };
+
+  mutating apply_db_health_pass() -> ()
+    apply {
+      if db_phase == Starting {
+        db_phase = Healthy;
+      } else {
+        if !(db_phase == Healthy && db_healthy_acked == false) {
+          illegal_transition_fault = true;
+        }
+      }
+    };
+
+  mutating apply_app_start() -> ()
+    apply {
+      if app_phase == Stopped {
+        if db_phase == Stopped || db_phase == Starting {
+          app_started_before_db_healthy = true;
+        } else {
+          app_phase = Running;
+        }
+      } else {
+        if !(app_phase == Running && app_started_acked == false) {
+          illegal_transition_fault = true;
+        }
+      }
+    };
+
+  mutating apply_db_autopause() -> ()
+    apply {
+      if db_phase == Healthy && wake_inflight == false && wake_waiters == 0 {
+        db_phase = Paused;
+        wake_settled_acked = false;
+      } else {
+        if !(db_phase == Paused && autopause_acked == false) {
+          illegal_transition_fault = true;
+        }
+      }
+    };
+
+  mutating apply_begin_single_flight_wake() -> ()
+    apply {
+      if db_phase == Paused && wake_inflight == false && wake_rounds < 2 {
+        db_phase = Waking;
+        wake_inflight = true;
+        wake_waiters = 1;
+        wake_rounds = wake_rounds + 1;
+        autopause_acked = false;
+        wake_settled_acked = false;
+      } else {
+        if !(db_phase == Waking && wake_inflight == true && wake_started_acked == false) {
+          illegal_transition_fault = true;
+        }
+      }
+    };
+
+  mutating apply_complete_wake() -> ()
+    apply {
+      if db_phase == Waking && wake_inflight == true {
+        db_phase = Healthy;
+        wake_inflight = false;
+        wake_waiters = 0;
+        wake_started_acked = false;
+      } else {
+        if !(db_phase == Healthy && wake_inflight == false && wake_rounds >= 1 && wake_settled_acked == false) {
+          illegal_transition_fault = true;
+        }
+      }
+    };
+
+  mutating apply_fail_wake() -> ()
+    apply {
+      if db_phase == Waking && wake_inflight == true {
+        db_phase = Paused;
+        wake_inflight = false;
+        wake_waiters = 0;
+        wake_started_acked = false;
+      } else {
+        if !(db_phase == Paused && wake_inflight == false && wake_rounds >= 1 && wake_settled_acked == false) {
+          illegal_transition_fault = true;
+        }
+      }
+    };
+
+  mutating apply_serve_mesh_flow() -> ()
+    apply {
+      if relay_bound == true && db_phase == Healthy && app_phase == Running {
+        flow_served = true;
+      } else {
+        if !(flow_served == true && flow_acked == false) {
+          illegal_transition_fault = true;
+        }
+      }
+    };
+
+  mutating apply_stack_fork() -> ()
+    apply {
+      if stack_forked == false && (db_phase == Healthy || db_phase == Paused) {
+        fork_vol_id = 2;
+        stack_forked = true;
+      } else {
+        if !(stack_forked == true && fork_vol_id == 2 && fork_acked == false) {
+          illegal_transition_fault = true;
+        }
+      }
+    };
+}
+
+invariant INV_COMPOSE_DAG_HEALTH_GATE
+  "Dependent app service NEVER starts before db passes its service_healthy check and no illegal lifecycle transitions occur" {
+  app_started_before_db_healthy == false &&
+  illegal_transition_fault == false &&
+  reconcile_while_clean == false &&
+  (app_phase == Running => (db_phase != Stopped && db_phase != Starting && relay_bound == true))
+}
+
+invariant INV_MESH_SINGLE_FLIGHT_AUTOWAKE
+  "Concurrent vsock/ingress dials coalesce onto at most one in-flight wake with bounded waiters" {
+  wake_waiters <= 2 &&
+  wake_rounds <= 2 &&
+  (wake_waiters > 0 => (wake_inflight == true && db_phase == Waking)) &&
+  (wake_inflight == true => (db_phase == Waking && wake_waiters >= 1)) &&
+  (db_phase == Waking => wake_inflight == true)
+}
+
+invariant INV_MESH_FAIL_CLOSED_ISOLATION
+  "Cross-tenant/cross-network dials NEVER succeed and served flows require a bound vsock relay" {
+  cross_tenant_dial_served == false &&
+  (flow_served == true => (relay_bound == true && app_phase == Running))
+}
+
+invariant INV_STACK_FORK_VOLUME_BRANCH_DISJOINT
+  "Forking a compose stack allocates a strictly disjoint child RWO volume ID" {
+  parent_vol_id == 1 &&
+  (stack_forked == true => (fork_vol_id != 0 && fork_vol_id != parent_vol_id)) &&
+  (stack_forked == false => fork_vol_id == 0)
+}
+
+invariant INV_ACK_SOUNDNESS
+  "Every caller-visible lifecycle, wake, mesh flow, and stack fork ack strictly requires committed underlying state" {
+  (db_boot_acked == true => (db_phase != Stopped && relay_bound == true)) &&
+  (db_healthy_acked == true => (db_phase != Stopped && db_phase != Starting)) &&
+  (app_started_acked == true => app_phase == Running) &&
+  (autopause_acked == true => db_phase == Paused) &&
+  (wake_started_acked == true => (db_phase == Waking && wake_inflight == true && wake_waiters >= 1)) &&
+  (wake_settled_acked == true => (wake_inflight == false && wake_rounds >= 1 && (db_phase == Healthy || db_phase == Paused))) &&
+  (flow_acked == true => (flow_served == true && relay_bound == true && app_phase == Running)) &&
+  (fork_acked == true => (stack_forked == true && fork_vol_id == 2 && fork_vol_id != parent_vol_id))
+}
+
+eventually strong_fair LIVE_PAUSED_PEER_AUTOWAKES
+  "Every in-flight vsock/ingress auto-wake eventually settles to Healthy or rolls back cleanly to Paused" {
+  (db_phase == Waking) ~> (db_phase == Healthy || db_phase == Paused)
+}
+
+eventually strong_fair LIVE_RECONCILE_CONVERGES
+  "Uncertain wake or fork RPCs always reconcile cleanly" {
+  needs_reconcile == true ~> needs_reconcile == false
+}
+
+// Step 1: Boot db service and bind per-sandbox vsock:1030 PrivateMesh relay.
+flow boot_db_service()
+  requires db_phase == Stopped && needs_reconcile == false
+{
+  needs_reconcile = true;
+  @boot_db
+  perform apply_db_boot() on {
+    Rejected => {
+      needs_reconcile = false;
+      return Err("db_boot_rejected");
+    },
+    Ambiguous => {
+      return Err("db_boot_ambiguous");
+    }
+  };
+  needs_reconcile = false;
+  db_boot_acked = true;
+  return Ok();
+}
+
+// Step 2: db healthcheck passes (`service_healthy` gate satisfied).
+flow db_becomes_healthy()
+  requires db_phase == Starting && needs_reconcile == false
+{
+  needs_reconcile = true;
+  @db_healthy
+  perform apply_db_health_pass() on {
+    Rejected => {
+      needs_reconcile = false;
+      return Err("healthcheck_rejected");
+    },
+    Ambiguous => {
+      return Err("healthcheck_ambiguous");
+    }
+  };
+  needs_reconcile = false;
+  db_healthy_acked = true;
+  return Ok();
+}
+
+// Step 3: Start dependent app service strictly after db is Healthy.
+flow start_dependent_app()
+  requires app_phase == Stopped && db_phase == Healthy && relay_bound == true && needs_reconcile == false
+{
+  needs_reconcile = true;
+  @start_app
+  perform apply_app_start() on {
+    Rejected => {
+      needs_reconcile = false;
+      return Err("app_start_rejected");
+    },
+    Ambiguous => {
+      return Err("app_start_ambiguous");
+    }
+  };
+  needs_reconcile = false;
+  app_started_acked = true;
+  return Ok();
+}
+
+// Step 4: Idle db auto-pauses (`mabox.autopause`) when no wake is in flight.
+flow autopause_idle_db()
+  requires db_phase == Healthy && wake_inflight == false && wake_waiters == 0 && needs_reconcile == false
+{
+  needs_reconcile = true;
+  @autopause_db
+  perform apply_db_autopause() on {
+    Rejected => {
+      needs_reconcile = false;
+      return Err("autopause_rejected");
+    },
+    Ambiguous => {
+      return Err("autopause_ambiguous");
+    }
+  };
+  needs_reconcile = false;
+  autopause_acked = true;
+  return Ok();
+}
+
+// Step 5a: First caller dialing paused db over vsock:1030 starts a single-flight wake.
+flow vsock_dial_wakes_paused_db()
+  requires db_phase == Paused && relay_bound == true && wake_inflight == false && wake_rounds < 2 && needs_reconcile == false
+{
+  needs_reconcile = true;
+  @begin_wake
+  perform apply_begin_single_flight_wake() on {
+    Rejected => {
+      needs_reconcile = false;
+      return Err("wake_rejected");
+    },
+    Ambiguous => {
+      return Err("wake_ambiguous");
+    }
+  };
+  needs_reconcile = false;
+  wake_started_acked = true;
+  return Ok();
+}
+
+// Step 5b: Concurrent second caller coalesces onto the existing in-flight wake (no duplicate wake RPC).
+flow coalesce_second_waiter()
+  requires db_phase == Waking && wake_inflight == true && wake_waiters == 1 && needs_reconcile == false
+{
+  wake_waiters = 2;
+  return Ok();
+}
+
+// Step 5c: Wake succeeds (Resume or Restore fallback), transitioning db back to Healthy.
+flow complete_db_wake()
+  requires db_phase == Waking && wake_inflight == true && needs_reconcile == false
+{
+  needs_reconcile = true;
+  @complete_wake
+  perform apply_complete_wake() on {
+    Rejected => {
+      needs_reconcile = false;
+      return Err("wake_complete_rejected");
+    },
+    Ambiguous => {
+      return Err("wake_complete_ambiguous");
+    }
+  };
+  needs_reconcile = false;
+  wake_settled_acked = true;
+  return Ok();
+}
+
+// Step 5d: Wake fails cleanly, releasing coalesced waiters and returning to Paused.
+flow abort_db_wake()
+  requires db_phase == Waking && wake_inflight == true && needs_reconcile == false
+{
+  needs_reconcile = true;
+  @fail_wake
+  perform apply_fail_wake() on {
+    Rejected => {
+      needs_reconcile = false;
+      return Err("wake_fail_rejected");
+    },
+    Ambiguous => {
+      return Err("wake_fail_ambiguous");
+    }
+  };
+  needs_reconcile = false;
+  wake_settled_acked = true;
+  return Ok();
+}
+
+// Step 6: Forward verified same-tenant/same-network vsock:1030 mesh flow once db is Healthy.
+flow forward_mesh_flow()
+  requires relay_bound == true && app_phase == Running && db_phase == Healthy && needs_reconcile == false
+{
+  needs_reconcile = true;
+  @serve_flow
+  perform apply_serve_mesh_flow() on {
+    Rejected => {
+      needs_reconcile = false;
+      return Err("flow_rejected");
+    },
+    Ambiguous => {
+      return Err("flow_ambiguous");
+    }
+  };
+  needs_reconcile = false;
+  flow_acked = true;
+  return Ok();
+}
+
+// Adversarial cross-tenant or cross-network vsock DIAL MUST fail closed.
+flow reject_cross_tenant_dial() {
+  if cross_tenant_dial_served == true {
+    illegal_transition_fault = true;
+  }
+  return Err("mesh_policy_denied");
+}
+
+// Step 7: Fork entire compose stack with CoW-branched disjoint RWO child volume ID.
+flow fork_compose_stack()
+  requires stack_forked == false && (db_phase == Healthy || db_phase == Paused) && needs_reconcile == false
+{
+  needs_reconcile = true;
+  @fork_stack
+  perform apply_stack_fork() on {
+    Rejected => {
+      needs_reconcile = false;
+      return Err("fork_rejected");
+    },
+    Ambiguous => {
+      return Err("fork_ambiguous");
+    }
+  };
+  needs_reconcile = false;
+  fork_acked = true;
+  return Ok();
+}
+
+// Reconcile uncertain RPC outcomes by refreshing authoritative control-plane state.
+flow reconcile_ambiguous_rpc()
+  requires needs_reconcile == true
+{
+  if needs_reconcile == false {
+    reconcile_while_clean = true;
+    return Err("reconcile_not_needed");
+  }
+  if db_phase == Stopped {
+    db_boot_acked = false;
+  }
+  if db_phase == Stopped || db_phase == Starting {
+    db_healthy_acked = false;
+  }
+  if app_phase != Running {
+    app_started_acked = false;
+  }
+  if db_phase != Paused {
+    autopause_acked = false;
+  }
+  if db_phase != Waking {
+    wake_started_acked = false;
+  }
+  if wake_inflight == true {
+    wake_settled_acked = false;
+  }
+  if flow_served == false {
+    flow_acked = false;
+  }
+  if stack_forked == false {
+    fork_acked = false;
+  }
+  needs_reconcile = false;
+  return Ok();
+}

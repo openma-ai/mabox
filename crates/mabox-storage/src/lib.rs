@@ -16,6 +16,7 @@ pub mod pack;
 pub mod peer;
 pub mod telemetry_spool;
 pub mod upload_queue;
+pub mod volatile_cache;
 pub mod working_set;
 pub mod writeback;
 pub use bdp::{
@@ -82,6 +83,11 @@ pub use upload_queue::{
     CheckpointLocalCommit, CheckpointUploadConfig, CheckpointUploadManager,
     CheckpointUploadOutcome, DEFAULT_SNAPSHOT_UPLOAD_CONCURRENCY, MAX_SNAPSHOT_UPLOAD_CONCURRENCY,
     PendingRemoteUpload,
+};
+pub use volatile_cache::{
+    DEFAULT_MAX_PIN_REFS_PER_KEY, DEFAULT_SPILLOVER_QUEUE_CAPACITY,
+    DEFAULT_VOLATILE_CACHE_MAX_BYTES, EvictByTagReport, PinReceipt, Tier2VolatileCacheStore,
+    VolatileCacheConfig, VolatileCacheError, VolatileCacheMetricsSnapshot, crc32c_castagnoli,
 };
 pub use working_set::{
     CheckpointWorkingSet, DEFAULT_ROOTFS_WORKING_SET_MAX_BYTES, DEFAULT_WORKING_SET_MAX_BYTES,

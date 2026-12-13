@@ -17,6 +17,7 @@ pub mod protocol;
 pub mod quorum_wal;
 pub mod rootfs;
 pub mod server;
+pub mod tier1_ram;
 
 use std::fmt;
 use std::io;
@@ -51,6 +52,11 @@ pub use rootfs::{
     RootfsWorkingSetTrace, UblkCowWritableCloneBackend,
 };
 pub use server::{UblkMetricsServerHandle, UblkProviderServer, start_metrics_server};
+pub use tier1_ram::{
+    DEFAULT_PINNED_SLAB_PERCENT, DeviceMemoryRegistrar, MAX_PINNED_SLAB_PERCENT, MemoryDeviceKind,
+    MemoryRegion, PINNED_SLAB_ALIGNMENT, PinnedSlabGuard, Tier1RamConfig, Tier1RamError,
+    Tier1RamManager, Tier1RamStatsSnapshot, UnpinnedPoolGuard,
+};
 
 /// Errors returned by the ADR-008 shared-memory provider daemon.
 #[derive(Debug)]

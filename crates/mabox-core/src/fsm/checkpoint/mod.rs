@@ -6,6 +6,7 @@
 //! - [`upload_queue`]: Disk-admission backpressure, reservation conservation, worker claim, retry, and wait barrier (`UploadQueueFsm`).
 //! - [`peer_fetch`]: Single-flight peer blob fetch leader RAII guard (`InFlightFetchFsm`).
 //! - [`tier2_writeback`]: Tier-2 immutable striped write-back, dirty-pin non-eviction, chained quorum, and post-OSS pruning (`Tier2WriteBackFsm`, `INV-S20`, `INV-L7`, ADR-023).
+//! - [`volatile_cache`]: Tier-1 Pinned/Unpinned RAM slab hard cap & Tier-2 `VolatileCache` `Pin`/`EvictByTag`/cold-spillover isolation (`VolatileCacheLifecycleFsm`, `INV-S32`, `INV-L19`, Issue #231).
 
 pub mod exchange;
 pub mod lifecycle;
@@ -21,9 +22,11 @@ pub mod tier2_writeback;
 )]
 pub mod tier2_writeback_v1;
 pub mod upload_queue;
+pub mod volatile_cache;
 
 pub use exchange::*;
 pub use lifecycle::*;
 pub use peer_fetch::*;
 pub use tier2_writeback::*;
 pub use upload_queue::*;
+pub use volatile_cache::*;

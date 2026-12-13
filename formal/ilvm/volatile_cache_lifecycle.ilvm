@@ -1,0 +1,332 @@
+// First-Principles ILVM v1.0 specification: Tier-1 Pinned/Unpinned RAM Slab &
+// Tier-2 VolatileCache Lifecycle (`Pin(ref_count)`, lease expiry, `EvictByTag(gen)`,
+// hard-capped Pinned DMA slab, and non-blocking cold Tier-3 Spillover isolation,
+// Issue #231).
+//
+// Proves all 4 mandatory safety invariants + 2 strong-fairness liveness properties:
+//   1. `INV_PINNED_SLAB_HARD_CAP`: Tier-1 Pinned DMA/RDMA slab allocation NEVER
+//      exceeds `pinned_cap` (2 units), NEVER underflows, and every allocation ack
+//      witnesses a real OS `mlock` transition.
+//   2. `INV_PINNED_NEVER_EVICTED`: Any `VolatileCache` entry holding an active,
+//      unexpired pin (`pin_refs > 0 && lease_expired == false`) is NEVER LRU-evicted
+//      (`evicted_pinned == false`), and pin ref-counts never overflow/underflow.
+//   3. `INV_EVICT_BY_TAG_COMPLETE`: Advancing `current_tag_gen` via `EvictByTag`
+//      prevents stale-tag reads (`stale_tag_served == false`) and reclaims obsolete
+//      unpinned entries cleanly.
+//   4. `INV_SPILLOVER_NON_BLOCKING_ISOLATED`: Optional cold Tier-3 OSS spillover
+//      NEVER blocks hot cache operations, NEVER resurrects or corrupts local cache
+//      slots across `Rejected | Ambiguous` failures, and never acks unapplied puts.
+//   5. Liveness (`LIVE_OBSOLETE_TAG_RECLAIMED`, `LIVE_SPILLOVER_CONVERGES`):
+//      Under fair lease expiry / reclaim / spillover completion, every obsolete-tag
+//      entry is reclaimed and every in-flight spillover settles cleanly.
+
+module volatile_cache_lifecycle version 1
+
+type SlotPhase = enum { Absent, Live }
+type SpillPhase = enum { SpillIdle, SpillInFlight, Spilled }
+
+state VolatileCacheLifecycleFsm {
+  // Tier-1 Pinned DMA/RDMA slab accounting (hard cap = 2).
+  pinned_used: u64 = 0,
+
+  // Tier-2 VolatileCache slot state.
+  phase: SlotPhase = Absent,
+  // Active reference-counted pins on the resident entry (0..=2).
+  pin_refs: u64 = 0,
+  // True once the resident entry's pin lease TTL has elapsed.
+  lease_expired: bool = false,
+  // Monotonic active tag generation (1..=2). `EvictByTag` advances 1 -> 2.
+  monotonic current_tag_gen: u64 = 1,
+  // Tag generation stamped on the resident slot (0 when Absent, 1..=2 when Live).
+  slot_tag_gen: u64 = 0,
+  // Non-blocking background cold Tier-3 spillover state.
+  spill_state: SpillPhase = SpillIdle,
+
+  // Effect-vs-ack soundness witnesses for real I/O / OS boundaries (compact, zero vacuity).
+  pinned_alloc_done: bool = false,
+  pinned_alloc_acked: bool = false,
+  put_done: bool = false,
+  put_acked: bool = false,
+  evict_done: bool = false,
+  evict_acked: bool = false,
+  tag_evict_done: bool = false,
+  tag_evict_acked: bool = false,
+  spill_done: bool = false,
+  spill_acked: bool = false,
+
+  // Safety violation latches (must remain false in every reachable state).
+  pinned_cap_breached: bool = false,
+  pinned_underflow: bool = false,
+  put_overwrite_corrupt: bool = false,
+  invalid_pin_op: bool = false,
+  pin_underflow: bool = false,
+  evicted_pinned: bool = false,
+  stale_tag_served: bool = false,
+  tag_gen_overflow: bool = false,
+}
+
+effects {
+  // CAS-guarded OS `mmap`/`mlock` allocation of one Tier-1 Pinned DMA slab unit (hard cap = 2).
+  mutating slab_alloc_pinned(expected_used: u64) -> ()
+    apply {
+      if pinned_used == expected_used {
+        if pinned_used < 2 {
+          pinned_used = pinned_used + 1;
+          pinned_alloc_done = true;
+        } else {
+          pinned_cap_breached = true;
+        }
+      }
+    };
+
+  // NVMe slot write into Tier-2 VolatileCache stamped with `current_tag_gen`.
+  mutating cache_put_volatile(expected_gen: u64) -> ()
+    apply {
+      if phase == Absent {
+        phase = Live;
+        pin_refs = 0;
+        lease_expired = false;
+        slot_tag_gen = current_tag_gen;
+        spill_state = SpillIdle;
+        put_done = true;
+      } else {
+        if pin_refs > 0 || slot_tag_gen != expected_gen {
+          put_overwrite_corrupt = true;
+        }
+      }
+    };
+
+  // LRU ring eviction of a resident entry; MUST reject active unexpired pins.
+  mutating cache_lru_evict() -> ()
+    apply {
+      if phase == Live {
+        if pin_refs > 0 && lease_expired == false {
+          evicted_pinned = true;
+        } else {
+          phase = Absent;
+          pin_refs = 0;
+          lease_expired = false;
+          slot_tag_gen = 0;
+          spill_state = SpillIdle;
+          evict_done = true;
+        }
+      }
+    };
+
+  // O(1) generation invalidation (`EvictByTag`), CAS-guarded by `expected_gen`.
+  mutating cache_evict_by_tag(expected_gen: u64) -> ()
+    apply {
+      if current_tag_gen == expected_gen {
+        if current_tag_gen < 2 {
+          current_tag_gen = current_tag_gen + 1;
+          tag_evict_done = true;
+          if phase == Live && slot_tag_gen < current_tag_gen {
+            spill_state = SpillIdle;
+            if pin_refs == 0 || lease_expired == true {
+              phase = Absent;
+              pin_refs = 0;
+              lease_expired = false;
+              slot_tag_gen = 0;
+            }
+          }
+        } else {
+          tag_gen_overflow = true;
+        }
+      }
+    };
+
+  // Background Tier-3 OSS cold spillover upload for a live current-tag entry.
+  mutating oss_cold_spillover(expected_tag: u64) -> ()
+    apply {
+      if phase == Live && slot_tag_gen == expected_tag && slot_tag_gen == current_tag_gen {
+        spill_state = Spilled;
+        spill_done = true;
+      } else {
+        // Evicted or tag-invalidated while spillover was in-flight: NEVER resurrect.
+        spill_state = SpillIdle;
+      }
+    };
+}
+
+invariant INV_PINNED_SLAB_HARD_CAP "Tier-1 Pinned DMA/RDMA slab NEVER exceeds hard cap (2), never underflows, and acks witness real allocations" {
+  pinned_cap_breached == false &&
+  pinned_underflow == false &&
+  pinned_used <= 2 &&
+  (pinned_alloc_acked == true => pinned_alloc_done == true)
+}
+
+invariant INV_PINNED_NEVER_EVICTED "VolatileCache entries with active unexpired pin_refs > 0 are NEVER LRU-evicted and pin refcounts never corrupt" {
+  evicted_pinned == false &&
+  invalid_pin_op == false &&
+  pin_underflow == false &&
+  put_overwrite_corrupt == false &&
+  pin_refs <= 2 &&
+  (put_acked == true => put_done == true) &&
+  (evict_acked == true => evict_done == true) &&
+  (phase == Absent => pin_refs == 0 && lease_expired == false && slot_tag_gen == 0 && spill_state == SpillIdle) &&
+  (pin_refs == 0 => lease_expired == false)
+}
+
+invariant INV_EVICT_BY_TAG_COMPLETE "EvictByTag advances current_tag_gen monotonically, never overflows, and never serves stale-tag entries" {
+  stale_tag_served == false &&
+  tag_gen_overflow == false &&
+  current_tag_gen >= 1 &&
+  current_tag_gen <= 2 &&
+  slot_tag_gen <= current_tag_gen &&
+  (phase == Live => slot_tag_gen >= 1) &&
+  (tag_evict_acked == true => tag_evict_done == true)
+}
+
+invariant INV_SPILLOVER_NON_BLOCKING_ISOLATED "Cold Tier-3 spillover never blocks hot writes, never resurrects evicted slots, and never acks unapplied puts" {
+  (spill_acked == true => spill_done == true) &&
+  (spill_state == Spilled => phase == Live && slot_tag_gen == current_tag_gen)
+}
+
+eventually strong_fair LIVE_OBSOLETE_TAG_RECLAIMED "Under fair lease expiry and reclamation, every obsolete-tag entry is eventually reclaimed" {
+  (phase == Live && slot_tag_gen < current_tag_gen) ~> (phase == Absent)
+}
+
+eventually strong_fair LIVE_SPILLOVER_CONVERGES "Under fair background execution, every in-flight cold spillover converges to Idle or Spilled" {
+  (spill_state == SpillInFlight) ~> (spill_state == SpillIdle || spill_state == Spilled)
+}
+
+// Allocate Tier-1 Pinned slab strictly within hard cap (CAS-guarded).
+flow alloc_pinned_slab_bounded()
+  requires pinned_used < 2
+{
+  let before = pinned_used;
+  @alloc_pinned
+  perform slab_alloc_pinned(before) on {
+    Rejected | Ambiguous => {
+      return Err("pinned_alloc_retry");
+    }
+  };
+  pinned_alloc_acked = true;
+  return Ok();
+}
+
+// Release Tier-1 Pinned slab unit (in-memory RAII drop).
+flow free_pinned_slab_unit()
+  requires pinned_used > 0
+{
+  if pinned_used == 0 {
+    pinned_underflow = true;
+    return Err("pinned_underflow");
+  }
+  pinned_used = pinned_used - 1;
+  return Ok();
+}
+
+// Hot-path VolatileCache put: non-blocking regardless of cold spillover state.
+flow put_volatile_entry()
+  requires phase == Absent
+{
+  let expected_gen = current_tag_gen;
+  @put_volatile
+  perform cache_put_volatile(expected_gen) on {
+    Rejected | Ambiguous => {
+      return Err("put_volatile_retry");
+    }
+  };
+  put_acked = true;
+  return Ok();
+}
+
+// Lookup read guard: strictly rejects obsolete tags before serving payload.
+flow read_volatile_entry()
+  requires phase == Live && slot_tag_gen == current_tag_gen
+{
+  if phase != Live || slot_tag_gen < current_tag_gen {
+    stale_tag_served = true;
+    return Err("stale_tag_miss");
+  }
+  return Ok();
+}
+
+// Acquire reference-counted pin on a live current-tag entry (in-memory mutex).
+flow pin_volatile_entry()
+  requires phase == Live && slot_tag_gen == current_tag_gen && pin_refs < 2
+{
+  if phase != Live || slot_tag_gen < current_tag_gen || pin_refs >= 2 {
+    invalid_pin_op = true;
+    return Err("invalid_pin");
+  }
+  pin_refs = pin_refs + 1;
+  lease_expired = false;
+  return Ok();
+}
+
+// Release one pin reference (in-memory mutex).
+flow unpin_volatile_entry()
+  requires phase == Live && pin_refs > 0
+{
+  if phase != Live || pin_refs == 0 {
+    pin_underflow = true;
+    return Err("pin_underflow");
+  }
+  pin_refs = pin_refs - 1;
+  if pin_refs == 0 {
+    lease_expired = false;
+  }
+  return Ok();
+}
+
+// Ambient physical clock tick: expires pin lease TTL on a pinned entry.
+flow clock_tick_pin_lease()
+  requires phase == Live && pin_refs > 0 && lease_expired == false
+{
+  lease_expired = true;
+  return Ok();
+}
+
+// LRU eviction under cache pressure: strictly guarded against active unexpired pins.
+flow lru_evict_unpinned_or_expired()
+  requires phase == Live && (pin_refs == 0 || lease_expired == true)
+{
+  @lru_evict
+  perform cache_lru_evict() on {
+    Rejected | Ambiguous => {
+      return Err("lru_evict_retry");
+    }
+  };
+  evict_acked = true;
+  return Ok();
+}
+
+// O(1) generation invalidation (`EvictByTag`).
+flow evict_by_tag_generation()
+  requires current_tag_gen < 2
+{
+  let before_gen = current_tag_gen;
+  @evict_tag
+  perform cache_evict_by_tag(before_gen) on {
+    Rejected | Ambiguous => {
+      return Err("evict_tag_retry");
+    }
+  };
+  tag_evict_acked = true;
+  return Ok();
+}
+
+// Non-blocking background cold spillover to Tier-3 OSS/R2.
+flow cold_spillover_to_oss()
+  requires phase == Live && slot_tag_gen == current_tag_gen && spill_state == SpillIdle
+{
+  let expected_tag = slot_tag_gen;
+  spill_state = SpillInFlight;
+
+  @spill_oss_put
+  perform oss_cold_spillover(expected_tag) on {
+    Rejected | Ambiguous => {
+      // Spillover failure is strictly isolated: reset spill_state to Idle and
+      // leave local VolatileCache entry completely intact.
+      if spill_state == SpillInFlight {
+        spill_state = SpillIdle;
+      }
+      return Err("spillover_isolated_failure");
+    }
+  };
+
+  spill_acked = true;
+  return Ok();
+}

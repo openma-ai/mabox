@@ -197,6 +197,7 @@ impl PureStateMachine for PatchHunkFsm {
     type Effect = PatchHunkEffect;
     type Error = PatchHunkError;
 
+    #[allow(clippy::too_many_lines)]
     fn step(
         state: &Self::State,
         event: &Self::Event,
@@ -453,6 +454,7 @@ impl PureStateMachine for WorkspaceLifecycleFsm {
     type Effect = WorkspaceLifecycleEffect;
     type Error = WorkspaceLifecycleError;
 
+    #[allow(clippy::too_many_lines)]
     fn step(
         state: &Self::State,
         event: &Self::Event,
@@ -661,6 +663,7 @@ where
     type Effect = OciContainmentEffect;
     type Error = OciContainmentError;
 
+    #[allow(clippy::too_many_lines)]
     fn step(
         state: &Self::State,
         event: &Self::Event,
@@ -781,6 +784,275 @@ pub fn verify_oci_digest_match(expected: &str, actual: &str) -> Result<(), OciDi
         return Err(OciDigestError::DigestMismatch);
     }
     Ok(())
+}
+
+/// Seed packing strategy selected for cold `base.ext4` construction (`INV-S30`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub enum BaseDiskSeedStrategy {
+    /// Offline host `mke2fs -d` population (zero `VirtioFS` file copies).
+    HostMke2fsPrepacked,
+    /// Single-pass parallel host `seed.tar` unpacked inside the builder VM.
+    SeedTar,
+}
+
+/// Pure strategy selector choosing between offline host `mke2fs -d` and
+/// single-stream `seed.tar`.
+#[must_use]
+pub const fn select_base_disk_seed_strategy(
+    host_mke2fs_available: bool,
+    host_mke2fs_disabled: bool,
+) -> BaseDiskSeedStrategy {
+    if host_mke2fs_available && !host_mke2fs_disabled {
+        BaseDiskSeedStrategy::HostMke2fsPrepacked
+    } else {
+        BaseDiskSeedStrategy::SeedTar
+    }
+}
+
+/// Pure classifier identifying temporary staging artifacts under `base-disk/`
+/// that are strictly owned by an in-flight build and safe to reap once the
+/// exclusive OS `flock` on `base.lock` is held (`INV-S30`).
+#[must_use]
+pub fn is_base_disk_orphan_name(name: &str) -> bool {
+    name.starts_with("base.staging-")
+        || name.starts_with("clean-src-")
+        || name.starts_with(".staging-clean-src-")
+        || name.starts_with("seed-src-")
+        || name.starts_with(".staging-seed-src-")
+        || name.starts_with("delta-")
+        || name.contains(".tmp.")
+}
+
+/// Pure classifier matching ephemeral `base-init` / `base-sync` builder
+/// sandboxes owned by `short_repo` (never matching live user worktree sandboxes
+/// or builder sandboxes for other repositories).
+#[must_use]
+pub fn is_orphan_base_builder_sandbox(sandbox_id: &str, short_repo: &str) -> bool {
+    let Some(rest) = sandbox_id.strip_prefix("wt-") else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix(short_repo) else {
+        return false;
+    };
+    rest.starts_with("-base-init-") || rest.starts_with("-base-sync-")
+}
+
+/// Orphan recovery state observed under `base-disk/` (`INV-S30`, `INV-L18`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub enum BaseDiskOrphanState {
+    Clean,
+    StagingOnly,
+    VmOnly,
+    VmAndStaging,
+}
+
+/// Durable publication state of `base.ext4` + `base-meta.json`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub enum BaseDiskPublishState {
+    Unpublished,
+    Published,
+}
+
+/// Exclusive OS-`flock` lifecycle stage for `base.ext4` construction (`INV-S30`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub enum BaseDiskBuildStage {
+    Unlocked,
+    Locked,
+    Staged { strategy: BaseDiskSeedStrategy },
+    Validated { strategy: BaseDiskSeedStrategy },
+}
+
+/// Pure Sans-I/O state mirroring `formal/ilvm/base_disk_lifecycle.ilvm`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub struct BaseDiskLifecycleState {
+    pub stage: BaseDiskBuildStage,
+    pub orphans: BaseDiskOrphanState,
+    pub published: BaseDiskPublishState,
+}
+
+impl Default for BaseDiskLifecycleState {
+    fn default() -> Self {
+        Self {
+            stage: BaseDiskBuildStage::Unlocked,
+            orphans: BaseDiskOrphanState::Clean,
+            published: BaseDiskPublishState::Unpublished,
+        }
+    }
+}
+
+/// Events driving [`BaseDiskLifecycleFsm`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum BaseDiskLifecycleEvent {
+    AcquireLock,
+    DestroyOrphanBuilderVm,
+    SweepOrphanStaging,
+    StageSeed(BaseDiskSeedStrategy),
+    ValidateBuilderOutput,
+    AtomicPublish,
+    ReleaseLock,
+    AbortStagedCleanly,
+    SigkillCallerMidBuild,
+}
+
+/// Pure effects emitted by [`BaseDiskLifecycleFsm`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum BaseDiskLifecycleEffect {
+    FlockAcquired,
+    OrphanBuilderVmDestroyed,
+    OrphanStagingSwept,
+    SeedStaged(BaseDiskSeedStrategy),
+    SuperblockValidated,
+    BaseDiskPublished,
+    FlockReleased,
+    OrphansLeftForNextHolder,
+}
+
+/// Fail-closed rejections returned by [`BaseDiskLifecycleFsm`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum BaseDiskLifecycleError {
+    LockAlreadyHeld,
+    LockRequired,
+    OrphanVmStillRunning,
+    OrphansMustBeSweptFirst,
+    NoOrphanVmPresent,
+    NoOrphanStagingPresent,
+    InvalidStageTransition,
+}
+
+/// Pure Sans-I/O state machine enforcing `INV-S30` and `INV-L18`
+/// (`formal/ilvm/base_disk_lifecycle.ilvm`).
+pub struct BaseDiskLifecycleFsm;
+
+impl PureStateMachine for BaseDiskLifecycleFsm {
+    type State = BaseDiskLifecycleState;
+    type Event = BaseDiskLifecycleEvent;
+    type Effect = BaseDiskLifecycleEffect;
+    type Error = BaseDiskLifecycleError;
+
+    #[allow(clippy::too_many_lines)]
+    fn step(
+        state: &Self::State,
+        event: &Self::Event,
+    ) -> Result<StepOutcome<Self::State, Self::Effect>, Self::Error> {
+        let mut next = *state;
+        let effect = match *event {
+            BaseDiskLifecycleEvent::AcquireLock => {
+                if state.stage != BaseDiskBuildStage::Unlocked {
+                    return Err(BaseDiskLifecycleError::LockAlreadyHeld);
+                }
+                next.stage = BaseDiskBuildStage::Locked;
+                BaseDiskLifecycleEffect::FlockAcquired
+            }
+            BaseDiskLifecycleEvent::DestroyOrphanBuilderVm => {
+                if state.stage != BaseDiskBuildStage::Locked {
+                    return Err(BaseDiskLifecycleError::LockRequired);
+                }
+                next.orphans = match state.orphans {
+                    BaseDiskOrphanState::VmAndStaging => BaseDiskOrphanState::StagingOnly,
+                    BaseDiskOrphanState::VmOnly => BaseDiskOrphanState::Clean,
+                    BaseDiskOrphanState::Clean | BaseDiskOrphanState::StagingOnly => {
+                        return Err(BaseDiskLifecycleError::NoOrphanVmPresent);
+                    }
+                };
+                BaseDiskLifecycleEffect::OrphanBuilderVmDestroyed
+            }
+            BaseDiskLifecycleEvent::SweepOrphanStaging => {
+                if state.stage != BaseDiskBuildStage::Locked {
+                    return Err(BaseDiskLifecycleError::LockRequired);
+                }
+                match state.orphans {
+                    BaseDiskOrphanState::StagingOnly => {
+                        next.orphans = BaseDiskOrphanState::Clean;
+                        BaseDiskLifecycleEffect::OrphanStagingSwept
+                    }
+                    BaseDiskOrphanState::VmOnly | BaseDiskOrphanState::VmAndStaging => {
+                        return Err(BaseDiskLifecycleError::OrphanVmStillRunning);
+                    }
+                    BaseDiskOrphanState::Clean => {
+                        return Err(BaseDiskLifecycleError::NoOrphanStagingPresent);
+                    }
+                }
+            }
+            BaseDiskLifecycleEvent::StageSeed(strategy) => {
+                if state.stage != BaseDiskBuildStage::Locked {
+                    return Err(BaseDiskLifecycleError::LockRequired);
+                }
+                if state.orphans != BaseDiskOrphanState::Clean {
+                    return Err(BaseDiskLifecycleError::OrphansMustBeSweptFirst);
+                }
+                next.stage = BaseDiskBuildStage::Staged { strategy };
+                BaseDiskLifecycleEffect::SeedStaged(strategy)
+            }
+            BaseDiskLifecycleEvent::ValidateBuilderOutput => {
+                let BaseDiskBuildStage::Staged { strategy } = state.stage else {
+                    return Err(BaseDiskLifecycleError::InvalidStageTransition);
+                };
+                next.stage = BaseDiskBuildStage::Validated { strategy };
+                BaseDiskLifecycleEffect::SuperblockValidated
+            }
+            BaseDiskLifecycleEvent::AtomicPublish => {
+                if !matches!(state.stage, BaseDiskBuildStage::Validated { .. }) {
+                    return Err(BaseDiskLifecycleError::InvalidStageTransition);
+                }
+                if state.orphans != BaseDiskOrphanState::Clean {
+                    return Err(BaseDiskLifecycleError::OrphansMustBeSweptFirst);
+                }
+                next.stage = BaseDiskBuildStage::Locked;
+                next.published = BaseDiskPublishState::Published;
+                BaseDiskLifecycleEffect::BaseDiskPublished
+            }
+            BaseDiskLifecycleEvent::ReleaseLock => {
+                if state.stage != BaseDiskBuildStage::Locked {
+                    return Err(BaseDiskLifecycleError::InvalidStageTransition);
+                }
+                if state.orphans != BaseDiskOrphanState::Clean {
+                    return Err(BaseDiskLifecycleError::OrphansMustBeSweptFirst);
+                }
+                next.stage = BaseDiskBuildStage::Unlocked;
+                BaseDiskLifecycleEffect::FlockReleased
+            }
+            BaseDiskLifecycleEvent::AbortStagedCleanly => {
+                if !matches!(
+                    state.stage,
+                    BaseDiskBuildStage::Staged { .. } | BaseDiskBuildStage::Validated { .. }
+                ) {
+                    return Err(BaseDiskLifecycleError::InvalidStageTransition);
+                }
+                next.stage = BaseDiskBuildStage::Unlocked;
+                BaseDiskLifecycleEffect::FlockReleased
+            }
+            BaseDiskLifecycleEvent::SigkillCallerMidBuild => match state.stage {
+                BaseDiskBuildStage::Staged { .. } => {
+                    next.stage = BaseDiskBuildStage::Unlocked;
+                    next.orphans = BaseDiskOrphanState::VmAndStaging;
+                    BaseDiskLifecycleEffect::OrphansLeftForNextHolder
+                }
+                BaseDiskBuildStage::Validated { .. } => {
+                    next.stage = BaseDiskBuildStage::Unlocked;
+                    next.orphans = BaseDiskOrphanState::StagingOnly;
+                    BaseDiskLifecycleEffect::OrphansLeftForNextHolder
+                }
+                BaseDiskBuildStage::Unlocked | BaseDiskBuildStage::Locked => {
+                    return Err(BaseDiskLifecycleError::InvalidStageTransition);
+                }
+            },
+        };
+        Ok(StepOutcome {
+            state: next,
+            effects: vec![effect],
+        })
+    }
+
+    fn check_invariants(state: &Self::State) -> Result<(), &'static str> {
+        if matches!(
+            state.stage,
+            BaseDiskBuildStage::Staged { .. } | BaseDiskBuildStage::Validated { .. }
+        ) && state.orphans != BaseDiskOrphanState::Clean
+        {
+            return Err("INV-S30:NoStagingWhileOrphansPresent");
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1613,6 +1885,131 @@ mod tests {
         assert_eq!(
             verify_oci_digest_match(&digest_lower, "sha256:short"),
             Err(OciDigestError::InvalidSha256Hex)
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn exhaustive_bfs_base_disk_lifecycle_fsm_and_anti_vacuity() {
+        let report = bfs_verify::<BaseDiskLifecycleFsm, _>(
+            BaseDiskLifecycleState::default(),
+            |_state| {
+                vec![
+                    BaseDiskLifecycleEvent::AcquireLock,
+                    BaseDiskLifecycleEvent::DestroyOrphanBuilderVm,
+                    BaseDiskLifecycleEvent::SweepOrphanStaging,
+                    BaseDiskLifecycleEvent::StageSeed(BaseDiskSeedStrategy::HostMke2fsPrepacked),
+                    BaseDiskLifecycleEvent::StageSeed(BaseDiskSeedStrategy::SeedTar),
+                    BaseDiskLifecycleEvent::ValidateBuilderOutput,
+                    BaseDiskLifecycleEvent::AtomicPublish,
+                    BaseDiskLifecycleEvent::ReleaseLock,
+                    BaseDiskLifecycleEvent::AbortStagedCleanly,
+                    BaseDiskLifecycleEvent::SigkillCallerMidBuild,
+                ]
+            },
+            1024,
+        )
+        .expect("BaseDiskLifecycleFsm must satisfy INV-S30 across all reachable states");
+        assert!(report.states_explored >= 16);
+
+        // Enforce orphan-VM-before-unlink safety: sweeping staging while an
+        // orphaned builder VM is still running MUST fail closed.
+        let s0 = BaseDiskLifecycleState::default();
+        let s1 = BaseDiskLifecycleFsm::step(&s0, &BaseDiskLifecycleEvent::AcquireLock)
+            .unwrap()
+            .state;
+        let s2 = BaseDiskLifecycleFsm::step(
+            &s1,
+            &BaseDiskLifecycleEvent::StageSeed(BaseDiskSeedStrategy::SeedTar),
+        )
+        .unwrap()
+        .state;
+        let crashed =
+            BaseDiskLifecycleFsm::step(&s2, &BaseDiskLifecycleEvent::SigkillCallerMidBuild)
+                .unwrap()
+                .state;
+        assert_eq!(crashed.stage, BaseDiskBuildStage::Unlocked);
+        assert_eq!(crashed.orphans, BaseDiskOrphanState::VmAndStaging);
+
+        let reacquired = BaseDiskLifecycleFsm::step(&crashed, &BaseDiskLifecycleEvent::AcquireLock)
+            .unwrap()
+            .state;
+        assert_eq!(
+            BaseDiskLifecycleFsm::step(&reacquired, &BaseDiskLifecycleEvent::SweepOrphanStaging),
+            Err(BaseDiskLifecycleError::OrphanVmStillRunning)
+        );
+        assert_eq!(
+            BaseDiskLifecycleFsm::step(
+                &reacquired,
+                &BaseDiskLifecycleEvent::StageSeed(BaseDiskSeedStrategy::SeedTar)
+            ),
+            Err(BaseDiskLifecycleError::OrphansMustBeSweptFirst)
+        );
+
+        let vm_killed = BaseDiskLifecycleFsm::step(
+            &reacquired,
+            &BaseDiskLifecycleEvent::DestroyOrphanBuilderVm,
+        )
+        .unwrap()
+        .state;
+        let swept =
+            BaseDiskLifecycleFsm::step(&vm_killed, &BaseDiskLifecycleEvent::SweepOrphanStaging)
+                .unwrap()
+                .state;
+        assert_eq!(swept.orphans, BaseDiskOrphanState::Clean);
+
+        // Negative anti-vacuity: corrupted staged state with orphans present MUST fail check_invariants.
+        let corrupt = BaseDiskLifecycleState {
+            stage: BaseDiskBuildStage::Staged {
+                strategy: BaseDiskSeedStrategy::SeedTar,
+            },
+            orphans: BaseDiskOrphanState::VmAndStaging,
+            published: BaseDiskPublishState::Unpublished,
+        };
+        assert_eq!(
+            BaseDiskLifecycleFsm::check_invariants(&corrupt),
+            Err("INV-S30:NoStagingWhileOrphansPresent")
+        );
+
+        // Pure orphan classifiers & strategy selector.
+        assert!(is_base_disk_orphan_name("base.staging-74537-2.ext4"));
+        assert!(is_base_disk_orphan_name("clean-src-74537-2"));
+        assert!(is_base_disk_orphan_name(".staging-clean-src-74537-2-1"));
+        assert!(is_base_disk_orphan_name("seed-src-74537-2"));
+        assert!(is_base_disk_orphan_name("delta-74537-2.bundle"));
+        assert!(is_base_disk_orphan_name("base-meta.json.tmp.74537.1"));
+        assert!(!is_base_disk_orphan_name("base.ext4"));
+        assert!(!is_base_disk_orphan_name("base-meta.json"));
+        assert!(!is_base_disk_orphan_name("base.lock"));
+
+        assert!(is_orphan_base_builder_sandbox(
+            "wt-a794cb75-base-init-12345-1",
+            "a794cb75"
+        ));
+        assert!(is_orphan_base_builder_sandbox(
+            "wt-a794cb75-base-sync-12345-2",
+            "a794cb75"
+        ));
+        assert!(!is_orphan_base_builder_sandbox(
+            "wt-a794cb75-agent-a-12345-3",
+            "a794cb75"
+        ));
+        assert!(!is_orphan_base_builder_sandbox(
+            "wt-00000000-base-init-12345-4",
+            "a794cb75"
+        ));
+
+        assert_eq!(
+            select_base_disk_seed_strategy(true, false),
+            BaseDiskSeedStrategy::HostMke2fsPrepacked
+        );
+        assert_eq!(
+            select_base_disk_seed_strategy(true, true),
+            BaseDiskSeedStrategy::SeedTar
+        );
+        assert_eq!(
+            select_base_disk_seed_strategy(false, false),
+            BaseDiskSeedStrategy::SeedTar
         );
     }
 }

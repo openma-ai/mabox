@@ -7,9 +7,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mabox_core::fsm::workspace::{
-    PureWorktreeState, WorktreeDirtyCheck, WorktreeMergeAction, WorktreeRemoveError,
-    WorktreeRollbackTarget, WorktreeSyncAction, evaluate_merge_apply_outcome,
-    evaluate_sync_commit_advance, evaluate_worktree_remove_guard, resolve_worktree_rollback_target,
+    BaseDiskSeedStrategy, PureWorktreeState, WorktreeDirtyCheck, WorktreeMergeAction,
+    WorktreeRemoveError, WorktreeRollbackTarget, WorktreeSyncAction, evaluate_merge_apply_outcome,
+    evaluate_sync_commit_advance, evaluate_worktree_remove_guard, is_base_disk_orphan_name,
+    is_orphan_base_builder_sandbox, resolve_worktree_rollback_target,
+    select_base_disk_seed_strategy,
 };
 use serde::{Deserialize, Serialize};
 
@@ -2567,11 +2569,9 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
         // sandboxes belonging to this repository before unlinking staging files
         // so a lingering VM cannot keep writing into an unlinked staging disk.
         let short_repo = &repo_id(&self.settings.repo_root)[..8];
-        let init_prefix = format!("wt-{short_repo}-base-init-");
-        let sync_prefix = format!("wt-{short_repo}-base-sync-");
         if let Ok(sandboxes) = self.client.list_sandboxes(&self.settings.tenant).await {
             for sb in sandboxes {
-                if sb.sandbox.starts_with(&init_prefix) || sb.sandbox.starts_with(&sync_prefix) {
+                if is_orphan_base_builder_sandbox(&sb.sandbox, short_repo) {
                     let _ = self
                         .client
                         .destroy_sandbox(&self.settings.tenant, &sb.sandbox)
@@ -2627,11 +2627,12 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
         let staging_disk_bg = staging_disk.clone();
 
         let prepacked = tokio::task::spawn_blocking(move || -> Result<bool, WorkspaceError> {
-            let try_host_mke2fs = find_host_mke2fs_bin().is_some()
-                && !std::env::var_os("MABOX_DISABLE_HOST_MKE2FS")
-                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            let mke2fs_disabled = std::env::var_os("MABOX_DISABLE_HOST_MKE2FS")
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            let strategy =
+                select_base_disk_seed_strategy(find_host_mke2fs_bin().is_some(), mke2fs_disabled);
 
-            if try_host_mke2fs {
+            if strategy == BaseDiskSeedStrategy::HostMke2fsPrepacked {
                 freeze_cow_directory_with_excludes(
                     &repo_root,
                     &clean_src_bg,
@@ -3957,16 +3958,6 @@ fn is_base_disk_sync_desync_error(err: &WorkspaceError) -> bool {
         || msg.contains("Not a valid object name")
         || msg.contains("Could not parse object")
         || msg.contains("bad object")
-}
-
-fn is_base_disk_orphan_name(name: &str) -> bool {
-    name.starts_with("base.staging-")
-        || name.starts_with("clean-src-")
-        || name.starts_with(".staging-clean-src-")
-        || name.starts_with("seed-src-")
-        || name.starts_with(".staging-seed-src-")
-        || name.starts_with("delta-")
-        || name.contains(".tmp.")
 }
 
 fn collect_base_disk_orphan_paths(base_dir: &Path) -> Vec<PathBuf> {

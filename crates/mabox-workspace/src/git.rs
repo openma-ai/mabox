@@ -1241,7 +1241,10 @@ pub fn freeze_cow_directory(
 /// # Errors
 ///
 /// Returns an I/O error if creating parent directories or renaming fails.
-pub fn try_freeze_cow_directory_raw(src_dir: &Path, dst_dir: &Path) -> Result<bool, WorkspaceError> {
+pub fn try_freeze_cow_directory_raw(
+    src_dir: &Path,
+    dst_dir: &Path,
+) -> Result<bool, WorkspaceError> {
     let Some(parent) = dst_dir.parent() else {
         return Ok(false);
     };
@@ -1417,14 +1420,20 @@ impl SeedPackFilter {
     }
 
     fn is_excluded(&self, rel: &str, name: &str, in_dot_git: bool, in_git_objects: bool) -> bool {
-        if !in_dot_git && !self.rooted_excludes.is_empty() && is_rooted_excluded(rel, &self.rooted_excludes) {
+        if !in_dot_git
+            && !self.rooted_excludes.is_empty()
+            && is_rooted_excluded(rel, &self.rooted_excludes)
+        {
             return true;
         }
         if in_git_objects && self.skip_git_objects_hide {
             return false;
         }
         if self.hide_exact.iter().any(|p| {
-            rel == p || rel.strip_prefix(p.as_str()).is_some_and(|rest| rest.starts_with('/'))
+            rel == p
+                || rel
+                    .strip_prefix(p.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
         }) {
             return true;
         }
@@ -2101,12 +2110,7 @@ fn scrub_hidden_paths(root: &Path, hide_paths: &[String]) -> Result<(), Workspac
                 basename_patterns.push(pat.clone());
             }
         }
-        scrub_globs_parallel(
-            root,
-            &basename_patterns,
-            &path_patterns,
-            skip_git_objects,
-        )?;
+        scrub_globs_parallel(root, &basename_patterns, &path_patterns, skip_git_objects)?;
     }
     Ok(())
 }

@@ -18,6 +18,7 @@ Core commands
   smoke           Compile and exercise native executable help paths
   scripts         Syntax-check shell and Python helper scripts
   fvdd            Enforce FVDD Sans-I/O purity, invariants ledger, Lean 4 & TLA+ pairing
+  ilvm            Run ILVM solver, 100% --mutate, ledger, diff/fsm-scan, and paper evidence CI gate
   radar           Run FVDD PR implicit-state-machine diff radar
   verify          Run Ring-4 mabox-verify suites (Bolero, Shuttle, CrashFs, Elle, DST, ESR, red-team)
   dst-swarm       Run high-seed deterministic Swarm simulation over all pure FSMs
@@ -219,7 +220,35 @@ lean() {
 }
 
 ilvm() {
-    scripts/verify-ilvm.sh "$@"
+    local verify_args=()
+    local evidence_args=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --base)
+                if [[ $# -lt 2 ]]; then
+                    echo "ci.sh ilvm: --base requires a git ref" >&2
+                    exit 2
+                fi
+                verify_args+=(--base "$2")
+                evidence_args+=(--base "$2")
+                shift 2
+                ;;
+            --specs-only|--diff-only)
+                verify_args+=("$1")
+                shift
+                ;;
+            --update-corpus|--require-ablation)
+                evidence_args+=("$1")
+                shift
+                ;;
+            *)
+                verify_args+=("$1")
+                shift
+                ;;
+        esac
+    done
+    scripts/verify-ilvm.sh ${verify_args[@]+"${verify_args[@]}"}
+    python3 scripts/check_ilvm_ci.py ${evidence_args[@]+"${evidence_args[@]}"}
 }
 
 miri() {

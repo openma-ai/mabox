@@ -1,0 +1,73 @@
+{
+  "schema_version": 1,
+  "module": "base_disk_lifecycle",
+  "ilvm_version": "v1.0.0",
+  "recorded_at_utc": "2026-12-12T22:20:00Z",
+  "updated_at_utc": "2026-12-12T22:20:00Z",
+  "spec_path": "formal/ilvm/base_disk_lifecycle.ilvm",
+  "rust_fsm_path": "crates/mabox-core/src/fsm/workspace.rs",
+  "paper_tracks": ["ilvm", "runtime"],
+  "invariants": {
+    "safety": [
+      "INV_NO_SPLIT_BRAIN_LOCK",
+      "INV_DESTROY_ORPHAN_VM_BEFORE_UNLINK",
+      "INV_ATOMIC_PUBLISH_SOUNDNESS"
+    ],
+    "liveness": [
+      "LIVE_ORPHANS_RECLAIMED_AFTER_SIGKILL",
+      "LIVE_STAGED_BUILD_CONVERGES"
+    ]
+  },
+  "verification": {
+    "states_explored": 431,
+    "edges_explored": 1604,
+    "unreachable_checkpoints": 0,
+    "u64_bound_clipped": false,
+    "check_wall_ms": 6.0,
+    "mutate_wall_ms": 9.3,
+    "mutant_kill": {
+      "killed": 24,
+      "total": 24
+    },
+    "runtime_trace_check": {
+      "events_verified": 18,
+      "sigkill_recovery_verified": true
+    }
+  },
+  "bugs_caught_by_ilvm": [
+    {
+      "id": "ILVM-BASEDISK-1",
+      "category": "fencing",
+      "stage": "pre_merge",
+      "invariant": "INV_NO_SPLIT_BRAIN_LOCK",
+      "steps": 4,
+      "summary": "Initial acquire_flock_and_verify_inode effect flagged split_brain_mutation on an idempotent Cancel(applied=true) retry before staging started; ILVM surfaced a 4-step counterexample distinguishing pre-staging lock retry from concurrent staged split-brain."
+    },
+    {
+      "id": "ILVM-BASEDISK-2",
+      "category": "fencing",
+      "stage": "pre_merge",
+      "invariant": "INV_NO_SPLIT_BRAIN_LOCK",
+      "steps": 8,
+      "summary": "Initial atomic_publish_and_release effect released OS flock inside the mutating publish effect; ILVM surfaced an 8-step Ambiguous(applied=true) counterexample leaving caller lock/staging witnesses set after lock release. Separating atomic_publish_base_and_meta from post-publish FileLockGuard drop and clearing local staging witnesses before publish closed the gap."
+    }
+  ],
+  "hardware_escaped_bugs": [
+    {
+      "id": "HW-BASEDISK-1",
+      "summary": "In Backchat v0.1.22 on Apple Silicon macOS against a large TypeScript monorepo, cold base.ext4 build via single-threaded VirtioFS cp -dR exceeded the 60s ACP initialize timeout, got SIGKILLed, left a dead-PID base.lock (stale_after=120s > wait_timeout=60s) causing 60s deadlocks on retries, and leaked 34 GB across 15 failed attempts in base.staging-*.ext4 / clean-src-* / .staging-clean-src-*.",
+      "modeling_gap": "base-disk locking and staging cleanup lived solely in the imperative mabox-workspace shell with mtime-based create_new lockfiles instead of an ILVM-verified OS flock + crash-recovery FSM."
+    }
+  ],
+  "live_hardware_verification": {
+    "testbed": {
+      "provider": "Local Apple Silicon macOS (L0 bare metal)",
+      "instance_type": "Apple M6 (12c, 16 GiB RAM, Local NVMe APFS)",
+      "runtime": "Apple Virtualization.framework (real Linux MicroVM, Golden Snapshot warm)",
+      "kernel_version": "Darwin 27.2.0 arm64"
+    },
+    "off_vs_on_ablation_path": "benchmarks/results/ablations/2026-12-12_base-disk-seed-tar-and-flock.json",
+    "headline": "151,039-file (590 MB) TS monorepo cold base.ext4 build: 49.86s OFF -> 9.09s ON (5.5x, zero-config incl. node_modules) / 2.52s ON with --preset node --no-warmup (19.8x); dead-PID base.lock + 5 orphan staging files recovered in 0.014s with 0 leaked files."
+  },
+  "repro_command": "ilvm check formal/ilvm/base_disk_lifecycle.ilvm && ilvm check formal/ilvm/base_disk_lifecycle.ilvm --mutate && cargo test --offline -p mabox-core -- fsm::workspace && cargo test --offline -p mabox-workspace -p mabox-cli"
+}

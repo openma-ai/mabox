@@ -2589,7 +2589,11 @@ pub(crate) mod tests {
             sc["config"]["runtime"]["base_warmup_cmd"],
             "pnpm install --frozen-lockfile"
         );
-        assert!(sc["rendered_toml"].as_str().is_some_and(|s| s.contains("**/node_modules")));
+        assert!(
+            sc["rendered_toml"]
+                .as_str()
+                .is_some_and(|s| s.contains("**/node_modules"))
+        );
         assert!(!repo.join(".mabox/workspace.toml").exists());
 
         // 2. Real write with preset + no_warmup + custom exclude persists workspace.toml.

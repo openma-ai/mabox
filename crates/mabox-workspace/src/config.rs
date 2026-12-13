@@ -1241,10 +1241,8 @@ mod tests {
 
     #[test]
     fn workspace_preset_auto_detects_node_npmrc_electron_rust_python_and_empty() {
-        let base = std::env::temp_dir().join(format!(
-            "mabox-ws-preset-test-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("mabox-ws-preset-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
 
         // 1. pnpm monorepo with private .npmrc registry (including credentials stripped).
@@ -1267,9 +1265,24 @@ mod tests {
             Some("pnpm install --frozen-lockfile")
         );
         assert!(resolved.base_exclude.iter().any(|e| e == "**/node_modules"));
-        assert!(resolved.allow_hosts.iter().any(|h| h == "registry.npmjs.org"));
-        assert!(resolved.allow_hosts.iter().any(|h| h == "npm.corp.internal"));
-        assert!(resolved.allow_hosts.iter().any(|h| h == "packages.acme.dev"));
+        assert!(
+            resolved
+                .allow_hosts
+                .iter()
+                .any(|h| h == "registry.npmjs.org")
+        );
+        assert!(
+            resolved
+                .allow_hosts
+                .iter()
+                .any(|h| h == "npm.corp.internal")
+        );
+        assert!(
+            resolved
+                .allow_hosts
+                .iter()
+                .any(|h| h == "packages.acme.dev")
+        );
         assert!(
             !resolved.allow_hosts.iter().any(|h| h.contains("secret")),
             "credentials must never leak into allow_hosts"

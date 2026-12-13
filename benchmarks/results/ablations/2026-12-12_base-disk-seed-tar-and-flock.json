@@ -1,0 +1,68 @@
+{
+  "schema_version": "1.0",
+  "run_id": "2026-12-12_base-disk-seed-tar-and-flock",
+  "timestamp_utc": "2026-12-12T21:46:00Z",
+  "profile": "exploratory",
+  "git": {
+    "commit": "3a4e921e",
+    "branch": "fix/base-disk-lock-speed-presets",
+    "baseline_ref": "origin/main (Backchat v0.1.22 shipped mabox)"
+  },
+  "paper_provenance": {
+    "paper_tracks": ["ilvm", "runtime"],
+    "baseline_ref": "origin/main",
+    "candidate_sha": "3a4e921e",
+    "target_figure_or_table": "ilvm:CaseStudy-BaseDisk / runtime:LocalDev-BaseExt4ColdBuild",
+    "tenancy_sku": "Local Single-Developer macOS Workstation (Apple VZ L3 Linux MicroVM)",
+    "storage_tier": "Local NVMe APFS -> VirtioFS / ext4 block-disk (Cold base.ext4 build)",
+    "hardware_sku": "Apple M6 12-core 16 GiB RAM (Local NVMe APFS)",
+    "kernel_version": "Darwin 27.2.0 arm64",
+    "region": "local",
+    "object_store": "local",
+    "repro_command": "mabox wt refresh-base --force (51k-file & 151k-file TS monorepo OFF vs ON)"
+  },
+  "environment": {
+    "provider": "local_macos_apple_vz",
+    "region": "local",
+    "instance_type": "Apple M6 12c 16GiB",
+    "virtualization": "l0_bare_metal",
+    "cpu_model": "Apple M6",
+    "vcpus": 12,
+    "memory_gib": 16,
+    "object_store_provider": "local"
+  },
+  "production_checks": {
+    "postgres_normalized": false,
+    "mtls_and_token_auth": false,
+    "tap_and_nftables_firewall": false,
+    "memory_guardrail_85pct": false,
+    "real_remote_object_store": false,
+    "multi_node_private_network": false,
+    "single_hardware_profile": true
+  },
+  "pricing": {
+    "host_hourly_usd": 0.0,
+    "active_2c_2g_slots_100pct": 6
+  },
+  "suites": {
+    "base_disk_cold_build_51k_files_200mb": {
+      "off_wall_s": 12.181,
+      "on_seed_tar_wall_s": 2.689,
+      "speedup_x": 4.53,
+      "guest_checks_passed": true
+    },
+    "base_disk_cold_build_151k_files_590mb": {
+      "off_wall_s": 49.857,
+      "on_seed_tar_wall_s": 9.09,
+      "on_preset_node_no_warmup_wall_s": 2.523,
+      "speedup_zero_config_x": 5.48,
+      "speedup_preset_node_x": 19.76,
+      "guest_checks_passed": true
+    },
+    "dead_pid_flock_and_orphan_gc": {
+      "off_deadlock_timeout_s": 60.0,
+      "on_recovery_wall_s": 0.014,
+      "orphans_leaked_after_recovery": 0
+    }
+  }
+}

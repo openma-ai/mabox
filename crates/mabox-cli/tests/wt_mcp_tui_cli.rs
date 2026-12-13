@@ -142,7 +142,7 @@ fn wt_mcp_binary_speaks_clean_ndjson_on_stdout() {
             .as_array()
             .expect("tools array")
             .len(),
-        11
+        13
     );
 
     let ls: Value = serde_json::from_str(lines[3]).expect("parse wt_ls");

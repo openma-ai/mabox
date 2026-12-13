@@ -10,8 +10,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use mabox_workspace::{
-    DiffOptions, ForkOptions, MergeStatus, PublishMode, PublishOptions, WorkspaceControlClient,
-    WorkspaceEngine, WorkspaceError,
+    DiffOptions, ForkOptions, InitOptions, MergeStatus, PublishMode, PublishOptions,
+    RefreshBaseOptions, StorageBackend, WorkspaceControlClient, WorkspaceEngine, WorkspaceError,
+    WorkspacePreset,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -661,6 +662,89 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 "required": ["name"]
             }
         }),
+        json!({
+            "name": "wt_init",
+            "description": "Initialize or update .mabox/workspace.toml for the repository using an optional ecosystem preset (auto|node|electron|rust|python) plus explicit overrides, or preview with dry_run.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "preset": {
+                        "type": "string",
+                        "enum": ["auto", "node", "electron", "rust", "python"],
+                        "description": "Built-in ecosystem preset (auto detects package.json/lockfiles/.npmrc/Cargo.toml/pyproject.toml)."
+                    },
+                    "template": {
+                        "type": "string",
+                        "description": "Optional template ID override (e.g. node-dev, rust-dev)."
+                    },
+                    "test_cmd": {
+                        "type": "string",
+                        "description": "Optional verification command for merge/publish --verify."
+                    },
+                    "storage_backend": {
+                        "type": "string",
+                        "enum": ["auto", "block-ext4", "overlayfs"],
+                        "description": "Workspace storage backend override."
+                    },
+                    "vcpu": {
+                        "type": "integer",
+                        "description": "Default guest vCPU count."
+                    },
+                    "memory_mib": {
+                        "type": "integer",
+                        "description": "Default guest memory in MiB."
+                    },
+                    "base_exclude": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Repo-relative paths or globs excluded when seeding base.ext4 (e.g. [\"**/node_modules\", \"target\"])."
+                    },
+                    "base_warmup_cmd": {
+                        "type": "string",
+                        "description": "Shell command run inside the Linux builder VM to pre-warm dependencies into base.ext4."
+                    },
+                    "no_warmup": {
+                        "type": "boolean",
+                        "description": "Clear/skip base_warmup_cmd (even when implied by a preset)."
+                    },
+                    "allow_hosts": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Allowed outbound egress hosts."
+                    },
+                    "extra_hide": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Additional secret/path patterns to scrub from guest views."
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "description": "Preview resolved preset and rendered TOML without writing .mabox/workspace.toml."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "wt_refresh_base",
+            "description": "Build or incrementally git-fetch update the repository's shared base.ext4 disk image.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target_ref": {
+                        "type": "string",
+                        "description": "Git ref to sync into base.ext4 (defaults to HEAD)."
+                    },
+                    "fetch": {
+                        "type": "boolean",
+                        "description": "Run host git fetch before syncing commits into base.ext4."
+                    },
+                    "force_rebuild": {
+                        "type": "boolean",
+                        "description": "Rebuild base.ext4 from scratch instead of incremental bundle sync."
+                    }
+                }
+            }
+        }),
     ]
 }
 
@@ -983,6 +1067,52 @@ impl<C: WorkspaceControlClient> McpDispatcher<C> {
 
                 match self.engine.remove(&name, force).await {
                     Ok(()) => Ok(tool_result(&json!({ "removed": name }), false)),
+                    Err(err) => Ok(workspace_error_tool_result(&err)),
+                }
+            }
+            "wt_init" => {
+                let preset = match opt_str(args, "preset")? {
+                    Some(raw) => Some(
+                        WorkspacePreset::parse(&raw)
+                            .map_err(|e| McpRpcError::invalid_params(e.to_string()))?,
+                    ),
+                    None => None,
+                };
+                let storage_backend = match opt_str(args, "storage_backend")? {
+                    Some(raw) => Some(
+                        StorageBackend::parse(&raw)
+                            .map_err(|e| McpRpcError::invalid_params(e.to_string()))?,
+                    ),
+                    None => None,
+                };
+                let opts = InitOptions {
+                    preset,
+                    template: opt_str(args, "template")?,
+                    test_cmd: opt_str(args, "test_cmd")?,
+                    storage_backend,
+                    vcpu: opt_u8(args, "vcpu")?,
+                    memory_mib: opt_u32(args, "memory_mib")?,
+                    base_exclude: opt_str_vec(args, "base_exclude")?.unwrap_or_default(),
+                    base_warmup_cmd: opt_str(args, "base_warmup_cmd")?,
+                    no_warmup: opt_bool(args, "no_warmup")?.unwrap_or(false),
+                    extra_hide: opt_str_vec(args, "extra_hide")?.unwrap_or_default(),
+                    allow_hosts: opt_str_vec(args, "allow_hosts")?.unwrap_or_default(),
+                    dry_run: opt_bool(args, "dry_run")?.unwrap_or(false),
+                    ..InitOptions::default()
+                };
+                match self.engine.init(opts) {
+                    Ok(res) => Ok(tool_result(&json!(res), false)),
+                    Err(err) => Ok(workspace_error_tool_result(&err)),
+                }
+            }
+            "wt_refresh_base" => {
+                let opts = RefreshBaseOptions {
+                    target_ref: opt_str(args, "target_ref")?,
+                    fetch: opt_bool(args, "fetch")?.unwrap_or(false),
+                    force_rebuild: opt_bool(args, "force_rebuild")?.unwrap_or(false),
+                };
+                match self.engine.refresh_base(opts).await {
+                    Ok(res) => Ok(tool_result(&json!(res), false)),
                     Err(err) => Ok(workspace_error_tool_result(&err)),
                 }
             }
@@ -1910,6 +2040,8 @@ pub(crate) mod tests {
                 "wt_merge",
                 "wt_publish",
                 "wt_rm",
+                "wt_init",
+                "wt_refresh_base",
             ]
         );
 
@@ -2424,6 +2556,87 @@ pub(crate) mod tests {
         assert_eq!(
             to_posix_shell_path(Path::new("/tmp/mabox-test/")),
             "/tmp/mabox-test"
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_wt_init_preset_dry_run_write_and_refresh_base() {
+        let tmp = TestDir::new("wt-init-preset");
+        let (repo, dispatcher) = make_dispatcher(&tmp);
+        let _ = fs::remove_file(repo.join(".mabox/workspace.toml"));
+        fs::write(repo.join("package.json"), r#"{"name":"mono"}"#).expect("write pkg");
+        fs::write(repo.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").expect("write lock");
+
+        // 1. Dry-run preview returns resolved preset + rendered TOML without writing to disk.
+        let dry = call_rpc(
+            &dispatcher,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "wt_init",
+                    "arguments": { "preset": "auto", "dry_run": true }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(dry["result"]["isError"], false, "dry_run failed: {dry}");
+        let sc = &dry["result"]["structuredContent"];
+        assert_eq!(sc["written"], false);
+        assert_eq!(sc["resolved_preset"]["preset"], "node");
+        assert_eq!(
+            sc["config"]["runtime"]["base_warmup_cmd"],
+            "pnpm install --frozen-lockfile"
+        );
+        assert!(sc["rendered_toml"].as_str().is_some_and(|s| s.contains("**/node_modules")));
+        assert!(!repo.join(".mabox/workspace.toml").exists());
+
+        // 2. Real write with preset + no_warmup + custom exclude persists workspace.toml.
+        let write = call_rpc(
+            &dispatcher,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "wt_init",
+                    "arguments": {
+                        "preset": "node",
+                        "no_warmup": true,
+                        "base_exclude": ["apps/docs/.cache"]
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(write["result"]["isError"], false, "write failed: {write}");
+        let wsc = &write["result"]["structuredContent"];
+        assert_eq!(wsc["written"], true);
+        assert!(wsc["config"]["runtime"]["base_warmup_cmd"].is_null());
+        assert!(repo.join(".mabox/workspace.toml").is_file());
+        let saved = fs::read_to_string(repo.join(".mabox/workspace.toml")).expect("read toml");
+        assert!(saved.contains("**/node_modules"));
+        assert!(saved.contains("apps/docs/.cache"));
+        assert!(!saved.contains("base_warmup_cmd"));
+
+        // 3. wt_refresh_base resolves cleanly under the mock client (falls back to overlayfs when guest lacks mkfs.ext4).
+        let refresh = call_rpc(
+            &dispatcher,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "wt_refresh_base",
+                    "arguments": {}
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            refresh["result"]["isError"], false,
+            "wt_refresh_base failed: {refresh}"
         );
     }
 }

@@ -1410,10 +1410,15 @@ async fn concurrent_forks_distinct_names_preserve_all_registry_entries() {
             .expect("overlayfs worktree has frozen_lowerdir");
         assert!(lower.join("src/lib.rs").is_file());
     }
-    assert!(
-        !WorktreeRegistry::state_lock_path(&worktrees_root, &repo).exists(),
-        "state.lock must be cleaned up"
-    );
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(WorktreeRegistry::state_lock_path(&worktrees_root, &repo))
+        .expect("open state.lock");
+    lock_file
+        .try_lock()
+        .expect("state.lock OS lock must be released after concurrent forks");
+    let _ = lock_file.unlock();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1647,5 +1652,13 @@ async fn concurrent_fork_rm_and_activity_updates_preserve_sibling_entries() {
     assert_eq!(active.state, WorktreeState::Running);
     assert!(active.last_activity_unix_ms > 1);
     assert_eq!(active.steps.len(), 1);
-    assert!(!WorktreeRegistry::state_lock_path(&worktrees_root, &repo).exists());
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(WorktreeRegistry::state_lock_path(&worktrees_root, &repo))
+        .expect("open state.lock");
+    lock_file
+        .try_lock()
+        .expect("state.lock OS lock must be released after concurrent mutations");
+    let _ = lock_file.unlock();
 }

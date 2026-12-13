@@ -599,6 +599,306 @@ pub fn parse_workspace_toml(input: &str) -> Result<WorkspaceConfig, WorkspaceErr
     Ok(config)
 }
 
+/// Built-in repository ecosystem preset for `mabox wt init --preset <name>`.
+///
+/// Presets expand explicitly into `.mabox/workspace.toml` (`template`,
+/// `base_exclude`, `base_warmup_cmd`, `vcpu`, `memory_mib`, `allow_hosts`)
+/// without introducing opaque runtime heuristics; every generated field remains
+/// directly editable by users and agents.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorkspacePreset {
+    Auto,
+    Node,
+    Electron,
+    Rust,
+    Python,
+}
+
+impl WorkspacePreset {
+    /// Parses a CLI/MCP preset string (`auto`, `node`, `electron`, `rust`,
+    /// `python`, plus common aliases).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkspaceError::Config`] for unrecognized preset names.
+    pub fn parse(raw: &str) -> Result<Self, WorkspaceError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "node" | "node-dev" | "ts" | "typescript" | "js" | "javascript" => Ok(Self::Node),
+            "electron" | "electron-dev" => Ok(Self::Electron),
+            "rust" | "rust-dev" => Ok(Self::Rust),
+            "python" | "python-dev" | "py" => Ok(Self::Python),
+            other => Err(WorkspaceError::Config(format!(
+                "unknown workspace preset `{other}` (expected `auto`, `node`, `electron`, `rust`, or `python`)"
+            ))),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Node => "node",
+            Self::Electron => "electron",
+            Self::Rust => "rust",
+            Self::Python => "python",
+        }
+    }
+}
+
+/// Concrete resolved preset values derived from a repository's manifest files.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ResolvedWorkspacePreset {
+    pub preset: WorkspacePreset,
+    pub recommended_template: String,
+    pub vcpu: u8,
+    pub memory_mib: u32,
+    pub base_exclude: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_warmup_cmd: Option<String>,
+    pub allow_hosts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detected_signals: Vec<String>,
+}
+
+fn package_json_uses_electron(pkg_json_path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(pkg_json_path) else {
+        return false;
+    };
+    if meta.len() > 512 * 1024 {
+        return false;
+    }
+    let Ok(raw) = fs::read_to_string(pkg_json_path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    ["dependencies", "devDependencies", "peerDependencies"]
+        .iter()
+        .any(|section| {
+            val.get(*section)
+                .and_then(serde_json::Value::as_object)
+                .is_some_and(|deps| deps.contains_key("electron"))
+        })
+}
+
+fn extract_npmrc_registry_hosts(npmrc_path: &Path) -> Vec<String> {
+    let Ok(meta) = fs::metadata(npmrc_path) else {
+        return Vec::new();
+    };
+    if meta.len() > 128 * 1024 {
+        return Vec::new();
+    }
+    let Ok(raw) = fs::read_to_string(npmrc_path) else {
+        return Vec::new();
+    };
+    let mut hosts = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        let Some((key, val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key_trim = key.trim();
+        if key_trim != "registry" && !key_trim.ends_with(":registry") {
+            continue;
+        }
+        let url = val.trim().trim_matches('"').trim_matches('\'');
+        let rest = url
+            .strip_prefix("https://")
+            .or_else(|| url.strip_prefix("http://"));
+        let Some(rest) = rest else {
+            continue;
+        };
+        // Drop any path/query and userinfo (`user:pass@host`) so only the host
+        // name (without port or credentials) is proposed for `allow_hosts`.
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let host_port = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, right)| right);
+        let host = if host_port.starts_with('[') {
+            host_port
+                .strip_prefix('[')
+                .and_then(|s| s.split(']').next())
+                .unwrap_or("")
+        } else {
+            host_port.split(':').next().unwrap_or("")
+        };
+        if !host.is_empty()
+            && host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            && !hosts.iter().any(|h: &String| h.eq_ignore_ascii_case(host))
+        {
+            hosts.push(host.to_ascii_lowercase());
+        }
+    }
+    hosts
+}
+
+/// Resolves a [`WorkspacePreset`] against explicit manifest/lockfile signals in
+/// `repo_root`.
+///
+/// For [`WorkspacePreset::Auto`], returns `None` when no recognized ecosystem
+/// manifest is present so `mabox` never fabricates speculative config.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn resolve_workspace_preset(
+    preset: WorkspacePreset,
+    repo_root: &Path,
+) -> Option<ResolvedWorkspacePreset> {
+    let mut signals = Vec::new();
+    let concrete = match preset {
+        WorkspacePreset::Auto => {
+            let pkg_json = repo_root.join("package.json");
+            if pkg_json.is_file() {
+                signals.push("package.json".to_owned());
+                if package_json_uses_electron(&pkg_json) {
+                    signals.push("package.json:electron".to_owned());
+                    WorkspacePreset::Electron
+                } else {
+                    WorkspacePreset::Node
+                }
+            } else if repo_root.join("Cargo.toml").is_file() {
+                signals.push("Cargo.toml".to_owned());
+                WorkspacePreset::Rust
+            } else if repo_root.join("pyproject.toml").is_file()
+                || repo_root.join("requirements.txt").is_file()
+                || repo_root.join("uv.lock").is_file()
+            {
+                WorkspacePreset::Python
+            } else {
+                return None;
+            }
+        }
+        other => other,
+    };
+
+    match concrete {
+        WorkspacePreset::Node | WorkspacePreset::Electron => {
+            if repo_root.join("package.json").is_file()
+                && !signals.iter().any(|s| s == "package.json")
+            {
+                signals.push("package.json".to_owned());
+            }
+            let warmup = if repo_root.join("pnpm-lock.yaml").is_file() {
+                signals.push("pnpm-lock.yaml".to_owned());
+                "pnpm install --frozen-lockfile"
+            } else if repo_root.join("bun.lock").is_file() {
+                signals.push("bun.lock".to_owned());
+                "bun install --frozen-lockfile"
+            } else if repo_root.join("bun.lockb").is_file() {
+                signals.push("bun.lockb".to_owned());
+                "bun install --frozen-lockfile"
+            } else if repo_root.join("yarn.lock").is_file() {
+                signals.push("yarn.lock".to_owned());
+                "yarn install --frozen-lockfile"
+            } else if repo_root.join("package-lock.json").is_file() {
+                signals.push("package-lock.json".to_owned());
+                "npm ci"
+            } else {
+                "npm install"
+            };
+            let mut allow_hosts = vec!["registry.npmjs.org".to_owned()];
+            let npmrc = repo_root.join(".npmrc");
+            if npmrc.is_file() {
+                signals.push(".npmrc".to_owned());
+                for host in extract_npmrc_registry_hosts(&npmrc) {
+                    if !allow_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
+                        allow_hosts.push(host);
+                    }
+                }
+            }
+            let mut base_exclude = vec![
+                "**/node_modules".to_owned(),
+                "**/.turbo".to_owned(),
+                "**/.next".to_owned(),
+                "**/dist".to_owned(),
+            ];
+            let template = if concrete == WorkspacePreset::Electron {
+                base_exclude.push("**/out".to_owned());
+                base_exclude.push("**/release".to_owned());
+                "electron-dev".to_owned()
+            } else {
+                "node-dev".to_owned()
+            };
+            Some(ResolvedWorkspacePreset {
+                preset: concrete,
+                recommended_template: template,
+                vcpu: 4,
+                memory_mib: 4096,
+                base_exclude,
+                base_warmup_cmd: Some(warmup.to_owned()),
+                allow_hosts,
+                detected_signals: signals,
+            })
+        }
+        WorkspacePreset::Rust => {
+            if repo_root.join("Cargo.toml").is_file() && !signals.iter().any(|s| s == "Cargo.toml")
+            {
+                signals.push("Cargo.toml".to_owned());
+            }
+            let warmup = if repo_root.join("Cargo.lock").is_file() {
+                signals.push("Cargo.lock".to_owned());
+                "cargo fetch --locked"
+            } else {
+                "cargo fetch"
+            };
+            Some(ResolvedWorkspacePreset {
+                preset: WorkspacePreset::Rust,
+                recommended_template: "rust-dev".to_owned(),
+                vcpu: 4,
+                memory_mib: 4096,
+                base_exclude: vec!["target".to_owned()],
+                base_warmup_cmd: Some(warmup.to_owned()),
+                allow_hosts: vec![
+                    "crates.io".to_owned(),
+                    "index.crates.io".to_owned(),
+                    "static.crates.io".to_owned(),
+                ],
+                detected_signals: signals,
+            })
+        }
+        WorkspacePreset::Python => {
+            let warmup = if repo_root.join("uv.lock").is_file() {
+                signals.push("uv.lock".to_owned());
+                Some("uv sync --frozen".to_owned())
+            } else if repo_root.join("poetry.lock").is_file() {
+                signals.push("poetry.lock".to_owned());
+                Some("poetry install --no-interaction".to_owned())
+            } else if repo_root.join("requirements.txt").is_file() {
+                signals.push("requirements.txt".to_owned());
+                Some("pip install -r requirements.txt".to_owned())
+            } else if repo_root.join("pyproject.toml").is_file() {
+                signals.push("pyproject.toml".to_owned());
+                Some("pip install -e .".to_owned())
+            } else {
+                None
+            };
+            Some(ResolvedWorkspacePreset {
+                preset: WorkspacePreset::Python,
+                recommended_template: "python-dev".to_owned(),
+                vcpu: 2,
+                memory_mib: 2048,
+                base_exclude: vec![
+                    ".venv".to_owned(),
+                    "**/__pycache__".to_owned(),
+                    "**/.pytest_cache".to_owned(),
+                    "**/.mypy_cache".to_owned(),
+                ],
+                base_warmup_cmd: warmup,
+                allow_hosts: vec!["pypi.org".to_owned(), "files.pythonhosted.org".to_owned()],
+                detected_signals: signals,
+            })
+        }
+        WorkspacePreset::Auto => None,
+    }
+}
+
 /// Validates and normalizes one `[runtime].base_exclude` repo-relative entry.
 ///
 /// Supports exact repo-relative paths (`"target"`, `"apps/web/dist"`), single-
@@ -935,6 +1235,95 @@ mod tests {
             leftovers.is_empty(),
             "no leftover temp files expected in .mabox: {leftovers:?}"
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn workspace_preset_auto_detects_node_npmrc_electron_rust_python_and_empty() {
+        let base = std::env::temp_dir().join(format!(
+            "mabox-ws-preset-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+
+        // 1. pnpm monorepo with private .npmrc registry (including credentials stripped).
+        let pnpm_repo = base.join("pnpm-repo");
+        fs::create_dir_all(&pnpm_repo).expect("mkdir");
+        fs::write(pnpm_repo.join("package.json"), r#"{"name":"mono"}"#).expect("write pkg");
+        fs::write(pnpm_repo.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n")
+            .expect("write lock");
+        fs::write(
+            pnpm_repo.join(".npmrc"),
+            "registry=https://user:secret@npm.corp.internal:8443/repository/npm/\n@acme:registry=https://packages.acme.dev/npm/\n",
+        )
+        .expect("write npmrc");
+        let resolved =
+            resolve_workspace_preset(WorkspacePreset::Auto, &pnpm_repo).expect("detect node");
+        assert_eq!(resolved.preset, WorkspacePreset::Node);
+        assert_eq!(resolved.recommended_template, "node-dev");
+        assert_eq!(
+            resolved.base_warmup_cmd.as_deref(),
+            Some("pnpm install --frozen-lockfile")
+        );
+        assert!(resolved.base_exclude.iter().any(|e| e == "**/node_modules"));
+        assert!(resolved.allow_hosts.iter().any(|h| h == "registry.npmjs.org"));
+        assert!(resolved.allow_hosts.iter().any(|h| h == "npm.corp.internal"));
+        assert!(resolved.allow_hosts.iter().any(|h| h == "packages.acme.dev"));
+        assert!(
+            !resolved.allow_hosts.iter().any(|h| h.contains("secret")),
+            "credentials must never leak into allow_hosts"
+        );
+
+        // 2. Electron repo detected via devDependencies.electron.
+        let electron_repo = base.join("electron-repo");
+        fs::create_dir_all(&electron_repo).expect("mkdir");
+        fs::write(
+            electron_repo.join("package.json"),
+            r#"{"name":"app","devDependencies":{"electron":"^35.0.0"}}"#,
+        )
+        .expect("write pkg");
+        fs::write(electron_repo.join("yarn.lock"), "").expect("write yarn");
+        let resolved_el = resolve_workspace_preset(WorkspacePreset::Auto, &electron_repo)
+            .expect("detect electron");
+        assert_eq!(resolved_el.preset, WorkspacePreset::Electron);
+        assert_eq!(resolved_el.recommended_template, "electron-dev");
+        assert_eq!(
+            resolved_el.base_warmup_cmd.as_deref(),
+            Some("yarn install --frozen-lockfile")
+        );
+
+        // 3. Rust repo with Cargo.lock.
+        let rust_repo = base.join("rust-repo");
+        fs::create_dir_all(&rust_repo).expect("mkdir");
+        fs::write(rust_repo.join("Cargo.toml"), "[package]\nname=\"demo\"\n").expect("write");
+        fs::write(rust_repo.join("Cargo.lock"), "").expect("write");
+        let resolved_rs =
+            resolve_workspace_preset(WorkspacePreset::Auto, &rust_repo).expect("detect rust");
+        assert_eq!(resolved_rs.preset, WorkspacePreset::Rust);
+        assert_eq!(resolved_rs.base_exclude, vec!["target".to_owned()]);
+        assert_eq!(
+            resolved_rs.base_warmup_cmd.as_deref(),
+            Some("cargo fetch --locked")
+        );
+
+        // 4. Python repo with uv.lock.
+        let py_repo = base.join("py-repo");
+        fs::create_dir_all(&py_repo).expect("mkdir");
+        fs::write(py_repo.join("pyproject.toml"), "[project]\nname=\"demo\"\n").expect("write");
+        fs::write(py_repo.join("uv.lock"), "").expect("write");
+        let resolved_py =
+            resolve_workspace_preset(WorkspacePreset::Auto, &py_repo).expect("detect python");
+        assert_eq!(resolved_py.preset, WorkspacePreset::Python);
+        assert_eq!(
+            resolved_py.base_warmup_cmd.as_deref(),
+            Some("uv sync --frozen")
+        );
+
+        // 5. Empty repo returns None under Auto (no speculative config).
+        let empty_repo = base.join("empty-repo");
+        fs::create_dir_all(&empty_repo).expect("mkdir");
+        assert!(resolve_workspace_preset(WorkspacePreset::Auto, &empty_repo).is_none());
 
         let _ = fs::remove_dir_all(&base);
     }

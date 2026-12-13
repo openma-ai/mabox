@@ -269,7 +269,7 @@ impl PureStateMachine for VolatileCacheLifecycleFsm {
                 };
                 next.current_tag_gen = next_gen;
                 let mut reclaimed_immediately = false;
-                if state.phase == VolatileSlotPhase::Live && state.slot_tag_gen < next_gen {
+                if state.phase == VolatileSlotPhase::Live {
                     next.spill_phase = ColdSpilloverPhase::Idle;
                     if evaluate_volatile_eviction_guard(state.pin_refs, state.lease_expired) {
                         next.phase = VolatileSlotPhase::Absent;
@@ -346,7 +346,6 @@ impl PureStateMachine for VolatileCacheLifecycleFsm {
         match state.phase {
             VolatileSlotPhase::Absent => {
                 if state.pin_refs != 0
-                    || state.lease_expired
                     || state.slot_tag_gen != 0
                     || state.spill_phase != ColdSpilloverPhase::Idle
                 {
@@ -663,9 +662,123 @@ mod tests {
     }
 
     #[test]
+    fn isolated_single_condition_rejection_guards_for_pin_expire_tag_and_spillover() {
+        // 1. Absent slot rejections (PinEntry, ExpirePinLease, StartColdSpillover, EvictByTag).
+        let absent = VolatileCacheLifecycleState::new(1024, 2);
+        assert!(
+            VolatileCacheLifecycleFsm::step(&absent, &VolatileCacheLifecycleEvent::PinEntry)
+                .is_err()
+        );
+        assert!(
+            VolatileCacheLifecycleFsm::step(&absent, &VolatileCacheLifecycleEvent::ExpirePinLease)
+                .is_err()
+        );
+        assert!(
+            VolatileCacheLifecycleFsm::step(
+                &absent,
+                &VolatileCacheLifecycleEvent::StartColdSpillover,
+            )
+            .is_err()
+        );
+        let absent_evict =
+            VolatileCacheLifecycleFsm::step(&absent, &VolatileCacheLifecycleEvent::EvictByTag)
+                .expect("evict by tag on absent slot advances gen without reclaiming");
+        assert_eq!(
+            absent_evict.effects,
+            vec![VolatileCacheLifecycleEffect::TagGenerationInvalidated {
+                new_tag_gen: 2,
+                reclaimed_immediately: false,
+            }]
+        );
+        assert_eq!(absent_evict.state.phase, VolatileSlotPhase::Absent);
+
+        // 2. Live + unpinned + current-tag slot: ExpirePinLease rejected (pin_refs == 0).
+        let live_unpinned =
+            VolatileCacheLifecycleFsm::step(&absent, &VolatileCacheLifecycleEvent::PutVolatile)
+                .expect("put")
+                .state;
+        assert!(
+            VolatileCacheLifecycleFsm::step(
+                &live_unpinned,
+                &VolatileCacheLifecycleEvent::ExpirePinLease,
+            )
+            .is_err()
+        );
+
+        // 3. Live + obsolete-tag (slot_tag_gen < current_tag_gen) + pin_refs < max_pin_refs + Idle:
+        //    PinEntry and StartColdSpillover MUST both fail solely due to stale tag generation.
+        let live_pinned_once =
+            VolatileCacheLifecycleFsm::step(&live_unpinned, &VolatileCacheLifecycleEvent::PinEntry)
+                .expect("pin 1")
+                .state;
+        let stale_pinned_once = VolatileCacheLifecycleFsm::step(
+            &live_pinned_once,
+            &VolatileCacheLifecycleEvent::EvictByTag,
+        )
+        .expect("evict by tag leaves actively pinned slot obsolete")
+        .state;
+        assert_eq!(stale_pinned_once.phase, VolatileSlotPhase::Live);
+        assert_eq!(stale_pinned_once.slot_tag_gen, 1);
+        assert_eq!(stale_pinned_once.current_tag_gen, 2);
+        assert_eq!(stale_pinned_once.pin_refs, 1);
+        assert!(stale_pinned_once.pin_refs < stale_pinned_once.max_pin_refs);
+        assert_eq!(stale_pinned_once.spill_phase, ColdSpilloverPhase::Idle);
+        assert!(
+            VolatileCacheLifecycleFsm::step(
+                &stale_pinned_once,
+                &VolatileCacheLifecycleEvent::PinEntry,
+            )
+            .is_err()
+        );
+        assert!(
+            VolatileCacheLifecycleFsm::step(
+                &stale_pinned_once,
+                &VolatileCacheLifecycleEvent::StartColdSpillover,
+            )
+            .is_err()
+        );
+
+        // 4. Live + current-tag + non-Idle spillover: StartColdSpillover rejected solely by spill_phase.
+        let in_flight = VolatileCacheLifecycleFsm::step(
+            &live_unpinned,
+            &VolatileCacheLifecycleEvent::StartColdSpillover,
+        )
+        .expect("start spill")
+        .state;
+        assert!(
+            VolatileCacheLifecycleFsm::step(
+                &in_flight,
+                &VolatileCacheLifecycleEvent::StartColdSpillover,
+            )
+            .is_err()
+        );
+        let spilled = VolatileCacheLifecycleFsm::step(
+            &in_flight,
+            &VolatileCacheLifecycleEvent::CompleteColdSpillover { expected_tag: 1 },
+        )
+        .expect("complete spill")
+        .state;
+        assert!(
+            VolatileCacheLifecycleFsm::step(
+                &spilled,
+                &VolatileCacheLifecycleEvent::StartColdSpillover,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn negative_anti_vacuity_rejects_corrupted_volatile_cache_states() {
         let base = VolatileCacheLifecycleState::new(100, 2);
         assert!(VolatileCacheLifecycleFsm::check_invariants(&base).is_ok());
+
+        // Exact-cap / exact-max boundaries must remain valid (`>` vs `>=` anti-mutation).
+        let mut exact_boundaries = base;
+        exact_boundaries.pinned_used = 100;
+        exact_boundaries.phase = VolatileSlotPhase::Live;
+        exact_boundaries.slot_tag_gen = 1;
+        exact_boundaries.pin_refs = 2;
+        assert!(VolatileCacheLifecycleFsm::check_invariants(&exact_boundaries).is_ok());
 
         let mut bad_cap = base;
         bad_cap.pinned_used = 101;
@@ -691,6 +804,10 @@ mod tests {
         bad_slot_tag.phase = VolatileSlotPhase::Live;
         bad_slot_tag.slot_tag_gen = 2;
         assert!(VolatileCacheLifecycleFsm::check_invariants(&bad_slot_tag).is_err());
+
+        let mut bad_absent_pin = base;
+        bad_absent_pin.pin_refs = 1;
+        assert!(VolatileCacheLifecycleFsm::check_invariants(&bad_absent_pin).is_err());
 
         let mut bad_absent = base;
         bad_absent.slot_tag_gen = 1;

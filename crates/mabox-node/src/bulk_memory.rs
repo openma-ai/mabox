@@ -225,13 +225,11 @@ impl TokenBucketState {
         self.last_refill = now;
 
         let need = bytes as f64;
-        if self.tokens_bytes >= need {
-            self.tokens_bytes -= need;
+        self.tokens_bytes -= need;
+        if self.tokens_bytes >= 0.0 {
             Duration::ZERO
         } else {
-            let deficit = need - self.tokens_bytes;
-            self.tokens_bytes = 0.0;
-            Duration::from_secs_f64((deficit / rate).min(2.0))
+            Duration::from_secs_f64(((-self.tokens_bytes) / rate).min(2.0))
         }
     }
 }

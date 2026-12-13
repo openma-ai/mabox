@@ -127,6 +127,15 @@ pub struct NodeMetrics {
     zram_effective_density_headroom_bytes: AtomicU64,
     zram_effective_density_headroom_milli: AtomicU64,
     zram_idle_reclaims_total: AtomicU64,
+    host_disk_probe_path: std::sync::RwLock<Option<std::path::PathBuf>>,
+    host_disk_free_bytes: AtomicU64,
+    tap_pool: std::sync::RwLock<Option<crate::TapSlotPool>>,
+    tap_pool_in_use: AtomicU64,
+    tap_pool_ready: AtomicU64,
+    tap_pool_cooling_down: AtomicU64,
+    tap_pool_created_total: AtomicU64,
+    tap_pool_recycled_total: AtomicU64,
+    tap_pool_destroyed_total: AtomicU64,
 }
 
 impl Default for NodeMetrics {
@@ -162,6 +171,15 @@ impl NodeMetrics {
             zram_effective_density_headroom_bytes: AtomicU64::new(0),
             zram_effective_density_headroom_milli: AtomicU64::new(1000),
             zram_idle_reclaims_total: AtomicU64::new(0),
+            host_disk_probe_path: std::sync::RwLock::new(None),
+            host_disk_free_bytes: AtomicU64::new(0),
+            tap_pool: std::sync::RwLock::new(None),
+            tap_pool_in_use: AtomicU64::new(0),
+            tap_pool_ready: AtomicU64::new(0),
+            tap_pool_cooling_down: AtomicU64::new(0),
+            tap_pool_created_total: AtomicU64::new(0),
+            tap_pool_recycled_total: AtomicU64::new(0),
+            tap_pool_destroyed_total: AtomicU64::new(0),
         }
     }
 
@@ -206,6 +224,94 @@ impl NodeMetrics {
     pub fn set_host_memory_used_pct(&self, pct: u8) {
         self.host_memory_used_pct
             .store(u64::from(pct), Ordering::Relaxed);
+    }
+
+    /// Registers the host state/storage path used to probe live
+    /// `mabox_node_host_disk_free_bytes` (`statvfs`) on every Prometheus and
+    /// OTLP scrape.
+    pub fn set_host_disk_probe_path(&self, path: std::path::PathBuf) {
+        if let Some(free) = probe_host_disk_free_bytes(&path) {
+            self.host_disk_free_bytes.store(free, Ordering::Relaxed);
+        }
+        let mut guard = self
+            .host_disk_probe_path
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(path);
+    }
+
+    /// Explicitly sets `mabox_node_host_disk_free_bytes` (useful for tests or
+    /// custom storage probes).
+    pub fn set_host_disk_free_bytes(&self, bytes: u64) {
+        self.host_disk_free_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Attaches a shared [`crate::TapSlotPool`] so TAP pool gauges/counters
+    /// are sampled live on every Prometheus and OTLP scrape.
+    pub fn set_tap_pool(&self, pool: crate::TapSlotPool) {
+        self.update_tap_pool_stats(&pool.stats());
+        let mut guard = self
+            .tap_pool
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(pool);
+    }
+
+    /// Updates TAP pool survival gauges/counters from a [`crate::TapSlotPoolStats`]
+    /// snapshot.
+    pub fn update_tap_pool_stats(&self, stats: &crate::TapSlotPoolStats) {
+        let ready = stats.new_ready.saturating_add(stats.reused_ready);
+        self.tap_pool_in_use.store(
+            u64::try_from(stats.in_use).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        self.tap_pool_ready
+            .store(u64::try_from(ready).unwrap_or(u64::MAX), Ordering::Relaxed);
+        self.tap_pool_cooling_down.store(
+            u64::try_from(stats.cooling_down).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        self.tap_pool_created_total
+            .store(stats.total_created, Ordering::Relaxed);
+        self.tap_pool_recycled_total
+            .store(stats.total_recycled, Ordering::Relaxed);
+        self.tap_pool_destroyed_total
+            .store(stats.total_destroyed, Ordering::Relaxed);
+    }
+
+    fn current_host_disk_free_bytes(&self) -> u64 {
+        let probe_path = self
+            .host_disk_probe_path
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(path) = probe_path
+            && let Some(free) = probe_host_disk_free_bytes(&path)
+        {
+            self.host_disk_free_bytes.store(free, Ordering::Relaxed);
+            return free;
+        }
+        self.host_disk_free_bytes.load(Ordering::Relaxed)
+    }
+
+    fn current_tap_pool_snapshot(&self) -> (u64, u64, u64, u64, u64, u64) {
+        let pool = self
+            .tap_pool
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(pool) = pool {
+            let stats = pool.stats();
+            self.update_tap_pool_stats(&stats);
+        }
+        (
+            self.tap_pool_in_use.load(Ordering::Relaxed),
+            self.tap_pool_ready.load(Ordering::Relaxed),
+            self.tap_pool_cooling_down.load(Ordering::Relaxed),
+            self.tap_pool_created_total.load(Ordering::Relaxed),
+            self.tap_pool_recycled_total.load(Ordering::Relaxed),
+            self.tap_pool_destroyed_total.load(Ordering::Relaxed),
+        )
     }
 
     /// Updates lock-free host `zram` compression, swap-fault, and per-preset
@@ -761,6 +867,92 @@ impl NodeMetrics {
             self.started_at.elapsed().as_secs_f64()
         );
 
+        let proc_survival = mabox_control::observability::sample_process_survival_metrics();
+        let _ = writeln!(
+            out,
+            "# HELP process_resident_memory_bytes Resident memory size in bytes."
+        );
+        let _ = writeln!(out, "# TYPE process_resident_memory_bytes gauge");
+        let _ = writeln!(
+            out,
+            "process_resident_memory_bytes {}",
+            proc_survival.resident_memory_bytes
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP process_open_fds Number of open file descriptors."
+        );
+        let _ = writeln!(out, "# TYPE process_open_fds gauge");
+        let _ = writeln!(out, "process_open_fds {}", proc_survival.open_fds);
+
+        let host_disk_free = self.current_host_disk_free_bytes();
+        let _ = writeln!(
+            out,
+            "# HELP mabox_node_host_disk_free_bytes Available free bytes on the host filesystem backing node state/storage."
+        );
+        let _ = writeln!(out, "# TYPE mabox_node_host_disk_free_bytes gauge");
+        let _ = writeln!(
+            out,
+            "mabox_node_host_disk_free_bytes{{{labels}}} {host_disk_free}"
+        );
+
+        let (tap_in_use, tap_ready, tap_cooling, tap_created, tap_recycled, tap_destroyed) =
+            self.current_tap_pool_snapshot();
+        let _ = writeln!(
+            out,
+            "# HELP mabox_node_tap_pool_in_use Number of TAP network slots currently leased to running sandboxes."
+        );
+        let _ = writeln!(out, "# TYPE mabox_node_tap_pool_in_use gauge");
+        let _ = writeln!(out, "mabox_node_tap_pool_in_use{{{labels}}} {tap_in_use}");
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_node_tap_pool_ready Number of pre-warmed TAP network slots ready for immediate lease."
+        );
+        let _ = writeln!(out, "# TYPE mabox_node_tap_pool_ready gauge");
+        let _ = writeln!(out, "mabox_node_tap_pool_ready{{{labels}}} {tap_ready}");
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_node_tap_pool_cooling_down Number of recycled TAP slots currently in teardown cooldown."
+        );
+        let _ = writeln!(out, "# TYPE mabox_node_tap_pool_cooling_down gauge");
+        let _ = writeln!(
+            out,
+            "mabox_node_tap_pool_cooling_down{{{labels}}} {tap_cooling}"
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_node_tap_pool_created_total Cumulative TAP slots created by the node TAP pool."
+        );
+        let _ = writeln!(out, "# TYPE mabox_node_tap_pool_created_total counter");
+        let _ = writeln!(
+            out,
+            "mabox_node_tap_pool_created_total{{{labels}}} {tap_created}"
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_node_tap_pool_recycled_total Cumulative TAP slots recycled back into the pool."
+        );
+        let _ = writeln!(out, "# TYPE mabox_node_tap_pool_recycled_total counter");
+        let _ = writeln!(
+            out,
+            "mabox_node_tap_pool_recycled_total{{{labels}}} {tap_recycled}"
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_node_tap_pool_destroyed_total Cumulative TAP slots destroyed by the pool."
+        );
+        let _ = writeln!(out, "# TYPE mabox_node_tap_pool_destroyed_total counter");
+        let _ = writeln!(
+            out,
+            "mabox_node_tap_pool_destroyed_total{{{labels}}} {tap_destroyed}"
+        );
+
         out
     }
 
@@ -879,6 +1071,62 @@ impl NodeMetrics {
             ),
         ];
 
+        let proc_survival = mabox_control::observability::sample_process_survival_metrics();
+        let host_disk_free = self.current_host_disk_free_bytes();
+        let (tap_in_use, tap_ready, tap_cooling, tap_created, tap_recycled, tap_destroyed) =
+            self.current_tap_pool_snapshot();
+        samples.extend([
+            OtlpMetricSample::gauge(
+                "process_resident_memory_bytes",
+                "By",
+                proc_survival.resident_memory_bytes,
+                base_attrs(&[]),
+            ),
+            OtlpMetricSample::gauge(
+                "process_open_fds",
+                "1",
+                proc_survival.open_fds,
+                base_attrs(&[]),
+            ),
+            OtlpMetricSample::gauge(
+                "mabox_node_host_disk_free_bytes",
+                "By",
+                host_disk_free,
+                base_attrs(&[]),
+            ),
+            OtlpMetricSample::gauge(
+                "mabox_node_tap_pool_in_use",
+                "1",
+                tap_in_use,
+                base_attrs(&[]),
+            ),
+            OtlpMetricSample::gauge("mabox_node_tap_pool_ready", "1", tap_ready, base_attrs(&[])),
+            OtlpMetricSample::gauge(
+                "mabox_node_tap_pool_cooling_down",
+                "1",
+                tap_cooling,
+                base_attrs(&[]),
+            ),
+            OtlpMetricSample::counter(
+                "mabox_node_tap_pool_created_total",
+                "1",
+                tap_created,
+                base_attrs(&[]),
+            ),
+            OtlpMetricSample::counter(
+                "mabox_node_tap_pool_recycled_total",
+                "1",
+                tap_recycled,
+                base_attrs(&[]),
+            ),
+            OtlpMetricSample::counter(
+                "mabox_node_tap_pool_destroyed_total",
+                "1",
+                tap_destroyed,
+                base_attrs(&[]),
+            ),
+        ]);
+
         for mut storage_sample in current_storage_otlp_samples() {
             storage_sample.attributes.push(("node", node_id.to_owned()));
             storage_sample.attributes.push(("pool", pool.to_owned()));
@@ -902,6 +1150,33 @@ impl NodeMetrics {
     ) -> Result<Option<std::path::PathBuf>, mabox_storage::StorageError> {
         let samples = self.otlp_metric_samples(node_id, pool);
         spool.append_metrics_snapshot(&samples)
+    }
+}
+
+fn probe_host_disk_free_bytes(path: &std::path::Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        fn into_u64<T: TryInto<u64>>(v: T) -> u64 {
+            v.try_into().unwrap_or(0)
+        }
+
+        let mut probe = path;
+        while !probe.exists() {
+            match probe.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => probe = parent,
+                _ => {
+                    probe = std::path::Path::new(".");
+                    break;
+                }
+            }
+        }
+        let stat = nix::sys::statvfs::statvfs(probe).ok()?;
+        Some(into_u64(stat.blocks_available()).saturating_mul(into_u64(stat.fragment_size())))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
     }
 }
 
@@ -1215,5 +1490,69 @@ mod tests {
             .expect("read healthz");
         assert!(health_raw.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(health_raw.contains("\"active_sandboxes\":4"));
+    }
+
+    #[test]
+    fn issue_224_node_survival_disk_and_tap_pool_metrics_in_prometheus_and_otlp() {
+        let metrics = NodeMetrics::new();
+        metrics.set_host_disk_probe_path(std::env::temp_dir());
+        metrics.update_tap_pool_stats(&crate::TapSlotPoolStats {
+            new_ready: 4,
+            reused_ready: 2,
+            cooling_down: 1,
+            in_use: 3,
+            total_created: 10,
+            total_acquired_from_new: 6,
+            total_acquired_from_reused: 4,
+            total_acquired_on_demand: 0,
+            total_recycled: 5,
+            total_destroyed: 2,
+            conntrack_flushes: 5,
+            firewall_mutations: 8,
+            egress_fences: 0,
+        });
+
+        let prom = metrics.render_prometheus("node-soak", "us-west");
+        assert!(prom.contains("process_resident_memory_bytes "));
+        assert!(prom.contains("process_open_fds "));
+        assert!(
+            prom.contains("mabox_node_host_disk_free_bytes{node=\"node-soak\",pool=\"us-west\"}")
+        );
+        assert!(prom.contains("mabox_node_tap_pool_in_use{node=\"node-soak\",pool=\"us-west\"} 3"));
+        assert!(prom.contains("mabox_node_tap_pool_ready{node=\"node-soak\",pool=\"us-west\"} 6"));
+        assert!(
+            prom.contains(
+                "mabox_node_tap_pool_cooling_down{node=\"node-soak\",pool=\"us-west\"} 1"
+            )
+        );
+        assert!(
+            prom.contains(
+                "mabox_node_tap_pool_created_total{node=\"node-soak\",pool=\"us-west\"} 10"
+            )
+        );
+        assert!(
+            prom.contains(
+                "mabox_node_tap_pool_recycled_total{node=\"node-soak\",pool=\"us-west\"} 5"
+            )
+        );
+        assert!(prom.contains(
+            "mabox_node_tap_pool_destroyed_total{node=\"node-soak\",pool=\"us-west\"} 2"
+        ));
+
+        let samples = metrics.otlp_metric_samples("node-soak", "us-west");
+        let find_val = |name: &str| samples.iter().find(|s| s.name == name).map(|s| s.value);
+        assert!(find_val("process_resident_memory_bytes").is_some());
+        assert!(find_val("process_open_fds").is_some());
+        #[cfg(unix)]
+        assert!(
+            find_val("mabox_node_host_disk_free_bytes").unwrap_or(0) > 0,
+            "unix statvfs probe on temp_dir must report >0 free bytes"
+        );
+        assert_eq!(find_val("mabox_node_tap_pool_in_use"), Some(3));
+        assert_eq!(find_val("mabox_node_tap_pool_ready"), Some(6));
+        assert_eq!(find_val("mabox_node_tap_pool_cooling_down"), Some(1));
+        assert_eq!(find_val("mabox_node_tap_pool_created_total"), Some(10));
+        assert_eq!(find_val("mabox_node_tap_pool_recycled_total"), Some(5));
+        assert_eq!(find_val("mabox_node_tap_pool_destroyed_total"), Some(2));
     }
 }

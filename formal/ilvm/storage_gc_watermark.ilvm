@@ -1,0 +1,225 @@
+// First-Principles ILVM specification: Storage Remote Object-Store GC,
+// Host Filesystem Watermark Eviction Fallback, and Destroy-Time Ephemeral
+// Pause Checkpoint Cleanup (Issue #222).
+
+module storage_gc_watermark version 1
+
+state StorageGcWatermarkFsm {
+  // --- Track 1: Remote object-store grace-windowed GC (`gc_remote_at`) ---
+  remote_blob_present: bool = true,
+  remote_live_ref: bool = true,
+  remote_grace_elapsed: bool = false,
+  remote_gc_acked: bool = false,
+
+  // --- Track 2: Host statvfs watermark local cache eviction ---
+  local_cache_present: bool = true,
+  local_cache_protected: bool = false,
+  host_below_watermark: bool = false,
+  watermark_evict_acked: bool = false,
+
+  // --- Track 3: Destroy-time ephemeral pause checkpoint reclamation ---
+  sandbox_destroyed: bool = false,
+  pause_ckpt_local: bool = true,
+  pause_ckpt_pinned_external: bool = false,
+  pause_ckpt_reclaim_acked: bool = false,
+
+  // --- Safety violation latches (must stay false in every reachable state) ---
+  remote_deleted_live_or_grace: bool = false,
+  evicted_protected_or_healthy_disk: bool = false,
+  reclaimed_live_or_pinned_pause_ckpt: bool = false,
+  refcount_or_lifecycle_violation: bool = false,
+}
+
+effects {
+  // Sweep unreferenced remote blob strictly after live refs drop to zero
+  // AND the cross-node gc_grace window has elapsed. Idempotent on retry
+  // after Ambiguous / Cancel(applied=true).
+  mutating sweep_remote_orphan() -> ()
+    apply {
+      if remote_blob_present == true {
+        if remote_live_ref == false && remote_grace_elapsed == true {
+          remote_blob_present = false;
+        } else {
+          remote_deleted_live_or_grace = true;
+        }
+      }
+    };
+
+  // Evict unpinned, remote-backed local cache blob when host statvfs free
+  // space falls below the configured safety watermark. Idempotent on retry.
+  mutating evict_local_cache_for_watermark() -> ()
+    apply {
+      if local_cache_present == true {
+        if host_below_watermark == true && local_cache_protected == false {
+          local_cache_present = false;
+        } else {
+          evicted_protected_or_healthy_disk = true;
+        }
+      }
+    };
+
+  // Reclaim sandbox-owned ephemeral pause checkpoint manifest and unreferenced
+  // blobs strictly after sandbox destroy and only when not externally pinned
+  // by a template, active sandbox, or in-flight restore. Idempotent on retry.
+  mutating reclaim_ephemeral_pause_ckpt() -> ()
+    apply {
+      if pause_ckpt_local == true {
+        if sandbox_destroyed == true && pause_ckpt_pinned_external == false {
+          pause_ckpt_local = false;
+        } else {
+          reclaimed_live_or_pinned_pause_ckpt = true;
+        }
+      }
+    };
+}
+
+invariant INV_NO_REMOTE_LIVE_OR_GRACE_DELETE "Remote GC never deletes a blob while referenced or within gc_grace" {
+  remote_deleted_live_or_grace == false &&
+  refcount_or_lifecycle_violation == false &&
+  (remote_grace_elapsed == true => remote_live_ref == false) &&
+  (remote_blob_present == false => remote_live_ref == false && remote_grace_elapsed == true) &&
+  (remote_gc_acked == true => remote_blob_present == false)
+}
+
+invariant INV_WATERMARK_EVICTION_SAFE "Host statvfs watermark eviction only reclaims unprotected remote-backed cache when host disk is below watermark" {
+  evicted_protected_or_healthy_disk == false &&
+  (local_cache_present == false => host_below_watermark == true && local_cache_protected == false) &&
+  (watermark_evict_acked == true => local_cache_present == false)
+}
+
+invariant INV_DESTROY_PAUSE_RECLAIM_SAFE "Destroy-time pause checkpoint cleanup never removes manifests of live sandboxes or externally pinned snapshots/templates" {
+  reclaimed_live_or_pinned_pause_ckpt == false &&
+  (pause_ckpt_local == false => sandbox_destroyed == true && pause_ckpt_pinned_external == false) &&
+  (pause_ckpt_reclaim_acked == true => pause_ckpt_local == false)
+}
+
+eventually strong_fair LIVE_REMOTE_ORPHAN_RECLAIMED "Unreferenced remote blobs past gc_grace are eventually reclaimed by periodic remote GC" {
+  (remote_blob_present == true && remote_live_ref == false && remote_grace_elapsed == true)
+    ~> (remote_blob_present == false)
+}
+
+eventually strong_fair LIVE_LOW_HOST_DISK_EVICTS_CACHE "Unprotected cached blobs are eventually evicted once host free disk drops below the statvfs watermark" {
+  (local_cache_present == true && local_cache_protected == false && host_below_watermark == true)
+    ~> (local_cache_present == false)
+}
+
+eventually strong_fair LIVE_DESTROYED_PAUSE_CKPT_RECLAIMED "Unpinned ephemeral pause checkpoints of destroyed sandboxes are eventually reclaimed" {
+  (sandbox_destroyed == true && pause_ckpt_local == true && pause_ckpt_pinned_external == false)
+    ~> (pause_ckpt_local == false)
+}
+
+// --- Track 1 flows: Remote GC lifecycle ---
+
+flow delete_remote_manifest_ref()
+  requires remote_blob_present == true && remote_live_ref == true
+{
+  if remote_live_ref == false || remote_blob_present == false {
+    refcount_or_lifecycle_violation = true;
+  } else {
+    remote_live_ref = false;
+  }
+  return Ok();
+}
+
+flow advance_remote_gc_grace()
+  requires remote_blob_present == true && remote_live_ref == false && remote_grace_elapsed == false
+{
+  remote_grace_elapsed = true;
+  return Ok();
+}
+
+flow run_remote_gc_pass()
+  requires remote_blob_present == true && remote_live_ref == false && remote_grace_elapsed == true && remote_gc_acked == false
+{
+  @remote_gc_sweep
+  perform sweep_remote_orphan() on {
+    Rejected | Ambiguous => {
+      return Err("remote_gc_retry");
+    }
+  };
+  remote_gc_acked = true;
+  return Ok();
+}
+
+// --- Track 2 flows: Host statvfs watermark eviction ---
+
+flow protect_local_cache_blob()
+  requires local_cache_present == true && local_cache_protected == false
+{
+  local_cache_protected = true;
+  return Ok();
+}
+
+flow unprotect_local_cache_blob()
+  requires local_cache_present == true && local_cache_protected == true
+{
+  if local_cache_protected == false || local_cache_present == false {
+    refcount_or_lifecycle_violation = true;
+  } else {
+    local_cache_protected = false;
+  }
+  return Ok();
+}
+
+flow observe_host_disk_below_watermark()
+{
+  host_below_watermark = true;
+  return Ok();
+}
+
+flow run_watermark_eviction()
+  requires local_cache_present == true && local_cache_protected == false && host_below_watermark == true && watermark_evict_acked == false
+{
+  @watermark_evict
+  perform evict_local_cache_for_watermark() on {
+    Rejected | Ambiguous => {
+      return Err("watermark_evict_retry");
+    }
+  };
+  watermark_evict_acked = true;
+  return Ok();
+}
+
+// --- Track 3 flows: Destroy-time ephemeral pause checkpoint cleanup ---
+
+flow pin_pause_ckpt_externally()
+  requires pause_ckpt_local == true && pause_ckpt_pinned_external == false
+{
+  pause_ckpt_pinned_external = true;
+  return Ok();
+}
+
+flow unpin_pause_ckpt_externally()
+  requires pause_ckpt_local == true && pause_ckpt_pinned_external == true
+{
+  if pause_ckpt_pinned_external == false || pause_ckpt_local == false {
+    refcount_or_lifecycle_violation = true;
+  } else {
+    pause_ckpt_pinned_external = false;
+  }
+  return Ok();
+}
+
+flow destroy_sandbox()
+  requires sandbox_destroyed == false
+{
+  if sandbox_destroyed == true {
+    refcount_or_lifecycle_violation = true;
+  } else {
+    sandbox_destroyed = true;
+  }
+  return Ok();
+}
+
+flow run_destroy_pause_ckpt_reclaim()
+  requires sandbox_destroyed == true && pause_ckpt_local == true && pause_ckpt_pinned_external == false && pause_ckpt_reclaim_acked == false
+{
+  @destroy_pause_reclaim
+  perform reclaim_ephemeral_pause_ckpt() on {
+    Rejected | Ambiguous => {
+      return Err("destroy_pause_reclaim_retry");
+    }
+  };
+  pause_ckpt_reclaim_acked = true;
+  return Ok();
+}

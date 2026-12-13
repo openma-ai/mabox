@@ -35,6 +35,28 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+/// Parses Linux `/proc/self/status` text for the `VmRSS:` line and converts
+/// its KiB value into exact bytes. Pure Sans-I/O helper shared across daemons.
+#[must_use]
+pub fn parse_proc_status_vm_rss_bytes(status: &str) -> Option<u64> {
+    for line in status.lines() {
+        let Some(rest) = line.strip_prefix("VmRSS:") else {
+            continue;
+        };
+        let mut tokens = rest.split_whitespace();
+        let raw_val = tokens.next()?.parse::<u64>().ok()?;
+        let unit = tokens.next().unwrap_or("kB");
+        let mult = if unit.eq_ignore_ascii_case("kb") {
+            1024_u64
+        } else if unit.eq_ignore_ascii_case("mb") {
+            1024_u64 * 1024
+        } else {
+            1_u64
+        };
+        return Some(raw_val.saturating_mul(mult));
+    }
+    None
+}
 /// Stable identifier for one sandbox instance.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct SandboxId(String);

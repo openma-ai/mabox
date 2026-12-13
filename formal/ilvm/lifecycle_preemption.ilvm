@@ -1,0 +1,236 @@
+// First-Principles ILVM v1.0 specification: Destroy Preemption of In-Flight
+// Lifecycle Operations & Create Operation Settlement (Issue #221).
+//
+// Models two real control-plane bugs uncovered during the 17h GCP US-East soak:
+//   - HW-221-3: After Edge Auto-Resume returned HTTP 504 on a slow Resume, the
+//     background Resume remained Running and blocked destroy() with HTTP 400
+//     ("conflicting lifecycle operation is already in flight for sandbox").
+//   - HW-221-4: Create operations inserted with phase=Pending were never
+//     transitioned to Succeeded on assign_node/start, leaving historical Create
+//     entries permanently stuck in Pending in /v1/operations.
+//
+// Safety invariants:
+//   1. INV_NO_ILLEGAL_TRANSITION: Strict lifecycle transition discipline.
+//   2. INV_CREATE_OP_SETTLED_ON_ACTIVE_OR_STOPPED: Once assigned/running/paused/stopped,
+//      Create op is never left stuck in Pending.
+//   3. INV_DESTROY_PREEMPTS_RESUME_WITH_STRICT_FENCE: When Destroy preempts an
+//      in-flight Resume, the Resume op is atomically marked Failed and Destroy
+//      carries a strictly greater monotonic fence_token.
+//   4. INV_NO_STALE_RESURRECTION: A late NodeEvent from a preempted Resume with
+//      an older fence_token is rejected and never resurrects a Destroy-fenced or
+//      Stopped sandbox.
+//
+// Liveness property:
+//   1. LIVE_DESTROY_EVENTUALLY_STOPS: A Destroy op (even when preempting Resume)
+//      eventually settles the sandbox to Stopped.
+
+module lifecycle_preemption version 1
+
+type SbState = enum { Absent, Creating, Running, Paused, Stopped }
+type OpPhase = enum { Absent, Pending, Running, Succeeded, Failed }
+
+state LifecyclePreemption {
+  sb: SbState = Absent,
+  monotonic fence_token: u64 = 1,
+  create_op: OpPhase = Absent,
+  resume_op: OpPhase = Absent,
+  destroy_op: OpPhase = Absent,
+  resume_fence: u64 = 0,
+  destroy_fence: u64 = 0,
+  create_acked: bool = false,
+  destroy_acked: bool = false,
+  ever_resurrected_stopped: bool = false,
+  ever_illegal_transition: bool = false,
+}
+
+effects {
+  mutating db_create_sandbox() -> ()
+    apply {
+      if sb == Absent {
+        sb = Creating;
+        create_op = Pending;
+      }
+    };
+  mutating db_assign_and_settle_create() -> ()
+    apply {
+      if sb == Creating && create_op == Pending {
+        create_op = Succeeded;
+        sb = Running;
+      }
+    };
+  mutating db_pause_sandbox() -> ()
+    apply {
+      if sb == Running {
+        sb = Paused;
+      }
+    };
+  mutating db_enqueue_resume() -> ()
+    apply {
+      if sb == Paused && resume_op == Absent && destroy_op == Absent {
+        resume_op = Running;
+        resume_fence = fence_token;
+      }
+    };
+  mutating db_preempt_and_enqueue_destroy() -> ()
+    apply {
+      if (sb == Paused || sb == Running) && destroy_op == Absent {
+        if resume_op == Running {
+          resume_op = Failed;
+          fence_token = fence_token + 1;
+        }
+        destroy_op = Running;
+        destroy_fence = fence_token;
+      }
+    };
+  mutating db_apply_destroy_event() -> ()
+    apply {
+      if destroy_op == Running && destroy_fence == fence_token {
+        destroy_op = Succeeded;
+        sb = Stopped;
+      }
+    };
+}
+
+invariant INV_NO_ILLEGAL_TRANSITION "Lifecycle flows enforce valid state guards" {
+  ever_illegal_transition == false
+}
+
+invariant INV_CREATE_OP_SETTLED_ON_ACTIVE_OR_STOPPED "Active, paused, or stopped sandboxes never leave Create stuck in Pending" {
+  (sb == Running || sb == Paused || sb == Stopped) => create_op != Pending
+}
+
+invariant INV_DESTROY_PREEMPTS_RESUME_WITH_STRICT_FENCE "Destroy preempting an in-flight Resume marks Resume Failed and advances monotonic fence_token strictly past resume_fence" {
+  (destroy_op == Running && resume_op != Absent) => (resume_op == Failed && destroy_fence > resume_fence)
+}
+
+invariant INV_NO_STALE_RESURRECTION "Late NodeEvent from a preempted Resume with stale fence_token never resurrects a Destroy-fenced or Stopped sandbox" {
+  ever_resurrected_stopped == false
+}
+
+invariant INV_ACK_SOUNDNESS "Acknowledged create and destroy operations require their DB mutations to have applied" {
+  (create_acked == true => (sb != Absent && create_op != Absent)) &&
+  (destroy_acked == true => (destroy_op == Running || destroy_op == Succeeded))
+}
+
+eventually strong_fair LIVE_DESTROY_EVENTUALLY_STOPS "Once Destroy is enqueued (including after preempting Resume), sandbox eventually reaches Stopped" {
+  destroy_op == Running ~> sb == Stopped
+}
+
+flow create_sandbox() requires sb == Absent {
+  if sb != Absent {
+    ever_illegal_transition = true;
+    return Err("already_exists");
+  }
+  @db_create
+  perform db_create_sandbox() on {
+    Rejected | Ambiguous => {
+      return Err("create_retry");
+    }
+  };
+  create_acked = true;
+  return Ok();
+}
+
+flow assign_and_start() requires sb == Creating && create_op == Pending {
+  if sb != Creating || create_op != Pending {
+    ever_illegal_transition = true;
+    return Err("illegal_assign");
+  }
+  @db_assign
+  perform db_assign_and_settle_create() on {
+    Rejected | Ambiguous => {
+      return Err("assign_retry");
+    }
+  };
+  if create_op != Succeeded {
+    ever_illegal_transition = true;
+    return Err("create_not_settled");
+  }
+  return Ok();
+}
+
+flow pause_sandbox() requires sb == Running && destroy_op == Absent {
+  if sb != Running || destroy_op != Absent {
+    ever_illegal_transition = true;
+    return Err("illegal_pause");
+  }
+  @db_pause
+  perform db_pause_sandbox() on {
+    Rejected | Ambiguous => {
+      return Err("pause_retry");
+    }
+  };
+  if sb != Paused {
+    ever_illegal_transition = true;
+    return Err("pause_not_applied");
+  }
+  return Ok();
+}
+
+flow enqueue_resume() requires sb == Paused && resume_op == Absent && destroy_op == Absent {
+  if sb != Paused || resume_op != Absent || destroy_op != Absent {
+    ever_illegal_transition = true;
+    return Err("illegal_resume");
+  }
+  @db_resume
+  perform db_enqueue_resume() on {
+    Rejected | Ambiguous => {
+      return Err("resume_retry");
+    }
+  };
+  if resume_op != Running {
+    ever_illegal_transition = true;
+    return Err("resume_not_applied");
+  }
+  return Ok();
+}
+
+// Destroy is ALWAYS permitted from Running or Paused even when Resume is in flight.
+// Preempts in-flight Resume -> Failed and bumps monotonic fence_token by +1.
+flow enqueue_destroy_preempting_resume() requires (sb == Paused || sb == Running) && destroy_op == Absent {
+  if (sb != Paused && sb != Running) || destroy_op != Absent {
+    ever_illegal_transition = true;
+    return Err("illegal_destroy");
+  }
+  @db_destroy
+  perform db_preempt_and_enqueue_destroy() on {
+    Rejected | Ambiguous => {
+      return Err("destroy_retry");
+    }
+  };
+  destroy_acked = true;
+  return Ok();
+}
+
+// Late NodeEvent arriving from the worker for the preempted Resume.
+// Monotonic fencing MUST reject it because resume_fence < fence_token.
+flow late_preempted_resume_event() requires resume_op == Failed && resume_fence > 0 {
+  if resume_op != Failed || resume_fence == 0 {
+    ever_illegal_transition = true;
+    return Err("illegal_late_event");
+  }
+  if resume_fence < fence_token {
+    return Ok();
+  }
+  ever_resurrected_stopped = true;
+  return Err("stale_fence_breach");
+}
+
+// NodeEvent for the authoritative Destroy command settles sandbox to Stopped.
+flow apply_destroy_event() requires destroy_op == Running {
+  if destroy_op != Running {
+    ever_illegal_transition = true;
+    return Err("illegal_destroy_event");
+  }
+  @db_apply_destroy
+  perform db_apply_destroy_event() on {
+    Rejected | Ambiguous => {
+      return Err("destroy_event_retry");
+    }
+  };
+  if sb != Stopped {
+    ever_illegal_transition = true;
+    return Err("destroy_not_applied");
+  }
+  return Ok();
+}

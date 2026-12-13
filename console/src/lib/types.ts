@@ -266,7 +266,6 @@ export interface RuntimeProfileView {
   evict_on_pause: boolean;
   prefer_uffd: boolean;
   balloon_mib?: number | null;
-  free_page_reporting: boolean;
   smt?: boolean | null;
   drive_io_engine?: "sync" | "async" | null;
   rootfs_cache_type?: "writeback" | "unsafe" | null;

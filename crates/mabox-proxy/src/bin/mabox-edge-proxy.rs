@@ -188,6 +188,16 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let metrics_bind: Option<SocketAddr> = match env_non_empty("MABOX_EDGE_METRICS_ADDR") {
+        Some(raw) => match raw.parse() {
+            Ok(addr) => Some(addr),
+            Err(err) => {
+                tracing::error!(error = %err, "invalid MABOX_EDGE_METRICS_ADDR");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
     let control_endpoint = env_non_empty("MABOX_CONTROL_ENDPOINT")
         .unwrap_or_else(|| "http://127.0.0.1:8080".to_owned());
     let control_api_token = env_non_empty("MABOX_CONTROL_API_TOKEN");
@@ -230,7 +240,7 @@ fn main() -> ExitCode {
         auto_resume_timeout: Duration::from_secs(
             env_non_empty("MABOX_EDGE_AUTO_RESUME_TIMEOUT_SECS")
                 .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(15),
+                .unwrap_or(30),
         ),
         route_cache_ttl: Duration::from_millis(
             env_non_empty("MABOX_EDGE_ROUTE_CACHE_MS")
@@ -241,6 +251,7 @@ fn main() -> ExitCode {
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&v| v > 0)
             .unwrap_or(EdgeProxyConfig::default().route_cache_capacity),
+        metrics_bind,
         registration: env_non_empty("MABOX_EDGE_ADVERTISE_TUNNEL_ADDR").map(
             |advertise_tunnel_addr| EdgeRegistrationConfig {
                 edge_id: env_non_empty("MABOX_EDGE_ID")
@@ -280,10 +291,13 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+        let _otlp_metrics_exporter =
+            handle.start_otlp_metrics_exporter_from_env("mabox-edge-proxy");
         tracing::info!(
             pool = %config.pool,
             public = %handle.public_addr(),
             tunnel = %handle.tunnel_addr(),
+            metrics = ?handle.metrics_addr(),
             domain = %config.preview_domain,
             "mabox-edge-proxy ready"
         );

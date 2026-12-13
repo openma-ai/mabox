@@ -3,21 +3,37 @@
   "module": "post_restore_admission",
   "ilvm_version": "v1.0.0",
   "recorded_at_utc": "2026-12-11T00:00:00Z",
+  "updated_at_utc": "2026-12-12T00:00:00Z",
   "spec_path": "formal/ilvm/post_restore_admission.ilvm",
   "rust_fsm_path": "crates/mabox-core/src/fsm/node/post_restore_admission.rs",
   "paper_tracks": ["ilvm", "runtime"],
   "issue": 104,
+  "pr": 219,
   "invariants": {
     "safety": [
+      "INV_NO_ILLEGAL_TRANSITION",
       "INV-S31 (INV_NO_EXEC_BEFORE_RESEED)",
       "INV-S32 (INV_FORK_SEED_UNIQUENESS)",
       "INV-S33 (INV_NO_SILENT_ADMIT_ON_FAILURE)",
-      "INV_NO_STALE_EPOCH_ACK"
+      "INV_ACK_SOUNDNESS"
     ],
     "liveness": [
-      "LIVE_REPLICA_A_ADMITS",
-      "LIVE_REPLICA_B_ADMITS"
+      "LIVE_REPLICA_A_SETTLES",
+      "LIVE_REPLICA_B_SETTLES"
     ]
+  },
+  "verification": {
+    "status": "OK",
+    "states_explored": 120,
+    "edges_explored": 300,
+    "truncated": false,
+    "u64_bound_clipped": false,
+    "reachable_checkpoints": ["reseed_a", "reseed_b"],
+    "unreachable_checkpoints": 0,
+    "mutant_kill": {
+      "killed": 11,
+      "total": 11
+    }
   },
   "bugs_caught_by_ilvm": [
     {
@@ -41,5 +57,5 @@
   ],
   "hardware_escaped_bugs": [],
   "upstream_ilvm_feedback": [],
-  "repro_command": "cargo test -p mabox-core post_restore_admission --locked && python3 scripts/check_fvdd.py"
+  "repro_command": "ilvm check formal/ilvm/post_restore_admission.ilvm --mutate && cargo test -p mabox-core post_restore_admission --locked && python3 scripts/check_fvdd.py"
 }

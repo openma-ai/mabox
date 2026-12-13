@@ -873,6 +873,29 @@ impl FirecrackerVersionInfo {
     }
 }
 
+/// Parses a Firecracker version string (e.g. `"1.14.0"` or `"Firecracker v1.18.0"`)
+/// and returns `Some(true)` if `virtio-balloon` `free_page_reporting` is supported
+/// (`>= v1.14`, added in Firecracker PR #5491), `Some(false)` if older, or `None`
+/// when no semver token is present.
+#[must_use]
+pub fn parse_firecracker_version_free_page_reporting(raw: &str) -> Option<bool> {
+    for token in raw.split_whitespace() {
+        let trimmed = token.trim_start_matches(['v', 'V']);
+        let mut parts = trimmed.split('.');
+        let Some(major_str) = parts.next() else {
+            continue;
+        };
+        let Some(minor_str) = parts.next() else {
+            continue;
+        };
+        let minor_digits: String = minor_str.chars().take_while(char::is_ascii_digit).collect();
+        if let (Ok(major), Ok(minor)) = (major_str.parse::<u32>(), minor_digits.parse::<u32>()) {
+            return Some((major, minor) >= (1, 14));
+        }
+    }
+    None
+}
+
 /// Parses a Firecracker version string (e.g., `"1.18.0"`, `"v1.12.1"`, or
 /// `"Firecracker v1.18.0"`) and returns `true` iff `(major, minor) >= (1, 12)`.
 #[must_use]
@@ -2885,6 +2908,26 @@ mod tests {
             firecracker_version: "1.18.0".to_owned(),
         };
         assert!(info.supports_virtio_pmem());
+        assert_eq!(
+            super::parse_firecracker_version_free_page_reporting("Firecracker v1.11.0"),
+            Some(false)
+        );
+        assert_eq!(
+            super::parse_firecracker_version_free_page_reporting("Firecracker v1.13.2"),
+            Some(false)
+        );
+        assert_eq!(
+            super::parse_firecracker_version_free_page_reporting("Firecracker v1.14.0"),
+            Some(true)
+        );
+        assert_eq!(
+            super::parse_firecracker_version_free_page_reporting("1.18.0"),
+            Some(true)
+        );
+        assert_eq!(
+            super::parse_firecracker_version_free_page_reporting("custom-wrapper"),
+            None
+        );
     }
 
     #[cfg(unix)]

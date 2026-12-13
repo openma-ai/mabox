@@ -3141,13 +3141,11 @@ pub fn ensure_cached_local_base_copy(
 
     let tmp_path = temp_sibling(&cached_path);
     let copy_res = (|| -> io::Result<()> {
-        let mut src = File::open(&canonical)?;
-        let mut dst = File::create(&tmp_path)?;
-        io::copy(&mut src, &mut dst)?;
+        let _ = copy_file_sparse(&canonical, &tmp_path)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mut perms = dst.metadata()?.permissions();
+            let mut perms = fs::metadata(&tmp_path)?.permissions();
             perms.set_mode(0o444);
             fs::set_permissions(&tmp_path, perms)?;
         }
@@ -3161,6 +3159,114 @@ pub fn ensure_cached_local_base_copy(
     Ok(cached_path)
 }
 
+/// Copies `src_path` to `dst_path` while preserving filesystem sparse holes
+/// using `SEEK_DATA` / `SEEK_HOLE` on Unix hosts (`Issue #221`).
+///
+/// On non-reflink filesystems such as `ext4` (where `FICLONE` is unavailable),
+/// `std::fs::copy` reads zeros through every hole and materializes the full
+/// logical file size (e.g., turning an 857 MiB sparse 16 GiB ext4 image into
+/// 16 GiB of allocated disk blocks in ~43s). Preserving holes via `SEEK_DATA` /
+/// `SEEK_HOLE` writes only allocated extents while keeping the exact logical
+/// file size via `set_len`.
+///
+/// Falls back transparently to [`fs::copy`] on non-Unix targets or filesystems
+/// that return `EINVAL` / `ENOTSUP` / `EOPNOTSUPP` for `SEEK_DATA`.
+///
+/// # Errors
+///
+/// Returns any underlying filesystem I/O error.
+pub fn copy_file_sparse(src_path: &Path, dst_path: &Path) -> io::Result<u64> {
+    #[cfg(unix)]
+    {
+        use io::{Read, Seek, SeekFrom, Write};
+        use nix::errno::Errno;
+        use nix::unistd::{Whence, lseek};
+
+        let mut src = File::open(src_path)?;
+        let total_len = src.metadata()?.len();
+        let mut dst = File::create(dst_path)?;
+        if total_len == 0 {
+            return Ok(0);
+        }
+
+        // Probe SEEK_DATA support before mutating the destination length so
+        // filesystems without SEEK_DATA/SEEK_HOLE fall back cleanly to fs::copy.
+        let first_data = match lseek(&src, 0, Whence::SeekData) {
+            Ok(off) => {
+                if let Ok(v) = u64::try_from(off) {
+                    Some(v)
+                } else {
+                    drop(dst);
+                    let _ = fs::remove_file(dst_path);
+                    return fs::copy(src_path, dst_path);
+                }
+            }
+            Err(Errno::ENXIO) => None, // Entire file is a sparse hole.
+            Err(errno)
+                if errno == Errno::EINVAL
+                    || errno == Errno::ENOTSUP
+                    || errno == Errno::EOPNOTSUPP =>
+            {
+                drop(dst);
+                let _ = fs::remove_file(dst_path);
+                return fs::copy(src_path, dst_path);
+            }
+            Err(errno) => return Err(io::Error::from_raw_os_error(errno as i32)),
+        };
+
+        dst.set_len(total_len)?;
+        let Some(mut data_start) = first_data else {
+            return Ok(total_len);
+        };
+
+        let mut buf = vec![0_u8; 1024 * 1024];
+        while data_start < total_len {
+            let start_off = nix::libc::off_t::try_from(data_start)
+                .map_err(|_| io::Error::other("sparse copy offset exceeds off_t"))?;
+            let data_end = match lseek(&src, start_off, Whence::SeekHole) {
+                Ok(off) => u64::try_from(off).unwrap_or(total_len).min(total_len),
+                Err(Errno::ENXIO) => total_len,
+                Err(errno) => return Err(io::Error::from_raw_os_error(errno as i32)),
+            };
+            if data_end > data_start {
+                src.seek(SeekFrom::Start(data_start))?;
+                dst.seek(SeekFrom::Start(data_start))?;
+                let mut remaining = data_end - data_start;
+                while remaining > 0 {
+                    let chunk =
+                        usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
+                    let n = src.read(&mut buf[..chunk])?;
+                    if n == 0 {
+                        break;
+                    }
+                    dst.write_all(&buf[..n])?;
+                    remaining -= n as u64;
+                }
+            }
+            if data_end >= total_len {
+                break;
+            }
+            let next_off = nix::libc::off_t::try_from(data_end)
+                .map_err(|_| io::Error::other("sparse copy offset exceeds off_t"))?;
+            match lseek(&src, next_off, Whence::SeekData) {
+                Ok(off) => {
+                    let next_start = u64::try_from(off).unwrap_or(total_len);
+                    if next_start <= data_start {
+                        break;
+                    }
+                    data_start = next_start;
+                }
+                Err(Errno::ENXIO) => break,
+                Err(errno) => return Err(io::Error::from_raw_os_error(errno as i32)),
+            }
+        }
+        Ok(total_len)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::copy(src_path, dst_path)
+    }
+}
 /// Default [`WritableCloneBackend`] that attempts kernel `FICLONE` / APFS
 /// `clonefile` first and falls back to `fs::copy` (or cached local copy + local
 /// `FICLONE` when `cache_dir` is configured) on unsupported or cross-device
@@ -3221,7 +3327,8 @@ impl WritableCloneBackend for ReflinkWritableCloneBackend {
             }
             Err(_) => {
                 let _ = fs::remove_file(destination);
-                let bytes = fs::copy(&effective_source, destination).map_err(StorageError::Io)?;
+                let bytes =
+                    copy_file_sparse(&effective_source, destination).map_err(StorageError::Io)?;
                 (DiskCloneMode::Copy, bytes)
             }
         };
@@ -6811,7 +6918,7 @@ impl Default for LayerStoreConfig {
 }
 
 /// Result of one GC pass.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct GcReport {
     pub scanned_blobs: u64,
     pub deleted_blobs: u64,
@@ -7163,6 +7270,14 @@ pub struct LayerStore {
     /// Optional unified host `NVMe` cache budget shared across `LayerStore` and
     /// `mabox-vfs` (`TenantReadCache`) (Issue #85).
     nvme_budget: Option<Arc<SharedNvmeCacheBudget>>,
+    /// Explicit host filesystem minimum free-space watermark (`0` uses the
+    /// automatic bounded percentage floor `min(host_disk_min_free_pct% of total, 10 GiB)`).
+    /// Shared across cloned `LayerStore` handles so worker-level configuration applies
+    /// uniformly to every shard and runtime.
+    host_disk_min_free_bytes: Arc<AtomicU64>,
+    /// Automatic host filesystem minimum free-space percentage watermark (`0` disables
+    /// the automatic floor when `host_disk_min_free_bytes == 0`).
+    host_disk_min_free_pct: u8,
     /// Monotonic counter bumped on every local CAS object, manifest, cache
     /// tier, or exchange-pin mutation so worker heartbeats avoid rescanning
     /// `<root>/manifests` and `<root>/cache` when nothing changed.
@@ -7328,6 +7443,8 @@ impl LayerStore {
             template_protected_digests: Arc::new(Mutex::new(template_protected)),
             default_runtime_compat: None,
             nvme_budget: None,
+            host_disk_min_free_bytes: Arc::new(AtomicU64::new(0)),
+            host_disk_min_free_pct: mabox_core::fsm::checkpoint::DEFAULT_HOST_DISK_MIN_FREE_PCT,
             affinity_generation: Arc::new(AtomicU64::new(1)),
             affinity_cache: Arc::new(Mutex::new(None)),
             affinity_scans: Arc::new(AtomicU64::new(0)),
@@ -7394,6 +7511,38 @@ impl LayerStore {
     #[must_use]
     pub fn shared_nvme_budget(&self) -> Option<Arc<SharedNvmeCacheBudget>> {
         self.nvme_budget.clone()
+    }
+
+    /// Configures an explicit host filesystem free-space watermark (`statvfs`)
+    /// below which unpinned remote-backed local cache entries are deterministically
+    /// evicted before `ENOSPC`. Passing `0` restores the automatic bounded floor
+    /// (`min(10% of filesystem total, 10 GiB)`).
+    #[must_use]
+    pub fn with_host_disk_min_free_bytes(self, bytes: u64) -> Self {
+        self.set_host_disk_min_free_bytes(bytes);
+        self
+    }
+
+    /// Updates the explicit host filesystem free-space watermark (`statvfs`)
+    /// across this `LayerStore` and all of its clones.
+    pub fn set_host_disk_min_free_bytes(&self, bytes: u64) {
+        self.host_disk_min_free_bytes
+            .store(bytes, Ordering::Relaxed);
+    }
+
+    /// Configures the automatic host filesystem free-space percentage watermark
+    /// (capped at `10 GiB`). Passing `0` with `host_disk_min_free_bytes == 0`
+    /// disables the host disk watermark fallback.
+    #[must_use]
+    pub fn with_host_disk_min_free_pct(mut self, pct: u8) -> Self {
+        self.host_disk_min_free_pct = pct;
+        self
+    }
+
+    /// Returns the configured explicit host filesystem free-space watermark in bytes.
+    #[must_use]
+    pub fn host_disk_min_free_bytes(&self) -> u64 {
+        self.host_disk_min_free_bytes.load(Ordering::Relaxed)
     }
 
     /// Configures a custom [`WritableCloneBackend`] for materializing private
@@ -15696,6 +15845,167 @@ impl LayerStore {
         pinned
     }
 
+    /// Immediately reclaims unreferenced local CAS blobs belonging to a
+    /// just-removed checkpoint manifest without waiting for `gc_grace`, while
+    /// strictly preserving any digest still referenced by remaining manifests,
+    /// active pins, `template_protected_digests`, or in-flight uploads.
+    ///
+    /// Returns `Ok(GcReport::default())` when another GC pass is already running
+    /// (the manifest is already removed so the active/next GC pass will sweep it).
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O or JSON error if local reference metadata cannot be read.
+    pub fn reclaim_unreferenced_digests(
+        &self,
+        candidate_digests: &[Digest],
+    ) -> Result<GcReport, StorageError> {
+        if candidate_digests.is_empty() {
+            return Ok(GcReport::default());
+        }
+        self.ensure_layout()?;
+        let _guard = match GcGuard::try_acquire(&self.gc_active, &self.root, self.config.gc_grace) {
+            Ok(guard) => guard,
+            Err(StorageError::GcInProgress) => return Ok(GcReport::default()),
+            Err(err) => return Err(err),
+        };
+        let now = SystemTime::now();
+        self.rebuild_refs_unlocked()?;
+        let refs: RefIndex =
+            serde_json::from_slice(&fs::read(self.refs_path()).map_err(StorageError::Io)?)
+                .map_err(StorageError::Json)?;
+        let pinned = self.load_pinned_digests_at(now)?;
+        let template_protected = self
+            .template_protected_digests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let upload_pinned: BTreeSet<Digest> = self
+            .upload_pinned_digests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect();
+
+        let unique: BTreeSet<Digest> = candidate_digests.iter().cloned().collect();
+        let mut report = GcReport::default();
+        for digest in unique {
+            report.scanned_blobs += 1;
+            if refs.blobs.contains_key(&digest)
+                || pinned.contains(&digest)
+                || template_protected.contains(&digest)
+                || upload_pinned.contains(&digest)
+            {
+                report.retained_blobs += 1;
+                continue;
+            }
+            let _ = fs::remove_file(self.cache_path(CacheTier::Hot, &digest));
+            let _ = fs::remove_file(self.cache_path(CacheTier::Warm, &digest));
+            self.invalidate_verified(&digest);
+            match fs::remove_file(self.object_path(&digest)) {
+                Ok(()) => {
+                    report.deleted_blobs += 1;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(StorageError::Io(error)),
+            }
+        }
+        if report.deleted_blobs > 0 {
+            self.bump_affinity_generation();
+            self.flush_verified_index();
+            self.invalidate_cache_accounting();
+            if let Some(budget) = &self.nvme_budget {
+                budget.set_usage_only(NvmeCacheDomain::LayerStore, self.cached_nvme_bytes());
+            }
+        }
+        Ok(report)
+    }
+
+    /// Removes one checkpoint manifest (local-only or local+remote) and
+    /// immediately reclaims any local CAS blobs that are no longer referenced
+    /// by any other manifest, pin, template, or in-flight upload.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StorageError`] when manifest removal or local reference
+    /// inspection fails.
+    pub fn remove_checkpoint_and_reclaim_local(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+        local_only: bool,
+    ) -> Result<GcReport, StorageError> {
+        validate_component(sandbox_id)?;
+        validate_component(checkpoint_id)?;
+        let candidate_digests = fs::read(self.manifest_path(sandbox_id, checkpoint_id))
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<CheckpointManifest>(&raw).ok())
+            .map_or_else(Vec::new, |manifest| manifest_digests(&manifest));
+        if local_only {
+            self.remove_checkpoint_local_only(sandbox_id, checkpoint_id)?;
+        } else {
+            self.remove_checkpoint(sandbox_id, checkpoint_id)?;
+        }
+        let _ = fs::remove_dir(self.root.join("manifests").join(sandbox_id));
+        self.reclaim_unreferenced_digests(&candidate_digests)
+    }
+
+    /// Reclaims sandbox-owned ephemeral pause checkpoint manifests (and their
+    /// unreferenced local CAS blobs) when `sandbox_id` is destroyed.
+    ///
+    /// Only manifests whose `checkpoint_id` is listed in `extra_ephemeral_ids`
+    /// or matches [`mabox_core::fsm::checkpoint::is_ephemeral_pause_checkpoint_id`]
+    /// are removed; standalone snapshots and any digests still referenced by
+    /// other manifests, active pins, templates, or uploads are preserved.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StorageError`] when `sandbox_id` is invalid or manifest/blob
+    /// cleanup hits a fatal I/O error.
+    pub fn reclaim_ephemeral_pause_checkpoints_for_sandbox(
+        &self,
+        sandbox_id: &str,
+        extra_ephemeral_ids: &BTreeSet<String>,
+    ) -> Result<GcReport, StorageError> {
+        validate_component(sandbox_id)?;
+        let sandbox_manifests_dir = self.root.join("manifests").join(sandbox_id);
+        let entries = match fs::read_dir(&sandbox_manifests_dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(GcReport::default()),
+            Err(error) => return Err(StorageError::Io(error)),
+        };
+
+        let mut candidate_digests = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(StorageError::Io)?;
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(checkpoint_id) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            let is_ephemeral = extra_ephemeral_ids.contains(checkpoint_id)
+                || mabox_core::fsm::checkpoint::is_ephemeral_pause_checkpoint_id(checkpoint_id);
+            if !mabox_core::fsm::checkpoint::should_reclaim_pause_checkpoint_on_destroy(
+                true,
+                is_ephemeral,
+                false,
+            ) {
+                continue;
+            }
+            if let Ok(raw) = fs::read(&path)
+                && let Ok(manifest) = serde_json::from_slice::<CheckpointManifest>(&raw)
+            {
+                candidate_digests.extend(manifest_digests(&manifest));
+            }
+            self.remove_checkpoint_local_only(sandbox_id, checkpoint_id)?;
+        }
+        let _ = fs::remove_dir(&sandbox_manifests_dir);
+        self.reclaim_unreferenced_digests(&candidate_digests)
+    }
+
     /// Removes a manifest while retaining blobs referenced elsewhere.
     ///
     /// # Errors
@@ -16014,10 +16324,11 @@ impl LayerStore {
         }
         self.clean_cache()?;
         self.clean_lazy_cache(&refs, cutoff)?;
+        let _ = self.enforce_host_disk_watermark(&[]);
         // Deliberately do NOT invoke `gc_remote_unlocked()` during per-node local GC:
         // running unguarded remote bucket deletion from every worker deletes live
         // in-flight blobs uploaded by peer workers and poisons `known_remote` caches.
-        // Remote bucket GC is strictly opt-in via explicit single-leader `gc_remote()`.
+        // Remote bucket GC is scheduled separately via grace-windowed `gc_remote_at()`.
         Ok(report)
     }
 
@@ -16414,17 +16725,69 @@ impl LayerStore {
         self.cached_nvme_bytes()
     }
 
-    fn sync_shared_nvme_budget(&self, protected: &[&Digest]) {
-        let Some(budget) = &self.nvme_budget else {
-            return;
-        };
-        let used = self.cached_nvme_bytes();
-        let effective_limit = budget.record_usage_and_reclaim(NvmeCacheDomain::LayerStore, used);
-        if used > effective_limit {
-            let new_used =
-                self.evict_cache_bytes_for_budget(used.saturating_sub(effective_limit), protected);
-            budget.set_usage_only(NvmeCacheDomain::LayerStore, new_used);
+    /// Evaluates the host filesystem free-space (`statvfs`) watermark against a
+    /// concrete `(total_bytes, avail_bytes)` probe and evicts unpinned,
+    /// remote-backed local cache artifacts when free space falls below the floor
+    /// (mirrors `formal/ilvm/storage_gc_watermark.ilvm`).
+    ///
+    /// Returns the number of cached `NVMe` bytes reclaimed.
+    #[must_use]
+    pub fn enforce_host_disk_watermark_with_probe(
+        &self,
+        total_bytes: u64,
+        avail_bytes: u64,
+        protected: &[&Digest],
+    ) -> u64 {
+        if !self.has_remote() {
+            return 0;
         }
+        let reclaim_bytes = mabox_core::fsm::checkpoint::compute_host_disk_watermark_reclaim_bytes(
+            total_bytes,
+            avail_bytes,
+            self.host_disk_min_free_bytes.load(Ordering::Relaxed),
+            self.host_disk_min_free_pct,
+            mabox_core::fsm::checkpoint::DEFAULT_HOST_DISK_MIN_FREE_CAP_BYTES,
+        );
+        if reclaim_bytes == 0 {
+            return 0;
+        }
+        let before = self.cached_nvme_bytes();
+        let after = self.evict_cache_bytes_for_budget(reclaim_bytes, protected);
+        if let Some(budget) = &self.nvme_budget {
+            budget.set_usage_only(NvmeCacheDomain::LayerStore, after);
+        }
+        before.saturating_sub(after)
+    }
+
+    /// Probes actual host filesystem free space via `statvfs(&self.root)` and
+    /// triggers deterministic LRU eviction of unpinned remote-backed cache
+    /// entries whenever available space drops below the configured watermark.
+    ///
+    /// Returns the number of cached `NVMe` bytes reclaimed (`0` on healthy disks,
+    /// local-only stores, or platforms without `statvfs`).
+    #[must_use]
+    pub fn enforce_host_disk_watermark(&self, protected: &[&Digest]) -> u64 {
+        if !self.has_remote() {
+            return 0;
+        }
+        let Some((total_bytes, avail_bytes)) = probe_filesystem_space(&self.root) else {
+            return 0;
+        };
+        self.enforce_host_disk_watermark_with_probe(total_bytes, avail_bytes, protected)
+    }
+
+    fn sync_shared_nvme_budget(&self, protected: &[&Digest]) {
+        if let Some(budget) = &self.nvme_budget {
+            let used = self.cached_nvme_bytes();
+            let effective_limit =
+                budget.record_usage_and_reclaim(NvmeCacheDomain::LayerStore, used);
+            if used > effective_limit {
+                let new_used = self
+                    .evict_cache_bytes_for_budget(used.saturating_sub(effective_limit), protected);
+                budget.set_usage_only(NvmeCacheDomain::LayerStore, new_used);
+            }
+        }
+        let _ = self.enforce_host_disk_watermark(protected);
     }
 
     fn record_cache_access(&self, digest: &Digest) {
@@ -16622,6 +16985,8 @@ impl LayerStore {
             accounting.ensure_initialized(&self.root);
             if accounting.tier_bytes(tier) <= capacity {
                 if !demote_to_warm || accounting.tier_bytes(CacheTier::Warm) <= warm_capacity {
+                    drop(accounting);
+                    let _ = self.enforce_host_disk_watermark(protected);
                     return Ok(());
                 }
                 drop(accounting);
@@ -18575,6 +18940,36 @@ fn validate_memory_chunk_index(
         validate_working_set_profile(ws, index)?;
     }
     Ok(())
+}
+
+fn probe_filesystem_space(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        fn into_u64<T: TryInto<u64>>(v: T) -> u64 {
+            v.try_into().unwrap_or(0)
+        }
+
+        let mut probe = path;
+        while !probe.exists() {
+            match probe.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => probe = parent,
+                _ => {
+                    probe = Path::new(".");
+                    break;
+                }
+            }
+        }
+        let stat = nix::sys::statvfs::statvfs(probe).ok()?;
+        let frag_size = into_u64(stat.fragment_size());
+        let total = into_u64(stat.blocks()).saturating_mul(frag_size);
+        let avail = into_u64(stat.blocks_available()).saturating_mul(frag_size);
+        Some((total, avail))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 #[must_use]
@@ -28366,5 +28761,304 @@ mod tests {
             .read_exact_at(7 * 256 * 1024, &mut buf)
             .expect("gen2 readable post-gc");
         assert_eq!(buf, delta2_bytes);
+    }
+    #[test]
+    fn issue_222_host_disk_watermark_evicts_unpinned_cache_and_preserves_pinned_and_local_only() {
+        let dir = TestDirectory::new("issue-222-watermark");
+        let remote: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(
+            FilesystemObjectStore::new(dir.path.join("remote")),
+        ));
+        let store = LayerStore::with_backend(
+            dir.path.join("store"),
+            LayerStoreConfig {
+                hot_cache_capacity_bytes: 64 * 1024 * 1024,
+                warm_cache_capacity_bytes: 64 * 1024 * 1024,
+                gc_grace: Duration::from_secs(300),
+            },
+            Arc::clone(&remote),
+        );
+
+        let unpinned = store
+            .put_bytes(&vec![0xAB; 256 * 1024])
+            .expect("put unpinned");
+        let pinned = store
+            .put_bytes(&vec![0xCD; 256 * 1024])
+            .expect("put pinned");
+        store.pin("live-sb", &pinned.digest).expect("pin");
+
+        // Local-only checkpoint blobs must NEVER be evicted by host disk watermark.
+        let base = store.put_bytes(&vec![0x11; 64 * 1024]).expect("put base");
+        let rootfs_file = dir.path.join("local-only-rootfs.ext4");
+        let vmstate_file = dir.path.join("local-only-vmstate.bin");
+        let mem_file = dir.path.join("local-only-mem.bin");
+        fs::write(&rootfs_file, vec![0x22; 64 * 1024]).expect("write rootfs");
+        fs::write(&vmstate_file, vec![0x33; 16 * 1024]).expect("write vmstate");
+        fs::write(&mem_file, vec![0x44; 128 * 1024]).expect("write mem");
+        let local_only_commit = store
+            .commit_checkpoint_local_only_with_compat(
+                "sb-local-only",
+                "cp-local-1",
+                &base.digest,
+                &rootfs_file,
+                &vmstate_file,
+                &mem_file,
+                None,
+            )
+            .expect("commit local-only");
+        let local_only_mem_digest = local_only_commit
+            .manifest
+            .memory
+            .as_ref()
+            .expect("memory")
+            .digest
+            .clone();
+
+        // Healthy host disk (20 GiB free on 100 GiB disk > 10 GiB cap) evicts nothing.
+        let gib: u64 = 1024 * 1024 * 1024;
+        assert_eq!(
+            store.enforce_host_disk_watermark_with_probe(100 * gib, 20 * gib, &[]),
+            0
+        );
+        assert!(store.object_path(&unpinned.digest).exists());
+
+        // Low host disk (7.8 GiB free on 120 GiB disk < 10 GiB cap) evicts unpinned remote-backed blob
+        // while preserving pinned AND local-only blobs.
+        let reclaimed =
+            store.enforce_host_disk_watermark_with_probe(120 * gib, 7_848 * 1024 * 1024, &[]);
+        assert!(
+            reclaimed > 0,
+            "expected low host disk to evict unpinned cache"
+        );
+        assert!(
+            !store.object_path(&unpinned.digest).exists(),
+            "unpinned remote-backed blob must be evicted under host disk pressure"
+        );
+        assert!(
+            store.object_path(&pinned.digest).exists(),
+            "pinned blob must survive host disk watermark eviction"
+        );
+        assert!(
+            store.object_path(&local_only_mem_digest).exists(),
+            "LocalOnly checkpoint blob must never be evicted under host disk pressure"
+        );
+    }
+
+    #[test]
+    fn issue_222_destroy_reclaims_ephemeral_pause_checkpoints_and_preserves_standalone_snapshots() {
+        let dir = TestDirectory::new("issue-222-destroy-pause-gc");
+        let store = LayerStore::with_config(
+            dir.path.join("store"),
+            LayerStoreConfig {
+                hot_cache_capacity_bytes: 64 * 1024 * 1024,
+                warm_cache_capacity_bytes: 64 * 1024 * 1024,
+                // Large gc_grace (5 min) verifies immediate destroy-time reclamation
+                // does not leave freshly-written pause blobs stranded for 300s.
+                gc_grace: Duration::from_secs(300),
+            },
+        );
+        let base = store.put_bytes(&vec![0x55; 64 * 1024]).expect("put base");
+        store.mark_template_protected(std::slice::from_ref(&base.digest));
+
+        let write_snap = |tag: &str, byte: u8| -> (PathBuf, PathBuf, PathBuf) {
+            let r = dir.path.join(format!("{tag}-rootfs.ext4"));
+            let v = dir.path.join(format!("{tag}-vmstate.bin"));
+            let m = dir.path.join(format!("{tag}-mem.bin"));
+            fs::write(&r, vec![byte; 32 * 1024]).expect("write r");
+            fs::write(&v, vec![byte.wrapping_add(1); 8 * 1024]).expect("write v");
+            fs::write(&m, vec![byte.wrapping_add(2); 128 * 1024]).expect("write m");
+            (r, v, m)
+        };
+
+        // 2 ephemeral pause checkpoints + 1 standalone snapshot on the same sandbox.
+        let (r1, v1, m1) = write_snap("p1", 0x10);
+        let pause1 = store
+            .commit_checkpoint("exp3-sb", "pause-op-1", &base.digest, &r1, &v1, &m1)
+            .expect("pause1");
+        let (r2, v2, m2) = write_snap("p2", 0x20);
+        let pause2 = store
+            .commit_checkpoint(
+                "exp3-sb",
+                "autopause-t1-exp3-r2",
+                &base.digest,
+                &r2,
+                &v2,
+                &m2,
+            )
+            .expect("pause2");
+        let (rs, vs, ms) = write_snap("snap", 0x30);
+        let standalone = store
+            .commit_checkpoint("exp3-sb", "cp-golden-release", &base.digest, &rs, &vs, &ms)
+            .expect("standalone");
+
+        let report = store
+            .reclaim_ephemeral_pause_checkpoints_for_sandbox("exp3-sb", &BTreeSet::new())
+            .expect("reclaim ephemeral pause checkpoints");
+        assert!(
+            report.deleted_blobs >= 6,
+            "expected all 6 unique writable/vmstate/mem blobs from 2 pause checkpoints to be reclaimed, got {report:?}"
+        );
+        assert!(!store.manifest_path("exp3-sb", "pause-op-1").exists());
+        assert!(
+            !store
+                .manifest_path("exp3-sb", "autopause-t1-exp3-r2")
+                .exists()
+        );
+        assert!(
+            !store
+                .object_path(&pause1.memory.as_ref().expect("m").digest)
+                .exists()
+        );
+        assert!(
+            !store
+                .object_path(&pause2.memory.as_ref().expect("m").digest)
+                .exists()
+        );
+
+        // Standalone snapshot manifest & blobs + shared base blob must remain intact.
+        assert!(store.manifest_path("exp3-sb", "cp-golden-release").exists());
+        assert!(
+            store
+                .object_path(&standalone.memory.as_ref().expect("m").digest)
+                .exists()
+        );
+        assert!(store.object_path(&base.digest).exists());
+    }
+
+    #[test]
+    fn issue_222_gc_remote_at_sweeps_deleted_wave_orphans_after_grace_and_keeps_live() {
+        let dir = TestDirectory::new("issue-222-remote-gc");
+        let remote: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(
+            FilesystemObjectStore::new(dir.path.join("remote")),
+        ));
+        let store = LayerStore::with_backend(
+            dir.path.join("store"),
+            LayerStoreConfig {
+                hot_cache_capacity_bytes: 64 * 1024 * 1024,
+                warm_cache_capacity_bytes: 64 * 1024 * 1024,
+                gc_grace: Duration::from_secs(60),
+            },
+            Arc::clone(&remote),
+        );
+
+        let base = store.put_bytes(&vec![0x77; 32 * 1024]).expect("put base");
+        let rootfs = dir.path.join("wave-rootfs.ext4");
+        let vmstate = dir.path.join("wave-vmstate.bin");
+        let mem = dir.path.join("wave-mem.bin");
+        fs::write(&rootfs, vec![0x88; 32 * 1024]).expect("write r");
+        fs::write(&vmstate, vec![0x99; 8 * 1024]).expect("write v");
+        fs::write(&mem, vec![0xAA; 64 * 1024]).expect("write m");
+        let wave_cp = store
+            .commit_checkpoint(
+                "wave-sb-1",
+                "wave-cp-1",
+                &base.digest,
+                &rootfs,
+                &vmstate,
+                &mem,
+            )
+            .expect("commit wave cp");
+
+        // Remove the wave checkpoint manifest (simulating wave teardown).
+        store
+            .remove_checkpoint_and_reclaim_local("wave-sb-1", "wave-cp-1", false)
+            .expect("remove wave cp");
+
+        // Within gc_grace: remote GC conservatively retains the newly-orphaned blobs.
+        let now = SystemTime::now();
+        let within_grace = store.gc_remote_at(now).expect("gc_remote_at within grace");
+        assert_eq!(within_grace.deleted_blobs, 0);
+        assert!(within_grace.skipped_within_grace >= 3);
+
+        // Once gc_grace has elapsed: remote GC sweeps all unreferenced remote delta blobs!
+        let after_grace = store
+            .gc_remote_at(now + Duration::from_secs(120))
+            .expect("gc_remote_at after grace");
+        assert!(
+            after_grace.deleted_blobs >= 3,
+            "expected remote wave blobs to be deleted after gc_grace, got {after_grace:?}"
+        );
+        assert!(
+            !remote
+                .list_blobs()
+                .expect("list_blobs")
+                .iter()
+                .any(|blob| blob.digest == wave_cp.memory.as_ref().expect("m").digest),
+            "remote orphan memory blob must be deleted after gc_grace"
+        );
+    }
+
+    #[test]
+    fn copy_file_sparse_preserves_holes_and_exact_bytes() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-sparse-copy-221-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let src_path = dir.join("src-sparse.ext4");
+        let dst_path = dir.join("dst-sparse.ext4");
+
+        // Create a 64 MiB sparse image with two 512 KiB data extents separated by holes.
+        let total_len: u64 = 64 * 1024 * 1024;
+        let ext1_off: u64 = 4 * 1024 * 1024;
+        let ext2_off: u64 = 48 * 1024 * 1024;
+        let ext1_data = vec![0xAB_u8; 512 * 1024];
+        let ext2_data = vec![0xCD_u8; 512 * 1024];
+
+        {
+            let mut f = File::create(&src_path).expect("create src");
+            f.set_len(total_len).expect("set_len");
+            f.seek(SeekFrom::Start(ext1_off)).expect("seek ext1");
+            f.write_all(&ext1_data).expect("write ext1");
+            f.seek(SeekFrom::Start(ext2_off)).expect("seek ext2");
+            f.write_all(&ext2_data).expect("write ext2");
+            f.sync_all().expect("sync src");
+        }
+
+        let copied = copy_file_sparse(&src_path, &dst_path).expect("sparse copy");
+        assert_eq!(copied, total_len);
+
+        let dst_meta = fs::metadata(&dst_path).expect("dst meta");
+        assert_eq!(dst_meta.len(), total_len);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let src_alloc = fs::metadata(&src_path).expect("src meta").blocks() * 512;
+            let dst_alloc = dst_meta.blocks() * 512;
+            assert!(
+                dst_alloc <= src_alloc.saturating_add(1024 * 1024) && dst_alloc < total_len / 2,
+                "expected sparse destination allocation ({dst_alloc} B) to match source ({src_alloc} B) and stay well below full {total_len} B"
+            );
+        }
+
+        // Verify both data extents AND hole regions match byte-for-byte.
+        let mut dst = File::open(&dst_path).expect("open dst");
+        let mut check_hole = vec![0xFF_u8; 64 * 1024];
+        dst.seek(SeekFrom::Start(0)).expect("seek hole 0");
+        dst.read_exact(&mut check_hole).expect("read hole 0");
+        assert!(check_hole.iter().all(|&b| b == 0));
+
+        let mut check_ext1 = vec![0_u8; ext1_data.len()];
+        dst.seek(SeekFrom::Start(ext1_off)).expect("seek ext1");
+        dst.read_exact(&mut check_ext1).expect("read ext1");
+        assert_eq!(check_ext1, ext1_data);
+
+        let mut check_mid_hole = vec![0xFF_u8; 64 * 1024];
+        dst.seek(SeekFrom::Start(20 * 1024 * 1024))
+            .expect("seek mid hole");
+        dst.read_exact(&mut check_mid_hole).expect("read mid hole");
+        assert!(check_mid_hole.iter().all(|&b| b == 0));
+
+        let mut check_ext2 = vec![0_u8; ext2_data.len()];
+        dst.seek(SeekFrom::Start(ext2_off)).expect("seek ext2");
+        dst.read_exact(&mut check_ext2).expect("read ext2");
+        assert_eq!(check_ext2, ext2_data);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

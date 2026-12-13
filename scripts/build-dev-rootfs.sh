@@ -3,12 +3,13 @@
 # Build Mabox's standard general-purpose developer base rootfs (ext4) with
 # static `mabox-guest-agent` as PID 1 (`/sbin/mabox-init`).
 #
-# Installed toolchain (matching standard coding-agent templates such as E2B /
-# Daytona / Vercel; ADR-013 PR E):
-#   - Node.js 22 LTS (`node`, `npm`)
-#   - `git`, `curl`, `ca-certificates`, `tar`, `unzip`
+# Installed toolchain (matching standard coding-agent & CI runner templates such
+# as E2B / Daytona / Vercel / GitHub Actions ubuntu-24.04; ADR-013 PR E):
+#   - Node.js 22 LTS (`node`, `npm`), `pnpm`, `bun`
+#   - Rust stable toolchain (`rustc`, `cargo`, `rustfmt`, `clippy`)
+#   - `git`, `curl`, `ca-certificates`, `tar`, `unzip`, `zstd`, `fio`
 #   - `python3` (`python3-venv`, `python3-pip`), `sqlite3`
-#   - `build-essential` (`gcc`, `g++`, `make`, `libc6-dev`)
+#   - `build-essential` (`gcc`, `g++`, `make`, `libc6-dev`), `pkg-config`, `libssl-dev`, `libasound2-dev`, `libdbus-1-dev`
 #   - Standard sandbox network/shell utilities (`iproute2`, `iputils-ping`, `iptables`, `kmod`, `jq`, `procps`, `openssh-client`)
 #
 # STRICT ANTI-GAMING CONTRACT:
@@ -43,11 +44,17 @@ STANDARD_DEV_APT_PACKAGES=(
     git
     tar
     unzip
+    zstd
+    fio
     python3
     python3-pip
     python3-venv
     sqlite3
     build-essential
+    pkg-config
+    libssl-dev
+    libasound2-dev
+    libdbus-1-dev
     iproute2
     iputils-ping
     iptables
@@ -206,7 +213,7 @@ print_manifest_json() {
   "size_mib": ${ROOTFS_SIZE_MIB},
   "init_path": "/sbin/mabox-init",
   "node_major": ${NODE_MAJOR},
-  "packages": [${pkgs_json}, "nodejs"],
+  "packages": [${pkgs_json}, "nodejs", "pnpm", "bun", "rustc", "cargo"],
   "container_kernel_modules": [${mods_json}],
   "anti_gaming": {
     "pre_cached_benchmark_repos": false,
@@ -321,8 +328,15 @@ if [[ "$METHOD" == "debootstrap" ]]; then
             > /etc/apt/sources.list.d/nodesource.list
         apt-get update
         apt-get install -y --no-install-recommends nodejs
+        npm install -g pnpm@10
+        BUN_INSTALL=/usr/local curl -fsSL https://bun.sh/install | bash
+        RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo \
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y \
+            --default-toolchain stable --profile minimal --component rustfmt,clippy --no-modify-path
+        chmod -R a+rX /usr/local/rustup /usr/local/cargo
         apt-get clean
-        rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* /root/.npm /root/.cache
+        rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* /root/.npm /root/.cache /root/.bun \
+            /usr/local/share/.cache /usr/local/cargo/registry /usr/local/cargo/git
     "
 
     umount -lf "${ROOTFS_DIR}/dev" || true
@@ -342,8 +356,14 @@ RUN apt-get update \\
        > /etc/apt/sources.list.d/nodesource.list \\
     && apt-get update \\
     && apt-get install -y --no-install-recommends nodejs \\
+    && npm install -g pnpm@10 \\
+    && BUN_INSTALL=/usr/local curl -fsSL https://bun.sh/install | bash \\
+    && RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo \\
+       curl -fsSL https://sh.rustup.rs | sh -s -- -y \\
+       --default-toolchain stable --profile minimal --component rustfmt,clippy --no-modify-path \\
+    && chmod -R a+rX /usr/local/rustup /usr/local/cargo \\
     && apt-get clean \\
-    && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* /root/.npm /root/.cache
+    && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* /root/.npm /root/.cache /root/.bun /usr/local/share/.cache /usr/local/cargo/registry /usr/local/cargo/git
 EOF
     IMAGE_TAG="mabox-dev-rootfs-tmp:$$"
     docker build --platform "$DOCKER_PLATFORM" -t "$IMAGE_TAG" "$TMP_WORK"
@@ -352,6 +372,18 @@ EOF
     docker rm -f "$CONTAINER_ID" >/dev/null
     docker rmi -f "$IMAGE_TAG" >/dev/null || true
 fi
+
+# Expose Rust toolchain wrappers on /usr/local/bin so non-interactive `/bin/sh -c`
+# invocations find `cargo`/`rustc`/`rustfmt`/`cargo-clippy` without sourcing profile scripts.
+mkdir -p "${ROOTFS_DIR}/usr/local/bin"
+for tool in cargo rustc rustfmt cargo-clippy rustup; do
+    cat > "${ROOTFS_DIR}/usr/local/bin/${tool}" <<WRAP
+#!/bin/sh
+export RUSTUP_HOME="\${RUSTUP_HOME:-/usr/local/rustup}"
+exec /usr/local/cargo/bin/${tool} "\$@"
+WRAP
+    chmod 0755 "${ROOTFS_DIR}/usr/local/bin/${tool}"
+done
 
 # Inject static mabox-guest-agent as PID 1 (`/sbin/mabox-init`) and prepare mount points.
 mkdir -p \
@@ -449,8 +481,12 @@ PY
 fi
 print_manifest_json > "${ROOTFS_DIR}/etc/mabox-rootfs-manifest.json"
 
-# Anti-gaming hygiene verification: refuse to pack if any benchmark repo or cached node_modules leaked in.
-if [[ -d "${ROOTFS_DIR}/workspace/node_modules" ]] || [[ -d "${ROOTFS_DIR}/root/.npm" ]]; then
+# Anti-gaming hygiene verification: refuse to pack if any benchmark repo or cached packages leaked in.
+if [[ -d "${ROOTFS_DIR}/workspace/node_modules" ]] \
+    || [[ -d "${ROOTFS_DIR}/root/.npm" ]] \
+    || [[ -d "${ROOTFS_DIR}/root/.bun" ]] \
+    || [[ -d "${ROOTFS_DIR}/usr/local/cargo/registry" ]] \
+    || [[ -d "${ROOTFS_DIR}/usr/local/cargo/git" ]]; then
     echo "error: anti-gaming check failed: unexpected pre-cached packages in rootfs" >&2
     exit 1
 fi

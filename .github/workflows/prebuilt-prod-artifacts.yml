@@ -1,0 +1,226 @@
+name: Prebuilt Production Artifacts
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
+      - "scripts/build-dev-rootfs.sh"
+      - "scripts/build-firecracker-kernel.sh"
+      - "deploy/production/**"
+      - ".github/workflows/prebuilt-prod-artifacts.yml"
+  workflow_dispatch:
+    inputs:
+      build_guest_assets:
+        description: "Also build/package Firecracker, vmlinux, and dev-rootfs.ext4 (x86_64)"
+        type: boolean
+        default: true
+      release_tag:
+        description: "Optional GitHub release tag to upload tarballs to (e.g. nightly or v0.1.0)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: prebuilt-prod-artifacts-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-server-binaries:
+    name: Build production server binaries (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+            gnu_target: x86_64-unknown-linux-gnu
+            musl_target: x86_64-unknown-linux-musl
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            gnu_target: aarch64-unknown-linux-gnu
+            musl_target: aarch64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          targets: ${{ matrix.musl_target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: prod-bins-${{ matrix.arch }}
+      - name: Install Linux build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            pkg-config libssl-dev musl-tools clang cmake
+      - name: Build release server, edge, worker, shim, ublk & static guest-agent binaries
+        run: |
+          set -euo pipefail
+          cargo build --release --locked \
+            --bin mabox-control-server \
+            --bin mabox-edge-proxy \
+            --bin mabox-node-agent \
+            --bin mabox-vm-shim \
+            --bin mabox-ublk-daemon
+          cargo build --release --locked \
+            --target "${{ matrix.musl_target }}" \
+            --bin mabox-guest-agent
+      - name: Package production binary bundle and SHA-256
+        env:
+          ARCH: ${{ matrix.arch }}
+          MUSL_TARGET: ${{ matrix.musl_target }}
+          SHORT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          SHA8="${SHORT_SHA:0:8}"
+          STAGE="${RUNNER_TEMP}/mabox-prod-bins-${ARCH}"
+          DIST="${RUNNER_TEMP}/dist"
+          ARCHIVE="mabox-prod-bins-linux-${ARCH}-${SHA8}.tar.gz"
+          rm -rf "$STAGE" "$DIST"
+          mkdir -p "$STAGE" "$DIST"
+          for bin in mabox-control-server mabox-edge-proxy mabox-node-agent mabox-vm-shim mabox-ublk-daemon; do
+            install -m 0755 "target/release/${bin}" "${STAGE}/${bin}"
+          done
+          install -m 0755 "target/${MUSL_TARGET}/release/mabox-guest-agent" "${STAGE}/mabox-guest-agent"
+          printf '%s\n' "$SHORT_SHA" > "${STAGE}/BUILD_SHA"
+          tar -C "$STAGE" -czf "${DIST}/${ARCHIVE}" .
+          # Stable alias name for latest-artifact downloaders
+          cp -f "${DIST}/${ARCHIVE}" "${DIST}/mabox-prod-bins-linux-${ARCH}.tar.gz"
+          (
+            cd "$DIST"
+            sha256sum "$ARCHIVE" > "${ARCHIVE}.sha256"
+            sha256sum "mabox-prod-bins-linux-${ARCH}.tar.gz" > "mabox-prod-bins-linux-${ARCH}.tar.gz.sha256"
+          )
+          ls -lh "$DIST"
+          cat "${DIST}/${ARCHIVE}.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mabox-prod-bins-linux-${{ matrix.arch }}
+          retention-days: 30
+          path: |
+            ${{ runner.temp }}/dist/mabox-prod-bins-linux-${{ matrix.arch }}*.tar.gz
+            ${{ runner.temp }}/dist/mabox-prod-bins-linux-${{ matrix.arch }}*.sha256
+
+  build-guest-assets:
+    name: Build Firecracker, vmlinux & dev-rootfs.ext4 (x86_64)
+    needs: build-server-binaries
+    if: github.event_name != 'workflow_dispatch' || inputs.build_guest_assets == true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: mabox-prod-bins-linux-x86_64
+          path: ${{ runner.temp }}/bins
+      - name: Extract static mabox-guest-agent
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/guest-bin" "${RUNNER_TEMP}/assets"
+          tar -xzf "${RUNNER_TEMP}/bins/mabox-prod-bins-linux-x86_64.tar.gz" \
+            -C "${RUNNER_TEMP}/guest-bin" ./mabox-guest-agent
+          chmod 0755 "${RUNNER_TEMP}/guest-bin/mabox-guest-agent"
+      - name: Cache Firecracker guest vmlinux by kernel build script hash
+        id: kernel-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/kernel-out
+          key: fc-vmlinux-x86_64-${{ hashFiles('scripts/build-firecracker-kernel.sh') }}
+      - name: Install kernel & rootfs build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            build-essential flex bison bc perl libelf-dev libssl-dev \
+            debootstrap e2fsprogs zstd jq curl ca-certificates xz-utils
+      - name: Build Firecracker vmlinux (on cache miss)
+        if: steps.kernel-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          bash scripts/build-firecracker-kernel.sh \
+            --arch x86_64 \
+            --out "${RUNNER_TEMP}/kernel-out" \
+            --jobs "$(nproc)"
+      - name: Download latest Firecracker release binary (x86_64)
+        run: |
+          set -euo pipefail
+          FC_TAG="$(curl -fsSL https://api.github.com/repos/firecracker-microvm/firecracker/releases/latest | jq -r .tag_name)"
+          echo "Downloading Firecracker ${FC_TAG}..."
+          curl -fsSL "https://github.com/firecracker-microvm/firecracker/releases/download/${FC_TAG}/firecracker-${FC_TAG}-x86_64.tgz" \
+            | tar -xz -C "${RUNNER_TEMP}"
+          install -m 0755 "${RUNNER_TEMP}/release-${FC_TAG}-x86_64/firecracker-${FC_TAG}-x86_64" \
+            "${RUNNER_TEMP}/assets/firecracker"
+          "${RUNNER_TEMP}/assets/firecracker" --version
+      - name: Build standard general-purpose dev-rootfs.ext4 (pnpm, bun, cargo, fio, zstd; zero caches)
+        run: |
+          set -euo pipefail
+          sudo bash scripts/build-dev-rootfs.sh \
+            --arch x86_64 \
+            --method debootstrap \
+            --guest-agent "${RUNNER_TEMP}/guest-bin/mabox-guest-agent" \
+            --output "${RUNNER_TEMP}/assets/dev-rootfs.ext4"
+          sudo chown "$(id -u):$(id -g)" "${RUNNER_TEMP}/assets/dev-rootfs.ext4"
+      - name: Package sparse-compressed guest assets bundle and SHA-256
+        run: |
+          set -euo pipefail
+          DIST="${RUNNER_TEMP}/dist-guest"
+          ARCHIVE="mabox-prod-guest-assets-linux-x86_64.tar.zst"
+          mkdir -p "$DIST"
+          install -m 0644 "${RUNNER_TEMP}/kernel-out/vmlinux" "${RUNNER_TEMP}/assets/vmlinux"
+          install -m 0644 "${RUNNER_TEMP}/kernel-out/vmlinux.manifest.json" "${RUNNER_TEMP}/assets/vmlinux.manifest.json"
+          install -m 0755 "${RUNNER_TEMP}/guest-bin/mabox-guest-agent" "${RUNNER_TEMP}/assets/mabox-guest-agent"
+          tar --sparse -C "${RUNNER_TEMP}/assets" -I 'zstd -T0 -9' -cf "${DIST}/${ARCHIVE}" \
+            firecracker vmlinux vmlinux.manifest.json mabox-guest-agent dev-rootfs.ext4
+          (cd "$DIST" && sha256sum "$ARCHIVE" > "${ARCHIVE}.sha256")
+          ls -lh "$DIST"
+          cat "${DIST}/${ARCHIVE}.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mabox-prod-guest-assets-linux-x86_64
+          retention-days: 30
+          path: |
+            ${{ runner.temp }}/dist-guest/mabox-prod-guest-assets-linux-x86_64.tar.zst
+            ${{ runner.temp }}/dist-guest/mabox-prod-guest-assets-linux-x86_64.tar.zst.sha256
+
+  publish-release:
+    name: Publish prebuilt production artifacts to GitHub Release
+    needs:
+      - build-server-binaries
+      - build-guest-assets
+    if: always() && github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && needs.build-server-binaries.result == 'success' && (needs.build-guest-assets.result == 'success' || needs.build-guest-assets.result == 'skipped')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Upload bundles to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.release_tag }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          cd dist
+          cat *.sha256 > PROD_SHA256SUMS
+          cat PROD_SHA256SUMS
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" *.tar.gz *.tar.zst *.sha256 PROD_SHA256SUMS --clobber 2>/dev/null \
+              || gh release upload "$TAG" *.tar.gz *.sha256 PROD_SHA256SUMS --clobber
+          else
+            FILES=(*.tar.gz *.sha256 PROD_SHA256SUMS)
+            if compgen -G "*.tar.zst" >/dev/null; then
+              FILES+=(*.tar.zst)
+            fi
+            gh release create "$TAG" "${FILES[@]}" \
+              --target "$TARGET_SHA" \
+              --title "mabox ${TAG}" \
+              --generate-notes
+          fi

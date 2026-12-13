@@ -948,7 +948,16 @@ struct PrivateMeshInner {
     in_flight_wakes: ConcurrentHashMap<String, Arc<WakeSlot>>,
     rr_counter: AtomicUsize,
     metrics: Arc<PrivateMeshMetrics>,
+}
+
+struct PrivateMeshShutdownGuard {
     shutdown_tx: watch::Sender<bool>,
+}
+
+impl Drop for PrivateMeshShutdownGuard {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+    }
 }
 
 /// Worker-node host-side East-West private mesh coordinator combining:
@@ -961,6 +970,7 @@ struct PrivateMeshInner {
 #[derive(Clone)]
 pub struct PrivateMeshNode {
     inner: Arc<PrivateMeshInner>,
+    shutdown_guard: Arc<PrivateMeshShutdownGuard>,
 }
 
 impl PrivateMeshNode {
@@ -999,15 +1009,18 @@ impl PrivateMeshNode {
             in_flight_wakes: ConcurrentHashMap::new(),
             rr_counter: AtomicUsize::new(0),
             metrics: Arc::new(PrivateMeshMetrics::default()),
-            shutdown_tx,
         });
+        let shutdown_guard = Arc::new(PrivateMeshShutdownGuard { shutdown_tx });
 
         let accept_inner = Arc::clone(&inner);
         tokio::spawn(async move {
             run_cross_host_accept_loop(accept_inner, listener, acceptor, shutdown_rx).await;
         });
 
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            shutdown_guard,
+        })
     }
 
     /// Returns this worker node's identifier.
@@ -1145,7 +1158,7 @@ impl PrivateMeshNode {
 
     /// Stops the encrypted cross-host listener gracefully.
     pub fn shutdown(&self) {
-        let _ = self.inner.shutdown_tx.send(true);
+        let _ = self.shutdown_guard.shutdown_tx.send(true);
     }
 
     /// Evaluates a split-horizon `*.internal` DNS query strictly scoped to
@@ -2693,5 +2706,57 @@ mod tests {
         assert!(bad_gen.verify(secret).is_err());
 
         assert!(env.verify(b"wrong-secret").is_err());
+    }
+
+    #[tokio::test]
+    async fn dropping_last_private_mesh_node_releases_listener_and_auto_wake_arc() {
+        let sentinel = Arc::new(AtomicUsize::new(7));
+        let weak_sentinel = Arc::downgrade(&sentinel);
+        let auto_wake: MeshAutoWakeCallback = {
+            let captured = Arc::clone(&sentinel);
+            Arc::new(move |_req| {
+                let v = captured.load(Ordering::Relaxed);
+                Box::pin(async move { Err(format!("sentinel={v}")) })
+            })
+        };
+        drop(sentinel);
+
+        let mut identities = generate_mesh_cluster_mtls(&["drop-test-node"]).expect("mtls");
+        let tls_identity = identities.pop().expect("identity");
+        let cluster_secret = generate_mesh_cluster_secret().expect("secret");
+        let node = PrivateMeshNode::start(PrivateMeshNodeConfig {
+            node_id: "drop-test-node".to_owned(),
+            listen_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            cluster_secret,
+            tls_identity,
+            auto_wake: Some(auto_wake),
+            auto_wake_timeout: Duration::from_secs(5),
+        })
+        .await
+        .expect("start mesh node");
+        let addr = node.listen_addr();
+
+        // Cloning keeps the listener alive until the last handle drops.
+        let cloned = node.clone();
+        drop(node);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            TcpListener::bind(addr).await.is_err(),
+            "listener must stay bound while a clone still exists"
+        );
+
+        drop(cloned);
+        let mut released = false;
+        for _ in 0..40 {
+            if weak_sentinel.strong_count() == 0 && TcpListener::bind(addr).await.is_ok() {
+                released = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            released,
+            "dropping last PrivateMeshNode must release TCP listener and captured auto_wake Arc"
+        );
     }
 }

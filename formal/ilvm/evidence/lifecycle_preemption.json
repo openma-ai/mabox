@@ -1,0 +1,134 @@
+{
+  "schema_version": 1,
+  "module": "lifecycle_preemption",
+  "ilvm_version": "v1.0.0",
+  "recorded_at_utc": "2026-12-11T00:00:00Z",
+  "updated_at_utc": "2026-12-12T00:00:00Z",
+  "spec_path": "formal/ilvm/lifecycle_preemption.ilvm",
+  "rust_fsm_path": "crates/mabox-core/src/fsm/sandbox.rs",
+  "paper_tracks": ["ilvm", "runtime", "storage"],
+  "issue": 221,
+  "pr": 226,
+  "merge_commit": "f8b28536",
+  "invariants": {
+    "safety": [
+      "INV_NO_ILLEGAL_TRANSITION",
+      "INV_CREATE_OP_SETTLED_ON_ACTIVE_OR_STOPPED",
+      "INV_DESTROY_PREEMPTS_RESUME_WITH_STRICT_FENCE",
+      "INV_NO_STALE_RESURRECTION",
+      "INV_ACK_SOUNDNESS"
+    ],
+    "liveness": [
+      "LIVE_DESTROY_EVENTUALLY_STOPS"
+    ]
+  },
+  "verification": {
+    "states_explored": 75,
+    "edges_explored": 242,
+    "unreachable_checkpoints": 0,
+    "check_wall_ms": 3.0,
+    "mutate_wall_ms": 3.8,
+    "mutant_kill": {
+      "killed": 19,
+      "total": 19
+    }
+  },
+  "bugs_caught_by_ilvm": [],
+  "hardware_escaped_bugs": [
+    {
+      "id": "HW-221-1",
+      "summary": "On GCP ext4 hosts without ublk_drv loaded, ReflinkWritableCloneBackend fell back to non-sparse fs::copy, expanding an 857 MiB sparse ext4 rootfs to 16 GiB (~43s per create/resume).",
+      "modeling_gap": "Filesystem hole-preservation is a kernel I/O property outside the control-plane FSM; closed via SEEK_DATA/SEEK_HOLE sparse copy + ublk_drv probe + controlled OFF vs ON ablation.",
+      "issue": 221
+    },
+    {
+      "id": "HW-221-3",
+      "summary": "After Edge Auto-Resume timed out (HTTP 504), the background Resume op remained Running and caused subsequent destroy() calls to fail with HTTP 400 conflicting lifecycle operation.",
+      "modeling_gap": "Prior sandbox FSM rejected all concurrent lifecycle ops symmetrically without modeling Destroy preemption + monotonic fence_token bump.",
+      "issue": 221
+    },
+    {
+      "id": "HW-221-4",
+      "summary": "Create operations were persisted with phase=Pending and never transitioned on assign_node, leaving historical Create records permanently Pending in /v1/operations.",
+      "modeling_gap": "Prior FSM tracked sandbox states but did not assert INV_CREATE_OP_SETTLED_ON_ACTIVE_OR_STOPPED on the Create operation row.",
+      "issue": 221
+    }
+  ],
+  "live_hardware_verification": {
+    "testbed": {
+      "provider": "GCP",
+      "instance_type": "c4-standard-8-lssd",
+      "zone": "us-central1-a",
+      "cpu": "Intel Xeon 6985P (8 vCPU, nested KVM)",
+      "memory_gib": 29.4,
+      "storage": "375 GiB Local NVMe (XFS reflink=1 + loopback ext4 without reflink)",
+      "kernel": "Linux 7.0.0-1021-gcp",
+      "hypervisor": "Firecracker v1.18.0 (KVM)"
+    },
+    "scenarios": [
+      {
+        "name": "live_destroy_preemption_during_inflight_pause",
+        "guest_dirty_write_mib": 64,
+        "guest_write_throughput_mb_s": 201,
+        "pause_rev": 4,
+        "destroy_rev": 5,
+        "final_observed_state": "Stopped",
+        "leaked_firecracker_pids": 0,
+        "outcome": "PASS"
+      }
+    ]
+  },
+  "ablations": [
+    {
+      "id": "ABL-221-SPARSE-COPY",
+      "title": "Sparse rootfs copy (SEEK_DATA/SEEK_HOLE) vs dense std::fs::copy fallback",
+      "methodology": "3 repeated runs per configuration with fsync on GCP c4-standard-8-lssd Local NVMe; SHA-256 checksums verified byte-identical between OFF and ON outputs.",
+      "runs_per_config": 3,
+      "sha256_identical": true,
+      "cases": [
+        {
+          "filesystem": "XFS (Local NVMe, reflink=1)",
+          "workload": "512 MiB real ext4 rootfs (33.2 MiB allocated data)",
+          "off_ms": 4745.1,
+          "off_disk_mib": 512.0,
+          "on_ms": 303.0,
+          "on_disk_mib": 33.2,
+          "speedup_x": 15.66,
+          "disk_saved_pct": 93.5
+        },
+        {
+          "filesystem": "XFS (Local NVMe, reflink=1)",
+          "workload": "2048 MiB sparse rootfs (128.0 MiB allocated data)",
+          "off_ms": 19001.6,
+          "off_disk_mib": 2048.0,
+          "on_ms": 1183.6,
+          "on_disk_mib": 128.0,
+          "speedup_x": 16.05,
+          "disk_saved_pct": 93.8
+        },
+        {
+          "filesystem": "ext4 (loop on NVMe, no reflink)",
+          "workload": "512 MiB real ext4 rootfs (33.2 MiB allocated data)",
+          "off_ms": 4879.3,
+          "off_disk_mib": 512.0,
+          "on_ms": 312.8,
+          "on_disk_mib": 33.2,
+          "speedup_x": 15.60,
+          "disk_saved_pct": 93.5
+        },
+        {
+          "filesystem": "ext4 (loop on NVMe, no reflink)",
+          "workload": "2048 MiB sparse rootfs (128.0 MiB allocated data)",
+          "off_ms": 19508.6,
+          "off_disk_mib": 2048.0,
+          "on_ms": 1209.9,
+          "on_disk_mib": 128.0,
+          "speedup_x": 16.12,
+          "disk_saved_pct": 93.7
+        }
+      ]
+    }
+  ],
+  "upstream_ilvm_feedback": [],
+  "repro_command": "ilvm check formal/ilvm/lifecycle_preemption.ilvm --mutate && cargo test -p mabox-core -p mabox-storage -p mabox-control --locked"
+}

@@ -13,15 +13,15 @@ use mabox_workspace::{
     BoxFuture, CreateSandboxRequest, DiffOptions, EngineSettings, ExecOutput, ExecRequest,
     ForkOptions, ForkSandboxRequest, InitOptions, MergeStatus, PublishMode, PublishOptions,
     RefreshBaseOptions, SandboxInfo, SecretSpec, StorageBackend, TemplateInfo,
-    WorkspaceControlClient, WorkspaceEngine, WorkspaceError, is_local_endpoint,
+    WorkspaceControlClient, WorkspaceEngine, WorkspaceError, WorkspaceMountSpec, is_local_endpoint,
 };
 use serde_json::{Value, json};
 
 use crate::http_client::ApiClient;
 use crate::{
-    GlobalOpts, READY_TIMEOUT_MS, base64_decode, base64_encode, cmd_port_forward, cmd_shell,
-    get_sandbox, next_id, parse_secret_flag, run_exec_capture, select_healthy_node, take_value,
-    unix_now_ms, wait_for_observed, wait_for_operation,
+    GlobalOpts, READY_TIMEOUT_MS, base64_decode, base64_encode, cmd_pipe, cmd_port_forward,
+    cmd_shell, get_sandbox, next_id, parse_secret_flag, run_exec_capture, select_healthy_node,
+    take_value, unix_now_ms, wait_for_observed, wait_for_operation,
 };
 
 /// Adapter implementing [`WorkspaceControlClient`] over `mabox-cli`'s
@@ -694,6 +694,7 @@ pub async fn cmd_worktree(globals: &mut GlobalOpts, args: &[String]) -> Result<E
         }
         "exec" => cmd_wt_exec(globals, rest).await,
         "shell" => cmd_wt_shell(globals, rest).await,
+        "pipe" => cmd_wt_pipe(globals, rest).await,
         "preview" => {
             cmd_wt_preview(globals, rest).await?;
             Ok(ExitCode::SUCCESS)
@@ -753,6 +754,7 @@ SUBCOMMANDS
   ls [--all-projects]       List worktrees and live sandbox status
   exec <NAME> -- <CMD...>   Run a command inside <NAME> (auto-materializes VM on first exec)
   shell <NAME>              Attach an interactive PTY shell inside <NAME> at /repo
+  pipe <NAME> -- <CMD...>   Bridge clean 3-pipe stdio (stdin/stdout/stderr) to a process inside <NAME>
   preview <NAME> <H:G>      Forward host port H -> guest port G (local) or mint preview URL (cloud)
   step <NAME> -m <MSG>      Record a lightweight Git step savepoint (--vm to also capture VM checkpoint)
   log <NAME>                Show step history for <NAME>
@@ -920,6 +922,43 @@ async fn cmd_wt_fork(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCo
             "--allow-host" => {
                 opts.allow_hosts
                     .push(take_value(args, &mut i, "--allow-host")?);
+            }
+            "--allow-private-ips" => {
+                opts.allow_private_ips = Some(true);
+                i += 1;
+            }
+            "--mount" => {
+                let raw = take_value(args, &mut i, "--mount")?;
+                let parts: Vec<&str> = raw.split(':').collect();
+                if parts.len() < 2 || parts.len() > 3 || parts[0].is_empty() || parts[1].is_empty()
+                {
+                    return Err(format!(
+                        "invalid --mount `{raw}`; expected HOST_PATH:GUEST_PATH[:ro|rw]"
+                    ));
+                }
+                let read_only = match parts.get(2).copied() {
+                    None | Some("rw") => false,
+                    Some("ro") => true,
+                    Some(mode) => {
+                        return Err(format!(
+                            "invalid --mount mode `{mode}`; expected `ro` or `rw`"
+                        ));
+                    }
+                };
+                let idx = opts.extra_mounts.len();
+                opts.extra_mounts.push(WorkspaceMountSpec {
+                    name: format!("extra-{idx}"),
+                    source: parts[0].to_owned(),
+                    mount_path: parts[1].to_owned(),
+                    read_only,
+                    kind: "host_path".to_owned(),
+                    write_mode: if read_only {
+                        "read_only".to_owned()
+                    } else {
+                        "read_write".to_owned()
+                    },
+                    hide_paths: Vec::new(),
+                });
             }
             "--hide" => opts.extra_hide.push(take_value(args, &mut i, "--hide")?),
             "--no-hide-defaults" => {
@@ -1164,6 +1203,56 @@ async fn cmd_wt_shell(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitC
     let effective_cwd = cwd.unwrap_or(record.mount_path);
     let forward_args = vec![sb_id, "--cwd".to_owned(), effective_cwd];
     cmd_shell(globals, &forward_args).await
+}
+
+async fn cmd_wt_pipe(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode, String> {
+    let mut name: Option<String> = None;
+    let mut cwd: Option<String> = None;
+    let mut env_args: Vec<String> = Vec::new();
+    let mut command: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut i, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut i, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut i, "--tenant")?,
+            "--cwd" | "-w" => cwd = Some(take_value(args, &mut i, "--cwd")?),
+            "--env" | "-e" => {
+                let raw = take_value(args, &mut i, "--env")?;
+                env_args.push("--env".to_owned());
+                env_args.push(raw);
+            }
+            "--" => {
+                command.extend(args[i + 1..].iter().cloned());
+                break;
+            }
+            other if !other.starts_with('-') && name.is_none() => {
+                name = Some(other.to_owned());
+                i += 1;
+            }
+            other => return Err(format!("unknown option for `mabox wt pipe`: {other}")),
+        }
+    }
+    let name = name.ok_or_else(|| {
+        "usage: mabox wt pipe <NAME> [--cwd PATH] [--env K=V]... -- <CMD...>".to_owned()
+    })?;
+    if command.is_empty() {
+        return Err("missing command after `--` for `mabox wt pipe`".to_owned());
+    }
+    let engine = build_engine(globals, None)?;
+    let record = engine
+        .get_worktree(&name, true)
+        .await
+        .map_err(|e| e.to_string())?;
+    let sb_id = record
+        .sandbox_id
+        .ok_or_else(|| format!("worktree `{name}` has no running sandbox"))?;
+    let effective_cwd = cwd.unwrap_or(record.mount_path);
+    let mut forward_args = vec![sb_id, "--cwd".to_owned(), effective_cwd];
+    forward_args.extend(env_args);
+    forward_args.push("--".to_owned());
+    forward_args.extend(command);
+    cmd_pipe(globals, &forward_args).await
 }
 
 async fn cmd_wt_preview(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {

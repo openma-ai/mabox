@@ -298,6 +298,16 @@ TimeoutStopSec=30
 [Install]
 WantedBy=multi-user.target
 EOF
+
+    mkdir -p /etc/needrestart/conf.d
+    cat > /etc/needrestart/conf.d/90-mabox.conf <<'EOF'
+# Mabox defense-in-depth exclusion for Ubuntu needrestart (unattended-upgrades).
+$nrconf{override_rc}{qr(^mabox-node-agent\.service$)} = 0;
+$nrconf{override_rc}{qr(^mabox-control-server\.service$)} = 0;
+$nrconf{override_rc}{qr(^mabox-edge-proxy\.service$)} = 0;
+$nrconf{override_rc}{qr(^mabox-vm-shim)} = 0;
+$nrconf{override_rc}{qr(^firecracker)} = 0;
+EOF
 }
 
 configure_caddy_public_tls() {

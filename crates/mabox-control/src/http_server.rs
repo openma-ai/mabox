@@ -1635,6 +1635,7 @@ struct ServerRuntime {
     template_heat: crate::TemplateHeatTracker,
     artifact_prewarms: crate::ArtifactPrewarmHub,
     local_checkpoint_cleanups: LocalCheckpointCleanupHub,
+    ephemeral_pause_checkpoints: LockFreeMap<(String, String, String), ()>,
     local_volume_cleanups: LocalVolumeCleanupHub,
     prewarm_notify: Arc<Notify>,
     hard_deadlines: ReaperDeadlineTracker,
@@ -1679,6 +1680,7 @@ impl Default for ServerRuntime {
             template_heat: crate::TemplateHeatTracker::default(),
             artifact_prewarms: crate::ArtifactPrewarmHub::default(),
             local_checkpoint_cleanups: LocalCheckpointCleanupHub::default(),
+            ephemeral_pause_checkpoints: LockFreeMap::new(),
             local_volume_cleanups: LocalVolumeCleanupHub::default(),
             prewarm_notify: Arc::new(Notify::new()),
             hard_deadlines: ReaperDeadlineTracker::default(),
@@ -2574,11 +2576,14 @@ fn merge_create_profile(
 
 impl ServerConfig {
     fn from_mode(cloud_only: bool, artifact_rootfs: Option<PathBuf>) -> Self {
+        let api_token = env::var("MABOX_CONTROL_API_TOKEN")
+            .ok()
+            .filter(|value| !value.trim().is_empty());
+        let require_api_token =
+            mabox_core::fsm::service::evaluate_control_auth_enforcement(false, api_token.is_some());
         Self {
-            api_token: env::var("MABOX_CONTROL_API_TOKEN")
-                .ok()
-                .filter(|value| !value.trim().is_empty()),
-            require_api_token: false,
+            api_token,
+            require_api_token,
             jwt: None,
             bootstrap_api_keys: Vec::new(),
             node_registration_token: env::var("MABOX_NODE_REGISTRATION_TOKEN")
@@ -2648,6 +2653,17 @@ impl ServerConfig {
         }
     }
 
+    fn has_configured_api_credentials(&self) -> bool {
+        self.api_token.is_some() || self.jwt.is_some() || !self.bootstrap_api_keys.is_empty()
+    }
+
+    fn finalize_fail_closed_auth(&mut self) {
+        self.require_api_token = mabox_core::fsm::service::evaluate_control_auth_enforcement(
+            self.require_api_token,
+            self.has_configured_api_credentials(),
+        );
+    }
+
     #[allow(clippy::too_many_lines)]
     fn apply_env_cost_controls(&mut self) -> Result<(), ControlError> {
         if self.cloud_only
@@ -2706,6 +2722,7 @@ impl ServerConfig {
         {
             self.bootstrap_api_keys = parse_bootstrap_api_keys(&raw_keys)?;
         }
+        self.finalize_fail_closed_auth();
         self.tls = TlsServerOptions::from_env().map_err(ControlError::InvalidSpec)?;
         self.node_require_mtls = env_bool("MABOX_NODE_REQUIRE_MTLS");
         self.node_bind_cert_cn = env_bool("MABOX_NODE_BIND_CERT_CN");
@@ -7306,7 +7323,11 @@ impl ControlServer {
         {
             return Ok(AuthPrincipal::admin(peer.subject_label(), "mtls_worker"));
         }
-        if self.config.require_api_token {
+        let require_auth = mabox_core::fsm::service::evaluate_control_auth_enforcement(
+            self.config.require_api_token,
+            self.config.has_configured_api_credentials(),
+        );
+        if require_auth {
             return Err(AuthError::Unauthorized(
                 "invalid control API token".to_owned(),
             ));
@@ -13558,6 +13579,16 @@ async fn apply_node_event_inner(
     let record = repo.apply_node_event(&key, event).await?;
     if event.observed == SandboxStateWire::Stopped {
         runtime.clear_restore_outcome(tenant, sandbox);
+        if event.error.is_none() {
+            reclaim_ephemeral_pause_checkpoints_on_destroy(
+                repo,
+                runtime,
+                tenant,
+                sandbox,
+                record.assigned_node.as_ref().map(NodeId::as_str),
+            )
+            .await;
+        }
     } else if event.observed == SandboxStateWire::Running
         && event.error.is_none()
         && let Some(outcome) = restore_outcome
@@ -13567,35 +13598,57 @@ async fn apply_node_event_inner(
     if (event.observed == SandboxStateWire::Paused || event.observed == SandboxStateWire::Running)
         && event.error.is_none()
         && let Some(cp) = &event.checkpoint
-        && (paused_storage_bytes.is_some() || checkpoint_remote_state.is_some())
-        && let Ok(Some(mut cp_rec)) = repo
-            .get_checkpoint(tenant, &cp.source_sandbox, &cp.checkpoint_id)
-            .await
     {
-        if let Some(bytes) = paused_storage_bytes {
-            cp_rec.storage_bytes = Some(bytes);
-        }
-        if let Some(remote_state) = checkpoint_remote_state
-            && !(cp_rec.durable_unix_ms.is_some()
-                && matches!(
-                    remote_state,
-                    CheckpointRemoteState::Uploading { .. }
-                        | CheckpointRemoteState::LocalOnly { .. }
+        let is_recorded_pause = event.observed == SandboxStateWire::Paused
+            && runtime
+                .ephemeral_pause_checkpoints
+                .pin()
+                .remove(&(
+                    tenant.to_owned(),
+                    cp.source_sandbox.clone(),
+                    cp.checkpoint_id.clone(),
                 ))
+                .is_some();
+        let needs_pause_origin_tag = is_recorded_pause
+            || mabox_core::fsm::checkpoint::is_ephemeral_pause_checkpoint_id(&cp.checkpoint_id);
+        if (paused_storage_bytes.is_some()
+            || checkpoint_remote_state.is_some()
+            || needs_pause_origin_tag)
+            && let Ok(Some(mut cp_rec)) = repo
+                .get_checkpoint(tenant, &cp.source_sandbox, &cp.checkpoint_id)
+                .await
         {
-            if remote_state.is_durable() {
-                cp_rec.durable_unix_ms = Some(unix_now_ms());
-                cp_rec.error = None;
-            } else if let CheckpointRemoteState::Failed { reason } = &remote_state {
-                cp_rec.error = Some(reason.clone());
-            } else if let Some(owner) = remote_state.pinned_owner()
-                && cp_rec.node_id.is_none()
-            {
-                cp_rec.node_id = Some(owner.to_owned());
+            if needs_pause_origin_tag {
+                cp_rec
+                    .metadata
+                    .entry("mabox.checkpoint_origin".to_owned())
+                    .or_insert_with(|| "pause".to_owned());
             }
-            cp_rec.remote_state = remote_state;
+            if let Some(bytes) = paused_storage_bytes {
+                cp_rec.storage_bytes = Some(bytes);
+            }
+            if let Some(remote_state) = checkpoint_remote_state
+                && !(cp_rec.durable_unix_ms.is_some()
+                    && matches!(
+                        remote_state,
+                        CheckpointRemoteState::Uploading { .. }
+                            | CheckpointRemoteState::LocalOnly { .. }
+                    ))
+            {
+                if remote_state.is_durable() {
+                    cp_rec.durable_unix_ms = Some(unix_now_ms());
+                    cp_rec.error = None;
+                } else if let CheckpointRemoteState::Failed { reason } = &remote_state {
+                    cp_rec.error = Some(reason.clone());
+                } else if let Some(owner) = remote_state.pinned_owner()
+                    && cp_rec.node_id.is_none()
+                {
+                    cp_rec.node_id = Some(owner.to_owned());
+                }
+                cp_rec.remote_state = remote_state;
+            }
+            let _ = repo.upsert_checkpoint(&cp_rec).await;
         }
-        let _ = repo.upsert_checkpoint(&cp_rec).await;
     }
     if audit_store.is_enabled()
         && let Some(telemetry_details) =
@@ -13747,6 +13800,63 @@ async fn record_migration_audit(
                 details,
             )
             .await;
+    }
+}
+
+async fn reclaim_ephemeral_pause_checkpoints_on_destroy(
+    repo: &dyn ControlRepository,
+    runtime: &ServerRuntime,
+    tenant: &str,
+    sandbox: &str,
+    assigned_node: Option<&str>,
+) {
+    let Ok(checkpoints) = repo.list_checkpoints(Some(tenant), Some(sandbox)).await else {
+        return;
+    };
+    let now = unix_now_ms();
+    let mut nodes_to_notify: HashSet<String> = HashSet::new();
+    for cp in checkpoints {
+        if cp.status != crate::CheckpointStatus::Active {
+            continue;
+        }
+        let recorded_pause = runtime
+            .ephemeral_pause_checkpoints
+            .pin()
+            .remove(&(
+                tenant.to_owned(),
+                sandbox.to_owned(),
+                cp.checkpoint_id.clone(),
+            ))
+            .is_some();
+        let is_ephemeral = recorded_pause
+            || mabox_core::fsm::checkpoint::is_ephemeral_pause_checkpoint_id(&cp.checkpoint_id)
+            || cp
+                .metadata
+                .get("mabox.checkpoint_origin")
+                .map(String::as_str)
+                == Some("pause");
+        if !mabox_core::fsm::checkpoint::should_reclaim_pause_checkpoint_on_destroy(
+            true,
+            is_ephemeral,
+            false,
+        ) {
+            continue;
+        }
+        // `request_delete_checkpoint` enforces `check_checkpoint_delete_safety`
+        // across templates, active sandboxes, sandbox templates, and in-flight
+        // restores, so externally pinned checkpoints return `Conflict` and are
+        // conservatively preserved (`INV_DESTROY_PAUSE_RECLAIM_SAFE`).
+        if repo
+            .request_delete_checkpoint(tenant, sandbox, &cp.checkpoint_id, now)
+            .await
+            .is_ok()
+            && let Some(node) = cp.node_id.as_deref().or(assigned_node)
+        {
+            nodes_to_notify.insert(node.to_owned());
+        }
+    }
+    for node in nodes_to_notify {
+        runtime.notify_node(&node);
     }
 }
 
@@ -15837,8 +15947,37 @@ async fn command_repository_async(
             expected_revision,
             idempotency_key,
             checkpoint_id,
+        } => {
+            let tenant = match resolve_request_tenant(principal, tenant.as_deref()) {
+                Ok(t) => t,
+                Err(err) => return Ok(HttpResponse::error(err.status_code(), err.message())),
+            };
+            if let Err(resp) = check_storage_quota(repo, audit_store, config, &tenant, 0).await {
+                return Ok(resp);
+            }
+            let op = repo
+                .request_node_command(
+                    &make_key(&tenant, &sandbox)?,
+                    expected_revision,
+                    &IdempotencyKey::new(idempotency_key)?,
+                    OperationKind::Snapshot,
+                    DesiredState::Paused,
+                    &NodeCommandKind::Snapshot {
+                        checkpoint_id: checkpoint_id.clone(),
+                    },
+                )
+                .await?;
+            runtime
+                .ephemeral_pause_checkpoints
+                .pin()
+                .insert((tenant.clone(), sandbox.clone(), checkpoint_id), ());
+            runtime.route_cache.invalidate(&sandbox);
+            if let Some(node) = &op.sandbox.assigned_node {
+                runtime.notify_node(node.as_str());
+            }
+            Ok(HttpResponse::json(200, OperationView::from_operation(&op)))
         }
-        | CommandRequest::Snapshot {
+        CommandRequest::Snapshot {
             tenant,
             sandbox,
             expected_revision,
@@ -18471,7 +18610,24 @@ pub async fn bind_and_serve(server: ControlServer, address: &str) -> Result<Sock
         tracing::info!("mabox-control-server received shutdown signal; draining");
         let _ = shutdown_tx.send(true);
     });
-    serve_on_listener_with_shutdown(Arc::new(server), listener, shutdown_rx).await?;
+    let server = Arc::new(server);
+    let _otlp_metrics_exporter =
+        crate::observability::OtlpMetricsConfig::from_env("mabox-control-server").and_then(|cfg| {
+            match crate::observability::start_control_otlp_metrics_exporter(
+                cfg,
+                Arc::clone(&server.runtime.metrics),
+            ) {
+                Ok(handle) => Some(handle),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "disabling control OTLP metrics export"
+                    );
+                    None
+                }
+            }
+        });
+    serve_on_listener_with_shutdown(server, listener, shutdown_rx).await?;
     Ok(local_addr)
 }
 
@@ -31360,6 +31516,520 @@ mod tests {
         assert_eq!(get_b3.status, 200);
         let b3_json: Value = serde_json::from_slice(&get_b3.body).unwrap();
         assert_eq!(b3_json["phase"], "ready");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn issue_222_destroy_reclaims_unpinned_pause_checkpoints_and_preserves_standalone_and_pinned()
+     {
+        use crate::SqliteStore;
+        use serde_json::{Value, json};
+
+        async fn get_rev(server: &ControlServer) -> u64 {
+            let r = server
+                .dispatch_async("GET", "/v1/sandboxes?tenant=acme", None, b"")
+                .await;
+            assert_eq!(r.status, 200);
+            let v: Value = serde_json::from_slice(&r.body).unwrap();
+            v["sandboxes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["sandbox"] == "sb-exp3")
+                .unwrap()["revision"]
+                .as_u64()
+                .unwrap()
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-issue-222-ctrl-pause-cleanup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(SqliteStore::open(dir.join("control.sqlite")).unwrap());
+        let server = ControlServer::from_repository(store).unwrap();
+
+        let now_ms = crate::unix_now_ms();
+
+        // 1. Register node-1.
+        let hb = serde_json::to_vec(&json!({
+            "op": "heartbeat",
+            "node_id": "node-1",
+            "capacity_cpu": 8,
+            "capacity_memory_mib": 8192,
+            "now_unix_ms": now_ms
+        }))
+        .unwrap();
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", None, &hb)
+                .await
+                .status,
+            200
+        );
+
+        // 2. Create & assign sandbox sb-exp3, transition to Running.
+        let create = serde_json::to_vec(&json!({
+            "op": "create",
+            "tenant": "acme",
+            "sandbox": "sb-exp3",
+            "idempotency_key": "create-exp3",
+            "now_unix_ms": now_ms,
+            "spec": {
+                "image_ref": "oci://example/base",
+                "vcpu_count": 2,
+                "memory_mib": 512,
+                "renewal_window_ms": 30_000
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", None, &create)
+                .await
+                .status,
+            200
+        );
+        let assign = serde_json::to_vec(&json!({
+            "op": "assign",
+            "tenant": "acme",
+            "sandbox": "sb-exp3",
+            "node_id": "node-1",
+            "expected_revision": 1,
+            "idempotency_key": "assign-exp3"
+        }))
+        .unwrap();
+        let assign_resp = server
+            .dispatch_async("POST", "/v1/command", None, &assign)
+            .await;
+        assert_eq!(assign_resp.status, 200);
+        let assign_json: Value = serde_json::from_slice(&assign_resp.body).unwrap();
+        let start_op = assign_json["operation_id"].as_str().unwrap().to_owned();
+        let start_gen = assign_json["generation"].as_u64().unwrap();
+        let start_fence = assign_json["fence_token"].as_u64().unwrap();
+
+        let post_ev = |op_id: String, observed: &str, ckpt: Option<&str>| {
+            let ckpt_val =
+                ckpt.map(|cp_id| json!({ "source_sandbox": "sb-exp3", "checkpoint_id": cp_id }));
+            serde_json::to_vec(&json!({
+                "tenant": "acme",
+                "sandbox": "sb-exp3",
+                "event": {
+                    "operation_id": op_id,
+                    "sandbox": "sb-exp3",
+                    "generation": start_gen,
+                    "fence_token": start_fence,
+                    "observed": observed,
+                    "checkpoint": ckpt_val,
+                    "error": null
+                }
+            }))
+            .unwrap()
+        };
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/event",
+                    None,
+                    &post_ev(start_op, "Running", None),
+                )
+                .await
+                .status,
+            200
+        );
+
+        // 3. Cycle 1: op="pause" with custom caller ID "exp3-p1" -> Paused -> Resume -> Running.
+        let rev = get_rev(&server).await;
+        let p1 = serde_json::to_vec(&json!({
+            "op": "pause",
+            "tenant": "acme",
+            "sandbox": "sb-exp3",
+            "expected_revision": rev,
+            "idempotency_key": "pause-exp3-1",
+            "checkpoint_id": "exp3-p1"
+        }))
+        .unwrap();
+        let p1_op: Value = serde_json::from_slice(
+            &server
+                .dispatch_async("POST", "/v1/command", None, &p1)
+                .await
+                .body,
+        )
+        .unwrap();
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/event",
+                    None,
+                    &post_ev(
+                        p1_op["operation_id"].as_str().unwrap().to_owned(),
+                        "Paused",
+                        Some("exp3-p1"),
+                    ),
+                )
+                .await
+                .status,
+            200
+        );
+
+        let rev = get_rev(&server).await;
+        let res1 = serde_json::to_vec(&json!({
+            "op": "resume",
+            "tenant": "acme",
+            "sandbox": "sb-exp3",
+            "expected_revision": rev,
+            "idempotency_key": "resume-exp3-1"
+        }))
+        .unwrap();
+        let res1_op: Value = serde_json::from_slice(
+            &server
+                .dispatch_async("POST", "/v1/command", None, &res1)
+                .await
+                .body,
+        )
+        .unwrap();
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/event",
+                    None,
+                    &post_ev(
+                        res1_op["operation_id"].as_str().unwrap().to_owned(),
+                        "Running",
+                        None,
+                    ),
+                )
+                .await
+                .status,
+            200
+        );
+
+        // 4. Cycle 2: op="pause" with "exp3-p2" pinned by a template -> Resume -> Running.
+        let rev = get_rev(&server).await;
+        let p2 = serde_json::to_vec(&json!({
+            "op": "pause",
+            "tenant": "acme",
+            "sandbox": "sb-exp3",
+            "expected_revision": rev,
+            "idempotency_key": "pause-exp3-2",
+            "checkpoint_id": "exp3-p2"
+        }))
+        .unwrap();
+        let p2_op: Value = serde_json::from_slice(
+            &server
+                .dispatch_async("POST", "/v1/command", None, &p2)
+                .await
+                .body,
+        )
+        .unwrap();
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/event",
+                    None,
+                    &post_ev(
+                        p2_op["operation_id"].as_str().unwrap().to_owned(),
+                        "Paused",
+                        Some("exp3-p2"),
+                    ),
+                )
+                .await
+                .status,
+            200
+        );
+        // Pin exp3-p2 as a template golden snapshot!
+        let tpl = serde_json::to_vec(&json!({
+            "tenant": "acme",
+            "template_id": "tpl-pinned-p2",
+            "build": false,
+            "rootfs_digest": "c".repeat(64),
+            "golden_snapshot": { "source_sandbox": "sb-exp3", "checkpoint_id": "exp3-p2" },
+            "spec": { "base_image": "alpine:3.20" }
+        }))
+        .unwrap();
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/templates", None, &tpl)
+                .await
+                .status,
+            200
+        );
+
+        let rev = get_rev(&server).await;
+        let res2 = serde_json::to_vec(&json!({
+            "op": "resume",
+            "tenant": "acme",
+            "sandbox": "sb-exp3",
+            "expected_revision": rev,
+            "idempotency_key": "resume-exp3-2"
+        }))
+        .unwrap();
+        let res2_op: Value = serde_json::from_slice(
+            &server
+                .dispatch_async("POST", "/v1/command", None, &res2)
+                .await
+                .body,
+        )
+        .unwrap();
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/event",
+                    None,
+                    &post_ev(
+                        res2_op["operation_id"].as_str().unwrap().to_owned(),
+                        "Running",
+                        None,
+                    ),
+                )
+                .await
+                .status,
+            200
+        );
+
+        // 5. Cycle 3: explicit standalone op="snapshot" with "cp-standalone" -> Paused.
+        let rev = get_rev(&server).await;
+        let snap = serde_json::to_vec(&json!({
+            "op": "snapshot",
+            "tenant": "acme",
+            "sandbox": "sb-exp3",
+            "expected_revision": rev,
+            "idempotency_key": "snap-exp3-standalone",
+            "checkpoint_id": "cp-standalone"
+        }))
+        .unwrap();
+        let snap_op: Value = serde_json::from_slice(
+            &server
+                .dispatch_async("POST", "/v1/command", None, &snap)
+                .await
+                .body,
+        )
+        .unwrap();
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/event",
+                    None,
+                    &post_ev(
+                        snap_op["operation_id"].as_str().unwrap().to_owned(),
+                        "Paused",
+                        Some("cp-standalone"),
+                    ),
+                )
+                .await
+                .status,
+            200
+        );
+
+        // 6. Destroy sandbox sb-exp3 and deliver Stopped event.
+        let rev = get_rev(&server).await;
+        let dest = serde_json::to_vec(&json!({
+            "op": "destroy",
+            "tenant": "acme",
+            "sandbox": "sb-exp3",
+            "expected_revision": rev,
+            "idempotency_key": "destroy-exp3"
+        }))
+        .unwrap();
+        let dest_op: Value = serde_json::from_slice(
+            &server
+                .dispatch_async("POST", "/v1/command", None, &dest)
+                .await
+                .body,
+        )
+        .unwrap();
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/event",
+                    None,
+                    &post_ev(
+                        dest_op["operation_id"].as_str().unwrap().to_owned(),
+                        "Stopped",
+                        None,
+                    ),
+                )
+                .await
+                .status,
+            200
+        );
+
+        // 7. Verify:
+        //    - Unpinned pause checkpoint `exp3-p1` is automatically marked `Deleting` and dispatched!
+        //    - Template-pinned pause checkpoint `exp3-p2` stays `Active`!
+        //    - Explicit standalone snapshot `cp-standalone` stays `Active`!
+        let ckpts_resp = server
+            .dispatch_async(
+                "GET",
+                "/v1/checkpoints?tenant=acme&sandbox=sb-exp3",
+                None,
+                b"",
+            )
+            .await;
+        assert_eq!(ckpts_resp.status, 200);
+        let ckpts_json: Value = serde_json::from_slice(&ckpts_resp.body).unwrap();
+        let items = ckpts_json["checkpoints"]
+            .as_array()
+            .expect("checkpoints array");
+        let status_of = |id: &str| {
+            items
+                .iter()
+                .find(|c| c["checkpoint_id"] == id)
+                .and_then(|c| c["status"].as_str())
+                .map(str::to_owned)
+        };
+        assert_eq!(status_of("exp3-p1").as_deref(), Some("deleting"));
+        assert_eq!(status_of("exp3-p2").as_deref(), Some("active"));
+        assert_eq!(status_of("cp-standalone").as_deref(), Some("active"));
+
+        let poll_resp = server
+            .dispatch_async(
+                "POST",
+                "/v1/node/poll",
+                None,
+                &serde_json::to_vec(&json!({
+                    "node_id": "node-1",
+                    "capacity_cpu": 8,
+                    "capacity_memory_mib": 8192,
+                    "now_unix_ms": now_ms + 1_000
+                }))
+                .unwrap(),
+            )
+            .await;
+        assert_eq!(poll_resp.status, 200);
+        let poll_json: Value = serde_json::from_slice(&poll_resp.body).unwrap();
+        let deletes = poll_json["checkpoint_deletes"].as_array().expect("deletes");
+        assert!(
+            deletes.iter().any(|d| d["checkpoint_id"] == "exp3-p1"),
+            "expected NodeCheckpointDeleteDispatch for unpinned pause checkpoint exp3-p1, got {deletes:?}"
+        );
+        assert!(
+            !deletes.iter().any(|d| d["checkpoint_id"] == "exp3-p2"),
+            "template-pinned checkpoint exp3-p2 must never be dispatched for deletion"
+        );
+        assert!(
+            !deletes
+                .iter()
+                .any(|d| d["checkpoint_id"] == "cp-standalone"),
+            "standalone snapshot cp-standalone must never be dispatched for deletion on destroy"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn control_api_token_enforces_fail_closed_auth_outside_cloud_profile() {
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-issue-223-auth-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        // Non-cloud (local/default) ServerConfig with api_token configured MUST fail closed.
+        let mut cfg = super::ServerConfig::from_mode(false, None);
+        cfg.api_token = Some("local-secret-token".to_owned());
+        cfg.require_api_token = false;
+        cfg.finalize_fail_closed_auth();
+        assert!(
+            cfg.require_api_token,
+            "configured api_token must enforce require_api_token in non-cloud profiles"
+        );
+
+        let server = ControlServer::build_with_config(
+            dir.join("control.json"),
+            Some(dir.join("control.db")),
+            None,
+            DatabaseSchema::Sqlite,
+            false,
+            cfg,
+        )
+        .expect("build local sqlite server");
+
+        // Unauthenticated GET /v1/sandboxes must return 401 Unauthorized.
+        let unauth = server
+            .dispatch_async("GET", "/v1/sandboxes", None, b"")
+            .await;
+        assert_eq!(unauth.status, 401);
+
+        // Wrong Bearer token must return 401 Unauthorized.
+        let wrong = server
+            .dispatch_async("GET", "/v1/sandboxes", Some("Bearer wrong-token"), b"")
+            .await;
+        assert_eq!(wrong.status, 401);
+
+        // Valid Bearer token must succeed with 200 OK.
+        let authed = server
+            .dispatch_async(
+                "GET",
+                "/v1/sandboxes",
+                Some("Bearer local-secret-token"),
+                b"",
+            )
+            .await;
+        assert_eq!(authed.status, 200);
+
+        // Defense-in-depth: even if require_api_token is manually cleared while api_token or JWT
+        // is present, authenticate_request still fails closed with 401 Unauthorized.
+        let mut jwt_cfg = super::ServerConfig::from_mode(false, None);
+        jwt_cfg.require_api_token = false;
+        jwt_cfg.jwt = Some(super::JwtConfig {
+            secret: "jwt-test-secret".to_owned(),
+            issuer: None,
+            audience: None,
+        });
+        let jwt_server = ControlServer::build_with_config(
+            dir.join("control-jwt.json"),
+            Some(dir.join("control-jwt.db")),
+            None,
+            DatabaseSchema::Sqlite,
+            false,
+            jwt_cfg,
+        )
+        .expect("build jwt server");
+        let jwt_unauth = jwt_server
+            .dispatch_async("GET", "/v1/sandboxes", None, b"")
+            .await;
+        assert_eq!(jwt_unauth.status, 401);
+
+        // Local profile with NO configured credentials remains open for local dev.
+        let mut open_cfg = super::ServerConfig::from_mode(false, None);
+        open_cfg.api_token = None;
+        open_cfg.jwt = None;
+        open_cfg.bootstrap_api_keys.clear();
+        open_cfg.require_api_token = false;
+        open_cfg.finalize_fail_closed_auth();
+        assert!(!open_cfg.require_api_token);
+        let open_server = ControlServer::build_with_config(
+            dir.join("control-open.json"),
+            Some(dir.join("control-open.db")),
+            None,
+            DatabaseSchema::Sqlite,
+            false,
+            open_cfg,
+        )
+        .expect("build open local server");
+        let open_resp = open_server
+            .dispatch_async("GET", "/v1/sandboxes", None, b"")
+            .await;
+        assert_eq!(open_resp.status, 200);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

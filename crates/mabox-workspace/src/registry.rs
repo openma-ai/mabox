@@ -11,6 +11,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::client::WorkspaceMountSpec;
+
 use crate::WorkspaceError;
 use crate::config::repo_id;
 
@@ -368,6 +370,8 @@ pub struct WorktreeRecord {
     #[serde(default)]
     pub hide_paths: Vec<String>,
     #[serde(default)]
+    pub extra_mounts: Vec<WorkspaceMountSpec>,
+    #[serde(default)]
     pub allow_hosts: Vec<String>,
     #[serde(default)]
     pub allow_private_ips: bool,
@@ -635,6 +639,7 @@ mod tests {
             hide_paths: Vec::new(),
             allow_hosts: Vec::new(),
             allow_private_ips: false,
+            extra_mounts: Vec::new(),
             steps: Vec::new(),
             last_checkpoint_id: None,
             last_activity_unix_ms: 1,

@@ -386,6 +386,7 @@ async fn short_hard_ttl_e2e_reaps_running_sandbox_on_worker_with_zero_leaks() {
         idle_poll_initial: Duration::from_millis(10),
         idle_poll_max: Duration::from_millis(50),
         local_gc_interval: None,
+        remote_gc_interval: None,
         cloud_only: false,
         cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
         allowed_rootfs_dirs: Vec::new(),

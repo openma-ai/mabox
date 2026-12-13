@@ -32,6 +32,42 @@ pub enum SandboxFsmError {
     DormantFlushRequired,
 }
 
+/// Pure decision for admitting a requested lifecycle command when another
+/// lifecycle operation is already in flight at the same `(generation, fence_token)`
+/// (`formal/ilvm/lifecycle_preemption.ilvm`, Issue #221).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LifecyclePreemptionDecision {
+    /// No conflicting lifecycle operation is in flight; admit at the current fence.
+    Allow,
+    /// `Destroy` preempts in-flight non-`Destroy` lifecycle operation(s); mark
+    /// them `Failed("preempted by destroy")` and increment `fence_token` by `+1`
+    /// so stale node events from the preempted operation are rejected (`INV-S1`).
+    PreemptAndBumpFence,
+    /// Reject with conflict (another `Destroy` is already in flight, or a
+    /// non-`Destroy` operation collided with an in-flight lifecycle operation).
+    RejectConflict,
+}
+
+/// Evaluates whether a lifecycle command may proceed, preempt in-flight
+/// non-`Destroy` operations with a monotonic fence bump, or reject on conflict.
+#[must_use]
+pub const fn evaluate_lifecycle_op_preemption(
+    requested_is_destroy: bool,
+    has_in_flight_destroy: bool,
+    has_in_flight_other_lifecycle: bool,
+) -> LifecyclePreemptionDecision {
+    if has_in_flight_destroy {
+        LifecyclePreemptionDecision::RejectConflict
+    } else if has_in_flight_other_lifecycle {
+        if requested_is_destroy {
+            LifecyclePreemptionDecision::PreemptAndBumpFence
+        } else {
+            LifecyclePreemptionDecision::RejectConflict
+        }
+    } else {
+        LifecyclePreemptionDecision::Allow
+    }
+}
 /// Validates exact `(generation, fence_token)` equality.
 ///
 /// # Errors
@@ -1736,5 +1772,41 @@ mod tests {
         let commit_after_abort = IdemSlotFsm::step(&aborted.state, &IdemSlotEvent::Commit).unwrap();
         assert_eq!(commit_after_abort.state, IdemSlotState::Aborted);
         assert_eq!(commit_after_abort.effects, Vec::new());
+    }
+    #[test]
+    fn lifecycle_op_preemption_matrix() {
+        use super::{LifecyclePreemptionDecision, evaluate_lifecycle_op_preemption};
+        assert_eq!(
+            evaluate_lifecycle_op_preemption(false, false, false),
+            LifecyclePreemptionDecision::Allow
+        );
+        assert_eq!(
+            evaluate_lifecycle_op_preemption(true, false, false),
+            LifecyclePreemptionDecision::Allow
+        );
+        assert_eq!(
+            evaluate_lifecycle_op_preemption(true, false, true),
+            LifecyclePreemptionDecision::PreemptAndBumpFence
+        );
+        assert_eq!(
+            evaluate_lifecycle_op_preemption(false, false, true),
+            LifecyclePreemptionDecision::RejectConflict
+        );
+        assert_eq!(
+            evaluate_lifecycle_op_preemption(true, true, false),
+            LifecyclePreemptionDecision::RejectConflict
+        );
+        assert_eq!(
+            evaluate_lifecycle_op_preemption(true, true, true),
+            LifecyclePreemptionDecision::RejectConflict
+        );
+        assert_eq!(
+            evaluate_lifecycle_op_preemption(false, true, false),
+            LifecyclePreemptionDecision::RejectConflict
+        );
+        assert_eq!(
+            evaluate_lifecycle_op_preemption(false, true, true),
+            LifecyclePreemptionDecision::RejectConflict
+        );
     }
 }

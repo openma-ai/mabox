@@ -65,6 +65,7 @@ const DEFAULT_CONTROL_LONG_POLL_MS: u64 = 25_000;
 const DEFAULT_ACTIVE_LONG_POLL_MS: u64 = 25_000;
 const DEFAULT_ACTIVE_LONG_POLL_GRACE_MS: u64 = 60_000;
 const DEFAULT_LOCAL_GC_INTERVAL_SECS: u64 = 600;
+const DEFAULT_REMOTE_GC_INTERVAL_SECS: u64 = 300;
 const DEFAULT_CACHE_ONLY_PEER_MAX_CONCURRENCY: usize = 128;
 #[cfg(test)]
 const SHUTDOWN_SLEEP_SLICE: Duration = Duration::from_millis(100);
@@ -784,6 +785,18 @@ fn build_control_backend_runtime(
                 config.overcommit.max_allocated_memory_mib = initial_memory_mib;
             }
             let profiles = config.profiles.clone();
+            let ublk_ready = if config.ublk_lazy_rootfs {
+                let ready = mabox_ublk::probe_or_load_ublk_driver();
+                #[cfg(target_os = "linux")]
+                if emit_banner && !ready {
+                    tracing::warn!(
+                        "ublk_drv kernel module unavailable (/dev/ublk-control missing or io_uring disabled); falling back to sparse SEEK_DATA/SEEK_HOLE rootfs cloning. Run 'sudo modprobe ublk_drv' (and persist via /etc/modules-load.d/mabox-ublk.conf) to enable zero-copy ublk lazy rootfs."
+                    );
+                }
+                ready
+            } else {
+                mabox_ublk::is_ublk_supported()
+            };
             if emit_banner {
                 let preset_name = HostPreset::from_env().map_or("balanced", HostPreset::as_str);
                 eprintln!(
@@ -800,7 +813,7 @@ fn build_control_backend_runtime(
                     capabilities.tun,
                     uffd_is_supported(),
                     config.uffd_lazy_memory,
-                    mabox_ublk::is_ublk_supported(),
+                    ublk_ready,
                     config.ublk_lazy_rootfs,
                     config.chunked_lazy_memory,
                     config.chunked_lazy_rootfs,
@@ -1551,6 +1564,15 @@ fn serve_control(
         .unwrap_or(DEFAULT_LOCAL_GC_INTERVAL_SECS);
     let local_gc_interval =
         (local_gc_interval_secs > 0).then(|| Duration::from_secs(local_gc_interval_secs));
+    let remote_gc_interval_secs = env::var("MABOX_REMOTE_GC_INTERVAL_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_REMOTE_GC_INTERVAL_SECS);
+    let remote_gc_interval =
+        (remote_gc_interval_secs > 0).then(|| Duration::from_secs(remote_gc_interval_secs));
+    let storage_min_free_bytes = env::var("MABOX_STORAGE_MIN_FREE_BYTES")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok());
     let state_dir = env::var_os("MABOX_STATE_DIR")
         .map_or_else(|| PathBuf::from("/var/lib/mabox"), PathBuf::from);
     let cloud_artifact_rootfs =
@@ -1660,6 +1682,9 @@ fn serve_control(
             .shared_storage()
             .map(|store| store.with_shared_nvme_budget(Arc::clone(&unified_nvme_budget)))
     };
+    if let (Some(store), Some(min_free_bytes)) = (&shared_storage, storage_min_free_bytes) {
+        store.set_host_disk_min_free_bytes(min_free_bytes);
+    }
     let shared_tap_pool = first_runtime.shared_tap_pool();
     let shared_upload_manager = first_runtime.shared_upload_manager();
     let host_vfs_manager = SandboxVfsManager::new_with_shared_nvme_budget(
@@ -1807,6 +1832,10 @@ fn serve_control(
         (None, peer_advertise_addr_env)
     };
     let node_metrics = Arc::new(mabox_node::NodeMetrics::new());
+    node_metrics.set_host_disk_probe_path(state_dir.clone());
+    if let Some(pool) = &shared_tap_pool {
+        node_metrics.set_tap_pool(pool.clone());
+    }
     let metrics_server_handle = if let Some(raw_addr) = env::var("MABOX_NODE_METRICS_ADDR")
         .ok()
         .map(|v| v.trim().to_owned())
@@ -2085,6 +2114,7 @@ fn serve_control(
         idle_poll_initial: poll_interval,
         idle_poll_max,
         local_gc_interval,
+        remote_gc_interval,
         cloud_only,
         cloud_artifact_rootfs,
         allowed_rootfs_dirs,
@@ -2179,6 +2209,9 @@ fn serve_control(
         watcher.abort();
         report
     });
+    // Explicitly bound Tokio runtime teardown so an abandoned blocking HTTP
+    // long-poll thread never delays SIGTERM exit past systemd TimeoutStopSec.
+    rt.shutdown_timeout(Duration::from_secs(2));
     release_handover_listeners(&listener_handles);
     if let Some(mut worker) = otlp_telemetry_worker_handle.take() {
         worker.shutdown();

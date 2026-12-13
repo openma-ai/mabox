@@ -45,7 +45,7 @@ const MAX_INGRESS_HEADERS: usize = 128;
 const DEFAULT_ROUTE_CACHE_TTL: Duration = Duration::from_secs(2);
 const DEFAULT_ROUTE_CACHE_CAPACITY: usize = 16_384;
 const DEFAULT_ROUTE_CACHE_SHARDS: usize = 16;
-const DEFAULT_AUTO_RESUME_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_AUTO_RESUME_TIMEOUT: Duration = Duration::from_secs(30);
 const AUTO_RESUME_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const CLIENT_KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1292,6 +1292,12 @@ pub struct EdgeProxyConfig {
     pub route_cache_ttl: Duration,
     /// Maximum number of sandbox route entries retained in the W-TinyLFU route cache.
     pub route_cache_capacity: usize,
+    /// Optional dedicated internal/admin bind address for unauthenticated
+    /// Prometheus metrics scraping (`MABOX_EDGE_METRICS_ADDR`, e.g.
+    /// `127.0.0.1:9091`). Disabled (`None`) by default; public listener
+    /// `/metrics` and `/_mabox/metrics` always fail closed behind
+    /// `control_api_token`.
+    pub metrics_bind: Option<SocketAddr>,
     /// Optional dynamic service discovery self-registration settings.
     pub registration: Option<EdgeRegistrationConfig>,
 }
@@ -1313,6 +1319,7 @@ impl Default for EdgeProxyConfig {
             auto_resume_timeout: DEFAULT_AUTO_RESUME_TIMEOUT,
             route_cache_ttl: DEFAULT_ROUTE_CACHE_TTL,
             route_cache_capacity: DEFAULT_ROUTE_CACHE_CAPACITY,
+            metrics_bind: None,
             registration: None,
         }
     }
@@ -1607,7 +1614,358 @@ impl EdgeProxyStats {
             "mabox_edge_parked_wakes_total{{pool=\"{escaped_pool}\"}} {}",
             snap.parked_wakes_total
         );
+        let (rss_bytes, open_fds) = sample_edge_process_survival_metrics();
+        let _ = writeln!(
+            out,
+            "# HELP process_resident_memory_bytes Resident memory size in bytes."
+        );
+        let _ = writeln!(out, "# TYPE process_resident_memory_bytes gauge");
+        let _ = writeln!(out, "process_resident_memory_bytes {rss_bytes}");
+        let _ = writeln!(
+            out,
+            "# HELP process_open_fds Number of open file descriptors."
+        );
+        let _ = writeln!(out, "# TYPE process_open_fds gauge");
+        let _ = writeln!(out, "process_open_fds {open_fds}");
         out
+    }
+
+    /// Encodes current edge-proxy survival and operational metrics as a
+    /// standard OTLP/HTTP JSON `ExportMetricsServiceRequest` payload.
+    #[must_use]
+    pub fn otlp_metrics_json_payload(
+        &self,
+        service_name: &str,
+        host_name: &str,
+        pool: &str,
+        connected_workers: usize,
+    ) -> String {
+        let snap = self.snapshot();
+        let (rss_bytes, open_fds) = sample_edge_process_survival_metrics();
+        let now_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0_u64, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+        let now_ns_str = now_ns.to_string();
+
+        let gauge = |name: &str, unit: &str, value: u64, with_pool: bool| {
+            let attrs = if with_pool {
+                vec![serde_json::json!({ "key": "pool", "value": { "stringValue": pool } })]
+            } else {
+                Vec::new()
+            };
+            serde_json::json!({
+                "name": name,
+                "unit": unit,
+                "gauge": {
+                    "dataPoints": [{
+                        "timeUnixNano": &now_ns_str,
+                        "asInt": value.to_string(),
+                        "attributes": attrs,
+                    }]
+                }
+            })
+        };
+        let counter = |name: &str, unit: &str, value: u64| {
+            serde_json::json!({
+                "name": name,
+                "unit": unit,
+                "sum": {
+                    "aggregationTemporality": 2,
+                    "isMonotonic": true,
+                    "dataPoints": [{
+                        "timeUnixNano": &now_ns_str,
+                        "asInt": value.to_string(),
+                        "attributes": [{ "key": "pool", "value": { "stringValue": pool } }],
+                    }]
+                }
+            })
+        };
+
+        let metrics = vec![
+            gauge("process_resident_memory_bytes", "By", rss_bytes, false),
+            gauge("process_open_fds", "1", open_fds, false),
+            gauge(
+                "mabox_edge_connected_workers",
+                "1",
+                u64::try_from(connected_workers).unwrap_or(u64::MAX),
+                true,
+            ),
+            gauge(
+                "mabox_edge_parked_connections",
+                "1",
+                snap.parked_connections,
+                true,
+            ),
+            counter("mabox_edge_requests_total", "1", snap.requests_total),
+            counter(
+                "mabox_edge_auth_rejections_total",
+                "1",
+                snap.auth_rejections,
+            ),
+            counter("mabox_edge_agent_exec_total", "1", snap.agent_exec_total),
+            counter("mabox_edge_agent_fs_total", "1", snap.agent_fs_total),
+            counter("mabox_edge_agent_pty_total", "1", snap.agent_pty_total),
+        ];
+
+        serde_json::json!({
+            "resourceMetrics": [{
+                "resource": {
+                    "attributes": [
+                        { "key": "service.name", "value": { "stringValue": service_name } },
+                        { "key": "host.name", "value": { "stringValue": host_name } }
+                    ]
+                },
+                "scopeMetrics": [{
+                    "scope": { "name": "mabox-edge-proxy", "version": env!("CARGO_PKG_VERSION") },
+                    "metrics": metrics
+                }]
+            }]
+        })
+        .to_string()
+    }
+}
+
+fn sample_edge_process_survival_metrics() -> (u64, u64) {
+    #[cfg(target_os = "linux")]
+    {
+        let rss = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|raw| mabox_core::parse_proc_status_vm_rss_bytes(&raw))
+            .unwrap_or(0);
+        let fds = std::fs::read_dir("/proc/self/fd")
+            .ok()
+            .map_or(0, |entries| {
+                u64::try_from(entries.count()).unwrap_or(u64::MAX)
+            });
+        (rss, fds)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let fds = std::fs::read_dir("/dev/fd").ok().map_or(0, |entries| {
+            u64::try_from(entries.count()).unwrap_or(u64::MAX)
+        });
+        (0, fds)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        (0, 0)
+    }
+}
+
+/// Configuration for periodic OTLP/HTTP JSON metrics export from `mabox-edge-proxy`
+/// (`OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT`).
+#[derive(Clone, Debug)]
+pub struct EdgeOtlpMetricsConfig {
+    /// Target OTLP/HTTP metrics URL (e.g. `http://127.0.0.1:4318/v1/metrics`).
+    pub metrics_endpoint: String,
+    /// `service.name` resource attribute.
+    pub service_name: String,
+    /// `host.name` resource attribute.
+    pub host_name: String,
+    /// Optional extra HTTP headers parsed from `OTEL_EXPORTER_OTLP_HEADERS`.
+    pub headers: Vec<(String, String)>,
+    /// Export interval (`OTEL_METRIC_EXPORT_INTERVAL` ms, default `15s`).
+    pub export_interval: Duration,
+}
+
+impl EdgeOtlpMetricsConfig {
+    /// Parses optional OTLP metrics export configuration from standard OpenTelemetry
+    /// environment variables.
+    #[must_use]
+    pub fn from_env(default_service_name: &str) -> Option<Self> {
+        let metrics_endpoint = std::env::var("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
+                    .ok()
+                    .map(|v| v.trim().trim_end_matches('/').to_owned())
+                    .filter(|v| !v.is_empty())
+                    .map(|base| {
+                        if base.ends_with("/v1/metrics") {
+                            base
+                        } else {
+                            format!("{base}/v1/metrics")
+                        }
+                    })
+            })?;
+        let service_name = std::env::var("OTEL_SERVICE_NAME")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| default_service_name.to_owned());
+        let host_name = std::env::var("HOSTNAME")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "localhost".to_owned());
+        let headers = std::env::var("OTEL_EXPORTER_OTLP_HEADERS")
+            .ok()
+            .map_or_default(|raw| {
+                raw.split(',')
+                    .filter_map(|pair| {
+                        let (k, v) = pair.split_once('=')?;
+                        let k = k.trim();
+                        let v = v.trim();
+                        if k.is_empty() {
+                            None
+                        } else {
+                            Some((k.to_owned(), v.to_owned()))
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            });
+        let export_interval = std::env::var("OTEL_METRIC_EXPORT_INTERVAL")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .filter(|ms| *ms >= 1000)
+            .map_or(Duration::from_secs(15), Duration::from_millis);
+        Some(Self {
+            metrics_endpoint,
+            service_name,
+            host_name,
+            headers,
+            export_interval,
+        })
+    }
+}
+
+/// Handle to a running background OTLP/HTTP JSON metrics exporter for `mabox-edge-proxy`.
+pub struct EdgeOtlpMetricsExporterHandle {
+    stop: Arc<AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl EdgeOtlpMetricsExporterHandle {
+    /// Signals the exporter thread to flush one final snapshot and stop.
+    pub fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+impl Drop for EdgeOtlpMetricsExporterHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+struct ParsedEdgeOtlpUrl {
+    https: bool,
+    host: String,
+    port: u16,
+    path: String,
+}
+
+impl ParsedEdgeOtlpUrl {
+    fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        let (https, rest, default_port) = if let Some(r) = trimmed.strip_prefix("https://") {
+            (true, r, 443_u16)
+        } else if let Some(r) = trimmed.strip_prefix("http://") {
+            (false, r, 80_u16)
+        } else {
+            return Err(format!("unsupported OTLP endpoint scheme: {trimmed}"));
+        };
+        let (authority, path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], rest[idx..].to_owned()),
+            None => (rest, "/v1/metrics".to_owned()),
+        };
+        let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
+            let port = p
+                .parse::<u16>()
+                .map_err(|_| format!("invalid port in OTLP endpoint: {trimmed}"))?;
+            (h.to_owned(), port)
+        } else {
+            (authority.to_owned(), default_port)
+        };
+        if host.is_empty() {
+            return Err(format!("missing host in OTLP endpoint: {trimmed}"));
+        }
+        Ok(Self {
+            https,
+            host,
+            port,
+            path,
+        })
+    }
+}
+
+fn post_edge_otlp_json(
+    url: &ParsedEdgeOtlpUrl,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Result<(), String> {
+    use std::io::{Read as _, Write as _};
+    use std::net::ToSocketAddrs as _;
+
+    let timeout = Duration::from_secs(3);
+    let addr_str = format!("{}:{}", url.host, url.port);
+    let addr = addr_str
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve {addr_str}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("no address for {addr_str}"))?;
+
+    let stream = std::net::TcpStream::connect_timeout(&addr, timeout)
+        .map_err(|e| format!("connect {addr}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let mut req = String::with_capacity(256 + body.len());
+    let _ = write!(
+        req,
+        "POST {} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+        url.path,
+        url.host,
+        url.port,
+        body.len()
+    );
+    for (k, v) in headers {
+        if !k.contains('\r') && !k.contains('\n') && !v.contains('\r') && !v.contains('\n') {
+            let _ = write!(req, "{k}: {v}\r\n");
+        }
+    }
+    req.push_str("\r\n");
+
+    let mut resp_buf = [0_u8; 256];
+    let n = if url.https {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let tls_cfg = Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        let server_name = rustls_pki_types::ServerName::try_from(url.host.clone())
+            .map_err(|_| format!("invalid TLS server name {}", url.host))?;
+        let conn = rustls::ClientConnection::new(tls_cfg, server_name)
+            .map_err(|e| format!("TLS init: {e}"))?;
+        let mut tls = rustls::StreamOwned::new(conn, stream);
+        tls.write_all(req.as_bytes())
+            .and_then(|()| tls.write_all(body))
+            .and_then(|()| tls.flush())
+            .map_err(|e| format!("TLS write: {e}"))?;
+        tls.read(&mut resp_buf).unwrap_or(0)
+    } else {
+        let mut tcp = stream;
+        tcp.write_all(req.as_bytes())
+            .and_then(|()| tcp.write_all(body))
+            .and_then(|()| tcp.flush())
+            .map_err(|e| format!("TCP write: {e}"))?;
+        tcp.read(&mut resp_buf).unwrap_or(0)
+    };
+    let status = String::from_utf8_lossy(&resp_buf[..n]);
+    if status.contains(" 200") || status.contains(" 202") || status.contains(" 204") {
+        Ok(())
+    } else {
+        Err(format!(
+            "unexpected OTLP HTTP response: {}",
+            status.lines().next().unwrap_or("<empty>")
+        ))
     }
 }
 
@@ -1859,6 +2217,7 @@ fn parse_port_sandbox_label(label: &str) -> Option<(u16, String)> {
 pub struct EdgeProxyHandle {
     public_addr: SocketAddr,
     tunnel_addr: SocketAddr,
+    metrics_addr: Option<SocketAddr>,
     state: Arc<EdgeProxyState>,
     public_stop_tx: watch::Sender<bool>,
     hb_stop_tx: watch::Sender<bool>,
@@ -1881,8 +2240,16 @@ impl EdgeProxyHandle {
     ) -> Result<Self, ProxyError> {
         let public_listener = TcpListener::bind(public_bind).await?;
         let tunnel_listener = TcpListener::bind(tunnel_bind).await?;
+        let metrics_listener = match config.metrics_bind {
+            Some(addr) => Some(TcpListener::bind(addr).await?),
+            None => None,
+        };
         let public_addr = public_listener.local_addr()?;
         let tunnel_addr = tunnel_listener.local_addr()?;
+        let metrics_addr = match metrics_listener.as_ref() {
+            Some(listener) => Some(listener.local_addr()?),
+            None => None,
+        };
         let release_id = std::env::var("MABOX_RELEASE_ID")
             .ok()
             .map(|v| v.trim().to_owned())
@@ -1977,6 +2344,28 @@ impl EdgeProxyHandle {
             }
         });
 
+        if let Some(metrics_listener) = metrics_listener {
+            let metrics_state = Arc::clone(&state);
+            let mut metrics_shutdown = shutdown_rx.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = metrics_shutdown.changed() => break,
+                        accepted = metrics_listener.accept() => {
+                            let Ok((stream, _)) = accepted else {
+                                continue;
+                            };
+                            let _ = stream.set_nodelay(true);
+                            let st = Arc::clone(&metrics_state);
+                            tokio::spawn(async move {
+                                handle_internal_metrics_connection(stream, st).await;
+                            });
+                        }
+                    }
+                }
+            });
+        }
+
         let (hb_stop_tx, mut hb_stop_rx) = watch::channel(false);
         let hb_handle = if let Some(reg) = state.config.registration.clone() {
             let hb_state = Arc::clone(&state);
@@ -2050,6 +2439,7 @@ impl EdgeProxyHandle {
         Ok(Self {
             public_addr,
             tunnel_addr,
+            metrics_addr,
             state,
             public_stop_tx,
             hb_stop_tx,
@@ -2068,6 +2458,12 @@ impl EdgeProxyHandle {
     #[must_use]
     pub const fn tunnel_addr(&self) -> SocketAddr {
         self.tunnel_addr
+    }
+
+    /// Dedicated internal/admin Prometheus metrics listener address, if configured.
+    #[must_use]
+    pub const fn metrics_addr(&self) -> Option<SocketAddr> {
+        self.metrics_addr
     }
 
     /// Returns the lock-free worker reverse-tunnel registry.
@@ -2104,6 +2500,76 @@ impl EdgeProxyHandle {
     #[must_use]
     pub fn active_streams(&self) -> u64 {
         self.state.drain_snapshot().active
+    }
+
+    /// Starts a non-blocking background OTLP/HTTP JSON `/v1/metrics` exporter
+    /// emitting `process_resident_memory_bytes`, `process_open_fds`, and
+    /// `mabox_edge_*` gauges/counters.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `config.metrics_endpoint` is not a valid HTTP(S) URL.
+    pub fn start_otlp_metrics_exporter(
+        &self,
+        config: EdgeOtlpMetricsConfig,
+    ) -> Result<EdgeOtlpMetricsExporterHandle, String> {
+        let parsed = ParsedEdgeOtlpUrl::parse(&config.metrics_endpoint)?;
+        let state = Arc::clone(&self.state);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let interval = config.export_interval.max(Duration::from_millis(50));
+
+        let join = std::thread::Builder::new()
+            .name("mabox-edge-otlp-metrics".to_owned())
+            .spawn(move || {
+                let mut next_tick = Instant::now();
+                while !stop_flag.load(Ordering::SeqCst) {
+                    if Instant::now() >= next_tick {
+                        let workers = state.tunnels.connected_nodes().len();
+                        let payload = state.stats.otlp_metrics_json_payload(
+                            &config.service_name,
+                            &config.host_name,
+                            &state.config.pool,
+                            workers,
+                        );
+                        let _ = post_edge_otlp_json(&parsed, &config.headers, payload.as_bytes());
+                        next_tick = Instant::now() + interval;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                let workers = state.tunnels.connected_nodes().len();
+                let payload = state.stats.otlp_metrics_json_payload(
+                    &config.service_name,
+                    &config.host_name,
+                    &state.config.pool,
+                    workers,
+                );
+                let _ = post_edge_otlp_json(&parsed, &config.headers, payload.as_bytes());
+            })
+            .map_err(|err| format!("spawn edge OTLP metrics exporter: {err}"))?;
+
+        Ok(EdgeOtlpMetricsExporterHandle {
+            stop,
+            join: Some(join),
+        })
+    }
+
+    /// Starts the background OTLP/HTTP JSON metrics exporter when
+    /// `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` or `OTEL_EXPORTER_OTLP_ENDPOINT`
+    /// is configured in the environment.
+    #[must_use]
+    pub fn start_otlp_metrics_exporter_from_env(
+        &self,
+        default_service_name: &str,
+    ) -> Option<EdgeOtlpMetricsExporterHandle> {
+        let cfg = EdgeOtlpMetricsConfig::from_env(default_service_name)?;
+        match self.start_otlp_metrics_exporter(cfg) {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                tracing::warn!(error = %err, "disabling edge OTLP metrics export");
+                None
+            }
+        }
     }
 
     /// Returns the live count of client sockets currently parked in proxy memory.
@@ -2228,6 +2694,49 @@ impl Drop for EdgeProxyHandle {
     }
 }
 
+fn extract_bearer_from_headers(headers: &[httparse::Header<'_>]) -> Option<String> {
+    for hdr in headers {
+        if hdr.name.eq_ignore_ascii_case("authorization") {
+            let val = String::from_utf8_lossy(hdr.value);
+            let trimmed = val.trim();
+            if let Some(bearer) = trimmed
+                .strip_prefix("Bearer ")
+                .or_else(|| trimmed.strip_prefix("bearer "))
+            {
+                let token = bearer.trim();
+                if !token.is_empty() {
+                    return Some(token.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn handle_internal_metrics_connection(mut client: TcpStream, state: Arc<EdgeProxyState>) {
+    let Ok(Some(InitialPublicConnection::Http(head_bytes, _))) =
+        read_initial_protocol_or_http_head(&mut client).await
+    else {
+        return;
+    };
+    let mut headers_storage = [httparse::EMPTY_HEADER; MAX_INGRESS_HEADERS];
+    let mut req = httparse::Request::new(&mut headers_storage);
+    let Ok(httparse::Status::Complete(_)) = req.parse(&head_bytes) else {
+        let _ =
+            send_simple_response(&mut client, 400, "Bad Request", "malformed HTTP request").await;
+        return;
+    };
+    let method = req.method.unwrap_or("GET");
+    let path = req.path.unwrap_or("/");
+    if method == "GET" && matches!(path, "/metrics" | "/_mabox/metrics") {
+        let workers = state.tunnels.connected_nodes().len();
+        let body = state.stats.render_prometheus(&state.config.pool, workers);
+        let _ = send_prometheus_response_with_connection(&mut client, &body, false).await;
+    } else {
+        let _ = send_json_response(&mut client, 404, "Not Found", r#"{"error":"not found"}"#).await;
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 async fn handle_public_connection(
     mut client: TcpStream,
@@ -2301,6 +2810,31 @@ async fn handle_public_connection(
         }
 
         if method == "GET" && matches!(path, "/metrics" | "/_mabox/metrics") {
+            let expected_api = state
+                .config
+                .control_api_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty());
+            let presented_bearer = extract_bearer_from_headers(req.headers);
+            let bearer_matches = matches!(
+                (expected_api, presented_bearer.as_deref()),
+                (Some(expected), Some(presented)) if constant_time_str_eq(presented, expected)
+            );
+            if !mabox_core::fsm::service::evaluate_edge_public_metrics_access(
+                expected_api.is_some(),
+                bearer_matches,
+            ) {
+                state.stats.auth_rejections.fetch_add(1, Ordering::Relaxed);
+                let _ = send_json_response(
+                    &mut client,
+                    401,
+                    "Unauthorized",
+                    r#"{"error":"unauthorized: metrics endpoint requires bearer token or dedicated internal metrics listener"}"#,
+                )
+                .await;
+                return;
+            }
             let workers = state.tunnels.connected_nodes().len();
             let body = state.stats.render_prometheus(&state.config.pool, workers);
             let keep = req_wants_keep_alive;
@@ -5445,9 +5979,45 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn edge_proxy_metrics_endpoint_renders_prometheus_format() {
+        // 1. Public listener with NO control_api_token MUST fail closed (401 Unauthorized).
+        let unconfigured_handle = EdgeProxyHandle::bind(
+            "127.0.0.1:0".parse().expect("addr"),
+            "127.0.0.1:0".parse().expect("addr"),
+            EdgeProxyConfig {
+                pool: "us-east-1".to_owned(),
+                ..EdgeProxyConfig::default()
+            },
+            Arc::new(DummyResolver),
+        )
+        .await
+        .expect("bind edge proxy");
+        assert!(unconfigured_handle.metrics_addr().is_none());
+
+        for path in ["/metrics", "/_mabox/metrics"] {
+            let mut stream = TcpStream::connect(unconfigured_handle.public_addr())
+                .await
+                .expect("connect");
+            let req =
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            stream.write_all(req.as_bytes()).await.expect("write");
+            let mut resp = Vec::new();
+            stream.read_to_end(&mut resp).await.expect("read");
+            let text = String::from_utf8(resp).expect("utf8");
+            assert!(
+                text.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+                "unauthenticated public {path} without token must return 401, got: {text}"
+            );
+        }
+
+        // 2. Public listener WITH control_api_token rejects missing/wrong bearer (401)
+        //    and serves Prometheus format (200) on valid Bearer; dedicated internal
+        //    metrics_bind serves Prometheus format (200) without bearer auth.
         let cfg = EdgeProxyConfig {
             pool: "us-east-1".to_owned(),
+            control_api_token: Some("edge-metrics-secret".to_owned()),
+            metrics_bind: Some("127.0.0.1:0".parse().expect("addr")),
             ..EdgeProxyConfig::default()
         };
         let handle = EdgeProxyHandle::bind(
@@ -5458,22 +6028,92 @@ mod tests {
         )
         .await
         .expect("bind edge proxy");
+        let internal_metrics_addr = handle.metrics_addr().expect("internal metrics addr");
 
         for path in ["/metrics", "/_mabox/metrics"] {
-            let mut stream = TcpStream::connect(handle.public_addr())
+            // Public without Authorization -> 401
+            let mut unauth_stream = TcpStream::connect(handle.public_addr())
                 .await
                 .expect("connect");
             let req =
                 format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-            stream.write_all(req.as_bytes()).await.expect("write");
+            unauth_stream
+                .write_all(req.as_bytes())
+                .await
+                .expect("write");
             let mut resp = Vec::new();
-            stream.read_to_end(&mut resp).await.expect("read");
+            unauth_stream.read_to_end(&mut resp).await.expect("read");
+            let text = String::from_utf8(resp).expect("utf8");
+            assert!(
+                text.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+                "unauthenticated public {path} must return 401, got: {text}"
+            );
+
+            // Public with wrong Bearer -> 401
+            let mut wrong_stream = TcpStream::connect(handle.public_addr())
+                .await
+                .expect("connect");
+            let req = format!(
+                "GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong\r\nConnection: close\r\n\r\n"
+            );
+            wrong_stream.write_all(req.as_bytes()).await.expect("write");
+            let mut resp = Vec::new();
+            wrong_stream.read_to_end(&mut resp).await.expect("read");
+            let text = String::from_utf8(resp).expect("utf8");
+            assert!(
+                text.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+                "wrong bearer on public {path} must return 401, got: {text}"
+            );
+
+            // Public with valid Bearer -> 200 OK Prometheus format
+            let mut authed_stream = TcpStream::connect(handle.public_addr())
+                .await
+                .expect("connect");
+            let req = format!(
+                "GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer edge-metrics-secret\r\nConnection: close\r\n\r\n"
+            );
+            authed_stream
+                .write_all(req.as_bytes())
+                .await
+                .expect("write");
+            let mut resp = Vec::new();
+            authed_stream.read_to_end(&mut resp).await.expect("read");
             let text = String::from_utf8(resp).expect("utf8");
             assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
             assert!(text.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8"));
             assert!(text.contains("mabox_edge_requests_total{pool=\"us-east-1\"}"));
             assert!(text.contains("mabox_edge_connected_workers{pool=\"us-east-1\"} 0"));
+
+            // Dedicated internal metrics listener -> 200 OK without auth
+            let mut internal_stream = TcpStream::connect(internal_metrics_addr)
+                .await
+                .expect("connect internal");
+            let req =
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            internal_stream
+                .write_all(req.as_bytes())
+                .await
+                .expect("write");
+            let mut resp = Vec::new();
+            internal_stream.read_to_end(&mut resp).await.expect("read");
+            let text = String::from_utf8(resp).expect("utf8");
+            assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
+            assert!(text.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8"));
+            assert!(text.contains("mabox_edge_connected_workers{pool=\"us-east-1\"} 0"));
         }
+
+        // Dedicated internal metrics listener rejects non-metrics paths with 404.
+        let mut not_found_stream = TcpStream::connect(internal_metrics_addr)
+            .await
+            .expect("connect internal");
+        not_found_stream
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("write");
+        let mut resp = Vec::new();
+        not_found_stream.read_to_end(&mut resp).await.expect("read");
+        let text = String::from_utf8(resp).expect("utf8");
+        assert!(text.starts_with("HTTP/1.1 404 Not Found\r\n"));
     }
 
     #[test]
@@ -6918,5 +7558,89 @@ mod tests {
             drain_report.elapsed_ms
         );
         drop(client);
+    }
+
+    #[tokio::test]
+    async fn issue_224_edge_proxy_survival_metrics_exposed_in_prometheus_and_otlp_export() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener as StdTcpListener;
+
+        let stats = EdgeProxyStats::default();
+        let prom = stats.render_prometheus("pool-soak", 3);
+        assert!(prom.contains("process_resident_memory_bytes "));
+        assert!(prom.contains("process_open_fds "));
+
+        let cfg = EdgeProxyConfig {
+            pool: "pool-soak".to_owned(),
+            ..EdgeProxyConfig::default()
+        };
+        let resolver: Arc<dyn EdgeRouteResolver> = Arc::new(DummyResolver);
+        let handle = EdgeProxyHandle::bind(
+            "127.0.0.1:0".parse().expect("pub"),
+            "127.0.0.1:0".parse().expect("tun"),
+            cfg,
+            resolver,
+        )
+        .await
+        .expect("bind edge proxy");
+
+        let listener = StdTcpListener::bind("127.0.0.1:0").expect("bind mock otlp");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut raw = Vec::new();
+                let mut chunk = [0_u8; 4096];
+                while let Ok(n) = stream.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&raw[..hdr_end]);
+                        let content_len = headers
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if raw.len() >= hdr_end + 4 + content_len {
+                            break;
+                        }
+                    }
+                }
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                );
+                let _ = tx.send(String::from_utf8_lossy(&raw).into_owned());
+            }
+        });
+
+        let otlp_cfg = EdgeOtlpMetricsConfig {
+            metrics_endpoint: format!("http://{addr}/v1/metrics"),
+            service_name: "mabox-edge-proxy".to_owned(),
+            host_name: "edge-1".to_owned(),
+            headers: Vec::new(),
+            export_interval: Duration::from_millis(50),
+        };
+        let mut exporter = handle
+            .start_otlp_metrics_exporter(otlp_cfg)
+            .expect("start edge otlp exporter");
+        let req = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("receive edge OTLP /v1/metrics request");
+        exporter.shutdown();
+        let _ = srv.join();
+        handle.shutdown();
+
+        assert!(req.starts_with("POST /v1/metrics HTTP/1.1"));
+        assert!(req.contains("process_resident_memory_bytes"));
+        assert!(req.contains("process_open_fds"));
+        assert!(req.contains("mabox-edge-proxy"));
+        assert!(req.contains("pool-soak"));
     }
 }

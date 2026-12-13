@@ -1,0 +1,181 @@
+// First-Principles ILVM specification: OTLP local-disk spool active-segment
+// open-time age sealing & durable remote shipping (Issue #224 / SOAK-224-1).
+//
+// Models the exact 17h soak bug and hardened fix:
+//   - Pre-fix bug: `seal_aged_active` checked file `mtime`, which steady 15s
+//     periodic metric appends continuously refreshed, starving age-based seal.
+//   - Hardened fix: track segment open time (`opened_at`) independently of
+//     `mtime`; appending to an already-open active segment preserves `open_age`
+//     (never resets it to Fresh). Once `now - opened_at >= max_age` (or size
+//     reaches `max_segment_bytes`), atomic `fsync + rename` seals the active
+//     segment into an immutable sealed segment, which is unlinked locally ONLY
+//     after durable remote `put_raw_if_absent` confirmation.
+
+module otlp_spool_sealing version 1
+
+type ActiveAge = enum {
+  Closed,
+  Fresh,
+  Aged
+}
+
+type SegmentSize = enum {
+  Empty,
+  Partial,
+  Full
+}
+
+type ShipState = enum {
+  NoSealed,
+  SealedLocal,
+  ShippedRemote
+}
+
+state OtlpSpoolFsm {
+  active_open: bool = false,
+  active_size: SegmentSize = Empty,
+  active_age: ActiveAge = Closed,
+  ship_state: ShipState = NoSealed,
+
+  // Mutating checkpoint witnesses for mutation testing & fail-closed guarantees.
+  append_acked: bool = false,
+  seal_acked: bool = false,
+  ship_acked: bool = false,
+
+  // Fail-closed safety latches (must NEVER become true).
+  age_reset_on_append: bool = false,
+  sealed_empty_active: bool = false,
+  local_deleted_without_durable_ship: bool = false,
+  illegal_transition: bool = false,
+}
+
+effects {
+  mutating append_active_jsonl() -> ()
+    apply {
+      if ship_state != NoSealed {
+        illegal_transition = true;
+      } else {
+        if active_open == false {
+          active_open = true;
+          active_size = Partial;
+          active_age = Fresh;
+        } else {
+          // Crucial fix for SOAK-224-1: appending to an already-open segment
+          // MUST preserve `active_age` (never reset Aged back to Fresh).
+          if active_age == Closed {
+            age_reset_on_append = true;
+          }
+          if active_size == Partial {
+            active_size = Full;
+          }
+        }
+      }
+    };
+
+  mutating fsync_and_rename_active_to_sealed() -> ()
+    apply {
+      if active_open == true && (active_size == Full || active_age == Aged) && ship_state != SealedLocal {
+        active_open = false;
+        active_size = Empty;
+        active_age = Closed;
+        ship_state = SealedLocal;
+      } else {
+        // Idempotent under crash-retry if the rename already completed (ship_state == SealedLocal).
+        if ship_state != SealedLocal {
+          if active_open == false || active_size == Empty {
+            sealed_empty_active = true;
+          } else {
+            illegal_transition = true;
+          }
+        }
+      }
+    };
+
+  mutating put_raw_if_absent_and_unlink_local() -> ()
+    apply {
+      if ship_state == SealedLocal {
+        ship_state = ShippedRemote;
+      } else {
+        // Idempotent under crash-retry via ObjectStore::put_raw_if_absent dedup.
+        if ship_state != ShippedRemote {
+          local_deleted_without_durable_ship = true;
+        }
+      }
+    };
+}
+
+invariant INV_STEADY_APPEND_PRESERVES_OPEN_AGE "Appending to an open active segment never resets opened_at age and keeps segment state consistent" {
+  age_reset_on_append == false &&
+  illegal_transition == false &&
+  (active_open == false => active_size == Empty && active_age == Closed) &&
+  (active_open == true => active_size != Empty && active_age != Closed)
+}
+
+invariant INV_NO_EMPTY_SEAL_AND_ACK_SOUND "Active segment is never sealed while empty and seal_acked implies sealed or shipped" {
+  sealed_empty_active == false &&
+  (seal_acked == true => ship_state == SealedLocal || ship_state == ShippedRemote) &&
+  (append_acked == true => active_open == true || ship_state != NoSealed)
+}
+
+invariant INV_NO_LOCAL_UNLINK_WITHOUT_DURABLE_SHIP "Sealed local segment is never unlinked before durable remote put_raw_if_absent succeeds" {
+  local_deleted_without_durable_ship == false &&
+  (ship_acked == true => ship_state == ShippedRemote)
+}
+
+eventually strong_fair LIVE_AGED_ACTIVE_EVENTUALLY_SEALS "An aged active segment eventually seals even under steady appends" {
+  (active_open == true && active_age == Aged) ~> (ship_state == SealedLocal || ship_state == ShippedRemote)
+}
+
+eventually strong_fair LIVE_SEALED_EVENTUALLY_SHIPS "Every sealed local segment eventually ships durably to remote ObjectStore" {
+  (ship_state == SealedLocal) ~> (ship_state == ShippedRemote)
+}
+
+flow append_metric_line()
+  requires active_size != Full && ship_state == NoSealed
+{
+  @append_line
+  perform append_active_jsonl() on {
+    Rejected | Ambiguous => {
+      return Err("append_retry");
+    }
+  };
+  append_acked = true;
+  return Ok();
+}
+
+flow advance_open_age()
+  requires active_open == true && active_age == Fresh
+{
+  if active_open == false || active_age != Fresh {
+    illegal_transition = true;
+  } else {
+    active_age = Aged;
+  }
+  return Ok();
+}
+
+flow seal_active_segment()
+  requires active_open == true && ship_state == NoSealed && (active_size == Full || active_age == Aged)
+{
+  @seal_active
+  perform fsync_and_rename_active_to_sealed() on {
+    Rejected | Ambiguous => {
+      return Err("seal_retry");
+    }
+  };
+  seal_acked = true;
+  return Ok();
+}
+
+flow ship_sealed_segment()
+  requires ship_state == SealedLocal
+{
+  @ship_sealed
+  perform put_raw_if_absent_and_unlink_local() on {
+    Rejected | Ambiguous => {
+      return Err("ship_retry");
+    }
+  };
+  ship_acked = true;
+  return Ok();
+}

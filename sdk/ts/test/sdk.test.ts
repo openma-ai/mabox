@@ -187,7 +187,6 @@ async function startMockControlServer() {
             track_dirty_pages: true,
             evict_on_pause: true,
             prefer_uffd: true,
-            free_page_reporting: true,
             required_capabilities: ["vsock", "mmap"],
           },
         ],

@@ -1,0 +1,82 @@
+# Mabox Formal Verification & Empirical Evidence Summary
+
+This directory archives machine-readable verification evidence, pre-merge model-checking catches, real-hardware escapes, and controlled OFF-vs-ON ablations across `mabox` Track A (`track:core`). All metrics below are reproducible directly from `origin/main` (at commit `f83f6b43`).
+
+## 1. Repository-Wide Formal Corpus (`hrhrng/ilvm` Track)
+
+Measured with real `ilvm 1.0.0` (`ilvm check <spec>` and `ilvm check <spec> --mutate`) across all 21 production specs in `formal/ilvm/`:
+
+| Corpus Metric | Measured Value |
+| :--- | ---: |
+| Total `.ilvm` specs verified | **21 / 21** (100%) |
+| Non-comment `.ilvm` LOC | **4,066** |
+| Formal properties verified | **123** (90 safety invariants + 33 liveness properties) |
+| Reachable state space explored | **16,878 states / 65,269 edges** (0 violations, 0 unreachable checkpoints) |
+| Mutation testing kill rate (`--mutate`) | **343 / 343 (100.0%)** |
+| Total wall-clock time (`ilvm check`) | **280.0 ms** (median 4.6 ms/spec) |
+| Total wall-clock time (`ilvm check --mutate`) | **341.6 ms** (median 7.3 ms/spec) |
+| Accompanying formal & Sans-I/O artifacts | 37 TLA+ files (`formal/tla/`), 9 Lean 4 files (`formal/lean/`), 65 pure Sans-I/O Rust FSM modules (`crates/mabox-core/src/fsm/`) |
+
+### Track A 17h-Soak Campaign (`#220`–`#224`, PRs `#225`–`#230` & `#238`)
+
+| Module | Issue / PR | Paper Tracks | LOC | Safety + Liveness | States / Edges | Mutants Killed | Check + Mutate | Pre-Merge ILVM Catches | Live Hardware / KVM Escapes |
+| :--- | :---: | :--- | ---: | :---: | ---: | :---: | ---: | :---: | :---: |
+| [`node_reattach_lifecycle`](./node_reattach_lifecycle.json) | `#220` / `#225` | `ilvm`, `runtime` | 165 | 6 + 1 | 31 / 68 | **17 / 17** | 2.9 ms | `BUG-220-SPEC-1` (mutant kill 1/16 -> 17/17) | 3 soak bugs closed |
+| [`lifecycle_preemption`](./lifecycle_preemption.json) | `#221` / `#226` | `ilvm`, `runtime`, `storage` | 189 | 5 + 1 | 75 / 242 | **19 / 19** | 3.8 ms | — | 3 soak bugs closed |
+| [`storage_gc_watermark`](./storage_gc_watermark.json) | `#222` / `#228` | `ilvm`, `storage`, `runtime` | 179 | 3 + 3 | 372 / 1,512 | **16 / 16** | 6.7 ms | — | 3 soak bugs closed |
+| [`auth_fail_closed`](./auth_fail_closed.json) | `#223` / `#227` | `ilvm`, `runtime` | 172 | 3 + 0 | 1,415 / 5,662 | **25 / 25** | 19.0 ms | `ILVM-223-1` (4-step `Cancel(applied=true)` replay) | 2 soak bugs closed |
+| [`otlp_spool_sealing`](./otlp_spool_sealing.json) | `#224` / `#229`, `#238` | `ilvm`, `runtime`, `storage` | 144 | 3 + 2 | 46 / 134 | **10 / 10** | 3.0 ms | `ILVM-224-CATCH-1` (5-step), `ILVM-224-CATCH-2` (13-step) | 3 soak bugs + `HW-224-KVM-1` (PR `#238`) |
+| **5-Module Subtotal** | **5 issues / 7 PRs** | — | **849** | **20 + 7** | **1,939 / 7,618** | **87 / 87 (100%)** | **35.4 ms** | **4 pre-merge catches** | **14 soak + 1 live-KVM escape fixed** |
+
+### Boundary Between Formal Verification and Hardware Verification
+
+A key empirical finding for the `hrhrng/ilvm` paper is the clean separation of defect classes:
+- **What ILVM catches pre-merge (0.003–0.019 s/spec)**: Crash-retry idempotency bugs (`Cancel(applied=true)` in `ILVM-223-1` and `ILVM-224-CATCH-1`), multi-cycle state-witness leakage (`ILVM-224-CATCH-2`), and weak admission barriers (`BUG-220-SPEC-1` surfaced by `--mutate`).
+- **What escapes protocol specs and requires live KVM/bare-metal verification**: External hypervisor API schema drift (`HW-224-KVM-1`: upstream Firecracker added `virtio-balloon.free_page_reporting` in `v1.14.0` rather than `v1.11.0`, caught on live Firecracker `v1.11.0` and fixed with `>= (1, 14)` + HTTP 400 fallback in PR `#238`) and kernel filesystem semantics (`HW-221-1`: `SEEK_DATA`/`SEEK_HOLE` sparse hole preservation on ext4 without `ublk_drv`).
+
+## 2. Controlled OFF vs ON Ablations (`mabox-runtime` & `mabox-storage` Tracks)
+
+All ablations ran on real bare-metal / KVM hardware (`GCP c4-standard-8-lssd`, Intel Xeon 6985P, 8 vCPU, 29.4 GiB RAM, 375 GiB Local NVMe XFS `reflink=1`, Linux `7.0.0-1021-gcp`, Firecracker `v1.11.0` & `v1.18.0`, real GCS; and `Vultr vbm-6c-32gb` + Cloudflare R2).
+
+### A. Sparse Rootfs Copy (`#221`, `ABL-221-SPARSE-COPY`, 3 runs w/ `fsync`, SHA-256 identical)
+
+| Filesystem & Workload | OFF (`std::fs::copy`) | ON (`SEEK_DATA`/`SEEK_HOLE`) | Latency Speedup | Disk Saved |
+| :--- | ---: | ---: | ---: | ---: |
+| XFS NVMe (`reflink=1`), 512 MiB rootfs (33.2 MiB data) | 4,745.1 ms / 512.0 MiB | **303.0 ms / 33.2 MiB** | **15.66x** | **93.5%** |
+| XFS NVMe (`reflink=1`), 2048 MiB sparse (128 MiB data) | 19,001.6 ms / 2048.0 MiB | **1,183.6 ms / 128.0 MiB** | **16.05x** | **93.8%** |
+| ext4 loop (no reflink), 512 MiB rootfs (33.2 MiB data) | 4,879.3 ms / 512.0 MiB | **312.8 ms / 33.2 MiB** | **15.60x** | **93.5%** |
+| ext4 loop (no reflink), 2048 MiB sparse (128 MiB data) | 19,508.6 ms / 2048.0 MiB | **1,209.9 ms / 128.0 MiB** | **16.12x** | **93.7%** |
+
+### B. `statvfs` Host Disk Watermark & Local CAS GC (`#222`, `ABL-222-STATVFS-WATERMARK`, 256 MiB ext4, 192 MiB stale blobs)
+
+| Configuration | Free Disk (Before -> After) | Disk Used | Stale CAS Blobs | `mabox_node_host_disk_free_bytes` | Improvement |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| OFF (`MABOX_LOCAL_GC_INTERVAL_SECS=0`) | 13.8 -> 13.7 MiB | 94% | 3 -> 3 | 14,413,824 | baseline |
+| ON (`MABOX_LOCAL_GC_INTERVAL_SECS=2`) | 13.8 -> **205.7 MiB** | **1%** | **3 -> 0** | **215,699,456** | **15.0x free space** |
+
+### C. Firecracker `virtio-balloon` `free_page_reporting` Host RSS (`#224` + `#238`, `ABL-224-FREE-PAGE-REPORTING`, 512 MiB VM, 256 MiB tmpfs spike)
+
+| Configuration (`Firecracker v1.18.0`, `/proc/<pid>/smaps_rollup`) | Baseline RSS | Peak RSS | Post+3s RSS | Post+6s RSS | Reclaimed | Host RSS vs OFF |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| OFF (`free_page_reporting=false`) | 53.3 MiB | 313.0 MiB | — | 313.1 MiB | 0.0 MiB (0.0%) | baseline |
+| ON (`amount_mib=0`, auto-probed) | 54.1 MiB | 312.8 MiB | 63.0 MiB | **59.0 MiB** | **253.8 MiB (99.1%)** | **-81.2% RSS** |
+
+## 3. Live End-to-End Hardware Verification Matrix (Non-Ablation Functional Proofs)
+
+- **`#220` Lossless SIGTERM Reattach & Cgroup v2 Isolation (GCP KVM)**: `mabox-node-agent` in `/system.slice/mabox-verify-node.service`, Firecracker in `/mabox.slice/sb-sb-reattach-01449`; `systemctl restart` rolled agent PID `12245 -> 12312` while Firecracker PID `12298` stayed alive with guest `/tmp/alive=SURVIVED_220` and `sleep 600` (`PID 242`). Killing `sb-orphan-01449` (`PID 12369`) while stopped reclaimed both writable and sandbox `rootfs.ext4` paths (`remaining: []`).
+- **`#221` Live Destroy Preemption (GCP KVM)**: 64 MiB guest dirty write (`201 MB/s`) -> `pause` (`rev=4`) -> immediate `destroy` (`rev=5`) -> `observed=Stopped`, `0` leaked Firecracker PIDs.
+- **`#222` Ephemeral Pause Checkpoint vs Standalone Snapshot (GCP KVM + GCS)**: Standalone `cp-standalone-1798` (`8.02 MiB`) preserved `active` across control plane, local `LayerStore`, and GCS; ephemeral `cp-pause-1799` (`31.15 MiB`) purged on `destroy`.
+- **`#223` Fail-Closed Multi-Profile Auth (Vultr Bare-Metal)**: `mabox-control-server` (`MABOX_PROFILE=local` + token) returned `401 / 401 / 200` (no auth / bad auth / valid Bearer); `mabox-edge-proxy` public `:18081` gated `/metrics` & `/_mabox/metrics` (`401` unauth, `200` Bearer) while internal `:19091` served `/metrics` (`200`).
+- **`#224` + `#238` Continuous OTLP Spool Sealing & Firecracker Matrix (Vultr + R2, GCP KVM)**: 23/23 continuous writes every 300 ms for 7 s sealed by `active_opened_at` and shipped 7 `.otlp.jsonl` segments (4 metrics, 3 traces) to R2; all 3 daemons exposed `process_resident_memory_bytes` + `process_open_fds` and node-agent exposed `mabox_node_host_disk_free_bytes` + 6 TAP pool metrics; Firecracker `v1.11.0` (`627 ms` boot, `free_page_reporting` omitted) and `v1.18.0` (`624 ms` boot, `free_page_reporting: true`) both passed with zero HTTP 400 errors.
+
+## 4. Reproducing All Verification Numbers
+
+```bash
+# 1. Verify all 21 formal/ilvm specs with mutation testing (~0.35s total with ilvm 1.0.0)
+for spec in formal/ilvm/*.ilvm; do
+  ilvm check "$spec" --mutate
+done
+
+# 2. Run Track A Rust unit & integration tests for #220-#224 + #238
+cargo test -p mabox-core -p mabox-storage -p mabox-node -p mabox-control -p mabox-proxy --locked
+```

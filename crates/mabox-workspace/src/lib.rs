@@ -42,8 +42,9 @@ pub use git::{
     create_sparse_disk_image, discover_repo_root, export_commit_delta,
     export_host_working_tree_delta, export_incremental_bundle, fetch_remote_ref,
     freeze_cow_directory, freeze_cow_directory_with_excludes, has_ext4_superblock,
-    host_working_tree_is_dirty, is_commit_ancestor, publish_patch_to_host_branch,
-    publish_patch_to_host_working_tree, resolve_commit, supports_file_reflink,
+    host_working_tree_is_dirty, is_commit_ancestor, normalize_frozen_git_for_guest,
+    publish_patch_to_host_branch, publish_patch_to_host_working_tree, resolve_commit,
+    resolve_explicit_bare_git_dir, supports_file_reflink,
 };
 pub use patch::{
     PatchSummary, is_path_hidden, validate_patch, validate_repo_relative_path,

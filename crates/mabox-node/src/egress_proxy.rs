@@ -42,6 +42,7 @@ pub(crate) fn policy_uses_builtin_proxy(policy: &SandboxPolicy) -> bool {
         || !policy.network.allowed_hosts.is_empty()
         || !policy.network.blocked_hosts.is_empty()
         || policy.network.upstream_proxy.is_some()
+        || policy.network.allow_private_ips
 }
 
 /// Resolves a durable [`UpstreamProxyPolicy`] (containing only secret references)

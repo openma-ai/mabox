@@ -14,8 +14,8 @@
 #      in /etc/mabox/node-agent.env.
 #   5. Optionally bake the `default` Golden Snapshot (2C/2G TAP, warmup `node -v`) and
 #      publish it + RootfsChunkIndex to real S3/GCS.
-#   6. Install mabox-node-agent.service with KillMode=control-group + TimeoutStopSec=45
-#      and clean ExecStartPre orphan slot sweep after prior process exit.
+#   6. Install mabox-node-agent.service with KillMode=process + TimeoutStopSec=45
+#      + /etc/needrestart/conf.d/90-mabox.conf for lossless Track A reattach restarts.
 #
 # Required env vars:
 #   MABOX_NODE_ID                   Unique worker ID matching CN in /etc/mabox/certs/<id>.pem
@@ -331,6 +331,18 @@ EOF
     cat > /usr/local/bin/mabox-worker-cleanup-orphans.sh <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+# When Track A reattach is enabled (default), mabox-node-agent itself reattaches
+# live VMs and sweeps only non-reattached orphan slots on startup.
+if [[ -f /etc/mabox/node-agent.env ]]; then
+    set -a
+    # shellcheck disable=SC1091
+    source /etc/mabox/node-agent.env
+    set +a
+fi
+case "${MABOX_REATTACH_ON_RESTART:-true}" in
+    0|false|FALSE|no|NO|off|OFF) ;;
+    *) exit 0 ;;
+esac
 for ns in $(ip netns list | awk '{print $1}' | grep '^mbx_ns_' || true); do
     ip netns delete "$ns" 2>/dev/null || true
 done
@@ -340,6 +352,16 @@ done
 nft delete table inet mbx_fw_host 2>/dev/null || true
 EOF
     chmod 0755 /usr/local/bin/mabox-worker-cleanup-orphans.sh
+
+    mkdir -p /etc/needrestart/conf.d
+    cat > /etc/needrestart/conf.d/90-mabox.conf <<'EOF'
+# Mabox defense-in-depth exclusion for Ubuntu needrestart (unattended-upgrades).
+$nrconf{override_rc}{qr(^mabox-node-agent\.service$)} = 0;
+$nrconf{override_rc}{qr(^mabox-control-server\.service$)} = 0;
+$nrconf{override_rc}{qr(^mabox-edge-proxy\.service$)} = 0;
+$nrconf{override_rc}{qr(^mabox-vm-shim)} = 0;
+$nrconf{override_rc}{qr(^firecracker)} = 0;
+EOF
 
     cat > /etc/systemd/system/mabox-node-agent.service <<'EOF'
 [Unit]
@@ -351,11 +373,13 @@ Wants=network-online.target
 Type=simple
 ExecStartPre=/usr/local/bin/mabox-worker-cleanup-orphans.sh
 ExecStart=/usr/local/bin/mabox-worker-launch.sh
+ExecReload=/bin/kill -USR2 $MAINPID
 Restart=on-failure
 RestartSec=3
 LimitNOFILE=1048576
 LimitMEMLOCK=infinity
-KillMode=control-group
+KillMode=process
+KillSignal=SIGTERM
 TimeoutStopSec=45
 
 [Install]

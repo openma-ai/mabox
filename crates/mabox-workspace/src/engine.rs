@@ -28,8 +28,8 @@ use crate::git::{
     create_sparse_disk_image, discover_repo_root, export_commit_delta,
     export_host_working_tree_delta, export_incremental_bundle, fetch_remote_ref,
     freeze_cow_directory, freeze_cow_directory_with_excludes, has_ext4_superblock,
-    host_working_tree_is_dirty, publish_patch_to_host_branch, publish_patch_to_host_working_tree,
-    remove_dir_fast, resolve_commit, supports_file_reflink,
+    host_working_tree_is_dirty, normalize_frozen_git_for_guest, publish_patch_to_host_branch,
+    publish_patch_to_host_working_tree, remove_dir_fast, resolve_commit, supports_file_reflink,
 };
 use crate::patch::{PatchSummary, validate_patch};
 use crate::registry::{
@@ -101,6 +101,8 @@ pub struct ForkOptions {
     pub from_worktree: Option<String>,
     pub template: Option<String>,
     pub allow_hosts: Vec<String>,
+    pub allow_private_ips: Option<bool>,
+    pub extra_mounts: Vec<WorkspaceMountSpec>,
     pub secrets: BTreeMap<String, SecretSpec>,
     pub extra_hide: Vec<String>,
     pub include_default_hides: bool,
@@ -123,6 +125,8 @@ impl ForkOptions {
             from_worktree: None,
             template: None,
             allow_hosts: Vec::new(),
+            allow_private_ips: None,
+            extra_mounts: Vec::new(),
             secrets: BTreeMap::new(),
             extra_hide: Vec::new(),
             include_default_hides: true,
@@ -549,8 +553,15 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                     pending_checkout_commit: parent.pending_checkout_commit.clone(),
                     stage_dir: Some(child_stage),
                     hide_paths: effective_hide,
+                    extra_mounts: if opts.extra_mounts.is_empty() {
+                        parent.extra_mounts.clone()
+                    } else {
+                        opts.extra_mounts.clone()
+                    },
                     allow_hosts,
-                    allow_private_ips: config.network.allow_private_ips,
+                    allow_private_ips: opts
+                        .allow_private_ips
+                        .unwrap_or(parent.allow_private_ips || config.network.allow_private_ips),
                     steps: parent.steps.clone(),
                     last_checkpoint_id: None,
                     last_activity_unix_ms: now,
@@ -618,8 +629,15 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                     pending_checkout_commit: None,
                     stage_dir: None,
                     hide_paths: effective_hide,
+                    extra_mounts: if opts.extra_mounts.is_empty() {
+                        parent.extra_mounts.clone()
+                    } else {
+                        opts.extra_mounts.clone()
+                    },
                     allow_hosts,
-                    allow_private_ips: config.network.allow_private_ips,
+                    allow_private_ips: opts
+                        .allow_private_ips
+                        .unwrap_or(parent.allow_private_ips || config.network.allow_private_ips),
                     steps: parent.steps.clone(),
                     last_checkpoint_id: None,
                     last_activity_unix_ms: now,
@@ -806,8 +824,11 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                     pending_checkout_commit,
                     stage_dir: Some(stage_dir),
                     hide_paths: effective_hide,
+                    extra_mounts: opts.extra_mounts.clone(),
                     allow_hosts,
-                    allow_private_ips: config.network.allow_private_ips,
+                    allow_private_ips: opts
+                        .allow_private_ips
+                        .unwrap_or(config.network.allow_private_ips),
                     steps: Vec::new(),
                     last_checkpoint_id: None,
                     last_activity_unix_ms: now,
@@ -822,11 +843,13 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                     &effective_hide,
                     &effective_exclude,
                 )?;
+                let normalized_bare = normalize_frozen_git_for_guest(&frozen_lowerdir)?;
 
                 // When branching from an explicit Git ref (e.g. `origin/main` or `HEAD`),
-                // reset ONLY tracked files inside the private frozen CoW directory while
-                // preserving warm ignored dependencies (`node_modules`, `target/`, etc.).
-                if base_spec != "working-tree" {
+                // or when the host repo was bare (no checked-out files yet), reset ONLY
+                // tracked files inside the private frozen CoW directory while preserving
+                // warm ignored dependencies (`node_modules`, `target/`, etc.).
+                if base_spec != "working-tree" || normalized_bare {
                     reset_frozen_dir_to_commit(&frozen_lowerdir, &base_commit)?;
                 }
 
@@ -849,8 +872,11 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                     pending_checkout_commit: None,
                     stage_dir: Some(stage_dir),
                     hide_paths: effective_hide,
+                    extra_mounts: opts.extra_mounts.clone(),
                     allow_hosts,
-                    allow_private_ips: config.network.allow_private_ips,
+                    allow_private_ips: opts
+                        .allow_private_ips
+                        .unwrap_or(config.network.allow_private_ips),
                     steps: Vec::new(),
                     last_checkpoint_id: None,
                     last_activity_unix_ms: now,
@@ -934,9 +960,11 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                 image_ref: "/rootfs.ext4".to_owned(),
                 vcpu_count: effective_vcpu,
                 memory_mib: effective_mem,
-                mounts: Vec::new(),
+                mounts: opts.extra_mounts.clone(),
                 allowed_hosts: allow_hosts.clone(),
-                allow_private_ips: config.network.allow_private_ips,
+                allow_private_ips: opts
+                    .allow_private_ips
+                    .unwrap_or(config.network.allow_private_ips),
                 secrets: secret_bindings,
                 idle_evict_secs: config.runtime.idle_evict_secs,
             })
@@ -1018,8 +1046,11 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             pending_checkout_commit: None,
             stage_dir: None,
             hide_paths: effective_hide,
+            extra_mounts: opts.extra_mounts.clone(),
             allow_hosts,
-            allow_private_ips: config.network.allow_private_ips,
+            allow_private_ips: opts
+                .allow_private_ips
+                .unwrap_or(config.network.allow_private_ips),
             steps: Vec::new(),
             last_checkpoint_id: None,
             last_activity_unix_ms: now,
@@ -2486,6 +2517,7 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             hide_paths,
             &effective_exclude,
         )?;
+        let _ = normalize_frozen_git_for_guest(&clean_src)?;
         create_sparse_disk_image(&staging_disk, DEFAULT_BASE_DISK_BYTES)?;
 
         let has_warmup = config.runtime.base_warmup_cmd.is_some();
@@ -2571,6 +2603,7 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             "cd /mnt/base_out; ",
             "git config --global --add safe.directory '*' 2>/dev/null || true; ",
             "if [ -d .git ]; then ",
+            "  git -c safe.directory='*' config --bool core.bare false 2>/dev/null || true; ",
             "  git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.fsync=none reset --hard --quiet \"$MABOX_BASE_COMMIT\"; ",
             "  git -c safe.directory='*' -c core.hooksPath=/dev/null clean -fd --quiet; ",
             "  git -c safe.directory='*' config core.untrackedCache true; ",
@@ -3036,7 +3069,8 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                     &record.hide_paths,
                     &effective_exclude,
                 )?;
-                if record.base_spec != "working-tree" {
+                let normalized_bare = normalize_frozen_git_for_guest(&frozen_lowerdir)?;
+                if record.base_spec != "working-tree" || normalized_bare {
                     reset_frozen_dir_to_commit(&frozen_lowerdir, &record.base_commit)?;
                 }
                 newly_created_lowerdir = Some(frozen_lowerdir.clone());
@@ -3083,6 +3117,8 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             }
         };
 
+        let mut mounts = vec![mount];
+        mounts.extend(record.extra_mounts.clone());
         if let Err(err) = self
             .client
             .create_and_start_sandbox(CreateSandboxRequest {
@@ -3092,7 +3128,7 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                 image_ref: "/rootfs.ext4".to_owned(),
                 vcpu_count,
                 memory_mib,
-                mounts: vec![mount],
+                mounts,
                 allowed_hosts: record.allow_hosts.clone(),
                 allow_private_ips: record.allow_private_ips,
                 secrets: to_secret_bindings(secrets),
@@ -3947,6 +3983,7 @@ mod tests {
                         hide_paths: Vec::new(),
                         allow_hosts: Vec::new(),
                         allow_private_ips: false,
+                        extra_mounts: Vec::new(),
                         steps: Vec::new(),
                         last_checkpoint_id: None,
                         last_activity_unix_ms: 1,
@@ -4036,6 +4073,7 @@ mod tests {
                         hide_paths: Vec::new(),
                         allow_hosts: Vec::new(),
                         allow_private_ips: false,
+                        extra_mounts: Vec::new(),
                         steps: Vec::new(),
                         last_checkpoint_id: None,
                         last_activity_unix_ms: 1,

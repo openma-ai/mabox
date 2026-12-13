@@ -289,6 +289,8 @@ pub const GUEST_PTY_VSOCK_PORT: u32 = 1027;
 pub const GUEST_VFS_VSOCK_PORT: u32 = 1028;
 /// Standard 3-pipe stdio Virtio-VSOCK port (`mabox pipe` / `mabox wt pipe`) for JSON-RPC / ACP agents.
 pub const GUEST_PIPE_VSOCK_PORT: u32 = 1029;
+/// Standard host `PrivateMesh` East-West TCP/DNS relay Virtio-VSOCK port (zero-NIC / zero-sudo mesh).
+pub const HOST_MESH_VSOCK_PORT: u32 = 1030;
 
 /// Maximum payload size for a single `FUSE-over-vsock` multiplexed frame (`2 MiB`,
 /// supporting `1 MiB` FUSE reads/writes plus headers).

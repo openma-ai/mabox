@@ -7,8 +7,12 @@
 
 mod acp_proxy;
 mod apple_routing;
+mod compose;
+mod dev_ingress;
 mod dev_server;
 mod dev_stdio_ws;
+mod docker_api;
+mod dockerfile;
 mod duck_cli;
 mod git_cli;
 mod http_client;
@@ -89,6 +93,7 @@ impl GlobalOpts {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug)]
 pub(crate) struct CreateFlags {
     pub(crate) sandbox_id: Option<String>,
@@ -107,12 +112,22 @@ pub(crate) struct CreateFlags {
     pub(crate) deny_network: bool,
     pub(crate) allow_private_ips: bool,
     pub(crate) network_mode: NetworkMode,
+    pub(crate) private_network_id: Option<String>,
+    pub(crate) private_dns_name: Option<String>,
     pub(crate) net_rules: Vec<NetworkRule>,
     pub(crate) allowed_hosts: Vec<String>,
     pub(crate) blocked_hosts: Vec<String>,
     pub(crate) secrets: Vec<SecretBinding>,
     pub(crate) mounts: Vec<MountSpec>,
     pub(crate) shadow_hides: Vec<String>,
+    pub(crate) env_vars: BTreeMap<String, String>,
+    pub(crate) workdir: Option<String>,
+    pub(crate) service_mode: bool,
+    pub(crate) service_cmd: Option<Vec<String>>,
+    pub(crate) service_port: Option<u16>,
+    pub(crate) publish_ports: Vec<String>,
+    pub(crate) autopause_idle_ttl_ms: Option<u64>,
+    pub(crate) autopause_grace_period_ms: Option<u64>,
     pub(crate) labels: BTreeMap<String, String>,
     pub(crate) ephemeral: bool,
     pub(crate) checkpoint_durability: CheckpointDurability,
@@ -137,12 +152,22 @@ impl Default for CreateFlags {
             deny_network: false,
             allow_private_ips: false,
             network_mode: NetworkMode::Airgapped,
+            private_network_id: None,
+            private_dns_name: None,
             net_rules: Vec::new(),
             allowed_hosts: Vec::new(),
             blocked_hosts: Vec::new(),
             secrets: Vec::new(),
             mounts: Vec::new(),
             shadow_hides: Vec::new(),
+            env_vars: BTreeMap::new(),
+            workdir: None,
+            service_mode: false,
+            service_cmd: None,
+            service_port: None,
+            publish_ports: Vec::new(),
+            autopause_idle_ttl_ms: None,
+            autopause_grace_period_ms: None,
             labels: BTreeMap::new(),
             ephemeral: false,
             checkpoint_durability: CheckpointDurability::Remote,
@@ -166,6 +191,8 @@ impl CreateFlags {
             || self.allow_private_ips
             || self.network_mode != NetworkMode::Airgapped
             || !self.net_rules.is_empty()
+            || self.private_network_id.is_some()
+            || self.private_dns_name.is_some()
         {
             let default_egress = if self.deny_network
                 || !self.allowed_hosts.is_empty()
@@ -183,10 +210,40 @@ impl CreateFlags {
                 blocked_hosts: self.blocked_hosts.clone(),
                 allow_private_ips: self.allow_private_ips,
                 mode: self.network_mode,
+                private_network_id: self.private_network_id.clone(),
+                private_dns_name: self.private_dns_name.clone(),
                 ..NetworkPolicy::default()
             }
         } else {
             NetworkPolicy::default()
+        };
+
+        let mut labels = self.labels.clone();
+        if self.service_mode {
+            labels.insert("mabox.run_oci_entrypoint".to_owned(), "true".to_owned());
+        }
+        if let Some(cmd) = &self.service_cmd
+            && let Ok(encoded) = serde_json::to_string(cmd)
+        {
+            labels.insert("mabox.service_cmd".to_owned(), encoded);
+        }
+        if let Some(port) = self.service_port {
+            labels.insert("mabox.service_port".to_owned(), port.to_string());
+        }
+        if !self.publish_ports.is_empty() {
+            labels.insert(
+                "mabox.publish_ports".to_owned(),
+                self.publish_ports.join(","),
+            );
+        }
+        let autopause = if let Some(idle_ttl_ms) = self.autopause_idle_ttl_ms {
+            mabox_control::AutopausePolicy {
+                enabled: idle_ttl_ms > 0,
+                idle_ttl_ms,
+                grace_period_ms: self.autopause_grace_period_ms.unwrap_or(5_000),
+            }
+        } else {
+            mabox_control::AutopausePolicy::default()
         };
 
         let mut policy = SandboxPolicy {
@@ -194,7 +251,7 @@ impl CreateFlags {
             harness: self.harness.clone(),
             pool: self.pool.clone().unwrap_or_default(),
             disk_size_mib: self.disk_size_mib,
-            autopause: mabox_control::AutopausePolicy::default(),
+            autopause,
             network,
             vaults: Vec::new(),
             mounts,
@@ -205,7 +262,9 @@ impl CreateFlags {
             } else {
                 self.checkpoint_durability
             },
-            labels: self.labels.clone(),
+            template_env: self.env_vars.clone(),
+            template_workdir: self.workdir.clone(),
+            labels,
             ..SandboxPolicy::default()
         };
         policy.ensure_secret_placeholders();
@@ -328,6 +387,36 @@ async fn dispatch_cli(raw_args: &[String]) -> Result<ExitCode, String> {
         }
         "service" | "services" | "svc" => {
             cmd_service(&mut globals, args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "volume" | "volumes" | "vol" => {
+            cmd_volume(&mut globals, args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "network" | "networks" | "net" => {
+            cmd_network(&mut globals, args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "logs" => {
+            cmd_logs(&mut globals, args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "compose" => compose::cmd_compose(&mut globals, args).await,
+        "docker-shim" => {
+            let mut forwarded = vec!["--docker-sock".to_owned()];
+            let mut i = 0;
+            while i < args.len() {
+                if (args[i] == "--sock" || args[i] == "--docker-sock")
+                    && let Some(p) = args.get(i + 1)
+                {
+                    forwarded.push(p.clone());
+                    i += 2;
+                    continue;
+                }
+                forwarded.push(args[i].clone());
+                i += 1;
+            }
+            cmd_dev(&forwarded).await?;
             Ok(ExitCode::SUCCESS)
         }
         "promote" => {
@@ -687,6 +776,17 @@ async fn cmd_dev(args: &[String]) -> Result<(), String> {
             }
             "--store" => {
                 opts.store = LocalStoreKind::parse(Some(&take_value(args, &mut i, "--store")?))?;
+            }
+            "--docker-sock" => {
+                if let Some(next) = args.get(i + 1)
+                    && !next.starts_with('-')
+                {
+                    opts.docker_sock = Some(PathBuf::from(next));
+                    i += 2;
+                } else {
+                    opts.docker_sock = Some(docker_api::default_docker_sock_path());
+                    i += 1;
+                }
             }
             "--concurrency" => {
                 let raw = take_value(args, &mut i, "--concurrency")?;
@@ -3603,6 +3703,11 @@ fn parse_template_build_args(
     let mut ready_timeout_ms: Option<u64> = None;
     let mut timeout_ms: u64 = 600_000;
     let mut wait_for_ready = true;
+    let mut dockerfile_path: Option<PathBuf> = None;
+    let mut context_dir: Option<PathBuf> = None;
+    let mut target_stage: Option<String> = None;
+    let mut build_args: BTreeMap<String, String> = BTreeMap::new();
+    let mut build_engine = dockerfile::CliBuildEngine::Native;
 
     let mut i = 0;
     while i < args.len() {
@@ -3726,6 +3831,26 @@ fn parse_template_build_args(
                 wait_for_ready = false;
                 i += 1;
             }
+            "-f" | "--file" | "--dockerfile" => {
+                dockerfile_path = Some(PathBuf::from(take_value(args, &mut i, "--dockerfile")?));
+            }
+            "--context" => {
+                context_dir = Some(PathBuf::from(take_value(args, &mut i, "--context")?));
+            }
+            "--target" => {
+                target_stage = Some(take_value(args, &mut i, "--target")?);
+            }
+            "--build-arg" => {
+                let raw = take_value(args, &mut i, "--build-arg")?;
+                let (k, v) = raw
+                    .split_once('=')
+                    .ok_or_else(|| format!("invalid --build-arg {raw:?}: expected KEY=VALUE"))?;
+                build_args.insert(k.to_owned(), v.to_owned());
+            }
+            "--build-engine" => {
+                let raw = take_value(args, &mut i, "--build-engine")?;
+                build_engine = dockerfile::CliBuildEngine::parse(&raw)?;
+            }
             other if !other.starts_with('-') && template_id.is_none() => {
                 template_id = Some(other.to_owned());
                 i += 1;
@@ -3777,16 +3902,53 @@ fn parse_template_build_args(
         );
     }
 
+    let mut dockerfile_spec = None;
+    if let Some(df_path) = &dockerfile_path {
+        let df_content = fs::read_to_string(df_path)
+            .map_err(|e| format!("failed to read Dockerfile {}: {e}", df_path.display()))?;
+        let resolved_ctx = context_dir.clone().unwrap_or_else(|| {
+            df_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+        });
+        match build_engine {
+            dockerfile::CliBuildEngine::Native => {
+                let parsed = dockerfile::parse_dockerfile(&df_content)?;
+                let transpiled = dockerfile::transpile_dockerfile_native(
+                    &parsed,
+                    &resolved_ctx,
+                    target_stage.as_deref(),
+                    &build_args,
+                )?;
+                if base_image.is_none() {
+                    base_image = Some(transpiled.base_image);
+                }
+                let mut combined = transpiled.steps;
+                combined.extend(steps);
+                steps = combined;
+            }
+            dockerfile::CliBuildEngine::Buildkit => {
+                dockerfile_spec = Some(dockerfile::build_buildkit_spec(
+                    df_content,
+                    Some(&resolved_ctx),
+                    target_stage.clone(),
+                    build_args.clone(),
+                ));
+            }
+        }
+    }
+
     let template_id = template_id.ok_or_else(|| {
-        "usage: mabox template build <ID> --from <OCI_IMAGE> [OPTIONS] (or --base-template <PARENT_ID> / --preset rust|node|electron|python)"
+        "usage: mabox template build <ID> (--from <OCI_IMAGE> | -f <Dockerfile>) [OPTIONS]"
             .to_owned()
     })?;
-    let base_image = match (base_image, base_template_id.as_ref()) {
-        (Some(img), _) => img,
-        (None, Some(_)) => String::new(),
-        (None, None) => {
+    let base_image = match (base_image, base_template_id.as_ref(), dockerfile_spec.as_ref()) {
+        (Some(img), _, _) => img,
+        (None, Some(_), _) | (None, None, Some(_)) => String::new(),
+        (None, None, None) => {
             return Err(
-                "missing --from <OCI_IMAGE> (e.g. --from python:3.12-slim), --base-template <PARENT_ID>, or --preset <rust|node|electron|python>"
+                "missing --from <OCI_IMAGE> (e.g. --from python:3.12-slim), -f <Dockerfile>, --base-template <PARENT_ID>, or --preset <rust|node|electron|python>"
                     .to_owned(),
             );
         }
@@ -3820,7 +3982,7 @@ fn parse_template_build_args(
         auto_prewarm,
         prewarm_replicas,
         gpu_count: 0,
-        dockerfile: None,
+        dockerfile: dockerfile_spec,
     };
 
     Ok(ParsedTemplateBuild {
@@ -4788,6 +4950,56 @@ fn parse_create_flags(
                     ..MountSpec::default()
                 });
             }
+            "--volume" | "-v" => {
+                let raw = take_value(args, &mut i, "--volume")?;
+                let idx = flags.mounts.len();
+                flags.mounts.push(parse_volume_mount_flag(&raw, idx)?);
+            }
+            "--env" | "-e" => {
+                let raw = take_value(args, &mut i, "--env")?;
+                let (k, v) = raw
+                    .split_once('=')
+                    .ok_or_else(|| format!("invalid --env {raw:?}: expected KEY=VALUE"))?;
+                flags.env_vars.insert(k.to_owned(), v.to_owned());
+            }
+            "--workdir" | "-w" => {
+                flags.workdir = Some(take_value(args, &mut i, "--workdir")?);
+            }
+            "--service" => {
+                flags.service_mode = true;
+                i += 1;
+            }
+            "--service-cmd" => {
+                let raw = take_value(args, &mut i, "--service-cmd")?;
+                flags.service_mode = true;
+                flags.service_cmd = Some(vec!["/bin/sh".to_owned(), "-c".to_owned(), raw]);
+            }
+            "--service-port" => {
+                let raw = take_value(args, &mut i, "--service-port")?;
+                flags.service_port = Some(
+                    raw.parse::<u16>()
+                        .map_err(|e| format!("invalid --service-port {raw:?}: {e}"))?,
+                );
+            }
+            "--publish" | "-p" => {
+                flags
+                    .publish_ports
+                    .push(take_value(args, &mut i, "--publish")?);
+            }
+            "--autopause" | "--idle-ttl-ms" => {
+                let raw = take_value(args, &mut i, "--autopause")?;
+                flags.autopause_idle_ttl_ms = Some(parse_duration_ms(&raw)?);
+            }
+            "--autopause-grace-ms" => {
+                let raw = take_value(args, &mut i, "--autopause-grace-ms")?;
+                flags.autopause_grace_period_ms = Some(parse_duration_ms(&raw)?);
+            }
+            "--network" => {
+                flags.private_network_id = Some(take_value(args, &mut i, "--network")?);
+            }
+            "--dns-name" => {
+                flags.private_dns_name = Some(take_value(args, &mut i, "--dns-name")?);
+            }
             other if allow_positional && !other.starts_with('-') => {
                 positional.extend_from_slice(&args[i..]);
                 break;
@@ -4961,6 +5173,24 @@ pub(crate) async fn create_and_start_sandbox(
         (None, None) => select_healthy_node(client, flags.vcpu_count, flags.memory_mib).await?,
     };
     let policy = flags.build_policy();
+    // Auto-create any named `MountKind::Volume` entries that do not exist yet
+    // so `mabox create --volume pgdata:/var/lib/postgresql/data` works zero-config.
+    for mount in &policy.mounts {
+        if mount.kind == MountKind::Volume
+            && let Some(vol_cfg) = &mount.volume
+        {
+            let _: Result<Value, _> = client
+                .post_json(
+                    "/v1/volumes",
+                    &json!({
+                        "tenant": tenant,
+                        "volume_id": vol_cfg.volume_id,
+                        "size_mib": vol_cfg.size_mib,
+                    }),
+                )
+                .await;
+        }
+    }
     let mut spec = json!({
         "image_ref": flags.image_ref,
         "vcpu_count": flags.vcpu_count,
@@ -5896,9 +6126,11 @@ struct ServiceDeployArgs {
     service_id: String,
     tenant: String,
     pool: String,
-    template_id: String,
+    template_id: Option<String>,
+    image_ref: Option<String>,
     revision_id: String,
     port: u16,
+    publish_host_port: Option<u16>,
     domains: Vec<String>,
     auth_mode: String,
     isolation_min_class: String,
@@ -5909,6 +6141,8 @@ struct ServiceDeployArgs {
     max_replicas: u32,
     target_concurrency: u32,
     hard_concurrency: u32,
+    env_vars: BTreeMap<String, String>,
+    volumes: Vec<MountSpec>,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -5920,8 +6154,10 @@ fn parse_service_deploy_args(
     let mut tenant: Option<String> = None;
     let mut pool = "default".to_owned();
     let mut template_id: Option<String> = None;
+    let mut image_ref: Option<String> = None;
     let mut revision_id: Option<String> = None;
     let mut port = 8080_u16;
+    let mut publish_host_port: Option<u16> = None;
     let mut domains: Vec<String> = Vec::new();
     let mut auth_mode = "public".to_owned();
     let mut isolation_min_class = "micro_vm".to_owned();
@@ -5932,6 +6168,8 @@ fn parse_service_deploy_args(
     let mut max_replicas = 10_u32;
     let mut target_concurrency = 50_u32;
     let mut hard_concurrency = 100_u32;
+    let mut env_vars = BTreeMap::new();
+    let mut volumes = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
@@ -5945,11 +6183,31 @@ fn parse_service_deploy_args(
             "--tenant" => tenant = Some(take_value(args, &mut i, "--tenant")?),
             "--pool" => pool = take_value(args, &mut i, "--pool")?,
             "--template" | "-t" => template_id = Some(take_value(args, &mut i, "--template")?),
+            "--image" | "--from" => image_ref = Some(take_value(args, &mut i, "--image")?),
             "--revision" | "-r" => revision_id = Some(take_value(args, &mut i, "--revision")?),
             "--port" | "-p" => {
                 port = take_value(args, &mut i, "--port")?
                     .parse::<u16>()
                     .map_err(|e| format!("invalid --port: {e}"))?;
+            }
+            "--publish-port" => {
+                publish_host_port = Some(
+                    take_value(args, &mut i, "--publish-port")?
+                        .parse::<u16>()
+                        .map_err(|e| format!("invalid --publish-port: {e}"))?,
+                );
+            }
+            "--env" | "-e" => {
+                let raw = take_value(args, &mut i, "--env")?;
+                let (k, v) = raw
+                    .split_once('=')
+                    .ok_or_else(|| format!("invalid --env {raw:?}: expected KEY=VALUE"))?;
+                env_vars.insert(k.to_owned(), v.to_owned());
+            }
+            "--volume" | "-v" => {
+                let raw = take_value(args, &mut i, "--volume")?;
+                let idx = volumes.len();
+                volumes.push(parse_volume_mount_flag(&raw, idx)?);
             }
             "--domain" | "-d" => domains.push(take_value(args, &mut i, "--domain")?),
             "--auth" => auth_mode = take_value(args, &mut i, "--auth")?,
@@ -6002,11 +6260,12 @@ fn parse_service_deploy_args(
     }
 
     let service_id = service_id.ok_or_else(|| {
-        "usage: mabox service deploy <SERVICE_ID> --template <TEMPLATE_ID> [--revision REV]"
+        "usage: mabox service deploy <SERVICE_ID> (--template <TPL> | --image <OCI_REF>) [--revision REV]"
             .to_owned()
     })?;
-    let template_id =
-        template_id.ok_or_else(|| "missing required flag --template <TEMPLATE_ID>".to_owned())?;
+    if template_id.is_none() && image_ref.is_none() {
+        return Err("missing required flag --template <TEMPLATE_ID> or --image <OCI_REF>".to_owned());
+    }
     let revision_id = revision_id.unwrap_or_else(|| "rev-1".to_owned());
     let hard_concurrency = hard_concurrency.max(target_concurrency);
 
@@ -6015,8 +6274,10 @@ fn parse_service_deploy_args(
         tenant: tenant.unwrap_or_else(|| globals.tenant.clone()),
         pool,
         template_id,
+        image_ref,
         revision_id,
         port,
+        publish_host_port,
         domains,
         auth_mode,
         isolation_min_class,
@@ -6027,6 +6288,8 @@ fn parse_service_deploy_args(
         max_replicas,
         target_concurrency,
         hard_concurrency,
+        env_vars,
+        volumes,
     })
 }
 
@@ -6364,6 +6627,63 @@ async fn cmd_service(globals: &mut GlobalOpts, args: &[String]) -> Result<(), St
     match subcmd.as_str() {
         "deploy" | "create" | "up" => {
             let parsed = parse_service_deploy_args(globals, sub_args)?;
+            let client = globals.client()?;
+            let resolved_template_id = if let Some(tid) = parsed.template_id.clone() {
+                tid
+            } else if let Some(image_ref) = parsed.image_ref.clone() {
+                let tpl_id = format!("svc-{}-{}", parsed.service_id, parsed.revision_id);
+                let mut steps = Vec::new();
+                if !parsed.env_vars.is_empty() {
+                    steps.push(TemplateBuildStep::Env {
+                        vars: parsed.env_vars.clone(),
+                    });
+                }
+                let spec = json!({
+                    "base_image": image_ref,
+                    "steps": steps,
+                    "vcpu_count": parsed.vcpu_count,
+                    "memory_mib": parsed.memory_mib,
+                    "pool": parsed.pool,
+                    "bake_snapshot": true,
+                });
+                let _: Value = client
+                    .post_json(
+                        &format!("/v1/templates?wait_ms={READY_TIMEOUT_MS}"),
+                        &json!({
+                            "tenant": parsed.tenant,
+                            "template_id": tpl_id,
+                            "spec": spec,
+                        }),
+                    )
+                    .await
+                    .map_err(|e| format!("failed to build OCI service template {tpl_id}: {e}"))?;
+                tpl_id
+            } else {
+                return Err("missing --template or --image".to_owned());
+            };
+            for mount in &parsed.volumes {
+                if let Some(vol_cfg) = &mount.volume {
+                    let _: Result<Value, _> = client
+                        .post_json(
+                            "/v1/volumes",
+                            &json!({
+                                "tenant": parsed.tenant,
+                                "volume_id": vol_cfg.volume_id,
+                                "size_mib": vol_cfg.size_mib,
+                            }),
+                        )
+                        .await;
+                }
+            }
+            let mut labels = BTreeMap::new();
+            labels.insert("mabox.run_oci_entrypoint".to_owned(), "true".to_owned());
+            if let Some(host_port) = parsed.publish_host_port {
+                labels.insert("mabox.service_host_port".to_owned(), host_port.to_string());
+                labels.insert(
+                    "mabox.publish_ports".to_owned(),
+                    format!("{host_port}:{}", parsed.port),
+                );
+            }
             let payload = json!({
                 "tenant": parsed.tenant,
                 "service_id": parsed.service_id,
@@ -6375,12 +6695,15 @@ async fn cmd_service(globals: &mut GlobalOpts, args: &[String]) -> Result<(), St
                 },
                 "revision": {
                     "revision_id": parsed.revision_id,
-                    "template_id": parsed.template_id,
+                    "template_id": resolved_template_id,
                     "port": parsed.port,
                     "vcpu_count": parsed.vcpu_count,
                     "memory_mib": parsed.memory_mib,
                     "policy": {
                         "gpu_count": parsed.gpu_count,
+                        "template_env": parsed.env_vars,
+                        "mounts": parsed.volumes,
+                        "labels": labels,
                         "isolation": {
                             "min_class": parsed.isolation_min_class,
                         },
@@ -6393,7 +6716,6 @@ async fn cmd_service(globals: &mut GlobalOpts, args: &[String]) -> Result<(), St
                     },
                 },
             });
-            let client = globals.client()?;
             let resp: Value = client
                 .post_json("/v1/services", &payload)
                 .await
@@ -6886,6 +7208,331 @@ async fn cmd_quotas(globals: &mut GlobalOpts, args: &[String]) -> Result<(), Str
         fmt_opt(&limits["rate_limit_rps"]),
         fmt_opt(&limits["rate_limit_burst"])
     );
+    Ok(())
+}
+
+/// Parses `--volume <name>:<mount_path>[:ro|:rw|:size=<MiB>]`.
+pub(crate) fn parse_volume_mount_flag(raw: &str, idx: usize) -> Result<MountSpec, String> {
+    let parts: Vec<&str> = raw.split(':').collect();
+    if parts.len() < 2 {
+        return Err(format!(
+            "invalid --volume {raw:?}: expected <volume_id>:<mount_path>[:ro|:size=<MiB>]"
+        ));
+    }
+    let volume_id = parts[0].trim();
+    let mount_path = parts[1].trim();
+    if volume_id.is_empty() || !mount_path.starts_with('/') {
+        return Err(format!(
+            "invalid --volume {raw:?}: volume_id must be non-empty and mount_path must start with '/'"
+        ));
+    }
+    let mut read_only = false;
+    let mut size_mib = mabox_control::DEFAULT_VOLUME_SIZE_MIB;
+    for opt in &parts[2..] {
+        let opt = opt.trim();
+        if opt.is_empty() || opt == "rw" {
+            continue;
+        }
+        if opt == "ro" {
+            read_only = true;
+        } else if let Some(sz) = opt.strip_prefix("size=") {
+            size_mib = sz
+                .parse::<u64>()
+                .map_err(|e| format!("invalid volume size {sz:?}: {e}"))?;
+        } else {
+            return Err(format!(
+                "unknown --volume option {opt:?} in {raw:?}; expected ro, rw, or size=<MiB>"
+            ));
+        }
+    }
+    Ok(MountSpec {
+        name: format!("vol-{idx}"),
+        source: volume_id.to_owned(),
+        mount_path: mount_path.to_owned(),
+        read_only,
+        kind: MountKind::Volume,
+        write_mode: if read_only {
+            MountWriteMode::ReadOnly
+        } else {
+            MountWriteMode::ReadWrite
+        },
+        volume: Some(mabox_control::VolumeMountConfig {
+            volume_id: volume_id.to_owned(),
+            driver: mabox_core::fsm::volume::VolumeDriverKind::BlockUblk,
+            size_mib,
+            epoch: 0,
+            durable_lsn: 0,
+            shared_posix: None,
+        }),
+        ..MountSpec::default()
+    })
+}
+
+/// Parses a duration such as `"5000"`, `"60s"`, `"5m"`, or `"1h"` into milliseconds.
+pub(crate) fn parse_duration_ms(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    if let Some(ms) = trimmed.strip_suffix("ms") {
+        ms.parse::<u64>()
+            .map_err(|e| format!("invalid duration {raw:?}: {e}"))
+    } else if let Some(s) = trimmed.strip_suffix('s') {
+        s.parse::<u64>()
+            .map(|v| v.saturating_mul(1_000))
+            .map_err(|e| format!("invalid duration {raw:?}: {e}"))
+    } else if let Some(m) = trimmed.strip_suffix('m') {
+        m.parse::<u64>()
+            .map(|v| v.saturating_mul(60_000))
+            .map_err(|e| format!("invalid duration {raw:?}: {e}"))
+    } else if let Some(h) = trimmed.strip_suffix('h') {
+        h.parse::<u64>()
+            .map(|v| v.saturating_mul(3_600_000))
+            .map_err(|e| format!("invalid duration {raw:?}: {e}"))
+    } else {
+        trimmed
+            .parse::<u64>()
+            .map_err(|e| format!("invalid duration {raw:?}: {e}"))
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn cmd_volume(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let Some((subcmd, sub_args)) = args.split_first() else {
+        println!(
+            "Usage:\n  mabox volume create <NAME> [--size-mib N]\n  mabox volume ls\n  mabox volume get <NAME>\n  mabox volume rm <NAME>"
+        );
+        return Ok(());
+    };
+    let client = globals.client()?;
+    match subcmd.as_str() {
+        "create" => {
+            let mut name: Option<String> = None;
+            let mut size_mib: Option<u64> = None;
+            let mut i = 0;
+            while i < sub_args.len() {
+                match sub_args[i].as_str() {
+                    "--size-mib" | "--size" => {
+                        size_mib = Some(
+                            take_value(sub_args, &mut i, "--size-mib")?
+                                .parse::<u64>()
+                                .map_err(|e| format!("invalid --size-mib: {e}"))?,
+                        );
+                    }
+                    "--tenant" => globals.tenant = take_value(sub_args, &mut i, "--tenant")?,
+                    "--json" => {
+                        globals.json_output = true;
+                        i += 1;
+                    }
+                    other if !other.starts_with('-') && name.is_none() => {
+                        name = Some(other.to_owned());
+                        i += 1;
+                    }
+                    other => return Err(format!("unknown argument for `mabox volume create`: {other}")),
+                }
+            }
+            let vol_id = name.ok_or_else(|| "usage: mabox volume create <NAME> [--size-mib N]".to_owned())?;
+            let mut body = json!({
+                "tenant": globals.tenant,
+                "volume_id": vol_id,
+            });
+            if let Some(sz) = size_mib {
+                body["size_mib"] = json!(sz);
+            }
+            let resp: Value = client
+                .post_json("/v1/volumes", &body)
+                .await
+                .map_err(|e| e.to_string())?;
+            if globals.json_output {
+                println!("{}", serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?);
+            } else {
+                println!(
+                    "created volume {} ({} MiB)",
+                    resp["volume"]["volume_id"].as_str().unwrap_or(&vol_id),
+                    resp["volume"]["size_mib"].as_u64().unwrap_or(0)
+                );
+            }
+            Ok(())
+        }
+        "ls" | "list" => {
+            let resp: Value = client
+                .get_json(&format!("/v1/volumes?tenant={}", globals.tenant))
+                .await
+                .map_err(|e| e.to_string())?;
+            if globals.json_output {
+                println!("{}", serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?);
+            } else {
+                println!("{:<28} {:<10} {:<10} ATTACHED", "VOLUME", "SIZE_MIB", "PHASE");
+                if let Some(items) = resp["volumes"].as_array() {
+                    for vol in items {
+                        let attached = vol["attachments"].as_array().map_or_default(|a| {
+                            a.iter()
+                                .filter_map(|x| x["sandbox_id"].as_str())
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        });
+                        println!(
+                            "{:<28} {:<10} {:<10} {}",
+                            vol["volume_id"].as_str().unwrap_or("-"),
+                            vol["size_mib"].as_u64().unwrap_or(0),
+                            vol["phase"].as_str().unwrap_or("-"),
+                            if attached.is_empty() { "-" } else { &attached },
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+        "get" | "inspect" => {
+            let vol_id = sub_args
+                .first()
+                .ok_or_else(|| "usage: mabox volume get <NAME>".to_owned())?;
+            let resp: Value = client
+                .get_json(&format!("/v1/volumes/{vol_id}?tenant={}", globals.tenant))
+                .await
+                .map_err(|e| e.to_string())?;
+            println!("{}", serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?);
+            Ok(())
+        }
+        "rm" | "delete" => {
+            let vol_id = sub_args
+                .first()
+                .ok_or_else(|| "usage: mabox volume rm <NAME>".to_owned())?;
+            let resp: Value = client
+                .delete_json(&format!("/v1/volumes/{vol_id}?tenant={}", globals.tenant))
+                .await
+                .map_err(|e| e.to_string())?;
+            if globals.json_output {
+                println!("{}", serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?);
+            } else {
+                println!("deleted volume {vol_id}");
+            }
+            Ok(())
+        }
+        other => Err(format!("unknown `mabox volume` subcommand: {other}")),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn cmd_network(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let Some((subcmd, sub_args)) = args.split_first() else {
+        println!(
+            "Usage:\n  mabox network create <NAME>\n  mabox network ls\n  mabox network endpoints <NAME>\n  mabox network rm <NAME>"
+        );
+        return Ok(());
+    };
+    let client = globals.client()?;
+    match subcmd.as_str() {
+        "create" => {
+            let net_id = sub_args
+                .first()
+                .ok_or_else(|| "usage: mabox network create <NAME>".to_owned())?;
+            let resp: Value = client
+                .post_json(
+                    "/v1/networks",
+                    &json!({
+                        "tenant": globals.tenant,
+                        "network_id": net_id,
+                    }),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            if globals.json_output {
+                println!("{}", serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?);
+            } else {
+                println!(
+                    "created private network {} ({})",
+                    resp["network"]["network_id"].as_str().unwrap_or(net_id),
+                    resp["network"]["ipv4_cidr"].as_str().unwrap_or("-"),
+                );
+            }
+            Ok(())
+        }
+        "ls" | "list" => {
+            let resp: Value = client
+                .get_json(&format!("/v1/networks?tenant={}", globals.tenant))
+                .await
+                .map_err(|e| e.to_string())?;
+            if globals.json_output {
+                println!("{}", serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?);
+            } else {
+                println!("{:<28} {:<18} IPV6_PREFIX", "NETWORK", "IPV4_CIDR");
+                if let Some(items) = resp["networks"].as_array() {
+                    for net in items {
+                        println!(
+                            "{:<28} {:<18} {}",
+                            net["network_id"].as_str().unwrap_or("-"),
+                            net["ipv4_cidr"].as_str().unwrap_or("-"),
+                            net["ipv6_prefix"].as_str().unwrap_or("-"),
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+        "endpoints" | "ep" => {
+            let net_id = sub_args
+                .first()
+                .ok_or_else(|| "usage: mabox network endpoints <NAME>".to_owned())?;
+            let resp: Value = client
+                .get_json(&format!(
+                    "/v1/networks/{net_id}/endpoints?tenant={}",
+                    globals.tenant
+                ))
+                .await
+                .map_err(|e| e.to_string())?;
+            println!("{}", serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?);
+            Ok(())
+        }
+        "rm" | "delete" => {
+            let net_id = sub_args
+                .first()
+                .ok_or_else(|| "usage: mabox network rm <NAME>".to_owned())?;
+            let resp: Value = client
+                .delete_json(&format!("/v1/networks/{net_id}?tenant={}", globals.tenant))
+                .await
+                .map_err(|e| e.to_string())?;
+            if globals.json_output {
+                println!("{}", serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?);
+            } else {
+                println!("deleted network {net_id}");
+            }
+            Ok(())
+        }
+        other => Err(format!("unknown `mabox network` subcommand: {other}")),
+    }
+}
+
+async fn cmd_logs(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let mut sandbox_id: Option<String> = None;
+    let mut tail_bytes: u32 = 65_536;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--tail" => {
+                tail_bytes = take_value(args, &mut i, "--tail")?
+                    .parse::<u32>()
+                    .map_err(|e| format!("invalid --tail: {e}"))?;
+            }
+            "--json" => {
+                globals.json_output = true;
+                i += 1;
+            }
+            other if !other.starts_with('-') && sandbox_id.is_none() => {
+                sandbox_id = Some(other.to_owned());
+                i += 1;
+            }
+            other => return Err(format!("unknown argument for `mabox logs`: {other}")),
+        }
+    }
+    let sandbox_id = sandbox_id.ok_or_else(|| "usage: mabox logs <SANDBOX_ID> [--tail BYTES]".to_owned())?;
+    let client = globals.client()?;
+    let resp: Value = client
+        .get_json(&format!("/_mabox/agent/{sandbox_id}/logs?tail={tail_bytes}"))
+        .await
+        .map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!("{}", serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?);
+    } else if let Some(logs) = resp["logs"].as_str() {
+        print!("{logs}");
+    }
     Ok(())
 }
 
@@ -7482,7 +8129,7 @@ mod tests {
         )
         .expect("parse service deploy");
         assert_eq!(parsed.service_id, "payments");
-        assert_eq!(parsed.template_id, "tpl-pay");
+        assert_eq!(parsed.template_id.as_deref(), Some("tpl-pay"));
         assert_eq!(parsed.revision_id, "rev-2");
         assert_eq!(parsed.port, 9000);
         assert_eq!(parsed.domains, vec!["pay.example.com"]);

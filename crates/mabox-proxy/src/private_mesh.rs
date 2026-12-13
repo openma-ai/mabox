@@ -1983,6 +1983,177 @@ impl PrivateMeshNode {
             shutdown_tx,
         })
     }
+
+    /// Spawns a host-side Unix-domain socket relay bridging an air-gapped guest
+    /// microVM's `HOST_MESH_VSOCK_PORT` (`1030`) directly into this
+    /// [`PrivateMeshNode`].
+    ///
+    /// Speaks a minimal line-framed text protocol on each vsock stream:
+    /// - `DIAL <host> <port>\n` -> replies `OK\n` and splices raw TCP traffic
+    ///   through [`Self::open_tcp_stream`] (enforcing L4 policy and triggering
+    ///   coalesced `auto-wake` if the peer is paused), or `ERR <reason>\n`.
+    /// - `RESOLVE <host>\n` -> replies `OK <ipv4> <ipv6>\n` via
+    ///   [`Self::resolve_internal_dns`], or `ERR <reason>\n`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MeshError::Io`] if binding the Unix domain socket fails.
+    #[cfg(unix)]
+    pub fn spawn_vsock_relay_unix(
+        &self,
+        uds_path: impl AsRef<std::path::Path>,
+        caller: MeshCallerContext,
+    ) -> Result<MeshVsockRelayHandle, MeshError> {
+        let path = uds_path.as_ref().to_path_buf();
+        if path.exists() {
+            let _ = std::fs::remove_file(&path);
+        }
+        let listener = tokio::net::UnixListener::bind(&path)?;
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let node = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = wait_for_cancel(&mut shutdown_rx) => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else { break };
+                        let n = node.clone();
+                        let c = caller.clone();
+                        tokio::spawn(async move {
+                            handle_vsock_mesh_stream(n, c, stream).await;
+                        });
+                    }
+                }
+            }
+        });
+        Ok(MeshVsockRelayHandle {
+            uds_path: path,
+            shutdown_tx,
+        })
+    }
+}
+
+#[cfg(unix)]
+async fn handle_vsock_mesh_stream(
+    node: PrivateMeshNode,
+    caller: MeshCallerContext,
+    mut stream: tokio::net::UnixStream,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut line_buf = Vec::with_capacity(128);
+    let mut byte = [0_u8; 1];
+    loop {
+        match stream.read(&mut byte).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                line_buf.push(byte[0]);
+                if line_buf.len() > 512 {
+                    let _ = stream.write_all(b"ERR request line too long\n").await;
+                    return;
+                }
+            }
+        }
+    }
+    let line = String::from_utf8_lossy(&line_buf).trim().to_owned();
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    match parts.as_slice() {
+        ["DIAL", host, port_raw] => {
+            let Ok(port) = port_raw.parse::<u16>() else {
+                let _ = stream.write_all(b"ERR invalid port\n").await;
+                return;
+            };
+            let dst = if let Ok(ip) = host.parse::<IpAddr>() {
+                MeshDialTarget::Ip(ip)
+            } else {
+                let fqdn = normalize_mesh_qname(host);
+                MeshDialTarget::InternalHost(fqdn)
+            };
+            match node.open_tcp_stream(&caller, &dst, port).await {
+                Ok(mut upstream) => {
+                    if stream.write_all(b"OK\n").await.is_err() {
+                        return;
+                    }
+                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+                }
+                Err(err) => {
+                    let msg = format!("ERR {err}\n");
+                    let _ = stream.write_all(msg.as_bytes()).await;
+                }
+            }
+        }
+        ["RESOLVE", host] => {
+            let fqdn = normalize_mesh_qname(host);
+            match node.resolve_internal_dns(&caller, &fqdn) {
+                Ok(res) => {
+                    let v4 = res
+                        .ipv4s
+                        .first()
+                        .map_or_else(|| "-".to_owned(), ToString::to_string);
+                    let v6 = res
+                        .ipv6s
+                        .first()
+                        .map_or_else(|| "-".to_owned(), ToString::to_string);
+                    let msg = format!("OK {v4} {v6}\n");
+                    let _ = stream.write_all(msg.as_bytes()).await;
+                }
+                Err(err) => {
+                    let msg = format!("ERR {err:?}\n");
+                    let _ = stream.write_all(msg.as_bytes()).await;
+                }
+            }
+        }
+        _ => {
+            let _ = stream
+                .write_all(b"ERR expected 'DIAL <host> <port>' or 'RESOLVE <host>'\n")
+                .await;
+        }
+    }
+}
+
+#[cfg(unix)]
+fn normalize_mesh_qname(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('.');
+    if trimmed
+        .rsplit_once('.')
+        .is_some_and(|(_, tld)| tld.eq_ignore_ascii_case(INTERNAL_DNS_SUFFIX))
+    {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}.{INTERNAL_DNS_SUFFIX}")
+    }
+}
+
+/// Handle for a running host-side Unix-socket `vsock` `PrivateMesh` relay.
+#[cfg(unix)]
+pub struct MeshVsockRelayHandle {
+    uds_path: std::path::PathBuf,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+#[cfg(unix)]
+impl MeshVsockRelayHandle {
+    /// Path to the host Unix socket bound for `HOST_MESH_VSOCK_PORT` (`1030`).
+    #[must_use]
+    pub fn uds_path(&self) -> &std::path::Path {
+        &self.uds_path
+    }
+
+    /// Stops the relay task and unlinks the Unix domain socket.
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        let _ = std::fs::remove_file(&self.uds_path);
+    }
+}
+
+#[cfg(unix)]
+impl Drop for MeshVsockRelayHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 /// Handle for a running host-side split-horizon UDP DNS responder.
@@ -2758,5 +2929,213 @@ mod tests {
             released,
             "dropping last PrivateMeshNode must release TCP listener and captured auto_wake Arc"
         );
+    }
+
+    #[cfg(unix)]
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn vsock_mesh_relay_resolves_dials_and_autowakes_paused_peer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Start a mock target service (e.g., Postgres/Redis echo listener).
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
+        let target_addr = target_listener.local_addr().expect("target addr");
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = target_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 64];
+                    if let Ok(n) = s.read(&mut buf).await
+                        && n > 0
+                    {
+                        let _ = s.write_all(&buf[..n]).await;
+                    }
+                });
+            }
+        });
+
+        let mut identities = generate_mesh_cluster_mtls(&["vsock-node"]).expect("mtls");
+        let tls_identity = identities.pop().expect("identity");
+        let cluster_secret = generate_mesh_cluster_secret().expect("secret");
+        let wake_calls = Arc::new(AtomicU64::new(0));
+        let wake_calls_cb = Arc::clone(&wake_calls);
+        let node_slot: Arc<std::sync::Mutex<Option<PrivateMeshNode>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let node_slot_cb = Arc::clone(&node_slot);
+        let auto_wake: MeshAutoWakeCallback = Arc::new(move |req| {
+            let calls = Arc::clone(&wake_calls_cb);
+            let slot = Arc::clone(&node_slot_cb);
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let target = MeshEndpointTarget {
+                    tenant: "acme".to_owned(),
+                    network_id: "stack".to_owned(),
+                    sandbox_id: req.target_sandbox_id.clone(),
+                    dns_label: "postgres".to_owned(),
+                    fqdn: "postgres.stack.internal".to_owned(),
+                    short_name: "postgres.internal".to_owned(),
+                    ipv4: Ipv4Addr::new(100, 64, 0, 2),
+                    ipv6: Ipv6Addr::new(0xfdaa, 0, 0, 0, 0, 0, 0, 2),
+                    target_node_id: Some("vsock-node".to_owned()),
+                    target_node_addr: Some("127.0.0.1:1".to_owned()),
+                    phase: PureMeshEndpointPhase::Running,
+                    service_id: None,
+                    service_port: Some(5432),
+                    generation: 2,
+                    fence_token: 2,
+                    auto_wake_enabled: true,
+                };
+                if let Some(mesh_node) = slot.lock().unwrap().as_ref() {
+                    mesh_node.register_local_sandbox(LocalMeshSandbox {
+                        tenant: "acme".to_owned(),
+                        network_id: "stack".to_owned(),
+                        sandbox_id: "sb-pg".to_owned(),
+                        dns_label: "postgres".to_owned(),
+                        assigned_ipv4: target.ipv4,
+                        assigned_ipv6: target.ipv6,
+                        guest_constant_ip: Ipv4Addr::new(169, 254, 0, 21),
+                        generation: 2,
+                        fence_token: 2,
+                        phase: PureMeshEndpointPhase::Running,
+                        backend: LocalMeshBackend::LocalPorts {
+                            tcp_ports: BTreeMap::from([(5432, target_addr)]),
+                            udp_ports: BTreeMap::new(),
+                        },
+                    });
+                }
+                Ok(target)
+            })
+        });
+
+        let node = PrivateMeshNode::start(PrivateMeshNodeConfig {
+            node_id: "vsock-node".to_owned(),
+            listen_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            cluster_secret,
+            tls_identity,
+            auto_wake: Some(auto_wake),
+            auto_wake_timeout: Duration::from_secs(5),
+        })
+        .await
+        .expect("start mesh node");
+        *node_slot.lock().unwrap() = Some(node.clone());
+
+        node.sync_networks(vec![MeshNetworkSync {
+            network: MeshNetworkPolicy {
+                tenant: "acme".to_owned(),
+                network_id: "stack".to_owned(),
+                ipv6_prefix: "fdaa::/48".to_owned(),
+                ipv4_cidr: "100.64.0.0/16".to_owned(),
+                default_policy: PureMeshDefaultPolicy::AllowAll,
+                intra_rules: Vec::new(),
+                auto_wake_paused: true,
+            },
+            endpoints: vec![
+                MeshEndpointTarget {
+                    tenant: "acme".to_owned(),
+                    network_id: "stack".to_owned(),
+                    sandbox_id: "sb-app".to_owned(),
+                    dns_label: "app".to_owned(),
+                    fqdn: "app.stack.internal".to_owned(),
+                    short_name: "app.internal".to_owned(),
+                    ipv4: Ipv4Addr::new(100, 64, 0, 1),
+                    ipv6: Ipv6Addr::new(0xfdaa, 0, 0, 0, 0, 0, 0, 1),
+                    target_node_id: Some("vsock-node".to_owned()),
+                    target_node_addr: Some(node.listen_addr().to_string()),
+                    phase: PureMeshEndpointPhase::Running,
+                    service_id: None,
+                    service_port: None,
+                    generation: 1,
+                    fence_token: 1,
+                    auto_wake_enabled: false,
+                },
+                MeshEndpointTarget {
+                    tenant: "acme".to_owned(),
+                    network_id: "stack".to_owned(),
+                    sandbox_id: "sb-pg".to_owned(),
+                    dns_label: "postgres".to_owned(),
+                    fqdn: "postgres.stack.internal".to_owned(),
+                    short_name: "postgres.internal".to_owned(),
+                    ipv4: Ipv4Addr::new(100, 64, 0, 2),
+                    ipv6: Ipv6Addr::new(0xfdaa, 0, 0, 0, 0, 0, 0, 2),
+                    target_node_id: Some("vsock-node".to_owned()),
+                    target_node_addr: Some(node.listen_addr().to_string()),
+                    phase: PureMeshEndpointPhase::Paused,
+                    service_id: None,
+                    service_port: Some(5432),
+                    generation: 1,
+                    fence_token: 1,
+                    auto_wake_enabled: true,
+                },
+            ],
+        }]);
+        node.register_local_sandbox(LocalMeshSandbox {
+            tenant: "acme".to_owned(),
+            network_id: "stack".to_owned(),
+            sandbox_id: "sb-app".to_owned(),
+            dns_label: "app".to_owned(),
+            assigned_ipv4: Ipv4Addr::new(100, 64, 0, 1),
+            assigned_ipv6: Ipv6Addr::new(0xfdaa, 0, 0, 0, 0, 0, 0, 1),
+            guest_constant_ip: Ipv4Addr::new(169, 254, 0, 21),
+            generation: 1,
+            fence_token: 1,
+            phase: PureMeshEndpointPhase::Running,
+            backend: LocalMeshBackend::LocalPorts {
+                tcp_ports: BTreeMap::new(),
+                udp_ports: BTreeMap::new(),
+            },
+        });
+
+        let uds_path = std::env::temp_dir().join(format!(
+            "mabox-vsock-mesh-test-{}.sock",
+            std::process::id()
+        ));
+        let caller = MeshCallerContext {
+            tenant: "acme".to_owned(),
+            network_id: Some("stack".to_owned()),
+            sandbox_id: "sb-app".to_owned(),
+            dns_label: "app".to_owned(),
+            expected_src_ip: IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
+            packet_src_ip: IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
+            phase: PureMeshEndpointPhase::Running,
+        };
+        let relay = node
+            .spawn_vsock_relay_unix(&uds_path, caller)
+            .expect("spawn vsock relay");
+
+        // 1. RESOLVE postgres -> returns deterministic mesh IPs
+        let mut r_conn = tokio::net::UnixStream::connect(&uds_path)
+            .await
+            .expect("connect resolve");
+        r_conn
+            .write_all(b"RESOLVE postgres\n")
+            .await
+            .expect("write resolve");
+        let mut r_buf = vec![0_u8; 128];
+        let n = r_conn.read(&mut r_buf).await.expect("read resolve");
+        let resolve_reply = String::from_utf8_lossy(&r_buf[..n]);
+        assert!(
+            resolve_reply.starts_with("OK 100.64.0.2 "),
+            "unexpected resolve reply: {resolve_reply}"
+        );
+
+        // 2. DIAL postgres 5432 -> auto-wakes paused peer and echoes payload
+        let mut d_conn = tokio::net::UnixStream::connect(&uds_path)
+            .await
+            .expect("connect dial");
+        d_conn
+            .write_all(b"DIAL postgres 5432\n")
+            .await
+            .expect("write dial");
+        let mut ok_line = [0_u8; 3];
+        d_conn.read_exact(&mut ok_line).await.expect("read OK");
+        assert_eq!(&ok_line, b"OK\n");
+        assert_eq!(wake_calls.load(Ordering::SeqCst), 1);
+
+        d_conn.write_all(b"PING-PG").await.expect("write payload");
+        let mut echo = [0_u8; 7];
+        d_conn.read_exact(&mut echo).await.expect("read echo");
+        assert_eq!(&echo, b"PING-PG");
+
+        relay.shutdown();
+        node.shutdown();
     }
 }

@@ -1,6 +1,6 @@
 //! Pure Sans-I/O VFS `InodeTable` Refcount, Pin Conservation, `FUSE_FORGET` /
 //! `FUSE_BATCH_FORGET`, `FUSE_PASSTHROUGH` Backing-FD Pin, `lisafs` Pin,
-//! `BarrierSync` Dirty Pin, and Bounded LRU Eviction FSM (`INV-S30`, `INV-L17`,
+//! `BarrierSync` Dirty Pin, and Bounded LRU Eviction FSM (`INV-S30`, `INV-L18`,
 //! `formal/ilvm/vfs_inode_reclamation.ilvm`).
 
 use std::collections::BTreeMap;

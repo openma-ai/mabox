@@ -2,7 +2,7 @@
 // Pin Conservation, FUSE_FORGET / FUSE_BATCH_FORGET, FUSE_PASSTHROUGH Backing-FD
 // Coordination, lisafs Pinning, BarrierSync Dirty Pins, and LRU Eviction (Issue #143).
 //
-// Universal safety & liveness invariants (`INV-S30`, `INV-L17`):
+// Universal safety & liveness invariants (`INV-S30`, `INV-L18`):
 //   1. `INV_ROOT_AND_COUNT_CONSERVED`: `ROOT_INO` is always resident, resident
 //      count never exceeds `max_inodes` (modeled as 3: root + 2 slots) and
 //      matches exact residency flags.

@@ -398,14 +398,18 @@ async fn compose_down(
     for svc_name in &order {
         let sandbox_id = compose_sandbox_id(project, svc_name);
         if let Ok(state) = client
-            .get_json::<Value>(&format!(
-                "/v1/state?tenant={}&sandbox={sandbox_id}",
-                globals.tenant
-            ))
+            .post_json::<_, Value>(
+                "/v1/command",
+                &json!({
+                    "op": "get",
+                    "tenant": globals.tenant,
+                    "sandbox": sandbox_id,
+                }),
+            )
             .await
         {
             let rev = state["revision"].as_u64().unwrap_or(1);
-            let _ = client
+            let resp = client
                 .post_json::<_, Value>(
                     "/v1/command",
                     &json!({
@@ -417,6 +421,11 @@ async fn compose_down(
                     }),
                 )
                 .await;
+            if let Ok(val) = resp
+                && let Some(op_id) = val["operation_id"].as_str()
+            {
+                let _ = wait_for_operation(&client, op_id, READY_TIMEOUT_MS).await;
+            }
             if !globals.json_output {
                 println!("stopped {svc_name} (sandbox={sandbox_id})");
             }
@@ -455,10 +464,14 @@ async fn compose_ps(
     for svc_name in compose.services.keys() {
         let sandbox_id = compose_sandbox_id(project, svc_name);
         let state = client
-            .get_json::<Value>(&format!(
-                "/v1/state?tenant={}&sandbox={sandbox_id}",
-                globals.tenant
-            ))
+            .post_json::<_, Value>(
+                "/v1/command",
+                &json!({
+                    "op": "get",
+                    "tenant": globals.tenant,
+                    "sandbox": sandbox_id,
+                }),
+            )
             .await
             .ok();
         let observed = state
@@ -575,10 +588,14 @@ async fn compose_snapshot(
     for (svc_name, svc) in &compose.services {
         let sandbox_id = compose_sandbox_id(project, svc_name);
         let state: Value = client
-            .get_json(&format!(
-                "/v1/state?tenant={}&sandbox={sandbox_id}",
-                globals.tenant
-            ))
+            .post_json(
+                "/v1/command",
+                &json!({
+                    "op": "get",
+                    "tenant": globals.tenant,
+                    "sandbox": sandbox_id,
+                }),
+            )
             .await
             .map_err(|e| format!("compose snapshot: service {svc_name} not found: {e}"))?;
         let rev = state["revision"].as_u64().unwrap_or(1);
@@ -768,18 +785,21 @@ async fn wait_for_service_health(
         let started = Instant::now();
         let res = client
             .post_json::<_, Value>(
-                &format!("/v1/exec?wait_ms={}", hc.timeout_ms.clamp(1_000, 60_000)),
+                "/v1/exec",
                 &json!({
                     "tenant": tenant,
                     "sandbox": sandbox_id,
+                    "idempotency_key": next_id("compose-hc"),
+                    "request_id": unix_now_ms(),
                     "program": "/bin/sh",
                     "args": ["-c", cmd_str],
                     "timeout_ms": hc.timeout_ms,
+                    "wait_ms": hc.timeout_ms.clamp(1_000, 30_000),
                 }),
             )
             .await;
         if let Ok(val) = res
-            && val["exit_code"].as_i64() == Some(0)
+            && val.get("result").unwrap_or(&val)["exit_code"].as_i64() == Some(0)
         {
             return Ok(());
         }
@@ -811,7 +831,18 @@ fn compose_sandbox_id(project: &str, service: &str) -> String {
 }
 
 fn qualify_volume_name(project: &str, vol: &str) -> String {
-    format!("{project}_{vol}")
+    let clean = |s: &str| -> String {
+        s.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect()
+    };
+    format!("{}-{}", clean(project), clean(vol))
 }
 
 fn compose_snapshot_manifest_path(project: &str, snap_name: &str) -> PathBuf {

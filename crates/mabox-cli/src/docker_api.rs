@@ -201,6 +201,10 @@ pub(crate) struct DockerShimState {
     containers: AsyncMutex<HashMap<String, DockerContainerRecord>>,
     images: AsyncMutex<HashMap<String, DockerImageRecord>>,
     execs: AsyncMutex<HashMap<String, DockerExecRecord>>,
+    network_labels: AsyncMutex<HashMap<String, BTreeMap<String, String>>>,
+    network_names: AsyncMutex<HashMap<String, String>>,
+    volume_labels: AsyncMutex<HashMap<String, BTreeMap<String, String>>>,
+    volume_names: AsyncMutex<HashMap<String, String>>,
     events_tx: broadcast::Sender<Value>,
 }
 
@@ -222,6 +226,10 @@ impl DockerShimState {
             containers: AsyncMutex::new(HashMap::new()),
             images: AsyncMutex::new(HashMap::new()),
             execs: AsyncMutex::new(HashMap::new()),
+            network_labels: AsyncMutex::new(HashMap::new()),
+            network_names: AsyncMutex::new(HashMap::new()),
+            volume_labels: AsyncMutex::new(HashMap::new()),
+            volume_names: AsyncMutex::new(HashMap::new()),
             events_tx,
         }
     }
@@ -675,17 +683,31 @@ async fn dispatch_docker_request(
             .dispatch_json("GET", &format!("/v1/volumes?tenant={}", state.tenant), None, &[])
             .await;
         let parsed: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({}));
+        let stored_labels = state.volume_labels.lock().await;
+        let stored_names = state.volume_names.lock().await;
         let vols: Vec<Value> = parsed["volumes"].as_array().map_or_default(|arr| {
             arr.iter()
-                .map(|v| {
-                    let name = v["volume_id"].as_str().unwrap_or_default();
-                    json!({
+                .filter_map(|v| {
+                    let mabox_id = v["volume_id"].as_str().unwrap_or_default();
+                    let name = stored_names
+                        .get(mabox_id)
+                        .map_or(mabox_id, String::as_str);
+                    let mut labels = json_object_to_btreemap(v.get("labels"));
+                    if let Some(extra) = stored_labels.get(mabox_id) {
+                        for (k, val) in extra {
+                            labels.insert(k.clone(), val.clone());
+                        }
+                    }
+                    if !matches_docker_filters(query, name, name, &labels, None) {
+                        return None;
+                    }
+                    Some(json!({
                         "Name": name,
                         "Driver": "mabox-block",
                         "Mountpoint": format!("/volumes/{name}"),
-                        "Labels": v["labels"],
+                        "Labels": labels,
                         "Scope": "local",
-                    })
+                    }))
                 })
                 .collect()
         });
@@ -697,9 +719,24 @@ async fn dispatch_docker_request(
             .as_str()
             .filter(|s| !s.is_empty())
             .map_or_else(|| format!("vol-{}", next_short_hex()), ToOwned::to_owned);
+        let mabox_vol_id = sanitize_mabox_id(&name);
+        let labels = json_object_to_btreemap(req_json.get("Labels"));
+        state
+            .volume_names
+            .lock()
+            .await
+            .insert(mabox_vol_id.clone(), name.clone());
+        if !labels.is_empty() {
+            state
+                .volume_labels
+                .lock()
+                .await
+                .insert(mabox_vol_id.clone(), labels.clone());
+        }
         let create_body = json!({
             "tenant": state.tenant,
-            "volume_id": name,
+            "volume_id": mabox_vol_id,
+            "labels": labels,
         })
         .to_string()
         .into_bytes();
@@ -716,18 +753,20 @@ async fn dispatch_docker_request(
                 "Name": name,
                 "Driver": "mabox-block",
                 "Mountpoint": format!("/volumes/{name}"),
+                "Labels": labels,
                 "Scope": "local",
             }),
         );
     }
     if let Some(vol_name) = path.strip_prefix("/volumes/") {
         let decoded = percent_decode(vol_name);
+        let mabox_vol_id = sanitize_mabox_id(&decoded);
         if method == "GET" {
             let (status, raw) = state
                 .control_server
                 .dispatch_json(
                     "GET",
-                    &format!("/v1/volumes/{decoded}?tenant={}", state.tenant),
+                    &format!("/v1/volumes/{mabox_vol_id}?tenant={}", state.tenant),
                     None,
                     &[],
                 )
@@ -752,7 +791,7 @@ async fn dispatch_docker_request(
                 .control_server
                 .dispatch_json(
                     "DELETE",
-                    &format!("/v1/volumes/{decoded}?tenant={}", state.tenant),
+                    &format!("/v1/volumes/{mabox_vol_id}?tenant={}", state.tenant),
                     None,
                     &[],
                 )
@@ -771,22 +810,37 @@ async fn dispatch_docker_request(
             .dispatch_json("GET", &format!("/v1/networks?tenant={}", state.tenant), None, &[])
             .await;
         let parsed: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({}));
-        let mut nets = vec![json!({
-            "Name": "bridge",
-            "Id": "mabox-bridge",
-            "Driver": "mabox-private-mesh",
-            "Scope": "local",
-            "Internal": false,
-            "IPAM": { "Driver": "default", "Config": [{ "Subnet": "100.64.0.0/16" }] },
-        })];
+        let stored_labels = state.network_labels.lock().await;
+        let stored_names = state.network_names.lock().await;
+        let mut nets = Vec::new();
+        let empty_labels = BTreeMap::new();
+        if matches_docker_filters(query, "mabox-bridge", "bridge", &empty_labels, None) {
+            nets.push(json!({
+                "Name": "bridge",
+                "Id": "mabox-bridge",
+                "Driver": "mabox-private-mesh",
+                "Scope": "local",
+                "Internal": false,
+                "Labels": {},
+                "IPAM": { "Driver": "default", "Config": [{ "Subnet": "100.64.0.0/16" }] },
+            }));
+        }
         if let Some(arr) = parsed["networks"].as_array() {
             for net in arr {
-                let id = net["network_id"].as_str().unwrap_or_default();
+                let mabox_id = net["network_id"].as_str().unwrap_or_default();
+                let name = stored_names
+                    .get(mabox_id)
+                    .map_or(mabox_id, String::as_str);
+                let labels = stored_labels.get(mabox_id).cloned().unwrap_or_default();
+                if !matches_docker_filters(query, mabox_id, name, &labels, None) {
+                    continue;
+                }
                 nets.push(json!({
-                    "Name": id,
-                    "Id": id,
+                    "Name": name,
+                    "Id": mabox_id,
                     "Driver": "mabox-private-mesh",
                     "Scope": "local",
+                    "Labels": labels,
                     "IPAM": { "Driver": "default", "Config": [{ "Subnet": net["ipv4_cidr"] }] },
                 }));
             }
@@ -799,9 +853,23 @@ async fn dispatch_docker_request(
             .as_str()
             .filter(|s| !s.is_empty())
             .map_or_else(|| format!("net-{}", next_short_hex()), ToOwned::to_owned);
+        let mabox_net_id = sanitize_mabox_id(&name);
+        let labels = json_object_to_btreemap(req_json.get("Labels"));
+        state
+            .network_names
+            .lock()
+            .await
+            .insert(mabox_net_id.clone(), name.clone());
+        if !labels.is_empty() {
+            state
+                .network_labels
+                .lock()
+                .await
+                .insert(mabox_net_id.clone(), labels);
+        }
         let create_body = json!({
             "tenant": state.tenant,
-            "network_id": name,
+            "network_id": mabox_net_id,
         })
         .to_string()
         .into_bytes();
@@ -809,7 +877,7 @@ async fn dispatch_docker_request(
             .control_server
             .dispatch_json("POST", "/v1/networks", None, &create_body)
             .await;
-        return DockerHttpResponse::json(201, json!({ "Id": name, "Warning": "" }));
+        return DockerHttpResponse::json(201, json!({ "Id": mabox_net_id, "Warning": "" }));
     }
     if let Some(rest) = path.strip_prefix("/networks/") {
         if let Some((net_id, action)) = rest.split_once('/')
@@ -820,6 +888,7 @@ async fn dispatch_docker_request(
             return DockerHttpResponse::no_content();
         }
         let decoded = percent_decode(rest);
+        let mabox_net_id = sanitize_mabox_id(&decoded);
         if method == "GET" {
             if decoded == "bridge" || decoded == "mabox-bridge" {
                 return DockerHttpResponse::json(
@@ -836,7 +905,7 @@ async fn dispatch_docker_request(
                 .control_server
                 .dispatch_json(
                     "GET",
-                    &format!("/v1/networks/{decoded}?tenant={}", state.tenant),
+                    &format!("/v1/networks/{mabox_net_id}?tenant={}", state.tenant),
                     None,
                     &[],
                 )
@@ -845,13 +914,28 @@ async fn dispatch_docker_request(
                 return DockerHttpResponse::error(404, format!("network {decoded} not found"));
             }
             let parsed: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({}));
+            let orig_name = state
+                .network_names
+                .lock()
+                .await
+                .get(&mabox_net_id)
+                .cloned()
+                .unwrap_or_else(|| decoded.clone());
+            let labels = state
+                .network_labels
+                .lock()
+                .await
+                .get(&mabox_net_id)
+                .cloned()
+                .unwrap_or_default();
             return DockerHttpResponse::json(
                 200,
                 json!({
-                    "Name": decoded,
-                    "Id": decoded,
+                    "Name": orig_name,
+                    "Id": mabox_net_id,
                     "Driver": "mabox-private-mesh",
                     "Scope": "local",
+                    "Labels": labels,
                     "IPAM": { "Config": [{ "Subnet": parsed["network"]["ipv4_cidr"] }] },
                 }),
             );
@@ -861,7 +945,7 @@ async fn dispatch_docker_request(
                 .control_server
                 .dispatch_json(
                     "DELETE",
-                    &format!("/v1/networks/{decoded}?tenant={}", state.tenant),
+                    &format!("/v1/networks/{mabox_net_id}?tenant={}", state.tenant),
                     None,
                     &[],
                 )
@@ -1080,9 +1164,10 @@ async fn handle_container_create(
                     });
                 }
             } else {
+                let mabox_vol_id = sanitize_mabox_id(src);
                 mounts.push(MountSpec {
                     name: format!("dkr-vol-{idx}"),
-                    source: src.to_owned(),
+                    source: mabox_vol_id.clone(),
                     mount_path: dst.to_owned(),
                     read_only,
                     kind: MountKind::Volume,
@@ -1092,7 +1177,7 @@ async fn handle_container_create(
                         MountWriteMode::ReadWrite
                     },
                     volume: Some(mabox_control::VolumeMountConfig {
-                        volume_id: src.to_owned(),
+                        volume_id: mabox_vol_id,
                         driver: mabox_core::fsm::volume::VolumeDriverKind::BlockUblk,
                         size_mib: mabox_control::DEFAULT_VOLUME_SIZE_MIB,
                         epoch: 0,
@@ -1231,8 +1316,8 @@ async fn handle_container_start(state: &Arc<DockerShimState>, id_or_name: &str) 
 
     let mut network_policy = mabox_control::NetworkPolicy::default();
     if rec.network_mode != "bridge" && rec.network_mode != "none" {
-        network_policy.private_network_id = Some(rec.network_mode.clone());
-        network_policy.private_dns_name = Some(rec.name.trim_start_matches('/').to_owned());
+        network_policy.private_network_id = Some(sanitize_mabox_id(&rec.network_mode));
+        network_policy.private_dns_name = Some(sanitize_mabox_id(rec.name.trim_start_matches('/')));
     }
     let policy = mabox_control::SandboxPolicy {
         mounts: rec.mounts.clone(),
@@ -1296,6 +1381,43 @@ async fn handle_container_start(state: &Arc<DockerShimState>, id_or_name: &str) 
             ),
         );
     }
+    let assign_json: Value = serde_json::from_slice(&assign_raw).unwrap_or_else(|_| json!({}));
+    if let Some(op_id) = assign_json["operation_id"].as_str() {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let (op_st, op_raw) = state
+                .control_server
+                .dispatch_json(
+                    "GET",
+                    &format!("/v1/operation/{op_id}?wait_ms=5000"),
+                    None,
+                    &[],
+                )
+                .await;
+            if op_st == 200
+                && let Ok(op_val) = serde_json::from_slice::<Value>(&op_raw)
+            {
+                let op_obj = op_val.get("operation").unwrap_or(&op_val);
+                let phase = op_obj["phase"].as_str().unwrap_or_default();
+                if phase == "Succeeded" {
+                    break;
+                }
+                if phase == "Failed" || phase == "Cancelled" {
+                    let err = op_obj["error"]
+                        .as_str()
+                        .unwrap_or("sandbox start failed");
+                    return DockerHttpResponse::error(500, format!("sandbox start failed: {err}"));
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return DockerHttpResponse::error(
+                    500,
+                    format!("timed out waiting for sandbox {} to start", rec.sandbox_id),
+                );
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
 
     // 3. Project single-file bind mounts directly into the running sandbox filesystem.
     for sfb in &rec.single_file_binds {
@@ -1356,11 +1478,12 @@ async fn handle_container_start(state: &Arc<DockerShimState>, id_or_name: &str) 
     DockerHttpResponse::no_content()
 }
 
+#[allow(clippy::too_many_lines)]
 async fn handle_container_stop(state: &Arc<DockerShimState>, id_or_name: &str) -> DockerHttpResponse {
     let Some(cid) = state.resolve_container_id(id_or_name).await else {
         return DockerHttpResponse::error(404, format!("No such container: {id_or_name}"));
     };
-    let (tenant, sandbox_id, image, name, notify) = {
+    let (tenant, sandbox_id, image, name, mounts, notify) = {
         let guard = state.containers.lock().await;
         let Some(rec) = guard.get(&cid) else {
             return DockerHttpResponse::error(404, format!("No such container: {id_or_name}"));
@@ -1370,37 +1493,82 @@ async fn handle_container_stop(state: &Arc<DockerShimState>, id_or_name: &str) -
             rec.sandbox_id.clone(),
             rec.image.clone(),
             rec.name.clone(),
+            rec.mounts.clone(),
             Arc::clone(&rec.exit_notify),
         )
     };
     state.ingress_manager.unbind_sandbox(&sandbox_id).await;
 
-    let (st, state_raw) = state
+    if let Ok(sb) = state
         .control_server
-        .dispatch_json(
-            "GET",
-            &format!("/v1/state?tenant={tenant}&sandbox={sandbox_id}"),
-            None,
-            &[],
-        )
-        .await;
-    if st == 200
-        && let Ok(val) = serde_json::from_slice::<Value>(&state_raw)
+        .get_sandbox_typed(&tenant, &sandbox_id)
+        .await
     {
-        let rev = val["revision"].as_u64().unwrap_or(1);
         let destroy_body = json!({
             "op": "destroy",
             "tenant": tenant,
             "sandbox": sandbox_id,
-            "expected_revision": rev,
+            "expected_revision": sb.revision,
             "idempotency_key": format!("dkr-stop-{}-{}", &cid[..12], unix_now_secs()),
         })
         .to_string()
         .into_bytes();
-        let _ = state
+        let (_, destroy_raw) = state
             .control_server
             .dispatch_json("POST", "/v1/command?wait_ms=15000", None, &destroy_body)
             .await;
+        if let Ok(dval) = serde_json::from_slice::<Value>(&destroy_raw)
+            && let Some(op_id) = dval["operation_id"].as_str()
+        {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+            while tokio::time::Instant::now() < deadline {
+                let (ost, oraw) = state
+                    .control_server
+                    .dispatch_json(
+                        "GET",
+                        &format!("/v1/operation/{op_id}?wait_ms=2000"),
+                        None,
+                        &[],
+                    )
+                    .await;
+                if ost == 200
+                    && let Ok(ov) = serde_json::from_slice::<Value>(&oraw)
+                {
+                    let phase = ov
+                        .get("operation")
+                        .unwrap_or(&ov)["phase"]
+                        .as_str()
+                        .unwrap_or_default();
+                    if matches!(phase, "Succeeded" | "Failed" | "Cancelled") {
+                        break;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        }
+    }
+    // Explicitly detach any mounted persistent volumes so immediate `docker compose down -v`
+    // or immediate recreate (`down` -> `up`) never races async terminal-state detachment.
+    for mount in &mounts {
+        if mount.kind == MountKind::Volume
+            && let Some(vol) = &mount.volume
+        {
+            let detach_body = json!({
+                "tenant": tenant,
+                "sandbox": sandbox_id,
+            })
+            .to_string()
+            .into_bytes();
+            let _ = state
+                .control_server
+                .dispatch_json(
+                    "POST",
+                    &format!("/v1/volumes/{}/detach", vol.volume_id),
+                    None,
+                    &detach_body,
+                )
+                .await;
+        }
     }
 
     let auto_remove = {
@@ -1505,6 +1673,15 @@ async fn handle_container_list(state: &Arc<DockerShimState>, query: &str) -> Doc
     let mut items = Vec::new();
     for rec in guard.values() {
         if !all && !rec.running {
+            continue;
+        }
+        if !matches_docker_filters(
+            query,
+            &rec.id,
+            rec.name.trim_start_matches('/'),
+            &rec.labels,
+            Some(&rec.status),
+        ) {
             continue;
         }
         let ports: Vec<Value> = rec
@@ -1876,14 +2053,18 @@ async fn handle_exec_start<S>(
 
     let program = ex.cmd[0].clone();
     let args = ex.cmd[1..].to_vec();
+    let req_seq = DOCKER_SEQ.fetch_add(1, Ordering::Relaxed);
     let exec_payload = json!({
         "tenant": container.tenant,
         "sandbox": container.sandbox_id,
+        "idempotency_key": format!("dkr-exec-{}-{req_seq}", &ex.id[..12]),
+        "request_id": req_seq,
         "program": program,
         "args": args,
         "cwd": ex.working_dir.or(container.working_dir),
         "env": ex.env,
         "timeout_ms": 60_000,
+        "wait_ms": 30_000,
     })
     .to_string()
     .into_bytes();
@@ -1915,21 +2096,42 @@ async fn handle_exec_start<S>(
         .control_server
         .dispatch_json("POST", "/v1/exec?wait_ms=60000", None, &exec_payload)
         .await;
-    let parsed: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({}));
-    let exit_code = parsed["exit_code"]
+    let mut parsed: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({}));
+    if parsed.get("result").is_none()
+        && let Some(op_id) = parsed["operation_id"].as_str().map(ToOwned::to_owned)
+    {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        while tokio::time::Instant::now() < deadline {
+            let (st, poll_raw) = state
+                .control_server
+                .dispatch_json(
+                    "GET",
+                    &format!("/v1/exec/{op_id}?wait_ms=5000"),
+                    None,
+                    &[],
+                )
+                .await;
+            if st == 200
+                && let Ok(val) = serde_json::from_slice::<Value>(&poll_raw)
+            {
+                let phase = val["phase"].as_str().unwrap_or_default();
+                if val.get("result").is_some()
+                    || matches!(phase, "Succeeded" | "Failed" | "Cancelled")
+                {
+                    parsed = val;
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+    let res_obj = parsed.get("result").unwrap_or(&parsed);
+    let exit_code = res_obj["exit_code"]
         .as_i64()
         .and_then(|c| i32::try_from(c).ok())
         .unwrap_or(0);
-    let stdout_bytes = parsed["stdout"]
-        .as_str()
-        .unwrap_or_default()
-        .as_bytes()
-        .to_vec();
-    let stderr_bytes = parsed["stderr"]
-        .as_str()
-        .unwrap_or_default()
-        .as_bytes()
-        .to_vec();
+    let stdout_bytes = json_bytes_or_str(res_obj.get("stdout"));
+    let stderr_bytes = json_bytes_or_str(res_obj.get("stderr"));
 
     if let Some(rec) = state.execs.lock().await.get_mut(exec_id) {
         rec.running = false;
@@ -2168,6 +2370,45 @@ async fn write_http_response<W: AsyncWrite + Unpin>(
     writer.flush().await
 }
 
+fn sanitize_mabox_id(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        "mabox".to_owned()
+    } else {
+        trimmed.chars().take(63).collect()
+    }
+}
+
+fn normalize_docker_image_ref(raw: &str) -> String {
+    let mut s = raw.trim();
+    for prefix in [
+        "docker.io/library/",
+        "index.docker.io/library/",
+        "registry-1.docker.io/library/",
+        "docker.io/",
+        "index.docker.io/",
+        "library/",
+    ] {
+        if let Some(stripped) = s.strip_prefix(prefix) {
+            s = stripped;
+            break;
+        }
+    }
+    if s.contains(':') || s.contains('@') {
+        s.to_owned()
+    } else {
+        format!("{s}:latest")
+    }
+}
+
 fn find_image<'a>(
     images: &'a HashMap<String, DockerImageRecord>,
     name: &str,
@@ -2175,15 +2416,113 @@ fn find_image<'a>(
     if let Some(img) = images.get(name) {
         return Some(img);
     }
-    let with_latest = if name.contains(':') || name.contains('@') {
-        name.to_owned()
-    } else {
-        format!("{name}:latest")
-    };
+    let norm_query = normalize_docker_image_ref(name);
     images.values().find(|img| {
         img.id.starts_with(name)
-            || img.repo_tags.iter().any(|t| t == name || t == &with_latest)
+            || img
+                .repo_tags
+                .iter()
+                .any(|t| t == name || normalize_docker_image_ref(t) == norm_query)
     })
+}
+
+fn json_object_to_btreemap(val: Option<&Value>) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    if let Some(obj) = val.and_then(Value::as_object) {
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                map.insert(k.clone(), s.to_owned());
+            }
+        }
+    }
+    map
+}
+
+fn extract_filter_values(val: &Value) -> Vec<String> {
+    match val {
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(ToOwned::to_owned)
+            .collect(),
+        Value::Object(obj) => obj
+            .iter()
+            .filter(|(_, v)| v.as_bool() != Some(false))
+            .map(|(k, _)| k.clone())
+            .collect(),
+        Value::String(s) => vec![s.clone()],
+        _ => Vec::new(),
+    }
+}
+
+fn matches_docker_filters(
+    query: &str,
+    id: &str,
+    name: &str,
+    labels: &BTreeMap<String, String>,
+    status: Option<&str>,
+) -> bool {
+    let params = parse_query_params(query);
+    let Some(raw_filters) = params.get("filters").filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw_filters) else {
+        return true;
+    };
+    for (filter_key, filter_val) in map {
+        let wanted = extract_filter_values(&filter_val);
+        if wanted.is_empty() {
+            continue;
+        }
+        match filter_key.as_str() {
+            "label" => {
+                // Docker requires ALL label filter entries to match.
+                for rule in &wanted {
+                    let ok = if let Some((k, v)) = rule.split_once('=') {
+                        labels.get(k).is_some_and(|actual| actual == v)
+                    } else {
+                        labels.contains_key(rule)
+                    };
+                    if !ok {
+                        return false;
+                    }
+                }
+            }
+            "name" => {
+                if !wanted.iter().any(|w| {
+                    let clean = w.trim_start_matches('^').trim_end_matches('$');
+                    name == clean || name.contains(clean)
+                }) {
+                    return false;
+                }
+            }
+            "id" => {
+                if !wanted.iter().any(|w| id.starts_with(w)) {
+                    return false;
+                }
+            }
+            "status" => {
+                if let Some(st) = status
+                    && !wanted.iter().any(|w| w.eq_ignore_ascii_case(st))
+                {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn json_bytes_or_str(val: Option<&Value>) -> Vec<u8> {
+    match val {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| v.as_u64().and_then(|b| u8::try_from(b).ok()))
+            .collect(),
+        Some(Value::String(s)) => s.as_bytes().to_vec(),
+        _ => Vec::new(),
+    }
 }
 
 fn json_string_array(val: Option<&Value>) -> Vec<String> {

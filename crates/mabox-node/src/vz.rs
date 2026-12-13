@@ -4468,16 +4468,27 @@ fn build_guest_mount_script(
                 };
                 // On macOS hosts lacking Homebrew `e2fsprogs`, the host creates a
                 // sparse backing file and lets the Linux guest format it on first mount.
-                // Always try mounting first so an existing filesystem is never reformatted;
-                // only run `mkfs.ext4` when mount fails AND `blkid` reports empty output.
-                if bm.read_only {
-                    script_lines.push(format!(
-                        "mkdir -p {mp} && (mount -t ext4 -o {ext4_opts} {dev} {mp} || mount -t xfs -o {xfs_opts} {dev} {mp})"
-                    ));
-                } else {
-                    script_lines.push(format!(
-                        "mkdir -p {mp} && (mount -t ext4 -o {ext4_opts} {dev} {mp} 2>/dev/null || mount -t xfs -o {xfs_opts} {dev} {mp} 2>/dev/null || (([ -z \"$(blkid {dev} 2>/dev/null)\" ] && (mkfs.ext4 -F -q -L mabox-vol {dev} || /sbin/mkfs.ext4 -F -q -L mabox-vol {dev} || mke2fs -t ext4 -F -q -L mabox-vol {dev})) && mount -t ext4 -o {ext4_opts} {dev} {mp}))"
-                    ));
+                // Delegate the blank-disk format permission to the verified pure FSM
+                // (`INV-S30`, `HW-240-VZ-2`): always try mounting first so an existing
+                // filesystem is never reformatted; only emit `mkfs.ext4` fallback when
+                // the pure FSM authorizes `FormatBlankExt4AndMount` and `blkid` is empty.
+                let blank_fallback =
+                    mabox_core::fsm::local_volume_container::evaluate_block_volume_mount_action(
+                        bm.read_only,
+                        false,
+                        false,
+                    );
+                match blank_fallback {
+                    mabox_core::fsm::local_volume_container::BlockVolumeMountAction::FormatBlankExt4AndMount => {
+                        script_lines.push(format!(
+                            "mkdir -p {mp} && (mount -t ext4 -o {ext4_opts} {dev} {mp} 2>/dev/null || mount -t xfs -o {xfs_opts} {dev} {mp} 2>/dev/null || (([ -z \"$(blkid {dev} 2>/dev/null)\" ] && (mkfs.ext4 -F -q -L mabox-vol {dev} || /sbin/mkfs.ext4 -F -q -L mabox-vol {dev} || mke2fs -t ext4 -F -q -L mabox-vol {dev})) && mount -t ext4 -o {ext4_opts} {dev} {mp}))"
+                        ));
+                    }
+                    _ => {
+                        script_lines.push(format!(
+                            "mkdir -p {mp} && (mount -t ext4 -o {ext4_opts} {dev} {mp} || mount -t xfs -o {xfs_opts} {dev} {mp})"
+                        ));
+                    }
                 }
             } else {
                 let opts = if bm.read_only {

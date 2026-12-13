@@ -4,7 +4,7 @@
 //! Uses a safe, zero-dependency pure-Rust YAML subset parser (preserving
 //! `deny.toml` and `--locked` without pulling deprecated `unsafe-libyaml`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -968,45 +968,12 @@ pub(crate) fn build_compose_mesh_peers_env(
 pub(crate) fn topological_service_order(
     services: &BTreeMap<String, ComposeService>,
 ) -> Result<Vec<String>, String> {
-    let mut in_degree: BTreeMap<String, usize> = BTreeMap::new();
-    let mut dependents: HashMap<String, Vec<String>> = HashMap::new();
-    for name in services.keys() {
-        in_degree.insert(name.clone(), 0);
-    }
-    for (name, svc) in services {
-        for dep in svc.depends_on.keys() {
-            if !services.contains_key(dep) {
-                return Err(format!(
-                    "compose service {name:?} depends_on unknown service {dep:?}"
-                ));
-            }
-            *in_degree.entry(name.clone()).or_insert(0) += 1;
-            dependents.entry(dep.clone()).or_default().push(name.clone());
-        }
-    }
-    let mut queue: VecDeque<String> = in_degree
+    let graph: BTreeMap<String, Vec<String>> = services
         .iter()
-        .filter(|(_, deg)| **deg == 0)
-        .map(|(k, _)| k.clone())
+        .map(|(name, svc)| (name.clone(), svc.depends_on.keys().cloned().collect()))
         .collect();
-    let mut order = Vec::with_capacity(services.len());
-    while let Some(cur) = queue.pop_front() {
-        order.push(cur.clone());
-        if let Some(children) = dependents.get(&cur) {
-            for child in children {
-                if let Some(deg) = in_degree.get_mut(child) {
-                    *deg -= 1;
-                    if *deg == 0 {
-                        queue.push_back(child.clone());
-                    }
-                }
-            }
-        }
-    }
-    if order.len() != services.len() {
-        return Err("compose `depends_on` contains a dependency cycle".to_owned());
-    }
-    Ok(order)
+    mabox_core::fsm::compose_mesh::evaluate_compose_topological_order(&graph)
+        .map_err(|err| err.to_string())
 }
 
 /// Parses a Compose YAML document into [`ComposeFile`].

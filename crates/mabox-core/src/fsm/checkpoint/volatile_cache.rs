@@ -665,20 +665,20 @@ mod tests {
     fn isolated_single_condition_rejection_guards_for_pin_expire_tag_and_spillover() {
         // 1. Absent slot rejections (PinEntry, ExpirePinLease, StartColdSpillover, EvictByTag).
         let absent = VolatileCacheLifecycleState::new(1024, 2);
-        assert!(
-            VolatileCacheLifecycleFsm::step(&absent, &VolatileCacheLifecycleEvent::PinEntry)
-                .is_err()
+        assert_eq!(
+            VolatileCacheLifecycleFsm::step(&absent, &VolatileCacheLifecycleEvent::PinEntry),
+            Err("cannot_pin_absent_stale_or_maxed_entry")
         );
-        assert!(
-            VolatileCacheLifecycleFsm::step(&absent, &VolatileCacheLifecycleEvent::ExpirePinLease)
-                .is_err()
+        assert_eq!(
+            VolatileCacheLifecycleFsm::step(&absent, &VolatileCacheLifecycleEvent::ExpirePinLease),
+            Err("pin_lease_expiry_requires_live_unexpired_pin")
         );
-        assert!(
+        assert_eq!(
             VolatileCacheLifecycleFsm::step(
                 &absent,
                 &VolatileCacheLifecycleEvent::StartColdSpillover,
-            )
-            .is_err()
+            ),
+            Err("cold_spillover_requires_live_current_tag_idle_slot")
         );
         let absent_evict =
             VolatileCacheLifecycleFsm::step(&absent, &VolatileCacheLifecycleEvent::EvictByTag)
@@ -692,17 +692,17 @@ mod tests {
         );
         assert_eq!(absent_evict.state.phase, VolatileSlotPhase::Absent);
 
-        // 2. Live + unpinned + current-tag slot: ExpirePinLease rejected (pin_refs == 0).
+        // 2. Live + unpinned + current-tag slot: ExpirePinLease rejected by step guard (not post-invariant).
         let live_unpinned =
             VolatileCacheLifecycleFsm::step(&absent, &VolatileCacheLifecycleEvent::PutVolatile)
                 .expect("put")
                 .state;
-        assert!(
+        assert_eq!(
             VolatileCacheLifecycleFsm::step(
                 &live_unpinned,
                 &VolatileCacheLifecycleEvent::ExpirePinLease,
-            )
-            .is_err()
+            ),
+            Err("pin_lease_expiry_requires_live_unexpired_pin")
         );
 
         // 3. Live + obsolete-tag (slot_tag_gen < current_tag_gen) + pin_refs < max_pin_refs + Idle:

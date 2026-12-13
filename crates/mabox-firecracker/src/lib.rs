@@ -1048,8 +1048,7 @@ impl HostKernelCapabilities {
         #[cfg(target_os = "linux")]
         {
             std::fs::read_to_string("/proc/sys/kernel/osrelease")
-                .map(|s| Self::from_osrelease(&s))
-                .unwrap_or_default()
+                .map_or_default(|s| Self::from_osrelease(&s))
         }
         #[cfg(not(target_os = "linux"))]
         {

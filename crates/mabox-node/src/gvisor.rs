@@ -3649,21 +3649,25 @@ impl GVisorRuntime {
     }
 
     /// Prepares live gVisor containers for a rolling `mabox-node-agent` hot
-    /// upgrade (`KillMode=process`): drains pending async CAS uploads, keeps
+    /// upgrade (`KillMode=process`): drains pending async CAS uploads, detaches
     /// proxy-less containers alive for Track A 0 ms reattach, marks containers
     /// with an in-process `mabox-proxy` fail-closed, and stops idle pre-warmed
     /// network slots without touching live container `veth`s.
     pub fn prepare_for_upgrade(&mut self) -> UpgradeDrainReport {
         let _ = self.platform.flush_async_uploads(Duration::from_secs(10));
         let mut report = UpgradeDrainReport::default();
-        for (id, record) in &self.sandboxes {
+        for (id, mut record) in self.sandboxes.drain() {
             if record.proxy_handle.is_none() {
                 report.detached_for_reattach.push(id.as_str().to_owned());
             } else {
+                if let Some(mut handle) = record.proxy_handle.take() {
+                    handle.shutdown();
+                }
                 self.platform.remove_detached(id.as_str());
                 report.marked_fail_closed.push(id.as_str().to_owned());
             }
         }
+        self.evicted_paused.clear();
         self.platform.shutdown();
         report
     }
@@ -4860,6 +4864,24 @@ impl GVisorRuntime {
                 stderr: stderr.trim().to_owned(),
             })
         }
+    }
+}
+
+impl Drop for GVisorRuntime {
+    fn drop(&mut self) {
+        // Any sandboxes remaining here were NOT detached via `prepare_for_upgrade()`.
+        // Destroy them cleanly so live `runsc` containers, shared GPU allocations,
+        // network slots, and temporary bundle directories are never leaked.
+        let ids: Vec<SandboxId> = self.sandboxes.keys().cloned().collect();
+        for id in ids {
+            let _ = self.destroy(&id);
+        }
+        let evicted_ids: Vec<SandboxId> = self.evicted_paused.keys().cloned().collect();
+        for id in evicted_ids {
+            let _ = self.destroy(&id);
+        }
+        self.sandboxes.clear();
+        self.evicted_paused.clear();
     }
 }
 
@@ -9202,5 +9224,81 @@ exit 0
         assert_eq!(err_cb_bytes, 140_000);
         assert!(res.stdout.iter().all(|&b| b == b'O'));
         assert!(res.stderr.iter().all(|&b| b == b'E'));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drop_releases_live_sandboxes_and_shared_gpus_when_not_upgrading() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("mabox-gvisor-drop-cleanup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir dir");
+        let base_rootfs = dir.join("base-rootfs");
+        fs::create_dir_all(&base_rootfs).expect("mkdir rootfs");
+        let log_file = dir.join("runsc.log");
+        let mock_runsc = dir.join("mock-runsc.sh");
+        fs::write(
+            &mock_runsc,
+            format!(
+                r#"#!/bin/sh
+echo "$@" >> "{}"
+exit 0
+"#,
+                log_file.display()
+            ),
+        )
+        .expect("write mock runsc");
+        fs::set_permissions(&mock_runsc, fs::Permissions::from_mode(0o755)).expect("chmod mock");
+
+        let shared_gpus = Arc::new(Mutex::new(BTreeSet::new()));
+        let mut cfg = GVisorRuntimeConfig::new(&mock_runsc, &dir, dir.join("state"))
+            .with_capacity(4, 4096)
+            .with_gpus(2, vec!["gpu0".to_owned(), "gpu1".to_owned()])
+            .with_overlayfs(false)
+            .with_network_mode(GVisorNetworkMode::None)
+            .with_network_backend(GVisorNetworkBackend::DryRun);
+        cfg.shared_allocated_gpus = Some(Arc::clone(&shared_gpus));
+        cfg.default_rootfs_dir = Some(base_rootfs);
+
+        let sb1 = SandboxId::new("sb-gv-drop-1").expect("sb1");
+        let bundle_dir = dir.join("state/bundles/sb-gv-drop-1");
+        {
+            let mut rt = GVisorRuntime::new(cfg);
+            let spec = SandboxSpec {
+                image_ref: "python:3.12".to_owned(),
+                vcpu_count: 1,
+                memory_mib: 512,
+                hard_ttl: None,
+                lease_ttl: None,
+                renewal_window: Duration::from_secs(30),
+            };
+            let policy = SandboxPolicy {
+                gpu_count: 1,
+                ..SandboxPolicy::default()
+            };
+            rt.launch_with_policy(&sb1, &spec, &policy)
+                .expect("launch sb1");
+            assert_eq!(shared_gpus.lock().expect("lock").len(), 1);
+            assert!(bundle_dir.exists());
+            // Drop `rt` without calling `destroy` or `prepare_for_upgrade`.
+        }
+
+        assert!(
+            shared_gpus.lock().expect("lock").is_empty(),
+            "dropping GVisorRuntime must release shared GPU allocations"
+        );
+        assert!(
+            !bundle_dir.exists(),
+            "dropping GVisorRuntime must clean up owned bundle directory"
+        );
+        let log = fs::read_to_string(&log_file).unwrap_or_default();
+        assert!(
+            log.contains("delete --force sb-gv-drop-1"),
+            "dropping GVisorRuntime must invoke runsc delete --force, log={log}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

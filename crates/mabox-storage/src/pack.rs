@@ -198,6 +198,18 @@ impl PackItemDedupIndex {
     }
 }
 
+struct ActivePartitionSegment {
+    file: File,
+    hasher: Sha256,
+    bytes_read: u64,
+}
+
+enum ChainedPartitionState {
+    Idle,
+    Open(Box<ActivePartitionSegment>),
+    Failed,
+}
+
 /// Zero-copy sequential reader chaining ordered per-partition staging files
 /// into one contiguous byte stream while computing per-partition SHA-256
 /// digests on the fly (`ADR-021`).
@@ -207,18 +219,20 @@ impl PackItemDedupIndex {
 pub struct ChainedPartitionReader {
     segments: Vec<(String, PathBuf, u64)>,
     current_idx: usize,
-    current_file: Option<File>,
-    current_hasher: Option<Sha256>,
-    current_bytes_read: u64,
+    state: ChainedPartitionState,
     completed: CompletedPartitionDigests,
 }
 
 impl std::fmt::Debug for ChainedPartitionReader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let current_bytes_read = match &self.state {
+            ChainedPartitionState::Open(active) => active.bytes_read,
+            ChainedPartitionState::Idle | ChainedPartitionState::Failed => 0,
+        };
         f.debug_struct("ChainedPartitionReader")
             .field("segment_count", &self.segments.len())
             .field("current_idx", &self.current_idx)
-            .field("current_bytes_read", &self.current_bytes_read)
+            .field("current_bytes_read", &current_bytes_read)
             .finish_non_exhaustive()
     }
 }
@@ -234,35 +248,41 @@ impl ChainedPartitionReader {
             Self {
                 segments,
                 current_idx: 0,
-                current_file: None,
-                current_hasher: None,
-                current_bytes_read: 0,
+                state: ChainedPartitionState::Idle,
                 completed: Arc::clone(&completed),
             },
             completed,
         )
     }
 
-    fn finish_current_segment(&mut self) -> io::Result<()> {
-        let (part_key, _, expected) = &self.segments[self.current_idx];
-        if self.current_bytes_read != *expected {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "partition {part_key:?} staged file size mismatch: read {} != expected {expected}",
-                    self.current_bytes_read
-                ),
-            ));
-        }
-        let hasher = self.current_hasher.take().unwrap_or_else(Sha256::new);
+    #[cfg(test)]
+    fn has_active_segment(&self) -> bool {
+        matches!(self.state, ChainedPartitionState::Open(_))
+    }
+
+    fn record_completed_segment(&mut self, part_key: String, hasher: Sha256, bytes_read: u64) {
         let digest = Digest(hex_encode(&hasher.finalize()));
         self.completed
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push((part_key.clone(), digest, self.current_bytes_read));
-        self.current_file = None;
-        self.current_bytes_read = 0;
+            .push((part_key, digest, bytes_read));
         self.current_idx += 1;
+    }
+
+    fn finish_open_segment(&mut self, active: ActivePartitionSegment) -> io::Result<()> {
+        let (part_key, _, expected) = &self.segments[self.current_idx];
+        if active.bytes_read != *expected {
+            self.state = ChainedPartitionState::Failed;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "partition {part_key:?} staged file size mismatch: read {} != expected {expected}",
+                    active.bytes_read
+                ),
+            ));
+        }
+        let part_key = part_key.clone();
+        self.record_completed_segment(part_key, active.hasher, active.bytes_read);
         Ok(())
     }
 }
@@ -272,34 +292,59 @@ impl Read for ChainedPartitionReader {
         if buf.is_empty() {
             return Ok(0);
         }
+        if matches!(self.state, ChainedPartitionState::Failed) {
+            return Err(io::Error::other(
+                "chained partition reader failed on an earlier segment error",
+            ));
+        }
         loop {
             if self.current_idx >= self.segments.len() {
                 return Ok(0);
             }
-            if self.current_file.is_none() {
-                let (_, path, expected) = &self.segments[self.current_idx];
-                self.current_hasher = Some(Sha256::new());
-                self.current_bytes_read = 0;
+            if matches!(self.state, ChainedPartitionState::Idle) {
+                let (part_key, path, expected) = &self.segments[self.current_idx];
                 if *expected == 0 {
-                    self.finish_current_segment()?;
+                    let part_key = part_key.clone();
+                    self.record_completed_segment(part_key, Sha256::new(), 0);
                     continue;
                 }
                 let file = File::open(path)?;
-                self.current_file = Some(file);
+                self.state = ChainedPartitionState::Open(Box::new(ActivePartitionSegment {
+                    file,
+                    hasher: Sha256::new(),
+                    bytes_read: 0,
+                }));
             }
-            let n = match self.current_file.as_mut() {
-                Some(file) => file.read(buf)?,
-                None => 0,
+            let read_res = match &mut self.state {
+                ChainedPartitionState::Open(active) => active.file.read(buf),
+                ChainedPartitionState::Idle => Ok(0),
+                ChainedPartitionState::Failed => {
+                    return Err(io::Error::other(
+                        "chained partition reader failed on an earlier segment error",
+                    ));
+                }
             };
-            if n == 0 {
-                self.finish_current_segment()?;
-                continue;
+            match read_res {
+                Ok(0) => {
+                    if let ChainedPartitionState::Open(active) =
+                        std::mem::replace(&mut self.state, ChainedPartitionState::Idle)
+                    {
+                        self.finish_open_segment(*active)?;
+                    }
+                }
+                Ok(n) => {
+                    if let ChainedPartitionState::Open(active) = &mut self.state {
+                        active.hasher.update(&buf[..n]);
+                        active.bytes_read = active.bytes_read.saturating_add(n as u64);
+                    }
+                    return Ok(n);
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => return Err(err),
+                Err(err) => {
+                    self.state = ChainedPartitionState::Failed;
+                    return Err(err);
+                }
             }
-            if let Some(hasher) = self.current_hasher.as_mut() {
-                hasher.update(&buf[..n]);
-            }
-            self.current_bytes_read = self.current_bytes_read.saturating_add(n as u64);
-            return Ok(n);
         }
     }
 }
@@ -2787,5 +2832,47 @@ mod tests {
         assert_eq!(items[1].1, b"t2-data");
 
         uploader.shutdown();
+    }
+
+    #[test]
+    fn chained_partition_reader_does_not_tear_state_on_open_or_truncation_error() {
+        let tmp = TempDir::new("chained-reader-tear");
+        let missing = tmp.0.join("does-not-exist.part");
+
+        // 1. Early return on `File::open` error must NOT leave `current_hasher` populated
+        //    while `current_file` is absent.
+        let (mut reader, _completed) =
+            ChainedPartitionReader::new(vec![("p0".to_owned(), missing, 16)]);
+        let mut buf = [0_u8; 16];
+        let err = reader
+            .read(&mut buf)
+            .expect_err("missing segment must return io error");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(
+            !reader.has_active_segment(),
+            "failed File::open must not leave torn active segment state"
+        );
+
+        // 2. Size mismatch on truncated staging file must release open segment state
+        //    and fail closed on subsequent reads.
+        let truncated = tmp.0.join("truncated.part");
+        fs::write(&truncated, b"short").expect("write truncated");
+        let (mut reader2, completed2) =
+            ChainedPartitionReader::new(vec![("p0".to_owned(), truncated, 10)]);
+        let n = reader2.read(&mut buf).expect("first partial read");
+        assert_eq!(n, 5);
+        let err2 = reader2
+            .read(&mut buf)
+            .expect_err("EOF before expected bytes must return InvalidData");
+        assert_eq!(err2.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            !reader2.has_active_segment(),
+            "size-mismatch error must clear active segment instead of leaking open handles"
+        );
+        assert!(
+            reader2.read(&mut buf).is_err(),
+            "subsequent reads after terminal size-mismatch error must fail closed"
+        );
+        assert!(completed2.lock().unwrap().is_empty());
     }
 }

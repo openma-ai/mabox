@@ -2840,7 +2840,7 @@ impl FirecrackerRuntime {
         mut self,
         backend: Arc<dyn mabox_storage::WritableCloneBackend>,
     ) -> Self {
-        self.storage = self.storage.with_writable_clone_backend(backend);
+        self.storage = self.storage.clone().with_writable_clone_backend(backend);
         self
     }
 
@@ -7143,6 +7143,19 @@ impl FirecrackerRuntime {
         }
         session.start().map_err(FirecrackerRuntimeError::Api)?;
         Ok(session)
+    }
+}
+
+impl Drop for FirecrackerRuntime {
+    fn drop(&mut self) {
+        // Any sandboxes remaining here were NOT detached via `prepare_for_upgrade()`.
+        // Destroy them cleanly so live Firecracker child VMM processes, UFFD/ublk
+        // handles, TAP slots, and cgroups are never leaked on runtime teardown.
+        let ids: Vec<SandboxId> = self.sandboxes.keys().cloned().collect();
+        for id in ids {
+            let _ = self.destroy(&id);
+        }
+        self.sandboxes.clear();
     }
 }
 
@@ -14659,6 +14672,96 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         // killing it still turns it into a zombie until waited, so check with `nix` or clean up.
         let _ = exited;
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drop_terminates_live_firecracker_child_when_not_prepared_for_upgrade() {
+        let root = short_unix_temp_dir().join(format!(
+            "mabox-fc-drop-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+                % 1_000_000
+        ));
+        std::fs::create_dir_all(&root).expect("temp dir");
+        let base_rootfs = root.join("base-rootfs.ext4");
+        std::fs::write(&base_rootfs, b"drop-base-rootfs").expect("write rootfs");
+        let state_dir = root.join("state");
+
+        let mut cfg = super::FirecrackerRuntimeConfig::new("/bin/true", "/vmlinux", &state_dir);
+        cfg.tap_network.enabled = true;
+        cfg.tap_network.backend = super::TapBackendKind::DryRun;
+
+        let child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn dummy vmm");
+        let vmm_pid = child.id();
+        assert!(super::process_alive(vmm_pid));
+
+        {
+            let mut rt = FirecrackerRuntime::new(cfg);
+            let live_id = SandboxId::new("sb-fc-drop-1").expect("id");
+            let base_blob = rt.storage.put_file(&base_rootfs).expect("put base");
+            let writable = rt
+                .storage
+                .create_writable_layer(live_id.as_str(), &base_blob.digest)
+                .expect("writable");
+            let live_dir = rt.sandbox_dir(&live_id);
+            std::fs::create_dir_all(&live_dir).expect("mkdir live");
+            let socket_path = live_dir.join("firecracker.sock");
+            let vsock_path = live_dir.join("guest.vsock");
+            let pid_path = live_dir.join("firecracker.pid");
+
+            rt.sandboxes.insert(
+                live_id,
+                super::FirecrackerRecord {
+                    process: super::FirecrackerProcess::Spawned(child),
+                    session: mabox_firecracker::FirecrackerSession::new(&socket_path),
+                    guest_agent: GuestAgentClient::new(&vsock_path, super::GUEST_AGENT_PORT),
+                    socket_path,
+                    vsock_path,
+                    base_layer: base_blob.digest,
+                    writable_rootfs: writable.path,
+                    ublk_rootfs: None,
+                    memory_file: None,
+                    owns_memory_file: false,
+                    uffd_server: None,
+                    lazy_memory_view: None,
+                    egress_proxy: None,
+                    proxy_env: std::collections::BTreeMap::new(),
+                    balloon_enabled: false,
+                    balloon_mib: 0,
+                    huge_pages: None,
+                    lazy_memory_provider: None,
+                    lazy_memory_lease: None,
+                    pid_path,
+                    last_checkpoint: None,
+                    spec: Some(spec()),
+                    policy: SandboxPolicy::default(),
+                    tap_attachment: None,
+                    cpu_pin_lease: None,
+                    cgroup_dir: None,
+                    vfs_pmem_slab: None,
+                    lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
+                    admission: mabox_core::fsm::node::PostRestoreAdmissionFsm::new_fresh_boot(),
+                },
+            );
+            // Drop `rt` without calling `destroy` or `prepare_for_upgrade`.
+        }
+
+        let still_alive = super::process_alive(vmm_pid);
+        if still_alive {
+            super::terminate_process(vmm_pid);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            !still_alive,
+            "dropping FirecrackerRuntime without prepare_for_upgrade must terminate live child VMM"
+        );
     }
 
     #[test]

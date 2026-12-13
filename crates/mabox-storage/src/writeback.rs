@@ -267,10 +267,77 @@ struct ManagedChunkRecord {
     archived_by_local: bool,
 }
 
-struct ArchiveQueue {
+#[derive(Default)]
+struct DedupDigestQueue {
     pending: VecDeque<Digest>,
     in_queue: BTreeSet<Digest>,
-    shutdown: bool,
+}
+
+impl DedupDigestQueue {
+    fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    fn push_unique(&mut self, digest: Digest) -> bool {
+        if !self.in_queue.insert(digest.clone()) {
+            return false;
+        }
+        self.pending.push_back(digest);
+        true
+    }
+
+    fn pop(&mut self) -> Option<Digest> {
+        let next = self.pending.pop_front()?;
+        self.in_queue.remove(&next);
+        Some(next)
+    }
+}
+
+/// Explicit lifecycle enum for the Tier-2 background archiver work queue.
+/// Prevents enqueues once draining/closed and frees queue storage on close.
+enum ArchiveQueue {
+    Running(DedupDigestQueue),
+    Draining(DedupDigestQueue),
+    Closed,
+}
+
+impl ArchiveQueue {
+    fn new() -> Self {
+        Self::Running(DedupDigestQueue::default())
+    }
+
+    fn enqueue(&mut self, digest: Digest) -> bool {
+        match self {
+            Self::Running(q) => q.push_unique(digest),
+            Self::Draining(_) | Self::Closed => false,
+        }
+    }
+
+    fn begin_shutdown(&mut self) {
+        let current = std::mem::replace(self, Self::Closed);
+        *self = match current {
+            Self::Running(q) | Self::Draining(q) if !q.is_empty() => Self::Draining(q),
+            Self::Running(_) | Self::Draining(_) | Self::Closed => Self::Closed,
+        };
+    }
+
+    fn should_wait(&self) -> bool {
+        matches!(self, Self::Running(q) if q.is_empty())
+    }
+
+    fn pop_next(&mut self) -> Option<Digest> {
+        match self {
+            Self::Running(q) => q.pop(),
+            Self::Draining(q) => {
+                let next = q.pop();
+                if q.is_empty() {
+                    *self = Self::Closed;
+                }
+                next
+            }
+            Self::Closed => None,
+        }
+    }
 }
 
 /// Node-local Tier-2 `NVMe` write-back store attached to `PeerServerConfig::writeback_store`
@@ -384,11 +451,7 @@ impl Tier2WriteBackStore {
             dirty_pinned_bytes: AtomicU64::new(0),
             temp_nonce_seq: AtomicU64::new(1),
             metrics: Tier2WriteBackMetrics::default(),
-            archive_queue: Mutex::new(ArchiveQueue {
-                pending: VecDeque::new(),
-                in_queue: BTreeSet::new(),
-                shutdown: false,
-            }),
+            archive_queue: Mutex::new(ArchiveQueue::new()),
             archive_cv: Condvar::new(),
             shutdown_flag: AtomicBool::new(false),
             workers: Mutex::new(Vec::new()),
@@ -429,7 +492,7 @@ impl Tier2WriteBackStore {
                 .archive_queue
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            q.shutdown = true;
+            q.begin_shutdown();
             self.archive_cv.notify_all();
         }
         let handles = {
@@ -1187,11 +1250,9 @@ impl Tier2WriteBackStore {
             .archive_queue
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if q.shutdown || !q.in_queue.insert(digest.clone()) {
-            return;
+        if q.enqueue(digest.clone()) {
+            self.archive_cv.notify_one();
         }
-        q.pending.push_back(digest.clone());
-        self.archive_cv.notify_one();
     }
 
     fn archiver_loop(&self) {
@@ -1201,19 +1262,15 @@ impl Tier2WriteBackStore {
                     .archive_queue
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                while q.pending.is_empty() && !q.shutdown {
+                while q.should_wait() {
                     q = self
                         .archive_cv
                         .wait(q)
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
-                if q.shutdown && q.pending.is_empty() {
+                let Some(next) = q.pop_next() else {
                     return;
-                }
-                let Some(next) = q.pending.pop_front() else {
-                    continue;
                 };
-                q.in_queue.remove(&next);
                 next
             };
 

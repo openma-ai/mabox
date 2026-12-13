@@ -1,0 +1,218 @@
+// First-Principles ILVM specification for ADR-020 (`crates/mabox-protocol/src/acp.rs`):
+// Turn-aware ACP stdio session bridge lifecycle (outside `mabox-core`).
+//
+// Universal safety & liveness invariants:
+//   1. `INV_ACP_NO_MID_TURN_PAUSE`: Idle autopause MUST ONLY engage when zero
+//      `session/prompt` turns are in flight (`in_flight_prompt == false`).
+//   2. `INV_ACP_REPLAY_REQUIRES_INIT`: Reconnect handshake replay
+//      (`ReplayingInit` / `ReplayingLoad`) MUST ONLY occur when a cached
+//      `initialize` handshake requires replay (`init_cache == NeedsReplay`),
+//      and `ReplayingLoad` additionally requires a cached `sessionId`.
+//   3. `INV_ACP_CLOSED_ABSORBING`: Once local client stdio reaches EOF
+//      (`Closed`), the session MUST NEVER resurrect and retains zero queued
+//      sandbox frames.
+//   4. `INV_ACP_ACK_SOUNDNESS`: Every caller-visible directive ack requires
+//      its underlying state transition to have committed cleanly.
+//   5. `LIVE_ACP_RECONNECT_CONVERGES`: Under strong fairness, every session in
+//      `Connecting`, `ReplayingInit`, or `ReplayingLoad` eventually resolves to
+//      `Active`, `IdlePaused`, `Disconnected`, or `Closed`.
+
+module acp_session_fsm version 1
+
+type SessionPhase = enum { Disconnected, Connecting, ReplayingInit, ReplayingLoad, Active, IdlePaused, Closed }
+type InitCache = enum { Uncached, Ready, NeedsReplay }
+
+state AcpSession {
+  phase: SessionPhase = Disconnected,
+  init_cache: InitCache = Uncached,
+  has_session_id: bool = false,
+  in_flight_prompt: bool = false,
+  queued_msg: bool = false,
+  was_closed: bool = false,
+  pause_acked: bool = false,
+  replay_init_acked: bool = false,
+  replay_load_acked: bool = false,
+  replay_completed_acked: bool = false,
+  turn_finished_acked: bool = false,
+  mid_turn_error_emitted: bool = false,
+}
+
+effects {
+  mutating send_replay_init() -> () apply {
+    phase = ReplayingInit;
+    pause_acked = false;
+    replay_load_acked = false;
+    replay_completed_acked = false;
+    turn_finished_acked = false;
+  };
+  mutating send_replay_load() -> () apply {
+    phase = ReplayingLoad;
+    replay_init_acked = false;
+    replay_completed_acked = false;
+    turn_finished_acked = false;
+  };
+  mutating emit_pause_sandbox() -> () apply {
+    phase = IdlePaused;
+    replay_init_acked = false;
+    replay_load_acked = false;
+    replay_completed_acked = false;
+    turn_finished_acked = false;
+    if init_cache == Ready {
+      init_cache = NeedsReplay;
+    }
+  };
+  mutating emit_mid_turn_disconnect_error() -> () apply {
+    in_flight_prompt = false;
+    replay_init_acked = false;
+    replay_load_acked = false;
+    replay_completed_acked = false;
+    turn_finished_acked = false;
+    if init_cache == Uncached {
+      phase = Disconnected;
+    } else {
+      init_cache = NeedsReplay;
+      phase = IdlePaused;
+    }
+  };
+}
+
+invariant INV_ACP_NO_MID_TURN_PAUSE "Idle autopause MUST NEVER engage while a session/prompt turn is in flight" {
+  (phase == IdlePaused => in_flight_prompt == false) && (phase == Disconnected => in_flight_prompt == false) && (pause_acked == true => (phase == IdlePaused && in_flight_prompt == false))
+}
+
+invariant INV_ACP_REPLAY_REQUIRES_INIT "Handshake replay requires cached initialize marked NeedsReplay, and ReplayingLoad requires cached sessionId" {
+  (phase == ReplayingInit => init_cache == NeedsReplay) && (phase == ReplayingLoad => (init_cache == NeedsReplay && has_session_id == true))
+}
+
+invariant INV_ACP_CLOSED_ABSORBING "Once local client EOF closes the ACP session, it MUST NEVER resurrect or retain queued frames" {
+  (was_closed == true => phase == Closed) && (phase == Closed => (was_closed == true && queued_msg == false && pause_acked == false && replay_init_acked == false && replay_load_acked == false && replay_completed_acked == false && turn_finished_acked == false))
+}
+
+invariant INV_ACP_ACK_SOUNDNESS "Pause, replay, turn-finish, and mid-turn error acks require committed transitions" {
+  (replay_init_acked == true => (phase == ReplayingInit && init_cache == NeedsReplay)) && (replay_load_acked == true => (phase == ReplayingLoad && init_cache == NeedsReplay && has_session_id == true)) && (replay_completed_acked == true => (phase == Active && init_cache == Ready && queued_msg == false)) && (turn_finished_acked == true => (phase == Active && in_flight_prompt == false)) && (mid_turn_error_emitted == true => in_flight_prompt == false)
+}
+
+eventually strong_fair LIVE_ACP_RECONNECT_CONVERGES "Under strong fairness, Connecting and Replay phases eventually converge to Active, IdlePaused, Disconnected, or Closed" {
+  phase == Connecting || phase == ReplayingInit || phase == ReplayingLoad ~> phase == Active || phase == IdlePaused || phase == Disconnected || phase == Closed
+}
+
+flow client_wakes_session() requires (phase == Disconnected || phase == IdlePaused) && was_closed == false {
+  phase = Connecting;
+  queued_msg = true;
+  pause_acked = false;
+  mid_turn_error_emitted = false;
+  return Ok();
+}
+
+flow transport_connected_fresh() requires phase == Connecting && init_cache != NeedsReplay {
+  phase = Active;
+  queued_msg = false;
+  return Ok();
+}
+
+flow transport_connected_replay_init() requires phase == Connecting && init_cache == NeedsReplay {
+  @replay_init
+  perform send_replay_init() on {
+    Rejected | Ambiguous => {
+      return Err("replay_init_failed");
+    }
+  };
+  replay_init_acked = true;
+  return Ok();
+}
+
+flow replay_init_response_to_load() requires phase == ReplayingInit && init_cache == NeedsReplay && has_session_id == true {
+  @replay_load
+  perform send_replay_load() on {
+    Rejected | Ambiguous => {
+      return Err("replay_load_failed");
+    }
+  };
+  replay_load_acked = true;
+  return Ok();
+}
+
+flow replay_init_response_direct_active() requires phase == ReplayingInit && init_cache == NeedsReplay && has_session_id == false {
+  phase = Active;
+  init_cache = Ready;
+  queued_msg = false;
+  replay_init_acked = false;
+  replay_completed_acked = true;
+  return Ok();
+}
+
+flow replay_load_response_complete() requires phase == ReplayingLoad && init_cache == NeedsReplay && has_session_id == true {
+  phase = Active;
+  init_cache = Ready;
+  queued_msg = false;
+  replay_load_acked = false;
+  replay_completed_acked = true;
+  return Ok();
+}
+
+flow record_initialize_and_session() requires phase == Active && init_cache == Uncached {
+  init_cache = Ready;
+  has_session_id = true;
+  return Ok();
+}
+
+flow start_prompt_turn() requires phase == Active && in_flight_prompt == false {
+  in_flight_prompt = true;
+  turn_finished_acked = false;
+  mid_turn_error_emitted = false;
+  return Ok();
+}
+
+flow finish_prompt_turn() requires phase == Active && in_flight_prompt == true {
+  in_flight_prompt = false;
+  turn_finished_acked = true;
+  return Ok();
+}
+
+flow idle_tick_autopause() requires phase == Active && in_flight_prompt == false {
+  @idle_pause
+  perform emit_pause_sandbox() on {
+    Rejected | Ambiguous => {
+      return Err("pause_rejected");
+    }
+  };
+  pause_acked = true;
+  return Ok();
+}
+
+flow transport_closed_mid_turn() requires phase == Active && in_flight_prompt == true {
+  @mid_turn_disconnect
+  perform emit_mid_turn_disconnect_error() on {
+    Rejected | Ambiguous => {
+      return Err("disconnect_emit_failed");
+    }
+  };
+  mid_turn_error_emitted = true;
+  return Ok();
+}
+
+flow transport_closed_during_handshake() requires phase == Connecting || phase == ReplayingInit || phase == ReplayingLoad {
+  in_flight_prompt = false;
+  replay_init_acked = false;
+  replay_load_acked = false;
+  if init_cache == Uncached {
+    phase = Disconnected;
+  } else {
+    init_cache = NeedsReplay;
+    phase = IdlePaused;
+  }
+  return Ok();
+}
+
+flow client_eof_close() {
+  phase = Closed;
+  was_closed = true;
+  in_flight_prompt = false;
+  queued_msg = false;
+  pause_acked = false;
+  replay_init_acked = false;
+  replay_load_acked = false;
+  replay_completed_acked = false;
+  turn_finished_acked = false;
+  return Ok();
+}

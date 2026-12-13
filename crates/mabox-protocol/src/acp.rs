@@ -281,24 +281,98 @@ pub enum AcpAction {
     LogDiagnostic(String),
 }
 
+/// Internal data-carrying lifecycle phase eliminating illegal ghost states
+/// across replay IDs and idle timestamps (`AcpSessionFsm`).
+#[derive(Clone, Debug)]
+enum AcpSessionPhase {
+    Disconnected,
+    Connecting,
+    ReplayingInit { expected_init_id: String },
+    ReplayingLoad { expected_load_id: String },
+    Active { idle_since_ms: Option<u64> },
+    IdlePaused,
+    Closed,
+}
+
+impl AcpSessionPhase {
+    const fn public_state(&self) -> AcpSessionState {
+        match self {
+            Self::Disconnected => AcpSessionState::Disconnected,
+            Self::Connecting => AcpSessionState::Connecting,
+            Self::ReplayingInit { .. } => AcpSessionState::ReplayingInit,
+            Self::ReplayingLoad { .. } => AcpSessionState::ReplayingLoad,
+            Self::Active { .. } => AcpSessionState::Active,
+            Self::IdlePaused => AcpSessionState::IdlePaused,
+            Self::Closed => AcpSessionState::Closed,
+        }
+    }
+}
+
+/// Cached ACP `initialize` handshake state: replay is only representable when
+/// an `initialize` request was actually captured.
+#[derive(Clone, Debug, Default)]
+enum InitHandshakeCache {
+    #[default]
+    Uncached,
+    Ready(Value),
+    NeedsReplay(Value),
+}
+
+impl InitHandshakeCache {
+    fn record_initialize(&mut self, msg: Value) {
+        *self = match std::mem::take(self) {
+            Self::NeedsReplay(_) => Self::NeedsReplay(msg),
+            Self::Uncached | Self::Ready(_) => Self::Ready(msg),
+        };
+    }
+
+    fn mark_needs_replay_if_cached(&mut self) -> bool {
+        match std::mem::take(self) {
+            Self::Uncached => {
+                *self = Self::Uncached;
+                false
+            }
+            Self::Ready(req) | Self::NeedsReplay(req) => {
+                *self = Self::NeedsReplay(req);
+                true
+            }
+        }
+    }
+
+    fn mark_replayed(&mut self) {
+        if let Self::NeedsReplay(req) = std::mem::take(self) {
+            *self = Self::Ready(req);
+        }
+    }
+
+    fn replay_request(&self) -> Option<Value> {
+        match self {
+            Self::NeedsReplay(req) => Some(req.clone()),
+            Self::Uncached | Self::Ready(_) => None,
+        }
+    }
+}
+
+/// Cached session identity metadata forwarded during reconnect replay.
+#[derive(Clone, Debug, Default)]
+struct AcpSessionMetadata {
+    session_id: Option<String>,
+    cwd: Option<String>,
+}
+
 /// Turn-aware Sans-I/O state machine for `mabox acp` (ADR-020).
 #[derive(Clone, Debug)]
 pub struct AcpSessionFsm {
-    state: AcpSessionState,
+    phase: AcpSessionPhase,
     mapper: AcpPathMapper,
     idle_pause_ms: Option<u64>,
     isolate_client_fs_and_terminal: bool,
-    needs_replay_on_connect: bool,
-    cached_initialize_request: Option<Value>,
-    cached_session_id: Option<String>,
-    cached_session_cwd: Option<String>,
+    init_cache: InitHandshakeCache,
+    session_meta: AcpSessionMetadata,
     pending_session_new_ids: BTreeSet<String>,
     /// Tracks active `session/prompt` JSON-RPC request IDs (`canonical_id_key -> original Value`).
     in_flight_prompts: BTreeMap<String, Value>,
-    idle_since_ms: Option<u64>,
     replay_seq: u64,
-    active_replay_init_id: Option<String>,
-    active_replay_load_id: Option<String>,
     queued_for_sandbox: VecDeque<String>,
 }
 
@@ -307,20 +381,15 @@ impl AcpSessionFsm {
     #[must_use]
     pub fn new(mapper: AcpPathMapper, idle_pause_ms: Option<u64>) -> Self {
         Self {
-            state: AcpSessionState::Disconnected,
+            phase: AcpSessionPhase::Disconnected,
             mapper,
             idle_pause_ms,
             isolate_client_fs_and_terminal: true,
-            needs_replay_on_connect: false,
-            cached_initialize_request: None,
-            cached_session_id: None,
-            cached_session_cwd: None,
+            init_cache: InitHandshakeCache::Uncached,
+            session_meta: AcpSessionMetadata::default(),
             pending_session_new_ids: BTreeSet::new(),
             in_flight_prompts: BTreeMap::new(),
-            idle_since_ms: None,
             replay_seq: 0,
-            active_replay_init_id: None,
-            active_replay_load_id: None,
             queued_for_sandbox: VecDeque::new(),
         }
     }
@@ -343,7 +412,7 @@ impl AcpSessionFsm {
     /// Returns the current lifecycle state.
     #[must_use]
     pub const fn state(&self) -> AcpSessionState {
-        self.state
+        self.phase.public_state()
     }
 
     /// Returns the number of currently in-flight `session/prompt` turns.
@@ -355,27 +424,34 @@ impl AcpSessionFsm {
     /// Returns the cached ACP `sessionId`, if established.
     #[must_use]
     pub fn cached_session_id(&self) -> Option<&str> {
-        self.cached_session_id.as_deref()
+        self.session_meta.session_id.as_deref()
+    }
+
+    fn set_active_idle_since(&mut self, idle_since_ms: Option<u64>) {
+        if let AcpSessionPhase::Active {
+            idle_since_ms: ref mut slot,
+        } = self.phase
+        {
+            *slot = idle_since_ms;
+        }
     }
 
     /// Transitions into `Active` (initial connect) or replays cached `initialize`
     /// + `session/load` when reconnecting after an idle pause or restart.
     pub fn on_transport_connected(&mut self) -> Vec<AcpAction> {
         let mut actions = Vec::new();
-        if self.state == AcpSessionState::Closed {
+        if matches!(self.phase, AcpSessionPhase::Closed) {
             return actions;
         }
-        if self.needs_replay_on_connect
-            && let Some(mut init_req) = self.cached_initialize_request.clone()
-        {
+        if let Some(mut init_req) = self.init_cache.replay_request() {
             self.replay_seq = self.replay_seq.saturating_add(1);
             let replay_id = format!("{REPLAY_INIT_ID_PREFIX}{}", self.replay_seq);
             if let Some(obj) = init_req.as_object_mut() {
                 obj.insert("id".to_owned(), Value::String(replay_id.clone()));
             }
-            self.active_replay_init_id = Some(replay_id);
-            self.active_replay_load_id = None;
-            self.state = AcpSessionState::ReplayingInit;
+            self.phase = AcpSessionPhase::ReplayingInit {
+                expected_init_id: replay_id,
+            };
             if let Ok(encoded) = serde_json::to_string(&init_req) {
                 actions.push(AcpAction::LogDiagnostic(
                     "reconnected to sandbox; replaying ACP initialize handshake".to_owned(),
@@ -384,7 +460,9 @@ impl AcpSessionFsm {
             }
             return actions;
         }
-        self.state = AcpSessionState::Active;
+        self.phase = AcpSessionPhase::Active {
+            idle_since_ms: None,
+        };
         self.flush_queued(&mut actions);
         actions
     }
@@ -392,7 +470,7 @@ impl AcpSessionFsm {
     /// Processes one NDJSON line received from the local ACP client (`stdin`).
     pub fn on_client_line(&mut self, line: &str, now_ms: u64) -> Vec<AcpAction> {
         let mut actions = Vec::new();
-        if self.state == AcpSessionState::Closed {
+        if matches!(self.phase, AcpSessionPhase::Closed) {
             return actions;
         }
         let Ok(mut msg) = serde_json::from_str::<Value>(line) else {
@@ -412,8 +490,8 @@ impl AcpSessionFsm {
                 if self.isolate_client_fs_and_terminal {
                     sanitize_initialize_client_capabilities(&mut msg);
                 }
-                self.cached_initialize_request = Some(msg.clone());
-                self.idle_since_ms = None;
+                self.init_cache.record_initialize(msg.clone());
+                self.set_active_idle_since(None);
             }
             Some("session/new") => {
                 if let Some(key) = id_key {
@@ -424,9 +502,9 @@ impl AcpSessionFsm {
                     .and_then(|p| p.get("cwd"))
                     .and_then(Value::as_str)
                 {
-                    self.cached_session_cwd = Some(cwd.to_owned());
+                    self.session_meta.cwd = Some(cwd.to_owned());
                 }
-                self.idle_since_ms = None;
+                self.set_active_idle_since(None);
             }
             Some("session/load") => {
                 if let Some(sid) = msg
@@ -434,27 +512,27 @@ impl AcpSessionFsm {
                     .and_then(|p| p.get("sessionId"))
                     .and_then(Value::as_str)
                 {
-                    self.cached_session_id = Some(sid.to_owned());
+                    self.session_meta.session_id = Some(sid.to_owned());
                 }
                 if let Some(cwd) = msg
                     .get("params")
                     .and_then(|p| p.get("cwd"))
                     .and_then(Value::as_str)
                 {
-                    self.cached_session_cwd = Some(cwd.to_owned());
+                    self.session_meta.cwd = Some(cwd.to_owned());
                 }
-                self.idle_since_ms = None;
+                self.set_active_idle_since(None);
             }
             Some("session/prompt") => {
                 if let (Some(key), Some(orig_id)) = (id_key, id_value) {
                     self.in_flight_prompts.insert(key, orig_id);
                 }
-                self.idle_since_ms = None;
+                self.set_active_idle_since(None);
             }
             _ => {
                 // Any non-idle client activity resets idle countdown when no prompt is running.
-                if self.in_flight_prompts.is_empty() && self.state == AcpSessionState::Active {
-                    self.idle_since_ms = Some(now_ms);
+                if self.in_flight_prompts.is_empty() {
+                    self.set_active_idle_since(Some(now_ms));
                 }
             }
         }
@@ -467,7 +545,7 @@ impl AcpSessionFsm {
     /// Processes one NDJSON line received from the remote sandbox ACP server (`stdout`).
     pub fn on_sandbox_line(&mut self, line: &str, now_ms: u64) -> Vec<AcpAction> {
         let mut actions = Vec::new();
-        if self.state == AcpSessionState::Closed {
+        if matches!(self.phase, AcpSessionPhase::Closed) {
             return actions;
         }
         let Ok(mut msg) = serde_json::from_str::<Value>(line) else {
@@ -479,15 +557,17 @@ impl AcpSessionFsm {
         let id_key = msg.get("id").map(canonical_json_id);
 
         // Intercept internal replay handshake responses before forwarding anything to local client.
-        if let Some(expected_init) = self.active_replay_init_id.as_deref()
-            && id_str.as_deref() == Some(expected_init)
+        if let AcpSessionPhase::ReplayingInit {
+            ref expected_init_id,
+        } = self.phase
+            && id_str.as_deref() == Some(expected_init_id.as_str())
         {
-            self.active_replay_init_id = None;
-            if let Some(session_id) = self.cached_session_id.clone() {
+            if let Some(session_id) = self.session_meta.session_id.clone() {
                 self.replay_seq = self.replay_seq.saturating_add(1);
                 let load_id = format!("{REPLAY_LOAD_ID_PREFIX}{}", self.replay_seq);
                 let cwd = self
-                    .cached_session_cwd
+                    .session_meta
+                    .cwd
                     .clone()
                     .unwrap_or_else(|| self.mapper.guest_root().to_owned());
                 let load_req = json!({
@@ -500,8 +580,9 @@ impl AcpSessionFsm {
                         "mcpServers": [],
                     }
                 });
-                self.active_replay_load_id = Some(load_id);
-                self.state = AcpSessionState::ReplayingLoad;
+                self.phase = AcpSessionPhase::ReplayingLoad {
+                    expected_load_id: load_id,
+                };
                 if let Ok(encoded) = serde_json::to_string(&load_req) {
                     actions.push(AcpAction::LogDiagnostic(format!(
                         "replaying ACP session/load for {session_id}"
@@ -509,24 +590,29 @@ impl AcpSessionFsm {
                     actions.push(AcpAction::SendToSandbox(encoded));
                 }
             } else {
-                self.state = AcpSessionState::Active;
-                self.needs_replay_on_connect = false;
+                self.phase = AcpSessionPhase::Active {
+                    idle_since_ms: None,
+                };
+                self.init_cache.mark_replayed();
                 self.flush_queued(&mut actions);
             }
             return actions;
         }
 
-        if let Some(expected_load) = self.active_replay_load_id.as_deref()
-            && id_str.as_deref() == Some(expected_load)
+        if let AcpSessionPhase::ReplayingLoad {
+            ref expected_load_id,
+        } = self.phase
+            && id_str.as_deref() == Some(expected_load_id.as_str())
         {
-            self.active_replay_load_id = None;
             if let Some(err) = msg.get("error") {
                 actions.push(AcpAction::LogDiagnostic(format!(
                     "ACP session/load replay returned error (continuing with queued messages): {err}"
                 )));
             }
-            self.state = AcpSessionState::Active;
-            self.needs_replay_on_connect = false;
+            self.phase = AcpSessionPhase::Active {
+                idle_since_ms: None,
+            };
+            self.init_cache.mark_replayed();
             self.flush_queued(&mut actions);
             return actions;
         }
@@ -539,7 +625,7 @@ impl AcpSessionFsm {
                 .and_then(|r| r.get("sessionId"))
                 .and_then(Value::as_str)
         {
-            self.cached_session_id = Some(sid.to_owned());
+            self.session_meta.session_id = Some(sid.to_owned());
         }
 
         // Track completion of `session/prompt` turns.
@@ -547,7 +633,7 @@ impl AcpSessionFsm {
             && self.in_flight_prompts.remove(key).is_some()
             && self.in_flight_prompts.is_empty()
         {
-            self.idle_since_ms = Some(now_ms);
+            self.set_active_idle_since(Some(now_ms));
         }
 
         self.mapper.rewrite_json_to_local(&mut msg);
@@ -559,24 +645,21 @@ impl AcpSessionFsm {
     /// Periodic timer tick evaluating idle autopause strictly when zero turns are in flight.
     pub fn on_tick(&mut self, now_ms: u64) -> Vec<AcpAction> {
         let mut actions = Vec::new();
-        if self.state != AcpSessionState::Active {
+        let AcpSessionPhase::Active {
+            idle_since_ms: Some(idle_since),
+        } = self.phase
+        else {
             return actions;
-        }
+        };
         let Some(threshold_ms) = self.idle_pause_ms else {
             return actions;
         };
         if !self.in_flight_prompts.is_empty() {
             return actions;
         }
-        let Some(idle_since) = self.idle_since_ms else {
-            return actions;
-        };
         if now_ms.saturating_sub(idle_since) >= threshold_ms {
-            self.state = AcpSessionState::IdlePaused;
-            self.idle_since_ms = None;
-            if self.cached_initialize_request.is_some() {
-                self.needs_replay_on_connect = true;
-            }
+            self.phase = AcpSessionPhase::IdlePaused;
+            let _ = self.init_cache.mark_needs_replay_if_cached();
             actions.push(AcpAction::LogDiagnostic(format!(
                 "ACP session idle for {} ms with 0 in-flight prompts; pausing remote sandbox while keeping stdio open",
                 now_ms.saturating_sub(idle_since)
@@ -591,13 +674,11 @@ impl AcpSessionFsm {
     pub fn on_transport_closed(&mut self, reason: &str) -> Vec<AcpAction> {
         let mut actions = Vec::new();
         if matches!(
-            self.state,
-            AcpSessionState::IdlePaused | AcpSessionState::Closed
+            self.phase,
+            AcpSessionPhase::IdlePaused | AcpSessionPhase::Closed
         ) {
             return actions;
         }
-        self.active_replay_init_id = None;
-        self.active_replay_load_id = None;
         if !self.in_flight_prompts.is_empty() {
             let failed = std::mem::take(&mut self.in_flight_prompts);
             for (_, orig_id) in failed {
@@ -614,41 +695,40 @@ impl AcpSessionFsm {
                 }
             }
         }
-        if self.cached_initialize_request.is_some() {
-            self.needs_replay_on_connect = true;
-            self.state = AcpSessionState::IdlePaused;
+        if self.init_cache.mark_needs_replay_if_cached() {
+            self.phase = AcpSessionPhase::IdlePaused;
             actions.push(AcpAction::LogDiagnostic(format!(
                 "remote ACP transport closed ({reason}); keeping local stdio open for automatic reconnect on next turn"
             )));
         } else {
-            self.state = AcpSessionState::Disconnected;
+            self.phase = AcpSessionPhase::Disconnected;
         }
         actions
     }
 
     /// Marks the local client stdio closed, ending the session cleanly.
     pub fn on_client_eof(&mut self) -> Vec<AcpAction> {
-        self.state = AcpSessionState::Closed;
+        self.phase = AcpSessionPhase::Closed;
         self.queued_for_sandbox.clear();
         vec![AcpAction::CloseTransport]
     }
 
     fn enqueue_or_send(&mut self, encoded: String, actions: &mut Vec<AcpAction>) {
-        match self.state {
-            AcpSessionState::Active => {
+        match self.phase {
+            AcpSessionPhase::Active { .. } => {
                 actions.push(AcpAction::SendToSandbox(encoded));
             }
-            AcpSessionState::Disconnected | AcpSessionState::IdlePaused => {
-                self.state = AcpSessionState::Connecting;
+            AcpSessionPhase::Disconnected | AcpSessionPhase::IdlePaused => {
+                self.phase = AcpSessionPhase::Connecting;
                 self.queued_for_sandbox.push_back(encoded);
                 actions.push(AcpAction::EnsureSandboxConnected);
             }
-            AcpSessionState::Connecting
-            | AcpSessionState::ReplayingInit
-            | AcpSessionState::ReplayingLoad => {
+            AcpSessionPhase::Connecting
+            | AcpSessionPhase::ReplayingInit { .. }
+            | AcpSessionPhase::ReplayingLoad { .. } => {
                 self.queued_for_sandbox.push_back(encoded);
             }
-            AcpSessionState::Closed => {}
+            AcpSessionPhase::Closed => {}
         }
     }
 

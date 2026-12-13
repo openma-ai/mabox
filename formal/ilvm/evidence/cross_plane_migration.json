@@ -48,6 +48,18 @@
       "summary": "On live two-plane Apple Silicon dev servers, acquiring shards[0].lock().await in start_dev_server after spawning run_sharded_worker risked startup lock contention; deriving MigrationRuntimeKind directly from RuntimeBackendKind eliminated startup locking completely.",
       "modeling_gap": "Startup actor/mutex ordering in impure CLI bootstrap shell.",
       "issue": 243
+    },
+    {
+      "id": "HW-243-LNS-1",
+      "summary": "On AWS Graviton3 (c7g.2xlarge, aarch64), LinuxNamespaceRuntime::restore_internal passed apply_mounts=false, which skipped re-attaching MountKind::Volume bind mounts after cross-plane disk restore. Decoupling one-shot Shadow copy (include_shadow) from persistent Volume/HostPath/Memory bind mounts fixed volume re-attachment on restore.",
+      "modeling_gap": "Runtime-specific mount re-attachment semantics during checkpoint restore.",
+      "issue": 243
+    },
+    {
+      "id": "HW-243-LNS-2",
+      "summary": "LinuxNamespaceRuntime::copy_tree_recursive only copied regular files and directories, dropping Unix symlinks such as Alpine /bin/sh -> /bin/busybox and /sbin/init -> /bin/busybox during rootfs clone/snapshot. Preserving symlinks and file permissions in copy_tree_recursive made Apple VZ aarch64 rootfs images boot cleanly inside AWS Graviton3 LinuxNamespaceRuntime.",
+      "modeling_gap": "POSIX symlink preservation in host-side CoW directory cloner.",
+      "issue": 243
     }
   ],
   "live_hardware_verification": {
@@ -91,6 +103,67 @@
       {
         "name": "pre_hydrate_failure_rpo_zero_rollback",
         "observed": "Target create 400 error triggered automatic FSM RollbackToSource + source resume with zero data loss",
+        "outcome": "PASS"
+      },
+      {
+        "name": "aws_graviton3_two_plane_disk_and_volume_migration",
+        "testbed": "AWS EC2 us-east-1 c7g.2xlarge (8 vCPU Graviton3 aarch64, 15 GiB RAM, Ubuntu 24.04 Linux 7.0.0-1021-aws, no /dev/kvm due to 8-vCPU account quota)",
+        "direction": "aws-graviton3-p1 (:18952, linux-ns) -> aws-graviton3-p2 (:18953, linux-ns)",
+        "mode": "disk (auto-negotiated)",
+        "logical_bytes": 148898658,
+        "transferred_bytes": 8913762,
+        "sparse_savings_pct": 94.01,
+        "elapsed_ms": 1094,
+        "verified_state": {
+          "rootfs": "from-aws-p1",
+          "persistent_volume": "vol-data-from-p1"
+        },
+        "source_fenced": true,
+        "outcome": "PASS"
+      },
+      {
+        "name": "aws_graviton3_fail_closed_memory_mode_rejection_and_round_trip",
+        "testbed": "AWS EC2 us-east-1 c7g.2xlarge (Graviton3 aarch64, linux-ns)",
+        "direction": "aws-graviton3-p2 -> aws-graviton3-p1",
+        "mode": "disk (after rejecting --mode memory with RPO=0 source untouched)",
+        "logical_bytes": 148898685,
+        "transferred_bytes": 8913789,
+        "sparse_savings_pct": 94.01,
+        "elapsed_ms": 1088,
+        "verified_state": {
+          "rootfs_origin": "from-aws-p1",
+          "rootfs_mutated": "p2-mut",
+          "volume_origin": "vol-data-from-p1",
+          "volume_mutated": "vol-p2-mut"
+        },
+        "source_fenced": true,
+        "outcome": "PASS"
+      },
+      {
+        "name": "aws_graviton3_17_5mib_binary_volume_sha256_integrity",
+        "testbed": "AWS EC2 us-east-1 c7g.2xlarge (Graviton3 aarch64, linux-ns)",
+        "direction": "aws-graviton3-p1 -> aws-graviton3-p2",
+        "mode": "disk",
+        "logical_bytes": 186647421,
+        "transferred_bytes": 26608509,
+        "sparse_savings_pct": 85.74,
+        "elapsed_ms": 1457,
+        "verified_sha256": "9f67a3efe570af00e38a2fa23e4aeca978b9424d12b2e6b37b03240f829a3224",
+        "source_fenced": true,
+        "outcome": "PASS"
+      },
+      {
+        "name": "wan_cross_hypervisor_mac_apple_vz_rootfs_to_aws_graviton3",
+        "testbed": "Local Apple Silicon Mac (~/.mabox/artifacts/rootfs.ext4, 1.0 GiB apple-vz aarch64 ext4) -> AWS EC2 us-east-1 c7g.2xlarge (linux-ns aarch64) over WAN",
+        "direction": "Mac apple-vz aarch64 -> AWS Graviton3 us-east-1 linux-ns aarch64",
+        "mode": "disk (cross-hypervisor ext4 -> linux-ns loop-mount unpack)",
+        "logical_bytes": 1073741824,
+        "transferred_bytes": 104071168,
+        "sparse_savings_pct": 90.31,
+        "extents": 35,
+        "sha256_prefix": "a03436ee166a3d78",
+        "aws_commit_and_unpack_ms": 4956,
+        "verified_exec_output": "Linux ip-172-31-18-113 7.0.0-1021-aws aarch64; /usr/local/bin/mabox-guest-agent (1.3M) + /sbin/init -> /bin/busybox intact",
         "outcome": "PASS"
       }
     ]

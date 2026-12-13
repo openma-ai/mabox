@@ -2221,10 +2221,70 @@ impl ManagedRuntime {
             Self::Firecracker(runtime) => runtime
                 .migration_volume_path(tenant, volume_id)
                 .map_err(ManagedRuntimeError::Firecracker),
+            Self::LinuxNamespace(runtime) => runtime
+                .migration_volume_path(tenant, volume_id)
+                .map_err(ManagedRuntimeError::LinuxNamespace),
             _ => Err(ManagedRuntimeError::Firecracker(
                 FirecrackerRuntimeError::Policy(
                     "persistent block volume export/import is unsupported on this runtime"
                         .to_owned(),
+                ),
+            )),
+        }
+    }
+
+    /// Prepares a persistent volume `.ext4` image for sparse cross-plane export
+    /// (packs directory tree on `LinuxNamespace`; returns live `.ext4` path on
+    /// `AppleVz` and `Firecracker`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedRuntimeError`] on invalid volume identifiers, missing
+    /// volume data, or unsupported runtimes.
+    pub fn prepare_migration_volume_export(
+        &self,
+        tenant: &str,
+        volume_id: &str,
+    ) -> Result<PathBuf, ManagedRuntimeError> {
+        match self {
+            Self::AppleVz(runtime) => runtime
+                .migration_volume_path(tenant, volume_id)
+                .map_err(ManagedRuntimeError::AppleVz),
+            Self::Firecracker(runtime) => runtime
+                .migration_volume_path(tenant, volume_id)
+                .map_err(ManagedRuntimeError::Firecracker),
+            Self::LinuxNamespace(runtime) => runtime
+                .prepare_migration_volume_export(tenant, volume_id)
+                .map_err(ManagedRuntimeError::LinuxNamespace),
+            _ => Err(ManagedRuntimeError::Firecracker(
+                FirecrackerRuntimeError::Policy(
+                    "persistent block volume export is unsupported on this runtime".to_owned(),
+                ),
+            )),
+        }
+    }
+
+    /// Finalizes an imported persistent volume `.ext4` image into the runtime's
+    /// native volume store (unpacks into directory tree on `LinuxNamespace`;
+    /// no-op on `AppleVz` and `Firecracker` where the `.ext4` file is native).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedRuntimeError`] if unpacking fails or the runtime is unsupported.
+    pub fn finalize_migration_volume_import(
+        &self,
+        tenant: &str,
+        volume_id: &str,
+        staged_path: &std::path::Path,
+    ) -> Result<(), ManagedRuntimeError> {
+        match self {
+            Self::AppleVz(_) | Self::Firecracker(_) => Ok(()),
+            Self::LinuxNamespace(runtime) => runtime
+                .finalize_migration_volume_import(tenant, volume_id, staged_path)
+                .map_err(ManagedRuntimeError::LinuxNamespace),
+            _ => Err(ManagedRuntimeError::Firecracker(
+                FirecrackerRuntimeError::Policy(
+                    "persistent block volume import is unsupported on this runtime".to_owned(),
                 ),
             )),
         }
@@ -2246,6 +2306,9 @@ impl ManagedRuntime {
             Self::Firecracker(runtime) => {
                 Ok(runtime.migration_checkpoint_dir(source_sandbox, checkpoint_id))
             }
+            Self::LinuxNamespace(runtime) => {
+                Ok(runtime.migration_checkpoint_dir(source_sandbox, checkpoint_id))
+            }
             _ => Err(ManagedRuntimeError::Firecracker(
                 FirecrackerRuntimeError::Policy(
                     "checkpoint bundle export/import is unsupported on this runtime".to_owned(),
@@ -2255,8 +2318,8 @@ impl ManagedRuntime {
     }
 
     /// Prepares a checkpoint bundle directory for sparse cross-plane export
-    /// (materializes `LayerStore` artifacts on Firecracker; uses existing
-    /// checkpoint directory on Apple VZ).
+    /// (materializes `LayerStore` artifacts on Firecracker; packs `rootfs.ext4`
+    /// on `LinuxNamespace`; uses existing checkpoint directory on Apple VZ).
     ///
     /// # Errors
     ///
@@ -2273,6 +2336,9 @@ impl ManagedRuntime {
             Self::Firecracker(runtime) => runtime
                 .prepare_migration_checkpoint_export(source_sandbox, checkpoint_id, include_vmstate)
                 .map_err(ManagedRuntimeError::Firecracker),
+            Self::LinuxNamespace(runtime) => runtime
+                .prepare_migration_checkpoint_export(source_sandbox, checkpoint_id)
+                .map_err(ManagedRuntimeError::LinuxNamespace),
             _ => Err(ManagedRuntimeError::Firecracker(
                 FirecrackerRuntimeError::Policy(
                     "checkpoint bundle export is unsupported on this runtime".to_owned(),
@@ -2282,8 +2348,8 @@ impl ManagedRuntime {
     }
 
     /// Commits an imported checkpoint bundle directory into the runtime's
-    /// native checkpoint store (`LayerStore` on Firecracker; directory-native
-    /// on Apple VZ).
+    /// native checkpoint store (`LayerStore` on Firecracker; directory unpack on
+    /// `LinuxNamespace`; directory-native on Apple VZ).
     ///
     /// # Errors
     ///
@@ -2300,6 +2366,9 @@ impl ManagedRuntime {
             Self::Firecracker(runtime) => runtime
                 .finalize_migration_checkpoint_import(target_sandbox, checkpoint_id, cp_dir, is_memory)
                 .map_err(ManagedRuntimeError::Firecracker),
+            Self::LinuxNamespace(runtime) => runtime
+                .finalize_migration_checkpoint_import(target_sandbox, checkpoint_id, cp_dir)
+                .map_err(ManagedRuntimeError::LinuxNamespace),
             _ => Err(ManagedRuntimeError::Firecracker(
                 FirecrackerRuntimeError::Policy(
                     "checkpoint bundle import is unsupported on this runtime".to_owned(),

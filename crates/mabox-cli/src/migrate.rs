@@ -61,6 +61,7 @@ struct CheckpointExportManifest {
 
 #[derive(Debug)]
 struct StagedVolumeUpload {
+    final_path: PathBuf,
     stage: SparseStageFile,
 }
 
@@ -250,9 +251,16 @@ pub(crate) async fn intercept_migration_route(
             .unwrap_or_else(|| "default".to_owned());
 
         if req.method == "GET" && parts.as_slice() == [parts[0], "manifest"] {
-            let path = match resolve_volume_path(&state, &tenant, &vol_id).await {
-                Ok(p) => p,
-                Err(err) => return decision_err(400, err),
+            let path = {
+                let guard = state.shards[0].lock().await;
+                match guard
+                    .agent()
+                    .runtime()
+                    .prepare_migration_volume_export(&tenant, &vol_id)
+                {
+                    Ok(p) => p,
+                    Err(err) => return decision_err(400, err.to_string()),
+                }
             };
             if !path.is_file() {
                 return decision_err(404, format!("volume image not found for {tenant}/{vol_id}"));
@@ -321,8 +329,9 @@ pub(crate) async fn intercept_migration_route(
                         let seq = MIGRATION_SEQ.fetch_add(1, Ordering::Relaxed);
                         let upload_id = format!("vol-{}-{seq}", unix_now_ms());
                         let nonce = upload_id.clone();
+                        let stage_path = final_path.clone();
                         let stage = match tokio::task::spawn_blocking(move || {
-                            SparseStageFile::create(final_path, total_bytes, &sha256, &nonce)
+                            SparseStageFile::create(stage_path, total_bytes, &sha256, &nonce)
                         })
                         .await
                         {
@@ -332,10 +341,10 @@ pub(crate) async fn intercept_migration_route(
                             }
                             Err(err) => return json_err(500, format!("stage task failed: {err}")),
                         };
-                        st.volume_uploads
-                            .lock()
-                            .await
-                            .insert(upload_id.clone(), StagedVolumeUpload { stage });
+                        st.volume_uploads.lock().await.insert(
+                            upload_id.clone(),
+                            StagedVolumeUpload { final_path, stage },
+                        );
                         json_resp(200, &json!({ "upload_id": upload_id }))
                     })
                 }),
@@ -393,12 +402,27 @@ pub(crate) async fn intercept_migration_route(
                         let Some(staged) = staged else {
                             return json_err(404, format!("unknown volume upload_id {upload_id}"));
                         };
-                        match tokio::task::spawn_blocking(move || staged.stage.commit()).await {
+                        let final_path = staged.final_path;
+                        let stage = staged.stage;
+                        match tokio::task::spawn_blocking(move || stage.commit()).await {
                             Ok(Ok(())) => {}
                             Ok(Err(err)) => {
                                 return json_err(422, format!("volume commit failed: {err}"));
                             }
                             Err(err) => return json_err(500, format!("commit task failed: {err}")),
+                        }
+                        {
+                            let guard = st.shards[0].lock().await;
+                            if let Err(err) = guard
+                                .agent()
+                                .runtime()
+                                .finalize_migration_volume_import(&t, &vol_id, &final_path)
+                            {
+                                return json_err(
+                                    500,
+                                    format!("volume runtime import finalize failed: {err}"),
+                                );
+                            }
                         }
                         // Register the volume metadata in target ControlServer idempotently.
                         let create_body = json!({

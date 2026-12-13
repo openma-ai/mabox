@@ -717,6 +717,7 @@ impl LinuxNamespaceRuntime {
         volumes_root: &Path,
         rootfs_dir: &Path,
         policy: &SandboxPolicy,
+        include_shadow: bool,
     ) -> Result<Vec<(PathBuf, PathBuf, bool)>, LinuxNamespaceError> {
         let mut bind_mounts = Vec::new();
         let tenant = policy
@@ -726,6 +727,9 @@ impl LinuxNamespaceRuntime {
         for mount in &policy.mounts {
             match mount.kind {
                 MountKind::Shadow => {
+                    if !include_shadow {
+                        continue;
+                    }
                     let src = PathBuf::from(&mount.source);
                     if !src.is_dir() {
                         return Err(LinuxNamespaceError::Policy(format!(
@@ -866,6 +870,164 @@ impl LinuxNamespaceRuntime {
             .join(sanitize_name(checkpoint_id))
     }
 
+    /// Resolves the canonical `.ext4` staging file path for cross-control-plane
+    /// persistent volume transfer (Issue #243).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinuxNamespaceError::Policy`] if `tenant` or `volume_id` is invalid.
+    pub(crate) fn migration_volume_path(
+        &self,
+        tenant: &str,
+        volume_id: &str,
+    ) -> Result<PathBuf, LinuxNamespaceError> {
+        let safe_tenant = crate::storage_mounts::sanitize_volume_path_segment(tenant, "tenant")
+            .map_err(LinuxNamespaceError::Policy)?;
+        let safe_vol = crate::storage_mounts::sanitize_volume_path_segment(volume_id, "volume_id")
+            .map_err(LinuxNamespaceError::Policy)?;
+        Ok(self
+            .config
+            .work_dir
+            .join("migration-staging")
+            .join("volumes")
+            .join(safe_tenant)
+            .join(format!("{safe_vol}.ext4")))
+    }
+
+    /// Packs a `linux-ns` persistent volume directory into a portable `.ext4`
+    /// image for sparse cross-plane export (Issue #243).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinuxNamespaceError`] if the source directory is missing or
+    /// `mke2fs` fails.
+    pub(crate) fn prepare_migration_volume_export(
+        &self,
+        tenant: &str,
+        volume_id: &str,
+    ) -> Result<PathBuf, LinuxNamespaceError> {
+        let safe_tenant = crate::storage_mounts::sanitize_volume_path_segment(tenant, "tenant")
+            .map_err(LinuxNamespaceError::Policy)?;
+        let safe_vol = crate::storage_mounts::sanitize_volume_path_segment(volume_id, "volume_id")
+            .map_err(LinuxNamespaceError::Policy)?;
+        let vol_dir = self.volumes_root().join(&safe_tenant).join(&safe_vol);
+        if !vol_dir.is_dir() {
+            return Err(LinuxNamespaceError::Policy(format!(
+                "persistent volume directory {} does not exist",
+                vol_dir.display()
+            )));
+        }
+        let staged = self.migration_volume_path(tenant, volume_id)?;
+        pack_dir_to_ext4(&vol_dir, &staged)?;
+        Ok(staged)
+    }
+
+    /// Unpacks an imported `.ext4` volume image into the `linux-ns` persistent
+    /// volume directory (Issue #243).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinuxNamespaceError`] if unpacking fails.
+    pub(crate) fn finalize_migration_volume_import(
+        &self,
+        tenant: &str,
+        volume_id: &str,
+        staged_ext4: &Path,
+    ) -> Result<(), LinuxNamespaceError> {
+        let safe_tenant = crate::storage_mounts::sanitize_volume_path_segment(tenant, "tenant")
+            .map_err(LinuxNamespaceError::Policy)?;
+        let safe_vol = crate::storage_mounts::sanitize_volume_path_segment(volume_id, "volume_id")
+            .map_err(LinuxNamespaceError::Policy)?;
+        let vol_dir = self.volumes_root().join(&safe_tenant).join(&safe_vol);
+        unpack_ext4_to_dir(staged_ext4, &vol_dir)?;
+        let _ = fs::remove_file(staged_ext4);
+        Ok(())
+    }
+
+    /// Resolves the staging bundle directory for cross-control-plane checkpoint
+    /// transfer (Issue #243).
+    #[must_use]
+    pub(crate) fn migration_checkpoint_dir(
+        &self,
+        source_sandbox: &str,
+        checkpoint_id: &str,
+    ) -> PathBuf {
+        self.config
+            .work_dir
+            .join("migration-staging")
+            .join("checkpoints")
+            .join(sanitize_name(source_sandbox))
+            .join(sanitize_name(checkpoint_id))
+    }
+
+    /// Packs a `linux-ns` checkpoint rootfs directory into a portable
+    /// `rootfs.ext4` bundle for sparse cross-plane export (Issue #243).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinuxNamespaceError`] if the checkpoint is missing or `mke2fs` fails.
+    pub(crate) fn prepare_migration_checkpoint_export(
+        &self,
+        source_sandbox: &str,
+        checkpoint_id: &str,
+    ) -> Result<PathBuf, LinuxNamespaceError> {
+        let cp_dir = self.checkpoint_dir(source_sandbox, checkpoint_id);
+        let cp_rootfs = cp_dir.join("rootfs");
+        if !cp_rootfs.is_dir() {
+            return Err(LinuxNamespaceError::CheckpointNotFound(format!(
+                "{source_sandbox}:{checkpoint_id}"
+            )));
+        }
+        let out_dir = self.migration_checkpoint_dir(source_sandbox, checkpoint_id);
+        fs::create_dir_all(&out_dir)?;
+        pack_dir_to_ext4(&cp_rootfs, &out_dir.join("rootfs.ext4"))?;
+        let meta_src = cp_dir.join("checkpoint.json");
+        if meta_src.is_file() {
+            let _ = fs::copy(&meta_src, out_dir.join("checkpoint.json"));
+        }
+        Ok(out_dir)
+    }
+
+    /// Unpacks an imported `rootfs.ext4` checkpoint bundle into the native
+    /// `linux-ns` checkpoint directory and ensures `checkpoint.json` exists
+    /// (Issue #243).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinuxNamespaceError`] if `rootfs.ext4` is missing or unpacking fails.
+    pub(crate) fn finalize_migration_checkpoint_import(
+        &self,
+        target_sandbox: &str,
+        checkpoint_id: &str,
+        staged_dir: &Path,
+    ) -> Result<(), LinuxNamespaceError> {
+        let rootfs_ext4 = staged_dir.join("rootfs.ext4");
+        if !rootfs_ext4.is_file() {
+            return Err(LinuxNamespaceError::CommandFailed(format!(
+                "imported checkpoint bundle {} is missing rootfs.ext4",
+                staged_dir.display()
+            )));
+        }
+        let dst_cp_dir = self.checkpoint_dir(target_sandbox, checkpoint_id);
+        let dst_rootfs = dst_cp_dir.join("rootfs");
+        fs::create_dir_all(&dst_cp_dir)?;
+        unpack_ext4_to_dir(&rootfs_ext4, &dst_rootfs)?;
+        let meta = LinuxNsCheckpointMeta {
+            image_ref: dst_rootfs.display().to_string(),
+            vcpu_count: 1,
+            memory_mib: 512,
+            policy: SandboxPolicy::default(),
+            snapshot_kind: mabox_core::CheckpointKind::DiskOnly,
+            metadata: BTreeMap::new(),
+        };
+        let meta_bytes = serde_json::to_vec_pretty(&meta).map_err(|err| {
+            LinuxNamespaceError::CommandFailed(format!("serialize imported checkpoint meta: {err}"))
+        })?;
+        fs::write(dst_cp_dir.join("checkpoint.json"), meta_bytes)?;
+        let _ = fs::remove_dir_all(staged_dir);
+        Ok(())
+    }
+
     /// Removes a persisted Linux-namespace checkpoint directory and CAS
     /// manifest, then runs best-effort GC to reclaim unreferenced blobs.
     ///
@@ -916,11 +1078,8 @@ impl LinuxNamespaceRuntime {
         }
         let copied_bytes = copy_tree_cow_with_hides(base_rootfs_dir, &rootfs_dir, &[])?;
         let volumes_root = self.volumes_root();
-        let bind_mounts = if apply_mounts {
-            Self::apply_shadow_mounts(&volumes_root, &rootfs_dir, policy)?
-        } else {
-            Vec::new()
-        };
+        let bind_mounts =
+            Self::apply_shadow_mounts(&volumes_root, &rootfs_dir, policy, apply_mounts)?;
 
         let (proxy_handle, proxy_env) = self.start_proxy(id, &rootfs_dir, policy)?;
         let airgapped = Self::is_airgapped(policy);
@@ -1486,8 +1645,20 @@ fn copy_tree_recursive(
         if file_type.is_dir() {
             total_bytes = total_bytes
                 .saturating_add(copy_tree_recursive(src_root, dst_root, &child_rel, hides)?);
+        } else if file_type.is_symlink() {
+            #[cfg(unix)]
+            {
+                let target = fs::read_link(entry.path())?;
+                if dst_path.exists() || fs::symlink_metadata(&dst_path).is_ok() {
+                    let _ = fs::remove_file(&dst_path);
+                }
+                std::os::unix::fs::symlink(target, &dst_path)?;
+            }
         } else if file_type.is_file() {
             let outcome = clone_file_cow(&entry.path(), &dst_path)?;
+            if let Ok(meta) = entry.metadata() {
+                let _ = fs::set_permissions(&dst_path, meta.permissions());
+            }
             total_bytes = total_bytes.saturating_add(outcome.bytes);
         }
     }
@@ -1578,6 +1749,139 @@ fn set_tree_readonly(dir: &Path) -> Result<(), LinuxNamespaceError> {
         perms.set_readonly(true);
         fs::set_permissions(&path, perms)?;
     }
+    Ok(())
+}
+
+fn dir_size_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0_u64;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            total = total.saturating_add(dir_size_bytes(&entry.path()));
+        } else if ft.is_file()
+            && let Ok(meta) = entry.metadata()
+        {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
+}
+
+fn find_e2fs_tool(name: &str) -> PathBuf {
+    for prefix in ["/sbin", "/usr/sbin", "/opt/homebrew/opt/e2fsprogs/sbin"] {
+        let candidate = Path::new(prefix).join(name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from(name)
+}
+
+fn pack_dir_to_ext4(src_dir: &Path, dst_ext4: &Path) -> Result<(), LinuxNamespaceError> {
+    if let Some(parent) = dst_ext4.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let _ = fs::remove_file(dst_ext4);
+    let data_bytes = dir_size_bytes(src_dir);
+    let size_mib = (data_bytes / (1024 * 1024))
+        .saturating_mul(2)
+        .saturating_add(64)
+        .max(64);
+    let mke2fs = find_e2fs_tool("mke2fs");
+    let output = Command::new(&mke2fs)
+        .args(["-t", "ext4", "-F", "-q", "-d"])
+        .arg(src_dir)
+        .arg(dst_ext4)
+        .arg(format!("{size_mib}M"))
+        .output()
+        .map_err(|err| {
+            LinuxNamespaceError::CommandFailed(format!(
+                "failed invoking {} to pack ext4 image: {err}",
+                mke2fs.display()
+            ))
+        })?;
+    if !output.status.success() {
+        return Err(LinuxNamespaceError::CommandFailed(format!(
+            "mke2fs failed packing {}: {}",
+            src_dir.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+fn unpack_ext4_to_dir(src_ext4: &Path, dst_dir: &Path) -> Result<(), LinuxNamespaceError> {
+    if dst_dir.exists() {
+        fs::remove_dir_all(dst_dir)?;
+    }
+    fs::create_dir_all(dst_dir)?;
+
+    // Prefer loop mount + `cp -a` when permitted (preserves all symlinks,
+    // permissions, and special files bit-for-bit); fall back to unprivileged
+    // `debugfs rdump` when running without CAP_SYS_ADMIN.
+    let tmp_mnt = dst_dir.with_extension(format!("mnt.{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_mnt);
+    if fs::create_dir_all(&tmp_mnt).is_ok() {
+        let mounted = Command::new("mount")
+            .args(["-o", "loop,ro"])
+            .arg(src_ext4)
+            .arg(&tmp_mnt)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if mounted {
+            let copy_out = Command::new("cp")
+                .args(["-a"])
+                .arg(format!("{}/.", tmp_mnt.display()))
+                .arg(dst_dir)
+                .output();
+            let _ = Command::new("umount").arg(&tmp_mnt).status();
+            let _ = fs::remove_dir_all(&tmp_mnt);
+            match copy_out {
+                Ok(out) if out.status.success() => {
+                    let _ = fs::remove_dir(dst_dir.join("lost+found"));
+                    return Ok(());
+                }
+                Ok(out) => {
+                    return Err(LinuxNamespaceError::CommandFailed(format!(
+                        "cp -a failed unpacking {}: {}",
+                        src_ext4.display(),
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    )));
+                }
+                Err(err) => return Err(LinuxNamespaceError::Io(err)),
+            }
+        }
+        let _ = fs::remove_dir_all(&tmp_mnt);
+    }
+
+    let debugfs = find_e2fs_tool("debugfs");
+    let rdump_cmd = format!("rdump / {}", dst_dir.display());
+    let output = Command::new(&debugfs)
+        .args(["-R", &rdump_cmd])
+        .arg(src_ext4)
+        .output()
+        .map_err(|err| {
+            LinuxNamespaceError::CommandFailed(format!(
+                "failed invoking {} to unpack ext4 image: {err}",
+                debugfs.display()
+            ))
+        })?;
+    if !output.status.success() {
+        return Err(LinuxNamespaceError::CommandFailed(format!(
+            "debugfs failed unpacking {}: {}",
+            src_ext4.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let _ = fs::remove_dir(dst_dir.join("lost+found"));
     Ok(())
 }
 

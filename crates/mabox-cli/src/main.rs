@@ -17,6 +17,7 @@ mod duck_cli;
 mod git_cli;
 mod http_client;
 mod local_attach;
+mod migrate;
 mod worktree;
 mod wt_mcp;
 mod wt_tui;
@@ -421,6 +422,10 @@ async fn dispatch_cli(raw_args: &[String]) -> Result<ExitCode, String> {
         }
         "promote" => {
             cmd_promote(&mut globals, args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "migrate" => {
+            migrate::cmd_migrate(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
         }
         "worktree" | "wt" => worktree::cmd_worktree(&mut globals, args).await,

@@ -68,6 +68,7 @@ pub mod isolate;
 mod linux_ns;
 mod local;
 pub mod metrics;
+pub mod migration;
 pub mod otlp_receiver;
 pub mod peer_server;
 pub mod preemption;
@@ -4457,6 +4458,128 @@ impl FirecrackerRuntime {
     ) -> Result<bool, FirecrackerRuntimeError> {
         storage_mounts::remove_persistent_volume_image(&self.storage, None, tenant, volume_id)
             .map_err(FirecrackerRuntimeError::Policy)
+    }
+
+    pub(crate) fn migration_volume_path(
+        &self,
+        tenant: &str,
+        volume_id: &str,
+    ) -> Result<PathBuf, FirecrackerRuntimeError> {
+        let safe_tenant = storage_mounts::sanitize_volume_path_segment(tenant, "tenant")
+            .map_err(FirecrackerRuntimeError::Policy)?;
+        let safe_vol = storage_mounts::sanitize_volume_path_segment(volume_id, "volume_id")
+            .map_err(FirecrackerRuntimeError::Policy)?;
+        let volumes_root = self.storage.root().join("volumes");
+        Ok(storage_mounts::resolve_persistent_volume_backing_path(
+            &volumes_root,
+            &safe_tenant,
+            &safe_vol,
+        ))
+    }
+
+    pub(crate) fn migration_checkpoint_dir(
+        &self,
+        source_sandbox: &str,
+        checkpoint_id: &str,
+    ) -> PathBuf {
+        self.storage
+            .root()
+            .join("migration-checkpoints")
+            .join(source_sandbox)
+            .join(checkpoint_id)
+    }
+
+    pub(crate) fn prepare_migration_checkpoint_export(
+        &self,
+        source_sandbox: &str,
+        checkpoint_id: &str,
+        include_vmstate: bool,
+    ) -> Result<PathBuf, FirecrackerRuntimeError> {
+        let out_dir = self.migration_checkpoint_dir(source_sandbox, checkpoint_id);
+        fs::create_dir_all(&out_dir).map_err(FirecrackerRuntimeError::Io)?;
+        let owner_tag = format!("mig-export-{source_sandbox}-{checkpoint_id}");
+        let prepared = self
+            .storage
+            .prepare_checkpoint_disk_only(&owner_tag, source_sandbox, checkpoint_id, false)
+            .map_err(FirecrackerRuntimeError::Storage)?;
+        let rootfs_dst = out_dir.join("rootfs.ext4");
+        if rootfs_dst.exists() {
+            let _ = fs::remove_file(&rootfs_dst);
+        }
+        if prepared.writable_rootfs.is_file() {
+            if fs::rename(&prepared.writable_rootfs, &rootfs_dst).is_err() {
+                fs::copy(&prepared.writable_rootfs, &rootfs_dst)
+                    .map_err(FirecrackerRuntimeError::Io)?;
+            }
+        } else {
+            self.storage
+                .materialize(&prepared.rootfs_base.digest, &rootfs_dst)
+                .map_err(FirecrackerRuntimeError::Storage)?;
+        }
+        if include_vmstate {
+            if let Some(vm_state) = prepared.manifest.vm_state.as_ref() {
+                let vm_dst = out_dir.join("fc_vmstate.bin");
+                self.storage
+                    .materialize(&vm_state.digest, &vm_dst)
+                    .map_err(FirecrackerRuntimeError::Storage)?;
+            }
+            if let Some(mem) = prepared.manifest.memory.as_ref() {
+                let mem_dst = out_dir.join("fc_mem.bin");
+                self.storage
+                    .materialize(&mem.digest, &mem_dst)
+                    .map_err(FirecrackerRuntimeError::Storage)?;
+            }
+        }
+        let _ = self.storage.abort_prepared_disk_restore(&prepared);
+        Ok(out_dir)
+    }
+
+    pub(crate) fn finalize_migration_checkpoint_import(
+        &self,
+        target_sandbox: &str,
+        checkpoint_id: &str,
+        cp_dir: &Path,
+        is_memory: bool,
+    ) -> Result<(), FirecrackerRuntimeError> {
+        let rootfs_path = cp_dir.join("rootfs.ext4");
+        if !rootfs_path.is_file() {
+            return Err(FirecrackerRuntimeError::Policy(format!(
+                "imported migration checkpoint missing rootfs.ext4 in {}",
+                cp_dir.display()
+            )));
+        }
+        let base = self
+            .storage
+            .put_file_local_only(&rootfs_path)
+            .map_err(FirecrackerRuntimeError::Storage)?;
+        let vm_path = cp_dir.join("fc_vmstate.bin");
+        let mem_path = cp_dir.join("fc_mem.bin");
+        if is_memory && vm_path.is_file() && mem_path.is_file() {
+            self.storage
+                .commit_checkpoint_local_with_compat(
+                    target_sandbox,
+                    checkpoint_id,
+                    &base.digest,
+                    &rootfs_path,
+                    &vm_path,
+                    &mem_path,
+                    Some(self.host_runtime_compat()),
+                )
+                .map_err(FirecrackerRuntimeError::Storage)?;
+        } else {
+            self.storage
+                .commit_disk_only_checkpoint_from_writable_file(
+                    target_sandbox,
+                    checkpoint_id,
+                    &base.digest,
+                    &rootfs_path,
+                    Some(self.host_runtime_compat()),
+                    BTreeMap::new(),
+                    true,
+                )
+                .map_err(FirecrackerRuntimeError::Storage)?;
+        }
+        Ok(())
     }
 
     /// Performs an O(1) `CoW` clone of a persistent volume backing image within the same tenant.

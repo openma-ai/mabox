@@ -3,12 +3,17 @@
   "module": "storage_gc_watermark",
   "spec_path": "formal/ilvm/storage_gc_watermark.ilvm",
   "issue": 222,
+  "pr": 228,
+  "merge_commit": "815d7327",
+  "updated_at_utc": "2026-12-12T00:00:00Z",
   "paper_tracks": ["ilvm", "storage", "runtime"],
   "ilvm_version": "1.0.0",
   "verification": {
     "status": "OK",
     "states_explored": 372,
     "edges_explored": 1512,
+    "check_wall_ms": 5.3,
+    "mutate_wall_ms": 6.7,
     "truncated": false,
     "u64_bound_clipped": false,
     "reachable_checkpoints": [
@@ -56,6 +61,62 @@
       }
     ]
   },
+  "live_hardware_verification": {
+    "testbed": {
+      "provider": "GCP",
+      "instance_type": "c4-standard-8-lssd",
+      "zone": "us-central1-a",
+      "remote_store": "Google Cloud Storage (ephemeral bucket, destroyed post-test)",
+      "kernel": "Linux 7.0.0-1021-gcp",
+      "hypervisor": "Firecracker v1.18.0 (KVM)"
+    },
+    "scenarios": [
+      {
+        "name": "ephemeral_pause_checkpoint_purge_vs_standalone_snapshot_preservation",
+        "standalone_checkpoint_id": "cp-standalone-1798",
+        "standalone_size_mib": 8.02,
+        "standalone_preserved_in": [
+          "/v1/checkpoints (status=active)",
+          "local LayerStore",
+          "GCS remote bucket"
+        ],
+        "ephemeral_pause_checkpoint_id": "cp-pause-1799",
+        "ephemeral_size_mib": 31.15,
+        "ephemeral_purged_on_destroy": true,
+        "outcome": "PASS"
+      }
+    ]
+  },
+  "ablations": [
+    {
+      "id": "ABL-222-STATVFS-WATERMARK",
+      "title": "statvfs host disk watermark eviction & local CAS GC (OFF vs ON)",
+      "methodology": "256 MiB loopback ext4 volume seeded with 3 stale unreferenced CAS blobs (192 MiB total; 94% disk utilization, 13.8 MiB free) under live mabox-node-agent.",
+      "off": {
+        "config": "MABOX_LOCAL_GC_INTERVAL_SECS=0",
+        "free_before_mib": 13.8,
+        "free_after_mib": 13.7,
+        "disk_used_pct_after": 94,
+        "stale_blobs_before": 3,
+        "stale_blobs_after": 3,
+        "metric_mabox_node_host_disk_free_bytes": 14413824
+      },
+      "on": {
+        "config": "MABOX_LOCAL_GC_INTERVAL_SECS=2, MABOX_CONTROL_LONG_POLL_MS=1000",
+        "free_before_mib": 13.8,
+        "free_after_mib": 205.7,
+        "disk_used_pct_after": 1,
+        "stale_blobs_before": 3,
+        "stale_blobs_after": 0,
+        "blobs_deleted": 3,
+        "metric_mabox_node_host_disk_free_bytes": 215699456
+      },
+      "delta": {
+        "free_space_multiplier_x": 15.0,
+        "reclaimed_mib": 192.0
+      }
+    }
+  ],
   "rust_implementation": {
     "sans_io_fsm": "crates/mabox-core/src/fsm/checkpoint/lifecycle.rs",
     "storage_engine": "crates/mabox-storage/src/lib.rs",
@@ -66,5 +127,6 @@
       "crates/mabox-node/src/bin/mabox-node-agent.rs"
     ],
     "control_plane": "crates/mabox-control/src/http_server.rs"
-  }
+  },
+  "repro_command": "ilvm check formal/ilvm/storage_gc_watermark.ilvm --mutate && cargo test -p mabox-core -p mabox-storage -p mabox-node -p mabox-control --locked"
 }

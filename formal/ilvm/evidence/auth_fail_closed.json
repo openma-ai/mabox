@@ -3,10 +3,13 @@
   "module": "auth_fail_closed",
   "ilvm_version": "v1.0.0",
   "recorded_at_utc": "2026-12-12T00:00:00Z",
+  "updated_at_utc": "2026-12-12T00:00:00Z",
   "spec_path": "formal/ilvm/auth_fail_closed.ilvm",
   "rust_fsm_path": "crates/mabox-core/src/fsm/service/control.rs",
   "paper_tracks": ["ilvm", "runtime"],
   "issue": 223,
+  "pr": 227,
+  "merge_commit": "6d5e8356",
   "invariants": {
     "safety": [
       "INV_CONTROL_CRED_NEVER_SILENTLY_IGNORED",
@@ -19,6 +22,8 @@
     "states_explored": 1415,
     "edges_explored": 5662,
     "unreachable_checkpoints": 0,
+    "check_wall_ms": 13.7,
+    "mutate_wall_ms": 19.0,
     "mutant_kill": {
       "killed": 25,
       "total": 25
@@ -46,6 +51,34 @@
       "issue": 223
     }
   ],
+  "live_hardware_verification": {
+    "testbed": {
+      "provider": "Vultr bare-metal",
+      "instance_type": "vbm-6c-32gb",
+      "region": "atl",
+      "remote_store": "Cloudflare R2 (ephemeral bucket, destroyed post-test)"
+    },
+    "scenarios": [
+      {
+        "name": "control_server_local_profile_with_api_token",
+        "config": "MABOX_PROFILE=local + MABOX_CONTROL_API_TOKEN set",
+        "http_status_no_auth": 401,
+        "http_status_bad_auth": 401,
+        "http_status_good_bearer": 200,
+        "outcome": "PASS"
+      },
+      {
+        "name": "edge_proxy_public_vs_internal_metrics_listeners",
+        "public_listener": ":18081",
+        "public_get_metrics_unauth": 401,
+        "public_get_mabox_metrics_unauth": 401,
+        "public_get_metrics_valid_bearer": 200,
+        "internal_listener": ":19091",
+        "internal_get_metrics": 200,
+        "outcome": "PASS"
+      }
+    ]
+  },
   "upstream_ilvm_feedback": [],
   "repro_command": "ilvm check formal/ilvm/auth_fail_closed.ilvm --mutate && cargo test -p mabox-core -p mabox-control -p mabox-proxy --locked"
 }

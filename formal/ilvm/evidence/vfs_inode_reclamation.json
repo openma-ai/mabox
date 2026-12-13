@@ -1,0 +1,99 @@
+{
+  "schema_version": 1,
+  "module": "vfs_inode_reclamation",
+  "ilvm_version": "v1.0.0",
+  "recorded_at_utc": "2026-12-13T00:00:00Z",
+  "updated_at_utc": "2026-12-13T08:40:00Z",
+  "spec_path": "formal/ilvm/vfs_inode_reclamation.ilvm",
+  "rust_fsm_path": "crates/mabox-core/src/fsm/vfs/inode_table.rs",
+  "paper_tracks": ["ilvm", "storage"],
+  "issue": 143,
+  "pr": 213,
+  "invariants": {
+    "safety": [
+      "INV_NO_ILLEGAL_TRANSITION",
+      "INV-S30 (INV_PINNED_INODE_NEVER_EVICTED)",
+      "INV_BOUNDED_RESIDENT_INODES",
+      "INV_ROOT_NEVER_EVICTED",
+      "INV_NO_LIVE_FORGET_RECLAIM"
+    ],
+    "liveness": [
+      "INV-L18 (LIVE_UNPINNED_INODE_RECLAIMABLE)"
+    ]
+  },
+  "verification": {
+    "status": "OK",
+    "mutant_kill": {
+      "killed": 25,
+      "total": 25
+    }
+  },
+  "hardware_escaped_bugs": [
+    {
+      "id": "HW-143-FUSE-1",
+      "summary": "On real Linux 6.8.0-151-generic /dev/fuse, glibc/Rust std::fs::metadata() issues FUSE_STATX (opcode 52). mabox-vfs FuseSession wildcard match returned -EOPNOTSUPP (-95) instead of FUSE ABI -ENOSYS (-38), preventing the Linux kernel from setting fc->no_statx=1 and falling back to FUSE_GETATTR; every stat() failed with OS error 95.",
+      "modeling_gap": "Unit tests constructed synthetic FUSE_GETATTR frames directly and never exercised kernel-emitted Linux 6.2+ FUSE_STATX opcodes over a real /dev/fuse mount.",
+      "fix": "Return posix_errno::ENOSYS (38) for unimplemented optional FUSE opcodes while keeping explicit -EOPNOTSUPP for FUSE_IOCTL and FUSE_LSEEK, plus unit regression test for opcode 52.",
+      "issue": 143,
+      "pr": 213
+    }
+  ],
+  "live_hardware_verification": {
+    "testbed": {
+      "provider": "Vultr",
+      "plan": "vbm-6c-32gb",
+      "region": "ewr",
+      "cpu": "Intel(R) Xeon(R) E-2286G CPU @ 4.00GHz (12 logical CPUs, bare metal)",
+      "memory_gib": 31.1,
+      "kernel": "Linux 6.8.0-151-generic",
+      "object_store": "Cloudflare R2 (ENAM same-region temp bucket, 1,500 objects)"
+    },
+    "ablations": {
+      "fuse_r2_large_dir_and_forget": {
+        "off_commit": "35e085cf",
+        "on_commit": "ec3f5402+enosys",
+        "total_r2_objects": 1500,
+        "test_a_bounded_readdir_max_inodes_64": {
+          "off_entries": 0,
+          "off_error": "ENOSPC (os error 28)",
+          "off_inodes": 64,
+          "on_entries": 1500,
+          "on_error": null,
+          "on_readdir_ms": 386.9,
+          "on_inodes": 26
+        },
+        "test_b_lookup_churn_and_fuse_forget_max_inodes_64": {
+          "off_lookups_ok": 61,
+          "off_total": 200,
+          "off_error": "ENOSPC at i=61",
+          "on_lookups_ok": 200,
+          "on_total": 200,
+          "on_peak_inodes": 64,
+          "on_pinned_fd_intact": true
+        },
+        "test_c_high_ceiling_readdir_max_inodes_10000": {
+          "off_readdir_ms": 648.3,
+          "off_inodes_after_readdir": 1502,
+          "off_inodes_after_drop_caches": 1502,
+          "on_readdir_ms": 308.0,
+          "on_inodes_after_readdir": 26,
+          "speedup_x": 2.1,
+          "inode_reduction_pct": 98.3
+        }
+      },
+      "tier2_hrw_peer_metadata_cache_real_r2": {
+        "nodes": 3,
+        "concurrent_16_head_upstream_r2_calls": 1,
+        "cold_r2_head_avg_ms": 37.76,
+        "tier2_hrw_hit_avg_ms": 0.65,
+        "head_speedup_x": 57.9,
+        "list_page1_objects": 1000,
+        "list_cold_r2_ms": 188.39,
+        "list_tier2_hit_ms": 0.79,
+        "list_speedup_x": 238.5,
+        "upstream_list_calls": 1
+      }
+    }
+  },
+  "repro_command": "ilvm check formal/ilvm/vfs_inode_reclamation.ilvm --mutate && cargo test -p mabox-core -p mabox-vfs -p mabox-node --locked"
+}

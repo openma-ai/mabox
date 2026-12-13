@@ -355,7 +355,7 @@ mutants() {
         "${file_args[@]}" \
         ${extra_args[@]+"${extra_args[@]}"} \
         --output target/mutants-core \
-        -- --locked
+        -- --lib --locked
 }
 
 mutants_full() {

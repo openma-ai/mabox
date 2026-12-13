@@ -256,11 +256,14 @@ impl FuseSession {
             opcode::FUSE_READDIRPLUS => Some(self.handle_readdir(hdr.unique, body, true)),
             opcode::FUSE_RELEASEDIR => Some(self.handle_releasedir(hdr.unique, body)),
             opcode::FUSE_STATFS => Some(self.handle_statfs(hdr.unique)),
-            // Explicitly block high-risk / unsupported opcodes (`IOCTL`, `LSEEK`, etc.).
+            // Explicitly block high-risk / unsupported opcodes (`IOCTL`, `LSEEK`).
             opcode::FUSE_IOCTL | opcode::FUSE_LSEEK => {
                 Some(encode_error_reply(hdr.unique, posix_errno::EOPNOTSUPP))
             }
-            _ => Some(encode_error_reply(hdr.unique, posix_errno::EOPNOTSUPP)),
+            // Per Linux FUSE ABI, unimplemented optional opcodes (e.g., Linux 6.2+
+            // `FUSE_STATX` = 52, `FUSE_GETXATTR` = 22) must return `-ENOSYS` so the
+            // kernel sets `fc->no_*` and transparently falls back (e.g. to `FUSE_GETATTR`).
+            _ => Some(encode_error_reply(hdr.unique, posix_errno::ENOSYS)),
         }
     }
 
@@ -1110,12 +1113,21 @@ mod tests {
         assert_ne!(resp_flags & open_flags::FOPEN_PASSTHROUGH, 0);
         assert_eq!(backing_id, 77);
 
-        // 5) FUSE_IOCTL is blocked with -EOPNOTSUPP.
+        // 5) FUSE_IOCTL is blocked with -EOPNOTSUPP, while optional unimplemented
+        // opcodes such as Linux 6.2+ FUSE_STATX (52) return -ENOSYS so the kernel
+        // falls back cleanly to FUSE_GETATTR.
         let ioctl_reply = session
             .handle_frame(&make_req(opcode::FUSE_IOCTL, 7, ino, &[0_u8; 32]))
             .unwrap();
         let err_code = i32::from_ne_bytes(ioctl_reply[4..8].try_into().unwrap());
         assert_eq!(err_code, -posix_errno::EOPNOTSUPP);
+
+        let fuse_statx_opcode: u32 = 52;
+        let statx_reply = session
+            .handle_frame(&make_req(fuse_statx_opcode, 8, ino, &[0_u8; 24]))
+            .unwrap();
+        let statx_err = i32::from_ne_bytes(statx_reply[4..8].try_into().unwrap());
+        assert_eq!(statx_err, -posix_errno::ENOSYS);
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -17,6 +17,7 @@ pub mod posix_errno {
     pub const ENOSPC: i32 = 28;
     pub const EROFS: i32 = 30;
     pub const ENAMETOOLONG: i32 = 36;
+    pub const ENOSYS: i32 = 38;
     pub const ENOTEMPTY: i32 = 39;
     pub const EOPNOTSUPP: i32 = 95;
     pub const EDQUOT: i32 = 122;

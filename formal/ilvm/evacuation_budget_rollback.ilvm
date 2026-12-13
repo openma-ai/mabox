@@ -1,0 +1,186 @@
+// First-Principles ILVM v1.0 specification: Evacuation `drain_budget_ms` Deadline
+// Enforcement & Tier-1 `PinnedSlabGuard` RAII Conservation
+// (`crates/mabox-node/src/evacuate_hydrate.rs`, Issue #232).
+//
+// Proves 3 mandatory safety invariants + 2 strong-fairness liveness properties:
+//   1. `INV_BUDGET_OVERRUN_ROLLS_BACK`: If `elapsed_ticks > budget_ticks` (2) during
+//      `Quiescing` or `Draining`, the coordinator NEVER advances to `Suspended`
+//      (`suspended_over_budget == false`); it MUST roll back to `Active`.
+//   2. `INV_PINNED_SLAB_RAII_CONSERVATION`: `pinned_slab_held` is strictly `false`
+//      whenever the workload is `Active` or `Failed` (zero leaked Tier-1 `mlock`
+//      slabs across budget overruns, drain failures, or post-Hydrate completion).
+//   3. `INV_SLAB_PRESENT_FOR_SUSPENDED_GPU`: While `Suspended`, a staged GPU slab
+//      is resident (`pinned_slab_held == true`) and freed atomically upon `Hydrate`.
+//   4. Liveness (`LIVE_INFLIGHT_SETTLES`, `LIVE_SUSPENDED_RELEASES_SLAB`).
+
+module evacuation_budget_rollback version 1
+
+type CoordPhase = enum { Active, Quiescing, Draining, Suspended, Failed }
+
+state EvacuationBudgetRollbackFsm {
+  phase: CoordPhase = Active,
+  // Wall-clock ticks spent in the current evacuation attempt (0..=3; budget = 2).
+  elapsed_ticks: u64 = 0,
+  // True iff a Tier-1 `PinnedSlabGuard` (`mlock` DMA slab) is currently held.
+  pinned_slab_held: bool = false,
+
+  // Effect-vs-ack soundness witnesses.
+  commit_done: bool = false,
+  commit_acked: bool = false,
+  hydrate_done: bool = false,
+  hydrate_acked: bool = false,
+
+  // Safety violation latches (must remain false in every reachable state).
+  suspended_over_budget: bool = false,
+  slab_leaked: bool = false,
+}
+
+effects {
+  // Commits staged Tier-1 pinned slab and enters Suspended strictly within budget (<= 2).
+  mutating commit_suspended_within_budget() -> ()
+    apply {
+      if phase == Draining {
+        if elapsed_ticks > 2 {
+          suspended_over_budget = true;
+        } else {
+          pinned_slab_held = true;
+          phase = Suspended;
+          commit_done = true;
+        }
+      }
+    };
+
+  // Hydrates from staged Tier-1 pinned slab back to Active and drops PinnedSlabGuard.
+  // Idempotent on `Cancel(applied=true)` retry once already Active with `hydrate_done == true`.
+  mutating hydrate_and_drop_slab() -> ()
+    apply {
+      if phase == Suspended {
+        if pinned_slab_held == true {
+          pinned_slab_held = false;
+          elapsed_ticks = 0;
+          phase = Active;
+          hydrate_done = true;
+        } else {
+          slab_leaked = true;
+        }
+      } else {
+        if hydrate_done == false {
+          slab_leaked = true;
+        }
+      }
+    };
+}
+
+invariant INV_BUDGET_OVERRUN_ROLLS_BACK "Evacuation exceeding drain_budget (2 ticks) NEVER commits Suspended" {
+  suspended_over_budget == false &&
+  elapsed_ticks <= 3 &&
+  (commit_acked == true => commit_done == true)
+}
+
+invariant INV_PINNED_SLAB_RAII_CONSERVATION "Active and Failed states hold ZERO leaked Tier-1 PinnedSlabGuards" {
+  slab_leaked == false &&
+  (phase == Active => pinned_slab_held == false && elapsed_ticks == 0) &&
+  (phase == Quiescing => pinned_slab_held == false) &&
+  (phase == Failed => pinned_slab_held == false) &&
+  (hydrate_acked == true => hydrate_done == true)
+}
+
+invariant INV_SLAB_PRESENT_FOR_SUSPENDED_GPU "Suspended GPU evacuation holds its staged Tier-1 PinnedSlabGuard until Hydrate" {
+  (phase == Suspended => pinned_slab_held == true && elapsed_ticks <= 2)
+}
+
+eventually strong_fair LIVE_INFLIGHT_SETTLES "Every in-flight Quiescing/Draining attempt settles to Suspended, Active (rollback), or Failed" {
+  (phase == Quiescing || phase == Draining) ~> (phase == Suspended || phase == Active || phase == Failed)
+}
+
+eventually strong_fair LIVE_SUSPENDED_RELEASES_SLAB "Under fair Hydrate scheduling, Suspended workloads return to Active and release their pinned slab" {
+  (phase == Suspended) ~> (phase == Active && pinned_slab_held == false)
+}
+
+// Begin evacuation from Active with elapsed_ticks = 0.
+flow begin_evacuate()
+  requires phase == Active
+{
+  elapsed_ticks = 0;
+  phase = Quiescing;
+  return Ok();
+}
+
+// Wall-clock time elapses during Quiescing or Draining.
+flow wall_clock_tick()
+  requires (phase == Quiescing || phase == Draining) && elapsed_ticks < 3
+{
+  elapsed_ticks = elapsed_ticks + 1;
+  return Ok();
+}
+
+// Quiesce completes within budget -> move to Draining.
+flow finish_quiesce_in_budget()
+  requires phase == Quiescing && elapsed_ticks <= 2
+{
+  if phase != Quiescing || elapsed_ticks > 2 {
+    suspended_over_budget = true;
+    return Err("quiesce_guard_violated");
+  }
+  phase = Draining;
+  return Ok();
+}
+
+// Quiesce exceeds budget -> mandatory rollback to Active with 0 leaked slabs.
+flow abort_quiesce_over_budget()
+  requires phase == Quiescing && elapsed_ticks > 2
+{
+  if phase != Quiescing || elapsed_ticks <= 2 || pinned_slab_held == true {
+    slab_leaked = true;
+    return Err("abort_quiesce_guard_violated");
+  }
+  pinned_slab_held = false;
+  elapsed_ticks = 0;
+  phase = Active;
+  return Err("quiesce_budget_exceeded");
+}
+
+// Drain completes within budget -> stage pinned slab & enter Suspended.
+flow finish_drain_in_budget()
+  requires phase == Draining && elapsed_ticks <= 2
+{
+  @commit_susp
+  perform commit_suspended_within_budget() on {
+    Rejected | Ambiguous => {
+      pinned_slab_held = false;
+      elapsed_ticks = 0;
+      phase = Active;
+      return Err("drain_failed_rolled_back");
+    }
+  };
+  commit_acked = true;
+  return Ok();
+}
+
+// Drain exceeds budget -> drop any partial slab & roll back cleanly to Active.
+flow abort_drain_over_budget()
+  requires phase == Draining && elapsed_ticks > 2
+{
+  if phase != Draining || elapsed_ticks <= 2 || pinned_slab_held == true {
+    slab_leaked = true;
+    return Err("abort_drain_guard_violated");
+  }
+  pinned_slab_held = false;
+  elapsed_ticks = 0;
+  phase = Active;
+  return Err("drain_budget_exceeded");
+}
+
+// Hydrate from Suspended -> Active and atomically drop Tier-1 PinnedSlabGuard.
+flow hydrate_workload()
+  requires phase == Suspended && pinned_slab_held == true
+{
+  @hydrate_drop
+  perform hydrate_and_drop_slab() on {
+    Rejected | Ambiguous => {
+      return Err("hydrate_retry");
+    }
+  };
+  hydrate_acked = true;
+  return Ok();
+}

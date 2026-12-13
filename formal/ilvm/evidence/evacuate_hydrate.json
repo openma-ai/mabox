@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "module": "evacuate_hydrate",
+  "ilvm_version": "v1.0.0",
+  "recorded_at_utc": "2026-12-13T13:20:00Z",
+  "updated_at_utc": "2026-12-13T13:20:00Z",
+  "spec_path": "formal/ilvm/evacuate_hydrate.ilvm",
+  "rust_fsm_path": "crates/mabox-core/src/fsm/evacuate_hydrate.rs",
+  "paper_tracks": ["ilvm", "runtime"],
+  "issue": 232,
+  "pr": null,
+  "invariants": {
+    "safety": [
+      "INV-S33 (INV_SUSPENDED_ZERO_COMPUTE)",
+      "INV-S33 (INV_MONOTONIC_EPOCH_NO_SPLIT_BRAIN)",
+      "INV-S33 (INV_ROLLBACK_NO_LEAK_OR_CORRUPT)",
+      "INV-S33 (INV_GANG_AND_RDMA_MUTEX)"
+    ],
+    "liveness": [
+      "INV-L20 (LIVE_EVACUATE_CONVERGES)",
+      "INV-L20 (LIVE_HYDRATE_CONVERGES)"
+    ]
+  },
+  "verification": {
+    "status": "OK",
+    "states_explored": 230,
+    "edges_explored": 646,
+    "truncated": false,
+    "u64_bound_clipped": false,
+    "reachable_checkpoints": [
+      "step_drain",
+      "step_hydrate",
+      "step_quiesce",
+      "step_release"
+    ],
+    "unreachable_checkpoints": 0,
+    "mutant_kill": {
+      "killed": 12,
+      "total": 12
+    }
+  },
+  "bugs_caught_by_ilvm": [],
+  "hardware_escaped_bugs": [],
+  "upstream_ilvm_feedback": [],
+  "repro_command": "ilvm check formal/ilvm/evacuate_hydrate.ilvm --mutate && cargo test -p mabox-core evacuate_hydrate --locked && python3 scripts/check_fvdd.py"
+}

@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "module": "volatile_cache_lifecycle",
+  "ilvm_version": "v1.0.0",
+  "recorded_at_utc": "2026-12-13T12:59:00Z",
+  "updated_at_utc": "2026-12-13T12:59:00Z",
+  "spec_path": "formal/ilvm/volatile_cache_lifecycle.ilvm",
+  "rust_fsm_path": "crates/mabox-core/src/fsm/checkpoint/volatile_cache.rs",
+  "paper_tracks": ["ilvm", "runtime"],
+  "issue": 231,
+  "pr": null,
+  "invariants": {
+    "safety": [
+      "INV-S32 (INV_PINNED_SLAB_HARD_CAP)",
+      "INV-S32 (INV_PINNED_NEVER_EVICTED)",
+      "INV-S32 (INV_EVICT_BY_TAG_COMPLETE)",
+      "INV-S32 (INV_SPILLOVER_NON_BLOCKING_ISOLATED)"
+    ],
+    "liveness": [
+      "INV-L19 (LIVE_OBSOLETE_TAG_RECLAIMED)",
+      "INV-L19 (LIVE_SPILLOVER_CONVERGES)"
+    ]
+  },
+  "verification": {
+    "status": "OK",
+    "states_explored": 18416,
+    "edges_explored": 85690,
+    "truncated": false,
+    "u64_bound_clipped": false,
+    "reachable_checkpoints": [
+      "alloc_pinned",
+      "evict_tag",
+      "lru_evict",
+      "put_volatile",
+      "spill_oss_put"
+    ],
+    "unreachable_checkpoints": 0,
+    "mutant_kill": {
+      "killed": 20,
+      "total": 20
+    }
+  },
+  "bugs_caught_by_ilvm": [
+    {
+      "id": "BUG-231-1",
+      "category": "concurrency",
+      "stage": "pre_merge",
+      "counterexample_summary": "Non-CAS slab_alloc_pinned breached pinned_cap under Cancel(applied=true) retry at @alloc_pinned; fixed by guarding Tier-1 pinned slab reservations with CAS expected_used accounting."
+    },
+    {
+      "id": "BUG-231-2",
+      "category": "protocol",
+      "stage": "pre_merge",
+      "counterexample_summary": "Non-idempotent cache_put_volatile faulted on Cancel(applied=true) retry; fixed by making generation-stamped volatile puts idempotent for identical generation while rejecting pinned/stale overwrites."
+    },
+    {
+      "id": "BUG-231-3",
+      "category": "fencing",
+      "stage": "pre_merge",
+      "counterexample_summary": "EvictByTag advancing current_tag_gen while an entry held an active pin left stale Spilled status on the obsolete generation; fixed by clearing spillover state on generation invalidation and fencing cold spillover commits by expected_tag == current_tag_gen."
+    }
+  ],
+  "hardware_escaped_bugs": [],
+  "upstream_ilvm_feedback": [],
+  "repro_command": "ilvm check formal/ilvm/volatile_cache_lifecycle.ilvm --mutate && cargo test -p mabox-core volatile_cache --locked && python3 scripts/check_fvdd.py"
+}

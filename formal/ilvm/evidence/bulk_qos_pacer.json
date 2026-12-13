@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "module": "bulk_qos_pacer",
+  "ilvm_version": "v1.0.0",
+  "recorded_at_utc": "2026-12-13T13:38:00Z",
+  "updated_at_utc": "2026-12-13T13:38:00Z",
+  "spec_path": "formal/ilvm/bulk_qos_pacer.ilvm",
+  "rust_fsm_path": "crates/mabox-node/src/bulk_memory.rs",
+  "paper_tracks": ["ilvm", "runtime"],
+  "issue": 231,
+  "pr": null,
+  "invariants": {
+    "safety": [
+      "INV_RATE_ENVELOPE",
+      "INV_TOKEN_DEBT_MUTEX",
+      "INV_REALTIME_PREEMPTION"
+    ],
+    "liveness": [
+      "LIVE_DEBT_DRAINS",
+      "LIVE_REALTIME_SETTLES"
+    ]
+  },
+  "verification": {
+    "status": "OK",
+    "states_explored": 555,
+    "edges_explored": 1852,
+    "truncated": false,
+    "u64_bound_clipped": false,
+    "reachable_checkpoints": ["bg_pace", "bg_yield"],
+    "unreachable_checkpoints": 0,
+    "mutant_kill": {
+      "killed": 8,
+      "total": 8
+    }
+  },
+  "bugs_caught_by_ilvm": [],
+  "hardware_escaped_bugs": [
+    {
+      "id": "HW-231-QOS-1",
+      "category": "rate_limit_accounting",
+      "stage": "real_hardware_vultr_linux_6_8",
+      "root_cause": "TokenBucketState::consume_wait was initially implemented as an unmodeled implicit state machine inside the impure I/O shell (crates/mabox-node/src/bulk_memory.rs) without an ILVM spec. It clamped tokens_bytes = 0.0 before thread::sleep(wait) while leaving last_refill at pre-sleep time, causing wakeup refill (elapsed * rate) to double-credit already-spent sleep tokens and allowing Background traffic to run at ~2x configured bandwidth_max_mbps (1 MiB @ 16 Mbps finished in 248.2 ms vs expected ~474 ms on Vultr Linux 6.8).",
+      "fix_and_ilvm_closure": "Replaced clamping with exact negative-balance token debt accounting (self.tokens_bytes -= need; sleep((-tokens)/rate)) and codified INV_RATE_ENVELOPE (sent_total <= burst + now_tick + debt) in formal/ilvm/bulk_qos_pacer.ilvm (555 states, 8/8 mutants killed, 0 vacuity), closing the shell escape without bloating mabox-core."
+    }
+  ],
+  "upstream_ilvm_feedback": [],
+  "repro_command": "ilvm check formal/ilvm/bulk_qos_pacer.ilvm --mutate && cargo test -p mabox-node --lib bulk_memory --locked"
+}

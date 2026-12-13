@@ -1,0 +1,179 @@
+// First-Principles ILVM v1.0 specification: BulkMemory QoS Token-Bucket Pacer &
+// Realtime Preemption Scheduler (`crates/mabox-node/src/bulk_memory.rs`, Issue #231).
+//
+// Proves 3 mandatory safety invariants + 2 strong-fairness liveness properties:
+//   1. `INV_RATE_ENVELOPE`: Cumulative paced Background units NEVER exceed the
+//      token-bucket envelope `burst + (now_tick + debt) * rate` (using exact
+//      integer `burst=1, rate=1` units; directly catches the sleep-refill
+//      double-credit bug where clearing `tokens=0` without preserving `debt`
+//      allowed 2x configured `bandwidth_max_mbps`).
+//   2. `INV_TOKEN_DEBT_MUTEX`: `tokens` and `debt` are mutually exclusive
+//      (`tokens == 0 || debt == 0`), `tokens <= 1` (burst cap), and
+//      `last_refill_tick <= now_tick` (strict monotonic clock, zero phantom refill).
+//   3. `INV_REALTIME_PREEMPTION`: Background NEVER dispatches a data slice while
+//      `active_realtime > 0` (`bg_starved_rt == false`), yielding cleanly instead.
+//   4. Liveness (`LIVE_DEBT_DRAINS`, `LIVE_REALTIME_SETTLES`): Under fair clock
+//      progression and scope release, debt drains to 0 and active Realtime scopes exit.
+
+module bulk_qos_pacer version 1
+
+state BulkQosPacerFsm {
+  // Discrete logical clock ticks (bounded 0..=4, zero u64_bound_clipped).
+  monotonic now_tick: u64 = 0,
+  monotonic last_refill_tick: u64 = 0,
+
+  // Token-bucket balance split into unsigned (tokens, debt) with burst=1, rate=1/tick.
+  // Invariant: tokens == 0 || debt == 0.
+  tokens: u64 = 1,
+  debt: u64 = 0,
+
+  // Cumulative Background units paced (each slice = 2 units; bounded <= 5).
+  monotonic sent_total: u64 = 0,
+
+  // Active Realtime priority scopes (0..=1).
+  active_realtime: u64 = 0,
+
+  // Effect-vs-ack soundness witnesses (booleans keep state space tiny).
+  bg_send_done: bool = false,
+  bg_send_acked: bool = false,
+  bg_yield_done: bool = false,
+  bg_yield_acked: bool = false,
+
+  // Safety violation latches (must remain false in every reachable state).
+  bg_starved_rt: bool = false,
+  clock_regressed: bool = false,
+  rt_underflow: bool = false,
+}
+
+effects {
+  // Paces one Background slice (2 units) under exact negative-balance (debt) accounting.
+  // Refills elapsed ticks since `last_refill_tick`, pays off existing `debt` FIRST
+  // (preventing sleep double-credit), then debits 2 units into `(tokens, debt)`.
+  mutating pace_bg_slice(expected_sent: u64) -> ()
+    apply {
+      if active_realtime > 0 {
+        bg_starved_rt = true;
+      } else {
+        if sent_total == expected_sent && debt == 0 && sent_total < 4 {
+          let elapsed = now_tick - last_refill_tick;
+          let credit = tokens + elapsed;
+          let capped = if credit > 1 { 1 } else { credit };
+          last_refill_tick = now_tick;
+          // Consume slice of 2 units from `capped` (which is 0 or 1):
+          // remaining deficit becomes explicit `debt` (1 or 2).
+          tokens = 0;
+          debt = 2 - capped;
+          sent_total = sent_total + 2;
+          bg_send_done = true;
+        }
+      }
+    };
+
+  // Background yields instead of sending while Realtime is active.
+  mutating yield_bg_for_realtime() -> ()
+    apply {
+      if active_realtime > 0 {
+        bg_yield_done = true;
+      }
+    };
+}
+
+invariant INV_RATE_ENVELOPE "Cumulative Background bytes NEVER exceed token-bucket envelope burst(1) + (now_tick + debt) * rate(1)" {
+  sent_total <= 1 + now_tick + debt &&
+  sent_total <= 4 &&
+  (bg_send_acked == true => bg_send_done == true)
+}
+
+invariant INV_TOKEN_DEBT_MUTEX "Tokens and debt are mutually exclusive, burst-capped, and clock advances monotonically" {
+  clock_regressed == false &&
+  (tokens == 0 || debt == 0) &&
+  tokens <= 1 &&
+  debt <= 2 &&
+  now_tick <= 4 &&
+  last_refill_tick <= now_tick
+}
+
+invariant INV_REALTIME_PREEMPTION "Background NEVER dispatches a slice while Realtime traffic is active" {
+  bg_starved_rt == false &&
+  rt_underflow == false &&
+  active_realtime <= 1 &&
+  (bg_yield_acked == true => bg_yield_done == true)
+}
+
+eventually strong_fair LIVE_DEBT_DRAINS "Under fair clock ticks, token-bucket sleep debt drains back to 0" {
+  (debt > 0 && now_tick < 4) ~> (debt == 0 || now_tick == 4)
+}
+
+eventually strong_fair LIVE_REALTIME_SETTLES "Under fair scheduling, every active Realtime scope exits cleanly" {
+  (active_realtime > 0) ~> (active_realtime == 0)
+}
+
+// Ambient monotonic clock tick (1 tick): pays down `debt` first before refilling `tokens`.
+flow clock_tick_advance()
+  requires now_tick < 4
+{
+  now_tick = now_tick + 1;
+  if debt > 0 {
+    debt = debt - 1;
+    last_refill_tick = now_tick;
+  } else {
+    if tokens < 1 {
+      tokens = tokens + 1;
+    }
+    last_refill_tick = now_tick;
+  }
+  return Ok();
+}
+
+// Enter a Realtime priority scope.
+flow enter_realtime_scope()
+  requires active_realtime == 0
+{
+  if active_realtime >= 1 {
+    rt_underflow = true;
+    return Err("rt_overflow");
+  }
+  active_realtime = active_realtime + 1;
+  return Ok();
+}
+
+// Exit a Realtime priority scope.
+flow exit_realtime_scope()
+  requires active_realtime > 0
+{
+  if active_realtime == 0 {
+    rt_underflow = true;
+    return Err("rt_underflow");
+  }
+  active_realtime = active_realtime - 1;
+  return Ok();
+}
+
+// Background slice pacing: ONLY allowed when no Realtime is active and prior sleep debt == 0.
+flow dispatch_background_slice()
+  requires active_realtime == 0 && debt == 0 && sent_total < 4
+{
+  let before_sent = sent_total;
+  @bg_pace
+  perform pace_bg_slice(before_sent) on {
+    Rejected | Ambiguous => {
+      return Err("bg_pace_retry");
+    }
+  };
+  bg_send_acked = true;
+  return Ok();
+}
+
+// Background yields cleanly whenever Realtime is active.
+flow background_yield_to_realtime()
+  requires active_realtime > 0
+{
+  @bg_yield
+  perform yield_bg_for_realtime() on {
+    Rejected | Ambiguous => {
+      return Err("bg_yield_retry");
+    }
+  };
+  bg_yield_acked = true;
+  return Ok();
+}

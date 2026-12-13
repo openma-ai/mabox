@@ -54,6 +54,7 @@ use papaya::HashMap as LockFreeMap;
 use serde::{Deserialize, Serialize};
 
 pub mod buildkit;
+pub mod bulk_memory;
 mod container;
 pub mod cpu_pinning;
 pub mod crun;

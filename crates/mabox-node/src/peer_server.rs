@@ -135,6 +135,9 @@ pub struct PeerServerConfig {
     pub allow_writeback: bool,
     /// Optional Tier-2 [`Tier2WriteBackStore`] attached when `allow_writeback == true`.
     pub writeback_store: Option<Arc<Tier2WriteBackStore>>,
+    /// Optional binary persistent `BulkMemory` state multiplexed on the same Peer CAS port
+    /// whenever an incoming connection starts with magic bytes `b"MBBM"` (Issue #231).
+    pub bulk_memory: Option<Arc<crate::bulk_memory::SharedBulkMemoryState>>,
     /// Optional node-local [`TenantReadCache`] exposing locally cached immutable
     /// VFS chunks by their full tenant-scoped SHA-256 [`mabox_vfs::TenantChunkKey::digest_hex`]
     /// for same-AZ peer read acceleration (Issue #85).
@@ -162,6 +165,7 @@ impl Default for PeerServerConfig {
             allow_upstream_fetch: false,
             allow_writeback: false,
             writeback_store: None,
+            bulk_memory: None,
             vfs_read_cache: None,
             vfs_metadata_upstream: None,
             max_concurrent_transfers: DEFAULT_PEER_MAX_CONCURRENCY,
@@ -417,6 +421,7 @@ struct SharedPeerServerState {
     allow_upstream_fetch: bool,
     allow_writeback: bool,
     writeback_store: Option<Arc<Tier2WriteBackStore>>,
+    bulk_memory: Option<Arc<crate::bulk_memory::SharedBulkMemoryState>>,
     max_concurrent_transfers: usize,
     max_connections: usize,
     io_timeout: Duration,
@@ -593,6 +598,7 @@ pub fn start_peer_artifact_server(
         allow_upstream_fetch: config.allow_upstream_fetch,
         allow_writeback: config.allow_writeback,
         writeback_store: config.writeback_store,
+        bulk_memory: config.bulk_memory,
         max_concurrent_transfers,
         max_connections,
         io_timeout: config.io_timeout.max(Duration::from_millis(100)),
@@ -662,6 +668,14 @@ fn handle_connection(stream: TcpStream, state: &SharedPeerServerState) -> io::Re
         let tls_stream = rustls::StreamOwned::new(conn, stream);
         handle_http_connection(tls_stream, state, true)
     } else {
+        if let Some(bulk_state) = &state.bulk_memory {
+            let mut magic = [0_u8; 4];
+            if stream.peek(&mut magic).is_ok_and(|n| n == 4)
+                && &magic == crate::bulk_memory::BULK_MEMORY_MAGIC
+            {
+                return crate::bulk_memory::handle_bulk_tcp_connection(stream, bulk_state);
+            }
+        }
         handle_http_connection(stream, state, false)
     }
 }

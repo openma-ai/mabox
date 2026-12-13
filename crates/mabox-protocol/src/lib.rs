@@ -1731,6 +1731,128 @@ fn invalid_data(error: impl std::error::Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error.to_string())
 }
 
+/// Tier-2 storage durability mode (`ADR-023` + Issue #231).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DurabilityMode {
+    /// Durable immutable write-back (`R=1` or chained `R=2/3`, WAL + SHA-256 + OSS archival).
+    #[default]
+    WriteBack,
+    /// Ephemeral bounded LRU cache (`R=1`, zero WAL fsync, skip LAN hot-path SHA-256,
+    /// default no OSS archival, `Pin` + `EvictByTag`, optional non-blocking cold spillover).
+    VolatileCache,
+}
+
+/// Explicit priority class for `BulkMemory` peer transfers (Issue #231).
+///
+/// Strictly decoupled from physical transport selection (`BulkTransportPreference`).
+#[derive(
+    Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum BulkPriorityClass {
+    /// Latency-critical PD KV handoff or real-time memory RPC.
+    Realtime = 0,
+    /// Sandbox live Fork, GPU snapshot hydrate, or RL prefetch.
+    #[default]
+    Interactive = 1,
+    /// Checkpoint write-back, Tier-3 cold spillover, or compaction traffic.
+    Background = 2,
+}
+
+impl BulkPriorityClass {
+    /// Encodes this priority class as a single wire byte for `BulkMemory` framing.
+    #[must_use]
+    pub const fn wire_byte(self) -> u8 {
+        match self {
+            Self::Realtime => 0,
+            Self::Interactive => 1,
+            Self::Background => 2,
+        }
+    }
+
+    /// Decodes a wire byte into a [`BulkPriorityClass`], failing closed on unknown values.
+    #[must_use]
+    pub const fn from_wire_byte(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Realtime),
+            1 => Some(Self::Interactive),
+            2 => Some(Self::Background),
+            _ => None,
+        }
+    }
+
+    /// Optional IP DSCP codepoint recommendation (`EF`, `AF41`, `CS1`).
+    #[must_use]
+    pub const fn recommended_dscp(self) -> u8 {
+        match self {
+            Self::Realtime => 46,
+            Self::Interactive => 34,
+            Self::Background => 8,
+        }
+    }
+}
+
+/// Explicit, omitted-by-default `QoS` policy for `BulkMemory` peer transfers (Issue #231).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BulkTransferQos {
+    /// Scheduling priority class (`Interactive` by default).
+    #[serde(default)]
+    pub priority_class: BulkPriorityClass,
+    /// Optional guaranteed bandwidth floor in Mbit/s reserved against lower classes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bandwidth_min_mbps: Option<u64>,
+    /// Optional hard bandwidth ceiling in Mbit/s enforced via token-bucket pacing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bandwidth_max_mbps: Option<u64>,
+}
+
+impl BulkTransferQos {
+    /// Converts `bandwidth_max_mbps` into bytes/sec (returning `None` when uncapped or zero).
+    #[must_use]
+    pub const fn max_bytes_per_sec(&self) -> Option<u64> {
+        match self.bandwidth_max_mbps {
+            Some(mbps) if mbps > 0 => Some(mbps.saturating_mul(125_000)),
+            _ => None,
+        }
+    }
+
+    /// Converts `bandwidth_min_mbps` into bytes/sec (returning `None` when unset or zero).
+    #[must_use]
+    pub const fn min_bytes_per_sec(&self) -> Option<u64> {
+        match self.bandwidth_min_mbps {
+            Some(mbps) if mbps > 0 => Some(mbps.saturating_mul(125_000)),
+            _ => None,
+        }
+    }
+}
+
+/// Optional physical transport override for `BulkMemory` peer connections (Issue #231).
+///
+/// Defaults to [`Self::Auto`], which auto-promotes to the strictly superior transport
+/// available on the host pair (`ShmMemfd` same-host, `IoUringSendZcTcp` cross-host Ethernet,
+/// `Rdma` when IB/RoCE hardware is attached).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BulkTransportPreference {
+    #[default]
+    Auto,
+    ShmMemfd,
+    IoUringSendZcTcp,
+    Tcp,
+    Rdma,
+}
+
+/// Concrete physical transport negotiated for a `BulkMemory` session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BulkTransportKind {
+    ShmMemfd,
+    IoUringSendZcTcp,
+    Tcp,
+    Rdma,
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;

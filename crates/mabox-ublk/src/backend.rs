@@ -319,6 +319,26 @@ impl SharedPageCache {
         }
     }
 
+    /// Reads `[offset..offset + len)` directly into a newly allocated hard-capped Tier-1
+    /// Pinned DMA/RDMA slab from `tier1_ram`, avoiding pageable-memory bounce copies during
+    /// GPU `PCIe` DMA staging or `BulkMemory` Peer transfers (Issue #231).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UblkError`] if the pinned slab cap is exceeded or reading the snapshot fails.
+    pub fn read_into_pinned_slab(
+        &self,
+        tier1_ram: &Arc<crate::tier1_ram::Tier1RamManager>,
+        offset: u64,
+        len: usize,
+    ) -> Result<(crate::tier1_ram::PinnedSlabGuard, MemoryReadKind), UblkError> {
+        let mut slab = tier1_ram
+            .alloc_pinned(len)
+            .map_err(|err| UblkError::InvalidRequest(err.to_string()))?;
+        let kind = self.read_at(offset, &mut slab)?;
+        Ok((slab, kind))
+    }
+
     fn get_or_load_chunk(
         &self,
         chunk_idx: u64,

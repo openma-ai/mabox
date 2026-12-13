@@ -363,6 +363,7 @@ impl LiveTestNode {
                 allow_upstream_fetch: false,
                 allow_writeback: false,
                 writeback_store: None,
+                bulk_memory: None,
                 vfs_read_cache: None,
                 vfs_metadata_upstream: None,
             },

@@ -400,13 +400,31 @@ fn cmd_doctor(json_output: bool) -> Result<(), String> {
         return Ok(());
     }
     println!("mabox host diagnostics ({}/{})", report.os, report.arch);
+    if report.host_kernel.version.is_some() {
+        println!(
+            "  Host Linux kernel:    {} (min_supported={} full_feature={} recommended={} uffdio_continue={} ublk_send_zc={} fuse_passthrough={})",
+            report.host_kernel.version_label(),
+            report.host_kernel.meets_min_supported,
+            report.host_kernel.meets_full_feature,
+            report.host_kernel.meets_recommended,
+            report.host_kernel.supports_uffdio_continue,
+            report.host_kernel.supports_ublk_and_send_zc,
+            report.host_kernel.supports_fuse_passthrough,
+        );
+    }
     println!(
-        "  Firecracker / KVM:    kvm={} vsock={} tun={} uffd={} artifacts={}",
+        "  Firecracker / KVM:    kvm={} vsock={} tun={} uffd={} artifacts={} version={} (full_feature={} entropy={} pmem={} sync_snapshot_files={} free_page_reporting={})",
         report.firecracker.kvm,
         report.firecracker.vsock,
         report.firecracker.tun,
         report.uffd_supported,
-        report.firecracker_artifacts_configured
+        report.firecracker_artifacts_configured,
+        report.firecracker_caps.version_label(),
+        report.firecracker_caps.meets_full_feature,
+        report.firecracker_caps.entropy_device,
+        report.firecracker_caps.virtio_pmem,
+        report.firecracker_caps.sync_snapshot_files,
+        report.firecracker_caps.free_page_reporting,
     );
     let apple_vz_status = if report.apple_vz.available {
         format!(

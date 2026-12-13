@@ -63,7 +63,7 @@
       "severity": "P2",
       "component": "crates/mabox-control/src/lib.rs::RuntimeProfile, crates/mabox-node/src/lib.rs::resolve_vm_settings",
       "symptom": "User-facing boolean knob `free_page_reporting` in RuntimeProfile violated Mabox zero-config Pareto frontier discipline.",
-      "fix": "Removed `free_page_reporting` from RuntimeProfile schema (backwards-compatible serde ignore), enabled unconditionally for default Firecracker artifacts (when huge_pages != 2M), and auto-probed Firecracker version (>= v1.11) + custom kernel image virtio_balloon capability."
+      "fix": "Removed `free_page_reporting` from RuntimeProfile schema (backwards-compatible serde ignore), enabled unconditionally for default Firecracker artifacts (when huge_pages != 2M), and auto-probed Firecracker version (>= v1.14, PR #5491) + custom kernel image virtio_balloon capability, with HTTP 400 fallback for wrapper binaries. Verified live on GCP c4-standard-8-lssd KVM: Firecracker v1.11.0 safely omits free_page_reporting, while Firecracker v1.18.0 reclaims 253.8 MiB / 256 MiB (99.1%) host RSS within 6s vs 0.0 MiB OFF."
     }
   ]
 }

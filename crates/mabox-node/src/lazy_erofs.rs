@@ -490,6 +490,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn lazy_erofs_converts_l3_ext4_singleflight_dedups_and_backfills() {
         let base =
             std::env::temp_dir().join(format!("mabox-lazy-erofs-test-{}", std::process::id()));
@@ -588,6 +589,28 @@ mod tests {
                 .ensure_erofs_for_cas_ext4(&storage, &work_dir, &plain_blob.digest, None)
                 .expect("non-ext4 ok")
                 .is_none()
+        );
+
+        // Verify RAII ScopedTempDir cleaned up all temporary conversion dirs under lazy-erofs-tmp.
+        let leftover_tmp: Vec<_> = fs::read_dir(work_dir.join("lazy-erofs-tmp"))
+            .expect("read lazy-erofs-tmp")
+            .collect();
+        assert_eq!(leftover_tmp.len(), 0);
+
+        // Verify global singleton returns identical &'static pointer across calls.
+        assert!(std::ptr::eq(
+            global_lazy_erofs_coordinator(),
+            global_lazy_erofs_coordinator()
+        ));
+
+        // Verify mkfs.erofs tar-pipe helper fails closed when binary does not exist.
+        assert!(
+            try_stream_ext4_to_mkfs_erofs_tar(
+                Path::new("/nonexistent/mkfs.erofs"),
+                &ext4_file,
+                &base.join("nope.erofs"),
+            )
+            .is_err()
         );
 
         let _ = fs::remove_dir_all(&base);

@@ -2945,6 +2945,24 @@ mod tests {
         assert!(!l3_template.has_materialized_format_for_isolation(IsolationClass::UserKernel));
         assert!(!l3_template.has_materialized_format_for_isolation(IsolationClass::Container));
 
+        // Empty format or empty digest must be ignored cleanly (no-op).
+        l3_template.record_materialized_format("", &"c".repeat(64));
+        l3_template.record_materialized_format("erofs", "");
+        assert!(l3_template.artifacts_by_format.is_empty());
+        assert!(l3_template.erofs_digest.is_none());
+
+        // Non-erofs format records into artifacts_by_format without setting erofs_digest.
+        let ext4_hex = "a".repeat(64);
+        l3_template.record_materialized_format("ext4", &ext4_hex);
+        assert_eq!(
+            l3_template
+                .artifacts_by_format
+                .get("ext4")
+                .map(String::as_str),
+            Some(ext4_hex.as_str())
+        );
+        assert!(l3_template.erofs_digest.is_none());
+
         // After lazy EROFS backfill: `artifacts_by_format["erofs"]` + `erofs_digest` populated.
         let erofs_hex = "b".repeat(64);
         l3_template.record_materialized_format("erofs", &format!("cas://{erofs_hex}"));

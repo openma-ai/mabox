@@ -910,55 +910,6 @@ pub fn validate_incremental_template_parent(
     Ok(())
 }
 
-/// Pure fail-closed guard extending [`validate_incremental_template_parent`] to
-/// allow cross-tier `base_template_id` reuse (e.g. L3 `ext4` parent reused by an
-/// L1/L2 `erofs` child) once the parent has already materialized the child's
-/// required rootfs format (`parent_has_target_format == true`).
-///
-/// Tenant isolation, self-reference, parent `Ready` status, and CPU architecture
-/// matching remain strictly enforced fail-closed.
-///
-/// # Errors
-///
-/// Returns [`IncrementalTemplateParentError`] on any safety or compatibility violation.
-#[allow(clippy::too_many_arguments)]
-pub fn validate_incremental_template_parent_with_format(
-    child_tenant: &str,
-    child_template_id: &str,
-    child_alias: Option<&str>,
-    child_arch: &str,
-    child_isolation: IsolationClass,
-    parent_tenant: &str,
-    parent_template_id: &str,
-    parent_status: PureTemplateStatus,
-    parent_arch: &str,
-    parent_isolation: IsolationClass,
-    parent_has_target_format: bool,
-) -> Result<(), IncrementalTemplateParentError> {
-    if child_tenant != parent_tenant {
-        return Err(IncrementalTemplateParentError::CrossTenantParent);
-    }
-    if child_template_id == parent_template_id || child_alias == Some(parent_template_id) {
-        return Err(IncrementalTemplateParentError::SelfReference);
-    }
-    if parent_status != PureTemplateStatus::Ready {
-        return Err(IncrementalTemplateParentError::ParentNotReady);
-    }
-    let Some(c_arch) = normalize_template_arch(child_arch) else {
-        return Err(IncrementalTemplateParentError::IncompatibleArch);
-    };
-    let Some(p_arch) = normalize_template_arch(parent_arch) else {
-        return Err(IncrementalTemplateParentError::IncompatibleArch);
-    };
-    if c_arch != p_arch {
-        return Err(IncrementalTemplateParentError::IncompatibleArch);
-    }
-    if child_isolation != parent_isolation && !parent_has_target_format {
-        return Err(IncrementalTemplateParentError::IncompatibleIsolationClass);
-    }
-    Ok(())
-}
-
 /// Pure fail-closed lineage cycle detector walking `parent_edges` from
 /// `start_parent_id` up to `max_depth` hops, rejecting self-references,
 /// multi-hop cycles, and chains exceeding `max_depth`.
@@ -1917,7 +1868,7 @@ mod tests {
         use super::{
             IncrementalTemplateParentError, check_template_lineage_acyclic,
             is_template_pinned_by_active_incremental_build, normalize_template_arch,
-            validate_incremental_template_parent, validate_incremental_template_parent_with_format,
+            validate_incremental_template_parent,
         };
         use crate::IsolationClass;
 
@@ -2059,56 +2010,6 @@ mod tests {
                 IsolationClass::MicroVm,
             ),
             Err(IncrementalTemplateParentError::IncompatibleIsolationClass)
-        );
-        // Cross-tier allowed when parent has materialized child's target format; still
-        // enforces tenant, status, and arch invariants fail-closed.
-        assert_eq!(
-            validate_incremental_template_parent_with_format(
-                "t1",
-                "app-v2",
-                None,
-                "amd64",
-                IsolationClass::UserKernel,
-                "t1",
-                "app-v1",
-                PureTemplateStatus::Ready,
-                "amd64",
-                IsolationClass::MicroVm,
-                false,
-            ),
-            Err(IncrementalTemplateParentError::IncompatibleIsolationClass)
-        );
-        assert_eq!(
-            validate_incremental_template_parent_with_format(
-                "t1",
-                "app-v2",
-                None,
-                "amd64",
-                IsolationClass::UserKernel,
-                "t1",
-                "app-v1",
-                PureTemplateStatus::Ready,
-                "amd64",
-                IsolationClass::MicroVm,
-                true,
-            ),
-            Ok(())
-        );
-        assert_eq!(
-            validate_incremental_template_parent_with_format(
-                "t1",
-                "app-v2",
-                None,
-                "arm64",
-                IsolationClass::UserKernel,
-                "t1",
-                "app-v1",
-                PureTemplateStatus::Ready,
-                "amd64",
-                IsolationClass::MicroVm,
-                true,
-            ),
-            Err(IncrementalTemplateParentError::IncompatibleArch)
         );
 
         // Acyclic lineage checks: valid chain, self-reference, 2-hop cycle, 3-hop cycle, depth overflow.

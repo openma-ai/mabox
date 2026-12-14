@@ -6,10 +6,10 @@
 //! root privileges, without FUSE, and without ever mutating the underlying
 //! disk image.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::path::{Component, Path};
@@ -165,6 +165,103 @@ impl Inode {
             },
         }
     }
+}
+
+/// Statistics returned by [`Ext4Reader::export_to_tar`] and [`Ext4Reader::extract_to_dir`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Ext4ExportStats {
+    pub dirs: u64,
+    pub files: u64,
+    pub symlinks: u64,
+    pub file_bytes: u64,
+}
+
+/// Returns `true` when `path` contains a valid `ext4` superblock magic (`0xEF53`)
+/// at offset `1024 + 0x38`. Pure read-only check; never mounts the image.
+///
+/// # Errors
+///
+/// Returns an I/O error if `path` cannot be opened or read.
+pub fn is_ext4_image_file(path: &Path) -> io::Result<bool> {
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    if len < SUPERBLOCK_OFFSET + 0x3A {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::Start(SUPERBLOCK_OFFSET + 0x38))?;
+    let mut magic_bytes = [0_u8; 2];
+    file.read_exact(&mut magic_bytes)?;
+    Ok(u16::from_le_bytes(magic_bytes) == EXT4_SUPER_MAGIC)
+}
+
+/// Streaming `Read` adapter over a single `ext4` regular-file inode in `256 KiB`
+/// chunks so large files export into `tar` / `mkfs.erofs --tar=f` with constant RAM.
+struct Ext4InodeChunkReader<'a> {
+    reader: &'a mut Ext4Reader,
+    inode: Inode,
+    offset: u64,
+    buf: std::collections::VecDeque<u8>,
+}
+
+impl<'a> Ext4InodeChunkReader<'a> {
+    const CHUNK_BYTES: u64 = 256 * 1024;
+
+    fn new(reader: &'a mut Ext4Reader, inode: Inode) -> Self {
+        Self {
+            reader,
+            inode,
+            offset: 0,
+            buf: std::collections::VecDeque::new(),
+        }
+    }
+}
+
+impl Read for Ext4InodeChunkReader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if self.buf.is_empty() {
+            if self.offset >= self.inode.size {
+                return Ok(0);
+            }
+            let remaining = self.inode.size.saturating_sub(self.offset);
+            let to_read = remaining.min(Self::CHUNK_BYTES);
+            let chunk = self
+                .reader
+                .read_inode_data_range(&self.inode, self.offset, to_read)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+            self.offset = self.offset.saturating_add(chunk.len() as u64);
+            self.buf = chunk.into();
+            if self.buf.is_empty() {
+                return Ok(0);
+            }
+        }
+        self.buf.read(out)
+    }
+}
+
+fn should_skip_export_entry(depth: usize, name: &str) -> bool {
+    depth == 0 && name == "lost+found"
+}
+
+const fn extract_perm_bits(mode: u16) -> u32 {
+    (mode & 0o7777) as u32
+}
+
+fn validate_safe_export_name(name: &str) -> Result<(), Ext4Error> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.as_bytes().contains(&0)
+    {
+        return Err(Ext4Error::InvalidPath(format!(
+            "unsafe ext4 directory entry name: {name:?}"
+        )));
+    }
+    Ok(())
 }
 
 /// Pure-Rust read-only `ext4` image reader.
@@ -399,6 +496,218 @@ impl Ext4Reader {
             )));
         }
         self.read_symlink_target(&inode)
+    }
+
+    /// Streams the entire `ext4` filesystem tree into a deterministic POSIX
+    /// `tar` archive (zero `mount(2)`, zero KVM, constant RAM per file) suitable
+    /// for direct piping into `mkfs.erofs --tar=f`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Ext4Error`] on corrupt inodes, directory cycles, unsafe entry
+    /// names, or writer I/O failures.
+    pub fn export_to_tar<W: Write>(&mut self, writer: W) -> Result<Ext4ExportStats, Ext4Error> {
+        const MAX_EXPORT_DEPTH: usize = 128;
+        let mut builder = tar::Builder::new(writer);
+        builder.follow_symlinks(false);
+        let mut visited_dirs = HashSet::new();
+        let mut stats = Ext4ExportStats::default();
+        let root_inode = self.read_inode(EXT4_ROOT_INO)?;
+        self.export_dir_to_tar(
+            &root_inode,
+            "",
+            0,
+            MAX_EXPORT_DEPTH,
+            &mut visited_dirs,
+            &mut builder,
+            &mut stats,
+        )?;
+        builder.finish()?;
+        Ok(stats)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn export_dir_to_tar<W: Write>(
+        &mut self,
+        dir_inode: &Inode,
+        rel_prefix: &str,
+        depth: usize,
+        max_depth: usize,
+        visited_dirs: &mut HashSet<u32>,
+        builder: &mut tar::Builder<W>,
+        stats: &mut Ext4ExportStats,
+    ) -> Result<(), Ext4Error> {
+        if depth > max_depth {
+            return Err(Ext4Error::InvalidImage(format!(
+                "ext4 directory depth exceeded limit {max_depth}"
+            )));
+        }
+        if !visited_dirs.insert(dir_inode.ino) {
+            return Err(Ext4Error::InvalidImage(format!(
+                "ext4 directory cycle detected at inode {}",
+                dir_inode.ino
+            )));
+        }
+
+        let entries = self.read_dir_entries(dir_inode)?;
+        for (name, child_ino) in entries {
+            if should_skip_export_entry(depth, &name) {
+                continue;
+            }
+            validate_safe_export_name(&name)?;
+            let child_rel = if rel_prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+            let child = self.read_inode(child_ino)?;
+            let mode = extract_perm_bits(child.mode);
+
+            if child.is_dir() {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Directory);
+                header.set_mode(mode);
+                header.set_uid(0);
+                header.set_gid(0);
+                header.set_size(0);
+                header.set_mtime(0);
+                header.set_cksum();
+                builder.append_data(&mut header, &child_rel, io::empty())?;
+                stats.dirs += 1;
+                self.export_dir_to_tar(
+                    &child,
+                    &child_rel,
+                    depth + 1,
+                    max_depth,
+                    visited_dirs,
+                    builder,
+                    stats,
+                )?;
+            } else if child.is_file() {
+                let size = child.size;
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_mode(mode);
+                header.set_uid(0);
+                header.set_gid(0);
+                header.set_size(size);
+                header.set_mtime(0);
+                header.set_cksum();
+                let mut chunk_reader = Ext4InodeChunkReader::new(self, child).take(size);
+                builder.append_data(&mut header, &child_rel, &mut chunk_reader)?;
+                stats.files += 1;
+                stats.file_bytes = stats.file_bytes.saturating_add(size);
+            } else if child.is_symlink() {
+                let target = self.read_symlink_target(&child)?;
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_mode(0o777);
+                header.set_uid(0);
+                header.set_gid(0);
+                header.set_size(0);
+                header.set_mtime(0);
+                builder.append_link(&mut header, &child_rel, &target)?;
+                stats.symlinks += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Extracts the `ext4` filesystem tree purely in userspace into `dest_dir`
+    /// (zero `mount(2)`, zero KVM) for cross-platform pure-Rust EROFS packing
+    /// on hosts where `mkfs.erofs --tar=f` is unavailable.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Ext4Error`] on corrupt images, unsafe entry names, or I/O errors.
+    pub fn extract_to_dir(&mut self, dest_dir: &Path) -> Result<Ext4ExportStats, Ext4Error> {
+        const MAX_EXPORT_DEPTH: usize = 128;
+        fs::create_dir_all(dest_dir)?;
+        let mut visited_dirs = HashSet::new();
+        let mut stats = Ext4ExportStats::default();
+        let root_inode = self.read_inode(EXT4_ROOT_INO)?;
+        self.extract_dir_recursive(
+            &root_inode,
+            dest_dir,
+            0,
+            MAX_EXPORT_DEPTH,
+            &mut visited_dirs,
+            &mut stats,
+        )?;
+        Ok(stats)
+    }
+
+    fn extract_dir_recursive(
+        &mut self,
+        dir_inode: &Inode,
+        dest_dir: &Path,
+        depth: usize,
+        max_depth: usize,
+        visited_dirs: &mut HashSet<u32>,
+        stats: &mut Ext4ExportStats,
+    ) -> Result<(), Ext4Error> {
+        if depth > max_depth {
+            return Err(Ext4Error::InvalidImage(format!(
+                "ext4 directory depth exceeded limit {max_depth}"
+            )));
+        }
+        if !visited_dirs.insert(dir_inode.ino) {
+            return Err(Ext4Error::InvalidImage(format!(
+                "ext4 directory cycle detected at inode {}",
+                dir_inode.ino
+            )));
+        }
+        let entries = self.read_dir_entries(dir_inode)?;
+        for (name, child_ino) in entries {
+            if should_skip_export_entry(depth, &name) {
+                continue;
+            }
+            validate_safe_export_name(&name)?;
+            let target_path = dest_dir.join(&name);
+            let child = self.read_inode(child_ino)?;
+            let perm_bits = extract_perm_bits(child.mode);
+
+            if child.is_dir() {
+                fs::create_dir_all(&target_path)?;
+                stats.dirs += 1;
+                self.extract_dir_recursive(
+                    &child,
+                    &target_path,
+                    depth + 1,
+                    max_depth,
+                    visited_dirs,
+                    stats,
+                )?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ =
+                        fs::set_permissions(&target_path, fs::Permissions::from_mode(perm_bits));
+                }
+            } else if child.is_file() {
+                let size = child.size;
+                let mut out_file = File::create(&target_path)?;
+                let mut chunk_reader = Ext4InodeChunkReader::new(self, child).take(size);
+                io::copy(&mut chunk_reader, &mut out_file)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ =
+                        fs::set_permissions(&target_path, fs::Permissions::from_mode(perm_bits));
+                }
+                stats.files += 1;
+                stats.file_bytes = stats.file_bytes.saturating_add(size);
+            } else if child.is_symlink() {
+                let link_target = self.read_symlink_target(&child)?;
+                let _ = fs::remove_file(&target_path);
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&link_target, &target_path)?;
+                #[cfg(not(unix))]
+                fs::write(&target_path, link_target.as_bytes())?;
+                stats.symlinks += 1;
+            }
+        }
+        Ok(())
     }
 
     fn resolve_path(&mut self, raw_path: &str, follow_final: bool) -> Result<Inode, Ext4Error> {
@@ -1279,5 +1588,200 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&img_path);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn ext4_reader_detects_magic_exports_deterministic_tar_and_extracts_userspace() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let img_path = std::env::temp_dir().join(format!(
+            "mabox-ext4-export-{}-{stamp}.ext4",
+            std::process::id()
+        ));
+        let non_ext4 =
+            std::env::temp_dir().join(format!("mabox-ext4-non-{}-{stamp}.bin", std::process::id()));
+        test_helpers::write_sample_ext4_image(&img_path);
+        std::fs::write(&non_ext4, b"not-an-ext4-image").expect("write non-ext4");
+
+        assert!(is_ext4_image_file(&img_path).expect("detect ext4"));
+        assert!(!is_ext4_image_file(&non_ext4).expect("detect non-ext4"));
+
+        // Deterministic tar export: two exports must be byte-for-byte identical.
+        let mut tar_a = Vec::new();
+        let mut r1 = Ext4Reader::open(&img_path).expect("open r1");
+        let stats_a = r1.export_to_tar(&mut tar_a).expect("export tar a");
+        let mut tar_b = Vec::new();
+        let mut r2 = Ext4Reader::open(&img_path).expect("open r2");
+        let stats_b = r2.export_to_tar(&mut tar_b).expect("export tar b");
+        assert_eq!(stats_a, stats_b);
+        assert_eq!(tar_a, tar_b);
+        assert!(stats_a.dirs >= 2);
+        assert!(stats_a.files >= 2);
+        assert!(stats_a.symlinks >= 1);
+
+        // Verify tar entries parse back cleanly with exact POSIX modes AND exact bytes.
+        let mut archive = tar::Archive::new(std::io::Cursor::new(&tar_a));
+        let mut paths = BTreeMap::new();
+        let mut tar_contents: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        for entry in archive.entries().expect("entries") {
+            let mut entry = entry.expect("entry");
+            let mode = entry.header().mode().expect("mode");
+            let path = entry.path().expect("path").to_string_lossy().into_owned();
+            if entry.header().entry_type().is_file() {
+                let mut data = Vec::new();
+                entry.read_to_end(&mut data).expect("read tar entry data");
+                tar_contents.insert(path.clone(), data);
+            }
+            paths.insert(path, mode);
+        }
+        assert_eq!(paths.get("etc/os-release"), Some(&0o644));
+        assert_eq!(paths.get("workspace/README.md"), Some(&0o644));
+        assert_eq!(paths.get("etc"), Some(&0o755));
+        assert!(paths.contains_key("link_to_readme"));
+        let expected_os_release = r1
+            .read_file("/etc/os-release", None)
+            .expect("read /etc/os-release")
+            .data;
+        assert_ne!(expected_os_release.len(), 0);
+        assert_eq!(
+            tar_contents.get("etc/os-release"),
+            Some(&expected_os_release)
+        );
+
+        // Exact boundary checks for `is_ext4_image_file`, chunk constant, safe names,
+        // `lost+found` filtering, permission bits, and `max_depth` enforcement.
+        assert_eq!(Ext4InodeChunkReader::CHUNK_BYTES, 262_144);
+        assert!(should_skip_export_entry(0, "lost+found"));
+        assert!(!should_skip_export_entry(1, "lost+found"));
+        assert!(!should_skip_export_entry(0, "etc"));
+        assert_eq!(extract_perm_bits(0x81A4), 0o644);
+        assert_eq!(extract_perm_bits(0x41ED), 0o755);
+
+        for bad in ["", ".", "..", "a/b", "a\\b", "a\0b"] {
+            assert!(validate_safe_export_name(bad).is_err(), "reject {bad:?}");
+        }
+        assert!(validate_safe_export_name("valid-file.txt").is_ok());
+
+        let exact_magic_len = usize::try_from(SUPERBLOCK_OFFSET + 0x3A).expect("usize");
+        let exact_magic_path = std::env::temp_dir().join(format!(
+            "mabox-ext4-exact-{}-{stamp}.bin",
+            std::process::id()
+        ));
+        let mut exact_buf = vec![0_u8; exact_magic_len];
+        let magic_off = usize::try_from(SUPERBLOCK_OFFSET + 0x38).expect("usize");
+        exact_buf[magic_off..magic_off + 2].copy_from_slice(&EXT4_SUPER_MAGIC.to_le_bytes());
+        std::fs::write(&exact_magic_path, &exact_buf).expect("write exact");
+        assert!(is_ext4_image_file(&exact_magic_path).expect("exact len must be true"));
+        let short_path = std::env::temp_dir().join(format!(
+            "mabox-ext4-short-{}-{stamp}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&short_path, &exact_buf[..exact_magic_len - 1]).expect("write short");
+        assert!(!is_ext4_image_file(&short_path).expect("short len must be false"));
+        let _ = std::fs::remove_file(&exact_magic_path);
+        let _ = std::fs::remove_file(&short_path);
+
+        // Userspace extraction preserves files, modes, and symlinks with zero mount(2).
+        let out_dir =
+            std::env::temp_dir().join(format!("mabox-ext4-extract-{}-{stamp}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out_dir);
+        let mut r3 = Ext4Reader::open(&img_path).expect("open r3");
+        let ext_stats = r3.extract_to_dir(&out_dir).expect("extract_to_dir");
+        assert_eq!(ext_stats, stats_a);
+        assert!(out_dir.join("etc/os-release").is_file());
+        assert_eq!(
+            std::fs::read(out_dir.join("etc/os-release")).expect("read extracted os-release"),
+            expected_os_release
+        );
+        assert!(out_dir.join("workspace/README.md").is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = std::fs::metadata(out_dir.join("etc/os-release"))
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(file_mode, 0o644);
+            let dir_mode = std::fs::metadata(out_dir.join("etc"))
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o755);
+        }
+        assert!(
+            std::fs::symlink_metadata(out_dir.join("link_to_readme"))
+                .expect("lstat symlink")
+                .file_type()
+                .is_symlink()
+        );
+
+        // Depth-limit boundary checks on both tar export and dir extraction:
+        // max_depth=0 must reject `/etc` (at depth 1), while max_depth=1 succeeds!
+        let mut r_depth = Ext4Reader::open(&img_path).expect("open r_depth");
+        let root_ino = r_depth.read_inode(EXT4_ROOT_INO).expect("root");
+        let mut tar_builder = tar::Builder::new(Vec::new());
+        assert!(
+            r_depth
+                .export_dir_to_tar(
+                    &root_ino,
+                    "",
+                    0,
+                    0,
+                    &mut HashSet::new(),
+                    &mut tar_builder,
+                    &mut Ext4ExportStats::default(),
+                )
+                .is_err()
+        );
+        let mut tar_builder_ok = tar::Builder::new(Vec::new());
+        assert!(
+            r_depth
+                .export_dir_to_tar(
+                    &root_ino,
+                    "",
+                    0,
+                    1,
+                    &mut HashSet::new(),
+                    &mut tar_builder_ok,
+                    &mut Ext4ExportStats::default(),
+                )
+                .is_ok()
+        );
+        let depth_dir =
+            std::env::temp_dir().join(format!("mabox-ext4-depth-{}-{stamp}", std::process::id()));
+        let _ = std::fs::create_dir_all(&depth_dir);
+        assert!(
+            r_depth
+                .extract_dir_recursive(
+                    &root_ino,
+                    &depth_dir,
+                    0,
+                    0,
+                    &mut HashSet::new(),
+                    &mut Ext4ExportStats::default(),
+                )
+                .is_err()
+        );
+        assert!(
+            r_depth
+                .extract_dir_recursive(
+                    &root_ino,
+                    &depth_dir,
+                    0,
+                    1,
+                    &mut HashSet::new(),
+                    &mut Ext4ExportStats::default(),
+                )
+                .is_ok()
+        );
+        let _ = std::fs::remove_dir_all(&depth_dir);
+
+        let _ = std::fs::remove_dir_all(&out_dir);
+        let _ = std::fs::remove_file(&img_path);
+        let _ = std::fs::remove_file(&non_ext4);
     }
 }

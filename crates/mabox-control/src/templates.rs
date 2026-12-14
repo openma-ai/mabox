@@ -774,6 +774,44 @@ impl TemplateRecord {
         self.effective_erofs_digest().map(|d| format!("cas://{d}"))
     }
 
+    /// Backfills a lazily materialized format digest (such as `"erofs"` converted
+    /// on demand from an L3 `"ext4"` template) into [`Self::artifacts_by_format`]
+    /// and mirrors `"erofs"` into [`Self::erofs_digest`].
+    pub fn record_materialized_format(&mut self, format: &str, digest: &str) {
+        let fmt_key = format.trim().to_ascii_lowercase();
+        let clean = digest
+            .trim()
+            .strip_prefix("cas://")
+            .unwrap_or(digest.trim());
+        if fmt_key.is_empty() || clean.is_empty() {
+            return;
+        }
+        self.artifacts_by_format
+            .insert(fmt_key.clone(), clean.to_owned());
+        if fmt_key == "erofs" {
+            self.erofs_digest = Some(clean.to_owned());
+        }
+    }
+
+    /// Returns `true` when this template already carries a materialized rootfs
+    /// artifact compatible with `target_isolation` (`"erofs"` for L1/L2 container
+    /// runtimes, `"ext4"` / `rootfs_digest` for L3/L4 microVM runtimes).
+    #[must_use]
+    pub fn has_materialized_format_for_isolation(&self, target_isolation: IsolationClass) -> bool {
+        match target_isolation {
+            IsolationClass::Container | IsolationClass::UserKernel => {
+                self.effective_erofs_digest().is_some()
+            }
+            IsolationClass::MicroVm => {
+                self.artifacts_by_format
+                    .get("ext4")
+                    .is_some_and(|d| !d.is_empty())
+                    || self.rootfs_digest.as_deref().is_some_and(|d| !d.is_empty())
+            }
+            _ => false,
+        }
+    }
+
     /// Returns the primary canonical cache-affinity key used for CHBL Home-ring
     /// hashing and cache-hit checks (`cp:<src>/<ckpt>` when a Golden Snapshot
     /// exists, otherwise `cas:<sha256>`).
@@ -2844,5 +2882,115 @@ mod tests {
             record.rootfs_digest.as_deref(),
             Some("4".repeat(64).as_str())
         );
+    }
+
+    #[test]
+    fn record_materialized_format_backfills_erofs_for_cross_tier_launch() {
+        let l3_spec = TemplateSpec {
+            base_image: "ubuntu:24.04".to_owned(),
+            base_template_id: None,
+            isolation_class: Some(IsolationClass::MicroVm),
+            steps: Vec::new(),
+            vcpu_count: 1,
+            memory_mib: 512,
+            disk_size_mib: None,
+            arch: "amd64".to_owned(),
+            pool: "default".to_owned(),
+            build_network_allowed_hosts: Vec::new(),
+            registry_auth_ref: None,
+            bake_snapshot: false,
+            profile: None,
+            harness: None,
+            auto_prewarm: false,
+            prewarm_replicas: None,
+            gpu_count: 0,
+            dockerfile: None,
+        };
+        let mut l3_template = TemplateRecord {
+            tenant: "acme".to_owned(),
+            template_id: "l3-base".to_owned(),
+            alias: None,
+            version: 1,
+            status: TemplateStatus::Ready,
+            active_build_id: Some("bld-1".to_owned()),
+            active_version: Some(1),
+            next_build_version: 2,
+            base_template_id: None,
+            spec: l3_spec,
+            assigned_builder_node: None,
+            resolved_oci_digest: None,
+            rootfs_digest: Some("a".repeat(64)),
+            erofs_digest: None,
+            erofs_chunk_index_digest: None,
+            canonical_rootfs_digest: None,
+            artifacts_by_format: BTreeMap::new(),
+            golden_snapshot: None,
+            golden_snapshots_by_compat: BTreeMap::new(),
+            golden_vcpu_count: None,
+            golden_memory_mib: None,
+            golden_tap_enabled: None,
+            golden_gpu_compat: None,
+            init_path: None,
+            oci_metadata: TemplateOciMetadata::default(),
+            cache_key: None,
+            build_logs: Vec::new(),
+            error: None,
+            builds: Vec::new(),
+            created_unix_ms: 100,
+            updated_unix_ms: 100,
+        };
+
+        // Before lazy EROFS backfill: ready for L3 MicroVm only.
+        assert!(l3_template.has_materialized_format_for_isolation(IsolationClass::MicroVm));
+        assert!(!l3_template.has_materialized_format_for_isolation(IsolationClass::UserKernel));
+        assert!(!l3_template.has_materialized_format_for_isolation(IsolationClass::Container));
+
+        // Empty format or empty digest must be ignored cleanly (no-op).
+        l3_template.record_materialized_format("", &"c".repeat(64));
+        l3_template.record_materialized_format("erofs", "");
+        assert!(l3_template.artifacts_by_format.is_empty());
+        assert!(l3_template.erofs_digest.is_none());
+
+        // Non-erofs format records into artifacts_by_format without setting erofs_digest.
+        let ext4_hex = "a".repeat(64);
+        l3_template.record_materialized_format("ext4", &ext4_hex);
+        assert_eq!(
+            l3_template
+                .artifacts_by_format
+                .get("ext4")
+                .map(String::as_str),
+            Some(ext4_hex.as_str())
+        );
+        assert!(l3_template.erofs_digest.is_none());
+
+        // After lazy EROFS backfill: `artifacts_by_format["erofs"]` + `erofs_digest` populated.
+        let erofs_hex = "b".repeat(64);
+        l3_template.record_materialized_format("erofs", &format!("cas://{erofs_hex}"));
+        assert_eq!(
+            l3_template.effective_erofs_digest(),
+            Some(erofs_hex.as_str())
+        );
+        assert_eq!(
+            l3_template
+                .artifacts_by_format
+                .get("erofs")
+                .map(String::as_str),
+            Some(erofs_hex.as_str())
+        );
+        assert!(l3_template.has_materialized_format_for_isolation(IsolationClass::UserKernel));
+        assert!(l3_template.has_materialized_format_for_isolation(IsolationClass::Container));
+
+        // MicroVm readiness via `artifacts_by_format["ext4"]` alone (no `rootfs_digest`),
+        // and fail-closed when either digest is empty.
+        let mut ext4_only = l3_template.clone();
+        ext4_only.rootfs_digest = None;
+        assert!(ext4_only.has_materialized_format_for_isolation(IsolationClass::MicroVm));
+        ext4_only
+            .artifacts_by_format
+            .insert("ext4".to_owned(), String::new());
+        assert!(!ext4_only.has_materialized_format_for_isolation(IsolationClass::MicroVm));
+        ext4_only.artifacts_by_format.clear();
+        ext4_only.rootfs_digest = Some(String::new());
+        assert!(!ext4_only.has_materialized_format_for_isolation(IsolationClass::MicroVm));
     }
 }

@@ -52,7 +52,8 @@ pub use dormant::{
     OCI_WHITEOUT_PREFIX, glob_matches, normalize_dormant_segments,
 };
 pub use ext4_reader::{
-    Ext4DirEntry, Ext4Error, Ext4FileData, Ext4RangeFileData, Ext4Reader, Ext4Stat,
+    Ext4DirEntry, Ext4Error, Ext4ExportStats, Ext4FileData, Ext4RangeFileData, Ext4Reader,
+    Ext4Stat, is_ext4_image_file,
 };
 pub use mabox_core::fsm::checkpoint::tier2_writeback::{Tier2ChunkPhase, WriteBackReplication};
 pub use mabox_core::fsm::flat_rootfs_gc::{

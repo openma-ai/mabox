@@ -608,6 +608,51 @@ pub fn evaluate_cutover_hold(
     }
 }
 
+/// Parses Linux `/proc/meminfo` text into physical RAM utilization percentage (`0..=100`).
+#[must_use]
+pub fn parse_proc_meminfo_used_pct(meminfo: &str) -> Option<u8> {
+    let mut mem_total_kb: Option<u64> = None;
+    let mut mem_avail_kb: Option<u64> = None;
+    for line in meminfo.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            mem_total_kb = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok());
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            mem_avail_kb = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok());
+        }
+    }
+    let total = mem_total_kb?;
+    if total == 0 {
+        return None;
+    }
+    let avail = mem_avail_kb.unwrap_or(0).min(total);
+    let used = total.saturating_sub(avail);
+    let pct = ((u128::from(used) * 100) / u128::from(total)).min(100) as u8;
+    Some(pct)
+}
+
+/// Computes how many microseconds a token-bucket paced writer should sleep to
+/// stay within `bytes_per_sec_cap`, ignoring sub-50us jitter.
+#[must_use]
+pub fn compute_pacing_sleep_micros(
+    bytes_written: u64,
+    bytes_per_sec_cap: u64,
+    elapsed_micros: u128,
+) -> u64 {
+    if bytes_per_sec_cap == 0 || bytes_written == 0 {
+        return 0;
+    }
+    let expected_micros = (u128::from(bytes_written) * 1_000_000) / u128::from(bytes_per_sec_cap);
+    let sleep_micros =
+        u64::try_from(expected_micros.saturating_sub(elapsed_micros)).unwrap_or(u64::MAX);
+    if sleep_micros >= 50 { sleep_micros } else { 0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1191,5 +1236,22 @@ mod tests {
             evaluate_cutover_hold(true, 100, 64, 64),
             CutoverHoldDecision::RejectBufferFull
         );
+
+        // Pure /proc/meminfo RAM percentage parser.
+        let low = "MemTotal:       16000000 kB\nMemAvailable:   12000000 kB\n";
+        assert_eq!(parse_proc_meminfo_used_pct(low), Some(25));
+        let high = "MemTotal:       16000000 kB\nMemAvailable:    1600000 kB\n";
+        assert_eq!(parse_proc_meminfo_used_pct(high), Some(90));
+        assert_eq!(parse_proc_meminfo_used_pct("MemTotal: 0 kB\n"), None);
+        assert_eq!(parse_proc_meminfo_used_pct("Other: 100 kB\n"), None);
+
+        // Pure token-bucket pacing sleep helper boundaries.
+        assert_eq!(compute_pacing_sleep_micros(0, 1_000_000, 0), 0);
+        assert_eq!(compute_pacing_sleep_micros(1000, 0, 0), 0);
+        assert_eq!(compute_pacing_sleep_micros(100, 1_000_000, 0), 100);
+        assert_eq!(compute_pacing_sleep_micros(100, 1_000_000, 50), 50);
+        assert_eq!(compute_pacing_sleep_micros(100, 1_000_000, 51), 0);
+        assert_eq!(compute_pacing_sleep_micros(100, 1_000_000, 100), 0);
+        assert_eq!(compute_pacing_sleep_micros(100, 1_000_000, 200), 0);
     }
 }

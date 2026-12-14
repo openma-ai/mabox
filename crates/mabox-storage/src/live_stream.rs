@@ -21,7 +21,9 @@
 //! scan during the live-migration freeze window (`INV-S35`).
 
 use std::io::{self, Read, Write};
+use std::time::{Duration, Instant};
 
+use mabox_core::fsm::live_migration::compute_pacing_sleep_micros;
 use ring::digest::{Context, SHA256};
 
 /// 8-byte self-identifying magic header for `mabox` live migration streams.
@@ -29,6 +31,9 @@ pub const LIVE_STREAM_MAGIC: [u8; 8] = *b"MBLZ4S01";
 
 /// Default per-block unit for multi-core streaming LZ4 (`256 KiB`).
 pub const LIVE_STREAM_BLOCK_BYTES: usize = 256 * 1024;
+
+/// Minimum block unit enforced by encoder clamping (`4 KiB`).
+const MIN_LIVE_STREAM_BLOCK_BYTES: usize = 4096;
 
 /// Maximum accepted uncompressed block size on decode (4 MiB fail-closed cap).
 pub const MAX_LIVE_STREAM_BLOCK_BYTES: usize = 4 * 1024 * 1024;
@@ -126,21 +131,6 @@ fn compress_single_block(raw: Vec<u8>, bypass_threshold_pct: usize) -> EncodedBl
     }
 }
 
-fn read_block<R: Read>(reader: &mut R, max_len: usize) -> io::Result<Vec<u8>> {
-    let mut buf = vec![0_u8; max_len];
-    let mut filled = 0_usize;
-    while filled < max_len {
-        match reader.read(&mut buf[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-            Err(err) => return Err(err),
-        }
-    }
-    buf.truncate(filled);
-    Ok(buf)
-}
-
 fn encode_hex_32(bytes: &[u8; 32]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(64);
@@ -165,7 +155,7 @@ pub fn encode_live_stream<R: Read, W: Write>(
 ) -> io::Result<LiveStreamStats> {
     let block_bytes = config
         .block_bytes
-        .clamp(4 * 1024, MAX_LIVE_STREAM_BLOCK_BYTES);
+        .clamp(MIN_LIVE_STREAM_BLOCK_BYTES, MAX_LIVE_STREAM_BLOCK_BYTES);
     let workers = config.worker_threads.clamp(1, MAX_LZ4_WORKERS);
     let bypass_pct = config.bypass_threshold_pct.clamp(1, 100);
 
@@ -180,7 +170,11 @@ pub fn encode_live_stream<R: Read, W: Write>(
     loop {
         let mut batch: Vec<Vec<u8>> = Vec::with_capacity(workers);
         for _ in 0..workers {
-            let block = read_block(&mut reader, block_bytes)?;
+            let mut block = Vec::with_capacity(block_bytes);
+            reader
+                .by_ref()
+                .take(block_bytes as u64)
+                .read_to_end(&mut block)?;
             if block.is_empty() {
                 break;
             }
@@ -392,6 +386,71 @@ pub fn decode_live_stream<R: Read, W: Write>(
                 ));
             }
         }
+    }
+}
+
+/// Token-bucket paced writer enforcing the `85–90%` NIC bandwidth cap so bulk
+/// migrations never starve neighbor sandboxes.
+pub struct PacedWriter<W: Write> {
+    inner: W,
+    bytes_per_sec_cap: u64,
+    bytes_written: u64,
+    total_sleep_micros: u64,
+    started_at: Instant,
+}
+
+impl<W: Write> PacedWriter<W> {
+    /// Creates a paced writer capped at `bandwidth_max_mbps` (in megabits/sec),
+    /// or uncapped when `None` or `Some(0)`.
+    #[must_use]
+    pub fn with_bandwidth_cap_mbps(inner: W, bandwidth_max_mbps: Option<u64>) -> Self {
+        let cap_mbps = bandwidth_max_mbps.unwrap_or(0);
+        let bytes_per_sec_cap = cap_mbps.saturating_mul(1_000_000) / 8;
+        Self {
+            inner,
+            bytes_per_sec_cap,
+            bytes_written: 0,
+            total_sleep_micros: 0,
+            started_at: Instant::now(),
+        }
+    }
+
+    /// Consumes the wrapper and returns the inner writer.
+    #[must_use]
+    pub fn into_inner(self) -> W {
+        self.inner
+    }
+
+    /// Returns cumulative pacing sleep duration in microseconds.
+    #[must_use]
+    pub const fn total_sleep_micros(&self) -> u64 {
+        self.total_sleep_micros
+    }
+}
+
+impl<W: Write> Write for PacedWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let slice_len = if self.bytes_per_sec_cap > 0 {
+            buf.len().min(LIVE_STREAM_BLOCK_BYTES)
+        } else {
+            buf.len()
+        };
+        let written = self.inner.write(&buf[..slice_len])?;
+        self.bytes_written = self.bytes_written.saturating_add(written as u64);
+        let sleep_micros = compute_pacing_sleep_micros(
+            self.bytes_written,
+            self.bytes_per_sec_cap,
+            self.started_at.elapsed().as_micros(),
+        );
+        if sleep_micros != 0 {
+            std::thread::sleep(Duration::from_micros(sleep_micros));
+            self.total_sleep_micros = self.total_sleep_micros.saturating_add(sleep_micros);
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
     }
 }
 
@@ -695,5 +754,85 @@ mod tests {
         )
         .expect_err("non-EINTR read error must fail closed");
         assert_eq!(fatal_err.kind(), io::ErrorKind::BrokenPipe);
+
+        // Verify tiny block_bytes clamps up to MIN_LIVE_STREAM_BLOCK_BYTES (4 KiB):
+        // 5000 bytes must produce exactly 2 blocks (4096 + 904).
+        let clamp_input = vec![0x33_u8; 5000];
+        let mut clamp_wire = Vec::new();
+        let clamp_stats = encode_live_stream(
+            Cursor::new(&clamp_input),
+            &mut clamp_wire,
+            LiveStreamEncodeConfig {
+                block_bytes: 1,
+                worker_threads: 1,
+                bypass_threshold_pct: INCOMPRESSIBLE_BYPASS_PCT,
+            },
+        )
+        .expect("clamp block_bytes");
+        assert_eq!(clamp_stats.total_blocks, 2);
+        assert_eq!(clamp_stats.raw_bytes, 5000);
+    }
+
+    #[test]
+    fn paced_writer_enforces_cap_chunking_and_flush_propagation() {
+        struct CountingWriter {
+            last_write_len: usize,
+            fail_flush: bool,
+        }
+        impl Write for CountingWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.last_write_len = buf.len();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                if self.fail_flush {
+                    Err(io::Error::new(io::ErrorKind::BrokenPipe, "flush failed"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        // Uncapped writer writes > 256 KiB in a single call with zero pacing sleep.
+        let big = vec![0x55_u8; LIVE_STREAM_BLOCK_BYTES + 128];
+        let mut uncapped = PacedWriter::with_bandwidth_cap_mbps(
+            CountingWriter {
+                last_write_len: 0,
+                fail_flush: false,
+            },
+            None,
+        );
+        let n = uncapped.write(&big).expect("uncapped write");
+        assert_eq!(n, big.len());
+        assert_eq!(uncapped.total_sleep_micros(), 0);
+        assert_eq!(uncapped.into_inner().last_write_len, big.len());
+
+        // Capped writer slices writes at LIVE_STREAM_BLOCK_BYTES and sleeps when ahead of budget.
+        let mut capped = PacedWriter::with_bandwidth_cap_mbps(
+            CountingWriter {
+                last_write_len: 0,
+                fail_flush: true,
+            },
+            Some(8), // 1_000_000 B/s -> 4_000 B needs ~4 ms sleep
+        );
+        let written_small = capped.write(&[0x77_u8; 4_000]).expect("capped small write");
+        assert_eq!(written_small, 4_000);
+        assert!(capped.total_sleep_micros() >= 1_000);
+        // Flush error propagates through PacedWriter.
+        assert_eq!(
+            capped.flush().expect_err("flush err").kind(),
+            io::ErrorKind::BrokenPipe
+        );
+
+        // Large write under high cap slices to LIVE_STREAM_BLOCK_BYTES without long sleep.
+        let mut high_cap = PacedWriter::with_bandwidth_cap_mbps(
+            CountingWriter {
+                last_write_len: 0,
+                fail_flush: false,
+            },
+            Some(100_000), // 100 Gbps -> negligible sleep
+        );
+        let sliced = high_cap.write(&big).expect("high cap write");
+        assert_eq!(sliced, LIVE_STREAM_BLOCK_BYTES);
     }
 }

@@ -214,7 +214,10 @@ impl MigrationStageDriver for TcpLiveMigrationDriver {
         let client = TcpStream::connect(addr)?;
         let _ = client.set_nodelay(true);
         let src = BufReader::with_capacity(256 * 1024, File::open(source_staging_path)?);
-        let writer = PacedWriter::new(BufWriter::with_capacity(256 * 1024, client), qos);
+        let writer = PacedWriter::with_bandwidth_cap_mbps(
+            BufWriter::with_capacity(256 * 1024, client),
+            qos.bandwidth_max_mbps,
+        );
         let enc = encode_live_stream(src, writer, encode_config)?;
 
         let dec = receiver

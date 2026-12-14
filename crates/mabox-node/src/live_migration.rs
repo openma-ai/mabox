@@ -16,12 +16,13 @@
 //!    slots with round-robin target fan-out across destination hosts.
 
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Write};
+use std::io::{self, BufReader, BufWriter};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
+pub use mabox_core::fsm::live_migration::parse_proc_meminfo_used_pct;
 use mabox_core::fsm::live_migration::{
     DEFAULT_SHM_QUOTA_BYTES, HostMigrationPacingInput, LiveMigrationEvent,
     LiveMigrationPipelineFsm, LiveMigrationPipelineState, MigrationPacingPlan, NextPrecopyDecision,
@@ -30,13 +31,11 @@ use mabox_core::fsm::live_migration::{
 };
 use mabox_core::fsm::{PureStateMachine, StepOutcome};
 use mabox_protocol::{BulkPriorityClass, BulkTransferQos};
+pub use mabox_storage::PacedWriter;
 use mabox_storage::{
     INCOMPRESSIBLE_BYPASS_PCT, LIVE_STREAM_BLOCK_BYTES, LiveStreamEncodeConfig, LiveStreamStats,
     decode_live_stream, encode_live_stream,
 };
-
-/// Default pacing slice size (256 KiB) for token-bucket NIC bandwidth capping.
-const PACING_CHUNK_BYTES: usize = 256 * 1024;
 
 /// Probes host physical RAM utilization percentage (`0..=100`).
 ///
@@ -56,34 +55,6 @@ pub fn probe_host_ram_used_pct() -> u8 {
     {
         0
     }
-}
-
-/// Parses Linux `/proc/meminfo` text into physical RAM utilization percentage (`0..=100`).
-#[must_use]
-pub fn parse_proc_meminfo_used_pct(meminfo: &str) -> Option<u8> {
-    let mut mem_total_kb: Option<u64> = None;
-    let mut mem_avail_kb: Option<u64> = None;
-    for line in meminfo.lines() {
-        if let Some(rest) = line.strip_prefix("MemTotal:") {
-            mem_total_kb = rest
-                .split_whitespace()
-                .next()
-                .and_then(|v| v.parse::<u64>().ok());
-        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
-            mem_avail_kb = rest
-                .split_whitespace()
-                .next()
-                .and_then(|v| v.parse::<u64>().ok());
-        }
-    }
-    let total = mem_total_kb?;
-    if total == 0 {
-        return None;
-    }
-    let avail = mem_avail_kb.unwrap_or(0).min(total);
-    let used = total.saturating_sub(avail);
-    let pct = ((u128::from(used) * 100) / u128::from(total)).min(100) as u8;
-    Some(pct)
 }
 
 /// Bounded `/dev/shm` staging pool with hard byte quota, 85% host RAM guardrail,
@@ -291,82 +262,6 @@ impl Drop for StagingGuard {
     }
 }
 
-/// Token-bucket paced writer enforcing the `85–90%` NIC bandwidth cap
-/// (`BulkTransferQos::bandwidth_max_mbps`) so bulk migrations never starve
-/// neighbor sandboxes.
-pub struct PacedWriter<W: Write> {
-    inner: W,
-    bytes_per_sec_cap: u64,
-    bytes_written: u64,
-    started_at: Instant,
-}
-
-fn compute_pacing_sleep_micros(
-    bytes_written: u64,
-    bytes_per_sec_cap: u64,
-    elapsed_micros: u128,
-) -> u64 {
-    if bytes_per_sec_cap == 0 || bytes_written == 0 {
-        return 0;
-    }
-    let expected_micros = (u128::from(bytes_written) * 1_000_000) / u128::from(bytes_per_sec_cap);
-    if expected_micros > elapsed_micros {
-        let sleep_micros = u64::try_from(expected_micros - elapsed_micros).unwrap_or(u64::MAX);
-        if sleep_micros >= 50 {
-            return sleep_micros;
-        }
-    }
-    0
-}
-
-impl<W: Write> PacedWriter<W> {
-    #[must_use]
-    pub fn new(inner: W, qos: &BulkTransferQos) -> Self {
-        let cap_mbps = qos.bandwidth_max_mbps.unwrap_or(0);
-        let bytes_per_sec_cap = cap_mbps.saturating_mul(1_000_000) / 8;
-        Self {
-            inner,
-            bytes_per_sec_cap,
-            bytes_written: 0,
-            started_at: Instant::now(),
-        }
-    }
-
-    #[must_use]
-    pub fn into_inner(self) -> W {
-        self.inner
-    }
-
-    fn pace_if_needed(&self) {
-        let sleep_micros = compute_pacing_sleep_micros(
-            self.bytes_written,
-            self.bytes_per_sec_cap,
-            self.started_at.elapsed().as_micros(),
-        );
-        if sleep_micros > 0 {
-            std::thread::sleep(Duration::from_micros(sleep_micros));
-        }
-    }
-}
-
-impl<W: Write> Write for PacedWriter<W> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let slice_len = if self.bytes_per_sec_cap > 0 {
-            buf.len().min(PACING_CHUNK_BYTES)
-        } else {
-            buf.len()
-        };
-        let written = self.inner.write(&buf[..slice_len])?;
-        self.bytes_written = self.bytes_written.saturating_add(written as u64);
-        self.pace_if_needed();
-        Ok(written)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
-    }
-}
-
 /// Metrics returned by [`MigrationStageDriver::prepare_and_warm`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PrepEstimate {
@@ -433,7 +328,7 @@ pub trait MigrationStageDriver: Send + Sync {
         qos: &BulkTransferQos,
     ) -> io::Result<LiveStreamStats> {
         let src = BufReader::new(File::open(source_staging_path)?);
-        let mut wire = PacedWriter::new(Vec::new(), qos);
+        let mut wire = PacedWriter::with_bandwidth_cap_mbps(Vec::new(), qos.bandwidth_max_mbps);
         let enc_stats = encode_live_stream(src, &mut wire, encode_config)?;
         let wire_buf = wire.into_inner();
         let dst = BufWriter::new(File::create(target_decoded_path)?);
@@ -533,64 +428,28 @@ pub enum LiveMigrationRunError {
 
 /// Simple blocking counting semaphore with RAII permit for decoupled `prep` and
 /// `freeze` concurrency slots.
-#[derive(Debug)]
-struct SlotSemaphore {
-    state: Mutex<usize>,
-    cvar: Condvar,
-    capacity: usize,
-}
-
-struct SlotPermit<'a> {
-    sem: &'a SlotSemaphore,
-}
-
-impl SlotSemaphore {
-    fn new(capacity: usize) -> Self {
-        let cap = capacity.max(1);
-        Self {
-            state: Mutex::new(cap),
-            cvar: Condvar::new(),
-            capacity: cap,
+fn acquire_slot<'a>(slots: &'a [Mutex<()>], ticket: &AtomicUsize) -> MutexGuard<'a, ()> {
+    for slot in slots {
+        if let Ok(guard) = slot.try_lock() {
+            return guard;
         }
     }
-
-    fn acquire(&self) -> SlotPermit<'_> {
-        let mut avail = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while *avail == 0 {
-            avail = self
-                .cvar
-                .wait(avail)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-        *avail -= 1;
-        SlotPermit { sem: self }
-    }
-
-    fn capacity(&self) -> usize {
-        self.capacity
-    }
-
-    fn in_use(&self) -> usize {
-        let avail = *self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.capacity.saturating_sub(avail)
-    }
+    let idx = ticket.fetch_add(1, Ordering::Relaxed) % slots.len();
+    slots[idx]
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-impl Drop for SlotPermit<'_> {
+struct FreezeSlotGuard<'a> {
+    active: &'a AtomicUsize,
+    _permit: MutexGuard<'a, ()>,
+}
+
+impl Drop for FreezeSlotGuard<'_> {
     fn drop(&mut self) {
-        let mut avail = self
-            .sem
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *avail = (*avail + 1).min(self.sem.capacity);
-        self.sem.cvar.notify_one();
+        // Runs strictly BEFORE `_permit` unlocks the mutex, preventing any
+        // next waiter from observing a transient `active > max_freeze_slots`.
+        self.active.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -612,8 +471,11 @@ pub struct DecoupledMigrationDrainController {
     target_decode_root: PathBuf,
     host_cpus: usize,
     link_capacity_mbps: u64,
-    prep_semaphore: SlotSemaphore,
-    freeze_semaphore: SlotSemaphore,
+    prep_slots: Vec<Mutex<()>>,
+    prep_ticket: AtomicUsize,
+    freeze_slots: Vec<Mutex<()>>,
+    freeze_ticket: AtomicUsize,
+    active_freeze_slots: AtomicUsize,
     peak_freeze_slots: Mutex<usize>,
     emergency_drain: bool,
 }
@@ -642,13 +504,18 @@ impl DecoupledMigrationDrainController {
             shm_quota_bytes: staging_pool.quota_bytes(),
             diff_bytes: 1,
         });
+        let prep_cap = baseline_plan.max_prep_concurrency.max(1);
+        let freeze_cap = baseline_plan.max_freeze_slots.max(1);
         Ok(Self {
             staging_pool,
             target_decode_root,
             host_cpus: host_cpus.max(1),
             link_capacity_mbps,
-            prep_semaphore: SlotSemaphore::new(baseline_plan.max_prep_concurrency),
-            freeze_semaphore: SlotSemaphore::new(baseline_plan.max_freeze_slots),
+            prep_slots: (0..prep_cap).map(|_| Mutex::new(())).collect(),
+            prep_ticket: AtomicUsize::new(0),
+            freeze_slots: (0..freeze_cap).map(|_| Mutex::new(())).collect(),
+            freeze_ticket: AtomicUsize::new(0),
+            active_freeze_slots: AtomicUsize::new(0),
             peak_freeze_slots: Mutex::new(0),
             emergency_drain,
         })
@@ -656,12 +523,12 @@ impl DecoupledMigrationDrainController {
 
     #[must_use]
     pub fn max_prep_concurrency(&self) -> usize {
-        self.prep_semaphore.capacity()
+        self.prep_slots.len()
     }
 
     #[must_use]
     pub fn max_freeze_slots(&self) -> usize {
-        self.freeze_semaphore.capacity()
+        self.freeze_slots.len()
     }
 
     /// Runs a single live migration strictly driven by [`LiveMigrationPipelineFsm`].
@@ -686,7 +553,7 @@ impl DecoupledMigrationDrainController {
         );
 
         // 1. Acquire prep slot (decoupled from freeze slot!).
-        let prep_permit = self.prep_semaphore.acquire();
+        let prep_permit = acquire_slot(&self.prep_slots, &self.prep_ticket);
         let prep_start = Instant::now();
         let prep_estimate = match driver.prepare_and_warm(&job.sandbox_id, target_node) {
             Ok(est) => est,
@@ -698,13 +565,14 @@ impl DecoupledMigrationDrainController {
             }
         };
 
+        let effective_emergency = job.emergency_drain || self.emergency_drain;
         let strategy = decide_precopy_strategy(&PrecopyDecisionInput {
             diff_bytes: prep_estimate.estimated_diff_bytes,
             pipeline_bytes_per_sec: prep_estimate.estimated_pipeline_bytes_per_sec,
             fixed_overhead_ms: prep_estimate.fixed_overhead_ms,
             pulse_overhead_ms: prep_estimate.pulse_overhead_ms,
             remaining_deadline_ms: job.remaining_deadline_ms,
-            emergency_drain: job.emergency_drain || self.emergency_drain,
+            emergency_drain: effective_emergency,
         });
         let deadline_tight = matches!(strategy, PrecopyStrategy::DirectDeadlineGate { .. });
         let StepOutcome { state: s1, .. } = LiveMigrationPipelineFsm::step(
@@ -742,11 +610,12 @@ impl DecoupledMigrationDrainController {
                 })?;
                 fsm_state = sp;
 
-                match driver.run_precopy_pulse(&job.sandbox_id, target_node, round_idx + 1) {
+                let round_num = round_idx + 1;
+                match driver.run_precopy_pulse(&job.sandbox_id, target_node, round_num) {
                     Ok(pulse) => {
                         current_diff_bytes = pulse.remaining_diff_bytes;
                         let next_decision = decide_next_precopy_round(
-                            round_idx + 1,
+                            round_num,
                             prev_diff,
                             pulse.remaining_diff_bytes,
                             prep_estimate.estimated_pipeline_bytes_per_sec,
@@ -776,16 +645,18 @@ impl DecoupledMigrationDrainController {
         drop(prep_permit);
 
         // 3. Acquire freeze slot (max 1–2 concurrent).
-        let freeze_permit = self.freeze_semaphore.acquire();
+        let permit = acquire_slot(&self.freeze_slots, &self.freeze_ticket);
+        let active = self.active_freeze_slots.fetch_add(1, Ordering::SeqCst) + 1;
+        let freeze_permit = FreezeSlotGuard {
+            active: &self.active_freeze_slots,
+            _permit: permit,
+        };
         {
-            let active = self.freeze_semaphore.in_use();
             let mut peak = self
                 .peak_freeze_slots
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if active > *peak {
-                *peak = active;
-            }
+            *peak = (*peak).max(active);
         }
 
         // Reserve bounded /dev/shm or transparent NVMe fallback via RAII StagingGuard.
@@ -796,7 +667,7 @@ impl DecoupledMigrationDrainController {
                 current_diff_bytes.max(1),
                 self.host_cpus,
                 self.link_capacity_mbps,
-                job.emergency_drain || self.emergency_drain,
+                effective_emergency,
             )
             .map_err(|err| {
                 let _ = LiveMigrationPipelineFsm::step(
@@ -825,7 +696,7 @@ impl DecoupledMigrationDrainController {
             }
         })?;
         fsm_state = sf;
-        let staging_medium = staging_guard.medium();
+        let staging_medium = sf.staging_medium;
 
         // Start the strict freeze window timer right before pausing source!
         let freeze_start = Instant::now();
@@ -847,14 +718,14 @@ impl DecoupledMigrationDrainController {
             job.current_owner_epoch
         ));
         let qos = BulkTransferQos {
-            priority_class: if job.emergency_drain || self.emergency_drain {
+            priority_class: if effective_emergency {
                 BulkPriorityClass::Interactive
             } else {
                 BulkPriorityClass::Background
             },
             bandwidth_min_mbps: None,
-            bandwidth_max_mbps: (pacing_plan.paced_bandwidth_mbps > 0)
-                .then_some(pacing_plan.paced_bandwidth_mbps),
+            bandwidth_max_mbps: std::num::NonZeroU64::new(pacing_plan.paced_bandwidth_mbps)
+                .map(std::num::NonZeroU64::get),
         };
         let encode_config = LiveStreamEncodeConfig {
             block_bytes: LIVE_STREAM_BLOCK_BYTES,
@@ -1071,6 +942,7 @@ impl DecoupledMigrationDrainController {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::time::Duration;
 
     struct SyntheticMigrationDriver {
         diff_bytes: usize,
@@ -1158,7 +1030,7 @@ mod tests {
             qos: &BulkTransferQos,
         ) -> io::Result<LiveStreamStats> {
             let src = BufReader::new(File::open(source_staging_path)?);
-            let mut wire = PacedWriter::new(Vec::new(), qos);
+            let mut wire = PacedWriter::with_bandwidth_cap_mbps(Vec::new(), qos.bandwidth_max_mbps);
             let _ = encode_live_stream(src, &mut wire, encode_config)?;
             let mut wire_buf = wire.into_inner();
             if self.corrupt_stream.load(Ordering::Relaxed) {
@@ -1403,10 +1275,49 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    struct DefaultStreamDriver;
+
+    impl MigrationStageDriver for DefaultStreamDriver {
+        fn prepare_and_warm(&self, _: &str, _: &str) -> Result<PrepEstimate, String> {
+            unreachable!()
+        }
+        fn run_precopy_pulse(
+            &self,
+            _: &str,
+            _: &str,
+            _: u8,
+        ) -> Result<PrecopyPulseMetrics, String> {
+            unreachable!()
+        }
+        fn capture_frozen_diff(&self, _: &str, _: &Path) -> Result<u64, String> {
+            unreachable!()
+        }
+        fn commit_owner_epoch(
+            &self,
+            _: &str,
+            _: &str,
+            _: u64,
+            _: u64,
+            _: &str,
+        ) -> Result<(), String> {
+            unreachable!()
+        }
+        fn hydrate_and_resume_target(
+            &self,
+            _: &str,
+            _: &str,
+            _: &Path,
+            _: u64,
+        ) -> Result<(), String> {
+            unreachable!()
+        }
+        fn enqueue_async_cas_import(&self, _: &str, _: &str, _: String, _: u64) {}
+        fn resume_source_on_abort(&self, _: &str) {}
+    }
+
     #[test]
     #[allow(clippy::too_many_lines)]
     fn pacing_probe_quota_sanitization_and_adaptive_precopy_rounds_verified() {
-        assert_eq!(PACING_CHUNK_BYTES, 262_144);
         #[cfg(target_os = "linux")]
         {
             let pct = probe_host_ram_used_pct();
@@ -1414,25 +1325,6 @@ mod tests {
         }
         #[cfg(not(target_os = "linux"))]
         assert_eq!(probe_host_ram_used_pct(), 0);
-
-        // Pure pacing sleep math kills `/ -> *`, `/ -> %`, `== -> !=`, and `< 50` thresholds.
-        assert_eq!(compute_pacing_sleep_micros(0, 1_000_000, 0), 0);
-        assert_eq!(compute_pacing_sleep_micros(1_000, 0, 0), 0);
-        assert_eq!(compute_pacing_sleep_micros(1_000, 1_000_000, 0), 1_000);
-        assert_eq!(compute_pacing_sleep_micros(1_000, 1_000_000, 960), 0); // 40us < 50us threshold
-        assert_eq!(compute_pacing_sleep_micros(1_000, 1_000_000, 950), 50); // exact 50us threshold
-
-        // PacedWriter respects bandwidth cap and writes full payload cleanly.
-        let capped_qos = BulkTransferQos {
-            priority_class: BulkPriorityClass::Background,
-            bandwidth_min_mbps: None,
-            bandwidth_max_mbps: Some(800), // 100 MB/s
-        };
-        let mut pw = PacedWriter::new(Vec::new(), &capped_qos);
-        let sample = vec![0x33_u8; 4096];
-        pw.write_all(&sample).expect("paced write");
-        pw.flush().expect("paced flush");
-        assert_eq!(pw.into_inner(), sample);
 
         // Pool getters (`quota_bytes`, `has_shm_root`), `StagingGuard::reserved_bytes`, and filename sanitization.
         let root = temp_dir("extra-bounds");
@@ -1545,10 +1437,61 @@ mod tests {
         ));
         assert_eq!(r_ctrl_em.precopy_rounds, 0);
 
-        // Empty drain_batch returns cleanly.
-        let empty = em_ctrl.drain_batch(&[], &["node-p".to_owned()], &precopy_driver);
-        assert_eq!(empty.succeeded, []);
-        assert_eq!(empty.failed, []);
+        // Empty drain_batch (either empty jobs OR empty target_nodes) returns cleanly.
+        let empty_jobs = em_ctrl.drain_batch(&[], &["node-p".to_owned()], &precopy_driver);
+        assert_eq!(empty_jobs.succeeded, []);
+        assert_eq!(empty_jobs.failed, []);
+        let one_job = vec![LiveMigrationJob {
+            sandbox_id: "sb-no-target".to_owned(),
+            current_owner_epoch: 1,
+            remaining_deadline_ms: None,
+            emergency_drain: false,
+        }];
+        let empty_targets = em_ctrl.drain_batch(&one_job, &[], &precopy_driver);
+        assert_eq!(empty_targets.succeeded, []);
+        assert_eq!(empty_targets.failed, []);
+
+        // 1-slot freeze controller proves `peak_observed_freeze_slots == 1` (kills `+ 1 -> * 1`).
+        let one_slot_ctrl = DecoupledMigrationDrainController::new(
+            Arc::clone(&shm_pool),
+            root.join("dec-1slot"),
+            8,
+            0,
+            false,
+        )
+        .expect("1-slot ctrl");
+        assert_eq!(one_slot_ctrl.max_freeze_slots(), 1);
+        let one_slot_report = one_slot_ctrl.drain_batch(
+            &one_job,
+            &["node-1".to_owned()],
+            &SyntheticMigrationDriver::new(64 * 1024),
+        );
+        assert_eq!(one_slot_report.succeeded.len(), 1);
+        assert_eq!(one_slot_report.peak_observed_freeze_slots, 1);
+
+        // Exercise default `MigrationStageDriver::stream_and_verify_diff` trait implementation.
+        let default_src = root.join("default-stream.src");
+        let default_dst = root.join("default-stream.dst");
+        fs::write(&default_src, b"default-trait-stream-verify").expect("write default src");
+        let default_stats = DefaultStreamDriver
+            .stream_and_verify_diff(
+                "sb-def",
+                "node-1",
+                &default_src,
+                &default_dst,
+                LiveStreamEncodeConfig::default(),
+                &BulkTransferQos {
+                    priority_class: BulkPriorityClass::Background,
+                    bandwidth_min_mbps: None,
+                    bandwidth_max_mbps: None,
+                },
+            )
+            .expect("default trait stream_and_verify_diff");
+        assert_eq!(default_stats.raw_bytes, 27);
+        assert_eq!(
+            fs::read(&default_dst).expect("read default dst"),
+            b"default-trait-stream-verify"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

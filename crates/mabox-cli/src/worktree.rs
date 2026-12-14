@@ -13,7 +13,8 @@ use mabox_workspace::{
     BoxFuture, CreateSandboxRequest, DiffOptions, EngineSettings, ExecOutput, ExecRequest,
     ForkOptions, ForkSandboxRequest, InitOptions, MergeStatus, PublishMode, PublishOptions,
     RefreshBaseOptions, SandboxInfo, SecretSpec, StorageBackend, TemplateInfo,
-    WorkspaceControlClient, WorkspaceEngine, WorkspaceError, WorkspaceMountSpec, is_local_endpoint,
+    WorkspaceControlClient, WorkspaceEngine, WorkspaceError, WorkspaceMountSpec, WorkspacePreset,
+    is_local_endpoint,
 };
 use serde_json::{Value, json};
 
@@ -749,7 +750,7 @@ USAGE
   mabox wt <SUBCOMMAND> [OPTIONS]
 
 SUBCOMMANDS
-  init [DIR]                Initialize .mabox/workspace.toml for the current Git repo
+  init [DIR]                Initialize .mabox/workspace.toml (--preset auto|node|electron|rust|python, --dry-run, --no-warmup, --prepare-base)
   fork <NAME>               Create an isolated worktree (--base working-tree|HEAD|origin/main|<ref> | --from <WT>)
   ls [--all-projects]       List worktrees and live sandbox status
   exec <NAME> -- <CMD...>   Run a command inside <NAME> (auto-materializes VM on first exec)
@@ -785,6 +786,10 @@ async fn cmd_wt_init(globals: &mut GlobalOpts, args: &[String]) -> Result<(), St
             "--json" => {
                 globals.json_output = true;
                 i += 1;
+            }
+            "--preset" => {
+                let raw = take_value(args, &mut i, "--preset")?;
+                opts.preset = Some(WorkspacePreset::parse(&raw).map_err(|e| e.to_string())?);
             }
             "--template" => opts.template = Some(take_value(args, &mut i, "--template")?),
             "--test-cmd" => opts.test_cmd = Some(take_value(args, &mut i, "--test-cmd")?),
@@ -827,6 +832,14 @@ async fn cmd_wt_init(globals: &mut GlobalOpts, args: &[String]) -> Result<(), St
             "--base-warmup" => {
                 opts.base_warmup_cmd = Some(take_value(args, &mut i, "--base-warmup")?);
             }
+            "--no-warmup" => {
+                opts.no_warmup = true;
+                i = i.saturating_add(1);
+            }
+            "--dry-run" => {
+                opts.dry_run = true;
+                i = i.saturating_add(1);
+            }
             "--prepare-base" => {
                 prepare_base = true;
                 i += 1;
@@ -844,9 +857,10 @@ async fn cmd_wt_init(globals: &mut GlobalOpts, args: &[String]) -> Result<(), St
         }
     }
 
+    let dry_run = opts.dry_run;
     let engine = build_engine(globals, dir.as_ref())?;
     let res = engine.init(opts).map_err(|e| e.to_string())?;
-    let base_res = if prepare_base {
+    let base_res = if prepare_base && !dry_run {
         Some(
             engine
                 .refresh_base(RefreshBaseOptions::default())
@@ -872,14 +886,42 @@ async fn cmd_wt_init(globals: &mut GlobalOpts, args: &[String]) -> Result<(), St
                 serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
             );
         }
+    } else if dry_run {
+        if let Some(preset) = &res.resolved_preset {
+            println!(
+                "# dry-run preview for {} (preset={}, signals=[{}])",
+                res.config_path.display(),
+                preset.preset.as_str(),
+                preset.detected_signals.join(", ")
+            );
+        } else {
+            println!("# dry-run preview for {}", res.config_path.display());
+        }
+        if let Some(toml) = &res.rendered_toml {
+            print!("{toml}");
+        }
     } else {
+        let preset_suffix = res
+            .resolved_preset
+            .as_ref()
+            .map_or_else(String::new, |p| format!(", preset={}", p.preset.as_str()));
         println!(
-            "initialized worktree config at {} (default_base={}, publish_prefix={}, storage_backend={})",
+            "initialized worktree config at {} (default_base={}, publish_prefix={}, storage_backend={}{preset_suffix})",
             res.config_path.display(),
             res.config.default_base,
             res.config.publish_branch_prefix,
             res.config.runtime.storage_backend.as_str()
         );
+        if res.config.template.is_none()
+            && let Some(preset) = &res.resolved_preset
+        {
+            println!(
+                "tip: for full {} toolchain inside Linux guest, build template once (`mabox template build --preset {}`) and pass `--template {}`",
+                preset.preset.as_str(),
+                preset.preset.as_str(),
+                preset.recommended_template
+            );
+        }
         if let Some(base) = base_res {
             if let Some(path) = &base.base_disk_path {
                 println!(

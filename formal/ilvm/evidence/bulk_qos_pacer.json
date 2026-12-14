@@ -29,8 +29,8 @@
     "reachable_checkpoints": ["bg_pace", "bg_yield"],
     "unreachable_checkpoints": 0,
     "mutant_kill": {
-      "killed": 8,
-      "total": 8
+      "killed": 9,
+      "total": 9
     }
   },
   "bugs_caught_by_ilvm": [],

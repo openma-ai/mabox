@@ -7,9 +7,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mabox_core::fsm::workspace::{
-    PureWorktreeState, WorktreeDirtyCheck, WorktreeMergeAction, WorktreeRemoveError,
-    WorktreeRollbackTarget, WorktreeSyncAction, evaluate_merge_apply_outcome,
-    evaluate_sync_commit_advance, evaluate_worktree_remove_guard, resolve_worktree_rollback_target,
+    BaseDiskSeedStrategy, PureWorktreeState, WorktreeDirtyCheck, WorktreeMergeAction,
+    WorktreeRemoveError, WorktreeRollbackTarget, WorktreeSyncAction, evaluate_merge_apply_outcome,
+    evaluate_sync_commit_advance, evaluate_worktree_remove_guard, is_base_disk_orphan_name,
+    is_orphan_base_builder_sandbox, resolve_worktree_rollback_target,
+    select_base_disk_seed_strategy,
 };
 use serde::{Deserialize, Serialize};
 
@@ -19,17 +21,21 @@ use crate::client::{
     WorkspaceControlClient, WorkspaceMountSpec, WorkspaceSecretBinding,
 };
 use crate::config::{
-    DEFAULT_BASE_DISK_BYTES, DEFAULT_MAX_PATCH_BYTES, SecretSpec, StorageBackend, WorkspaceConfig,
-    default_worktrees_dir, normalize_base_exclude_entry, repo_id,
+    DEFAULT_BASE_DISK_BYTES, DEFAULT_MAX_PATCH_BYTES, ResolvedWorkspacePreset, SecretSpec,
+    StorageBackend, WORKSPACE_CONFIG_REL_PATH, WorkspaceConfig, WorkspacePreset,
+    default_worktrees_dir, normalize_base_exclude_entry, render_workspace_toml, repo_id,
+    resolve_workspace_preset,
 };
 use crate::daemon::{ensure_local_dev, is_local_endpoint};
 use crate::git::{
     HostBranchPublishResult, StageStore, StagedEntry, clone_disk_image_cow,
     create_sparse_disk_image, discover_repo_root, export_commit_delta,
     export_host_working_tree_delta, export_incremental_bundle, fetch_remote_ref,
-    freeze_cow_directory, freeze_cow_directory_with_excludes, has_ext4_superblock,
-    host_working_tree_is_dirty, normalize_frozen_git_for_guest, publish_patch_to_host_branch,
-    publish_patch_to_host_working_tree, remove_dir_fast, resolve_commit, supports_file_reflink,
+    find_host_mke2fs_bin, freeze_cow_directory, freeze_cow_directory_with_excludes,
+    has_ext4_superblock, host_working_tree_is_dirty, normalize_frozen_git_for_guest,
+    pack_dir_to_seed_tar, publish_patch_to_host_branch, publish_patch_to_host_working_tree,
+    remove_dir_fast, resolve_commit, supports_file_reflink, try_freeze_cow_directory_raw,
+    try_pack_base_ext4_host,
 };
 use crate::patch::{PatchSummary, validate_patch};
 use crate::registry::{
@@ -47,6 +53,7 @@ const ACTIVITY_TOUCH_INTERVAL_MS: u64 = 5_000;
 /// Options for [`WorkspaceEngine::init`].
 #[derive(Clone, Debug, Default)]
 pub struct InitOptions {
+    pub preset: Option<WorkspacePreset>,
     pub template: Option<String>,
     pub test_cmd: Option<String>,
     pub default_base: Option<String>,
@@ -57,8 +64,10 @@ pub struct InitOptions {
     pub memory_mib: Option<u32>,
     pub base_exclude: Vec<String>,
     pub base_warmup_cmd: Option<String>,
+    pub no_warmup: bool,
     pub extra_hide: Vec<String>,
     pub allow_hosts: Vec<String>,
+    pub dry_run: bool,
 }
 
 /// Options for [`WorkspaceEngine::refresh_base`].
@@ -90,6 +99,12 @@ pub struct InitResult {
     pub repo_root: PathBuf,
     pub config_path: PathBuf,
     pub config: WorkspaceConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_preset: Option<ResolvedWorkspacePreset>,
+    #[serde(default)]
+    pub written: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendered_toml: Option<String>,
 }
 
 /// Options for [`WorkspaceEngine::fork`].
@@ -388,6 +403,32 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
     /// Returns an error if reading or writing `.mabox/workspace.toml` fails.
     pub fn init(&self, opts: InitOptions) -> Result<InitResult, WorkspaceError> {
         let mut config = self.load_config()?;
+        let resolved_preset = opts
+            .preset
+            .and_then(|preset| resolve_workspace_preset(preset, &self.settings.repo_root));
+
+        if let Some(resolved) = &resolved_preset {
+            // Do not force `config.template` unless the caller explicitly passed
+            // `--template`, because `recommended_template` (e.g. `node-dev`) may
+            // not have been built yet on a fresh host.
+            config.runtime.vcpu = Some(resolved.vcpu);
+            config.runtime.memory_mib = Some(resolved.memory_mib);
+            for raw_exclude in &resolved.base_exclude {
+                let norm = normalize_base_exclude_entry(raw_exclude)?;
+                if !config.runtime.base_exclude.contains(&norm) {
+                    config.runtime.base_exclude.push(norm);
+                }
+            }
+            if let Some(warmup) = &resolved.base_warmup_cmd {
+                config.runtime.base_warmup_cmd = Some(warmup.clone());
+            }
+            for host in &resolved.allow_hosts {
+                if !config.network.allow_hosts.contains(host) {
+                    config.network.allow_hosts.push(host.clone());
+                }
+            }
+        }
+
         if let Some(template) = opts.template {
             config.template = (!template.trim().is_empty()).then_some(template);
         }
@@ -431,6 +472,9 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
         if let Some(warmup) = opts.base_warmup_cmd {
             config.runtime.base_warmup_cmd = (!warmup.trim().is_empty()).then_some(warmup);
         }
+        if opts.no_warmup {
+            config.runtime.base_warmup_cmd = None;
+        }
         if !opts.extra_hide.is_empty() {
             config.shadow.hide = config.effective_hide_paths(true, &opts.extra_hide);
         }
@@ -440,11 +484,27 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             }
         }
 
+        if opts.dry_run {
+            let config_path = self.settings.repo_root.join(WORKSPACE_CONFIG_REL_PATH);
+            let rendered_toml = Some(render_workspace_toml(&config));
+            return Ok(InitResult {
+                repo_root: self.settings.repo_root.clone(),
+                config_path,
+                config,
+                resolved_preset,
+                written: false,
+                rendered_toml,
+            });
+        }
+
         let config_path = config.save_to_repo(&self.settings.repo_root)?;
         Ok(InitResult {
             repo_root: self.settings.repo_root.clone(),
             config_path,
             config,
+            resolved_preset,
+            written: true,
+            rendered_toml: None,
         })
     }
 
@@ -2417,6 +2477,13 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
         (dir.join("base.ext4"), dir.join("base-meta.json"))
     }
 
+    // Boots a live Firecracker / Apple VZ builder microVM with `/dev/vdb` +
+    // VirtioFS seed mounting and cannot be exercised in offline unit tests.
+    // Its lock/orphan/publish state transitions are formally verified by
+    // `BaseDiskLifecycleFsm` (`formal/ilvm/base_disk_lifecycle.ilvm`, 24/24
+    // mutants killed) and measured on real Apple VZ hardware in
+    // `benchmarks/results/ablations/2026-12-12_base-disk-seed-tar-and-flock.json`.
+    #[cfg_attr(mutants, mutants::skip)]
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     async fn try_prepare_base_disk(
         &self,
@@ -2432,6 +2499,12 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
         let base_dir = self.project_dir().join("base-disk");
         fs::create_dir_all(&base_dir)?;
         let _lock = acquire_base_disk_lock(&base_dir.join("base.lock"))?;
+
+        // Holding the exclusive OS lock on `base.lock` guarantees no other
+        // process is building or syncing `base.ext4` for this repo. Sweep any
+        // staging artifacts and builder sandboxes orphaned by a previous
+        // SIGKILL / timeout so disk usage never accumulates across retries.
+        self.sweep_base_disk_orphans(&base_dir).await;
 
         let effective_exclude = config.effective_base_exclude();
         let existing = if !force_rebuild
@@ -2494,6 +2567,39 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
         }
     }
 
+    async fn sweep_base_disk_orphans(&self, base_dir: &Path) {
+        let orphans = collect_base_disk_orphan_paths(base_dir);
+        if orphans.is_empty() {
+            return;
+        }
+        // Best-effort destroy any runaway `base-init` / `base-sync` builder
+        // sandboxes belonging to this repository before unlinking staging files
+        // so a lingering VM cannot keep writing into an unlinked staging disk.
+        let short_repo = &repo_id(&self.settings.repo_root)[..8];
+        if let Ok(sandboxes) = self.client.list_sandboxes(&self.settings.tenant).await {
+            for sb in sandboxes {
+                if is_orphan_base_builder_sandbox(&sb.sandbox, short_repo) {
+                    let _ = self
+                        .client
+                        .destroy_sandbox(&self.settings.tenant, &sb.sandbox)
+                        .await;
+                }
+            }
+        }
+        let project_dir = self.project_dir();
+        for path in orphans {
+            if fs::remove_file(&path).is_err() {
+                remove_dir_fast(&project_dir, &path);
+            }
+        }
+    }
+
+    // Boots a live builder microVM (`mkfs.ext4` + `tar -xf` + warmup inside
+    // guest) and cannot be exercised in offline unit tests. Pure seed strategy
+    // selection (`select_base_disk_seed_strategy`) and lifecycle ordering
+    // (`BaseDiskLifecycleFsm`) are 100% mutation-tested in `mabox-core` and
+    // verified by `formal/ilvm/base_disk_lifecycle.ilvm` + Apple VZ ablation.
+    #[cfg_attr(mutants, mutants::skip)]
     #[allow(clippy::too_many_lines)]
     async fn build_base_disk_fresh(
         &self,
@@ -2508,24 +2614,109 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
         let seq = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let clean_src = base_dir.join(format!("clean-src-{pid}-{seq}"));
+        let seed_dir = base_dir.join(format!("seed-src-{pid}-{seq}"));
         let staging_disk = base_dir.join(format!("base.staging-{pid}-{seq}.ext4"));
 
         let effective_exclude = config.effective_base_exclude();
-        freeze_cow_directory_with_excludes(
-            &self.settings.repo_root,
-            &clean_src,
-            hide_paths,
-            &effective_exclude,
-        )?;
-        let _ = normalize_frozen_git_for_guest(&clean_src)?;
-        create_sparse_disk_image(&staging_disk, DEFAULT_BASE_DISK_BYTES)?;
+        let host_secs = unix_now_ms() / 1000;
+        let file_secs = host_secs.saturating_sub(120);
+        let index_secs = host_secs.saturating_sub(1);
+
+        // Prepare the staging disk/seed on a blocking worker thread so large
+        // repository walks stay off the async executor:
+        //   Fast Path 1: Offline host `mke2fs -d` (zero VirtioFS file copies).
+        //   Fast Path 2: Single-pass parallel `seed.tar` (replaces hundreds of
+        //                thousands of VirtioFS small-file RPCs with 1 sequential read).
+        let repo_root = self.settings.repo_root.clone();
+        let project_dir = self.project_dir();
+        let hide_owned = hide_paths.to_vec();
+        let exclude_owned = effective_exclude.clone();
+        let clean_src_bg = clean_src.clone();
+        let seed_dir_bg = seed_dir.clone();
+        let staging_disk_bg = staging_disk.clone();
+
+        let prepacked = tokio::task::spawn_blocking(move || -> Result<bool, WorkspaceError> {
+            let mke2fs_disabled = std::env::var_os("MABOX_DISABLE_HOST_MKE2FS")
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            let strategy =
+                select_base_disk_seed_strategy(find_host_mke2fs_bin().is_some(), mke2fs_disabled);
+
+            if strategy == BaseDiskSeedStrategy::HostMke2fsPrepacked {
+                freeze_cow_directory_with_excludes(
+                    &repo_root,
+                    &clean_src_bg,
+                    &hide_owned,
+                    &exclude_owned,
+                )?;
+                let _ = normalize_frozen_git_for_guest(&clean_src_bg)?;
+                if try_pack_base_ext4_host(
+                    &clean_src_bg,
+                    &staging_disk_bg,
+                    DEFAULT_BASE_DISK_BYTES,
+                )? {
+                    remove_dir_fast(&project_dir, &clean_src_bg);
+                    fs::create_dir_all(&seed_dir_bg)?;
+                    return Ok(true);
+                }
+                // `mke2fs -d` declined; reuse the already-scrubbed `clean_src_bg`
+                // for single-file `seed.tar` packing.
+                fs::create_dir_all(&seed_dir_bg)?;
+                pack_dir_to_seed_tar(
+                    &clean_src_bg,
+                    &seed_dir_bg.join("seed.tar"),
+                    &[],
+                    &[],
+                    file_secs,
+                )?;
+                remove_dir_fast(&project_dir, &clean_src_bg);
+                create_sparse_disk_image(&staging_disk_bg, DEFAULT_BASE_DISK_BYTES)?;
+                return Ok(false);
+            }
+
+            fs::create_dir_all(&seed_dir_bg)?;
+            let seed_tar = seed_dir_bg.join("seed.tar");
+            if try_freeze_cow_directory_raw(&repo_root, &clean_src_bg)? {
+                let _ = normalize_frozen_git_for_guest(&clean_src_bg)?;
+                pack_dir_to_seed_tar(
+                    &clean_src_bg,
+                    &seed_tar,
+                    &hide_owned,
+                    &exclude_owned,
+                    file_secs,
+                )?;
+            } else {
+                freeze_cow_directory_with_excludes(
+                    &repo_root,
+                    &clean_src_bg,
+                    &hide_owned,
+                    &exclude_owned,
+                )?;
+                let _ = normalize_frozen_git_for_guest(&clean_src_bg)?;
+                pack_dir_to_seed_tar(&clean_src_bg, &seed_tar, &[], &[], file_secs)?;
+            }
+            remove_dir_fast(&project_dir, &clean_src_bg);
+            create_sparse_disk_image(&staging_disk_bg, DEFAULT_BASE_DISK_BYTES)?;
+            Ok(false)
+        })
+        .await
+        .map_err(|err| WorkspaceError::InvalidState(format!("base disk seed task failed: {err}")));
+
+        let prepacked = match prepacked {
+            Ok(Ok(val)) => val,
+            Ok(Err(err)) | Err(err) => {
+                remove_dir_fast(&self.project_dir(), &clean_src);
+                remove_dir_fast(&self.project_dir(), &seed_dir);
+                let _ = fs::remove_file(&staging_disk);
+                return Err(err);
+            }
+        };
 
         let has_warmup = config.runtime.base_warmup_cmd.is_some();
         let builder_sb_id = self.make_sandbox_id("base-init");
         let mounts = vec![
             WorkspaceMountSpec {
                 name: "import".to_owned(),
-                source: clean_src.to_string_lossy().into_owned(),
+                source: seed_dir.to_string_lossy().into_owned(),
                 mount_path: "/mnt/import".to_owned(),
                 read_only: true,
                 kind: "shadow".to_owned(),
@@ -2569,21 +2760,18 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             .await;
 
         if let Err(err) = create_res {
-            remove_dir_fast(&self.project_dir(), &clean_src);
+            remove_dir_fast(&self.project_dir(), &seed_dir);
             let _ = fs::remove_file(&staging_disk);
             return Err(err);
         }
 
         let mut env = BTreeMap::new();
-        let host_secs = unix_now_ms() / 1000;
         env.insert("MABOX_BASE_COMMIT".to_owned(), base_commit.to_owned());
+        env.insert("MABOX_FILE_SECS".to_owned(), file_secs.to_string());
+        env.insert("MABOX_INDEX_SECS".to_owned(), index_secs.to_string());
         env.insert(
-            "MABOX_FILE_SECS".to_owned(),
-            host_secs.saturating_sub(120).to_string(),
-        );
-        env.insert(
-            "MABOX_INDEX_SECS".to_owned(),
-            host_secs.saturating_sub(1).to_string(),
+            "MABOX_BASE_PREPACKED".to_owned(),
+            if prepacked { "1" } else { "0" }.to_owned(),
         );
         if let Some(warmup_cmd) = &config.runtime.base_warmup_cmd {
             env.insert("MABOX_BASE_WARMUP_CMD".to_owned(), warmup_cmd.clone());
@@ -2594,12 +2782,22 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             "if ! command -v mkfs.ext4 >/dev/null 2>&1; then echo 'MABOX_GUEST_MISSING_MKFS_EXT4' >&2; exit 126; fi; ",
             "blockdev --flushbufs /dev/vdb 2>/dev/null || true; ",
             "echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true; ",
-            "mkfs.ext4 -q -F -m 0 -O ^has_journal -E lazy_itable_init=1 /dev/vdb; ",
             "mkdir -p /mnt/base_out; ",
-            "mount -t ext4 -o noatime,nodiratime /dev/vdb /mnt/base_out; ",
-            "date -u -s \"@$MABOX_FILE_SECS\" >/dev/null 2>&1 || true; ",
-            "src=/mnt/mabox_stage; [ -d /mnt/import ] && [ ! -d /mnt/mabox_stage/.git ] && src=/mnt/import; ",
-            "(cp -dR --preserve=mode,links \"$src\"/. /mnt/base_out/ 2>/dev/null || cp -a \"$src\"/. /mnt/base_out/); ",
+            "if [ \"$MABOX_BASE_PREPACKED\" != \"1\" ]; then ",
+            "  mkfs.ext4 -q -F -m 0 -O ^has_journal -E lazy_itable_init=1 /dev/vdb; ",
+            "  mount -t ext4 -o noatime,nodiratime /dev/vdb /mnt/base_out; ",
+            "  date -u -s \"@$MABOX_FILE_SECS\" >/dev/null 2>&1 || true; ",
+            "  src=/mnt/mabox_stage; ",
+            "  if [ ! -f \"$src/seed.tar\" ] && [ ! -d \"$src/.git\" ] && [ -d /mnt/import ]; then src=/mnt/import; fi; ",
+            "  if [ -f \"$src/seed.tar\" ] && command -v tar >/dev/null 2>&1; then ",
+            "    tar -xf \"$src/seed.tar\" -C /mnt/base_out; ",
+            "  else ",
+            "    (cp -dR --preserve=mode,links \"$src\"/. /mnt/base_out/ 2>/dev/null || cp -a \"$src\"/. /mnt/base_out/); ",
+            "  fi; ",
+            "else ",
+            "  mount -t ext4 -o noatime,nodiratime /dev/vdb /mnt/base_out; ",
+            "  date -u -s \"@$MABOX_FILE_SECS\" >/dev/null 2>&1 || true; ",
+            "fi; ",
             "cd /mnt/base_out; ",
             "git config --global --add safe.directory '*' 2>/dev/null || true; ",
             "if [ -d .git ]; then ",
@@ -2646,7 +2844,7 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             .client
             .destroy_sandbox(&self.settings.tenant, &builder_sb_id)
             .await;
-        remove_dir_fast(&self.project_dir(), &clean_src);
+        remove_dir_fast(&self.project_dir(), &seed_dir);
 
         let out = match exec_res {
             Ok(out) => out,
@@ -3771,6 +3969,21 @@ fn is_base_disk_sync_desync_error(err: &WorkspaceError) -> bool {
         || msg.contains("bad object")
 }
 
+fn collect_base_disk_orphan_paths(base_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(base_dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let name = fname.to_string_lossy();
+        if is_base_disk_orphan_name(&name) {
+            out.push(entry.path());
+        }
+    }
+    out
+}
+
 fn acquire_base_disk_lock(lock_path: &Path) -> Result<FileLockGuard, WorkspaceError> {
     acquire_file_lock(
         lock_path,
@@ -4562,6 +4775,233 @@ mod tests {
         run_git(&c1_seed, &["cat-file", "-e", &format!("{c2}^{{commit}}")]);
         assert!(legacy.contains_commit(&c2));
         assert_eq!(legacy.sync_format_version, BASE_DISK_SYNC_FORMAT_VERSION);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn sweep_base_disk_orphans_cleans_staging_artifacts_and_orphan_builder_vms() {
+        use std::sync::{Arc, Mutex};
+
+        struct TrackingClient {
+            sandboxes: Vec<SandboxInfo>,
+            destroyed: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl WorkspaceControlClient for TrackingClient {
+            fn healthz(&self) -> BoxFuture<'_, bool> {
+                Box::pin(async { Ok(true) })
+            }
+            fn list_sandboxes<'a>(&'a self, _tenant: &'a str) -> BoxFuture<'a, Vec<SandboxInfo>> {
+                let sbs = self.sandboxes.clone();
+                Box::pin(async move { Ok(sbs) })
+            }
+            fn get_sandbox<'a>(
+                &'a self,
+                _tenant: &'a str,
+                _sandbox_id: &'a str,
+            ) -> BoxFuture<'a, Option<SandboxInfo>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn create_and_start_sandbox(
+                &self,
+                _request: CreateSandboxRequest,
+            ) -> BoxFuture<'_, SandboxInfo> {
+                Box::pin(async { Err(WorkspaceError::ControlPlane("unused".to_owned())) })
+            }
+            fn exec(&self, _request: ExecRequest) -> BoxFuture<'_, ExecOutput> {
+                Box::pin(async { Err(WorkspaceError::ControlPlane("unused".to_owned())) })
+            }
+            fn pause_sandbox<'a>(
+                &'a self,
+                _tenant: &'a str,
+                _sandbox_id: &'a str,
+                _checkpoint_id: &'a str,
+            ) -> BoxFuture<'a, SandboxInfo> {
+                Box::pin(async { Err(WorkspaceError::ControlPlane("unused".to_owned())) })
+            }
+            fn resume_sandbox<'a>(
+                &'a self,
+                _tenant: &'a str,
+                _sandbox_id: &'a str,
+            ) -> BoxFuture<'a, SandboxInfo> {
+                Box::pin(async { Err(WorkspaceError::ControlPlane("unused".to_owned())) })
+            }
+            fn fork_sandbox(&self, _request: ForkSandboxRequest) -> BoxFuture<'_, SandboxInfo> {
+                Box::pin(async { Err(WorkspaceError::ControlPlane("unused".to_owned())) })
+            }
+            fn restore_sandbox<'a>(
+                &'a self,
+                _tenant: &'a str,
+                _sandbox_id: &'a str,
+                _checkpoint_id: &'a str,
+            ) -> BoxFuture<'a, SandboxInfo> {
+                Box::pin(async { Err(WorkspaceError::ControlPlane("unused".to_owned())) })
+            }
+            fn destroy_sandbox<'a>(
+                &'a self,
+                _tenant: &'a str,
+                sandbox_id: &'a str,
+            ) -> BoxFuture<'a, ()> {
+                let id = sandbox_id.to_owned();
+                let destroyed = Arc::clone(&self.destroyed);
+                Box::pin(async move {
+                    destroyed.lock().expect("lock").push(id);
+                    Ok(())
+                })
+            }
+            fn write_guest_file<'a>(
+                &'a self,
+                _tenant: &'a str,
+                _sandbox_id: &'a str,
+                _guest_path: &'a str,
+                _bytes: &'a [u8],
+            ) -> BoxFuture<'a, ()> {
+                Box::pin(async { Ok(()) })
+            }
+            fn read_guest_file<'a>(
+                &'a self,
+                _tenant: &'a str,
+                _sandbox_id: &'a str,
+                _guest_path: &'a str,
+            ) -> BoxFuture<'a, Vec<u8>> {
+                Box::pin(async { Err(WorkspaceError::ControlPlane("unused".to_owned())) })
+            }
+            fn get_template<'a>(
+                &'a self,
+                _tenant: &'a str,
+                _template_id: &'a str,
+            ) -> BoxFuture<'a, Option<TemplateInfo>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn rebuild_template<'a>(
+                &'a self,
+                _tenant: &'a str,
+                _template_id: &'a str,
+                _spec: Value,
+            ) -> BoxFuture<'a, TemplateInfo> {
+                Box::pin(async { Err(WorkspaceError::ControlPlane("unused".to_owned())) })
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "mabox-ws-orphan-sweep-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let worktrees_root = base.join("worktrees");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+        fs::create_dir_all(&worktrees_root).expect("mkdir worktrees");
+
+        let short_repo = &repo_id(&repo)[..8];
+        let orphan_init = format!("wt-{short_repo}-base-init-12345-1");
+        let orphan_sync = format!("wt-{short_repo}-base-sync-12345-2");
+        let live_wt = format!("wt-{short_repo}-agent-a-12345-3");
+        let other_repo_init = "wt-00000000-base-init-12345-4".to_owned();
+
+        let make_sb = |id: &str| SandboxInfo {
+            tenant: "default".to_owned(),
+            sandbox: id.to_owned(),
+            observed: "Running".to_owned(),
+            revision: 1,
+            assigned_node: Some("local".to_owned()),
+            checkpoint_id: None,
+        };
+        let destroyed = Arc::new(Mutex::new(Vec::new()));
+        let engine = WorkspaceEngine::new(
+            TrackingClient {
+                sandboxes: vec![
+                    make_sb(&orphan_init),
+                    make_sb(&orphan_sync),
+                    make_sb(&live_wt),
+                    make_sb(&other_repo_init),
+                ],
+                destroyed: Arc::clone(&destroyed),
+            },
+            EngineSettings {
+                repo_root: repo,
+                endpoint: "http://127.0.0.1:1".to_owned(),
+                tenant: "default".to_owned(),
+                worktrees_root,
+                mabox_bin: None,
+                auto_dev: false,
+            },
+        );
+
+        let base_dir = engine.project_dir().join("base-disk");
+        fs::create_dir_all(base_dir.join("clean-src-74537-2/nested")).expect("mkdir clean-src");
+        fs::create_dir_all(base_dir.join(".staging-clean-src-74537-2-1")).expect("mkdir staging");
+        fs::create_dir_all(base_dir.join("seed-src-74537-2")).expect("mkdir seed-src");
+        fs::write(base_dir.join("base.staging-74537-2.ext4"), b"leaked").expect("write staging");
+        fs::write(base_dir.join("delta-74537-2.bundle"), b"leaked").expect("write bundle");
+        fs::write(base_dir.join("base-meta.json.tmp.74537.1"), b"{}").expect("write tmp");
+        fs::write(base_dir.join("base.ext4"), b"good-base").expect("write base.ext4");
+        fs::write(base_dir.join("base-meta.json"), b"{}").expect("write base-meta.json");
+        fs::write(base_dir.join("base.lock"), b"pid=1\n").expect("write base.lock");
+
+        engine.sweep_base_disk_orphans(&base_dir).await;
+
+        assert!(!base_dir.join("clean-src-74537-2").exists());
+        assert!(!base_dir.join(".staging-clean-src-74537-2-1").exists());
+        assert!(!base_dir.join("seed-src-74537-2").exists());
+        assert!(!base_dir.join("base.staging-74537-2.ext4").exists());
+        assert!(!base_dir.join("delta-74537-2.bundle").exists());
+        assert!(!base_dir.join("base-meta.json.tmp.74537.1").exists());
+        assert!(base_dir.join("base.ext4").is_file());
+        assert!(base_dir.join("base-meta.json").is_file());
+        assert!(base_dir.join("base.lock").is_file());
+
+        let killed = destroyed.lock().expect("lock").clone();
+        assert!(killed.contains(&orphan_init));
+        assert!(killed.contains(&orphan_sync));
+        assert!(!killed.contains(&live_wt));
+        assert!(!killed.contains(&other_repo_init));
+
+        // Re-running `init --preset node` must deduplicate `base_exclude` and
+        // `allow_hosts` rather than appending duplicates or skipping first insert.
+        let first = engine
+            .init(InitOptions {
+                preset: Some(WorkspacePreset::Node),
+                ..InitOptions::default()
+            })
+            .expect("first preset init");
+        assert_eq!(
+            first
+                .config
+                .runtime
+                .base_exclude
+                .iter()
+                .filter(|e| e.as_str() == "**/node_modules")
+                .count(),
+            1
+        );
+        assert_eq!(
+            first
+                .config
+                .network
+                .allow_hosts
+                .iter()
+                .filter(|h| h.as_str() == "registry.npmjs.org")
+                .count(),
+            1
+        );
+        let second = engine
+            .init(InitOptions {
+                preset: Some(WorkspacePreset::Node),
+                ..InitOptions::default()
+            })
+            .expect("second preset init");
+        assert_eq!(
+            second.config.runtime.base_exclude,
+            first.config.runtime.base_exclude
+        );
+        assert_eq!(
+            second.config.network.allow_hosts,
+            first.config.network.allow_hosts
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -25,9 +25,10 @@ pub use client::{
 pub use config::{
     DEFAULT_BASE_DISK_BYTES, DEFAULT_BASE_SPEC, DEFAULT_HIDE_PATHS, DEFAULT_IDLE_EVICT_SECS,
     DEFAULT_MAX_PATCH_BYTES, DEFAULT_MEMORY_MIB, DEFAULT_PUBLISH_BRANCH_PREFIX, DEFAULT_VCPU_COUNT,
-    DEFAULT_WORKDIR, NetworkConfig, RuntimeConfig, SecretSpec, ShadowConfig, StorageBackend,
-    WORKSPACE_CONFIG_REL_PATH, WorkspaceConfig, default_mabox_home, default_worktrees_dir,
-    normalize_base_exclude_entry, parse_workspace_toml, render_workspace_toml, repo_id,
+    DEFAULT_WORKDIR, NetworkConfig, ResolvedWorkspacePreset, RuntimeConfig, SecretSpec,
+    ShadowConfig, StorageBackend, WORKSPACE_CONFIG_REL_PATH, WorkspaceConfig, WorkspacePreset,
+    default_mabox_home, default_worktrees_dir, normalize_base_exclude_entry, parse_workspace_toml,
+    render_workspace_toml, repo_id, resolve_workspace_preset,
 };
 pub use daemon::{
     DEFAULT_AUTO_DEV_IDLE_EXIT_SECS, ensure_local_dev, is_local_endpoint, local_bind_addr,

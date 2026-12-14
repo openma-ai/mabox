@@ -36,6 +36,11 @@ BOOL_FIELD_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?[a-zA-Z_][a-zA-Z0-9_]*
 STRUCT_DECL_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)")
 LOCK_RE = re.compile(r"\.lock\s*\(\s*\)")
 AWAIT_RE = re.compile(r"\.await\b")
+ALLOW_MULTI_BOOL_RE = re.compile(r'fvdd:allow\(multi-bool-struct\)\s+reason="[^"]+"')
+FORBIDDEN_HINT_RE = re.compile(
+    r'(?:\b(?:TODO|FIXME)\s*\(\s*ilvm\s*\)|@ilvm-hint|\bilvm-suggest\b|\binvariant-hint\b)',
+    re.IGNORECASE,
+)
 
 
 def resolve_base_ref(explicit: str | None) -> str | None:
@@ -147,36 +152,58 @@ def scan_diff_for_signals(diff_text: str) -> list[tuple[str, str, str]]:
                     "Added .lock() and .await in same hunk; verify mutex guard is dropped before every .await.",
                 )
             )
+        # Check forbidden temporary/debug invariant hints in added prod lines.
+        for line in hunk_added:
+            if FORBIDDEN_HINT_RE.search(line):
+                signals.append(
+                    (
+                        current_file,
+                        "forbidden-ilvm-hint",
+                        f"Remove temporary/debug invariant hint from production code: {line.strip()[:100]}",
+                    )
+                )
         # Count bool fields inside newly added struct declarations in this hunk.
         struct_name: str | None = None
+        struct_waived = False
         bool_count = 0
+        prev_waiver = False
         for line in hunk_added:
+            if ALLOW_MULTI_BOOL_RE.search(line):
+                prev_waiver = True
+                if struct_name:
+                    struct_waived = True
+                continue
             m = STRUCT_DECL_RE.match(line)
             if m:
-                if struct_name and bool_count >= 3:
+                if struct_name and bool_count >= 3 and not struct_waived:
                     signals.append(
                         (
                             current_file,
                             "multi-bool-struct",
-                            f"Struct `{struct_name}` adds {bool_count} bool fields; consider explicit phase enum in mabox-core::fsm.",
+                            f"Struct `{struct_name}` adds {bool_count} bool fields; use an explicit phase enum in mabox-core::fsm (or waive with `// fvdd:allow(multi-bool-struct) reason=\"...\"`).",
                         )
                     )
                 struct_name = m.group(1)
+                struct_waived = prev_waiver
+                prev_waiver = False
                 bool_count = 0
             elif struct_name:
                 if BOOL_FIELD_RE.match(line):
                     bool_count += 1
                 elif line.strip().startswith("}"):
-                    if bool_count >= 3:
+                    if bool_count >= 3 and not struct_waived:
                         signals.append(
                             (
                                 current_file,
                                 "multi-bool-struct",
-                                f"Struct `{struct_name}` adds {bool_count} bool fields; consider explicit phase enum in mabox-core::fsm.",
+                                f"Struct `{struct_name}` adds {bool_count} bool fields; use an explicit phase enum in mabox-core::fsm (or waive with `// fvdd:allow(multi-bool-struct) reason=\"...\"`).",
                             )
                         )
                     struct_name = None
+                    struct_waived = False
                     bool_count = 0
+            else:
+                prev_waiver = False
 
     for raw in diff_text.splitlines():
         if raw.startswith("+++ b/"):
@@ -238,6 +265,11 @@ def write_step_summary(base_ref: str | None, hard_errors: list[str], signals: li
 def main() -> int:
     parser = argparse.ArgumentParser(description="FVDD PR Implicit-State Radar")
     parser.add_argument("--base", default=None, help="Git base ref to diff against")
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Fail closed on PR-added `multi-bool-struct` and `forbidden-ilvm-hint` signals",
+    )
     args = parser.parse_args()
 
     hard_errors: list[str] = []
@@ -247,7 +279,14 @@ def main() -> int:
     diff_text = collect_diff(base_ref)
     signals = scan_diff_for_signals(diff_text)
 
-    write_step_summary(base_ref, hard_errors, signals)
+    remaining_advisories: list[tuple[str, str, str]] = []
+    for rel, cat, detail in signals:
+        if cat == "forbidden-ilvm-hint" or (args.strict and cat == "multi-bool-struct"):
+            hard_errors.append(f"[{cat}] {rel}: {detail}")
+        else:
+            remaining_advisories.append((rel, cat, detail))
+
+    write_step_summary(base_ref, hard_errors, remaining_advisories)
 
     if hard_errors:
         for err in hard_errors:
@@ -256,9 +295,9 @@ def main() -> int:
 
     print(
         f"FVDD PR radar passed (base={base_ref or 'working-tree'}): "
-        f"0 hard violations, {len(signals)} advisory signal(s)"
+        f"0 hard violations, {len(remaining_advisories)} advisory signal(s)"
     )
-    for rel, cat, detail in signals:
+    for rel, cat, detail in remaining_advisories:
         print(f"  [radar:{cat}] {rel}: {detail}")
     return 0
 

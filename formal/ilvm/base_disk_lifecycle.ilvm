@@ -1,0 +1,333 @@
+// First-Principles ILVM specification: Worktree `base.ext4` OS-Flock Mutual
+// Exclusion, Crash/SIGKILL Orphan Recovery (Builder VM + Staging Disks),
+// Fast Seed Packing (`mke2fs -d` / `seed.tar`), and Atomic Publication
+// (INV-S34, INV-L21).
+
+module base_disk_lifecycle version 1
+
+state BaseDiskLifecycleFsm {
+  // Kernel-managed OS flock state on `base.lock`.
+  lock_held: bool = false,
+  lock_inode_valid: bool = false,
+
+  // Orphaned artifacts left behind by a SIGKILL/timeout-killed prior caller.
+  orphan_staging_present: bool = false,
+  orphan_vm_running: bool = false,
+
+  // Active build attempt state under `base.lock`.
+  // `seed_mode`: 0 = None, 1 = HostMke2fsPrepacked, 2 = SeedTar.
+  seed_mode: u64 = 0,
+  staging_active: bool = false,
+  staging_validated: bool = false,
+
+  // Published durable base-disk artifacts.
+  base_disk_valid: bool = false,
+  base_meta_synced: bool = false,
+
+  // Caller-observed acknowledgment witnesses (must never lead real effects).
+  lock_acked: bool = false,
+  orphan_vm_cleared_ack: bool = false,
+  orphans_swept_ack: bool = false,
+  staged_mode_ack: u64 = 0,
+  builder_validated_ack: bool = false,
+  build_acked: bool = false,
+
+  // Safety violation latches (must remain false in every reachable state).
+  split_brain_mutation: bool = false,
+  unlinked_while_vm_writing: bool = false,
+  corrupt_base_published: bool = false,
+}
+
+effects {
+  // Acquire OS flock on `base.lock` and verify `(dev, ino)` identity against path.
+  // Idempotent on retry after `Cancel(applied=true)` before staging starts.
+  mutating acquire_flock_and_verify_inode() -> ()
+    apply {
+      if staging_active == false && lock_acked == false {
+        lock_held = true;
+        lock_inode_valid = true;
+      } else {
+        split_brain_mutation = true;
+      }
+    };
+
+  // Destroy any orphaned `base-init` / `base-sync` builder VM belonging to this
+  // repository strictly BEFORE unlinking staging files under `base-disk/`.
+  mutating destroy_orphan_builder_vm() -> ()
+    apply {
+      if lock_held == true && lock_inode_valid == true && staging_active == false {
+        orphan_vm_running = false;
+      } else {
+        split_brain_mutation = true;
+      }
+    };
+
+  // Sweep orphaned staging files/directories once no orphan builder VM can write.
+  mutating sweep_orphan_staging() -> ()
+    apply {
+      if lock_held == true
+        && lock_inode_valid == true
+        && staging_active == false
+        && orphan_vm_running == false
+      {
+        orphan_staging_present = false;
+      } else {
+        if orphan_vm_running == true {
+          unlinked_while_vm_writing = true;
+        } else {
+          split_brain_mutation = true;
+        }
+      }
+    };
+
+  // Prepare staging seed on host (`mode == 1` host `mke2fs -d` prepacked ext4,
+  // `mode == 2` single-stream parallel `seed.tar`). Idempotent for same `mode`.
+  mutating prepare_seed(mode: u64) -> ()
+    apply {
+      if lock_held == true
+        && lock_inode_valid == true
+        && orphan_vm_running == false
+        && orphan_staging_present == false
+        && (mode == 1 || mode == 2)
+        && (staging_active == false || seed_mode == mode)
+      {
+        staging_active = true;
+        seed_mode = mode;
+        staging_validated = false;
+      } else {
+        split_brain_mutation = true;
+      }
+    };
+
+  // Launch builder VM, populate/finalize ext4, destroy builder VM, and validate superblock.
+  mutating run_builder_vm_and_validate() -> ()
+    apply {
+      if lock_held == true
+        && lock_inode_valid == true
+        && staging_active == true
+        && (seed_mode == 1 || seed_mode == 2)
+      {
+        staging_validated = true;
+      } else {
+        corrupt_base_published = true;
+      }
+    };
+
+  // Atomically rename `base.staging-*.ext4 -> base.ext4` and write `base-meta.json`
+  // while STILL holding `base.lock` (`FileLockGuard` drops only after publish).
+  mutating atomic_publish_base_and_meta() -> ()
+    apply {
+      if lock_held == true
+        && lock_inode_valid == true
+        && staging_active == true
+        && staging_validated == true
+        && orphan_staging_present == false
+        && orphan_vm_running == false
+      {
+        base_disk_valid = true;
+        base_meta_synced = true;
+        staging_active = false;
+        staging_validated = false;
+        seed_mode = 0;
+      } else {
+        if lock_held == false
+          || lock_inode_valid == false
+          || base_disk_valid == false
+          || base_meta_synced == false
+          || staging_active == true
+        {
+          corrupt_base_published = true;
+        }
+      }
+    };
+}
+
+invariant INV_NO_SPLIT_BRAIN_LOCK "No base-disk staging, orphan sweep, or builder VM mutation occurs without a valid kernel-managed OS flock and verified inode" {
+  split_brain_mutation == false &&
+  (lock_acked == true => lock_held == true && lock_inode_valid == true) &&
+  (staging_active == true => lock_held == true && lock_inode_valid == true && (seed_mode == 1 || seed_mode == 2)) &&
+  (staged_mode_ack > 0 => staging_active == true && seed_mode == staged_mode_ack) &&
+  (lock_held == false => lock_inode_valid == false && lock_acked == false && staging_active == false && staging_validated == false && seed_mode == 0 && staged_mode_ack == 0 && builder_validated_ack == false)
+}
+
+invariant INV_DESTROY_ORPHAN_VM_BEFORE_UNLINK "Orphan staging disks are never unlinked while an orphaned builder VM can still write to them" {
+  unlinked_while_vm_writing == false &&
+  (orphan_vm_cleared_ack == true => orphan_vm_running == false) &&
+  (orphans_swept_ack == true => orphan_staging_present == false && orphan_vm_running == false) &&
+  (staging_active == true => orphan_vm_running == false && orphan_staging_present == false)
+}
+
+invariant INV_ATOMIC_PUBLISH_SOUNDNESS "Acknowledged base.ext4 builds always have a validated ext4 superblock, synced base-meta.json, and zero leaked staging or builder VMs" {
+  corrupt_base_published == false &&
+  (staging_validated == true => staging_active == true) &&
+  (builder_validated_ack == true => staging_validated == true && staging_active == true) &&
+  (base_meta_synced == true => base_disk_valid == true) &&
+  (build_acked == true => base_disk_valid == true && base_meta_synced == true)
+}
+
+eventually strong_fair LIVE_ORPHANS_RECLAIMED_AFTER_SIGKILL "After any SIGKILL/timeout leaves orphan staging or builder VMs behind, kernel flock release lets the next caller reclaim all orphans without deadlock" {
+  (lock_held == false && (orphan_staging_present == true || orphan_vm_running == true))
+    ~> (orphan_staging_present == false && orphan_vm_running == false)
+}
+
+eventually strong_fair LIVE_STAGED_BUILD_CONVERGES "Every in-flight staged build converges out of staging (either publishes cleanly or aborts/crashes releasing the kernel lock)" {
+  (staging_active == true) ~> (staging_active == false)
+}
+
+flow acquire_lock()
+  requires lock_acked == false && staging_active == false
+{
+  @acquire_flock
+  perform acquire_flock_and_verify_inode() on {
+    Rejected | Ambiguous => {
+      return Err("lock_retry");
+    }
+  };
+  lock_acked = true;
+  return Ok();
+}
+
+flow sweep_orphan_vm()
+  requires lock_acked == true && orphan_vm_running == true && staging_active == false
+{
+  @destroy_orphan_vm
+  perform destroy_orphan_builder_vm() on {
+    Rejected | Ambiguous => {
+      return Err("destroy_orphan_vm_retry");
+    }
+  };
+  orphan_vm_cleared_ack = true;
+  return Ok();
+}
+
+flow sweep_orphans()
+  requires lock_acked == true && orphan_vm_running == false && orphan_staging_present == true && staging_active == false
+{
+  @sweep_staging
+  perform sweep_orphan_staging() on {
+    Rejected | Ambiguous => {
+      return Err("sweep_retry");
+    }
+  };
+  orphans_swept_ack = true;
+  return Ok();
+}
+
+flow stage_host_mke2fs_seed()
+  requires lock_acked == true && orphan_vm_running == false && orphan_staging_present == false && staging_active == false
+{
+  @stage_mke2fs
+  perform prepare_seed(1) on {
+    Rejected | Ambiguous => {
+      return Err("stage_mke2fs_retry");
+    }
+  };
+  staged_mode_ack = 1;
+  return Ok();
+}
+
+flow stage_tar_seed()
+  requires lock_acked == true && orphan_vm_running == false && orphan_staging_present == false && staging_active == false
+{
+  @stage_tar
+  perform prepare_seed(2) on {
+    Rejected | Ambiguous => {
+      return Err("stage_tar_retry");
+    }
+  };
+  staged_mode_ack = 2;
+  return Ok();
+}
+
+flow run_builder_and_validate()
+  requires lock_acked == true && staging_active == true && builder_validated_ack == false
+{
+  @run_builder
+  perform run_builder_vm_and_validate() on {
+    Rejected | Ambiguous => {
+      return Err("builder_retry");
+    }
+  };
+  builder_validated_ack = true;
+  return Ok();
+}
+
+flow publish_base_disk()
+  requires lock_acked == true && staging_active == true && staging_validated == true && orphan_staging_present == false && orphan_vm_running == false
+{
+  // Clear local staging witnesses BEFORE mutating publish RPC so an
+  // `Ambiguous(applied=true)` / `Cancel(applied=true)` outcome cannot leave
+  // caller witnesses claiming `staging_active == true` after publish cleared it.
+  staged_mode_ack = 0;
+  builder_validated_ack = false;
+  @publish_base
+  perform atomic_publish_base_and_meta() on {
+    Rejected | Ambiguous => {
+      return Err("publish_retry");
+    }
+  };
+  build_acked = true;
+  return Ok();
+}
+
+// Models an external SIGKILL / 60s ACP timeout killing the mabox CLI process
+// mid-build: the OS kernel immediately releases `base.lock` (`lock_held = false`),
+// while unfinished staging files and any spawned builder VM become orphans to be
+// swept immediately by the next lock holder.
+flow sigkill_caller_mid_build()
+  requires lock_held == true && staging_active == true
+{
+  if lock_held == false || staging_active == false {
+    split_brain_mutation = true;
+  } else {
+    orphan_staging_present = true;
+    orphan_vm_cleared_ack = false;
+    orphans_swept_ack = false;
+    if staging_validated == false {
+      orphan_vm_running = true;
+    }
+    staging_active = false;
+    staging_validated = false;
+    seed_mode = 0;
+    lock_held = false;
+    lock_inode_valid = false;
+    lock_acked = false;
+    staged_mode_ack = 0;
+    builder_validated_ack = false;
+  }
+  return Ok();
+}
+
+// Models a clean non-crash abort (e.g. guest missing mkfs.ext4 or exec error)
+// releasing staging files and OS flock cleanly.
+flow abort_staged_build_cleanly()
+  requires lock_held == true && staging_active == true
+{
+  if lock_held == false || staging_active == false {
+    split_brain_mutation = true;
+  } else {
+    staging_active = false;
+    staging_validated = false;
+    seed_mode = 0;
+    lock_held = false;
+    lock_inode_valid = false;
+    lock_acked = false;
+    staged_mode_ack = 0;
+    builder_validated_ack = false;
+  }
+  return Ok();
+}
+
+// Models `Drop for FileLockGuard` releasing OS flock after publish or cache hit.
+flow release_lock()
+  requires lock_acked == true && staging_active == false && orphan_vm_running == false && orphan_staging_present == false
+{
+  if lock_held == false || staging_active == true || orphan_vm_running == true || orphan_staging_present == true {
+    split_brain_mutation = true;
+  } else {
+    lock_held = false;
+    lock_inode_valid = false;
+    lock_acked = false;
+  }
+  return Ok();
+}

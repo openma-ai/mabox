@@ -2560,6 +2560,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn mcp_wt_init_preset_dry_run_write_and_refresh_base() {
         let tmp = TestDir::new("wt-init-preset");
         let (repo, dispatcher) = make_dispatcher(&tmp);
@@ -2567,7 +2568,7 @@ pub(crate) mod tests {
         fs::write(repo.join("package.json"), r#"{"name":"mono"}"#).expect("write pkg");
         fs::write(repo.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").expect("write lock");
 
-        // 1. Dry-run preview returns resolved preset + rendered TOML without writing to disk.
+        // 1. Dry-run preview forwards every option without writing to disk.
         let dry = call_rpc(
             &dispatcher,
             json!({
@@ -2576,7 +2577,18 @@ pub(crate) mod tests {
                 "method": "tools/call",
                 "params": {
                     "name": "wt_init",
-                    "arguments": { "preset": "auto", "dry_run": true }
+                    "arguments": {
+                        "preset": "auto",
+                        "template": "custom-node",
+                        "test_cmd": "pnpm test",
+                        "storage_backend": "overlayfs",
+                        "vcpu": 6,
+                        "memory_mib": 8192,
+                        "base_warmup_cmd": "pnpm install --offline",
+                        "extra_hide": ["*.secret"],
+                        "allow_hosts": ["npm.internal.example"],
+                        "dry_run": true
+                    }
                 }
             }),
         )
@@ -2585,9 +2597,28 @@ pub(crate) mod tests {
         let sc = &dry["result"]["structuredContent"];
         assert_eq!(sc["written"], false);
         assert_eq!(sc["resolved_preset"]["preset"], "node");
+        assert_eq!(sc["config"]["template"], "custom-node");
+        assert_eq!(sc["config"]["test_cmd"], "pnpm test");
+        assert_eq!(sc["config"]["runtime"]["storage_backend"], "overlay-fs");
+        assert_eq!(sc["config"]["runtime"]["vcpu"], 6);
+        assert_eq!(sc["config"]["runtime"]["memory_mib"], 8192);
         assert_eq!(
             sc["config"]["runtime"]["base_warmup_cmd"],
-            "pnpm install --frozen-lockfile"
+            "pnpm install --offline"
+        );
+        assert!(
+            sc["config"]["shadow"]["hide"]
+                .as_array()
+                .expect("shadow.hide")
+                .iter()
+                .any(|v| v == "*.secret")
+        );
+        assert!(
+            sc["config"]["network"]["allow_hosts"]
+                .as_array()
+                .expect("allow_hosts")
+                .iter()
+                .any(|v| v == "npm.internal.example")
         );
         assert!(
             sc["rendered_toml"]

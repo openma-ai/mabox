@@ -1,0 +1,76 @@
+{
+  "schema_version": "1.0",
+  "run_id": "2026-12-14_issue-246-live-migration-pipeline",
+  "timestamp_utc": "2026-12-14T07:10:05Z",
+  "profile": "exploratory",
+  "git": {
+    "commit": "fa8b7439",
+    "branch": "feat/issue-246-live-migration",
+    "baseline_ref": "origin/main"
+  },
+  "paper_provenance": {
+    "paper_tracks": ["ilvm", "runtime"],
+    "baseline_ref": "origin/main",
+    "candidate_sha": "fa8b7439",
+    "target_figure_or_table": "ilvm:CaseStudy-LiveMigration / runtime:Sub100msLiveMigrationAblation",
+    "tenancy_sku": "Single-Node Linux Engineering Ablation (Vultr vhp-8c-16gb-intel, non-production microbenchmark)",
+    "storage_tier": "Local Linux /dev/shm tmpfs (512 MiB bounded quota) vs Local NVMe disk + fsync + TCP loopback",
+    "hardware_sku": "Vultr vhp-8c-16gb-intel (8 vCPU Intel Xeon Cascadelake, 15.6 GiB RAM, 328 GiB NVMe, ewr)",
+    "kernel_version": "Linux 6.8.0-151-generic x86_64",
+    "region": "ewr",
+    "object_store": "local",
+    "repro_command": "cargo run --release -p mabox-node --example live_migration_ablation --locked"
+  },
+  "environment": {
+    "provider": "vultr",
+    "region": "ewr",
+    "instance_type": "vhp-8c-16gb-intel",
+    "virtualization": "l1_nested_kvm",
+    "cpu_model": "Intel Xeon Processor (Cascadelake)",
+    "vcpus": 8,
+    "memory_gib": 15.6,
+    "object_store_provider": "local"
+  },
+  "production_checks": {
+    "postgres_normalized": false,
+    "mtls_and_token_auth": false,
+    "tap_and_nftables_firewall": false,
+    "memory_guardrail_85pct": true,
+    "real_remote_object_store": false,
+    "multi_node_private_network": false,
+    "single_hardware_profile": true
+  },
+  "pricing": {
+    "host_hourly_usd": 0.144,
+    "active_2c_2g_slots_100pct": 4
+  },
+  "suites": {
+    "single_sandbox_live_migration_256mib_vs_48mib_diff": {
+      "off_freeze_p50_ms": 2357.97,
+      "off_freeze_p95_ms": 2397.29,
+      "on_freeze_p50_ms": 224.0,
+      "on_freeze_p95_ms": 233.0,
+      "freeze_speedup_x": 10.53,
+      "off_wire_bytes": 268435456,
+      "on_wire_bytes": 18853928,
+      "wire_reduction_x": 14.24,
+      "on_staging_medium": "ShmBounded",
+      "on_lz4_blocks": 192,
+      "on_raw_bypass_blocks": 0,
+      "shm_leaked_bytes": 0
+    },
+    "emergency_drain_30_sandboxes_decoupled_pipeline": {
+      "off_wall_ms": 3357.1,
+      "on_wall_ms": 3400.49,
+      "wall_speedup_x": 0.99,
+      "off_freeze_p95_ms": 3317.08,
+      "on_freeze_p95_ms": 120.0,
+      "freeze_p95_reduction_x": 27.64,
+      "peak_freeze_slots": 1,
+      "max_freeze_slots": 1,
+      "max_prep_concurrency": 4,
+      "async_cas_queued_total": 40,
+      "shm_leaked_bytes": 0
+    }
+  }
+}

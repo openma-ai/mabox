@@ -200,8 +200,7 @@ struct Ext4InodeChunkReader<'a> {
     reader: &'a mut Ext4Reader,
     inode: Inode,
     offset: u64,
-    buf: Vec<u8>,
-    buf_pos: usize,
+    buf: std::collections::VecDeque<u8>,
 }
 
 impl<'a> Ext4InodeChunkReader<'a> {
@@ -212,8 +211,7 @@ impl<'a> Ext4InodeChunkReader<'a> {
             reader,
             inode,
             offset: 0,
-            buf: Vec::new(),
-            buf_pos: 0,
+            buf: std::collections::VecDeque::new(),
         }
     }
 }
@@ -223,27 +221,23 @@ impl Read for Ext4InodeChunkReader<'_> {
         if out.is_empty() {
             return Ok(0);
         }
-        if self.buf_pos >= self.buf.len() {
+        if self.buf.is_empty() {
             if self.offset >= self.inode.size {
                 return Ok(0);
             }
             let remaining = self.inode.size - self.offset;
             let to_read = remaining.min(Self::CHUNK_BYTES);
-            self.buf = self
+            let chunk = self
                 .reader
                 .read_inode_data_range(&self.inode, self.offset, to_read)
                 .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
-            self.offset = self.offset.saturating_add(self.buf.len() as u64);
-            self.buf_pos = 0;
+            self.offset = self.offset.saturating_add(chunk.len() as u64);
+            self.buf = chunk.into();
             if self.buf.is_empty() {
                 return Ok(0);
             }
         }
-        let avail = &self.buf[self.buf_pos..];
-        let n = avail.len().min(out.len());
-        out[..n].copy_from_slice(&avail[..n]);
-        self.buf_pos += n;
-        Ok(n)
+        self.buf.read(out)
     }
 }
 
@@ -599,7 +593,7 @@ impl Ext4Reader {
                 header.set_size(size);
                 header.set_mtime(0);
                 header.set_cksum();
-                let mut chunk_reader = Ext4InodeChunkReader::new(self, child);
+                let mut chunk_reader = Ext4InodeChunkReader::new(self, child).take(size);
                 builder.append_data(&mut header, &child_rel, &mut chunk_reader)?;
                 stats.files += 1;
                 stats.file_bytes = stats.file_bytes.saturating_add(size);

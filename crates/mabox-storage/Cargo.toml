@@ -10,6 +10,7 @@ license.workspace = true
 [dependencies]
 bytes = "1"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+lz4_flex = "0.12"
 mabox-core = { path = "../mabox-core", version = "0.1.0" }
 google-cloud-storage = "1.22"
 google-cloud-gax = "1.15"

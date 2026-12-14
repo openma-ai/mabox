@@ -19,6 +19,7 @@ pub mod checkpoint;
 pub mod evacuate_hydrate;
 pub mod flat_rootfs_gc;
 pub mod guest_vfs;
+pub mod live_migration;
 pub mod mesh;
 pub mod node;
 pub mod persistence;

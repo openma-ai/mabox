@@ -67,6 +67,7 @@ mod gvisor;
 pub mod isolate;
 pub mod lazy_erofs;
 mod linux_ns;
+pub mod live_migration;
 mod local;
 pub mod metrics;
 pub mod otlp_receiver;

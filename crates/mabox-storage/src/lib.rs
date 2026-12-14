@@ -10,6 +10,7 @@ pub mod compat;
 pub mod discovery;
 pub mod dormant;
 pub mod ext4_reader;
+pub mod live_stream;
 pub mod otlp_proto;
 pub mod overlaybd;
 pub mod pack;
@@ -54,6 +55,13 @@ pub use dormant::{
 pub use ext4_reader::{
     Ext4DirEntry, Ext4Error, Ext4ExportStats, Ext4FileData, Ext4RangeFileData, Ext4Reader,
     Ext4Stat, is_ext4_image_file,
+};
+pub use live_stream::{
+    BoundedShmStagingPool, INCOMPRESSIBLE_BYPASS_PCT, LIVE_STREAM_BLOCK_BYTES, LIVE_STREAM_MAGIC,
+    LiveStreamEncodeConfig, LiveStreamStats, MAX_LIVE_STREAM_BLOCK_BYTES, MAX_LZ4_WORKERS,
+    MAX_WIRE_BLOCK_BYTES, PacedWriter, StagingGuard, TransferCodecKind, decode_live_stream,
+    encode_live_stream, probe_host_ram_used_pct, select_transfer_codec,
+    stream_and_verify_diff_files,
 };
 pub use mabox_core::fsm::checkpoint::tier2_writeback::{Tier2ChunkPhase, WriteBackReplication};
 pub use mabox_core::fsm::flat_rootfs_gc::{

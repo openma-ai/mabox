@@ -78,14 +78,76 @@ impl InFlightSlot {
             .clone()
             .unwrap_or_else(|| Err("singleflight slot closed without result".to_owned()))
     }
+}
 
-    fn finish(&self, result: Result<LazyErofsResult, String>) {
+/// Panic-safe RAII leader guard for an in-flight `singleflight` conversion.
+/// Guarantees the `in_flight` map entry is cleared and waiting followers are
+/// woken even if conversion panics or returns early.
+struct InFlightLeader<'a> {
+    in_flight: &'a Mutex<HashMap<String, Arc<InFlightSlot>>>,
+    key: String,
+    slot: Arc<InFlightSlot>,
+}
+
+impl InFlightLeader<'_> {
+    fn complete(
+        self,
+        result: io::Result<LazyErofsResult>,
+        backfill: Option<&ErofsBackfillHook>,
+    ) -> io::Result<Option<LazyErofsResult>> {
+        {
+            let mut inflight = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inflight.remove(&self.key);
+        }
+        match result {
+            Ok(converted) => {
+                if let Some(hook) = backfill {
+                    hook(&converted.ext4_digest, &converted.erofs_digest);
+                }
+                let mut guard = self
+                    .slot
+                    .done
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *guard = Some(Ok(converted.clone()));
+                self.slot.cvar.notify_all();
+                Ok(Some(converted))
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                let mut guard = self
+                    .slot
+                    .done
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *guard = Some(Err(msg));
+                self.slot.cvar.notify_all();
+                Err(err)
+            }
+        }
+    }
+}
+
+impl Drop for InFlightLeader<'_> {
+    fn drop(&mut self) {
         let mut guard = self
+            .slot
             .done
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = Some(result);
-        self.cvar.notify_all();
+        if guard.is_none() {
+            *guard = Some(Err("singleflight leader aborted".to_owned()));
+            self.slot.cvar.notify_all();
+            drop(guard);
+            let mut inflight = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inflight.remove(&self.key);
+        }
     }
 }
 
@@ -185,29 +247,15 @@ impl LazyErofsCoordinator {
             return Ok(Some(shared));
         }
 
-        // Leader executes conversion and ALWAYS releases the singleflight slot.
+        // Leader executes conversion behind an RAII guard that ALWAYS clears
+        // the singleflight slot and wakes followers even on unwind/panic.
+        let leader = InFlightLeader {
+            in_flight: &self.in_flight,
+            key,
+            slot,
+        };
         let result = self.convert_and_persist(storage, work_dir, &map_dir, ext4_digest, &src_path);
-        {
-            let mut inflight = self
-                .in_flight
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            inflight.remove(&key);
-        }
-        match result {
-            Ok(converted) => {
-                if let Some(hook) = backfill {
-                    hook(&converted.ext4_digest, &converted.erofs_digest);
-                }
-                slot.finish(Ok(converted.clone()));
-                Ok(Some(converted))
-            }
-            Err(err) => {
-                let msg = err.to_string();
-                slot.finish(Err(msg));
-                Err(err)
-            }
-        }
+        leader.complete(result, backfill)
     }
 
     fn lookup_cached_mapping(&self, key: &str, map_dir: &Path) -> Option<Digest> {
@@ -612,6 +660,50 @@ mod tests {
             )
             .is_err()
         );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let ok_bin = base.join("fake-mkfs-ok.sh");
+            fs::write(&ok_bin, "#!/bin/sh\ncat >/dev/null\nexit 0\n").expect("write ok bin");
+            fs::set_permissions(&ok_bin, fs::Permissions::from_mode(0o755)).expect("chmod ok");
+            let ok_stats =
+                try_stream_ext4_to_mkfs_erofs_tar(&ok_bin, &ext4_file, &base.join("ok.erofs"))
+                    .expect("exit 0 must succeed");
+            assert!(ok_stats.files >= 2);
+
+            let fail_bin = base.join("fake-mkfs-fail.sh");
+            fs::write(&fail_bin, "#!/bin/sh\ncat >/dev/null\nexit 1\n").expect("write fail bin");
+            fs::set_permissions(&fail_bin, fs::Permissions::from_mode(0o755)).expect("chmod fail");
+            assert!(
+                try_stream_ext4_to_mkfs_erofs_tar(&fail_bin, &ext4_file, &base.join("fail.erofs"))
+                    .is_err()
+            );
+        }
+
+        // Verify RAII InFlightLeader::drop wakes waiters with an error and clears in_flight
+        // if a leader drops without calling `complete` (e.g. unwind/panic).
+        {
+            let map: Mutex<HashMap<String, Arc<InFlightSlot>>> = Mutex::new(HashMap::new());
+            let slot = Arc::new(InFlightSlot::new());
+            map.lock()
+                .unwrap()
+                .insert("aborted-key".to_owned(), Arc::clone(&slot));
+            let leader = InFlightLeader {
+                in_flight: &map,
+                key: "aborted-key".to_owned(),
+                slot: Arc::clone(&slot),
+            };
+            drop(leader);
+            assert!(
+                slot.done
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(Result::is_err)
+            );
+            assert!(!map.lock().unwrap().contains_key("aborted-key"));
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

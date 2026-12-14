@@ -2979,5 +2979,18 @@ mod tests {
         );
         assert!(l3_template.has_materialized_format_for_isolation(IsolationClass::UserKernel));
         assert!(l3_template.has_materialized_format_for_isolation(IsolationClass::Container));
+
+        // MicroVm readiness via `artifacts_by_format["ext4"]` alone (no `rootfs_digest`),
+        // and fail-closed when either digest is empty.
+        let mut ext4_only = l3_template.clone();
+        ext4_only.rootfs_digest = None;
+        assert!(ext4_only.has_materialized_format_for_isolation(IsolationClass::MicroVm));
+        ext4_only
+            .artifacts_by_format
+            .insert("ext4".to_owned(), String::new());
+        assert!(!ext4_only.has_materialized_format_for_isolation(IsolationClass::MicroVm));
+        ext4_only.artifacts_by_format.clear();
+        ext4_only.rootfs_digest = Some(String::new());
+        assert!(!ext4_only.has_materialized_format_for_isolation(IsolationClass::MicroVm));
     }
 }

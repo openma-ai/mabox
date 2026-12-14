@@ -2363,7 +2363,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_kernel_local_erofs_loop_mount_surfaces_error_on_invalid_image() {
-        let dir = unique_test_dir("erofs-loop-mount-err");
+        let dir = temp_dir("erofs-loop-mount-err");
         let mgr = SharedErofsMountManager::new(
             dir.join("mounts"),
             "mabox-test-domain",

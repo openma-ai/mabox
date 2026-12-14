@@ -66,6 +66,7 @@ pub mod exchange_vfs;
 mod gvisor;
 pub mod isolate;
 mod linux_ns;
+pub mod live_migration;
 mod local;
 pub mod metrics;
 pub mod otlp_receiver;

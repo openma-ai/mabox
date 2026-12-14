@@ -1,0 +1,405 @@
+// First-Principles ILVM v1.0 specification: Sub-100ms Strictly-Consistent Live
+// Migration Pipeline — Decoupled Freeze/Prep Slots, Bounded /dev/shm Quota with
+// NVMe Fallback, Zero-Config Deadline/Pre-Copy Gate, and Verified-Transfer-Before-Hydrate
+// (Issue #246, ADR-025, INV-S35, INV-L22).
+//
+// Proves 4 mandatory safety invariants + 2 strong-fairness liveness properties:
+//   1. `INV_VERIFIED_TRANSFER_BEFORE_HYDRATE`: Target NEVER hydrates or commits
+//      cutover before 100% of the streamed LZ4 diff payload is received and
+//      single-pass SHA-256 verified (strictly NO Post-Copy split-state window).
+//   2. `INV_MONOTONIC_CUTOVER_NO_SPLIT_BRAIN`: `active_writers <= 1` in every
+//      reachable state; once `cutover_committed == true`, `owner_epoch` has
+//      monotonically advanced, source is permanently fenced, and silent rollback
+//      to source is forbidden. Any pre-cutover failure cleanly rolls back to
+//      source with RPO = 0.
+//   3. `INV_FREEZE_SLOT_AND_SHM_CONSERVED`: Active freeze-transfer slots stay
+//      bounded (`freeze_slots_held <= 1`, decoupled from background prep),
+//      `/dev/shm` staging respects its hard cap (`shm_used <= 1`, falling back
+//      cleanly to `NvmeFallback` when saturated), and every settled phase
+//      reclaims 100% of freeze slots and `/dev/shm` reservations.
+//   4. `INV_PRECOPY_BOUNDED_AND_DEADLINE_SAFE`: Adaptive pulsed pre-copy is
+//      capped at `precopy_rounds <= 2`, and tight evacuation deadlines force
+//      Direct cutover (`precopy_rounds == 0`).
+//   5. Liveness (`LIVE_MIGRATION_SETTLES`, `LIVE_RESOURCES_RECLAIMED`):
+//      Every in-flight migration converges to `ResumedOnTarget | AbortedToSource`
+//      and releases all held freeze slots and `/dev/shm` reservations.
+
+module live_migration_pipeline version 1
+
+type PipelinePhase = enum {
+  Idle,
+  Prepping,
+  PreCopying,
+  FrozenTransferring,
+  VerifiedReady,
+  CutoverCommitted,
+  ResumedOnTarget,
+  AbortedToSource
+}
+
+type StagingMode = enum {
+  Unallocated,
+  ShmBounded,
+  NvmeFallback
+}
+
+state LiveMigrationPipelineFsm {
+  phase: PipelinePhase = Idle,
+  staging_mode: StagingMode = Unallocated,
+
+  // Active writer count across source + target (0 or 1; NEVER 2).
+  active_writers: u64 = 1,
+  // Monotonic control-plane ownership epoch (1 = source, 2 = target after cutover).
+  monotonic owner_epoch: u64 = 1,
+  source_fenced: bool = false,
+  cutover_committed: bool = false,
+
+  // Decoupled concurrency & bounded /dev/shm quota accounting (compact 0..=1).
+  prep_slots_held: u64 = 0,
+  freeze_slots_held: u64 = 0,
+  shm_used: u64 = 0,
+  // Ambient host /dev/shm pressure (true => quota saturated / 85% RAM guardrail active).
+  shm_saturated: bool = false,
+
+  // Deadline gate & adaptive pulsed pre-copy rounds (0..=2).
+  deadline_tight: bool = false,
+  precopy_rounds: u64 = 0,
+
+  // Single-pass SHA-256 verification witness (NO Post-Copy).
+  transfer_verified: bool = false,
+  // Post-cutover async CAS / R2 durability queued (strictly orthogonal to freeze).
+  async_cas_queued: bool = false,
+
+  // Effect-vs-ack soundness witnesses.
+  prep_done: bool = false,
+  prep_acked: bool = false,
+  precopy_done: bool = false,
+  precopy_acked: bool = false,
+  freeze_transfer_done: bool = false,
+  freeze_transfer_acked: bool = false,
+  verify_done: bool = false,
+  verify_acked: bool = false,
+  cutover_done: bool = false,
+  cutover_acked: bool = false,
+  hydrate_done: bool = false,
+  hydrate_acked: bool = false,
+  abort_done: bool = false,
+  abort_acked: bool = false,
+
+  // Safety violation latches (must remain false in every reachable state).
+  hydrate_without_verify: bool = false,
+  split_brain: bool = false,
+  illegal_rollback: bool = false,
+  shm_overflow: bool = false,
+  precopy_budget_exceeded: bool = false,
+}
+
+effects {
+  // Background prep (target placement, clean page-cache drop, shell pre-warm)
+  // runs WITHOUT holding a freeze slot or pausing source execution.
+  mutating driver_begin_prep(tight_deadline: bool, host_shm_saturated: bool) -> ()
+    apply {
+      if phase == Idle {
+        deadline_tight = tight_deadline;
+        shm_saturated = host_shm_saturated;
+        prep_slots_held = 1;
+        phase = Prepping;
+        prep_done = true;
+      } else {
+        if !(phase == Prepping && prep_acked == false) {
+          split_brain = true;
+        }
+      }
+    };
+
+  // Optional adaptive pulsed pre-copy round (forbidden when deadline_tight == true
+  // or when precopy_rounds already reached the hard cap of 2). Uses `expected_round`
+  // as an idempotency key so retries after Cancel(applied=true) never double-increment.
+  mutating driver_precopy_pulse(expected_round: u64) -> ()
+    apply {
+      if deadline_tight == true || expected_round >= 2 {
+        precopy_budget_exceeded = true;
+      } else {
+        if (phase == Prepping || phase == PreCopying) && precopy_rounds == expected_round {
+          precopy_rounds = precopy_rounds + 1;
+          phase = PreCopying;
+          precopy_done = true;
+        }
+      }
+    };
+
+  // Pause source, acquire bounded freeze-transfer slot, allocate /dev/shm (or
+  // fall back cleanly to NVMe when saturated), and stream 256 KiB LZ4 + SHA-256.
+  mutating driver_freeze_and_stream() -> ()
+    apply {
+      if phase == Prepping || phase == PreCopying {
+        if freeze_slots_held >= 1 {
+          split_brain = true;
+        } else {
+          active_writers = 0;
+          prep_slots_held = 0;
+          freeze_slots_held = 1;
+          if shm_saturated == true {
+            staging_mode = NvmeFallback;
+          } else {
+            if shm_used >= 1 {
+              shm_overflow = true;
+            } else {
+              shm_used = shm_used + 1;
+              staging_mode = ShmBounded;
+            }
+          }
+          phase = FrozenTransferring;
+          freeze_transfer_done = true;
+        }
+      }
+    };
+
+  // Final received byte matches inline single-pass SHA-256 digest on target.
+  mutating driver_verify_sha256() -> ()
+    apply {
+      if phase == FrozenTransferring {
+        transfer_verified = true;
+        phase = VerifiedReady;
+        verify_done = true;
+      } else {
+        if !(phase == VerifiedReady && verify_acked == false) {
+          hydrate_without_verify = true;
+        }
+      }
+    };
+
+  // Control plane atomically commits epoch -> epoch + 1 and permanently fences source.
+  mutating driver_commit_cutover(expected_epoch: u64) -> ()
+    apply {
+      if phase == VerifiedReady {
+        if transfer_verified == false {
+          hydrate_without_verify = true;
+        } else {
+          if expected_epoch != owner_epoch || active_writers != 0 {
+            split_brain = true;
+          } else {
+            owner_epoch = owner_epoch + 1;
+            source_fenced = true;
+            cutover_committed = true;
+            phase = CutoverCommitted;
+            cutover_done = true;
+          }
+        }
+      }
+    };
+
+  // Target hydrates verified memory/disk diff, resumes execution, releases
+  // freeze slot + /dev/shm staging, and enqueues async post-cutover CAS publish.
+  mutating driver_hydrate_and_resume() -> ()
+    apply {
+      if phase == CutoverCommitted {
+        if transfer_verified == false || cutover_committed == false || source_fenced == false {
+          hydrate_without_verify = true;
+        } else {
+          if active_writers != 0 {
+            split_brain = true;
+          } else {
+            active_writers = 1;
+            freeze_slots_held = 0;
+            shm_used = 0;
+            staging_mode = Unallocated;
+            async_cas_queued = true;
+            phase = ResumedOnTarget;
+            hydrate_done = true;
+          }
+        }
+      }
+    };
+
+  // Pre-cutover failure: release staging + slots and resume source with RPO = 0.
+  mutating driver_abort_to_source() -> ()
+    apply {
+      if cutover_committed == true || source_fenced == true {
+        illegal_rollback = true;
+      } else {
+        if phase == Prepping || phase == PreCopying || phase == FrozenTransferring || phase == VerifiedReady {
+          active_writers = 1;
+          prep_slots_held = 0;
+          freeze_slots_held = 0;
+          shm_used = 0;
+          staging_mode = Unallocated;
+          transfer_verified = false;
+          phase = AbortedToSource;
+          abort_done = true;
+        } else {
+          if !(phase == AbortedToSource && abort_acked == false) {
+            illegal_rollback = true;
+          }
+        }
+      }
+    };
+}
+
+invariant INV_VERIFIED_TRANSFER_BEFORE_HYDRATE "Target NEVER commits cutover or hydrates before inline SHA-256 verification succeeds (NO Post-Copy)" {
+  hydrate_without_verify == false &&
+  ((phase == VerifiedReady || phase == CutoverCommitted || phase == ResumedOnTarget) => transfer_verified == true) &&
+  (verify_acked == true => verify_done == true) &&
+  (hydrate_acked == true => hydrate_done == true)
+}
+
+invariant INV_MONOTONIC_CUTOVER_NO_SPLIT_BRAIN "Single active writer always; post-cutover epoch advances monotonically with permanent source fence and zero rollback" {
+  split_brain == false &&
+  illegal_rollback == false &&
+  active_writers <= 1 &&
+  (cutover_committed == true => (source_fenced == true && owner_epoch == 2)) &&
+  (phase == ResumedOnTarget => (cutover_committed == true && active_writers == 1 && async_cas_queued == true)) &&
+  (phase == AbortedToSource => (cutover_committed == false && source_fenced == false && active_writers == 1)) &&
+  (cutover_acked == true => cutover_done == true) &&
+  (abort_acked == true => abort_done == true)
+}
+
+invariant INV_FREEZE_SLOT_AND_SHM_CONSERVED "Decoupled freeze slots and /dev/shm quota stay bounded, fall back cleanly on saturation, and reclaim 100% on settlement" {
+  shm_overflow == false &&
+  prep_slots_held <= 1 &&
+  freeze_slots_held <= 1 &&
+  shm_used <= 1 &&
+  ((prep_slots_held > 0) => freeze_slots_held == 0) &&
+  ((shm_saturated == true && phase == FrozenTransferring) => (staging_mode == NvmeFallback && shm_used == 0)) &&
+  ((phase == Idle || phase == ResumedOnTarget || phase == AbortedToSource) => (prep_slots_held == 0 && freeze_slots_held == 0 && shm_used == 0 && staging_mode == Unallocated)) &&
+  (prep_acked == true => prep_done == true) &&
+  (freeze_transfer_acked == true => freeze_transfer_done == true)
+}
+
+invariant INV_PRECOPY_BOUNDED_AND_DEADLINE_SAFE "Pre-copy rounds never exceed 2 and tight evacuation deadlines force Direct cutover (k = 0)" {
+  precopy_budget_exceeded == false &&
+  precopy_rounds <= 2 &&
+  (deadline_tight == true => precopy_rounds == 0) &&
+  (precopy_acked == true => precopy_done == true)
+}
+
+eventually strong_fair LIVE_MIGRATION_SETTLES "Every in-flight migration settles cleanly to ResumedOnTarget or AbortedToSource" {
+  (phase == Prepping || phase == PreCopying || phase == FrozenTransferring || phase == VerifiedReady || phase == CutoverCommitted)
+    ~> (phase == ResumedOnTarget || phase == AbortedToSource)
+}
+
+eventually strong_fair LIVE_RESOURCES_RECLAIMED "All held prep slots, freeze slots, and /dev/shm reservations are eventually reclaimed" {
+  (prep_slots_held > 0 || freeze_slots_held > 0 || shm_used > 0)
+    ~> (prep_slots_held == 0 && freeze_slots_held == 0 && shm_used == 0)
+}
+
+flow start_prep(tight_deadline: bool, host_shm_saturated: bool)
+  requires phase == Idle
+{
+  @step_prep
+  perform driver_begin_prep(tight_deadline, host_shm_saturated) on {
+    Rejected | Ambiguous => {
+      if phase == Prepping {
+        prep_slots_held = 0;
+        phase = AbortedToSource;
+      }
+      return Err("prep_failed");
+    }
+  };
+  prep_acked = true;
+  return Ok();
+}
+
+flow run_precopy_round()
+  requires (phase == Prepping || phase == PreCopying) && deadline_tight == false && precopy_rounds < 2
+{
+  let expected = precopy_rounds;
+  @step_precopy
+  perform driver_precopy_pulse(expected) on {
+    Rejected | Ambiguous => {
+      return Err("precopy_failed");
+    }
+  };
+  precopy_acked = true;
+  return Ok();
+}
+
+flow freeze_and_stream_transfer()
+  requires phase == Prepping || phase == PreCopying
+{
+  @step_freeze_stream
+  perform driver_freeze_and_stream() on {
+    Rejected | Ambiguous => {
+      if phase == FrozenTransferring {
+        active_writers = 1;
+        freeze_slots_held = 0;
+        shm_used = 0;
+        staging_mode = Unallocated;
+        phase = AbortedToSource;
+      }
+      return Err("freeze_stream_failed");
+    }
+  };
+  freeze_transfer_acked = true;
+  return Ok();
+}
+
+flow complete_sha256_verify()
+  requires phase == FrozenTransferring
+{
+  @step_verify
+  perform driver_verify_sha256() on {
+    Rejected | Ambiguous => {
+      if phase == FrozenTransferring {
+        active_writers = 1;
+        freeze_slots_held = 0;
+        shm_used = 0;
+        staging_mode = Unallocated;
+        transfer_verified = false;
+        phase = AbortedToSource;
+      }
+      return Err("verify_failed");
+    }
+  };
+  verify_acked = true;
+  return Ok();
+}
+
+flow commit_monotonic_cutover()
+  requires phase == VerifiedReady && transfer_verified == true
+{
+  let expected = owner_epoch;
+  @step_cutover
+  perform driver_commit_cutover(expected) on {
+    Rejected | Ambiguous => {
+      // Strictly NO rollback if cutover already committed on Ambiguous(applied=true).
+      if cutover_committed == false && phase == VerifiedReady {
+        active_writers = 1;
+        freeze_slots_held = 0;
+        shm_used = 0;
+        staging_mode = Unallocated;
+        transfer_verified = false;
+        phase = AbortedToSource;
+      }
+      return Err("cutover_failed");
+    }
+  };
+  cutover_acked = true;
+  return Ok();
+}
+
+flow hydrate_target_and_resume()
+  requires phase == CutoverCommitted && cutover_committed == true
+{
+  @step_hydrate
+  perform driver_hydrate_and_resume() on {
+    Rejected | Ambiguous => {
+      return Err("hydrate_failed");
+    }
+  };
+  hydrate_acked = true;
+  return Ok();
+}
+
+flow abort_pre_cutover()
+  requires (phase == Prepping || phase == PreCopying || phase == FrozenTransferring || phase == VerifiedReady) && cutover_committed == false
+{
+  @step_abort
+  perform driver_abort_to_source() on {
+    Rejected | Ambiguous => {
+      return Err("abort_failed");
+    }
+  };
+  abort_acked = true;
+  return Ok();
+}

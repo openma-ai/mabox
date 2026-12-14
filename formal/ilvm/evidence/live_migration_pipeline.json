@@ -1,0 +1,52 @@
+{
+  "schema_version": 1,
+  "module": "live_migration_pipeline",
+  "ilvm_version": "v1.0.0",
+  "recorded_at_utc": "2026-12-14T06:36:00Z",
+  "updated_at_utc": "2026-12-14T06:36:00Z",
+  "spec_path": "formal/ilvm/live_migration_pipeline.ilvm",
+  "rust_fsm_path": "crates/mabox-core/src/fsm/live_migration.rs",
+  "paper_tracks": ["ilvm", "runtime"],
+  "issue": 246,
+  "pr": null,
+  "invariants": {
+    "safety": [
+      "INV-S35 (INV_VERIFIED_TRANSFER_BEFORE_HYDRATE)",
+      "INV-S35 (INV_MONOTONIC_CUTOVER_NO_SPLIT_BRAIN)",
+      "INV-S35 (INV_FREEZE_SLOT_AND_SHM_CONSERVED)",
+      "INV-S35 (INV_PRECOPY_BOUNDED_AND_DEADLINE_SAFE)"
+    ],
+    "liveness": [
+      "INV-L22 (LIVE_MIGRATION_SETTLES)",
+      "INV-L22 (LIVE_RESOURCES_RECLAIMED)"
+    ]
+  },
+  "verification": {
+    "status": "OK",
+    "states_explored": 649,
+    "edges_explored": 1540,
+    "truncated": false,
+    "u64_bound_clipped": false,
+    "reachable_checkpoints": [
+      "step_abort",
+      "step_cutover",
+      "step_freeze_stream",
+      "step_hydrate",
+      "step_precopy",
+      "step_prep",
+      "step_verify"
+    ],
+    "unreachable_checkpoints": 0,
+    "mutant_kill": {
+      "killed": 21,
+      "total": 21
+    }
+  },
+  "bugs_caught_by_ilvm": [
+    "driver_freeze_and_stream retry after Cancel(applied=true) triggered double freeze-slot / /dev/shm acquisition until gated by pre-transition phase idempotency",
+    "driver_precopy_pulse retry after Cancel(applied=true) incremented precopy_rounds past cap=2 until guarded by an explicit expected_round idempotency key"
+  ],
+  "hardware_escaped_bugs": [],
+  "upstream_ilvm_feedback": [],
+  "repro_command": "ilvm check formal/ilvm/live_migration_pipeline.ilvm --mutate && cargo test -p mabox-core live_migration --locked && python3 scripts/check_fvdd.py"
+}

@@ -2471,6 +2471,7 @@ dependencies = [
  "flate2",
  "google-cloud-gax",
  "google-cloud-storage",
+ "lz4_flex 0.12.3",
  "mabox-core",
  "nix 0.31.4",
  "papaya",

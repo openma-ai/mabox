@@ -2,6 +2,7 @@
 //! injection proxy, TCP-to-Firecracker-`vsock` ingress forwarder, multiplexed
 //! worker reverse tunnels, and pool-local edge ingress proxy.
 
+pub mod cutover_hold;
 pub mod edge_agent;
 pub mod edge_proxy;
 pub mod ingress_tunnel;
@@ -11,6 +12,10 @@ pub mod private_mesh;
 pub mod service_router;
 pub mod upstream;
 
+pub use cutover_hold::{
+    CutoverHoldRegistry, CutoverResolution, DEFAULT_CUTOVER_HOLD_MS,
+    DEFAULT_MAX_PARKED_WAITERS_PER_SANDBOX, HoldOutcome,
+};
 pub use upstream::{
     ALLOWED_PRIVATE_UPSTREAMS_ENV, ParsedUpstreamEndpoint, UpstreamProxyConfig,
     UpstreamProxyScheme, classify_ip_host_kind, classify_target_host_pre_upstream,

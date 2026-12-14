@@ -1984,10 +1984,29 @@ impl CrunRuntime {
             }
         } else {
             ErofsFscacheCapabilities {
-                readiness: ErofsFscacheReadiness::OndemandUnavailable,
+                readiness: ErofsFscacheReadiness::ErofsFilesystemMissing,
                 kernel_version: Some("5.15.0-simulated".to_owned()),
-                detail: Some("simulated CONFIG_EROFS_FS_ONDEMAND absent".to_owned()),
+                detail: Some("simulated erofs filesystem absent".to_owned()),
             }
+        };
+        self.erofs_mounts = Arc::new(SharedErofsMountManager::new(
+            self.config.work_dir.join("erofs-mounts"),
+            "mabox-crun-erofs",
+            ErofsMountMode::SimulatedSharedDir,
+            None,
+        ));
+        self
+    }
+
+    /// Simulates a stock Linux >= 5.19 kernel (e.g., Ubuntu 24.04) where
+    /// `CONFIG_EROFS_FS` is available for local loop mounts while
+    /// `CONFIG_EROFS_FS_ONDEMAND` is absent.
+    #[must_use]
+    pub fn with_simulated_local_erofs_only(mut self) -> Self {
+        self.erofs_fscache_caps = ErofsFscacheCapabilities {
+            readiness: ErofsFscacheReadiness::OndemandUnavailable,
+            kernel_version: Some("6.8.0-ubuntu2404-simulated".to_owned()),
+            detail: Some("simulated CONFIG_EROFS_FS present without ondemand".to_owned()),
         };
         self.erofs_mounts = Arc::new(SharedErofsMountManager::new(
             self.config.work_dir.join("erofs-mounts"),
@@ -3378,8 +3397,11 @@ impl CrunRuntime {
         } else {
             mabox_core::fsm::node::HostOverlayPreference::EagerOverlay
         };
+        let erofs_kernel_ready = resolved_erofs
+            .as_ref()
+            .is_some_and(|(_, backing)| self.erofs_fscache_caps.supports_backing(backing));
         let rootfs_strategy = mabox_core::fsm::node::evaluate_crun_rootfs_strategy(
-            self.erofs_fscache_caps.supported(),
+            erofs_kernel_ready,
             erofs_avail,
             overlay_pref,
         );
@@ -5614,18 +5636,60 @@ esac
         assert_eq!(rt.erofs_mount_stats().active_domains, 0);
         assert_eq!(rt.erofs_mount_stats().unmounts_performed, 1);
 
-        // 2) Fallback when CONFIG_EROFS_FS_ONDEMAND is absent: launches cleanly via existing path
+        // 2) Fallback when `erofs` filesystem is absent: launches cleanly via existing path
         //    with ZERO EROFS mounts attempted!
-        let mut rt_fallback = CrunRuntime::new(cfg)
+        let mut rt_fallback = CrunRuntime::new(cfg.clone())
             .expect("init fallback crun")
             .with_simulated_erofs_fscache(false);
         assert!(!rt_fallback.erofs_fscache_capabilities().supported());
+        assert!(
+            !rt_fallback
+                .erofs_fscache_capabilities()
+                .supports_local_erofs()
+        );
         let sb3 = SandboxId::new("sb-erofs-fallback").expect("sb3");
         rt_fallback
             .launch_with_policy(&sb3, &sample_spec(), &pol)
             .expect("fallback launch succeeds without EROFS");
         assert_eq!(rt_fallback.erofs_mount_stats().mounts_performed, 0);
         rt_fallback.destroy(&sb3).expect("destroy sb3");
+
+        // 3) Stock Ubuntu 24.04 kernel (`CONFIG_EROFS_FS=m`, `CONFIG_EROFS_FS_ONDEMAND` absent):
+        //    Local CAS `.erofs` still mounts & shares ONE lowerdir across co-located containers!
+        let mut rt_local_only = CrunRuntime::new(cfg)
+            .expect("init local-only erofs crun")
+            .with_simulated_local_erofs_only();
+        assert!(!rt_local_only.erofs_fscache_capabilities().supported());
+        assert!(
+            rt_local_only
+                .erofs_fscache_capabilities()
+                .supports_local_erofs()
+        );
+        let sb4 = SandboxId::new("sb-erofs-local-1").expect("sb4");
+        let sb5 = SandboxId::new("sb-erofs-local-2").expect("sb5");
+        rt_local_only
+            .launch_with_policy(&sb4, &sample_spec(), &pol)
+            .expect("launch sb4 via local EROFS loop mount");
+        rt_local_only
+            .launch_with_policy(&sb5, &sample_spec(), &pol)
+            .expect("launch sb5 reusing local EROFS mount");
+        let local_stats = rt_local_only.erofs_mount_stats();
+        assert_eq!(local_stats.mounts_performed, 1);
+        assert_eq!(local_stats.reuses_served, 1);
+        assert_eq!(local_stats.active_domains, 1);
+        assert_eq!(
+            rt_local_only
+                .exec_handle(&sb4)
+                .expect("h4")
+                .read_file("/app/dataset.txt", None)
+                .expect("read sb4")
+                .data,
+            b"shared-erofs-payload\n"
+        );
+        rt_local_only.destroy(&sb4).expect("destroy sb4");
+        rt_local_only.destroy(&sb5).expect("destroy sb5");
+        assert_eq!(rt_local_only.erofs_mount_stats().active_domains, 0);
+        assert_eq!(rt_local_only.erofs_mount_stats().unmounts_performed, 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

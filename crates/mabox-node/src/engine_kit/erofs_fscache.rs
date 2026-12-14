@@ -82,10 +82,34 @@ pub struct ErofsFscacheCapabilities {
 
 impl ErofsFscacheCapabilities {
     /// Returns `true` iff every kernel prerequisite for EROFS+`fscache` on-demand
-    /// is satisfied.
+    /// is satisfied (required for lazy remote/chunked `.erofs` images).
     #[must_use]
     pub const fn supported(&self) -> bool {
         matches!(self.readiness, ErofsFscacheReadiness::Ready)
+    }
+
+    /// Returns `true` iff the host Linux kernel registers the `erofs` filesystem
+    /// and can mount complete local `.erofs` files read-only via loopback
+    /// (`mount -t erofs -o ro,loop`), even when `CONFIG_EROFS_FS_ONDEMAND` or
+    /// `/dev/cachefiles` is absent (for example, stock Ubuntu 24.04 kernels).
+    #[must_use]
+    pub const fn supports_local_erofs(&self) -> bool {
+        matches!(
+            self.readiness,
+            ErofsFscacheReadiness::Ready
+                | ErofsFscacheReadiness::OndemandUnavailable
+                | ErofsFscacheReadiness::CachefilesDeviceUnavailable
+        )
+    }
+
+    /// Returns `true` iff the host kernel can mount `backing` directly as a
+    /// shared read-only EROFS `lowerdir`.
+    #[must_use]
+    pub const fn supports_backing(&self, backing: &ErofsBackingSource) -> bool {
+        match backing {
+            ErofsBackingSource::LocalFile { .. } => self.supports_local_erofs(),
+            ErofsBackingSource::LazyChunked { .. } => self.supported(),
+        }
     }
 }
 
@@ -1521,6 +1545,35 @@ fn resolve_fsid_from_open(
 // 5. Shared Read-Only EROFS Lowerdir Lease Manager (L1 crun)
 // ---------------------------------------------------------------------------
 
+/// Pure Linux kernel EROFS mount plan selected from the backing source.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum LinuxErofsMountPlan<'a> {
+    /// Complete local `.erofs` file mounted read-only via kernel loop device
+    /// (`mount -t erofs -o ro,loop <path> <lower_dir>`), requiring only
+    /// `CONFIG_EROFS_FS` with zero `/dev/cachefiles` daemon round-trips.
+    LoopFile { path: &'a Path },
+    /// Lazy remote/chunked `.erofs` mounted via `EROFS over fscache (ondemand)`
+    /// (`mount -t erofs -o ro,fsid=<fsid>,domain_id=<domain> none <lower_dir>`).
+    FscacheDomain { opts: String },
+}
+
+/// Selects the strictly superior Linux kernel EROFS mount mechanism for `backing`.
+#[cfg(any(target_os = "linux", test))]
+#[must_use]
+pub(crate) fn select_linux_erofs_mount_plan<'a>(
+    backing: &'a ErofsBackingSource,
+    fsid: &str,
+    domain_id: &str,
+) -> LinuxErofsMountPlan<'a> {
+    match backing {
+        ErofsBackingSource::LocalFile { path, .. } => LinuxErofsMountPlan::LoopFile { path },
+        ErofsBackingSource::LazyChunked { .. } => LinuxErofsMountPlan::FscacheDomain {
+            opts: format!("fsid={fsid},domain_id={domain_id}"),
+        },
+    }
+}
+
 /// Mount execution strategy for [`SharedErofsMountManager`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ErofsMountMode {
@@ -1784,22 +1837,45 @@ impl SharedErofsMountManager {
             ErofsMountMode::LinuxKernelFscache => {
                 #[cfg(target_os = "linux")]
                 {
-                    let opts = format!("fsid={fsid},domain_id={}", self.domain_id);
-                    nix::mount::mount(
-                        Some("none"),
-                        lower_dir,
-                        Some("erofs"),
-                        nix::mount::MsFlags::MS_RDONLY,
-                        Some(opts.as_str()),
-                    )
-                    .map_err(|err| format!("mount -t erofs -o ro,{opts} failed: {err}"))?;
-                    let _ = backing;
-                    Ok(())
+                    match select_linux_erofs_mount_plan(backing, fsid, &self.domain_id) {
+                        LinuxErofsMountPlan::LoopFile { path } => {
+                            let output = std::process::Command::new("mount")
+                                .args(["-t", "erofs", "-o", "ro,loop"])
+                                .arg(path)
+                                .arg(lower_dir)
+                                .output()
+                                .map_err(|err| {
+                                    format!("spawn mount -t erofs -o ro,loop failed: {err}")
+                                })?;
+                            if !output.status.success() {
+                                let stderr = String::from_utf8_lossy(&output.stderr);
+                                return Err(format!(
+                                    "mount -t erofs -o ro,loop {} {} failed (status={}): {}",
+                                    path.display(),
+                                    lower_dir.display(),
+                                    output.status,
+                                    stderr.trim()
+                                ));
+                            }
+                            Ok(())
+                        }
+                        LinuxErofsMountPlan::FscacheDomain { opts } => {
+                            nix::mount::mount(
+                                Some("none"),
+                                lower_dir,
+                                Some("erofs"),
+                                nix::mount::MsFlags::MS_RDONLY,
+                                Some(opts.as_str()),
+                            )
+                            .map_err(|err| format!("mount -t erofs -o ro,{opts} failed: {err}"))?;
+                            Ok(())
+                        }
+                    }
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
                     let _ = (fsid, backing, lower_dir, &self.domain_id);
-                    Err("kernel EROFS+fscache mount requires Linux >= 5.19".to_owned())
+                    Err("kernel EROFS mount requires Linux >= 5.19".to_owned())
                 }
             }
             ErofsMountMode::SimulatedSharedDir => {
@@ -1941,6 +2017,7 @@ mod tests {
             true,
         );
         assert!(!old.supported());
+        assert!(!old.supports_local_erofs());
         assert_eq!(old.readiness, ErofsFscacheReadiness::KernelTooOld);
 
         // Missing erofs in /proc/filesystems -> ErofsFilesystemMissing.
@@ -1951,25 +2028,30 @@ mod tests {
             true,
             true,
         );
+        assert!(!no_fs.supported());
+        assert!(!no_fs.supports_local_erofs());
         assert_eq!(
             no_fs.readiness,
             ErofsFscacheReadiness::ErofsFilesystemMissing
         );
 
-        // CONFIG_EROFS_FS_ONDEMAND explicitly disabled -> OndemandUnavailable.
+        // CONFIG_EROFS_FS_ONDEMAND explicitly disabled (e.g., stock Ubuntu 24.04) ->
+        // OndemandUnavailable, while local loop EROFS remains supported.
         let no_ondemand = evaluate_erofs_fscache_probe(
-            "6.6.0",
+            "6.8.0-151-generic",
             "\terofs\n",
             Some("# CONFIG_EROFS_FS_ONDEMAND is not set\n"),
             true,
             true,
         );
+        assert!(!no_ondemand.supported());
+        assert!(no_ondemand.supports_local_erofs());
         assert_eq!(
             no_ondemand.readiness,
             ErofsFscacheReadiness::OndemandUnavailable
         );
 
-        // Missing /dev/cachefiles -> CachefilesDeviceUnavailable.
+        // Missing /dev/cachefiles -> CachefilesDeviceUnavailable, local loop EROFS still supported.
         let no_dev = evaluate_erofs_fscache_probe(
             "6.6.0",
             "\terofs\n",
@@ -1977,12 +2059,20 @@ mod tests {
             true,
             false,
         );
+        assert!(!no_dev.supported());
+        assert!(no_dev.supports_local_erofs());
         assert_eq!(
             no_dev.readiness,
             ErofsFscacheReadiness::CachefilesDeviceUnavailable
         );
 
-        // All satisfied -> Ready.
+        // Unsupported non-Linux OS -> neither ondemand nor local loop EROFS supported.
+        let unsupported = ErofsFscacheCapabilities::default();
+        assert_eq!(unsupported.readiness, ErofsFscacheReadiness::UnsupportedOs);
+        assert!(!unsupported.supported());
+        assert!(!unsupported.supports_local_erofs());
+
+        // All satisfied -> Ready (supports both ondemand and local loop EROFS).
         let ready = evaluate_erofs_fscache_probe(
             "6.6.14-cloud-amd64",
             "nodev\toverlay\n\terofs\n",
@@ -1991,6 +2081,7 @@ mod tests {
             true,
         );
         assert!(ready.supported());
+        assert!(ready.supports_local_erofs());
         assert_eq!(ready.readiness, ErofsFscacheReadiness::Ready);
     }
 
@@ -2089,6 +2180,51 @@ mod tests {
                 .expect("detected EROFS");
         assert!(backing.is_lazy_chunked());
         assert_eq!(backing.size_bytes(), packed.size_bytes);
+
+        let local_backing = ErofsBackingSource::LocalFile {
+            path: erofs_path.clone(),
+            digest: Some(blob_ref.digest.as_str().to_owned()),
+            size_bytes: packed.size_bytes,
+        };
+        let caps_for = |readiness| ErofsFscacheCapabilities {
+            readiness,
+            kernel_version: None,
+            detail: None,
+        };
+        assert!(caps_for(ErofsFscacheReadiness::Ready).supports_backing(&local_backing));
+        assert!(caps_for(ErofsFscacheReadiness::Ready).supports_backing(&backing));
+        assert!(
+            caps_for(ErofsFscacheReadiness::OndemandUnavailable).supports_backing(&local_backing)
+        );
+        assert!(!caps_for(ErofsFscacheReadiness::OndemandUnavailable).supports_backing(&backing));
+        assert!(
+            caps_for(ErofsFscacheReadiness::CachefilesDeviceUnavailable)
+                .supports_backing(&local_backing)
+        );
+        assert!(
+            !caps_for(ErofsFscacheReadiness::CachefilesDeviceUnavailable)
+                .supports_backing(&backing)
+        );
+        assert!(
+            !caps_for(ErofsFscacheReadiness::ErofsFilesystemMissing)
+                .supports_backing(&local_backing)
+        );
+        assert!(!caps_for(ErofsFscacheReadiness::KernelTooOld).supports_backing(&local_backing));
+        assert!(!caps_for(ErofsFscacheReadiness::UnsupportedOs).supports_backing(&local_backing));
+
+        let fsid_check = SharedErofsMountManager::fsid_for_digest(blob_ref.digest.as_str());
+        assert_eq!(
+            select_linux_erofs_mount_plan(&local_backing, &fsid_check, "mabox-domain"),
+            LinuxErofsMountPlan::LoopFile {
+                path: erofs_path.as_path(),
+            }
+        );
+        assert_eq!(
+            select_linux_erofs_mount_plan(&backing, &fsid_check, "mabox-domain"),
+            LinuxErofsMountPlan::FscacheDomain {
+                opts: format!("fsid={fsid_check},domain_id=mabox-domain"),
+            }
+        );
 
         // Drive CachefilesDemandDaemon through bind -> OPEN -> READ miss -> CLOSE -> shutdown!
         let transport = Arc::new(InMemoryCachefilesTransport::new());
@@ -2222,5 +2358,30 @@ mod tests {
         let file = File::open("/dev/null").expect("open /dev/null");
         let raw_fd = file.into_raw_fd();
         close_kernel_anon_fd(raw_fd);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_kernel_local_erofs_loop_mount_surfaces_error_on_invalid_image() {
+        let dir = temp_dir("erofs-loop-mount-err");
+        let mgr = SharedErofsMountManager::new(
+            dir.join("mounts"),
+            "mabox-test-domain",
+            ErofsMountMode::LinuxKernelFscache,
+            None,
+        );
+        let backing = ErofsBackingSource::LocalFile {
+            path: dir.join("missing.erofs"),
+            digest: Some("deadbeef".to_owned()),
+            size_bytes: 4096,
+        };
+        let err = mgr
+            .acquire("deadbeef", &backing)
+            .expect_err("mounting missing local EROFS file must fail");
+        assert!(
+            err.contains("mount -t erofs -o ro,loop"),
+            "expected loop mount error, got: {err}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

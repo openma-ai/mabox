@@ -1,0 +1,112 @@
+{
+  "schema_version": "1.0",
+  "run_id": "20261213T163723Z_vultr_vbm-6c-32gb_all6",
+  "timestamp_utc": "2026-12-13T16:37:23Z",
+  "profile": "exploratory",
+  "notes": "Single-node Vultr ams vbm-6c-32gb L0 bare metal (main @ 36b48996 + PR #258 fixed full-toolchain dev-rootfs.ext4 + PR #249 4K/2M Golden Snapshots), 6/7 production checks active (PG17 TLS, CN-mTLS, TAP+nftables, 85pct memory guardrail, R2 weur object store, external GCP europe-west4-a public HTTPS TLS 1.3); multi_node_private_network=false",
+  "git": {
+    "commit": "unknown",
+    "branch": "unknown",
+    "before_commit": null,
+    "pr_url": null
+  },
+  "environment": {
+    "provider": "vultr",
+    "region": "ams",
+    "instance_type": "vbm-6c-32gb",
+    "virtualization": "l0_bare_metal",
+    "cpu_model": "Intel(R) Xeon(R) E-2286G CPU @ 4.00GHz",
+    "vcpus": 12,
+    "memory_gib": 31.1,
+    "local_nvme": "1x894GB Intel SSDSC2KG96 Enterprise SSD XFS reflink=1",
+    "kernel": "7.0.0-1021-gcp",
+    "firecracker_version": null,
+    "object_store_provider": "s3",
+    "object_store_bucket": "mabox-lab-tmp-weur-mlab6a0120f8",
+    "control_plane_topology": "https://95.179.129.13",
+    "client_network_origin": "public_internet",
+    "client_region": "europe-west4-a",
+    "client_provider": "gcp-external-eu",
+    "public_https_rtt_ms": 26.35
+  },
+  "production_checks": {
+    "postgres_normalized": true,
+    "mtls_and_token_auth": true,
+    "tap_and_nftables_firewall": true,
+    "memory_guardrail_85pct": true,
+    "real_remote_object_store": true,
+    "multi_node_private_network": false,
+    "single_hardware_profile": true
+  },
+  "pricing": {
+    "pricing_model": "1yr_ri_no_upfront",
+    "host_hourly_usd": 0.253,
+    "active_2c_2g_slots_100pct": 6,
+    "unit_cost_2c_2g_100pct_usd_hr": 0.0422,
+    "unit_cost_2c_2g_70pct_usd_hr": 0.0602,
+    "notes": "Single-SKU vultr vbm-6c-32gb (ams) ledger (1yr_ri_no_upfront)."
+  },
+  "suites": {
+    "parity": {
+      "shape_tti_matrix": {
+        "1C_2G": {
+          "requested_vcpu": 1,
+          "requested_mem_mib": 2048,
+          "observed_nproc": 1,
+          "first_exec_tti": {
+            "n": 3,
+            "samples_ms": [
+              314.69,
+              317.22,
+              374.33
+            ],
+            "min_ms": 314.69,
+            "p50_ms": 317.22,
+            "mean_ms": 335.41,
+            "p95_ms": 368.62,
+            "p99_ms": 373.19,
+            "max_ms": 374.33
+          }
+        },
+        "2C_4G": {
+          "requested_vcpu": 2,
+          "requested_mem_mib": 4096,
+          "observed_nproc": 2,
+          "first_exec_tti": {
+            "n": 3,
+            "samples_ms": [
+              279.89,
+              233.65,
+              222.24
+            ],
+            "min_ms": 222.24,
+            "p50_ms": 233.65,
+            "mean_ms": 245.26,
+            "p95_ms": 275.27,
+            "p99_ms": 278.97,
+            "max_ms": 279.89
+          }
+        },
+        "4C_8G": {
+          "requested_vcpu": 4,
+          "requested_mem_mib": 8192,
+          "observed_nproc": 4,
+          "first_exec_tti": {
+            "n": 3,
+            "samples_ms": [
+              10928.35,
+              229.61,
+              3493.03
+            ],
+            "min_ms": 229.61,
+            "p50_ms": 3493.03,
+            "mean_ms": 4883.66,
+            "p95_ms": 10184.82,
+            "p99_ms": 10779.64,
+            "max_ms": 10928.35
+          }
+        }
+      }
+    }
+  }
+}

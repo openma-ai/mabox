@@ -1,0 +1,87 @@
+{
+  "schema_version": "1.0",
+  "run_id": "20261213T092554Z_cherry_amd-epyc-9355_all6",
+  "timestamp_utc": "2026-12-13T09:25:54Z",
+  "profile": "exploratory",
+  "notes": "Single-node Cherry NL-Amsterdam amd-epyc-9355 bare metal (perf/computesdk-oci-dax-burst-opt @ 899f81ea), 6/7 production checks active, external GCP europe-west4-a public internet",
+  "git": {
+    "commit": "899f81ea",
+    "branch": "perf/computesdk-oci-dax-burst-opt",
+    "before_commit": null,
+    "pr_url": null
+  },
+  "environment": {
+    "provider": "cherry",
+    "region": "NL-Amsterdam",
+    "instance_type": "amd-epyc-9355",
+    "virtualization": "l0_bare_metal",
+    "cpu_model": "AMD EPYC 9355P 32-Core Processor",
+    "vcpus": 64,
+    "memory_gib": 188.3,
+    "local_nvme": "1x960GB Micron 7450 PRO NVMe XFS reflink=1",
+    "kernel": "7.0.0-1021-gcp",
+    "firecracker_version": null,
+    "object_store_provider": "s3",
+    "object_store_bucket": "mabox-lab-tmp-weur-mlab7de39f08",
+    "control_plane_topology": "https://84.32.64.176",
+    "client_network_origin": "public_internet",
+    "client_region": "europe-west4-a",
+    "client_provider": "gcp-external-eu",
+    "public_https_rtt_ms": 23.07
+  },
+  "production_checks": {
+    "postgres_normalized": true,
+    "mtls_and_token_auth": true,
+    "tap_and_nftables_firewall": true,
+    "memory_guardrail_85pct": true,
+    "real_remote_object_store": true,
+    "multi_node_private_network": false,
+    "single_hardware_profile": true
+  },
+  "pricing": {
+    "pricing_model": "on_demand",
+    "host_hourly_usd": 1.11,
+    "active_2c_2g_slots_100pct": 32,
+    "unit_cost_2c_2g_100pct_usd_hr": 0.0347,
+    "unit_cost_2c_2g_70pct_usd_hr": 0.0496,
+    "notes": "Single-SKU cherry amd-epyc-9355 (NL-Amsterdam) ledger (on_demand)."
+  },
+  "suites": {
+    "runson": {
+      "shape": "8C/16G",
+      "node_id": "node-l0-a",
+      "first_exec_tti_ms": 273.61,
+      "hardware_probe": {
+        "nproc": 8,
+        "openssl_sha256_1t_mbps": 2101.88,
+        "openssl_sha256_8t_mbps": 16763.79
+      },
+      "cache_4gib": {
+        "raw_size_gib": 4.0,
+        "compression": "tar-uncompressed",
+        "archive_mib": 4096.02,
+        "save_s": 1.82,
+        "save_mbps": 2245.8,
+        "restore_s": 1.66,
+        "restore_mbps": 2469.6,
+        "verified": true
+      },
+      "ts_opencode_cold_build": {
+        "ok": false,
+        "rc": 127,
+        "wall_s": 7.19,
+        "stdout_tail": "",
+        "stderr_tail": "Cloning into '/tmp/opencode'...\n/bin/sh: 1: bun: not found\n",
+        "est_cost_usd_70pct": 0.0004
+      },
+      "rust_spotify_player_cold_build": {
+        "ok": false,
+        "rc": 127,
+        "wall_s": 0.02,
+        "stdout_tail": "",
+        "stderr_tail": "cargo not installed\n",
+        "est_cost_usd_70pct": 0.0
+      }
+    }
+  }
+}

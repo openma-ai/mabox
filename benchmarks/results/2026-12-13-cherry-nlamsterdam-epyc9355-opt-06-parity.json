@@ -1,0 +1,112 @@
+{
+  "schema_version": "1.0",
+  "run_id": "20261213T092557Z_cherry_amd-epyc-9355_all6",
+  "timestamp_utc": "2026-12-13T09:25:57Z",
+  "profile": "exploratory",
+  "notes": "Single-node Cherry NL-Amsterdam amd-epyc-9355 bare metal (perf/computesdk-oci-dax-burst-opt @ 899f81ea), 6/7 production checks active, external GCP europe-west4-a public internet",
+  "git": {
+    "commit": "899f81ea",
+    "branch": "perf/computesdk-oci-dax-burst-opt",
+    "before_commit": null,
+    "pr_url": null
+  },
+  "environment": {
+    "provider": "cherry",
+    "region": "NL-Amsterdam",
+    "instance_type": "amd-epyc-9355",
+    "virtualization": "l0_bare_metal",
+    "cpu_model": "AMD EPYC 9355P 32-Core Processor",
+    "vcpus": 64,
+    "memory_gib": 188.3,
+    "local_nvme": "1x960GB Micron 7450 PRO NVMe XFS reflink=1",
+    "kernel": "7.0.0-1021-gcp",
+    "firecracker_version": null,
+    "object_store_provider": "s3",
+    "object_store_bucket": "mabox-lab-tmp-weur-mlab7de39f08",
+    "control_plane_topology": "https://84.32.64.176",
+    "client_network_origin": "public_internet",
+    "client_region": "europe-west4-a",
+    "client_provider": "gcp-external-eu",
+    "public_https_rtt_ms": 20.78
+  },
+  "production_checks": {
+    "postgres_normalized": true,
+    "mtls_and_token_auth": true,
+    "tap_and_nftables_firewall": true,
+    "memory_guardrail_85pct": true,
+    "real_remote_object_store": true,
+    "multi_node_private_network": false,
+    "single_hardware_profile": true
+  },
+  "pricing": {
+    "pricing_model": "on_demand",
+    "host_hourly_usd": 1.11,
+    "active_2c_2g_slots_100pct": 32,
+    "unit_cost_2c_2g_100pct_usd_hr": 0.0347,
+    "unit_cost_2c_2g_70pct_usd_hr": 0.0496,
+    "notes": "Single-SKU cherry amd-epyc-9355 (NL-Amsterdam) ledger (on_demand)."
+  },
+  "suites": {
+    "parity": {
+      "shape_tti_matrix": {
+        "1C_2G": {
+          "requested_vcpu": 1,
+          "requested_mem_mib": 2048,
+          "observed_nproc": 1,
+          "first_exec_tti": {
+            "n": 3,
+            "samples_ms": [
+              283.35,
+              289.49,
+              283.16
+            ],
+            "min_ms": 283.16,
+            "p50_ms": 283.35,
+            "mean_ms": 285.33,
+            "p95_ms": 288.88,
+            "p99_ms": 289.37,
+            "max_ms": 289.49
+          }
+        },
+        "2C_4G": {
+          "requested_vcpu": 2,
+          "requested_mem_mib": 4096,
+          "observed_nproc": 2,
+          "first_exec_tti": {
+            "n": 3,
+            "samples_ms": [
+              212.08,
+              271.62,
+              269.69
+            ],
+            "min_ms": 212.08,
+            "p50_ms": 269.69,
+            "mean_ms": 251.13,
+            "p95_ms": 271.43,
+            "p99_ms": 271.58,
+            "max_ms": 271.62
+          }
+        },
+        "4C_8G": {
+          "requested_vcpu": 4,
+          "requested_mem_mib": 8192,
+          "observed_nproc": 4,
+          "first_exec_tti": {
+            "n": 3,
+            "samples_ms": [
+              280.15,
+              274.37,
+              279.81
+            ],
+            "min_ms": 274.37,
+            "p50_ms": 279.81,
+            "mean_ms": 278.11,
+            "p95_ms": 280.12,
+            "p99_ms": 280.14,
+            "max_ms": 280.15
+          }
+        }
+      }
+    }
+  }
+}

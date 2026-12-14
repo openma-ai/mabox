@@ -163,6 +163,12 @@ where
     }
 }
 
+const MAX_LOCK_INODE_MISMATCHES: u32 = 4;
+
+const fn should_abort_inode_mismatch(mismatches: u32) -> bool {
+    mismatches >= MAX_LOCK_INODE_MISMATCHES
+}
+
 fn lock_backoff_ms(attempt: u32, seq: u64) -> u64 {
     let base_ms = match attempt {
         0 => 5,
@@ -191,6 +197,7 @@ where
 {
     let deadline = Instant::now() + wait_timeout;
     let mut attempt: u32 = 0;
+    let mut inode_mismatches: u32 = 0;
     let mut timeout_err = Some(timeout_err);
 
     loop {
@@ -209,8 +216,14 @@ where
                     let _ = file.write_all(token.as_bytes());
                     return Ok(FileLockGuard { file });
                 }
-                // Path was unlinked/replaced between open and flock; unlock and retry.
+                // Path was unlinked/replaced between open and flock; unlock and
+                // retry up to a bounded cap so persistent path corruption fails
+                // fast instead of spinning until the full 30s lock timeout.
                 let _ = file.unlock();
+                inode_mismatches = inode_mismatches.saturating_add(1);
+                if should_abort_inode_mismatch(inode_mismatches) {
+                    return Err(timeout_err.take().expect("timeout_err")(lock_path));
+                }
             }
             Err(TryLockError::WouldBlock) => {}
             Err(TryLockError::Error(err)) => return Err(WorkspaceError::Io(err)),
@@ -794,6 +807,10 @@ mod tests {
         assert_eq!(lock_backoff_ms(3, 0), 16);
         assert_eq!(lock_backoff_ms(4, 0), 20);
         assert_eq!(lock_backoff_ms(0, 8), 7);
+        assert!(!should_abort_inode_mismatch(0));
+        assert!(!should_abort_inode_mismatch(3));
+        assert!(should_abort_inode_mismatch(4));
+        assert!(should_abort_inode_mismatch(5));
         drop(reacquired);
 
         // Verify acquire_file_lock creates a missing parent directory for lock_path.

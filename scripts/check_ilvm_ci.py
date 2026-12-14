@@ -361,7 +361,19 @@ def check_evidence_files(
             errors.append(f"{rel}: invalid JSON: {exc}")
             continue
 
-        # Base fields required on every evidence file (existing + new).
+        # Study-level paper artifacts (e.g. noncore_refactoring_study.json) use
+        # `study_id` instead of per-spec `module`/`spec_path`. Validate their core
+        # paper metadata without requiring single-spec solver fields.
+        if "study_id" in data and "module" not in data:
+            for field in ("schema_version", "study_id", "paper_tracks"):
+                if field not in data:
+                    errors.append(f"{rel}: missing required study evidence field '{field}'")
+            tracks = data.get("paper_tracks")
+            if not isinstance(tracks, list) or not tracks:
+                errors.append(f"{rel}: paper_tracks must be a non-empty list")
+            continue
+
+        # Base fields required on every per-spec evidence file (existing + new).
         for field in ("schema_version", "module", "ilvm_version", "spec_path", "paper_tracks", "verification"):
             if field not in data:
                 errors.append(f"{rel}: missing required evidence field '{field}'")

@@ -786,7 +786,7 @@ pub fn verify_oci_digest_match(expected: &str, actual: &str) -> Result<(), OciDi
     Ok(())
 }
 
-/// Seed packing strategy selected for cold `base.ext4` construction (`INV-S33`).
+/// Seed packing strategy selected for cold `base.ext4` construction (`INV-S34`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub enum BaseDiskSeedStrategy {
     /// Offline host `mke2fs -d` population (zero `VirtioFS` file copies).
@@ -811,7 +811,7 @@ pub const fn select_base_disk_seed_strategy(
 
 /// Pure classifier identifying temporary staging artifacts under `base-disk/`
 /// that are strictly owned by an in-flight build and safe to reap once the
-/// exclusive OS `flock` on `base.lock` is held (`INV-S33`).
+/// exclusive OS `flock` on `base.lock` is held (`INV-S34`).
 #[must_use]
 pub fn is_base_disk_orphan_name(name: &str) -> bool {
     name.starts_with("base.staging-")
@@ -837,7 +837,7 @@ pub fn is_orphan_base_builder_sandbox(sandbox_id: &str, short_repo: &str) -> boo
     rest.starts_with("-base-init-") || rest.starts_with("-base-sync-")
 }
 
-/// Orphan recovery state observed under `base-disk/` (`INV-S33`, `INV-L20`).
+/// Orphan recovery state observed under `base-disk/` (`INV-S34`, `INV-L21`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub enum BaseDiskOrphanState {
     Clean,
@@ -853,7 +853,7 @@ pub enum BaseDiskPublishState {
     Published,
 }
 
-/// Exclusive OS-`flock` lifecycle stage for `base.ext4` construction (`INV-S33`).
+/// Exclusive OS-`flock` lifecycle stage for `base.ext4` construction (`INV-S34`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub enum BaseDiskBuildStage {
     Unlocked,
@@ -919,7 +919,7 @@ pub enum BaseDiskLifecycleError {
     InvalidStageTransition,
 }
 
-/// Pure Sans-I/O state machine enforcing `INV-S33` and `INV-L20`
+/// Pure Sans-I/O state machine enforcing `INV-S34` and `INV-L21`
 /// (`formal/ilvm/base_disk_lifecycle.ilvm`).
 pub struct BaseDiskLifecycleFsm;
 
@@ -1049,7 +1049,7 @@ impl PureStateMachine for BaseDiskLifecycleFsm {
             BaseDiskBuildStage::Staged { .. } | BaseDiskBuildStage::Validated { .. }
         ) && state.orphans != BaseDiskOrphanState::Clean
         {
-            return Err("INV-S33:NoStagingWhileOrphansPresent");
+            return Err("INV-S34:NoStagingWhileOrphansPresent");
         }
         Ok(())
     }
@@ -1909,7 +1909,7 @@ mod tests {
             },
             1024,
         )
-        .expect("BaseDiskLifecycleFsm must satisfy INV-S33 across all reachable states");
+        .expect("BaseDiskLifecycleFsm must satisfy INV-S34 across all reachable states");
         assert!(report.states_explored >= 16);
 
         // Enforce orphan-VM-before-unlink safety: sweeping staging while an
@@ -1968,7 +1968,7 @@ mod tests {
         };
         assert_eq!(
             BaseDiskLifecycleFsm::check_invariants(&corrupt),
-            Err("INV-S33:NoStagingWhileOrphansPresent")
+            Err("INV-S34:NoStagingWhileOrphansPresent")
         );
 
         // Pure orphan classifiers & strategy selector.
@@ -2130,7 +2130,7 @@ mod tests {
         };
         assert_eq!(
             BaseDiskLifecycleFsm::check_invariants(&corrupt_validated),
-            Err("INV-S33:NoStagingWhileOrphansPresent")
+            Err("INV-S34:NoStagingWhileOrphansPresent")
         );
         assert_eq!(
             BaseDiskLifecycleFsm::step(&corrupt_validated, &BaseDiskLifecycleEvent::AtomicPublish),

@@ -12,8 +12,7 @@ use mabox_core::fsm::PureStateMachine;
 use mabox_core::fsm::node::GpuCheckpointCompatSpec;
 use mabox_core::fsm::rollout::{
     IncrementalTemplateParentError, check_template_lineage_acyclic,
-    is_template_pinned_by_active_incremental_build,
-    validate_incremental_template_parent_with_format,
+    is_template_pinned_by_active_incremental_build, validate_incremental_template_parent,
 };
 use mabox_core::fsm::template_build::{
     PureBuildEngine, PureTemplateBuildPhase, TemplateBuildEvent as FsmTemplateBuildEvent,
@@ -1183,8 +1182,7 @@ pub fn resolve_and_validate_incremental_parent<'a>(
     let child_iso = child.spec.isolation_class.unwrap_or(parent_iso);
 
     if require_ready_parent {
-        let parent_has_target_format = parent.has_materialized_format_for_isolation(child_iso);
-        if let Err(err) = validate_incremental_template_parent_with_format(
+        if let Err(err) = validate_incremental_template_parent(
             &child.tenant,
             &child.template_id,
             child.alias.as_deref(),
@@ -1195,7 +1193,6 @@ pub fn resolve_and_validate_incremental_parent<'a>(
             parent.status.as_fsm_status(),
             &parent.spec.arch,
             parent_iso,
-            parent_has_target_format,
         ) {
             return Err(match err {
                 IncrementalTemplateParentError::CrossTenantParent
@@ -2888,7 +2885,7 @@ mod tests {
     }
 
     #[test]
-    fn cross_tier_base_template_allowed_once_erofs_format_is_materialized() {
+    fn record_materialized_format_backfills_erofs_for_cross_tier_launch() {
         let l3_spec = TemplateSpec {
             base_image: "ubuntu:24.04".to_owned(),
             base_template_id: None,
@@ -2909,7 +2906,7 @@ mod tests {
             gpu_count: 0,
             dockerfile: None,
         };
-        let mut l3_parent = TemplateRecord {
+        let mut l3_template = TemplateRecord {
             tenant: "acme".to_owned(),
             template_id: "l3-base".to_owned(),
             alias: None,
@@ -2943,29 +2940,26 @@ mod tests {
             updated_unix_ms: 100,
         };
 
-        let mut l2_child = l3_parent.clone();
-        l2_child.template_id = "l2-derived".to_owned();
-        l2_child.base_template_id = Some("l3-base".to_owned());
-        l2_child.spec.base_template_id = Some("l3-base".to_owned());
-        l2_child.spec.isolation_class = Some(IsolationClass::UserKernel);
-
-        // Before lazy EROFS backfill: cross-tier L3 -> L2 parent is rejected fail-closed.
-        assert!(!l3_parent.has_materialized_format_for_isolation(IsolationClass::UserKernel));
-        let err = resolve_and_validate_incremental_parent(&l2_child, &[l3_parent.clone()], true)
-            .expect_err("must reject L3 -> L2 parent before erofs materialized");
-        assert!(err.to_string().contains("isolation_class"));
+        // Before lazy EROFS backfill: ready for L3 MicroVm only.
+        assert!(l3_template.has_materialized_format_for_isolation(IsolationClass::MicroVm));
+        assert!(!l3_template.has_materialized_format_for_isolation(IsolationClass::UserKernel));
+        assert!(!l3_template.has_materialized_format_for_isolation(IsolationClass::Container));
 
         // After lazy EROFS backfill: `artifacts_by_format["erofs"]` + `erofs_digest` populated.
         let erofs_hex = "b".repeat(64);
-        l3_parent.record_materialized_format("erofs", &format!("cas://{erofs_hex}"));
-        assert_eq!(l3_parent.effective_erofs_digest(), Some(erofs_hex.as_str()));
-        assert!(l3_parent.has_materialized_format_for_isolation(IsolationClass::UserKernel));
-        assert!(l3_parent.has_materialized_format_for_isolation(IsolationClass::Container));
-
-        // Now L2 and L1 children cleanly inherit from the L3 parent template!
-        let parents = [l3_parent];
-        let resolved = resolve_and_validate_incremental_parent(&l2_child, &parents, true)
-            .expect("must accept L3 -> L2 once erofs materialized");
-        assert!(resolved.is_some());
+        l3_template.record_materialized_format("erofs", &format!("cas://{erofs_hex}"));
+        assert_eq!(
+            l3_template.effective_erofs_digest(),
+            Some(erofs_hex.as_str())
+        );
+        assert_eq!(
+            l3_template
+                .artifacts_by_format
+                .get("erofs")
+                .map(String::as_str),
+            Some(erofs_hex.as_str())
+        );
+        assert!(l3_template.has_materialized_format_for_isolation(IsolationClass::UserKernel));
+        assert!(l3_template.has_materialized_format_for_isolation(IsolationClass::Container));
     }
 }

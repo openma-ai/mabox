@@ -20,10 +20,19 @@
 //! compression/decompression, eliminating a separate post-copy full-file hash
 //! scan during the live-migration freeze window (`INV-S35`).
 
+use std::fs;
 use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use mabox_core::fsm::live_migration::compute_pacing_sleep_micros;
+#[cfg(target_os = "linux")]
+use mabox_core::fsm::live_migration::parse_proc_meminfo_used_pct;
+use mabox_core::fsm::live_migration::{
+    DEFAULT_SHM_QUOTA_BYTES, HostMigrationPacingInput, MigrationPacingPlan, StagingMedium,
+    compute_pacing_sleep_micros, plan_staging_and_pacing,
+};
 use ring::digest::{Context, SHA256};
 
 /// 8-byte self-identifying magic header for `mabox` live migration streams.
@@ -454,6 +463,231 @@ impl<W: Write> Write for PacedWriter<W> {
     }
 }
 
+/// Probes host physical RAM utilization percentage (`0..=100`).
+///
+/// On Linux reads `/proc/meminfo` (`MemTotal` / `MemAvailable`). On non-Linux
+/// platforms returns `0` so unit tests and cross-platform builds remain
+/// deterministic without OS-specific syscalls.
+#[must_use]
+pub fn probe_host_ram_used_pct() -> u8 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(contents) = fs::read_to_string("/proc/meminfo") {
+            return parse_proc_meminfo_used_pct(&contents).unwrap_or(100);
+        }
+        100
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+/// Bounded `/dev/shm` staging pool with hard byte quota, 85% host RAM guardrail,
+/// and transparent `NVMe` scratch fallback (`INV-S35`, `INV-L22`).
+#[derive(Debug)]
+pub struct BoundedShmStagingPool {
+    shm_root: Option<PathBuf>,
+    nvme_fallback_root: PathBuf,
+    quota_bytes: u64,
+    reserved_bytes: Mutex<u64>,
+    ram_used_pct_override: Option<u8>,
+    next_seq: AtomicU64,
+}
+
+impl BoundedShmStagingPool {
+    /// Creates a new staging pool backed by `shm_root` (when available) and
+    /// `nvme_fallback_root` for transparent fallback.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if `nvme_fallback_root` cannot be created.
+    pub fn new(
+        shm_root: Option<PathBuf>,
+        nvme_fallback_root: PathBuf,
+        quota_bytes: u64,
+    ) -> io::Result<Self> {
+        fs::create_dir_all(&nvme_fallback_root)?;
+        let usable_shm = match shm_root {
+            Some(path) if fs::create_dir_all(&path).is_ok() => Some(path),
+            _ => None,
+        };
+        Ok(Self {
+            shm_root: usable_shm,
+            nvme_fallback_root,
+            quota_bytes,
+            reserved_bytes: Mutex::new(0),
+            ram_used_pct_override: None,
+            next_seq: AtomicU64::new(1),
+        })
+    }
+
+    /// Creates a pool using standard defaults (`DEFAULT_SHM_QUOTA_BYTES = 512 MiB`,
+    /// `/dev/shm/mabox-live-mig` on Linux when present).
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if `nvme_fallback_root` cannot be created.
+    pub fn with_defaults(nvme_fallback_root: PathBuf) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        let shm_root = Path::new("/dev/shm")
+            .is_dir()
+            .then(|| PathBuf::from("/dev/shm/mabox-live-mig"));
+        #[cfg(not(target_os = "linux"))]
+        let shm_root = None;
+
+        Self::new(shm_root, nvme_fallback_root, DEFAULT_SHM_QUOTA_BYTES)
+    }
+
+    /// Overrides the host RAM utilization probe (primarily for deterministic testing).
+    #[must_use]
+    pub const fn with_ram_used_pct_override(mut self, pct: u8) -> Self {
+        self.ram_used_pct_override = Some(pct);
+        self
+    }
+
+    /// Returns the configured `/dev/shm` hard quota in bytes.
+    #[must_use]
+    pub const fn quota_bytes(&self) -> u64 {
+        self.quota_bytes
+    }
+
+    /// Returns the currently reserved `/dev/shm` bytes across active staging guards.
+    #[must_use]
+    pub fn reserved_bytes(&self) -> u64 {
+        *self
+            .reserved_bytes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Returns whether `/dev/shm` is currently available on this host.
+    #[must_use]
+    pub const fn has_shm_root(&self) -> bool {
+        self.shm_root.is_some()
+    }
+
+    /// Reserves a staging file path for `sandbox_id` using the pure Ring-1
+    /// [`plan_staging_and_pacing`] policy. Automatically falls back to local `NVMe`
+    /// when `/dev/shm` is unavailable, host RAM exceeds 85%, or quota is full.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the staging directory cannot be prepared.
+    pub fn reserve(
+        self: &Arc<Self>,
+        sandbox_id: &str,
+        estimated_diff_bytes: u64,
+        host_cpus: usize,
+        link_capacity_mbps: u64,
+        emergency_drain: bool,
+    ) -> io::Result<(StagingGuard, MigrationPacingPlan)> {
+        let host_ram_used_pct = self
+            .ram_used_pct_override
+            .unwrap_or_else(probe_host_ram_used_pct);
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        let safe_id: String = sandbox_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let file_name = format!("mig-{safe_id}-{seq}.diff");
+
+        let mut reserved = self
+            .reserved_bytes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let plan = plan_staging_and_pacing(&HostMigrationPacingInput {
+            host_logical_cpus: host_cpus,
+            emergency_drain,
+            link_capacity_mbps,
+            shm_available: self.shm_root.is_some(),
+            host_ram_used_pct,
+            shm_used_bytes: *reserved,
+            shm_quota_bytes: self.quota_bytes,
+            diff_bytes: estimated_diff_bytes,
+        });
+
+        let (medium, path, reserved_for_guard) = match (plan.staging_medium, &self.shm_root) {
+            (StagingMedium::ShmBounded, Some(shm_dir)) => {
+                *reserved = reserved.saturating_add(estimated_diff_bytes);
+                (
+                    StagingMedium::ShmBounded,
+                    shm_dir.join(&file_name),
+                    estimated_diff_bytes,
+                )
+            }
+            _ => (
+                StagingMedium::NvmeFallback,
+                self.nvme_fallback_root.join(&file_name),
+                0,
+            ),
+        };
+        drop(reserved);
+
+        Ok((
+            StagingGuard {
+                pool: Arc::clone(self),
+                path,
+                medium,
+                reserved_bytes: reserved_for_guard,
+            },
+            plan,
+        ))
+    }
+
+    fn release_bytes(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let mut reserved = self
+            .reserved_bytes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *reserved = reserved.saturating_sub(bytes);
+    }
+}
+
+/// RAII guard for a staged migration diff file. Dropping this guard removes the
+/// staged file (best effort) and refunds any reserved `/dev/shm` bytes to
+/// [`BoundedShmStagingPool`], guaranteeing zero resource leaks (`INV-S35`, `INV-L22`).
+#[derive(Debug)]
+pub struct StagingGuard {
+    pool: Arc<BoundedShmStagingPool>,
+    path: PathBuf,
+    medium: StagingMedium,
+    reserved_bytes: u64,
+}
+
+impl StagingGuard {
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    #[must_use]
+    pub const fn medium(&self) -> StagingMedium {
+        self.medium
+    }
+
+    #[must_use]
+    pub const fn reserved_bytes(&self) -> u64 {
+        self.reserved_bytes
+    }
+}
+
+impl Drop for StagingGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+        self.pool.release_bytes(self.reserved_bytes);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -834,5 +1068,84 @@ mod tests {
         );
         let sliced = high_cap.write(&big).expect("high cap write");
         assert_eq!(sliced, LIVE_STREAM_BLOCK_BYTES);
+    }
+
+    #[test]
+    fn bounded_shm_staging_pool_quota_guardrail_sanitization_and_raii_refund() {
+        #[cfg(target_os = "linux")]
+        {
+            let pct = probe_host_ram_used_pct();
+            assert!((2..=100).contains(&pct), "linux RAM pct={pct}");
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(probe_host_ram_used_pct(), 0);
+
+        let root = std::env::temp_dir().join(format!("mabox-shm-pool-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let shm_dir = root.join("shm");
+        let nvme_dir = root.join("nvme");
+
+        let pool = Arc::new(
+            BoundedShmStagingPool::new(Some(shm_dir), nvme_dir.clone(), 1024 * 1024)
+                .expect("pool")
+                .with_ram_used_pct_override(50),
+        );
+        assert_eq!(pool.quota_bytes(), 1024 * 1024);
+        assert!(pool.has_shm_root());
+
+        let (g1, _) = pool
+            .reserve("sb-1_ok/bad", 600 * 1024, 16, 10_000, false)
+            .expect("g1");
+        assert_eq!(g1.medium(), StagingMedium::ShmBounded);
+        assert_eq!(g1.reserved_bytes(), 600 * 1024);
+        assert_eq!(pool.reserved_bytes(), 600 * 1024);
+        let fname = g1
+            .path()
+            .file_name()
+            .and_then(|s| s.to_str())
+            .expect("filename");
+        assert!(fname.contains("sb-1_ok_bad"), "unexpected name {fname}");
+
+        // Second reservation exceeds 1 MiB quota -> transparent NVMe fallback.
+        let (g2, _) = pool
+            .reserve("sb-2", 600 * 1024, 16, 10_000, false)
+            .expect("g2");
+        assert_eq!(g2.medium(), StagingMedium::NvmeFallback);
+        assert_eq!(g2.reserved_bytes(), 0);
+        assert_eq!(pool.reserved_bytes(), 600 * 1024);
+
+        // Drop g1 -> full byte refund and file cleanup.
+        fs::write(g1.path(), b"temp").expect("write staged");
+        let g1_path = g1.path().to_path_buf();
+        drop(g1);
+        assert_eq!(pool.reserved_bytes(), 0);
+        assert!(!g1_path.exists());
+        drop(g2);
+
+        // Host RAM >= 85% -> forced NVMe fallback even when quota is empty.
+        let hot_pool = Arc::new(
+            BoundedShmStagingPool::new(Some(root.join("shm2")), nvme_dir, 1024 * 1024)
+                .expect("hot pool")
+                .with_ram_used_pct_override(85),
+        );
+        let (g3, _) = hot_pool
+            .reserve("sb-3", 64 * 1024, 16, 10_000, false)
+            .expect("g3");
+        assert_eq!(g3.medium(), StagingMedium::NvmeFallback);
+        assert_eq!(hot_pool.reserved_bytes(), 0);
+        drop(g3);
+
+        // No-shm pool reports has_shm_root() == false and falls back cleanly.
+        let no_shm = Arc::new(
+            BoundedShmStagingPool::new(None, root.join("nvme2"), 1024 * 1024).expect("no shm"),
+        );
+        assert!(!no_shm.has_shm_root());
+        let (g4, _) = no_shm
+            .reserve("sb-4", 64 * 1024, 16, 10_000, false)
+            .expect("g4");
+        assert_eq!(g4.medium(), StagingMedium::NvmeFallback);
+        drop(g4);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

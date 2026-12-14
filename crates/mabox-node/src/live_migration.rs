@@ -18,249 +18,25 @@
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 pub use mabox_core::fsm::live_migration::parse_proc_meminfo_used_pct;
 use mabox_core::fsm::live_migration::{
-    DEFAULT_SHM_QUOTA_BYTES, HostMigrationPacingInput, LiveMigrationEvent,
-    LiveMigrationPipelineFsm, LiveMigrationPipelineState, MigrationPacingPlan, NextPrecopyDecision,
-    PrecopyDecisionInput, PrecopyStrategy, StagingMedium, decide_next_precopy_round,
-    decide_precopy_strategy, plan_staging_and_pacing,
+    HostMigrationPacingInput, LiveMigrationEvent, LiveMigrationPipelineFsm,
+    LiveMigrationPipelineState, NextPrecopyDecision, PrecopyDecisionInput, PrecopyStrategy,
+    StagingMedium, decide_next_precopy_round, decide_precopy_strategy, plan_staging_and_pacing,
 };
 use mabox_core::fsm::{PureStateMachine, StepOutcome};
 use mabox_protocol::{BulkPriorityClass, BulkTransferQos};
-pub use mabox_storage::PacedWriter;
+pub use mabox_storage::{
+    BoundedShmStagingPool, PacedWriter, StagingGuard, probe_host_ram_used_pct,
+};
 use mabox_storage::{
     INCOMPRESSIBLE_BYPASS_PCT, LIVE_STREAM_BLOCK_BYTES, LiveStreamEncodeConfig, LiveStreamStats,
     decode_live_stream, encode_live_stream,
 };
-
-/// Probes host physical RAM utilization percentage (`0..=100`).
-///
-/// On Linux reads `/proc/meminfo` (`MemTotal` / `MemAvailable`). On non-Linux
-/// platforms returns `0` so unit tests and cross-platform builds remain
-/// deterministic without OS-specific syscalls.
-#[must_use]
-pub fn probe_host_ram_used_pct() -> u8 {
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(contents) = fs::read_to_string("/proc/meminfo") {
-            return parse_proc_meminfo_used_pct(&contents).unwrap_or(100);
-        }
-        100
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        0
-    }
-}
-
-/// Bounded `/dev/shm` staging pool with hard byte quota, 85% host RAM guardrail,
-/// and transparent `NVMe` scratch fallback (`INV-S35`, `INV-L22`).
-#[derive(Debug)]
-pub struct BoundedShmStagingPool {
-    shm_root: Option<PathBuf>,
-    nvme_fallback_root: PathBuf,
-    quota_bytes: u64,
-    reserved_bytes: Mutex<u64>,
-    ram_used_pct_override: Option<u8>,
-    next_seq: AtomicU64,
-}
-
-impl BoundedShmStagingPool {
-    /// Creates a new staging pool backed by `shm_root` (when available) and
-    /// `nvme_fallback_root` for transparent fallback.
-    ///
-    /// # Errors
-    ///
-    /// Returns an I/O error if `nvme_fallback_root` cannot be created.
-    pub fn new(
-        shm_root: Option<PathBuf>,
-        nvme_fallback_root: PathBuf,
-        quota_bytes: u64,
-    ) -> io::Result<Self> {
-        fs::create_dir_all(&nvme_fallback_root)?;
-        let usable_shm = match shm_root {
-            Some(path) if fs::create_dir_all(&path).is_ok() => Some(path),
-            _ => None,
-        };
-        Ok(Self {
-            shm_root: usable_shm,
-            nvme_fallback_root,
-            quota_bytes,
-            reserved_bytes: Mutex::new(0),
-            ram_used_pct_override: None,
-            next_seq: AtomicU64::new(1),
-        })
-    }
-
-    /// Creates a pool using standard defaults (`DEFAULT_SHM_QUOTA_BYTES = 512 MiB`,
-    /// `/dev/shm/mabox-live-mig` on Linux when present).
-    ///
-    /// # Errors
-    ///
-    /// Returns an I/O error if `nvme_fallback_root` cannot be created.
-    pub fn with_defaults(nvme_fallback_root: PathBuf) -> io::Result<Self> {
-        #[cfg(target_os = "linux")]
-        let shm_root = Path::new("/dev/shm")
-            .is_dir()
-            .then(|| PathBuf::from("/dev/shm/mabox-live-mig"));
-        #[cfg(not(target_os = "linux"))]
-        let shm_root = None;
-
-        Self::new(shm_root, nvme_fallback_root, DEFAULT_SHM_QUOTA_BYTES)
-    }
-
-    /// Overrides the host RAM utilization probe (primarily for deterministic testing).
-    #[must_use]
-    pub const fn with_ram_used_pct_override(mut self, pct: u8) -> Self {
-        self.ram_used_pct_override = Some(pct);
-        self
-    }
-
-    /// Returns the configured `/dev/shm` hard quota in bytes.
-    #[must_use]
-    pub const fn quota_bytes(&self) -> u64 {
-        self.quota_bytes
-    }
-
-    /// Returns the currently reserved `/dev/shm` bytes across active staging guards.
-    #[must_use]
-    pub fn reserved_bytes(&self) -> u64 {
-        *self
-            .reserved_bytes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Returns whether `/dev/shm` is currently available on this host.
-    #[must_use]
-    pub const fn has_shm_root(&self) -> bool {
-        self.shm_root.is_some()
-    }
-
-    /// Reserves a staging file path for `sandbox_id` using the pure Ring-1
-    /// [`plan_staging_and_pacing`] policy. Automatically falls back to local `NVMe`
-    /// when `/dev/shm` is unavailable, host RAM exceeds 85%, or quota is full.
-    ///
-    /// # Errors
-    ///
-    /// Returns an I/O error if the staging directory cannot be prepared.
-    pub fn reserve(
-        self: &Arc<Self>,
-        sandbox_id: &str,
-        estimated_diff_bytes: u64,
-        host_cpus: usize,
-        link_capacity_mbps: u64,
-        emergency_drain: bool,
-    ) -> io::Result<(StagingGuard, MigrationPacingPlan)> {
-        let host_ram_used_pct = self
-            .ram_used_pct_override
-            .unwrap_or_else(probe_host_ram_used_pct);
-        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-        let safe_id: String = sandbox_id
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let file_name = format!("mig-{safe_id}-{seq}.diff");
-
-        let mut reserved = self
-            .reserved_bytes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let plan = plan_staging_and_pacing(&HostMigrationPacingInput {
-            host_logical_cpus: host_cpus,
-            emergency_drain,
-            link_capacity_mbps,
-            shm_available: self.shm_root.is_some(),
-            host_ram_used_pct,
-            shm_used_bytes: *reserved,
-            shm_quota_bytes: self.quota_bytes,
-            diff_bytes: estimated_diff_bytes,
-        });
-
-        let (medium, path, reserved_for_guard) = match (plan.staging_medium, &self.shm_root) {
-            (StagingMedium::ShmBounded, Some(shm_dir)) => {
-                *reserved = reserved.saturating_add(estimated_diff_bytes);
-                (
-                    StagingMedium::ShmBounded,
-                    shm_dir.join(&file_name),
-                    estimated_diff_bytes,
-                )
-            }
-            _ => (
-                StagingMedium::NvmeFallback,
-                self.nvme_fallback_root.join(&file_name),
-                0,
-            ),
-        };
-        drop(reserved);
-
-        Ok((
-            StagingGuard {
-                pool: Arc::clone(self),
-                path,
-                medium,
-                reserved_bytes: reserved_for_guard,
-            },
-            plan,
-        ))
-    }
-
-    fn release_bytes(&self, bytes: u64) {
-        if bytes == 0 {
-            return;
-        }
-        let mut reserved = self
-            .reserved_bytes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *reserved = reserved.saturating_sub(bytes);
-    }
-}
-
-/// RAII guard for a staged migration diff file. Dropping this guard removes the
-/// staged file (best effort) and refunds any reserved `/dev/shm` bytes to
-/// [`BoundedShmStagingPool`], guaranteeing zero resource leaks (`INV-S35`, `INV-L22`).
-#[derive(Debug)]
-pub struct StagingGuard {
-    pool: Arc<BoundedShmStagingPool>,
-    path: PathBuf,
-    medium: StagingMedium,
-    reserved_bytes: u64,
-}
-
-impl StagingGuard {
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    #[must_use]
-    pub const fn medium(&self) -> StagingMedium {
-        self.medium
-    }
-
-    #[must_use]
-    pub const fn reserved_bytes(&self) -> u64 {
-        self.reserved_bytes
-    }
-}
-
-impl Drop for StagingGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-        self.pool.release_bytes(self.reserved_bytes);
-    }
-}
 
 /// Metrics returned by [`MigrationStageDriver::prepare_and_warm`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

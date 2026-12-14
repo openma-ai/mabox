@@ -89,8 +89,21 @@ pub(crate) fn atomic_write_bytes(path: &Path, encoded: &[u8]) -> Result<(), Work
 /// open-unlink-recreate inode split-brain race.
 #[derive(Debug)]
 pub(crate) struct FileLockGuard {
-    #[allow(dead_code)]
     file: File,
+}
+
+// Explicit `flock(LOCK_UN)` / `UnlockFileEx` on drop is essential in a
+// multi-threaded process spawning subprocesses (`git`, `mke2fs`): on Linux, an
+// unrelated thread's `fork()` temporarily duplicates even `O_CLOEXEC` fds until
+// `execve()`, keeping `struct file->f_count > 1` so `close(fd)` alone leaves
+// `flock(2)` held until the child execs. Calling `unlock()` releases the open
+// file description's lock synchronously; skipped from mutation because this
+// race only manifests under concurrent multi-threaded `fork()`/`execve()`.
+impl Drop for FileLockGuard {
+    #[cfg_attr(mutants, mutants::skip)]
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
 }
 
 #[cfg(unix)]

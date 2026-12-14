@@ -834,11 +834,11 @@ async fn cmd_wt_init(globals: &mut GlobalOpts, args: &[String]) -> Result<(), St
             }
             "--no-warmup" => {
                 opts.no_warmup = true;
-                i += 1;
+                i = i.saturating_add(1);
             }
             "--dry-run" => {
                 opts.dry_run = true;
-                i += 1;
+                i = i.saturating_add(1);
             }
             "--prepare-base" => {
                 prepare_base = true;

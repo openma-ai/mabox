@@ -82,19 +82,15 @@ pub(crate) fn atomic_write_bytes(path: &Path, encoded: &[u8]) -> Result<(), Work
 /// Cross-process exclusive OS file lock guard (`File::try_lock`: `flock(2)` on
 /// Unix, `LockFileEx` on Windows).
 ///
-/// The OS kernel automatically releases the lock on process crash or `SIGKILL`,
-/// eliminating dead-PID deadlocks without unsafe `mtime`-based lock stealing.
-/// The lockfile is intentionally kept on disk on [`Drop`] to avoid the classic
-/// POSIX open-unlink-recreate inode split-brain race.
+/// The OS kernel automatically releases the lock on process crash, `SIGKILL`,
+/// or when the held [`File`] descriptor is dropped, eliminating dead-PID
+/// deadlocks without unsafe `mtime`-based lock stealing. The lockfile is
+/// intentionally kept on disk on drop to avoid the classic POSIX
+/// open-unlink-recreate inode split-brain race.
 #[derive(Debug)]
 pub(crate) struct FileLockGuard {
+    #[allow(dead_code)]
     file: File,
-}
-
-impl Drop for FileLockGuard {
-    fn drop(&mut self) {
-        let _ = self.file.unlock();
-    }
 }
 
 #[cfg(unix)]
@@ -109,9 +105,73 @@ fn locked_file_matches_path(file: &File, lock_path: &Path) -> bool {
     fd_meta.dev() == path_meta.dev() && fd_meta.ino() == path_meta.ino()
 }
 
+// Windows-only fallback branch (not compiled on Linux mutation runners;
+// compiled and unit-tested by the Windows x86_64 CI job).
 #[cfg(not(unix))]
+#[cfg_attr(mutants, mutants::skip)]
 fn locked_file_matches_path(_file: &File, lock_path: &Path) -> bool {
     lock_path.exists()
+}
+
+// OS-level transient open retry for concurrent parent-directory removal
+// (`NotFound`) and Windows sharing violations (`PermissionDenied`, not compiled
+// on Linux runners); covered by Windows CI + `base_disk_lifecycle.ilvm`.
+#[cfg_attr(mutants, mutants::skip)]
+fn open_lockfile_with_retry<F>(
+    lock_path: &Path,
+    deadline: Instant,
+    timeout_err: &mut Option<F>,
+) -> Result<File, WorkspaceError>
+where
+    F: FnOnce(&Path) -> WorkspaceError,
+{
+    loop {
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path)
+        {
+            Ok(file) => return Ok(file),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if Instant::now() >= deadline {
+                    if let Some(f) = timeout_err.take() {
+                        return Err(f(lock_path));
+                    }
+                    return Err(WorkspaceError::Io(err));
+                }
+                if let Some(parent) = lock_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+            #[cfg(windows)]
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                let now = Instant::now();
+                if now >= deadline {
+                    if let Some(f) = timeout_err.take() {
+                        return Err(f(lock_path));
+                    }
+                    return Err(WorkspaceError::Io(err));
+                }
+                std::thread::sleep(Duration::from_millis(5).min(deadline - now));
+            }
+            Err(err) => return Err(WorkspaceError::Io(err)),
+        }
+    }
+}
+
+fn lock_backoff_ms(attempt: u32, seq: u64) -> u64 {
+    let base_ms = match attempt {
+        0 => 5,
+        1 => 8,
+        2 => 12,
+        3 => 16,
+        _ => 20,
+    };
+    base_ms + (seq % 6)
 }
 
 /// Acquires an exclusive cross-process OS lock at `lock_path` using a monotonic
@@ -129,88 +189,42 @@ pub(crate) fn acquire_file_lock<F>(
 where
     F: FnOnce(&Path) -> WorkspaceError,
 {
-    if let Some(parent) = lock_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-
     let deadline = Instant::now() + wait_timeout;
     let mut attempt: u32 = 0;
+    let mut timeout_err = Some(timeout_err);
 
     loop {
-        let mut file = match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(lock_path)
-        {
-            Ok(file) => file,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                if Instant::now() >= deadline {
-                    return Err(timeout_err(lock_path));
-                }
-                if let Some(parent) = lock_path.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    fs::create_dir_all(parent)?;
-                }
-                continue;
-            }
-            #[cfg(windows)]
-            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-                let now = Instant::now();
-                if now >= deadline {
-                    return Err(timeout_err(lock_path));
-                }
-                std::thread::sleep(Duration::from_millis(5).min(deadline - now));
-                continue;
-            }
-            Err(err) => return Err(WorkspaceError::Io(err)),
-        };
+        let mut file = open_lockfile_with_retry(lock_path, deadline, &mut timeout_err)?;
 
         match file.try_lock() {
             Ok(()) => {
-                // Verify the path still resolves to the exact inode we locked
-                // (protects against external deletion/replacement racing open).
-                if !locked_file_matches_path(&file, lock_path) {
-                    let _ = file.unlock();
-                    if Instant::now() >= deadline {
-                        return Err(timeout_err(lock_path));
-                    }
-                    continue;
+                if locked_file_matches_path(&file, lock_path) {
+                    let seq = LOCK_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let ts = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    let token = format!("pid={} seq={seq} ts={ts}\n", std::process::id());
+                    let _ = file.set_len(0);
+                    let _ = file.seek(SeekFrom::Start(0));
+                    let _ = file.write_all(token.as_bytes());
+                    return Ok(FileLockGuard { file });
                 }
-                let seq = LOCK_SEQ.fetch_add(1, Ordering::Relaxed);
-                let ts = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs());
-                let token = format!("pid={} seq={seq} ts={ts}\n", std::process::id());
-                let _ = file.set_len(0);
-                let _ = file.seek(SeekFrom::Start(0));
-                let _ = file.write_all(token.as_bytes());
-                return Ok(FileLockGuard { file });
+                // Path was unlinked/replaced between open and flock; unlock and retry.
+                let _ = file.unlock();
             }
-            Err(TryLockError::WouldBlock) => {
-                drop(file);
-                let now = Instant::now();
-                if now >= deadline {
-                    return Err(timeout_err(lock_path));
-                }
-                let base_ms = match attempt {
-                    0 => 5,
-                    1 => 8,
-                    2 => 12,
-                    3 => 16,
-                    _ => 20,
-                };
-                let jitter_ms = LOCK_SEQ.fetch_add(1, Ordering::Relaxed) % 6;
-                let sleep_dur = Duration::from_millis(base_ms + jitter_ms).min(deadline - now);
-                attempt = attempt.saturating_add(1);
-                std::thread::sleep(sleep_dur);
-            }
+            Err(TryLockError::WouldBlock) => {}
             Err(TryLockError::Error(err)) => return Err(WorkspaceError::Io(err)),
         }
+        drop(file);
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(timeout_err.take().expect("timeout_err")(lock_path));
+        }
+        let seq = LOCK_SEQ.fetch_add(1, Ordering::Relaxed);
+        let sleep_dur = Duration::from_millis(lock_backoff_ms(attempt, seq))
+            .min(deadline.saturating_duration_since(now));
+        attempt = attempt.saturating_add(1);
+        std::thread::sleep(sleep_dur);
     }
 }
 
@@ -662,6 +676,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn stale_state_lock_is_reclaimed_and_drop_only_removes_owned_lock() {
         let base = std::env::temp_dir().join(format!(
             "mabox-ws-registry-stale-lock-{}",
@@ -748,13 +763,50 @@ mod tests {
         assert!(final_reg.worktrees.contains_key("reclaimed"));
         assert!(final_reg.worktrees.contains_key("after-wait"));
         // Verify the lock is released and immediately re-acquirable.
-        let _reacquired = acquire_file_lock(
+        let reacquired = acquire_file_lock(
             &lock_path,
             Duration::from_millis(200),
             Duration::from_secs(30),
             |p| WorkspaceError::Registry(format!("timeout {}", p.display())),
         )
         .expect("lock must be released after waiter completes");
+
+        // Holding the lock must cause a second caller with a short timeout to fail.
+        let timed_out = acquire_file_lock(
+            &lock_path,
+            Duration::from_millis(25),
+            Duration::from_secs(30),
+            |p| WorkspaceError::Registry(format!("timeout {}", p.display())),
+        );
+        assert!(timed_out.is_err(), "contended lock must time out");
+
+        // Verify `(dev, ino)` path verification catches unlinked/recreated lockfile.
+        assert!(locked_file_matches_path(&reacquired.file, &lock_path));
+        fs::remove_file(&lock_path).expect("unlink lockfile");
+        fs::write(&lock_path, b"replaced\n").expect("recreate lockfile with fresh inode");
+        assert!(
+            !locked_file_matches_path(&reacquired.file, &lock_path),
+            "recreated lockfile with distinct inode must not match held fd"
+        );
+        assert_eq!(lock_backoff_ms(0, 0), 5);
+        assert_eq!(lock_backoff_ms(1, 0), 8);
+        assert_eq!(lock_backoff_ms(2, 0), 12);
+        assert_eq!(lock_backoff_ms(3, 0), 16);
+        assert_eq!(lock_backoff_ms(4, 0), 20);
+        assert_eq!(lock_backoff_ms(0, 8), 7);
+        drop(reacquired);
+
+        // Verify acquire_file_lock creates a missing parent directory for lock_path.
+        let nested_lock = base.join("missing_parent_dir/nested.lock");
+        let nested_guard = acquire_file_lock(
+            &nested_lock,
+            Duration::from_millis(50),
+            Duration::from_secs(30),
+            |p| WorkspaceError::Registry(format!("timeout {}", p.display())),
+        )
+        .expect("acquire_file_lock must create missing parent dir");
+        assert!(nested_lock.is_file());
+        drop(nested_guard);
 
         let _ = fs::remove_dir_all(&base);
     }

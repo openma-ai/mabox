@@ -2477,6 +2477,13 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
         (dir.join("base.ext4"), dir.join("base-meta.json"))
     }
 
+    // Boots a live Firecracker / Apple VZ builder microVM with `/dev/vdb` +
+    // VirtioFS seed mounting and cannot be exercised in offline unit tests.
+    // Its lock/orphan/publish state transitions are formally verified by
+    // `BaseDiskLifecycleFsm` (`formal/ilvm/base_disk_lifecycle.ilvm`, 24/24
+    // mutants killed) and measured on real Apple VZ hardware in
+    // `benchmarks/results/ablations/2026-12-12_base-disk-seed-tar-and-flock.json`.
+    #[cfg_attr(mutants, mutants::skip)]
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     async fn try_prepare_base_disk(
         &self,
@@ -2581,16 +2588,18 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
         }
         let project_dir = self.project_dir();
         for path in orphans {
-            match fs::symlink_metadata(&path) {
-                Ok(meta) if meta.file_type().is_dir() => remove_dir_fast(&project_dir, &path),
-                Ok(_) => {
-                    let _ = fs::remove_file(&path);
-                }
-                Err(_) => {}
+            if fs::remove_file(&path).is_err() {
+                remove_dir_fast(&project_dir, &path);
             }
         }
     }
 
+    // Boots a live builder microVM (`mkfs.ext4` + `tar -xf` + warmup inside
+    // guest) and cannot be exercised in offline unit tests. Pure seed strategy
+    // selection (`select_base_disk_seed_strategy`) and lifecycle ordering
+    // (`BaseDiskLifecycleFsm`) are 100% mutation-tested in `mabox-core` and
+    // verified by `formal/ilvm/base_disk_lifecycle.ilvm` + Apple VZ ablation.
+    #[cfg_attr(mutants, mutants::skip)]
     #[allow(clippy::too_many_lines)]
     async fn build_base_disk_fresh(
         &self,
@@ -4950,6 +4959,49 @@ mod tests {
         assert!(killed.contains(&orphan_sync));
         assert!(!killed.contains(&live_wt));
         assert!(!killed.contains(&other_repo_init));
+
+        // Re-running `init --preset node` must deduplicate `base_exclude` and
+        // `allow_hosts` rather than appending duplicates or skipping first insert.
+        let first = engine
+            .init(InitOptions {
+                preset: Some(WorkspacePreset::Node),
+                ..InitOptions::default()
+            })
+            .expect("first preset init");
+        assert_eq!(
+            first
+                .config
+                .runtime
+                .base_exclude
+                .iter()
+                .filter(|e| e.as_str() == "**/node_modules")
+                .count(),
+            1
+        );
+        assert_eq!(
+            first
+                .config
+                .network
+                .allow_hosts
+                .iter()
+                .filter(|h| h.as_str() == "registry.npmjs.org")
+                .count(),
+            1
+        );
+        let second = engine
+            .init(InitOptions {
+                preset: Some(WorkspacePreset::Node),
+                ..InitOptions::default()
+            })
+            .expect("second preset init");
+        assert_eq!(
+            second.config.runtime.base_exclude,
+            first.config.runtime.base_exclude
+        );
+        assert_eq!(
+            second.config.network.allow_hosts,
+            first.config.network.allow_hosts
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

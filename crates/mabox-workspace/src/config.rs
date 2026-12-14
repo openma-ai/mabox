@@ -662,11 +662,14 @@ pub struct ResolvedWorkspacePreset {
     pub detected_signals: Vec<String>,
 }
 
+const MAX_PACKAGE_JSON_BYTES: u64 = 524_288;
+const MAX_NPMRC_BYTES: u64 = 131_072;
+
 fn package_json_uses_electron(pkg_json_path: &Path) -> bool {
     let Ok(meta) = fs::metadata(pkg_json_path) else {
         return false;
     };
-    if meta.len() > 512 * 1024 {
+    if meta.len() > MAX_PACKAGE_JSON_BYTES {
         return false;
     }
     let Ok(raw) = fs::read_to_string(pkg_json_path) else {
@@ -688,7 +691,7 @@ fn extract_npmrc_registry_hosts(npmrc_path: &Path) -> Vec<String> {
     let Ok(meta) = fs::metadata(npmrc_path) else {
         return Vec::new();
     };
-    if meta.len() > 128 * 1024 {
+    if meta.len() > MAX_NPMRC_BYTES {
         return Vec::new();
     }
     let Ok(raw) = fs::read_to_string(npmrc_path) else {
@@ -697,7 +700,7 @@ fn extract_npmrc_registry_hosts(npmrc_path: &Path) -> Vec<String> {
     let mut hosts = Vec::new();
     for line in raw.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+        if trimmed.starts_with('#') || trimmed.starts_with(';') {
             continue;
         }
         let Some((key, val)) = trimmed.split_once('=') else {
@@ -1240,6 +1243,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn workspace_preset_auto_detects_node_npmrc_electron_rust_python_and_empty() {
         let base =
             std::env::temp_dir().join(format!("mabox-ws-preset-test-{}", std::process::id()));
@@ -1337,6 +1341,121 @@ mod tests {
         let empty_repo = base.join("empty-repo");
         fs::create_dir_all(&empty_repo).expect("mkdir");
         assert!(resolve_workspace_preset(WorkspacePreset::Auto, &empty_repo).is_none());
+
+        // 6. Preset string labels & explicit preset signal deduplication.
+        assert_eq!(WorkspacePreset::Auto.as_str(), "auto");
+        assert_eq!(WorkspacePreset::Node.as_str(), "node");
+        assert_eq!(WorkspacePreset::Electron.as_str(), "electron");
+        assert_eq!(WorkspacePreset::Rust.as_str(), "rust");
+        assert_eq!(WorkspacePreset::Python.as_str(), "python");
+
+        assert_eq!(
+            resolved
+                .detected_signals
+                .iter()
+                .filter(|s| s.as_str() == "package.json")
+                .count(),
+            1
+        );
+        let explicit_node_with_pkg =
+            resolve_workspace_preset(WorkspacePreset::Node, &pnpm_repo).expect("explicit node");
+        assert_eq!(
+            explicit_node_with_pkg
+                .detected_signals
+                .iter()
+                .filter(|s| s.as_str() == "package.json")
+                .count(),
+            1
+        );
+        let explicit_node_empty =
+            resolve_workspace_preset(WorkspacePreset::Node, &empty_repo).expect("explicit node");
+        assert!(
+            !explicit_node_empty
+                .detected_signals
+                .iter()
+                .any(|s| s == "package.json")
+        );
+
+        assert_eq!(
+            resolved_rs
+                .detected_signals
+                .iter()
+                .filter(|s| s.as_str() == "Cargo.toml")
+                .count(),
+            1
+        );
+        let explicit_rust_with_toml =
+            resolve_workspace_preset(WorkspacePreset::Rust, &rust_repo).expect("explicit rust");
+        assert_eq!(
+            explicit_rust_with_toml
+                .detected_signals
+                .iter()
+                .filter(|s| s.as_str() == "Cargo.toml")
+                .count(),
+            1
+        );
+        let explicit_rust_empty =
+            resolve_workspace_preset(WorkspacePreset::Rust, &empty_repo).expect("explicit rust");
+        assert!(
+            !explicit_rust_empty
+                .detected_signals
+                .iter()
+                .any(|s| s == "Cargo.toml")
+        );
+
+        // 7. Python Auto detection via requirements.txt-only and uv.lock-only.
+        let req_only = base.join("req-only");
+        fs::create_dir_all(&req_only).expect("mkdir");
+        fs::write(req_only.join("requirements.txt"), "pytest==8.0.0\n").expect("write");
+        assert_eq!(
+            resolve_workspace_preset(WorkspacePreset::Auto, &req_only)
+                .expect("detect requirements.txt")
+                .preset,
+            WorkspacePreset::Python
+        );
+        let uv_only = base.join("uv-only");
+        fs::create_dir_all(&uv_only).expect("mkdir");
+        fs::write(uv_only.join("uv.lock"), "").expect("write");
+        assert_eq!(
+            resolve_workspace_preset(WorkspacePreset::Auto, &uv_only)
+                .expect("detect uv.lock")
+                .preset,
+            WorkspacePreset::Python
+        );
+
+        // 8. Exact size boundary checks and .npmrc comment/invalid/dedup handling.
+        let boundary_dir = base.join("boundary");
+        fs::create_dir_all(&boundary_dir).expect("mkdir");
+        let pkg_prefix = r#"{"devDependencies":{"electron":"1"},"pad":""#;
+        let pkg_suffix = r#""}"#;
+        let exact_pkg_path = boundary_dir.join("exact_pkg.json");
+        let pad_len = usize::try_from(MAX_PACKAGE_JSON_BYTES).expect("fits")
+            - pkg_prefix.len()
+            - pkg_suffix.len();
+        let exact_pkg = format!("{pkg_prefix}{}{pkg_suffix}", "a".repeat(pad_len));
+        assert_eq!(exact_pkg.len() as u64, MAX_PACKAGE_JSON_BYTES);
+        fs::write(&exact_pkg_path, &exact_pkg).expect("write exact pkg");
+        assert!(package_json_uses_electron(&exact_pkg_path));
+        let over_pkg_path = boundary_dir.join("over_pkg.json");
+        fs::write(&over_pkg_path, format!("{exact_pkg} ")).expect("write over pkg");
+        assert!(!package_json_uses_electron(&over_pkg_path));
+
+        let npmrc_body = "\n#@h:registry=https://hash-comment.example/\n;@s:registry=https://semi-comment.example/\nregistry=https://bad host!.example/\n@a:registry=https://dup.example/npm/\n@b:registry=https://DUP.EXAMPLE/npm/\n";
+        let exact_npmrc_path = boundary_dir.join("exact.npmrc");
+        let npmrc_pad = usize::try_from(MAX_NPMRC_BYTES).expect("fits") - npmrc_body.len();
+        let exact_npmrc = format!("{npmrc_body}{}", " ".repeat(npmrc_pad));
+        assert_eq!(exact_npmrc.len() as u64, MAX_NPMRC_BYTES);
+        fs::write(&exact_npmrc_path, &exact_npmrc).expect("write exact npmrc");
+        assert_eq!(
+            extract_npmrc_registry_hosts(&exact_npmrc_path),
+            vec!["dup.example".to_owned()]
+        );
+        let over_npmrc_path = boundary_dir.join("over.npmrc");
+        fs::write(&over_npmrc_path, format!("{exact_npmrc} ")).expect("write over npmrc");
+        assert_eq!(
+            extract_npmrc_registry_hosts(&over_npmrc_path),
+            Vec::<String>::new()
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

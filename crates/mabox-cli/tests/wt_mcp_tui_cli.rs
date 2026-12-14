@@ -201,3 +201,195 @@ fn wt_ui_and_watch_once_render_clean_snapshot() {
         );
     }
 }
+
+#[test]
+fn wt_init_cli_supports_preset_no_warmup_dry_run_and_template_tip() {
+    let repo = TempRepo::new("init-cli");
+    let wt_dir = repo.path().join(".wt-state");
+    fs::write(repo.path().join("package.json"), r#"{"name":"demo"}"#).expect("write pkg");
+    fs::write(
+        repo.path().join("pnpm-lock.yaml"),
+        "lockfileVersion: '9.0'\n",
+    )
+    .expect("write lock");
+
+    // 1. `--dry-run --no-warmup --prepare-base` must preview without writing or calling daemon.
+    let dry = Command::new(mabox_bin())
+        .args([
+            "wt",
+            "init",
+            "--preset",
+            "auto",
+            "--no-warmup",
+            "--dry-run",
+            "--prepare-base",
+        ])
+        .arg(repo.path())
+        .env("MABOX_WORKTREES_DIR", &wt_dir)
+        .env("MABOX_NO_AUTO_DEV", "1")
+        .env("MABOX_ENDPOINT", "http://127.0.0.1:1")
+        .output()
+        .expect("run dry-run init");
+    assert!(
+        dry.status.success(),
+        "dry-run init failed: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let dry_out = String::from_utf8_lossy(&dry.stdout);
+    assert!(dry_out.contains("dry-run preview"), "stdout={dry_out}");
+    assert!(!dry_out.contains("base_warmup_cmd"), "stdout={dry_out}");
+    assert!(
+        !repo.path().join(".mabox/workspace.toml").exists(),
+        "dry-run must not write workspace.toml"
+    );
+
+    // 2. Real init with preset prints template build tip when `--template` is unset.
+    let real = Command::new(mabox_bin())
+        .args(["wt", "init", "--preset", "node"])
+        .arg(repo.path())
+        .env("MABOX_WORKTREES_DIR", &wt_dir)
+        .env("MABOX_NO_AUTO_DEV", "1")
+        .env("MABOX_ENDPOINT", "http://127.0.0.1:1")
+        .output()
+        .expect("run real init");
+    assert!(
+        real.status.success(),
+        "real init failed: {}",
+        String::from_utf8_lossy(&real.stderr)
+    );
+    let real_out = String::from_utf8_lossy(&real.stdout);
+    assert!(
+        real_out.contains("tip: for full node toolchain"),
+        "stdout={real_out}"
+    );
+    assert!(repo.path().join(".mabox/workspace.toml").is_file());
+
+    // 3. Explicit `--template` suppresses the template build tip.
+    let with_tpl = Command::new(mabox_bin())
+        .args(["wt", "init", "--preset", "node", "--template", "custom-tpl"])
+        .arg(repo.path())
+        .env("MABOX_WORKTREES_DIR", &wt_dir)
+        .env("MABOX_NO_AUTO_DEV", "1")
+        .env("MABOX_ENDPOINT", "http://127.0.0.1:1")
+        .output()
+        .expect("run init with template");
+    assert!(with_tpl.status.success());
+    let tpl_out = String::from_utf8_lossy(&with_tpl.stdout);
+    assert!(
+        !tpl_out.contains("tip: for full"),
+        "explicit --template must suppress tip: {tpl_out}"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn wt_mcp_init_tool_forwards_all_options() {
+    let repo = TempRepo::new("mcp-init");
+    let wt_dir = repo.path().join(".wt-state");
+    fs::write(repo.path().join("package.json"), r#"{"name":"demo"}"#).expect("write pkg");
+
+    let req1 = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "wt_init",
+            "arguments": {
+                "preset": "node",
+                "template": "custom-node",
+                "test_cmd": "pnpm test",
+                "storage_backend": "overlayfs",
+                "vcpu": 6,
+                "memory_mib": 8192,
+                "base_exclude": ["**/coverage"],
+                "base_warmup_cmd": "pnpm install --offline",
+                "extra_hide": ["*.secret"],
+                "allow_hosts": ["npm.internal.example"],
+                "dry_run": true
+            }
+        }
+    });
+    let req2 = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "wt_init",
+            "arguments": {
+                "preset": "node",
+                "no_warmup": true,
+                "dry_run": false
+            }
+        }
+    });
+
+    let mut child = Command::new(mabox_bin())
+        .args(["wt", "mcp", "--repo"])
+        .arg(repo.path())
+        .env("MABOX_WORKTREES_DIR", &wt_dir)
+        .env("MABOX_ENDPOINT", "http://127.0.0.1:1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mabox wt mcp");
+    {
+        let mut stdin = child.stdin.take().expect("stdin");
+        let payload = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{{}}}}\n{req1}\n{req2}\n"
+        );
+        stdin.write_all(payload.as_bytes()).expect("write stdin");
+    }
+
+    let out = child.wait_with_output().expect("wait mcp");
+    assert!(
+        out.status.success(),
+        "mcp failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).expect("utf8");
+    let lines: Vec<Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("parse jsonrpc"))
+        .collect();
+    assert_eq!(lines.len(), 3);
+
+    let r1 = &lines[1]["result"]["structuredContent"];
+    assert_eq!(r1["written"], false);
+    assert_eq!(r1["resolved_preset"]["preset"], "node");
+    assert_eq!(r1["config"]["template"], "custom-node");
+    assert_eq!(r1["config"]["test_cmd"], "pnpm test");
+    assert_eq!(r1["config"]["runtime"]["storage_backend"], "overlay-fs");
+    assert_eq!(r1["config"]["runtime"]["vcpu"], 6);
+    assert_eq!(r1["config"]["runtime"]["memory_mib"], 8192);
+    assert_eq!(
+        r1["config"]["runtime"]["base_warmup_cmd"],
+        "pnpm install --offline"
+    );
+    assert!(
+        r1["config"]["runtime"]["base_exclude"]
+            .as_array()
+            .expect("base_exclude")
+            .iter()
+            .any(|v| v == "**/coverage")
+    );
+    assert!(
+        r1["config"]["shadow"]["hide"]
+            .as_array()
+            .expect("shadow.hide")
+            .iter()
+            .any(|v| v == "*.secret")
+    );
+    assert!(
+        r1["config"]["network"]["allow_hosts"]
+            .as_array()
+            .expect("allow_hosts")
+            .iter()
+            .any(|v| v == "npm.internal.example")
+    );
+
+    let r2 = &lines[2]["result"]["structuredContent"];
+    assert_eq!(r2["written"], true);
+    assert!(r2["config"]["runtime"]["base_warmup_cmd"].is_null());
+    assert!(repo.path().join(".mabox/workspace.toml").is_file());
+}

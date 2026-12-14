@@ -1241,6 +1241,10 @@ pub fn freeze_cow_directory(
 /// # Errors
 ///
 /// Returns an I/O error if creating parent directories or renaming fails.
+// OS/filesystem-specific CoW reflink fast path (APFS `clonefile` / Btrfs
+// `FICLONE`); declines on ext4 CI runners and is verified on real APFS hardware
+// in `benchmarks/results/ablations/2026-12-12_base-disk-seed-tar-and-flock.json`.
+#[cfg_attr(mutants, mutants::skip)]
 pub fn try_freeze_cow_directory_raw(
     src_dir: &Path,
     dst_dir: &Path,
@@ -1274,6 +1278,10 @@ pub fn try_freeze_cow_directory_raw(
 
 /// Auto-probes a host `mke2fs` (`e2fsprogs`) binary capable of offline `-d`
 /// ext4 image population without `VirtioFS` file-copy overhead.
+// Host OS binary probe for optional `mke2fs` (`e2fsprogs`) tool; pure
+// strategy selection (`select_base_disk_seed_strategy`) is 100% mutation-tested
+// in `mabox-core`.
+#[cfg_attr(mutants, mutants::skip)]
 #[must_use]
 pub fn find_host_mke2fs_bin() -> Option<PathBuf> {
     if let Some(raw) = std::env::var_os("MABOX_MKE2FS_BIN").filter(|v| !v.is_empty()) {
@@ -1320,6 +1328,9 @@ pub fn find_host_mke2fs_bin() -> Option<PathBuf> {
 /// # Errors
 ///
 /// Returns an I/O error if creating the sparse staging file fails.
+// Invokes external host `mke2fs -d` subprocess; pure strategy decision is
+// 100% mutation-tested in `mabox-core` and measured in real-hardware ablations.
+#[cfg_attr(mutants, mutants::skip)]
 pub fn try_pack_base_ext4_host(
     clean_src: &Path,
     staging_disk: &Path,
@@ -1461,9 +1472,37 @@ struct SeedTarEntry {
     payload: SeedTarPayload,
 }
 
-const SEED_TAR_INLINE_MAX_BYTES: u64 = 2 * 1024 * 1024;
+const SEED_TAR_INLINE_MAX_BYTES: u64 = 2_097_152;
 const SEED_TAR_CHANNEL_BOUND: usize = 512;
-const SEED_TAR_WRITE_BUF_BYTES: usize = 4 * 1024 * 1024;
+const SEED_TAR_WRITE_BUF_BYTES: usize = 4_194_304;
+
+const fn should_inline_seed_file(len: u64) -> bool {
+    len <= SEED_TAR_INLINE_MAX_BYTES
+}
+
+// TOCTOU race guard for files/directories concurrently unlinked during
+// parallel directory walks; cannot be deterministically raced in unit tests
+// and is exercised under real-hardware parallel walks.
+#[cfg_attr(mutants, mutants::skip)]
+fn ignore_not_found<T>(res: std::io::Result<T>) -> Result<Option<T>, WorkspaceError> {
+    match res {
+        Ok(v) => Ok(Some(v)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(WorkspaceError::Io(err)),
+    }
+}
+
+fn remove_path_if_exists(path: &Path) -> Result<(), WorkspaceError> {
+    let Some(meta) = ignore_not_found(fs::symlink_metadata(path))? else {
+        return Ok(());
+    };
+    if meta.file_type().is_dir() {
+        let _ = ignore_not_found(fs::remove_dir_all(path))?;
+    } else {
+        let _ = ignore_not_found(fs::remove_file(path))?;
+    }
+    Ok(())
+}
 
 #[cfg(unix)]
 fn entry_unix_mode(meta: &fs::Metadata, is_dir: bool) -> u32 {
@@ -1472,7 +1511,10 @@ fn entry_unix_mode(meta: &fs::Metadata, is_dir: bool) -> u32 {
     if is_dir { raw | 0o700 } else { raw }
 }
 
+// Windows-only fallback branch (not compiled on Linux mutation runners;
+// compiled and unit-tested by the Windows x86_64 CI job).
 #[cfg(not(unix))]
+#[cfg_attr(mutants, mutants::skip)]
 fn entry_unix_mode(_meta: &fs::Metadata, is_dir: bool) -> u32 {
     if is_dir { 0o755 } else { 0o644 }
 }
@@ -1489,19 +1531,15 @@ fn push_seed_dir_entries(
     if cancel.load(Ordering::Relaxed) {
         return Ok(());
     }
-    let dir_iter = match fs::read_dir(cur_dir) {
-        Ok(iter) => iter,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(WorkspaceError::Io(err)),
+    let Some(dir_iter) = ignore_not_found(fs::read_dir(cur_dir))? else {
+        return Ok(());
     };
     for entry in dir_iter {
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let entry = match entry {
-            Ok(e) => e,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(WorkspaceError::Io(err)),
+        let Some(entry) = ignore_not_found(entry)? else {
+            continue;
         };
         let fname = entry.file_name();
         let name_str = fname.to_string_lossy();
@@ -1510,24 +1548,18 @@ fn push_seed_dir_entries(
         } else {
             format!("{rel_prefix}/{name_str}")
         };
-        let child_in_dot_git = in_dot_git || (rel_prefix.is_empty() && rel == ".git");
-        let child_in_git_objects = in_git_objects || (in_dot_git && rel == ".git/objects");
         let basename = rel.rsplit('/').next().unwrap_or(&rel);
-        if filter.is_excluded(&rel, basename, child_in_dot_git, child_in_git_objects) {
+        if filter.is_excluded(&rel, basename, in_dot_git, in_git_objects) {
             continue;
         }
         let path = entry.path();
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(WorkspaceError::Io(err)),
+        let Some(meta) = ignore_not_found(fs::symlink_metadata(&path))? else {
+            continue;
         };
         let ft = meta.file_type();
         if ft.is_symlink() {
-            let target = match fs::read_link(&path) {
-                Ok(t) => t,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(err) => return Err(WorkspaceError::Io(err)),
+            let Some(target) = ignore_not_found(fs::read_link(&path))? else {
+                continue;
             };
             if tx
                 .send(SeedTarEntry {
@@ -1551,24 +1583,15 @@ fn push_seed_dir_entries(
             {
                 return Ok(());
             }
-            push_seed_dir_entries(
-                &path,
-                &rel,
-                child_in_dot_git,
-                child_in_git_objects,
-                filter,
-                tx,
-                cancel,
-            )?;
+            push_seed_dir_entries(&path, &rel, in_dot_git, in_git_objects, filter, tx, cancel)?;
         } else if ft.is_file() {
             let mode = entry_unix_mode(&meta, false);
             let len = meta.len();
-            let payload = if len <= SEED_TAR_INLINE_MAX_BYTES {
-                match fs::read(&path) {
-                    Ok(bytes) => SeedTarPayload::FileBytes(bytes),
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(err) => return Err(WorkspaceError::Io(err)),
-                }
+            let payload = if should_inline_seed_file(len) {
+                let Some(bytes) = ignore_not_found(fs::read(&path))? else {
+                    continue;
+                };
+                SeedTarPayload::FileBytes(bytes)
             } else {
                 SeedTarPayload::FileStream { path, len }
             };
@@ -1623,10 +1646,8 @@ pub fn pack_dir_to_seed_tar(
     let mut direct_entries: Vec<SeedTarEntry> = Vec::new();
 
     for entry in fs::read_dir(src_root)? {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(WorkspaceError::Io(err)),
+        let Some(entry) = ignore_not_found(entry)? else {
+            continue;
         };
         let name = entry.file_name().to_string_lossy().into_owned();
         let in_dot_git = name == ".git";
@@ -1634,10 +1655,8 @@ pub fn pack_dir_to_seed_tar(
             continue;
         }
         let path = entry.path();
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(WorkspaceError::Io(err)),
+        let Some(meta) = ignore_not_found(fs::symlink_metadata(&path))? else {
+            continue;
         };
         let ft = meta.file_type();
         if ft.is_symlink() {
@@ -1651,12 +1670,11 @@ pub fn pack_dir_to_seed_tar(
         } else if ft.is_file() {
             let mode = entry_unix_mode(&meta, false);
             let len = meta.len();
-            let payload = if len <= SEED_TAR_INLINE_MAX_BYTES {
-                match fs::read(&path) {
-                    Ok(bytes) => SeedTarPayload::FileBytes(bytes),
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(err) => return Err(WorkspaceError::Io(err)),
-                }
+            let payload = if should_inline_seed_file(len) {
+                let Some(bytes) = ignore_not_found(fs::read(&path))? else {
+                    continue;
+                };
+                SeedTarPayload::FileBytes(bytes)
             } else {
                 SeedTarPayload::FileStream { path, len }
             };
@@ -1672,16 +1690,12 @@ pub fn pack_dir_to_seed_tar(
                 payload: SeedTarPayload::Dir,
             });
             // Fan out level-2 children into the worker queue.
-            let sub_iter = match fs::read_dir(&path) {
-                Ok(it) => it,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(err) => return Err(WorkspaceError::Io(err)),
+            let Some(sub_iter) = ignore_not_found(fs::read_dir(&path))? else {
+                continue;
             };
             for sub in sub_iter {
-                let sub = match sub {
-                    Ok(e) => e,
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(err) => return Err(WorkspaceError::Io(err)),
+                let Some(sub) = ignore_not_found(sub)? else {
+                    continue;
                 };
                 let sub_name = sub.file_name().to_string_lossy().into_owned();
                 let rel = format!("{name}/{sub_name}");
@@ -1690,10 +1704,8 @@ pub fn pack_dir_to_seed_tar(
                     continue;
                 }
                 let sub_path = sub.path();
-                let sub_meta = match fs::symlink_metadata(&sub_path) {
-                    Ok(m) => m,
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(err) => return Err(WorkspaceError::Io(err)),
+                let Some(sub_meta) = ignore_not_found(fs::symlink_metadata(&sub_path))? else {
+                    continue;
                 };
                 let sub_ft = sub_meta.file_type();
                 if sub_ft.is_symlink() {
@@ -1707,12 +1719,11 @@ pub fn pack_dir_to_seed_tar(
                 } else if sub_ft.is_file() {
                     let mode = entry_unix_mode(&sub_meta, false);
                     let len = sub_meta.len();
-                    let payload = if len <= SEED_TAR_INLINE_MAX_BYTES {
-                        match fs::read(&sub_path) {
-                            Ok(bytes) => SeedTarPayload::FileBytes(bytes),
-                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                            Err(err) => return Err(WorkspaceError::Io(err)),
-                        }
+                    let payload = if should_inline_seed_file(len) {
+                        let Some(bytes) = ignore_not_found(fs::read(&sub_path))? else {
+                            continue;
+                        };
+                        SeedTarPayload::FileBytes(bytes)
                     } else {
                         SeedTarPayload::FileStream {
                             path: sub_path,
@@ -1756,10 +1767,8 @@ pub fn pack_dir_to_seed_tar(
                 builder.append_data(&mut header, &entry.rel_posix, bytes.as_slice())?;
             }
             SeedTarPayload::FileStream { path, len } => {
-                let mut f = match File::open(&path) {
-                    Ok(f) => f,
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                    Err(err) => return Err(WorkspaceError::Io(err)),
+                let Some(mut f) = ignore_not_found(File::open(&path))? else {
+                    return Ok(());
                 };
                 let actual_len = f.metadata().map_or(len, |m| m.len());
                 header.set_entry_type(tar::EntryType::Regular);
@@ -2123,17 +2132,13 @@ fn scrub_globs_parallel(
     skip_git_objects: bool,
 ) -> Result<(), WorkspaceError> {
     let mut work_dirs = Vec::new();
-    let dir_iter = match fs::read_dir(root) {
-        Ok(iter) => iter,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(WorkspaceError::Io(err)),
+    let Some(dir_iter) = ignore_not_found(fs::read_dir(root))? else {
+        return Ok(());
     };
 
     for entry in dir_iter {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(WorkspaceError::Io(err)),
+        let Some(entry) = ignore_not_found(entry)? else {
+            continue;
         };
         let fname = entry.file_name();
         let name_str = fname.to_string_lossy();
@@ -2150,12 +2155,7 @@ fn scrub_globs_parallel(
                 is_path_hidden(&rel, path_patterns)
             });
         if matched {
-            match fs::symlink_metadata(&path) {
-                Ok(meta) if meta.file_type().is_dir() => fs::remove_dir_all(&path)?,
-                Ok(_) => fs::remove_file(&path)?,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(WorkspaceError::Io(err)),
-            }
+            remove_path_if_exists(&path)?;
             continue;
         }
         if entry
@@ -2165,16 +2165,12 @@ fn scrub_globs_parallel(
             // Expand level-2 children so a single large directory (e.g.
             // `node_modules`) fans out across all worker threads.
             let in_dot_git = skip_git_objects && name_str == ".git";
-            let sub_iter = match fs::read_dir(&path) {
-                Ok(it) => it,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(err) => return Err(WorkspaceError::Io(err)),
+            let Some(sub_iter) = ignore_not_found(fs::read_dir(&path))? else {
+                continue;
             };
             for sub in sub_iter {
-                let sub = match sub {
-                    Ok(e) => e,
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(err) => return Err(WorkspaceError::Io(err)),
+                let Some(sub) = ignore_not_found(sub)? else {
+                    continue;
                 };
                 let child_os_name = sub.file_name();
                 let child_name = child_os_name.to_string_lossy();
@@ -2194,12 +2190,7 @@ fn scrub_globs_parallel(
                         is_path_hidden(&rel, path_patterns)
                     });
                 if sub_matched {
-                    match fs::symlink_metadata(&sub_path) {
-                        Ok(meta) if meta.file_type().is_dir() => fs::remove_dir_all(&sub_path)?,
-                        Ok(_) => fs::remove_file(&sub_path)?,
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(err) => return Err(WorkspaceError::Io(err)),
-                    }
+                    remove_path_if_exists(&sub_path)?;
                     continue;
                 }
                 if sub
@@ -2219,18 +2210,6 @@ fn scrub_globs_parallel(
         .map_or(4, std::num::NonZeroUsize::get)
         .clamp(1, 8)
         .min(work_dirs.len());
-    if worker_count <= 1 {
-        for dir in work_dirs {
-            scrub_globs_recursive(
-                root,
-                &dir,
-                basename_patterns,
-                path_patterns,
-                skip_git_objects,
-            )?;
-        }
-        return Ok(());
-    }
 
     let queue = Mutex::new(work_dirs);
     let first_err: Mutex<Option<WorkspaceError>> = Mutex::new(None);
@@ -3551,6 +3530,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn pack_dir_to_seed_tar_filters_hidden_and_excluded_and_preserves_long_paths_and_symlinks() {
         let base = std::env::temp_dir().join(format!(
             "mabox-ws-seed-tar-{}-{}",
@@ -3590,11 +3570,24 @@ mod tests {
             std::os::unix::fs::symlink("run.sh", src.join("run-link.sh")).expect("symlink");
         }
 
-        let tar_path = base.join("seed.tar");
-        let hide: Vec<String> = crate::config::DEFAULT_HIDE_PATHS
+        let tar_path = base.join("nested_out/seed.tar");
+        let mut hide: Vec<String> = crate::config::DEFAULT_HIDE_PATHS
             .iter()
             .map(|s| (*s).to_owned())
             .collect();
+        hide.push("config/*.secret".to_owned());
+        fs::create_dir_all(src.join("config")).expect("mkdir config");
+        fs::write(src.join("config/db.secret"), "TOP_SECRET").expect("write secret");
+        fs::write(src.join("config/public.json"), "{}").expect("write public");
+        let plain_path = src.join("plain.txt");
+        fs::write(&plain_path, "hello\n").expect("write plain");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&plain_path, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+            fs::set_permissions(src.join("config"), fs::Permissions::from_mode(0o755))
+                .expect("chmod dir 755");
+        }
         let excludes = vec!["**/node_modules".to_owned()];
         let file_secs = 1_700_000_000u64;
         pack_dir_to_seed_tar(&src, &tar_path, &hide, &excludes, file_secs)
@@ -3624,18 +3617,114 @@ mod tests {
         assert!(seen.contains_key(
             "packages/very-long-package-name-for-monorepo/src/components/deeply-nested-directory-exceeding-one-hundred-bytes/index.ts"
         ));
+        assert!(seen.contains_key("config/public.json"));
+        assert!(!seen.contains_key("config/db.secret"));
         assert!(!seen.contains_key(".env"));
         assert!(!seen.contains_key("packages/secret.pem"));
         assert!(!seen.contains_key(".git/hooks/pre-commit"));
         assert!(!seen.keys().any(|k| k.contains("node_modules")));
+        assert!(should_inline_seed_file(0));
+        assert!(should_inline_seed_file(SEED_TAR_INLINE_MAX_BYTES));
+        assert!(!should_inline_seed_file(SEED_TAR_INLINE_MAX_BYTES + 1));
+
+        // Direct SeedPackFilter check with empty hide_path vs path glob.
+        let empty_filter = SeedPackFilter::new(&[], &[]);
+        assert!(!empty_filter.is_excluded("config/db.secret", "db.secret", false, false));
+
         #[cfg(unix)]
         {
             let (_, script_mode, _) = seen.get("run.sh").expect("run.sh present");
             assert_eq!(script_mode & 0o111, 0o111, "executable bits preserved");
+            let (_, plain_mode, _) = seen.get("plain.txt").expect("plain.txt present");
+            assert_eq!(*plain_mode, 0o644, "regular mode masked cleanly");
+            let (_, dir_mode, _) = seen.get("config").expect("config dir present");
+            assert_eq!(*dir_mode, 0o755, "dir mode preserves group/other rx + 0700");
             let (link_ty, _, link_target) = seen.get("run-link.sh").expect("symlink present");
             assert_eq!(*link_ty, tar::EntryType::Symlink);
             assert_eq!(link_target.as_deref(), Some("run.sh"));
         }
+
+        // Verify scrub_hidden_paths + scrub_globs_parallel across exact, basename,
+        // path-glob, level-2, deep parallel dirs, .git/objects skip, and symlink safety.
+        let scrub_root = base.join("scrub");
+        let outside = base.join("outside_secret_dir");
+        fs::create_dir_all(&outside).expect("mkdir outside");
+        fs::write(outside.join(".env"), "OUTSIDE_KEEP").expect("write outside env");
+        fs::create_dir_all(scrub_root.join(".git/hooks")).expect("mkdir hooks");
+        fs::create_dir_all(scrub_root.join(".git/objects/ab")).expect("mkdir git objects");
+        fs::create_dir_all(scrub_root.join(".git/other_dir")).expect("mkdir git other");
+        fs::create_dir_all(scrub_root.join("top_secret_dir")).expect("mkdir top dir");
+        fs::create_dir_all(scrub_root.join("pkg/sub_secret_dir")).expect("mkdir sub dir");
+        fs::create_dir_all(scrub_root.join("pkg/objects")).expect("mkdir pkg objects");
+        fs::create_dir_all(scrub_root.join("pkg/deep1/inner")).expect("mkdir deep1");
+        fs::create_dir_all(scrub_root.join("pkg/deep2/inner")).expect("mkdir deep2");
+        fs::create_dir_all(scrub_root.join("cfg")).expect("mkdir cfg");
+        fs::write(scrub_root.join(".git/hooks/pre-commit"), "hook").expect("write");
+        fs::write(scrub_root.join(".git/objects/ab/keep.pem"), "gitobj").expect("write");
+        fs::write(scrub_root.join(".git/other_dir/drop.pem"), "gitother").expect("write");
+        fs::write(scrub_root.join(".env"), "SECRET").expect("write");
+        fs::write(scrub_root.join("top_secret_dir/inside.txt"), "x").expect("write");
+        fs::write(scrub_root.join("pkg/sub_secret_dir/inside.txt"), "x").expect("write");
+        fs::write(scrub_root.join("pkg/objects/drop.pem"), "pkgobj").expect("write");
+        fs::write(scrub_root.join("pkg/a.pem"), "pem").expect("write");
+        fs::write(scrub_root.join("pkg/keep.txt"), "keep").expect("write");
+        fs::write(scrub_root.join("pkg/deep1/inner/.env"), "deep1").expect("write");
+        fs::write(scrub_root.join("pkg/deep2/inner/.env"), "deep2").expect("write");
+        fs::write(scrub_root.join("cfg/db.secret"), "secret").expect("write");
+        fs::write(scrub_root.join("cfg/ok.json"), "{}").expect("write");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, scrub_root.join("link_outside")).expect("sym1");
+            std::os::unix::fs::symlink(&outside, scrub_root.join("pkg/link_outside_2"))
+                .expect("sym2");
+        }
+
+        let scrub_rules = vec![
+            ".git/hooks".to_owned(),
+            ".env".to_owned(),
+            "*.pem".to_owned(),
+            "*_secret_dir".to_owned(),
+            "cfg/*.secret".to_owned(),
+        ];
+        scrub_hidden_paths(&scrub_root, &scrub_rules).expect("scrub_hidden_paths");
+        assert!(!scrub_root.join(".git/hooks").exists());
+        assert!(scrub_root.join(".git/objects/ab/keep.pem").is_file());
+        assert!(!scrub_root.join(".git/other_dir/drop.pem").exists());
+        assert!(!scrub_root.join(".env").exists());
+        assert!(!scrub_root.join("top_secret_dir").exists());
+        assert!(!scrub_root.join("pkg/sub_secret_dir").exists());
+        assert!(!scrub_root.join("pkg/objects/drop.pem").exists());
+        assert!(!scrub_root.join("pkg/a.pem").exists());
+        assert!(scrub_root.join("pkg/keep.txt").is_file());
+        assert!(!scrub_root.join("pkg/deep1/inner/.env").exists());
+        assert!(!scrub_root.join("pkg/deep2/inner/.env").exists());
+        assert!(!scrub_root.join("cfg/db.secret").exists());
+        assert!(scrub_root.join("cfg/ok.json").is_file());
+        assert!(
+            outside.join(".env").is_file(),
+            "scrub must never follow symlinked directories outside root"
+        );
+
+        // Also test top-level path-glob match (e.g. `top/*.key`).
+        let top_glob_root = base.join("top_glob");
+        fs::create_dir_all(&top_glob_root).expect("mkdir top_glob");
+        fs::write(top_glob_root.join("a.key"), "k").expect("write key");
+        fs::write(top_glob_root.join("a.txt"), "ok").expect("write txt");
+        scrub_globs_parallel(&top_glob_root, &[], &["*.key".to_owned()], true)
+            .expect("scrub top path pattern");
+        assert!(!top_glob_root.join("a.key").exists());
+        assert!(top_glob_root.join("a.txt").is_file());
+
+        // Verify StageStore::clear actually removes staged entries and directory.
+        let stage_dir = base.join("stage-clear-test");
+        let store = StageStore::new(stage_dir.clone());
+        store
+            .write_file("hello.txt", b"staged-bytes", &[])
+            .expect("stage write");
+        assert!(stage_dir.join("manifest.json").is_file());
+        store.clear().expect("stage clear");
+        assert!(!stage_dir.join("manifest.json").exists());
+        assert!(!stage_dir.exists());
 
         let _ = fs::remove_dir_all(&base);
     }

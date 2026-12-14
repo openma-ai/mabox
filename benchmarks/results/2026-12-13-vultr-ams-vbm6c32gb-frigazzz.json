@@ -1,0 +1,240 @@
+{
+  "schema_version": "1.0",
+  "run_id": "20261213T163704Z_vultr_vbm-6c-32gb_all6",
+  "timestamp_utc": "2026-12-13T16:37:04Z",
+  "profile": "exploratory",
+  "notes": "Single-node Vultr ams vbm-6c-32gb L0 bare metal (main @ 36b48996 + PR #258 fixed full-toolchain dev-rootfs.ext4 + PR #249 4K/2M Golden Snapshots), 6/7 production checks active (PG17 TLS, CN-mTLS, TAP+nftables, 85pct memory guardrail, R2 weur object store, external GCP europe-west4-a public HTTPS TLS 1.3); multi_node_private_network=false",
+  "git": {
+    "commit": "unknown",
+    "branch": "unknown",
+    "before_commit": null,
+    "pr_url": null
+  },
+  "environment": {
+    "provider": "vultr",
+    "region": "ams",
+    "instance_type": "vbm-6c-32gb",
+    "virtualization": "l0_bare_metal",
+    "cpu_model": "Intel(R) Xeon(R) E-2286G CPU @ 4.00GHz",
+    "vcpus": 12,
+    "memory_gib": 31.1,
+    "local_nvme": "1x894GB Intel SSDSC2KG96 Enterprise SSD XFS reflink=1",
+    "kernel": "7.0.0-1021-gcp",
+    "firecracker_version": null,
+    "object_store_provider": "s3",
+    "object_store_bucket": "mabox-lab-tmp-weur-mlab6a0120f8",
+    "control_plane_topology": "https://95.179.129.13",
+    "client_network_origin": "public_internet",
+    "client_region": "europe-west4-a",
+    "client_provider": "gcp-external-eu",
+    "public_https_rtt_ms": 29.16
+  },
+  "production_checks": {
+    "postgres_normalized": true,
+    "mtls_and_token_auth": true,
+    "tap_and_nftables_firewall": true,
+    "memory_guardrail_85pct": true,
+    "real_remote_object_store": true,
+    "multi_node_private_network": false,
+    "single_hardware_profile": true
+  },
+  "pricing": {
+    "pricing_model": "1yr_ri_no_upfront",
+    "host_hourly_usd": 0.253,
+    "active_2c_2g_slots_100pct": 6,
+    "unit_cost_2c_2g_100pct_usd_hr": 0.0422,
+    "unit_cost_2c_2g_70pct_usd_hr": 0.0602,
+    "notes": "Single-SKU vultr vbm-6c-32gb (ams) ledger (1yr_ri_no_upfront)."
+  },
+  "suites": {
+    "frigazzz": {
+      "cold_create_first_exec_tti": {
+        "n": 5,
+        "samples_ms": [
+          265.08,
+          240.49,
+          226.26,
+          218.7,
+          222.97
+        ],
+        "min_ms": 218.7,
+        "p50_ms": 226.26,
+        "mean_ms": 234.7,
+        "p95_ms": 260.16,
+        "p99_ms": 264.1,
+        "max_ms": 265.08
+      },
+      "frigazzz_weighted_readiness": {
+        "weights": {
+          "latency": 0.5,
+          "reliability": 0.5
+        },
+        "latency_score": 95.47,
+        "reliability_score": 100.0,
+        "weighted_score_0_to_100": 97.74
+      },
+      "multi_turn_20_tool_audit": {
+        "turns": 20,
+        "oracles_verified": "20/20",
+        "via_edge_proxy": true,
+        "fs_write": {
+          "n": 20,
+          "samples_ms": [
+            67.41,
+            40.37,
+            37.65,
+            37.57,
+            38.25,
+            39.87,
+            37.41,
+            36.49,
+            38.29,
+            34.92,
+            40.41,
+            35.22,
+            34.24,
+            37.71,
+            36.73,
+            34.66,
+            35.74,
+            36.75,
+            41.44,
+            50.85
+          ],
+          "min_ms": 34.24,
+          "p50_ms": 37.61,
+          "mean_ms": 39.6,
+          "p95_ms": 51.68,
+          "p99_ms": 64.26,
+          "max_ms": 67.41
+        },
+        "fs_stat": {
+          "n": 20,
+          "samples_ms": [
+            21.9,
+            22.79,
+            22.85,
+            22.77,
+            26.53,
+            26.77,
+            25.25,
+            26.31,
+            25.49,
+            22.32,
+            26.54,
+            24.39,
+            25.46,
+            25.59,
+            24.82,
+            21.83,
+            26.9,
+            25.56,
+            27.7,
+            29.4
+          ],
+          "min_ms": 21.83,
+          "p50_ms": 25.48,
+          "mean_ms": 25.06,
+          "p95_ms": 27.79,
+          "p99_ms": 29.08,
+          "max_ms": 29.4
+        },
+        "fs_read": {
+          "n": 20,
+          "samples_ms": [
+            68.38,
+            69.04,
+            63.08,
+            67.59,
+            65.68,
+            57.09,
+            53.29,
+            70.0,
+            70.17,
+            65.69,
+            52.38,
+            68.91,
+            51.38,
+            66.22,
+            68.03,
+            70.43,
+            67.24,
+            71.24,
+            68.15,
+            68.46
+          ],
+          "min_ms": 51.38,
+          "p50_ms": 67.81,
+          "mean_ms": 65.12,
+          "p95_ms": 70.47,
+          "p99_ms": 71.09,
+          "max_ms": 71.24
+        },
+        "exec_sha256_oracle": {
+          "n": 20,
+          "samples_ms": [
+            149.41,
+            77.88,
+            46.58,
+            74.32,
+            76.92,
+            71.5,
+            67.1,
+            75.06,
+            74.91,
+            72.24,
+            69.57,
+            70.72,
+            69.54,
+            75.94,
+            74.81,
+            40.24,
+            69.85,
+            57.69,
+            74.05,
+            75.29
+          ],
+          "min_ms": 40.24,
+          "p50_ms": 73.14,
+          "mean_ms": 73.18,
+          "p95_ms": 81.46,
+          "p99_ms": 135.82,
+          "max_ms": 149.41
+        }
+      },
+      "same_node_stateful_pause_resume": {
+        "cycles": [
+          {
+            "cycle": 1,
+            "pause_ms": 427.76,
+            "resume_api_ms": 205.93,
+            "resume_plus_ram_verify_ms": 482.04,
+            "ram_scan_ms": 254.9
+          },
+          {
+            "cycle": 2,
+            "pause_ms": 432.24,
+            "resume_api_ms": 170.53,
+            "resume_plus_ram_verify_ms": 429.84,
+            "ram_scan_ms": 233.07
+          },
+          {
+            "cycle": 3,
+            "pause_ms": 384.99,
+            "resume_api_ms": 435.45,
+            "resume_plus_ram_verify_ms": 697.8,
+            "ram_scan_ms": 241.63
+          }
+        ],
+        "pause_p50_ms": 427.76,
+        "resume_plus_ram_verify_p50_ms": 482.04
+      },
+      "unit_economics": {
+        "usd_per_vcpu_sec_100pct": 5.86e-06,
+        "usd_per_vcpu_sec_70pct": 8.37e-06,
+        "usd_per_gib_sec_100pct": 2.26e-06,
+        "usd_per_gib_sec_70pct": 3.23e-06
+      }
+    }
+  }
+}

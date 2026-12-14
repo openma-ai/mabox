@@ -1,0 +1,89 @@
+{
+  "schema_version": "1.0",
+  "run_id": "20261213T163645Z_vultr_vbm-6c-32gb_all6",
+  "timestamp_utc": "2026-12-13T16:36:45Z",
+  "profile": "exploratory",
+  "notes": "Single-node Vultr ams vbm-6c-32gb L0 bare metal (main @ 36b48996 + PR #258 fixed full-toolchain dev-rootfs.ext4 + PR #249 4K/2M Golden Snapshots), 6/7 production checks active (PG17 TLS, CN-mTLS, TAP+nftables, 85pct memory guardrail, R2 weur object store, external GCP europe-west4-a public HTTPS TLS 1.3); multi_node_private_network=false",
+  "git": {
+    "commit": "unknown",
+    "branch": "unknown",
+    "before_commit": null,
+    "pr_url": null
+  },
+  "environment": {
+    "provider": "vultr",
+    "region": "ams",
+    "instance_type": "vbm-6c-32gb",
+    "virtualization": "l0_bare_metal",
+    "cpu_model": "Intel(R) Xeon(R) E-2286G CPU @ 4.00GHz",
+    "vcpus": 12,
+    "memory_gib": 31.1,
+    "local_nvme": "1x894GB Intel SSDSC2KG96 Enterprise SSD XFS reflink=1",
+    "kernel": "7.0.0-1021-gcp",
+    "firecracker_version": null,
+    "object_store_provider": "s3",
+    "object_store_bucket": "mabox-lab-tmp-weur-mlab6a0120f8",
+    "control_plane_topology": "https://95.179.129.13",
+    "client_network_origin": "public_internet",
+    "client_region": "europe-west4-a",
+    "client_provider": "gcp-external-eu",
+    "public_https_rtt_ms": 23.62
+  },
+  "production_checks": {
+    "postgres_normalized": true,
+    "mtls_and_token_auth": true,
+    "tap_and_nftables_firewall": true,
+    "memory_guardrail_85pct": true,
+    "real_remote_object_store": true,
+    "multi_node_private_network": false,
+    "single_hardware_profile": true
+  },
+  "pricing": {
+    "pricing_model": "1yr_ri_no_upfront",
+    "host_hourly_usd": 0.253,
+    "active_2c_2g_slots_100pct": 6,
+    "unit_cost_2c_2g_100pct_usd_hr": 0.0422,
+    "unit_cost_2c_2g_70pct_usd_hr": 0.0602,
+    "notes": "Single-SKU vultr vbm-6c-32gb (ams) ledger (1yr_ri_no_upfront)."
+  },
+  "suites": {
+    "runson": {
+      "shape": "8C/16G",
+      "node_id": "node-l0-a",
+      "first_exec_tti_ms": 616.63,
+      "hardware_probe": {
+        "nproc": 8,
+        "openssl_sha256_1t_mbps": 608.1,
+        "openssl_sha256_8t_mbps": 3529.81,
+        "fio_4k_4j_iops": 326189.6,
+        "fio_4k_4j_mbps": 1274.18
+      },
+      "cache_4gib": {
+        "raw_size_gib": 4.0,
+        "compression": "zstd -1 -T0",
+        "archive_mib": 0.72,
+        "save_s": 1.55,
+        "save_mbps": 2638.8,
+        "restore_s": 3.74,
+        "restore_mbps": 1095.3,
+        "verified": true
+      },
+      "ts_opencode_cold_build": {
+        "ok": true,
+        "rc": 0,
+        "wall_s": 43.08,
+        "stdout_tail": "ecuting 79dcc4148f52fa8f\n@opencode/cli:typecheck: $ bun check --no-script -b\n@opencode/tui:typecheck: \u2713 No type errors in 2,148 files across 2 projects [4.93s]\n@opencode/cli-rs:typecheck: cache miss, executing 5d7570725ee5fe71\n@opencode/cli-rs:typecheck: $ bun check --no-script\n@opencode/cli-rs:typecheck: \u2713 No type errors in 1,179 files [2.57s]\n@opencode/sdk:typecheck: \u2713 No type errors in 1,727 files across 2 projects [5.49s]\n@opencode/cli:typecheck: \u2713 No type errors in 2,317 files across 2 projects [4.62s]\n\n Tasks:    35 successful, 35 total\nCached:    0 cached, 35 total\n  Time:    27.118s \n\n",
+        "stderr_tail": "",
+        "est_cost_usd_70pct": 0.00288
+      },
+      "rust_spotify_player_cold_build": {
+        "ok": false,
+        "rc": 101,
+        "wall_s": 0.7,
+        "stdout_tail": "",
+        "stderr_tail": "Cloning into '/tmp/spotify-player'...\nerror: no such command: `fmt`\n\nhelp: a command with a similar name exists: `fix`\n\nhelp: view all installed commands with `cargo --list`\nhelp: find a package to install `fmt` with `cargo search cargo-fmt`\n",
+        "est_cost_usd_70pct": 5e-05
+      }
+    }
+  }
+}

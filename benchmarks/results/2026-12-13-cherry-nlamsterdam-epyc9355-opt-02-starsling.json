@@ -1,0 +1,166 @@
+{
+  "schema_version": "1.0",
+  "run_id": "20261213T092504Z_cherry_amd-epyc-9355_all6",
+  "timestamp_utc": "2026-12-13T09:25:04Z",
+  "profile": "exploratory",
+  "notes": "Single-node Cherry NL-Amsterdam amd-epyc-9355 bare metal (perf/computesdk-oci-dax-burst-opt @ 899f81ea), 6/7 production checks active, external GCP europe-west4-a public internet",
+  "git": {
+    "commit": "899f81ea",
+    "branch": "perf/computesdk-oci-dax-burst-opt",
+    "before_commit": null,
+    "pr_url": null
+  },
+  "environment": {
+    "provider": "cherry",
+    "region": "NL-Amsterdam",
+    "instance_type": "amd-epyc-9355",
+    "virtualization": "l0_bare_metal",
+    "cpu_model": "AMD EPYC 9355P 32-Core Processor",
+    "vcpus": 64,
+    "memory_gib": 188.3,
+    "local_nvme": "1x960GB Micron 7450 PRO NVMe XFS reflink=1",
+    "kernel": "7.0.0-1021-gcp",
+    "firecracker_version": null,
+    "object_store_provider": "s3",
+    "object_store_bucket": "mabox-lab-tmp-weur-mlab7de39f08",
+    "control_plane_topology": "https://84.32.64.176",
+    "client_network_origin": "public_internet",
+    "client_region": "europe-west4-a",
+    "client_provider": "gcp-external-eu",
+    "public_https_rtt_ms": 21.89
+  },
+  "production_checks": {
+    "postgres_normalized": true,
+    "mtls_and_token_auth": true,
+    "tap_and_nftables_firewall": true,
+    "memory_guardrail_85pct": true,
+    "real_remote_object_store": true,
+    "multi_node_private_network": false,
+    "single_hardware_profile": true
+  },
+  "pricing": {
+    "pricing_model": "on_demand",
+    "host_hourly_usd": 1.11,
+    "active_2c_2g_slots_100pct": 32,
+    "unit_cost_2c_2g_100pct_usd_hr": 0.0347,
+    "unit_cost_2c_2g_70pct_usd_hr": 0.0496,
+    "notes": "Single-SKU cherry amd-epyc-9355 (NL-Amsterdam) ledger (on_demand)."
+  },
+  "suites": {
+    "starsling": {
+      "shape": "4C/8G",
+      "repos": {
+        "better_auth": {
+          "repo_url": "https://github.com/better-auth/better-auth.git",
+          "first_exec_tti_ms": 223.85,
+          "clone": {
+            "ok": true,
+            "rc": 0,
+            "wall_s": 2.17,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          },
+          "install": {
+            "ok": false,
+            "rc": 1,
+            "wall_s": 1.22,
+            "stdout_tail": "",
+            "stderr_tail": "npm error code EUNSUPPORTEDPROTOCOL\nnpm error Unsupported URL Type \"catalog:\": catalog:vitest\nnpm notice\nnpm notice New major version of npm available! 10.9.9 -> 12.2.3\nnpm notice Changelog: https://github.com/npm/cli/releases/tag/v12.2.3\nnpm notice To update run: npm install -g npm@12.2.3\nnpm notice\nnpm error A complete log of this run can be found in: /.npm/_logs/2026-12-13T09_24_07_932Z-debug-0.log\n"
+          },
+          "build_or_typecheck": {
+            "ok": false,
+            "skipped": true
+          },
+          "total_wall_s": 3.39,
+          "all_phases_ok": false
+        },
+        "mastra": {
+          "repo_url": "https://github.com/mastra-ai/mastra.git",
+          "first_exec_tti_ms": 275.85,
+          "clone": {
+            "ok": true,
+            "rc": 0,
+            "wall_s": 12.96,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          },
+          "install": {
+            "ok": false,
+            "rc": 1,
+            "wall_s": 0.53,
+            "stdout_tail": "",
+            "stderr_tail": "npm error code EUNSUPPORTEDPROTOCOL\nnpm error Unsupported URL Type \"workspace:\": workspace:*\nnpm notice\nnpm notice New major version of npm available! 10.9.9 -> 12.2.3\nnpm notice Changelog: https://github.com/npm/cli/releases/tag/v12.2.3\nnpm notice To update run: npm install -g npm@12.2.3\nnpm notice\nnpm error A complete log of this run can be found in: /.npm/_logs/2026-12-13T09_24_22_490Z-debug-0.log\n"
+          },
+          "build_or_typecheck": {
+            "ok": false,
+            "skipped": true
+          },
+          "total_wall_s": 13.49,
+          "all_phases_ok": false
+        },
+        "openclaw": {
+          "repo_url": "https://github.com/openclaw/openclaw.git",
+          "first_exec_tti_ms": 281.06,
+          "clone": {
+            "ok": true,
+            "rc": 0,
+            "wall_s": 39.22,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          },
+          "install": {
+            "ok": false,
+            "rc": 1,
+            "wall_s": 1.89,
+            "stdout_tail": "",
+            "stderr_tail": "npm error code EUNSUPPORTEDPROTOCOL\nnpm error Unsupported URL Type \"workspace:\": workspace:*\nnpm notice\nnpm notice New major version of npm available! 10.9.9 -> 12.2.3\nnpm notice Changelog: https://github.com/npm/cli/releases/tag/v12.2.3\nnpm notice To update run: npm install -g npm@12.2.3\nnpm notice\nnpm error A complete log of this run can be found in: /.npm/_logs/2026-12-13T09_25_02_645Z-debug-0.log\n"
+          },
+          "build_or_typecheck": {
+            "ok": false,
+            "skipped": true
+          },
+          "total_wall_s": 41.11,
+          "all_phases_ok": false
+        }
+      },
+      "hardware_and_network": {
+        "fio_error": "fio binary not installed in base image",
+        "hardlinks_50k": {
+          "count": 50000,
+          "wall_ms": 316.13,
+          "links_per_sec": 158161.3
+        },
+        "stream_triad_mbps": 58159.3,
+        "registry_latency_ms": {
+          "https://github.com": {
+            "dns_ms": 1.69,
+            "connect_ms": 8.99,
+            "ttfb_ms": 35.7
+          },
+          "https://registry.npmjs.org": {
+            "dns_ms": 2.17,
+            "connect_ms": 3.2,
+            "ttfb_ms": 27.56
+          },
+          "https://pypi.org": {
+            "dns_ms": 1.28,
+            "connect_ms": 1.88,
+            "ttfb_ms": 20.26
+          },
+          "https://crates.io": {
+            "dns_ms": 3.61,
+            "connect_ms": 4.4,
+            "ttfb_ms": 25.67
+          },
+          "https://ghcr.io": {
+            "dns_ms": 0.9,
+            "connect_ms": 7.86,
+            "ttfb_ms": 158.91
+          }
+        },
+        "imds_ssrf_blocked": true,
+        "first_exec_tti_ms": 274.02
+      }
+    }
+  }
+}

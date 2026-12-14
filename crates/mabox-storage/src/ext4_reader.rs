@@ -225,7 +225,7 @@ impl Read for Ext4InodeChunkReader<'_> {
             if self.offset >= self.inode.size {
                 return Ok(0);
             }
-            let remaining = self.inode.size - self.offset;
+            let remaining = self.inode.size.saturating_sub(self.offset);
             let to_read = remaining.min(Self::CHUNK_BYTES);
             let chunk = self
                 .reader
@@ -687,7 +687,7 @@ impl Ext4Reader {
             } else if child.is_file() {
                 let size = child.size;
                 let mut out_file = File::create(&target_path)?;
-                let mut chunk_reader = Ext4InodeChunkReader::new(self, child);
+                let mut chunk_reader = Ext4InodeChunkReader::new(self, child).take(size);
                 io::copy(&mut chunk_reader, &mut out_file)?;
                 #[cfg(unix)]
                 {
@@ -1621,21 +1621,34 @@ mod tests {
         assert!(stats_a.files >= 2);
         assert!(stats_a.symlinks >= 1);
 
-        // Verify tar entries parse back cleanly with exact POSIX modes.
+        // Verify tar entries parse back cleanly with exact POSIX modes AND exact bytes.
         let mut archive = tar::Archive::new(std::io::Cursor::new(&tar_a));
         let mut paths = BTreeMap::new();
+        let mut tar_contents: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         for entry in archive.entries().expect("entries") {
-            let entry = entry.expect("entry");
+            let mut entry = entry.expect("entry");
             let mode = entry.header().mode().expect("mode");
-            paths.insert(
-                entry.path().expect("path").to_string_lossy().into_owned(),
-                mode,
-            );
+            let path = entry.path().expect("path").to_string_lossy().into_owned();
+            if entry.header().entry_type().is_file() {
+                let mut data = Vec::new();
+                entry.read_to_end(&mut data).expect("read tar entry data");
+                tar_contents.insert(path.clone(), data);
+            }
+            paths.insert(path, mode);
         }
         assert_eq!(paths.get("etc/os-release"), Some(&0o644));
         assert_eq!(paths.get("workspace/README.md"), Some(&0o644));
         assert_eq!(paths.get("etc"), Some(&0o755));
         assert!(paths.contains_key("link_to_readme"));
+        let expected_os_release = r1
+            .read_file("/etc/os-release", None)
+            .expect("read /etc/os-release")
+            .data;
+        assert_ne!(expected_os_release.len(), 0);
+        assert_eq!(
+            tar_contents.get("etc/os-release"),
+            Some(&expected_os_release)
+        );
 
         // Exact boundary checks for `is_ext4_image_file`, chunk constant, safe names,
         // `lost+found` filtering, permission bits, and `max_depth` enforcement.
@@ -1678,6 +1691,10 @@ mod tests {
         let ext_stats = r3.extract_to_dir(&out_dir).expect("extract_to_dir");
         assert_eq!(ext_stats, stats_a);
         assert!(out_dir.join("etc/os-release").is_file());
+        assert_eq!(
+            std::fs::read(out_dir.join("etc/os-release")).expect("read extracted os-release"),
+            expected_os_release
+        );
         assert!(out_dir.join("workspace/README.md").is_file());
         #[cfg(unix)]
         {

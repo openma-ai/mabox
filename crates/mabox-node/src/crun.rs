@@ -3022,12 +3022,29 @@ impl CrunRuntime {
             ));
         }
 
-        // 3. Direct `cas://<sha256>` EROFS blob (local CAS or lazy RootfsChunkIndex).
-        if let Some(Ok(digest)) = parse_cas_ref(trimmed)
-            && let Ok(Some(backing)) =
+        // 3. Direct `cas://<sha256>` EROFS blob (local CAS or lazy RootfsChunkIndex),
+        //    or on-demand zero-mount `L3 ext4 -> .erofs` lazy conversion (`singleflight`).
+        if let Some(Ok(digest)) = parse_cas_ref(trimmed) {
+            if let Ok(Some(backing)) =
                 resolve_cas_erofs_backing(&self.config.storage, &sparse_cache, &digest)
-        {
-            return Some((digest.as_str().to_owned(), backing));
+            {
+                return Some((digest.as_str().to_owned(), backing));
+            }
+            if let Ok(Some(converted)) = crate::lazy_erofs::global_lazy_erofs_coordinator()
+                .ensure_erofs_for_cas_ext4(
+                    &self.config.storage,
+                    &self.config.work_dir,
+                    &digest,
+                    None,
+                )
+                && let Ok(Some(backing)) = resolve_cas_erofs_backing(
+                    &self.config.storage,
+                    &sparse_cache,
+                    &converted.erofs_digest,
+                )
+            {
+                return Some((converted.erofs_digest.as_str().to_owned(), backing));
+            }
         }
 
         None

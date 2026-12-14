@@ -65,6 +65,7 @@ pub mod evacuate_hydrate;
 pub mod exchange_vfs;
 mod gvisor;
 pub mod isolate;
+pub mod lazy_erofs;
 mod linux_ns;
 mod local;
 pub mod metrics;

@@ -4230,6 +4230,7 @@ impl GVisorRuntime {
     /// 3. Direct `cas://<sha256>` blob carrying EROFS v1 magic,
     /// 4. Cached OCI image `.erofs` artifact (auto-packed on OCI pull when
     ///    `runsc` supports EROFS).
+    #[allow(clippy::too_many_lines)]
     fn resolve_erofs_backing_for_launch(
         &self,
         spec: &SandboxSpec,
@@ -4271,12 +4272,21 @@ impl GVisorRuntime {
             ));
         }
 
-        // 3. Direct `cas://<sha256>` EROFS image (local CAS or lazy RootfsChunkIndex).
-        if let Some(Ok(digest)) = parse_cas_ref(trimmed)
-            && let Ok(Some(backing)) =
+        // 3. Direct `cas://<sha256>` EROFS image (local CAS or lazy RootfsChunkIndex),
+        //    or on-demand zero-mount `L3 ext4 -> .erofs` lazy conversion (`singleflight`).
+        if let Some(Ok(digest)) = parse_cas_ref(trimmed) {
+            if let Ok(Some(backing)) =
                 resolve_cas_erofs_backing(&self.storage, &sparse_cache, &digest)
-        {
-            return Some((backing, TemplateOciMetadata::default()));
+            {
+                return Some((backing, TemplateOciMetadata::default()));
+            }
+            if let Ok(Some(converted)) = crate::lazy_erofs::global_lazy_erofs_coordinator()
+                .ensure_erofs_for_cas_ext4(&self.storage, &self.config.state_dir, &digest, None)
+                && let Ok(Some(backing)) =
+                    resolve_cas_erofs_backing(&self.storage, &sparse_cache, &converted.erofs_digest)
+            {
+                return Some((backing, TemplateOciMetadata::default()));
+            }
         }
 
         // 4. OCI image (`oci-layout://` or remote OCI ref when enabled): materialize/cache

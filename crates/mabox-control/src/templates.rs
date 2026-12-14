@@ -12,7 +12,8 @@ use mabox_core::fsm::PureStateMachine;
 use mabox_core::fsm::node::GpuCheckpointCompatSpec;
 use mabox_core::fsm::rollout::{
     IncrementalTemplateParentError, check_template_lineage_acyclic,
-    is_template_pinned_by_active_incremental_build, validate_incremental_template_parent,
+    is_template_pinned_by_active_incremental_build,
+    validate_incremental_template_parent_with_format,
 };
 use mabox_core::fsm::template_build::{
     PureBuildEngine, PureTemplateBuildPhase, TemplateBuildEvent as FsmTemplateBuildEvent,
@@ -774,6 +775,44 @@ impl TemplateRecord {
         self.effective_erofs_digest().map(|d| format!("cas://{d}"))
     }
 
+    /// Backfills a lazily materialized format digest (such as `"erofs"` converted
+    /// on demand from an L3 `"ext4"` template) into [`Self::artifacts_by_format`]
+    /// and mirrors `"erofs"` into [`Self::erofs_digest`].
+    pub fn record_materialized_format(&mut self, format: &str, digest: &str) {
+        let fmt_key = format.trim().to_ascii_lowercase();
+        let clean = digest
+            .trim()
+            .strip_prefix("cas://")
+            .unwrap_or(digest.trim());
+        if fmt_key.is_empty() || clean.is_empty() {
+            return;
+        }
+        self.artifacts_by_format
+            .insert(fmt_key.clone(), clean.to_owned());
+        if fmt_key == "erofs" {
+            self.erofs_digest = Some(clean.to_owned());
+        }
+    }
+
+    /// Returns `true` when this template already carries a materialized rootfs
+    /// artifact compatible with `target_isolation` (`"erofs"` for L1/L2 container
+    /// runtimes, `"ext4"` / `rootfs_digest` for L3/L4 microVM runtimes).
+    #[must_use]
+    pub fn has_materialized_format_for_isolation(&self, target_isolation: IsolationClass) -> bool {
+        match target_isolation {
+            IsolationClass::Container | IsolationClass::UserKernel => {
+                self.effective_erofs_digest().is_some()
+            }
+            IsolationClass::MicroVm => {
+                self.artifacts_by_format
+                    .get("ext4")
+                    .is_some_and(|d| !d.is_empty())
+                    || self.rootfs_digest.as_deref().is_some_and(|d| !d.is_empty())
+            }
+            _ => false,
+        }
+    }
+
     /// Returns the primary canonical cache-affinity key used for CHBL Home-ring
     /// hashing and cache-hit checks (`cp:<src>/<ckpt>` when a Golden Snapshot
     /// exists, otherwise `cas:<sha256>`).
@@ -1144,7 +1183,8 @@ pub fn resolve_and_validate_incremental_parent<'a>(
     let child_iso = child.spec.isolation_class.unwrap_or(parent_iso);
 
     if require_ready_parent {
-        if let Err(err) = validate_incremental_template_parent(
+        let parent_has_target_format = parent.has_materialized_format_for_isolation(child_iso);
+        if let Err(err) = validate_incremental_template_parent_with_format(
             &child.tenant,
             &child.template_id,
             child.alias.as_deref(),
@@ -1155,6 +1195,7 @@ pub fn resolve_and_validate_incremental_parent<'a>(
             parent.status.as_fsm_status(),
             &parent.spec.arch,
             parent_iso,
+            parent_has_target_format,
         ) {
             return Err(match err {
                 IncrementalTemplateParentError::CrossTenantParent
@@ -2844,5 +2885,87 @@ mod tests {
             record.rootfs_digest.as_deref(),
             Some("4".repeat(64).as_str())
         );
+    }
+
+    #[test]
+    fn cross_tier_base_template_allowed_once_erofs_format_is_materialized() {
+        let l3_spec = TemplateSpec {
+            base_image: "ubuntu:24.04".to_owned(),
+            base_template_id: None,
+            isolation_class: Some(IsolationClass::MicroVm),
+            steps: Vec::new(),
+            vcpu_count: 1,
+            memory_mib: 512,
+            disk_size_mib: None,
+            arch: "amd64".to_owned(),
+            pool: "default".to_owned(),
+            build_network_allowed_hosts: Vec::new(),
+            registry_auth_ref: None,
+            bake_snapshot: false,
+            profile: None,
+            harness: None,
+            auto_prewarm: false,
+            prewarm_replicas: None,
+            gpu_count: 0,
+            dockerfile: None,
+        };
+        let mut l3_parent = TemplateRecord {
+            tenant: "acme".to_owned(),
+            template_id: "l3-base".to_owned(),
+            alias: None,
+            version: 1,
+            status: TemplateStatus::Ready,
+            active_build_id: Some("bld-1".to_owned()),
+            active_version: Some(1),
+            next_build_version: 2,
+            base_template_id: None,
+            spec: l3_spec,
+            assigned_builder_node: None,
+            resolved_oci_digest: None,
+            rootfs_digest: Some("a".repeat(64)),
+            erofs_digest: None,
+            erofs_chunk_index_digest: None,
+            canonical_rootfs_digest: None,
+            artifacts_by_format: BTreeMap::new(),
+            golden_snapshot: None,
+            golden_snapshots_by_compat: BTreeMap::new(),
+            golden_vcpu_count: None,
+            golden_memory_mib: None,
+            golden_tap_enabled: None,
+            golden_gpu_compat: None,
+            init_path: None,
+            oci_metadata: TemplateOciMetadata::default(),
+            cache_key: None,
+            build_logs: Vec::new(),
+            error: None,
+            builds: Vec::new(),
+            created_unix_ms: 100,
+            updated_unix_ms: 100,
+        };
+
+        let mut l2_child = l3_parent.clone();
+        l2_child.template_id = "l2-derived".to_owned();
+        l2_child.base_template_id = Some("l3-base".to_owned());
+        l2_child.spec.base_template_id = Some("l3-base".to_owned());
+        l2_child.spec.isolation_class = Some(IsolationClass::UserKernel);
+
+        // Before lazy EROFS backfill: cross-tier L3 -> L2 parent is rejected fail-closed.
+        assert!(!l3_parent.has_materialized_format_for_isolation(IsolationClass::UserKernel));
+        let err = resolve_and_validate_incremental_parent(&l2_child, &[l3_parent.clone()], true)
+            .expect_err("must reject L3 -> L2 parent before erofs materialized");
+        assert!(err.to_string().contains("isolation_class"));
+
+        // After lazy EROFS backfill: `artifacts_by_format["erofs"]` + `erofs_digest` populated.
+        let erofs_hex = "b".repeat(64);
+        l3_parent.record_materialized_format("erofs", &format!("cas://{erofs_hex}"));
+        assert_eq!(l3_parent.effective_erofs_digest(), Some(erofs_hex.as_str()));
+        assert!(l3_parent.has_materialized_format_for_isolation(IsolationClass::UserKernel));
+        assert!(l3_parent.has_materialized_format_for_isolation(IsolationClass::Container));
+
+        // Now L2 and L1 children cleanly inherit from the L3 parent template!
+        let parents = [l3_parent];
+        let resolved = resolve_and_validate_incremental_parent(&l2_child, &parents, true)
+            .expect("must accept L3 -> L2 once erofs materialized");
+        assert!(resolved.is_some());
     }
 }

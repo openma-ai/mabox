@@ -203,6 +203,7 @@ fn wt_ui_and_watch_once_render_clean_snapshot() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn wt_init_cli_supports_preset_no_warmup_dry_run_and_template_tip() {
     let repo = TempRepo::new("init-cli");
     let wt_dir = repo.path().join(".wt-state");
@@ -241,6 +242,43 @@ fn wt_init_cli_supports_preset_no_warmup_dry_run_and_template_tip() {
     assert!(
         !repo.path().join(".mabox/workspace.toml").exists(),
         "dry-run must not write workspace.toml"
+    );
+
+    // 1b. `--json --dry-run --prepare-base` must NEVER invoke `refresh_base`
+    //     (so JSON output stays flat `InitResult` with no `"base"` wrapper,
+    //     even on Linux ext4 where `refresh_base` falls back to `OverlayFs`).
+    let dry_json = Command::new(mabox_bin())
+        .args([
+            "wt",
+            "init",
+            "--json",
+            "--preset",
+            "auto",
+            "--no-warmup",
+            "--dry-run",
+            "--prepare-base",
+        ])
+        .arg(repo.path())
+        .env("MABOX_WORKTREES_DIR", &wt_dir)
+        .env("MABOX_NO_AUTO_DEV", "1")
+        .env("MABOX_ENDPOINT", "http://127.0.0.1:1")
+        .output()
+        .expect("run dry-run json init");
+    assert!(
+        dry_json.status.success(),
+        "dry-run json init failed: {}",
+        String::from_utf8_lossy(&dry_json.stderr)
+    );
+    let dry_val: Value =
+        serde_json::from_slice(&dry_json.stdout).expect("parse dry-run json output");
+    assert_eq!(dry_val["written"], false);
+    assert!(
+        dry_val.get("base").is_none(),
+        "--dry-run --prepare-base must not populate base result: {dry_val}"
+    );
+    assert!(
+        !wt_dir.exists(),
+        "--dry-run --prepare-base must not touch worktrees_root"
     );
 
     // 2. Real init with preset prints template build tip when `--template` is unset.

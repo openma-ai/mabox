@@ -20,8 +20,8 @@
 //! compression/decompression, eliminating a separate post-copy full-file hash
 //! scan during the live-migration freeze window (`INV-S35`).
 
-use std::fs;
-use std::io::{self, Read, Write};
+use std::fs::{self, File};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -688,6 +688,34 @@ impl Drop for StagingGuard {
     }
 }
 
+/// Streams `source_staging_path` through `encode_live_stream` -> [`PacedWriter`]
+/// -> `decode_live_stream` into `target_decoded_path`, verifying end-to-end
+/// single-pass SHA-256 parity.
+///
+/// # Errors
+///
+/// Returns an I/O error on file I/O failure or inline SHA-256 divergence.
+pub fn stream_and_verify_diff_files(
+    source_staging_path: &Path,
+    target_decoded_path: &Path,
+    encode_config: LiveStreamEncodeConfig,
+    bandwidth_max_mbps: Option<u64>,
+) -> io::Result<LiveStreamStats> {
+    let src = BufReader::new(File::open(source_staging_path)?);
+    let mut wire = PacedWriter::with_bandwidth_cap_mbps(Vec::new(), bandwidth_max_mbps);
+    let enc_stats = encode_live_stream(src, &mut wire, encode_config)?;
+    let wire_buf = wire.into_inner();
+    let dst = BufWriter::new(File::create(target_decoded_path)?);
+    let dec_stats = decode_live_stream(io::Cursor::new(wire_buf), dst)?;
+    if dec_stats.sha256 != enc_stats.sha256 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "live stream decode digest diverged from encoder",
+        ));
+    }
+    Ok(dec_stats)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1145,6 +1173,22 @@ mod tests {
             .expect("g4");
         assert_eq!(g4.medium(), StagingMedium::NvmeFallback);
         drop(g4);
+
+        let src_file = root.join("loopback.src");
+        let dst_file = root.join("loopback.dst");
+        fs::write(&src_file, b"stream-and-verify-diff-files").expect("write src");
+        let stats = stream_and_verify_diff_files(
+            &src_file,
+            &dst_file,
+            LiveStreamEncodeConfig::default(),
+            None,
+        )
+        .expect("stream_and_verify_diff_files");
+        assert_eq!(stats.raw_bytes, 28);
+        assert_eq!(
+            fs::read(&dst_file).expect("read dst"),
+            b"stream-and-verify-diff-files"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

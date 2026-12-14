@@ -15,8 +15,8 @@
 //!    freeze/cutover slots from `1–2` (steady) / `4–8` (emergency drain) prep
 //!    slots with round-robin target fan-out across destination hosts.
 
-use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -35,7 +35,7 @@ pub use mabox_storage::{
 };
 use mabox_storage::{
     INCOMPRESSIBLE_BYPASS_PCT, LIVE_STREAM_BLOCK_BYTES, LiveStreamEncodeConfig, LiveStreamStats,
-    decode_live_stream, encode_live_stream,
+    stream_and_verify_diff_files,
 };
 
 /// Metrics returned by [`MigrationStageDriver::prepare_and_warm`].
@@ -103,19 +103,12 @@ pub trait MigrationStageDriver: Send + Sync {
         encode_config: LiveStreamEncodeConfig,
         qos: &BulkTransferQos,
     ) -> io::Result<LiveStreamStats> {
-        let src = BufReader::new(File::open(source_staging_path)?);
-        let mut wire = PacedWriter::with_bandwidth_cap_mbps(Vec::new(), qos.bandwidth_max_mbps);
-        let enc_stats = encode_live_stream(src, &mut wire, encode_config)?;
-        let wire_buf = wire.into_inner();
-        let dst = BufWriter::new(File::create(target_decoded_path)?);
-        let dec_stats = decode_live_stream(io::Cursor::new(wire_buf), dst)?;
-        if dec_stats.sha256 != enc_stats.sha256 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "live stream decode digest diverged from encoder",
-            ));
-        }
-        Ok(dec_stats)
+        stream_and_verify_diff_files(
+            source_staging_path,
+            target_decoded_path,
+            encode_config,
+            qos.bandwidth_max_mbps,
+        )
     }
 
     /// Monotonic control-plane CAS `owner_epoch` commit + permanent source fence.
@@ -210,7 +203,9 @@ fn acquire_slot<'a>(slots: &'a [Mutex<()>], ticket: &AtomicUsize) -> MutexGuard<
             return guard;
         }
     }
-    let idx = ticket.fetch_add(1, Ordering::Relaxed) % slots.len();
+    let idx = ticket
+        .fetch_add(1, Ordering::Relaxed)
+        .rem_euclid(slots.len());
     slots[idx]
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -386,7 +381,7 @@ impl DecoupledMigrationDrainController {
                 })?;
                 fsm_state = sp;
 
-                let round_num = round_idx + 1;
+                let round_num = round_idx.saturating_add(1);
                 match driver.run_precopy_pulse(&job.sandbox_id, target_node, round_num) {
                     Ok(pulse) => {
                         current_diff_bytes = pulse.remaining_diff_bytes;
@@ -397,7 +392,7 @@ impl DecoupledMigrationDrainController {
                             prep_estimate.estimated_pipeline_bytes_per_sec,
                         );
                         prev_diff = pulse.remaining_diff_bytes;
-                        if next_decision == NextPrecopyDecision::CutoverNow {
+                        if matches!(next_decision, NextPrecopyDecision::CutoverNow) {
                             break;
                         }
                     }
@@ -422,7 +417,10 @@ impl DecoupledMigrationDrainController {
 
         // 3. Acquire freeze slot (max 1–2 concurrent).
         let permit = acquire_slot(&self.freeze_slots, &self.freeze_ticket);
-        let active = self.active_freeze_slots.fetch_add(1, Ordering::SeqCst) + 1;
+        let active = self
+            .active_freeze_slots
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1);
         let freeze_permit = FreezeSlotGuard {
             active: &self.active_freeze_slots,
             _permit: permit,
@@ -460,7 +458,7 @@ impl DecoupledMigrationDrainController {
             &fsm_state,
             &LiveMigrationEvent::FreezeAndStream {
                 diff_bytes: staging_guard.reserved_bytes(),
-                host_shm_available: staging_guard.medium() == StagingMedium::ShmBounded,
+                host_shm_available: matches!(staging_guard.medium(), StagingMedium::ShmBounded),
             },
         )
         .map_err(|err| {
@@ -673,7 +671,7 @@ impl DecoupledMigrationDrainController {
                     .iter()
                     .enumerate()
                     .map(|(idx, job)| {
-                        let target = &target_nodes[idx % target_nodes.len()];
+                        let target = &target_nodes[idx.rem_euclid(target_nodes.len())];
                         scope.spawn(move || self.migrate_one(job, target, driver))
                     })
                     .collect();
@@ -717,8 +715,12 @@ impl DecoupledMigrationDrainController {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
+    use std::io::{BufReader, BufWriter};
     use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::time::Duration;
+
+    use mabox_storage::{decode_live_stream, encode_live_stream};
 
     struct SyntheticMigrationDriver {
         diff_bytes: usize,

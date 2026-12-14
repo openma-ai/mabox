@@ -967,8 +967,14 @@ pub fn probe_host_runtime_report() -> HostRuntimeReport {
 }
 
 /// Parses macOS `vm_stat` output together with total physical memory (`total_mib`)
-/// to estimate immediately reclaimable/available host RAM for overcommit and
-/// `virtio-balloon` pressure control.
+/// to estimate available host RAM for overcommit and `virtio-balloon` pressure
+/// control.
+///
+/// When standard macOS `vm_stat` counters (`Anonymous pages:` and `Pages wired down:`)
+/// are present, computes non-reclaimable memory using Activity Monitor / Mach VM
+/// accounting:
+/// `used_pages = (anonymous - purgeable) + wired + compressor`
+/// so inactive anonymous pages are not mistakenly counted as free RAM.
 #[must_use]
 pub fn parse_macos_vm_stat(vm_stat_output: &str, total_mib: u64) -> Option<HostMemoryInfo> {
     if total_mib == 0 {
@@ -979,8 +985,15 @@ pub fn parse_macos_vm_stat(vm_stat_output: &str, total_mib: u64) -> Option<HostM
     } else {
         4_096
     };
-    let mut reclaimable_pages: u64 = 0;
-    let mut parsed_any = false;
+    let mut free_pages: Option<u64> = None;
+    let mut inactive_pages: Option<u64> = None;
+    let mut speculative_pages: Option<u64> = None;
+    let mut purgeable_pages: Option<u64> = None;
+    let mut wired_pages: Option<u64> = None;
+    let mut compressor_pages: Option<u64> = None;
+    let mut anonymous_pages: Option<u64> = None;
+    let mut file_backed_pages: Option<u64> = None;
+
     for line in vm_stat_output.lines() {
         if let Some(rest) = line.split("page size of ").nth(1)
             && let Some(bytes_str) = rest.split_whitespace().next()
@@ -990,25 +1003,62 @@ pub fn parse_macos_vm_stat(vm_stat_output: &str, total_mib: u64) -> Option<HostM
             page_size = bytes;
             continue;
         }
-        let is_reclaimable = line.starts_with("Pages free:")
-            || line.starts_with("Pages inactive:")
-            || line.starts_with("Pages speculative:")
-            || line.starts_with("Pages purgeable:");
-        if is_reclaimable
-            && let Some((_, rhs)) = line.split_once(':')
-            && let Ok(pages) = rhs.trim().trim_end_matches('.').parse::<u64>()
-        {
-            reclaimable_pages = reclaimable_pages.saturating_add(pages);
-            parsed_any = true;
+        let Some((key, rhs)) = line.split_once(':') else {
+            continue;
+        };
+        let Ok(pages) = rhs.trim().trim_end_matches('.').parse::<u64>() else {
+            continue;
+        };
+        match key.trim() {
+            "Pages free" => free_pages = Some(pages),
+            "Pages inactive" => inactive_pages = Some(pages),
+            "Pages speculative" => speculative_pages = Some(pages),
+            "Pages purgeable" => purgeable_pages = Some(pages),
+            "Pages wired down" => wired_pages = Some(pages),
+            "Pages occupied by compressor" => compressor_pages = Some(pages),
+            "Anonymous pages" => anonymous_pages = Some(pages),
+            "File-backed pages" => file_backed_pages = Some(pages),
+            _ => {}
         }
     }
-    if !parsed_any {
+
+    let available_mib = if let (Some(anonymous), Some(wired)) = (anonymous_pages, wired_pages) {
+        let app_pages = anonymous.saturating_sub(purgeable_pages.unwrap_or(0));
+        let used_pages = app_pages
+            .saturating_add(wired)
+            .saturating_add(compressor_pages.unwrap_or(0));
+        let used_mib = used_pages
+            .saturating_mul(page_size)
+            .saturating_div(1024 * 1024);
+        total_mib.saturating_sub(used_mib)
+    } else if let Some(file_backed) = file_backed_pages {
+        let reclaimable_pages = free_pages
+            .unwrap_or(0)
+            .saturating_add(speculative_pages.unwrap_or(0))
+            .saturating_add(purgeable_pages.unwrap_or(0))
+            .saturating_add(file_backed);
+        reclaimable_pages
+            .saturating_mul(page_size)
+            .saturating_div(1024 * 1024)
+            .min(total_mib)
+    } else if free_pages.is_some()
+        || inactive_pages.is_some()
+        || speculative_pages.is_some()
+        || purgeable_pages.is_some()
+    {
+        let reclaimable_pages = free_pages
+            .unwrap_or(0)
+            .saturating_add(inactive_pages.unwrap_or(0))
+            .saturating_add(speculative_pages.unwrap_or(0))
+            .saturating_add(purgeable_pages.unwrap_or(0));
+        reclaimable_pages
+            .saturating_mul(page_size)
+            .saturating_div(1024 * 1024)
+            .min(total_mib)
+    } else {
         return None;
-    }
-    let available_mib = reclaimable_pages
-        .saturating_mul(page_size)
-        .saturating_div(1024 * 1024)
-        .min(total_mib);
+    };
+
     Some(HostMemoryInfo {
         total_mib,
         available_mib,
@@ -3314,9 +3364,88 @@ Pages purgeable:                                9368.
 ";
         let info = parse_macos_vm_stat(sample, 16_384).expect("parse vm_stat");
         assert_eq!(info.total_mib, 16_384);
+        // Legacy fallback when Anonymous pages and File-backed pages are absent:
         // (8200 + 286846 + 395 + 9368) * 16384 / (1024 * 1024) = 4762 MiB
         assert_eq!(info.available_mib, 4_762);
         assert!(info.used_pct() >= 70 && info.used_pct() <= 72);
+    }
+
+    #[test]
+    fn parses_macos_vm_stat_accurate_pressure_under_inactive_anonymous_and_wired_vz_load() {
+        // Realistic 16 GiB Apple Silicon vm_stat under Cargo builds + multiple VZ VMs:
+        // Pages inactive is huge (410,000 pages = ~6.4 GiB), mostly dirty anonymous pages,
+        // while wired + compressor + anonymous consume ~12.45 GiB.
+        let balloon_pressure = "\
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                     6000.
+Pages active:                                 150000.
+Pages inactive:                               410000.
+Pages speculative:                               200.
+Pages wired down:                             240000.
+Pages purgeable:                                4000.
+File-backed pages:                             90000.
+Anonymous pages:                              480000.
+Pages occupied by compressor:                 100000.
+";
+        let info = parse_macos_vm_stat(balloon_pressure, 16_384).expect("parse balloon pressure");
+        // app = 480000 - 4000 = 476000; used = 476000 + 240000 + 100000 = 816000 pages = 12750 MiB
+        assert_eq!(info.available_mib, 16_384 - 12_750);
+        assert!(
+            info.used_pct() >= 75,
+            "expected >=75% so virtio-balloon triggers, got {}%",
+            info.used_pct()
+        );
+
+        let oom_pressure = "\
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                     2000.
+Pages active:                                 210000.
+Pages inactive:                               380000.
+Pages speculative:                               100.
+Pages wired down:                             270000.
+Pages purgeable:                                4000.
+File-backed pages:                             40000.
+Anonymous pages:                              590000.
+Pages occupied by compressor:                 120000.
+";
+        let info_oom = parse_macos_vm_stat(oom_pressure, 16_384).expect("parse oom pressure");
+        // app = 586000; used = 586000 + 270000 + 120000 = 976000 pages = 15250 MiB
+        assert_eq!(info_oom.available_mib, 16_384 - 15_250);
+        assert!(
+            info_oom.used_pct() >= 90,
+            "expected >=90% so OOM guard triggers, got {}%",
+            info_oom.used_pct()
+        );
+    }
+
+    #[test]
+    fn parses_macos_vm_stat_file_backed_fallback_and_edge_cases() {
+        let file_backed_only = "\
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                    10000.
+Pages inactive:                               350000.
+Pages speculative:                              1000.
+Pages purgeable:                                2000.
+File-backed pages:                             51000.
+";
+        let info = parse_macos_vm_stat(file_backed_only, 16_384).expect("parse file-backed");
+        // (10000 + 1000 + 2000 + 51000) * 16384 / (1024 * 1024) = 1000 MiB
+        assert_eq!(info.available_mib, 1_000);
+        assert!(info.used_pct() >= 90);
+
+        // Saturates cleanly to 0 available when used pages exceed total_mib.
+        let oversubscribed = "\
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages wired down:                             600000.
+Anonymous pages:                              600000.
+Pages occupied by compressor:                 200000.
+";
+        let sat = parse_macos_vm_stat(oversubscribed, 16_384).expect("parse oversubscribed");
+        assert_eq!(sat.available_mib, 0);
+        assert_eq!(sat.used_pct(), 100);
+
+        assert!(parse_macos_vm_stat(oversubscribed, 0).is_none());
+        assert!(parse_macos_vm_stat("unparseable header\n", 16_384).is_none());
     }
 
     #[test]

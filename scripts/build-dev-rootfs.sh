@@ -5,8 +5,8 @@
 #
 # Installed toolchain (matching standard coding-agent & CI runner templates such
 # as E2B / Daytona / Vercel / GitHub Actions ubuntu-24.04; ADR-013 PR E):
-#   - Node.js 22 LTS (`node`, `npm`), `pnpm`, `bun`
-#   - Rust stable toolchain (`rustc`, `cargo`, `rustfmt`, `clippy`)
+#   - Node.js 24 LTS (`node`, `npm`), `pnpm`, `bun`
+#   - Rust stable toolchain (`rustc`, `cargo`, `rustfmt`, `cargo-fmt`, `cargo-clippy`)
 #   - `git`, `curl`, `ca-certificates`, `tar`, `unzip`, `zstd`, `fio`
 #   - `python3` (`python3-venv`, `python3-pip`), `sqlite3`
 #   - `build-essential` (`gcc`, `g++`, `make`, `libc6-dev`), `pkg-config`, `libssl-dev`, `libasound2-dev`, `libdbus-1-dev`
@@ -30,7 +30,7 @@ OUTPUT_ROOTFS="${MABOX_DEV_ROOTFS_OUT:-${ROOT_DIR}/dev-rootfs.ext4}"
 ROOTFS_SIZE_MIB="${MABOX_DEV_ROOTFS_SIZE_MIB:-16384}"
 DEBIAN_SUITE="${MABOX_DEBIAN_SUITE:-bookworm}"
 DEBIAN_MIRROR="${MABOX_DEBIAN_MIRROR:-http://deb.debian.org/debian}"
-NODE_MAJOR="${MABOX_NODE_MAJOR:-22}"
+NODE_MAJOR="${MABOX_NODE_MAJOR:-24}"
 TARGET_ARCH="${MABOX_TARGET_ARCH:-$(uname -m)}"
 GUEST_AGENT_BIN="${MABOX_GUEST_AGENT_BIN:-}"
 KERNEL_MODULES_DIR="${MABOX_KERNEL_MODULES_DIR:-}"
@@ -99,7 +99,7 @@ usage() {
 Usage: scripts/build-dev-rootfs.sh [options]
 
 Builds Mabox's standard general-purpose developer ext4 rootfs image containing
-Node.js 22 LTS, npm, git, curl, ca-certificates, tar, unzip, python3, sqlite3,
+Node.js 24 LTS, npm, pnpm, bun, Rust stable, git, curl, ca-certificates, tar, unzip, python3, sqlite3,
 build-essential, and static mabox-guest-agent as /sbin/mabox-init.
 
 Options:
@@ -337,6 +337,8 @@ if [[ "$METHOD" == "debootstrap" ]]; then
         test -x /usr/local/bin/bun
         test -x /usr/local/cargo/bin/cargo
         test -x /usr/local/cargo/bin/rustc
+        test -x /usr/local/cargo/bin/cargo-fmt
+        test -x /usr/local/cargo/bin/cargo-clippy
         command -v pnpm >/dev/null
         command -v fio >/dev/null
         apt-get clean
@@ -370,6 +372,8 @@ RUN apt-get update \\
     && test -x /usr/local/bin/bun \\
     && test -x /usr/local/cargo/bin/cargo \\
     && test -x /usr/local/cargo/bin/rustc \\
+    && test -x /usr/local/cargo/bin/cargo-fmt \\
+    && test -x /usr/local/cargo/bin/cargo-clippy \\
     && command -v pnpm >/dev/null \\
     && command -v fio >/dev/null \\
     && apt-get clean \\
@@ -384,9 +388,9 @@ EOF
 fi
 
 # Expose Rust toolchain wrappers on /usr/local/bin so non-interactive `/bin/sh -c`
-# invocations find `cargo`/`rustc`/`rustfmt`/`cargo-clippy` without sourcing profile scripts.
+# invocations find `cargo`/`rustc`/`rustfmt`/`cargo-fmt`/`cargo-clippy` without sourcing profile scripts.
 mkdir -p "${ROOTFS_DIR}/usr/local/bin"
-for tool in cargo rustc rustfmt cargo-clippy rustup; do
+for tool in cargo rustc rustfmt cargo-fmt cargo-clippy clippy-driver rustup; do
     cat > "${ROOTFS_DIR}/usr/local/bin/${tool}" <<WRAP
 #!/bin/sh
 export RUSTUP_HOME="\${RUSTUP_HOME:-/usr/local/rustup}"

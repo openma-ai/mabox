@@ -16,7 +16,7 @@
 //!    slots with round-robin target fan-out across destination hosts.
 
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -301,6 +301,24 @@ pub struct PacedWriter<W: Write> {
     started_at: Instant,
 }
 
+fn compute_pacing_sleep_micros(
+    bytes_written: u64,
+    bytes_per_sec_cap: u64,
+    elapsed_micros: u128,
+) -> u64 {
+    if bytes_per_sec_cap == 0 || bytes_written == 0 {
+        return 0;
+    }
+    let expected_micros = (u128::from(bytes_written) * 1_000_000) / u128::from(bytes_per_sec_cap);
+    if expected_micros > elapsed_micros {
+        let sleep_micros = u64::try_from(expected_micros - elapsed_micros).unwrap_or(u64::MAX);
+        if sleep_micros >= 50 {
+            return sleep_micros;
+        }
+    }
+    0
+}
+
 impl<W: Write> PacedWriter<W> {
     #[must_use]
     pub fn new(inner: W, qos: &BulkTransferQos) -> Self {
@@ -320,17 +338,13 @@ impl<W: Write> PacedWriter<W> {
     }
 
     fn pace_if_needed(&self) {
-        if self.bytes_per_sec_cap == 0 || self.bytes_written == 0 {
-            return;
-        }
-        let expected_micros =
-            (u128::from(self.bytes_written) * 1_000_000) / u128::from(self.bytes_per_sec_cap);
-        let elapsed_micros = self.started_at.elapsed().as_micros();
-        if expected_micros > elapsed_micros {
-            let sleep_micros = u64::try_from(expected_micros - elapsed_micros).unwrap_or(u64::MAX);
-            if sleep_micros >= 50 {
-                std::thread::sleep(Duration::from_micros(sleep_micros));
-            }
+        let sleep_micros = compute_pacing_sleep_micros(
+            self.bytes_written,
+            self.bytes_per_sec_cap,
+            self.started_at.elapsed().as_micros(),
+        );
+        if sleep_micros > 0 {
+            std::thread::sleep(Duration::from_micros(sleep_micros));
         }
     }
 }
@@ -1053,29 +1067,6 @@ impl DecoupledMigrationDrainController {
     }
 }
 
-/// Streams a source reader directly to a target writer with `encode_live_stream`
-/// -> `PacedWriter` -> `decode_live_stream` over an arbitrary duplex pipe or
-/// TCP connection (helper for peer transport integrations).
-///
-/// # Errors
-///
-/// Returns any I/O or inline SHA-256 verification error.
-pub fn transfer_live_stream_over_pipe<R, W>(
-    source: R,
-    target: W,
-    encode_config: LiveStreamEncodeConfig,
-    qos: &BulkTransferQos,
-) -> io::Result<LiveStreamStats>
-where
-    R: Read,
-    W: Write,
-{
-    let mut wire = PacedWriter::new(Vec::new(), qos);
-    let _ = encode_live_stream(source, &mut wire, encode_config)?;
-    let wire_buf = wire.into_inner();
-    decode_live_stream(io::Cursor::new(wire_buf), target)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1083,26 +1074,28 @@ mod tests {
 
     struct SyntheticMigrationDriver {
         diff_bytes: usize,
+        estimated_diff_override: Option<u64>,
         corrupt_stream: AtomicBool,
         cas_fail: AtomicBool,
         prep_delay_ms: u64,
         freeze_delay_ms: u64,
         aborted_resumes: AtomicUsize,
         async_cas_enqueued: AtomicUsize,
-        precopy_calls: AtomicUsize,
+        precopy_rounds_seen: Mutex<Vec<u8>>,
     }
 
     impl SyntheticMigrationDriver {
         fn new(diff_bytes: usize) -> Self {
             Self {
                 diff_bytes,
+                estimated_diff_override: None,
                 corrupt_stream: AtomicBool::new(false),
                 cas_fail: AtomicBool::new(false),
                 prep_delay_ms: 0,
                 freeze_delay_ms: 0,
                 aborted_resumes: AtomicUsize::new(0),
                 async_cas_enqueued: AtomicUsize::new(0),
-                precopy_calls: AtomicUsize::new(0),
+                precopy_rounds_seen: Mutex::new(Vec::new()),
             }
         }
     }
@@ -1117,7 +1110,9 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(self.prep_delay_ms));
             }
             Ok(PrepEstimate {
-                estimated_diff_bytes: self.diff_bytes as u64,
+                estimated_diff_bytes: self
+                    .estimated_diff_override
+                    .unwrap_or(self.diff_bytes as u64),
                 estimated_pipeline_bytes_per_sec: 1_000_000_000,
                 fixed_overhead_ms: 15,
                 pulse_overhead_ms: 20,
@@ -1128,9 +1123,12 @@ mod tests {
             &self,
             _sandbox_id: &str,
             _target_node: &str,
-            _round: u8,
+            round: u8,
         ) -> Result<PrecopyPulseMetrics, String> {
-            self.precopy_calls.fetch_add(1, Ordering::Relaxed);
+            self.precopy_rounds_seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(round);
             Ok(PrecopyPulseMetrics {
                 remaining_diff_bytes: (self.diff_bytes / 8) as u64,
                 pulse_elapsed_ms: 5,
@@ -1401,6 +1399,156 @@ mod tests {
                 .count();
             assert_eq!(count, 4);
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn pacing_probe_quota_sanitization_and_adaptive_precopy_rounds_verified() {
+        assert_eq!(PACING_CHUNK_BYTES, 262_144);
+        #[cfg(target_os = "linux")]
+        {
+            let pct = probe_host_ram_used_pct();
+            assert!((2..=100).contains(&pct), "linux RAM pct={pct}");
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(probe_host_ram_used_pct(), 0);
+
+        // Pure pacing sleep math kills `/ -> *`, `/ -> %`, `== -> !=`, and `< 50` thresholds.
+        assert_eq!(compute_pacing_sleep_micros(0, 1_000_000, 0), 0);
+        assert_eq!(compute_pacing_sleep_micros(1_000, 0, 0), 0);
+        assert_eq!(compute_pacing_sleep_micros(1_000, 1_000_000, 0), 1_000);
+        assert_eq!(compute_pacing_sleep_micros(1_000, 1_000_000, 960), 0); // 40us < 50us threshold
+        assert_eq!(compute_pacing_sleep_micros(1_000, 1_000_000, 950), 50); // exact 50us threshold
+
+        // PacedWriter respects bandwidth cap and writes full payload cleanly.
+        let capped_qos = BulkTransferQos {
+            priority_class: BulkPriorityClass::Background,
+            bandwidth_min_mbps: None,
+            bandwidth_max_mbps: Some(800), // 100 MB/s
+        };
+        let mut pw = PacedWriter::new(Vec::new(), &capped_qos);
+        let sample = vec![0x33_u8; 4096];
+        pw.write_all(&sample).expect("paced write");
+        pw.flush().expect("paced flush");
+        assert_eq!(pw.into_inner(), sample);
+
+        // Pool getters (`quota_bytes`, `has_shm_root`), `StagingGuard::reserved_bytes`, and filename sanitization.
+        let root = temp_dir("extra-bounds");
+        let shm_pool = Arc::new(
+            BoundedShmStagingPool::new(Some(root.join("shm")), root.join("nvme"), 2 * 1024 * 1024)
+                .expect("shm pool")
+                .with_ram_used_pct_override(20),
+        );
+        assert_eq!(shm_pool.quota_bytes(), 2 * 1024 * 1024);
+        assert!(shm_pool.has_shm_root());
+        let (g_san, _) = shm_pool
+            .reserve("sb-1_ok/bad", 128 * 1024, 16, 10_000, false)
+            .expect("reserve");
+        assert_eq!(g_san.reserved_bytes(), 128 * 1024);
+        let fname = g_san
+            .path()
+            .file_name()
+            .and_then(|s| s.to_str())
+            .expect("filename");
+        assert!(fname.contains("sb-1_ok_bad"), "unexpected name {fname}");
+        drop(g_san);
+
+        let no_shm_pool = Arc::new(
+            BoundedShmStagingPool::new(None, root.join("nvme2"), 2 * 1024 * 1024)
+                .expect("no shm pool"),
+        );
+        assert!(!no_shm_pool.has_shm_root());
+        let (g_nvme, _) = no_shm_pool
+            .reserve("sb-nvme", 64 * 1024, 16, 10_000, false)
+            .expect("nvme reserve");
+        assert_eq!(g_nvme.reserved_bytes(), 0);
+        drop(g_nvme);
+
+        // AdaptivePulsed path exercises `run_precopy_pulse(..., round_idx + 1)` expecting round == 1,
+        // and emergency_drain `job || ctrl` works when only job OR only ctrl is true.
+        let steady_ctrl = DecoupledMigrationDrainController::new(
+            Arc::clone(&shm_pool),
+            root.join("dec-steady"),
+            16,
+            0,
+            false,
+        )
+        .expect("steady ctrl");
+        let mut precopy_driver = SyntheticMigrationDriver::new(128 * 1024);
+        precopy_driver.estimated_diff_override = Some(300_000_000); // 300ms > 100ms -> AdaptivePulsed
+        let r_pulse = steady_ctrl
+            .migrate_one(
+                &LiveMigrationJob {
+                    sandbox_id: "sb-pulse".to_owned(),
+                    current_owner_epoch: 1,
+                    remaining_deadline_ms: None,
+                    emergency_drain: false,
+                },
+                "node-p",
+                &precopy_driver,
+            )
+            .expect("adaptive pulsed migration");
+        assert_eq!(r_pulse.precopy_rounds, 1);
+        assert_eq!(
+            *precopy_driver
+                .precopy_rounds_seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec![1]
+        );
+
+        // Only job.emergency_drain=true on steady controller -> DirectDeadlineGate (0 pulses).
+        let r_job_em = steady_ctrl
+            .migrate_one(
+                &LiveMigrationJob {
+                    sandbox_id: "sb-job-em".to_owned(),
+                    current_owner_epoch: 1,
+                    remaining_deadline_ms: None,
+                    emergency_drain: true,
+                },
+                "node-p",
+                &precopy_driver,
+            )
+            .expect("job emergency drain");
+        assert!(matches!(
+            r_job_em.precopy_strategy,
+            PrecopyStrategy::DirectDeadlineGate { .. }
+        ));
+        assert_eq!(r_job_em.precopy_rounds, 0);
+
+        // Only ctrl.emergency_drain=true with job.emergency_drain=false -> DirectDeadlineGate.
+        let em_ctrl = DecoupledMigrationDrainController::new(
+            Arc::clone(&shm_pool),
+            root.join("dec-em"),
+            16,
+            0,
+            true,
+        )
+        .expect("em ctrl");
+        let r_ctrl_em = em_ctrl
+            .migrate_one(
+                &LiveMigrationJob {
+                    sandbox_id: "sb-ctrl-em".to_owned(),
+                    current_owner_epoch: 1,
+                    remaining_deadline_ms: None,
+                    emergency_drain: false,
+                },
+                "node-p",
+                &precopy_driver,
+            )
+            .expect("ctrl emergency drain");
+        assert!(matches!(
+            r_ctrl_em.precopy_strategy,
+            PrecopyStrategy::DirectDeadlineGate { .. }
+        ));
+        assert_eq!(r_ctrl_em.precopy_rounds, 0);
+
+        // Empty drain_batch returns cleanly.
+        let empty = em_ctrl.drain_batch(&[], &["node-p".to_owned()], &precopy_driver);
+        assert_eq!(empty.succeeded, []);
+        assert_eq!(empty.failed, []);
 
         let _ = fs::remove_dir_all(&root);
     }

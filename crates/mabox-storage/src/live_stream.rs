@@ -192,28 +192,25 @@ pub fn encode_live_stream<R: Read, W: Write>(
             break;
         }
 
-        let encoded_batch: Vec<EncodedBlock> = if batch.len() == 1 || workers == 1 {
-            batch
-                .into_iter()
-                .map(|raw| compress_single_block(raw, bypass_pct))
-                .collect()
-        } else {
+        let mut iter = batch.into_iter();
+        let encoded_batch: Vec<EncodedBlock> = if let Some(first_raw) = iter.next() {
             std::thread::scope(|scope| {
-                let handles: Vec<_> = batch
-                    .into_iter()
+                let handles: Vec<_> = iter
                     .map(|raw| scope.spawn(move || compress_single_block(raw, bypass_pct)))
                     .collect();
-                handles
-                    .into_iter()
-                    .map(|handle| {
-                        handle.join().unwrap_or_else(|_| EncodedBlock {
-                            is_lz4: false,
-                            raw_len: 0,
-                            payload: Vec::new(),
-                        })
-                    })
-                    .collect()
+                let mut out = Vec::with_capacity(1 + handles.len());
+                out.push(compress_single_block(first_raw, bypass_pct));
+                for handle in handles {
+                    out.push(handle.join().unwrap_or_else(|_| EncodedBlock {
+                        is_lz4: false,
+                        raw_len: 0,
+                        payload: Vec::new(),
+                    }));
+                }
+                out
             })
+        } else {
+            Vec::new()
         };
 
         for block in encoded_batch {
@@ -316,11 +313,7 @@ pub fn decode_live_stream<R: Read, W: Write>(
                 let digest = hasher.finish();
                 let mut computed_sha256 = [0_u8; 32];
                 computed_sha256.copy_from_slice(digest.as_ref());
-                let diff = computed_sha256
-                    .iter()
-                    .zip(expected_sha256.iter())
-                    .fold(0_u8, |acc, (&a, &b)| acc | (a ^ b));
-                if diff != 0 {
+                if computed_sha256 != expected_sha256 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "live stream inline SHA-256 trailer mismatch",
@@ -424,6 +417,8 @@ mod tests {
 
     #[test]
     fn codec_split_selects_lz4_for_live_migration_and_zstd_for_worm() {
+        assert_eq!(MAX_LIVE_STREAM_BLOCK_BYTES, 4_194_304);
+        assert_eq!(MAX_WIRE_BLOCK_BYTES, 4_259_840);
         assert_eq!(
             select_transfer_codec(true),
             TransferCodecKind::LiveMigrationLz4Streaming
@@ -509,6 +504,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn fail_closed_on_corruption_truncation_bad_magic_and_trailing_bytes() {
         let payload = pseudo_incompressible_bytes(16 * 1024);
         let mut wire = Vec::new();
@@ -564,5 +560,140 @@ mod tests {
         let err = decode_live_stream(Cursor::new(&bad_flag), Vec::new())
             .expect_err("unknown flag must fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // 7. Malformed raw_len / wire_len bounds (0 and > MAX) -> InvalidData.
+        let make_header_frame = |flag: u8, raw_len: u32, wire_len: u32| {
+            let mut f = Vec::from(LIVE_STREAM_MAGIC);
+            f.push(flag);
+            f.extend_from_slice(&raw_len.to_le_bytes());
+            f.extend_from_slice(&wire_len.to_le_bytes());
+            f
+        };
+        let zero_raw = make_header_frame(BLOCK_FLAG_RAW, 0, 1);
+        assert_eq!(
+            decode_live_stream(Cursor::new(&zero_raw), Vec::new())
+                .expect_err("raw_len=0")
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        let huge_raw = make_header_frame(
+            BLOCK_FLAG_RAW,
+            u32::try_from(MAX_LIVE_STREAM_BLOCK_BYTES + 1).expect("u32"),
+            1,
+        );
+        assert_eq!(
+            decode_live_stream(Cursor::new(&huge_raw), Vec::new())
+                .expect_err("raw_len>max")
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        let zero_wire = make_header_frame(BLOCK_FLAG_LZ4, 16, 0);
+        assert_eq!(
+            decode_live_stream(Cursor::new(&zero_wire), Vec::new())
+                .expect_err("wire_len=0")
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        let huge_wire = make_header_frame(
+            BLOCK_FLAG_LZ4,
+            16,
+            u32::try_from(MAX_WIRE_BLOCK_BYTES + 1).expect("u32"),
+        );
+        assert_eq!(
+            decode_live_stream(Cursor::new(&huge_wire), Vec::new())
+                .expect_err("wire_len>max")
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        let raw_len_mismatch = {
+            let mut f = make_header_frame(BLOCK_FLAG_RAW, 16, 8);
+            f.extend_from_slice(&[0_u8; 8]);
+            f
+        };
+        assert_eq!(
+            decode_live_stream(Cursor::new(&raw_len_mismatch), Vec::new())
+                .expect_err("raw block wire_len != raw_len")
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        // Exact MAX_WIRE_BLOCK_BYTES must pass bounds check (hitting UnexpectedEof on short body).
+        let exact_max_wire = make_header_frame(
+            BLOCK_FLAG_LZ4,
+            u32::try_from(MAX_LIVE_STREAM_BLOCK_BYTES).expect("u32"),
+            u32::try_from(MAX_WIRE_BLOCK_BYTES).expect("u32"),
+        );
+        assert_eq!(
+            decode_live_stream(Cursor::new(&exact_max_wire), Vec::new())
+                .expect_err("exact max bounds hit EOF on missing body, not InvalidData")
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[test]
+    fn moderate_compression_ratio_and_interrupted_reader_semantics() {
+        struct ScriptedReader {
+            step: usize,
+            fail_fatal: bool,
+        }
+        impl Read for ScriptedReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.step += 1;
+                if self.fail_fatal {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "fatal read"));
+                }
+                match self.step {
+                    1 => Err(io::Error::new(io::ErrorKind::Interrupted, "eintr")),
+                    2 => {
+                        let msg = b"after-eintr";
+                        buf[..msg.len()].copy_from_slice(msg);
+                        Ok(msg.len())
+                    }
+                    _ => Ok(0),
+                }
+            }
+        }
+
+        // 50% compressible block (~32 KiB compressed out of 64 KiB raw): kills `* -> +`
+        // in bypass_limit calculation because 32_000 * 100 > 65_536 + 95, yet < 65_536 * 95.
+        let mut mixed = vec![0x11_u8; 32 * 1024];
+        mixed.extend(pseudo_incompressible_bytes(32 * 1024));
+        let mut wire = Vec::new();
+        let stats = encode_live_stream(
+            Cursor::new(&mixed),
+            &mut wire,
+            LiveStreamEncodeConfig {
+                block_bytes: 64 * 1024,
+                worker_threads: 1,
+                bypass_threshold_pct: INCOMPRESSIBLE_BYPASS_PCT,
+            },
+        )
+        .expect("encode 50% compressible block");
+        assert_eq!(stats.lz4_blocks, 1);
+        assert_eq!(stats.raw_bypass_blocks, 0);
+
+        // Interrupted reads must retry transparently; fatal I/O errors must propagate.
+        let mut ok_wire = Vec::new();
+        let ok_stats = encode_live_stream(
+            ScriptedReader {
+                step: 0,
+                fail_fatal: false,
+            },
+            &mut ok_wire,
+            LiveStreamEncodeConfig::default(),
+        )
+        .expect("EINTR must retry cleanly");
+        assert_eq!(ok_stats.raw_bytes, 11);
+
+        let fatal_err = encode_live_stream(
+            ScriptedReader {
+                step: 0,
+                fail_fatal: true,
+            },
+            Vec::new(),
+            LiveStreamEncodeConfig::default(),
+        )
+        .expect_err("non-EINTR read error must fail closed");
+        assert_eq!(fatal_err.kind(), io::ErrorKind::BrokenPipe);
     }
 }

@@ -426,22 +426,17 @@ pub enum PrecopyStrategy {
 
 /// Computes `ceil(bytes * 1000 / bytes_per_sec)` without overflow or division by zero.
 #[must_use]
-pub const fn estimate_transfer_ms(bytes: u64, bytes_per_sec: u64) -> u64 {
+pub fn estimate_transfer_ms(bytes: u64, bytes_per_sec: u64) -> u64 {
     if bytes == 0 {
         return 0;
     }
     if bytes_per_sec == 0 {
         return u64::MAX;
     }
-    let num = (bytes as u128).saturating_mul(1_000);
-    let den = bytes_per_sec as u128;
+    let num = u128::from(bytes).saturating_mul(1_000);
+    let den = u128::from(bytes_per_sec);
     let ms = num.div_ceil(den);
-    #[allow(clippy::cast_possible_truncation)]
-    if ms > u64::MAX as u128 {
-        u64::MAX
-    } else {
-        ms as u64
-    }
+    u64::try_from(ms).unwrap_or(u64::MAX)
 }
 
 /// Zero-config closed-form Pre-Copy & Deadline Decision Law (ADR-025 §2).
@@ -903,14 +898,68 @@ mod tests {
             ),
             Err(LiveMigrationError::TransferNotVerified)
         );
+        // Each individual guard in HydrateAndResumeTarget and AbortPreCutover must fire alone.
+        let mut unverified_cutover = s6;
+        unverified_cutover.transfer_verified = false;
+        assert_eq!(
+            LiveMigrationPipelineFsm::step(
+                &unverified_cutover,
+                &LiveMigrationEvent::HydrateAndResumeTarget
+            ),
+            Err(LiveMigrationError::TransferNotVerified)
+        );
+        let mut uncommitted_cutover = s6;
+        uncommitted_cutover.cutover_committed = false;
+        assert_eq!(
+            LiveMigrationPipelineFsm::step(
+                &uncommitted_cutover,
+                &LiveMigrationEvent::HydrateAndResumeTarget
+            ),
+            Err(LiveMigrationError::TransferNotVerified)
+        );
+        assert_eq!(
+            LiveMigrationPipelineFsm::step(&unfenced_cutover, &LiveMigrationEvent::AbortPreCutover),
+            Err(LiveMigrationError::RollbackForbiddenAfterCutover)
+        );
+        assert_eq!(
+            LiveMigrationPipelineFsm::step(
+                &uncommitted_cutover,
+                &LiveMigrationEvent::AbortPreCutover
+            ),
+            Err(LiveMigrationError::RollbackForbiddenAfterCutover)
+        );
+        // Zero diff_bytes must fall back to NVMe rather than reserving 0-byte SHM.
+        let StepOutcome {
+            state: zero_diff, ..
+        } = LiveMigrationPipelineFsm::step(
+            &s1,
+            &LiveMigrationEvent::FreezeAndStream {
+                diff_bytes: 0,
+                host_shm_available: true,
+            },
+        )
+        .expect("zero diff nvme fallback");
+        assert_eq!(zero_diff.staging_medium, StagingMedium::NvmeFallback);
 
         let mut no_async_cas = s7;
         no_async_cas.async_cas_queued = false;
         assert!(LiveMigrationPipelineFsm::check_invariants(&no_async_cas).is_err());
 
+        let mut resumed_no_cutover = s7;
+        resumed_no_cutover.cutover_committed = false;
+        assert!(LiveMigrationPipelineFsm::check_invariants(&resumed_no_cutover).is_err());
+
+        let mut resumed_no_writer = s7;
+        resumed_no_writer.active_writers = 0;
+        assert!(LiveMigrationPipelineFsm::check_invariants(&resumed_no_writer).is_err());
+
         let mut bad_abort = aborted;
         bad_abort.source_fenced = true;
         assert!(LiveMigrationPipelineFsm::check_invariants(&bad_abort).is_err());
+
+        let mut bad_abort_writer = aborted;
+        bad_abort_writer.active_writers = 0;
+        assert!(LiveMigrationPipelineFsm::check_invariants(&bad_abort_writer).is_err());
 
         let mut bad_slots = s1;
         bad_slots.freeze_slots_held = 1;
@@ -920,6 +969,11 @@ mod tests {
         excess_freeze.freeze_slots_held = 2;
         assert!(LiveMigrationPipelineFsm::check_invariants(&excess_freeze).is_err());
 
+        // Exact quota equality must pass; 1 byte over must fail.
+        let mut shm_exact = s4;
+        shm_exact.shm_reserved_bytes = shm_exact.shm_quota_bytes;
+        assert!(LiveMigrationPipelineFsm::check_invariants(&shm_exact).is_ok());
+
         let mut shm_over = s4;
         shm_over.shm_reserved_bytes = 257;
         assert!(LiveMigrationPipelineFsm::check_invariants(&shm_over).is_err());
@@ -927,6 +981,18 @@ mod tests {
         let mut leaked_settled = s7;
         leaked_settled.shm_reserved_bytes = 1;
         assert!(LiveMigrationPipelineFsm::check_invariants(&leaked_settled).is_err());
+
+        let mut leaked_prep = s7;
+        leaked_prep.prep_slots_held = 1;
+        assert!(LiveMigrationPipelineFsm::check_invariants(&leaked_prep).is_err());
+
+        let mut leaked_freeze = s7;
+        leaked_freeze.freeze_slots_held = 1;
+        assert!(LiveMigrationPipelineFsm::check_invariants(&leaked_freeze).is_err());
+
+        let mut leaked_medium = s7;
+        leaked_medium.staging_medium = StagingMedium::ShmBounded;
+        assert!(LiveMigrationPipelineFsm::check_invariants(&leaked_medium).is_err());
 
         let mut too_many_pulses = s3;
         too_many_pulses.precopy_rounds = 3;
@@ -943,6 +1009,8 @@ mod tests {
         assert_eq!(estimate_transfer_ms(0, 1_000), 0);
         assert_eq!(estimate_transfer_ms(100, 0), u64::MAX);
         assert_eq!(estimate_transfer_ms(100_000_000, 2_000_000_000), 50);
+        assert_eq!(estimate_transfer_ms(u64::MAX, 1), u64::MAX);
+        assert_eq!(estimate_transfer_ms(u64::MAX, 1_000), u64::MAX);
 
         // Small/fast <= 100 ms -> DirectSmallFast.
         let small = decide_precopy_strategy(&PrecopyDecisionInput {
@@ -1083,6 +1151,24 @@ mod tests {
         assert_eq!(emerg_small.lz4_worker_threads, 2);
         assert_eq!(emerg_small.paced_bandwidth_mbps, 900);
         assert_eq!(emerg_small.staging_medium, StagingMedium::NvmeFallback);
+
+        // 24-core emergency drain distinguishes `cpus / 4 == 6` from `cpus % 4 == 0`,
+        // and `diff_bytes == 0` must fall back to NvmeFallback.
+        let emerg_24c = plan_staging_and_pacing(&HostMigrationPacingInput {
+            host_logical_cpus: 24,
+            link_capacity_mbps: 0,
+            host_ram_used_pct: 40,
+            shm_used_bytes: 0,
+            shm_quota_bytes: DEFAULT_SHM_QUOTA_BYTES,
+            diff_bytes: 0,
+            shm_available: true,
+            emergency_drain: true,
+        });
+        assert_eq!(emerg_24c.max_freeze_slots, 2);
+        assert_eq!(emerg_24c.max_prep_concurrency, 6);
+        assert_eq!(emerg_24c.lz4_worker_threads, 6);
+        assert_eq!(emerg_24c.paced_bandwidth_mbps, 0);
+        assert_eq!(emerg_24c.staging_medium, StagingMedium::NvmeFallback);
 
         // Edge Proxy cutover hold-buffer decisions.
         assert_eq!(

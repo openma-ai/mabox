@@ -961,10 +961,13 @@ mod tests {
 
         let mut slab = mgr.alloc_pinned(8192).expect("alloc with registrar");
         let first_ptr = slab.as_memory_region().ptr_addr;
+        let first_mlock_active = slab.mlock_active();
         slab[0] = 0xEF;
         assert_eq!(slab.rdma_lkey(), Some(0xA001));
         assert_eq!(slab.as_memory_region().rdma_lkey, Some(0xA001));
         assert_eq!(mgr.stats().pinned_allocations_total, 1);
+        assert_eq!(first_mlock_active, mgr.stats().mlock_succeeded_total == 1);
+        assert_eq!(!first_mlock_active, mgr.stats().mlock_fallback_total == 1);
         let cold_mlock_ops = mgr.stats().mlock_succeeded_total + mgr.stats().mlock_fallback_total;
         assert_eq!(cold_mlock_ops, 1);
         drop(slab);
@@ -978,6 +981,7 @@ mod tests {
         // Next `alloc_pinned(8192)` reuses the exact same registered slab and zero-fills it.
         let mut reused = mgr.alloc_pinned(8192).expect("warm reuse");
         assert_eq!(reused.as_memory_region().ptr_addr, first_ptr);
+        assert_eq!(reused.mlock_active(), first_mlock_active);
         assert_eq!(reused.rdma_lkey(), Some(0xA001));
         assert_eq!(reused[0], 0);
         assert_eq!(reg.registered.load(Ordering::Relaxed), 1);
@@ -989,6 +993,16 @@ mod tests {
         );
         reused[0] = 0x77;
         drop(reused);
+
+        // Disabling `try_mlock` explicitly reports `mlock_active() == false` and counts fallback.
+        let mut no_mlock_cfg = Tier1RamConfig::from_total_and_percent(100_000, 20);
+        no_mlock_cfg.try_mlock = false;
+        let no_mlock_mgr = Tier1RamManager::new(no_mlock_cfg);
+        let no_mlock_slab = no_mlock_mgr.alloc_pinned(4096).expect("alloc no mlock");
+        assert!(!no_mlock_slab.mlock_active());
+        assert_eq!(no_mlock_mgr.stats().mlock_succeeded_total, 0);
+        assert_eq!(no_mlock_mgr.stats().mlock_fallback_total, 1);
+        drop(no_mlock_slab);
 
         // `alloc_pinned_for_overwrite` reuses the slab without redundant CPU zeroing.
         let overwrite = mgr

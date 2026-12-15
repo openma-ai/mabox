@@ -3476,7 +3476,7 @@ mod tests {
             qos: BulkQosConfig::default(),
             transport_preference: BulkTransportPreference::Tcp,
             rdma_transport: None,
-            io_timeout: Duration::from_secs(15),
+            io_timeout: Duration::from_secs(60),
         })
         .expect("start striped server");
 
@@ -3550,7 +3550,8 @@ mod tests {
         assert_eq!(fetched[0].as_deref(), Some(large_16m.as_slice()));
         assert!(srv.metrics().striped_gets >= 4);
 
-        // 3. CRC32C verified path (`verify_crc32c = true`) on 16 MiB striped PUT & GET.
+        // 3. CRC32C verified path (`verify_crc32c = true`) on 4 MiB + 137 B striped PUT & GET
+        // (exercises 4 parallel PUT stripes + multi-stream tail GET without slowing llvm-cov).
         let mut crc_client = BulkMemoryClient::connect(
             srv.addr(),
             Some("striped-secret"),
@@ -3558,7 +3559,7 @@ mod tests {
             true,
         )
         .expect("connect crc client");
-        let large_crc = pattern_bytes(16 * 1024 * 1024 + 137, 0x7C);
+        let large_crc = pattern_bytes(4 * 1024 * 1024 + 137, 0x7C);
         assert_eq!(
             crc_client
                 .put_striped(
@@ -3612,7 +3613,7 @@ mod tests {
         );
 
         // Tag & pin TTL from striped PUT are preserved in VolatileCache.
-        let report = client.evict_by_tag(77).expect("evict tag 77");
+        let report = single.evict_by_tag(77).expect("evict tag 77");
         assert_eq!(report.deferred_pinned_entries, 1);
 
         drop(srv);

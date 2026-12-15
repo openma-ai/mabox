@@ -838,15 +838,24 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn cli_mode_detection_handles_550_toggle_and_555_plus_action_protocols() {
         use std::os::unix::fs::PermissionsExt as _;
 
+        assert_eq!(
+            cuda_checkpoint_cli_mode_for_driver("549.10.01"),
+            CudaCheckpointCliMode::Action
+        );
+        assert_eq!(
+            cuda_checkpoint_cli_mode_for_driver("550.0.0"),
+            CudaCheckpointCliMode::Toggle
+        );
         assert_eq!(
             cuda_checkpoint_cli_mode_for_driver("550.144.03"),
             CudaCheckpointCliMode::Toggle
         );
         assert_eq!(
-            cuda_checkpoint_cli_mode_for_driver("550.90.12"),
+            cuda_checkpoint_cli_mode_for_driver("554.99.01"),
             CudaCheckpointCliMode::Toggle
         );
         assert_eq!(
@@ -855,6 +864,10 @@ mod tests {
         );
         assert_eq!(
             cuda_checkpoint_cli_mode_for_driver("595.91.07"),
+            CudaCheckpointCliMode::Action
+        );
+        assert_eq!(
+            cuda_checkpoint_cli_mode_for_driver("unknown"),
             CudaCheckpointCliMode::Action
         );
 
@@ -866,6 +879,10 @@ mod tests {
         );
         assert_eq!(
             parse_cuda_checkpoint_cli_mode_from_help(help_595),
+            CudaCheckpointCliMode::Action
+        );
+        assert_eq!(
+            parse_cuda_checkpoint_cli_mode_from_help("usage: unknown"),
             CudaCheckpointCliMode::Action
         );
 
@@ -880,10 +897,12 @@ mod tests {
         fs::set_permissions(&stub_550, fs::Permissions::from_mode(0o755)).expect("chmod");
 
         let probe_runner = CudaCheckpointRunner::new(&stub_550);
+        assert_eq!(probe_runner.cli_mode(), CudaCheckpointCliMode::Action);
         let detected = probe_runner.probe_cli_mode();
         assert_eq!(detected, CudaCheckpointCliMode::Toggle);
 
         let toggle_runner = probe_runner.with_cli_mode(detected);
+        assert_eq!(toggle_runner.cli_mode(), CudaCheckpointCliMode::Toggle);
         toggle_runner.evacuate_pid(7777).expect("evacuate toggle");
         assert!(
             toggle_runner
@@ -891,6 +910,9 @@ mod tests {
                 .is_err(),
             "toggle mode MUST reject --device-map fail-closed"
         );
+        toggle_runner
+            .hydrate_pid(7777, Some("   "))
+            .expect("hydrate toggle blank device_map");
         toggle_runner
             .hydrate_pid(7777, None)
             .expect("hydrate toggle");
@@ -900,7 +922,55 @@ mod tests {
             .lines()
             .map(ToOwned::to_owned)
             .collect();
-        assert_eq!(lines, vec!["--toggle --pid 7777", "--toggle --pid 7777"]);
+        assert_eq!(
+            lines,
+            vec![
+                "--toggle --pid 7777",
+                "--toggle --pid 7777",
+                "--toggle --pid 7777"
+            ]
+        );
+
+        // Exercise Action mode (driver >= 555) evacuate_pid / hydrate_pid and probe_cli_mode fallback.
+        let stub_595 = root.join("cuda-checkpoint-595.sh");
+        let log_595 = root.join("cc595.log");
+        let script_595 = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then printf 'Version 595.91.07\\n  --action <lock|checkpoint|restore|unlock>\\n'; exit 0; fi\necho \"$*\" >> {}\nexit 0\n",
+            log_595.display()
+        );
+        fs::write(&stub_595, script_595).expect("write 595 stub");
+        fs::set_permissions(&stub_595, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let action_runner = CudaCheckpointRunner::new(&stub_595);
+        assert_eq!(
+            action_runner.probe_cli_mode(),
+            CudaCheckpointCliMode::Action
+        );
+        action_runner.evacuate_pid(8888).expect("evacuate action");
+        action_runner
+            .hydrate_pid(8888, Some("GPU-a=GPU-b"))
+            .expect("hydrate action");
+        let action_lines: Vec<String> = fs::read_to_string(&log_595)
+            .expect("read 595 log")
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(
+            action_lines,
+            vec![
+                "--action lock --pid 8888",
+                "--action checkpoint --pid 8888",
+                "--action restore --pid 8888 --device-map GPU-a=GPU-b",
+                "--action unlock --pid 8888",
+            ]
+        );
+
+        let missing_runner = CudaCheckpointRunner::new(root.join("missing-cc"))
+            .with_cli_mode(CudaCheckpointCliMode::Toggle);
+        assert_eq!(
+            missing_runner.probe_cli_mode(),
+            CudaCheckpointCliMode::Toggle
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

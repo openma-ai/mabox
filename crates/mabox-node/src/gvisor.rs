@@ -1254,13 +1254,13 @@ pub fn resolve_nvproxy_driver_match(
 
     for raw_line in supported_drivers_output.lines() {
         let candidate = raw_line.trim();
-        if candidate.is_empty() || !candidate.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        if !candidate.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
             continue;
         }
         if candidate == host {
             return NvproxyDriverMatch::Exact(candidate.to_owned());
         }
-        if !host_major.is_empty() && candidate.split('.').next() == Some(host_major) {
+        if candidate.split('.').next() == Some(host_major) {
             same_branch_best = Some(candidate);
         }
     }
@@ -1302,7 +1302,7 @@ pub fn probe_runsc_nvproxy_driver_match(
 /// opens `/dev/nvidiactl` directly instead of invoking `nvidia-modprobe` (Issue #266).
 #[must_use]
 pub fn patch_nvidia_driver_params_no_modify(raw_params: &str) -> String {
-    let mut out = String::with_capacity(raw_params.len() + 32);
+    let mut out = String::new();
     let mut replaced = false;
     for line in raw_params.lines() {
         if line.starts_with("ModifyDeviceFiles:") {
@@ -1336,45 +1336,46 @@ pub struct GVisorNvproxyHostSpec {
 }
 
 /// Prepares bundle-local host `nvproxy` helper files (`nv-params-nomod` and `nv-sys-initstate/initstate`)
-/// and probes the host `/dev/nvidia-uvm` major number on Linux (Issue #266).
+/// and probes the host `/dev/nvidia-uvm` major number when `allocated_gpus` is non-empty (Issue #266).
 #[must_use]
-pub fn prepare_nvproxy_host_spec(bundle_dir: &Path) -> Option<GVisorNvproxyHostSpec> {
+pub fn prepare_nvproxy_host_spec_for_gpus(
+    allocated_gpus: &[String],
+    proc_nvidia_dir: &Path,
+    uvm_device_path: &Path,
+    bundle_dir: &Path,
+) -> Option<GVisorNvproxyHostSpec> {
+    if allocated_gpus.is_empty() {
+        return None;
+    }
+    let raw_params = fs::read_to_string(proc_nvidia_dir.join("params")).ok()?;
+    let patched_params_path = bundle_dir.join("nv-params-nomod");
+    fs::write(
+        &patched_params_path,
+        patch_nvidia_driver_params_no_modify(&raw_params),
+    )
+    .ok()?;
+
+    let initstate_dir = bundle_dir.join("nv-sys-initstate");
+    fs::create_dir_all(&initstate_dir).ok()?;
+    fs::write(initstate_dir.join("initstate"), "live\n").ok()?;
+
     #[cfg(target_os = "linux")]
-    {
-        use std::os::linux::fs::MetadataExt as _;
-
-        let proc_dir = Path::new("/proc/driver/nvidia");
-        let params_file = proc_dir.join("params");
-        if !params_file.is_file() {
-            return None;
-        }
-        let raw_params = fs::read_to_string(&params_file).ok()?;
-        let patched = patch_nvidia_driver_params_no_modify(&raw_params);
-        let patched_params_path = bundle_dir.join("nv-params-nomod");
-        fs::write(&patched_params_path, patched).ok()?;
-
-        let initstate_dir = bundle_dir.join("nv-sys-initstate");
-        fs::create_dir_all(&initstate_dir).ok()?;
-        fs::write(initstate_dir.join("initstate"), "live\n").ok()?;
-
-        let nvidia_uvm_major = fs::metadata("/dev/nvidia-uvm").map_or(236, |meta| {
-            let rdev = meta.st_rdev();
-            let major = ((rdev >> 8) & 0xfff) | ((rdev >> 32) & !0xfff);
-            u32::try_from(major).unwrap_or(236)
-        });
-
-        Some(GVisorNvproxyHostSpec {
-            nvidia_uvm_major,
-            host_proc_nvidia_dir: Some(proc_dir.to_path_buf()),
-            patched_params_path: Some(patched_params_path),
-            module_initstate_dir: Some(initstate_dir),
-        })
-    }
+    let nvidia_uvm_major = nix::sys::stat::stat(uvm_device_path)
+        .ok()
+        .and_then(|st| u32::try_from(nix::sys::stat::major(st.st_rdev)).ok())
+        .unwrap_or(236);
     #[cfg(not(target_os = "linux"))]
-    {
-        let _ = bundle_dir;
-        None
-    }
+    let nvidia_uvm_major = {
+        let _ = uvm_device_path;
+        236
+    };
+
+    Some(GVisorNvproxyHostSpec {
+        nvidia_uvm_major,
+        host_proc_nvidia_dir: Some(proc_nvidia_dir.to_path_buf()),
+        patched_params_path: Some(patched_params_path),
+        module_initstate_dir: Some(initstate_dir),
+    })
 }
 
 /// Builds the global CLI flags passed to `runsc` before its subcommand.
@@ -1767,9 +1768,8 @@ pub fn build_gvisor_oci_spec_json_with_options(
             .enumerate()
             .map(|(idx, raw)| {
                 raw.trim()
-                    .strip_prefix("gpu-")
-                    .or_else(|| raw.trim().strip_prefix("gpu"))
-                    .unwrap_or(raw.trim())
+                    .trim_start_matches("gpu-")
+                    .trim_start_matches("gpu")
                     .parse::<u32>()
                     .unwrap_or_else(|_| u32::try_from(idx).unwrap_or(0))
             })
@@ -5010,9 +5010,12 @@ impl GVisorRuntime {
                 None
             }
         });
-        let nvproxy_host_spec = (!allocated_gpus.is_empty())
-            .then(|| prepare_nvproxy_host_spec(&bundle_dir))
-            .flatten();
+        let nvproxy_host_spec = prepare_nvproxy_host_spec_for_gpus(
+            allocated_gpus,
+            Path::new("/proc/driver/nvidia"),
+            Path::new("/dev/nvidia-uvm"),
+            &bundle_dir,
+        );
         let overrides = GVisorSpecOverrides {
             oci_metadata: resolved_oci_metadata,
             rootfs_dir: erofs_attachment.is_none().then(|| rootfs_dir.clone()),
@@ -6726,9 +6729,12 @@ impl GVisorRuntime {
             .platform
             .cgroup_memory_swap_max_bytes(reserved_mem_bytes);
         let oci_metadata = load_oci_metadata_from_rootfs(&rootfs_dir).unwrap_or_default();
-        let nvproxy_host_spec = (!allocated_gpus.is_empty())
-            .then(|| prepare_nvproxy_host_spec(&bundle_dir))
-            .flatten();
+        let nvproxy_host_spec = prepare_nvproxy_host_spec_for_gpus(
+            &allocated_gpus,
+            Path::new("/proc/driver/nvidia"),
+            Path::new("/dev/nvidia-uvm"),
+            &bundle_dir,
+        );
         let overrides = GVisorSpecOverrides {
             oci_metadata,
             rootfs_dir: restored_erofs.is_none().then(|| rootfs_dir.clone()),
@@ -9705,8 +9711,16 @@ exit 0
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn nvproxy_driver_match_resolves_exact_same_branch_and_unsupported() {
-        let supported = "535.104.05\n550.54.14\n550.90.12\n580.196.11\n595.112.07\n";
+        let supported =
+            "Supported drivers:\n\n535.104.05\n550.54.14\n550.90.12\n580.196.11\n595.112.07\n";
+        assert_eq!(
+            resolve_nvproxy_driver_match("", supported),
+            NvproxyDriverMatch::Unsupported {
+                host_driver: String::new(),
+            }
+        );
         assert_eq!(
             resolve_nvproxy_driver_match("550.90.12", supported),
             NvproxyDriverMatch::Exact("550.90.12".to_owned())
@@ -9724,6 +9738,24 @@ exit 0
                 host_driver: "560.28.03".to_owned(),
             }
         );
+
+        let cfg_set = GVisorRuntimeConfig::new(
+            PathBuf::from("/usr/bin/runsc"),
+            PathBuf::from("/tmp/gv-bundles"),
+            PathBuf::from("/tmp/gv-state"),
+        )
+        .with_nvproxy_driver_override(" 550.90.12 ", true);
+        assert_eq!(cfg_set.nvproxy_driver_version.as_deref(), Some("550.90.12"));
+        assert!(cfg_set.nvproxy_allow_unsupported_driver);
+
+        let cfg_blank = GVisorRuntimeConfig::new(
+            PathBuf::from("/usr/bin/runsc"),
+            PathBuf::from("/tmp/gv-bundles"),
+            PathBuf::from("/tmp/gv-state"),
+        )
+        .with_nvproxy_driver_override("   ", true);
+        assert_eq!(cfg_blank.nvproxy_driver_version, None);
+        assert!(!cfg_blank.nvproxy_allow_unsupported_driver);
 
         let args = build_runsc_base_args_with_nvproxy_options(
             Path::new("/tmp/runsc-state"),
@@ -9744,15 +9776,203 @@ exit 0
             args.iter()
                 .any(|a| a == "--nvproxy-allow-unsupported-driver=true")
         );
+
+        let args_blank_ver = build_runsc_base_args_with_nvproxy_options(
+            Path::new("/tmp/runsc-state"),
+            GVisorPlatform::Systrap,
+            GVisorNetworkMode::None,
+            true,
+            false,
+            Some("   "),
+            false,
+        );
+        assert!(
+            !args_blank_ver
+                .iter()
+                .any(|a| a.starts_with("--nvproxy-driver-version"))
+        );
+        assert!(
+            !args_blank_ver
+                .iter()
+                .any(|a| a.starts_with("--nvproxy-allow-unsupported-driver"))
+        );
+
+        let args_no_nv = build_runsc_base_args_with_nvproxy_options(
+            Path::new("/tmp/runsc-state"),
+            GVisorPlatform::Systrap,
+            GVisorNetworkMode::None,
+            false,
+            false,
+            Some("550.90.12"),
+            true,
+        );
+        assert!(!args_no_nv.iter().any(|a| a.starts_with("--nvproxy")));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let dir = temp_dir("mabox-gv-nvproxy-probe");
+            let ok_runsc = dir.join("runsc-ok.sh");
+            fs::write(&ok_runsc, "#!/bin/sh\nprintf '550.54.14\\n550.90.12\\n'\n").expect("write");
+            fs::set_permissions(&ok_runsc, fs::Permissions::from_mode(0o755)).expect("chmod");
+            assert_eq!(
+                probe_runsc_nvproxy_driver_match(&ok_runsc, "550.144.03"),
+                Some(NvproxyDriverMatch::SameBranchFallback {
+                    host_driver: "550.144.03".to_owned(),
+                    matched_driver: "550.90.12".to_owned(),
+                })
+            );
+
+            let fail_runsc = dir.join("runsc-fail.sh");
+            fs::write(&fail_runsc, "#!/bin/sh\nexit 1\n").expect("write");
+            fs::set_permissions(&fail_runsc, fs::Permissions::from_mode(0o755)).expect("chmod");
+            assert_eq!(
+                probe_runsc_nvproxy_driver_match(&fail_runsc, "550.144.03"),
+                None
+            );
+            assert_eq!(
+                probe_runsc_nvproxy_driver_match(&dir.join("missing-runsc"), "550.144.03"),
+                None
+            );
+
+            let mut cp_fail = Command::new("/bin/sh");
+            cp_fail.args([
+                "-c",
+                "echo \"Cannot save pma with non-MemoryFile of type *nvproxy.frontendFDMemmapFile\" >&2; exit 128",
+            ]);
+            let cp_err = GVisorRuntime::run_command("checkpoint", cp_fail)
+                .expect_err("checkpoint frontendFDMemmapFile must fail");
+            assert!(
+                cp_err.to_string().contains("Cooperative Drain/Sleep"),
+                "unexpected checkpoint error: {cp_err}"
+            );
+
+            let mut other_op = Command::new("/bin/sh");
+            other_op.args(["-c", "echo 'frontendFDMemmapFile' >&2; exit 1"]);
+            let other_err = GVisorRuntime::run_command("pause", other_op).expect_err("pause fail");
+            assert!(
+                !other_err.to_string().contains("Cooperative Drain/Sleep"),
+                "hint must only attach on checkpoint operation: {other_err}"
+            );
+
+            let mut other_msg = Command::new("/bin/sh");
+            other_msg.args(["-c", "echo 'other checkpoint error' >&2; exit 1"]);
+            let other_msg_err =
+                GVisorRuntime::run_command("checkpoint", other_msg).expect_err("cp other fail");
+            assert!(
+                !other_msg_err
+                    .to_string()
+                    .contains("Cooperative Drain/Sleep"),
+                "hint must only attach on frontendFDMemmapFile: {other_msg_err}"
+            );
+
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        let init_err = annotate_gvisor_cuda_checkpoint_error(CudaCheckpointError::CommandFailed {
+            action: "lock",
+            pid: 1577,
+            status: Some(255),
+            stderr: "Error toggling CUDA: \"initialization error\"".to_owned(),
+        });
+        assert!(init_err.to_string().contains("Cooperative Drain/Sleep"));
+
+        let normal_err =
+            annotate_gvisor_cuda_checkpoint_error(CudaCheckpointError::CommandFailed {
+                action: "lock",
+                pid: 1577,
+                status: Some(1),
+                stderr: "permission denied".to_owned(),
+            });
+        assert!(!normal_err.to_string().contains("Cooperative Drain/Sleep"));
+
+        let passthrough = annotate_gvisor_cuda_checkpoint_error(CudaCheckpointError::InvalidPid);
+        assert!(matches!(
+            passthrough,
+            GVisorRuntimeError::CudaCheckpoint(CudaCheckpointError::InvalidPid)
+        ));
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn standalone_nvproxy_oci_spec_injects_devices_annotations_params_and_sys_initstate() {
         let patched = patch_nvidia_driver_params_no_modify(
             "ResmanDebugLevel: 4294967295\nModifyDeviceFiles: 1\nDeviceFileUID: 0\n",
         );
-        assert!(patched.contains("ModifyDeviceFiles: 0\n"));
+        assert_eq!(patched.matches("ModifyDeviceFiles: 0\n").count(), 1);
         assert!(!patched.contains("ModifyDeviceFiles: 1"));
+
+        let appended = patch_nvidia_driver_params_no_modify("DeviceFileUID: 0\n");
+        assert_eq!(appended, "DeviceFileUID: 0\nModifyDeviceFiles: 0\n");
+
+        let host_dir = temp_dir("mabox-gv-nv-host");
+        let fake_proc = host_dir.join("proc-nvidia");
+        let bundle_dir = host_dir.join("bundle");
+        fs::create_dir_all(&fake_proc).expect("mkdir proc");
+        fs::create_dir_all(&bundle_dir).expect("mkdir bundle");
+
+        assert!(
+            prepare_nvproxy_host_spec_for_gpus(
+                &[],
+                &fake_proc,
+                Path::new("/nonexistent-uvm"),
+                &bundle_dir,
+            )
+            .is_none()
+        );
+        assert!(
+            prepare_nvproxy_host_spec_for_gpus(
+                &["0".to_owned()],
+                &fake_proc,
+                Path::new("/nonexistent-uvm"),
+                &bundle_dir,
+            )
+            .is_none()
+        );
+
+        fs::write(fake_proc.join("params"), "ModifyDeviceFiles: 1\n").expect("write params");
+        let fallback_spec = prepare_nvproxy_host_spec_for_gpus(
+            &["0".to_owned()],
+            &fake_proc,
+            Path::new("/nonexistent-uvm"),
+            &bundle_dir,
+        )
+        .expect("prepared host spec");
+        assert_eq!(fallback_spec.nvidia_uvm_major, 236);
+        assert_eq!(
+            fs::read_to_string(
+                fallback_spec
+                    .patched_params_path
+                    .as_ref()
+                    .expect("patched params")
+            )
+            .expect("read patched"),
+            "ModifyDeviceFiles: 0\n"
+        );
+        assert_eq!(
+            fs::read_to_string(
+                fallback_spec
+                    .module_initstate_dir
+                    .as_ref()
+                    .expect("initstate dir")
+                    .join("initstate")
+            )
+            .expect("read initstate"),
+            "live\n"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let dev_null_spec = prepare_nvproxy_host_spec_for_gpus(
+                &["0".to_owned()],
+                &fake_proc,
+                Path::new("/dev/null"),
+                &bundle_dir,
+            )
+            .expect("dev null spec");
+            assert_eq!(dev_null_spec.nvidia_uvm_major, 1);
+        }
+        let _ = fs::remove_dir_all(&host_dir);
 
         let spec = SandboxSpec {
             image_ref: "nvcr.io/nvidia/pytorch:24.04".to_owned(),
@@ -9763,7 +9983,7 @@ exit 0
             renewal_window: Duration::from_secs(30),
         };
         let policy = SandboxPolicy {
-            gpu_count: 1,
+            gpu_count: 2,
             ..SandboxPolicy::default()
         };
         let overrides = GVisorSpecOverrides {
@@ -9780,7 +10000,13 @@ exit 0
             "sb-gv-gpu-266",
             &spec,
             &policy,
-            &["0".to_owned()],
+            &[
+                "gpu-2".to_owned(),
+                "gpu1".to_owned(),
+                "0".to_owned(),
+                "gpu-2".to_owned(),
+                "bad".to_owned(),
+            ],
             GVisorNetworkMode::None,
             512,
             &overrides,
@@ -9809,6 +10035,21 @@ exit 0
         assert!(
             devices
                 .iter()
+                .any(|d| d["path"] == "/dev/nvidia1" && d["major"] == 195 && d["minor"] == 1)
+        );
+        assert!(
+            devices
+                .iter()
+                .any(|d| d["path"] == "/dev/nvidia2" && d["major"] == 195 && d["minor"] == 2)
+        );
+        assert!(
+            devices
+                .iter()
+                .any(|d| d["path"] == "/dev/nvidia4" && d["major"] == 195 && d["minor"] == 4)
+        );
+        assert!(
+            devices
+                .iter()
                 .any(|d| d["path"] == "/dev/nvidia-uvm" && d["major"] == 508 && d["minor"] == 0)
         );
 
@@ -9827,12 +10068,10 @@ exit 0
                 .iter()
                 .any(|m| m["destination"] == "/proc/driver/nvidia")
         );
-        assert!(
-            mounts
-                .iter()
-                .any(|m| m["destination"] == "/proc/driver/nvidia/params"
-                    && m["source"] == "/tmp/bundle/nv-params-nomod")
-        );
+        assert!(mounts.iter().any(|m| {
+            m["destination"] == "/proc/driver/nvidia/params"
+                && m["source"] == "/tmp/bundle/nv-params-nomod"
+        }));
         assert!(
             mounts
                 .iter()
@@ -9842,6 +10081,28 @@ exit 0
             mounts
                 .iter()
                 .any(|m| m["destination"] == "/sys/module/nvidia_uvm")
+        );
+
+        // Zero `nvidia_uvm_major` must fall back to default major `236`.
+        let doc_default_uvm = build_gvisor_oci_spec_json_with_options(
+            "sb-gv-gpu-266-def",
+            &spec,
+            &policy,
+            &["0".to_owned()],
+            GVisorNetworkMode::None,
+            512,
+            &GVisorSpecOverrides {
+                nvproxy_host_spec: Some(GVisorNvproxyHostSpec::default()),
+                ..GVisorSpecOverrides::default()
+            },
+        );
+        let default_devs = doc_default_uvm["linux"]["devices"]
+            .as_array()
+            .expect("default linux.devices");
+        assert!(
+            default_devs
+                .iter()
+                .any(|d| d["path"] == "/dev/nvidia-uvm" && d["major"] == 236 && d["minor"] == 0)
         );
     }
 }

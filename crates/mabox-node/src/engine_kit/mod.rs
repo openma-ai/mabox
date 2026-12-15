@@ -44,9 +44,10 @@ use mabox_storage::{Digest, LayerStore};
 
 pub use async_cas::{AsyncCasStats, AsyncCasWriteback, PendingEngineUpload};
 pub use cuda_checkpoint::{
-    CudaCheckpointError, CudaCheckpointRunner, CudaProcessState, NvidiaGpuProbeInfo,
-    NvidiaSmiProbe, discover_cuda_checkpoint_bin, parse_cuda_checkpoint_state,
-    parse_nvidia_smi_query_output, probe_host_nvidia_gpu_capabilities,
+    CudaCheckpointCliMode, CudaCheckpointError, CudaCheckpointRunner, CudaProcessState,
+    NvidiaGpuProbeInfo, NvidiaSmiProbe, cuda_checkpoint_cli_mode_for_driver,
+    discover_cuda_checkpoint_bin, parse_cuda_checkpoint_cli_mode_from_help,
+    parse_cuda_checkpoint_state, parse_nvidia_smi_query_output, probe_host_nvidia_gpu_capabilities,
     probe_nvidia_gpu_capabilities_with,
 };
 pub use erofs_fscache::{

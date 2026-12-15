@@ -376,12 +376,57 @@ impl From<io::Error> for CudaCheckpointError {
     }
 }
 
+/// Supported `cuda-checkpoint` CLI invocation protocol determined by NVIDIA host driver version.
+///
+/// Real-hardware verification (Issue #266) confirmed:
+/// - NVIDIA Driver `550.x` (e.g. `550.144.03` on A10) ships a `cuda-checkpoint` binary that
+///   **only** accepts `--toggle --pid <pid>` and rejects `--action` with exit code 255.
+/// - NVIDIA Driver `>= 555` (e.g. `595.91.07` on L4) supports fine-grained
+///   `--action lock|checkpoint|restore|unlock --pid <pid>` and `--get-state`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CudaCheckpointCliMode {
+    /// Fine-grained `--action lock|checkpoint|restore|unlock` (NVIDIA driver `>= 555`).
+    #[default]
+    Action,
+    /// Legacy `--toggle --pid <pid>` (NVIDIA driver `550.x`).
+    Toggle,
+}
+
+/// Determines the expected [`CudaCheckpointCliMode`] from an NVIDIA driver version string
+/// (e.g. `"550.144.03"` -> `Toggle`, `"595.91.07"` -> `Action`).
+#[must_use]
+pub fn cuda_checkpoint_cli_mode_for_driver(driver_version: &str) -> CudaCheckpointCliMode {
+    let major = driver_version
+        .trim()
+        .split('.')
+        .next()
+        .and_then(|part| part.parse::<u32>().ok());
+    match major {
+        Some(550..=554) => CudaCheckpointCliMode::Toggle,
+        _ => CudaCheckpointCliMode::Action,
+    }
+}
+
+/// Parses `cuda-checkpoint --help` output to detect whether `--action` is supported.
+#[must_use]
+pub fn parse_cuda_checkpoint_cli_mode_from_help(help_output: &str) -> CudaCheckpointCliMode {
+    if help_output.contains("--action") {
+        CudaCheckpointCliMode::Action
+    } else if help_output.contains("--toggle") {
+        CudaCheckpointCliMode::Toggle
+    } else {
+        CudaCheckpointCliMode::Action
+    }
+}
+
 /// Process runner wrapping NVIDIA's `cuda-checkpoint` CLI for live GPU VRAM
-/// lock / checkpoint / restore / unlock transitions.
+/// lock / checkpoint / restore / unlock transitions (for native Linux / L1 `crun`
+/// CUDA processes where `libcuda.so.1` executes directly in the target host PID).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CudaCheckpointRunner {
     bin_path: PathBuf,
     timeout_ms: Option<u64>,
+    cli_mode: CudaCheckpointCliMode,
 }
 
 impl CudaCheckpointRunner {
@@ -392,7 +437,42 @@ impl CudaCheckpointRunner {
         Self {
             bin_path: bin_path.into(),
             timeout_ms: None,
+            cli_mode: CudaCheckpointCliMode::Action,
         }
+    }
+
+    /// Configures an explicit [`CudaCheckpointCliMode`] (`Action` for driver `>= 555`,
+    /// `Toggle` for driver `550.x`).
+    #[must_use]
+    pub const fn with_cli_mode(mut self, mode: CudaCheckpointCliMode) -> Self {
+        self.cli_mode = mode;
+        self
+    }
+
+    /// Returns the active [`CudaCheckpointCliMode`].
+    #[must_use]
+    pub const fn cli_mode(&self) -> CudaCheckpointCliMode {
+        self.cli_mode
+    }
+
+    /// Probes `cuda-checkpoint --help` to detect `Action` (`>= 555`) vs `Toggle` (`550.x`).
+    #[must_use]
+    pub fn probe_cli_mode(&self) -> CudaCheckpointCliMode {
+        let Ok(output) = Command::new(&self.bin_path)
+            .arg("--help")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+        else {
+            return self.cli_mode;
+        };
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        parse_cuda_checkpoint_cli_mode_from_help(&combined)
     }
 
     /// Configures an explicit `--timeout <ms>` argument for `--action lock`.
@@ -406,6 +486,55 @@ impl CudaCheckpointRunner {
     #[must_use]
     pub fn bin_path(&self) -> &Path {
         &self.bin_path
+    }
+
+    /// Evacuates GPU VRAM for a live native CUDA host PID using the active CLI mode:
+    /// - `Action` (driver `>= 555`): `lock(pid)` followed by `checkpoint(pid)`.
+    /// - `Toggle` (driver `550.x`): `toggle(pid)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CudaCheckpointError`] on invalid PID or CLI failure.
+    pub fn evacuate_pid(&self, pid: u32) -> Result<(), CudaCheckpointError> {
+        match self.cli_mode {
+            CudaCheckpointCliMode::Action => {
+                self.lock(pid)?;
+                self.checkpoint(pid)
+            }
+            CudaCheckpointCliMode::Toggle => self.toggle(pid),
+        }
+    }
+
+    /// Hydrates GPU VRAM for a previously evacuated native CUDA host PID using the active CLI mode:
+    /// - `Action` (driver `>= 555`): `restore(pid, device_map)` followed by `unlock(pid)`.
+    /// - `Toggle` (driver `550.x`): `toggle(pid)` (rejects non-empty `device_map` fail-closed).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CudaCheckpointError`] on invalid PID, unsupported `--device-map` in toggle mode,
+    /// or CLI failure.
+    pub fn hydrate_pid(
+        &self,
+        pid: u32,
+        device_map: Option<&str>,
+    ) -> Result<(), CudaCheckpointError> {
+        match self.cli_mode {
+            CudaCheckpointCliMode::Action => {
+                self.restore(pid, device_map)?;
+                self.unlock(pid)
+            }
+            CudaCheckpointCliMode::Toggle => {
+                if device_map.map(str::trim).is_some_and(|s| !s.is_empty()) {
+                    return Err(CudaCheckpointError::CommandFailed {
+                        action: "toggle",
+                        pid,
+                        status: None,
+                        stderr: "cuda-checkpoint --toggle (driver 550.x) does not support --device-map; upgrade host NVIDIA driver to >= 555".to_owned(),
+                    });
+                }
+                self.toggle(pid)
+            }
+        }
     }
 
     /// Invokes `cuda-checkpoint --action lock --pid <pid>`.
@@ -703,6 +832,75 @@ mod tests {
                 "--action unlock --pid 4243",
             ]
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_mode_detection_handles_550_toggle_and_555_plus_action_protocols() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        assert_eq!(
+            cuda_checkpoint_cli_mode_for_driver("550.144.03"),
+            CudaCheckpointCliMode::Toggle
+        );
+        assert_eq!(
+            cuda_checkpoint_cli_mode_for_driver("550.90.12"),
+            CudaCheckpointCliMode::Toggle
+        );
+        assert_eq!(
+            cuda_checkpoint_cli_mode_for_driver("555.42.02"),
+            CudaCheckpointCliMode::Action
+        );
+        assert_eq!(
+            cuda_checkpoint_cli_mode_for_driver("595.91.07"),
+            CudaCheckpointCliMode::Action
+        );
+
+        let help_550 = "Version 550.144.03.\n    --toggle --pid <value>\n    --help\n";
+        let help_595 = "Version 595.91.07.\n    --action <lock|checkpoint|restore|unlock>\n    --toggle --pid <value>\n";
+        assert_eq!(
+            parse_cuda_checkpoint_cli_mode_from_help(help_550),
+            CudaCheckpointCliMode::Toggle
+        );
+        assert_eq!(
+            parse_cuda_checkpoint_cli_mode_from_help(help_595),
+            CudaCheckpointCliMode::Action
+        );
+
+        let root = temp_dir("mabox-cuda-toggle");
+        let stub_550 = root.join("cuda-checkpoint-550.sh");
+        let log_550 = root.join("cc550.log");
+        let script_550 = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then printf 'Version 550.144.03\\n  --toggle --pid <value>\\n'; exit 0; fi\necho \"$*\" >> {}\nexit 0\n",
+            log_550.display()
+        );
+        fs::write(&stub_550, script_550).expect("write 550 stub");
+        fs::set_permissions(&stub_550, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let probe_runner = CudaCheckpointRunner::new(&stub_550);
+        let detected = probe_runner.probe_cli_mode();
+        assert_eq!(detected, CudaCheckpointCliMode::Toggle);
+
+        let toggle_runner = probe_runner.with_cli_mode(detected);
+        toggle_runner.evacuate_pid(7777).expect("evacuate toggle");
+        assert!(
+            toggle_runner
+                .hydrate_pid(7777, Some("GPU-a=GPU-b"))
+                .is_err(),
+            "toggle mode MUST reject --device-map fail-closed"
+        );
+        toggle_runner
+            .hydrate_pid(7777, None)
+            .expect("hydrate toggle");
+
+        let lines: Vec<String> = fs::read_to_string(&log_550)
+            .expect("read log")
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(lines, vec!["--toggle --pid 7777", "--toggle --pid 7777"]);
 
         let _ = fs::remove_dir_all(&root);
     }

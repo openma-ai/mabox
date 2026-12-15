@@ -15,6 +15,7 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -186,17 +187,30 @@ pub struct Tier1RamStatsSnapshot {
     pub total_budget_bytes: u64,
     pub pinned_cap_bytes: u64,
     pub pinned_used_bytes: u64,
+    pub warm_pool_bytes: u64,
+    pub warm_pool_slabs: u64,
     pub unpinned_budget_bytes: u64,
     pub unpinned_used_bytes: u64,
     pub pinned_allocations_total: u64,
     pub pinned_rejections_cap: u64,
+    pub warm_pool_hits_total: u64,
+    pub warm_pool_evictions_total: u64,
     pub mlock_succeeded_total: u64,
     pub mlock_fallback_total: u64,
 }
 
-#[derive(Debug, Default)]
+struct ParkedPinnedSlab {
+    backing: PinnedBacking,
+    len: usize,
+    reserved_bytes: u64,
+    rdma_lkey: Option<u32>,
+}
+
+#[derive(Default)]
 struct Tier1RamBudgetState {
     pinned_used_bytes: u64,
+    warm_pool_bytes: u64,
+    warm_pool: VecDeque<ParkedPinnedSlab>,
     unpinned_used_bytes: u64,
 }
 
@@ -204,6 +218,8 @@ struct Tier1RamBudgetState {
 struct Tier1RamCounters {
     pinned_allocations_total: AtomicU64,
     pinned_rejections_cap: AtomicU64,
+    warm_pool_hits_total: AtomicU64,
+    warm_pool_evictions_total: AtomicU64,
     mlock_succeeded_total: AtomicU64,
     mlock_fallback_total: AtomicU64,
 }
@@ -261,6 +277,8 @@ impl Tier1RamManager {
             total_budget_bytes: self.config.total_budget_bytes,
             pinned_cap_bytes: self.config.pinned_cap_bytes,
             pinned_used_bytes: guard.pinned_used_bytes,
+            warm_pool_bytes: guard.warm_pool_bytes,
+            warm_pool_slabs: u64::try_from(guard.warm_pool.len()).unwrap_or(u64::MAX),
             unpinned_budget_bytes: self.config.unpinned_budget_bytes(),
             unpinned_used_bytes: guard.unpinned_used_bytes,
             pinned_allocations_total: self
@@ -268,6 +286,11 @@ impl Tier1RamManager {
                 .pinned_allocations_total
                 .load(Ordering::Relaxed),
             pinned_rejections_cap: self.counters.pinned_rejections_cap.load(Ordering::Relaxed),
+            warm_pool_hits_total: self.counters.warm_pool_hits_total.load(Ordering::Relaxed),
+            warm_pool_evictions_total: self
+                .counters
+                .warm_pool_evictions_total
+                .load(Ordering::Relaxed),
             mlock_succeeded_total: self.counters.mlock_succeeded_total.load(Ordering::Relaxed),
             mlock_fallback_total: self.counters.mlock_fallback_total.load(Ordering::Relaxed),
         }
@@ -275,50 +298,240 @@ impl Tier1RamManager {
 
     /// Allocates a zero-initialized buffer from the hard-capped Pinned DMA/RDMA slab.
     ///
-    /// Fails closed with [`Tier1RamError::PinnedCapExceeded`] if `pinned_used + len > pinned_cap`
-    /// (`INV-S32`). Releasing the returned [`PinnedSlabGuard`] automatically returns capacity.
+    /// Reuses an already-`mlock`ed and device-registered slab from the bounded warm pool
+    /// in O(1) when an exact-size match is available, zero-filling it for fail-closed
+    /// multi-tenant isolation. Fails closed with [`Tier1RamError::PinnedCapExceeded`] if
+    /// `pinned_used + len > pinned_cap` (`INV-S32`).
     ///
     /// # Errors
     ///
     /// Returns [`Tier1RamError`] if `len == 0`, the pinned hard cap would be exceeded, or
     /// underlying OS allocation / device registration fails.
     pub fn alloc_pinned(self: &Arc<Self>, len: usize) -> Result<PinnedSlabGuard, Tier1RamError> {
+        self.alloc_pinned_inner(len, true)
+    }
+
+    /// Allocates a buffer from the hard-capped Pinned DMA/RDMA slab for callers that
+    /// immediately overwrite every byte (e.g. GPU `cuMemcpyDtoHAsync` or full-buffer copy),
+    /// skipping redundant CPU zero-fill on warm-pool reuse (Issue #270).
+    ///
+    /// Fresh OS allocations are still kernel zero-initialized. Enforces the exact same
+    /// `INV-S32` hard cap and automatic warm-pool recycling on drop as [`Self::alloc_pinned`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Tier1RamError`] if `len == 0`, the pinned hard cap would be exceeded, or
+    /// underlying OS allocation / device registration fails.
+    pub fn alloc_pinned_for_overwrite(
+        self: &Arc<Self>,
+        len: usize,
+    ) -> Result<PinnedSlabGuard, Tier1RamError> {
+        self.alloc_pinned_inner(len, false)
+    }
+
+    /// Pre-warms `count` page-locked, device-registered slabs of `slab_len` bytes directly
+    /// into the bounded warm recycle pool off the critical evacuation path (Issue #270).
+    ///
+    /// Enforces `INV-S32` (`pinned_used_bytes + warm_pool_bytes <= pinned_cap_bytes`) fail-closed
+    /// before touching OS memory for each slab.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Tier1RamError`] if `slab_len == 0`, the hard pinned cap would be exceeded, or
+    /// OS allocation / device registration fails.
+    pub fn prewarm_pinned_slabs(
+        self: &Arc<Self>,
+        slab_len: usize,
+        count: usize,
+    ) -> Result<usize, Tier1RamError> {
+        if slab_len == 0 {
+            return Err(Tier1RamError::ZeroSize);
+        }
+        let req_u64 = u64::try_from(slab_len)
+            .map_err(|_| Tier1RamError::AllocationFailed("allocation size overflows u64".into()))?;
+        let mut warmed = 0_usize;
+
+        for _ in 0..count {
+            {
+                let mut guard = self
+                    .budget
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let resident = guard
+                    .pinned_used_bytes
+                    .saturating_add(guard.warm_pool_bytes);
+                if evaluate_pinned_slab_alloc(resident, self.config.pinned_cap_bytes, req_u64)
+                    .is_none()
+                {
+                    self.counters
+                        .pinned_rejections_cap
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(Tier1RamError::PinnedCapExceeded {
+                        requested: req_u64,
+                        used: resident,
+                        cap: self.config.pinned_cap_bytes,
+                    });
+                }
+                guard.warm_pool_bytes = guard.warm_pool_bytes.saturating_add(req_u64);
+            }
+
+            let parked = match self.allocate_and_register_slab(slab_len, req_u64) {
+                Ok(slab) => slab,
+                Err(err) => {
+                    let mut guard = self
+                        .budget
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.warm_pool_bytes = guard.warm_pool_bytes.saturating_sub(req_u64);
+                    return Err(err);
+                }
+            };
+
+            let mut guard = self
+                .budget
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.warm_pool.push_back(parked);
+            warmed += 1;
+        }
+
+        Ok(warmed)
+    }
+
+    /// Unregisters and releases all parked slabs in the warm recycle pool back to the OS,
+    /// returning the total bytes reclaimed.
+    pub fn drain_warm_pool(&self) -> u64 {
+        let (drained, freed_bytes) = {
+            let mut guard = self
+                .budget
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let drained: Vec<ParkedPinnedSlab> = guard.warm_pool.drain(..).collect();
+            let freed = guard.warm_pool_bytes;
+            guard.warm_pool_bytes = 0;
+            (drained, freed)
+        };
+        for slab in drained {
+            self.release_parked_slab(slab);
+        }
+        freed_bytes
+    }
+
+    fn alloc_pinned_inner(
+        self: &Arc<Self>,
+        len: usize,
+        zero_on_reuse: bool,
+    ) -> Result<PinnedSlabGuard, Tier1RamError> {
         if len == 0 {
             return Err(Tier1RamError::ZeroSize);
         }
         let req_u64 = u64::try_from(len)
             .map_err(|_| Tier1RamError::AllocationFailed("allocation size overflows u64".into()))?;
 
-        // Reserve against hard cap atomically BEFORE touching OS memory.
-        {
+        // 1. Check warm recycle pool or reserve against hard cap atomically BEFORE OS syscalls.
+        let (reused, evicted) = {
             let mut guard = self
                 .budget
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(next_used) = evaluate_pinned_slab_alloc(
-                guard.pinned_used_bytes,
-                self.config.pinned_cap_bytes,
-                req_u64,
-            ) else {
-                self.counters
-                    .pinned_rejections_cap
-                    .fetch_add(1, Ordering::Relaxed);
-                return Err(Tier1RamError::PinnedCapExceeded {
-                    requested: req_u64,
-                    used: guard.pinned_used_bytes,
-                    cap: self.config.pinned_cap_bytes,
-                });
-            };
-            guard.pinned_used_bytes = next_used;
-        }
 
-        let backing = match PinnedBacking::allocate(len, self.config.try_mlock) {
-            Ok(b) => b,
-            Err(err) => {
-                self.release_pinned_bytes(req_u64);
-                return Err(Tier1RamError::AllocationFailed(err));
+            if let Some(pos) = guard.warm_pool.iter().position(|s| s.len == len)
+                && let Some(parked) = guard.warm_pool.remove(pos)
+            {
+                guard.warm_pool_bytes = guard.warm_pool_bytes.saturating_sub(parked.reserved_bytes);
+                guard.pinned_used_bytes = guard
+                    .pinned_used_bytes
+                    .saturating_add(parked.reserved_bytes);
+                (Some(parked), Vec::new())
+            } else {
+                let Some(next_used) = evaluate_pinned_slab_alloc(
+                    guard.pinned_used_bytes,
+                    self.config.pinned_cap_bytes,
+                    req_u64,
+                ) else {
+                    self.counters
+                        .pinned_rejections_cap
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(Tier1RamError::PinnedCapExceeded {
+                        requested: req_u64,
+                        used: guard.pinned_used_bytes,
+                        cap: self.config.pinned_cap_bytes,
+                    });
+                };
+
+                let mut evicted = Vec::new();
+                while next_used.saturating_add(guard.warm_pool_bytes) > self.config.pinned_cap_bytes
+                {
+                    let Some(oldest) = guard.warm_pool.pop_front() else {
+                        break;
+                    };
+                    guard.warm_pool_bytes =
+                        guard.warm_pool_bytes.saturating_sub(oldest.reserved_bytes);
+                    evicted.push(oldest);
+                }
+                guard.pinned_used_bytes = next_used;
+                (None, evicted)
             }
         };
+
+        // 2. Fast path: return recycled warm slab without mmap / mlock / device registration.
+        if let Some(mut parked) = reused {
+            if zero_on_reuse {
+                parked.backing.as_mut_slice().fill(0);
+            }
+            self.counters
+                .pinned_allocations_total
+                .fetch_add(1, Ordering::Relaxed);
+            self.counters
+                .warm_pool_hits_total
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(PinnedSlabGuard {
+                manager: Arc::clone(self),
+                backing: Some(parked.backing),
+                reserved_bytes: parked.reserved_bytes,
+                rdma_lkey: parked.rdma_lkey,
+            });
+        }
+
+        // 3. Evict excess warm slabs outside the budget mutex BEFORE allocating OS memory.
+        if !evicted.is_empty() {
+            let count = u64::try_from(evicted.len()).unwrap_or(u64::MAX);
+            for slab in evicted {
+                self.release_parked_slab(slab);
+            }
+            self.counters
+                .warm_pool_evictions_total
+                .fetch_add(count, Ordering::Relaxed);
+        }
+
+        // 4. Cold path: allocate OS pages + mlock + optional device registration.
+        let parked = match self.allocate_and_register_slab(len, req_u64) {
+            Ok(slab) => slab,
+            Err(err) => {
+                self.release_pinned_bytes(req_u64);
+                return Err(err);
+            }
+        };
+
+        self.counters
+            .pinned_allocations_total
+            .fetch_add(1, Ordering::Relaxed);
+
+        Ok(PinnedSlabGuard {
+            manager: Arc::clone(self),
+            backing: Some(parked.backing),
+            reserved_bytes: parked.reserved_bytes,
+            rdma_lkey: parked.rdma_lkey,
+        })
+    }
+
+    fn allocate_and_register_slab(
+        &self,
+        len: usize,
+        reserved_bytes: u64,
+    ) -> Result<ParkedPinnedSlab, Tier1RamError> {
+        let backing = PinnedBacking::allocate(len, self.config.try_mlock)
+            .map_err(Tier1RamError::AllocationFailed)?;
 
         if backing.mlock_active() {
             self.counters
@@ -336,7 +549,6 @@ impl Tier1RamManager {
                 Ok(lkey) => lkey,
                 Err(err) => {
                     drop(backing);
-                    self.release_pinned_bytes(req_u64);
                     return Err(Tier1RamError::AllocationFailed(err));
                 }
             }
@@ -344,16 +556,31 @@ impl Tier1RamManager {
             None
         };
 
-        self.counters
-            .pinned_allocations_total
-            .fetch_add(1, Ordering::Relaxed);
-
-        Ok(PinnedSlabGuard {
-            manager: Arc::clone(self),
+        Ok(ParkedPinnedSlab {
             backing,
-            reserved_bytes: req_u64,
+            len,
+            reserved_bytes,
             rdma_lkey,
         })
+    }
+
+    fn release_parked_slab(&self, slab: ParkedPinnedSlab) {
+        if let Some(registrar) = &self.config.registrar {
+            let ptr_addr = slab.backing.as_slice().as_ptr() as usize;
+            let len = slab.backing.as_slice().len();
+            registrar.unregister_pinned(ptr_addr, len);
+        }
+        drop(slab.backing);
+    }
+
+    fn recycle_pinned_slab(&self, slab: ParkedPinnedSlab) {
+        let mut guard = self
+            .budget
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.pinned_used_bytes = guard.pinned_used_bytes.saturating_sub(slab.reserved_bytes);
+        guard.warm_pool_bytes = guard.warm_pool_bytes.saturating_add(slab.reserved_bytes);
+        guard.warm_pool.push_back(slab);
     }
 
     /// Reserves `bytes` in the reclaimable Unpinned Elastic Pool.
@@ -406,10 +633,16 @@ impl Tier1RamManager {
     }
 }
 
+impl Drop for Tier1RamManager {
+    fn drop(&mut self) {
+        let _ = self.drain_warm_pool();
+    }
+}
+
 /// RAII handle to a hard-capped Tier-1 Pinned DMA/RDMA slab allocation.
 pub struct PinnedSlabGuard {
     manager: Arc<Tier1RamManager>,
-    backing: PinnedBacking,
+    backing: Option<PinnedBacking>,
     reserved_bytes: u64,
     rdma_lkey: Option<u32>,
 }
@@ -425,10 +658,22 @@ impl fmt::Debug for PinnedSlabGuard {
 }
 
 impl PinnedSlabGuard {
+    fn backing_ref(&self) -> &PinnedBacking {
+        self.backing
+            .as_ref()
+            .expect("pinned slab backing is always present before Drop")
+    }
+
+    fn backing_mut(&mut self) -> &mut PinnedBacking {
+        self.backing
+            .as_mut()
+            .expect("pinned slab backing is always present before Drop")
+    }
+
     /// Returns `true` when OS `mlock(2)` actively pinned the physical pages in RAM.
     #[must_use]
-    pub const fn mlock_active(&self) -> bool {
-        self.backing.mlock_active()
+    pub fn mlock_active(&self) -> bool {
+        self.backing_ref().mlock_active()
     }
 
     /// Returns the optional RDMA `lkey` registered on this slab.
@@ -440,8 +685,10 @@ impl PinnedSlabGuard {
     /// Returns a zero-copy [`MemoryRegion`] descriptor for DMA/RDMA/BulkMemory staging.
     #[must_use]
     pub fn as_memory_region(&self) -> MemoryRegion {
-        let mut region =
-            MemoryRegion::from_host_slice(self.backing.as_slice(), MemoryDeviceKind::HostPinned);
+        let mut region = MemoryRegion::from_host_slice(
+            self.backing_ref().as_slice(),
+            MemoryDeviceKind::HostPinned,
+        );
         if let Some(lkey) = self.rdma_lkey {
             region = region.with_rdma_lkey(lkey);
         }
@@ -453,24 +700,27 @@ impl Deref for PinnedSlabGuard {
     type Target = [u8];
 
     fn deref(&self) -> &Self::Target {
-        self.backing.as_slice()
+        self.backing_ref().as_slice()
     }
 }
 
 impl DerefMut for PinnedSlabGuard {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.backing.as_mut_slice()
+        self.backing_mut().as_mut_slice()
     }
 }
 
 impl Drop for PinnedSlabGuard {
     fn drop(&mut self) {
-        if let Some(registrar) = &self.manager.config.registrar {
-            let ptr_addr = self.backing.as_slice().as_ptr() as usize;
-            let len = self.backing.as_slice().len();
-            registrar.unregister_pinned(ptr_addr, len);
+        if let Some(backing) = self.backing.take() {
+            let len = backing.as_slice().len();
+            self.manager.recycle_pinned_slab(ParkedPinnedSlab {
+                backing,
+                len,
+                reserved_bytes: self.reserved_bytes,
+                rdma_lkey: self.rdma_lkey,
+            });
         }
-        self.manager.release_pinned_bytes(self.reserved_bytes);
     }
 }
 
@@ -622,7 +872,26 @@ mod tests {
     struct MockRegistrar {
         registered: AtomicUsize,
         unregistered: AtomicUsize,
+        unregistered_regions: Mutex<Vec<(usize, usize)>>,
         fail_next: AtomicUsize,
+    }
+
+    impl MockRegistrar {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                registered: AtomicUsize::new(0),
+                unregistered: AtomicUsize::new(0),
+                unregistered_regions: Mutex::new(Vec::new()),
+                fail_next: AtomicUsize::new(0),
+            })
+        }
+
+        fn unregistered_regions(&self) -> Vec<(usize, usize)> {
+            self.unregistered_regions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
     }
 
     impl DeviceMemoryRegistrar for MockRegistrar {
@@ -634,8 +903,12 @@ mod tests {
             Ok(Some(0xA000 + u32::try_from(n).unwrap_or(0)))
         }
 
-        fn unregister_pinned(&self, _ptr_addr: usize, _len: usize) {
+        fn unregister_pinned(&self, ptr_addr: usize, len: usize) {
             self.unregistered.fetch_add(1, Ordering::Relaxed);
+            self.unregistered_regions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((ptr_addr, len));
         }
     }
 
@@ -675,22 +948,64 @@ mod tests {
 
     #[test]
     fn device_registrar_and_unpinned_pool_accounting() {
-        let reg = Arc::new(MockRegistrar {
-            registered: AtomicUsize::new(0),
-            unregistered: AtomicUsize::new(0),
-            fail_next: AtomicUsize::new(0),
-        });
+        let reg = MockRegistrar::new();
         let mut cfg = Tier1RamConfig::from_total_and_percent(100_000, 20);
         cfg.registrar = Some(reg.clone());
         let mgr = Tier1RamManager::new(cfg);
 
-        let slab = mgr.alloc_pinned(8192).expect("alloc with registrar");
+        assert_eq!(
+            mgr.alloc_pinned_for_overwrite(0).unwrap_err(),
+            Tier1RamError::ZeroSize
+        );
+        assert_eq!(mgr.drain_warm_pool(), 0);
+
+        let mut slab = mgr.alloc_pinned(8192).expect("alloc with registrar");
+        let first_ptr = slab.as_memory_region().ptr_addr;
+        slab[0] = 0xEF;
         assert_eq!(slab.rdma_lkey(), Some(0xA001));
         assert_eq!(slab.as_memory_region().rdma_lkey, Some(0xA001));
+        assert_eq!(mgr.stats().pinned_allocations_total, 1);
+        let cold_mlock_ops = mgr.stats().mlock_succeeded_total + mgr.stats().mlock_fallback_total;
+        assert_eq!(cold_mlock_ops, 1);
         drop(slab);
+        // Dropped slab recycles into the warm pool without unregistering or unmapping.
         assert_eq!(reg.registered.load(Ordering::Relaxed), 1);
-        assert_eq!(reg.unregistered.load(Ordering::Relaxed), 1);
+        assert_eq!(reg.unregistered.load(Ordering::Relaxed), 0);
         assert_eq!(mgr.stats().pinned_used_bytes, 0);
+        assert_eq!(mgr.stats().warm_pool_bytes, 8192);
+        assert_eq!(mgr.stats().warm_pool_slabs, 1);
+
+        // Next `alloc_pinned(8192)` reuses the exact same registered slab and zero-fills it.
+        let mut reused = mgr.alloc_pinned(8192).expect("warm reuse");
+        assert_eq!(reused.as_memory_region().ptr_addr, first_ptr);
+        assert_eq!(reused.rdma_lkey(), Some(0xA001));
+        assert_eq!(reused[0], 0);
+        assert_eq!(reg.registered.load(Ordering::Relaxed), 1);
+        assert_eq!(mgr.stats().pinned_allocations_total, 2);
+        assert_eq!(mgr.stats().warm_pool_hits_total, 1);
+        assert_eq!(
+            mgr.stats().mlock_succeeded_total + mgr.stats().mlock_fallback_total,
+            1
+        );
+        reused[0] = 0x77;
+        drop(reused);
+
+        // `alloc_pinned_for_overwrite` reuses the slab without redundant CPU zeroing.
+        let overwrite = mgr
+            .alloc_pinned_for_overwrite(8192)
+            .expect("warm overwrite reuse");
+        assert_eq!(overwrite.as_memory_region().ptr_addr, first_ptr);
+        assert_eq!(overwrite[0], 0x77);
+        assert_eq!(mgr.stats().pinned_allocations_total, 3);
+        assert_eq!(mgr.stats().warm_pool_hits_total, 2);
+        drop(overwrite);
+
+        // Explicit `drain_warm_pool` unregisters the exact (ptr, len) and reclaims all parked slabs.
+        assert_eq!(mgr.drain_warm_pool(), 8192);
+        assert_eq!(reg.unregistered.load(Ordering::Relaxed), 1);
+        assert_eq!(reg.unregistered_regions(), vec![(first_ptr, 8192)]);
+        assert_eq!(mgr.stats().warm_pool_bytes, 0);
+        assert_eq!(mgr.stats().warm_pool_slabs, 0);
 
         // Registrar error rolls back pinned budget cleanly.
         reg.fail_next.store(1, Ordering::Relaxed);
@@ -699,6 +1014,7 @@ mod tests {
             Tier1RamError::AllocationFailed(_)
         ));
         assert_eq!(mgr.stats().pinned_used_bytes, 0);
+        assert_eq!(mgr.stats().warm_pool_bytes, 0);
 
         // Unpinned elastic pool tracks and reclaims independently.
         let u1 = mgr.reserve_unpinned(50_000).expect("reserve 50k");
@@ -709,5 +1025,106 @@ mod tests {
         ));
         drop(u1);
         assert_eq!(mgr.stats().unpinned_used_bytes, 0);
+    }
+
+    #[test]
+    fn warm_pool_prewarms_evicts_fifo_under_inv_s32_and_unregisters_on_manager_drop() {
+        let reg = MockRegistrar::new();
+        let mut cfg = Tier1RamConfig::from_total_and_percent(100_000, 20);
+        assert_eq!(cfg.pinned_cap_bytes, 20_000);
+        cfg.registrar = Some(reg.clone());
+        let mgr = Tier1RamManager::new(cfg);
+
+        assert_eq!(
+            mgr.prewarm_pinned_slabs(0, 1).unwrap_err(),
+            Tier1RamError::ZeroSize
+        );
+        assert_eq!(mgr.prewarm_pinned_slabs(8192, 0).expect("zero count"), 0);
+
+        // Registrar failure during `prewarm_pinned_slabs` rolls back `warm_pool_bytes` cleanly.
+        reg.fail_next.store(1, Ordering::Relaxed);
+        assert!(matches!(
+            mgr.prewarm_pinned_slabs(4096, 1).unwrap_err(),
+            Tier1RamError::AllocationFailed(_)
+        ));
+        assert_eq!(mgr.stats().warm_pool_bytes, 0);
+        assert_eq!(mgr.stats().warm_pool_slabs, 0);
+        reg.fail_next.store(0, Ordering::Relaxed);
+
+        // Pre-warm two 6000-byte slabs and verify active `pinned_used_bytes` counts toward INV-S32.
+        assert_eq!(mgr.prewarm_pinned_slabs(6000, 2).expect("prewarm 2"), 2);
+        assert_eq!(mgr.stats().warm_pool_bytes, 12_000);
+        assert_eq!(mgr.stats().warm_pool_slabs, 2);
+        assert_eq!(mgr.stats().pinned_used_bytes, 0);
+        assert_eq!(reg.registered.load(Ordering::Relaxed), 2);
+
+        // Exact-cap cold allocation (`8000 + 12_000 == 20_000`) causes ZERO evictions (`>` not `>=`).
+        let exact_fit = mgr.alloc_pinned(8000).expect("exact cap fit");
+        assert_eq!(mgr.stats().pinned_used_bytes, 8000);
+        assert_eq!(mgr.stats().warm_pool_bytes, 12_000);
+        assert_eq!(mgr.stats().warm_pool_evictions_total, 0);
+
+        // Pre-warming while `pinned_used_bytes + warm_pool_bytes == cap` fails closed & counts rejection.
+        let err = mgr.prewarm_pinned_slabs(4096, 1).unwrap_err();
+        assert_eq!(
+            err,
+            Tier1RamError::PinnedCapExceeded {
+                requested: 4096,
+                used: 20_000,
+                cap: 20_000,
+            }
+        );
+        assert_eq!(mgr.stats().pinned_rejections_cap, 1);
+        assert_eq!(mgr.stats().warm_pool_bytes, 12_000);
+        assert_eq!(mgr.stats().warm_pool_slabs, 2);
+
+        // Park the 8000-byte slab (now warm pool is `[6000_a, 6000_b, 8000]` = 20_000) and verify
+        // exact-size lookup matches at a non-zero index (`8000` at index 2).
+        let exact_ptr = exact_fit.as_memory_region().ptr_addr;
+        drop(exact_fit);
+        assert_eq!(mgr.stats().warm_pool_bytes, 20_000);
+        assert_eq!(mgr.stats().warm_pool_slabs, 3);
+        let reused_8000 = mgr.alloc_pinned(8000).expect("reuse 8000 at index 2");
+        assert_eq!(reused_8000.as_memory_region().ptr_addr, exact_ptr);
+        assert_eq!(mgr.stats().warm_pool_bytes, 12_000);
+        assert_eq!(mgr.stats().warm_pool_slabs, 2);
+        drop(reused_8000);
+        assert_eq!(mgr.drain_warm_pool(), 20_000);
+        assert_eq!(reg.unregistered.load(Ordering::Relaxed), 3);
+
+        // Partial FIFO eviction: park `[6000 (A), 6000 (B)]`, then allocate `14_000` (cap `20_000`).
+        // Must evict ONLY the oldest slab `A` so `14_000 + 6000 == 20_000`, keeping `B` warm.
+        let slab_a = mgr.alloc_pinned(6000).expect("alloc A");
+        let slab_b = mgr.alloc_pinned(6000).expect("alloc B");
+        let ptr_a = slab_a.as_memory_region().ptr_addr;
+        let ptr_b = slab_b.as_memory_region().ptr_addr;
+        drop(slab_a);
+        drop(slab_b);
+        assert_eq!(mgr.stats().warm_pool_bytes, 12_000);
+
+        let big = mgr.alloc_pinned(14_000).expect("partial FIFO eviction");
+        assert_eq!(mgr.stats().pinned_used_bytes, 14_000);
+        assert_eq!(mgr.stats().warm_pool_bytes, 6000);
+        assert_eq!(mgr.stats().warm_pool_slabs, 1);
+        assert_eq!(mgr.stats().warm_pool_evictions_total, 1);
+        assert_eq!(
+            reg.unregistered_regions().last().copied(),
+            Some((ptr_a, 6000))
+        );
+        drop(big);
+        assert_eq!(mgr.stats().warm_pool_bytes, 20_000);
+
+        // Re-allocating 6000 must return the surviving slab `B` (FIFO preserved `B` over `A`).
+        let reused_b = mgr.alloc_pinned(6000).expect("reuse surviving slab B");
+        assert_eq!(reused_b.as_memory_region().ptr_addr, ptr_b);
+        drop(reused_b);
+
+        // Dropping the manager cleanly unregisters all remaining parked slabs (`B` + `big`).
+        let unreg_before_drop = reg.unregistered.load(Ordering::Relaxed);
+        drop(mgr);
+        assert_eq!(
+            reg.unregistered.load(Ordering::Relaxed),
+            unreg_before_drop + 2
+        );
     }
 }

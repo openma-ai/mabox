@@ -488,12 +488,15 @@ impl EvacuationDriver for L2GvisorGpuEvacuationDriver {
             return Err("injected cuda-checkpoint drain failure".to_owned());
         }
 
-        // Dump VRAM directly into hard-capped Tier-1 Pinned DMA slab (zero pageable bounce).
-        let len = self.vram_state.len().max(1);
-        let mut slab = self
-            .tier1_ram
-            .alloc_pinned(len)
-            .map_err(|e| format!("tier1 pinned slab allocation failed: {e}"))?;
+        // Dump VRAM directly into hard-capped Tier-1 Pinned DMA slab (zero pageable bounce,
+        // skipping redundant CPU zero-fill on recycled warm slabs since we overwrite every byte).
+        let mut slab = if self.vram_state.is_empty() {
+            self.tier1_ram.alloc_pinned(1)
+        } else {
+            self.tier1_ram
+                .alloc_pinned_for_overwrite(self.vram_state.len())
+        }
+        .map_err(|e| format!("tier1 pinned slab allocation failed: {e}"))?;
         slab[..self.vram_state.len()].copy_from_slice(&self.vram_state);
 
         let key = format!("gpu-vram/{}/ep-{lease_epoch}", self.sandbox_id);
@@ -1023,7 +1026,7 @@ mod tests {
         assert_eq!(coord.driver_mut().gpu_fsm_state().held_gpu_slots, 0);
         assert_eq!(tier1.stats().pinned_used_bytes, 256 * 1024);
 
-        // Hydrate onto node 2 -> intact tensor state, lease_epoch 1 -> 2, pinned slab freed.
+        // Hydrate onto node 2 -> intact tensor state, lease_epoch 1 -> 2, pinned slab recycled.
         let hyd = coord.hydrate(2).expect("hydrate");
         assert_eq!(hyd.target_node, 2);
         assert_eq!(hyd.new_lease_epoch, 2);
@@ -1031,6 +1034,44 @@ mod tests {
         assert_eq!(coord.state().held_gpu, 1);
         assert_eq!(coord.driver_mut().vram_state(), tensor_bytes.as_slice());
         assert_eq!(tier1.stats().pinned_used_bytes, 0);
+        assert_eq!(tier1.stats().warm_pool_bytes, 256 * 1024);
+        assert_eq!(tier1.stats().warm_pool_slabs, 1);
+
+        // Second Evacuate -> reuses parked warm pinned slab (zero cold mmap/mlock) and hydrates cleanly.
+        let evac2 = coord
+            .evacuate(EvacuationTier::Tier1Ram)
+            .expect("second evacuate reuses warm slab");
+        assert_eq!(evac2.manifest_ref.state_bytes, 256 * 1024);
+        assert_eq!(tier1.stats().warm_pool_hits_total, 1);
+        assert_eq!(tier1.stats().pinned_used_bytes, 256 * 1024);
+        assert_eq!(tier1.stats().warm_pool_bytes, 0);
+        let hyd2 = coord.hydrate(3).expect("second hydrate");
+        assert_eq!(hyd2.target_node, 3);
+        assert_eq!(hyd2.new_lease_epoch, 3);
+        assert_eq!(coord.driver_mut().vram_state(), tensor_bytes.as_slice());
+
+        // Empty-VRAM GPU sandbox uses the 1-byte zeroed pinned slab path cleanly.
+        let empty_tier1 =
+            Tier1RamManager::new(Tier1RamConfig::from_total_and_percent(1024 * 1024, 25));
+        let empty_driver = L2GvisorGpuEvacuationDriver::new(
+            "sbx-gpu-empty",
+            1,
+            Vec::new(),
+            Arc::clone(&empty_tier1),
+            None,
+        );
+        let mut empty_coord =
+            EvacuateHydrateCoordinator::new(1, 1, 2, EvacuationProfile::default(), empty_driver)
+                .expect("empty coord");
+        let empty_evac = empty_coord
+            .evacuate(EvacuationTier::Tier1Ram)
+            .expect("empty evacuate");
+        assert_eq!(empty_evac.manifest_ref.state_bytes, 0);
+        assert_eq!(empty_tier1.stats().pinned_used_bytes, 1);
+        empty_coord.hydrate(2).expect("empty hydrate");
+        assert_eq!(empty_coord.driver_mut().vram_state(), b"");
+        assert_eq!(empty_tier1.stats().pinned_used_bytes, 0);
+        assert_eq!(empty_tier1.stats().warm_pool_bytes, 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

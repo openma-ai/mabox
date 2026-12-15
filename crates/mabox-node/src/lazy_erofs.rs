@@ -667,9 +667,31 @@ mod tests {
             let ok_bin = base.join("fake-mkfs-ok.sh");
             fs::write(&ok_bin, "#!/bin/sh\ncat >/dev/null\nexit 0\n").expect("write ok bin");
             fs::set_permissions(&ok_bin, fs::Permissions::from_mode(0o755)).expect("chmod ok");
-            let ok_stats =
-                try_stream_ext4_to_mkfs_erofs_tar(&ok_bin, &ext4_file, &base.join("ok.erofs"))
-                    .expect("exit 0 must succeed");
+            let ok_stats = {
+                let mut last_err = None;
+                let mut res = None;
+                for _ in 0..5 {
+                    match try_stream_ext4_to_mkfs_erofs_tar(
+                        &ok_bin,
+                        &ext4_file,
+                        &base.join("ok.erofs"),
+                    ) {
+                        Ok(stats) => {
+                            res = Some(stats);
+                            break;
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::ExecutableFileBusy => {
+                            last_err = Some(err);
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                        }
+                        Err(err) => {
+                            last_err = Some(err);
+                            break;
+                        }
+                    }
+                }
+                res.unwrap_or_else(|| panic!("exit 0 must succeed: {last_err:?}"))
+            };
             assert!(ok_stats.files >= 2);
 
             let fail_bin = base.join("fake-mkfs-fail.sh");

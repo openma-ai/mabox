@@ -147,21 +147,25 @@ pub use container::{
 };
 pub use engine_kit::{
     CachefilesCodecError, CachefilesDaemonStats, CachefilesDemandDaemon, CachefilesRequest,
-    CachefilesTransport, ErofsBackingSource, ErofsFscacheCapabilities, ErofsFscacheReadiness,
-    ErofsMountMode, InMemoryCachefilesTransport, SharedErofsLease, SharedErofsMountManager,
-    SharedErofsMountStats, decode_cachefiles_msg, encode_cachefiles_msg,
-    evaluate_erofs_fscache_probe, parse_linux_kernel_major_minor, probe_erofs_fscache,
+    CachefilesTransport, CudaCheckpointCliMode, ErofsBackingSource, ErofsFscacheCapabilities,
+    ErofsFscacheReadiness, ErofsMountMode, InMemoryCachefilesTransport, SharedErofsLease,
+    SharedErofsMountManager, SharedErofsMountStats, cuda_checkpoint_cli_mode_for_driver,
+    decode_cachefiles_msg, encode_cachefiles_msg, evaluate_erofs_fscache_probe,
+    parse_cuda_checkpoint_cli_mode_from_help, parse_linux_kernel_major_minor, probe_erofs_fscache,
     resolve_cas_erofs_backing,
 };
 pub use gvisor::{
     GVISOR_EROFS_OVERLAY_ANNOTATION, GVISOR_EROFS_SOURCE_ANNOTATION, GVISOR_EROFS_TYPE_ANNOTATION,
-    GVISOR_MIN_EROFS_RELEASE_DATE, GVisorExecHandle, GVisorNetworkAttachment, GVisorNetworkBackend,
-    GVisorNetworkMode, GVisorPlatform, GVisorRuntime, GVisorRuntimeConfig, GVisorRuntimeError,
-    GVisorSpecOverrides, RunscErofsCapabilities, allocate_gvisor_slot_ips,
+    GVISOR_MIN_EROFS_RELEASE_DATE, GVISOR_NVPROXY_ANNOTATION, GVisorExecHandle,
+    GVisorNetworkAttachment, GVisorNetworkBackend, GVisorNetworkMode, GVisorNvproxyHostSpec,
+    GVisorPlatform, GVisorRuntime, GVisorRuntimeConfig, GVisorRuntimeError, GVisorSpecOverrides,
+    NvproxyDriverMatch, RunscErofsCapabilities, allocate_gvisor_slot_ips,
     build_gvisor_oci_spec_json_with_options, build_oci_runtime_spec_json,
     build_oci_runtime_spec_json_with_mounts, build_runsc_base_args,
-    build_runsc_base_args_with_erofs, parse_runsc_erofs_probe, probe_runsc_erofs_support,
-    render_gvisor_nftables_ruleset, resolve_confined_rootfs_path,
+    build_runsc_base_args_with_erofs, build_runsc_base_args_with_nvproxy_options,
+    parse_runsc_erofs_probe, patch_nvidia_driver_params_no_modify, probe_runsc_erofs_support,
+    probe_runsc_nvproxy_driver_match, render_gvisor_nftables_ruleset, resolve_confined_rootfs_path,
+    resolve_nvproxy_driver_match,
 };
 pub use isolate::{
     IsolateCapabilities, IsolateEndpoint, IsolateEngineKind, IsolateMeteringSnapshot,

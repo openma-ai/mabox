@@ -1,0 +1,78 @@
+{
+  "schema_version": "1.0",
+  "run_id": "2026-12-15_issue-266_a10-gvisor-nvproxy-and-cuda-checkpoint",
+  "timestamp_utc": "2026-12-15T01:45:00Z",
+  "profile": "exploratory",
+  "git": {
+    "commit": "308b11a4",
+    "branch": "fix/issue-266-real-gpu-nvproxy",
+    "baseline_ref": "origin/main"
+  },
+  "paper_provenance": {
+    "paper_tracks": ["runtime"],
+    "issue": 266,
+    "pr": 0,
+    "baseline_ref": "origin/main",
+    "candidate_sha": "308b11a4",
+    "target_figure_or_table": "runtime:RealGpuA10ParetoFrontier (L1 cuda-checkpoint Driver 550 --toggle vs L2 gVisor systrap --nvproxy live CUDA & checkpoint boundary)",
+    "tenancy_sku": "Single-Tenant Engineering Ablation (non-production microbenchmark on independent Volcengine A10 Linux KVM VM)",
+    "storage_tier": "Local NVIDIA A10 24 GiB PCIe Gen4 x16 VRAM + 56 GiB Host RAM",
+    "hardware_sku": "Volcengine ecs.gni2.3xlarge (1x NVIDIA A10 24 GiB, Driver 550.144.03, 14 vCPU Intel Xeon Ice Lake, 56 GiB RAM, 20 Gbps VPC)",
+    "virtualization_detail": "systemd-detect-virt=kvm independent Linux VM (full root / CAP_SYS_ADMIN, no nested /dev/kvm)",
+    "kernel_version": "Linux 5.15.0-91-generic x86_64",
+    "region": "cn-shanghai-b",
+    "object_store": "local",
+    "repro_command": "Real-GPU A10 gVisor nvproxy + cuda-checkpoint verification archived under Issue #266; unit regression: cargo test --locked -p mabox-node --lib gvisor cuda_checkpoint"
+  },
+  "environment": {
+    "provider": "volcengine",
+    "region": "cn-shanghai-b",
+    "instance_type": "ecs.gni2.3xlarge",
+    "virtualization": "l1_nested_kvm",
+    "virtualization_detail": "independent_kvm_vm_no_nested_kvm",
+    "cpu_model": "Intel Xeon Ice Lake (14 vCPU)",
+    "vcpus": 14,
+    "memory_gib": 56.0,
+    "gpu_model": "NVIDIA A10 24 GiB",
+    "gpu_driver": "550.144.03",
+    "gvisor_release": "release-20261207.4",
+    "object_store_provider": "local"
+  },
+  "production_checks": {
+    "postgres_normalized": false,
+    "mtls_and_token_auth": false,
+    "tap_and_nftables_firewall": false,
+    "memory_guardrail_85pct": true,
+    "real_remote_object_store": false,
+    "multi_node_private_network": false,
+    "single_hardware_profile": true
+  },
+  "pricing": {
+    "host_hourly_usd": 1.17,
+    "active_2c_2g_slots_100pct": 1
+  },
+  "suites": {
+    "issue_232_l1_cuda_checkpoint_a10_driver_550_toggle_mode": {
+      "cli_protocol": "--toggle --pid",
+      "vram_2048mib_before_mib": 2280,
+      "vram_2048mib_evacuated_mib": 1,
+      "vram_2048mib_restored_mib": 2280,
+      "vram_2048mib_evacuate_total_ms": 601.310,
+      "vram_2048mib_hydrate_total_ms": 302.804,
+      "vram_2048mib_bit_exact_mismatches": 0
+    },
+    "issue_266_l2_gvisor_nvproxy_a10_driver_550_standalone": {
+      "runsc_flags": "--platform=systrap --nvproxy=true --nvproxy-docker=false --nvproxy-driver-version=550.90.12 --nvproxy-allow-unsupported-driver=true",
+      "live_vram_alloc_mib": 2048,
+      "live_vram_verify_bytes": 2147483648,
+      "live_vram_bit_exact_mismatches": 0,
+      "live_sandbox_vram_total_ms": 933.921,
+      "host_nvidia_smi_runsc_sandbox_mib": 2274,
+      "negative_proof_host_cuda_checkpoint_on_runsc_sandbox_rc": 255,
+      "negative_proof_host_cuda_checkpoint_error": "Error toggling CUDA in process ID 1577: \"initialization error\"",
+      "negative_proof_runsc_checkpoint_active_cuda_rc": 128,
+      "negative_proof_runsc_checkpoint_error": "Can't save pma with non-MemoryFile of type *nvproxy.frontendFDMemmapFile",
+      "recommended_l2_evacuate_strategy": "Cooperative Drain/Sleep HTTP hook unmapping CUDA contexts before runsc pause, or L1 crun + cuda-checkpoint for transparent zero-cooperation VRAM checkpointing"
+    }
+  }
+}

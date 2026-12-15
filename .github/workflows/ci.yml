@@ -293,7 +293,7 @@ jobs:
           fi
           scripts/ci.sh mutants-plan \
             --base "$BASE_ARG" \
-            --max-mutants-per-shard 40 \
+            --max-mutants-per-shard 16 \
             --github-output "$GITHUB_OUTPUT" \
             --summary "$GITHUB_STEP_SUMMARY"
 
@@ -302,7 +302,7 @@ jobs:
     needs: mutation-plan
     if: needs.mutation-plan.outputs.has_mutants == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.mutation-plan.outputs.matrix) }}

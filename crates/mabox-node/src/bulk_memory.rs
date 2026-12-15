@@ -3538,7 +3538,8 @@ mod tests {
         assert_eq!(srv.metrics().active_staged_bytes, 0);
         assert!(mem.exists("snap/16m"));
 
-        // Exact auto-promotion threshold (`4 MiB`) also promotes through `batch_put`.
+        // Exact auto-promotion threshold (`4 MiB`) also promotes through `batch_put` and
+        // honors `prefer_tier1_mem = false` (stored only in Tier-2 VolatileCache, not Tier-1 RAM).
         let exact_4m = pattern_bytes(STRIPED_AUTO_PROMOTE_BYTES, 0x2B);
         assert_eq!(
             client
@@ -3550,13 +3551,17 @@ mod tests {
                         pin_lease_ttl: None,
                     }],
                     BulkPriorityClass::Interactive,
-                    true,
+                    false,
                 )
                 .expect("exact 4m batch_put"),
             1
         );
         assert_eq!(srv.metrics().striped_puts, 2);
-        assert!(mem.exists("snap/4m-exact"));
+        assert!(!mem.exists("snap/4m-exact"));
+        let fetched_4m = client
+            .batch_get(&["snap/4m-exact"], BulkPriorityClass::Realtime)
+            .expect("read Tier-2-only striped 4m");
+        assert_eq!(fetched_4m[0].as_deref(), Some(exact_4m.as_slice()));
 
         let fetched = client
             .batch_get(&["snap/16m"], BulkPriorityClass::Realtime)

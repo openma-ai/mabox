@@ -3955,11 +3955,22 @@ mod tests {
             )
             .is_err()
         );
-        let sent_before_miss = srv.metrics().bytes_sent;
+        // Use a fresh server with `bytes_sent == 0` so prior responses cannot race the counter.
+        let acct_srv = start_bulk_memory_server(BulkMemoryServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            allow_insecure_no_auth: true,
+            tier1_hot: Some(Arc::clone(&mem)),
+            ..Default::default()
+        })
+        .expect("start accounting server");
+        let mut acct_client =
+            BulkMemoryClient::connect(acct_srv.addr(), None, BulkTransportPreference::Tcp, false)
+                .expect("connect acct");
+        assert_eq!(acct_srv.metrics().bytes_sent, 0);
         assert_eq!(
             fetch_stripe_range_on_stream(
-                &mut client.stream,
-                &mut client.next_req_id,
+                &mut acct_client.stream,
+                &mut acct_client.next_req_id,
                 "no/such/key",
                 0,
                 64,
@@ -3969,14 +3980,16 @@ mod tests {
             .expect("miss"),
             None
         );
-        assert_eq!(
-            srv.metrics().bytes_sent - sent_before_miss,
-            (BULK_FRAME_HEADER_BYTES + 1) as u64
-        );
-        let sent_before_hit = srv.metrics().bytes_sent;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while acct_srv.metrics().bytes_sent == 0 && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        let after_miss = acct_srv.metrics().bytes_sent;
+        assert_eq!(after_miss, (BULK_FRAME_HEADER_BYTES + 1) as u64);
+
         let hit = fetch_stripe_range_on_stream(
-            &mut client.stream,
-            &mut client.next_req_id,
+            &mut acct_client.stream,
+            &mut acct_client.next_req_id,
             "tiny/obj",
             0,
             64,
@@ -3987,10 +4000,16 @@ mod tests {
         .expect("some");
         assert_eq!(hit.0, 64);
         assert_eq!(hit.1.len(), 64);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while acct_srv.metrics().bytes_sent == after_miss && Instant::now() < deadline {
+            thread::yield_now();
+        }
         assert_eq!(
-            srv.metrics().bytes_sent - sent_before_hit,
+            acct_srv.metrics().bytes_sent - after_miss,
             (BULK_FRAME_HEADER_BYTES + 13 + 64) as u64
         );
+        drop(acct_client);
+        drop(acct_srv);
 
         // Case G: `roundtrip_on_stream_with_crc` returns `0` when CRC flag is unset.
         let mut exists_body = Vec::new();

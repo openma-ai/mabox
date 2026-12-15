@@ -1297,8 +1297,8 @@ pub fn handle_bulk_tcp_connection(
                 }
             }
         }
-        if hdr.opcode == BulkOpcode::StripeGetRange && (hdr.flags & BULK_FLAG_HAS_CRC32C) == 0 {
-            match handle_streaming_stripe_get_range(&mut stream, state, hdr, &payload) {
+        if hdr.opcode == BulkOpcode::StripeGetRange {
+            match handle_stripe_get_range(&mut stream, state, hdr, &payload) {
                 Ok(()) => continue,
                 Err(StreamBatchError::Io(e)) => return Err(e),
                 Err(StreamBatchError::Protocol(msg)) => {
@@ -1551,7 +1551,7 @@ fn resolve_stripe_range(blob: &[u8], offset: u64, max_len: u32) -> Result<&[u8],
     Ok(&blob[start..end])
 }
 
-fn handle_streaming_stripe_get_range(
+fn handle_stripe_get_range(
     stream: &mut TcpStream,
     state: &SharedBulkMemoryState,
     hdr: BulkFrameHeader,
@@ -1564,6 +1564,33 @@ fn handle_streaming_stripe_get_range(
     let max_len = read_u32(&mut cursor).map_err(StreamBatchError::Protocol)?;
 
     let maybe_blob = resolve_key_shared(state, &key).map_err(StreamBatchError::Protocol)?;
+    if (hdr.flags & BULK_FLAG_HAS_CRC32C) != 0 {
+        let out = if let Some(blob) = maybe_blob {
+            let full_slice = blob.as_slice();
+            let range_slice = resolve_stripe_range(full_slice, offset, max_len)
+                .map_err(StreamBatchError::Protocol)?;
+            let mut out = Vec::with_capacity(range_slice.len().saturating_add(13));
+            out.push(1);
+            out.extend_from_slice(&(full_slice.len() as u64).to_be_bytes());
+            let range_u32 = u32::try_from(range_slice.len()).unwrap_or(u32::MAX);
+            out.extend_from_slice(&range_u32.to_be_bytes());
+            out.extend_from_slice(range_slice);
+            out
+        } else {
+            vec![0_u8]
+        };
+        return send_response(
+            stream,
+            state,
+            hdr.req_id,
+            hdr.priority,
+            BulkOpcode::ResponseOk,
+            &out,
+            BULK_FLAG_HAS_CRC32C,
+        )
+        .map_err(StreamBatchError::Io);
+    }
+
     let Some(blob) = maybe_blob else {
         let resp_hdr = BulkFrameHeader {
             opcode: BulkOpcode::ResponseOk,
@@ -1815,7 +1842,7 @@ fn dispatch_bulk_request(
             let tag_raw = read_u64(&mut cursor)?;
             let tag = has_tag.then_some(tag_raw);
             let pin_ttl_ms = read_u64(&mut cursor)?;
-            let pin_ttl = (pin_ttl_ms > 0).then(|| Duration::from_millis(pin_ttl_ms));
+            let pin_ttl = (pin_ttl_ms != 0).then(|| Duration::from_millis(pin_ttl_ms));
             let prefer_mem = (hdr.flags & BULK_FLAG_PREFER_TIER1_MEM) != 0;
 
             state.staging.begin(
@@ -1908,27 +1935,10 @@ fn dispatch_bulk_request(
             state.metrics.striped_puts.fetch_add(1, Ordering::Relaxed);
             Ok(1_u32.to_be_bytes().to_vec())
         }
-        BulkOpcode::StripeGetRange => {
-            state.metrics.striped_gets.fetch_add(1, Ordering::Relaxed);
-            let key = read_string_u16(&mut cursor)?;
-            let offset = read_u64(&mut cursor)?;
-            let max_len = read_u32(&mut cursor)?;
-            let Some(blob) = resolve_key_shared(state, &key)? else {
-                return Ok(vec![0_u8]);
-            };
-            let full_slice = blob.as_slice();
-            let range_slice = resolve_stripe_range(full_slice, offset, max_len)?;
-            let mut out = Vec::with_capacity(13 + range_slice.len());
-            out.push(1);
-            out.extend_from_slice(&(full_slice.len() as u64).to_be_bytes());
-            let range_u32 = u32::try_from(range_slice.len()).unwrap_or(u32::MAX);
-            out.extend_from_slice(&range_u32.to_be_bytes());
-            out.extend_from_slice(range_slice);
-            Ok(out)
-        }
-        BulkOpcode::Auth | BulkOpcode::ResponseOk | BulkOpcode::ResponseErr => {
-            Err("unexpected opcode in request".to_owned())
-        }
+        BulkOpcode::Auth
+        | BulkOpcode::ResponseOk
+        | BulkOpcode::ResponseErr
+        | BulkOpcode::StripeGetRange => Err("unexpected opcode in request".to_owned()),
     }
 }
 
@@ -1998,302 +2008,6 @@ pub struct BulkMemoryClient {
     prefer_send_zc: bool,
 }
 
-fn open_authenticated_stream(
-    addr: SocketAddr,
-    auth_token: Option<&str>,
-    prefer_send_zc: bool,
-) -> io::Result<TcpStream> {
-    let mut stream = TcpStream::connect_timeout(&addr, DEFAULT_BULK_IO_TIMEOUT)?;
-    let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(DEFAULT_BULK_IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(DEFAULT_BULK_IO_TIMEOUT));
-    if let Some(token) = auth_token {
-        let mut req_id = 1_u64;
-        roundtrip_on_stream(
-            &mut stream,
-            &mut req_id,
-            BulkOpcode::Auth,
-            BulkPriorityClass::Realtime,
-            0,
-            token.as_bytes(),
-            prefer_send_zc,
-        )?;
-    }
-    Ok(stream)
-}
-
-fn roundtrip_on_stream_with_crc(
-    stream: &mut TcpStream,
-    next_req_id: &mut u64,
-    opcode: BulkOpcode,
-    priority: BulkPriorityClass,
-    flags: u8,
-    payload: &[u8],
-    prefer_send_zc: bool,
-) -> io::Result<(u32, Vec<u8>)> {
-    let req_id = *next_req_id;
-    *next_req_id = next_req_id.wrapping_add(1);
-    let crc32c = if (flags & BULK_FLAG_HAS_CRC32C) != 0 {
-        crc32c_castagnoli(payload)
-    } else {
-        0
-    };
-    let hdr = BulkFrameHeader {
-        opcode,
-        priority,
-        flags,
-        req_id,
-        payload_len: payload.len(),
-        crc32c,
-    };
-    write_frame_tcp_paced(stream, hdr, payload, None, prefer_send_zc)?;
-
-    let Some((resp_hdr, resp_body)) = read_frame_tcp(stream)? else {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "BulkMemory peer closed connection before replying",
-        ));
-    };
-    if resp_hdr.req_id != req_id {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "BulkMemory response req_id mismatch: expected={req_id}, got={}",
-                resp_hdr.req_id
-            ),
-        ));
-    }
-    match resp_hdr.opcode {
-        BulkOpcode::ResponseOk => {
-            if (flags & BULK_FLAG_HAS_CRC32C) != 0 && (resp_hdr.flags & BULK_FLAG_HAS_CRC32C) == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "BulkMemory peer omitted requested CRC32C flag on ResponseOk",
-                ));
-            }
-            Ok((crc32c, resp_body))
-        }
-        BulkOpcode::ResponseErr => Err(io::Error::other(
-            String::from_utf8_lossy(&resp_body).into_owned(),
-        )),
-        other => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("unexpected BulkMemory response opcode {other:?}"),
-        )),
-    }
-}
-
-fn roundtrip_on_stream(
-    stream: &mut TcpStream,
-    next_req_id: &mut u64,
-    opcode: BulkOpcode,
-    priority: BulkPriorityClass,
-    flags: u8,
-    payload: &[u8],
-    prefer_send_zc: bool,
-) -> io::Result<Vec<u8>> {
-    roundtrip_on_stream_with_crc(
-        stream,
-        next_req_id,
-        opcode,
-        priority,
-        flags,
-        payload,
-        prefer_send_zc,
-    )
-    .map(|(_, body)| body)
-}
-
-fn send_stripe_get_range_streaming_header(
-    stream: &mut TcpStream,
-    next_req_id: &mut u64,
-    key: &str,
-    offset: u64,
-    max_len: u32,
-    priority: BulkPriorityClass,
-) -> io::Result<Option<(u64, usize)>> {
-    let mut body = Vec::with_capacity(2 + key.len() + 12);
-    write_string_u16(&mut body, key)?;
-    body.extend_from_slice(&offset.to_be_bytes());
-    body.extend_from_slice(&max_len.to_be_bytes());
-
-    let req_id = *next_req_id;
-    *next_req_id = next_req_id.wrapping_add(1);
-    let hdr = BulkFrameHeader {
-        opcode: BulkOpcode::StripeGetRange,
-        priority,
-        flags: 0,
-        req_id,
-        payload_len: body.len(),
-        crc32c: 0,
-    };
-    write_frame_tcp_paced(stream, hdr, &body, None, false)?;
-    let resp_hdr = read_header_tcp(stream)?.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "BulkMemory peer closed connection before replying",
-        )
-    })?;
-    if resp_hdr.req_id != req_id {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "BulkMemory response req_id mismatch: expected={req_id}, got={}",
-                resp_hdr.req_id
-            ),
-        ));
-    }
-    if resp_hdr.opcode == BulkOpcode::ResponseErr {
-        let mut err_buf = vec![0_u8; resp_hdr.payload_len];
-        if !err_buf.is_empty() {
-            stream.read_exact(&mut err_buf)?;
-        }
-        return Err(io::Error::other(
-            String::from_utf8_lossy(&err_buf).into_owned(),
-        ));
-    }
-    if resp_hdr.opcode != BulkOpcode::ResponseOk {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "unexpected BulkMemory response opcode {:?}",
-                resp_hdr.opcode
-            ),
-        ));
-    }
-    let mut found = [0_u8; 1];
-    stream.read_exact(&mut found)?;
-    if found[0] == 0 {
-        return Ok(None);
-    }
-    let mut meta = [0_u8; 12];
-    stream.read_exact(&mut meta)?;
-    let total_len = u64::from_be_bytes(meta[0..8].try_into().unwrap_or([0; 8]));
-    let slice_len = u32::from_be_bytes(meta[8..12].try_into().unwrap_or([0; 4])) as usize;
-    if resp_hdr.payload_len != 13 + slice_len {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "BulkMemory stripe payload_len mismatch: header={}, slice={slice_len}",
-                resp_hdr.payload_len
-            ),
-        ));
-    }
-    Ok(Some((total_len, slice_len)))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn fetch_stripe_range_into_slice(
-    stream: &mut TcpStream,
-    next_req_id: &mut u64,
-    key: &str,
-    offset: u64,
-    expected_total_len: u64,
-    dst: &mut [u8],
-    priority: BulkPriorityClass,
-    verify_crc32c: bool,
-) -> io::Result<()> {
-    let len_u32 = u32::try_from(dst.len()).unwrap_or(u32::MAX);
-    if verify_crc32c {
-        let Some((seen_total, bytes)) = fetch_stripe_range_on_stream(
-            stream,
-            next_req_id,
-            key,
-            offset,
-            len_u32,
-            priority,
-            true,
-        )?
-        else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "striped GET missing object mid-transfer",
-            ));
-        };
-        if seen_total != expected_total_len || bytes.len() != dst.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "striped GET concurrent object mutation or truncated slice",
-            ));
-        }
-        dst.copy_from_slice(&bytes);
-        return Ok(());
-    }
-
-    let Some((seen_total, slice_len)) = send_stripe_get_range_streaming_header(
-        stream,
-        next_req_id,
-        key,
-        offset,
-        len_u32,
-        priority,
-    )?
-    else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "striped GET missing object mid-transfer",
-        ));
-    };
-    if seen_total != expected_total_len || slice_len != dst.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "striped GET concurrent object mutation or truncated slice",
-        ));
-    }
-    stream.read_exact(dst)
-}
-
-fn fetch_stripe_range_on_stream(
-    stream: &mut TcpStream,
-    next_req_id: &mut u64,
-    key: &str,
-    offset: u64,
-    max_len: u32,
-    priority: BulkPriorityClass,
-    verify_crc32c: bool,
-) -> io::Result<Option<(u64, Vec<u8>)>> {
-    if !verify_crc32c {
-        let Some((total_len, slice_len)) = send_stripe_get_range_streaming_header(
-            stream,
-            next_req_id,
-            key,
-            offset,
-            max_len,
-            priority,
-        )?
-        else {
-            return Ok(None);
-        };
-        let mut buf = vec![0_u8; slice_len];
-        stream.read_exact(&mut buf)?;
-        return Ok(Some((total_len, buf)));
-    }
-
-    let mut body = Vec::with_capacity(2 + key.len() + 12);
-    write_string_u16(&mut body, key)?;
-    body.extend_from_slice(&offset.to_be_bytes());
-    body.extend_from_slice(&max_len.to_be_bytes());
-    let resp = roundtrip_on_stream(
-        stream,
-        next_req_id,
-        BulkOpcode::StripeGetRange,
-        priority,
-        BULK_FLAG_HAS_CRC32C,
-        &body,
-        false,
-    )?;
-    let mut cur = resp.as_slice();
-    let found = read_u8(&mut cur).map_err(|m| io::Error::new(io::ErrorKind::InvalidData, m))?;
-    if found == 0 {
-        return Ok(None);
-    }
-    let total_len =
-        read_u64(&mut cur).map_err(|m| io::Error::new(io::ErrorKind::InvalidData, m))?;
-    let slice =
-        read_bytes_u32(&mut cur).map_err(|m| io::Error::new(io::ErrorKind::InvalidData, m))?;
-    Ok(Some((total_len, slice.to_vec())))
-}
-
 impl BulkMemoryClient {
     /// Connects a persistent binary `BulkMemory` session to `addr` and authenticates if `auth_token`
     /// is provided.
@@ -2324,40 +2038,10 @@ impl BulkMemoryClient {
         })
     }
 
-    /// Bounds the maximum number of parallel striped TCP streams (`1..=8`).
-    /// Setting `1` disables multi-stream striping (useful for OFF-vs-ON ablations).
-    #[must_use]
-    pub fn with_max_stripe_streams(mut self, max_streams: usize) -> Self {
-        self.max_stripe_streams = max_streams.clamp(1, MAX_STRIPED_TCP_STREAMS);
-        self
-    }
-
-    /// Number of currently warm keep-alive worker sockets in the client stripe pool.
-    #[must_use]
-    pub fn active_stripe_connections(&self) -> usize {
-        self.stripe_pool.len()
-    }
-
     /// Negotiated physical transport kind for this session.
     #[must_use]
     pub const fn transport_kind(&self) -> BulkTransportKind {
         self.transport_kind
-    }
-
-    fn take_stripe_workers(&mut self, count: usize) -> io::Result<Vec<TcpStream>> {
-        let mut workers = Vec::with_capacity(count);
-        while workers.len() < count {
-            if let Some(conn) = self.stripe_pool.pop() {
-                workers.push(conn);
-            } else {
-                workers.push(open_authenticated_stream(
-                    self.addr,
-                    self.auth_token.as_deref(),
-                    self.prefer_send_zc,
-                )?);
-            }
-        }
-        Ok(workers)
     }
 
     /// Sends a `BatchPut` with explicit `priority` and optional Tier-1 hot memory preference.
@@ -2372,32 +2056,13 @@ impl BulkMemoryClient {
         priority: BulkPriorityClass,
         prefer_tier1_mem: bool,
     ) -> io::Result<u32> {
-        let mut stored = 0_u32;
-        let mut small_items = Vec::new();
-        for item in items {
-            if item.data.len() >= STRIPED_AUTO_PROMOTE_BYTES {
-                stored =
-                    stored.saturating_add(self.put_striped(item, priority, prefer_tier1_mem)?);
-            } else {
-                small_items.push(item.clone());
-            }
+        if self.max_stripe_streams > 1
+            && items
+                .iter()
+                .any(|item| item.data.len() >= STRIPED_AUTO_PROMOTE_BYTES)
+        {
+            return self.batch_put_mixed_striped(items, priority, prefer_tier1_mem);
         }
-        if !small_items.is_empty() {
-            stored = stored.saturating_add(self.batch_put_single_frame(
-                &small_items,
-                priority,
-                prefer_tier1_mem,
-            )?);
-        }
-        Ok(stored)
-    }
-
-    fn batch_put_single_frame(
-        &mut self,
-        items: &[BulkPutItem<'_>],
-        priority: BulkPriorityClass,
-        prefer_tier1_mem: bool,
-    ) -> io::Result<u32> {
         let mut body = Vec::new();
         let count = u32::try_from(items.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many batch_put items"))?;
@@ -2429,338 +2094,6 @@ impl BulkMemoryClient {
         read_u32(&mut cur).map_err(|m| io::Error::new(io::ErrorKind::InvalidData, m))
     }
 
-    /// Uploads a single item using zero-config striped multi-stream TCP (`4..=8` parallel
-    /// keep-alive streams for payloads `>= 4 MiB`, falling back to single-frame `BatchPut` for
-    /// small payloads `< 4 MiB`). Fails closed with automatic server-side staging abort on any
-    /// partial-stripe error.
-    ///
-    /// # Errors
-    ///
-    /// Returns an I/O error on wire failure, staging cap rejection, or integrity mismatch.
-    #[allow(clippy::too_many_lines)]
-    pub fn put_striped(
-        &mut self,
-        item: &BulkPutItem<'_>,
-        priority: BulkPriorityClass,
-        prefer_tier1_mem: bool,
-    ) -> io::Result<u32> {
-        let plan = choose_stripe_plan_capped(item.data.len(), self.max_stripe_streams);
-        if plan.stream_count <= 1 && item.data.len() < MAX_BULK_FRAME_PAYLOAD_BYTES {
-            return self.batch_put_single_frame(
-                std::slice::from_ref(item),
-                priority,
-                prefer_tier1_mem,
-            );
-        }
-
-        let transfer_id = NEXT_STRIPE_TRANSFER_ID.fetch_add(1, Ordering::Relaxed);
-        let chunk_size = plan.chunk_bytes.max(1);
-        let chunk_count = item.data.len().div_ceil(chunk_size);
-        let chunk_count_u32 = u32::try_from(chunk_count).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "striped chunk count exceeds u32",
-            )
-        })?;
-
-        let mut begin_body = Vec::with_capacity(48 + item.key.len());
-        begin_body.extend_from_slice(&transfer_id.to_be_bytes());
-        write_string_u16(&mut begin_body, item.key)?;
-        begin_body.extend_from_slice(&(item.data.len() as u64).to_be_bytes());
-        begin_body.extend_from_slice(&chunk_count_u32.to_be_bytes());
-        if let Some(t) = item.tag {
-            begin_body.push(1);
-            begin_body.extend_from_slice(&t.to_be_bytes());
-        } else {
-            begin_body.push(0);
-            begin_body.extend_from_slice(&0_u64.to_be_bytes());
-        }
-        let ttl_ms = item
-            .pin_lease_ttl
-            .map_or(0_u64, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-        begin_body.extend_from_slice(&ttl_ms.to_be_bytes());
-
-        let mut begin_flags = if self.verify_crc32c {
-            BULK_FLAG_HAS_CRC32C
-        } else {
-            0
-        };
-        if prefer_tier1_mem {
-            begin_flags |= BULK_FLAG_PREFER_TIER1_MEM;
-        }
-        self.roundtrip(
-            BulkOpcode::StripePutBegin,
-            priority,
-            begin_flags,
-            &begin_body,
-        )?;
-
-        let worker_count = plan.stream_count.min(chunk_count);
-        let workers = match self.take_stripe_workers(worker_count) {
-            Ok(w) => w,
-            Err(err) => {
-                let _ = self.send_stripe_commit(transfer_id, true, None, priority);
-                return Err(err);
-            }
-        };
-
-        let next_chunk = AtomicUsize::new(0);
-        let failed = AtomicBool::new(false);
-        let chunk_frame_crcs = Mutex::new(vec![0_u32; chunk_count]);
-        let verify_crc32c = self.verify_crc32c;
-        let prefer_send_zc = self.prefer_send_zc;
-        let data = item.data;
-
-        let mut first_err: Option<io::Error> = None;
-        let mut healthy_workers = Vec::with_capacity(worker_count);
-
-        thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(worker_count);
-            for mut conn in workers {
-                let next_chunk_ref = &next_chunk;
-                let failed_ref = &failed;
-                let crcs_ref = &chunk_frame_crcs;
-                handles.push(scope.spawn(move || -> Result<TcpStream, io::Error> {
-                    let mut req_id = 1000_u64;
-                    let chunk_flags = if verify_crc32c {
-                        BULK_FLAG_HAS_CRC32C
-                    } else {
-                        0
-                    };
-                    loop {
-                        if failed_ref.load(Ordering::Acquire) {
-                            return Ok(conn);
-                        }
-                        let idx = next_chunk_ref.fetch_add(1, Ordering::Relaxed);
-                        if idx >= chunk_count {
-                            return Ok(conn);
-                        }
-                        let start = idx * chunk_size;
-                        let end = (start + chunk_size).min(data.len());
-                        let slice = &data[start..end];
-                        let mut body = Vec::with_capacity(24 + slice.len());
-                        body.extend_from_slice(&transfer_id.to_be_bytes());
-                        let idx_u32 = u32::try_from(idx).unwrap_or(u32::MAX);
-                        body.extend_from_slice(&idx_u32.to_be_bytes());
-                        body.extend_from_slice(&(start as u64).to_be_bytes());
-                        let slice_u32 = u32::try_from(slice.len()).unwrap_or(u32::MAX);
-                        body.extend_from_slice(&slice_u32.to_be_bytes());
-                        body.extend_from_slice(slice);
-
-                        match roundtrip_on_stream_with_crc(
-                            &mut conn,
-                            &mut req_id,
-                            BulkOpcode::StripePutChunk,
-                            priority,
-                            chunk_flags,
-                            &body,
-                            prefer_send_zc,
-                        ) {
-                            Ok((sent_crc, _)) => {
-                                if verify_crc32c {
-                                    crcs_ref
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner)[idx] =
-                                        sent_crc;
-                                }
-                            }
-                            Err(err) => {
-                                failed_ref.store(true, Ordering::Release);
-                                return Err(err);
-                            }
-                        }
-                    }
-                }));
-            }
-
-            for handle in handles {
-                match handle.join() {
-                    Ok(Ok(conn)) => healthy_workers.push(conn),
-                    Ok(Err(err)) => {
-                        if first_err.is_none() {
-                            first_err = Some(err);
-                        }
-                    }
-                    Err(_) => {
-                        if first_err.is_none() {
-                            first_err = Some(io::Error::other("striped PUT worker panicked"));
-                        }
-                    }
-                }
-            }
-        });
-
-        self.stripe_pool.extend(healthy_workers);
-
-        if let Some(err) = first_err {
-            let _ = self.send_stripe_commit(transfer_id, true, None, priority);
-            return Err(err);
-        }
-
-        let manifest_crc = if self.verify_crc32c {
-            let crcs = chunk_frame_crcs
-                .into_inner()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut crc_bytes = Vec::with_capacity(crcs.len() * 4);
-            for c in crcs {
-                crc_bytes.extend_from_slice(&c.to_be_bytes());
-            }
-            Some(crc32c_castagnoli(&crc_bytes))
-        } else {
-            None
-        };
-
-        self.send_stripe_commit(transfer_id, false, manifest_crc, priority)
-    }
-
-    fn send_stripe_commit(
-        &mut self,
-        transfer_id: u64,
-        abort: bool,
-        manifest_crc32c: Option<u32>,
-        priority: BulkPriorityClass,
-    ) -> io::Result<u32> {
-        let mut body = [0_u8; 14];
-        body[0..8].copy_from_slice(&transfer_id.to_be_bytes());
-        body[8] = u8::from(abort);
-        if let Some(crc) = manifest_crc32c {
-            body[9] = 1;
-            body[10..14].copy_from_slice(&crc.to_be_bytes());
-        }
-        let resp = self.roundtrip(BulkOpcode::StripePutCommit, priority, 0, &body)?;
-        let mut cur = resp.as_slice();
-        read_u32(&mut cur).map_err(|m| io::Error::new(io::ErrorKind::InvalidData, m))
-    }
-
-    /// Fetches a single key with zero-config striped multi-stream TCP auto-promotion:
-    /// payloads `<= 4 MiB` complete in a single RTT on the primary connection, while larger
-    /// payloads stream remaining chunks concurrently across `4..=8` keep-alive TCP connections
-    /// directly into the final destination buffer.
-    ///
-    /// # Errors
-    ///
-    /// Returns an I/O error on wire failure, concurrent size mismatch, or integrity failure.
-    #[allow(clippy::too_many_lines)]
-    pub fn get_striped(
-        &mut self,
-        key: &str,
-        priority: BulkPriorityClass,
-    ) -> io::Result<Option<Vec<u8>>> {
-        if self.max_stripe_streams <= 1 {
-            let mut single = self.batch_get_single_frame(&[key], priority)?;
-            return Ok(single.pop().flatten());
-        }
-
-        let initial_len = u32::try_from(STRIPED_CHUNK_BYTES).unwrap_or(u32::MAX);
-        let Some((total_len_u64, first_chunk)) = fetch_stripe_range_on_stream(
-            &mut self.stream,
-            &mut self.next_req_id,
-            key,
-            0,
-            initial_len,
-            priority,
-            self.verify_crc32c,
-        )?
-        else {
-            return Ok(None);
-        };
-
-        let total_len = usize::try_from(total_len_u64).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "striped total_len overflows usize",
-            )
-        })?;
-        if first_chunk.len() >= total_len {
-            return Ok(Some(first_chunk));
-        }
-
-        let plan = choose_stripe_plan_capped(total_len, self.max_stripe_streams);
-        let chunk_size = plan.chunk_bytes.max(1);
-        let first_len = first_chunk.len();
-
-        let mut assembled = vec![0_u8; total_len];
-        assembled[..first_len].copy_from_slice(&first_chunk);
-        drop(first_chunk);
-
-        let failed = AtomicBool::new(false);
-        let verify_crc32c = self.verify_crc32c;
-        let mut first_err: Option<io::Error> = None;
-        let mut healthy_workers = Vec::new();
-
-        {
-            let tasks: VecDeque<(usize, &mut [u8])> = assembled[first_len..]
-                .chunks_mut(chunk_size)
-                .enumerate()
-                .map(|(i, dst)| (first_len + i * chunk_size, dst))
-                .collect();
-            let worker_count = plan.stream_count.min(tasks.len());
-            let workers = self.take_stripe_workers(worker_count)?;
-            healthy_workers.reserve(worker_count);
-            let work_queue = Mutex::new(tasks);
-
-            thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(worker_count);
-                for mut conn in workers {
-                    let failed_ref = &failed;
-                    let queue_ref = &work_queue;
-                    handles.push(scope.spawn(move || -> Result<TcpStream, io::Error> {
-                        let mut req_id = 2000_u64;
-                        loop {
-                            if failed_ref.load(Ordering::Acquire) {
-                                return Ok(conn);
-                            }
-                            let maybe_task = queue_ref
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .pop_front();
-                            let Some((offset, dst)) = maybe_task else {
-                                return Ok(conn);
-                            };
-                            if let Err(err) = fetch_stripe_range_into_slice(
-                                &mut conn,
-                                &mut req_id,
-                                key,
-                                offset as u64,
-                                total_len_u64,
-                                dst,
-                                priority,
-                                verify_crc32c,
-                            ) {
-                                failed_ref.store(true, Ordering::Release);
-                                return Err(err);
-                            }
-                        }
-                    }));
-                }
-
-                for handle in handles {
-                    match handle.join() {
-                        Ok(Ok(conn)) => healthy_workers.push(conn),
-                        Ok(Err(err)) => {
-                            if first_err.is_none() {
-                                first_err = Some(err);
-                            }
-                        }
-                        Err(_) => {
-                            if first_err.is_none() {
-                                first_err = Some(io::Error::other("striped GET worker panicked"));
-                            }
-                        }
-                    }
-                }
-            });
-        }
-
-        self.stripe_pool.extend(healthy_workers);
-
-        if let Some(err) = first_err {
-            return Err(err);
-        }
-
-        Ok(Some(assembled))
-    }
-
     /// Sends a `BatchGet` with explicit `priority`.
     /// Single-key requests automatically promote large objects (`> 4 MiB`) to striped
     /// multi-stream TCP while serving small objects in 1 RTT on the primary stream.
@@ -2768,6 +2101,7 @@ impl BulkMemoryClient {
     /// # Errors
     ///
     /// Returns an I/O error on wire failure or server error.
+    #[allow(clippy::too_many_lines)]
     pub fn batch_get(
         &mut self,
         keys: &[&str],
@@ -2776,15 +2110,6 @@ impl BulkMemoryClient {
         if keys.len() == 1 && self.max_stripe_streams > 1 {
             return Ok(vec![self.get_striped(keys[0], priority)?]);
         }
-        self.batch_get_single_frame(keys, priority)
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn batch_get_single_frame(
-        &mut self,
-        keys: &[&str],
-        priority: BulkPriorityClass,
-    ) -> io::Result<Vec<Option<Vec<u8>>>> {
         let mut body = Vec::new();
         let count = u32::try_from(keys.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many batch_get keys"))?;
@@ -3081,6 +2406,694 @@ fn read_bytes_u32<'a>(cur: &mut &'a [u8]) -> Result<&'a [u8], String> {
     let raw = &cur[..len];
     *cur = &cur[len..];
     Ok(raw)
+}
+
+fn open_authenticated_stream(
+    addr: SocketAddr,
+    auth_token: Option<&str>,
+    prefer_send_zc: bool,
+) -> io::Result<TcpStream> {
+    let mut stream = TcpStream::connect_timeout(&addr, DEFAULT_BULK_IO_TIMEOUT)?;
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(DEFAULT_BULK_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(DEFAULT_BULK_IO_TIMEOUT));
+    if let Some(token) = auth_token {
+        let mut req_id = 1_u64;
+        roundtrip_on_stream(
+            &mut stream,
+            &mut req_id,
+            BulkOpcode::Auth,
+            BulkPriorityClass::Realtime,
+            0,
+            token.as_bytes(),
+            prefer_send_zc,
+        )?;
+    }
+    Ok(stream)
+}
+
+fn roundtrip_on_stream_with_crc(
+    stream: &mut TcpStream,
+    next_req_id: &mut u64,
+    opcode: BulkOpcode,
+    priority: BulkPriorityClass,
+    flags: u8,
+    payload: &[u8],
+    prefer_send_zc: bool,
+) -> io::Result<(u32, Vec<u8>)> {
+    let req_id = *next_req_id;
+    *next_req_id = next_req_id.wrapping_add(1);
+    let crc32c = if (flags & BULK_FLAG_HAS_CRC32C) != 0 {
+        crc32c_castagnoli(payload)
+    } else {
+        0
+    };
+    let hdr = BulkFrameHeader {
+        opcode,
+        priority,
+        flags,
+        req_id,
+        payload_len: payload.len(),
+        crc32c,
+    };
+    write_frame_tcp_paced(stream, hdr, payload, None, prefer_send_zc)?;
+
+    let Some((resp_hdr, resp_body)) = read_frame_tcp(stream)? else {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "BulkMemory peer closed connection before replying",
+        ));
+    };
+    if resp_hdr.req_id != req_id {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "BulkMemory response req_id mismatch: expected={req_id}, got={}",
+                resp_hdr.req_id
+            ),
+        ));
+    }
+    match resp_hdr.opcode {
+        BulkOpcode::ResponseOk => {
+            if (flags & BULK_FLAG_HAS_CRC32C) != 0 && (resp_hdr.flags & BULK_FLAG_HAS_CRC32C) == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "BulkMemory peer omitted requested CRC32C flag on ResponseOk",
+                ));
+            }
+            Ok((crc32c, resp_body))
+        }
+        BulkOpcode::ResponseErr => Err(io::Error::other(
+            String::from_utf8_lossy(&resp_body).into_owned(),
+        )),
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected BulkMemory response opcode {other:?}"),
+        )),
+    }
+}
+
+fn roundtrip_on_stream(
+    stream: &mut TcpStream,
+    next_req_id: &mut u64,
+    opcode: BulkOpcode,
+    priority: BulkPriorityClass,
+    flags: u8,
+    payload: &[u8],
+    prefer_send_zc: bool,
+) -> io::Result<Vec<u8>> {
+    roundtrip_on_stream_with_crc(
+        stream,
+        next_req_id,
+        opcode,
+        priority,
+        flags,
+        payload,
+        prefer_send_zc,
+    )
+    .map(|(_, body)| body)
+}
+
+fn send_stripe_get_range_streaming_header(
+    stream: &mut TcpStream,
+    next_req_id: &mut u64,
+    key: &str,
+    offset: u64,
+    max_len: u32,
+    priority: BulkPriorityClass,
+) -> io::Result<Option<(u64, usize)>> {
+    let mut body = Vec::with_capacity(2 + key.len() + 12);
+    write_string_u16(&mut body, key)?;
+    body.extend_from_slice(&offset.to_be_bytes());
+    body.extend_from_slice(&max_len.to_be_bytes());
+
+    let req_id = *next_req_id;
+    *next_req_id = next_req_id.wrapping_add(1);
+    let hdr = BulkFrameHeader {
+        opcode: BulkOpcode::StripeGetRange,
+        priority,
+        flags: 0,
+        req_id,
+        payload_len: body.len(),
+        crc32c: 0,
+    };
+    write_frame_tcp_paced(stream, hdr, &body, None, false)?;
+    let resp_hdr = read_header_tcp(stream)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "BulkMemory peer closed connection before replying",
+        )
+    })?;
+    if resp_hdr.req_id != req_id {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "BulkMemory response req_id mismatch: expected={req_id}, got={}",
+                resp_hdr.req_id
+            ),
+        ));
+    }
+    if resp_hdr.opcode == BulkOpcode::ResponseErr {
+        let mut err_buf = vec![0_u8; resp_hdr.payload_len];
+        if !err_buf.is_empty() {
+            stream.read_exact(&mut err_buf)?;
+        }
+        return Err(io::Error::other(
+            String::from_utf8_lossy(&err_buf).into_owned(),
+        ));
+    }
+    if resp_hdr.opcode != BulkOpcode::ResponseOk {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "unexpected BulkMemory response opcode {:?}",
+                resp_hdr.opcode
+            ),
+        ));
+    }
+    if resp_hdr.flags != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "unexpected BulkMemory flags on streaming StripeGetRange: {}",
+                resp_hdr.flags
+            ),
+        ));
+    }
+    let mut found = [0_u8; 1];
+    stream.read_exact(&mut found)?;
+    if found[0] == 0 {
+        return Ok(None);
+    }
+    let mut meta = [0_u8; 12];
+    stream.read_exact(&mut meta)?;
+    let total_len = u64::from_be_bytes(meta[0..8].try_into().unwrap_or([0; 8]));
+    let slice_len = u32::from_be_bytes(meta[8..12].try_into().unwrap_or([0; 4])) as usize;
+    if resp_hdr.payload_len != 13 + slice_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "BulkMemory stripe payload_len mismatch: header={}, slice={slice_len}",
+                resp_hdr.payload_len
+            ),
+        ));
+    }
+    Ok(Some((total_len, slice_len)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fetch_stripe_range_into_slice(
+    stream: &mut TcpStream,
+    next_req_id: &mut u64,
+    key: &str,
+    offset: u64,
+    expected_total_len: u64,
+    dst: &mut [u8],
+    priority: BulkPriorityClass,
+    verify_crc32c: bool,
+) -> io::Result<()> {
+    let len_u32 = u32::try_from(dst.len()).unwrap_or(u32::MAX);
+    if verify_crc32c {
+        let Some((seen_total, bytes)) = fetch_stripe_range_on_stream(
+            stream,
+            next_req_id,
+            key,
+            offset,
+            len_u32,
+            priority,
+            true,
+        )?
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "striped GET missing object mid-transfer",
+            ));
+        };
+        if seen_total != expected_total_len || bytes.len() != dst.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "striped GET concurrent object mutation or truncated slice",
+            ));
+        }
+        dst.copy_from_slice(&bytes);
+        return Ok(());
+    }
+
+    let Some((seen_total, slice_len)) = send_stripe_get_range_streaming_header(
+        stream,
+        next_req_id,
+        key,
+        offset,
+        len_u32,
+        priority,
+    )?
+    else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "striped GET missing object mid-transfer",
+        ));
+    };
+    if seen_total != expected_total_len || slice_len != dst.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "striped GET concurrent object mutation or truncated slice",
+        ));
+    }
+    stream.read_exact(dst)
+}
+
+fn fetch_stripe_range_on_stream(
+    stream: &mut TcpStream,
+    next_req_id: &mut u64,
+    key: &str,
+    offset: u64,
+    max_len: u32,
+    priority: BulkPriorityClass,
+    verify_crc32c: bool,
+) -> io::Result<Option<(u64, Vec<u8>)>> {
+    if !verify_crc32c {
+        let Some((total_len, slice_len)) = send_stripe_get_range_streaming_header(
+            stream,
+            next_req_id,
+            key,
+            offset,
+            max_len,
+            priority,
+        )?
+        else {
+            return Ok(None);
+        };
+        let mut buf = vec![0_u8; slice_len];
+        stream.read_exact(&mut buf)?;
+        return Ok(Some((total_len, buf)));
+    }
+
+    let mut body = Vec::with_capacity(2 + key.len() + 12);
+    write_string_u16(&mut body, key)?;
+    body.extend_from_slice(&offset.to_be_bytes());
+    body.extend_from_slice(&max_len.to_be_bytes());
+    let resp = roundtrip_on_stream(
+        stream,
+        next_req_id,
+        BulkOpcode::StripeGetRange,
+        priority,
+        BULK_FLAG_HAS_CRC32C,
+        &body,
+        false,
+    )?;
+    let mut cur = resp.as_slice();
+    let found = read_u8(&mut cur).map_err(|m| io::Error::new(io::ErrorKind::InvalidData, m))?;
+    if found == 0 {
+        return Ok(None);
+    }
+    let total_len =
+        read_u64(&mut cur).map_err(|m| io::Error::new(io::ErrorKind::InvalidData, m))?;
+    let slice =
+        read_bytes_u32(&mut cur).map_err(|m| io::Error::new(io::ErrorKind::InvalidData, m))?;
+    Ok(Some((total_len, slice.to_vec())))
+}
+
+impl BulkMemoryClient {
+    /// Bounds the maximum number of parallel striped TCP streams (`1..=8`).
+    /// Setting `1` disables multi-stream striping (useful for OFF-vs-ON ablations).
+    #[must_use]
+    pub fn with_max_stripe_streams(mut self, max_streams: usize) -> Self {
+        self.max_stripe_streams = max_streams.clamp(1, MAX_STRIPED_TCP_STREAMS);
+        self
+    }
+
+    /// Number of currently warm keep-alive worker sockets in the client stripe pool.
+    #[must_use]
+    pub fn active_stripe_connections(&self) -> usize {
+        self.stripe_pool.len()
+    }
+
+    fn take_stripe_workers(&mut self, count: usize) -> io::Result<Vec<TcpStream>> {
+        let mut workers = Vec::with_capacity(count);
+        while workers.len() < count {
+            if let Some(conn) = self.stripe_pool.pop() {
+                workers.push(conn);
+            } else {
+                workers.push(open_authenticated_stream(
+                    self.addr,
+                    self.auth_token.as_deref(),
+                    self.prefer_send_zc,
+                )?);
+            }
+        }
+        Ok(workers)
+    }
+
+    fn batch_put_mixed_striped(
+        &mut self,
+        items: &[BulkPutItem<'_>],
+        priority: BulkPriorityClass,
+        prefer_tier1_mem: bool,
+    ) -> io::Result<u32> {
+        let mut stored = 0_u32;
+        let mut small_items = Vec::new();
+        for item in items {
+            if item.data.len() >= STRIPED_AUTO_PROMOTE_BYTES {
+                stored =
+                    stored.saturating_add(self.put_striped(item, priority, prefer_tier1_mem)?);
+            } else {
+                small_items.push(item.clone());
+            }
+        }
+        if !small_items.is_empty() {
+            stored =
+                stored.saturating_add(self.batch_put(&small_items, priority, prefer_tier1_mem)?);
+        }
+        Ok(stored)
+    }
+
+    /// Uploads a single item using zero-config striped multi-stream TCP (`4..=8` parallel
+    /// keep-alive streams for payloads `>= 4 MiB`, falling back to single-frame `BatchPut` for
+    /// small payloads `< 4 MiB`). Fails closed with automatic server-side staging abort on any
+    /// partial-stripe error.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error on wire failure, staging cap rejection, or integrity mismatch.
+    #[allow(clippy::too_many_lines)]
+    pub fn put_striped(
+        &mut self,
+        item: &BulkPutItem<'_>,
+        priority: BulkPriorityClass,
+        prefer_tier1_mem: bool,
+    ) -> io::Result<u32> {
+        let plan = choose_stripe_plan_capped(item.data.len(), self.max_stripe_streams);
+        if plan.stream_count <= 1 && item.data.len() < MAX_BULK_FRAME_PAYLOAD_BYTES {
+            return self.batch_put(std::slice::from_ref(item), priority, prefer_tier1_mem);
+        }
+
+        let transfer_id = NEXT_STRIPE_TRANSFER_ID.fetch_add(1, Ordering::Relaxed);
+        let chunk_size = plan.chunk_bytes.max(1);
+        let chunk_count = item.data.len().div_ceil(chunk_size);
+        let chunk_count_u32 = u32::try_from(chunk_count).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "striped chunk count exceeds u32",
+            )
+        })?;
+
+        let mut begin_body = Vec::with_capacity(48 + item.key.len());
+        begin_body.extend_from_slice(&transfer_id.to_be_bytes());
+        write_string_u16(&mut begin_body, item.key)?;
+        begin_body.extend_from_slice(&(item.data.len() as u64).to_be_bytes());
+        begin_body.extend_from_slice(&chunk_count_u32.to_be_bytes());
+        if let Some(t) = item.tag {
+            begin_body.push(1);
+            begin_body.extend_from_slice(&t.to_be_bytes());
+        } else {
+            begin_body.push(0);
+            begin_body.extend_from_slice(&0_u64.to_be_bytes());
+        }
+        let ttl_ms = item
+            .pin_lease_ttl
+            .map_or(0_u64, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        begin_body.extend_from_slice(&ttl_ms.to_be_bytes());
+
+        let mut begin_flags = if self.verify_crc32c {
+            BULK_FLAG_HAS_CRC32C
+        } else {
+            0
+        };
+        if prefer_tier1_mem {
+            begin_flags |= BULK_FLAG_PREFER_TIER1_MEM;
+        }
+        self.roundtrip(
+            BulkOpcode::StripePutBegin,
+            priority,
+            begin_flags,
+            &begin_body,
+        )?;
+
+        let worker_count = plan.stream_count.min(chunk_count);
+        let workers = match self.take_stripe_workers(worker_count) {
+            Ok(w) => w,
+            Err(err) => {
+                let _ = self.send_stripe_commit(transfer_id, true, None, priority);
+                return Err(err);
+            }
+        };
+
+        let next_chunk = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        let chunk_frame_crcs = Mutex::new(vec![0_u32; chunk_count]);
+        let verify_crc32c = self.verify_crc32c;
+        let prefer_send_zc = self.prefer_send_zc;
+        let data = item.data;
+
+        let mut first_err: Option<io::Error> = None;
+        let mut healthy_workers = Vec::with_capacity(worker_count);
+
+        thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for mut conn in workers {
+                let next_chunk_ref = &next_chunk;
+                let failed_ref = &failed;
+                let crcs_ref = &chunk_frame_crcs;
+                handles.push(scope.spawn(move || -> Result<TcpStream, io::Error> {
+                    let mut req_id = 1000_u64;
+                    let chunk_flags = if verify_crc32c {
+                        BULK_FLAG_HAS_CRC32C
+                    } else {
+                        0
+                    };
+                    loop {
+                        if failed_ref.load(Ordering::Acquire) {
+                            return Ok(conn);
+                        }
+                        let idx = next_chunk_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= chunk_count {
+                            return Ok(conn);
+                        }
+                        let start = idx * chunk_size;
+                        let end = (start + chunk_size).min(data.len());
+                        let slice = &data[start..end];
+                        let mut body = Vec::with_capacity(24 + slice.len());
+                        body.extend_from_slice(&transfer_id.to_be_bytes());
+                        let idx_u32 = u32::try_from(idx).unwrap_or(u32::MAX);
+                        body.extend_from_slice(&idx_u32.to_be_bytes());
+                        body.extend_from_slice(&(start as u64).to_be_bytes());
+                        let slice_u32 = u32::try_from(slice.len()).unwrap_or(u32::MAX);
+                        body.extend_from_slice(&slice_u32.to_be_bytes());
+                        body.extend_from_slice(slice);
+
+                        match roundtrip_on_stream_with_crc(
+                            &mut conn,
+                            &mut req_id,
+                            BulkOpcode::StripePutChunk,
+                            priority,
+                            chunk_flags,
+                            &body,
+                            prefer_send_zc,
+                        ) {
+                            Ok((sent_crc, _)) => {
+                                if verify_crc32c {
+                                    crcs_ref
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)[idx] =
+                                        sent_crc;
+                                }
+                            }
+                            Err(err) => {
+                                failed_ref.store(true, Ordering::Release);
+                                return Err(err);
+                            }
+                        }
+                    }
+                }));
+            }
+
+            for handle in handles {
+                match handle.join() {
+                    Ok(Ok(conn)) => healthy_workers.push(conn),
+                    Ok(Err(err)) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                    Err(_) => {
+                        if first_err.is_none() {
+                            first_err = Some(io::Error::other("striped PUT worker panicked"));
+                        }
+                    }
+                }
+            }
+        });
+
+        self.stripe_pool.extend(healthy_workers);
+
+        if let Some(err) = first_err {
+            let _ = self.send_stripe_commit(transfer_id, true, None, priority);
+            return Err(err);
+        }
+
+        let manifest_crc = if self.verify_crc32c {
+            let crcs = chunk_frame_crcs
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut crc_bytes = Vec::with_capacity(crcs.len() * 4);
+            for c in crcs {
+                crc_bytes.extend_from_slice(&c.to_be_bytes());
+            }
+            Some(crc32c_castagnoli(&crc_bytes))
+        } else {
+            None
+        };
+
+        self.send_stripe_commit(transfer_id, false, manifest_crc, priority)
+    }
+
+    fn send_stripe_commit(
+        &mut self,
+        transfer_id: u64,
+        abort: bool,
+        manifest_crc32c: Option<u32>,
+        priority: BulkPriorityClass,
+    ) -> io::Result<u32> {
+        let mut body = [0_u8; 14];
+        body[0..8].copy_from_slice(&transfer_id.to_be_bytes());
+        body[8] = u8::from(abort);
+        if let Some(crc) = manifest_crc32c {
+            body[9] = 1;
+            body[10..14].copy_from_slice(&crc.to_be_bytes());
+        }
+        let resp = self.roundtrip(BulkOpcode::StripePutCommit, priority, 0, &body)?;
+        let mut cur = resp.as_slice();
+        read_u32(&mut cur).map_err(|m| io::Error::new(io::ErrorKind::InvalidData, m))
+    }
+
+    /// Fetches a single key with zero-config striped multi-stream TCP auto-promotion:
+    /// payloads `<= 4 MiB` complete in a single RTT on the primary connection, while larger
+    /// payloads stream remaining chunks concurrently across `4..=8` keep-alive TCP connections
+    /// directly into the final destination buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error on wire failure, concurrent size mismatch, or integrity failure.
+    #[allow(clippy::too_many_lines)]
+    pub fn get_striped(
+        &mut self,
+        key: &str,
+        priority: BulkPriorityClass,
+    ) -> io::Result<Option<Vec<u8>>> {
+        if self.max_stripe_streams <= 1 {
+            let mut single = self.batch_get(&[key], priority)?;
+            return Ok(single.pop().flatten());
+        }
+
+        let initial_len = u32::try_from(STRIPED_CHUNK_BYTES).unwrap_or(u32::MAX);
+        let Some((total_len_u64, first_chunk)) = fetch_stripe_range_on_stream(
+            &mut self.stream,
+            &mut self.next_req_id,
+            key,
+            0,
+            initial_len,
+            priority,
+            self.verify_crc32c,
+        )?
+        else {
+            return Ok(None);
+        };
+
+        let total_len = usize::try_from(total_len_u64).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "striped total_len overflows usize",
+            )
+        })?;
+        if first_chunk.len() >= total_len {
+            return Ok(Some(first_chunk));
+        }
+
+        let plan = choose_stripe_plan_capped(total_len, self.max_stripe_streams);
+        let chunk_size = plan.chunk_bytes.max(1);
+        let first_len = first_chunk.len();
+
+        let mut assembled = vec![0_u8; total_len];
+        assembled[..first_len].copy_from_slice(&first_chunk);
+        drop(first_chunk);
+
+        let failed = AtomicBool::new(false);
+        let verify_crc32c = self.verify_crc32c;
+        let mut first_err: Option<io::Error> = None;
+        let mut healthy_workers = Vec::new();
+
+        {
+            let tasks: VecDeque<(usize, &mut [u8])> = assembled[first_len..]
+                .chunks_mut(chunk_size)
+                .enumerate()
+                .map(|(i, dst)| (first_len + i * chunk_size, dst))
+                .collect();
+            let worker_count = plan.stream_count.min(tasks.len());
+            let workers = self.take_stripe_workers(worker_count)?;
+            healthy_workers.reserve(worker_count);
+            let work_queue = Mutex::new(tasks);
+
+            thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(worker_count);
+                for mut conn in workers {
+                    let failed_ref = &failed;
+                    let queue_ref = &work_queue;
+                    handles.push(scope.spawn(move || -> Result<TcpStream, io::Error> {
+                        let mut req_id = 2000_u64;
+                        loop {
+                            if failed_ref.load(Ordering::Acquire) {
+                                return Ok(conn);
+                            }
+                            let maybe_task = queue_ref
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .pop_front();
+                            let Some((offset, dst)) = maybe_task else {
+                                return Ok(conn);
+                            };
+                            if let Err(err) = fetch_stripe_range_into_slice(
+                                &mut conn,
+                                &mut req_id,
+                                key,
+                                offset as u64,
+                                total_len_u64,
+                                dst,
+                                priority,
+                                verify_crc32c,
+                            ) {
+                                failed_ref.store(true, Ordering::Release);
+                                return Err(err);
+                            }
+                        }
+                    }));
+                }
+
+                for handle in handles {
+                    match handle.join() {
+                        Ok(Ok(conn)) => healthy_workers.push(conn),
+                        Ok(Err(err)) => {
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        }
+                        Err(_) => {
+                            if first_err.is_none() {
+                                first_err = Some(io::Error::other("striped GET worker panicked"));
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        self.stripe_pool.extend(healthy_workers);
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+
+        Ok(Some(assembled))
+    }
 }
 
 #[cfg(test)]
@@ -3600,6 +3613,24 @@ mod tests {
         )
         .expect("connect single-stream client")
         .with_max_stripe_streams(1);
+        let striped_puts_before_single = srv.metrics().striped_puts;
+        assert_eq!(
+            single
+                .batch_put(
+                    &[BulkPutItem {
+                        key: "snap/4m-single",
+                        data: &exact_4m,
+                        tag: None,
+                        pin_lease_ttl: None,
+                    }],
+                    BulkPriorityClass::Interactive,
+                    true,
+                )
+                .expect("single-stream 4m batch_put"),
+            1
+        );
+        assert_eq!(srv.metrics().striped_puts, striped_puts_before_single);
+        assert_eq!(single.active_stripe_connections(), 0);
         let legacy_read = single
             .batch_get(&["snap/16m"], BulkPriorityClass::Interactive)
             .expect("single-stream read of striped key");

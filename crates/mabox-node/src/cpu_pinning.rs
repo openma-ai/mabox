@@ -569,9 +569,19 @@ mod tests {
         fs::create_dir_all(sys_root.join("devices/system/node/node2")).expect("node2");
         fs::write(sys_root.join("devices/system/node/node2/cpulist"), "   \n").expect("empty");
 
+        // Plant decoy numa_node files at empty, nested `/`, and `..` traversal paths so each
+        // sanitization guard is actively proven necessary (kills `|| -> &&` mutants).
+        fs::write(sys_root.join("bus/pci/devices/numa_node"), "0\n").expect("empty decoy");
+        let slash_decoy = sys_root.join("bus/pci/devices/a/b");
+        fs::create_dir_all(&slash_decoy).expect("slash decoy");
+        fs::write(slash_decoy.join("numa_node"), "0\n").expect("slash numa");
+        let dotdot_decoy = sys_root.join("bus/pci/devices/..hidden");
+        fs::create_dir_all(&dotdot_decoy).expect("dotdot decoy");
+        fs::write(dotdot_decoy.join("numa_node"), "0\n").expect("dotdot numa");
+
         // Negative / invalid BDFs & empty cpulist fail cleanly to None.
         assert_eq!(probe_pci_numa_node_from_root(&sys_root, ""), None);
-        assert_eq!(probe_pci_numa_node_from_root(&sys_root, "../bad"), None);
+        assert_eq!(probe_pci_numa_node_from_root(&sys_root, "..hidden"), None);
         assert_eq!(probe_pci_numa_node_from_root(&sys_root, "a/b"), None);
         assert_eq!(
             probe_pci_numa_node_from_root(&sys_root, "0000:c0:00.0"),

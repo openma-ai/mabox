@@ -6823,6 +6823,7 @@ esac
 
         let host_caps = probe_crun_capabilities();
         assert!(host_caps.supported || host_caps.detail.is_some());
+        assert_eq!(host_caps.rdma_available, !host_caps.rdma_devices.is_empty());
     }
 
     #[test]
@@ -7116,6 +7117,50 @@ esac
             oci_untrusted["linux"]["resources"]["cpu"]
                 .get("quota")
                 .is_some()
+        );
+        // Untrusted node must ALSO fail-closed on RDMA passthrough even if overrides carry devices.
+        assert_eq!(
+            oci_untrusted["process"]["capabilities"]["bounding"]
+                .as_array()
+                .expect("caps")
+                .len(),
+            0
+        );
+        // Policy without RdmaPassthrough capability must NOT get CAP_IPC_LOCK even on RDMA node.
+        let mut policy_no_rdma_cap = policy.clone();
+        policy_no_rdma_cap.isolation.required_capabilities = vec![RuntimeCapability::GpuNvidia];
+        let oci_no_rdma_cap = build_crun_oci_spec_json_with_options(
+            "sb-no-rdma-cap",
+            &spec,
+            &policy_no_rdma_cap,
+            &cfg,
+            None,
+            &overrides,
+        );
+        assert_eq!(
+            oci_no_rdma_cap["process"]["capabilities"]["bounding"]
+                .as_array()
+                .expect("caps")
+                .len(),
+            0
+        );
+        // Empty overrides.rdma_devices must NOT grant CAP_IPC_LOCK even when cfg & policy allow RDMA.
+        let mut overrides_no_rdma_devs = overrides;
+        overrides_no_rdma_devs.rdma_devices.clear();
+        let oci_no_rdma_devs = build_crun_oci_spec_json_with_options(
+            "sb-no-rdma-devs",
+            &spec,
+            &policy,
+            &cfg,
+            None,
+            &overrides_no_rdma_devs,
+        );
+        assert_eq!(
+            oci_no_rdma_devs["process"]["capabilities"]["bounding"]
+                .as_array()
+                .expect("caps")
+                .len(),
+            0
         );
 
         // RDMA without SR-IOV netns shares host netns (no network namespace entry).

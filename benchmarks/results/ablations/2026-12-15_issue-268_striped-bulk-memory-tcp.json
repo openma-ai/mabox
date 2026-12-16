@@ -1,0 +1,74 @@
+{
+  "schema_version": "1.0",
+  "run_id": "2026-12-15_issue-268_striped-bulk-memory-tcp",
+  "timestamp_utc": "2026-12-15T11:52:52Z",
+  "profile": "exploratory",
+  "git": {
+    "commit": "9a015406",
+    "branch": "perf/issue-268-striped-bulk-tcp",
+    "baseline_ref": "origin/main"
+  },
+  "paper_provenance": {
+    "paper_tracks": ["runtime"],
+    "issue": 268,
+    "pr": 0,
+    "baseline_ref": "origin/main",
+    "candidate_sha": "9a015406",
+    "target_figure_or_table": "runtime:StripedBulkMemoryTcpAblation (#268 OFF 1-stream vs ON zero-config 4/8-stream striped TCP loopback)",
+    "tenancy_sku": "Single-Host Local Loopback Engineering Ablation (non-production microbenchmark on Apple Silicon macOS; dual-node Linux VPC ablation pending real cloud run)",
+    "storage_tier": "Tier-1 Hot In-Memory Map (Tier1HotMemoryMap) over Local TCP Loopback (OFF 1-stream vs ON 4/8-stream striped keep-alive pool)",
+    "hardware_sku": "Apple M6 (12 CPU cores, 16 GiB unified RAM, local loopback TCP)",
+    "virtualization_detail": "local_bare_metal_macos_loopback",
+    "kernel_version": "Darwin 27.2.0 arm64",
+    "region": "local",
+    "object_store": "local",
+    "repro_command": "cargo run --release -p mabox-node --example striped_bulk_memory_ablation --locked"
+  },
+  "environment": {
+    "provider": "local",
+    "region": "local",
+    "instance_type": "apple-m6-12c-16gb",
+    "virtualization": "l0_bare_metal",
+    "cpu_model": "Apple M6",
+    "vcpus": 12,
+    "memory_gib": 16.0,
+    "object_store_provider": "local"
+  },
+  "production_checks": {
+    "postgres_normalized": false,
+    "mtls_and_token_auth": false,
+    "tap_and_nftables_firewall": false,
+    "memory_guardrail_85pct": true,
+    "real_remote_object_store": false,
+    "multi_node_private_network": false,
+    "single_hardware_profile": true
+  },
+  "pricing": {
+    "host_hourly_usd": 0.0,
+    "active_2c_2g_slots_100pct": 1
+  },
+  "suites": {
+    "issue_268_striped_bulk_memory_tcp_loopback": {
+      "16mib_fast_nocrc_put_off_ms": 4.537,
+      "16mib_fast_nocrc_put_on_ms": 3.984,
+      "16mib_fast_nocrc_put_speedup_x": 1.14,
+      "16mib_fast_nocrc_get_off_ms": 3.863,
+      "16mib_fast_nocrc_get_on_ms": 3.152,
+      "16mib_fast_nocrc_get_speedup_x": 1.23,
+      "64mib_fast_nocrc_put_off_ms": 7.080,
+      "64mib_fast_nocrc_put_on_ms": 8.021,
+      "64mib_fast_nocrc_put_speedup_x": 0.88,
+      "64mib_fast_nocrc_get_off_ms": 4.467,
+      "64mib_fast_nocrc_get_on_ms": 5.012,
+      "64mib_fast_nocrc_get_speedup_x": 0.89,
+      "64mib_verified_crc32c_put_off_ms": 473.665,
+      "64mib_verified_crc32c_put_on_ms": 69.047,
+      "64mib_verified_crc32c_put_speedup_x": 6.86,
+      "64mib_verified_crc32c_get_off_ms": 476.353,
+      "64mib_verified_crc32c_get_on_ms": 94.572,
+      "64mib_verified_crc32c_get_speedup_x": 5.04,
+      "active_staged_bytes_post_run": 0,
+      "striped_aborts": 0
+    }
+  }
+}

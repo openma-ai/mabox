@@ -17,7 +17,7 @@
 //! (`BatchGet`/`BatchPut`/`BatchExists`/`Prefetch`/`Pin`/`Unpin`/`EvictByTag`), and
 //! read-through CAS [`LayerStore`] serving for cross-node zero-disk `L3` Sandbox live Fork.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
@@ -45,6 +45,19 @@ pub const BULK_MEMORY_VERSION: u8 = 1;
 pub const BULK_FRAME_HEADER_BYTES: usize = 24;
 /// Hard ceiling on a single `BulkMemory` frame payload (128 MiB, fail-closed).
 pub const MAX_BULK_FRAME_PAYLOAD_BYTES: usize = 128 * 1024 * 1024;
+/// Payload threshold at which `BulkMemoryClient` automatically promotes transfers to
+/// striped multi-stream TCP (`>= 4 MiB`, Issue #268).
+pub const STRIPED_AUTO_PROMOTE_BYTES: usize = 4_194_304; // 4 MiB
+/// Default maximum chunk size per striped TCP frame (4 MiB).
+pub const STRIPED_CHUNK_BYTES: usize = 4_194_304; // 4 MiB
+/// Minimum parallel TCP streams when striped auto-promotion activates (`4 MiB..32 MiB`).
+pub const MIN_STRIPED_TCP_STREAMS: usize = 4;
+/// Maximum parallel TCP streams for large striped transfers (`>= 32 MiB`).
+pub const MAX_STRIPED_TCP_STREAMS: usize = 8;
+/// Payload threshold for scaling from `4` to `8` parallel TCP streams (32 MiB).
+const STRIPED_MAX_STREAM_THRESHOLD_BYTES: usize = 33_554_432; // 32 MiB
+/// Hard ceiling on a single striped `BulkMemory` object transfer (2 GiB, fail-closed).
+pub const MAX_STRIPED_OBJECT_BYTES: u64 = 2_147_483_648; // 2 GiB
 /// Default pacing slice size when bandwidth caps or priority yielding are active (64 KiB).
 const QOS_PACING_SLICE_BYTES: usize = 64 * 1024;
 /// Default I/O timeout for `BulkMemory` connections.
@@ -53,6 +66,43 @@ const DEFAULT_BULK_IO_TIMEOUT: Duration = Duration::from_secs(30);
 pub const BULK_FLAG_HAS_CRC32C: u8 = 0x01;
 /// Flag bit indicating Tier-1 hot memory preference for `BatchPut`/`BatchGet`.
 pub const BULK_FLAG_PREFER_TIER1_MEM: u8 = 0x02;
+
+/// Zero-config striping plan selected from payload size (Issue #268).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StripePlan {
+    /// Number of parallel TCP streams (`1` for `< 4 MiB`, `4` for `4..32 MiB`, `8` for `>= 32 MiB`).
+    pub stream_count: usize,
+    /// Target chunk size in bytes per striped frame (`<= 4 MiB`).
+    pub chunk_bytes: usize,
+}
+
+/// Computes the zero-config multi-stream TCP stripe plan for a payload of `total_bytes`.
+#[must_use]
+pub fn choose_stripe_plan(total_bytes: usize) -> StripePlan {
+    choose_stripe_plan_capped(total_bytes, MAX_STRIPED_TCP_STREAMS)
+}
+
+/// Computes the stripe plan for `total_bytes`, bounded by `max_streams` (`>= 1`).
+#[must_use]
+pub fn choose_stripe_plan_capped(total_bytes: usize, max_streams: usize) -> StripePlan {
+    if total_bytes < STRIPED_AUTO_PROMOTE_BYTES || max_streams <= 1 {
+        return StripePlan {
+            stream_count: 1,
+            chunk_bytes: total_bytes.min(STRIPED_CHUNK_BYTES),
+        };
+    }
+    let desired = if total_bytes >= STRIPED_MAX_STREAM_THRESHOLD_BYTES {
+        MAX_STRIPED_TCP_STREAMS
+    } else {
+        MIN_STRIPED_TCP_STREAMS
+    };
+    let stream_count = desired.min(max_streams);
+    let chunk_bytes = total_bytes.div_ceil(stream_count).min(STRIPED_CHUNK_BYTES);
+    StripePlan {
+        stream_count,
+        chunk_bytes,
+    }
+}
 
 /// Binary wire opcodes for `BulkMemory` v1.
 #[repr(u8)]
@@ -66,6 +116,10 @@ pub enum BulkOpcode {
     Pin = 6,
     Unpin = 7,
     EvictByTag = 8,
+    StripePutBegin = 9,
+    StripePutChunk = 10,
+    StripePutCommit = 11,
+    StripeGetRange = 12,
     ResponseOk = 128,
     ResponseErr = 129,
 }
@@ -81,6 +135,10 @@ impl BulkOpcode {
             6 => Some(Self::Pin),
             7 => Some(Self::Unpin),
             8 => Some(Self::EvictByTag),
+            9 => Some(Self::StripePutBegin),
+            10 => Some(Self::StripePutChunk),
+            11 => Some(Self::StripePutCommit),
+            12 => Some(Self::StripeGetRange),
             128 => Some(Self::ResponseOk),
             129 => Some(Self::ResponseErr),
             _ => None,
@@ -556,6 +614,10 @@ pub struct BulkMemoryMetricsSnapshot {
     pub auth_rejected: u64,
     pub batch_puts: u64,
     pub batch_gets: u64,
+    pub striped_puts: u64,
+    pub striped_gets: u64,
+    pub striped_aborts: u64,
+    pub active_staged_bytes: u64,
     pub batch_exists: u64,
     pub prefetches: u64,
     pub pins: u64,
@@ -573,6 +635,9 @@ struct BulkMemoryMetrics {
     auth_rejected: AtomicU64,
     batch_puts: AtomicU64,
     batch_gets: AtomicU64,
+    striped_puts: AtomicU64,
+    striped_gets: AtomicU64,
+    striped_aborts: AtomicU64,
     batch_exists: AtomicU64,
     prefetches: AtomicU64,
     pins: AtomicU64,
@@ -581,6 +646,174 @@ struct BulkMemoryMetrics {
     bytes_received: AtomicU64,
     bytes_sent: AtomicU64,
     zero_copy_bytes_sent: AtomicU64,
+}
+
+struct StagedStripeTransfer {
+    key: String,
+    total_len: u64,
+    tag: Option<u64>,
+    pin_ttl: Option<Duration>,
+    prefer_tier1_mem: bool,
+    created_at: Instant,
+    chunks: Vec<Option<(u64, u32, Vec<u8>)>>,
+}
+
+#[derive(Default)]
+struct StripeStagingInner {
+    transfers: HashMap<u64, StagedStripeTransfer>,
+    staged_bytes: u64,
+}
+
+/// Bounded server-side staging assembly table for multi-stream striped `PUT` transfers.
+/// Enforces fail-closed `INV-S32` byte caps and reclaims expired/abandoned transfers.
+struct StripeStagingTable {
+    cap_bytes: u64,
+    inner: Mutex<StripeStagingInner>,
+}
+
+impl StripeStagingTable {
+    fn new(cap_bytes: u64) -> Self {
+        Self {
+            cap_bytes: cap_bytes.clamp(1, MAX_STRIPED_OBJECT_BYTES),
+            inner: Mutex::new(StripeStagingInner::default()),
+        }
+    }
+
+    fn active_staged_bytes(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .staged_bytes
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn begin(
+        &self,
+        transfer_id: u64,
+        key: String,
+        total_len: u64,
+        expected_chunks: usize,
+        tag: Option<u64>,
+        pin_ttl: Option<Duration>,
+        prefer_tier1_mem: bool,
+        ttl: Duration,
+    ) -> Result<(), String> {
+        if total_len == 0 || expected_chunks == 0 {
+            return Err("striped transfer requires non-zero total_len and chunks".to_owned());
+        }
+        if total_len > self.cap_bytes {
+            return Err(format!(
+                "striped transfer {total_len} bytes exceeds staging cap {}",
+                self.cap_bytes
+            ));
+        }
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        let expired: Vec<u64> = guard
+            .transfers
+            .iter()
+            .filter_map(|(&id, st)| {
+                (now.saturating_duration_since(st.created_at) >= ttl).then_some(id)
+            })
+            .collect();
+        for id in expired {
+            if let Some(removed) = guard.transfers.remove(&id) {
+                guard.staged_bytes = guard.staged_bytes.saturating_sub(removed.total_len);
+            }
+        }
+
+        if guard.transfers.contains_key(&transfer_id) {
+            return Err(format!("duplicate striped transfer_id {transfer_id}"));
+        }
+        let next_staged = guard.staged_bytes.saturating_add(total_len);
+        if next_staged > self.cap_bytes {
+            return Err(format!(
+                "striped staging cap exceeded: requested={total_len}, staged={}, cap={}",
+                guard.staged_bytes, self.cap_bytes
+            ));
+        }
+        guard.staged_bytes = next_staged;
+        guard.transfers.insert(
+            transfer_id,
+            StagedStripeTransfer {
+                key,
+                total_len,
+                tag,
+                pin_ttl,
+                prefer_tier1_mem,
+                created_at: now,
+                chunks: vec![None; expected_chunks],
+            },
+        );
+        Ok(())
+    }
+
+    fn put_chunk(
+        &self,
+        transfer_id: u64,
+        chunk_idx: usize,
+        offset: u64,
+        frame_crc32c: u32,
+        data: Vec<u8>,
+    ) -> Result<(), String> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let transfer = guard
+            .transfers
+            .get_mut(&transfer_id)
+            .ok_or_else(|| format!("unknown striped transfer_id {transfer_id}"))?;
+        if chunk_idx >= transfer.chunks.len() {
+            return Err(format!(
+                "stripe chunk_idx {chunk_idx} out of bounds ({})",
+                transfer.chunks.len()
+            ));
+        }
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| "stripe chunk offset overflow".to_owned())?;
+        if end > transfer.total_len {
+            return Err(format!(
+                "stripe chunk end {end} exceeds total_len {}",
+                transfer.total_len
+            ));
+        }
+        if transfer.chunks[chunk_idx].is_some() {
+            return Err(format!("duplicate stripe chunk_idx {chunk_idx}"));
+        }
+        transfer.chunks[chunk_idx] = Some((offset, frame_crc32c, data));
+        Ok(())
+    }
+
+    fn abort(&self, transfer_id: u64) -> bool {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(removed) = guard.transfers.remove(&transfer_id) {
+            guard.staged_bytes = guard.staged_bytes.saturating_sub(removed.total_len);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn take_for_commit(&self, transfer_id: u64) -> Result<StagedStripeTransfer, String> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let removed = guard
+            .transfers
+            .remove(&transfer_id)
+            .ok_or_else(|| format!("unknown striped transfer_id {transfer_id}"))?;
+        guard.staged_bytes = guard.staged_bytes.saturating_sub(removed.total_len);
+        Ok(removed)
+    }
 }
 
 /// Configuration for [`BulkMemoryServer`].
@@ -636,6 +869,7 @@ pub struct SharedBulkMemoryState {
     tier1_hot: Option<Arc<Tier1HotMemoryMap>>,
     volatile_cache: Option<Arc<Tier2VolatileCacheStore>>,
     layer_store: Option<Arc<LayerStore>>,
+    staging: StripeStagingTable,
     qos: Arc<BulkQosScheduler>,
     metrics: Arc<BulkMemoryMetrics>,
     io_timeout: Duration,
@@ -650,12 +884,24 @@ impl SharedBulkMemoryState {
             config.transport_preference,
             BulkTransportPreference::Auto | BulkTransportPreference::IoUringSendZcTcp
         ) && is_io_uring_dataplane_supported();
+        let staging_cap_bytes = if config.volatile_cache.is_none() {
+            if let Some(mem) = &config.tier1_hot {
+                mem.max_bytes
+            } else if let Some(ram) = &config.tier1_ram {
+                ram.pinned_cap_bytes()
+            } else {
+                MAX_STRIPED_OBJECT_BYTES
+            }
+        } else {
+            MAX_STRIPED_OBJECT_BYTES
+        };
         Arc::new(Self {
             auth_token: config.auth_token,
             allow_insecure_no_auth: config.allow_insecure_no_auth,
             tier1_hot: config.tier1_hot,
             volatile_cache: config.volatile_cache,
             layer_store: config.layer_store,
+            staging: StripeStagingTable::new(staging_cap_bytes),
             qos: BulkQosScheduler::new(config.qos),
             metrics: Arc::new(BulkMemoryMetrics::default()),
             io_timeout: config.io_timeout,
@@ -671,6 +917,10 @@ impl SharedBulkMemoryState {
             auth_rejected: self.metrics.auth_rejected.load(Ordering::Relaxed),
             batch_puts: self.metrics.batch_puts.load(Ordering::Relaxed),
             batch_gets: self.metrics.batch_gets.load(Ordering::Relaxed),
+            striped_puts: self.metrics.striped_puts.load(Ordering::Relaxed),
+            striped_gets: self.metrics.striped_gets.load(Ordering::Relaxed),
+            striped_aborts: self.metrics.striped_aborts.load(Ordering::Relaxed),
+            active_staged_bytes: self.staging.active_staged_bytes(),
             batch_exists: self.metrics.batch_exists.load(Ordering::Relaxed),
             prefetches: self.metrics.prefetches.load(Ordering::Relaxed),
             pins: self.metrics.pins.load(Ordering::Relaxed),
@@ -1047,6 +1297,24 @@ pub fn handle_bulk_tcp_connection(
                 }
             }
         }
+        if hdr.opcode == BulkOpcode::StripeGetRange {
+            match handle_stripe_get_range(&mut stream, state, hdr, &payload) {
+                Ok(()) => continue,
+                Err(StreamBatchError::Io(e)) => return Err(e),
+                Err(StreamBatchError::Protocol(msg)) => {
+                    send_response(
+                        &mut stream,
+                        state,
+                        hdr.req_id,
+                        hdr.priority,
+                        BulkOpcode::ResponseErr,
+                        msg.as_bytes(),
+                        0,
+                    )?;
+                    continue;
+                }
+            }
+        }
         let resp = dispatch_bulk_request(state, hdr, &payload);
         match resp {
             Ok(body) => {
@@ -1267,6 +1535,125 @@ fn handle_streaming_batch_get(
     Ok(())
 }
 
+fn resolve_stripe_range(blob: &[u8], offset: u64, max_len: u32) -> Result<&[u8], String> {
+    if (max_len as usize) > MAX_BULK_FRAME_PAYLOAD_BYTES - 13 {
+        return Err(format!(
+            "StripeGetRange max_len {max_len} exceeds frame limit {}",
+            MAX_BULK_FRAME_PAYLOAD_BYTES - 13
+        ));
+    }
+    let total = blob.len();
+    let start = usize::try_from(offset).map_err(|_| "stripe offset overflows usize".to_owned())?;
+    if start > total {
+        return Err(format!("stripe offset {start} exceeds object size {total}"));
+    }
+    let end = start.saturating_add(max_len as usize).min(total);
+    Ok(&blob[start..end])
+}
+
+fn handle_stripe_get_range(
+    stream: &mut TcpStream,
+    state: &SharedBulkMemoryState,
+    hdr: BulkFrameHeader,
+    payload: &[u8],
+) -> Result<(), StreamBatchError> {
+    state.metrics.striped_gets.fetch_add(1, Ordering::Relaxed);
+    let mut cursor = payload;
+    let key = read_string_u16(&mut cursor).map_err(StreamBatchError::Protocol)?;
+    let offset = read_u64(&mut cursor).map_err(StreamBatchError::Protocol)?;
+    let max_len = read_u32(&mut cursor).map_err(StreamBatchError::Protocol)?;
+
+    let maybe_blob = resolve_key_shared(state, &key).map_err(StreamBatchError::Protocol)?;
+    if (hdr.flags & BULK_FLAG_HAS_CRC32C) != 0 {
+        let out = if let Some(blob) = maybe_blob {
+            let full_slice = blob.as_slice();
+            let range_slice = resolve_stripe_range(full_slice, offset, max_len)
+                .map_err(StreamBatchError::Protocol)?;
+            let mut out = Vec::with_capacity(range_slice.len().saturating_add(13));
+            out.push(1);
+            out.extend_from_slice(&(full_slice.len() as u64).to_be_bytes());
+            let range_u32 = u32::try_from(range_slice.len()).unwrap_or(u32::MAX);
+            out.extend_from_slice(&range_u32.to_be_bytes());
+            out.extend_from_slice(range_slice);
+            out
+        } else {
+            vec![0_u8]
+        };
+        return send_response(
+            stream,
+            state,
+            hdr.req_id,
+            hdr.priority,
+            BulkOpcode::ResponseOk,
+            &out,
+            BULK_FLAG_HAS_CRC32C,
+        )
+        .map_err(StreamBatchError::Io);
+    }
+
+    let Some(blob) = maybe_blob else {
+        let resp_hdr = BulkFrameHeader {
+            opcode: BulkOpcode::ResponseOk,
+            priority: hdr.priority,
+            flags: 0,
+            req_id: hdr.req_id,
+            payload_len: 1,
+            crc32c: 0,
+        };
+        let mut raw = [0_u8; BULK_FRAME_HEADER_BYTES + 1];
+        raw[..BULK_FRAME_HEADER_BYTES].copy_from_slice(&encode_header(resp_hdr));
+        raw[BULK_FRAME_HEADER_BYTES] = 0;
+        stream.write_all(&raw).map_err(StreamBatchError::Io)?;
+        state
+            .metrics
+            .bytes_sent
+            .fetch_add((BULK_FRAME_HEADER_BYTES + 1) as u64, Ordering::Relaxed);
+        return Ok(());
+    };
+
+    let full_slice = blob.as_slice();
+    let range_slice =
+        resolve_stripe_range(full_slice, offset, max_len).map_err(StreamBatchError::Protocol)?;
+    let payload_len = 13 + range_slice.len();
+    let resp_hdr = BulkFrameHeader {
+        opcode: BulkOpcode::ResponseOk,
+        priority: hdr.priority,
+        flags: 0,
+        req_id: hdr.req_id,
+        payload_len,
+        crc32c: 0,
+    };
+    let mut prefix = [0_u8; BULK_FRAME_HEADER_BYTES + 13];
+    prefix[..BULK_FRAME_HEADER_BYTES].copy_from_slice(&encode_header(resp_hdr));
+    prefix[BULK_FRAME_HEADER_BYTES] = 1;
+    prefix[BULK_FRAME_HEADER_BYTES + 1..BULK_FRAME_HEADER_BYTES + 9]
+        .copy_from_slice(&(full_slice.len() as u64).to_be_bytes());
+    let range_u32 = u32::try_from(range_slice.len()).unwrap_or(u32::MAX);
+    prefix[BULK_FRAME_HEADER_BYTES + 9..BULK_FRAME_HEADER_BYTES + 13]
+        .copy_from_slice(&range_u32.to_be_bytes());
+
+    stream.write_all(&prefix).map_err(StreamBatchError::Io)?;
+
+    let zc = write_slice_paced_or_zc(
+        stream,
+        range_slice,
+        hdr.priority,
+        &state.qos,
+        state.prefer_send_zc,
+    )
+    .map_err(StreamBatchError::Io)?;
+
+    state.metrics.bytes_sent.fetch_add(
+        (BULK_FRAME_HEADER_BYTES + payload_len) as u64,
+        Ordering::Relaxed,
+    );
+    state
+        .metrics
+        .zero_copy_bytes_sent
+        .fetch_add(zc, Ordering::Relaxed);
+    Ok(())
+}
+
 fn send_response(
     stream: &mut TcpStream,
     state: &SharedBulkMemoryState,
@@ -1446,9 +1833,112 @@ fn dispatch_bulk_request(
             out.extend_from_slice(&report.deferred_pinned_entries.to_be_bytes());
             Ok(out)
         }
-        BulkOpcode::Auth | BulkOpcode::ResponseOk | BulkOpcode::ResponseErr => {
-            Err("unexpected opcode in request".to_owned())
+        BulkOpcode::StripePutBegin => {
+            let transfer_id = read_u64(&mut cursor)?;
+            let key = read_string_u16(&mut cursor)?;
+            let total_len = read_u64(&mut cursor)?;
+            let expected_chunks = read_u32(&mut cursor)? as usize;
+            let has_tag = read_u8(&mut cursor)? != 0;
+            let tag_raw = read_u64(&mut cursor)?;
+            let tag = has_tag.then_some(tag_raw);
+            let pin_ttl_ms = read_u64(&mut cursor)?;
+            let pin_ttl = (pin_ttl_ms != 0).then(|| Duration::from_millis(pin_ttl_ms));
+            let prefer_mem = (hdr.flags & BULK_FLAG_PREFER_TIER1_MEM) != 0;
+
+            state.staging.begin(
+                transfer_id,
+                key,
+                total_len,
+                expected_chunks,
+                tag,
+                pin_ttl,
+                prefer_mem,
+                state.io_timeout,
+            )?;
+            Ok(Vec::new())
         }
+        BulkOpcode::StripePutChunk => {
+            let transfer_id = read_u64(&mut cursor)?;
+            let chunk_idx = read_u32(&mut cursor)? as usize;
+            let offset = read_u64(&mut cursor)?;
+            let data = read_bytes_u32(&mut cursor)?;
+            state
+                .staging
+                .put_chunk(transfer_id, chunk_idx, offset, hdr.crc32c, data.to_vec())?;
+            Ok(Vec::new())
+        }
+        BulkOpcode::StripePutCommit => {
+            let transfer_id = read_u64(&mut cursor)?;
+            let abort = read_u8(&mut cursor)? != 0;
+            let has_manifest_crc = read_u8(&mut cursor)? != 0;
+            let manifest_crc_raw = read_u32(&mut cursor)?;
+            let expected_manifest_crc = has_manifest_crc.then_some(manifest_crc_raw);
+            if abort {
+                if state.staging.abort(transfer_id) {
+                    state.metrics.striped_aborts.fetch_add(1, Ordering::Relaxed);
+                }
+                return Ok(0_u32.to_be_bytes().to_vec());
+            }
+            let transfer = state.staging.take_for_commit(transfer_id)?;
+            let total_usize = usize::try_from(transfer.total_len)
+                .map_err(|_| "striped total_len overflows usize".to_owned())?;
+            let mut assembled = Vec::with_capacity(total_usize);
+            let mut chunk_crc_buf = Vec::with_capacity(transfer.chunks.len() * 4);
+            let mut expected_offset = 0_u64;
+            for (idx, slot) in transfer.chunks.into_iter().enumerate() {
+                let Some((offset, frame_crc32c, chunk_bytes)) = slot else {
+                    state.metrics.striped_aborts.fetch_add(1, Ordering::Relaxed);
+                    return Err(format!("missing stripe chunk {idx} on commit"));
+                };
+                if offset != expected_offset {
+                    state.metrics.striped_aborts.fetch_add(1, Ordering::Relaxed);
+                    return Err(format!(
+                        "non-contiguous stripe chunk {idx}: expected offset {expected_offset}, got {offset}"
+                    ));
+                }
+                expected_offset = expected_offset.saturating_add(chunk_bytes.len() as u64);
+                chunk_crc_buf.extend_from_slice(&frame_crc32c.to_be_bytes());
+                assembled.extend_from_slice(&chunk_bytes);
+            }
+            if expected_offset != transfer.total_len {
+                state.metrics.striped_aborts.fetch_add(1, Ordering::Relaxed);
+                return Err(format!(
+                    "striped length mismatch: expected {}, assembled {expected_offset}",
+                    transfer.total_len
+                ));
+            }
+            if let Some(expected_crc) = expected_manifest_crc {
+                let actual_crc = crc32c_castagnoli(&chunk_crc_buf);
+                if actual_crc != expected_crc {
+                    state.metrics.striped_aborts.fetch_add(1, Ordering::Relaxed);
+                    return Err(format!(
+                        "striped manifest CRC32C mismatch: expected={expected_crc:#x}, actual={actual_crc:#x}"
+                    ));
+                }
+            }
+
+            let arc_data: Arc<[u8]> = Arc::from(assembled);
+            let mut wrote = false;
+            if let Some(mem) = &state.tier1_hot
+                && (transfer.prefer_tier1_mem || state.volatile_cache.is_none())
+            {
+                wrote = mem.put(&transfer.key, Arc::clone(&arc_data), transfer.tag);
+            }
+            if let Some(vc) = &state.volatile_cache {
+                vc.put(&transfer.key, &arc_data, transfer.tag, transfer.pin_ttl)
+                    .map_err(|e| e.to_string())?;
+                wrote = true;
+            }
+            if !wrote {
+                return Err("no Tier-1 or Tier-2 backing store accepted StripePutCommit".to_owned());
+            }
+            state.metrics.striped_puts.fetch_add(1, Ordering::Relaxed);
+            Ok(1_u32.to_be_bytes().to_vec())
+        }
+        BulkOpcode::Auth
+        | BulkOpcode::ResponseOk
+        | BulkOpcode::ResponseErr
+        | BulkOpcode::StripeGetRange => Err("unexpected opcode in request".to_owned()),
     }
 }
 
@@ -1502,9 +1992,16 @@ pub struct BulkPutItem<'a> {
     pub pin_lease_ttl: Option<Duration>,
 }
 
-/// Persistent Keep-Alive `BulkMemory` Peer client.
+static NEXT_STRIPE_TRANSFER_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Persistent Keep-Alive `BulkMemory` Peer client with zero-config striped multi-stream TCP
+/// auto-promotion for large payloads (`>= 4 MiB`, Issue #268).
 pub struct BulkMemoryClient {
+    addr: SocketAddr,
+    auth_token: Option<String>,
     stream: TcpStream,
+    stripe_pool: Vec<TcpStream>,
+    max_stripe_streams: usize,
     transport_kind: BulkTransportKind,
     next_req_id: u64,
     verify_crc32c: bool,
@@ -1525,29 +2022,20 @@ impl BulkMemoryClient {
         verify_crc32c: bool,
     ) -> io::Result<Self> {
         let transport_kind = negotiate_bulk_transport(preference, is_loopback_addr(addr), false);
-        let stream = TcpStream::connect_timeout(&addr, DEFAULT_BULK_IO_TIMEOUT)?;
-        let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(DEFAULT_BULK_IO_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(DEFAULT_BULK_IO_TIMEOUT));
         let prefer_send_zc = matches!(transport_kind, BulkTransportKind::IoUringSendZcTcp);
+        let stream = open_authenticated_stream(addr, auth_token, prefer_send_zc)?;
 
-        let mut client = Self {
+        Ok(Self {
+            addr,
+            auth_token: auth_token.map(str::to_owned),
             stream,
+            stripe_pool: Vec::new(),
+            max_stripe_streams: MAX_STRIPED_TCP_STREAMS,
             transport_kind,
-            next_req_id: 1,
+            next_req_id: 2,
             verify_crc32c,
             prefer_send_zc,
-        };
-
-        if let Some(token) = auth_token {
-            client.roundtrip(
-                BulkOpcode::Auth,
-                BulkPriorityClass::Realtime,
-                0,
-                token.as_bytes(),
-            )?;
-        }
-        Ok(client)
+        })
     }
 
     /// Negotiated physical transport kind for this session.
@@ -1557,6 +2045,7 @@ impl BulkMemoryClient {
     }
 
     /// Sends a `BatchPut` with explicit `priority` and optional Tier-1 hot memory preference.
+    /// Automatically promotes items `>= 4 MiB` to striped multi-stream TCP (`Issue #268`).
     ///
     /// # Errors
     ///
@@ -1567,6 +2056,13 @@ impl BulkMemoryClient {
         priority: BulkPriorityClass,
         prefer_tier1_mem: bool,
     ) -> io::Result<u32> {
+        if self.max_stripe_streams > 1
+            && items
+                .iter()
+                .any(|item| item.data.len() >= STRIPED_AUTO_PROMOTE_BYTES)
+        {
+            return self.batch_put_mixed_striped(items, priority, prefer_tier1_mem);
+        }
         let mut body = Vec::new();
         let count = u32::try_from(items.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many batch_put items"))?;
@@ -1599,6 +2095,8 @@ impl BulkMemoryClient {
     }
 
     /// Sends a `BatchGet` with explicit `priority`.
+    /// Single-key requests automatically promote large objects (`> 4 MiB`) to striped
+    /// multi-stream TCP while serving small objects in 1 RTT on the primary stream.
     ///
     /// # Errors
     ///
@@ -1609,6 +2107,9 @@ impl BulkMemoryClient {
         keys: &[&str],
         priority: BulkPriorityClass,
     ) -> io::Result<Vec<Option<Vec<u8>>>> {
+        if keys.len() == 1 && self.max_stripe_streams > 1 {
+            return Ok(vec![self.get_striped(keys[0], priority)?]);
+        }
         let mut body = Vec::new();
         let count = u32::try_from(keys.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many batch_get keys"))?;
@@ -1829,48 +2330,15 @@ impl BulkMemoryClient {
         flags: u8,
         payload: &[u8],
     ) -> io::Result<Vec<u8>> {
-        let req_id = self.next_req_id;
-        self.next_req_id = self.next_req_id.wrapping_add(1);
-        let crc32c = if (flags & BULK_FLAG_HAS_CRC32C) != 0 {
-            crc32c_castagnoli(payload)
-        } else {
-            0
-        };
-        let hdr = BulkFrameHeader {
+        roundtrip_on_stream(
+            &mut self.stream,
+            &mut self.next_req_id,
             opcode,
             priority,
             flags,
-            req_id,
-            payload_len: payload.len(),
-            crc32c,
-        };
-        write_frame_tcp_paced(&mut self.stream, hdr, payload, None, self.prefer_send_zc)?;
-
-        let Some((resp_hdr, resp_body)) = read_frame_tcp(&mut self.stream)? else {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "BulkMemory peer closed connection before replying",
-            ));
-        };
-        if resp_hdr.req_id != req_id {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "BulkMemory response req_id mismatch: expected={req_id}, got={}",
-                    resp_hdr.req_id
-                ),
-            ));
-        }
-        match resp_hdr.opcode {
-            BulkOpcode::ResponseOk => Ok(resp_body),
-            BulkOpcode::ResponseErr => Err(io::Error::other(
-                String::from_utf8_lossy(&resp_body).into_owned(),
-            )),
-            other => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("unexpected BulkMemory response opcode {other:?}"),
-            )),
-        }
+            payload,
+            self.prefer_send_zc,
+        )
     }
 }
 
@@ -1938,6 +2406,694 @@ fn read_bytes_u32<'a>(cur: &mut &'a [u8]) -> Result<&'a [u8], String> {
     let raw = &cur[..len];
     *cur = &cur[len..];
     Ok(raw)
+}
+
+fn open_authenticated_stream(
+    addr: SocketAddr,
+    auth_token: Option<&str>,
+    prefer_send_zc: bool,
+) -> io::Result<TcpStream> {
+    let mut stream = TcpStream::connect_timeout(&addr, DEFAULT_BULK_IO_TIMEOUT)?;
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(DEFAULT_BULK_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(DEFAULT_BULK_IO_TIMEOUT));
+    if let Some(token) = auth_token {
+        let mut req_id = 1_u64;
+        roundtrip_on_stream(
+            &mut stream,
+            &mut req_id,
+            BulkOpcode::Auth,
+            BulkPriorityClass::Realtime,
+            0,
+            token.as_bytes(),
+            prefer_send_zc,
+        )?;
+    }
+    Ok(stream)
+}
+
+fn roundtrip_on_stream_with_crc(
+    stream: &mut TcpStream,
+    next_req_id: &mut u64,
+    opcode: BulkOpcode,
+    priority: BulkPriorityClass,
+    flags: u8,
+    payload: &[u8],
+    prefer_send_zc: bool,
+) -> io::Result<(u32, Vec<u8>)> {
+    let req_id = *next_req_id;
+    *next_req_id = next_req_id.wrapping_add(1);
+    let crc32c = if (flags & BULK_FLAG_HAS_CRC32C) != 0 {
+        crc32c_castagnoli(payload)
+    } else {
+        0
+    };
+    let hdr = BulkFrameHeader {
+        opcode,
+        priority,
+        flags,
+        req_id,
+        payload_len: payload.len(),
+        crc32c,
+    };
+    write_frame_tcp_paced(stream, hdr, payload, None, prefer_send_zc)?;
+
+    let Some((resp_hdr, resp_body)) = read_frame_tcp(stream)? else {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "BulkMemory peer closed connection before replying",
+        ));
+    };
+    if resp_hdr.req_id != req_id {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "BulkMemory response req_id mismatch: expected={req_id}, got={}",
+                resp_hdr.req_id
+            ),
+        ));
+    }
+    match resp_hdr.opcode {
+        BulkOpcode::ResponseOk => {
+            if (flags & BULK_FLAG_HAS_CRC32C) != 0 && (resp_hdr.flags & BULK_FLAG_HAS_CRC32C) == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "BulkMemory peer omitted requested CRC32C flag on ResponseOk",
+                ));
+            }
+            Ok((crc32c, resp_body))
+        }
+        BulkOpcode::ResponseErr => Err(io::Error::other(
+            String::from_utf8_lossy(&resp_body).into_owned(),
+        )),
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected BulkMemory response opcode {other:?}"),
+        )),
+    }
+}
+
+fn roundtrip_on_stream(
+    stream: &mut TcpStream,
+    next_req_id: &mut u64,
+    opcode: BulkOpcode,
+    priority: BulkPriorityClass,
+    flags: u8,
+    payload: &[u8],
+    prefer_send_zc: bool,
+) -> io::Result<Vec<u8>> {
+    roundtrip_on_stream_with_crc(
+        stream,
+        next_req_id,
+        opcode,
+        priority,
+        flags,
+        payload,
+        prefer_send_zc,
+    )
+    .map(|(_, body)| body)
+}
+
+fn send_stripe_get_range_streaming_header(
+    stream: &mut TcpStream,
+    next_req_id: &mut u64,
+    key: &str,
+    offset: u64,
+    max_len: u32,
+    priority: BulkPriorityClass,
+) -> io::Result<Option<(u64, usize)>> {
+    let mut body = Vec::with_capacity(2 + key.len() + 12);
+    write_string_u16(&mut body, key)?;
+    body.extend_from_slice(&offset.to_be_bytes());
+    body.extend_from_slice(&max_len.to_be_bytes());
+
+    let req_id = *next_req_id;
+    *next_req_id = next_req_id.wrapping_add(1);
+    let hdr = BulkFrameHeader {
+        opcode: BulkOpcode::StripeGetRange,
+        priority,
+        flags: 0,
+        req_id,
+        payload_len: body.len(),
+        crc32c: 0,
+    };
+    write_frame_tcp_paced(stream, hdr, &body, None, false)?;
+    let resp_hdr = read_header_tcp(stream)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "BulkMemory peer closed connection before replying",
+        )
+    })?;
+    if resp_hdr.req_id != req_id {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "BulkMemory response req_id mismatch: expected={req_id}, got={}",
+                resp_hdr.req_id
+            ),
+        ));
+    }
+    if resp_hdr.opcode == BulkOpcode::ResponseErr {
+        let mut err_buf = vec![0_u8; resp_hdr.payload_len];
+        if !err_buf.is_empty() {
+            stream.read_exact(&mut err_buf)?;
+        }
+        return Err(io::Error::other(
+            String::from_utf8_lossy(&err_buf).into_owned(),
+        ));
+    }
+    if resp_hdr.opcode != BulkOpcode::ResponseOk {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "unexpected BulkMemory response opcode {:?}",
+                resp_hdr.opcode
+            ),
+        ));
+    }
+    if resp_hdr.flags != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "unexpected BulkMemory flags on streaming StripeGetRange: {}",
+                resp_hdr.flags
+            ),
+        ));
+    }
+    let mut found = [0_u8; 1];
+    stream.read_exact(&mut found)?;
+    if found[0] == 0 {
+        return Ok(None);
+    }
+    let mut meta = [0_u8; 12];
+    stream.read_exact(&mut meta)?;
+    let total_len = u64::from_be_bytes(meta[0..8].try_into().unwrap_or([0; 8]));
+    let slice_len = u32::from_be_bytes(meta[8..12].try_into().unwrap_or([0; 4])) as usize;
+    if resp_hdr.payload_len != 13 + slice_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "BulkMemory stripe payload_len mismatch: header={}, slice={slice_len}",
+                resp_hdr.payload_len
+            ),
+        ));
+    }
+    Ok(Some((total_len, slice_len)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fetch_stripe_range_into_slice(
+    stream: &mut TcpStream,
+    next_req_id: &mut u64,
+    key: &str,
+    offset: u64,
+    expected_total_len: u64,
+    dst: &mut [u8],
+    priority: BulkPriorityClass,
+    verify_crc32c: bool,
+) -> io::Result<()> {
+    let len_u32 = u32::try_from(dst.len()).unwrap_or(u32::MAX);
+    if verify_crc32c {
+        let Some((seen_total, bytes)) = fetch_stripe_range_on_stream(
+            stream,
+            next_req_id,
+            key,
+            offset,
+            len_u32,
+            priority,
+            true,
+        )?
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "striped GET missing object mid-transfer",
+            ));
+        };
+        if seen_total != expected_total_len || bytes.len() != dst.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "striped GET concurrent object mutation or truncated slice",
+            ));
+        }
+        dst.copy_from_slice(&bytes);
+        return Ok(());
+    }
+
+    let Some((seen_total, slice_len)) = send_stripe_get_range_streaming_header(
+        stream,
+        next_req_id,
+        key,
+        offset,
+        len_u32,
+        priority,
+    )?
+    else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "striped GET missing object mid-transfer",
+        ));
+    };
+    if seen_total != expected_total_len || slice_len != dst.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "striped GET concurrent object mutation or truncated slice",
+        ));
+    }
+    stream.read_exact(dst)
+}
+
+fn fetch_stripe_range_on_stream(
+    stream: &mut TcpStream,
+    next_req_id: &mut u64,
+    key: &str,
+    offset: u64,
+    max_len: u32,
+    priority: BulkPriorityClass,
+    verify_crc32c: bool,
+) -> io::Result<Option<(u64, Vec<u8>)>> {
+    if !verify_crc32c {
+        let Some((total_len, slice_len)) = send_stripe_get_range_streaming_header(
+            stream,
+            next_req_id,
+            key,
+            offset,
+            max_len,
+            priority,
+        )?
+        else {
+            return Ok(None);
+        };
+        let mut buf = vec![0_u8; slice_len];
+        stream.read_exact(&mut buf)?;
+        return Ok(Some((total_len, buf)));
+    }
+
+    let mut body = Vec::with_capacity(2 + key.len() + 12);
+    write_string_u16(&mut body, key)?;
+    body.extend_from_slice(&offset.to_be_bytes());
+    body.extend_from_slice(&max_len.to_be_bytes());
+    let resp = roundtrip_on_stream(
+        stream,
+        next_req_id,
+        BulkOpcode::StripeGetRange,
+        priority,
+        BULK_FLAG_HAS_CRC32C,
+        &body,
+        false,
+    )?;
+    let mut cur = resp.as_slice();
+    let found = read_u8(&mut cur).map_err(|m| io::Error::new(io::ErrorKind::InvalidData, m))?;
+    if found == 0 {
+        return Ok(None);
+    }
+    let total_len =
+        read_u64(&mut cur).map_err(|m| io::Error::new(io::ErrorKind::InvalidData, m))?;
+    let slice =
+        read_bytes_u32(&mut cur).map_err(|m| io::Error::new(io::ErrorKind::InvalidData, m))?;
+    Ok(Some((total_len, slice.to_vec())))
+}
+
+impl BulkMemoryClient {
+    /// Bounds the maximum number of parallel striped TCP streams (`1..=8`).
+    /// Setting `1` disables multi-stream striping (useful for OFF-vs-ON ablations).
+    #[must_use]
+    pub fn with_max_stripe_streams(mut self, max_streams: usize) -> Self {
+        self.max_stripe_streams = max_streams.clamp(1, MAX_STRIPED_TCP_STREAMS);
+        self
+    }
+
+    /// Number of currently warm keep-alive worker sockets in the client stripe pool.
+    #[must_use]
+    pub fn active_stripe_connections(&self) -> usize {
+        self.stripe_pool.len()
+    }
+
+    fn take_stripe_workers(&mut self, count: usize) -> io::Result<Vec<TcpStream>> {
+        let mut workers = Vec::with_capacity(count);
+        while workers.len() < count {
+            if let Some(conn) = self.stripe_pool.pop() {
+                workers.push(conn);
+            } else {
+                workers.push(open_authenticated_stream(
+                    self.addr,
+                    self.auth_token.as_deref(),
+                    self.prefer_send_zc,
+                )?);
+            }
+        }
+        Ok(workers)
+    }
+
+    fn batch_put_mixed_striped(
+        &mut self,
+        items: &[BulkPutItem<'_>],
+        priority: BulkPriorityClass,
+        prefer_tier1_mem: bool,
+    ) -> io::Result<u32> {
+        let mut stored = 0_u32;
+        let mut small_items = Vec::new();
+        for item in items {
+            if item.data.len() >= STRIPED_AUTO_PROMOTE_BYTES {
+                stored =
+                    stored.saturating_add(self.put_striped(item, priority, prefer_tier1_mem)?);
+            } else {
+                small_items.push(item.clone());
+            }
+        }
+        if !small_items.is_empty() {
+            stored =
+                stored.saturating_add(self.batch_put(&small_items, priority, prefer_tier1_mem)?);
+        }
+        Ok(stored)
+    }
+
+    /// Uploads a single item using zero-config striped multi-stream TCP (`4..=8` parallel
+    /// keep-alive streams for payloads `>= 4 MiB`, falling back to single-frame `BatchPut` for
+    /// small payloads `< 4 MiB`). Fails closed with automatic server-side staging abort on any
+    /// partial-stripe error.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error on wire failure, staging cap rejection, or integrity mismatch.
+    #[allow(clippy::too_many_lines)]
+    pub fn put_striped(
+        &mut self,
+        item: &BulkPutItem<'_>,
+        priority: BulkPriorityClass,
+        prefer_tier1_mem: bool,
+    ) -> io::Result<u32> {
+        let plan = choose_stripe_plan_capped(item.data.len(), self.max_stripe_streams);
+        if plan.stream_count <= 1 && item.data.len() < MAX_BULK_FRAME_PAYLOAD_BYTES {
+            return self.batch_put(std::slice::from_ref(item), priority, prefer_tier1_mem);
+        }
+
+        let transfer_id = NEXT_STRIPE_TRANSFER_ID.fetch_add(1, Ordering::Relaxed);
+        let chunk_size = plan.chunk_bytes.max(1);
+        let chunk_count = item.data.len().div_ceil(chunk_size);
+        let chunk_count_u32 = u32::try_from(chunk_count).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "striped chunk count exceeds u32",
+            )
+        })?;
+
+        let mut begin_body = Vec::with_capacity(48 + item.key.len());
+        begin_body.extend_from_slice(&transfer_id.to_be_bytes());
+        write_string_u16(&mut begin_body, item.key)?;
+        begin_body.extend_from_slice(&(item.data.len() as u64).to_be_bytes());
+        begin_body.extend_from_slice(&chunk_count_u32.to_be_bytes());
+        if let Some(t) = item.tag {
+            begin_body.push(1);
+            begin_body.extend_from_slice(&t.to_be_bytes());
+        } else {
+            begin_body.push(0);
+            begin_body.extend_from_slice(&0_u64.to_be_bytes());
+        }
+        let ttl_ms = item
+            .pin_lease_ttl
+            .map_or(0_u64, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        begin_body.extend_from_slice(&ttl_ms.to_be_bytes());
+
+        let mut begin_flags = if self.verify_crc32c {
+            BULK_FLAG_HAS_CRC32C
+        } else {
+            0
+        };
+        if prefer_tier1_mem {
+            begin_flags |= BULK_FLAG_PREFER_TIER1_MEM;
+        }
+        self.roundtrip(
+            BulkOpcode::StripePutBegin,
+            priority,
+            begin_flags,
+            &begin_body,
+        )?;
+
+        let worker_count = plan.stream_count.min(chunk_count);
+        let workers = match self.take_stripe_workers(worker_count) {
+            Ok(w) => w,
+            Err(err) => {
+                let _ = self.send_stripe_commit(transfer_id, true, None, priority);
+                return Err(err);
+            }
+        };
+
+        let next_chunk = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        let chunk_frame_crcs = Mutex::new(vec![0_u32; chunk_count]);
+        let verify_crc32c = self.verify_crc32c;
+        let prefer_send_zc = self.prefer_send_zc;
+        let data = item.data;
+
+        let mut first_err: Option<io::Error> = None;
+        let mut healthy_workers = Vec::with_capacity(worker_count);
+
+        thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for mut conn in workers {
+                let next_chunk_ref = &next_chunk;
+                let failed_ref = &failed;
+                let crcs_ref = &chunk_frame_crcs;
+                handles.push(scope.spawn(move || -> Result<TcpStream, io::Error> {
+                    let mut req_id = 1000_u64;
+                    let chunk_flags = if verify_crc32c {
+                        BULK_FLAG_HAS_CRC32C
+                    } else {
+                        0
+                    };
+                    loop {
+                        if failed_ref.load(Ordering::Acquire) {
+                            return Ok(conn);
+                        }
+                        let idx = next_chunk_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= chunk_count {
+                            return Ok(conn);
+                        }
+                        let start = idx * chunk_size;
+                        let end = (start + chunk_size).min(data.len());
+                        let slice = &data[start..end];
+                        let mut body = Vec::with_capacity(24 + slice.len());
+                        body.extend_from_slice(&transfer_id.to_be_bytes());
+                        let idx_u32 = u32::try_from(idx).unwrap_or(u32::MAX);
+                        body.extend_from_slice(&idx_u32.to_be_bytes());
+                        body.extend_from_slice(&(start as u64).to_be_bytes());
+                        let slice_u32 = u32::try_from(slice.len()).unwrap_or(u32::MAX);
+                        body.extend_from_slice(&slice_u32.to_be_bytes());
+                        body.extend_from_slice(slice);
+
+                        match roundtrip_on_stream_with_crc(
+                            &mut conn,
+                            &mut req_id,
+                            BulkOpcode::StripePutChunk,
+                            priority,
+                            chunk_flags,
+                            &body,
+                            prefer_send_zc,
+                        ) {
+                            Ok((sent_crc, _)) => {
+                                if verify_crc32c {
+                                    crcs_ref
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)[idx] =
+                                        sent_crc;
+                                }
+                            }
+                            Err(err) => {
+                                failed_ref.store(true, Ordering::Release);
+                                return Err(err);
+                            }
+                        }
+                    }
+                }));
+            }
+
+            for handle in handles {
+                match handle.join() {
+                    Ok(Ok(conn)) => healthy_workers.push(conn),
+                    Ok(Err(err)) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                    Err(_) => {
+                        if first_err.is_none() {
+                            first_err = Some(io::Error::other("striped PUT worker panicked"));
+                        }
+                    }
+                }
+            }
+        });
+
+        self.stripe_pool.extend(healthy_workers);
+
+        if let Some(err) = first_err {
+            let _ = self.send_stripe_commit(transfer_id, true, None, priority);
+            return Err(err);
+        }
+
+        let manifest_crc = if self.verify_crc32c {
+            let crcs = chunk_frame_crcs
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut crc_bytes = Vec::with_capacity(crcs.len() * 4);
+            for c in crcs {
+                crc_bytes.extend_from_slice(&c.to_be_bytes());
+            }
+            Some(crc32c_castagnoli(&crc_bytes))
+        } else {
+            None
+        };
+
+        self.send_stripe_commit(transfer_id, false, manifest_crc, priority)
+    }
+
+    fn send_stripe_commit(
+        &mut self,
+        transfer_id: u64,
+        abort: bool,
+        manifest_crc32c: Option<u32>,
+        priority: BulkPriorityClass,
+    ) -> io::Result<u32> {
+        let mut body = [0_u8; 14];
+        body[0..8].copy_from_slice(&transfer_id.to_be_bytes());
+        body[8] = u8::from(abort);
+        if let Some(crc) = manifest_crc32c {
+            body[9] = 1;
+            body[10..14].copy_from_slice(&crc.to_be_bytes());
+        }
+        let resp = self.roundtrip(BulkOpcode::StripePutCommit, priority, 0, &body)?;
+        let mut cur = resp.as_slice();
+        read_u32(&mut cur).map_err(|m| io::Error::new(io::ErrorKind::InvalidData, m))
+    }
+
+    /// Fetches a single key with zero-config striped multi-stream TCP auto-promotion:
+    /// payloads `<= 4 MiB` complete in a single RTT on the primary connection, while larger
+    /// payloads stream remaining chunks concurrently across `4..=8` keep-alive TCP connections
+    /// directly into the final destination buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error on wire failure, concurrent size mismatch, or integrity failure.
+    #[allow(clippy::too_many_lines)]
+    pub fn get_striped(
+        &mut self,
+        key: &str,
+        priority: BulkPriorityClass,
+    ) -> io::Result<Option<Vec<u8>>> {
+        if self.max_stripe_streams <= 1 {
+            let mut single = self.batch_get(&[key], priority)?;
+            return Ok(single.pop().flatten());
+        }
+
+        let initial_len = u32::try_from(STRIPED_CHUNK_BYTES).unwrap_or(u32::MAX);
+        let Some((total_len_u64, first_chunk)) = fetch_stripe_range_on_stream(
+            &mut self.stream,
+            &mut self.next_req_id,
+            key,
+            0,
+            initial_len,
+            priority,
+            self.verify_crc32c,
+        )?
+        else {
+            return Ok(None);
+        };
+
+        let total_len = usize::try_from(total_len_u64).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "striped total_len overflows usize",
+            )
+        })?;
+        if first_chunk.len() >= total_len {
+            return Ok(Some(first_chunk));
+        }
+
+        let plan = choose_stripe_plan_capped(total_len, self.max_stripe_streams);
+        let chunk_size = plan.chunk_bytes.max(1);
+        let first_len = first_chunk.len();
+
+        let mut assembled = vec![0_u8; total_len];
+        assembled[..first_len].copy_from_slice(&first_chunk);
+        drop(first_chunk);
+
+        let failed = AtomicBool::new(false);
+        let verify_crc32c = self.verify_crc32c;
+        let mut first_err: Option<io::Error> = None;
+        let mut healthy_workers = Vec::new();
+
+        {
+            let tasks: VecDeque<(usize, &mut [u8])> = assembled[first_len..]
+                .chunks_mut(chunk_size)
+                .enumerate()
+                .map(|(i, dst)| (first_len + i * chunk_size, dst))
+                .collect();
+            let worker_count = plan.stream_count.min(tasks.len());
+            let workers = self.take_stripe_workers(worker_count)?;
+            healthy_workers.reserve(worker_count);
+            let work_queue = Mutex::new(tasks);
+
+            thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(worker_count);
+                for mut conn in workers {
+                    let failed_ref = &failed;
+                    let queue_ref = &work_queue;
+                    handles.push(scope.spawn(move || -> Result<TcpStream, io::Error> {
+                        let mut req_id = 2000_u64;
+                        loop {
+                            if failed_ref.load(Ordering::Acquire) {
+                                return Ok(conn);
+                            }
+                            let maybe_task = queue_ref
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .pop_front();
+                            let Some((offset, dst)) = maybe_task else {
+                                return Ok(conn);
+                            };
+                            if let Err(err) = fetch_stripe_range_into_slice(
+                                &mut conn,
+                                &mut req_id,
+                                key,
+                                offset as u64,
+                                total_len_u64,
+                                dst,
+                                priority,
+                                verify_crc32c,
+                            ) {
+                                failed_ref.store(true, Ordering::Release);
+                                return Err(err);
+                            }
+                        }
+                    }));
+                }
+
+                for handle in handles {
+                    match handle.join() {
+                        Ok(Ok(conn)) => healthy_workers.push(conn),
+                        Ok(Err(err)) => {
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        }
+                        Err(_) => {
+                            if first_err.is_none() {
+                                first_err = Some(io::Error::other("striped GET worker panicked"));
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        self.stripe_pool.extend(healthy_workers);
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+
+        Ok(Some(assembled))
+    }
 }
 
 #[cfg(test)]
@@ -2218,6 +3374,867 @@ mod tests {
         assert_eq!(
             negotiate_bulk_transport(BulkTransportPreference::Rdma, false, true),
             BulkTransportKind::Rdma
+        );
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn pattern_bytes(len: usize, seed: u8) -> Vec<u8> {
+        let mut out = vec![0_u8; len];
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = seed
+                .wrapping_add((i % 251) as u8)
+                .wrapping_add((i >> 12) as u8);
+        }
+        out
+    }
+
+    #[test]
+    fn stripe_plan_auto_promotes_monotonically_and_honors_cap() {
+        assert_eq!(
+            choose_stripe_plan(0),
+            StripePlan {
+                stream_count: 1,
+                chunk_bytes: 0,
+            }
+        );
+        assert_eq!(
+            choose_stripe_plan(STRIPED_AUTO_PROMOTE_BYTES - 1),
+            StripePlan {
+                stream_count: 1,
+                chunk_bytes: STRIPED_AUTO_PROMOTE_BYTES - 1,
+            }
+        );
+        assert_eq!(
+            choose_stripe_plan(STRIPED_AUTO_PROMOTE_BYTES),
+            StripePlan {
+                stream_count: MIN_STRIPED_TCP_STREAMS,
+                chunk_bytes: 1024 * 1024,
+            }
+        );
+        assert_eq!(
+            choose_stripe_plan(16 * 1024 * 1024),
+            StripePlan {
+                stream_count: MIN_STRIPED_TCP_STREAMS,
+                chunk_bytes: STRIPED_CHUNK_BYTES,
+            }
+        );
+        assert_eq!(
+            choose_stripe_plan(32 * 1024 * 1024 - 1),
+            StripePlan {
+                stream_count: MIN_STRIPED_TCP_STREAMS,
+                chunk_bytes: STRIPED_CHUNK_BYTES,
+            }
+        );
+        assert_eq!(
+            choose_stripe_plan(32 * 1024 * 1024),
+            StripePlan {
+                stream_count: MAX_STRIPED_TCP_STREAMS,
+                chunk_bytes: STRIPED_CHUNK_BYTES,
+            }
+        );
+        assert_eq!(
+            choose_stripe_plan_capped(64 * 1024 * 1024, 1),
+            StripePlan {
+                stream_count: 1,
+                chunk_bytes: STRIPED_CHUNK_BYTES,
+            }
+        );
+        assert_eq!(
+            choose_stripe_plan_capped(64 * 1024 * 1024, 3),
+            StripePlan {
+                stream_count: 3,
+                chunk_bytes: STRIPED_CHUNK_BYTES,
+            }
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn striped_multi_stream_put_and_get_roundtrip_auto_promotes_and_preserves_legacy_interop() {
+        let dir = std::env::temp_dir().join(format!("mabox-striped-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let vc = Tier2VolatileCacheStore::open(VolatileCacheConfig::new(&dir, 96 * 1024 * 1024))
+            .expect("open vc");
+        let mem = Tier1HotMemoryMap::new(96 * 1024 * 1024);
+
+        let srv = start_bulk_memory_server(BulkMemoryServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            auth_token: Some("striped-secret".to_owned()),
+            allow_insecure_no_auth: false,
+            tier1_hot: Some(Arc::clone(&mem)),
+            tier1_ram: None,
+            volatile_cache: Some(Arc::clone(&vc)),
+            layer_store: None,
+            qos: BulkQosConfig::default(),
+            transport_preference: BulkTransportPreference::Tcp,
+            rdma_transport: None,
+            io_timeout: Duration::from_secs(60),
+        })
+        .expect("start striped server");
+
+        // 1. Streaming path (verify_crc32c = false): small payload stays single-stream.
+        let mut client = BulkMemoryClient::connect(
+            srv.addr(),
+            Some("striped-secret"),
+            BulkTransportPreference::Tcp,
+            false,
+        )
+        .expect("connect fast client");
+
+        let small = pattern_bytes(256 * 1024, 0x11);
+        assert_eq!(
+            client
+                .batch_put(
+                    &[BulkPutItem {
+                        key: "small/1",
+                        data: &small,
+                        tag: None,
+                        pin_lease_ttl: None,
+                    }],
+                    BulkPriorityClass::Interactive,
+                    true,
+                )
+                .expect("small put"),
+            1
+        );
+        assert_eq!(client.active_stripe_connections(), 0);
+        assert_eq!(srv.metrics().striped_puts, 0);
+        assert_eq!(
+            client
+                .get_striped("missing/key", BulkPriorityClass::Realtime)
+                .expect("missing get"),
+            None
+        );
+
+        // 2. Mixed batch_put (16 MiB large + 16 KiB small) auto-promotes the 16 MiB payload.
+        let large_16m = pattern_bytes(16 * 1024 * 1024, 0x3A);
+        let tiny = pattern_bytes(16 * 1024, 0x55);
+        assert_eq!(
+            client
+                .batch_put(
+                    &[
+                        BulkPutItem {
+                            key: "snap/16m",
+                            data: &large_16m,
+                            tag: Some(77),
+                            pin_lease_ttl: Some(Duration::from_secs(30)),
+                        },
+                        BulkPutItem {
+                            key: "snap/tiny",
+                            data: &tiny,
+                            tag: None,
+                            pin_lease_ttl: None,
+                        },
+                    ],
+                    BulkPriorityClass::Interactive,
+                    true,
+                )
+                .expect("mixed batch_put"),
+            2
+        );
+        assert_eq!(client.active_stripe_connections(), MIN_STRIPED_TCP_STREAMS);
+        assert_eq!(srv.metrics().striped_puts, 1);
+        assert_eq!(srv.metrics().active_staged_bytes, 0);
+        assert!(mem.exists("snap/16m"));
+
+        // Exact auto-promotion threshold (`4 MiB`) also promotes through `batch_put` and
+        // honors `prefer_tier1_mem = false` (stored only in Tier-2 VolatileCache, not Tier-1 RAM).
+        let exact_4m = pattern_bytes(STRIPED_AUTO_PROMOTE_BYTES, 0x2B);
+        assert_eq!(
+            client
+                .batch_put(
+                    &[BulkPutItem {
+                        key: "snap/4m-exact",
+                        data: &exact_4m,
+                        tag: None,
+                        pin_lease_ttl: None,
+                    }],
+                    BulkPriorityClass::Interactive,
+                    false,
+                )
+                .expect("exact 4m batch_put"),
+            1
+        );
+        assert_eq!(srv.metrics().striped_puts, 2);
+        assert!(!mem.exists("snap/4m-exact"));
+        let fetched_4m = client
+            .batch_get(&["snap/4m-exact"], BulkPriorityClass::Realtime)
+            .expect("read Tier-2-only striped 4m");
+        assert_eq!(fetched_4m[0].as_deref(), Some(exact_4m.as_slice()));
+
+        let fetched = client
+            .batch_get(&["snap/16m"], BulkPriorityClass::Realtime)
+            .expect("striped batch_get");
+        assert_eq!(fetched[0].as_deref(), Some(large_16m.as_slice()));
+        assert!(srv.metrics().striped_gets >= 4);
+
+        // 3. CRC32C verified path (`verify_crc32c = true`) on 4 MiB + 137 B striped PUT & GET
+        // (exercises 4 parallel PUT stripes + multi-stream tail GET without slowing llvm-cov).
+        let mut crc_client = BulkMemoryClient::connect(
+            srv.addr(),
+            Some("striped-secret"),
+            BulkTransportPreference::Tcp,
+            true,
+        )
+        .expect("connect crc client");
+        let large_crc = pattern_bytes(4 * 1024 * 1024 + 137, 0x7C);
+        assert_eq!(
+            crc_client
+                .put_striped(
+                    &BulkPutItem {
+                        key: "snap/16m-crc",
+                        data: &large_crc,
+                        tag: None,
+                        pin_lease_ttl: None,
+                    },
+                    BulkPriorityClass::Interactive,
+                    true,
+                )
+                .expect("crc striped put"),
+            1
+        );
+        assert_eq!(
+            crc_client
+                .get_striped("snap/missing-crc", BulkPriorityClass::Realtime)
+                .expect("crc missing"),
+            None
+        );
+        assert_eq!(
+            crc_client
+                .get_striped("snap/16m-crc", BulkPriorityClass::Realtime)
+                .expect("crc striped get")
+                .as_deref(),
+            Some(large_crc.as_slice())
+        );
+        assert_eq!(srv.metrics().active_staged_bytes, 0);
+
+        // 4. Legacy single-stream client interoperates seamlessly with striped objects.
+        let mut single = BulkMemoryClient::connect(
+            srv.addr(),
+            Some("striped-secret"),
+            BulkTransportPreference::Tcp,
+            false,
+        )
+        .expect("connect single-stream client")
+        .with_max_stripe_streams(1);
+        let striped_puts_before_single = srv.metrics().striped_puts;
+        assert_eq!(
+            single
+                .batch_put(
+                    &[BulkPutItem {
+                        key: "snap/4m-single",
+                        data: &exact_4m,
+                        tag: None,
+                        pin_lease_ttl: None,
+                    }],
+                    BulkPriorityClass::Interactive,
+                    true,
+                )
+                .expect("single-stream 4m batch_put"),
+            1
+        );
+        assert_eq!(srv.metrics().striped_puts, striped_puts_before_single);
+        assert_eq!(single.active_stripe_connections(), 0);
+        let legacy_read = single
+            .batch_get(&["snap/16m"], BulkPriorityClass::Interactive)
+            .expect("single-stream read of striped key");
+        assert_eq!(legacy_read[0].as_deref(), Some(large_16m.as_slice()));
+        assert_eq!(single.active_stripe_connections(), 0);
+        assert_eq!(
+            single
+                .get_striped("snap/tiny", BulkPriorityClass::Interactive)
+                .expect("single-stream get_striped")
+                .as_deref(),
+            Some(tiny.as_slice())
+        );
+
+        // Tag & pin TTL from striped PUT are preserved in VolatileCache.
+        let report = single.evict_by_tag(77).expect("evict tag 77");
+        assert_eq!(report.deferred_pinned_entries, 1);
+
+        drop(srv);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn striped_put_staging_enforces_cap_integrity_and_zero_leak_abort_rollback() {
+        // Unit-test StripeStagingTable invariants directly (bounds, cap, expiry sweep).
+        let table = StripeStagingTable::new(1024);
+        assert!(
+            table
+                .begin(
+                    1,
+                    "k".into(),
+                    0,
+                    1,
+                    None,
+                    None,
+                    true,
+                    Duration::from_secs(5)
+                )
+                .is_err()
+        );
+        assert!(
+            table
+                .begin(
+                    1,
+                    "k".into(),
+                    512,
+                    0,
+                    None,
+                    None,
+                    true,
+                    Duration::from_secs(5)
+                )
+                .is_err()
+        );
+        assert!(
+            table
+                .begin(
+                    1,
+                    "k".into(),
+                    2048,
+                    1,
+                    None,
+                    None,
+                    true,
+                    Duration::from_secs(5)
+                )
+                .is_err()
+        );
+        assert_eq!(table.active_staged_bytes(), 0);
+
+        // Exact-cap single transfer (`1024 == cap`) succeeds, then aborts cleanly.
+        table
+            .begin(
+                90,
+                "exact".into(),
+                1024,
+                1,
+                None,
+                None,
+                true,
+                Duration::from_secs(5),
+            )
+            .expect("exact cap begin");
+        assert_eq!(table.active_staged_bytes(), 1024);
+        assert!(table.abort(90));
+        assert_eq!(table.active_staged_bytes(), 0);
+        assert!(table.take_for_commit(999).is_err());
+
+        table
+            .begin(
+                1,
+                "k1".into(),
+                600,
+                2,
+                None,
+                None,
+                true,
+                Duration::from_secs(5),
+            )
+            .expect("begin 1");
+        assert_eq!(table.active_staged_bytes(), 600);
+        // Exact remaining cap (`600 + 424 == 1024`) succeeds (`>` not `>=`).
+        table
+            .begin(
+                91,
+                "fit".into(),
+                424,
+                1,
+                None,
+                None,
+                true,
+                Duration::from_secs(5),
+            )
+            .expect("exact remaining cap");
+        assert!(table.abort(91));
+        assert_eq!(table.active_staged_bytes(), 600);
+        // Duplicate transfer_id and over-cap concurrent transfer both fail closed.
+        assert!(
+            table
+                .begin(
+                    1,
+                    "k1".into(),
+                    100,
+                    1,
+                    None,
+                    None,
+                    true,
+                    Duration::from_secs(5)
+                )
+                .is_err()
+        );
+        assert!(
+            table
+                .begin(
+                    2,
+                    "k2".into(),
+                    500,
+                    1,
+                    None,
+                    None,
+                    true,
+                    Duration::from_secs(5)
+                )
+                .is_err()
+        );
+        assert_eq!(table.active_staged_bytes(), 600);
+
+        // Chunk bounds (including exact end == total_len) and duplicate detection.
+        assert!(table.put_chunk(999, 0, 0, 0, vec![1; 10]).is_err());
+        assert!(table.put_chunk(1, 2, 0, 0, vec![1; 10]).is_err());
+        assert!(table.put_chunk(1, 0, 595, 0, vec![1; 10]).is_err());
+        table.put_chunk(1, 0, 0, 0, vec![1; 300]).expect("chunk 0");
+        table
+            .put_chunk(1, 1, 300, 0, vec![1; 300])
+            .expect("chunk 1 exact end");
+        assert!(table.put_chunk(1, 0, 0, 0, vec![1; 300]).is_err());
+
+        // `resolve_stripe_range` boundary checks (exact frame limit & exact EOF offset).
+        let max_slice = u32::try_from(MAX_BULK_FRAME_PAYLOAD_BYTES - 13).expect("u32");
+        assert_eq!(
+            resolve_stripe_range(&[7_u8; 64], 0, max_slice)
+                .unwrap()
+                .len(),
+            64
+        );
+        assert!(resolve_stripe_range(&[7_u8; 64], 0, max_slice + 1).is_err());
+        assert_eq!(resolve_stripe_range(&[7_u8; 64], 64, 16).unwrap(), b"");
+        assert_eq!(resolve_stripe_range(&[7_u8; 64], 32, 64).unwrap().len(), 32);
+
+        // `SharedBulkMemoryState` derives staging cap from `tier1_ram` when `tier1_hot` & `volatile_cache` are absent.
+        let ram = Tier1RamManager::new(mabox_ublk::Tier1RamConfig::from_total_and_percent(
+            100_000, 20,
+        ));
+        let ram_only_state = SharedBulkMemoryState::new(BulkMemoryServerConfig {
+            allow_insecure_no_auth: true,
+            tier1_ram: Some(ram),
+            ..Default::default()
+        });
+        assert_eq!(ram_only_state.staging.cap_bytes, 20_000);
+
+        // Expiry sweep reclaims abandoned transfer on next begin.
+        table
+            .begin(3, "k3".into(), 900, 1, None, None, true, Duration::ZERO)
+            .expect("sweep expired transfer 1");
+        assert_eq!(table.active_staged_bytes(), 900);
+        assert!(table.abort(3));
+        assert!(!table.abort(3));
+        assert_eq!(table.active_staged_bytes(), 0);
+
+        // Wire-level partial failure, explicit abort, missing chunk, offset gap, and bad CRC32C.
+        let mem = Tier1HotMemoryMap::new(16 * 1024 * 1024);
+        let srv = start_bulk_memory_server(BulkMemoryServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            auth_token: None,
+            allow_insecure_no_auth: true,
+            tier1_hot: Some(Arc::clone(&mem)),
+            ..Default::default()
+        })
+        .expect("start wire staging server");
+
+        let mut client =
+            BulkMemoryClient::connect(srv.addr(), None, BulkTransportPreference::Tcp, false)
+                .expect("connect");
+
+        // Helper to send raw StripePutBegin + optional chunk + StripePutCommit.
+        let send_begin =
+            |c: &mut BulkMemoryClient, tid: u64, key: &str, total_len: u64, chunks: u32| {
+                let mut body = Vec::new();
+                body.extend_from_slice(&tid.to_be_bytes());
+                write_string_u16(&mut body, key).expect("key");
+                body.extend_from_slice(&total_len.to_be_bytes());
+                body.extend_from_slice(&chunks.to_be_bytes());
+                body.push(0);
+                body.extend_from_slice(&0_u64.to_be_bytes());
+                body.extend_from_slice(&0_u64.to_be_bytes());
+                c.roundtrip(
+                    BulkOpcode::StripePutBegin,
+                    BulkPriorityClass::Interactive,
+                    BULK_FLAG_PREFER_TIER1_MEM,
+                    &body,
+                )
+            };
+        let send_chunk =
+            |c: &mut BulkMemoryClient, tid: u64, idx: u32, offset: u64, data: &[u8]| {
+                let mut body = Vec::new();
+                body.extend_from_slice(&tid.to_be_bytes());
+                body.extend_from_slice(&idx.to_be_bytes());
+                body.extend_from_slice(&offset.to_be_bytes());
+                body.extend_from_slice(&u32::try_from(data.len()).expect("len u32").to_be_bytes());
+                body.extend_from_slice(data);
+                c.roundtrip(
+                    BulkOpcode::StripePutChunk,
+                    BulkPriorityClass::Interactive,
+                    0,
+                    &body,
+                )
+            };
+
+        // Case A: Explicit abort after partial upload reclaims staged bytes cleanly.
+        send_begin(&mut client, 501, "aborted/key", 8192, 2).expect("begin 501");
+        assert_eq!(srv.metrics().active_staged_bytes, 8192);
+        send_chunk(&mut client, 501, 0, 0, &[0xAA; 4096]).expect("chunk 0");
+        assert_eq!(
+            client
+                .send_stripe_commit(501, true, None, BulkPriorityClass::Interactive)
+                .expect("abort 501"),
+            0
+        );
+        assert_eq!(srv.metrics().active_staged_bytes, 0);
+        assert_eq!(srv.metrics().striped_aborts, 1);
+        assert!(!mem.exists("aborted/key"));
+
+        // Case B: Missing chunk on commit fails closed and reclaims staged bytes.
+        send_begin(&mut client, 502, "missing/chunk", 8192, 2).expect("begin 502");
+        send_chunk(&mut client, 502, 0, 0, &[0xBB; 4096]).expect("chunk 0");
+        assert!(
+            client
+                .send_stripe_commit(502, false, None, BulkPriorityClass::Interactive)
+                .is_err()
+        );
+        assert_eq!(srv.metrics().active_staged_bytes, 0);
+        assert!(!mem.exists("missing/chunk"));
+
+        // Case C: Non-contiguous chunk offset fails closed.
+        send_begin(&mut client, 503, "bad/offset", 8192, 2).expect("begin 503");
+        send_chunk(&mut client, 503, 0, 0, &[0xCC; 4096]).expect("chunk 0");
+        send_chunk(&mut client, 503, 1, 4097, &[0xCC; 4095]).expect("chunk 1 gap");
+        assert!(
+            client
+                .send_stripe_commit(503, false, None, BulkPriorityClass::Interactive)
+                .is_err()
+        );
+        assert_eq!(srv.metrics().active_staged_bytes, 0);
+
+        // Case C2: Assembled byte total shorter than declared `total_len` fails closed.
+        send_begin(&mut client, 505, "short/total", 4096, 1).expect("begin 505");
+        send_chunk(&mut client, 505, 0, 0, &[0xEE; 2048]).expect("short chunk");
+        assert!(
+            client
+                .send_stripe_commit(505, false, None, BulkPriorityClass::Interactive)
+                .is_err()
+        );
+        assert_eq!(srv.metrics().active_staged_bytes, 0);
+        assert!(!mem.exists("short/total"));
+
+        // Small `put_striped` falls back to single-frame BatchPut without opening stripe workers.
+        assert_eq!(
+            client
+                .put_striped(
+                    &BulkPutItem {
+                        key: "small/fallback",
+                        data: &[0x42_u8; 1024],
+                        tag: None,
+                        pin_lease_ttl: None,
+                    },
+                    BulkPriorityClass::Interactive,
+                    true,
+                )
+                .expect("small put_striped fallback"),
+            1
+        );
+        assert_eq!(client.active_stripe_connections(), 0);
+        assert!(mem.exists("small/fallback"));
+        assert!(srv.metrics().bytes_sent > 0);
+
+        // Case D: Bad manifest CRC32C fails closed.
+        send_begin(&mut client, 504, "bad/crc", 4096, 1).expect("begin 504");
+        send_chunk(&mut client, 504, 0, 0, &[0xDD; 4096]).expect("chunk 0");
+        assert!(
+            client
+                .send_stripe_commit(
+                    504,
+                    false,
+                    Some(0xDEAD_BEEF),
+                    BulkPriorityClass::Interactive
+                )
+                .is_err()
+        );
+        assert_eq!(srv.metrics().active_staged_bytes, 0);
+        assert!(!mem.exists("bad/crc"));
+
+        // Case E: Over-cap striped PUT fails closed before staging any chunk.
+        let oversized = vec![0x11_u8; 17 * 1024 * 1024];
+        assert!(
+            client
+                .put_striped(
+                    &BulkPutItem {
+                        key: "too/big",
+                        data: &oversized,
+                        tag: None,
+                        pin_lease_ttl: None,
+                    },
+                    BulkPriorityClass::Interactive,
+                    true,
+                )
+                .is_err()
+        );
+        assert_eq!(srv.metrics().active_staged_bytes, 0);
+        assert!(!mem.exists("too/big"));
+
+        // Case F: Out-of-bounds StripeGetRange offset returns protocol error cleanly,
+        // and streaming `StripeGetRange` accounts exact `bytes_sent` on miss & hit.
+        mem.put("tiny/obj", Arc::from(&[1_u8; 64][..]), None);
+        assert!(
+            fetch_stripe_range_on_stream(
+                &mut client.stream,
+                &mut client.next_req_id,
+                "tiny/obj",
+                128,
+                64,
+                BulkPriorityClass::Realtime,
+                false,
+            )
+            .is_err()
+        );
+        // Use a fresh server with `bytes_sent == 0` so prior responses cannot race the counter.
+        let acct_srv = start_bulk_memory_server(BulkMemoryServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            allow_insecure_no_auth: true,
+            tier1_hot: Some(Arc::clone(&mem)),
+            ..Default::default()
+        })
+        .expect("start accounting server");
+        let mut acct_client =
+            BulkMemoryClient::connect(acct_srv.addr(), None, BulkTransportPreference::Tcp, false)
+                .expect("connect acct");
+        assert_eq!(acct_srv.metrics().bytes_sent, 0);
+        assert_eq!(
+            fetch_stripe_range_on_stream(
+                &mut acct_client.stream,
+                &mut acct_client.next_req_id,
+                "no/such/key",
+                0,
+                64,
+                BulkPriorityClass::Realtime,
+                false,
+            )
+            .expect("miss"),
+            None
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while acct_srv.metrics().bytes_sent == 0 && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        let after_miss = acct_srv.metrics().bytes_sent;
+        assert_eq!(after_miss, (BULK_FRAME_HEADER_BYTES + 1) as u64);
+
+        let hit = fetch_stripe_range_on_stream(
+            &mut acct_client.stream,
+            &mut acct_client.next_req_id,
+            "tiny/obj",
+            0,
+            64,
+            BulkPriorityClass::Realtime,
+            false,
+        )
+        .expect("hit")
+        .expect("some");
+        assert_eq!(hit.0, 64);
+        assert_eq!(hit.1.len(), 64);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while acct_srv.metrics().bytes_sent == after_miss && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        assert_eq!(
+            acct_srv.metrics().bytes_sent - after_miss,
+            (BULK_FRAME_HEADER_BYTES + 13 + 64) as u64
+        );
+        drop(acct_client);
+        drop(acct_srv);
+
+        // Case G: `roundtrip_on_stream_with_crc` returns `0` when CRC flag is unset.
+        let mut exists_body = Vec::new();
+        exists_body.extend_from_slice(&1_u32.to_be_bytes());
+        write_string_u16(&mut exists_body, "tiny/obj").expect("key");
+        let (sent_crc, _) = roundtrip_on_stream_with_crc(
+            &mut client.stream,
+            &mut client.next_req_id,
+            BulkOpcode::BatchExists,
+            BulkPriorityClass::Realtime,
+            0,
+            &exists_body,
+            false,
+        )
+        .expect("roundtrip nocrc");
+        assert_eq!(sent_crc, 0);
+
+        // Case H: `fetch_stripe_range_into_slice` rejects total_len mismatch OR slice len mismatch
+        // independently on both `verify_crc32c = false` and `true`.
+        for verify_crc in [false, true] {
+            let mut dst_ok_len = [0_u8; 64];
+            assert!(
+                fetch_stripe_range_into_slice(
+                    &mut client.stream,
+                    &mut client.next_req_id,
+                    "tiny/obj",
+                    0,
+                    999, // wrong expected_total_len while dst len matches
+                    &mut dst_ok_len,
+                    BulkPriorityClass::Realtime,
+                    verify_crc,
+                )
+                .is_err()
+            );
+            let mut dst_too_long = [0_u8; 80];
+            assert!(
+                fetch_stripe_range_into_slice(
+                    &mut client.stream,
+                    &mut client.next_req_id,
+                    "tiny/obj",
+                    0,
+                    64, // matching expected_total_len while returned slice (64) != dst.len() (80)
+                    &mut dst_too_long,
+                    BulkPriorityClass::Realtime,
+                    verify_crc,
+                )
+                .is_err()
+            );
+            // Re-open clean stream after streaming slice-length mismatch leaves 64 bytes unread.
+            client =
+                BulkMemoryClient::connect(srv.addr(), None, BulkTransportPreference::Tcp, false)
+                    .expect("reconnect");
+        }
+
+        // Case I: Wire-level verification that `fetch_stripe_range_on_stream` sets
+        // `BULK_FLAG_HAS_CRC32C` iff `verify_crc32c == true` and rejects omitted server CRC flag.
+        let probe_listener = TcpListener::bind("127.0.0.1:0").expect("bind probe");
+        let probe_addr = probe_listener.local_addr().expect("probe addr");
+        let probe_srv = thread::spawn(move || {
+            let (mut s, _) = probe_listener.accept().expect("accept");
+            // 1. Expect verify_crc32c = false -> flags == 0
+            let (h1, _) = read_frame_tcp(&mut s).expect("r1").expect("f1");
+            assert_eq!(h1.flags & BULK_FLAG_HAS_CRC32C, 0);
+            let rh1 = BulkFrameHeader {
+                opcode: BulkOpcode::ResponseOk,
+                priority: h1.priority,
+                flags: 0,
+                req_id: h1.req_id,
+                payload_len: 1,
+                crc32c: 0,
+            };
+            s.write_all(&encode_header(rh1)).expect("wh1");
+            s.write_all(&[0_u8]).expect("wb1");
+
+            // 2. Expect verify_crc32c = true -> flags has BULK_FLAG_HAS_CRC32C; reply with flags=0
+            //    to prove client fails closed when server omits requested CRC32C flag.
+            let (h2, _) = read_frame_tcp(&mut s).expect("r2").expect("f2");
+            assert_ne!(h2.flags & BULK_FLAG_HAS_CRC32C, 0);
+            let rh2 = BulkFrameHeader {
+                opcode: BulkOpcode::ResponseOk,
+                priority: h2.priority,
+                flags: 0,
+                req_id: h2.req_id,
+                payload_len: 1,
+                crc32c: 0,
+            };
+            s.write_all(&encode_header(rh2)).expect("wh2");
+            s.write_all(&[0_u8]).expect("wb2");
+        });
+        let mut probe_stream = TcpStream::connect(probe_addr).expect("connect probe");
+        let mut req_id = 1_u64;
+        assert_eq!(
+            fetch_stripe_range_on_stream(
+                &mut probe_stream,
+                &mut req_id,
+                "k",
+                0,
+                64,
+                BulkPriorityClass::Realtime,
+                false,
+            )
+            .expect("nocrc ok"),
+            None
+        );
+        assert!(
+            fetch_stripe_range_on_stream(
+                &mut probe_stream,
+                &mut req_id,
+                "k",
+                0,
+                64,
+                BulkPriorityClass::Realtime,
+                true,
+            )
+            .is_err()
+        );
+        probe_srv.join().expect("probe server join");
+    }
+
+    #[test]
+    fn striped_qos_pacing_caps_background_stripes_and_protects_realtime() {
+        let mem = Tier1HotMemoryMap::new(32 * 1024 * 1024);
+        let bg_obj = pattern_bytes(8 * 1024 * 1024, 0x44); // 8 MiB -> auto-striped
+        let rt_obj = vec![0x22_u8; 64 * 1024];
+        mem.put("striped-bg", Arc::from(bg_obj.as_slice()), None);
+        mem.put("striped-rt", Arc::from(rt_obj.as_slice()), None);
+
+        // Cap Background at 128 Mbps (16 MiB/s) so 8 MiB takes ~500 ms across all parallel stripes.
+        let qos = BulkQosConfig {
+            realtime: BulkTransferQos {
+                priority_class: BulkPriorityClass::Realtime,
+                bandwidth_min_mbps: Some(200),
+                bandwidth_max_mbps: None,
+            },
+            interactive: BulkTransferQos {
+                priority_class: BulkPriorityClass::Interactive,
+                bandwidth_min_mbps: None,
+                bandwidth_max_mbps: None,
+            },
+            background: BulkTransferQos {
+                priority_class: BulkPriorityClass::Background,
+                bandwidth_min_mbps: None,
+                bandwidth_max_mbps: Some(128),
+            },
+        };
+        let srv = start_bulk_memory_server(BulkMemoryServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            allow_insecure_no_auth: true,
+            tier1_hot: Some(mem),
+            qos,
+            transport_preference: BulkTransportPreference::Tcp,
+            ..Default::default()
+        })
+        .expect("start striped qos server");
+
+        let addr = srv.addr();
+        let bg_handle = thread::spawn(move || {
+            let mut bg = BulkMemoryClient::connect(addr, None, BulkTransportPreference::Tcp, false)
+                .expect("bg connect");
+            let t0 = Instant::now();
+            let got = bg
+                .get_striped("striped-bg", BulkPriorityClass::Background)
+                .expect("bg striped get");
+            assert_eq!(got.as_ref().map(Vec::len), Some(8 * 1024 * 1024));
+            t0.elapsed()
+        });
+
+        thread::sleep(Duration::from_millis(30));
+        let mut rt = BulkMemoryClient::connect(addr, None, BulkTransportPreference::Tcp, false)
+            .expect("rt connect");
+        let mut rt_ms = Vec::with_capacity(10);
+        for _ in 0..10 {
+            let t0 = Instant::now();
+            let got = rt
+                .batch_get(&["striped-rt"], BulkPriorityClass::Realtime)
+                .expect("rt get");
+            assert_eq!(got[0].as_ref().map(Vec::len), Some(64 * 1024));
+            rt_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        rt_ms.sort_by(f64::total_cmp);
+        let p99_ms = rt_ms[rt_ms.len() - 1];
+        let bg_elapsed = bg_handle.join().expect("bg join");
+        assert!(
+            bg_elapsed >= Duration::from_millis(250),
+            "striped background transfer was not bandwidth-capped: {bg_elapsed:?}"
+        );
+        assert!(
+            p99_ms < 50.0,
+            "realtime p99 degraded under striped background load: {p99_ms:.2} ms"
         );
     }
 }

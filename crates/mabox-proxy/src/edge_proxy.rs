@@ -3665,12 +3665,12 @@ fn apply_tenant_cache_salt_to_head(head: &mut Vec<u8>, tenant_cache_salt: Option
         let mut rebuilt = String::new();
         let body = text.strip_suffix("\r\n\r\n").unwrap_or(text);
         for line in body.split("\r\n") {
-            let is_client_salt = line
-                .split_once(':')
-                .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case(salt_prefix));
-            if !is_client_salt {
-                rebuilt.push_str(line);
-                rebuilt.push_str("\r\n");
+            match line.split_once(':') {
+                Some((name, _)) if name.trim().eq_ignore_ascii_case(salt_prefix) => {}
+                _ => {
+                    rebuilt.push_str(line);
+                    rebuilt.push_str("\r\n");
+                }
             }
         }
         if let Some(salt) = tenant_cache_salt.map(str::trim).filter(|s| !s.is_empty()) {

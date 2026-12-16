@@ -6288,6 +6288,18 @@ esac
         assert_eq!(g3, vec!["0".to_owned()]);
         trusted_rt.release_crun_gpus(&g3, None);
 
+        // 2-GPU pool stops after picking exactly 1 GPU for fractional gpu_count=1.
+        let two_gpu_cfg = CrunRuntimeConfig::new(dir.join("trusted2"), dir.join("base"))
+            .with_trusted_tenant_scope("acme")
+            .with_gpus(2, vec!["0".to_owned(), "1".to_owned()])
+            .with_gpu_vram_mib(80_000);
+        let two_gpu_rt = CrunRuntime::new(two_gpu_cfg).expect("init 2-gpu");
+        let picked_one = two_gpu_rt
+            .allocate_crun_gpus(&gpu_policy)
+            .expect("pick 1 of 2");
+        assert_eq!(picked_one.len(), 1);
+        two_gpu_rt.release_crun_gpus(&picked_one, gpu_policy.gpu_vram_mib);
+
         let _ = fs::remove_dir_all(&dir);
     }
 

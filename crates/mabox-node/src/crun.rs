@@ -412,6 +412,61 @@ pub fn render_crun_nftables_ruleset(
     Ok(out)
 }
 
+/// Linux InfiniBand / RoCE RDMA character device descriptor discovered from sysfs (#233).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RdmaCharDevice {
+    pub path: String,
+    pub major: u32,
+    pub minor: u32,
+}
+
+fn parse_sysfs_char_dev_numbers(raw: &str) -> Option<(u32, u32)> {
+    let (major_raw, minor_raw) = raw.trim().split_once(':')?;
+    let major = major_raw.trim().parse::<u32>().ok()?;
+    let minor = minor_raw.trim().parse::<u32>().ok()?;
+    Some((major, minor))
+}
+
+/// Probes InfiniBand / RoCE character devices (`/dev/infiniband/uverbs*` and
+/// `/dev/infiniband/rdma_cm`) from a Linux sysfs root (`/sys`).
+#[must_use]
+pub fn probe_rdma_devices_from_sysfs(sysfs_root: &Path) -> Vec<RdmaCharDevice> {
+    let mut devices = Vec::new();
+    let verbs_dir = sysfs_root.join("class/infiniband_verbs");
+    if let Ok(entries) = fs::read_dir(verbs_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !name_str.starts_with("uverbs") {
+                continue;
+            }
+            if let Ok(raw_dev) = fs::read_to_string(entry.path().join("dev"))
+                && let Some((major, minor)) = parse_sysfs_char_dev_numbers(&raw_dev)
+            {
+                devices.push(RdmaCharDevice {
+                    path: format!("/dev/infiniband/{name_str}"),
+                    major,
+                    minor,
+                });
+            }
+        }
+    }
+    let rdma_cm_dev = sysfs_root.join("class/misc/rdma_cm/dev");
+    if let Ok(raw_dev) = fs::read_to_string(rdma_cm_dev)
+        && let Some((major, minor)) = parse_sysfs_char_dev_numbers(&raw_dev)
+    {
+        devices.push(RdmaCharDevice {
+            path: "/dev/infiniband/rdma_cm".to_owned(),
+            major,
+            minor,
+        });
+    }
+    devices.sort_by(|a, b| a.path.cmp(&b.path));
+    devices
+}
+
 /// Observational probe of host daemonless `crun` + `cgroup v2` readiness.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -433,6 +488,10 @@ pub struct CrunCapabilities {
     pub cuda_checkpoint_available: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cuda_checkpoint_binary: Option<PathBuf>,
+    #[serde(default)]
+    pub rdma_available: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rdma_devices: Vec<RdmaCharDevice>,
     pub detail: Option<String>,
 }
 
@@ -453,6 +512,8 @@ pub fn probe_crun_capabilities() -> CrunCapabilities {
             gpu_vram_mib: 0,
             cuda_checkpoint_available: false,
             cuda_checkpoint_binary: None,
+            rdma_available: false,
+            rdma_devices: Vec::new(),
             detail: Some("daemonless crun container runtime requires Linux".to_owned()),
         }
     }
@@ -461,6 +522,8 @@ pub fn probe_crun_capabilities() -> CrunCapabilities {
     {
         let cgroup_v2 = Path::new("/sys/fs/cgroup/cgroup.controllers").is_file();
         let nvidia_gpu_available = Path::new("/dev/nvidiactl").exists();
+        let rdma_devices = probe_rdma_devices_from_sysfs(Path::new("/sys"));
+        let rdma_available = !rdma_devices.is_empty();
         let gpu_probe = if nvidia_gpu_available || env::var_os("MABOX_NVIDIA_SMI_BIN").is_some() {
             crate::engine_kit::probe_host_nvidia_gpu_capabilities()
         } else {
@@ -491,6 +554,8 @@ pub fn probe_crun_capabilities() -> CrunCapabilities {
                     gpu_vram_mib: gpu_probe.gpu_vram_mib,
                     cuda_checkpoint_available: gpu_probe.cuda_checkpoint_available,
                     cuda_checkpoint_binary: gpu_probe.cuda_checkpoint_bin,
+                    rdma_available,
+                    rdma_devices,
                     detail: Some(if cgroup_v2 {
                         "daemonless crun + cgroup v2 ready".to_owned()
                     } else {
@@ -509,6 +574,8 @@ pub fn probe_crun_capabilities() -> CrunCapabilities {
                 gpu_vram_mib: gpu_probe.gpu_vram_mib,
                 cuda_checkpoint_available: gpu_probe.cuda_checkpoint_available,
                 cuda_checkpoint_binary: gpu_probe.cuda_checkpoint_bin,
+                rdma_available,
+                rdma_devices,
                 detail: Some("crun binary not found in PATH".to_owned()),
             },
         }
@@ -606,6 +673,20 @@ pub struct CrunRuntimeConfig {
     pub cuda_mps_pipe_directory: Option<PathBuf>,
     /// Optional shared GPU device allocator across worker shards.
     pub shared_allocated_gpus: Option<Arc<Mutex<BTreeSet<String>>>>,
+    /// Opts a trusted bare-metal `crun` node into InfiniBand / RoCE RDMA
+    /// passthrough (`RuntimeCapability::RdmaPassthrough`, #233).
+    pub enable_rdma: bool,
+    /// Discovered or configured host RDMA char devices (`/dev/infiniband/uverbs*`, `rdma_cm`).
+    pub rdma_devices: Vec<RdmaCharDevice>,
+    /// Optional default `/dev/shm` tmpfs size in bytes for NCCL/PyTorch/vLLM IPC (#233).
+    pub default_shm_size_bytes: Option<u64>,
+    /// Optional default `RLIMIT_NOFILE` cap for HPC/inference workloads (#233).
+    pub default_rlimit_nofile: Option<u64>,
+    /// When `true` on a dedicated/trusted `crun` node, omits Linux CFS
+    /// `cpu.quota` throttling while keeping `cpuset.cpus` + `cpuset.mems` pinning (#233).
+    pub omit_cfs_cpu_quota: bool,
+    /// Optional NVIDIA CDI device spec identifiers (e.g. `["nvidia.com/gpu=all"]`, #233).
+    pub nvidia_cdi_device_specs: Vec<String>,
     /// Unified CAS `LayerStore`.
     pub storage: LayerStore,
 }
@@ -651,6 +732,12 @@ impl CrunRuntimeConfig {
             gpu_vram_mib: 0,
             cuda_mps_pipe_directory: None,
             shared_allocated_gpus: None,
+            enable_rdma: false,
+            rdma_devices: Vec::new(),
+            default_shm_size_bytes: None,
+            default_rlimit_nofile: None,
+            omit_cfs_cpu_quota: false,
+            nvidia_cdi_device_specs: Vec::new(),
             storage,
         }
     }
@@ -760,6 +847,88 @@ impl CrunRuntimeConfig {
             && (self.trusted_tenant_scope.is_some()
                 || self.allow_trusted_internal_cluster
                 || self.local_dev)
+    }
+
+    /// Configures host InfiniBand / RoCE RDMA passthrough devices (Issue #233).
+    #[must_use]
+    pub fn with_rdma_devices(mut self, devices: Vec<RdmaCharDevice>) -> Self {
+        self.enable_rdma = !devices.is_empty();
+        self.rdma_devices = devices;
+        self
+    }
+
+    /// Returns `true` when this `crun` node satisfies the fail-closed trusted-tenant
+    /// posture required to pass through host InfiniBand / RoCE RDMA devices (Issue #233).
+    #[must_use]
+    pub fn permits_rdma_passthrough(&self) -> bool {
+        self.enable_rdma
+            && !self.rdma_devices.is_empty()
+            && (self.trusted_tenant_scope.is_some()
+                || self.allow_trusted_internal_cluster
+                || self.local_dev)
+    }
+
+    /// Applies bare-metal HPC/RDMA/CDI overrides parsed from node-agent
+    /// environment variables (Issue #233).
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_hpc_env_overrides(
+        mut self,
+        enable_rdma_raw: Option<&str>,
+        host_rdma_devices: &[RdmaCharDevice],
+        shm_size_bytes_raw: Option<&str>,
+        rlimit_nofile_raw: Option<&str>,
+        pids_limit_raw: Option<&str>,
+        allow_tmp_exec_raw: Option<&str>,
+        omit_cfs_cpu_quota_raw: Option<&str>,
+        cdi_specs_raw: Option<&str>,
+    ) -> Self {
+        let parse_bool = |raw: Option<&str>| -> Option<bool> {
+            let trimmed = raw?.trim().to_ascii_lowercase();
+            match trimmed.as_str() {
+                "1" | "true" | "yes" | "on" => Some(true),
+                "0" | "false" | "no" | "off" => Some(false),
+                _ => None,
+            }
+        };
+        if parse_bool(enable_rdma_raw).unwrap_or(!host_rdma_devices.is_empty())
+            && !host_rdma_devices.is_empty()
+        {
+            self = self.with_rdma_devices(host_rdma_devices.to_vec());
+        }
+        if let Some(shm) = shm_size_bytes_raw
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v != 0)
+        {
+            self.default_shm_size_bytes = Some(shm);
+        }
+        if let Some(nofile) = rlimit_nofile_raw
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v != 0)
+        {
+            self.default_rlimit_nofile = Some(nofile);
+        }
+        if let Some(pids) = pids_limit_raw
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .filter(|&v| v >= 32)
+        {
+            self.pids_limit = pids;
+        }
+        if let Some(tmp_exec) = parse_bool(allow_tmp_exec_raw) {
+            self.allow_tmp_exec = tmp_exec;
+        }
+        if let Some(omit_quota) = parse_bool(omit_cfs_cpu_quota_raw) {
+            self.omit_cfs_cpu_quota = omit_quota;
+        }
+        if let Some(raw_cdi) = cdi_specs_raw {
+            self.nvidia_cdi_device_specs = raw_cdi
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+        }
+        self
     }
 
     /// Effective list of schedulable GPU device indices/identifiers on this node.
@@ -1030,6 +1199,9 @@ pub struct CrunSpecOverrides {
     pub allocated_gpus: Vec<String>,
     /// Linux char device major number for host `/dev/nvidia-uvm` (`0` defaults to `236`).
     pub nvidia_uvm_major: u32,
+    /// Host InfiniBand / RoCE RDMA char devices passed through when `RdmaPassthrough`
+    /// is requested and permitted (Issue #233).
+    pub rdma_devices: Vec<RdmaCharDevice>,
 }
 
 /// Builds a hardened OCI Runtime Spec v1.0.2 `config.json` tailored for
@@ -1136,6 +1308,12 @@ pub fn build_crun_oci_spec_json_with_options(
         env_map
             .entry("NVIDIA_DRIVER_CAPABILITIES".to_owned())
             .or_insert_with(|| "compute,utility".to_owned());
+        if !cfg.nvidia_cdi_device_specs.is_empty() {
+            env_map.insert(
+                "NVIDIA_CDI_DEVICE_SPECS".to_owned(),
+                cfg.nvidia_cdi_device_specs.join(","),
+            );
+        }
         if policy.gpu_mps || cfg.cuda_mps_pipe_directory.is_some() {
             let mps_dir = cfg
                 .cuda_mps_pipe_directory
@@ -1167,7 +1345,7 @@ pub fn build_crun_oci_spec_json_with_options(
         .filter(|dir| dir.starts_with('/'))
         .unwrap_or_else(|| "/workspace".to_owned());
 
-    let tmp_opts: Vec<&str> = if cfg.allow_tmp_exec {
+    let tmp_opts: Vec<&str> = if cfg.allow_tmp_exec || policy.allow_tmp_exec {
         vec!["nosuid", "nodev", "mode=1777", "size=524288k"]
     } else {
         vec!["nosuid", "nodev", "noexec", "mode=1777", "size=262144k"]
@@ -1193,6 +1371,24 @@ pub fn build_crun_oci_spec_json_with_options(
             "options": tmp_opts
         }),
     ];
+    if let Some(shm_bytes) = policy
+        .shm_size_bytes
+        .or(cfg.default_shm_size_bytes)
+        .filter(|&b| b != 0)
+    {
+        mounts.push(json!({
+            "destination": "/dev/shm",
+            "type": "tmpfs",
+            "source": "tmpfs",
+            "options": [
+                "nosuid",
+                "nodev",
+                "noexec",
+                "mode=1777",
+                format!("size={shm_bytes}")
+            ]
+        }));
+    }
     if let Some(ws_dir) = workspace_host_dir {
         mounts.push(json!({
             "destination": "/workspace",
@@ -1240,13 +1436,22 @@ pub fn build_crun_oci_spec_json_with_options(
         overrides.rootfs_dir.as_deref(),
     );
 
+    let rdma_passthrough_active = !overrides.rdma_devices.is_empty()
+        && cfg.permits_rdma_passthrough()
+        && policy
+            .isolation
+            .required_capabilities
+            .contains(&RuntimeCapability::RdmaPassthrough);
+    let effective_share_host_network =
+        overrides.share_host_network || (rdma_passthrough_active && overrides.netns_path.is_none());
+
     let mut namespaces = vec![
         json!({ "type": "pid" }),
         json!({ "type": "ipc" }),
         json!({ "type": "uts" }),
         json!({ "type": "mount" }),
     ];
-    if !overrides.share_host_network {
+    if !effective_share_host_network {
         if let Some(netns_path) = &overrides.netns_path {
             namespaces.push(json!({
                 "type": "network",
@@ -1260,10 +1465,17 @@ pub fn build_crun_oci_spec_json_with_options(
         namespaces.push(json!({ "type": "user" }));
     }
 
-    let mut cpu_resources = json!({
-        "quota": cpu_quota,
-        "period": CFS_PERIOD_US
-    });
+    let trusted_posture =
+        cfg.trusted_tenant_scope.is_some() || cfg.allow_trusted_internal_cluster || cfg.local_dev;
+    let omit_cfs_quota = (cfg.omit_cfs_cpu_quota || policy.omit_cfs_cpu_quota) && trusted_posture;
+    let mut cpu_resources = if omit_cfs_quota {
+        json!({})
+    } else {
+        json!({
+            "quota": cpu_quota,
+            "period": CFS_PERIOD_US
+        })
+    };
     if let Some(cpus) = &overrides.cpuset_cpus {
         cpu_resources["cpus"] = json!(cpus);
     }
@@ -1279,11 +1491,16 @@ pub fn build_crun_oci_spec_json_with_options(
         memory_resources["swap"] = json!(mem_bytes.saturating_add(swap_max_bytes));
     }
 
+    let effective_pids_limit = policy
+        .pids_limit
+        .and_then(|v| i64::try_from(v).ok())
+        .unwrap_or(cfg.pids_limit)
+        .max(32);
     let mut resources = json!({
         "cpu": cpu_resources,
         "memory": memory_resources,
         "pids": {
-            "limit": cfg.pids_limit.max(32)
+            "limit": effective_pids_limit
         }
     });
     let mut unified = serde_json::Map::new();
@@ -1376,6 +1593,18 @@ pub fn build_crun_oci_spec_json_with_options(
             "uid": 0,
             "gid": 0
         }));
+        resource_devices.push(json!({
+            "allow": true, "type": "c", "major": 195, "minor": 254, "access": "rwm"
+        }));
+        oci_devices.push(json!({
+            "path": "/dev/nvidia-modeset",
+            "type": "c",
+            "major": 195,
+            "minor": 254,
+            "fileMode": 0o666,
+            "uid": 0,
+            "gid": 0
+        }));
         for minor in gpu_minors {
             resource_devices.push(json!({
                 "allow": true, "type": "c", "major": 195, "minor": minor, "access": "rwm"
@@ -1415,6 +1644,29 @@ pub fn build_crun_oci_spec_json_with_options(
             "gid": 0
         }));
     }
+    if rdma_passthrough_active {
+        if resource_devices.is_empty() {
+            resource_devices.push(json!({ "allow": false, "access": "rwm" }));
+        }
+        for rdma_dev in &overrides.rdma_devices {
+            resource_devices.push(json!({
+                "allow": true,
+                "type": "c",
+                "major": rdma_dev.major,
+                "minor": rdma_dev.minor,
+                "access": "rwm"
+            }));
+            oci_devices.push(json!({
+                "path": rdma_dev.path,
+                "type": "c",
+                "major": rdma_dev.major,
+                "minor": rdma_dev.minor,
+                "fileMode": 0o666,
+                "uid": 0,
+                "gid": 0
+            }));
+        }
+    }
     if !resource_devices.is_empty() {
         linux["resources"]["devices"] = Value::Array(resource_devices);
     }
@@ -1445,6 +1697,29 @@ pub fn build_crun_oci_spec_json_with_options(
         });
     }
 
+    let process_caps: Vec<&str> = if rdma_passthrough_active {
+        vec!["CAP_IPC_LOCK"]
+    } else {
+        Vec::new()
+    };
+    let effective_nofile = policy
+        .rlimit_nofile
+        .or(cfg.default_rlimit_nofile)
+        .filter(|&v| v != 0)
+        .unwrap_or(4096);
+    let mut rlimits = vec![json!({
+        "type": "RLIMIT_NOFILE",
+        "hard": effective_nofile,
+        "soft": effective_nofile
+    })];
+    if rdma_passthrough_active {
+        rlimits.push(json!({
+            "type": "RLIMIT_MEMLOCK",
+            "hard": u64::MAX,
+            "soft": u64::MAX
+        }));
+    }
+
     json!({
         "ociVersion": "1.0.2",
         "process": {
@@ -1455,15 +1730,13 @@ pub fn build_crun_oci_spec_json_with_options(
             "cwd": cwd,
             "noNewPrivileges": true,
             "capabilities": {
-                "bounding": [],
-                "effective": [],
+                "bounding": process_caps,
+                "effective": process_caps,
                 "inheritable": [],
-                "permitted": [],
-                "ambient": []
+                "permitted": process_caps,
+                "ambient": process_caps
             },
-            "rlimits": [
-                { "type": "RLIMIT_NOFILE", "hard": 4096, "soft": 4096 }
-            ]
+            "rlimits": rlimits
         },
         "root": {
             "path": "rootfs",
@@ -3725,6 +3998,10 @@ impl CrunRuntime {
         let tenant = policy.labels.get("mabox.tenant").map(String::as_str);
         self.authorize_tenant(tenant)?;
 
+        if let Err(err) = policy.isolation.validate() {
+            return Err(CrunRuntimeError::UnsupportedOperation(err));
+        }
+
         if policy
             .isolation
             .required_capabilities
@@ -3740,6 +4017,17 @@ impl CrunRuntime {
         if policy.gpu_count != 0 && !self.config.permits_gpu_passthrough() {
             return Err(CrunRuntimeError::UnsupportedOperation(
                 "L1 crun NVIDIA GPU passthrough requires trusted-tenant posture and capacity_gpus > 0 (fail-closed)"
+                    .to_owned(),
+            ));
+        }
+
+        let rdma_requested = policy
+            .isolation
+            .required_capabilities
+            .contains(&RuntimeCapability::RdmaPassthrough);
+        if rdma_requested && !self.config.permits_rdma_passthrough() {
+            return Err(CrunRuntimeError::UnsupportedOperation(
+                "L1 crun RDMA passthrough requires trusted-tenant posture and host /dev/infiniband devices (fail-closed)"
                     .to_owned(),
             ));
         }
@@ -4050,10 +4338,35 @@ impl CrunRuntime {
         let memory_swap_max_bytes = self.platform.cgroup_memory_swap_max_bytes(mem_bytes);
 
         let allocated_gpus = self.allocate_crun_gpus(policy)?;
+        let gpu_minors: Vec<u32> = allocated_gpus
+            .iter()
+            .enumerate()
+            .map(|(idx, raw)| {
+                raw.trim()
+                    .trim_start_matches("gpu-")
+                    .trim_start_matches("gpu")
+                    .parse::<u32>()
+                    .unwrap_or_else(|_| u32::try_from(idx).unwrap_or(0))
+            })
+            .collect();
+        let gpu_numa = if gpu_minors.is_empty() {
+            None
+        } else {
+            crate::cpu_pinning::probe_gpu_numa_affinity_for_minors_from_roots(
+                Path::new("/proc"),
+                Path::new("/sys"),
+                &gpu_minors,
+            )
+        };
         let nvidia_uvm_major = if allocated_gpus.is_empty() {
             0
         } else {
             crate::gvisor::probe_char_device_major(Path::new("/dev/nvidia-uvm")).unwrap_or(236)
+        };
+        let rdma_devices = if rdma_requested {
+            self.config.rdma_devices.clone()
+        } else {
+            Vec::new()
         };
         let overrides = CrunSpecOverrides {
             oci_metadata: resolved_img.oci_metadata,
@@ -4063,14 +4376,19 @@ impl CrunRuntime {
             netns_path: net_attachment.as_ref().map(|a| a.netns_path.clone()),
             share_host_network,
             extra_vfs_binds,
-            cpuset_cpus: pinned_cpus.as_ref().map(|p| p.cpuset_cpus().to_owned()),
+            cpuset_cpus: pinned_cpus
+                .as_ref()
+                .map(|p| p.cpuset_cpus().to_owned())
+                .or_else(|| gpu_numa.as_ref().map(|n| n.cpuset_cpus.clone())),
             cpuset_mems: pinned_cpus
                 .as_ref()
-                .and_then(|p| p.cpuset_mems().map(str::to_owned)),
+                .and_then(|p| p.cpuset_mems().map(str::to_owned))
+                .or_else(|| gpu_numa.as_ref().map(|n| n.cpuset_mems.clone())),
             memory_high_bytes,
             memory_swap_max_bytes,
             allocated_gpus: allocated_gpus.clone(),
             nvidia_uvm_major,
+            rdma_devices,
         };
 
         let oci_spec = build_crun_oci_spec_json_with_options(
@@ -6505,5 +6823,409 @@ esac
 
         let host_caps = probe_crun_capabilities();
         assert!(host_caps.supported || host_caps.detail.is_some());
+        assert_eq!(host_caps.rdma_available, !host_caps.rdma_devices.is_empty());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn crun_rdma_sysfs_probe_and_hpc_env_overrides() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("mabox-crun-rdma-probe-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let sysfs = tmp_dir.as_path();
+        fs::create_dir_all(sysfs.join("class/infiniband_verbs/uverbs1")).expect("uverbs1");
+        fs::write(
+            sysfs.join("class/infiniband_verbs/uverbs1/dev"),
+            "231:193\n",
+        )
+        .expect("dev1");
+        fs::create_dir_all(sysfs.join("class/infiniband_verbs/uverbs0")).expect("uverbs0");
+        fs::write(
+            sysfs.join("class/infiniband_verbs/uverbs0/dev"),
+            "231:192\n",
+        )
+        .expect("dev0");
+        fs::create_dir_all(sysfs.join("class/infiniband_verbs/not_uverbs")).expect("ignored");
+        fs::write(
+            sysfs.join("class/infiniband_verbs/not_uverbs/dev"),
+            "231:199\n",
+        )
+        .expect("dev ignored");
+        fs::create_dir_all(sysfs.join("class/infiniband_verbs/uverbs2")).expect("uverbs2");
+        fs::write(sysfs.join("class/infiniband_verbs/uverbs2/dev"), "bad\n").expect("dev bad");
+        fs::create_dir_all(sysfs.join("class/misc/rdma_cm")).expect("rdma_cm");
+        fs::write(sysfs.join("class/misc/rdma_cm/dev"), "10:59\n").expect("cm dev");
+
+        let devices = probe_rdma_devices_from_sysfs(sysfs);
+        assert_eq!(
+            devices,
+            vec![
+                RdmaCharDevice {
+                    path: "/dev/infiniband/rdma_cm".to_owned(),
+                    major: 10,
+                    minor: 59,
+                },
+                RdmaCharDevice {
+                    path: "/dev/infiniband/uverbs0".to_owned(),
+                    major: 231,
+                    minor: 192,
+                },
+                RdmaCharDevice {
+                    path: "/dev/infiniband/uverbs1".to_owned(),
+                    major: 231,
+                    minor: 193,
+                },
+            ]
+        );
+
+        let cfg = CrunRuntimeConfig::new(sysfs.join("w1"), sysfs.join("b1"))
+            .with_hpc_env_overrides(
+                None,
+                &devices,
+                Some("68719476736"),
+                Some("1048576"),
+                Some("65536"),
+                Some("true"),
+                Some("yes"),
+                Some(" nvidia.com/gpu=all , , nvidia.com/mig=0 "),
+            );
+        assert!(cfg.enable_rdma);
+        assert_eq!(cfg.rdma_devices.len(), 3);
+        assert_eq!(cfg.default_shm_size_bytes, Some(68_719_476_736));
+        assert_eq!(cfg.default_rlimit_nofile, Some(1_048_576));
+        assert_eq!(cfg.pids_limit, 65_536);
+        assert!(cfg.allow_tmp_exec);
+        assert!(cfg.omit_cfs_cpu_quota);
+        assert_eq!(
+            cfg.nvidia_cdi_device_specs,
+            vec![
+                "nvidia.com/gpu=all".to_owned(),
+                "nvidia.com/mig=0".to_owned()
+            ]
+        );
+
+        // Explicit false disables RDMA; zero/too-small numeric limits are ignored.
+        let cfg_off = CrunRuntimeConfig::new(sysfs.join("w2"), sysfs.join("b2"))
+            .with_hpc_env_overrides(
+                Some("false"),
+                &devices,
+                Some("0"),
+                Some("0"),
+                Some("16"),
+                Some("off"),
+                Some("0"),
+                None,
+            );
+        assert!(!cfg_off.enable_rdma);
+        assert_eq!(cfg_off.rdma_devices.len(), 0);
+        assert_eq!(cfg_off.default_shm_size_bytes, None);
+        assert_eq!(cfg_off.default_rlimit_nofile, None);
+        assert_eq!(cfg_off.pids_limit, DEFAULT_PIDS_LIMIT);
+        assert!(!cfg_off.allow_tmp_exec);
+        assert!(!cfg_off.omit_cfs_cpu_quota);
+
+        // Fail-closed RDMA permission posture checks.
+        let mut untrusted = cfg;
+        assert!(!untrusted.permits_rdma_passthrough());
+        untrusted.trusted_tenant_scope = Some("acme".to_owned());
+        assert!(untrusted.permits_rdma_passthrough());
+        untrusted.trusted_tenant_scope = None;
+        untrusted.allow_trusted_internal_cluster = true;
+        assert!(untrusted.permits_rdma_passthrough());
+        untrusted.allow_trusted_internal_cluster = false;
+        untrusted.local_dev = true;
+        assert!(untrusted.permits_rdma_passthrough());
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn crun_oci_spec_supports_gpu_cdi_rdma_shm_hpc_limits_numa_and_cfs_omission() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("mabox-crun-rdma-spec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let rdma_devs = vec![
+            RdmaCharDevice {
+                path: "/dev/infiniband/uverbs0".to_owned(),
+                major: 231,
+                minor: 192,
+            },
+            RdmaCharDevice {
+                path: "/dev/infiniband/rdma_cm".to_owned(),
+                major: 10,
+                minor: 59,
+            },
+        ];
+        let mut cfg = CrunRuntimeConfig::new(tmp_dir.join("w"), tmp_dir.join("b"))
+            .with_gpus(2, vec!["0".to_owned(), "1".to_owned()])
+            .with_rdma_devices(rdma_devs.clone());
+        cfg.trusted_tenant_scope = Some("acme".to_owned());
+        cfg.nvidia_cdi_device_specs = vec!["nvidia.com/gpu=0".to_owned()];
+
+        let mut spec = sample_spec();
+        spec.image_ref = "vllm:latest".to_owned();
+        spec.vcpu_count = 8;
+        spec.memory_mib = 65_536;
+        let mut policy = SandboxPolicy {
+            gpu_count: 1,
+            shm_size_bytes: Some(32 * 1024 * 1024 * 1024),
+            rlimit_nofile: Some(1_048_576),
+            pids_limit: Some(65_536),
+            allow_tmp_exec: true,
+            omit_cfs_cpu_quota: true,
+            ..SandboxPolicy::default()
+        };
+        policy.isolation.min_class = mabox_core::IsolationClass::Container;
+        policy.isolation.required_capabilities = vec![
+            RuntimeCapability::GpuNvidia,
+            RuntimeCapability::RdmaPassthrough,
+        ];
+
+        let overrides = CrunSpecOverrides {
+            allocated_gpus: vec!["0".to_owned()],
+            nvidia_uvm_major: 237,
+            rdma_devices: rdma_devs.clone(),
+            cpuset_cpus: Some("0-31".to_owned()),
+            cpuset_mems: Some("0".to_owned()),
+            ..CrunSpecOverrides::default()
+        };
+        let oci = build_crun_oci_spec_json_with_options(
+            "sb-hpc-rdma",
+            &spec,
+            &policy,
+            &cfg,
+            None,
+            &overrides,
+        );
+
+        // GPU/CDI + RDMA devices present.
+        let envs: Vec<&str> = oci["process"]["env"]
+            .as_array()
+            .expect("env")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(envs.contains(&"NVIDIA_CDI_DEVICE_SPECS=nvidia.com/gpu=0"));
+        let dev_paths: Vec<&str> = oci["linux"]["devices"]
+            .as_array()
+            .expect("devices")
+            .iter()
+            .filter_map(|d| d["path"].as_str())
+            .collect();
+        assert!(dev_paths.contains(&"/dev/nvidia-modeset"));
+        assert!(dev_paths.contains(&"/dev/infiniband/uverbs0"));
+        assert!(dev_paths.contains(&"/dev/infiniband/rdma_cm"));
+
+        // CAP_IPC_LOCK + RLIMIT_NOFILE + RLIMIT_MEMLOCK(u64::MAX).
+        let cap_bounding: Vec<&str> = oci["process"]["capabilities"]["bounding"]
+            .as_array()
+            .expect("caps")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(cap_bounding, vec!["CAP_IPC_LOCK"]);
+        let rlimits = oci["process"]["rlimits"].as_array().expect("rlimits");
+        assert!(
+            rlimits
+                .iter()
+                .any(|r| r["type"] == "RLIMIT_NOFILE" && r["hard"] == 1_048_576)
+        );
+        assert!(
+            rlimits
+                .iter()
+                .any(|r| r["type"] == "RLIMIT_MEMLOCK" && r["hard"] == u64::MAX)
+        );
+
+        // /dev/shm tmpfs + executable /tmp + pids.limit=65536.
+        let mounts = oci["mounts"].as_array().expect("mounts");
+        assert!(mounts.iter().any(|m| {
+            m["destination"] == "/dev/shm"
+                && m["options"]
+                    .as_array()
+                    .is_some_and(|opts| opts.iter().any(|o| o == "size=34359738368"))
+        }));
+        let tmp_mount = mounts
+            .iter()
+            .find(|m| m["destination"] == "/tmp")
+            .expect("/tmp mount");
+        assert!(
+            !tmp_mount["options"]
+                .as_array()
+                .expect("opts")
+                .iter()
+                .any(|o| o == "noexec")
+        );
+        assert_eq!(oci["linux"]["resources"]["pids"]["limit"], 65_536);
+
+        // Dedicated-pool CFS quota omitted while NUMA cpus/mems preserved.
+        let cpu = &oci["linux"]["resources"]["cpu"];
+        assert!(cpu.get("quota").is_none());
+        assert!(cpu.get("period").is_none());
+        assert_eq!(cpu["cpus"], "0-31");
+        assert_eq!(cpu["mems"], "0");
+
+        // Verify all trusted_posture branches independently (cluster, local_dev, and untrusted fail-closed).
+        let mut cluster_cfg = cfg.clone();
+        cluster_cfg.trusted_tenant_scope = None;
+        cluster_cfg.allow_trusted_internal_cluster = true;
+        cluster_cfg.local_dev = false;
+        let oci_cluster = build_crun_oci_spec_json_with_options(
+            "sb-hpc-cluster",
+            &spec,
+            &policy,
+            &cluster_cfg,
+            None,
+            &overrides,
+        );
+        assert!(
+            oci_cluster["linux"]["resources"]["cpu"]
+                .get("quota")
+                .is_none()
+        );
+
+        let mut local_cfg = cfg.clone();
+        local_cfg.trusted_tenant_scope = None;
+        local_cfg.allow_trusted_internal_cluster = false;
+        local_cfg.local_dev = true;
+        let oci_local = build_crun_oci_spec_json_with_options(
+            "sb-hpc-local",
+            &spec,
+            &policy,
+            &local_cfg,
+            None,
+            &overrides,
+        );
+        assert!(
+            oci_local["linux"]["resources"]["cpu"]
+                .get("quota")
+                .is_none()
+        );
+
+        let mut untrusted_quota_cfg = cfg.clone();
+        untrusted_quota_cfg.trusted_tenant_scope = None;
+        untrusted_quota_cfg.allow_trusted_internal_cluster = false;
+        untrusted_quota_cfg.local_dev = false;
+        let oci_untrusted = build_crun_oci_spec_json_with_options(
+            "sb-hpc-untrusted",
+            &spec,
+            &policy,
+            &untrusted_quota_cfg,
+            None,
+            &overrides,
+        );
+        assert!(
+            oci_untrusted["linux"]["resources"]["cpu"]
+                .get("quota")
+                .is_some()
+        );
+        // Untrusted node must ALSO fail-closed on RDMA passthrough even if overrides carry devices.
+        assert_eq!(
+            oci_untrusted["process"]["capabilities"]["bounding"]
+                .as_array()
+                .expect("caps")
+                .len(),
+            0
+        );
+        // Policy without RdmaPassthrough capability must NOT get CAP_IPC_LOCK even on RDMA node.
+        let mut policy_no_rdma_cap = policy.clone();
+        policy_no_rdma_cap.isolation.required_capabilities = vec![RuntimeCapability::GpuNvidia];
+        let oci_no_rdma_cap = build_crun_oci_spec_json_with_options(
+            "sb-no-rdma-cap",
+            &spec,
+            &policy_no_rdma_cap,
+            &cfg,
+            None,
+            &overrides,
+        );
+        assert_eq!(
+            oci_no_rdma_cap["process"]["capabilities"]["bounding"]
+                .as_array()
+                .expect("caps")
+                .len(),
+            0
+        );
+        // Empty overrides.rdma_devices must NOT grant CAP_IPC_LOCK even when cfg & policy allow RDMA.
+        let mut overrides_no_rdma_devs = overrides;
+        overrides_no_rdma_devs.rdma_devices.clear();
+        let oci_no_rdma_devs = build_crun_oci_spec_json_with_options(
+            "sb-no-rdma-devs",
+            &spec,
+            &policy,
+            &cfg,
+            None,
+            &overrides_no_rdma_devs,
+        );
+        assert_eq!(
+            oci_no_rdma_devs["process"]["capabilities"]["bounding"]
+                .as_array()
+                .expect("caps")
+                .len(),
+            0
+        );
+
+        // RDMA without SR-IOV netns shares host netns (no network namespace entry).
+        let namespaces = oci["linux"]["namespaces"].as_array().expect("ns");
+        assert!(!namespaces.iter().any(|ns| ns["type"] == "network"));
+
+        // RDMA-only (no GPU) still emits default-deny resource_devices rule + respects SR-IOV netns.
+        let rdma_only_overrides = CrunSpecOverrides {
+            rdma_devices: rdma_devs,
+            netns_path: Some(PathBuf::from("/var/run/netns/sriov-vf0")),
+            ..CrunSpecOverrides::default()
+        };
+        let oci_sriov = build_crun_oci_spec_json_with_options(
+            "sb-rdma-sriov",
+            &spec,
+            &policy,
+            &cfg,
+            None,
+            &rdma_only_overrides,
+        );
+        assert_eq!(
+            oci_sriov["linux"]["resources"]["devices"][0]["allow"],
+            false
+        );
+        assert!(
+            oci_sriov["linux"]["namespaces"]
+                .as_array()
+                .expect("ns")
+                .iter()
+                .any(|ns| ns["type"] == "network" && ns["path"] == "/var/run/netns/sriov-vf0")
+        );
+
+        // Fail-closed runtime launch guards: RDMA + GpuMemoryCheckpoint rejected, untrusted RDMA rejected.
+        let mut untrusted_cfg = CrunRuntimeConfig::new(tmp_dir.join("wu"), tmp_dir.join("bu"));
+        untrusted_cfg.trusted_tenant_scope = Some("acme".to_owned());
+        let mut rt = CrunRuntime::new(untrusted_cfg).expect("rt");
+        let mut policy_rdma = SandboxPolicy::default();
+        policy_rdma
+            .labels
+            .insert("mabox.tenant".to_owned(), "acme".to_owned());
+        policy_rdma.isolation.min_class = mabox_core::IsolationClass::Container;
+        policy_rdma.isolation.required_capabilities = vec![RuntimeCapability::RdmaPassthrough];
+        assert!(matches!(
+            rt.launch_with_policy(
+                &SandboxId::new("sb-no-rdma").expect("id"),
+                &spec,
+                &policy_rdma,
+            ),
+            Err(CrunRuntimeError::UnsupportedOperation(_))
+        ));
+
+        let mut rt_rdma = CrunRuntime::new(cfg).expect("rt_rdma");
+        let mut policy_conflict = policy_rdma;
+        policy_conflict
+            .isolation
+            .required_capabilities
+            .push(RuntimeCapability::GpuMemoryCheckpoint);
+        assert!(matches!(
+            rt_rdma.launch_with_policy(
+                &SandboxId::new("sb-rdma-ckpt-conflict").expect("id"),
+                &spec,
+                &policy_conflict,
+            ),
+            Err(CrunRuntimeError::UnsupportedOperation(_))
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

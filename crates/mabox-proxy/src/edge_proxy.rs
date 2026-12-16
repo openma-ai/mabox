@@ -3478,7 +3478,17 @@ async fn handle_service_http_request(
         return ServiceHandleOutcome::HandledClose;
     };
 
-    let head = build_service_upstream_request_head(&route, &revision, &ctx);
+    if let Err(reason) = crate::service_router::validate_shared_tenancy_cache_salt(
+        route.tenancy_mode,
+        route.tenant_cache_salt.as_deref(),
+    ) {
+        let _ = send_simple_response(client, 403, "Forbidden", reason).await;
+        return ServiceHandleOutcome::HandledClose;
+    }
+
+    let affinity_key = extract_affinity_key(ctx.headers);
+    let mut head = build_service_upstream_request_head(&route, &revision, &ctx);
+    apply_tenant_cache_salt_to_head(&mut head, route.tenant_cache_salt.as_deref());
 
     if ctx.is_websocket_upgrade {
         let Ok((mut mux_stream, chosen_replica, lease, _)) =
@@ -3490,6 +3500,7 @@ async fn handle_service_http_request(
                 &mut revision,
                 ctx.host,
                 false,
+                affinity_key,
             )
             .await
         else {
@@ -3561,6 +3572,7 @@ async fn handle_service_http_request(
                 &mut revision,
                 ctx.host,
                 allow_pool,
+                affinity_key,
             )
             .await
         else {
@@ -3631,6 +3643,47 @@ async fn handle_service_http_request(
     ServiceHandleOutcome::HandledClose
 }
 
+fn extract_affinity_key<'a>(headers: &[httparse::Header<'a>]) -> Option<&'a str> {
+    headers.iter().find_map(|hdr| {
+        if hdr
+            .name
+            .eq_ignore_ascii_case(crate::service_router::AFFINITY_KEY_HEADER)
+        {
+            std::str::from_utf8(hdr.value)
+                .ok()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+        } else {
+            None
+        }
+    })
+}
+
+fn apply_tenant_cache_salt_to_head(head: &mut Vec<u8>, tenant_cache_salt: Option<&str>) {
+    let salt_prefix = crate::service_router::TENANT_CACHE_SALT_HEADER;
+    if let Ok(text) = std::str::from_utf8(head) {
+        let mut rebuilt = String::new();
+        let body = text.strip_suffix("\r\n\r\n").unwrap_or(text);
+        for line in body.split("\r\n") {
+            match line.split_once(':') {
+                Some((name, _)) if name.trim().eq_ignore_ascii_case(salt_prefix) => {}
+                _ => {
+                    rebuilt.push_str(line);
+                    rebuilt.push_str("\r\n");
+                }
+            }
+        }
+        if let Some(salt) = tenant_cache_salt.map(str::trim).filter(|s| !s.is_empty()) {
+            rebuilt.push_str(salt_prefix);
+            rebuilt.push_str(": ");
+            rebuilt.push_str(salt);
+            rebuilt.push_str("\r\n");
+        }
+        rebuilt.push_str("\r\n");
+        *head = rebuilt.into_bytes();
+    }
+}
+
 fn build_service_upstream_request_head(
     route: &ServiceRouteInfo,
     revision: &crate::service_router::ServiceRevisionTarget,
@@ -3683,6 +3736,7 @@ fn build_service_upstream_request_head(
     head
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn acquire_service_stream_with_cold_start(
     client: &mut TcpStream,
     state: &Arc<EdgeProxyState>,
@@ -3691,6 +3745,7 @@ async fn acquire_service_stream_with_cold_start(
     revision: &mut crate::service_router::ServiceRevisionTarget,
     host: &str,
     allow_pool: bool,
+    affinity_key: Option<&str>,
 ) -> Result<
     (
         MuxStream,
@@ -3713,13 +3768,14 @@ async fn acquire_service_stream_with_cold_start(
         let max_attempts = revision.replicas.len().max(1);
         match state
             .service_router
-            .open_service_stream_with_retry_pooled(
+            .open_service_stream_with_retry_affinity(
                 &state.tunnels,
                 &route.tenant,
                 revision,
                 1,
                 max_attempts,
                 allow_pool,
+                affinity_key,
             )
             .await
         {
@@ -6401,6 +6457,8 @@ mod tests {
                             connection_parking: mabox_core::ConnectionParkingConfig::default(),
                             replicas,
                         }],
+                        tenancy_mode: crate::service_router::ServiceTenancyMode::Dedicated,
+                        tenant_cache_salt: None,
                     }))
                 })
             }
@@ -6541,6 +6599,8 @@ mod tests {
             auth_mode: auth_mode.to_owned(),
             traffic: Vec::new(),
             revisions: Vec::new(),
+            tenancy_mode: crate::service_router::ServiceTenancyMode::Dedicated,
+            tenant_cache_salt: None,
         };
         let peer: SocketAddr = "127.0.0.1:12345".parse().expect("peer");
         let make_ctx = |auth_bearer: Option<&'static str>, token_header: Option<&'static str>| {
@@ -7375,6 +7435,8 @@ mod tests {
                                 last_active_unix_ms: 1_000,
                             }],
                         }],
+                        tenancy_mode: crate::service_router::ServiceTenancyMode::Dedicated,
+                        tenant_cache_salt: None,
                     }))
                 })
             }
@@ -7642,5 +7704,185 @@ mod tests {
         assert!(req.contains("process_open_fds"));
         assert!(req.contains("mabox-edge-proxy"));
         assert!(req.contains("pool-soak"));
+    }
+
+    #[test]
+    fn service_request_head_extracts_affinity_key_strips_spoofed_salt_and_injects_authoritative_salt()
+     {
+        let auth_salt =
+            crate::service_router::derive_tenant_cache_salt(b"edge-secret", "acme", "svc-llm")
+                .expect("salt");
+        let headers = [
+            httparse::Header {
+                name: "Host",
+                value: b"llm.acme.apps.mabox.dev",
+            },
+            httparse::Header {
+                name: "x-mabox-affinity-key",
+                value: b"  conv-prefix-99  ",
+            },
+            httparse::Header {
+                name: "X-Mabox-Tenant-Cache-Salt",
+                value: b"attacker-spoofed-salt-value",
+            },
+        ];
+        assert_eq!(extract_affinity_key(&headers), Some("conv-prefix-99"));
+        let blank_headers = [httparse::Header {
+            name: "X-Mabox-Affinity-Key",
+            value: b"   ",
+        }];
+        assert_eq!(extract_affinity_key(&blank_headers), None);
+        assert_eq!(extract_affinity_key(&[]), None);
+
+        let route = ServiceRouteInfo {
+            tenant: "acme".to_owned(),
+            service_id: "svc-llm".to_owned(),
+            pool: DEFAULT_POOL_ID.to_owned(),
+            host: "llm.acme.apps.mabox.dev".to_owned(),
+            route_version: 1,
+            auth_mode: "public".to_owned(),
+            traffic: Vec::new(),
+            revisions: Vec::new(),
+            tenancy_mode: crate::service_router::ServiceTenancyMode::Shared,
+            tenant_cache_salt: Some(auth_salt.clone()),
+        };
+        let revision = crate::service_router::ServiceRevisionTarget {
+            revision_id: "rev-1".to_owned(),
+            port: 8000,
+            target_concurrency: 4,
+            hard_concurrency: 8,
+            min_replicas: 1,
+            max_replicas: 2,
+            cold_start_timeout_ms: 1_000,
+            request_timeout_ms: 5_000,
+            connection_parking: mabox_core::ConnectionParkingConfig::default(),
+            replicas: Vec::new(),
+        };
+        let peer: SocketAddr = "127.0.0.1:44321".parse().expect("peer");
+        let ctx = ServiceHttpRequestContext {
+            method: "POST",
+            path: "/v1/chat/completions",
+            host: "llm.acme.apps.mabox.dev",
+            headers: &headers,
+            leftover: &[],
+            auth_bearer: None,
+            token_header: None,
+            cookie_header: None,
+            peer_addr: peer,
+            forwarded_proto: Some("https"),
+            is_websocket_upgrade: false,
+            client_keep_alive: true,
+            content_length: Some(0),
+            is_chunked: false,
+        };
+        let mut raw_head = build_service_upstream_request_head(&route, &revision, &ctx);
+        apply_tenant_cache_salt_to_head(&mut raw_head, route.tenant_cache_salt.as_deref());
+        let head = String::from_utf8(raw_head).expect("utf8 head");
+        assert!(
+            !head.contains("attacker-spoofed-salt-value"),
+            "client-supplied X-Mabox-Tenant-Cache-Salt must be stripped"
+        );
+        assert!(
+            head.contains(&format!("X-Mabox-Tenant-Cache-Salt: {auth_salt}\r\n")),
+            "authoritative gateway salt must be injected"
+        );
+        assert!(head.contains("x-mabox-affinity-key:   conv-prefix-99  \r\n"));
+        assert!(head.ends_with("\r\n\r\n"));
+
+        // Also verify empty/None salt strips spoofed header without injecting a blank one.
+        let mut no_salt_head = build_service_upstream_request_head(&route, &revision, &ctx);
+        apply_tenant_cache_salt_to_head(&mut no_salt_head, Some("   "));
+        let no_salt_text = String::from_utf8(no_salt_head).expect("utf8");
+        assert!(!no_salt_text.contains("X-Mabox-Tenant-Cache-Salt"));
+        assert!(no_salt_text.ends_with("\r\n\r\n"));
+    }
+
+    #[tokio::test]
+    async fn shared_tenancy_service_without_cache_salt_fails_closed_with_403() {
+        let state = Arc::new(EdgeProxyState {
+            config: EdgeProxyConfig::default(),
+            tunnels: Arc::new(EdgeTunnelRegistry::new()),
+            resolver: Arc::new(DummyResolver),
+            route_cache: ShardedAdmissionCache::new(16, 2),
+            service_router: Arc::new(ServiceRouter::default()),
+            preview_pool: TenantKeepAlivePool::default(),
+            service_roll_cursor: AtomicU64::new(0),
+            resuming: ConcurrentHashMap::new(),
+            stats: EdgeProxyStats::default(),
+            release_id: String::new(),
+            ephemeral_resume_secret: "test-ephemeral-secret".to_owned(),
+            drain_barrier: AtomicU64::new(
+                mabox_core::fsm::tunnel::DrainBarrierState::new().to_packed(),
+            ),
+            drain_notify: Notify::new(),
+            drain_tx: watch::channel(false).0,
+        });
+        let route = ServiceRouteInfo {
+            tenant: "acme".to_owned(),
+            service_id: "svc-shared-llm".to_owned(),
+            pool: DEFAULT_POOL_ID.to_owned(),
+            host: "shared.acme.apps.mabox.dev".to_owned(),
+            route_version: 1,
+            auth_mode: "public".to_owned(),
+            traffic: vec![crate::service_router::ServiceTrafficTarget {
+                revision_id: "rev-1".to_owned(),
+                weight: 100,
+            }],
+            revisions: vec![crate::service_router::ServiceRevisionTarget {
+                revision_id: "rev-1".to_owned(),
+                port: 8000,
+                target_concurrency: 4,
+                hard_concurrency: 8,
+                min_replicas: 1,
+                max_replicas: 2,
+                cold_start_timeout_ms: 500,
+                request_timeout_ms: 1_000,
+                connection_parking: mabox_core::ConnectionParkingConfig::default(),
+                replicas: Vec::new(),
+            }],
+            tenancy_mode: crate::service_router::ServiceTenancyMode::Shared,
+            tenant_cache_salt: None,
+        };
+        state.service_router.put_route(route);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let client_fut = tokio::net::TcpStream::connect(addr);
+        let accept_fut = listener.accept();
+        let (client_res, accept_res) = tokio::join!(client_fut, accept_fut);
+        let mut peer_reader = client_res.expect("connect");
+        let (mut server_side, peer_addr) = accept_res.expect("accept");
+
+        let ctx = ServiceHttpRequestContext {
+            method: "POST",
+            path: "/v1/chat/completions",
+            host: "shared.acme.apps.mabox.dev",
+            headers: &[],
+            leftover: &[],
+            auth_bearer: None,
+            token_header: None,
+            cookie_header: None,
+            peer_addr,
+            forwarded_proto: Some("https"),
+            is_websocket_upgrade: false,
+            client_keep_alive: false,
+            content_length: Some(0),
+            is_chunked: false,
+        };
+        let outcome = handle_service_http_request(&mut server_side, &state, ctx).await;
+        assert!(matches!(outcome, ServiceHandleOutcome::HandledClose));
+        drop(server_side);
+
+        let mut resp = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut peer_reader, &mut resp)
+            .await
+            .expect("read response");
+        let text = String::from_utf8_lossy(&resp);
+        assert!(
+            text.starts_with("HTTP/1.1 403 Forbidden"),
+            "missing Shared cache_salt must fail closed with 403, got: {text}"
+        );
     }
 }

@@ -116,6 +116,19 @@ impl RuntimeBackendKind {
         has_gpu: bool,
         cuda_checkpoint_available: bool,
     ) -> Vec<RuntimeCapability> {
+        self.default_capabilities_with_hardware(has_gpu, cuda_checkpoint_available, false)
+    }
+
+    /// Returns the default orthogonal runtime capabilities advertised by this
+    /// backend, including [`RuntimeCapability::GpuMemoryCheckpoint`] and
+    /// [`RuntimeCapability::RdmaPassthrough`] (L1 `crun` bare-metal only; #233).
+    #[must_use]
+    pub fn default_capabilities_with_hardware(
+        self,
+        has_gpu: bool,
+        cuda_checkpoint_available: bool,
+        rdma_available: bool,
+    ) -> Vec<RuntimeCapability> {
         let mut caps = match self {
             Self::Firecracker | Self::AppleVz => vec![
                 RuntimeCapability::InvokeHttp,
@@ -182,6 +195,23 @@ impl RuntimeBackendKind {
             if matches!(self, Self::GVisor | Self::Crun) && cuda_checkpoint_available {
                 caps.push(RuntimeCapability::GpuMemoryCheckpoint);
             }
+        }
+        if rdma_available && matches!(self, Self::Crun) {
+            caps.push(RuntimeCapability::RdmaPassthrough);
+        }
+        normalize_runtime_capabilities(caps)
+    }
+
+    /// Appends [`RuntimeCapability::RdmaPassthrough`] to a capability list when
+    /// running on L1 `crun` with host RDMA devices available (#233).
+    #[must_use]
+    pub fn append_rdma_capability_if_available(
+        self,
+        mut caps: Vec<RuntimeCapability>,
+        rdma_available: bool,
+    ) -> Vec<RuntimeCapability> {
+        if rdma_available && matches!(self, Self::Crun) {
+            caps.push(RuntimeCapability::RdmaPassthrough);
         }
         normalize_runtime_capabilities(caps)
     }
@@ -3506,6 +3536,56 @@ Pages occupied by compressor:                 200000.
             !RuntimeBackendKind::GVisor
                 .default_capabilities_with_gpu_checkpoint(true, false)
                 .contains(&RuntimeCapability::GpuMemoryCheckpoint)
+        );
+        // RDMA passthrough is strictly advertised on L1 Crun when available, never on L0/L2/L3.
+        assert!(
+            RuntimeBackendKind::Crun
+                .default_capabilities_with_hardware(true, false, true)
+                .contains(&RuntimeCapability::RdmaPassthrough)
+        );
+        assert!(
+            !RuntimeBackendKind::Crun
+                .default_capabilities_with_hardware(true, false, false)
+                .contains(&RuntimeCapability::RdmaPassthrough)
+        );
+        assert!(
+            !RuntimeBackendKind::Isolate
+                .default_capabilities_with_hardware(true, true, true)
+                .contains(&RuntimeCapability::RdmaPassthrough)
+        );
+        assert!(
+            !RuntimeBackendKind::Isolate
+                .default_capabilities_with_hardware(true, true, true)
+                .contains(&RuntimeCapability::GpuNvidia)
+        );
+        assert!(
+            !RuntimeBackendKind::GVisor
+                .default_capabilities_with_hardware(true, true, true)
+                .contains(&RuntimeCapability::RdmaPassthrough)
+        );
+        assert!(
+            !RuntimeBackendKind::Firecracker
+                .default_capabilities_with_hardware(true, true, true)
+                .contains(&RuntimeCapability::RdmaPassthrough)
+        );
+        let base_crun = RuntimeBackendKind::Crun.default_capabilities(true);
+        assert!(
+            RuntimeBackendKind::Crun
+                .append_rdma_capability_if_available(base_crun.clone(), true)
+                .contains(&RuntimeCapability::RdmaPassthrough)
+        );
+        assert!(
+            !RuntimeBackendKind::Crun
+                .append_rdma_capability_if_available(base_crun, false)
+                .contains(&RuntimeCapability::RdmaPassthrough)
+        );
+        assert!(
+            !RuntimeBackendKind::GVisor
+                .append_rdma_capability_if_available(
+                    RuntimeBackendKind::GVisor.default_capabilities(true),
+                    true,
+                )
+                .contains(&RuntimeCapability::RdmaPassthrough)
         );
 
         // 1) Default cloud policy ([MicroVm]): forbids gVisor and LinuxNamespace even when installed.

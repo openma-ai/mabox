@@ -1362,6 +1362,7 @@ pub fn format_oci_image_affinity_key(image_ref: &str) -> Option<String> {
 }
 
 /// Controller-owned semantic policy attached to a sandbox.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SandboxPolicy {
     /// Optional named workload trimming profile resolved against the active
@@ -1489,6 +1490,27 @@ pub struct SandboxPolicy {
     /// Optional minimum host NVIDIA driver version (e.g. `"535.129"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_cuda_driver: Option<String>,
+    /// Optional `/dev/shm` tmpfs capacity in bytes for PyTorch/NCCL/vLLM
+    /// shared-memory IPC on L1 `crun` (#233).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shm_size_bytes: Option<u64>,
+    /// Optional `RLIMIT_NOFILE` open file descriptor cap override for HPC/GPU
+    /// workloads (e.g. `1_048_576`, #233).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rlimit_nofile: Option<u64>,
+    /// Optional cgroup `pids.max` override for thread-heavy Ray/PyTorch/NCCL
+    /// workers (#233).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pids_limit: Option<u64>,
+    /// When `true`, mounts `/tmp` without `noexec` so JIT compilers
+    /// (Triton/TorchInductor/`nvcc`) can execute generated artifacts (#233).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_tmp_exec: bool,
+    /// When `true` on a dedicated/trusted L1 `crun` pool, omits Linux CFS
+    /// `cpu.quota` throttling while keeping `cpuset.cpus` + `cpuset.mems` NUMA
+    /// pinning intact (#233).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub omit_cfs_cpu_quota: bool,
     /// When `true`, sandbox creation enters [`SandboxStateWire::Dormant`] with
     /// `0` vCPU and `0` guest RAM allocated, serving whole-rootfs file reads
     /// and writes on the host until the first `exec` wakes compute (ADR-014).
@@ -1791,6 +1813,11 @@ impl Default for SandboxPolicy {
             gpu_mps: false,
             gpu_model: None,
             min_cuda_driver: None,
+            shm_size_bytes: None,
+            rlimit_nofile: None,
+            pids_limit: None,
+            allow_tmp_exec: false,
+            omit_cfs_cpu_quota: false,
             lazy_compute: false,
             dormant_idle_ms: None,
             affinity_key: None,
@@ -2098,6 +2125,31 @@ impl SandboxPolicy {
                     "policy min_cuda_driver requires gpu_count > 0".into(),
                 ));
             }
+        }
+        if self.gpu_count != 0
+            && (self.isolation.max_class == Some(IsolationClass::Isolate)
+                || (self.isolation.min_class == IsolationClass::Isolate
+                    && self.isolation.upgrade_policy == IsolationUpgradePolicy::PinExact))
+        {
+            return Err(ControlError::InvalidSpec(
+                "L0 isolate tier does not support GPU passthrough (gpu_count > 0); use L1 container (crun), L2 user_kernel (gVisor), or L3 micro_vm"
+                    .into(),
+            ));
+        }
+        if self.shm_size_bytes == Some(0) {
+            return Err(ControlError::InvalidSpec(
+                "policy shm_size_bytes must be > 0 when specified".into(),
+            ));
+        }
+        if self.rlimit_nofile == Some(0) {
+            return Err(ControlError::InvalidSpec(
+                "policy rlimit_nofile must be > 0 when specified".into(),
+            ));
+        }
+        if self.pids_limit == Some(0) {
+            return Err(ControlError::InvalidSpec(
+                "policy pids_limit must be > 0 when specified".into(),
+            ));
         }
         if let Some(dormant_idle_ms) = self.dormant_idle_ms
             && dormant_idle_ms < 1_000
@@ -22903,5 +22955,90 @@ mod tests {
             ..interactive_40g
         };
         assert!(plan_gpu_backfill_preemption_for_node(&caps_full[0], &mixed, &cpu_req).is_none());
+    }
+
+    #[test]
+    fn sandbox_policy_hpc_fields_and_l0_gpu_rdma_fail_closed_validation() {
+        let default_json = serde_json::to_string(&SandboxPolicy::default()).expect("serialize");
+        for field in [
+            "shm_size_bytes",
+            "rlimit_nofile",
+            "pids_limit",
+            "allow_tmp_exec",
+            "omit_cfs_cpu_quota",
+        ] {
+            assert!(
+                !default_json.contains(field),
+                "default policy JSON must omit {field}"
+            );
+        }
+
+        // Zero bounds fail closed.
+        let bad_shm = SandboxPolicy {
+            shm_size_bytes: Some(0),
+            ..SandboxPolicy::default()
+        };
+        assert!(bad_shm.validate().is_err());
+
+        let bad_nofile = SandboxPolicy {
+            rlimit_nofile: Some(0),
+            ..SandboxPolicy::default()
+        };
+        assert!(bad_nofile.validate().is_err());
+
+        let bad_pids = SandboxPolicy {
+            pids_limit: Some(0),
+            ..SandboxPolicy::default()
+        };
+        assert!(bad_pids.validate().is_err());
+
+        // L0 Isolate pinned via PinExact or max_class=Isolate rejects gpu_count > 0.
+        let l0_gpu_pin = SandboxPolicy {
+            gpu_count: 1,
+            isolation: IsolationRequirement {
+                min_class: IsolationClass::Isolate,
+                max_class: None,
+                upgrade_policy: IsolationUpgradePolicy::PinExact,
+                required_capabilities: Vec::new(),
+            },
+            ..SandboxPolicy::default()
+        };
+        assert!(l0_gpu_pin.validate().is_err());
+
+        let l0_gpu_max = SandboxPolicy {
+            gpu_count: 1,
+            isolation: IsolationRequirement {
+                min_class: IsolationClass::Isolate,
+                max_class: Some(IsolationClass::Isolate),
+                upgrade_policy: IsolationUpgradePolicy::AutoUpgrade,
+                required_capabilities: Vec::new(),
+            },
+            ..SandboxPolicy::default()
+        };
+        assert!(l0_gpu_max.validate().is_err());
+
+        // Valid L1 crun HPC + RDMA policy passes validation & roundtrips cleanly.
+        let hpc = SandboxPolicy {
+            gpu_count: 8,
+            shm_size_bytes: Some(64 * 1024 * 1024 * 1024),
+            rlimit_nofile: Some(1_048_576),
+            pids_limit: Some(65_536),
+            allow_tmp_exec: true,
+            omit_cfs_cpu_quota: true,
+            isolation: IsolationRequirement {
+                min_class: IsolationClass::Container,
+                max_class: Some(IsolationClass::Container),
+                upgrade_policy: IsolationUpgradePolicy::PinExact,
+                required_capabilities: vec![
+                    RuntimeCapability::GpuNvidia,
+                    RuntimeCapability::RdmaPassthrough,
+                ],
+            },
+            ..SandboxPolicy::default()
+        };
+        assert!(hpc.validate().is_ok());
+        let encoded = serde_json::to_string(&hpc).expect("encode");
+        let decoded: SandboxPolicy = serde_json::from_str(&encoded).expect("decode");
+        assert_eq!(decoded, hpc);
     }
 }

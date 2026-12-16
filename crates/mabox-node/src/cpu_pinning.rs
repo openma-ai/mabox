@@ -5,7 +5,9 @@
 //! `SMT`/Hyper-Threading sibling contention during CPU-bound CI builds (e.g.
 //! Rust/C++ compilation on GCP `c4-*-lssd` or bare-metal nodes).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use mabox_core::fsm::node::resource_pool::GroupedResourcePoolState;
@@ -309,6 +311,130 @@ pub fn apply_process_cpu_affinity(pid: u32, logical_cpus: &[usize]) -> Result<us
     }
 }
 
+/// Resolved Linux NUMA affinity (`cpuset.cpus` + `cpuset.mems`) aligned with
+/// the host `PCIe` root complex of one or more allocated GPUs (Issue #233).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GpuNumaAffinity {
+    /// Lowest NUMA node ID shared by the allocated GPUs.
+    pub numa_node: u32,
+    /// Comma-separated Linux `cpuset.cpus` list (e.g. `"0-31"` or `"0-31,32-63"`).
+    pub cpuset_cpus: String,
+    /// Comma-separated Linux `cpuset.mems` node list (e.g. `"0"` or `"0,1"`).
+    pub cpuset_mems: String,
+}
+
+/// Reads the `PCIe` device NUMA node ID from `<sysfs_root>/bus/pci/devices/<pci_bdf>/numa_node`.
+///
+/// Returns `None` when the sysfs file is absent, unparseable, or `-1` (kernel
+/// reports unknown / single-node UMA).
+#[must_use]
+pub fn probe_pci_numa_node_from_root(sysfs_root: &Path, pci_bdf: &str) -> Option<u32> {
+    let trimmed_bdf = pci_bdf.trim();
+    if trimmed_bdf.is_empty() || trimmed_bdf.contains('/') || trimmed_bdf.contains("..") {
+        return None;
+    }
+    let path = sysfs_root
+        .join("bus/pci/devices")
+        .join(trimmed_bdf)
+        .join("numa_node");
+    let raw = fs::read_to_string(path).ok()?;
+    let parsed = raw.trim().parse::<i32>().ok()?;
+    u32::try_from(parsed).ok()
+}
+
+/// Reads the Linux CPU list from `<sysfs_root>/devices/system/node/node<N>/cpulist`.
+#[must_use]
+pub fn read_numa_node_cpulist_from_root(sysfs_root: &Path, numa_node: u32) -> Option<String> {
+    let path = sysfs_root
+        .join("devices/system/node")
+        .join(format!("node{numa_node}"))
+        .join("cpulist");
+    let raw = fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+/// Resolves combined `cpuset.cpus` + `cpuset.mems` for a set of `PCIe` GPU BDFs.
+#[must_use]
+pub fn resolve_gpu_numa_affinity_from_root(
+    sysfs_root: &Path,
+    gpu_pci_bdfs: &[&str],
+) -> Option<GpuNumaAffinity> {
+    let mut nodes = BTreeSet::new();
+    for &bdf in gpu_pci_bdfs {
+        if let Some(node) = probe_pci_numa_node_from_root(sysfs_root, bdf) {
+            nodes.insert(node);
+        }
+    }
+    let first_node = *nodes.iter().next()?;
+    let mut cpulists = Vec::new();
+    let mut mem_nodes = Vec::new();
+    for node in nodes {
+        if let Some(cpulist) = read_numa_node_cpulist_from_root(sysfs_root, node) {
+            cpulists.push(cpulist);
+            mem_nodes.push(node.to_string());
+        }
+    }
+    if cpulists.is_empty() {
+        return None;
+    }
+    Some(GpuNumaAffinity {
+        numa_node: first_node,
+        cpuset_cpus: cpulists.join(","),
+        cpuset_mems: mem_nodes.join(","),
+    })
+}
+
+/// Maps an NVIDIA GPU minor number (e.g. `0` for `/dev/nvidia0`) to its `PCIe` BDF
+/// by scanning `<proc_root>/driver/nvidia/gpus/<pci_bdf>/information`.
+#[must_use]
+pub fn probe_gpu_pci_bdf_from_proc_root(proc_root: &Path, gpu_minor: u32) -> Option<String> {
+    let gpus_dir = proc_root.join("driver/nvidia/gpus");
+    let mut entries: Vec<_> = fs::read_dir(gpus_dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    entries.sort();
+    for dir in entries {
+        let Ok(info) = fs::read_to_string(dir.join("information")) else {
+            continue;
+        };
+        for line in info.lines() {
+            let Some(rest) = line.strip_prefix("Device Minor:") else {
+                continue;
+            };
+            if rest.trim().parse::<u32>().ok() == Some(gpu_minor) {
+                return dir.file_name().and_then(|n| n.to_str()).map(str::to_owned);
+            }
+        }
+    }
+    None
+}
+
+/// Resolves combined GPU NUMA affinity for allocated NVIDIA GPU minors from
+/// arbitrary `/proc` and `/sys` roots (testable across all platforms).
+#[must_use]
+pub fn probe_gpu_numa_affinity_for_minors_from_roots(
+    proc_root: &Path,
+    sysfs_root: &Path,
+    gpu_minors: &[u32],
+) -> Option<GpuNumaAffinity> {
+    if gpu_minors.is_empty() {
+        return None;
+    }
+    let bdfs: Vec<String> = gpu_minors
+        .iter()
+        .filter_map(|&minor| probe_gpu_pci_bdf_from_proc_root(proc_root, minor))
+        .collect();
+    let bdf_refs: Vec<&str> = bdfs.iter().map(String::as_str).collect();
+    resolve_gpu_numa_affinity_from_root(sysfs_root, &bdf_refs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,5 +515,107 @@ mod tests {
         assert_eq!(lease_d.logical_cpus(), &[4, 5, 6, 7]);
         drop((lease_a, lease_c, lease_d));
         assert_eq!(alloc.free_core_count(), 8);
+    }
+
+    #[test]
+    fn probes_pcie_gpu_numa_affinity_across_dual_socket_sysfs_and_proc_roots() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mabox-gpu-numa-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let proc_root = tmp_dir.join("proc");
+        let sys_root = tmp_dir.join("sys");
+
+        // GPU 0 on PCIe 0000:17:00.0 -> NUMA node 0 (CPUs 0-31).
+        let gpu0_proc = proc_root.join("driver/nvidia/gpus/0000:17:00.0");
+        fs::create_dir_all(&gpu0_proc).expect("gpu0 proc");
+        fs::write(
+            gpu0_proc.join("information"),
+            "Model: NVIDIA H100 80GB HBM3\nDevice Minor: 0\n",
+        )
+        .expect("gpu0 info");
+        let gpu0_sys = sys_root.join("bus/pci/devices/0000:17:00.0");
+        fs::create_dir_all(&gpu0_sys).expect("gpu0 sys");
+        fs::write(gpu0_sys.join("numa_node"), "0\n").expect("gpu0 numa");
+
+        // GPU 1 on PCIe 0000:9b:00.0 -> NUMA node 1 (CPUs 32-63).
+        let gpu1_proc = proc_root.join("driver/nvidia/gpus/0000:9b:00.0");
+        fs::create_dir_all(&gpu1_proc).expect("gpu1 proc");
+        fs::write(
+            gpu1_proc.join("information"),
+            "Model: NVIDIA H100 80GB HBM3\nDevice Minor: 1\n",
+        )
+        .expect("gpu1 info");
+        let gpu1_sys = sys_root.join("bus/pci/devices/0000:9b:00.0");
+        fs::create_dir_all(&gpu1_sys).expect("gpu1 sys");
+        fs::write(gpu1_sys.join("numa_node"), "1\n").expect("gpu1 numa");
+
+        // GPU 2 on PCIe 0000:c0:00.0 -> NUMA node -1 (unknown).
+        let gpu2_sys = sys_root.join("bus/pci/devices/0000:c0:00.0");
+        fs::create_dir_all(&gpu2_sys).expect("gpu2 sys");
+        fs::write(gpu2_sys.join("numa_node"), "-1\n").expect("gpu2 numa");
+
+        fs::create_dir_all(sys_root.join("devices/system/node/node0")).expect("node0");
+        fs::write(sys_root.join("devices/system/node/node0/cpulist"), "0-31\n").expect("cpulist0");
+        fs::create_dir_all(sys_root.join("devices/system/node/node1")).expect("node1");
+        fs::write(
+            sys_root.join("devices/system/node/node1/cpulist"),
+            "32-63\n",
+        )
+        .expect("cpulist1");
+        fs::create_dir_all(sys_root.join("devices/system/node/node2")).expect("node2");
+        fs::write(sys_root.join("devices/system/node/node2/cpulist"), "   \n").expect("empty");
+
+        // Plant decoy numa_node files at empty, nested `/`, and `..` traversal paths so each
+        // sanitization guard is actively proven necessary (kills `|| -> &&` mutants).
+        fs::write(sys_root.join("bus/pci/devices/numa_node"), "0\n").expect("empty decoy");
+        let slash_decoy = sys_root.join("bus/pci/devices/a/b");
+        fs::create_dir_all(&slash_decoy).expect("slash decoy");
+        fs::write(slash_decoy.join("numa_node"), "0\n").expect("slash numa");
+        let dotdot_decoy = sys_root.join("bus/pci/devices/..hidden");
+        fs::create_dir_all(&dotdot_decoy).expect("dotdot decoy");
+        fs::write(dotdot_decoy.join("numa_node"), "0\n").expect("dotdot numa");
+
+        // Negative / invalid BDFs & empty cpulist fail cleanly to None.
+        assert_eq!(probe_pci_numa_node_from_root(&sys_root, ""), None);
+        assert_eq!(probe_pci_numa_node_from_root(&sys_root, "..hidden"), None);
+        assert_eq!(probe_pci_numa_node_from_root(&sys_root, "a/b"), None);
+        assert_eq!(
+            probe_pci_numa_node_from_root(&sys_root, "0000:c0:00.0"),
+            None
+        );
+        assert_eq!(read_numa_node_cpulist_from_root(&sys_root, 2), None);
+        assert_eq!(
+            probe_gpu_numa_affinity_for_minors_from_roots(&proc_root, &sys_root, &[]),
+            None
+        );
+        assert_eq!(
+            probe_gpu_numa_affinity_for_minors_from_roots(&proc_root, &sys_root, &[9]),
+            None
+        );
+
+        // Single GPU on socket 1 pins to node 1 (32-63).
+        assert_eq!(
+            probe_gpu_numa_affinity_for_minors_from_roots(&proc_root, &sys_root, &[1]),
+            Some(GpuNumaAffinity {
+                numa_node: 1,
+                cpuset_cpus: "32-63".to_owned(),
+                cpuset_mems: "1".to_owned(),
+            })
+        );
+
+        // Multi-GPU spanning both sockets unions nodes 0 and 1 deterministically.
+        assert_eq!(
+            probe_gpu_numa_affinity_for_minors_from_roots(&proc_root, &sys_root, &[1, 0]),
+            Some(GpuNumaAffinity {
+                numa_node: 0,
+                cpuset_cpus: "0-31,32-63".to_owned(),
+                cpuset_mems: "0,1".to_owned(),
+            })
+        );
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -238,30 +238,37 @@ impl LocalVolumeContainerState {
 /// Events accepted by [`LocalVolumeContainerFsm`].
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum LocalVolumeContainerEvent {
-    CreateContainerA {
-        posture: DockerHostConfigPosture,
-    },
+    CreateContainerA { posture: DockerHostConfigPosture },
     StartContainerA,
     BeginStopA,
-    DestroyContainerA {
-        expected_revision: u64,
-    },
+    DestroyContainerA { expected_revision: u64 },
     DetachVolumeA,
     AckStopA,
-    StartRecreateContainerB {
-        posture: DockerHostConfigPosture,
-    },
+    StartRecreateContainerB { posture: DockerHostConfigPosture },
 }
 
 /// Pure effects emitted by [`LocalVolumeContainerFsm`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum LocalVolumeContainerEffect {
-    AdmitContainerA { revision: u64 },
-    MountAndFormatBlankVolume { owner: LocalVolumeOwner },
-    MountExistingFormattedVolume { owner: LocalVolumeOwner },
-    ReleaseVzDiskLock { owner: LocalVolumeOwner, revision: u64 },
-    DetachRwoVolume { owner: LocalVolumeOwner },
-    AckContainerStop { owner: LocalVolumeOwner },
+    AdmitContainerA {
+        revision: u64,
+    },
+    MountAndFormatBlankVolume {
+        owner: LocalVolumeOwner,
+    },
+    MountExistingFormattedVolume {
+        owner: LocalVolumeOwner,
+    },
+    ReleaseVzDiskLock {
+        owner: LocalVolumeOwner,
+        revision: u64,
+    },
+    DetachRwoVolume {
+        owner: LocalVolumeOwner,
+    },
+    AckContainerStop {
+        owner: LocalVolumeOwner,
+    },
 }
 
 /// Deterministic errors rejected fail-closed by [`LocalVolumeContainerFsm`].
@@ -508,7 +515,9 @@ impl PureStateMachine for LocalVolumeContainerFsm {
         if state.a_phase == LocalContainerPhase::Running
             && state.b_phase == LocalContainerPhase::Running
         {
-            return Err("INV-S38: ContainerA and ContainerB cannot run concurrently on one RWO disk");
+            return Err(
+                "INV-S38: ContainerA and ContainerB cannot run concurrently on one RWO disk",
+            );
         }
         if state.vz_disk_lock_owner == LocalVolumeOwner::ContainerA
             && (state.vol_rwo_owner != LocalVolumeOwner::ContainerA
@@ -533,22 +542,26 @@ impl PureStateMachine for LocalVolumeContainerFsm {
         if state.a_phase == LocalContainerPhase::Destroyed && !state.vol_formatted {
             return Err("INV-S38: destroyed container A must preserve formatted volume state");
         }
+        // Note: `a_phase == Destroyed` already implies `vz_disk_lock_owner != ContainerA` via the
+        // lock-ownership invariant above.
         if state.a_acked_stopped
             && (state.a_phase != LocalContainerPhase::Destroyed
                 || state.a_rev != 3
-                || state.vz_disk_lock_owner == LocalVolumeOwner::ContainerA
                 || state.vol_rwo_owner == LocalVolumeOwner::ContainerA)
         {
-            return Err("INV-S38: stop ack requires authoritative destroy, VZ lock release, and RWO detach");
+            return Err(
+                "INV-S38: stop ack requires authoritative destroy, VZ lock release, and RWO detach",
+            );
         }
+        // Note: `vz_disk_lock_owner == ContainerB` implies `b_phase == Running` &
+        // `vol_rwo_owner == ContainerB`, and `vol_mounted` implies `vol_formatted` via the
+        // invariants above.
         if state.b_acked_started
-            && (state.b_phase != LocalContainerPhase::Running
-                || state.vol_rwo_owner != LocalVolumeOwner::ContainerB
-                || state.vz_disk_lock_owner != LocalVolumeOwner::ContainerB
-                || !state.vol_formatted
-                || !state.vol_mounted)
+            && (state.vz_disk_lock_owner != LocalVolumeOwner::ContainerB || !state.vol_mounted)
         {
-            return Err("INV-S38: recreate start ack requires ContainerB running on preserved volume");
+            return Err(
+                "INV-S38: recreate start ack requires ContainerB running on preserved volume",
+            );
         }
         Ok(())
     }
@@ -692,5 +705,219 @@ mod tests {
         corrupt.vz_disk_lock_owner = LocalVolumeOwner::ContainerA;
         corrupt.a_acked_stopped = true;
         assert!(LocalVolumeContainerFsm::check_invariants(&corrupt).is_err());
+    }
+
+    #[test]
+    fn step_guards_and_single_condition_invariants_are_strict() {
+        let safe = DockerHostConfigPosture::default();
+
+        // DestroyContainerA stale revision vs exact revision
+        let stopping = LocalVolumeContainerState {
+            a_phase: LocalContainerPhase::Stopping,
+            a_rev: 2,
+            vol_rwo_owner: LocalVolumeOwner::ContainerA,
+            vz_disk_lock_owner: LocalVolumeOwner::ContainerA,
+            vol_formatted: true,
+            vol_mounted: true,
+            ..LocalVolumeContainerState::new()
+        };
+        assert_eq!(
+            LocalVolumeContainerFsm::step(
+                &stopping,
+                &LocalVolumeContainerEvent::DestroyContainerA {
+                    expected_revision: 1,
+                },
+            ),
+            Err(LocalVolumeContainerError::StaleRevision {
+                expected: 2,
+                actual: 1,
+            })
+        );
+        let destroyed = LocalVolumeContainerFsm::step(
+            &stopping,
+            &LocalVolumeContainerEvent::DestroyContainerA {
+                expected_revision: 2,
+            },
+        )
+        .expect("matching revision destroys A")
+        .state;
+        assert_eq!(destroyed.a_phase, LocalContainerPhase::Destroyed);
+
+        // AckStopA checks a_phase == Destroyed, vz_disk_lock_owner != A, vol_rwo_owner != A
+        let ready_ack = LocalVolumeContainerState {
+            a_phase: LocalContainerPhase::Destroyed,
+            a_rev: 3,
+            vol_rwo_owner: LocalVolumeOwner::NoOwner,
+            vz_disk_lock_owner: LocalVolumeOwner::NoOwner,
+            vol_formatted: true,
+            ..LocalVolumeContainerState::new()
+        };
+        assert!(
+            LocalVolumeContainerFsm::step(&ready_ack, &LocalVolumeContainerEvent::AckStopA).is_ok()
+        );
+        let mut bad = ready_ack.clone();
+        bad.a_phase = LocalContainerPhase::Stopping;
+        assert_eq!(
+            LocalVolumeContainerFsm::step(&bad, &LocalVolumeContainerEvent::AckStopA),
+            Err(LocalVolumeContainerError::VzDiskLockHeld)
+        );
+        let mut bad = ready_ack.clone();
+        bad.vz_disk_lock_owner = LocalVolumeOwner::ContainerA;
+        assert_eq!(
+            LocalVolumeContainerFsm::step(&bad, &LocalVolumeContainerEvent::AckStopA),
+            Err(LocalVolumeContainerError::VzDiskLockHeld)
+        );
+        let mut bad = ready_ack.clone();
+        bad.vol_rwo_owner = LocalVolumeOwner::ContainerA;
+        assert_eq!(
+            LocalVolumeContainerFsm::step(&bad, &LocalVolumeContainerEvent::AckStopA),
+            Err(LocalVolumeContainerError::RwoVolumeStillAttached)
+        );
+
+        // StartRecreateContainerB single-guard checks
+        assert!(
+            LocalVolumeContainerFsm::step(
+                &ready_ack,
+                &LocalVolumeContainerEvent::StartRecreateContainerB {
+                    posture: safe.clone(),
+                },
+            )
+            .is_ok()
+        );
+        let mut bad = ready_ack.clone();
+        bad.b_phase = LocalContainerPhase::Running;
+        assert_eq!(
+            LocalVolumeContainerFsm::step(
+                &bad,
+                &LocalVolumeContainerEvent::StartRecreateContainerB {
+                    posture: safe.clone(),
+                },
+            ),
+            Err(LocalVolumeContainerError::InvalidContainerPhase)
+        );
+        let mut bad = ready_ack.clone();
+        bad.a_phase = LocalContainerPhase::Stopping;
+        assert_eq!(
+            LocalVolumeContainerFsm::step(
+                &bad,
+                &LocalVolumeContainerEvent::StartRecreateContainerB {
+                    posture: safe.clone(),
+                },
+            ),
+            Err(LocalVolumeContainerError::InvalidContainerPhase)
+        );
+        let mut bad = ready_ack.clone();
+        bad.vz_disk_lock_owner = LocalVolumeOwner::ContainerA;
+        assert_eq!(
+            LocalVolumeContainerFsm::step(
+                &bad,
+                &LocalVolumeContainerEvent::StartRecreateContainerB {
+                    posture: safe.clone(),
+                },
+            ),
+            Err(LocalVolumeContainerError::VzDiskLockHeld)
+        );
+        let mut bad = ready_ack.clone();
+        bad.vol_rwo_owner = LocalVolumeOwner::ContainerA;
+        assert_eq!(
+            LocalVolumeContainerFsm::step(
+                &bad,
+                &LocalVolumeContainerEvent::StartRecreateContainerB {
+                    posture: safe.clone(),
+                },
+            ),
+            Err(LocalVolumeContainerError::RwoVolumeStillAttached)
+        );
+        let mut bad = ready_ack.clone();
+        bad.vol_formatted = false;
+        assert_eq!(
+            LocalVolumeContainerFsm::step(
+                &bad,
+                &LocalVolumeContainerEvent::StartRecreateContainerB { posture: safe },
+            ),
+            Err(LocalVolumeContainerError::VolumeNotFormattedForRecreate)
+        );
+
+        // Single-condition check_invariants assertions
+        let mut s = stopping.clone();
+        s.a_phase = LocalContainerPhase::Destroyed;
+        assert!(LocalVolumeContainerFsm::check_invariants(&s).is_err());
+        let mut s = stopping.clone();
+        s.vol_rwo_owner = LocalVolumeOwner::NoOwner;
+        assert!(LocalVolumeContainerFsm::check_invariants(&s).is_err());
+
+        let running_b = LocalVolumeContainerState {
+            a_phase: LocalContainerPhase::Destroyed,
+            a_rev: 3,
+            a_acked_stopped: true,
+            b_phase: LocalContainerPhase::Running,
+            b_rev: 1,
+            b_acked_started: true,
+            vol_rwo_owner: LocalVolumeOwner::ContainerB,
+            vz_disk_lock_owner: LocalVolumeOwner::ContainerB,
+            vol_formatted: true,
+            vol_mounted: true,
+            ..LocalVolumeContainerState::new()
+        };
+        assert!(LocalVolumeContainerFsm::check_invariants(&running_b).is_ok());
+
+        let mut s = running_b.clone();
+        s.b_acked_started = false;
+        s.b_phase = LocalContainerPhase::Absent;
+        assert!(LocalVolumeContainerFsm::check_invariants(&s).is_err());
+        let mut s = running_b.clone();
+        s.b_acked_started = false;
+        s.vol_rwo_owner = LocalVolumeOwner::NoOwner;
+        assert!(LocalVolumeContainerFsm::check_invariants(&s).is_err());
+
+        // vol_mounted single-condition checks
+        let mut s = stopping.clone();
+        s.vol_formatted = false;
+        assert!(LocalVolumeContainerFsm::check_invariants(&s).is_err());
+        let mut s = ready_ack.clone();
+        s.vol_mounted = true;
+        assert!(LocalVolumeContainerFsm::check_invariants(&s).is_err());
+
+        // a_acked_stopped single-condition checks (flip 1 of 4 at a time)
+        let acked_a = LocalVolumeContainerState {
+            a_acked_stopped: true,
+            ..ready_ack
+        };
+        assert!(LocalVolumeContainerFsm::check_invariants(&acked_a).is_ok());
+        let mut s = acked_a.clone();
+        s.a_phase = LocalContainerPhase::Stopping;
+        assert!(LocalVolumeContainerFsm::check_invariants(&s).is_err());
+        let mut s = acked_a.clone();
+        s.a_rev = 2;
+        assert!(LocalVolumeContainerFsm::check_invariants(&s).is_err());
+        let mut s = acked_a.clone();
+        s.vz_disk_lock_owner = LocalVolumeOwner::ContainerA;
+        assert!(LocalVolumeContainerFsm::check_invariants(&s).is_err());
+        let mut s = acked_a;
+        s.vol_rwo_owner = LocalVolumeOwner::ContainerA;
+        assert!(LocalVolumeContainerFsm::check_invariants(&s).is_err());
+
+        // b_acked_started single-condition checks (flip 1 of 5 at a time)
+        let mut s = running_b.clone();
+        s.b_phase = LocalContainerPhase::Absent;
+        s.vz_disk_lock_owner = LocalVolumeOwner::NoOwner;
+        s.vol_mounted = false;
+        assert!(LocalVolumeContainerFsm::check_invariants(&s).is_err());
+        let mut s = running_b.clone();
+        s.vol_rwo_owner = LocalVolumeOwner::NoOwner;
+        s.vz_disk_lock_owner = LocalVolumeOwner::NoOwner;
+        s.vol_mounted = false;
+        assert!(LocalVolumeContainerFsm::check_invariants(&s).is_err());
+        let mut s = running_b.clone();
+        s.vz_disk_lock_owner = LocalVolumeOwner::NoOwner;
+        s.vol_mounted = false;
+        assert!(LocalVolumeContainerFsm::check_invariants(&s).is_err());
+        let mut s = running_b.clone();
+        s.vol_formatted = false;
+        s.vol_mounted = false;
+        assert!(LocalVolumeContainerFsm::check_invariants(&s).is_err());
+        let mut s = running_b;
+        s.vol_mounted = false;
+        assert!(LocalVolumeContainerFsm::check_invariants(&s).is_err());
     }
 }

@@ -2768,10 +2768,7 @@ impl ManagedRuntime {
             Self::AppleVz(runtime) => runtime
                 .sandbox_vsock_path(id)
                 .map(SandboxIngressTarget::firecracker_vsock),
-            Self::LinuxNamespace(_)
-            | Self::Wsl(_)
-            | Self::Container(_)
-            | Self::InMemory(_) => None,
+            Self::LinuxNamespace(_) | Self::Wsl(_) | Self::Container(_) | Self::InMemory(_) => None,
         }
     }
 }

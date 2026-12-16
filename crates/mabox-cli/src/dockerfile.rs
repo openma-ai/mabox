@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use mabox_control::{DockerfileBuildSpec, TemplateBuildStep};
 use serde_json::json;
@@ -142,7 +142,9 @@ pub(crate) fn parse_dockerfile(content: &str) -> Result<ParsedDockerfile, String
                 })?;
                 let path = unquote_scalar(rest.trim());
                 if path.is_empty() {
-                    return Err(format!("Dockerfile line {line_no}: WORKDIR requires a path"));
+                    return Err(format!(
+                        "Dockerfile line {line_no}: WORKDIR requires a path"
+                    ));
                 }
                 stage
                     .instructions
@@ -341,10 +343,7 @@ pub(crate) fn transpile_dockerfile_native(
     {
         let mut env_list: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
         env_list.sort();
-        let exposed_strs: Vec<String> = exposed_ports
-            .iter()
-            .map(|p| format!("{p}/tcp"))
-            .collect();
+        let exposed_strs: Vec<String> = exposed_ports.iter().map(|p| format!("{p}/tcp")).collect();
         let image_cfg = json!({
             "env": env_list,
             "working_dir": workdir.clone().unwrap_or_default(),
@@ -473,18 +472,17 @@ fn emit_stage_steps(
                 dest,
                 mode,
             } => {
-                let expanded_dest = resolve_guest_path(
-                    &current_workdir,
-                    &expand_vars(dest, &combined_vars),
-                );
+                let expanded_dest =
+                    resolve_guest_path(&current_workdir, &expand_vars(dest, &combined_vars));
                 if from_stage.is_some() {
                     // Artifact was built in the earlier stage inside the same build VM.
                     let mut cp_cmds = Vec::new();
                     let dest_q = shell_sq(&expanded_dest);
                     if dest.ends_with('/') || sources.len() > 1 {
                         cp_cmds.push(format!("mkdir -p {dest_q}"));
-                    } else if let Some(parent) = Path::new(&expanded_dest).parent() {
-                        cp_cmds.push(format!("mkdir -p {}", shell_sq(&parent.display().to_string())));
+                    } else if let Some((parent, _)) = expanded_dest.rsplit_once('/') {
+                        let parent_dir = if parent.is_empty() { "/" } else { parent };
+                        cp_cmds.push(format!("mkdir -p {}", shell_sq(parent_dir)));
                     }
                     for src in sources {
                         let src_abs = resolve_guest_path("/", &expand_vars(src, &combined_vars));
@@ -805,7 +803,9 @@ fn parse_kv_pairs(
 ) -> Result<BTreeMap<String, String>, String> {
     let trimmed = rest.trim();
     if trimmed.is_empty() {
-        return Err(format!("Dockerfile line {line_no}: {kw} requires key/value"));
+        return Err(format!(
+            "Dockerfile line {line_no}: {kw} requires key/value"
+        ));
     }
     let mut map = BTreeMap::new();
     let tokens = shell_split_tokens(trimmed);
@@ -873,7 +873,9 @@ fn parse_copy_or_add(
 fn parse_shell_or_exec_as_shell(rest: &str, line_no: usize, kw: &str) -> Result<String, String> {
     let trimmed = rest.trim();
     if trimmed.is_empty() {
-        return Err(format!("Dockerfile line {line_no}: {kw} requires a command"));
+        return Err(format!(
+            "Dockerfile line {line_no}: {kw} requires a command"
+        ));
     }
     if trimmed.starts_with('[') {
         let argv = serde_json::from_str::<Vec<String>>(trimmed)
@@ -891,13 +893,19 @@ fn parse_shell_or_exec_as_shell(rest: &str, line_no: usize, kw: &str) -> Result<
 fn parse_entrypoint_or_cmd(rest: &str, line_no: usize, kw: &str) -> Result<Vec<String>, String> {
     let trimmed = rest.trim();
     if trimmed.is_empty() {
-        return Err(format!("Dockerfile line {line_no}: {kw} requires arguments"));
+        return Err(format!(
+            "Dockerfile line {line_no}: {kw} requires arguments"
+        ));
     }
     if trimmed.starts_with('[') {
         serde_json::from_str::<Vec<String>>(trimmed)
             .map_err(|e| format!("Dockerfile line {line_no}: invalid JSON {kw} form: {e}"))
     } else {
-        Ok(vec!["/bin/sh".to_owned(), "-c".to_owned(), trimmed.to_owned()])
+        Ok(vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            trimmed.to_owned(),
+        ])
     }
 }
 
@@ -989,22 +997,28 @@ fn expand_vars(input: &str, vars: &BTreeMap<String, String>) -> String {
 }
 
 fn resolve_guest_path(current_workdir: &str, raw: &str) -> String {
-    let base = if raw.starts_with('/') {
-        PathBuf::from(raw)
+    let normalized_raw = raw.replace('\\', "/");
+    let combined = if normalized_raw.starts_with('/') {
+        normalized_raw
     } else {
-        PathBuf::from(current_workdir).join(raw)
+        let base = current_workdir.replace('\\', "/");
+        format!("{}/{}", base.trim_end_matches('/'), normalized_raw)
     };
-    let mut normalized = PathBuf::from("/");
-    for comp in base.components() {
-        match comp {
-            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
-            Component::ParentDir => {
-                normalized.pop();
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in combined.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
             }
-            Component::Normal(part) => normalized.push(part),
+            part => parts.push(part),
         }
     }
-    normalized.display().to_string()
+    if parts.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("/{}", parts.join("/"))
+    }
 }
 
 fn load_dockerignore(context_dir: &Path) -> Vec<String> {
@@ -1045,10 +1059,8 @@ mod tests {
 
     #[test]
     fn parses_and_transpiles_single_and_multistage_dockerfiles() {
-        let dir = std::env::temp_dir().join(format!(
-            "mabox-dockerfile-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("mabox-dockerfile-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("src")).expect("mkdir");
         fs::write(dir.join("src/app.py"), "print('hi')\n").expect("write app");
@@ -1068,8 +1080,8 @@ ENTRYPOINT ["python3"]
 CMD ["/app/src/app.py"]
 "#;
         let parsed = parse_dockerfile(df).expect("parse dockerfile");
-        let plan = transpile_dockerfile_native(&parsed, &dir, None, &BTreeMap::new())
-            .expect("transpile");
+        let plan =
+            transpile_dockerfile_native(&parsed, &dir, None, &BTreeMap::new()).expect("transpile");
         assert_eq!(plan.base_image, "python:3.12-slim");
         assert_eq!(plan.workdir.as_deref(), Some("/app"));
         assert_eq!(plan.env.get("APP_ENV").map(String::as_str), Some("prod"));
@@ -1091,10 +1103,8 @@ CMD ["/app/src/app.py"]
 
     #[test]
     fn multistage_copy_from_prior_stage_works_natively() {
-        let dir = std::env::temp_dir().join(format!(
-            "mabox-dockerfile-ms-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("mabox-dockerfile-ms-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
         fs::write(dir.join("main.c"), "int main(){return 0;}\n").expect("write");

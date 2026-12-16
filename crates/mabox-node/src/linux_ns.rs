@@ -927,15 +927,15 @@ impl LinuxNamespaceRuntime {
         let airgapped = Self::is_airgapped(policy);
         let holder =
             match self.spawn_namespace_holder(&sandbox_dir, &rootfs_dir, airgapped, &bind_mounts) {
-            Ok(child) => Some(child),
-            Err(error) => {
-                if let Some(mut handle) = proxy_handle {
-                    handle.shutdown();
+                Ok(child) => Some(child),
+                Err(error) => {
+                    if let Some(mut handle) = proxy_handle {
+                        handle.shutdown();
+                    }
+                    let _ = fs::remove_dir_all(&sandbox_dir);
+                    return Err(error);
                 }
-                let _ = fs::remove_dir_all(&sandbox_dir);
-                return Err(error);
-            }
-        };
+            };
 
         self.last_telemetry.insert(
             id.clone(),

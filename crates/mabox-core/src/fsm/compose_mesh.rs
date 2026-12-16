@@ -268,12 +268,18 @@ impl VsockMeshComposeState {
 pub enum VsockMeshComposeEvent {
     BootDbAndBindRelay,
     DbHealthPassed,
-    StartDependentApp { condition: ComposeDependencyCondition },
+    StartDependentApp {
+        condition: ComposeDependencyCondition,
+    },
     AutopauseIdleDb,
-    VsockDial { same_tenant_and_network: bool },
+    VsockDial {
+        same_tenant_and_network: bool,
+    },
     CompleteDbWake,
     FailDbWake,
-    ForkStack { requested_child_vol_id: u64 },
+    ForkStack {
+        requested_child_vol_id: u64,
+    },
 }
 
 /// Pure effects emitted by [`VsockMeshComposeFsm`].
@@ -283,11 +289,20 @@ pub enum VsockMeshComposeEffect {
     MarkDbHealthy,
     StartAppSandbox,
     PauseIdleDbSandbox,
-    StartSingleFlightWake { round: u64 },
-    CoalesceOntoInflightWake { waiters: u64 },
-    WakeSettled { healthy: bool },
+    StartSingleFlightWake {
+        round: u64,
+    },
+    CoalesceOntoInflightWake {
+        waiters: u64,
+    },
+    WakeSettled {
+        healthy: bool,
+    },
     ForwardVerifiedMeshFlow,
-    CloneRwoVolumeForFork { parent_vol_id: u64, child_vol_id: u64 },
+    CloneRwoVolumeForFork {
+        parent_vol_id: u64,
+        child_vol_id: u64,
+    },
 }
 
 /// Pure Sans-I/O state machine for zero-`sudo` `vsock:1030` `PrivateMesh`
@@ -472,18 +487,11 @@ impl PureStateMachine for VsockMeshComposeFsm {
         if state.wake_waiters > MAX_COALESCED_MESH_WAKE_WAITERS {
             return Err("INV-S39: single-flight wake waiter budget exceeded");
         }
-        if state.wake_waiters > 0
-            && (!state.wake_inflight || state.db_phase != ComposeServicePhase::Waking)
-        {
-            return Err("INV-S39: wake waiters exist without an active Waking transition");
+        if (state.wake_waiters > 0) != state.wake_inflight {
+            return Err("INV-S39: wake waiters and wake_inflight latch must match");
         }
-        if state.wake_inflight
-            && (state.db_phase != ComposeServicePhase::Waking || state.wake_waiters == 0)
-        {
-            return Err("INV-S39: wake_inflight requires Waking phase and >= 1 waiter");
-        }
-        if state.db_phase == ComposeServicePhase::Waking && !state.wake_inflight {
-            return Err("INV-S39: Waking phase requires wake_inflight latch");
+        if (state.db_phase == ComposeServicePhase::Waking) != state.wake_inflight {
+            return Err("INV-S39: Waking phase and wake_inflight latch must match");
         }
         if state.flow_served && (!state.relay_bound || state.app_phase != ComposeAppPhase::Running)
         {
@@ -603,5 +611,177 @@ mod tests {
         leaked_waiter.db_phase = ComposeServicePhase::Healthy;
         leaked_waiter.wake_waiters = 1;
         assert!(VsockMeshComposeFsm::check_invariants(&leaked_waiter).is_err());
+    }
+
+    #[test]
+    fn step_guards_and_single_condition_invariants_are_strict() {
+        let healthy = VsockMeshComposeState {
+            db_phase: ComposeServicePhase::Healthy,
+            relay_bound: true,
+            app_phase: ComposeAppPhase::Running,
+            ..VsockMeshComposeState::new()
+        };
+
+        // AutopauseIdleDb rejects non-Healthy, wake_inflight, or wake_waiters != 0
+        assert_eq!(
+            VsockMeshComposeFsm::step(&healthy, &VsockMeshComposeEvent::AutopauseIdleDb)
+                .expect("healthy idle db pauses")
+                .state
+                .db_phase,
+            ComposeServicePhase::Paused
+        );
+        let mut bad = healthy.clone();
+        bad.db_phase = ComposeServicePhase::Paused;
+        assert_eq!(
+            VsockMeshComposeFsm::step(&bad, &VsockMeshComposeEvent::AutopauseIdleDb),
+            Err(ComposeMeshError::InvalidPhase)
+        );
+        let mut bad = healthy.clone();
+        bad.wake_inflight = true;
+        assert_eq!(
+            VsockMeshComposeFsm::step(&bad, &VsockMeshComposeEvent::AutopauseIdleDb),
+            Err(ComposeMeshError::InvalidPhase)
+        );
+        let mut bad = healthy.clone();
+        bad.wake_waiters = 1;
+        assert_eq!(
+            VsockMeshComposeFsm::step(&bad, &VsockMeshComposeEvent::AutopauseIdleDb),
+            Err(ComposeMeshError::InvalidPhase)
+        );
+
+        // Cross-tenant / cross-network VsockDial rejected
+        assert_eq!(
+            VsockMeshComposeFsm::step(
+                &healthy,
+                &VsockMeshComposeEvent::VsockDial {
+                    same_tenant_and_network: false,
+                },
+            ),
+            Err(ComposeMeshError::CrossTenantOrCrossNetworkDialDenied)
+        );
+
+        // Waking coalescing: !wake_inflight rejected, waiter increment 1 -> 2, cap rejected
+        let waking_no_flag = VsockMeshComposeState {
+            db_phase: ComposeServicePhase::Waking,
+            relay_bound: true,
+            wake_inflight: false,
+            wake_waiters: 1,
+            ..VsockMeshComposeState::new()
+        };
+        assert_eq!(
+            VsockMeshComposeFsm::step(
+                &waking_no_flag,
+                &VsockMeshComposeEvent::VsockDial {
+                    same_tenant_and_network: true,
+                },
+            ),
+            Err(ComposeMeshError::WakeWaiterBudgetExceeded)
+        );
+        let waking_one = VsockMeshComposeState {
+            db_phase: ComposeServicePhase::Waking,
+            relay_bound: true,
+            wake_inflight: true,
+            wake_waiters: 1,
+            ..VsockMeshComposeState::new()
+        };
+        let coalesced = VsockMeshComposeFsm::step(
+            &waking_one,
+            &VsockMeshComposeEvent::VsockDial {
+                same_tenant_and_network: true,
+            },
+        )
+        .expect("second waiter coalesces");
+        assert_eq!(coalesced.state.wake_waiters, 2);
+        let waking_full = VsockMeshComposeState {
+            wake_waiters: MAX_COALESCED_MESH_WAKE_WAITERS,
+            ..waking_one.clone()
+        };
+        assert_eq!(
+            VsockMeshComposeFsm::step(
+                &waking_full,
+                &VsockMeshComposeEvent::VsockDial {
+                    same_tenant_and_network: true,
+                },
+            ),
+            Err(ComposeMeshError::WakeWaiterBudgetExceeded)
+        );
+
+        // CompleteDbWake and FailDbWake require BOTH Waking and wake_inflight
+        for ev in [
+            VsockMeshComposeEvent::CompleteDbWake,
+            VsockMeshComposeEvent::FailDbWake,
+        ] {
+            assert!(VsockMeshComposeFsm::step(&waking_one, &ev).is_ok());
+            assert_eq!(
+                VsockMeshComposeFsm::step(&waking_no_flag, &ev),
+                Err(ComposeMeshError::InvalidPhase)
+            );
+            let mut wrong_phase = waking_one.clone();
+            wrong_phase.db_phase = ComposeServicePhase::Paused;
+            assert_eq!(
+                VsockMeshComposeFsm::step(&wrong_phase, &ev),
+                Err(ComposeMeshError::InvalidPhase)
+            );
+        }
+
+        // ForkStack guards
+        let mut already_forked = healthy.clone();
+        already_forked.fork_vol_id = Some(2);
+        assert_eq!(
+            VsockMeshComposeFsm::step(
+                &already_forked,
+                &VsockMeshComposeEvent::ForkStack {
+                    requested_child_vol_id: 3,
+                },
+            ),
+            Err(ComposeMeshError::InvalidPhase)
+        );
+        let stopped = VsockMeshComposeState::new();
+        assert_eq!(
+            VsockMeshComposeFsm::step(
+                &stopped,
+                &VsockMeshComposeEvent::ForkStack {
+                    requested_child_vol_id: 2,
+                },
+            ),
+            Err(ComposeMeshError::InvalidPhase)
+        );
+        assert_eq!(
+            VsockMeshComposeFsm::step(
+                &healthy,
+                &VsockMeshComposeEvent::ForkStack {
+                    requested_child_vol_id: 0,
+                },
+            ),
+            Err(ComposeMeshError::ForkVolumeCollidesWithParent)
+        );
+        assert!(
+            VsockMeshComposeFsm::step(
+                &healthy,
+                &VsockMeshComposeEvent::ForkStack {
+                    requested_child_vol_id: 2,
+                },
+            )
+            .is_ok()
+        );
+
+        // Single-condition check_invariants assertions
+        let mut s = waking_one.clone();
+        s.db_phase = ComposeServicePhase::Healthy;
+        assert!(VsockMeshComposeFsm::check_invariants(&s).is_err());
+
+        let mut s = waking_one.clone();
+        s.wake_waiters = 0;
+        assert!(VsockMeshComposeFsm::check_invariants(&s).is_err());
+
+        let mut s = healthy.clone();
+        s.flow_served = true;
+        s.relay_bound = false;
+        assert!(VsockMeshComposeFsm::check_invariants(&s).is_err());
+
+        let mut s = healthy;
+        s.flow_served = true;
+        s.app_phase = ComposeAppPhase::Stopped;
+        assert!(VsockMeshComposeFsm::check_invariants(&s).is_err());
     }
 }

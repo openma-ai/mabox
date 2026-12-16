@@ -9,6 +9,8 @@
 //! Swarm / `docker push` requests return explicit `501 Not Implemented` / `400 Bad Request`
 //! errors rather than compromising microVM isolation.
 
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -57,17 +59,18 @@ pub(crate) fn validate_docker_host_config(host_cfg: &Value) -> Result<(), (u16, 
         DockerHostConfigPosture, evaluate_docker_host_config_admission,
     };
 
-    let binds_docker_socket = host_cfg
-        .get("Binds")
-        .and_then(Value::as_array)
-        .is_some_and(|binds| {
-            binds.iter().filter_map(Value::as_str).any(|bind| {
-                bind.split_once(':').is_some_and(|(src, _)| {
-                    let lower = src.to_ascii_lowercase();
-                    lower.ends_with("docker.sock") || lower.contains("/docker.sock")
+    let binds_docker_socket =
+        host_cfg
+            .get("Binds")
+            .and_then(Value::as_array)
+            .is_some_and(|binds| {
+                binds.iter().filter_map(Value::as_str).any(|bind| {
+                    bind.split_once(':').is_some_and(|(src, _)| {
+                        let lower = src.to_ascii_lowercase();
+                        lower.ends_with("docker.sock") || lower.contains("/docker.sock")
+                    })
                 })
-            })
-        });
+            });
     let has_host_devices = host_cfg
         .get("Devices")
         .and_then(Value::as_array)
@@ -474,8 +477,13 @@ where
             break;
         }
 
-        let resp = dispatch_docker_request(&state, &req.method, &normalized_path, &req.query, &req.body).await;
-        if write_http_response(&mut stream, &resp, keep_alive).await.is_err() {
+        let resp =
+            dispatch_docker_request(&state, &req.method, &normalized_path, &req.query, &req.body)
+                .await;
+        if write_http_response(&mut stream, &resp, keep_alive)
+            .await
+            .is_err()
+        {
             break;
         }
         if !keep_alive {
@@ -651,7 +659,10 @@ async fn dispatch_docker_request(
                 }
                 ("PUT", "archive") => handle_container_archive_put(state, &cid, query, body).await,
                 ("POST", "resize") => DockerHttpResponse::no_content(),
-                _ => DockerHttpResponse::error(404, format!("unsupported container endpoint {method} {path}")),
+                _ => DockerHttpResponse::error(
+                    404,
+                    format!("unsupported container endpoint {method} {path}"),
+                ),
             };
         } else if method == "DELETE" {
             let cid = percent_decode(rest);
@@ -692,7 +703,12 @@ async fn dispatch_docker_request(
     if path == "/volumes" && method == "GET" {
         let (_, raw) = state
             .control_server
-            .dispatch_json("GET", &format!("/v1/volumes?tenant={}", state.tenant), None, &[])
+            .dispatch_json(
+                "GET",
+                &format!("/v1/volumes?tenant={}", state.tenant),
+                None,
+                &[],
+            )
             .await;
         let parsed: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({}));
         let stored_labels = state.volume_labels.lock().await;
@@ -701,9 +717,7 @@ async fn dispatch_docker_request(
             arr.iter()
                 .filter_map(|v| {
                     let mabox_id = v["volume_id"].as_str().unwrap_or_default();
-                    let name = stored_names
-                        .get(mabox_id)
-                        .map_or(mabox_id, String::as_str);
+                    let name = stored_names.get(mabox_id).map_or(mabox_id, String::as_str);
                     let mut labels = json_object_to_btreemap(v.get("labels"));
                     if let Some(extra) = stored_labels.get(mabox_id) {
                         for (k, val) in extra {
@@ -809,7 +823,10 @@ async fn dispatch_docker_request(
                 )
                 .await;
             if status >= 400 {
-                return DockerHttpResponse::error(status, format!("failed deleting volume {decoded}"));
+                return DockerHttpResponse::error(
+                    status,
+                    format!("failed deleting volume {decoded}"),
+                );
             }
             return DockerHttpResponse::no_content();
         }
@@ -819,7 +836,12 @@ async fn dispatch_docker_request(
     if path == "/networks" && method == "GET" {
         let (_, raw) = state
             .control_server
-            .dispatch_json("GET", &format!("/v1/networks?tenant={}", state.tenant), None, &[])
+            .dispatch_json(
+                "GET",
+                &format!("/v1/networks?tenant={}", state.tenant),
+                None,
+                &[],
+            )
             .await;
         let parsed: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({}));
         let stored_labels = state.network_labels.lock().await;
@@ -840,9 +862,7 @@ async fn dispatch_docker_request(
         if let Some(arr) = parsed["networks"].as_array() {
             for net in arr {
                 let mabox_id = net["network_id"].as_str().unwrap_or_default();
-                let name = stored_names
-                    .get(mabox_id)
-                    .map_or(mabox_id, String::as_str);
+                let name = stored_names.get(mabox_id).map_or(mabox_id, String::as_str);
                 let labels = stored_labels.get(mabox_id).cloned().unwrap_or_default();
                 if !matches_docker_filters(query, mabox_id, name, &labels, None) {
                     continue;
@@ -966,7 +986,10 @@ async fn dispatch_docker_request(
         }
     }
 
-    DockerHttpResponse::error(404, format!("unsupported Docker Engine API route: {method} {path}"))
+    DockerHttpResponse::error(
+        404,
+        format!("unsupported Docker Engine API route: {method} {path}"),
+    )
 }
 
 async fn handle_image_create(state: &Arc<DockerShimState>, query: &str) -> DockerHttpResponse {
@@ -1043,13 +1066,10 @@ async fn handle_container_create(
     let seq = DOCKER_SEQ.fetch_add(1, Ordering::Relaxed);
     let container_id = sha256_hex(format!("mabox-dkr-{}-{seq}", unix_now_secs()).as_bytes());
     let short_id = &container_id[..12];
-    let name = params
-        .get("name")
-        .filter(|n| !n.is_empty())
-        .map_or_else(
-            || format!("/mabox-{short_id}"),
-            |n| format!("/{}", n.trim_start_matches('/')),
-        );
+    let name = params.get("name").filter(|n| !n.is_empty()).map_or_else(
+        || format!("/mabox-{short_id}"),
+        |n| format!("/{}", n.trim_start_matches('/')),
+    );
     let sandbox_id = format!("dkr-{short_id}");
 
     let entrypoint = json_string_array(req.get("Entrypoint"));
@@ -1271,7 +1291,10 @@ async fn handle_container_create(
 }
 
 #[allow(clippy::too_many_lines)]
-async fn handle_container_start(state: &Arc<DockerShimState>, id_or_name: &str) -> DockerHttpResponse {
+async fn handle_container_start(
+    state: &Arc<DockerShimState>,
+    id_or_name: &str,
+) -> DockerHttpResponse {
     let Some(cid) = state.resolve_container_id(id_or_name).await else {
         return DockerHttpResponse::error(404, format!("No such container: {id_or_name}"));
     };
@@ -1364,7 +1387,10 @@ async fn handle_container_start(state: &Arc<DockerShimState>, id_or_name: &str) 
     if status >= 400 {
         return DockerHttpResponse::error(
             500,
-            format!("failed creating mabox sandbox: {}", String::from_utf8_lossy(&raw)),
+            format!(
+                "failed creating mabox sandbox: {}",
+                String::from_utf8_lossy(&raw)
+            ),
         );
     }
     let created: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({}));
@@ -1415,9 +1441,7 @@ async fn handle_container_start(state: &Arc<DockerShimState>, id_or_name: &str) 
                     break;
                 }
                 if phase == "Failed" || phase == "Cancelled" {
-                    let err = op_obj["error"]
-                        .as_str()
-                        .unwrap_or("sandbox start failed");
+                    let err = op_obj["error"].as_str().unwrap_or("sandbox start failed");
                     return DockerHttpResponse::error(500, format!("sandbox start failed: {err}"));
                 }
             }
@@ -1491,7 +1515,10 @@ async fn handle_container_start(state: &Arc<DockerShimState>, id_or_name: &str) 
 }
 
 #[allow(clippy::too_many_lines)]
-async fn handle_container_stop(state: &Arc<DockerShimState>, id_or_name: &str) -> DockerHttpResponse {
+async fn handle_container_stop(
+    state: &Arc<DockerShimState>,
+    id_or_name: &str,
+) -> DockerHttpResponse {
     let Some(cid) = state.resolve_container_id(id_or_name).await else {
         return DockerHttpResponse::error(404, format!("No such container: {id_or_name}"));
     };
@@ -1550,9 +1577,7 @@ async fn handle_container_stop(state: &Arc<DockerShimState>, id_or_name: &str) -
                 if ost == 200
                     && let Ok(ov) = serde_json::from_slice::<Value>(&oraw)
                 {
-                    let phase = ov
-                        .get("operation")
-                        .unwrap_or(&ov)["phase"]
+                    let phase = ov.get("operation").unwrap_or(&ov)["phase"]
                         .as_str()
                         .unwrap_or_default();
                     if matches!(phase, "Succeeded" | "Failed" | "Cancelled") {
@@ -1659,7 +1684,10 @@ async fn handle_container_delete(
         let _ = handle_container_stop(state, &cid).await;
     }
     if let Some(removed) = state.containers.lock().await.remove(&cid) {
-        state.ingress_manager.unbind_sandbox(&removed.sandbox_id).await;
+        state
+            .ingress_manager
+            .unbind_sandbox(&removed.sandbox_id)
+            .await;
         state.emit_event(
             "container",
             "destroy",
@@ -1670,7 +1698,10 @@ async fn handle_container_delete(
     DockerHttpResponse::no_content()
 }
 
-async fn handle_container_wait(state: &Arc<DockerShimState>, id_or_name: &str) -> DockerHttpResponse {
+async fn handle_container_wait(
+    state: &Arc<DockerShimState>,
+    id_or_name: &str,
+) -> DockerHttpResponse {
     let Some(cid) = state.resolve_container_id(id_or_name).await else {
         return DockerHttpResponse::error(404, format!("No such container: {id_or_name}"));
     };
@@ -1863,7 +1894,10 @@ async fn handle_container_logs(
     if let Ok(sb_id) = SandboxId::new(sandbox_id.clone()) {
         let shard = &state.shards[worker_shard_index(&sandbox_id, state.shards.len())];
         let guard = shard.lock().await;
-        if let Ok(status) = guard.agent().runtime().get_service_process_status(&sb_id, 65_536)
+        if let Ok(status) = guard
+            .agent()
+            .runtime()
+            .get_service_process_status(&sb_id, 65_536)
             && !status.recent_logs.is_empty()
         {
             stdout_buf = status.recent_logs;
@@ -1909,7 +1943,10 @@ async fn handle_container_archive_get(
         (rec.tenant.clone(), rec.sandbox_id.clone())
     };
     let params = parse_query_params(query);
-    let target_path = params.get("path").cloned().unwrap_or_else(|| "/".to_owned());
+    let target_path = params
+        .get("path")
+        .cloned()
+        .unwrap_or_else(|| "/".to_owned());
     let path_stat_json = json!({
         "name": Path::new(&target_path)
             .file_name()
@@ -1971,7 +2008,10 @@ async fn handle_container_archive_put(
         (rec.tenant.clone(), rec.sandbox_id.clone())
     };
     let params = parse_query_params(query);
-    let target_path = params.get("path").cloned().unwrap_or_else(|| "/".to_owned());
+    let target_path = params
+        .get("path")
+        .cloned()
+        .unwrap_or_else(|| "/".to_owned());
     let (status, raw) = state
         .control_server
         .dispatch_json(
@@ -2133,12 +2173,7 @@ async fn handle_exec_start<S>(
         while tokio::time::Instant::now() < deadline {
             let (st, poll_raw) = state
                 .control_server
-                .dispatch_json(
-                    "GET",
-                    &format!("/v1/exec/{op_id}?wait_ms=5000"),
-                    None,
-                    &[],
-                )
+                .dispatch_json("GET", &format!("/v1/exec/{op_id}?wait_ms=5000"), None, &[])
                 .await;
             if st == 200
                 && let Ok(val) = serde_json::from_slice::<Value>(&poll_raw)
@@ -2734,7 +2769,9 @@ mod tests {
             body: Option<&str>,
             upgrade: bool,
         ) -> (u16, String) {
-            let mut s = tokio::net::UnixStream::connect(sock).await.expect("connect sock");
+            let mut s = tokio::net::UnixStream::connect(sock)
+                .await
+                .expect("connect sock");
             let body_bytes = body.map_or(&[][..], str::as_bytes);
             let mut raw = format!(
                 "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n",
@@ -2896,7 +2933,10 @@ mod tests {
         assert_eq!(st, 204);
 
         running.shutdown().await;
-        assert!(!sock_path.exists(), "docker.sock must be cleaned up on shutdown");
+        assert!(
+            !sock_path.exists(),
+            "docker.sock must be cleaned up on shutdown"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

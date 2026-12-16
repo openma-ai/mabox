@@ -21,8 +21,6 @@ use std::thread;
 use std::time::Duration;
 
 #[cfg(unix)]
-use std::collections::HashSet;
-#[cfg(unix)]
 use mabox_guest_agent::{GuestAgent, GuestMeshPeerRoute};
 #[cfg(target_os = "linux")]
 use mabox_protocol::GUEST_VFS_VSOCK_PORT;
@@ -34,6 +32,8 @@ use mabox_protocol::{
 };
 #[cfg(unix)]
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+#[cfg(unix)]
+use std::collections::HashSet;
 #[cfg(unix)]
 use vsock::{VMADDR_CID_ANY, VMADDR_CID_HOST, VsockAddr, VsockListener, VsockStream};
 

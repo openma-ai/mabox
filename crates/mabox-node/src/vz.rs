@@ -2687,9 +2687,8 @@ impl AppleVzRuntime {
                 mount.name, vol_cfg.driver
             )));
         }
-        let safe_tenant =
-            crate::storage_mounts::sanitize_volume_path_segment(tenant, "tenant")
-                .map_err(AppleVzRuntimeError::Policy)?;
+        let safe_tenant = crate::storage_mounts::sanitize_volume_path_segment(tenant, "tenant")
+            .map_err(AppleVzRuntimeError::Policy)?;
         let safe_vol =
             crate::storage_mounts::sanitize_volume_path_segment(&vol_cfg.volume_id, "volume_id")
                 .map_err(AppleVzRuntimeError::Policy)?;
@@ -3099,11 +3098,7 @@ impl AppleVzRuntime {
                 && !skip_mounts
                 && crate::policy_requests_oci_service(policy)
             {
-                let _ = crate::maybe_start_oci_service_process(
-                    &guest_agent,
-                    policy,
-                    &default_env,
-                );
+                let _ = crate::maybe_start_oci_service_process(&guest_agent, policy, &default_env);
             }
             if let Some(target_mib) = settings.initial_balloon_target_mib {
                 let target_bytes = target_mib.saturating_mul(1024 * 1024);
@@ -3354,7 +3349,8 @@ impl AppleVzRuntime {
                         &vol_cfg.volume_id,
                         "volume_id",
                     ),
-                ) {
+                )
+            {
                 let forked_path = crate::storage_mounts::resolve_persistent_volume_backing_path(
                     &volumes_root,
                     &st,
@@ -5202,7 +5198,11 @@ mod tests {
         )
         .expect("volume script should be generated");
         assert!(vol_script.contains("mkfs.ext4 -F -q -L mabox-vol /dev/vdb"));
-        assert!(vol_script.contains("mount -t ext4 -o noatime,nodiratime /dev/vdb '/var/lib/postgresql/data'"));
+        assert!(
+            vol_script.contains(
+                "mount -t ext4 -o noatime,nodiratime /dev/vdb '/var/lib/postgresql/data'"
+            )
+        );
     }
 
     #[test]
@@ -5240,9 +5240,8 @@ mod tests {
             ..mabox_control::MountSpec::default()
         });
 
-        let prepared =
-            AppleVzRuntime::prepare_host_shares(&sandbox_dir, &volumes_root, &policy)
-                .expect("prepare volume mount");
+        let prepared = AppleVzRuntime::prepare_host_shares(&sandbox_dir, &volumes_root, &policy)
+            .expect("prepare volume mount");
         assert_eq!(prepared.extra_disks.len(), 1);
         assert!(prepared.extra_disks[0].sync_full);
         assert!(!prepared.extra_disks[0].read_only);

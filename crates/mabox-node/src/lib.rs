@@ -2501,7 +2501,10 @@ pub(crate) fn maybe_start_oci_service_process(
                 (String::new(), Vec::new())
             }
         } else {
-            ("/bin/sh".to_owned(), vec!["-c".to_owned(), raw_cmd.to_owned()])
+            (
+                "/bin/sh".to_owned(),
+                vec!["-c".to_owned(), raw_cmd.to_owned()],
+            )
         }
     } else {
         (String::new(), Vec::new())
@@ -5823,8 +5826,8 @@ impl FirecrackerRuntime {
                 .name("mabox-guest-defaults".to_owned())
                 .spawn(move || {
                     if !default_env.is_empty() || default_cwd.is_some() {
-                        let _ = sync_client
-                            .configure_defaults(&default_env, default_cwd.as_deref());
+                        let _ =
+                            sync_client.configure_defaults(&default_env, default_cwd.as_deref());
                     }
                     if should_start_service {
                         let _ = maybe_start_oci_service_process(
@@ -10675,10 +10678,7 @@ impl GuestAgentClient {
         signal: mabox_protocol::ExecSignal,
         grace_ms: u64,
     ) -> Result<(Option<i32>, bool), GuestAgentError> {
-        let frame = Frame::new(
-            request_id,
-            Payload::StopServiceProcess { signal, grace_ms },
-        );
+        let frame = Frame::new(request_id, Payload::StopServiceProcess { signal, grace_ms });
         let response = self.single_round_trip(&frame)?;
         match response.payload {
             Payload::ServiceProcessExited {

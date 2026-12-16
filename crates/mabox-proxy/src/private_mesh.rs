@@ -3084,10 +3084,8 @@ mod tests {
             },
         });
 
-        let uds_path = std::env::temp_dir().join(format!(
-            "mabox-vsock-mesh-test-{}.sock",
-            std::process::id()
-        ));
+        let uds_path =
+            std::env::temp_dir().join(format!("mabox-vsock-mesh-test-{}.sock", std::process::id()));
         let caller = MeshCallerContext {
             tenant: "acme".to_owned(),
             network_id: Some("stack".to_owned()),

@@ -3644,10 +3644,8 @@ impl ControlServer {
             mabox_core::SandboxState::Paused | mabox_core::SandboxState::Dormant
         ) {
             if rec.assigned_node.is_some() {
-                let idem = IdempotencyKey::new(format!(
-                    "wake-{tenant}-{sandbox}-rev{}",
-                    rec.revision
-                ))?;
+                let idem =
+                    IdempotencyKey::new(format!("wake-{tenant}-{sandbox}-rev{}", rec.revision))?;
                 let op = self
                     .repo
                     .request_node_command(

@@ -336,11 +336,11 @@ async fn compose_up(
 
         // Publish ports & primary service port.
         flags.publish_ports = svc.ports.clone();
-        if let Some(first_spec) = svc
-            .ports
-            .first()
-            .and_then(|raw| crate::dev_ingress::parse_publish_ports(raw).into_iter().next())
-        {
+        if let Some(first_spec) = svc.ports.first().and_then(|raw| {
+            crate::dev_ingress::parse_publish_ports(raw)
+                .into_iter()
+                .next()
+        }) {
             flags.service_port = Some(first_spec.guest_port);
         }
 
@@ -532,7 +532,11 @@ async fn compose_logs(
                 target_service = Some(other.to_owned());
                 i += 1;
             }
-            other => return Err(format!("unknown argument for `mabox compose logs`: {other}")),
+            other => {
+                return Err(format!(
+                    "unknown argument for `mabox compose logs`: {other}"
+                ));
+            }
         }
     }
     let client = globals.client()?;
@@ -543,7 +547,9 @@ async fn compose_logs(
     for svc_name in services {
         let sandbox_id = compose_sandbox_id(project, &svc_name);
         if let Ok(resp) = client
-            .get_json::<Value>(&format!("/_mabox/agent/{sandbox_id}/logs?tail={tail_bytes}"))
+            .get_json::<Value>(&format!(
+                "/_mabox/agent/{sandbox_id}/logs?tail={tail_bytes}"
+            ))
             .await
             && let Some(text) = resp["logs"].as_str()
         {
@@ -659,6 +665,7 @@ async fn compose_snapshot(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 async fn compose_fork(
     globals: &GlobalOpts,
     project: &str,
@@ -675,22 +682,25 @@ async fn compose_fork(
                 snap_name = Some(other.to_owned());
                 i += 1;
             }
-            other => return Err(format!("unknown argument for `mabox compose fork`: {other}")),
+            other => {
+                return Err(format!(
+                    "unknown argument for `mabox compose fork`: {other}"
+                ));
+            }
         }
     }
-    let snap_name =
-        snap_name.ok_or_else(|| "usage: mabox compose fork <SNAPSHOT_NAME> --as <NEW_PROJECT>".to_owned())?;
+    let snap_name = snap_name
+        .ok_or_else(|| "usage: mabox compose fork <SNAPSHOT_NAME> --as <NEW_PROJECT>".to_owned())?;
     let target_project = new_project.unwrap_or_else(|| format!("{project}-{snap_name}"));
     let manifest_path = compose_snapshot_manifest_path(project, &snap_name);
-    let manifest: ComposeStackSnapshotManifest = serde_json::from_slice(
-        &fs::read(&manifest_path).map_err(|e| {
+    let manifest: ComposeStackSnapshotManifest =
+        serde_json::from_slice(&fs::read(&manifest_path).map_err(|e| {
             format!(
                 "compose snapshot {snap_name:?} not found at {}: {e}",
                 manifest_path.display()
             )
-        })?,
-    )
-    .map_err(|e| format!("corrupt compose snapshot manifest: {e}"))?;
+        })?)
+        .map_err(|e| format!("corrupt compose snapshot manifest: {e}"))?;
 
     let client = globals.client()?;
     let target_network = format!("compose-{target_project}");
@@ -875,7 +885,10 @@ fn resolve_compose_file(explicit: Option<&Path>) -> Result<PathBuf, String> {
             return Ok(p);
         }
     }
-    Err("no compose.yaml / docker-compose.yml found in current directory (pass -f <FILE>)".to_owned())
+    Err(
+        "no compose.yaml / docker-compose.yml found in current directory (pass -f <FILE>)"
+            .to_owned(),
+    )
 }
 
 fn parse_compose_volume_spec(
@@ -928,9 +941,7 @@ fn parse_compose_volume_spec(
 /// covering every service's declared ports (and well-known middleware defaults
 /// for Postgres/Redis/MySQL/MinIO/HTTP when `ports:` is omitted).
 #[must_use]
-pub(crate) fn build_compose_mesh_peers_env(
-    services: &BTreeMap<String, ComposeService>,
-) -> String {
+pub(crate) fn build_compose_mesh_peers_env(services: &BTreeMap<String, ComposeService>) -> String {
     let mut entries = Vec::new();
     for (idx, (svc_name, svc)) in services.iter().enumerate() {
         let octet = u8::try_from((idx % 250) + 2).unwrap_or(2);
@@ -943,7 +954,11 @@ pub(crate) fn build_compose_mesh_peers_env(
             }
         }
         if ports.is_empty() {
-            let img = svc.image.as_deref().unwrap_or_default().to_ascii_lowercase();
+            let img = svc
+                .image
+                .as_deref()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
             if img.contains("postgres") || svc_name.contains("postgres") || svc_name == "db" {
                 ports.insert(5432);
             } else if img.contains("redis") || svc_name.contains("redis") {
@@ -1160,7 +1175,11 @@ fn parse_compose_build(val: &Value) -> Result<ComposeBuildSpec, String> {
 
 fn parse_string_or_vec(val: &Value) -> Vec<String> {
     match val {
-        Value::String(s) => vec!["/bin/sh".to_owned(), "-c".to_owned(), interpolate_env_vars(s)],
+        Value::String(s) => vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            interpolate_env_vars(s),
+        ],
         Value::Array(arr) => arr
             .iter()
             .filter_map(value_as_scalar_string)
@@ -1237,7 +1256,9 @@ fn interpolate_env_vars(input: &str) -> String {
 
 fn strip_quotes(s: &str) -> String {
     let b = s.as_bytes();
-    if b.len() >= 2 && ((b[0] == b'"' && b[b.len() - 1] == b'"') || (b[0] == b'\'' && b[b.len() - 1] == b'\'')) {
+    if b.len() >= 2
+        && ((b[0] == b'"' && b[b.len() - 1] == b'"') || (b[0] == b'\'' && b[b.len() - 1] == b'\''))
+    {
         s[1..s.len() - 1].to_owned()
     } else {
         s.to_owned()
@@ -1262,7 +1283,10 @@ pub(crate) fn parse_yaml_subset_to_json(raw: &str) -> Result<Value, String> {
     for line in raw.lines() {
         let stripped = strip_yaml_comment(line);
         let trimmed_end = stripped.trim_end();
-        if trimmed_end.trim().is_empty() || trimmed_end.trim() == "---" || trimmed_end.trim() == "..." {
+        if trimmed_end.trim().is_empty()
+            || trimmed_end.trim() == "---"
+            || trimmed_end.trim() == "..."
+        {
             continue;
         }
         let indent = trimmed_end.bytes().take_while(|b| *b == b' ').count();
@@ -1278,7 +1302,11 @@ pub(crate) fn parse_yaml_subset_to_json(raw: &str) -> Result<Value, String> {
     parse_yaml_block(&lines, &mut pos, lines[0].indent)
 }
 
-fn parse_yaml_block(lines: &[YamlLine<'_>], pos: &mut usize, min_indent: usize) -> Result<Value, String> {
+fn parse_yaml_block(
+    lines: &[YamlLine<'_>],
+    pos: &mut usize,
+    min_indent: usize,
+) -> Result<Value, String> {
     if *pos >= lines.len() {
         return Ok(Value::Null);
     }
@@ -1289,7 +1317,11 @@ fn parse_yaml_block(lines: &[YamlLine<'_>], pos: &mut usize, min_indent: usize) 
     }
 }
 
-fn parse_yaml_seq(lines: &[YamlLine<'_>], pos: &mut usize, seq_indent: usize) -> Result<Value, String> {
+fn parse_yaml_seq(
+    lines: &[YamlLine<'_>],
+    pos: &mut usize,
+    seq_indent: usize,
+) -> Result<Value, String> {
     let mut arr = Vec::new();
     while *pos < lines.len() {
         let line = &lines[*pos];
@@ -1344,7 +1376,11 @@ fn parse_yaml_seq(lines: &[YamlLine<'_>], pos: &mut usize, seq_indent: usize) ->
     Ok(Value::Array(arr))
 }
 
-fn parse_yaml_map(lines: &[YamlLine<'_>], pos: &mut usize, map_indent: usize) -> Result<Value, String> {
+fn parse_yaml_map(
+    lines: &[YamlLine<'_>],
+    pos: &mut usize,
+    map_indent: usize,
+) -> Result<Value, String> {
     let mut map = Map::new();
     while *pos < lines.len() {
         let line = &lines[*pos];
@@ -1390,7 +1426,8 @@ fn split_yaml_mapping_kv(text: &str) -> Option<(String, &str)> {
             b'\'' if !in_double => in_single = !in_single,
             b'"' if !in_single => in_double = !in_double,
             b':' if !in_single && !in_double => {
-                let next_is_sep = idx + 1 == bytes.len() || bytes[idx + 1] == b' ' || bytes[idx + 1] == b'\t';
+                let next_is_sep =
+                    idx + 1 == bytes.len() || bytes[idx + 1] == b' ' || bytes[idx + 1] == b'\t';
                 if next_is_sep {
                     let key = strip_quotes(text[..idx].trim());
                     let val = text[idx + 1..].trim();
@@ -1484,7 +1521,10 @@ fn strip_yaml_comment(line: &str) -> &str {
         match b {
             b'\'' if !in_double => in_single = !in_single,
             b'"' if !in_single => in_double = !in_double,
-            b'#' if !in_single && !in_double && (idx == 0 || bytes[idx - 1].is_ascii_whitespace()) => {
+            b'#' if !in_single
+                && !in_double
+                && (idx == 0 || bytes[idx - 1].is_ascii_whitespace()) =>
+            {
                 return &line[..idx];
             }
             _ => {}

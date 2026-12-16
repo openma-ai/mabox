@@ -6439,6 +6439,16 @@ esac
             ..SandboxPolicy::default()
         };
         assert!(trusted_rt.allocate_crun_gpus(&zero_vram_policy).is_err());
+        let oversized_vram_policy = SandboxPolicy {
+            gpu_count: 1,
+            gpu_vram_mib: Some(90_000),
+            ..SandboxPolicy::default()
+        };
+        assert!(
+            trusted_rt
+                .allocate_crun_gpus(&oversized_vram_policy)
+                .is_err()
+        );
         let trusted_res = trusted_rt.launch_with_policy(
             &SandboxId::new("sb-crun-gpu-allow").expect("id"),
             &spec,

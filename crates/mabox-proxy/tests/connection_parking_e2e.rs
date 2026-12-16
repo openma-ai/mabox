@@ -452,6 +452,8 @@ impl EdgeRouteResolver for PausableParkingResolver {
                 host: svc_host,
                 route_version: 1,
                 auth_mode: "public".to_owned(),
+                tenancy_mode: mabox_proxy::service_router::ServiceTenancyMode::Dedicated,
+                tenant_cache_salt: None,
                 traffic: vec![ServiceTrafficTarget {
                     revision_id: "rev-1".to_owned(),
                     weight: 100,

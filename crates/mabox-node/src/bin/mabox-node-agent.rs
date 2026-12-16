@@ -1234,6 +1234,16 @@ fn build_control_backend_runtime(
                 env::var_os("MABOX_CUDA_MPS_PIPE_DIRECTORY").as_deref(),
                 shared_nvidia_gpus,
             );
+            cfg = cfg.with_hpc_env_overrides(
+                env::var("MABOX_CRUN_ENABLE_RDMA").ok().as_deref(),
+                &host_report.crun.rdma_devices,
+                env::var("MABOX_CRUN_SHM_SIZE_BYTES").ok().as_deref(),
+                env::var("MABOX_CRUN_RLIMIT_NOFILE").ok().as_deref(),
+                env::var("MABOX_CRUN_PIDS_LIMIT").ok().as_deref(),
+                env::var("MABOX_CRUN_ALLOW_TMP_EXEC").ok().as_deref(),
+                env::var("MABOX_CRUN_OMIT_CFS_CPU_QUOTA").ok().as_deref(),
+                env::var("MABOX_CRUN_CDI_SPECS").ok().as_deref(),
+            );
             if let Some(storage) = shared_storage {
                 cfg.storage = storage;
             }
@@ -2131,6 +2141,8 @@ fn serve_control(
     let capabilities = backend_kind
         .default_capabilities_with_gpu_checkpoint(capacity_gpus > 0, cuda_checkpoint_available);
     let trusted_tenant_scope = cloud_runtime_policy.trusted_tenant_scope;
+    let capabilities = backend_kind
+        .append_rdma_capability_if_available(capabilities, host_report.crun.rdma_available);
     let checkpoint_on_shutdown =
         parse_bool_env_default(env::var("MABOX_SHUTDOWN_CHECKPOINT").ok().as_deref(), true);
     let drain_strategy = mabox_control::DrainStrategy::from_env_or_checkpoint_flag(

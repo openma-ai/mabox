@@ -201,6 +201,10 @@ pub enum RuntimeCapability {
     /// Live NVIDIA GPU VRAM & CUDA context checkpoint/restore via `cuda-checkpoint`
     /// (NVIDIA driver R550+, L2 gVisor `--nvproxy` scale-to-zero; #93).
     GpuMemoryCheckpoint,
+    /// Bare-metal InfiniBand / RoCE RDMA character device passthrough
+    /// (`/dev/infiniband/uverbs*` + `rdma_cm` + `CAP_IPC_LOCK` + unlimited
+    /// `RLIMIT_MEMLOCK` on L1 `crun`; mutually exclusive with `GpuMemoryCheckpoint`; #233).
+    RdmaPassthrough,
 }
 
 impl RuntimeCapability {
@@ -219,6 +223,7 @@ impl RuntimeCapability {
             Self::TapNetworking => "tap_networking",
             Self::GuestFuse => "guest_fuse",
             Self::GpuMemoryCheckpoint => "gpu_memory_checkpoint",
+            Self::RdmaPassthrough => "rdma_passthrough",
         }
     }
 
@@ -243,9 +248,58 @@ impl RuntimeCapability {
             | "gpu-memory-checkpoint"
             | "cuda_checkpoint"
             | "cuda-checkpoint" => Ok(Self::GpuMemoryCheckpoint),
+            "rdma_passthrough" | "rdma-passthrough" | "rdma" | "infiniband" | "roce" => {
+                Ok(Self::RdmaPassthrough)
+            }
             other => Err(format!("unsupported runtime capability {other:?}")),
         }
     }
+}
+
+/// Validates fail-closed cross-capability and tier-boundary combinations (#233):
+///
+/// - `RdmaPassthrough` and `GpuMemoryCheckpoint` are mutually exclusive (live
+///   InfiniBand/RoCE queue pairs cannot be checkpointed via `cuda-checkpoint`).
+/// - Workloads pinned to L0 `IsolationClass::Isolate` cannot request GPU or
+///   RDMA hardware passthrough (`GpuNvidia`, `GpuMemoryCheckpoint`,
+///   `RdmaPassthrough`).
+///
+/// # Errors
+///
+/// Returns a descriptive error string when a forbidden combination is requested.
+pub fn validate_runtime_capability_combination(
+    min_class: IsolationClass,
+    max_class: Option<IsolationClass>,
+    upgrade_policy: IsolationUpgradePolicy,
+    capabilities: &[RuntimeCapability],
+) -> Result<(), String> {
+    let has_rdma = capabilities.contains(&RuntimeCapability::RdmaPassthrough);
+    let has_gpu_ckpt = capabilities.contains(&RuntimeCapability::GpuMemoryCheckpoint);
+    if has_rdma && has_gpu_ckpt {
+        return Err(
+            "runtime capability rdma_passthrough is mutually exclusive with gpu_memory_checkpoint: live InfiniBand/RoCE queue pairs cannot be cuda-checkpointed"
+                .to_owned(),
+        );
+    }
+    let pinned_to_isolate = max_class == Some(IsolationClass::Isolate)
+        || (min_class == IsolationClass::Isolate
+            && upgrade_policy == IsolationUpgradePolicy::PinExact);
+    if pinned_to_isolate
+        && capabilities.iter().any(|cap| {
+            matches!(
+                cap,
+                RuntimeCapability::GpuNvidia
+                    | RuntimeCapability::GpuMemoryCheckpoint
+                    | RuntimeCapability::RdmaPassthrough
+            )
+        })
+    {
+        return Err(
+            "L0 isolate tier does not support GPU or RDMA passthrough; use L1 container (crun), L2 user_kernel (gVisor), or L3 micro_vm"
+                .to_owned(),
+        );
+    }
+    Ok(())
 }
 
 impl fmt::Display for RuntimeCapability {
@@ -336,6 +390,12 @@ impl IsolationRequirement {
                 ));
             }
         }
+        validate_runtime_capability_combination(
+            self.min_class,
+            self.max_class,
+            self.upgrade_policy,
+            &self.required_capabilities,
+        )?;
         Ok(())
     }
 
@@ -713,6 +773,92 @@ mod tests {
                 ]
             ),
             Some(IsolationClass::UserKernel)
+        );
+    }
+
+    #[test]
+    fn rdma_passthrough_capability_parsing_and_fail_closed_guards() {
+        assert_eq!(
+            RuntimeCapability::RdmaPassthrough.as_str(),
+            "rdma_passthrough"
+        );
+        for alias in [
+            "rdma_passthrough",
+            "rdma-passthrough",
+            "rdma",
+            "infiniband",
+            "roce",
+        ] {
+            assert_eq!(
+                RuntimeCapability::parse(alias).expect("parse rdma alias"),
+                RuntimeCapability::RdmaPassthrough
+            );
+        }
+        assert!(!default_micro_vm_capabilities().contains(&RuntimeCapability::RdmaPassthrough));
+
+        // RdmaPassthrough + GpuMemoryCheckpoint fails closed.
+        let mutually_exclusive = IsolationRequirement {
+            min_class: IsolationClass::Container,
+            max_class: Some(IsolationClass::Container),
+            upgrade_policy: IsolationUpgradePolicy::PinExact,
+            required_capabilities: vec![
+                RuntimeCapability::GpuNvidia,
+                RuntimeCapability::RdmaPassthrough,
+                RuntimeCapability::GpuMemoryCheckpoint,
+            ],
+        };
+        assert!(mutually_exclusive.validate().is_err());
+
+        // L0 Isolate pinned via PinExact or max_class=Isolate rejects GPU and RDMA.
+        for cap in [
+            RuntimeCapability::GpuNvidia,
+            RuntimeCapability::GpuMemoryCheckpoint,
+            RuntimeCapability::RdmaPassthrough,
+        ] {
+            let pin_exact_l0 = IsolationRequirement {
+                min_class: IsolationClass::Isolate,
+                max_class: None,
+                upgrade_policy: IsolationUpgradePolicy::PinExact,
+                required_capabilities: vec![cap],
+            };
+            assert!(pin_exact_l0.validate().is_err());
+
+            let max_l0 = IsolationRequirement {
+                min_class: IsolationClass::Isolate,
+                max_class: Some(IsolationClass::Isolate),
+                upgrade_policy: IsolationUpgradePolicy::AutoUpgrade,
+                required_capabilities: vec![cap],
+            };
+            assert!(max_l0.validate().is_err());
+        }
+
+        // Valid L1 Container + GpuNvidia + RdmaPassthrough passes validation & matches L1 RDMA node.
+        let valid_l1_rdma = IsolationRequirement {
+            min_class: IsolationClass::Container,
+            max_class: Some(IsolationClass::Container),
+            upgrade_policy: IsolationUpgradePolicy::PinExact,
+            required_capabilities: vec![
+                RuntimeCapability::GpuNvidia,
+                RuntimeCapability::RdmaPassthrough,
+            ],
+        };
+        assert!(valid_l1_rdma.validate().is_ok());
+        assert_eq!(
+            valid_l1_rdma.resolve_matching_class(
+                &[IsolationClass::Container],
+                &[RuntimeCapability::GpuNvidia],
+            ),
+            None
+        );
+        assert_eq!(
+            valid_l1_rdma.resolve_matching_class(
+                &[IsolationClass::Container],
+                &[
+                    RuntimeCapability::GpuNvidia,
+                    RuntimeCapability::RdmaPassthrough,
+                ],
+            ),
+            Some(IsolationClass::Container)
         );
     }
 }

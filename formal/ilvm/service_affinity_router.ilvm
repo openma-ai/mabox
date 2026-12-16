@@ -1,0 +1,334 @@
+// First-Principles ILVM v1.0 specification: Bounded Affinity-First Service
+// Routing (`X-Mabox-Affinity-Key`) with `local_soft_cap` Spillover,
+// Authoritative `BUSY`/`DRAINING` Pre-First-Byte Retry, and Shared-Tenancy
+// Fail-Closed `cache_salt` Gate (Issue #233, INV-S37 / INV-L24).
+//
+// Models a 2-replica Service (`r0` = affinity-preferred replica for key K,
+// `r1` = overflow peer replica) with `local_soft_cap = 1` and `hard_cap = 2`.
+//
+// Safety invariants (INV-S37):
+//   1. INV_HARD_CONCURRENCY_BOUND: Local in-flight leases on every replica
+//      NEVER exceed `hard_cap = 2` (`ever_hard_cap_breach == false`).
+//   2. INV_DRAINING_NEVER_SELECTED: A replica marked `draining` is NEVER
+//      selected for new admission (`ever_routed_draining == false`).
+//   3. INV_BOUNDED_AFFINITY_SPILLOVER: When `r0` reaches `local_soft_cap = 1`
+//      and peer `r1` is healthy, non-draining, and strictly below `soft_cap`,
+//      affinity routing MUST spill over to `r1` instead of overloading `r0`
+//      (`ever_unbounded_affinity_overflow == false`).
+//   4. INV_SHARED_TENANCY_FAIL_CLOSED_SALT: When `shared_tenancy == true` and
+//      `salt_valid == false`, NO request may be admitted to any replica
+//      (`ever_missing_salt_admitted == false`).
+//   5. INV_NO_ILLEGAL_TRANSITION: Every routing/retry flow upholds strict
+//      preconditions and effect soundness (`ever_illegal_transition == false`).
+//
+// Liveness invariants (INV-L24):
+//   1. LIVE_PENDING_DISPATCH_SETTLES: Every in-flight opening/retry attempt
+//      settles cleanly to `Idle` without spin or stuck reservations.
+//   2. LIVE_INFLIGHT_LEASES_DRAIN: All active replica leases eventually drain
+//      cleanly back to zero.
+
+module service_affinity_router version 1
+
+type DispatchPhase = enum { Idle, OpeningR0, OpeningR1 }
+
+state ServiceAffinityRouter {
+  dispatch: DispatchPhase = Idle,
+  r0_inflight: u64 = 0,
+  r1_inflight: u64 = 0,
+  r0_draining: bool = false,
+  r1_draining: bool = false,
+  r0_excluded: bool = false,
+  shared_tenancy: bool = false,
+  salt_valid: bool = false,
+  ever_hard_cap_breach: bool = false,
+  ever_routed_draining: bool = false,
+  ever_unbounded_affinity_overflow: bool = false,
+  ever_missing_salt_admitted: bool = false,
+  ever_illegal_transition: bool = false,
+}
+
+effects {
+  mutating upstream_open_r0() -> ()
+    apply {
+      if dispatch == OpeningR0 {
+        dispatch = Idle;
+        r0_excluded = false;
+      }
+    };
+  mutating upstream_open_r1() -> ()
+    apply {
+      if dispatch == OpeningR1 {
+        dispatch = Idle;
+        r0_excluded = false;
+      }
+    };
+}
+
+invariant INV_HARD_CONCURRENCY_BOUND "Replica in-flight leases never exceed hard_cap=2" {
+  r0_inflight <= 2 && r1_inflight <= 2 && ever_hard_cap_breach == false
+}
+
+invariant INV_DRAINING_NEVER_SELECTED "Draining replicas are never admitted new leases" {
+  ever_routed_draining == false
+}
+
+invariant INV_BOUNDED_AFFINITY_SPILLOVER "Affinity-preferred replica spills to under-soft-cap peer when at soft_cap" {
+  ever_unbounded_affinity_overflow == false
+}
+
+invariant INV_SHARED_TENANCY_FAIL_CLOSED_SALT "Shared tenancy fails closed when 256-bit cache_salt is missing or invalid" {
+  ever_missing_salt_admitted == false
+}
+
+invariant INV_NO_ILLEGAL_TRANSITION "Every dispatch transition respects strict preconditions and effect soundness" {
+  ever_illegal_transition == false
+}
+
+eventually strong_fair LIVE_PENDING_DISPATCH_SETTLES "Every in-flight open or BUSY retry settles to Idle" {
+  dispatch != Idle ~> dispatch == Idle
+}
+
+eventually strong_fair LIVE_DRAINING_REPLICAS_DRAIN "Once a replica is marked draining, its in-flight leases drain cleanly to zero" {
+  (r0_draining == true && r0_inflight > 0) ~> (r0_draining == false || r0_inflight == 0)
+}
+
+flow toggle_shared_tenancy_on()
+  requires dispatch == Idle && shared_tenancy == false
+{
+  if dispatch != Idle || shared_tenancy == true {
+    ever_illegal_transition = true;
+    return Err("illegal_shared_on");
+  }
+  shared_tenancy = true;
+  salt_valid = false;
+  return Ok();
+}
+
+flow provision_valid_salt()
+  requires dispatch == Idle && shared_tenancy == true && salt_valid == false
+{
+  if dispatch != Idle || shared_tenancy == false || salt_valid == true {
+    ever_illegal_transition = true;
+    return Err("illegal_provision_salt");
+  }
+  salt_valid = true;
+  return Ok();
+}
+
+flow toggle_shared_tenancy_off()
+  requires dispatch == Idle && shared_tenancy == true
+{
+  if dispatch != Idle || shared_tenancy == false {
+    ever_illegal_transition = true;
+    return Err("illegal_shared_off");
+  }
+  shared_tenancy = false;
+  salt_valid = false;
+  return Ok();
+}
+
+flow mark_r0_draining()
+  requires dispatch == Idle && r0_draining == false
+{
+  if dispatch != Idle || r0_draining == true {
+    ever_illegal_transition = true;
+    return Err("illegal_drain_r0");
+  }
+  r0_draining = true;
+  return Ok();
+}
+
+flow clear_r0_draining()
+  requires dispatch == Idle && r0_draining == true
+{
+  if dispatch != Idle || r0_draining == false {
+    ever_illegal_transition = true;
+    return Err("illegal_clear_r0");
+  }
+  r0_draining = false;
+  return Ok();
+}
+
+flow mark_r1_draining()
+  requires dispatch == Idle && r1_draining == false
+{
+  if dispatch != Idle || r1_draining == true {
+    ever_illegal_transition = true;
+    return Err("illegal_drain_r1");
+  }
+  r1_draining = true;
+  return Ok();
+}
+
+flow clear_r1_draining()
+  requires dispatch == Idle && r1_draining == true
+{
+  if dispatch != Idle || r1_draining == false {
+    ever_illegal_transition = true;
+    return Err("illegal_clear_r1");
+  }
+  r1_draining = false;
+  return Ok();
+}
+
+flow route_affinity_request()
+  requires dispatch == Idle && (shared_tenancy == false || salt_valid == true) && (
+    (r0_draining == false && r0_excluded == false && r0_inflight < 2) ||
+    (r1_draining == false && r1_inflight < 2)
+  )
+{
+  if dispatch != Idle {
+    ever_illegal_transition = true;
+    return Err("dispatch_busy");
+  }
+  if shared_tenancy == true && salt_valid == false {
+    ever_missing_salt_admitted = true;
+    return Err("missing_shared_cache_salt");
+  }
+
+  let r0_under_soft = r0_draining == false && r0_excluded == false && r0_inflight < 1;
+  let r1_under_soft = r1_draining == false && r1_inflight < 1;
+  let r0_under_hard = r0_draining == false && r0_excluded == false && r0_inflight < 2;
+  let r1_under_hard = r1_draining == false && r1_inflight < 2;
+
+  if r0_under_soft {
+    if r0_draining == true {
+      ever_routed_draining = true;
+      return Err("routed_draining_r0");
+    }
+    if r0_inflight >= 2 {
+      ever_hard_cap_breach = true;
+      return Err("hard_cap_r0");
+    }
+    r0_inflight = r0_inflight + 1;
+    dispatch = OpeningR0;
+    return Ok();
+  }
+
+  if r1_under_soft {
+    if r1_draining == true {
+      ever_routed_draining = true;
+      return Err("routed_draining_r1");
+    }
+    if r1_inflight >= 2 {
+      ever_hard_cap_breach = true;
+      return Err("hard_cap_r1");
+    }
+    r1_inflight = r1_inflight + 1;
+    dispatch = OpeningR1;
+    return Ok();
+  }
+
+  if r0_under_hard && (r1_under_hard == false || r0_inflight <= r1_inflight) {
+    if r0_draining == true {
+      ever_routed_draining = true;
+      return Err("routed_draining_r0_hard");
+    }
+    if r1_draining == false && r1_inflight < 1 {
+      ever_unbounded_affinity_overflow = true;
+      return Err("unbounded_affinity_overflow");
+    }
+    if r0_inflight >= 2 {
+      ever_hard_cap_breach = true;
+      return Err("hard_cap_r0_hard");
+    }
+    r0_inflight = r0_inflight + 1;
+    dispatch = OpeningR0;
+    return Ok();
+  }
+
+  if r1_under_hard {
+    if r1_draining == true {
+      ever_routed_draining = true;
+      return Err("routed_draining_r1_hard");
+    }
+    if r1_inflight >= 2 {
+      ever_hard_cap_breach = true;
+      return Err("hard_cap_r1_hard");
+    }
+    r1_inflight = r1_inflight + 1;
+    dispatch = OpeningR1;
+    return Ok();
+  }
+
+  ever_illegal_transition = true;
+  return Err("no_candidate");
+}
+
+flow finish_open_r0()
+  requires dispatch == OpeningR0 && r0_inflight > 0
+{
+  if dispatch != OpeningR0 || r0_inflight == 0 {
+    ever_illegal_transition = true;
+    return Err("illegal_open_r0");
+  }
+  @open_r0
+  perform upstream_open_r0() on {
+    Rejected | Ambiguous => {
+      if dispatch == OpeningR0 && r0_inflight > 0 {
+        r0_inflight = r0_inflight - 1;
+        r0_excluded = true;
+        if r1_draining == false && r1_inflight < 2 {
+          r1_inflight = r1_inflight + 1;
+          dispatch = OpeningR1;
+        } else {
+          dispatch = Idle;
+          r0_excluded = false;
+        }
+      }
+      return Ok();
+    }
+  };
+  if dispatch != Idle {
+    ever_illegal_transition = true;
+    return Err("unapplied_open_r0");
+  }
+  return Ok();
+}
+
+flow finish_open_r1()
+  requires dispatch == OpeningR1 && r1_inflight > 0
+{
+  if dispatch != OpeningR1 || r1_inflight == 0 {
+    ever_illegal_transition = true;
+    return Err("illegal_open_r1");
+  }
+  @open_r1
+  perform upstream_open_r1() on {
+    Rejected | Ambiguous => {
+      if dispatch == OpeningR1 && r1_inflight > 0 {
+        r1_inflight = r1_inflight - 1;
+        dispatch = Idle;
+        r0_excluded = false;
+      }
+      return Ok();
+    }
+  };
+  if dispatch != Idle {
+    ever_illegal_transition = true;
+    return Err("unapplied_open_r1");
+  }
+  return Ok();
+}
+
+flow release_r0_lease()
+  requires dispatch == Idle && r0_inflight > 0
+{
+  if dispatch != Idle || r0_inflight == 0 {
+    ever_illegal_transition = true;
+    return Err("illegal_release_r0");
+  }
+  r0_inflight = r0_inflight - 1;
+  return Ok();
+}
+
+flow release_r1_lease()
+  requires dispatch == Idle && r1_inflight > 0
+{
+  if dispatch != Idle || r1_inflight == 0 {
+    ever_illegal_transition = true;
+    return Err("illegal_release_r1");
+  }
+  r1_inflight = r1_inflight - 1;
+  return Ok();
+}

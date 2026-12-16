@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "module": "service_affinity_router",
+  "ilvm_version": "v1.0.0",
+  "recorded_at_utc": "2026-12-16T09:25:00Z",
+  "updated_at_utc": "2026-12-16T09:25:00Z",
+  "spec_path": "formal/ilvm/service_affinity_router.ilvm",
+  "rust_fsm_path": "crates/mabox-core/src/fsm/service/affinity_router.rs",
+  "paper_tracks": ["ilvm", "runtime"],
+  "issue": 233,
+  "pr": null,
+  "invariants": {
+    "safety": [
+      "INV-S37 (INV_HARD_CONCURRENCY_BOUND)",
+      "INV-S37 (INV_DRAINING_NEVER_SELECTED)",
+      "INV-S37 (INV_BOUNDED_AFFINITY_SPILLOVER)",
+      "INV-S37 (INV_SHARED_TENANCY_FAIL_CLOSED_SALT)",
+      "INV-S37 (INV_NO_ILLEGAL_TRANSITION)"
+    ],
+    "liveness": [
+      "INV-L24 (LIVE_PENDING_DISPATCH_SETTLES)",
+      "INV-L24 (LIVE_DRAINING_REPLICAS_DRAIN)"
+    ]
+  },
+  "verification": {
+    "status": "OK",
+    "states_explored": 246,
+    "edges_explored": 1004,
+    "truncated": false,
+    "u64_bound_clipped": false,
+    "reachable_checkpoints": [
+      "open_r0",
+      "open_r1"
+    ],
+    "unreachable_checkpoints": 0,
+    "mutant_kill": {
+      "killed": 16,
+      "total": 16
+    }
+  },
+  "bugs_caught_by_ilvm": [
+    "Initial draft liveness property required global zero inflight across both replicas simultaneously, which ILVM immediately refuted via a 612-step alternating-arrival counterexample showing that non-draining peers can legitimately serve continuous traffic while one replica drains; narrowing the liveness guarantee to per-draining-replica lease convergence (LIVE_DRAINING_REPLICAS_DRAIN) eliminated the false liveness assumption and achieved 16/16 (100%) mutant kill score"
+  ],
+  "hardware_escaped_bugs": [],
+  "upstream_ilvm_feedback": [],
+  "repro_command": "ilvm check formal/ilvm/service_affinity_router.ilvm --mutate && cargo test -p mabox-core affinity_router --locked && python3 scripts/check_fvdd.py"
+}

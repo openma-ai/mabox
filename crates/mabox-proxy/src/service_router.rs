@@ -28,6 +28,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use mabox_core::cache::ShardedAdmissionCache;
+pub use mabox_core::fsm::service::{
+    AFFINITY_KEY_HEADER, AffinityRoutingDecision, ServiceTenancyMode, TENANT_CACHE_SALT_HEADER,
+    evaluate_bounded_affinity_route, validate_shared_tenancy_cache_salt,
+};
 use papaya::HashMap as ConcurrentHashMap;
 use serde::{Deserialize, Serialize};
 
@@ -113,6 +117,57 @@ pub struct ServiceRouteInfo {
     pub traffic: Vec<ServiceTrafficTarget>,
     #[serde(default)]
     pub revisions: Vec<ServiceRevisionTarget>,
+    /// Multi-tenant sharing posture (`dedicated` default vs `shared`, `INV-S37`).
+    #[serde(default)]
+    pub tenancy_mode: ServiceTenancyMode,
+    /// Gateway-injected 256-bit hex per-tenant cache salt for `Shared` services (`INV-S37`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_cache_salt: Option<String>,
+}
+
+/// Derives a deterministic 256-bit (64 lowercase hex chars) per-tenant
+/// `cache_salt` using HMAC-SHA256 for `ServiceTenancyMode::Shared` KV-cache
+/// isolation (`INV-S37`, Issue #233).
+///
+/// # Errors
+///
+/// Returns [`ProxyError::Runtime`] if `master_secret`, `tenant`, or `service_id`
+/// is empty or if HMAC signing fails.
+pub fn derive_tenant_cache_salt(
+    master_secret: &[u8],
+    tenant: &str,
+    service_id: &str,
+) -> Result<String, ProxyError> {
+    let tenant_trimmed = tenant.trim();
+    let service_trimmed = service_id.trim();
+    if master_secret.is_empty() || tenant_trimmed.is_empty() || service_trimmed.is_empty() {
+        return Err(ProxyError::Runtime(
+            "derive_tenant_cache_salt requires non-empty master_secret, tenant, and service_id"
+                .to_owned(),
+        ));
+    }
+    let pkey = openssl::pkey::PKey::hmac(master_secret)
+        .map_err(|err| ProxyError::Runtime(format!("failed to initialize HMAC key: {err}")))?;
+    let mut signer = openssl::sign::Signer::new(openssl::hash::MessageDigest::sha256(), &pkey)
+        .map_err(|err| {
+            ProxyError::Runtime(format!("failed to initialize HMAC-SHA256 signer: {err}"))
+        })?;
+    let mut payload = Vec::with_capacity(tenant_trimmed.len() + 1 + service_trimmed.len());
+    payload.extend_from_slice(tenant_trimmed.as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(service_trimmed.as_bytes());
+    signer
+        .update(&payload)
+        .map_err(|err| ProxyError::Runtime(format!("HMAC update failed: {err}")))?;
+    let digest = signer
+        .sign_to_vec()
+        .map_err(|err| ProxyError::Runtime(format!("HMAC sign failed: {err}")))?;
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    Ok(hex)
 }
 
 impl ServiceRouteInfo {
@@ -546,6 +601,23 @@ impl ServiceRouter {
         active_edge_count: u32,
         excluded_sandboxes: &HashSet<String, S>,
     ) -> ReplicaSelectionOutcome {
+        self.select_replica_with_affinity(revision, active_edge_count, excluded_sandboxes, None)
+    }
+
+    /// Selects a healthy, non-draining replica using **bounded affinity-first**
+    /// routing when `affinity_key` (`X-Mabox-Affinity-Key`) is provided,
+    /// converging onto the Rendezvous (HRW) consistent-hash replica while its
+    /// load is strictly below `local_soft_cap` (and `hard_cap`) and
+    /// automatically spilling over to P2C / Least-Inflight peers otherwise
+    /// (`INV-S37`, Issue #233).
+    #[allow(clippy::too_many_lines)]
+    pub fn select_replica_with_affinity<S: std::hash::BuildHasher>(
+        &self,
+        revision: &ServiceRevisionTarget,
+        active_edge_count: u32,
+        excluded_sandboxes: &HashSet<String, S>,
+        affinity_key: Option<&str>,
+    ) -> ReplicaSelectionOutcome {
         let candidates: Vec<&ServiceReplicaTarget> = revision
             .replicas
             .iter()
@@ -565,6 +637,53 @@ impl ServiceRouter {
 
         let soft_cap = compute_local_soft_cap(revision.target_concurrency, active_edge_count);
         let hard_cap = revision.hard_concurrency.max(1);
+
+        // Bounded affinity-first fast path: if `affinity_key` hashes to a healthy
+        // replica strictly below `soft_cap` and `hard_cap`, CAS-reserve it under
+        // the bounded soft cap; if saturated or contended, spill over cleanly to P2C.
+        if let Some(key) = affinity_key {
+            let load_snapshot: Vec<(&str, u32)> = candidates
+                .iter()
+                .map(|rep| {
+                    (
+                        rep.sandbox_id.as_str(),
+                        self.replica_inflight(&rep.sandbox_id),
+                    )
+                })
+                .collect();
+            if let AffinityRoutingDecision::AffinityHit { index } =
+                evaluate_bounded_affinity_route(Some(key), &load_snapshot, soft_cap, hard_cap)
+            {
+                let preferred = candidates[index];
+                let bounded_limit = soft_cap.min(hard_cap).max(1);
+                let counter = self
+                    .inflight
+                    .pin()
+                    .get_or_insert_with(preferred.sandbox_id.clone(), || {
+                        Arc::new(AtomicU32::new(0))
+                    })
+                    .clone();
+                let mut cur = counter.load(Ordering::Acquire);
+                while cur < bounded_limit {
+                    match counter.compare_exchange_weak(
+                        cur,
+                        cur + 1,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            return ReplicaSelectionOutcome::Selected {
+                                replica: preferred.clone(),
+                                lease: ReplicaLeaseGuard { counter },
+                                guest_port: revision.port,
+                                hard_concurrency: hard_cap,
+                            };
+                        }
+                        Err(actual) => cur = actual,
+                    }
+                }
+            }
+        }
 
         // Pick the best candidate using P2C when >2 replicas exist, or exact
         // Least-Inflight when <=2 replicas exist, preferring replicas under soft_cap.
@@ -677,11 +796,48 @@ impl ServiceRouter {
         max_attempts: usize,
         allow_pool: bool,
     ) -> Result<(MuxStream, ServiceReplicaTarget, ReplicaLeaseGuard, bool), ProxyError> {
+        self.open_service_stream_with_retry_affinity(
+            tunnels,
+            tenant,
+            revision,
+            active_edge_count,
+            max_attempts,
+            allow_pool,
+            None,
+        )
+        .await
+    }
+
+    /// Opens an upstream stream to a healthy replica in `revision` using
+    /// bounded affinity-first routing (`X-Mabox-Affinity-Key`) with automatic
+    /// spillover and pre-first-byte `BUSY:`/`DRAINING:` retry onto peer replicas
+    /// (`INV-S37`, Issue #233).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProxyError`] if no healthy/non-saturated replica can accept the
+    /// stream or if a non-retryable transport error occurs.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_service_stream_with_retry_affinity(
+        &self,
+        tunnels: &EdgeTunnelRegistry,
+        tenant: &str,
+        revision: &ServiceRevisionTarget,
+        active_edge_count: u32,
+        max_attempts: usize,
+        allow_pool: bool,
+        affinity_key: Option<&str>,
+    ) -> Result<(MuxStream, ServiceReplicaTarget, ReplicaLeaseGuard, bool), ProxyError> {
         let attempts = max_attempts.max(1);
         let mut excluded: HashSet<String> = HashSet::new();
 
         for _ in 0..attempts {
-            match self.select_replica(revision, active_edge_count, &excluded) {
+            match self.select_replica_with_affinity(
+                revision,
+                active_edge_count,
+                &excluded,
+                affinity_key,
+            ) {
                 ReplicaSelectionOutcome::Selected {
                     replica,
                     lease,
@@ -1115,5 +1271,157 @@ mod tests {
         let _ = router.mark_replica_draining("sb-busy-drain");
         assert_eq!(router.prune_expired_draining(Duration::ZERO), 1);
         assert_eq!(router.inflight_entries_len(), 0);
+    }
+
+    #[test]
+    fn derive_tenant_cache_salt_enforces_256bit_isolation_and_fail_closed_validation() {
+        assert!(derive_tenant_cache_salt(b"", "acme", "svc-1").is_err());
+        assert!(derive_tenant_cache_salt(b"secret", "  ", "svc-1").is_err());
+        assert!(derive_tenant_cache_salt(b"secret", "acme", "").is_err());
+
+        let salt_a1 = derive_tenant_cache_salt(b"master-key-32b", "tenant-a", "llm-chat")
+            .expect("derive salt a1");
+        let salt_a1_repeat = derive_tenant_cache_salt(b"master-key-32b", "tenant-a", "llm-chat")
+            .expect("repeat salt");
+        let other_tenant_salt = derive_tenant_cache_salt(b"master-key-32b", "tenant-b", "llm-chat")
+            .expect("derive other tenant salt");
+        let other_service_salt =
+            derive_tenant_cache_salt(b"master-key-32b", "tenant-a", "llm-embed")
+                .expect("derive other service salt");
+
+        assert_eq!(salt_a1, salt_a1_repeat);
+        assert_eq!(salt_a1.len(), 64);
+        assert_ne!(salt_a1, other_tenant_salt);
+        assert_ne!(salt_a1, other_service_salt);
+        assert!(
+            validate_shared_tenancy_cache_salt(ServiceTenancyMode::Shared, Some(&salt_a1)).is_ok()
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn bounded_affinity_first_routing_beats_p2c_on_prefix_locality_and_spills_under_hot_load() {
+        let revision = ServiceRevisionTarget {
+            revision_id: "rev-llm-v1".to_owned(),
+            port: 8000,
+            target_concurrency: 2,
+            hard_concurrency: 4,
+            min_replicas: 4,
+            max_replicas: 4,
+            cold_start_timeout_ms: 5_000,
+            request_timeout_ms: 5_000,
+            connection_parking: mabox_core::ConnectionParkingConfig::default(),
+            replicas: (0..4)
+                .map(|i| ServiceReplicaTarget {
+                    sandbox_id: format!("sb-gpu-{i}"),
+                    node_id: Some(format!("node-{i}")),
+                    isolation_class: "container".to_owned(),
+                    health_state: "ready".to_owned(),
+                    last_active_unix_ms: 1_000,
+                })
+                .collect(),
+        };
+        let empty: HashSet<String> = HashSet::new();
+
+        // Controlled OFF (pure P2C, affinity_key=None) vs ON (bounded affinity-first) over
+        // 200 sequential multi-turn requests with 8 recurring conversation prefix keys.
+        let router_off = ServiceRouter::default();
+        let router_on = ServiceRouter::default();
+        let mut last_replica_off: HashMap<String, String> = HashMap::new();
+        let mut last_replica_on: HashMap<String, String> = HashMap::new();
+        let mut hits_off = 0usize;
+        let mut hits_on = 0usize;
+
+        for turn in 0..200usize {
+            // Skewed traffic: 60% hot prefixes (0..2), 40% warm prefixes (2..8).
+            let key = if turn % 5 < 3 {
+                format!("prefix-hot-{}", turn % 2)
+            } else {
+                format!("prefix-warm-{}", 2 + (turn % 6))
+            };
+            if let ReplicaSelectionOutcome::Selected { replica, lease, .. } =
+                router_off.select_replica_with_affinity(&revision, 1, &empty, None)
+            {
+                if last_replica_off.get(&key) == Some(&replica.sandbox_id) {
+                    hits_off += 1;
+                }
+                last_replica_off.insert(key.clone(), replica.sandbox_id);
+                drop(lease);
+            }
+            if let ReplicaSelectionOutcome::Selected { replica, lease, .. } =
+                router_on.select_replica_with_affinity(&revision, 1, &empty, Some(&key))
+            {
+                if last_replica_on.get(&key) == Some(&replica.sandbox_id) {
+                    hits_on += 1;
+                }
+                last_replica_on.insert(key, replica.sandbox_id);
+                drop(lease);
+            }
+        }
+        // First 8 turns are cold misses; remaining 192/192 (100%) turns converge on ON vs P2C OFF.
+        assert_eq!(hits_on, 192);
+        assert!(
+            hits_on > hits_off + 50,
+            "bounded affinity-first ({hits_on}) must strongly dominate pure P2C ({hits_off})"
+        );
+
+        // Bounded spillover: hold 2 concurrent leases (= target_concurrency soft_cap) on a hot key;
+        // the 3rd concurrent request MUST spill over to a peer replica rather than overloading the hot one.
+        let ReplicaSelectionOutcome::Selected {
+            replica: r1,
+            lease: lease1,
+            ..
+        } = router_on.select_replica_with_affinity(&revision, 1, &empty, Some("hot-conv-1"))
+        else {
+            panic!("expected Selected for 1st hot request");
+        };
+        let ReplicaSelectionOutcome::Selected {
+            replica: r2,
+            lease: lease2,
+            ..
+        } = router_on.select_replica_with_affinity(&revision, 1, &empty, Some("hot-conv-1"))
+        else {
+            panic!("expected Selected for 2nd hot request");
+        };
+        assert_eq!(
+            r1.sandbox_id, r2.sandbox_id,
+            "requests below soft_cap=2 converge onto affinity replica"
+        );
+        let ReplicaSelectionOutcome::Selected {
+            replica: r3,
+            lease: lease3,
+            ..
+        } = router_on.select_replica_with_affinity(&revision, 1, &empty, Some("hot-conv-1"))
+        else {
+            panic!("expected Selected spillover for 3rd hot request");
+        };
+        assert_ne!(
+            r3.sandbox_id, r1.sandbox_id,
+            "request reaching local_soft_cap=2 must spill over to a peer replica"
+        );
+        drop((lease1, lease2, lease3));
+
+        // Draining the preferred replica immediately routes affinity requests to a healthy peer.
+        let ReplicaSelectionOutcome::Selected {
+            replica: pref_rep,
+            lease: pref_lease,
+            ..
+        } = router_on.select_replica_with_affinity(&revision, 1, &empty, Some("hot-conv-1"))
+        else {
+            panic!("expected Selected preferred replica");
+        };
+        let pref_id = pref_rep.sandbox_id;
+        drop(pref_lease);
+        let _ = router_on.mark_replica_draining(&pref_id);
+        let ReplicaSelectionOutcome::Selected {
+            replica: rerouted_rep,
+            lease: rerouted_lease,
+            ..
+        } = router_on.select_replica_with_affinity(&revision, 1, &empty, Some("hot-conv-1"))
+        else {
+            panic!("expected Selected peer after drain");
+        };
+        drop(rerouted_lease);
+        assert_ne!(rerouted_rep.sandbox_id, pref_id);
     }
 }

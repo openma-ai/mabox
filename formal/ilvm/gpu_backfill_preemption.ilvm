@@ -1,0 +1,278 @@
+// First-Principles ILVM v1.0 specification: Fluid GPU Backfill Preemption,
+// Anti-Thrash Idle Hysteresis, and Fenced cuda-checkpoint Freeze/Resume
+// (Issue #273, INV-S36 / INV-L23).
+//
+// Models a single physical GPU (capacity `cap_vram = 2` logical VRAM slices)
+// shared between:
+//   - High-priority Interactive workload (`InteractivePhase`), requiring full
+//     GPU headroom (`2` slices),
+//   - Preemptible Backfill workload (`BackfillPhase`), requiring `1` VRAM
+//     slice while active, frozen via `cuda-checkpoint` to `0` VRAM on
+//     Interactive arrival, NVML watermark pressure, or local gap-handshake
+//     `gpu_busy`.
+//
+// Safety invariants (INV-S36):
+//   1. INV_VRAM_NO_OVERSUBSCRIPTION: Total active VRAM held by Interactive +
+//      Backfill NEVER exceeds physical GPU capacity (`cap_vram = 2`).
+//   2. INV_FROZEN_HOLDS_ZERO_VRAM: A Frozen backfill workload ALWAYS holds
+//      zero VRAM (`backfill_vram == 0`) with a valid checkpoint.
+//   3. INV_NO_DOUBLE_RESTORE: At most one backfill instance is active/resuming,
+//      and resume commits strictly from `Resuming` with a valid checkpoint.
+//   4. INV_PREEMPTION_FENCE_SAFETY: Once a preemption trigger advances the
+//      monotonic `preempt_fence`, any stale or unapplied resume is rejected
+//      and NEVER activates backfill (`ever_stale_resume == false`).
+//   5. INV_ANTI_THRASH_HYSTERESIS_AND_BUSY_GATE: Backfill NEVER starts or
+//      resumes while Interactive is active/waiting, `gap_busy == true`,
+//      `nvml_pressure == true`, or `idle_hysteresis < 2`.
+//   6. INV_NO_ILLEGAL_TRANSITION: Every flow enforces strict precondition and
+//      post-effect acknowledgment soundness.
+//
+// Liveness invariants (INV-L23):
+//   1. LIVE_INTERACTIVE_ADMITS: Any high-priority Interactive request waiting
+//      on backfill preemption eventually gets admitted to Running.
+//   2. LIVE_BACKFILL_TRANSITIONS_CONVERGE: Every in-flight Freezing or
+//      Resuming backfill transition eventually settles cleanly to Frozen or
+//      Running with zero wedged slots.
+
+module gpu_backfill_preemption version 1
+
+type InteractivePhase = enum { Idle, WaitingPreempt, Running }
+type BackfillPhase = enum { Idle, Running, Freezing, Frozen, Resuming }
+
+state GpuBackfillPreemption {
+  interactive: InteractivePhase = Idle,
+  backfill: BackfillPhase = Idle,
+  interactive_vram: u64 = 0,
+  backfill_vram: u64 = 0,
+  checkpoint_ready: bool = false,
+  gap_busy: bool = false,
+  nvml_pressure: bool = false,
+  idle_hysteresis: u64 = 0,
+  monotonic preempt_fence: u64 = 1,
+  resume_fence: u64 = 0,
+  ever_stale_resume: bool = false,
+  ever_premature_backfill: bool = false,
+  ever_illegal_transition: bool = false,
+}
+
+effects {
+  mutating driver_cuda_freeze() -> ()
+    apply {
+      if backfill == Freezing {
+        backfill = Frozen;
+        backfill_vram = 0;
+        checkpoint_ready = true;
+      }
+    };
+  mutating driver_cuda_resume() -> ()
+    apply {
+      if backfill == Resuming && checkpoint_ready == true && resume_fence == preempt_fence && interactive == Idle && gap_busy == false && nvml_pressure == false && interactive_vram == 0 {
+        backfill = Running;
+        backfill_vram = 1;
+        checkpoint_ready = false;
+      }
+    };
+}
+
+invariant INV_VRAM_NO_OVERSUBSCRIPTION "Interactive and backfill VRAM never exceed physical GPU capacity" {
+  interactive_vram + backfill_vram <= 2
+}
+
+invariant INV_FROZEN_HOLDS_ZERO_VRAM "Frozen backfill holds zero VRAM and has a committed checkpoint" {
+  (backfill == Frozen => (backfill_vram == 0 && checkpoint_ready == true)) &&
+  (backfill == Idle => backfill_vram == 0)
+}
+
+invariant INV_NO_DOUBLE_RESTORE "Active backfill holds exactly 1 VRAM slice and never double-restores" {
+  (backfill == Running => (backfill_vram == 1 && checkpoint_ready == false)) &&
+  (backfill == Resuming => (backfill_vram == 0 && checkpoint_ready == true))
+}
+
+invariant INV_PREEMPTION_FENCE_SAFETY "Stale or unapplied backfill resume never activates backfill" {
+  ever_stale_resume == false
+}
+
+invariant INV_ANTI_THRASH_HYSTERESIS_AND_BUSY_GATE "Backfill never starts or resumes while busy, pressured, or before idle hysteresis completes" {
+  ever_premature_backfill == false
+}
+
+invariant INV_NO_ILLEGAL_TRANSITION "All GPU backfill preemption flows enforce strict preconditions and post-effect soundness" {
+  ever_illegal_transition == false
+}
+
+eventually strong_fair LIVE_INTERACTIVE_ADMITS "Waiting high-priority Interactive request always completes preemption and admits to Running" {
+  interactive == WaitingPreempt ~> interactive == Running
+}
+
+eventually strong_fair LIVE_BACKFILL_TRANSITIONS_CONVERGE "Every Freezing or Resuming backfill transition converges cleanly to Frozen or Running" {
+  (backfill == Freezing || backfill == Resuming) ~> (backfill == Frozen || backfill == Running)
+}
+
+// --- External NVML watermark & gap-handshake signals ---
+
+flow signal_gap_busy() requires gap_busy == false && preempt_fence < 4 {
+  if gap_busy != false || preempt_fence >= 4 {
+    ever_illegal_transition = true;
+    return Err("illegal_gap_busy");
+  }
+  gap_busy = true;
+  idle_hysteresis = 0;
+  preempt_fence = preempt_fence + 1;
+  if backfill == Running {
+    backfill = Freezing;
+  }
+  return Ok();
+}
+
+flow signal_gap_idle() requires gap_busy == true {
+  if gap_busy != true {
+    ever_illegal_transition = true;
+    return Err("illegal_gap_idle");
+  }
+  gap_busy = false;
+  return Ok();
+}
+
+flow signal_nvml_pressure() requires nvml_pressure == false && preempt_fence < 4 {
+  if nvml_pressure != false || preempt_fence >= 4 {
+    ever_illegal_transition = true;
+    return Err("illegal_nvml_pressure");
+  }
+  nvml_pressure = true;
+  idle_hysteresis = 0;
+  preempt_fence = preempt_fence + 1;
+  if backfill == Running {
+    backfill = Freezing;
+  }
+  return Ok();
+}
+
+flow signal_nvml_clear() requires nvml_pressure == true {
+  if nvml_pressure != true {
+    ever_illegal_transition = true;
+    return Err("illegal_nvml_clear");
+  }
+  nvml_pressure = false;
+  return Ok();
+}
+
+flow sample_idle_tick() requires interactive == Idle && gap_busy == false && nvml_pressure == false && idle_hysteresis < 2 {
+  if interactive != Idle || gap_busy != false || nvml_pressure != false || idle_hysteresis >= 2 {
+    ever_illegal_transition = true;
+    return Err("illegal_idle_tick");
+  }
+  idle_hysteresis = idle_hysteresis + 1;
+  return Ok();
+}
+
+// --- High-priority Interactive lifecycle ---
+
+flow interactive_arrive() requires interactive == Idle && preempt_fence < 4 {
+  if interactive != Idle || preempt_fence >= 4 {
+    ever_illegal_transition = true;
+    return Err("illegal_interactive_arrive");
+  }
+  idle_hysteresis = 0;
+  preempt_fence = preempt_fence + 1;
+  if backfill_vram == 0 && backfill != Resuming {
+    interactive = Running;
+    interactive_vram = 2;
+    return Ok();
+  }
+  interactive = WaitingPreempt;
+  if backfill == Running {
+    backfill = Freezing;
+  }
+  return Ok();
+}
+
+flow interactive_admit_after_preempt() requires interactive == WaitingPreempt && backfill_vram == 0 && backfill != Resuming {
+  if interactive != WaitingPreempt || backfill_vram != 0 || backfill == Resuming {
+    ever_illegal_transition = true;
+    return Err("illegal_admit");
+  }
+  interactive = Running;
+  interactive_vram = 2;
+  return Ok();
+}
+
+flow interactive_release() requires interactive == Running {
+  if interactive != Running {
+    ever_illegal_transition = true;
+    return Err("illegal_release");
+  }
+  interactive = Idle;
+  interactive_vram = 0;
+  return Ok();
+}
+
+// --- Backfill lifecycle (start, freeze, fenced resume) ---
+
+flow backfill_start() requires backfill == Idle && interactive == Idle && gap_busy == false && nvml_pressure == false && idle_hysteresis == 2 {
+  if backfill != Idle || interactive != Idle || gap_busy == true || nvml_pressure == true || idle_hysteresis < 2 {
+    ever_premature_backfill = true;
+    return Err("busy_or_hysteresis_unmet");
+  }
+  backfill = Running;
+  backfill_vram = 1;
+  checkpoint_ready = false;
+  return Ok();
+}
+
+flow backfill_complete_freeze() requires backfill == Freezing {
+  if backfill != Freezing {
+    ever_illegal_transition = true;
+    return Err("illegal_freeze");
+  }
+  @cuda_freeze
+  perform driver_cuda_freeze() on {
+    Rejected | Ambiguous => {
+      // Retry freeze on transient driver/RPC failure; never drop VRAM accounting.
+      return Err("freeze_retry");
+    }
+  };
+  if backfill != Frozen || backfill_vram != 0 || checkpoint_ready != true {
+    ever_illegal_transition = true;
+    return Err("freeze_not_applied");
+  }
+  return Ok();
+}
+
+flow backfill_begin_resume() requires backfill == Frozen && checkpoint_ready == true && interactive == Idle && gap_busy == false && nvml_pressure == false && idle_hysteresis == 2 {
+  if backfill != Frozen || checkpoint_ready != true || interactive != Idle || gap_busy == true || nvml_pressure == true || idle_hysteresis < 2 {
+    ever_premature_backfill = true;
+    return Err("resume_blocked");
+  }
+  backfill = Resuming;
+  resume_fence = preempt_fence;
+  return Ok();
+}
+
+flow backfill_complete_resume() requires backfill == Resuming {
+  if backfill != Resuming {
+    ever_illegal_transition = true;
+    return Err("illegal_complete_resume");
+  }
+  if resume_fence < preempt_fence || interactive != Idle || gap_busy == true || nvml_pressure == true {
+    // Preempted mid-resume: fail closed back to Frozen with 0 VRAM held.
+    backfill = Frozen;
+    backfill_vram = 0;
+    return Err("preempted_mid_resume");
+  }
+  @cuda_resume
+  perform driver_cuda_resume() on {
+    Rejected | Ambiguous => {
+      // Transient restore failure rolls back cleanly to Frozen (or Running if already applied).
+      if backfill == Resuming {
+        backfill = Frozen;
+        backfill_vram = 0;
+      }
+      return Err("resume_retry");
+    }
+  };
+  if backfill != Running || backfill_vram != 1 || resume_fence < preempt_fence {
+    ever_stale_resume = true;
+    return Err("resume_not_applied");
+  }
+  return Ok();
+}

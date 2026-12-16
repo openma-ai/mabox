@@ -176,6 +176,100 @@ fn parse_vram_mib(raw: &str) -> Option<u32> {
     trimmed.parse::<u32>().ok().filter(|&v| v > 0)
 }
 
+/// Parses live NVML telemetry rows emitted by
+/// `nvidia-smi --query-gpu=memory.free,memory.total,utilization.gpu --format=csv,noheader,nounits`.
+///
+/// Aggregates conservatively across multi-GPU hosts using the minimum free/total
+/// VRAM and maximum GPU utilization percentage so watermark preemption fails closed.
+///
+/// # Errors
+///
+/// Returns an error when stdout is empty or any row is malformed.
+pub fn parse_nvidia_smi_live_sample(
+    stdout: &str,
+) -> Result<mabox_core::fsm::node::NvmlWatermarkSample, String> {
+    let mut min_free: Option<u32> = None;
+    let mut min_total: Option<u32> = None;
+    let mut max_util: u8 = 0;
+    let mut rows = 0_u32;
+
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+        if parts.len() < 3 {
+            return Err(format!(
+                "malformed nvidia-smi live telemetry row (expected >= 3 columns): {line:?}"
+            ));
+        }
+        let free_mib = parts[0]
+            .trim_end_matches("MiB")
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| format!("invalid free VRAM {:?} in nvidia-smi live output", parts[0]))?;
+        let total_mib = parse_vram_mib(parts[1]).ok_or_else(|| {
+            format!(
+                "invalid total VRAM {:?} in nvidia-smi live output",
+                parts[1]
+            )
+        })?;
+        let util_raw = parts[2]
+            .trim_end_matches('%')
+            .trim()
+            .parse::<u8>()
+            .map_err(|_| format!("invalid GPU util {:?} in nvidia-smi live output", parts[2]))?;
+        if util_raw > 100 {
+            return Err(format!(
+                "out-of-range GPU util {util_raw}% in nvidia-smi live output"
+            ));
+        }
+        min_free = Some(min_free.map_or(free_mib, |prev| prev.min(free_mib)));
+        min_total = Some(min_total.map_or(total_mib, |prev| prev.min(total_mib)));
+        max_util = max_util.max(util_raw);
+        rows = rows.saturating_add(1);
+    }
+
+    if rows == 0 {
+        return Err("nvidia-smi live query returned zero GPU rows".to_owned());
+    }
+    Ok(mabox_core::fsm::node::NvmlWatermarkSample {
+        free_vram_mib: min_free.unwrap_or(0),
+        total_vram_mib: min_total.unwrap_or(0),
+        gpu_util_pct: max_util,
+    })
+}
+
+/// Probes live NVML VRAM/utilization telemetry using an explicit `nvidia-smi` binary path.
+///
+/// # Errors
+///
+/// Returns an error if `nvidia-smi` fails to execute or returns malformed output.
+pub fn probe_nvml_live_sample_with(
+    nvidia_smi_bin: &Path,
+) -> Result<mabox_core::fsm::node::NvmlWatermarkSample, String> {
+    let out = Command::new(nvidia_smi_bin)
+        .args([
+            "--query-gpu=memory.free,memory.total,utilization.gpu",
+            "--format=csv,noheader,nounits",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|err| format!("failed to execute nvidia-smi live probe: {err}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "nvidia-smi live probe failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let stdout = String::from_utf8(out.stdout)
+        .map_err(|err| format!("nvidia-smi live output was not UTF-8: {err}"))?;
+    parse_nvidia_smi_live_sample(&stdout)
+}
+
 /// Probes host NVIDIA driver version, GPU compute architecture (`sm_XX`), VRAM,
 /// and `cuda-checkpoint` binary availability using explicit injectable tool
 /// paths (enables deterministic cross-platform tests without physical GPUs).

@@ -2967,6 +2967,10 @@ impl NormalizedPostgresStore {
             .await
             .map_err(backend_err)?;
         let sb_rows = client.query(&sb_stmt, &[]).await.map_err(backend_err)?;
+        let node_vram_by_id: std::collections::HashMap<String, u32> = nodes
+            .iter()
+            .map(|node| (node.id.clone(), node.gpu_vram_mib))
+            .collect();
         let mut usage: std::collections::HashMap<String, crate::NodeResourceUsage> =
             std::collections::HashMap::new();
         for row in &sb_rows {
@@ -2987,7 +2991,8 @@ impl NormalizedPostgresStore {
             if !active_resources && !blocks_drain {
                 continue;
             }
-            let entry = usage.entry(node_id).or_insert((0, 0, 0, 0, 0, 0));
+            let per_gpu_vram = node_vram_by_id.get(&node_id).copied().unwrap_or(0);
+            let entry = usage.entry(node_id).or_insert((0, 0, 0, 0, 0, 0, 0));
             if active_resources {
                 let effective_millicores = policy
                     .0
@@ -2996,17 +3001,30 @@ impl NormalizedPostgresStore {
                 entry.0 = entry.0.saturating_add(u32::from(spec.0.vcpu_count));
                 entry.1 = entry.1.saturating_add(u64::from(effective_millicores));
                 entry.2 = entry.2.saturating_add(u64::from(spec.0.memory_mib));
-                entry.3 = entry.3.saturating_add(u32::from(policy.0.gpu_count));
-                entry.4 = entry.4.saturating_add(1);
+                if policy.0.gpu_vram_mib.is_none() {
+                    entry.3 = entry.3.saturating_add(u32::from(policy.0.gpu_count));
+                }
+                entry.4 =
+                    entry
+                        .4
+                        .saturating_add(mabox_core::fsm::node::effective_sandbox_gpu_vram_mib(
+                            policy.0.gpu_count,
+                            policy.0.gpu_vram_mib,
+                            per_gpu_vram,
+                        ));
+                entry.5 = entry.5.saturating_add(1);
             }
             if blocks_drain {
-                entry.5 = entry.5.saturating_add(1);
+                entry.6 = entry.6.saturating_add(1);
             }
         }
         Ok(nodes
             .iter()
             .map(|node| {
-                let node_usage = usage.get(&node.id).copied().unwrap_or((0, 0, 0, 0, 0, 0));
+                let node_usage = usage
+                    .get(&node.id)
+                    .copied()
+                    .unwrap_or((0, 0, 0, 0, 0, 0, 0));
                 crate::build_node_capacity_view(node, node_usage)
             })
             .collect())

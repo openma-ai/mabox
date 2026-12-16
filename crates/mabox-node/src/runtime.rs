@@ -179,7 +179,7 @@ impl RuntimeBackendKind {
             )
         {
             caps.push(RuntimeCapability::GpuNvidia);
-            if self == Self::GVisor && cuda_checkpoint_available {
+            if matches!(self, Self::GVisor | Self::Crun) && cuda_checkpoint_available {
                 caps.push(RuntimeCapability::GpuMemoryCheckpoint);
             }
         }
@@ -3646,7 +3646,7 @@ Pages occupied by compressor:                 200000.
             cgroup_v2: true,
             crun_version: Some("crun 1.19".to_owned()),
             erofs_fscache: crate::ErofsFscacheCapabilities::default(),
-            detail: None,
+            ..CrunCapabilities::default()
         };
         assert!(
             RuntimeSelection::Crun

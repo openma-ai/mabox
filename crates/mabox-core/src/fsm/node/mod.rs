@@ -13,6 +13,7 @@
 
 pub mod dormant;
 pub mod erofs;
+pub mod gpu_backfill;
 pub mod gpu_checkpoint;
 pub mod instance_lifecycle;
 pub mod post_restore_admission;
@@ -24,6 +25,7 @@ pub mod zram;
 
 pub use dormant::*;
 pub use erofs::*;
+pub use gpu_backfill::*;
 pub use gpu_checkpoint::*;
 pub use instance_lifecycle::*;
 pub use post_restore_admission::*;

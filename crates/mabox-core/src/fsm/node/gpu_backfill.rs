@@ -175,7 +175,7 @@ pub const fn evaluate_gpu_vram_budget(
         return false;
     }
     if let Some(req_per_gpu) = req_vram_mib {
-        if req_per_gpu == 0 || per_gpu_vram_mib == 0 || req_per_gpu > per_gpu_vram_mib {
+        if req_per_gpu == 0 || req_per_gpu > per_gpu_vram_mib {
             return false;
         }
         let total_vram = (capacity_gpus as u64).saturating_mul(per_gpu_vram_mib as u64);
@@ -997,5 +997,96 @@ mod tests {
             vec![GpuBackfillEffect::AdmitInteractive { vram_mib: 80_000 }]
         );
         assert_eq!(fail_out.state.interactive, InteractiveGpuPhase::Running);
+    }
+
+    #[test]
+    fn gpu_backfill_step_boundary_and_defense_in_depth_guards() {
+        // 1. IdleTick clamps at required_idle_samples (never overshoots when already saturated).
+        let mut s = GpuBackfillState::new(80_000, 40_000, 2).expect("init");
+        s = GpuBackfillFsm::step(&s, &GpuBackfillEvent::IdleTick)
+            .expect("t1")
+            .state;
+        s = GpuBackfillFsm::step(&s, &GpuBackfillEvent::IdleTick)
+            .expect("t2")
+            .state;
+        s = GpuBackfillFsm::step(&s, &GpuBackfillEvent::IdleTick)
+            .expect("t3 clamp")
+            .state;
+        assert_eq!(s.idle_hysteresis_samples, 2);
+
+        // 1b. IdleTick resets hysteresis whenever gap_busy or nvml_pressure is active individually.
+        let mut s_gap = s.clone();
+        s_gap.gap_busy = true;
+        let s_gap_after = GpuBackfillFsm::step(&s_gap, &GpuBackfillEvent::IdleTick)
+            .expect("gap busy idle tick")
+            .state;
+        assert_eq!(s_gap_after.idle_hysteresis_samples, 0);
+
+        let mut s_nvml = s.clone();
+        s_nvml.nvml_pressure = true;
+        let s_nvml_after = GpuBackfillFsm::step(&s_nvml, &GpuBackfillEvent::IdleTick)
+            .expect("nvml pressure idle tick")
+            .state;
+        assert_eq!(s_nvml_after.idle_hysteresis_samples, 0);
+
+        // 2. BackfillBeginResume rejects Frozen state lacking checkpoint_ready.
+        let mut frozen_no_ckpt = s;
+        frozen_no_ckpt.backfill = BackfillGpuPhase::Frozen;
+        frozen_no_ckpt.checkpoint_ready = false;
+        assert!(
+            GpuBackfillFsm::step(&frozen_no_ckpt, &GpuBackfillEvent::BackfillBeginResume).is_err()
+        );
+
+        // 3. BackfillResumeSucceeded rejects each defense-in-depth condition independently.
+        let mut base_resuming = GpuBackfillState::new(80_000, 40_000, 1).expect("init");
+        base_resuming.backfill = BackfillGpuPhase::Resuming;
+        base_resuming.checkpoint_ready = true;
+        base_resuming.preempt_fence = 5;
+        base_resuming.resume_fence = 5;
+
+        // 3a. fence == preempt_fence but fence != resume_fence
+        let mut stale_resume_fence = base_resuming.clone();
+        stale_resume_fence.resume_fence = 4;
+        let out = GpuBackfillFsm::step(
+            &stale_resume_fence,
+            &GpuBackfillEvent::BackfillResumeSucceeded { fence: 5 },
+        )
+        .expect("reject mismatched resume_fence");
+        assert_eq!(out.state.backfill, BackfillGpuPhase::Frozen);
+        assert_eq!(
+            out.effects,
+            vec![GpuBackfillEffect::RejectStaleResume { fence: 5 }]
+        );
+
+        // 3b. fences match, but interactive != Idle
+        let mut active_interactive = base_resuming.clone();
+        active_interactive.interactive = InteractiveGpuPhase::Running;
+        active_interactive.interactive_vram_mib = 20_000;
+        let out = GpuBackfillFsm::step(
+            &active_interactive,
+            &GpuBackfillEvent::BackfillResumeSucceeded { fence: 5 },
+        )
+        .expect("reject active interactive");
+        assert_eq!(out.state.backfill, BackfillGpuPhase::Frozen);
+
+        // 3c. fences match, interactive Idle, but gap_busy == true
+        let mut busy_gap = base_resuming.clone();
+        busy_gap.gap_busy = true;
+        let out = GpuBackfillFsm::step(
+            &busy_gap,
+            &GpuBackfillEvent::BackfillResumeSucceeded { fence: 5 },
+        )
+        .expect("reject gap_busy");
+        assert_eq!(out.state.backfill, BackfillGpuPhase::Frozen);
+
+        // 3d. fences match, interactive Idle, gap_busy == false, but nvml_pressure == true
+        let mut pressured = base_resuming;
+        pressured.nvml_pressure = true;
+        let out = GpuBackfillFsm::step(
+            &pressured,
+            &GpuBackfillEvent::BackfillResumeSucceeded { fence: 5 },
+        )
+        .expect("reject nvml_pressure");
+        assert_eq!(out.state.backfill, BackfillGpuPhase::Frozen);
     }
 }

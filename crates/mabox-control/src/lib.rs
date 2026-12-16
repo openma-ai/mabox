@@ -6711,7 +6711,7 @@ impl NodeCapacityView {
         if self.available_memory_mib < req.memory_mib {
             return None;
         }
-        if req.gpu_count > 0 {
+        if req.gpu_count != 0 {
             if !mabox_core::fsm::node::evaluate_gpu_vram_budget(
                 self.capacity_gpus,
                 self.gpu_vram_mib,
@@ -7384,7 +7384,7 @@ pub fn plan_gpu_backfill_preemption_for_node(
         .filter(|sb| {
             sb.assigned_node.as_deref() == Some(node.id.as_str())
                 && sb.observed == SandboxStateWire::Running
-                && sb.policy.gpu_count > 0
+                && sb.policy.gpu_count != 0
                 && sb.policy.gpu_scheduling_class.is_backfill()
         })
         .map(|sb| {
@@ -22811,10 +22811,97 @@ mod tests {
             .is_none()
         );
 
+        // Pool filter and heartbeat freshness / unlimited-age (`max_heartbeat_age_ms == 0`) boundaries.
+        assert!(
+            select_gpu_backfill_preemption_plan(
+                &caps_full,
+                &state_full.sandboxes,
+                &interactive_40g,
+                1_350,
+                60_000,
+                Some("default"),
+            )
+            .is_some()
+        );
+        assert!(
+            select_gpu_backfill_preemption_plan(
+                &caps_full,
+                &state_full.sandboxes,
+                &interactive_40g,
+                1_350,
+                60_000,
+                Some("other-pool"),
+            )
+            .is_none()
+        );
+        assert!(
+            select_gpu_backfill_preemption_plan(
+                &caps_full,
+                &state_full.sandboxes,
+                &interactive_40g,
+                999_999,
+                100,
+                None,
+            )
+            .is_none()
+        );
+        assert!(
+            select_gpu_backfill_preemption_plan(
+                &caps_full,
+                &state_full.sandboxes,
+                &interactive_40g,
+                999_999,
+                0,
+                None,
+            )
+            .is_some()
+        );
+
         // Record incremental allocation updates VRAM budget cleanly too.
         let mut cap_copy = cap_mid;
         cap_copy.record_active_sandbox_allocation(sb_bf2);
         assert_eq!(cap_copy.allocated_gpu_vram_mib, 81_920);
         assert_eq!(cap_copy.available_gpu_vram_mib, 0);
+
+        // Candidate filter and guard boundaries for plan_gpu_backfill_preemption_for_node.
+        let template_sb = state_full.sandboxes[0].clone();
+        let mut sb_other_node = template_sb.clone();
+        sb_other_node.sandbox = "bf-other-node".to_owned();
+        sb_other_node.assigned_node = Some("n-other".to_owned());
+        let mut sb_paused = template_sb.clone();
+        sb_paused.sandbox = "bf-paused".to_owned();
+        sb_paused.observed = SandboxStateWire::Paused;
+        let mut sb_interactive = template_sb.clone();
+        sb_interactive.sandbox = "sb-interactive".to_owned();
+        sb_interactive.policy.gpu_scheduling_class = GpuSchedulingClass::Interactive;
+        let mut sb_cpu_only = template_sb.clone();
+        sb_cpu_only.sandbox = "bf-cpu-only".to_owned();
+        sb_cpu_only.policy.gpu_count = 0;
+        sb_cpu_only.policy.gpu_vram_mib = None;
+
+        let non_victims = vec![sb_other_node, sb_paused, sb_interactive, sb_cpu_only];
+        assert!(
+            plan_gpu_backfill_preemption_for_node(&caps_full[0], &non_victims, &interactive_40g)
+                .is_none()
+        );
+        let mut mixed = non_victims;
+        mixed.push(template_sb.clone());
+        let mixed_plan =
+            plan_gpu_backfill_preemption_for_node(&caps_full[0], &mixed, &interactive_40g)
+                .expect("only the single real GPU backfill victim is selected");
+        assert_eq!(
+            mixed_plan.victims,
+            vec![(template_sb.tenant, template_sb.sandbox)]
+        );
+        let mut unsched = caps_full[0].clone();
+        unsched.schedulable = false;
+        assert!(
+            plan_gpu_backfill_preemption_for_node(&unsched, &mixed, &interactive_40g).is_none()
+        );
+        let cpu_req = SchedulingRequirements {
+            gpu_count: 0,
+            ..interactive_40g
+        };
+        assert!(plan_gpu_backfill_preemption_for_node(&caps_full[0], &mixed, &cpu_req).is_none());
     }
 }

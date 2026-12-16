@@ -279,6 +279,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn gpu_backfill_controller_drives_all_three_triggers_and_hysteresis_resume() {
         let policy = GpuBackfillPolicy {
             min_free_vram_mib: 4_096,
@@ -370,6 +371,17 @@ mod tests {
         ctrl.poll_nvml_sample(clean).expect("idle tick 2");
         assert_eq!(ctrl.state().backfill, BackfillGpuPhase::Running);
         assert_eq!(ctrl.hook().resumes.len(), 3);
+
+        // Explicit try_start_or_resume_backfill from Frozen state once hysteresis completes.
+        ctrl.signal_gap(GpuGapSignal::Busy).expect("busy 2");
+        assert_eq!(ctrl.state().backfill, BackfillGpuPhase::Frozen);
+        ctrl.signal_gap(GpuGapSignal::Idle).expect("idle 2");
+        ctrl.apply_event(GpuBackfillEvent::IdleTick).expect("t1");
+        ctrl.apply_event(GpuBackfillEvent::IdleTick).expect("t2");
+        ctrl.try_start_or_resume_backfill()
+            .expect("explicit resume from Frozen");
+        assert_eq!(ctrl.state().backfill, BackfillGpuPhase::Running);
+        assert_eq!(ctrl.hook().resumes.len(), 4);
 
         // Transient freeze failure keeps backfill Freezing; transient resume failure keeps it Frozen.
         let mut fail_ctrl = GpuBackfillController::new(

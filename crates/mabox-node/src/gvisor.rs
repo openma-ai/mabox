@@ -793,6 +793,16 @@ impl GVisorRuntimeConfig {
         self
     }
 
+    /// Applies an optional `MABOX_CUDA_MPS_PIPE_DIRECTORY` environment value,
+    /// ignoring empty strings.
+    #[must_use]
+    pub fn with_cuda_mps_pipe_directory_env(mut self, raw: Option<&std::ffi::OsStr>) -> Self {
+        if let Some(dir) = raw.filter(|v| !v.is_empty()) {
+            self.cuda_mps_pipe_directory = Some(PathBuf::from(dir));
+        }
+        self
+    }
+
     /// Configures explicit `runsc --nvproxy-driver-version` (and optional
     /// `--nvproxy-allow-unsupported-driver=true`) for same-major-branch driver drift
     /// (Issue #266).
@@ -5219,14 +5229,11 @@ impl GVisorRuntime {
                 .unwrap_or_else(PoisonError::into_inner);
             let take_count = usize::try_from(requested_gpus).unwrap_or(0);
             if let Some(req_vram) = policy.gpu_vram_mib {
-                if self.config.gpu_vram_mib == 0 || req_vram == 0 {
+                if req_vram == 0 {
                     return Err(GVisorRuntimeError::GpuUnavailable {
                         requested_gpus,
                         available_gpus: 0,
-                        reason: format!(
-                            "fractional gpu_vram_mib={req_vram} exceeds host per-GPU VRAM {}",
-                            self.config.gpu_vram_mib
-                        ),
+                        reason: "fractional gpu_vram_mib must be > 0".to_owned(),
                     });
                 }
                 let mut chosen = Vec::with_capacity(take_count);
@@ -10248,6 +10255,7 @@ exit 0
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn fractional_gpu_vram_colocation_and_cuda_mps_oci_spec_wiring() {
         let dir = std::env::temp_dir().join(format!("mabox-gvisor-mps-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -10289,7 +10297,13 @@ exit 0
         };
         assert!(rt.reserve_with_policy(&spec, &whole_policy).is_err());
 
-        // Oversized fractional reservation (50 GiB > 40 GiB remaining) fails closed.
+        // Oversized fractional reservation (50 GiB > 40 GiB remaining) and 0 MiB both fail closed.
+        let zero_vram = SandboxPolicy {
+            gpu_count: 1,
+            gpu_vram_mib: Some(0),
+            ..SandboxPolicy::default()
+        };
+        assert!(rt.reserve_with_policy(&spec, &zero_vram).is_err());
         let too_big = SandboxPolicy {
             gpu_count: 1,
             gpu_vram_mib: Some(50_000),
@@ -10300,11 +10314,37 @@ exit 0
         // Releasing both fractional workloads makes GPU 0 available for a whole-GPU workload again.
         rt.release_resources_with_vram(c1, m1, &g1, Some(20_000));
         rt.release_resources_with_vram(c2, m2, &g2, Some(20_000));
+        let exact_80g = SandboxPolicy {
+            gpu_count: 1,
+            gpu_vram_mib: Some(80_000),
+            ..SandboxPolicy::default()
+        };
+        let (ce, me, ge) = rt
+            .reserve_with_policy(&spec, &exact_80g)
+            .expect("exact 80 GiB fractional fits empty GPU");
+        rt.release_resources_with_vram(ce, me, &ge, Some(80_000));
+
         let (c3, m3, g3) = rt
             .reserve_with_policy(&spec, &whole_policy)
             .expect("whole GPU fits once fractional VRAM released");
         assert_eq!(g3, vec!["0".to_owned()]);
+        // Fractional reservation fails closed while GPU 0 is exclusively held by a whole-GPU sandbox.
+        assert!(rt.reserve_with_policy(&spec, &frac_policy).is_err());
         rt.release_resources_with_vram(c3, m3, &g3, None);
+
+        // 2-GPU pool stops after picking exactly 1 GPU for gpu_count=1.
+        let mut cfg2 = GVisorRuntimeConfig::new("runsc", dir.join("work2"), dir.join("state2"))
+            .with_gpus(2, vec!["0".to_owned(), "1".to_owned()]);
+        cfg2.gpu_vram_mib = 80_000;
+        let mut rt2 = GVisorRuntime::new(cfg2);
+        let (c2a, m2a, g2a) = rt2
+            .reserve_with_policy(&spec, &frac_policy)
+            .expect("pick 1 of 2");
+        assert_eq!(g2a.len(), 1);
+        rt2.release_resources_with_vram(c2a, m2a, &g2a, Some(20_000));
+
+        #[cfg(target_os = "linux")]
+        assert_eq!(probe_char_device_major(Path::new("/dev/null")), Some(1));
 
         // Verify OCI spec injects CUDA_MPS_PIPE_DIRECTORY, proportional
         // CUDA_MPS_ACTIVE_THREAD_PERCENTAGE (20_000/80_000 = 25%), and bind mount.
@@ -10334,6 +10374,44 @@ exit 0
         assert!(mounts.iter().any(|m| {
             m["destination"] == "/var/run/nvidia-mps" && m["source"] == "/var/run/nvidia-mps"
         }));
+
+        // Policy gpu_mps=true without explicit host pipe directory falls back to /tmp/nvidia-mps.
+        let doc_default_mps = build_gvisor_oci_spec_json_with_options(
+            "sb-gv-mps-default",
+            &spec,
+            &frac_policy,
+            &["0".to_owned()],
+            GVisorNetworkMode::None,
+            512,
+            &GVisorSpecOverrides {
+                cuda_mps_pipe_directory: None,
+                host_gpu_vram_mib: 80_000,
+                ..GVisorSpecOverrides::default()
+            },
+        );
+        let default_envs = doc_default_mps["process"]["env"].as_array().expect("env");
+        assert!(
+            default_envs
+                .iter()
+                .any(|v| v == "CUDA_MPS_PIPE_DIRECTORY=/tmp/nvidia-mps")
+        );
+        let default_mounts = doc_default_mps["mounts"].as_array().expect("mounts");
+        assert!(
+            default_mounts
+                .iter()
+                .any(|m| m["destination"] == "/tmp/nvidia-mps")
+        );
+
+        // Env helper applies non-empty path and ignores empty/None values.
+        let cfg_empty = GVisorRuntimeConfig::new("runsc", dir.join("w2"), dir.join("s2"))
+            .with_cuda_mps_pipe_directory_env(Some(std::ffi::OsStr::new("")));
+        assert!(cfg_empty.cuda_mps_pipe_directory.is_none());
+        let cfg_set = GVisorRuntimeConfig::new("runsc", dir.join("w3"), dir.join("s3"))
+            .with_cuda_mps_pipe_directory_env(Some(std::ffi::OsStr::new("/tmp/mps")));
+        assert_eq!(
+            cfg_set.cuda_mps_pipe_directory.as_deref(),
+            Some(Path::new("/tmp/mps"))
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

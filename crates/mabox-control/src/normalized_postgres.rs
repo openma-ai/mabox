@@ -7956,6 +7956,13 @@ mod tests {
         let cloned = store.clone();
         assert_eq!(cloned.dsn(), store.dsn());
         assert_eq!(cloned.max_connections(), 24);
+
+        let invalid = NormalizedPostgresStore::with_max_connections("invalid-dsn", 1);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        assert!(rt.block_on(invalid.node_capacities_async()).is_err());
     }
 
     #[test]

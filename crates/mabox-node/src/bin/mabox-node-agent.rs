@@ -1086,11 +1086,9 @@ fn build_control_backend_runtime(
             cfg.cuda_driver_version = gvisor_cuda_driver;
             cfg.gpu_vram_mib = gvisor_gpu_vram_mib;
             cfg.cuda_checkpoint_bin = gvisor_cuda_checkpoint_bin;
-            if let Some(mps_dir) =
-                env::var_os("MABOX_CUDA_MPS_PIPE_DIRECTORY").filter(|v| !v.is_empty())
-            {
-                cfg = cfg.with_cuda_mps_pipe_directory(PathBuf::from(mps_dir));
-            }
+            cfg = cfg.with_cuda_mps_pipe_directory_env(
+                env::var_os("MABOX_CUDA_MPS_PIPE_DIRECTORY").as_deref(),
+            );
             if let Some(pause_bin) = env::var_os("MABOX_PAUSE_BIN").filter(|v| !v.is_empty()) {
                 cfg = cfg.with_pause_bin(PathBuf::from(pause_bin));
             }
@@ -1228,36 +1226,14 @@ fn build_control_backend_runtime(
             if let Some(pause_bin) = env::var_os("MABOX_PAUSE_BIN").filter(|v| !v.is_empty()) {
                 cfg = cfg.with_pause_bin(PathBuf::from(pause_bin));
             }
-            let crun_capacity_gpus = env::var("MABOX_CAPACITY_GPUS")
-                .ok()
-                .and_then(|v| v.trim().parse::<u32>().ok())
-                .unwrap_or(0);
-            let crun_gpu_devices: Vec<String> =
-                env::var("MABOX_GPU_DEVICES").ok().map_or_default(|raw| {
-                    raw.split(',')
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned)
-                        .collect()
-                });
-            let crun_gpu_vram_mib = env::var("MABOX_GPU_VRAM_MIB")
-                .ok()
-                .and_then(|v| v.trim().parse::<u32>().ok())
-                .filter(|&v| v > 0)
-                .unwrap_or(host_report.crun.gpu_vram_mib);
-            if crun_capacity_gpus > 0 {
-                cfg = cfg
-                    .with_gpus(crun_capacity_gpus, crun_gpu_devices)
-                    .with_gpu_vram_mib(crun_gpu_vram_mib);
-            }
-            if let Some(mps_dir) =
-                env::var_os("MABOX_CUDA_MPS_PIPE_DIRECTORY").filter(|v| !v.is_empty())
-            {
-                cfg = cfg.with_cuda_mps_pipe_directory(PathBuf::from(mps_dir));
-            }
-            if let Some(gpu_alloc) = shared_nvidia_gpus {
-                cfg = cfg.with_shared_gpu_allocator(gpu_alloc);
-            }
+            cfg = cfg.with_gpu_env_overrides(
+                env::var("MABOX_CAPACITY_GPUS").ok().as_deref(),
+                env::var("MABOX_GPU_DEVICES").ok().as_deref(),
+                env::var("MABOX_GPU_VRAM_MIB").ok().as_deref(),
+                host_report.crun.gpu_vram_mib,
+                env::var_os("MABOX_CUDA_MPS_PIPE_DIRECTORY").as_deref(),
+                shared_nvidia_gpus,
+            );
             if let Some(storage) = shared_storage {
                 cfg.storage = storage;
             }

@@ -167,12 +167,8 @@ pub fn evaluate_bounded_affinity_route(
     let Some(raw_key) = affinity_key else {
         return AffinityRoutingDecision::NoAffinityKey;
     };
-    let trimmed = raw_key.trim();
-    if trimmed.is_empty() || candidates.is_empty() {
-        return AffinityRoutingDecision::NoAffinityKey;
-    }
     let ids: Vec<&str> = candidates.iter().map(|&(id, _)| id).collect();
-    let Some(preferred_idx) = bounded_consistent_hash_index(trimmed, &ids) else {
+    let Some(preferred_idx) = bounded_consistent_hash_index(raw_key, &ids) else {
         return AffinityRoutingDecision::NoAffinityKey;
     };
     let load = candidates[preferred_idx].1;
@@ -558,6 +554,17 @@ mod tests {
         let picked_a = reps_a[bounded_consistent_hash_index("conv-42", &reps_a).expect("a")];
         let picked_b = reps_b[bounded_consistent_hash_index("conv-42", &reps_b).expect("b")];
         assert_eq!(picked_a, picked_b);
+        // Must pick strictly highest score (kills `> -> <`) and preserve earliest index on exact tie (kills `> -> >=`).
+        let max_score = reps_a
+            .iter()
+            .map(|rep| rendezvous_replica_score("conv-42", rep))
+            .max()
+            .expect("max");
+        assert_eq!(rendezvous_replica_score("conv-42", picked_a), max_score);
+        assert_eq!(
+            bounded_consistent_hash_index("conv-42", &["sb-0", "sb-0"]),
+            Some(0)
+        );
 
         let mut distinct = std::collections::BTreeSet::new();
         for k in 0..64 {

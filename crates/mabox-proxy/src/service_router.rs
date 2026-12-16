@@ -1423,5 +1423,54 @@ mod tests {
         };
         drop(rerouted_lease);
         assert_ne!(rerouted_rep.sandbox_id, pref_id);
+
+        // Concurrent CAS stress: affinity fast-path must NEVER overshoot `bounded_limit` (kills `< -> <=`).
+        let single_rev = Arc::new(ServiceRevisionTarget {
+            revision_id: "rev-cas-affinity".to_owned(),
+            port: 8000,
+            target_concurrency: 1,
+            hard_concurrency: 1,
+            min_replicas: 1,
+            max_replicas: 1,
+            cold_start_timeout_ms: 1_000,
+            request_timeout_ms: 1_000,
+            connection_parking: mabox_core::ConnectionParkingConfig::default(),
+            replicas: vec![ServiceReplicaTarget {
+                sandbox_id: "sb-single-hot".to_owned(),
+                node_id: Some("node-0".to_owned()),
+                isolation_class: "container".to_owned(),
+                health_state: "ready".to_owned(),
+                last_active_unix_ms: 1_000,
+            }],
+        });
+        for _ in 0..16 {
+            let cas_router = Arc::new(ServiceRouter::default());
+            let barrier = Arc::new(std::sync::Barrier::new(8));
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let r = Arc::clone(&cas_router);
+                let rev = Arc::clone(&single_rev);
+                let b = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    let empty_set: HashSet<String> = HashSet::new();
+                    b.wait();
+                    r.select_replica_with_affinity(&rev, 1, &empty_set, Some("same-hot-key"))
+                }));
+            }
+            let outcomes: Vec<ReplicaSelectionOutcome> = handles
+                .into_iter()
+                .map(|h| h.join().expect("join"))
+                .collect();
+            let selected_count = outcomes
+                .iter()
+                .filter(|o| matches!(o, ReplicaSelectionOutcome::Selected { .. }))
+                .count();
+            assert_eq!(
+                selected_count, 1,
+                "concurrent affinity CAS must never admit > bounded_limit=1"
+            );
+            assert_eq!(cas_router.replica_inflight("sb-single-hot"), 1);
+            drop(outcomes);
+        }
     }
 }

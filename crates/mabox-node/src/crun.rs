@@ -4352,7 +4352,11 @@ impl CrunRuntime {
         let gpu_numa = if gpu_minors.is_empty() {
             None
         } else {
-            crate::cpu_pinning::probe_host_gpu_numa_affinity(&gpu_minors)
+            crate::cpu_pinning::probe_gpu_numa_affinity_for_minors_from_roots(
+                Path::new("/proc"),
+                Path::new("/sys"),
+                &gpu_minors,
+            )
         };
         let nvidia_uvm_major = if allocated_gpus.is_empty() {
             0
@@ -7058,6 +7062,61 @@ esac
         assert!(cpu.get("period").is_none());
         assert_eq!(cpu["cpus"], "0-31");
         assert_eq!(cpu["mems"], "0");
+
+        // Verify all trusted_posture branches independently (cluster, local_dev, and untrusted fail-closed).
+        let mut cluster_cfg = cfg.clone();
+        cluster_cfg.trusted_tenant_scope = None;
+        cluster_cfg.allow_trusted_internal_cluster = true;
+        cluster_cfg.local_dev = false;
+        let oci_cluster = build_crun_oci_spec_json_with_options(
+            "sb-hpc-cluster",
+            &spec,
+            &policy,
+            &cluster_cfg,
+            None,
+            &overrides,
+        );
+        assert!(
+            oci_cluster["linux"]["resources"]["cpu"]
+                .get("quota")
+                .is_none()
+        );
+
+        let mut local_cfg = cfg.clone();
+        local_cfg.trusted_tenant_scope = None;
+        local_cfg.allow_trusted_internal_cluster = false;
+        local_cfg.local_dev = true;
+        let oci_local = build_crun_oci_spec_json_with_options(
+            "sb-hpc-local",
+            &spec,
+            &policy,
+            &local_cfg,
+            None,
+            &overrides,
+        );
+        assert!(
+            oci_local["linux"]["resources"]["cpu"]
+                .get("quota")
+                .is_none()
+        );
+
+        let mut untrusted_quota_cfg = cfg.clone();
+        untrusted_quota_cfg.trusted_tenant_scope = None;
+        untrusted_quota_cfg.allow_trusted_internal_cluster = false;
+        untrusted_quota_cfg.local_dev = false;
+        let oci_untrusted = build_crun_oci_spec_json_with_options(
+            "sb-hpc-untrusted",
+            &spec,
+            &policy,
+            &untrusted_quota_cfg,
+            None,
+            &overrides,
+        );
+        assert!(
+            oci_untrusted["linux"]["resources"]["cpu"]
+                .get("quota")
+                .is_some()
+        );
 
         // RDMA without SR-IOV netns shares host netns (no network namespace entry).
         let namespaces = oci["linux"]["namespaces"].as_array().expect("ns");

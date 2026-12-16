@@ -435,12 +435,6 @@ pub fn probe_gpu_numa_affinity_for_minors_from_roots(
     resolve_gpu_numa_affinity_from_root(sysfs_root, &bdf_refs)
 }
 
-/// Probes host Linux `/proc` and `/sys` for the NUMA affinity of `gpu_minors`.
-#[must_use]
-pub fn probe_host_gpu_numa_affinity(gpu_minors: &[u32]) -> Option<GpuNumaAffinity> {
-    probe_gpu_numa_affinity_for_minors_from_roots(Path::new("/proc"), Path::new("/sys"), gpu_minors)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

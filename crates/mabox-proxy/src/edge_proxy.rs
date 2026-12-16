@@ -3487,7 +3487,8 @@ async fn handle_service_http_request(
     }
 
     let affinity_key = extract_affinity_key(ctx.headers);
-    let head = build_service_upstream_request_head(&route, &revision, &ctx);
+    let mut head = build_service_upstream_request_head(&route, &revision, &ctx);
+    apply_tenant_cache_salt_to_head(&mut head, route.tenant_cache_salt.as_deref());
 
     if ctx.is_websocket_upgrade {
         let Ok((mut mux_stream, chosen_replica, lease, _)) =
@@ -3658,6 +3659,31 @@ fn extract_affinity_key<'a>(headers: &[httparse::Header<'a>]) -> Option<&'a str>
     })
 }
 
+fn apply_tenant_cache_salt_to_head(head: &mut Vec<u8>, tenant_cache_salt: Option<&str>) {
+    let salt_prefix = crate::service_router::TENANT_CACHE_SALT_HEADER;
+    if let Ok(text) = std::str::from_utf8(head) {
+        let mut rebuilt = String::new();
+        let body = text.strip_suffix("\r\n\r\n").unwrap_or(text);
+        for line in body.split("\r\n") {
+            let is_client_salt = line
+                .split_once(':')
+                .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case(salt_prefix));
+            if !is_client_salt {
+                rebuilt.push_str(line);
+                rebuilt.push_str("\r\n");
+            }
+        }
+        if let Some(salt) = tenant_cache_salt.map(str::trim).filter(|s| !s.is_empty()) {
+            rebuilt.push_str(salt_prefix);
+            rebuilt.push_str(": ");
+            rebuilt.push_str(salt);
+            rebuilt.push_str("\r\n");
+        }
+        rebuilt.push_str("\r\n");
+        *head = rebuilt.into_bytes();
+    }
+}
+
 fn build_service_upstream_request_head(
     route: &ServiceRouteInfo,
     revision: &crate::service_router::ServiceRevisionTarget,
@@ -3667,11 +3693,7 @@ fn build_service_upstream_request_head(
     let _ = write!(head, "{} {} HTTP/1.1\r\n", ctx.method, ctx.path);
     let mut has_host = false;
     for hdr in ctx.headers {
-        if hdr.name.eq_ignore_ascii_case("x-mabox-preview-token")
-            || hdr
-                .name
-                .eq_ignore_ascii_case(crate::service_router::TENANT_CACHE_SALT_HEADER)
-        {
+        if hdr.name.eq_ignore_ascii_case("x-mabox-preview-token") {
             continue;
         }
         if !ctx.is_websocket_upgrade
@@ -3710,18 +3732,6 @@ fn build_service_upstream_request_head(
     }
     let _ = write!(head, "X-Mabox-Service: {}\r\n", route.service_id);
     let _ = write!(head, "X-Mabox-Revision: {}\r\n", revision.revision_id);
-    if let Some(salt) = route
-        .tenant_cache_salt
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let _ = write!(
-            head,
-            "{}: {salt}\r\n",
-            crate::service_router::TENANT_CACHE_SALT_HEADER
-        );
-    }
     head.extend_from_slice(b"\r\n");
     head
 }
@@ -7765,8 +7775,9 @@ mod tests {
             content_length: Some(0),
             is_chunked: false,
         };
-        let head = String::from_utf8(build_service_upstream_request_head(&route, &revision, &ctx))
-            .expect("utf8 head");
+        let mut raw_head = build_service_upstream_request_head(&route, &revision, &ctx);
+        apply_tenant_cache_salt_to_head(&mut raw_head, route.tenant_cache_salt.as_deref());
+        let head = String::from_utf8(raw_head).expect("utf8 head");
         assert!(
             !head.contains("attacker-spoofed-salt-value"),
             "client-supplied X-Mabox-Tenant-Cache-Salt must be stripped"
@@ -7776,6 +7787,14 @@ mod tests {
             "authoritative gateway salt must be injected"
         );
         assert!(head.contains("x-mabox-affinity-key:   conv-prefix-99  \r\n"));
+        assert!(head.ends_with("\r\n\r\n"));
+
+        // Also verify empty/None salt strips spoofed header without injecting a blank one.
+        let mut no_salt_head = build_service_upstream_request_head(&route, &revision, &ctx);
+        apply_tenant_cache_salt_to_head(&mut no_salt_head, Some("   "));
+        let no_salt_text = String::from_utf8(no_salt_head).expect("utf8");
+        assert!(!no_salt_text.contains("X-Mabox-Tenant-Cache-Salt"));
+        assert!(no_salt_text.ends_with("\r\n\r\n"));
     }
 
     #[tokio::test]

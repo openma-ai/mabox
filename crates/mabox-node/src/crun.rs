@@ -6480,5 +6480,8 @@ esac
             .with_gpu_env_overrides(Some("0"), Some("0"), Some("40960"), 81_920, None, None);
         assert_eq!(cfg_zero.capacity_gpus, 0);
         assert_eq!(cfg_zero.gpu_vram_mib, 0);
+
+        let host_caps = probe_crun_capabilities();
+        assert!(host_caps.supported || host_caps.detail.is_some());
     }
 }

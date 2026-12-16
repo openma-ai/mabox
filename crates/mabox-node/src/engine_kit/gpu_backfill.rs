@@ -344,6 +344,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mabox-gap-signal-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
+        assert!(ctrl.poll_gap_signal_file(&dir).is_err());
         let sig_path = dir.join("gap.signal");
         assert_eq!(ctrl.poll_gap_signal_file(&sig_path).expect("missing"), None);
 

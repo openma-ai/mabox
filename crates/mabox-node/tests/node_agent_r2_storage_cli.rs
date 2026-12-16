@@ -2,6 +2,7 @@ use std::fs;
 use std::process::Command;
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn node_agent_serve_control_wires_permanent_r2_storage_and_fails_closed() {
     let bin = env!("CARGO_BIN_EXE_mabox-node-agent");
     let base = std::env::temp_dir().join(format!("mabox-node-agent-r2-cli-{}", std::process::id()));
@@ -99,6 +100,39 @@ fn node_agent_serve_control_wires_permanent_r2_storage_and_fails_closed() {
         combined.contains("invalid MABOX_OTLP_LISTEN_ADDR"),
         "expected clean exit at OTLP bind validation: {combined}"
     );
+
+    // 5. `probe` subcommand exercises probe_crun_capabilities() with MABOX_NVIDIA_SMI_BIN stub.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let smi_stub = base.join("fake-nvidia-smi.sh");
+        fs::write(
+            &smi_stub,
+            "#!/bin/sh\necho '8.0, 580.105.08, 81920, NVIDIA A100-SXM4-80GB'\n",
+        )
+        .expect("write smi stub");
+        fs::set_permissions(&smi_stub, fs::Permissions::from_mode(0o755)).expect("chmod smi");
+        let out_probe = Command::new(bin)
+            .arg("probe")
+            .env("MABOX_NVIDIA_SMI_BIN", &smi_stub)
+            .output()
+            .expect("run probe");
+        assert!(out_probe.status.success());
+        let report: serde_json::Value =
+            serde_json::from_slice(&out_probe.stdout).expect("parse probe json");
+        let crun = &report["crun"];
+        assert!(
+            crun["supported"].as_bool().unwrap_or(false) || crun["detail"].is_string(),
+            "expected non-default crun capabilities: {crun}"
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            crun["gpu_vram_mib"].as_u64(),
+            Some(81_920),
+            "expected MABOX_NVIDIA_SMI_BIN override to populate crun.gpu_vram_mib: {crun}"
+        );
+    }
 
     let _ = fs::remove_dir_all(&base);
 }

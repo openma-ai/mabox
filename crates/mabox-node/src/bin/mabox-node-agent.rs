@@ -1655,11 +1655,8 @@ fn serve_control(
     });
     let shared_cpu_allocator =
         (backend_kind == RuntimeBackendKind::Firecracker).then(PhysicalCoreAllocator::detect_host);
-    let shared_nvidia_gpus = matches!(
-        backend_kind,
-        RuntimeBackendKind::GVisor | RuntimeBackendKind::Crun
-    )
-    .then(|| Arc::new(StdMutex::new(BTreeSet::new())));
+    let shared_nvidia_gpus = (backend_kind == RuntimeBackendKind::GVisor)
+        .then(|| Arc::new(StdMutex::new(BTreeSet::new())));
 
     let peer_auth_token = env::var("MABOX_PEER_AUTH_TOKEN")
         .ok()
@@ -1683,6 +1680,10 @@ fn serve_control(
     let unified_nvme_budget = Arc::new(SharedNvmeCacheBudget::new(
         resolve_unified_nvme_cache_capacity_bytes(),
     ));
+    let shared_nvidia_gpus = shared_nvidia_gpus.or_else(|| {
+        matches!(backend_kind, RuntimeBackendKind::Crun)
+            .then(|| Arc::new(StdMutex::new(BTreeSet::new())))
+    });
 
     let (first_runtime, profiles, overcommit, fallback_memory_mib) = build_control_backend_runtime(
         backend_kind,

@@ -32,7 +32,7 @@
 //!   `allow_trusted_internal_cluster`; unauthorized tenants are rejected before
 //!   spawning any container process.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fmt::{self, Write as _};
 use std::fs;
@@ -413,6 +413,7 @@ pub fn render_crun_nftables_ruleset(
 }
 
 /// Observational probe of host daemonless `crun` + `cgroup v2` readiness.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CrunCapabilities {
     pub supported: bool,
@@ -420,6 +421,18 @@ pub struct CrunCapabilities {
     pub crun_version: Option<String>,
     #[serde(default)]
     pub erofs_fscache: ErofsFscacheCapabilities,
+    #[serde(default)]
+    pub nvidia_gpu_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_arch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuda_driver_version: Option<String>,
+    #[serde(default)]
+    pub gpu_vram_mib: u32,
+    #[serde(default)]
+    pub cuda_checkpoint_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuda_checkpoint_binary: Option<PathBuf>,
     pub detail: Option<String>,
 }
 
@@ -434,6 +447,12 @@ pub fn probe_crun_capabilities() -> CrunCapabilities {
             cgroup_v2: false,
             crun_version: None,
             erofs_fscache,
+            nvidia_gpu_available: false,
+            gpu_arch: None,
+            cuda_driver_version: None,
+            gpu_vram_mib: 0,
+            cuda_checkpoint_available: false,
+            cuda_checkpoint_binary: None,
             detail: Some("daemonless crun container runtime requires Linux".to_owned()),
         }
     }
@@ -441,6 +460,12 @@ pub fn probe_crun_capabilities() -> CrunCapabilities {
     #[cfg(target_os = "linux")]
     {
         let cgroup_v2 = Path::new("/sys/fs/cgroup/cgroup.controllers").is_file();
+        let nvidia_gpu_available = Path::new("/dev/nvidiactl").exists();
+        let gpu_probe = if nvidia_gpu_available || env::var_os("MABOX_NVIDIA_SMI_BIN").is_some() {
+            crate::engine_kit::probe_host_nvidia_gpu_capabilities()
+        } else {
+            crate::engine_kit::NvidiaGpuProbeInfo::default()
+        };
         let output = Command::new("crun")
             .arg("--version")
             .stdin(Stdio::null())
@@ -460,6 +485,12 @@ pub fn probe_crun_capabilities() -> CrunCapabilities {
                     cgroup_v2,
                     crun_version: Some(first_line),
                     erofs_fscache,
+                    nvidia_gpu_available,
+                    gpu_arch: gpu_probe.gpu_arch,
+                    cuda_driver_version: gpu_probe.driver_version,
+                    gpu_vram_mib: gpu_probe.gpu_vram_mib,
+                    cuda_checkpoint_available: gpu_probe.cuda_checkpoint_available,
+                    cuda_checkpoint_binary: gpu_probe.cuda_checkpoint_bin,
                     detail: Some(if cgroup_v2 {
                         "daemonless crun + cgroup v2 ready".to_owned()
                     } else {
@@ -472,6 +503,12 @@ pub fn probe_crun_capabilities() -> CrunCapabilities {
                 cgroup_v2,
                 crun_version: None,
                 erofs_fscache,
+                nvidia_gpu_available,
+                gpu_arch: gpu_probe.gpu_arch,
+                cuda_driver_version: gpu_probe.driver_version,
+                gpu_vram_mib: gpu_probe.gpu_vram_mib,
+                cuda_checkpoint_available: gpu_probe.cuda_checkpoint_available,
+                cuda_checkpoint_binary: gpu_probe.cuda_checkpoint_bin,
                 detail: Some("crun binary not found in PATH".to_owned()),
             },
         }
@@ -559,6 +596,16 @@ pub struct CrunRuntimeConfig {
     /// When `true` and `vfs_manager` is attached, attempts lazy `mabox-vfs`
     /// `MountKind::OciImage` host-FUSE `lowerdir` before eager `mabox-oci` unpack.
     pub prefer_lazy_oci_vfs: bool,
+    /// Schedulable NVIDIA GPU slots exposed under `crun`'s trusted-tenant boundary (Issue #273).
+    pub capacity_gpus: u32,
+    /// Explicit NVIDIA GPU device identifiers (`["0", "1"]` or UUIDs).
+    pub gpu_devices: Vec<String>,
+    /// Per-GPU VRAM capacity on this host in MiB (`0` = unreported).
+    pub gpu_vram_mib: u32,
+    /// Optional host CUDA MPS pipe directory bind-mounted for co-located GPU sandboxes.
+    pub cuda_mps_pipe_directory: Option<PathBuf>,
+    /// Optional shared GPU device allocator across worker shards.
+    pub shared_allocated_gpus: Option<Arc<Mutex<BTreeSet<String>>>>,
     /// Unified CAS `LayerStore`.
     pub storage: LayerStore,
 }
@@ -599,6 +646,11 @@ impl CrunRuntimeConfig {
             cgroup_memory_swap_max_pct: None,
             zram_pool_disksize_bytes: None,
             prefer_lazy_oci_vfs: false,
+            capacity_gpus: 0,
+            gpu_devices: Vec::new(),
+            gpu_vram_mib: 0,
+            cuda_mps_pipe_directory: None,
+            shared_allocated_gpus: None,
             storage,
         }
     }
@@ -625,6 +677,98 @@ impl CrunRuntimeConfig {
         self.allow_userns_fuse
             && self.enable_user_namespace
             && (self.trusted_tenant_scope.is_some() || self.local_dev)
+    }
+
+    /// Configures host NVIDIA GPU passthrough slots for `crun` under its
+    /// fail-closed trusted-tenant boundary (Issue #273).
+    #[must_use]
+    pub fn with_gpus(mut self, gpu_count: u32, devices: Vec<String>) -> Self {
+        self.capacity_gpus = gpu_count;
+        self.gpu_devices = devices;
+        self
+    }
+
+    /// Sets per-GPU VRAM capacity in MiB for fractional VRAM & MPS proportioning.
+    #[must_use]
+    pub const fn with_gpu_vram_mib(mut self, vram_mib: u32) -> Self {
+        self.gpu_vram_mib = vram_mib;
+        self
+    }
+
+    /// Configures the host CUDA MPS pipe directory for optional `CUDA_MPS` co-location.
+    #[must_use]
+    pub fn with_cuda_mps_pipe_directory(mut self, pipe_dir: impl Into<PathBuf>) -> Self {
+        self.cuda_mps_pipe_directory = Some(pipe_dir.into());
+        self
+    }
+
+    /// Applies GPU capacity, device list, per-GPU VRAM, CUDA MPS pipe directory,
+    /// and shared allocator overrides parsed from node-agent environment values.
+    #[must_use]
+    pub fn with_gpu_env_overrides(
+        mut self,
+        capacity_gpus_raw: Option<&str>,
+        gpu_devices_raw: Option<&str>,
+        gpu_vram_mib_raw: Option<&str>,
+        host_gpu_vram_mib: u32,
+        mps_dir_raw: Option<&std::ffi::OsStr>,
+        shared_gpu_allocator: Option<Arc<Mutex<BTreeSet<String>>>>,
+    ) -> Self {
+        let capacity_gpus = capacity_gpus_raw
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let gpu_devices: Vec<String> = gpu_devices_raw.map_or_default(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        });
+        let gpu_vram_mib = gpu_vram_mib_raw
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&v| v != 0)
+            .unwrap_or(host_gpu_vram_mib);
+        if capacity_gpus != 0 {
+            self = self
+                .with_gpus(capacity_gpus, gpu_devices)
+                .with_gpu_vram_mib(gpu_vram_mib);
+        }
+        if let Some(dir) = mps_dir_raw.filter(|v| !v.is_empty()) {
+            self = self.with_cuda_mps_pipe_directory(PathBuf::from(dir));
+        }
+        if let Some(gpu_alloc) = shared_gpu_allocator {
+            self = self.with_shared_gpu_allocator(gpu_alloc);
+        }
+        self
+    }
+
+    /// Attaches a node-wide shared physical GPU allocator across worker shards.
+    #[must_use]
+    pub fn with_shared_gpu_allocator(
+        mut self,
+        allocated_gpus: Arc<Mutex<BTreeSet<String>>>,
+    ) -> Self {
+        self.shared_allocated_gpus = Some(allocated_gpus);
+        self
+    }
+
+    /// Returns `true` when this `crun` node satisfies the fail-closed trusted-tenant
+    /// posture required to pass through host NVIDIA GPU devices (Issue #273).
+    #[must_use]
+    pub const fn permits_gpu_passthrough(&self) -> bool {
+        self.capacity_gpus > 0
+            && (self.trusted_tenant_scope.is_some()
+                || self.allow_trusted_internal_cluster
+                || self.local_dev)
+    }
+
+    /// Effective list of schedulable GPU device indices/identifiers on this node.
+    #[must_use]
+    pub fn effective_gpu_devices(&self) -> Vec<String> {
+        if !self.gpu_devices.is_empty() {
+            return self.gpu_devices.clone();
+        }
+        (0..self.capacity_gpus).map(|idx| idx.to_string()).collect()
     }
 
     /// Creates a production general-OCI / CI / HTTP Serverless configuration
@@ -882,6 +1026,10 @@ pub struct CrunSpecOverrides {
     /// Optional bounded `cgroup v2` `memory.swap.max` limit (`linux.resources.memory.swap`
     /// and `linux.resources.unified["memory.swap.max"]`) when host `zram` is active.
     pub memory_swap_max_bytes: Option<u64>,
+    /// Allocated NVIDIA GPU device indices/UUIDs passed through into `crun` (Issue #273).
+    pub allocated_gpus: Vec<String>,
+    /// Linux char device major number for host `/dev/nvidia-uvm` (`0` defaults to `236`).
+    pub nvidia_uvm_major: u32,
 }
 
 /// Builds a hardened OCI Runtime Spec v1.0.2 `config.json` tailored for
@@ -978,6 +1126,35 @@ pub fn build_crun_oci_spec_json_with_options(
     for secret in &policy.secrets {
         env_map.insert(secret.env_name.clone(), secret.placeholder.clone());
     }
+    let gpu_passthrough_active =
+        !overrides.allocated_gpus.is_empty() && cfg.permits_gpu_passthrough();
+    if gpu_passthrough_active {
+        env_map.insert(
+            "NVIDIA_VISIBLE_DEVICES".to_owned(),
+            overrides.allocated_gpus.join(","),
+        );
+        env_map
+            .entry("NVIDIA_DRIVER_CAPABILITIES".to_owned())
+            .or_insert_with(|| "compute,utility".to_owned());
+        if policy.gpu_mps || cfg.cuda_mps_pipe_directory.is_some() {
+            let mps_dir = cfg
+                .cuda_mps_pipe_directory
+                .as_deref()
+                .unwrap_or_else(|| Path::new("/tmp/nvidia-mps"));
+            env_map.insert(
+                "CUDA_MPS_PIPE_DIRECTORY".to_owned(),
+                mps_dir.display().to_string(),
+            );
+            let thread_pct = mabox_core::fsm::node::compute_mps_active_thread_percentage(
+                policy.gpu_vram_mib,
+                cfg.gpu_vram_mib,
+            );
+            env_map.insert(
+                "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE".to_owned(),
+                thread_pct.to_string(),
+            );
+        }
+    }
     let env_vec: Vec<String> = env_map
         .into_iter()
         .map(|(k, v)| format!("{k}={v}"))
@@ -1042,6 +1219,19 @@ pub fn build_crun_oci_spec_json_with_options(
     );
     if let Some(pm) = pause_mount {
         mounts.push(pm);
+    }
+    if gpu_passthrough_active && (policy.gpu_mps || cfg.cuda_mps_pipe_directory.is_some()) {
+        let mps_dir = cfg
+            .cuda_mps_pipe_directory
+            .as_deref()
+            .unwrap_or_else(|| Path::new("/tmp/nvidia-mps"));
+        let mps_str = mps_dir.display().to_string();
+        mounts.push(json!({
+            "destination": mps_str,
+            "type": "bind",
+            "source": mps_dir.display().to_string(),
+            "options": ["rbind", "rw", "nosuid", "nodev"]
+        }));
     }
     mounts.extend(overrides.extra_mounts.iter().cloned());
 
@@ -1139,18 +1329,97 @@ pub fn build_crun_oci_spec_json_with_options(
             .isolation
             .required_capabilities
             .contains(&RuntimeCapability::GuestFuse);
+    let mut oci_devices: Vec<Value> = Vec::new();
+    let mut resource_devices: Vec<Value> = Vec::new();
     if grant_userns_fuse {
-        linux["devices"] = json!([
-            {
-                "path": "/dev/fuse",
+        oci_devices.push(json!({
+            "path": "/dev/fuse",
+            "type": "c",
+            "major": 10,
+            "minor": 229,
+            "fileMode": 0o666,
+            "uid": 0,
+            "gid": 0
+        }));
+    }
+    if gpu_passthrough_active {
+        let uvm_major = if overrides.nvidia_uvm_major > 0 {
+            overrides.nvidia_uvm_major
+        } else {
+            236
+        };
+        let mut gpu_minors: Vec<u32> = overrides
+            .allocated_gpus
+            .iter()
+            .enumerate()
+            .map(|(idx, raw)| {
+                raw.trim()
+                    .trim_start_matches("gpu-")
+                    .trim_start_matches("gpu")
+                    .parse::<u32>()
+                    .unwrap_or_else(|_| u32::try_from(idx).unwrap_or(0))
+            })
+            .collect();
+        gpu_minors.sort_unstable();
+        gpu_minors.dedup();
+
+        resource_devices.push(json!({ "allow": false, "access": "rwm" }));
+        resource_devices.push(json!({
+            "allow": true, "type": "c", "major": 195, "minor": 255, "access": "rwm"
+        }));
+        oci_devices.push(json!({
+            "path": "/dev/nvidiactl",
+            "type": "c",
+            "major": 195,
+            "minor": 255,
+            "fileMode": 0o666,
+            "uid": 0,
+            "gid": 0
+        }));
+        for minor in gpu_minors {
+            resource_devices.push(json!({
+                "allow": true, "type": "c", "major": 195, "minor": minor, "access": "rwm"
+            }));
+            oci_devices.push(json!({
+                "path": format!("/dev/nvidia{minor}"),
                 "type": "c",
-                "major": 10,
-                "minor": 229,
+                "major": 195,
+                "minor": minor,
                 "fileMode": 0o666,
                 "uid": 0,
                 "gid": 0
-            }
-        ]);
+            }));
+        }
+        resource_devices.push(json!({
+            "allow": true, "type": "c", "major": uvm_major, "minor": 0, "access": "rwm"
+        }));
+        oci_devices.push(json!({
+            "path": "/dev/nvidia-uvm",
+            "type": "c",
+            "major": uvm_major,
+            "minor": 0,
+            "fileMode": 0o666,
+            "uid": 0,
+            "gid": 0
+        }));
+        resource_devices.push(json!({
+            "allow": true, "type": "c", "major": uvm_major, "minor": 1, "access": "rwm"
+        }));
+        oci_devices.push(json!({
+            "path": "/dev/nvidia-uvm-tools",
+            "type": "c",
+            "major": uvm_major,
+            "minor": 1,
+            "fileMode": 0o666,
+            "uid": 0,
+            "gid": 0
+        }));
+    }
+    if !resource_devices.is_empty() {
+        linux["resources"]["devices"] = Value::Array(resource_devices);
+    }
+    if !oci_devices.is_empty() {
+        linux["devices"] = Value::Array(oci_devices);
     }
 
     if cfg.enable_seccomp {
@@ -1348,6 +1617,8 @@ struct CrunSandboxEntry {
     /// (`mabox_core::fsm::node::RuntimeInstanceLifecycleFsm`).
     lifecycle: mabox_core::fsm::node::RuntimeInstancePhase,
     memory_mib: u64,
+    allocated_gpus: Vec<String>,
+    gpu_vram_mib: Option<u32>,
     started_unix_ms: u64,
     active_execs: Arc<Mutex<HashMap<String, CrunActiveExec>>>,
 }
@@ -1882,6 +2153,8 @@ pub struct CrunRuntime {
     platform: EnginePlatform,
     erofs_fscache_caps: ErofsFscacheCapabilities,
     erofs_mounts: Arc<SharedErofsMountManager>,
+    allocated_gpu_devices: Arc<Mutex<BTreeSet<String>>>,
+    allocated_gpu_vram_mib: Arc<Mutex<BTreeMap<String, u32>>>,
     sandboxes: Arc<Mutex<HashMap<String, CrunSandboxEntry>>>,
     secret_resolver: crate::secret_resolver::SecretResolver,
 }
@@ -1938,15 +2211,112 @@ impl CrunRuntime {
             None,
         ));
 
+        let allocated_gpu_devices = config
+            .shared_allocated_gpus
+            .clone()
+            .unwrap_or_else(|| Arc::new(Mutex::new(BTreeSet::new())));
         Ok(Self {
             config,
             state_root,
             platform,
             erofs_fscache_caps,
             erofs_mounts,
+            allocated_gpu_devices,
+            allocated_gpu_vram_mib: Arc::new(Mutex::new(BTreeMap::new())),
             sandboxes: Arc::new(Mutex::new(HashMap::new())),
             secret_resolver: crate::secret_resolver::SecretResolver::from_env(),
         })
+    }
+
+    fn allocate_crun_gpus(&self, policy: &SandboxPolicy) -> Result<Vec<String>, CrunRuntimeError> {
+        let requested_gpus = usize::from(policy.gpu_count);
+        if requested_gpus == 0 {
+            return Ok(Vec::new());
+        }
+        if !self.config.permits_gpu_passthrough() {
+            return Err(CrunRuntimeError::UnsupportedOperation(
+                "L1 crun NVIDIA GPU passthrough requires trusted-tenant posture and capacity_gpus > 0 (fail-closed)"
+                    .to_owned(),
+            ));
+        }
+        let pool = self.config.effective_gpu_devices();
+        let mut gpu_guard = self
+            .allocated_gpu_devices
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut vram_guard = self
+            .allocated_gpu_vram_mib
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(req_vram) = policy.gpu_vram_mib {
+            if req_vram == 0 {
+                return Err(CrunRuntimeError::Config(
+                    "fractional gpu_vram_mib must be > 0 on crun host".to_owned(),
+                ));
+            }
+            let mut chosen = Vec::with_capacity(requested_gpus);
+            for dev in &pool {
+                if gpu_guard.contains(dev) {
+                    continue;
+                }
+                let used = vram_guard.get(dev).copied().unwrap_or(0);
+                if self.config.gpu_vram_mib.saturating_sub(used) >= req_vram {
+                    chosen.push(dev.clone());
+                    if chosen.len() == requested_gpus {
+                        break;
+                    }
+                }
+            }
+            if chosen.len() < requested_gpus {
+                return Err(CrunRuntimeError::Config(
+                    "insufficient fractional NVIDIA GPU VRAM headroom on this crun host".to_owned(),
+                ));
+            }
+            for dev in &chosen {
+                let entry = vram_guard.entry(dev.clone()).or_insert(0);
+                *entry = entry.saturating_add(req_vram);
+            }
+            return Ok(chosen);
+        }
+        let idle_pool: Vec<String> = pool
+            .into_iter()
+            .filter(|dev| vram_guard.get(dev).copied().unwrap_or(0) == 0)
+            .collect();
+        mabox_core::fsm::node::resource_pool::allocate_exclusive_from_pool(
+            &idle_pool,
+            &mut gpu_guard,
+            requested_gpus,
+        )
+        .map_err(|avail| {
+            CrunRuntimeError::Config(format!(
+                "insufficient unallocated NVIDIA GPU slots on this crun host (requested={requested_gpus}, available={avail})"
+            ))
+        })
+    }
+
+    fn release_crun_gpus(&self, gpus: &[String], gpu_vram_mib: Option<u32>) {
+        if gpus.is_empty() {
+            return;
+        }
+        if let Some(req_vram) = gpu_vram_mib {
+            let mut vram_guard = self
+                .allocated_gpu_vram_mib
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for dev in gpus {
+                if let Some(used) = vram_guard.get_mut(dev) {
+                    *used = used.saturating_sub(req_vram);
+                }
+            }
+        } else {
+            let mut gpu_guard = self
+                .allocated_gpu_devices
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for dev in gpus {
+                gpu_guard.remove(dev);
+            }
+        }
     }
 
     /// Overrides the host-side [`crate::SecretResolver`] used for `mabox-proxy`
@@ -2631,6 +3001,8 @@ impl CrunRuntime {
                     pinned_cpus: None,
                     lifecycle,
                     memory_mib: rec.memory_mib,
+                    allocated_gpus: rec.allocated_gpus.clone(),
+                    gpu_vram_mib: None,
                     started_unix_ms: rec.started_unix_ms,
                     active_execs: Arc::new(Mutex::new(HashMap::new())),
                 },
@@ -3365,6 +3737,13 @@ impl CrunRuntime {
             ));
         }
 
+        if policy.gpu_count != 0 && !self.config.permits_gpu_passthrough() {
+            return Err(CrunRuntimeError::UnsupportedOperation(
+                "L1 crun NVIDIA GPU passthrough requires trusted-tenant posture and capacity_gpus > 0 (fail-closed)"
+                    .to_owned(),
+            ));
+        }
+
         let id_str = id.as_str().to_owned();
         {
             let guard = self
@@ -3670,6 +4049,12 @@ impl CrunRuntime {
         let memory_high_bytes = self.platform.cgroup_memory_high_bytes(mem_bytes);
         let memory_swap_max_bytes = self.platform.cgroup_memory_swap_max_bytes(mem_bytes);
 
+        let allocated_gpus = self.allocate_crun_gpus(policy)?;
+        let nvidia_uvm_major = if allocated_gpus.is_empty() {
+            0
+        } else {
+            crate::gvisor::probe_char_device_major(Path::new("/dev/nvidia-uvm")).unwrap_or(236)
+        };
         let overrides = CrunSpecOverrides {
             oci_metadata: resolved_img.oci_metadata,
             rootfs_dir: Some(rootfs_dir.clone()),
@@ -3684,6 +4069,8 @@ impl CrunRuntime {
                 .and_then(|p| p.cpuset_mems().map(str::to_owned)),
             memory_high_bytes,
             memory_swap_max_bytes,
+            allocated_gpus: allocated_gpus.clone(),
+            nvidia_uvm_major,
         };
 
         let oci_spec = build_crun_oci_spec_json_with_options(
@@ -3711,6 +4098,7 @@ impl CrunRuntime {
             )
         })();
         if let Err(err) = launch_res {
+            self.release_crun_gpus(&allocated_gpus, policy.gpu_vram_mib);
             if let Some(mut h) = proxy_handle {
                 h.shutdown();
             }
@@ -3757,7 +4145,7 @@ impl CrunRuntime {
                 .map_or_default(|p| p.logical_cpus().to_vec()),
             cpu_millicores,
             memory_mib: u64::from(spec.memory_mib),
-            allocated_gpus: Vec::new(),
+            allocated_gpus: allocated_gpus.clone(),
             service_port: policy
                 .labels
                 .get("mabox.service_port")
@@ -3784,6 +4172,8 @@ impl CrunRuntime {
                     pinned_cpus,
                     lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
                     memory_mib: u64::from(spec.memory_mib),
+                    allocated_gpus,
+                    gpu_vram_mib: policy.gpu_vram_mib,
                     started_unix_ms,
                     active_execs: Arc::new(Mutex::new(HashMap::new())),
                 },
@@ -4091,6 +4481,7 @@ impl RuntimeControl for CrunRuntime {
             self.platform.release_network(&att);
         }
         self.platform.remove_detached(id_str);
+        self.release_crun_gpus(&entry.allocated_gpus, entry.gpu_vram_mib);
         drop(entry.pinned_cpus.take());
         if entry.overlay_mounted {
             unmount_overlay_if_mounted(&entry.rootfs_dir);
@@ -5798,5 +6189,321 @@ esac
         assert!(no_zram_spec["linux"]["resources"]["unified"]["memory.swap.max"].is_null());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crun_nvidia_gpu_passthrough_enforces_trusted_boundary_and_wires_devices_and_mps() {
+        let dir = std::env::temp_dir().join(format!("mabox-crun-gpu-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        // 1. Untrusted cloud crun node (no trusted_tenant_scope / allow_trusted_internal_cluster / local_dev)
+        //    must fail closed on GPU passthrough even if capacity_gpus > 0.
+        let untrusted_cfg = CrunRuntimeConfig::new(dir.join("untrusted"), dir.join("base"))
+            .with_gpus(1, vec!["0".to_owned()])
+            .with_gpu_vram_mib(80_000);
+        assert!(!untrusted_cfg.permits_gpu_passthrough());
+        let untrusted_rt = CrunRuntime::new(untrusted_cfg.clone()).expect("init untrusted");
+        let gpu_policy = SandboxPolicy {
+            gpu_count: 1,
+            gpu_vram_mib: Some(20_000),
+            gpu_mps: true,
+            ..SandboxPolicy::default()
+        };
+        assert!(untrusted_rt.allocate_crun_gpus(&gpu_policy).is_err());
+
+        // 2. Trusted single-tenant crun node permits GPU passthrough, fractional co-location,
+        //    and injects NVIDIA devices + CUDA_MPS env/mount into OCI config.json.
+        let trusted_cfg = CrunRuntimeConfig::new(dir.join("trusted"), dir.join("base"))
+            .with_trusted_tenant_scope("acme")
+            .with_gpus(1, vec!["0".to_owned()])
+            .with_gpu_vram_mib(80_000)
+            .with_cuda_mps_pipe_directory("/tmp/nvidia-mps");
+        assert!(trusted_cfg.permits_gpu_passthrough());
+        let trusted_rt = CrunRuntime::new(trusted_cfg.clone()).expect("init trusted");
+
+        let g1 = trusted_rt.allocate_crun_gpus(&gpu_policy).expect("alloc 1");
+        let g2 = trusted_rt.allocate_crun_gpus(&gpu_policy).expect("alloc 2");
+        assert_eq!(g1, vec!["0".to_owned()]);
+        assert_eq!(g2, vec!["0".to_owned()]);
+
+        let spec = SandboxSpec {
+            image_ref: "nvcr.io/nvidia/vllm:latest".to_owned(),
+            vcpu_count: 2,
+            memory_mib: 2_048,
+            hard_ttl: Some(Duration::from_secs(60)),
+            lease_ttl: Some(Duration::from_secs(30)),
+            renewal_window: Duration::from_secs(5),
+        };
+        let oci = build_crun_oci_spec_json_with_options(
+            "sb-crun-gpu",
+            &spec,
+            &gpu_policy,
+            &trusted_cfg,
+            None,
+            &CrunSpecOverrides {
+                allocated_gpus: g1.clone(),
+                nvidia_uvm_major: 508,
+                ..CrunSpecOverrides::default()
+            },
+        );
+        let envs = oci["process"]["env"].as_array().expect("env");
+        assert!(envs.iter().any(|v| v == "NVIDIA_VISIBLE_DEVICES=0"));
+        assert!(
+            envs.iter()
+                .any(|v| v == "CUDA_MPS_PIPE_DIRECTORY=/tmp/nvidia-mps")
+        );
+        assert!(
+            envs.iter()
+                .any(|v| v == "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=25")
+        );
+        let devs = oci["linux"]["devices"].as_array().expect("linux.devices");
+        assert!(
+            devs.iter()
+                .any(|d| d["path"] == "/dev/nvidiactl" && d["major"] == 195 && d["minor"] == 255)
+        );
+        assert!(
+            devs.iter()
+                .any(|d| d["path"] == "/dev/nvidia0" && d["major"] == 195 && d["minor"] == 0)
+        );
+        assert!(
+            devs.iter()
+                .any(|d| d["path"] == "/dev/nvidia-uvm" && d["major"] == 508 && d["minor"] == 0)
+        );
+        assert!(
+            devs.iter().any(|d| d["path"] == "/dev/nvidia-uvm-tools"
+                && d["major"] == 508
+                && d["minor"] == 1)
+        );
+
+        trusted_rt.release_crun_gpus(&g1, gpu_policy.gpu_vram_mib);
+        trusted_rt.release_crun_gpus(&g2, gpu_policy.gpu_vram_mib);
+        let whole_policy = SandboxPolicy {
+            gpu_count: 1,
+            ..SandboxPolicy::default()
+        };
+        let g3 = trusted_rt
+            .allocate_crun_gpus(&whole_policy)
+            .expect("whole GPU available after fractional release");
+        assert_eq!(g3, vec!["0".to_owned()]);
+        trusted_rt.release_crun_gpus(&g3, None);
+
+        // 2-GPU pool stops after picking exactly 1 GPU for fractional gpu_count=1.
+        let two_gpu_cfg = CrunRuntimeConfig::new(dir.join("trusted2"), dir.join("base"))
+            .with_trusted_tenant_scope("acme")
+            .with_gpus(2, vec!["0".to_owned(), "1".to_owned()])
+            .with_gpu_vram_mib(80_000);
+        let two_gpu_rt = CrunRuntime::new(two_gpu_cfg).expect("init 2-gpu");
+        let picked_one = two_gpu_rt
+            .allocate_crun_gpus(&gpu_policy)
+            .expect("pick 1 of 2");
+        assert_eq!(picked_one.len(), 1);
+        two_gpu_rt.release_crun_gpus(&picked_one, gpu_policy.gpu_vram_mib);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn crun_nvidia_gpu_passthrough_fallback_uvm_major_and_untrusted_oci_fail_closed() {
+        let dir =
+            std::env::temp_dir().join(format!("mabox-crun-gpu-fallback-{}", std::process::id()));
+        let untrusted_cfg = CrunRuntimeConfig::new(dir.join("untrusted"), dir.join("base"))
+            .with_gpus(1, vec!["0".to_owned()])
+            .with_gpu_vram_mib(80_000);
+        let mut local_dev_cfg = untrusted_cfg.clone();
+        local_dev_cfg.local_dev = true;
+        assert!(local_dev_cfg.permits_gpu_passthrough());
+        let mut internal_cfg = untrusted_cfg.clone();
+        internal_cfg.allow_trusted_internal_cluster = true;
+        assert!(internal_cfg.permits_gpu_passthrough());
+        assert_eq!(
+            CrunRuntimeConfig::new(dir.join("uuid"), dir.join("base"))
+                .with_gpus(1, vec!["GPU-uuid-0".to_owned()])
+                .effective_gpu_devices(),
+            vec!["GPU-uuid-0".to_owned()]
+        );
+        assert_eq!(
+            CrunRuntimeConfig::new(dir.join("auto"), dir.join("base"))
+                .with_gpus(2, Vec::new())
+                .effective_gpu_devices(),
+            vec!["0".to_owned(), "1".to_owned()]
+        );
+        let trusted_cfg = CrunRuntimeConfig::new(dir.join("trusted"), dir.join("base"))
+            .with_trusted_tenant_scope("acme")
+            .with_gpus(1, vec!["0".to_owned()])
+            .with_gpu_vram_mib(80_000);
+        let gpu_policy = SandboxPolicy {
+            gpu_count: 1,
+            gpu_vram_mib: Some(20_000),
+            gpu_mps: true,
+            ..SandboxPolicy::default()
+        };
+        let spec = SandboxSpec {
+            image_ref: "nvcr.io/nvidia/vllm:latest".to_owned(),
+            vcpu_count: 2,
+            memory_mib: 2_048,
+            hard_ttl: Some(Duration::from_secs(60)),
+            lease_ttl: Some(Duration::from_secs(30)),
+            renewal_window: Duration::from_secs(5),
+        };
+        let fallback_oci = build_crun_oci_spec_json_with_options(
+            "sb-crun-gpu-fallback",
+            &spec,
+            &gpu_policy,
+            &trusted_cfg,
+            None,
+            &CrunSpecOverrides {
+                allocated_gpus: vec!["0".to_owned()],
+                nvidia_uvm_major: 0,
+                ..CrunSpecOverrides::default()
+            },
+        );
+        let fallback_devs = fallback_oci["linux"]["devices"].as_array().expect("devs");
+        assert!(
+            fallback_devs
+                .iter()
+                .any(|d| d["path"] == "/dev/nvidia-uvm" && d["major"] == 236 && d["minor"] == 0)
+        );
+        let fallback_envs = fallback_oci["process"]["env"].as_array().expect("env");
+        assert!(
+            fallback_envs
+                .iter()
+                .any(|v| v == "CUDA_MPS_PIPE_DIRECTORY=/tmp/nvidia-mps")
+        );
+        let fallback_mounts = fallback_oci["mounts"].as_array().expect("mounts");
+        assert!(
+            fallback_mounts
+                .iter()
+                .any(|m| m["destination"] == "/tmp/nvidia-mps")
+        );
+        let fallback_res_devs = fallback_oci["linux"]["resources"]["devices"]
+            .as_array()
+            .expect("linux.resources.devices");
+        assert!(
+            fallback_res_devs
+                .iter()
+                .any(|d| d["major"] == 236 && d["minor"] == 0)
+        );
+        let untrusted_oci = build_crun_oci_spec_json_with_options(
+            "sb-crun-gpu-untrusted",
+            &spec,
+            &gpu_policy,
+            &untrusted_cfg,
+            None,
+            &CrunSpecOverrides {
+                allocated_gpus: vec!["0".to_owned()],
+                nvidia_uvm_major: 508,
+                ..CrunSpecOverrides::default()
+            },
+        );
+        let untrusted_envs = untrusted_oci["process"]["env"].as_array().expect("env");
+        assert!(!untrusted_envs.iter().any(|v| {
+            v.as_str()
+                .unwrap_or("")
+                .starts_with("NVIDIA_VISIBLE_DEVICES=")
+        }));
+        let untrusted_mounts = untrusted_oci["mounts"].as_array().expect("mounts");
+        assert!(
+            !untrusted_mounts
+                .iter()
+                .any(|m| m["destination"] == "/tmp/nvidia-mps")
+        );
+        assert!(untrusted_oci["linux"]["resources"]["devices"].is_null());
+
+        // launch_with_policy enforces fail-closed GPU passthrough boundary before touching bundles:
+        // a trusted node with capacity_gpus == 0 passes tenant auth yet rejects GPU requests with UnsupportedOperation.
+        let trusted_no_gpu_cfg = CrunRuntimeConfig::new(dir.join("no-gpu"), dir.join("base"))
+            .with_trusted_tenant_scope("acme");
+        let mut trusted_gpu_policy = gpu_policy;
+        trusted_gpu_policy
+            .labels
+            .insert("mabox.tenant".to_owned(), "acme".to_owned());
+        let mut no_gpu_rt = CrunRuntime::new(trusted_no_gpu_cfg).expect("init no-gpu");
+        let deny_err = no_gpu_rt
+            .launch_with_policy(
+                &SandboxId::new("sb-crun-gpu-deny").expect("id"),
+                &spec,
+                &trusted_gpu_policy,
+            )
+            .expect_err("trusted crun node with 0 GPUs must fail closed with UnsupportedOperation");
+        assert!(
+            matches!(deny_err, CrunRuntimeError::UnsupportedOperation(_)),
+            "unexpected error: {deny_err:?}"
+        );
+
+        let mut trusted_rt = CrunRuntime::new(trusted_cfg).expect("init trusted");
+        let zero_vram_policy = SandboxPolicy {
+            gpu_count: 1,
+            gpu_vram_mib: Some(0),
+            ..SandboxPolicy::default()
+        };
+        assert!(trusted_rt.allocate_crun_gpus(&zero_vram_policy).is_err());
+        let oversized_vram_policy = SandboxPolicy {
+            gpu_count: 1,
+            gpu_vram_mib: Some(90_000),
+            ..SandboxPolicy::default()
+        };
+        assert!(
+            trusted_rt
+                .allocate_crun_gpus(&oversized_vram_policy)
+                .is_err()
+        );
+        let trusted_res = trusted_rt.launch_with_policy(
+            &SandboxId::new("sb-crun-gpu-allow").expect("id"),
+            &spec,
+            &trusted_gpu_policy,
+        );
+        assert!(!matches!(
+            trusted_res,
+            Err(CrunRuntimeError::UnsupportedOperation(_))
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crun_gpu_env_overrides_parses_devices_vram_mps_and_shared_allocator() {
+        let dir = std::env::temp_dir().join(format!("mabox-crun-gpu-env-{}", std::process::id()));
+        let shared = Arc::new(Mutex::new(BTreeSet::new()));
+        let cfg = CrunRuntimeConfig::new(dir.join("w1"), dir.join("b1")).with_gpu_env_overrides(
+            Some("2"),
+            Some(" GPU-0 , , GPU-1 "),
+            Some("0"),
+            81_920,
+            Some(std::ffi::OsStr::new("/var/run/mps")),
+            Some(Arc::clone(&shared)),
+        );
+        assert_eq!(cfg.capacity_gpus, 2);
+        assert_eq!(
+            cfg.gpu_devices,
+            vec!["GPU-0".to_owned(), "GPU-1".to_owned()]
+        );
+        assert_eq!(cfg.gpu_vram_mib, 81_920);
+        assert_eq!(
+            cfg.cuda_mps_pipe_directory.as_deref(),
+            Some(Path::new("/var/run/mps"))
+        );
+        assert!(cfg.shared_allocated_gpus.is_some());
+
+        let cfg_override_vram = CrunRuntimeConfig::new(dir.join("w2"), dir.join("b2"))
+            .with_gpu_env_overrides(
+                Some("1"),
+                None,
+                Some("40960"),
+                81_920,
+                Some(std::ffi::OsStr::new("")),
+                None,
+            );
+        assert_eq!(cfg_override_vram.capacity_gpus, 1);
+        assert_eq!(cfg_override_vram.gpu_vram_mib, 40_960);
+        assert!(cfg_override_vram.cuda_mps_pipe_directory.is_none());
+
+        let cfg_zero = CrunRuntimeConfig::new(dir.join("w3"), dir.join("b3"))
+            .with_gpu_env_overrides(Some("0"), Some("0"), Some("40960"), 81_920, None, None);
+        assert_eq!(cfg_zero.capacity_gpus, 0);
+        assert_eq!(cfg_zero.gpu_vram_mib, 0);
+
+        let host_caps = probe_crun_capabilities();
+        assert!(host_caps.supported || host_caps.detail.is_some());
     }
 }

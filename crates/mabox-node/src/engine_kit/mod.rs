@@ -30,6 +30,7 @@
 pub mod async_cas;
 pub mod cuda_checkpoint;
 pub mod erofs_fscache;
+pub mod gpu_backfill;
 pub mod net_pool;
 pub mod oci_rootfs;
 pub mod reattach;
@@ -47,8 +48,9 @@ pub use cuda_checkpoint::{
     CudaCheckpointCliMode, CudaCheckpointError, CudaCheckpointRunner, CudaProcessState,
     NvidiaGpuProbeInfo, NvidiaSmiProbe, cuda_checkpoint_cli_mode_for_driver,
     discover_cuda_checkpoint_bin, parse_cuda_checkpoint_cli_mode_from_help,
-    parse_cuda_checkpoint_state, parse_nvidia_smi_query_output, probe_host_nvidia_gpu_capabilities,
-    probe_nvidia_gpu_capabilities_with,
+    parse_cuda_checkpoint_state, parse_nvidia_smi_live_sample, parse_nvidia_smi_query_output,
+    probe_host_nvidia_gpu_capabilities, probe_nvidia_gpu_capabilities_with,
+    probe_nvml_live_sample_with,
 };
 pub use erofs_fscache::{
     CACHEFILES_IOC_READ_COMPLETE, CACHEFILES_MSG_HEADER_BYTES, CACHEFILES_OP_CLOSE,
@@ -60,6 +62,10 @@ pub use erofs_fscache::{
     decode_cachefiles_msg, encode_cachefiles_msg, evaluate_erofs_fscache_probe,
     format_cachefiles_bind_commands, format_cachefiles_copen_reply, format_cachefiles_cread_reply,
     parse_linux_kernel_major_minor, probe_erofs_fscache, resolve_cas_erofs_backing,
+};
+pub use gpu_backfill::{
+    CudaCheckpointBackfillHook, GPU_GAP_SIGNAL_FILE_ENV, GpuBackfillActionHook,
+    GpuBackfillController,
 };
 pub use net_pool::{
     EGRESS_FENCED_MARKER_FILENAME, VethPoolBackend, VethPoolConfig, VethSlotAttachment,

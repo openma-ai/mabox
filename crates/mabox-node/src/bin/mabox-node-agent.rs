@@ -1086,6 +1086,9 @@ fn build_control_backend_runtime(
             cfg.cuda_driver_version = gvisor_cuda_driver;
             cfg.gpu_vram_mib = gvisor_gpu_vram_mib;
             cfg.cuda_checkpoint_bin = gvisor_cuda_checkpoint_bin;
+            cfg = cfg.with_cuda_mps_pipe_directory_env(
+                env::var_os("MABOX_CUDA_MPS_PIPE_DIRECTORY").as_deref(),
+            );
             if let Some(pause_bin) = env::var_os("MABOX_PAUSE_BIN").filter(|v| !v.is_empty()) {
                 cfg = cfg.with_pause_bin(PathBuf::from(pause_bin));
             }
@@ -1223,6 +1226,14 @@ fn build_control_backend_runtime(
             if let Some(pause_bin) = env::var_os("MABOX_PAUSE_BIN").filter(|v| !v.is_empty()) {
                 cfg = cfg.with_pause_bin(PathBuf::from(pause_bin));
             }
+            cfg = cfg.with_gpu_env_overrides(
+                env::var("MABOX_CAPACITY_GPUS").ok().as_deref(),
+                env::var("MABOX_GPU_DEVICES").ok().as_deref(),
+                env::var("MABOX_GPU_VRAM_MIB").ok().as_deref(),
+                host_report.crun.gpu_vram_mib,
+                env::var_os("MABOX_CUDA_MPS_PIPE_DIRECTORY").as_deref(),
+                shared_nvidia_gpus,
+            );
             if let Some(storage) = shared_storage {
                 cfg.storage = storage;
             }
@@ -1669,6 +1680,10 @@ fn serve_control(
     let unified_nvme_budget = Arc::new(SharedNvmeCacheBudget::new(
         resolve_unified_nvme_cache_capacity_bytes(),
     ));
+    let shared_nvidia_gpus = shared_nvidia_gpus.or_else(|| {
+        matches!(backend_kind, RuntimeBackendKind::Crun)
+            .then(|| Arc::new(StdMutex::new(BTreeSet::new())))
+    });
 
     let (first_runtime, profiles, overcommit, fallback_memory_mib) = build_control_backend_runtime(
         backend_kind,
@@ -4150,10 +4165,10 @@ fn validate_storage_config(
                 }
                 return Ok(());
             }
-            if cloud_only && !matches!(provider, Some("gcs" | "s3" | "oss")) {
+            if cloud_only && !matches!(provider, Some("gcs" | "s3" | "oss" | "r2")) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "remote object store requires MABOX_OBJECT_STORE_PROVIDER=gcs, s3, or oss",
+                    "remote object store requires MABOX_OBJECT_STORE_PROVIDER=gcs, s3, oss, or r2",
                 ));
             }
             Ok(())
@@ -4260,10 +4275,10 @@ fn build_remote_raw_object_store(
                             "MABOX_OBJECT_STORE_PROVIDER is required for a remote object store",
                         )
                     })?;
-                    if !matches!(provider.as_str(), "gcs" | "s3" | "oss") {
+                    if !matches!(provider.as_str(), "gcs" | "s3" | "oss" | "r2") {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidInput,
-                            "MABOX_OBJECT_STORE_PROVIDER must be gcs, s3, or oss",
+                            "MABOX_OBJECT_STORE_PROVIDER must be gcs, s3, oss, or r2",
                         )
                         .into());
                     }
@@ -4276,15 +4291,15 @@ fn build_remote_raw_object_store(
                     if provider == "gcs" {
                         Arc::new(GcsObjectStore::new(endpoint, &bucket)?)
                     } else {
-                        let region = env::var("MABOX_OBJECT_STORE_REGION")
-                            .unwrap_or_else(|_| "us-east-1".to_owned());
+                        let explicit_region = env::var("MABOX_OBJECT_STORE_REGION").ok();
                         let access_key = env::var("MABOX_OBJECT_STORE_ACCESS_KEY_ID").ok();
                         let secret_key = env::var("MABOX_OBJECT_STORE_SECRET_ACCESS_KEY").ok();
                         let session_token = env::var("MABOX_OBJECT_STORE_SESSION_TOKEN").ok();
-                        Arc::new(S3ObjectStore::new(
+                        Arc::new(S3ObjectStore::new_for_provider(
+                            Some(&provider),
                             endpoint,
                             &bucket,
-                            &region,
+                            explicit_region.as_deref(),
                             access_key.as_deref(),
                             secret_key.as_deref(),
                             session_token.as_deref(),
@@ -4328,10 +4343,10 @@ fn build_remote_artifact_backend(
                         "MABOX_OBJECT_STORE_PROVIDER is required for a remote object store",
                     )
                 })?;
-                if !matches!(provider.as_str(), "gcs" | "s3" | "oss") {
+                if !matches!(provider.as_str(), "gcs" | "s3" | "oss" | "r2") {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        "MABOX_OBJECT_STORE_PROVIDER must be gcs, s3, or oss",
+                        "MABOX_OBJECT_STORE_PROVIDER must be gcs, s3, oss, or r2",
                     )
                     .into());
                 }
@@ -4361,15 +4376,15 @@ fn build_remote_artifact_backend(
                             as Arc<dyn mabox_storage::ArtifactBackend>
                     }
                 } else {
-                    let region = env::var("MABOX_OBJECT_STORE_REGION")
-                        .unwrap_or_else(|_| "us-east-1".to_owned());
+                    let explicit_region = env::var("MABOX_OBJECT_STORE_REGION").ok();
                     let access_key = env::var("MABOX_OBJECT_STORE_ACCESS_KEY_ID").ok();
                     let secret_key = env::var("MABOX_OBJECT_STORE_SECRET_ACCESS_KEY").ok();
                     let session_token = env::var("MABOX_OBJECT_STORE_SESSION_TOKEN").ok();
-                    let store = S3ObjectStore::new(
+                    let store = S3ObjectStore::new_for_provider(
+                        Some(&provider),
                         endpoint,
                         &bucket,
-                        &region,
+                        explicit_region.as_deref(),
                         access_key.as_deref(),
                         secret_key.as_deref(),
                         session_token.as_deref(),
@@ -5195,6 +5210,15 @@ mod tests {
         );
         assert!(
             validate_storage_config(true, "object", Some("https://object"), Some("s3")).is_ok()
+        );
+        assert!(
+            validate_storage_config(
+                true,
+                "object",
+                Some("https://acct123.r2.cloudflarestorage.com"),
+                Some("r2")
+            )
+            .is_ok()
         );
         assert!(
             validate_storage_config(true, "object", Some("file:///mnt/shared/mabox-cas"), None)

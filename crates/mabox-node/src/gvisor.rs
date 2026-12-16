@@ -604,6 +604,9 @@ pub struct GVisorRuntimeConfig {
     pub cuda_driver_version: Option<String>,
     /// Per-GPU VRAM capacity on this host in MiB (`0` = unreported).
     pub gpu_vram_mib: u32,
+    /// Optional host CUDA MPS pipe directory (e.g. `/tmp/nvidia-mps`) bind-mounted
+    /// into co-located fractional GPU sandboxes when `policy.gpu_mps` is enabled (Issue #273).
+    pub cuda_mps_pipe_directory: Option<PathBuf>,
     /// Optional detected `runsc` version recorded in [`RuntimeCompatFingerprint`].
     pub runsc_version: Option<String>,
     /// gVisor platform (`systrap`, `kvm`, `ptrace`).
@@ -702,6 +705,7 @@ impl GVisorRuntimeConfig {
             gpu_arch: None,
             cuda_driver_version: None,
             gpu_vram_mib: 0,
+            cuda_mps_pipe_directory: None,
             runsc_version: None,
             platform: GVisorPlatform::Systrap,
             network_mode: GVisorNetworkMode::None,
@@ -778,6 +782,24 @@ impl GVisorRuntimeConfig {
         self.capacity_gpus = gpu_count;
         self.gpu_devices = devices;
         self.nvproxy = gpu_count > 0;
+        self
+    }
+
+    /// Configures the host CUDA MPS pipe directory for optional `CUDA_MPS`
+    /// fractional GPU co-location (Issue #273).
+    #[must_use]
+    pub fn with_cuda_mps_pipe_directory(mut self, pipe_dir: impl Into<PathBuf>) -> Self {
+        self.cuda_mps_pipe_directory = Some(pipe_dir.into());
+        self
+    }
+
+    /// Applies an optional `MABOX_CUDA_MPS_PIPE_DIRECTORY` environment value,
+    /// ignoring empty strings.
+    #[must_use]
+    pub fn with_cuda_mps_pipe_directory_env(mut self, raw: Option<&std::ffi::OsStr>) -> Self {
+        if let Some(dir) = raw.filter(|v| !v.is_empty()) {
+            self.cuda_mps_pipe_directory = Some(PathBuf::from(dir));
+        }
         self
     }
 
@@ -1335,6 +1357,20 @@ pub struct GVisorNvproxyHostSpec {
     pub module_initstate_dir: Option<PathBuf>,
 }
 
+pub(crate) fn probe_char_device_major(device_path: &Path) -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        nix::sys::stat::stat(device_path)
+            .ok()
+            .and_then(|st| u32::try_from(nix::sys::stat::major(st.st_rdev)).ok())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = device_path;
+        None
+    }
+}
+
 /// Prepares bundle-local host `nvproxy` helper files (`nv-params-nomod` and `nv-sys-initstate/initstate`)
 /// and probes the host `/dev/nvidia-uvm` major number when `allocated_gpus` is non-empty (Issue #266).
 #[must_use]
@@ -1359,16 +1395,7 @@ pub fn prepare_nvproxy_host_spec_for_gpus(
     fs::create_dir_all(&initstate_dir).ok()?;
     fs::write(initstate_dir.join("initstate"), "live\n").ok()?;
 
-    #[cfg(target_os = "linux")]
-    let nvidia_uvm_major = nix::sys::stat::stat(uvm_device_path)
-        .ok()
-        .and_then(|st| u32::try_from(nix::sys::stat::major(st.st_rdev)).ok())
-        .unwrap_or(236);
-    #[cfg(not(target_os = "linux"))]
-    let nvidia_uvm_major = {
-        let _ = uvm_device_path;
-        236
-    };
+    let nvidia_uvm_major = probe_char_device_major(uvm_device_path).unwrap_or(236);
 
     Some(GVisorNvproxyHostSpec {
         nvidia_uvm_major,
@@ -1488,6 +1515,11 @@ pub struct GVisorSpecOverrides {
     /// Optional host-resolved NVIDIA `nvproxy` device major and `/proc` + `/sys` bind mounts
     /// for standalone (`--nvproxy-docker=false`) GPU sandboxes (Issue #266).
     pub nvproxy_host_spec: Option<GVisorNvproxyHostSpec>,
+    /// Optional host CUDA MPS pipe directory injected when `policy.gpu_mps` is set (Issue #273).
+    pub cuda_mps_pipe_directory: Option<PathBuf>,
+    /// Per-GPU host VRAM capacity in MiB used to compute proportional
+    /// `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE` (Issue #273).
+    pub host_gpu_vram_mib: u32,
 }
 
 /// Generates a hardened OCI Runtime Spec v1.0.2 `config.json` document enforcing
@@ -1609,6 +1641,24 @@ pub fn build_gvisor_oci_spec_json_with_options(
         env_map
             .entry("NVIDIA_DRIVER_CAPABILITIES".to_owned())
             .or_insert_with(|| "compute,utility".to_owned());
+        if policy.gpu_mps || overrides.cuda_mps_pipe_directory.is_some() {
+            let mps_dir = overrides
+                .cuda_mps_pipe_directory
+                .as_deref()
+                .unwrap_or_else(|| Path::new("/tmp/nvidia-mps"));
+            env_map.insert(
+                "CUDA_MPS_PIPE_DIRECTORY".to_owned(),
+                mps_dir.display().to_string(),
+            );
+            let thread_pct = mabox_core::fsm::node::compute_mps_active_thread_percentage(
+                policy.gpu_vram_mib,
+                overrides.host_gpu_vram_mib,
+            );
+            env_map.insert(
+                "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE".to_owned(),
+                thread_pct.to_string(),
+            );
+        }
     }
     let env_list: Vec<String> = env_map
         .into_iter()
@@ -1851,6 +1901,19 @@ pub fn build_gvisor_oci_spec_json_with_options(
                     "options": ["rbind", "ro"]
                 }));
             }
+        }
+        if policy.gpu_mps || overrides.cuda_mps_pipe_directory.is_some() {
+            let mps_dir = overrides
+                .cuda_mps_pipe_directory
+                .as_deref()
+                .unwrap_or_else(|| Path::new("/tmp/nvidia-mps"));
+            let mps_str = mps_dir.display().to_string();
+            mounts.push(json!({
+                "destination": mps_str,
+                "type": "bind",
+                "source": mps_dir.display().to_string(),
+                "options": ["rbind", "rw", "nosuid", "nodev"]
+            }));
         }
     }
 
@@ -2872,6 +2935,7 @@ pub struct GVisorRuntime {
     used_cpu_millicores: u64,
     used_memory_mib: u64,
     allocated_gpu_devices: Arc<Mutex<BTreeSet<String>>>,
+    allocated_gpu_vram_mib: Arc<Mutex<BTreeMap<String, u32>>>,
     last_telemetry: HashMap<SandboxId, SandboxTelemetrySnapshot>,
     last_checkpoint_upload_pending: HashMap<SandboxId, bool>,
     secret_resolver: crate::secret_resolver::SecretResolver,
@@ -2929,6 +2993,7 @@ impl GVisorRuntime {
             used_cpu_millicores: 0,
             used_memory_mib: 0,
             allocated_gpu_devices,
+            allocated_gpu_vram_mib: Arc::new(Mutex::new(BTreeMap::new())),
             last_telemetry: HashMap::new(),
             last_checkpoint_upload_pending: HashMap::new(),
             secret_resolver: crate::secret_resolver::SecretResolver::from_env(),
@@ -5035,6 +5100,8 @@ impl GVisorRuntime {
             erofs_overlay_mode,
             memory_swap_max_bytes,
             nvproxy_host_spec,
+            cuda_mps_pipe_directory: self.config.cuda_mps_pipe_directory.clone(),
+            host_gpu_vram_mib: self.config.gpu_vram_mib,
         };
 
         let spec_json = build_gvisor_oci_spec_json_with_options(
@@ -5101,6 +5168,7 @@ impl GVisorRuntime {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     fn reserve_with_policy(
         &mut self,
         spec: &SandboxSpec,
@@ -5155,19 +5223,64 @@ impl GVisorRuntime {
                 .allocated_gpu_devices
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            let mut vram_guard = self
+                .allocated_gpu_vram_mib
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             let take_count = usize::try_from(requested_gpus).unwrap_or(0);
-            match mabox_core::fsm::node::resource_pool::allocate_exclusive_from_pool(
-                &pool,
-                &mut gpu_guard,
-                take_count,
-            ) {
-                Ok(chosen) => allocated_gpus.extend(chosen),
-                Err(avail) => {
+            if let Some(req_vram) = policy.gpu_vram_mib {
+                if req_vram == 0 {
                     return Err(GVisorRuntimeError::GpuUnavailable {
                         requested_gpus,
-                        available_gpus: u32::try_from(avail).unwrap_or(u32::MAX),
-                        reason: "insufficient unallocated NVIDIA GPU slots on this host".to_owned(),
+                        available_gpus: 0,
+                        reason: "fractional gpu_vram_mib must be > 0".to_owned(),
                     });
+                }
+                let mut chosen = Vec::with_capacity(take_count);
+                for dev in &pool {
+                    if gpu_guard.contains(dev) {
+                        continue;
+                    }
+                    let used = vram_guard.get(dev).copied().unwrap_or(0);
+                    if self.config.gpu_vram_mib.saturating_sub(used) >= req_vram {
+                        chosen.push(dev.clone());
+                        if chosen.len() == take_count {
+                            break;
+                        }
+                    }
+                }
+                if chosen.len() < take_count {
+                    return Err(GVisorRuntimeError::GpuUnavailable {
+                        requested_gpus,
+                        available_gpus: u32::try_from(chosen.len()).unwrap_or(0),
+                        reason: "insufficient fractional NVIDIA GPU VRAM headroom on this host"
+                            .to_owned(),
+                    });
+                }
+                for dev in &chosen {
+                    let entry = vram_guard.entry(dev.clone()).or_insert(0);
+                    *entry = entry.saturating_add(req_vram);
+                }
+                allocated_gpus.extend(chosen);
+            } else {
+                let idle_pool: Vec<String> = pool
+                    .into_iter()
+                    .filter(|dev| vram_guard.get(dev).copied().unwrap_or(0) == 0)
+                    .collect();
+                match mabox_core::fsm::node::resource_pool::allocate_exclusive_from_pool(
+                    &idle_pool,
+                    &mut gpu_guard,
+                    take_count,
+                ) {
+                    Ok(chosen) => allocated_gpus.extend(chosen),
+                    Err(avail) => {
+                        return Err(GVisorRuntimeError::GpuUnavailable {
+                            requested_gpus,
+                            available_gpus: u32::try_from(avail).unwrap_or(u32::MAX),
+                            reason: "insufficient unallocated NVIDIA GPU slots on this host"
+                                .to_owned(),
+                        });
+                    }
                 }
             }
         }
@@ -5178,15 +5291,37 @@ impl GVisorRuntime {
     }
 
     fn release_resources(&mut self, cpu_millicores: u64, memory_mib: u64, gpus: &[String]) {
+        self.release_resources_with_vram(cpu_millicores, memory_mib, gpus, None);
+    }
+
+    fn release_resources_with_vram(
+        &mut self,
+        cpu_millicores: u64,
+        memory_mib: u64,
+        gpus: &[String],
+        gpu_vram_mib: Option<u32>,
+    ) {
         self.used_cpu_millicores = self.used_cpu_millicores.saturating_sub(cpu_millicores);
         self.used_memory_mib = self.used_memory_mib.saturating_sub(memory_mib);
         if !gpus.is_empty() {
-            let mut gpu_guard = self
-                .allocated_gpu_devices
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            for dev in gpus {
-                gpu_guard.remove(dev);
+            if let Some(req_vram) = gpu_vram_mib {
+                let mut vram_guard = self
+                    .allocated_gpu_vram_mib
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                for dev in gpus {
+                    if let Some(used) = vram_guard.get_mut(dev) {
+                        *used = used.saturating_sub(req_vram);
+                    }
+                }
+            } else {
+                let mut gpu_guard = self
+                    .allocated_gpu_devices
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                for dev in gpus {
+                    gpu_guard.remove(dev);
+                }
             }
         }
     }
@@ -5309,7 +5444,12 @@ impl RuntimeControl for GVisorRuntime {
         let mut prepared = match self.prepare_bundle(id, spec, policy, &allocated_gpus) {
             Ok(bundle) => bundle,
             Err(err) => {
-                self.release_resources(cpu_millicores, memory_mib, &allocated_gpus);
+                self.release_resources_with_vram(
+                    cpu_millicores,
+                    memory_mib,
+                    &allocated_gpus,
+                    policy.gpu_vram_mib,
+                );
                 return Err(err);
             }
         };
@@ -5334,7 +5474,12 @@ impl RuntimeControl for GVisorRuntime {
             if let Some(vfs_mgr) = &self.config.vfs_manager {
                 vfs_mgr.teardown_sandbox(id.as_str(), None);
             }
-            self.release_resources(cpu_millicores, memory_mib, &allocated_gpus);
+            self.release_resources_with_vram(
+                cpu_millicores,
+                memory_mib,
+                &allocated_gpus,
+                policy.gpu_vram_mib,
+            );
             if let Some(mut handle) = prepared.proxy_handle.take() {
                 handle.shutdown();
             }
@@ -6351,10 +6496,11 @@ impl RuntimeControl for GVisorRuntime {
             }
             self.platform.remove_detached(id.as_str());
             drop(record.pinned_cpus.take());
-            self.release_resources(
+            self.release_resources_with_vram(
                 record.cpu_millicores,
                 record.memory_mib,
                 &record.allocated_gpus,
+                record.policy.gpu_vram_mib,
             );
             if record.overlay_mounted {
                 unmount_overlay_if_mounted(&record.rootfs_dir);
@@ -6754,6 +6900,8 @@ impl GVisorRuntime {
             erofs_overlay_mode,
             memory_swap_max_bytes,
             nvproxy_host_spec,
+            cuda_mps_pipe_directory: self.config.cuda_mps_pipe_directory.clone(),
+            host_gpu_vram_mib: self.config.gpu_vram_mib,
         };
         let spec_json = build_gvisor_oci_spec_json_with_options(
             id.as_str(),
@@ -10104,5 +10252,167 @@ exit 0
                 .iter()
                 .any(|d| d["path"] == "/dev/nvidia-uvm" && d["major"] == 236 && d["minor"] == 0)
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn fractional_gpu_vram_colocation_and_cuda_mps_oci_spec_wiring() {
+        let dir = std::env::temp_dir().join(format!("mabox-gvisor-mps-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let mut cfg = GVisorRuntimeConfig::new("runsc", dir.join("bundles"), dir.join("state"))
+            .with_capacity(8, 16_384)
+            .with_gpus(1, vec!["0".to_owned()])
+            .with_cuda_mps_pipe_directory("/var/run/nvidia-mps");
+        cfg.gpu_vram_mib = 80_000;
+
+        let mut rt = GVisorRuntime::new(cfg);
+        let spec = SandboxSpec {
+            image_ref: "nvcr.io/nvidia/vllm:latest".to_owned(),
+            vcpu_count: 2,
+            memory_mib: 2_048,
+            hard_ttl: Some(Duration::from_secs(60)),
+            lease_ttl: Some(Duration::from_secs(30)),
+            renewal_window: Duration::from_secs(5),
+        };
+        let frac_policy = SandboxPolicy {
+            gpu_count: 1,
+            gpu_vram_mib: Some(20_000),
+            gpu_mps: true,
+            ..SandboxPolicy::default()
+        };
+
+        // Two 20 GiB fractional workloads co-locate onto GPU 0 cleanly.
+        let (c1, m1, g1) = rt.reserve_with_policy(&spec, &frac_policy).expect("frac 1");
+        let (c2, m2, g2) = rt.reserve_with_policy(&spec, &frac_policy).expect("frac 2");
+        assert_eq!(g1, vec!["0".to_owned()]);
+        assert_eq!(g2, vec!["0".to_owned()]);
+
+        // Whole-GPU reservation fails closed while fractional VRAM is allocated on GPU 0.
+        let whole_policy = SandboxPolicy {
+            gpu_count: 1,
+            gpu_vram_mib: None,
+            ..SandboxPolicy::default()
+        };
+        assert!(rt.reserve_with_policy(&spec, &whole_policy).is_err());
+
+        // Oversized fractional reservation (50 GiB > 40 GiB remaining) and 0 MiB both fail closed.
+        let zero_vram = SandboxPolicy {
+            gpu_count: 1,
+            gpu_vram_mib: Some(0),
+            ..SandboxPolicy::default()
+        };
+        assert!(rt.reserve_with_policy(&spec, &zero_vram).is_err());
+        let too_big = SandboxPolicy {
+            gpu_count: 1,
+            gpu_vram_mib: Some(50_000),
+            ..SandboxPolicy::default()
+        };
+        assert!(rt.reserve_with_policy(&spec, &too_big).is_err());
+
+        // Releasing both fractional workloads makes GPU 0 available for a whole-GPU workload again.
+        rt.release_resources_with_vram(c1, m1, &g1, Some(20_000));
+        rt.release_resources_with_vram(c2, m2, &g2, Some(20_000));
+        let exact_80g = SandboxPolicy {
+            gpu_count: 1,
+            gpu_vram_mib: Some(80_000),
+            ..SandboxPolicy::default()
+        };
+        let (ce, me, ge) = rt
+            .reserve_with_policy(&spec, &exact_80g)
+            .expect("exact 80 GiB fractional fits empty GPU");
+        rt.release_resources_with_vram(ce, me, &ge, Some(80_000));
+
+        let (c3, m3, g3) = rt
+            .reserve_with_policy(&spec, &whole_policy)
+            .expect("whole GPU fits once fractional VRAM released");
+        assert_eq!(g3, vec!["0".to_owned()]);
+        // Fractional reservation fails closed while GPU 0 is exclusively held by a whole-GPU sandbox.
+        assert!(rt.reserve_with_policy(&spec, &frac_policy).is_err());
+        rt.release_resources_with_vram(c3, m3, &g3, None);
+
+        // 2-GPU pool stops after picking exactly 1 GPU for gpu_count=1.
+        let mut cfg2 = GVisorRuntimeConfig::new("runsc", dir.join("work2"), dir.join("state2"))
+            .with_gpus(2, vec!["0".to_owned(), "1".to_owned()]);
+        cfg2.gpu_vram_mib = 80_000;
+        let mut rt2 = GVisorRuntime::new(cfg2);
+        let (c2a, m2a, g2a) = rt2
+            .reserve_with_policy(&spec, &frac_policy)
+            .expect("pick 1 of 2");
+        assert_eq!(g2a.len(), 1);
+        rt2.release_resources_with_vram(c2a, m2a, &g2a, Some(20_000));
+
+        #[cfg(target_os = "linux")]
+        assert_eq!(probe_char_device_major(Path::new("/dev/null")), Some(1));
+
+        // Verify OCI spec injects CUDA_MPS_PIPE_DIRECTORY, proportional
+        // CUDA_MPS_ACTIVE_THREAD_PERCENTAGE (20_000/80_000 = 25%), and bind mount.
+        let doc = build_gvisor_oci_spec_json_with_options(
+            "sb-gv-mps",
+            &spec,
+            &frac_policy,
+            &["0".to_owned()],
+            GVisorNetworkMode::None,
+            512,
+            &GVisorSpecOverrides {
+                cuda_mps_pipe_directory: Some(PathBuf::from("/var/run/nvidia-mps")),
+                host_gpu_vram_mib: 80_000,
+                ..GVisorSpecOverrides::default()
+            },
+        );
+        let envs = doc["process"]["env"].as_array().expect("env");
+        assert!(
+            envs.iter()
+                .any(|v| v == "CUDA_MPS_PIPE_DIRECTORY=/var/run/nvidia-mps")
+        );
+        assert!(
+            envs.iter()
+                .any(|v| v == "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=25")
+        );
+        let mounts = doc["mounts"].as_array().expect("mounts");
+        assert!(mounts.iter().any(|m| {
+            m["destination"] == "/var/run/nvidia-mps" && m["source"] == "/var/run/nvidia-mps"
+        }));
+
+        // Policy gpu_mps=true without explicit host pipe directory falls back to /tmp/nvidia-mps.
+        let doc_default_mps = build_gvisor_oci_spec_json_with_options(
+            "sb-gv-mps-default",
+            &spec,
+            &frac_policy,
+            &["0".to_owned()],
+            GVisorNetworkMode::None,
+            512,
+            &GVisorSpecOverrides {
+                cuda_mps_pipe_directory: None,
+                host_gpu_vram_mib: 80_000,
+                ..GVisorSpecOverrides::default()
+            },
+        );
+        let default_envs = doc_default_mps["process"]["env"].as_array().expect("env");
+        assert!(
+            default_envs
+                .iter()
+                .any(|v| v == "CUDA_MPS_PIPE_DIRECTORY=/tmp/nvidia-mps")
+        );
+        let default_mounts = doc_default_mps["mounts"].as_array().expect("mounts");
+        assert!(
+            default_mounts
+                .iter()
+                .any(|m| m["destination"] == "/tmp/nvidia-mps")
+        );
+
+        // Env helper applies non-empty path and ignores empty/None values.
+        let cfg_empty = GVisorRuntimeConfig::new("runsc", dir.join("w2"), dir.join("s2"))
+            .with_cuda_mps_pipe_directory_env(Some(std::ffi::OsStr::new("")));
+        assert!(cfg_empty.cuda_mps_pipe_directory.is_none());
+        let cfg_set = GVisorRuntimeConfig::new("runsc", dir.join("w3"), dir.join("s3"))
+            .with_cuda_mps_pipe_directory_env(Some(std::ffi::OsStr::new("/tmp/mps")));
+        assert_eq!(
+            cfg_set.cuda_mps_pipe_directory.as_deref(),
+            Some(Path::new("/tmp/mps"))
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

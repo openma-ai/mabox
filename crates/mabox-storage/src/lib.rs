@@ -4557,6 +4557,31 @@ impl tokio::io::AsyncWrite for PwriteAsyncWriter {
     }
 }
 
+/// Resolves the effective `SigV4` signing region for an S3-compatible object store
+/// (including Cloudflare R2 permanent buckets, Issue #273):
+/// - Uses trimmed `explicit_region` when provided and non-empty.
+/// - Automatically infers `"auto"` when `provider == Some("r2")` (case-insensitive)
+///   or when `endpoint` targets `*.r2.cloudflarestorage.com`.
+/// - Falls back to `"us-east-1"` for generic S3/MinIO/OSS endpoints.
+#[must_use]
+pub fn resolve_s3_object_store_region(
+    provider: Option<&str>,
+    endpoint: &str,
+    explicit_region: Option<&str>,
+) -> String {
+    if let Some(region) = explicit_region.map(str::trim).filter(|r| !r.is_empty()) {
+        return region.to_owned();
+    }
+    if provider.is_some_and(|p| p.trim().eq_ignore_ascii_case("r2"))
+        || S3ObjectStore::endpoint_host(endpoint)
+            .to_ascii_lowercase()
+            .ends_with(".r2.cloudflarestorage.com")
+    {
+        return "auto".to_owned();
+    }
+    "us-east-1".to_owned()
+}
+
 impl S3ObjectStore {
     const MULTIPART_CONCURRENCY: usize = 4;
 
@@ -4592,9 +4617,14 @@ impl S3ObjectStore {
             ));
         }
         let endpoint = endpoint.trim_end_matches('/').to_owned();
+        let resolved_region = resolve_s3_object_store_region(
+            None,
+            &endpoint,
+            (!region.trim().is_empty()).then_some(region),
+        );
         let use_path_style = !Self::is_s3_express_endpoint(&endpoint);
         let region = s3::Region::Custom {
-            region: region.to_owned(),
+            region: resolved_region,
             endpoint,
         };
         let credentials = match (access_key, secret_key) {
@@ -4627,6 +4657,32 @@ impl S3ObjectStore {
             runtime,
             concurrent_downloads: DEFAULT_S3_CONCURRENT_DOWNLOADS,
         })
+    }
+
+    /// Creates an S3-compatible store with automatic provider/endpoint region inference
+    /// (for example `provider = Some("r2")` or `*.r2.cloudflarestorage.com` -> `"auto"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the endpoint, bucket, credentials, or runtime fail to initialize.
+    pub fn new_for_provider(
+        provider: Option<&str>,
+        endpoint: &str,
+        bucket: &str,
+        explicit_region: Option<&str>,
+        access_key: Option<&str>,
+        secret_key: Option<&str>,
+        session_token: Option<&str>,
+    ) -> Result<Self, StorageError> {
+        let region = resolve_s3_object_store_region(provider, endpoint, explicit_region);
+        Self::new(
+            endpoint,
+            bucket,
+            &region,
+            access_key,
+            secret_key,
+            session_token,
+        )
     }
 
     /// Configures maximum concurrent striped range downloads used by [`ObjectStore::get`]
@@ -29075,5 +29131,49 @@ mod tests {
         dst.read_exact(&mut check_ext2).expect("read ext2");
         assert_eq!(check_ext2, ext2_data);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_s3_object_store_region_infers_auto_for_permanent_r2_buckets() {
+        assert_eq!(
+            resolve_s3_object_store_region(Some("r2"), "https://custom-r2.example.com", None),
+            "auto"
+        );
+        assert_eq!(
+            resolve_s3_object_store_region(Some("R2"), "https://custom-r2.example.com", Some("  ")),
+            "auto"
+        );
+        assert_eq!(
+            resolve_s3_object_store_region(
+                Some("s3"),
+                "https://acct123.r2.cloudflarestorage.com",
+                None
+            ),
+            "auto"
+        );
+        assert_eq!(
+            resolve_s3_object_store_region(
+                Some("r2"),
+                "https://acct123.r2.cloudflarestorage.com",
+                Some("weur")
+            ),
+            "weur"
+        );
+        assert_eq!(
+            resolve_s3_object_store_region(Some("s3"), "https://s3.example.com", None),
+            "us-east-1"
+        );
+        // `S3ObjectStore::new_for_provider` constructs cleanly for a permanent R2 bucket with auto region.
+        let store = S3ObjectStore::new_for_provider(
+            Some("r2"),
+            "https://acct123.r2.cloudflarestorage.com",
+            "mabox-permanent-prod",
+            None,
+            Some("test-ak"),
+            Some("test-sk"),
+            None,
+        )
+        .expect("construct R2 S3ObjectStore");
+        assert_eq!(store.bucket.region().scheme(), "https");
     }
 }

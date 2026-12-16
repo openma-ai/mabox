@@ -1469,6 +1469,20 @@ pub struct SandboxPolicy {
     /// Non-zero values automatically require [`RuntimeCapability::GpuNvidia`].
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub gpu_count: u8,
+    /// Optional fractional per-GPU VRAM budget in MiB (Issue #273).
+    /// When omitted (`None`), `gpu_count` reserves whole physical GPUs exclusively.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_vram_mib: Option<u32>,
+    /// Scheduling priority class for GPU workloads (`interactive` default vs
+    /// preemptible `backfill`, Issue #273).
+    #[serde(
+        default,
+        skip_serializing_if = "mabox_core::fsm::node::GpuSchedulingClass::is_interactive"
+    )]
+    pub gpu_scheduling_class: mabox_core::fsm::node::GpuSchedulingClass,
+    /// Optional CUDA MPS co-location opt-in for fractional GPU sharing (Issue #273).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub gpu_mps: bool,
     /// Optional GPU model constraint (e.g. `"nvidia-l4"`, `"nvidia-h100"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_model: Option<String>,
@@ -1589,6 +1603,8 @@ pub struct SchedulingRequirements<'a> {
     pub cpu_millicores: u32,
     pub memory_mib: u64,
     pub gpu_count: u32,
+    pub gpu_vram_mib: Option<u32>,
+    pub gpu_scheduling_class: mabox_core::fsm::node::GpuSchedulingClass,
     pub gpu_model: Option<&'a str>,
     pub min_cuda_driver: Option<&'a str>,
     pub isolation: IsolationRequirement,
@@ -1611,6 +1627,8 @@ impl<'a> SchedulingRequirements<'a> {
             cpu_millicores: sandbox.effective_cpu_millicores(),
             memory_mib: u64::from(sandbox.spec.memory_mib),
             gpu_count: u32::from(sandbox.policy.gpu_count),
+            gpu_vram_mib: sandbox.policy.gpu_vram_mib,
+            gpu_scheduling_class: sandbox.policy.gpu_scheduling_class,
             gpu_model: sandbox.policy.gpu_model.as_deref(),
             min_cuda_driver: sandbox.policy.min_cuda_driver.as_deref(),
             isolation: sandbox.policy.effective_isolation_requirement(),
@@ -1768,6 +1786,9 @@ impl Default for SandboxPolicy {
             isolation: IsolationRequirement::default(),
             cpu_millicores: None,
             gpu_count: 0,
+            gpu_vram_mib: None,
+            gpu_scheduling_class: mabox_core::fsm::node::GpuSchedulingClass::Interactive,
+            gpu_mps: false,
             gpu_model: None,
             min_cuda_driver: None,
             lazy_compute: false,
@@ -2030,6 +2051,23 @@ impl SandboxPolicy {
             return Err(ControlError::InvalidSpec(format!(
                 "policy cpu_millicores {millicores} must be within {MIN_CPU_MILLICORES}..={MAX_CPU_MILLICORES}"
             )));
+        }
+        if let Some(vram) = self.gpu_vram_mib {
+            if vram == 0 {
+                return Err(ControlError::InvalidSpec(
+                    "policy gpu_vram_mib must be > 0 when specified".into(),
+                ));
+            }
+            if self.gpu_count == 0 {
+                return Err(ControlError::InvalidSpec(
+                    "policy gpu_vram_mib requires gpu_count > 0".into(),
+                ));
+            }
+        }
+        if self.gpu_mps && self.gpu_count == 0 {
+            return Err(ControlError::InvalidSpec(
+                "policy gpu_mps requires gpu_count > 0".into(),
+            ));
         }
         if let Some(model) = &self.gpu_model {
             let trimmed = model.trim();
@@ -6500,6 +6538,15 @@ pub struct NodeCapacityView {
     /// Remaining schedulable GPU slots.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub available_gpus: u32,
+    /// Total schedulable GPU VRAM capacity across all GPUs on this worker in MiB.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub capacity_gpu_vram_mib: u64,
+    /// Allocated GPU VRAM across active GPU sandboxes in MiB.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub allocated_gpu_vram_mib: u64,
+    /// Remaining schedulable GPU VRAM budget in MiB.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub available_gpu_vram_mib: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_model: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
@@ -6534,9 +6581,17 @@ impl NodeCapacityView {
         self.allocated_memory_mib = self
             .allocated_memory_mib
             .saturating_add(u64::from(sandbox.spec.memory_mib));
-        self.allocated_gpus = self
-            .allocated_gpus
-            .saturating_add(u32::from(sandbox.policy.gpu_count));
+        if sandbox.policy.gpu_vram_mib.is_none() {
+            self.allocated_gpus = self
+                .allocated_gpus
+                .saturating_add(u32::from(sandbox.policy.gpu_count));
+        }
+        let sandbox_vram = mabox_core::fsm::node::effective_sandbox_gpu_vram_mib(
+            sandbox.policy.gpu_count,
+            sandbox.policy.gpu_vram_mib,
+            self.gpu_vram_mib,
+        );
+        self.allocated_gpu_vram_mib = self.allocated_gpu_vram_mib.saturating_add(sandbox_vram);
         self.active_sandboxes = self.active_sandboxes.saturating_add(1);
         self.available_cpu = self.capacity_cpu.saturating_sub(self.allocated_cpu);
         self.available_cpu_millicores = self
@@ -6546,6 +6601,9 @@ impl NodeCapacityView {
             .capacity_memory_mib
             .saturating_sub(self.allocated_memory_mib);
         self.available_gpus = self.capacity_gpus.saturating_sub(self.allocated_gpus);
+        self.available_gpu_vram_mib = self
+            .capacity_gpu_vram_mib
+            .saturating_sub(self.allocated_gpu_vram_mib);
         let physical_cpu_millicores = u64::from(self.physical_cpu).saturating_mul(1_000);
         self.overcommitted = (physical_cpu_millicores > 0
             && self.allocated_cpu_millicores > physical_cpu_millicores)
@@ -6653,8 +6711,15 @@ impl NodeCapacityView {
         if self.available_memory_mib < req.memory_mib {
             return None;
         }
-        if req.gpu_count > 0 {
-            if self.available_gpus < req.gpu_count {
+        if req.gpu_count != 0 {
+            if !mabox_core::fsm::node::evaluate_gpu_vram_budget(
+                self.capacity_gpus,
+                self.gpu_vram_mib,
+                self.allocated_gpus,
+                self.allocated_gpu_vram_mib,
+                req.gpu_count,
+                req.gpu_vram_mib,
+            ) {
                 return None;
             }
             if let Some(wanted_model) = req.gpu_model.map(str::trim).filter(|s| !s.is_empty())
@@ -6926,6 +6991,8 @@ impl ControlState {
             cpu_millicores: vcpu_count.saturating_mul(1_000),
             memory_mib,
             gpu_count: 0,
+            gpu_vram_mib: None,
+            gpu_scheduling_class: mabox_core::fsm::node::GpuSchedulingClass::Interactive,
             gpu_model: None,
             min_cuda_driver: None,
             isolation: IsolationRequirement::default(),
@@ -7112,8 +7179,8 @@ impl ControlState {
 }
 
 /// Aggregated active resource accounting for one node:
-/// `(allocated_cpu, allocated_cpu_millicores, allocated_memory_mib, allocated_gpus, active_sandboxes, drain_blocking_sandboxes)`.
-pub(crate) type NodeResourceUsage = (u32, u64, u64, u32, u64, u64);
+/// `(allocated_cpu, allocated_cpu_millicores, allocated_memory_mib, allocated_gpus, allocated_gpu_vram_mib, active_sandboxes, drain_blocking_sandboxes)`.
+pub(crate) type NodeResourceUsage = (u32, u64, u64, u32, u64, u64, u64);
 
 /// Projects one [`PersistedNode`] plus its pre-aggregated [`NodeResourceUsage`]
 /// into a [`NodeCapacityView`].
@@ -7128,9 +7195,12 @@ pub(crate) fn build_node_capacity_view(
         allocated_cpu_millicores,
         allocated_memory_mib,
         allocated_gpus,
+        allocated_gpu_vram_mib,
         active_sandboxes,
         drain_blocking_sandboxes,
     ) = usage;
+    let capacity_gpu_vram_mib =
+        u64::from(node.capacity_gpus).saturating_mul(u64::from(node.gpu_vram_mib));
     let physical_cpu = if node.physical_cpu > 0 {
         node.physical_cpu
     } else {
@@ -7203,6 +7273,9 @@ pub(crate) fn build_node_capacity_view(
         capacity_gpus: node.capacity_gpus,
         allocated_gpus,
         available_gpus: node.capacity_gpus.saturating_sub(allocated_gpus),
+        capacity_gpu_vram_mib,
+        allocated_gpu_vram_mib,
+        available_gpu_vram_mib: capacity_gpu_vram_mib.saturating_sub(allocated_gpu_vram_mib),
         gpu_model: node.gpu_model.clone(),
         gpu_vram_mib: node.gpu_vram_mib,
         cuda_driver_version: node.cuda_driver_version.clone(),
@@ -7222,6 +7295,11 @@ where
     N: IntoIterator<Item = &'a PersistedNode>,
     S: IntoIterator<Item = &'a PersistedSandbox>,
 {
+    let nodes: Vec<&'a PersistedNode> = nodes.into_iter().collect();
+    let node_vram_by_id: HashMap<&'a str, u32> = nodes
+        .iter()
+        .map(|node| (node.id.as_str(), node.gpu_vram_mib))
+        .collect();
     let mut usage: HashMap<&'a str, NodeResourceUsage> = HashMap::new();
     for sandbox in sandboxes {
         let Some(node_id) = sandbox.assigned_node.as_deref() else {
@@ -7235,18 +7313,29 @@ where
         if !active_resources && !blocks_drain {
             continue;
         }
-        let entry = usage.entry(node_id).or_insert((0, 0, 0, 0, 0, 0));
+        let entry = usage.entry(node_id).or_insert((0, 0, 0, 0, 0, 0, 0));
         if active_resources {
+            let per_gpu_vram = node_vram_by_id.get(node_id).copied().unwrap_or(0);
             entry.0 = entry.0.saturating_add(u32::from(sandbox.spec.vcpu_count));
             entry.1 = entry
                 .1
                 .saturating_add(u64::from(sandbox.effective_cpu_millicores()));
             entry.2 = entry.2.saturating_add(u64::from(sandbox.spec.memory_mib));
-            entry.3 = entry.3.saturating_add(u32::from(sandbox.policy.gpu_count));
-            entry.4 = entry.4.saturating_add(1);
+            if sandbox.policy.gpu_vram_mib.is_none() {
+                entry.3 = entry.3.saturating_add(u32::from(sandbox.policy.gpu_count));
+            }
+            entry.4 =
+                entry
+                    .4
+                    .saturating_add(mabox_core::fsm::node::effective_sandbox_gpu_vram_mib(
+                        sandbox.policy.gpu_count,
+                        sandbox.policy.gpu_vram_mib,
+                        per_gpu_vram,
+                    ));
+            entry.5 = entry.5.saturating_add(1);
         }
         if blocks_drain {
-            entry.5 = entry.5.saturating_add(1);
+            entry.6 = entry.6.saturating_add(1);
         }
     }
     nodes
@@ -7255,10 +7344,121 @@ where
             let node_usage = usage
                 .get(node.id.as_str())
                 .copied()
-                .unwrap_or((0, 0, 0, 0, 0, 0));
+                .unwrap_or((0, 0, 0, 0, 0, 0, 0));
             build_node_capacity_view(node, node_usage)
         })
         .collect()
+}
+
+/// Deterministic plan identifying preemptible [`mabox_core::fsm::node::GpuSchedulingClass::Backfill`]
+/// GPU sandboxes on a node to freeze via `cuda-checkpoint` so an incoming high-priority
+/// `Interactive` GPU request can be admitted cleanly (Issue #273).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GpuBackfillPreemptionPlan {
+    pub node_id: String,
+    pub victims: Vec<(String, String)>,
+    pub reclaimed_vram_mib: u64,
+}
+
+/// Plans the minimum-disruption set of `Running` `Backfill` GPU sandboxes on
+/// `node` that must be frozen to admit high-priority interactive request `req`.
+///
+/// Returns `None` when `req` is not an interactive GPU request, `node` fails
+/// non-GPU-headroom constraints, `node` already fits without preemption, or even
+/// freezing all backfill sandboxes on `node` cannot satisfy `req`.
+#[must_use]
+pub fn plan_gpu_backfill_preemption_for_node(
+    node: &NodeCapacityView,
+    sandboxes: &[PersistedSandbox],
+    req: &SchedulingRequirements<'_>,
+) -> Option<GpuBackfillPreemptionPlan> {
+    if !node.schedulable || req.gpu_count == 0 || !req.gpu_scheduling_class.is_interactive() {
+        return None;
+    }
+    if node.match_isolation_and_resources(req).is_some() {
+        return None;
+    }
+
+    let mut candidates: Vec<(&PersistedSandbox, u32, u64)> = sandboxes
+        .iter()
+        .filter(|sb| {
+            sb.assigned_node.as_deref() == Some(node.id.as_str())
+                && sb.observed == SandboxStateWire::Running
+                && sb.policy.gpu_count != 0
+                && sb.policy.gpu_scheduling_class.is_backfill()
+        })
+        .map(|sb| {
+            let whole_gpus = if sb.policy.gpu_vram_mib.is_none() {
+                u32::from(sb.policy.gpu_count)
+            } else {
+                0
+            };
+            let vram = mabox_core::fsm::node::effective_sandbox_gpu_vram_mib(
+                sb.policy.gpu_count,
+                sb.policy.gpu_vram_mib,
+                node.gpu_vram_mib,
+            );
+            (sb, whole_gpus, vram)
+        })
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.sandbox.cmp(&b.0.sandbox)));
+
+    let mut sim_node = node.clone();
+    let mut victims = Vec::new();
+    let mut reclaimed_vram_mib = 0_u64;
+    for (sb, whole_gpus, vram) in candidates {
+        sim_node.allocated_gpus = sim_node.allocated_gpus.saturating_sub(whole_gpus);
+        sim_node.available_gpus = sim_node
+            .capacity_gpus
+            .saturating_sub(sim_node.allocated_gpus);
+        sim_node.allocated_gpu_vram_mib = sim_node.allocated_gpu_vram_mib.saturating_sub(vram);
+        sim_node.available_gpu_vram_mib = sim_node
+            .capacity_gpu_vram_mib
+            .saturating_sub(sim_node.allocated_gpu_vram_mib);
+        reclaimed_vram_mib = reclaimed_vram_mib.saturating_add(vram);
+        victims.push((sb.tenant.clone(), sb.sandbox.clone()));
+        if sim_node.match_isolation_and_resources(req).is_some() {
+            return Some(GpuBackfillPreemptionPlan {
+                node_id: node.id.clone(),
+                victims,
+                reclaimed_vram_mib,
+            });
+        }
+    }
+    None
+}
+
+/// Selects the minimum-disruption [`GpuBackfillPreemptionPlan`] across all fresh
+/// nodes in `pool` when direct placement has no immediately free GPU headroom.
+#[must_use]
+pub fn select_gpu_backfill_preemption_plan(
+    capacities: &[NodeCapacityView],
+    sandboxes: &[PersistedSandbox],
+    req: &SchedulingRequirements<'_>,
+    now_unix_ms: u64,
+    max_heartbeat_age_ms: u64,
+    pool: Option<&str>,
+) -> Option<GpuBackfillPreemptionPlan> {
+    let target_pool = pool.map(normalize_pool_id);
+    capacities
+        .iter()
+        .filter(|node| {
+            target_pool.is_none_or(|p| node.pool == p)
+                && (max_heartbeat_age_ms == 0
+                    || now_unix_ms.saturating_sub(node.last_heartbeat_unix_ms)
+                        <= max_heartbeat_age_ms)
+        })
+        .filter_map(|node| plan_gpu_backfill_preemption_for_node(node, sandboxes, req))
+        .min_by(|left, right| {
+            left.victims
+                .len()
+                .cmp(&right.victims.len())
+                .then_with(|| left.reclaimed_vram_mib.cmp(&right.reclaimed_vram_mib))
+                .then_with(|| left.node_id.cmp(&right.node_id))
+        })
 }
 
 /// Pure scheduler selection over precomputed `capacities` and optional
@@ -20073,6 +20273,8 @@ mod tests {
             cpu_millicores: 1_000,
             memory_mib: 512,
             gpu_count: 0,
+            gpu_vram_mib: None,
+            gpu_scheduling_class: mabox_core::fsm::node::GpuSchedulingClass::Interactive,
             gpu_model: None,
             min_cuda_driver: None,
             isolation: IsolationRequirement::default(),
@@ -20119,6 +20321,8 @@ mod tests {
             cpu_millicores: 500,
             memory_mib: 256,
             gpu_count: 0,
+            gpu_vram_mib: None,
+            gpu_scheduling_class: mabox_core::fsm::node::GpuSchedulingClass::Interactive,
             gpu_model: None,
             min_cuda_driver: None,
             isolation: IsolationRequirement {
@@ -20300,6 +20504,8 @@ mod tests {
             cpu_millicores: 1_000,
             memory_mib: 256,
             gpu_count: 0,
+            gpu_vram_mib: None,
+            gpu_scheduling_class: mabox_core::fsm::node::GpuSchedulingClass::Interactive,
             gpu_model: None,
             min_cuda_driver: None,
             isolation: pin_container,
@@ -20559,6 +20765,8 @@ mod tests {
             cpu_millicores: 250,
             memory_mib: 256,
             gpu_count: 0,
+            gpu_vram_mib: None,
+            gpu_scheduling_class: mabox_core::fsm::node::GpuSchedulingClass::Interactive,
             gpu_model: None,
             min_cuda_driver: None,
             isolation: IsolationRequirement {
@@ -20592,6 +20800,8 @@ mod tests {
             cpu_millicores: 1_000,
             memory_mib: 256,
             gpu_count: 0,
+            gpu_vram_mib: None,
+            gpu_scheduling_class: mabox_core::fsm::node::GpuSchedulingClass::Interactive,
             gpu_model: None,
             min_cuda_driver: None,
             isolation: IsolationRequirement::default(),
@@ -22329,5 +22539,369 @@ mod tests {
         let legacy_node: PersistedNode =
             serde_json::from_value(node_json).expect("deserialize legacy PersistedNode");
         assert!(legacy_node.host_zram.is_none());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn fractional_gpu_vram_colocation_and_backfill_preemption_planning() {
+        use mabox_core::fsm::node::GpuSchedulingClass;
+
+        // 1. Policy validation for gpu_vram_mib & gpu_mps.
+        let mut bad_policy = SandboxPolicy {
+            gpu_count: 0,
+            gpu_vram_mib: Some(16_384),
+            ..SandboxPolicy::default()
+        };
+        assert!(bad_policy.validate().is_err());
+        bad_policy.gpu_count = 1;
+        bad_policy.gpu_vram_mib = Some(0);
+        assert!(bad_policy.validate().is_err());
+        bad_policy.gpu_vram_mib = None;
+        bad_policy.gpu_count = 0;
+        bad_policy.gpu_mps = true;
+        assert!(bad_policy.validate().is_err());
+
+        // 2. Co-locate multiple fractional GPU sandboxes on a single 80 GiB A100 node.
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        let cloud_policy = CloudIsolationPolicy {
+            allowed_classes: vec![IsolationClass::UserKernel, IsolationClass::MicroVm],
+            trusted_internal_cluster: false,
+        };
+        let a100_id = NodeId::new("n-a100-1").expect("node");
+        plane
+            .heartbeat_with_metrics(
+                a100_id.clone(),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 16,
+                    capacity_memory_mib: 65_536,
+                    physical_cpu: 16,
+                    physical_memory_mib: 65_536,
+                    isolation_classes: vec![IsolationClass::UserKernel],
+                    capabilities: vec![
+                        RuntimeCapability::InvokeHttp,
+                        RuntimeCapability::PosixExec,
+                        RuntimeCapability::FilesystemRpc,
+                        RuntimeCapability::GpuNvidia,
+                        RuntimeCapability::GpuMemoryCheckpoint,
+                    ],
+                    capacity_cpu_millicores: 16_000,
+                    capacity_gpus: 1,
+                    gpu_model: Some("nvidia-a100".to_owned()),
+                    gpu_vram_mib: 81_920,
+                    cuda_driver_version: Some("580.196.07".to_owned()),
+                    gpu_arch: Some("sm_80".to_owned()),
+                    cuda_checkpoint_available: true,
+                    ..NodeHeartbeatMetrics::default()
+                },
+                1_000,
+            )
+            .expect("hb a100");
+
+        let mk_spec = || SandboxSpec {
+            image_ref: "nvcr.io/nvidia/vllm:latest".to_owned(),
+            vcpu_count: 2,
+            memory_mib: 4_096,
+            hard_ttl: Some(Duration::from_secs(600)),
+            lease_ttl: Some(Duration::from_secs(300)),
+            renewal_window: Duration::from_secs(30),
+        };
+        let backfill_policy = SandboxPolicy {
+            isolation: IsolationRequirement {
+                min_class: IsolationClass::UserKernel,
+                max_class: None,
+                upgrade_policy: IsolationUpgradePolicy::AutoUpgrade,
+                required_capabilities: Vec::new(),
+            },
+            gpu_count: 1,
+            gpu_vram_mib: Some(40_960),
+            gpu_scheduling_class: GpuSchedulingClass::Backfill,
+            gpu_mps: true,
+            ..SandboxPolicy::default()
+        };
+        backfill_policy.validate().expect("valid backfill policy");
+
+        let bf1_key = SandboxKey::new("t1", SandboxId::new("bf-1").expect("id")).expect("key");
+        let bf1 = plane
+            .create_with_policy(
+                CreateRequest {
+                    key: bf1_key.clone(),
+                    spec: mk_spec(),
+                    idempotency_key: IdempotencyKey::new("bf-1-create").expect("idem"),
+                    now_unix_ms: 1_100,
+                },
+                backfill_policy.clone(),
+            )
+            .expect("create bf1");
+        let assigned1 = plane
+            .assign_node(
+                &bf1_key,
+                &a100_id,
+                bf1.sandbox.revision,
+                IdempotencyKey::new("bf-1-assign").expect("idem"),
+            )
+            .expect("assign bf1");
+        plane
+            .apply_node_event(
+                &bf1_key,
+                NodeEvent {
+                    operation_id: assigned1.operation_id,
+                    sandbox: "bf-1".to_owned(),
+                    generation: assigned1.generation,
+                    fence_token: assigned1.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                    attestation: None,
+                },
+            )
+            .expect("bf1 running");
+
+        // Second 40 GiB fractional sandbox fits right beside bf-1 on the same A100!
+        let bf2_key = SandboxKey::new("t1", SandboxId::new("bf-2").expect("id")).expect("key");
+        let bf2 = plane
+            .create_with_policy(
+                CreateRequest {
+                    key: bf2_key.clone(),
+                    spec: mk_spec(),
+                    idempotency_key: IdempotencyKey::new("bf-2-create").expect("idem"),
+                    now_unix_ms: 1_200,
+                },
+                backfill_policy,
+            )
+            .expect("create bf2");
+        let state_mid = plane.state().expect("state mid");
+        let cap_mid = state_mid
+            .node_capacities()
+            .into_iter()
+            .find(|n| n.id == "n-a100-1")
+            .expect("cap mid");
+        assert_eq!(cap_mid.capacity_gpu_vram_mib, 81_920);
+        assert_eq!(cap_mid.allocated_gpu_vram_mib, 40_960);
+        assert_eq!(cap_mid.available_gpu_vram_mib, 40_960);
+        assert_eq!(cap_mid.allocated_gpus, 0);
+
+        let sb_bf2 = state_mid
+            .sandboxes
+            .iter()
+            .find(|s| s.sandbox == "bf-2")
+            .expect("bf2");
+        let picked_bf2 = state_mid
+            .select_node_for_sandbox_with_policy(
+                sb_bf2,
+                None,
+                1_250,
+                60_000,
+                SchedulerStrategy::LeastLoaded,
+                &[],
+                Some(&cloud_policy),
+            )
+            .expect("select")
+            .expect("second fractional 40 GiB workload must co-locate on same A100");
+        assert_eq!(picked_bf2.id, "n-a100-1");
+
+        let assigned2 = plane
+            .assign_node(
+                &bf2_key,
+                &a100_id,
+                bf2.sandbox.revision,
+                IdempotencyKey::new("bf-2-assign").expect("idem"),
+            )
+            .expect("assign bf2");
+        plane
+            .apply_node_event(
+                &bf2_key,
+                NodeEvent {
+                    operation_id: assigned2.operation_id,
+                    sandbox: "bf-2".to_owned(),
+                    generation: assigned2.generation,
+                    fence_token: assigned2.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                    attestation: None,
+                },
+            )
+            .expect("bf2 running");
+
+        // Now all 80 GiB is occupied by two Backfill sandboxes.
+        // Incoming high-priority Interactive request needing 40 GiB cannot fit directly,
+        // so preemption planner picks only ONE backfill victim (minimum disruption).
+        let state_full = plane.state().expect("state full");
+        let caps_full = state_full.node_capacities();
+        assert_eq!(caps_full[0].available_gpu_vram_mib, 0);
+
+        let interactive_40g = SchedulingRequirements {
+            tenant: "t2",
+            cpu_millicores: 2_000,
+            memory_mib: 4_096,
+            gpu_count: 1,
+            gpu_vram_mib: Some(40_960),
+            gpu_scheduling_class: GpuSchedulingClass::Interactive,
+            gpu_model: Some("nvidia-a100"),
+            min_cuda_driver: Some("580.0"),
+            isolation: IsolationRequirement {
+                min_class: IsolationClass::UserKernel,
+                max_class: None,
+                upgrade_policy: IsolationUpgradePolicy::AutoUpgrade,
+                required_capabilities: vec![RuntimeCapability::GpuNvidia],
+            },
+            required_compat_class: None,
+            gpu_checkpoint_compat: None,
+            cloud_policy: Some(&cloud_policy),
+            anti_affinity: None,
+            exclude_sandbox: None,
+        };
+        assert!(
+            select_node_for_requirements_from_capacities_and_peers(
+                &caps_full,
+                None,
+                &interactive_40g,
+                1_350,
+                60_000,
+                SchedulerStrategy::LeastLoaded,
+                None,
+                &[],
+            )
+            .is_none()
+        );
+        let plan_40g = select_gpu_backfill_preemption_plan(
+            &caps_full,
+            &state_full.sandboxes,
+            &interactive_40g,
+            1_350,
+            60_000,
+            None,
+        )
+        .expect("interactive 40g must plan 1 backfill victim");
+        assert_eq!(plan_40g.node_id, "n-a100-1");
+        assert_eq!(plan_40g.victims.len(), 1);
+        assert_eq!(plan_40g.reclaimed_vram_mib, 40_960);
+
+        // Incoming Interactive whole-GPU (80 GiB) request preempts both backfill victims.
+        let interactive_whole = SchedulingRequirements {
+            gpu_vram_mib: None,
+            ..interactive_40g.clone()
+        };
+        let plan_whole = select_gpu_backfill_preemption_plan(
+            &caps_full,
+            &state_full.sandboxes,
+            &interactive_whole,
+            1_350,
+            60_000,
+            None,
+        )
+        .expect("interactive whole-GPU must plan 2 backfill victims");
+        assert_eq!(plan_whole.victims.len(), 2);
+        assert_eq!(plan_whole.reclaimed_vram_mib, 81_920);
+
+        // A Backfill request NEVER preempts another Backfill sandbox.
+        let backfill_req = SchedulingRequirements {
+            gpu_scheduling_class: GpuSchedulingClass::Backfill,
+            ..interactive_40g.clone()
+        };
+        assert!(
+            select_gpu_backfill_preemption_plan(
+                &caps_full,
+                &state_full.sandboxes,
+                &backfill_req,
+                1_350,
+                60_000,
+                None,
+            )
+            .is_none()
+        );
+
+        // Pool filter and heartbeat freshness / unlimited-age (`max_heartbeat_age_ms == 0`) boundaries.
+        assert!(
+            select_gpu_backfill_preemption_plan(
+                &caps_full,
+                &state_full.sandboxes,
+                &interactive_40g,
+                1_350,
+                60_000,
+                Some("default"),
+            )
+            .is_some()
+        );
+        assert!(
+            select_gpu_backfill_preemption_plan(
+                &caps_full,
+                &state_full.sandboxes,
+                &interactive_40g,
+                1_350,
+                60_000,
+                Some("other-pool"),
+            )
+            .is_none()
+        );
+        assert!(
+            select_gpu_backfill_preemption_plan(
+                &caps_full,
+                &state_full.sandboxes,
+                &interactive_40g,
+                999_999,
+                100,
+                None,
+            )
+            .is_none()
+        );
+        assert!(
+            select_gpu_backfill_preemption_plan(
+                &caps_full,
+                &state_full.sandboxes,
+                &interactive_40g,
+                999_999,
+                0,
+                None,
+            )
+            .is_some()
+        );
+
+        // Record incremental allocation updates VRAM budget cleanly too.
+        let mut cap_copy = cap_mid;
+        cap_copy.record_active_sandbox_allocation(sb_bf2);
+        assert_eq!(cap_copy.allocated_gpu_vram_mib, 81_920);
+        assert_eq!(cap_copy.available_gpu_vram_mib, 0);
+
+        // Candidate filter and guard boundaries for plan_gpu_backfill_preemption_for_node.
+        let template_sb = state_full.sandboxes[0].clone();
+        let mut sb_other_node = template_sb.clone();
+        sb_other_node.sandbox = "bf-other-node".to_owned();
+        sb_other_node.assigned_node = Some("n-other".to_owned());
+        let mut sb_paused = template_sb.clone();
+        sb_paused.sandbox = "bf-paused".to_owned();
+        sb_paused.observed = SandboxStateWire::Paused;
+        let mut sb_interactive = template_sb.clone();
+        sb_interactive.sandbox = "sb-interactive".to_owned();
+        sb_interactive.policy.gpu_scheduling_class = GpuSchedulingClass::Interactive;
+        let mut sb_cpu_only = template_sb.clone();
+        sb_cpu_only.sandbox = "bf-cpu-only".to_owned();
+        sb_cpu_only.policy.gpu_count = 0;
+        sb_cpu_only.policy.gpu_vram_mib = None;
+
+        let non_victims = vec![sb_other_node, sb_paused, sb_interactive, sb_cpu_only];
+        assert!(
+            plan_gpu_backfill_preemption_for_node(&caps_full[0], &non_victims, &interactive_40g)
+                .is_none()
+        );
+        let mut mixed = non_victims;
+        mixed.push(template_sb.clone());
+        let mixed_plan =
+            plan_gpu_backfill_preemption_for_node(&caps_full[0], &mixed, &interactive_40g)
+                .expect("only the single real GPU backfill victim is selected");
+        assert_eq!(
+            mixed_plan.victims,
+            vec![(template_sb.tenant, template_sb.sandbox)]
+        );
+        let mut unsched = caps_full[0].clone();
+        unsched.schedulable = false;
+        assert!(
+            plan_gpu_backfill_preemption_for_node(&unsched, &mixed, &interactive_40g).is_none()
+        );
+        let cpu_req = SchedulingRequirements {
+            gpu_count: 0,
+            ..interactive_40g
+        };
+        assert!(plan_gpu_backfill_preemption_for_node(&caps_full[0], &mixed, &cpu_req).is_none());
     }
 }

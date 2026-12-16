@@ -835,6 +835,10 @@ struct ScheduleRequest {
     #[serde(default)]
     gpu_count: u32,
     #[serde(default)]
+    gpu_vram_mib: Option<u32>,
+    #[serde(default)]
+    gpu_scheduling_class: mabox_core::fsm::node::GpuSchedulingClass,
+    #[serde(default)]
     gpu_model: Option<String>,
     #[serde(default)]
     min_cuda_driver: Option<String>,
@@ -12605,6 +12609,8 @@ async fn handle_schedule_async(
             .unwrap_or_else(|| parsed.req.vcpu_count.saturating_mul(1_000)),
         memory_mib: parsed.req.memory_mib,
         gpu_count: parsed.req.gpu_count,
+        gpu_vram_mib: parsed.req.gpu_vram_mib,
+        gpu_scheduling_class: parsed.req.gpu_scheduling_class,
         gpu_model: parsed.req.gpu_model.as_deref(),
         min_cuda_driver: parsed.req.min_cuda_driver.as_deref(),
         isolation: parsed.isolation,
@@ -13281,7 +13287,7 @@ async fn validate_explicit_target_node_narrow(
     let Some(target_node) = repo.get_node(explicit_node.as_str()).await? else {
         return Ok(());
     };
-    let target_cap = crate::build_node_capacity_view(&target_node, (0, 0, 0, 0, 0, 0));
+    let target_cap = crate::build_node_capacity_view(&target_node, (0, 0, 0, 0, 0, 0, 0));
     if target_cap.role.is_cache_only() {
         return Err(ControlError::InvalidNodeState(format!(
             "node {explicit_node} has role cache_only and cannot accept {action_verb}"

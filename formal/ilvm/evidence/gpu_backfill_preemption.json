@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "module": "gpu_backfill_preemption",
+  "ilvm_version": "v1.0.0",
+  "recorded_at_utc": "2026-12-16T02:35:00Z",
+  "updated_at_utc": "2026-12-16T02:35:00Z",
+  "spec_path": "formal/ilvm/gpu_backfill_preemption.ilvm",
+  "rust_fsm_path": "crates/mabox-core/src/fsm/node/gpu_backfill.rs",
+  "paper_tracks": ["ilvm", "runtime"],
+  "issue": 273,
+  "pr": null,
+  "invariants": {
+    "safety": [
+      "INV-S36 (INV_VRAM_NO_OVERSUBSCRIPTION)",
+      "INV-S36 (INV_FROZEN_HOLDS_ZERO_VRAM)",
+      "INV-S36 (INV_NO_DOUBLE_RESTORE)",
+      "INV-S36 (INV_PREEMPTION_FENCE_SAFETY)",
+      "INV-S36 (INV_ANTI_THRASH_HYSTERESIS_AND_BUSY_GATE)",
+      "INV-S36 (INV_NO_ILLEGAL_TRANSITION)"
+    ],
+    "liveness": [
+      "INV-L23 (LIVE_INTERACTIVE_ADMITS)",
+      "INV-L23 (LIVE_BACKFILL_TRANSITIONS_CONVERGE)"
+    ]
+  },
+  "verification": {
+    "status": "OK",
+    "states_explored": 265,
+    "edges_explored": 870,
+    "truncated": false,
+    "u64_bound_clipped": false,
+    "reachable_checkpoints": [
+      "cuda_freeze",
+      "cuda_resume"
+    ],
+    "unreachable_checkpoints": 0,
+    "mutant_kill": {
+      "killed": 16,
+      "total": 16
+    }
+  },
+  "bugs_caught_by_ilvm": [
+    "Initial draft without explicit post-effect state assertions after @cuda_freeze and @cuda_resume allowed M_SKIP_CP_cuda_freeze, M_SKIP_CP_cuda_resume, and M_AMB_AS_OK_cuda_resume mutants to survive without flagging unapplied driver effects; adding post-checkpoint soundness guards raised mutant kill score from 4/15 (26%) to 16/16 (100%)"
+  ],
+  "hardware_escaped_bugs": [],
+  "upstream_ilvm_feedback": [],
+  "repro_command": "ilvm check formal/ilvm/gpu_backfill_preemption.ilvm --mutate && cargo test -p mabox-core gpu_backfill --locked && python3 scripts/check_fvdd.py"
+}

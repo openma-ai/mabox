@@ -1,0 +1,35 @@
+name: AWS Scale-to-Zero CI Smoke
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-aws-runner:
+    name: Verify AWS ephemeral 16c NVMe+KVM runner
+    runs-on: [self-hosted, linux, x64, mabox-aws-16c]
+    timeout-minutes: 15
+    steps:
+      - name: Verify hardware, NVMe, KVM, and zero IAM credentials
+        run: |
+          set -euo pipefail
+          echo "Host: $(hostname) | Arch: $(uname -m) | Kernel: $(uname -r)"
+          echo "CPUs: $(nproc) | RAM: $(free -h | awk '/Mem:/{print $2}')"
+          lscpu | grep -E "Model name|CPU\(s\)|Virtualization" || true
+          df -h / /mnt/nvme 2>/dev/null || df -h /
+          if [ -e /dev/kvm ]; then
+            ls -la /dev/kvm
+            test -r /dev/kvm && test -w /dev/kvm && echo "KVM_RW=ok"
+          else
+            echo "KVM_RW=absent"
+          fi
+          echo "rustup: $(rustup --version)"
+          # Security check: verify zero IAM credentials exposed via IMDSv2
+          TOKEN="$(curl -fsS --max-time 2 -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' || true)"
+          if [ -n "$TOKEN" ]; then
+            CODE="$(curl -s -o /dev/null -w '%{http_code}' -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/iam/security-credentials/)"
+            echo "IMDS_IAM_HTTP_CODE=$CODE"
+            test "$CODE" = "404"
+          fi

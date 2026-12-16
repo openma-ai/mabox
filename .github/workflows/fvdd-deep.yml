@@ -35,7 +35,7 @@ jobs:
   bolero-libfuzzer:
     name: Bolero coverage-guided libFuzzer
     if: github.event.schedule != '0 6 * * 0'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.MABOX_AWS_CI_DISABLED != 'true' && fromJSON('["self-hosted","linux","x64","mabox-aws-16c"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
@@ -64,7 +64,7 @@ jobs:
   dst-swarm-simulation:
     name: High-seed DST + Swarm simulation
     if: github.event.schedule != '0 6 * * 0'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.MABOX_AWS_CI_DISABLED != 'true' && fromJSON('["self-hosted","linux","x64","mabox-aws-16c"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.100.0
@@ -93,7 +93,7 @@ jobs:
   full-mutants-fsm:
     name: Full FSM & isolation mutation testing
     if: github.event.schedule != '0 6 * * 0'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.MABOX_AWS_CI_DISABLED != 'true' && fromJSON('["self-hosted","linux","x64","mabox-aws-16c"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.100.0
@@ -142,7 +142,7 @@ jobs:
   weekly-workspace-mutation-sweep:
     name: Weekly workspace mutation sweep (${{ matrix.package }})
     if: github.event.schedule == '0 6 * * 0' || (github.event_name == 'workflow_dispatch' && inputs.run_workspace_sweep == true)
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.MABOX_AWS_CI_DISABLED != 'true' && fromJSON('["self-hosted","linux","x64","mabox-aws-16c"]') || 'ubuntu-latest' }}
     timeout-minutes: 90
     continue-on-error: true
     strategy:

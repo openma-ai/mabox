@@ -27,7 +27,7 @@ jobs:
 
   check:
     name: cargo check
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.MABOX_AWS_CI_DISABLED != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","mabox-aws-16c"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.100.0
@@ -36,7 +36,7 @@ jobs:
 
   lint:
     name: clippy and shell lint
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.MABOX_AWS_CI_DISABLED != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","mabox-aws-16c"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -70,7 +70,7 @@ jobs:
 
   tests:
     name: workspace tests
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.MABOX_AWS_CI_DISABLED != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","mabox-aws-16c"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.100.0
@@ -90,7 +90,7 @@ jobs:
 
   coverage:
     name: coverage
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.MABOX_AWS_CI_DISABLED != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","mabox-aws-16c"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.100.0
@@ -112,7 +112,7 @@ jobs:
 
   benchmarks:
     name: benchmark compile gate
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.MABOX_AWS_CI_DISABLED != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","mabox-aws-16c"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.100.0
@@ -121,7 +121,7 @@ jobs:
 
   release-build:
     name: release build
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.MABOX_AWS_CI_DISABLED != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","mabox-aws-16c"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.100.0
@@ -301,7 +301,7 @@ jobs:
     name: mutation gate (${{ matrix.id }})
     needs: mutation-plan
     if: needs.mutation-plan.outputs.has_mutants == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.MABOX_AWS_CI_DISABLED != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","mabox-aws-16c"]') || 'ubuntu-latest' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false

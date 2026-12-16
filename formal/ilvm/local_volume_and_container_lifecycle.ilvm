@@ -1,0 +1,347 @@
+// First-Principles ILVM v1.0 specification for Issue #240:
+// Cross-Platform Persistent RWO Volume & Local Container Lifecycle
+// (Apple Virtualization.framework exclusive VZDiskImageStorageDeviceAttachment
+// lock fencing, monotonic control-plane revision destroy, blank-disk format
+// preservation, and fail-closed Docker HostConfig admission).
+//
+// Universal safety & liveness invariants:
+//   1. Exclusive Apple VZ / RWO disk lock safety: two VMs NEVER hold the
+//      exclusive disk attachment lock concurrently, and a locked disk always
+//      matches the current RWO volume owner (`INV_NO_CONCURRENT_VZ_DISK_LOCK`).
+//   2. Blank-disk mount-first format preservation: an already-formatted
+//      persistent volume is NEVER reformatted on restart or recreate
+//      (`INV_NO_REFORMAT_EXISTING_VOLUME`).
+//   3. Authoritative stop/destroy completion: acknowledging container stop
+//      (`204 No Content`) strictly requires destroy completion at authoritative
+//      sandbox revision, release of the exclusive VZ disk lock, and RWO volume
+//      detachment (`INV_STOP_ACK_RELEASES_DISK_AND_VOLUME`).
+//   4. Fail-closed Docker HostConfig boundary: privileged, host-namespace,
+//      host-device, and Docker-in-Docker requests NEVER admit
+//      (`INV_DOCKER_HOST_CONFIG_FAIL_CLOSED`).
+//   5. Post-effect acknowledgment soundness across `Rejected | Ambiguous |
+//      Cancel(applied=true)` lifecycle RPCs (`INV_ACK_SOUNDNESS`).
+//   6. Liveness: stopping containers eventually complete destroy and release
+//      both the exclusive disk lock and RWO volume attachment; uncertain RPCs
+//      converge cleanly (`LIVE_STOP_CONVERGES_AND_RELEASES_LOCK`,
+//      `LIVE_RECONCILE_CONVERGES`).
+
+module local_volume_and_container_lifecycle version 1
+
+type Owner = enum {
+  NoOwner,
+  ContainerA,
+  ContainerB,
+}
+
+type ContainerPhase = enum {
+  Absent,
+  Created,
+  Running,
+  Stopping,
+  Destroyed,
+}
+
+state LocalVolumeContainerLifecycle {
+  vol_formatted: bool = false,
+  vol_data_corrupted: bool = false,
+  vol_mounted: bool = false,
+  vol_rwo_owner: Owner = NoOwner,
+  vz_disk_lock_owner: Owner = NoOwner,
+  vz_dual_lock_fault: bool = false,
+  a_phase: ContainerPhase = Absent,
+  b_phase: ContainerPhase = Absent,
+  a_rev: u64 = 0,
+  b_rev: u64 = 0,
+  a_acked_created: bool = false,
+  a_acked_started: bool = false,
+  a_acked_stopped: bool = false,
+  b_acked_started: bool = false,
+  privileged_admitted: bool = false,
+  needs_reconcile: bool = false,
+  reconcile_while_clean: bool = false,
+}
+
+effects {
+  mutating apply_create_a() -> ()
+    apply {
+      if a_phase == Absent {
+        a_phase = Created;
+        a_rev = 1;
+      } else {
+        // Idempotent crash-retry (`Cancel(applied=true)`) when already Created
+        // and not yet acknowledged; any later-phase re-entry is a conflict fault.
+        if !(a_phase == Created && a_rev == 1 && a_acked_created == false) {
+          vz_dual_lock_fault = true;
+        }
+      }
+    };
+
+  mutating apply_boot_a() -> ()
+    apply {
+      if a_phase == Created && vol_rwo_owner == NoOwner && vz_disk_lock_owner == NoOwner && vol_formatted == false {
+        vol_rwo_owner = ContainerA;
+        vz_disk_lock_owner = ContainerA;
+        vol_formatted = true;
+        vol_mounted = true;
+        a_phase = Running;
+        a_rev = 2;
+      } else {
+        if !(a_phase == Running && a_rev == 2 && vol_rwo_owner == ContainerA && vz_disk_lock_owner == ContainerA && a_acked_started == false) {
+          if vol_formatted == true && a_phase == Created {
+            vol_data_corrupted = true;
+          } else {
+            vz_dual_lock_fault = true;
+          }
+        }
+      }
+    };
+
+  mutating apply_destroy_a_at_rev() -> ()
+    apply {
+      if a_phase == Stopping && a_rev == 2 {
+        vol_mounted = false;
+        vz_disk_lock_owner = NoOwner;
+        a_phase = Destroyed;
+        a_rev = 3;
+      } else {
+        if !(a_phase == Destroyed && a_rev == 3 && vz_disk_lock_owner == NoOwner && a_acked_stopped == false) {
+          vz_dual_lock_fault = true;
+        }
+      }
+    };
+
+  mutating apply_detach_vol_a() -> ()
+    apply {
+      if a_phase == Destroyed && vz_disk_lock_owner == NoOwner && vol_rwo_owner == ContainerA {
+        vol_rwo_owner = NoOwner;
+      } else {
+        if !(a_phase == Destroyed && vz_disk_lock_owner == NoOwner && vol_rwo_owner == NoOwner && a_acked_stopped == false) {
+          vz_dual_lock_fault = true;
+        }
+      }
+    };
+
+  mutating apply_boot_b_recreate() -> ()
+    apply {
+      if b_phase == Absent && a_phase == Destroyed && vol_rwo_owner == NoOwner && vz_disk_lock_owner == NoOwner && vol_formatted == true {
+        vol_rwo_owner = ContainerB;
+        vz_disk_lock_owner = ContainerB;
+        vol_mounted = true;
+        b_phase = Running;
+        b_rev = 1;
+      } else {
+        if !(b_phase == Running && b_rev == 1 && vol_rwo_owner == ContainerB && vz_disk_lock_owner == ContainerB && b_acked_started == false) {
+          vz_dual_lock_fault = true;
+        }
+      }
+    };
+}
+
+invariant INV_NO_CONCURRENT_VZ_DISK_LOCK
+  "Exclusive Apple VZ / RWO disk lock is never held concurrently or by a non-owner" {
+  vz_dual_lock_fault == false &&
+  reconcile_while_clean == false &&
+  (vz_disk_lock_owner == ContainerA => (vol_rwo_owner == ContainerA && (a_phase == Running || a_phase == Stopping))) &&
+  (vz_disk_lock_owner == ContainerB => (vol_rwo_owner == ContainerB && b_phase == Running)) &&
+  (a_phase == Running => vz_disk_lock_owner == ContainerA && vol_rwo_owner == ContainerA) &&
+  (b_phase == Running => vz_disk_lock_owner == ContainerB && vol_rwo_owner == ContainerB) &&
+  !(a_phase == Running && b_phase == Running)
+}
+
+invariant INV_NO_REFORMAT_EXISTING_VOLUME
+  "An already-formatted persistent volume is never reformatted and a mounted volume always has a formatted filesystem and active disk lock" {
+  vol_data_corrupted == false &&
+  (vol_mounted == true => (vol_formatted == true && vz_disk_lock_owner != NoOwner)) &&
+  (a_phase == Destroyed => vol_formatted == true)
+}
+
+invariant INV_STOP_ACK_RELEASES_DISK_AND_VOLUME
+  "Acknowledging container A stop strictly requires authoritative destroy completion, VZ disk lock release, and RWO volume detachment" {
+  a_acked_stopped == true => (
+    a_phase == Destroyed &&
+    a_rev == 3 &&
+    vz_disk_lock_owner != ContainerA &&
+    vol_rwo_owner != ContainerA
+  )
+}
+
+invariant INV_DOCKER_HOST_CONFIG_FAIL_CLOSED
+  "Privileged, host-namespace, host-device, and Docker-in-Docker container configs NEVER admit" {
+  privileged_admitted == false
+}
+
+invariant INV_ACK_SOUNDNESS
+  "Every caller-visible create, start, and recreate ack strictly requires its underlying storage and VZ state to have committed" {
+  (a_acked_created == true => (a_phase != Absent && a_rev >= 1)) &&
+  (a_acked_started == true => (a_phase != Absent && a_phase != Created && a_rev >= 2 && vol_formatted == true)) &&
+  (b_acked_started == true => (
+    b_phase == Running &&
+    b_rev == 1 &&
+    vol_rwo_owner == ContainerB &&
+    vz_disk_lock_owner == ContainerB &&
+    vol_formatted == true &&
+    vol_mounted == true
+  ))
+}
+
+eventually strong_fair LIVE_STOP_CONVERGES_AND_RELEASES_LOCK
+  "Once container A enters Stopping, destroy and detach eventually release both the exclusive VZ disk lock and RWO volume ownership" {
+  (a_phase == Stopping) ~> (a_phase == Destroyed && vz_disk_lock_owner != ContainerA && vol_rwo_owner != ContainerA)
+}
+
+eventually strong_fair LIVE_RECONCILE_CONVERGES
+  "Uncertain destroy or detach RPC outcomes always reconcile cleanly" {
+  needs_reconcile == true ~> needs_reconcile == false
+}
+
+// Create container A with safe (non-privileged) HostConfig.
+flow create_container_a()
+  requires a_phase == Absent && needs_reconcile == false
+{
+  needs_reconcile = true;
+  @create_a
+  perform apply_create_a() on {
+    Rejected => {
+      needs_reconcile = false;
+      return Err("create_rejected");
+    },
+    Ambiguous => {
+      return Err("create_ambiguous");
+    }
+  };
+  needs_reconcile = false;
+  a_acked_created = true;
+  return Ok();
+}
+
+// Adversarial privileged / host-network / DinD container request MUST fail closed.
+flow reject_privileged_container() {
+  if privileged_admitted == true {
+    vz_dual_lock_fault = true;
+  }
+  return Err("unsupported_privileged_host_config");
+}
+
+// Boot container A on the blank persistent volume (auto-formats iff blank, never reformats).
+flow start_container_a()
+  requires a_phase == Created && vol_rwo_owner == NoOwner && vz_disk_lock_owner == NoOwner && vol_formatted == false && needs_reconcile == false
+{
+  needs_reconcile = true;
+  @boot_a
+  perform apply_boot_a() on {
+    Rejected => {
+      needs_reconcile = false;
+      return Err("boot_rejected");
+    },
+    Ambiguous => {
+      return Err("boot_ambiguous");
+    }
+  };
+  needs_reconcile = false;
+  a_acked_started = true;
+  return Ok();
+}
+
+// Begin stopping container A (`POST /containers/A/stop` or `compose down`).
+flow begin_stop_a()
+  requires a_phase == Running && needs_reconcile == false
+{
+  a_phase = Stopping;
+  return Ok();
+}
+
+// Execute authoritative destroy (using exact sandbox revision `a_rev == 2`)
+// followed by explicit RWO volume detach before acknowledging stop.
+flow finish_stop_and_detach_a()
+  requires a_phase == Stopping && a_rev == 2 && needs_reconcile == false
+{
+  needs_reconcile = true;
+  @destroy_a
+  perform apply_destroy_a_at_rev() on {
+    Rejected => {
+      needs_reconcile = false;
+      return Err("destroy_rejected");
+    },
+    Ambiguous => {
+      return Err("destroy_ambiguous");
+    }
+  };
+  @detach_a
+  perform apply_detach_vol_a() on {
+    Rejected => {
+      needs_reconcile = false;
+      return Err("detach_rejected");
+    },
+    Ambiguous => {
+      return Err("detach_ambiguous");
+    }
+  };
+  needs_reconcile = false;
+  a_acked_stopped = true;
+  return Ok();
+}
+
+// Complete detach if destroy succeeded earlier (e.g., after a rejected or ambiguous detach retry).
+flow retry_detach_after_destroy_a()
+  requires a_phase == Destroyed && vz_disk_lock_owner == NoOwner && vol_rwo_owner == ContainerA && needs_reconcile == false
+{
+  needs_reconcile = true;
+  @retry_detach_a
+  perform apply_detach_vol_a() on {
+    Rejected => {
+      needs_reconcile = false;
+      return Err("detach_rejected");
+    },
+    Ambiguous => {
+      return Err("detach_ambiguous");
+    }
+  };
+  needs_reconcile = false;
+  a_acked_stopped = true;
+  return Ok();
+}
+
+// Reconcile uncertain RPC outcome by refreshing authoritative control-plane state.
+flow reconcile_ambiguous_rpc()
+  requires needs_reconcile == true
+{
+  if needs_reconcile == false {
+    reconcile_while_clean = true;
+    return Err("reconcile_not_needed");
+  }
+  if a_phase == Absent {
+    a_acked_created = false;
+  }
+  if a_phase == Absent || a_phase == Created {
+    a_acked_started = false;
+  }
+  if a_phase != Destroyed || vol_rwo_owner == ContainerA {
+    a_acked_stopped = false;
+  }
+  if b_phase != Running {
+    b_acked_started = false;
+  }
+  needs_reconcile = false;
+  return Ok();
+}
+
+// Recreate container B on the same persistent volume (models `compose down && compose up -d`).
+// Strict precondition: volume RWO owner and VZ disk lock MUST both be free, and prior data stays formatted.
+flow start_recreate_container_b()
+  requires b_phase == Absent && a_phase == Destroyed && vol_rwo_owner == NoOwner && vz_disk_lock_owner == NoOwner && vol_formatted == true && needs_reconcile == false
+{
+  needs_reconcile = true;
+  @boot_b
+  perform apply_boot_b_recreate() on {
+    Rejected => {
+      needs_reconcile = false;
+      return Err("boot_b_rejected");
+    },
+    Ambiguous => {
+      return Err("boot_b_ambiguous");
+    }
+  };
+  needs_reconcile = false;
+  b_acked_started = true;
+  return Ok();
+}

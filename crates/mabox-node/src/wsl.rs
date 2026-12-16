@@ -766,10 +766,64 @@ impl RuntimeControl for WslRuntime {
             "rm -rf '{guest_dir}' && mkdir -p '{guest_dir}/work'"
         ))?;
 
+        let tenant = policy
+            .labels
+            .get("mabox.tenant")
+            .map_or("default", String::as_str);
         for mount in &policy.mounts {
-            if mount.kind == MountKind::Shadow {
-                let script = build_wsl_shadow_mount_script(&guest_dir, mount)?;
-                self.run_wsl_sh(&script)?;
+            match mount.kind {
+                MountKind::Shadow => {
+                    let script = build_wsl_shadow_mount_script(&guest_dir, mount)?;
+                    self.run_wsl_sh(&script)?;
+                }
+                MountKind::Volume => {
+                    let vol_cfg = mount.volume.as_ref().ok_or_else(|| {
+                        WslRuntimeError::Policy(format!(
+                            "persistent volume mount {} is missing volume metadata",
+                            mount.name
+                        ))
+                    })?;
+                    let safe_tenant =
+                        crate::storage_mounts::sanitize_volume_path_segment(tenant, "tenant")
+                            .map_err(WslRuntimeError::Policy)?;
+                    let safe_vol = crate::storage_mounts::sanitize_volume_path_segment(
+                        &vol_cfg.volume_id,
+                        "volume_id",
+                    )
+                    .map_err(WslRuntimeError::Policy)?;
+                    let vol_dir = format!(
+                        "{}/volumes/{safe_tenant}/{safe_vol}",
+                        self.config.guest_state_root
+                    );
+                    let rel_mount = mount.mount_path.trim_start_matches('/');
+                    let link_dst = format!("{guest_dir}/work/{rel_mount}");
+                    let script = format!(
+                        "mkdir -p '{vol_dir}' && mkdir -p \"$(dirname '{link_dst}')\" && rm -rf '{link_dst}' && ln -s '{vol_dir}' '{link_dst}'"
+                    );
+                    self.run_wsl_sh(&script)?;
+                }
+                MountKind::Memory => {
+                    let rel_mount = mount.mount_path.trim_start_matches('/');
+                    let dst = format!("{guest_dir}/work/{rel_mount}");
+                    self.run_wsl_sh(&format!("mkdir -p '{dst}'"))?;
+                }
+                MountKind::HostPath => {
+                    let rel_mount = mount.mount_path.trim_start_matches('/');
+                    let dst = format!("{guest_dir}/work/{rel_mount}");
+                    let src = windows_path_to_wsl(&mount.source);
+                    self.run_wsl_sh(&format!(
+                        "mkdir -p \"$(dirname '{dst}')\" && rm -rf '{dst}' && ln -s '{src}' '{dst}'"
+                    ))?;
+                }
+                MountKind::Block
+                | MountKind::ObjectStore
+                | MountKind::OciImage
+                | MountKind::VirtualFs => {
+                    return Err(WslRuntimeError::Policy(format!(
+                        "mount {} ({:?}) is not supported on local WSL runtime",
+                        mount.name, mount.kind
+                    )));
+                }
             }
         }
 

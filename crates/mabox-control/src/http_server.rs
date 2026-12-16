@@ -3622,6 +3622,83 @@ impl ControlServer {
         self.repo.get_public_sandbox(&key).await
     }
 
+    /// Wakes a `Paused` or `Dormant` sandbox (via `Resume` when assigned to a
+    /// live node, or `Restore` when unassigned/evicted), waits up to `wait_ms`
+    /// for the transition to settle, and records wake activity to prevent
+    /// immediate re-autopause.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] if the sandbox does not exist or fails to wake.
+    pub async fn wake_sandbox_typed(
+        &self,
+        tenant: &str,
+        sandbox: &str,
+        wait_ms: u64,
+    ) -> Result<crate::SandboxRecord, ControlError> {
+        let key = make_key(tenant, sandbox)?;
+        let rec = self.repo.get_public_sandbox(&key).await?;
+        let now_ms = unix_now_ms();
+        if matches!(
+            rec.observed,
+            mabox_core::SandboxState::Paused | mabox_core::SandboxState::Dormant
+        ) {
+            if rec.assigned_node.is_some() {
+                let idem =
+                    IdempotencyKey::new(format!("wake-{tenant}-{sandbox}-rev{}", rec.revision))?;
+                let op = self
+                    .repo
+                    .request_node_command(
+                        &key,
+                        rec.revision,
+                        &idem,
+                        OperationKind::Resume,
+                        DesiredState::Running,
+                        &NodeCommandKind::Resume,
+                    )
+                    .await?;
+                if let Some(node) = &op.sandbox.assigned_node {
+                    self.runtime.notify_node(node.as_str());
+                }
+                let _ = self
+                    .wait_for_operation_async(&op.operation_id, wait_ms)
+                    .await?;
+            } else if rec.checkpoint.is_some() {
+                let nodes = self.repo.list_nodes().await.map_err(ControlError::Store)?;
+                let target_id = nodes
+                    .into_iter()
+                    .find(|n| !n.preempting)
+                    .map(|n| n.id)
+                    .ok_or_else(|| {
+                        ControlError::InvalidSpec(
+                            "no healthy node available to restore paused sandbox".to_owned(),
+                        )
+                    })?;
+                let target_node = NodeId::new(target_id)?;
+                let idem = IdempotencyKey::new(format!(
+                    "wake-restore-{tenant}-{sandbox}-rev{}",
+                    rec.revision
+                ))?;
+                let cmd = self
+                    .repo
+                    .restore(&key, &target_node, rec.revision, &idem)
+                    .await?;
+                self.runtime.notify_node(target_node.as_str());
+                let _ = self
+                    .wait_for_operation_async(&cmd.operation_id, wait_ms)
+                    .await?;
+            }
+        }
+        let updated = self.repo.get_public_sandbox(&key).await?;
+        if let Some(node) = &updated.assigned_node {
+            self.runtime.record_direct_activity(node.as_str(), sandbox);
+        }
+        let _ = self
+            .svc_record_replica_activity(tenant, sandbox, 0, 1, now_ms)
+            .await;
+        Ok(updated)
+    }
+
     /// Transparently resumes a `Paused` sandbox attached to `network_id` (for
     /// East-West private mesh auto-wake in embedded `mabox dev` and in-process
     /// multi-node clusters), waits up to `wait_ms` for the wake operation to
@@ -3638,32 +3715,8 @@ impl ControlServer {
         network_id: &str,
         wait_ms: u64,
     ) -> Result<crate::PrivateNetworkEndpoint, ControlError> {
+        let _ = self.wake_sandbox_typed(tenant, sandbox, wait_ms).await?;
         let key = make_key(tenant, sandbox)?;
-        let rec = self.repo.get_public_sandbox(&key).await?;
-        if matches!(
-            rec.observed,
-            mabox_core::SandboxState::Paused | mabox_core::SandboxState::Dormant
-        ) {
-            let idem =
-                IdempotencyKey::new(format!("mesh-wake-{tenant}-{sandbox}-rev{}", rec.revision))?;
-            let op = self
-                .repo
-                .request_node_command(
-                    &key,
-                    rec.revision,
-                    &idem,
-                    OperationKind::Resume,
-                    DesiredState::Running,
-                    &NodeCommandKind::Resume,
-                )
-                .await?;
-            if let Some(node) = &op.sandbox.assigned_node {
-                self.runtime.notify_node(node.as_str());
-            }
-            let _ = self
-                .wait_for_operation_async(&op.operation_id, wait_ms)
-                .await?;
-        }
         let endpoints = self
             .repo
             .list_private_network_endpoints(tenant, network_id)
@@ -16484,6 +16537,60 @@ async fn command_repository_async(
                     {
                         return Ok(resp);
                     }
+                }
+                // Branch persistent `MountKind::Volume` mounts cleanly for the forked
+                // child so RWO volumes never conflict with the live parent sandbox.
+                let has_volumes = eff_policy
+                    .mounts
+                    .iter()
+                    .any(|m| m.kind == crate::MountKind::Volume);
+                if has_volumes && policy_override.is_none() {
+                    let child_suffix: String = child_sandbox
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                        .take(16)
+                        .collect();
+                    for mount in &mut eff_policy.mounts {
+                        if mount.kind != crate::MountKind::Volume {
+                            continue;
+                        }
+                        if let Some(vol_cfg) = mount.volume.as_mut() {
+                            let base_id = vol_cfg.volume_id.clone();
+                            let max_base = 42usize.saturating_sub(child_suffix.len());
+                            let prefix: String = base_id.chars().take(max_base).collect();
+                            let forked_vol_id = format!("{prefix}-f-{child_suffix}");
+                            let _ = repo
+                                .create_volume(&crate::CreateVolumeRequest {
+                                    tenant: child_tenant.clone(),
+                                    volume_id: forked_vol_id.clone(),
+                                    driver: vol_cfg.driver,
+                                    access_mode: Some(
+                                        mabox_core::fsm::volume::VolumeAccessMode::ReadWriteOnce,
+                                    ),
+                                    size_mib: Some(vol_cfg.size_mib),
+                                    shared_posix: vol_cfg.shared_posix.clone(),
+                                    labels: BTreeMap::from([
+                                        ("mabox.forked_from_volume".to_owned(), base_id),
+                                        (
+                                            "mabox.forked_from_sandbox".to_owned(),
+                                            source_sandbox.clone(),
+                                        ),
+                                    ]),
+                                    now_unix_ms,
+                                })
+                                .await;
+                            vol_cfg.volume_id = forked_vol_id;
+                        }
+                    }
+                    let _ = attach_and_hydrate_create_volumes_async(
+                        repo,
+                        &child_tenant,
+                        &child_sandbox,
+                        &mut eff_policy,
+                        now_unix_ms,
+                    )
+                    .await?;
+                    policy_override = Some(Box::new(eff_policy));
                 }
             }
             repo.fork_from_checkpoint_with_options(

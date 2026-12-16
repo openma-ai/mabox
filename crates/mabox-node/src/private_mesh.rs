@@ -10,6 +10,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(unix)]
+use std::sync::Mutex;
 use std::sync::RwLock;
 
 use mabox_control::{
@@ -135,6 +137,11 @@ pub struct NodePrivateMeshManager {
     synced_networks: RwLock<HashMap<(String, String), PrivateNetworkRecord>>,
     /// Last synced endpoint IPs keyed by `sandbox_id`.
     synced_sandbox_ips: RwLock<HashMap<String, (Ipv4Addr, Ipv6Addr)>>,
+    /// Tokio runtime handle captured when the manager is constructed on an async runtime.
+    tokio_handle: Option<tokio::runtime::Handle>,
+    /// Active per-sandbox host Unix-socket relays for `HOST_MESH_VSOCK_PORT` (`1030`).
+    #[cfg(unix)]
+    vsock_relays: Mutex<HashMap<String, mabox_proxy::private_mesh::MeshVsockRelayHandle>>,
 }
 
 impl std::fmt::Debug for NodePrivateMeshManager {
@@ -157,6 +164,9 @@ impl NodePrivateMeshManager {
             advertise_addr,
             synced_networks: RwLock::new(HashMap::new()),
             synced_sandbox_ips: RwLock::new(HashMap::new()),
+            tokio_handle: tokio::runtime::Handle::try_current().ok(),
+            #[cfg(unix)]
+            vsock_relays: Mutex::new(HashMap::new()),
         }
     }
 
@@ -261,6 +271,13 @@ impl NodePrivateMeshManager {
         let (assigned_ipv4, assigned_ipv6) =
             self.resolve_sandbox_ips(tenant, network_id, sandbox_id);
         let existing = self.node.get_local_sandbox(sandbox_id);
+        #[cfg(unix)]
+        let vsock_socket_for_relay = match &ingress_target {
+            Some(SandboxIngressTarget::FirecrackerVsock { vsock_uds_path, .. }) => {
+                Some(vsock_uds_path.clone())
+            }
+            _ => None,
+        };
         let backend = match ingress_target {
             Some(target) => LocalMeshBackend::IngressTarget {
                 target,
@@ -287,6 +304,37 @@ impl NodePrivateMeshManager {
             phase: PureMeshEndpointPhase::Running,
             backend,
         });
+
+        #[cfg(unix)]
+        if let Some(vsock_socket) = vsock_socket_for_relay {
+            let relay_path = std::path::PathBuf::from(format!(
+                "{}_{}",
+                vsock_socket.display(),
+                mabox_protocol::HOST_MESH_VSOCK_PORT
+            ));
+            let caller = MeshCallerContext {
+                tenant: tenant.to_owned(),
+                network_id: Some(network_id.to_owned()),
+                sandbox_id: sandbox_id.to_owned(),
+                dns_label: dns_label.to_owned(),
+                expected_src_ip: std::net::IpAddr::V4(assigned_ipv4),
+                packet_src_ip: std::net::IpAddr::V4(assigned_ipv4),
+                phase: PureMeshEndpointPhase::Running,
+            };
+            let rt_handle = self
+                .tokio_handle
+                .clone()
+                .or_else(|| tokio::runtime::Handle::try_current().ok());
+            if let Some(handle) = rt_handle {
+                let _enter = handle.enter();
+                if let Ok(relay) = self.node.spawn_vsock_relay_unix(&relay_path, caller)
+                    && let Ok(mut relays) = self.vsock_relays.lock()
+                    && let Some(prev) = relays.insert(sandbox_id.to_owned(), relay)
+                {
+                    prev.shutdown();
+                }
+            }
+        }
     }
 
     /// Synchronously fences a paused sandbox (safe inside blocking lifecycle tasks).
@@ -297,6 +345,12 @@ impl NodePrivateMeshManager {
 
     /// Synchronously fences and tears down a destroyed/stopped sandbox.
     pub fn on_sandbox_stopped_immediate(&self, sandbox_id: &str) {
+        #[cfg(unix)]
+        if let Ok(mut relays) = self.vsock_relays.lock()
+            && let Some(relay) = relays.remove(sandbox_id)
+        {
+            relay.shutdown();
+        }
         self.node.teardown_sandbox_immediate(sandbox_id);
     }
 
@@ -330,8 +384,15 @@ impl NodePrivateMeshManager {
             .await
     }
 
-    /// Shuts down the underlying encrypted cross-host mesh listener.
+    /// Shuts down the underlying encrypted cross-host mesh listener and any
+    /// active per-sandbox `vsock` mesh relays.
     pub fn shutdown(&self) {
+        #[cfg(unix)]
+        if let Ok(mut relays) = self.vsock_relays.lock() {
+            for (_, relay) in relays.drain() {
+                relay.shutdown();
+            }
+        }
         self.node.shutdown();
     }
 

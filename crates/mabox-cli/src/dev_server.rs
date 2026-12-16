@@ -126,6 +126,8 @@ pub struct DevServerOptions {
     pub quiet: bool,
     pub auto_exit_idle_secs: Option<u64>,
     pub console_dir: Option<PathBuf>,
+    /// Optional opt-in Docker Engine API Unix-domain socket path (`~/.mabox/docker.sock`).
+    pub docker_sock: Option<PathBuf>,
 }
 
 /// Discovers a pre-built console bundle (`index.html`) from `MABOX_CONSOLE_DIR`,
@@ -184,6 +186,7 @@ impl DevServerOptions {
             quiet: false,
             auto_exit_idle_secs: None,
             console_dir: detect_local_console_dir(),
+            docker_sock: None,
         }
     }
 
@@ -497,12 +500,15 @@ pub struct RunningDevServer {
     pub concurrency: usize,
     pub advertised_cpu: u32,
     pub advertised_memory_mib: u64,
-    control_server: Arc<ControlServer>,
+    pub control_server: Arc<ControlServer>,
     pub private_mesh: Option<Arc<NodePrivateMeshManager>>,
+    pub docker_sock: Option<PathBuf>,
+    docker_shim: Option<crate::docker_api::DockerShimHandle>,
     pub console_enabled: bool,
     shutdown_tx: watch::Sender<bool>,
     http_task: Option<tokio::task::JoinHandle<io::Result<()>>>,
     worker_task: Option<tokio::task::JoinHandle<()>>,
+    ingress_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl RunningDevServer {
@@ -512,6 +518,12 @@ impl RunningDevServer {
             mesh.shutdown();
         }
         let _ = self.shutdown_tx.send(true);
+        if let Some(docker_shim) = self.docker_shim.take() {
+            docker_shim.shutdown().await;
+        }
+        if let Some(ingress_task) = self.ingress_task.take() {
+            let _ = ingress_task.await;
+        }
         if let Some(http_task) = self.http_task.take() {
             let _ = http_task.await;
         }
@@ -527,6 +539,10 @@ impl Drop for RunningDevServer {
             mesh.shutdown();
         }
         let _ = self.shutdown_tx.send(true);
+        drop(self.docker_shim.take());
+        if let Some(ingress_task) = self.ingress_task.take() {
+            ingress_task.abort();
+        }
         if let Some(http_task) = self.http_task.take() {
             http_task.abort();
         }
@@ -868,6 +884,31 @@ pub async fn start_dev_server(
     });
     let _ = ready_rx.await;
 
+    let ingress_manager = Arc::new(crate::dev_ingress::LocalIngressManager::new(
+        Arc::clone(&server),
+        Arc::clone(&shards),
+    ));
+    let ingress_task = crate::dev_ingress::spawn_local_ingress_reconciler(
+        Arc::clone(&ingress_manager),
+        shutdown_rx.clone(),
+    );
+
+    let docker_shim = if let Some(sock_path) = options.docker_sock.clone() {
+        let shim_state = Arc::new(crate::docker_api::DockerShimState::new(
+            Arc::clone(&server),
+            Arc::clone(&shards),
+            Arc::clone(&ingress_manager),
+            options.node_id.clone(),
+        ));
+        let handle =
+            crate::docker_api::spawn_docker_shim(sock_path, shim_state, shutdown_rx.clone())
+                .map_err(io::Error::other)?;
+        Some(handle)
+    } else {
+        None
+    };
+    let docker_sock = docker_shim.as_ref().map(|h| h.sock_path.clone());
+
     let http_server = Arc::clone(&server);
     let stdio_server = Arc::clone(&server);
     let stdio_shards = Arc::clone(&shards);
@@ -898,10 +939,13 @@ pub async fn start_dev_server(
         advertised_memory_mib,
         control_server: server,
         private_mesh,
+        docker_sock,
+        docker_shim,
         console_enabled,
         shutdown_tx,
         http_task: Some(http_task),
         worker_task: Some(worker_task),
+        ingress_task: Some(ingress_task),
     })
 }
 
@@ -927,10 +971,16 @@ pub async fn run_dev_foreground(
         } else {
             String::new()
         };
+        let docker_line = if let Some(sock) = &running.docker_sock {
+            format!("\n  docker_sock: unix://{}", sock.display())
+        } else {
+            String::new()
+        };
         eprintln!(
-            "mabox dev ready\n  endpoint:    http://{}{}\n  runtime:     {} (golden={} evict_on_pause={})\n  store:       {} + localfs-cow\n  scaling:     concurrency={} capacity={}vCPU/{}MiB\n  node_id:     {}\n  state_dir:   {}\n\nTry:\n  mabox run -- echo \"hello from mabox\"\n  mabox wt init && mabox wt fork demo\n  mabox ps\n  MABOX_ENDPOINT=http://{} node your-agent.ts",
+            "mabox dev ready\n  endpoint:    http://{}{}{}\n  runtime:     {} (golden={} evict_on_pause={})\n  store:       {} + localfs-cow\n  scaling:     concurrency={} capacity={}vCPU/{}MiB\n  node_id:     {}\n  state_dir:   {}\n\nTry:\n  mabox run -- echo \"hello from mabox\"\n  mabox wt init && mabox wt fork demo\n  mabox ps\n  MABOX_ENDPOINT=http://{} node your-agent.ts",
             running.addr,
             console_line,
+            docker_line,
             running.backend,
             golden_enabled,
             evict_enabled,

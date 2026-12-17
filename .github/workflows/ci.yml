@@ -122,6 +122,10 @@ jobs:
   release-build:
     name: release build
     runs-on: ${{ vars.MABOX_AWS_CI_DISABLED != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","mabox-aws-16c"]') || 'ubuntu-latest' }}
+    env:
+      # ThinLTO + codegen-units=1 across all 22 workspace crates peaks >32 GiB
+      # RAM if Cargo spawns all 16 cores concurrently on c8id.4xlarge.
+      CARGO_BUILD_JOBS: 6
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.100.0
@@ -253,7 +257,7 @@ jobs:
 
   miri-ub-check:
     name: Miri UB & Stacked Borrows
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.MABOX_AWS_CI_DISABLED != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","mabox-aws-16c"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
@@ -281,6 +285,8 @@ jobs:
           tool: cargo-mutants@27.1.0
       - name: Plan dynamic workspace mutation shards
         id: plan
+        env:
+          USE_AWS_16C: ${{ vars.MABOX_AWS_CI_DISABLED != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
         run: |
           if [[ "${{ github.event_name }}" == "pull_request" && -n "${{ github.event.pull_request.base.sha }}" ]]; then
             BASE_ARG="${{ github.event.pull_request.base.sha }}"
@@ -291,9 +297,13 @@ jobs:
           else
             BASE_ARG="HEAD~1"
           fi
+          MAX_PER_SHARD=16
+          if [[ "$USE_AWS_16C" == "true" ]]; then
+            MAX_PER_SHARD=48
+          fi
           scripts/ci.sh mutants-plan \
             --base "$BASE_ARG" \
-            --max-mutants-per-shard 16 \
+            --max-mutants-per-shard "$MAX_PER_SHARD" \
             --github-output "$GITHUB_OUTPUT" \
             --summary "$GITHUB_STEP_SUMMARY"
 
@@ -317,11 +327,18 @@ jobs:
           tool: cargo-mutants@27.1.0
       - name: Run sharded mutation gate (${{ matrix.package }} ${{ matrix.mode }} shard ${{ matrix.shard_label }})
         run: |
+          CPUS="$(nproc 2>/dev/null || echo 4)"
+          MUTANT_JOBS=4
+          if (( CPUS >= 16 )); then
+            MUTANT_JOBS=8
+            export CARGO_BUILD_JOBS=2
+          fi
           scripts/ci.sh mutants \
             --base "${{ needs.mutation-plan.outputs.merge_base }}" \
             --package "${{ matrix.package }}" \
             --mode "${{ matrix.mode }}" \
-            --shard "${{ matrix.shard }}"
+            --shard "${{ matrix.shard }}" \
+            --jobs "$MUTANT_JOBS"
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

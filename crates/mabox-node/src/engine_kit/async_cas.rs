@@ -582,6 +582,24 @@ fn unix_now_ms() -> u64 {
 /// Returns a descriptive error when `src_dir` does not exist or writing the
 /// tar archive fails.
 pub(crate) fn pack_directory_to_tar(src_dir: &Path, tar_path: &Path) -> Result<(), String> {
+    pack_directory_to_tar_filtered(src_dir, tar_path, &|_| false)
+}
+
+/// Variant of [`pack_directory_to_tar`] that omits any entry whose filename
+/// matches `skip_entry`.
+///
+/// # Errors
+///
+/// Returns a descriptive error when `src_dir` does not exist or writing the
+/// tar archive fails.
+pub(crate) fn pack_directory_to_tar_filtered<F>(
+    src_dir: &Path,
+    tar_path: &Path,
+    skip_entry: &F,
+) -> Result<(), String>
+where
+    F: Fn(&std::ffi::OsStr) -> bool,
+{
     if !src_dir.is_dir() {
         return Err(format!(
             "source directory {} does not exist",
@@ -592,7 +610,7 @@ pub(crate) fn pack_directory_to_tar(src_dir: &Path, tar_path: &Path) -> Result<(
         .map_err(|err| format!("create tar {}: {err}", tar_path.display()))?;
     let writer = io::BufWriter::with_capacity(256 * 1024, file);
     let mut builder = tar::Builder::new(writer);
-    append_dir_to_tar(&mut builder, src_dir, Path::new(""))?;
+    append_dir_to_tar_filtered(&mut builder, src_dir, Path::new(""), skip_entry)?;
     let mut writer = builder
         .into_inner()
         .map_err(|err| format!("finish tar {}: {err}", tar_path.display()))?;
@@ -781,10 +799,11 @@ pub(crate) fn unpack_directory_from_tar(tar_path: &Path, dest_dir: &Path) -> Res
     Ok(())
 }
 
-fn append_dir_to_tar<W: io::Write>(
+fn append_dir_to_tar_filtered<W: io::Write, F: Fn(&std::ffi::OsStr) -> bool>(
     builder: &mut tar::Builder<W>,
     dir: &Path,
     prefix: &Path,
+    skip_entry: &F,
 ) -> Result<(), String> {
     let mut entries: Vec<PathBuf> = fs::read_dir(dir)
         .map_err(|err| format!("read dir {}: {err}", dir.display()))?
@@ -796,6 +815,9 @@ fn append_dir_to_tar<W: io::Write>(
         let Some(name) = path.file_name() else {
             continue;
         };
+        if skip_entry(name) {
+            continue;
+        }
         let rel = prefix.join(name);
         let meta = fs::symlink_metadata(&path)
             .map_err(|err| format!("stat entry {}: {err}", path.display()))?;
@@ -804,7 +826,7 @@ fn append_dir_to_tar<W: io::Write>(
             builder
                 .append_dir(&rel, &path)
                 .map_err(|err| format!("tar dir {}: {err}", rel.display()))?;
-            append_dir_to_tar(builder, &path, &rel)?;
+            append_dir_to_tar_filtered(builder, &path, &rel, skip_entry)?;
         } else if ft.is_file() {
             builder
                 .append_path_with_name(&path, &rel)

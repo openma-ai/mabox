@@ -20,11 +20,15 @@ uses the same API boundaries as the cloud deployment.
 curl -fsSL https://raw.githubusercontent.com/openma-ai/mabox/main/scripts/install.sh | sh
 ```
 
-To pin a release tag or custom install directory:
+To pin a release tag, custom install directory, or install the prebuilt Linux server binaries (`mabox-control-server` + `mabox-node-agent`) alongside the CLI:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/openma-ai/mabox/main/scripts/install.sh \
   | MABOX_VERSION=v0.1.0 MABOX_INSTALL_DIR=/usr/local/bin sh
+
+# Linux x86_64/aarch64 cloud-node bootstrap (CLI + control-server + node-agent; use MABOX_VERSION=nightly for main):
+curl -fsSL https://raw.githubusercontent.com/openma-ai/mabox/main/scripts/install.sh \
+  | sh -s -- --with-server
 ```
 
 **Or build from source** (requires Rust 1.100; works on macOS, Linux, and Windows):

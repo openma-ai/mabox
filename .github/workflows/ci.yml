@@ -127,6 +127,28 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --workspace --all-targets --all-features --release --locked
+      - name: Stage prebuilt Linux server binaries on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          set -euo pipefail
+          DIST="${RUNNER_TEMP}/ci-server-dist"
+          ARCHIVE="mabox-server-main-x86_64-unknown-linux-gnu.tar.gz"
+          rm -rf "$DIST"
+          mkdir -p "$DIST/stage"
+          install -m 0755 target/release/mabox-control-server "$DIST/stage/mabox-control-server"
+          install -m 0755 target/release/mabox-node-agent "$DIST/stage/mabox-node-agent"
+          cp README.md LICENSE "$DIST/stage/"
+          tar -C "$DIST/stage" -czf "$DIST/$ARCHIVE" \
+            mabox-control-server mabox-node-agent README.md LICENSE
+          (cd "$DIST" && sha256sum "$ARCHIVE" > "${ARCHIVE}.sha256")
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          name: mabox-server-linux-x86_64
+          retention-days: 7
+          path: |
+            ${{ runner.temp }}/ci-server-dist/mabox-server-*.tar.gz
+            ${{ runner.temp }}/ci-server-dist/mabox-server-*.tar.gz.sha256
 
   helm:
     name: Helm chart

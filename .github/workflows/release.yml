@@ -61,6 +61,8 @@ jobs:
           echo "value=${TAG}" >> "$GITHUB_OUTPUT"
       - name: Build mabox CLI release binary
         shell: bash
+        env:
+          CARGO_BUILD_JOBS: 6
         run: |
           cargo build --release --locked -p mabox-cli --bin mabox --target "${{ matrix.target }}"
       - name: Package tarball and SHA-256 checksum
@@ -91,6 +93,83 @@ jobs:
           path: |
             ${{ runner.temp }}/dist/mabox-*.tar.gz
             ${{ runner.temp }}/dist/mabox-*.tar.gz.sha256
+
+  build-server:
+    name: Build mabox server binaries (${{ matrix.target }})
+    runs-on: ${{ matrix.arch == 'x86_64' && vars.MABOX_AWS_CI_DISABLED != 'true' && fromJSON('["self-hosted","linux","x64","mabox-aws-16c"]') || matrix.fallback_runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-unknown-linux-gnu
+            fallback_runner: ubuntu-latest
+          - arch: aarch64
+            target: aarch64-unknown-linux-gnu
+            fallback_runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Ensure Linux OpenSSL build headers
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! pkg-config --exists openssl 2>/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y pkg-config libssl-dev
+          fi
+      - name: Resolve release tag
+        id: tag
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "value=${TAG}" >> "$GITHUB_OUTPUT"
+      - name: Build mabox-control-server and mabox-node-agent release binaries
+        shell: bash
+        env:
+          CARGO_BUILD_JOBS: 6
+        run: |
+          cargo build --release --locked \
+            -p mabox-control --bin mabox-control-server \
+            -p mabox-node --bin mabox-node-agent \
+            --target "${{ matrix.target }}"
+      - name: Package server tarball and SHA-256 checksum
+        shell: bash
+        env:
+          TAG: ${{ steps.tag.outputs.value }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          STAGE="${RUNNER_TEMP}/mabox-server-stage-${TARGET}"
+          DIST="${RUNNER_TEMP}/dist"
+          ARCHIVE="mabox-server-${TAG}-${TARGET}.tar.gz"
+          rm -rf "$STAGE" "$DIST"
+          mkdir -p "$STAGE" "$DIST"
+          cp "target/${TARGET}/release/mabox-control-server" "${STAGE}/mabox-control-server"
+          cp "target/${TARGET}/release/mabox-node-agent" "${STAGE}/mabox-node-agent"
+          chmod 0755 "${STAGE}/mabox-control-server" "${STAGE}/mabox-node-agent"
+          cp README.md LICENSE "$STAGE/"
+          tar -C "$STAGE" -czf "${DIST}/${ARCHIVE}" \
+            mabox-control-server mabox-node-agent README.md LICENSE
+          (cd "$DIST" && sha256sum "$ARCHIVE" > "${ARCHIVE}.sha256")
+          cat "${DIST}/${ARCHIVE}.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mabox-server-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/dist/mabox-server-*.tar.gz
+            ${{ runner.temp }}/dist/mabox-server-*.tar.gz.sha256
 
   build-linux-bundle:
     name: Build unified Linux production bundle (${{ matrix.arch }})
@@ -147,22 +226,23 @@ jobs:
             ${{ runner.temp }}/bundle-dist/bundle-manifest-linux-*.json
 
   publish:
-    name: Publish CLI & unified bundles to GitHub Release
-    needs: [build-cli, build-linux-bundle]
+    name: Publish CLI, server binaries & unified bundles to GitHub Release
+    needs: [build-cli, build-server, build-linux-bundle]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
-      - name: Combine CLI and bundle SHA256SUMS
+      - name: Combine CLI, server, and bundle SHA256SUMS
         run: |
           set -euo pipefail
           cd dist
           cat mabox-v*.tar.gz.sha256 2>/dev/null || true
-          ls -1 mabox-*.tar.gz.sha256 | grep -v '^mabox-bundle-' | xargs cat > CLI_SHA256SUMS
+          ls -1 mabox-*.tar.gz.sha256 | grep -Ev '^mabox-(bundle|server)-' | xargs cat > CLI_SHA256SUMS
+          cat mabox-server-*.tar.gz.sha256 > SERVER_SHA256SUMS
           cat mabox-bundle-*.tar.gz.sha256 > BUNDLE_SHA256SUMS
-          cat CLI_SHA256SUMS BUNDLE_SHA256SUMS
+          cat CLI_SHA256SUMS SERVER_SHA256SUMS BUNDLE_SHA256SUMS
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -176,6 +256,7 @@ jobs:
             dist/mabox-*.tar.gz.sha256
             dist/bundle-manifest-linux-*.json
             dist/CLI_SHA256SUMS
+            dist/SERVER_SHA256SUMS
             dist/BUNDLE_SHA256SUMS
           )
           if gh release view "$TAG" >/dev/null 2>&1; then

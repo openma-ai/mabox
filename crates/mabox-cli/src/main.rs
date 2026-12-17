@@ -765,6 +765,9 @@ async fn cmd_dev(args: &[String]) -> Result<(), String> {
                 opts.store = LocalStoreKind::parse(Some(&take_value(args, &mut i, "--store")?))?;
             }
             "--docker-sock" => {
+                if opts.docker_context_mode == dev_server::DockerContextMode::Disabled {
+                    opts.docker_context_mode = dev_server::DockerContextMode::Register;
+                }
                 if let Some(next) = args.get(i + 1)
                     && !next.starts_with('-')
                 {
@@ -774,6 +777,13 @@ async fn cmd_dev(args: &[String]) -> Result<(), String> {
                     opts.docker_sock = Some(docker_api::default_docker_sock_path());
                     i += 1;
                 }
+            }
+            "--use-context" => {
+                opts.docker_context_mode = dev_server::DockerContextMode::RegisterAndUse;
+                if opts.docker_sock.is_none() {
+                    opts.docker_sock = Some(docker_api::default_docker_sock_path());
+                }
+                i += 1;
             }
             "--concurrency" => {
                 let raw = take_value(args, &mut i, "--concurrency")?;
@@ -1150,11 +1160,12 @@ async fn cmd_exec(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode,
     }
     let parsed = parse_exec_args(globals, args)?;
     let client = globals.client()?;
+    let sandbox_id = resolve_sandbox_ref(&client, &globals.tenant, &parsed.sandbox_id).await?;
     if parsed.auto_apple.enabled {
         return apple_routing::execute_auto_apple(
             &client,
             &globals.tenant,
-            &parsed.sandbox_id,
+            &sandbox_id,
             &parsed.command,
             parsed.cwd,
             parsed.env_vars,
@@ -1168,7 +1179,7 @@ async fn cmd_exec(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode,
         let resp = submit_exec_request(
             &client,
             &globals.tenant,
-            &parsed.sandbox_id,
+            &sandbox_id,
             &parsed.command,
             parsed.cwd,
             parsed.env_vars,
@@ -1193,7 +1204,7 @@ async fn cmd_exec(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode,
         return execute_command_streaming(
             &client,
             &globals.tenant,
-            &parsed.sandbox_id,
+            &sandbox_id,
             &parsed.command,
             parsed.cwd,
             parsed.env_vars,
@@ -1205,7 +1216,7 @@ async fn cmd_exec(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode,
     execute_command(
         &client,
         &globals.tenant,
-        &parsed.sandbox_id,
+        &sandbox_id,
         &parsed.command,
         parsed.cwd,
         parsed.env_vars,
@@ -1753,6 +1764,7 @@ async fn cmd_pause(globals: &mut GlobalOpts, args: &[String]) -> Result<(), Stri
         sandbox_id.ok_or_else(|| "usage: mabox pause <sandbox> [--checkpoint ID]".to_owned())?;
     let cp_id = checkpoint_id.unwrap_or_else(|| next_id("cp"));
     let client = globals.client()?;
+    let sandbox_id = resolve_sandbox_ref(&client, &globals.tenant, &sandbox_id).await?;
     let latest = get_sandbox(&client, &globals.tenant, &sandbox_id).await?;
     let rev = latest["revision"].as_u64().unwrap_or(0);
     let resp: Value = client
@@ -1788,6 +1800,7 @@ async fn cmd_pause(globals: &mut GlobalOpts, args: &[String]) -> Result<(), Stri
 async fn cmd_resume(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
     let sandbox_id = parse_single_sandbox_arg(globals, args, "mabox resume <sandbox>")?;
     let client = globals.client()?;
+    let sandbox_id = resolve_sandbox_ref(&client, &globals.tenant, &sandbox_id).await?;
     let latest = get_sandbox(&client, &globals.tenant, &sandbox_id).await?;
     let rev = latest["revision"].as_u64().unwrap_or(0);
     let resp: Value = client
@@ -1879,6 +1892,7 @@ async fn cmd_restore(globals: &mut GlobalOpts, args: &[String]) -> Result<(), St
         "usage: mabox restore <sandbox> [--checkpoint ID] [--node NODE|auto] [--mode memory|disk|auto] [--vcpu N] [--memory-mib N] [--disk-size-mib N]".to_owned()
     })?;
     let client = globals.client()?;
+    let sandbox_id = resolve_sandbox_ref(&client, &globals.tenant, &sandbox_id).await?;
     let latest = get_sandbox(&client, &globals.tenant, &sandbox_id).await?;
     let rev = latest["revision"].as_u64().unwrap_or(0);
     let resizing = vcpu_count.is_some() || memory_mib.is_some() || disk_size_mib.is_some();
@@ -2019,6 +2033,7 @@ async fn cmd_fork(globals: &mut GlobalOpts, args: &[String]) -> Result<(), Strin
     })?;
     let child = child_id.unwrap_or_else(|| next_id("fork"));
     let client = globals.client()?;
+    let source = resolve_sandbox_ref(&client, &globals.tenant, &source).await?;
     let parent = get_sandbox(&client, &globals.tenant, &source).await?;
     let resizing = vcpu_count.is_some() || memory_mib.is_some() || disk_size_mib.is_some();
     let target_node = match node_id {
@@ -4311,6 +4326,7 @@ fn parse_copy_flag(raw: &str) -> Result<(String, String), String> {
 async fn cmd_inspect(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
     let sandbox_id = parse_single_sandbox_arg(globals, args, "mabox inspect <sandbox>")?;
     let client = globals.client()?;
+    let sandbox_id = resolve_sandbox_ref(&client, &globals.tenant, &sandbox_id).await?;
     let record = get_sandbox(&client, &globals.tenant, &sandbox_id).await?;
     println!(
         "{}",
@@ -4348,7 +4364,9 @@ async fn cmd_cp(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String>
     let src = &positional[0];
     let dst = &positional[1];
     match (parse_remote_spec(src), parse_remote_spec(dst)) {
-        (None, Some((sandbox, guest_path))) => {
+        (None, Some((sandbox_raw, guest_path))) => {
+            let sandbox_owned = resolve_sandbox_ref(&client, &globals.tenant, sandbox_raw).await?;
+            let sandbox = sandbox_owned.as_str();
             let bytes = fs::read(src).map_err(|e| format!("failed to read {src}: {e}"))?;
             let fs_route = format!(
                 "/v1/sandboxes/{}/fs?tenant={}&path={}&create_parents=true",
@@ -4396,7 +4414,9 @@ async fn cmd_cp(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String>
             println!("copied {} bytes -> {sandbox}:{guest_path}", bytes.len());
             Ok(())
         }
-        (Some((sandbox, guest_path)), None) => {
+        (Some((sandbox_raw, guest_path)), None) => {
+            let sandbox_owned = resolve_sandbox_ref(&client, &globals.tenant, sandbox_raw).await?;
+            let sandbox = sandbox_owned.as_str();
             let fs_route = format!(
                 "/v1/sandboxes/{}/fs?tenant={}&path={}",
                 percent_encode_query_value(sandbox),
@@ -4490,6 +4510,7 @@ async fn cmd_shell(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode
 
     // Always verify sandbox state via the unified control-plane API first.
     let client = globals.client()?;
+    let sandbox_id = resolve_sandbox_ref(&client, &globals.tenant, &sandbox_id).await?;
     let record = get_sandbox(&client, &globals.tenant, &sandbox_id).await?;
     if record["observed"].as_str() != Some("Running") {
         return Err(format!(
@@ -4759,6 +4780,7 @@ async fn cmd_port_forward(globals: &mut GlobalOpts, args: &[String]) -> Result<(
         .map_err(|_| format!("invalid --bind IP address: {bind_raw:?}"))?;
 
     let client = globals.client()?;
+    let sandbox_id = resolve_sandbox_ref(&client, &globals.tenant, &sandbox_id).await?;
     let record = get_sandbox(&client, &globals.tenant, &sandbox_id).await?;
     if record["observed"].as_str() != Some("Running") {
         return Err(format!(
@@ -5586,6 +5608,107 @@ fn extract_exec_result(result: &Value) -> (i32, Vec<u8>, Vec<u8>) {
     (exit_code, stdout, stderr)
 }
 
+/// Resolves a user-supplied sandbox reference against a list of sandbox records
+/// by exact sandbox ID, Docker container name (`mabox.docker.container_name`),
+/// Docker container ID (exact or `>=6`-char prefix), Compose service name
+/// (`mabox.compose.service`), or `PrivateMesh` DNS name.
+///
+/// Prefers active/paused sandboxes over stopped sandboxes and fails closed on
+/// ambiguity.
+fn resolve_sandbox_id_from_list(
+    items: &[Value],
+    name_or_id: &str,
+) -> Result<Option<String>, String> {
+    let needle = name_or_id.trim().trim_start_matches('/');
+    if needle.is_empty() {
+        return Ok(None);
+    }
+    let mut active_matches: Vec<String> = Vec::new();
+    let mut stopped_matches: Vec<String> = Vec::new();
+
+    for item in items {
+        let Some(sb_id) = item.get("sandbox").and_then(Value::as_str) else {
+            continue;
+        };
+        if sb_id == needle {
+            return Ok(Some(sb_id.to_owned()));
+        }
+        let labels = item.pointer("/policy/labels").and_then(Value::as_object);
+        let docker_name = labels
+            .and_then(|l| l.get("mabox.docker.container_name"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim_start_matches('/'));
+        let docker_cid = labels
+            .and_then(|l| l.get("mabox.docker.container_id"))
+            .and_then(Value::as_str);
+        let compose_svc = labels
+            .and_then(|l| l.get("mabox.compose.service"))
+            .and_then(Value::as_str);
+        let private_dns = item
+            .pointer("/policy/network/private_dns_name")
+            .and_then(Value::as_str);
+
+        let matched = docker_name == Some(needle)
+            || docker_cid.is_some_and(|cid| cid == needle || (needle.len() >= 6 && cid.starts_with(needle)))
+            || compose_svc == Some(needle)
+            || private_dns == Some(needle);
+        if !matched {
+            continue;
+        }
+        let observed = item
+            .get("observed")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if matches!(observed, "Stopped" | "Failed") {
+            stopped_matches.push(sb_id.to_owned());
+        } else {
+            active_matches.push(sb_id.to_owned());
+        }
+    }
+
+    match active_matches.len() {
+        1 => Ok(active_matches.into_iter().next()),
+        n if n > 1 => Err(format!(
+            "ambiguous sandbox/container name {name_or_id:?}; matches active sandboxes: {}",
+            active_matches.join(", ")
+        )),
+        _ => match stopped_matches.len() {
+            1 => Ok(stopped_matches.into_iter().next()),
+            n if n > 1 => Err(format!(
+                "ambiguous sandbox/container name {name_or_id:?}; matches stopped sandboxes: {}",
+                stopped_matches.join(", ")
+            )),
+            _ => Ok(None),
+        },
+    }
+}
+
+/// Resolves a CLI sandbox argument that may be either a canonical `mabox`
+/// sandbox ID or a Docker container name / short container ID / Compose service name.
+async fn resolve_sandbox_ref(
+    client: &ApiClient,
+    tenant: &str,
+    name_or_id: &str,
+) -> Result<String, String> {
+    if get_sandbox(client, tenant, name_or_id).await.is_ok() {
+        return Ok(name_or_id.to_owned());
+    }
+    let route = format!(
+        "/v1/sandboxes?tenant={}&limit=500",
+        percent_encode_query_value(tenant)
+    );
+    let Ok(list_resp) = client.get_json::<Value>(&route).await else {
+        return Ok(name_or_id.to_owned());
+    };
+    let Some(items) = list_resp.get("sandboxes").and_then(Value::as_array) else {
+        return Ok(name_or_id.to_owned());
+    };
+    match resolve_sandbox_id_from_list(items, name_or_id)? {
+        Some(resolved) => Ok(resolved),
+        None => Ok(name_or_id.to_owned()),
+    }
+}
+
 async fn get_sandbox(client: &ApiClient, tenant: &str, sandbox_id: &str) -> Result<Value, String> {
     client
         .post_json(
@@ -5605,6 +5728,8 @@ pub(crate) async fn destroy_sandbox(
     tenant: &str,
     sandbox_id: &str,
 ) -> Result<Value, String> {
+    let resolved = resolve_sandbox_ref(client, tenant, sandbox_id).await?;
+    let sandbox_id = resolved.as_str();
     let latest = get_sandbox(client, tenant, sandbox_id).await?;
     if latest["observed"].as_str() == Some("Stopped") {
         return Ok(latest);
@@ -7511,6 +7636,7 @@ async fn cmd_logs(globals: &mut GlobalOpts, args: &[String]) -> Result<(), Strin
     }
     let sandbox_id = sandbox_id.ok_or_else(|| "usage: mabox logs <SANDBOX_ID> [--tail BYTES]".to_owned())?;
     let client = globals.client()?;
+    let sandbox_id = resolve_sandbox_ref(&client, &globals.tenant, &sandbox_id).await?;
     let resp: Value = client
         .get_json(&format!("/_mabox/agent/{sandbox_id}/logs?tail={tail_bytes}"))
         .await
@@ -8480,5 +8606,73 @@ mod tests {
             .is_err()
         );
         assert!(parse_promote_args(&mut globals, &["sb-1".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn resolve_sandbox_id_from_list_matches_docker_names_short_ids_and_rejects_ambiguity() {
+        let items = vec![
+            json!({
+                "sandbox": "dkr-deadbeef0001",
+                "observed": "Stopped",
+                "policy": {
+                    "labels": {
+                        "mabox.docker.container_id": "deadbeef0001aaaaaaaaaaaaaaaaaaaa",
+                        "mabox.docker.container_name": "pg-dev"
+                    }
+                }
+            }),
+            json!({
+                "sandbox": "dkr-cafebabe0002",
+                "observed": "Running",
+                "policy": {
+                    "labels": {
+                        "mabox.docker.container_id": "cafebabe0002bbbbbbbbbbbbbbbbbbbb",
+                        "mabox.docker.container_name": "pg-dev"
+                    }
+                }
+            }),
+            json!({
+                "sandbox": "compose-app-web",
+                "observed": "Running",
+                "policy": {
+                    "labels": {
+                        "mabox.compose.service": "web"
+                    },
+                    "network": {
+                        "private_dns_name": "web"
+                    }
+                }
+            }),
+        ];
+
+        // Prefers active sandbox over stopped sandbox sharing the same Docker container name.
+        assert_eq!(
+            resolve_sandbox_id_from_list(&items, "pg-dev").expect("resolve name"),
+            Some("dkr-cafebabe0002".to_owned())
+        );
+        // Resolves 12-char Docker container ID prefix.
+        assert_eq!(
+            resolve_sandbox_id_from_list(&items, "cafebabe0002").expect("resolve prefix"),
+            Some("dkr-cafebabe0002".to_owned())
+        );
+        // Resolves Compose service name.
+        assert_eq!(
+            resolve_sandbox_id_from_list(&items, "web").expect("resolve compose"),
+            Some("compose-app-web".to_owned())
+        );
+        // Rejects ambiguous active names fail-closed.
+        let dup = vec![
+            json!({
+                "sandbox": "dkr-1",
+                "observed": "Running",
+                "policy": { "labels": { "mabox.docker.container_name": "api" } }
+            }),
+            json!({
+                "sandbox": "dkr-2",
+                "observed": "Running",
+                "policy": { "labels": { "mabox.docker.container_name": "api" } }
+            }),
+        ];
+        assert!(resolve_sandbox_id_from_list(&dup, "api").is_err());
     }
 }

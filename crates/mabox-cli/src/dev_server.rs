@@ -105,6 +105,18 @@ impl fmt::Display for LocalStoreKind {
     }
 }
 
+/// Docker CLI context registration posture for `mabox dev --docker-sock`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DockerContextMode {
+    /// Do not touch `$DOCKER_CONFIG` (default for library callers / tests).
+    #[default]
+    Disabled,
+    /// Register the `mabox` Docker CLI context without changing `currentContext`.
+    Register,
+    /// Register the `mabox` Docker CLI context and set `"currentContext": "mabox"`.
+    RegisterAndUse,
+}
+
 /// Configuration for `mabox dev`.
 #[derive(Clone, Debug)]
 pub struct DevServerOptions {
@@ -128,6 +140,8 @@ pub struct DevServerOptions {
     pub console_dir: Option<PathBuf>,
     /// Optional opt-in Docker Engine API Unix-domain socket path (`~/.mabox/docker.sock`).
     pub docker_sock: Option<PathBuf>,
+    /// Docker CLI context registration posture when `docker_sock` is active.
+    pub docker_context_mode: DockerContextMode,
 }
 
 /// Discovers a pre-built console bundle (`index.html`) from `MABOX_CONSOLE_DIR`,
@@ -187,6 +201,7 @@ impl DevServerOptions {
             auto_exit_idle_secs: None,
             console_dir: detect_local_console_dir(),
             docker_sock: None,
+            docker_context_mode: DockerContextMode::Disabled,
         }
     }
 
@@ -900,17 +915,24 @@ pub async fn start_dev_server(
             Arc::clone(&ingress_manager),
             options.node_id.clone(),
         ));
-        let handle = crate::docker_api::spawn_docker_shim(
-            sock_path,
-            shim_state,
-            shutdown_rx.clone(),
-        )
-        .map_err(io::Error::other)?;
+        let handle =
+            crate::docker_api::spawn_docker_shim(sock_path, shim_state, shutdown_rx.clone())
+                .map_err(io::Error::other)?;
         Some(handle)
     } else {
         None
     };
     let docker_sock = docker_shim.as_ref().map(|h| h.sock_path.clone());
+    if let Some(sock_path) = &docker_sock
+        && options.docker_context_mode != DockerContextMode::Disabled
+        && let Err(err) = crate::docker_api::register_docker_context(
+            sock_path,
+            options.docker_context_mode == DockerContextMode::RegisterAndUse,
+        )
+        && !options.quiet
+    {
+        eprintln!("warning: failed registering Docker context `mabox`: {err}");
+    }
 
     let http_server = Arc::clone(&server);
     let stdio_server = Arc::clone(&server);
@@ -949,6 +971,18 @@ pub async fn start_dev_server(
         let sh = Arc::clone(&stdio_shards);
         let mig = Arc::clone(&migration_state);
         Box::pin(async move {
+            let domain_decision = crate::dev_ingress::intercept_local_domain_ingress(
+                req.clone(),
+                Arc::clone(&srv),
+                Arc::clone(&sh),
+            )
+            .await;
+            if !matches!(
+                domain_decision,
+                mabox_control::http_server::InterceptDecision::PassThrough
+            ) {
+                return domain_decision;
+            }
             if req.path.starts_with("/v1/migration/") {
                 return crate::migrate::intercept_migration_route(req, mig).await;
             }
@@ -1008,14 +1042,22 @@ pub async fn run_dev_foreground(
             String::new()
         };
         let docker_line = if let Some(sock) = &running.docker_sock {
-            format!("\n  docker_sock: unix://{}", sock.display())
+            format!(
+                "\n  docker_sock: unix://{}\n  docker_ctx:  docker context use mabox (or docker --context mabox ...)",
+                sock.display()
+            )
         } else {
             String::new()
         };
+        let domain_line = format!(
+            "\n  domains:     http://<name>.mabox.localhost:{}/",
+            running.addr.port()
+        );
         eprintln!(
-            "mabox dev ready\n  endpoint:    http://{}{}{}\n  runtime:     {} (golden={} evict_on_pause={})\n  store:       {} + localfs-cow\n  scaling:     concurrency={} capacity={}vCPU/{}MiB\n  node_id:     {}\n  state_dir:   {}\n\nTry:\n  mabox run -- echo \"hello from mabox\"\n  mabox wt init && mabox wt fork demo\n  mabox ps\n  MABOX_ENDPOINT=http://{} node your-agent.ts",
+            "mabox dev ready\n  endpoint:    http://{}{}{}{}\n  runtime:     {} (golden={} evict_on_pause={})\n  store:       {} + localfs-cow\n  scaling:     concurrency={} capacity={}vCPU/{}MiB\n  node_id:     {}\n  state_dir:   {}\n\nTry:\n  mabox run -- echo \"hello from mabox\"\n  mabox wt init && mabox wt fork demo\n  mabox ps\n  MABOX_ENDPOINT=http://{} node your-agent.ts",
             running.addr,
             console_line,
+            domain_line,
             docker_line,
             running.backend,
             golden_enabled,

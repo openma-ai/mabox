@@ -10,10 +10,11 @@
 //! errors rather than compromising microVM isolation.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mabox_control::http_server::ControlServer;
@@ -57,17 +58,18 @@ pub(crate) fn validate_docker_host_config(host_cfg: &Value) -> Result<(), (u16, 
         DockerHostConfigPosture, evaluate_docker_host_config_admission,
     };
 
-    let binds_docker_socket = host_cfg
-        .get("Binds")
-        .and_then(Value::as_array)
-        .is_some_and(|binds| {
-            binds.iter().filter_map(Value::as_str).any(|bind| {
-                bind.split_once(':').is_some_and(|(src, _)| {
-                    let lower = src.to_ascii_lowercase();
-                    lower.ends_with("docker.sock") || lower.contains("/docker.sock")
+    let binds_docker_socket =
+        host_cfg
+            .get("Binds")
+            .and_then(Value::as_array)
+            .is_some_and(|binds| {
+                binds.iter().filter_map(Value::as_str).any(|bind| {
+                    bind.split_once(':').is_some_and(|(src, _)| {
+                        let lower = src.to_ascii_lowercase();
+                        lower.ends_with("docker.sock") || lower.contains("/docker.sock")
+                    })
                 })
-            })
-        });
+            });
     let has_host_devices = host_cfg
         .get("Devices")
         .and_then(Value::as_array)
@@ -152,6 +154,7 @@ struct SingleFileBind {
 }
 
 #[derive(Clone, Debug)]
+#[allow(clippy::struct_excessive_bools)]
 struct DockerContainerRecord {
     id: String,
     name: String,
@@ -171,15 +174,23 @@ struct DockerContainerRecord {
     single_file_binds: Vec<SingleFileBind>,
     network_mode: String,
     auto_remove: bool,
-    status: String, // "created" | "running" | "exited"
+    status: String, // "created" | "running" | "paused" | "exited"
     running: bool,
+    paused: bool,
+    oom_killed: bool,
     exit_code: i32,
+    start_generation: u64,
+    template_id: Option<String>,
     created_unix_secs: u64,
     started_at: String,
     finished_at: String,
     buffered_stdout: Vec<u8>,
     buffered_stderr: Vec<u8>,
+    start_notify: Arc<Notify>,
+    log_notify: Arc<Notify>,
     exit_notify: Arc<Notify>,
+    service_status_supported: Arc<AtomicBool>,
+    exec_fallback_spawned: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Debug)]
@@ -189,6 +200,12 @@ struct DockerImageRecord {
     created_unix_secs: u64,
     size_bytes: u64,
     labels: BTreeMap<String, String>,
+    template_id: Option<String>,
+    entrypoint: Vec<String>,
+    cmd: Vec<String>,
+    env: BTreeMap<String, String>,
+    working_dir: Option<String>,
+    exposed_ports: Vec<u16>,
 }
 
 #[derive(Clone, Debug)]
@@ -218,6 +235,7 @@ pub(crate) struct DockerShimState {
     volume_labels: AsyncMutex<HashMap<String, BTreeMap<String, String>>>,
     volume_names: AsyncMutex<HashMap<String, String>>,
     events_tx: broadcast::Sender<Value>,
+    shutdown_tx: watch::Sender<bool>,
 }
 
 impl DockerShimState {
@@ -229,6 +247,7 @@ impl DockerShimState {
         node_id: String,
     ) -> Self {
         let (events_tx, _) = broadcast::channel(256);
+        let (shutdown_tx, _) = watch::channel(false);
         Self {
             control_server,
             shards,
@@ -243,7 +262,188 @@ impl DockerShimState {
             volume_labels: AsyncMutex::new(HashMap::new()),
             volume_names: AsyncMutex::new(HashMap::new()),
             events_tx,
+            shutdown_tx,
         }
+    }
+
+    pub(crate) fn signal_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    /// Rehydrates in-memory container state from `ControlServer` sandboxes
+    /// carrying the `mabox.docker.container_id` label so `docker ps` and
+    /// lifecycle calls survive `mabox dev --docker-sock` restarts.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) async fn rehydrate_from_control_server(self: &Arc<Self>) -> usize {
+        let (status, raw) = self
+            .control_server
+            .dispatch_json(
+                "GET",
+                &format!("/v1/sandboxes?tenant={}&limit=500", self.tenant),
+                None,
+                &[],
+            )
+            .await;
+        if status != 200 {
+            return 0;
+        }
+        let Ok(parsed) = serde_json::from_slice::<Value>(&raw) else {
+            return 0;
+        };
+        let Some(items) = parsed.get("sandboxes").and_then(Value::as_array) else {
+            return 0;
+        };
+
+        let mut restored = 0_usize;
+        let mut to_watch: Vec<(String, String, String)> = Vec::new();
+        for item in items {
+            let Some(sandbox_id) = item.get("sandbox").and_then(Value::as_str) else {
+                continue;
+            };
+            let labels_obj = item.pointer("/policy/labels").and_then(Value::as_object);
+            let Some(cid) = labels_obj
+                .and_then(|l| l.get("mabox.docker.container_id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let observed = item
+                .get("observed")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let (status_str, running, is_paused) = match observed {
+                "Running" => ("running", true, false),
+                "Paused" => ("paused", true, true),
+                "Stopped" | "Failed" => ("exited", false, false),
+                _ => ("created", false, false),
+            };
+            let raw_name = labels_obj
+                .and_then(|l| l.get("mabox.docker.container_name"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(sandbox_id);
+            let name = if raw_name.starts_with('/') {
+                raw_name.to_owned()
+            } else {
+                format!("/{raw_name}")
+            };
+            let image = labels_obj
+                .and_then(|l| l.get("mabox.docker.image"))
+                .and_then(Value::as_str)
+                .or_else(|| item.pointer("/spec/image_ref").and_then(Value::as_str))
+                .unwrap_or("alpine:latest")
+                .to_owned();
+            let labels = json_object_to_btreemap(item.pointer("/policy/labels"));
+            let env = json_object_to_btreemap(item.pointer("/policy/template_env"));
+            let working_dir = item
+                .pointer("/policy/template_workdir")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let network_mode = item
+                .pointer("/policy/network/private_network_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("bridge")
+                .to_owned();
+            let mut exposed_ports = Vec::new();
+            if let Some(p) = labels
+                .get("mabox.service_port")
+                .and_then(|v| v.parse::<u16>().ok())
+                && p > 0
+            {
+                exposed_ports.push(p);
+            }
+            let mut requested_port_bindings = Vec::new();
+            let mut bound_ports = Vec::new();
+            if let Some(raw_ports) = labels.get("mabox.publish_ports") {
+                for spec in crate::dev_ingress::parse_publish_ports(raw_ports) {
+                    if !exposed_ports.contains(&spec.guest_port) {
+                        exposed_ports.push(spec.guest_port);
+                    }
+                    requested_port_bindings.push((spec.guest_port, spec.bind_ip, spec.host_port));
+                    if running
+                        && spec.host_port > 0
+                        && let Ok(addr) = self
+                            .ingress_manager
+                            .bind_port(&self.tenant, sandbox_id, spec.clone())
+                            .await
+                    {
+                        bound_ports.push((spec.guest_port, addr));
+                    }
+                }
+            }
+            let cmd = labels
+                .get("mabox.service_cmd")
+                .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+                .unwrap_or_default();
+
+            let mut guard = self.containers.lock().await;
+            if let Some(existing) = guard.get(cid)
+                && existing.running
+                && !running
+            {
+                // Keep the newer active generation if an older stopped sandbox shares the container ID.
+                continue;
+            }
+            guard.insert(
+                cid.to_owned(),
+                DockerContainerRecord {
+                    id: cid.to_owned(),
+                    name,
+                    sandbox_id: sandbox_id.to_owned(),
+                    tenant: self.tenant.clone(),
+                    image,
+                    entrypoint: Vec::new(),
+                    cmd,
+                    env,
+                    working_dir,
+                    tty: false,
+                    labels,
+                    exposed_ports,
+                    requested_port_bindings,
+                    bound_ports,
+                    mounts: Vec::new(),
+                    single_file_binds: Vec::new(),
+                    network_mode,
+                    auto_remove: false,
+                    status: status_str.to_owned(),
+                    running,
+                    paused: is_paused,
+                    oom_killed: false,
+                    exit_code: i32::from(observed == "Failed"),
+                    start_generation: 1,
+                    template_id: None,
+                    created_unix_secs: unix_now_secs(),
+                    started_at: if running {
+                        rfc3339_now()
+                    } else {
+                        "0001-01-01T00:00:00Z".to_owned()
+                    },
+                    finished_at: if !running && status_str == "exited" {
+                        rfc3339_now()
+                    } else {
+                        "0001-01-01T00:00:00Z".to_owned()
+                    },
+                    buffered_stdout: Vec::new(),
+                    buffered_stderr: Vec::new(),
+                    start_notify: Arc::new(Notify::new()),
+                    log_notify: Arc::new(Notify::new()),
+                    exit_notify: Arc::new(Notify::new()),
+                    service_status_supported: Arc::new(AtomicBool::new(true)),
+                    exec_fallback_spawned: Arc::new(AtomicBool::new(false)),
+                },
+            );
+            restored += 1;
+            if running {
+                to_watch.push((cid.to_owned(), sandbox_id.to_owned(), self.tenant.clone()));
+            }
+        }
+
+        for (cid, sandbox_id, tenant) in to_watch {
+            spawn_container_exit_watcher(Arc::clone(self), cid, sandbox_id, tenant);
+        }
+        restored
     }
 
     #[allow(clippy::needless_pass_by_value)]
@@ -281,14 +481,143 @@ impl DockerShimState {
     }
 }
 
+/// Default Docker context name registered by `mabox docker-shim`.
+pub(crate) const MABOX_DOCKER_CONTEXT_NAME: &str = "mabox";
+
+/// Returns the active Docker CLI config directory (`$DOCKER_CONFIG` or `~/.docker`).
+#[must_use]
+pub(crate) fn default_docker_config_dir() -> PathBuf {
+    if let Some(cfg) = std::env::var_os("DOCKER_CONFIG").filter(|v| !v.is_empty()) {
+        return PathBuf::from(cfg);
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home).join(".docker");
+    }
+    std::env::temp_dir().join("mabox-docker-config")
+}
+
+/// Registers the `mabox` Docker CLI context pointing at `sock_path` inside
+/// `$DOCKER_CONFIG` (or `~/.docker`) without requiring an external `docker` binary.
+///
+/// When `set_current` is `true`, also sets `"currentContext": "mabox"` in
+/// `config.json` while preserving all existing credentials and plugins.
+pub(crate) fn register_docker_context(
+    sock_path: &Path,
+    set_current: bool,
+) -> Result<PathBuf, String> {
+    register_docker_context_in(
+        &default_docker_config_dir(),
+        MABOX_DOCKER_CONTEXT_NAME,
+        sock_path,
+        set_current,
+    )
+}
+
+pub(crate) fn register_docker_context_in(
+    docker_config_dir: &Path,
+    context_name: &str,
+    sock_path: &Path,
+    set_current: bool,
+) -> Result<PathBuf, String> {
+    let context_hash = sha256_hex(context_name.as_bytes());
+    let meta_dir = docker_config_dir
+        .join("contexts")
+        .join("meta")
+        .join(&context_hash);
+    std::fs::create_dir_all(&meta_dir).map_err(|e| {
+        format!(
+            "failed creating Docker context dir {}: {e}",
+            meta_dir.display()
+        )
+    })?;
+    let host_uri = format!("unix://{}", sock_path.display());
+    let meta = json!({
+        "Name": context_name,
+        "Metadata": {
+            "Description": "mabox local microVM Docker Engine API shim"
+        },
+        "Endpoints": {
+            "docker": {
+                "Host": host_uri,
+                "SkipTLSVerify": false
+            }
+        }
+    });
+    let meta_path = meta_dir.join("meta.json");
+    let tmp_meta = meta_dir.join(format!(
+        ".meta.json.tmp.{}",
+        DOCKER_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let meta_bytes = serde_json::to_vec(&meta)
+        .map_err(|e| format!("failed serializing Docker context metadata: {e}"))?;
+    std::fs::write(&tmp_meta, meta_bytes).map_err(|e| {
+        format!(
+            "failed writing Docker context temp file {}: {e}",
+            tmp_meta.display()
+        )
+    })?;
+    std::fs::rename(&tmp_meta, &meta_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_meta);
+        format!(
+            "failed committing Docker context file {}: {e}",
+            meta_path.display()
+        )
+    })?;
+
+    if set_current {
+        let config_path = docker_config_dir.join("config.json");
+        let mut config_obj: serde_json::Map<String, Value> = if config_path.is_file() {
+            let raw = std::fs::read(&config_path).map_err(|e| {
+                format!(
+                    "failed reading Docker config {}: {e}",
+                    config_path.display()
+                )
+            })?;
+            serde_json::from_slice::<Value>(&raw)
+                .ok()
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default()
+        } else {
+            serde_json::Map::new()
+        };
+        config_obj.insert(
+            "currentContext".to_owned(),
+            Value::String(context_name.to_owned()),
+        );
+        let cfg_bytes = serde_json::to_vec_pretty(&Value::Object(config_obj))
+            .map_err(|e| format!("failed serializing Docker config.json: {e}"))?;
+        let tmp_cfg = docker_config_dir.join(format!(
+            ".config.json.tmp.{}",
+            DOCKER_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&tmp_cfg, cfg_bytes).map_err(|e| {
+            format!(
+                "failed writing Docker config temp file {}: {e}",
+                tmp_cfg.display()
+            )
+        })?;
+        std::fs::rename(&tmp_cfg, &config_path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_cfg);
+            format!(
+                "failed updating Docker config {}: {e}",
+                config_path.display()
+            )
+        })?;
+    }
+
+    Ok(meta_path)
+}
+
 /// Handle to a running Docker Engine API Unix-socket shim.
 pub(crate) struct DockerShimHandle {
     pub sock_path: PathBuf,
+    state: Arc<DockerShimState>,
     task: Option<JoinHandle<()>>,
 }
 
 impl DockerShimHandle {
     pub(crate) async fn shutdown(mut self) {
+        self.state.signal_shutdown();
         if let Some(task) = self.task.take() {
             task.abort();
             let _ = task.await;
@@ -299,6 +628,7 @@ impl DockerShimHandle {
 
 impl Drop for DockerShimHandle {
     fn drop(&mut self) {
+        self.state.signal_shutdown();
         if let Some(task) = self.task.take() {
             task.abort();
         }
@@ -333,7 +663,9 @@ pub(crate) fn spawn_docker_shim(
     }
 
     let cleanup_path = sock_path.clone();
+    let handle_state = Arc::clone(&state);
     let task = tokio::spawn(async move {
+        let _ = state.rehydrate_from_control_server().await;
         loop {
             tokio::select! {
                 accepted = listener.accept() => {
@@ -345,6 +677,7 @@ pub(crate) fn spawn_docker_shim(
                 }
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
+                        state.signal_shutdown();
                         break;
                     }
                 }
@@ -355,6 +688,7 @@ pub(crate) fn spawn_docker_shim(
 
     Ok(DockerShimHandle {
         sock_path,
+        state: handle_state,
         task: Some(task),
     })
 }
@@ -466,16 +800,37 @@ where
             let cid = normalized_path
                 .trim_start_matches("/containers/")
                 .trim_end_matches("/attach");
-            handle_container_attach(&mut stream, &state, cid, wants_upgrade).await;
+            handle_container_attach(&mut stream, &state, cid, &req.query, wants_upgrade).await;
             break;
+        }
+        if req.method == "GET"
+            && normalized_path.starts_with("/containers/")
+            && normalized_path.ends_with("/logs")
+        {
+            let params = parse_query_params(&req.query);
+            let follow = params
+                .get("follow")
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            if follow {
+                let cid = normalized_path
+                    .trim_start_matches("/containers/")
+                    .trim_end_matches("/logs");
+                handle_container_logs_follow(&mut stream, &state, cid, &req.query).await;
+                break;
+            }
         }
         if req.method == "GET" && normalized_path == "/events" {
             handle_events_stream(&mut stream, &state).await;
             break;
         }
 
-        let resp = dispatch_docker_request(&state, &req.method, &normalized_path, &req.query, &req.body).await;
-        if write_http_response(&mut stream, &resp, keep_alive).await.is_err() {
+        let resp =
+            dispatch_docker_request(&state, &req.method, &normalized_path, &req.query, &req.body)
+                .await;
+        if write_http_response(&mut stream, &resp, keep_alive)
+            .await
+            .is_err()
+        {
             break;
         }
         if !keep_alive {
@@ -500,7 +855,7 @@ async fn dispatch_docker_request(
             content_type: "text/plain; charset=utf-8",
             extra_headers: vec![
                 ("Api-Version".to_owned(), DOCKER_API_VERSION.to_owned()),
-                ("Builder-Version".to_owned(), "2".to_owned()),
+                ("Builder-Version".to_owned(), "1".to_owned()),
                 ("Ostype".to_owned(), "linux".to_owned()),
             ],
             body: if method == "HEAD" {
@@ -527,7 +882,11 @@ async fn dispatch_docker_request(
     if path == "/info" && method == "GET" {
         let containers = state.containers.lock().await;
         let total = containers.len();
-        let running = containers.values().filter(|c| c.running).count();
+        let paused = containers.values().filter(|c| c.paused).count();
+        let running = containers
+            .values()
+            .filter(|c| c.running && !c.paused)
+            .count();
         let images = state.images.lock().await.len();
         return DockerHttpResponse::json(
             200,
@@ -535,8 +894,8 @@ async fn dispatch_docker_request(
                 "ID": format!("mabox-{}", state.node_id),
                 "Containers": total,
                 "ContainersRunning": running,
-                "ContainersPaused": 0,
-                "ContainersStopped": total.saturating_sub(running),
+                "ContainersPaused": paused,
+                "ContainersStopped": total.saturating_sub(running + paused),
                 "Images": images,
                 "Driver": "mabox-microvm",
                 "ServerVersion": DOCKER_SERVER_VERSION,
@@ -569,7 +928,10 @@ async fn dispatch_docker_request(
         );
     }
 
-    // 2. Images
+    // 2. Images & Build
+    if path == "/build" && method == "POST" {
+        return handle_image_build(state, query, body).await;
+    }
     if path == "/images/create" && method == "POST" {
         return handle_image_create(state, query).await;
     }
@@ -617,6 +979,11 @@ async fn dispatch_docker_request(
             }
             return DockerHttpResponse::error(404, format!("No such image: {decoded}"));
         }
+        if let Some(name) = rest.strip_suffix("/tag")
+            && method == "POST"
+        {
+            return handle_image_tag(state, &percent_decode(name), query).await;
+        }
         if method == "DELETE" {
             let decoded = percent_decode(rest);
             let mut images = state.images.lock().await;
@@ -636,6 +1003,9 @@ async fn dispatch_docker_request(
     if path == "/containers/json" && method == "GET" {
         return handle_container_list(state, query).await;
     }
+    if path == "/containers/prune" && method == "POST" {
+        return handle_containers_prune(state).await;
+    }
     if let Some(rest) = path.strip_prefix("/containers/") {
         if let Some((cid_raw, action)) = rest.split_once('/') {
             let cid = percent_decode(cid_raw);
@@ -643,6 +1013,9 @@ async fn dispatch_docker_request(
                 ("GET", "json") => handle_container_inspect(state, &cid).await,
                 ("POST", "start") => handle_container_start(state, &cid).await,
                 ("POST", "stop" | "kill") => handle_container_stop(state, &cid).await,
+                ("POST", "restart") => handle_container_restart(state, &cid).await,
+                ("POST", "pause") => handle_container_pause(state, &cid).await,
+                ("POST", "unpause") => handle_container_unpause(state, &cid).await,
                 ("POST", "wait") => handle_container_wait(state, &cid).await,
                 ("GET", "logs") => handle_container_logs(state, &cid, query).await,
                 ("POST", "exec") => handle_container_exec_create(state, &cid, body).await,
@@ -651,7 +1024,10 @@ async fn dispatch_docker_request(
                 }
                 ("PUT", "archive") => handle_container_archive_put(state, &cid, query, body).await,
                 ("POST", "resize") => DockerHttpResponse::no_content(),
-                _ => DockerHttpResponse::error(404, format!("unsupported container endpoint {method} {path}")),
+                _ => DockerHttpResponse::error(
+                    404,
+                    format!("unsupported container endpoint {method} {path}"),
+                ),
             };
         } else if method == "DELETE" {
             let cid = percent_decode(rest);
@@ -692,7 +1068,12 @@ async fn dispatch_docker_request(
     if path == "/volumes" && method == "GET" {
         let (_, raw) = state
             .control_server
-            .dispatch_json("GET", &format!("/v1/volumes?tenant={}", state.tenant), None, &[])
+            .dispatch_json(
+                "GET",
+                &format!("/v1/volumes?tenant={}", state.tenant),
+                None,
+                &[],
+            )
             .await;
         let parsed: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({}));
         let stored_labels = state.volume_labels.lock().await;
@@ -701,9 +1082,7 @@ async fn dispatch_docker_request(
             arr.iter()
                 .filter_map(|v| {
                     let mabox_id = v["volume_id"].as_str().unwrap_or_default();
-                    let name = stored_names
-                        .get(mabox_id)
-                        .map_or(mabox_id, String::as_str);
+                    let name = stored_names.get(mabox_id).map_or(mabox_id, String::as_str);
                     let mut labels = json_object_to_btreemap(v.get("labels"));
                     if let Some(extra) = stored_labels.get(mabox_id) {
                         for (k, val) in extra {
@@ -809,7 +1188,10 @@ async fn dispatch_docker_request(
                 )
                 .await;
             if status >= 400 {
-                return DockerHttpResponse::error(status, format!("failed deleting volume {decoded}"));
+                return DockerHttpResponse::error(
+                    status,
+                    format!("failed deleting volume {decoded}"),
+                );
             }
             return DockerHttpResponse::no_content();
         }
@@ -819,7 +1201,12 @@ async fn dispatch_docker_request(
     if path == "/networks" && method == "GET" {
         let (_, raw) = state
             .control_server
-            .dispatch_json("GET", &format!("/v1/networks?tenant={}", state.tenant), None, &[])
+            .dispatch_json(
+                "GET",
+                &format!("/v1/networks?tenant={}", state.tenant),
+                None,
+                &[],
+            )
             .await;
         let parsed: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({}));
         let stored_labels = state.network_labels.lock().await;
@@ -840,9 +1227,7 @@ async fn dispatch_docker_request(
         if let Some(arr) = parsed["networks"].as_array() {
             for net in arr {
                 let mabox_id = net["network_id"].as_str().unwrap_or_default();
-                let name = stored_names
-                    .get(mabox_id)
-                    .map_or(mabox_id, String::as_str);
+                let name = stored_names.get(mabox_id).map_or(mabox_id, String::as_str);
                 let labels = stored_labels.get(mabox_id).cloned().unwrap_or_default();
                 if !matches_docker_filters(query, mabox_id, name, &labels, None) {
                     continue;
@@ -966,7 +1351,364 @@ async fn dispatch_docker_request(
         }
     }
 
-    DockerHttpResponse::error(404, format!("unsupported Docker Engine API route: {method} {path}"))
+    DockerHttpResponse::error(
+        404,
+        format!("unsupported Docker Engine API route: {method} {path}"),
+    )
+}
+
+fn parse_query_params_multi(query: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (pair, ""),
+        };
+        out.push((percent_decode(k), percent_decode(v)));
+    }
+    out
+}
+
+/// Safely unpacks a Docker `POST /build` context archive (plain tar or gzipped tar)
+/// into `dest_dir`, rejecting path traversal (`..`), absolute paths, and symlink escapes.
+fn unpack_build_context_tar(body: &[u8], dest_dir: &Path) -> Result<(), String> {
+    let is_gzip = body.len() >= 2 && body[0] == 0x1f && body[1] == 0x8b;
+    let cursor = std::io::Cursor::new(body);
+    let reader: Box<dyn std::io::Read> = if is_gzip {
+        Box::new(flate2::read::GzDecoder::new(cursor))
+    } else {
+        Box::new(cursor)
+    };
+    let mut archive = tar::Archive::new(reader);
+    let entries = archive
+        .entries()
+        .map_err(|e| format!("failed reading build context tar archive: {e}"))?;
+    for entry_res in entries {
+        let mut entry =
+            entry_res.map_err(|e| format!("invalid entry in build context tar archive: {e}"))?;
+        let rel = entry
+            .path()
+            .map_err(|e| format!("invalid path in build context tar archive: {e}"))?
+            .into_owned();
+        if rel.is_absolute()
+            || rel.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+        {
+            return Err(format!(
+                "build context tar path escapes context root: {}",
+                rel.display()
+            ));
+        }
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_symlink() || entry_type.is_hard_link() {
+            return Err(format!(
+                "unsupported symlink/hardlink in Docker build context tar: {}",
+                rel.display()
+            ));
+        }
+        let target = dest_dir.join(&rel);
+        if entry_type.is_dir() {
+            std::fs::create_dir_all(&target)
+                .map_err(|e| format!("failed creating dir {}: {e}", target.display()))?;
+        } else if entry_type.is_file() {
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed creating parent dir {}: {e}", parent.display()))?;
+            }
+            entry
+                .unpack(&target)
+                .map_err(|e| format!("failed extracting {}: {e}", target.display()))?;
+        }
+    }
+    Ok(())
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Bridges `POST /build` (`docker build` / `docker compose up --build`) directly
+/// to `mabox`'s native zero-daemon `Dockerfile` parser, transpiler, and
+/// `ControlServer` `/v1/templates` builder.
+#[allow(clippy::too_many_lines)]
+async fn handle_image_build(
+    state: &Arc<DockerShimState>,
+    query: &str,
+    body: &[u8],
+) -> DockerHttpResponse {
+    if body.is_empty() {
+        return DockerHttpResponse::error(400, "empty build context archive");
+    }
+    let multi = parse_query_params_multi(query);
+    let mut tags: Vec<String> = Vec::new();
+    let mut dockerfile_rel = "Dockerfile".to_owned();
+    let mut target_stage: Option<String> = None;
+    let mut build_args: BTreeMap<String, String> = BTreeMap::new();
+
+    for (k, v) in multi {
+        match k.as_str() {
+            "t" if !v.trim().is_empty() => {
+                let norm = if v.contains(':') || v.contains('@') {
+                    v.trim().to_owned()
+                } else {
+                    format!("{}:latest", v.trim())
+                };
+                if !tags.contains(&norm) {
+                    tags.push(norm);
+                }
+            }
+            "dockerfile" if !v.trim().is_empty() => {
+                v.trim()
+                    .trim_start_matches('/')
+                    .clone_into(&mut dockerfile_rel);
+            }
+            "target" if !v.trim().is_empty() => {
+                target_stage = Some(v.trim().to_owned());
+            }
+            "buildargs" if !v.trim().is_empty() => {
+                if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&v) {
+                    for (ak, av) in map {
+                        if let Some(s) = av.as_str() {
+                            build_args.insert(ak, s.to_owned());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let seq = DOCKER_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir =
+        std::env::temp_dir().join(format!("mabox-docker-build-{}-{seq}", std::process::id()));
+    if let Err(e) = std::fs::create_dir_all(&tmp_dir) {
+        return DockerHttpResponse::error(500, format!("failed creating build temp dir: {e}"));
+    }
+    let _guard = TempDirGuard(tmp_dir.clone());
+
+    if let Err(e) = unpack_build_context_tar(body, &tmp_dir) {
+        return DockerHttpResponse::error(400, e);
+    }
+
+    let df_rel_path = Path::new(&dockerfile_rel);
+    if df_rel_path.is_absolute()
+        || df_rel_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return DockerHttpResponse::error(
+            400,
+            format!("invalid dockerfile path outside build context: {dockerfile_rel}"),
+        );
+    }
+    let df_path = tmp_dir.join(df_rel_path);
+    let df_content = match std::fs::read_to_string(&df_path) {
+        Ok(c) => c,
+        Err(e) => {
+            return DockerHttpResponse::error(
+                400,
+                format!("Cannot locate specified Dockerfile: {dockerfile_rel} ({e})"),
+            );
+        }
+    };
+
+    let parsed = match crate::dockerfile::parse_dockerfile(&df_content) {
+        Ok(p) => p,
+        Err(e) => return DockerHttpResponse::error(400, format!("Dockerfile parse error: {e}")),
+    };
+    let transpiled = match crate::dockerfile::transpile_dockerfile_native(
+        &parsed,
+        &tmp_dir,
+        target_stage.as_deref(),
+        &build_args,
+    ) {
+        Ok(t) => t,
+        Err(e) => {
+            return DockerHttpResponse::error(400, format!("Dockerfile transpile error: {e}"));
+        }
+    };
+
+    let digest_seed = format!(
+        "{}:{}:{}:{seq}",
+        transpiled.base_image,
+        df_content,
+        tags.join(",")
+    );
+    let short_hash = &sha256_hex(digest_seed.as_bytes())[..12];
+    let template_id = format!("dkr-build-{short_hash}");
+    let image_id = format!("sha256:{}", sha256_hex(digest_seed.as_bytes()));
+
+    let tpl_body = json!({
+        "tenant": state.tenant,
+        "template_id": template_id,
+        "build": true,
+        "spec": {
+            "base_image": transpiled.base_image,
+            "steps": transpiled.steps,
+            "vcpu_count": 1,
+            "memory_mib": 512,
+            "bake_snapshot": true,
+        },
+    })
+    .to_string()
+    .into_bytes();
+
+    let (status, raw) = state
+        .control_server
+        .dispatch_json("POST", "/v1/templates?wait_ms=30000", None, &tpl_body)
+        .await;
+    if status >= 400 {
+        let err_msg = String::from_utf8_lossy(&raw).into_owned();
+        return DockerHttpResponse::error(500, err_msg);
+    }
+
+    let mut tpl_rec: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({}));
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+    while matches!(tpl_rec["status"].as_str(), Some("pending" | "building")) {
+        if tokio::time::Instant::now() >= deadline {
+            return DockerHttpResponse::error(
+                500,
+                format!(
+                    "timed out waiting for template {template_id} build (status={})",
+                    tpl_rec["status"].as_str().unwrap_or("unknown")
+                ),
+            );
+        }
+        let poll_path = format!(
+            "/v1/templates/{template_id}?tenant={}&wait_ms=10000",
+            state.tenant
+        );
+        let (pst, praw) = state
+            .control_server
+            .dispatch_json("GET", &poll_path, None, &[])
+            .await;
+        if pst == 200
+            && let Ok(v) = serde_json::from_slice::<Value>(&praw)
+        {
+            tpl_rec = v;
+        } else {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+    if tpl_rec["status"].as_str() == Some("failed") {
+        let err_msg = tpl_rec["build_error"]
+            .as_str()
+            .or_else(|| tpl_rec["error"].as_str())
+            .unwrap_or("template build failed")
+            .to_owned();
+        return DockerHttpResponse::error(500, err_msg);
+    }
+
+    {
+        let mut images = state.images.lock().await;
+        // Remove conflicting repo_tags from older images (standard Docker tag rebind semantics).
+        for existing in images.values_mut() {
+            existing.repo_tags.retain(|t| !tags.contains(t));
+        }
+        images.insert(
+            image_id.clone(),
+            DockerImageRecord {
+                id: image_id.clone(),
+                repo_tags: tags.clone(),
+                created_unix_secs: unix_now_secs(),
+                size_bytes: 0,
+                labels: transpiled.labels.clone(),
+                template_id: Some(template_id.clone()),
+                entrypoint: transpiled.entrypoint.clone(),
+                cmd: transpiled.cmd.clone(),
+                env: transpiled.env.clone(),
+                working_dir: transpiled.workdir.clone(),
+                exposed_ports: transpiled.exposed_ports.clone(),
+            },
+        );
+    }
+
+    let mut stream_out = String::new();
+    let total_steps = transpiled.steps.len().saturating_add(1);
+    let _ = write!(
+        stream_out,
+        "{}\r\n",
+        json!({ "stream": format!("Step 1/{total_steps} : FROM {}\n", transpiled.base_image) })
+    );
+    for (idx, _) in transpiled.steps.iter().enumerate() {
+        let _ = write!(
+            stream_out,
+            "{}\r\n",
+            json!({ "stream": format!("Step {}/{total_steps} : mabox native build step\n", idx + 2) })
+        );
+    }
+    let _ = write!(stream_out, "{}\r\n", json!({ "aux": { "ID": image_id } }));
+    let _ = write!(
+        stream_out,
+        "{}\r\n",
+        json!({ "stream": format!("Successfully built {short_hash} (template={template_id})\n") })
+    );
+    for tag in &tags {
+        let _ = write!(
+            stream_out,
+            "{}\r\n",
+            json!({ "stream": format!("Successfully tagged {tag}\n") })
+        );
+    }
+    DockerHttpResponse {
+        status: 200,
+        reason: "OK",
+        content_type: "application/json",
+        extra_headers: Vec::new(),
+        body: stream_out.into_bytes(),
+    }
+}
+
+async fn handle_image_tag(
+    state: &Arc<DockerShimState>,
+    src_name: &str,
+    query: &str,
+) -> DockerHttpResponse {
+    let params = parse_query_params(query);
+    let repo = params.get("repo").map_or("", String::as_str).trim();
+    if repo.is_empty() {
+        return DockerHttpResponse::error(400, "missing repo query parameter");
+    }
+    let tag = params
+        .get("tag")
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("latest");
+    let full_tag = format!("{repo}:{tag}");
+    let mut images = state.images.lock().await;
+    let Some(target_id) = find_image(&images, src_name).map(|img| img.id.clone()) else {
+        return DockerHttpResponse::error(404, format!("No such image: {src_name}"));
+    };
+    for img in images.values_mut() {
+        if img.id != target_id {
+            img.repo_tags.retain(|t| t != &full_tag);
+        }
+    }
+    if let Some(img) = images.get_mut(&target_id)
+        && !img.repo_tags.contains(&full_tag)
+    {
+        img.repo_tags.push(full_tag);
+    }
+    DockerHttpResponse {
+        status: 201,
+        reason: "Created",
+        content_type: "application/json",
+        extra_headers: Vec::new(),
+        body: Vec::new(),
+    }
 }
 
 async fn handle_image_create(state: &Arc<DockerShimState>, query: &str) -> DockerHttpResponse {
@@ -1002,6 +1744,12 @@ async fn handle_image_create(state: &Arc<DockerShimState>, query: &str) -> Docke
                 created_unix_secs: unix_now_secs(),
                 size_bytes: 0,
                 labels: BTreeMap::new(),
+                template_id: None,
+                entrypoint: Vec::new(),
+                cmd: Vec::new(),
+                env: BTreeMap::new(),
+                working_dir: None,
+                exposed_ports: Vec::new(),
             },
         );
     }
@@ -1043,13 +1791,10 @@ async fn handle_container_create(
     let seq = DOCKER_SEQ.fetch_add(1, Ordering::Relaxed);
     let container_id = sha256_hex(format!("mabox-dkr-{}-{seq}", unix_now_secs()).as_bytes());
     let short_id = &container_id[..12];
-    let name = params
-        .get("name")
-        .filter(|n| !n.is_empty())
-        .map_or_else(
-            || format!("/mabox-{short_id}"),
-            |n| format!("/{}", n.trim_start_matches('/')),
-        );
+    let name = params.get("name").filter(|n| !n.is_empty()).map_or_else(
+        || format!("/mabox-{short_id}"),
+        |n| format!("/{}", n.trim_start_matches('/')),
+    );
     let sandbox_id = format!("dkr-{short_id}");
 
     let entrypoint = json_string_array(req.get("Entrypoint"));
@@ -1209,10 +1954,32 @@ async fn handle_container_create(
         .to_owned();
     let auto_remove = host_cfg["AutoRemove"].as_bool().unwrap_or(false);
 
-    // Ensure image is registered in shim image table.
+    // Ensure image is registered in shim image table, and inherit built-template defaults.
+    let (mut entrypoint, mut cmd, mut env, mut working_dir, mut exposed_ports) =
+        (entrypoint, cmd, env, working_dir, exposed_ports);
+    let mut template_id: Option<String> = None;
     {
         let mut images = state.images.lock().await;
-        if find_image(&images, &image).is_none() {
+        if let Some(existing) = find_image(&images, &image).cloned() {
+            template_id = existing.template_id;
+            if entrypoint.is_empty() {
+                entrypoint = existing.entrypoint;
+            }
+            if cmd.is_empty() {
+                cmd = existing.cmd;
+            }
+            for (k, v) in existing.env {
+                env.entry(k).or_insert(v);
+            }
+            if working_dir.is_none() {
+                working_dir = existing.working_dir;
+            }
+            for p in existing.exposed_ports {
+                if !exposed_ports.contains(&p) {
+                    exposed_ports.push(p);
+                }
+            }
+        } else {
             let img_id = format!("sha256:{}", sha256_hex(image.as_bytes()));
             images.insert(
                 img_id.clone(),
@@ -1222,6 +1989,12 @@ async fn handle_container_create(
                     created_unix_secs: unix_now_secs(),
                     size_bytes: 0,
                     labels: BTreeMap::new(),
+                    template_id: None,
+                    entrypoint: Vec::new(),
+                    cmd: Vec::new(),
+                    env: BTreeMap::new(),
+                    working_dir: None,
+                    exposed_ports: Vec::new(),
                 },
             );
         }
@@ -1248,13 +2021,21 @@ async fn handle_container_create(
         auto_remove,
         status: "created".to_owned(),
         running: false,
+        paused: false,
+        oom_killed: false,
         exit_code: 0,
+        start_generation: 0,
+        template_id,
         created_unix_secs: unix_now_secs(),
         started_at: "0001-01-01T00:00:00Z".to_owned(),
         finished_at: "0001-01-01T00:00:00Z".to_owned(),
         buffered_stdout: Vec::new(),
         buffered_stderr: Vec::new(),
+        start_notify: Arc::new(Notify::new()),
+        log_notify: Arc::new(Notify::new()),
         exit_notify: Arc::new(Notify::new()),
+        service_status_supported: Arc::new(AtomicBool::new(true)),
+        exec_fallback_spawned: Arc::new(AtomicBool::new(false)),
     };
     state
         .containers
@@ -1271,7 +2052,10 @@ async fn handle_container_create(
 }
 
 #[allow(clippy::too_many_lines)]
-async fn handle_container_start(state: &Arc<DockerShimState>, id_or_name: &str) -> DockerHttpResponse {
+async fn handle_container_start(
+    state: &Arc<DockerShimState>,
+    id_or_name: &str,
+) -> DockerHttpResponse {
     let Some(cid) = state.resolve_container_id(id_or_name).await else {
         return DockerHttpResponse::error(404, format!("No such container: {id_or_name}"));
     };
@@ -1291,6 +2075,29 @@ async fn handle_container_start(state: &Arc<DockerShimState>, id_or_name: &str) 
             body: Vec::new(),
         };
     }
+
+    // Increment start generation so restart (`stop` -> `start`) allocates a clean
+    // sandbox_id and idempotency_key without colliding with a previously Stopped sandbox.
+    let (generation, active_sandbox_id) = {
+        let mut guard = state.containers.lock().await;
+        let gen_next = guard
+            .get(&cid)
+            .map_or(1, |e| e.start_generation.saturating_add(1));
+        let sb_id = if gen_next <= 1 {
+            rec.sandbox_id.clone()
+        } else {
+            format!("dkr-{}-r{gen_next}", &rec.id[..12])
+        };
+        if let Some(entry) = guard.get_mut(&cid) {
+            entry.start_generation = gen_next;
+            entry.sandbox_id.clone_from(&sb_id);
+            entry
+                .service_status_supported
+                .store(true, Ordering::Relaxed);
+            entry.exec_fallback_spawned.store(false, Ordering::Relaxed);
+        }
+        (gen_next, sb_id)
+    };
 
     // 1. Ensure named volumes exist in ControlServer.
     for mount in &rec.mounts {
@@ -1312,8 +2119,11 @@ async fn handle_container_start(state: &Arc<DockerShimState>, id_or_name: &str) 
     }
 
     // 2. Build sandbox policy with OCI service supervision + mounts + PrivateMesh.
+    let clean_name = rec.name.trim_start_matches('/').to_owned();
     let mut labels = rec.labels.clone();
     labels.insert("mabox.docker.container_id".to_owned(), rec.id.clone());
+    labels.insert("mabox.docker.container_name".to_owned(), clean_name.clone());
+    labels.insert("mabox.docker.image".to_owned(), rec.image.clone());
     labels.insert("mabox.run_oci_entrypoint".to_owned(), "true".to_owned());
     let mut full_cmd = rec.entrypoint.clone();
     full_cmd.extend(rec.cmd.iter().cloned());
@@ -1325,11 +2135,22 @@ async fn handle_container_start(state: &Arc<DockerShimState>, id_or_name: &str) 
     if let Some(&first_port) = rec.exposed_ports.first() {
         labels.insert("mabox.service_port".to_owned(), first_port.to_string());
     }
+    if !rec.requested_port_bindings.is_empty() {
+        let publish_spec: Vec<String> = rec
+            .requested_port_bindings
+            .iter()
+            .filter(|(_, _, hp)| *hp > 0)
+            .map(|(gp, ip, hp)| format!("{ip}:{hp}:{gp}"))
+            .collect();
+        if !publish_spec.is_empty() {
+            labels.insert("mabox.publish_ports".to_owned(), publish_spec.join(","));
+        }
+    }
 
     let mut network_policy = mabox_control::NetworkPolicy::default();
     if rec.network_mode != "bridge" && rec.network_mode != "none" {
         network_policy.private_network_id = Some(sanitize_mabox_id(&rec.network_mode));
-        network_policy.private_dns_name = Some(sanitize_mabox_id(rec.name.trim_start_matches('/')));
+        network_policy.private_dns_name = Some(sanitize_mabox_id(&clean_name));
     }
     let policy = mabox_control::SandboxPolicy {
         mounts: rec.mounts.clone(),
@@ -1341,10 +2162,10 @@ async fn handle_container_start(state: &Arc<DockerShimState>, id_or_name: &str) 
     };
 
     let now_ms = crate::unix_now_ms();
-    let create_body = json!({
+    let mut create_json = json!({
         "op": "create",
         "tenant": rec.tenant,
-        "sandbox": rec.sandbox_id,
+        "sandbox": active_sandbox_id,
         "spec": {
             "image_ref": rec.image,
             "vcpu_count": 1,
@@ -1352,11 +2173,13 @@ async fn handle_container_start(state: &Arc<DockerShimState>, id_or_name: &str) 
             "renewal_window_ms": 30_000,
         },
         "policy": policy,
-        "idempotency_key": format!("dkr-create-{}", &rec.id[..16]),
+        "idempotency_key": format!("dkr-create-{}-r{generation}", &rec.id[..16]),
         "now_unix_ms": now_ms,
-    })
-    .to_string()
-    .into_bytes();
+    });
+    if let Some(tpl_id) = &rec.template_id {
+        create_json["template"] = json!(tpl_id);
+    }
+    let create_body = create_json.to_string().into_bytes();
     let (status, raw) = state
         .control_server
         .dispatch_json("POST", "/v1/command", None, &create_body)
@@ -1364,7 +2187,10 @@ async fn handle_container_start(state: &Arc<DockerShimState>, id_or_name: &str) 
     if status >= 400 {
         return DockerHttpResponse::error(
             500,
-            format!("failed creating mabox sandbox: {}", String::from_utf8_lossy(&raw)),
+            format!(
+                "failed creating mabox sandbox: {}",
+                String::from_utf8_lossy(&raw)
+            ),
         );
     }
     let created: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({}));
@@ -1373,10 +2199,10 @@ async fn handle_container_start(state: &Arc<DockerShimState>, id_or_name: &str) 
     let assign_body = json!({
         "op": "assign",
         "tenant": rec.tenant,
-        "sandbox": rec.sandbox_id,
+        "sandbox": active_sandbox_id,
         "node_id": state.node_id,
         "expected_revision": rev,
-        "idempotency_key": format!("dkr-assign-{}", &rec.id[..16]),
+        "idempotency_key": format!("dkr-assign-{}-r{generation}", &rec.id[..16]),
     })
     .to_string()
     .into_bytes();
@@ -1415,9 +2241,7 @@ async fn handle_container_start(state: &Arc<DockerShimState>, id_or_name: &str) 
                     break;
                 }
                 if phase == "Failed" || phase == "Cancelled" {
-                    let err = op_obj["error"]
-                        .as_str()
-                        .unwrap_or("sandbox start failed");
+                    let err = op_obj["error"].as_str().unwrap_or("sandbox start failed");
                     return DockerHttpResponse::error(500, format!("sandbox start failed: {err}"));
                 }
             }
@@ -1435,8 +2259,7 @@ async fn handle_container_start(state: &Arc<DockerShimState>, id_or_name: &str) 
     for sfb in &rec.single_file_binds {
         if let Ok(bytes) = std::fs::read(&sfb.host_path) {
             let fs_path = format!(
-                "/v1/sandboxes/{}/fs?tenant={}&path={}&create_parents=true&mode={}",
-                rec.sandbox_id,
+                "/v1/sandboxes/{active_sandbox_id}/fs?tenant={}&path={}&create_parents=true&mode={}",
                 rec.tenant,
                 percent_encode(&sfb.guest_path),
                 sfb.mode
@@ -1455,7 +2278,7 @@ async fn handle_container_start(state: &Arc<DockerShimState>, id_or_name: &str) 
             .ingress_manager
             .bind_port(
                 &rec.tenant,
-                &rec.sandbox_id,
+                &active_sandbox_id,
                 PublishedPortSpec {
                     bind_ip,
                     host_port,
@@ -1466,20 +2289,31 @@ async fn handle_container_start(state: &Arc<DockerShimState>, id_or_name: &str) 
         {
             Ok(bound_addr) => bound_ports.push((guest_port, bound_addr)),
             Err(err) => {
-                state.ingress_manager.unbind_sandbox(&rec.sandbox_id).await;
+                state
+                    .ingress_manager
+                    .unbind_sandbox(&active_sandbox_id)
+                    .await;
                 return DockerHttpResponse::error(500, err);
             }
         }
     }
 
-    {
+    let start_notify = {
         let mut guard = state.containers.lock().await;
         if let Some(entry) = guard.get_mut(&cid) {
             "running".clone_into(&mut entry.status);
             entry.running = true;
+            entry.paused = false;
+            entry.oom_killed = false;
             entry.started_at = rfc3339_now();
             entry.bound_ports = bound_ports;
+            Some(Arc::clone(&entry.start_notify))
+        } else {
+            None
         }
+    };
+    if let Some(sn) = start_notify {
+        sn.notify_waiters();
     }
     state.emit_event(
         "container",
@@ -1487,11 +2321,725 @@ async fn handle_container_start(state: &Arc<DockerShimState>, id_or_name: &str) 
         &cid,
         json!({ "image": rec.image, "name": rec.name.trim_start_matches('/') }),
     );
+    spawn_container_exit_watcher(Arc::clone(state), cid, active_sandbox_id, rec.tenant);
     DockerHttpResponse::no_content()
 }
 
+/// Watches a running container's guest-supervised process and control-plane
+/// sandbox state so natural exits (`docker run --rm alpine echo hi`) wake
+/// `POST /containers/{id}/wait`, flush logs to `attach`/`logs -f`, emit `die`,
+/// and honor `AutoRemove`.
 #[allow(clippy::too_many_lines)]
-async fn handle_container_stop(state: &Arc<DockerShimState>, id_or_name: &str) -> DockerHttpResponse {
+fn spawn_container_exit_watcher(
+    state: Arc<DockerShimState>,
+    cid: String,
+    sandbox_id: String,
+    tenant: String,
+) {
+    let mut shutdown_rx = state.shutdown_tx.subscribe();
+    tokio::spawn(async move {
+        let mut tick_count: u64 = 0;
+        let mut last_log_len: usize = 0;
+        let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
+        // Skip immediate tick so freshly booted service processes have a brief window to register.
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                _ = interval.tick() => {}
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+            tick_count = tick_count.saturating_add(1);
+
+            let (still_running, is_paused, svc_flag, exec_flag) = {
+                let guard = state.containers.lock().await;
+                let Some(entry) = guard.get(&cid) else {
+                    break;
+                };
+                if entry.sandbox_id != sandbox_id || !entry.running {
+                    break;
+                }
+                (
+                    entry.running,
+                    entry.paused,
+                    Arc::clone(&entry.service_status_supported),
+                    Arc::clone(&entry.exec_fallback_spawned),
+                )
+            };
+            if !still_running {
+                break;
+            }
+
+            let mut queried_service = false;
+            #[cfg(unix)]
+            if !is_paused && let Ok(sb_id) = SandboxId::new(sandbox_id.clone()) {
+                let shard = &state.shards[worker_shard_index(&sandbox_id, state.shards.len())];
+                if svc_flag.load(Ordering::Relaxed) {
+                    let status_res = {
+                        let guard = shard.lock().await;
+                        guard
+                            .agent()
+                            .runtime()
+                            .get_service_process_status(&sb_id, 65_536)
+                    };
+                    match status_res {
+                        Ok(svc_status) => {
+                            queried_service = true;
+                            if svc_status.recent_logs.len() != last_log_len
+                                && !svc_status.recent_logs.is_empty()
+                            {
+                                last_log_len = svc_status.recent_logs.len();
+                                let log_notify = {
+                                    let mut guard = state.containers.lock().await;
+                                    if let Some(entry) = guard.get_mut(&cid) {
+                                        entry.buffered_stdout.clone_from(&svc_status.recent_logs);
+                                        Some(Arc::clone(&entry.log_notify))
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some(ln) = log_notify {
+                                    ln.notify_waiters();
+                                }
+                            }
+                            if svc_status.state == mabox_protocol::ServiceProcessState::Exited {
+                                finalize_container_natural_exit(
+                                    &state,
+                                    &cid,
+                                    &sandbox_id,
+                                    &tenant,
+                                    svc_status.exit_code.unwrap_or(0),
+                                    svc_status.oom_killed,
+                                    Some(svc_status.recent_logs),
+                                )
+                                .await;
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            svc_flag.store(false, Ordering::Relaxed);
+                        }
+                    }
+                }
+                // If `GetServiceProcessStatus` is unsupported (whether detected here or by
+                // an earlier `attach`/`logs` call), launch the container's `entrypoint + cmd`
+                // once via the universal lock-free `/v1/exec` RPC on real VM runtimes.
+                if !svc_flag.load(Ordering::Relaxed) && !exec_flag.swap(true, Ordering::AcqRel) {
+                    let has_vsock = {
+                        let guard = shard.lock().await;
+                        guard.agent().runtime().sandbox_vsock_path(&sb_id).is_some()
+                    };
+                    if has_vsock {
+                        let exec_info = {
+                            let guard = state.containers.lock().await;
+                            guard.get(&cid).map(|entry| {
+                                let mut full = entry.entrypoint.clone();
+                                full.extend(entry.cmd.iter().cloned());
+                                (full, entry.working_dir.clone(), entry.env.clone())
+                            })
+                        };
+                        if let Some((full_cmd, cwd, env)) = exec_info
+                            && !full_cmd.is_empty()
+                        {
+                            spawn_exec_fallback_supervisor(
+                                Arc::clone(&state),
+                                cid.clone(),
+                                sandbox_id.clone(),
+                                tenant.clone(),
+                                full_cmd,
+                                cwd,
+                                env,
+                            );
+                        }
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = (svc_flag, exec_flag);
+
+            // Periodically reconcile against ControlServer (or on every tick when
+            // the runtime backend does not expose ServiceProcessStatus, e.g. InMemory).
+            if !queried_service || tick_count.is_multiple_of(5) {
+                if let Ok(sb) = state
+                    .control_server
+                    .get_sandbox_typed(&tenant, &sandbox_id)
+                    .await
+                {
+                    match sb.observed {
+                        mabox_core::SandboxState::Stopped => {
+                            finalize_container_natural_exit(
+                                &state,
+                                &cid,
+                                &sandbox_id,
+                                &tenant,
+                                0,
+                                false,
+                                None,
+                            )
+                            .await;
+                            break;
+                        }
+                        mabox_core::SandboxState::Failed => {
+                            finalize_container_natural_exit(
+                                &state,
+                                &cid,
+                                &sandbox_id,
+                                &tenant,
+                                1,
+                                false,
+                                None,
+                            )
+                            .await;
+                            break;
+                        }
+                        mabox_core::SandboxState::Paused if !is_paused => {
+                            let mut guard = state.containers.lock().await;
+                            if let Some(entry) = guard.get_mut(&cid) {
+                                entry.paused = true;
+                                "paused".clone_into(&mut entry.status);
+                            }
+                        }
+                        mabox_core::SandboxState::Running if is_paused => {
+                            let mut guard = state.containers.lock().await;
+                            if let Some(entry) = guard.get_mut(&cid) {
+                                entry.paused = false;
+                                "running".clone_into(&mut entry.status);
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    finalize_container_natural_exit(
+                        &state,
+                        &cid,
+                        &sandbox_id,
+                        &tenant,
+                        0,
+                        false,
+                        None,
+                    )
+                    .await;
+                    break;
+                }
+            }
+        }
+    });
+}
+
+/// Compatibility supervisor for guest images whose `mabox-guest-agent` does
+/// not implement `StartServiceProcess`/`GetServiceProcessStatus`: launches the
+/// container's `entrypoint + cmd` via the universal lock-free `/v1/exec` RPC
+/// and finalizes natural exit when the command completes.
+#[cfg(unix)]
+#[allow(clippy::too_many_lines)]
+fn spawn_exec_fallback_supervisor(
+    state: Arc<DockerShimState>,
+    cid: String,
+    sandbox_id: String,
+    tenant: String,
+    full_cmd: Vec<String>,
+    cwd: Option<String>,
+    env: BTreeMap<String, String>,
+) {
+    let mut shutdown_rx = state.shutdown_tx.subscribe();
+    tokio::spawn(async move {
+        let Some((program, args)) = full_cmd.split_first() else {
+            return;
+        };
+        let req_seq = DOCKER_SEQ.fetch_add(1, Ordering::Relaxed);
+        let exec_payload = json!({
+            "tenant": tenant,
+            "sandbox": sandbox_id,
+            "idempotency_key": format!("dkr-main-{}-{req_seq}", &cid[..12]),
+            "request_id": req_seq,
+            "program": program,
+            "args": args,
+            "cwd": cwd,
+            "env": env,
+            "wait_ms": 0,
+        })
+        .to_string()
+        .into_bytes();
+        let (st, raw) = state
+            .control_server
+            .dispatch_json("POST", "/v1/exec?wait_ms=0", None, &exec_payload)
+            .await;
+        if st >= 400 {
+            return;
+        }
+        let mut parsed: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({}));
+        if parsed.get("result").is_none()
+            && let Some(op_id) = parsed["operation_id"].as_str().map(ToOwned::to_owned)
+        {
+            loop {
+                {
+                    let guard = state.containers.lock().await;
+                    let active = guard
+                        .get(&cid)
+                        .is_some_and(|e| e.running && e.sandbox_id == sandbox_id);
+                    if !active {
+                        return;
+                    }
+                }
+                let poll_path = format!("/v1/exec/{op_id}?wait_ms=2000");
+                let poll_fut = state
+                    .control_server
+                    .dispatch_json("GET", &poll_path, None, &[]);
+                let poll_res = tokio::select! {
+                    res = poll_fut => res,
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            return;
+                        }
+                        continue;
+                    }
+                };
+                if poll_res.0 == 200
+                    && let Ok(val) = serde_json::from_slice::<Value>(&poll_res.1)
+                {
+                    let phase = val["phase"].as_str().unwrap_or_default();
+                    if matches!(phase, "Failed" | "Cancelled") {
+                        // A `pause` (with `evict_on_pause`) drops the vsock stream and fails/cancels
+                        // the in-flight exec RPC while preserving the live process inside the VM
+                        // memory snapshot; do not misclassify pause-eviction as a natural exit.
+                        if let Ok(sb) = state
+                            .control_server
+                            .get_sandbox_typed(&tenant, &sandbox_id)
+                            .await
+                            && matches!(
+                                sb.observed,
+                                mabox_core::SandboxState::Paused
+                                    | mabox_core::SandboxState::Running
+                            )
+                        {
+                            return;
+                        }
+                        parsed = val;
+                        break;
+                    }
+                    if val.get("result").is_some() || phase == "Succeeded" {
+                        parsed = val;
+                        break;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+        let res_obj = parsed.get("result").unwrap_or(&parsed);
+        let exit_code = res_obj["exit_code"]
+            .as_i64()
+            .and_then(|c| i32::try_from(c).ok())
+            .unwrap_or(0);
+        let stdout_bytes = json_bytes_or_str(res_obj.get("stdout"));
+        let stderr_bytes = json_bytes_or_str(res_obj.get("stderr"));
+        if !stderr_bytes.is_empty() {
+            let mut guard = state.containers.lock().await;
+            if let Some(entry) = guard.get_mut(&cid)
+                && entry.sandbox_id == sandbox_id
+            {
+                entry.buffered_stderr = stderr_bytes;
+            }
+        }
+        finalize_container_natural_exit(
+            &state,
+            &cid,
+            &sandbox_id,
+            &tenant,
+            exit_code,
+            false,
+            if stdout_bytes.is_empty() {
+                None
+            } else {
+                Some(stdout_bytes)
+            },
+        )
+        .await;
+    });
+}
+
+async fn finalize_container_natural_exit(
+    state: &Arc<DockerShimState>,
+    cid: &str,
+    sandbox_id: &str,
+    tenant: &str,
+    exit_code: i32,
+    oom_killed: bool,
+    final_logs: Option<Vec<u8>>,
+) {
+    state.ingress_manager.unbind_sandbox(sandbox_id).await;
+    let info = {
+        let mut guard = state.containers.lock().await;
+        let Some(entry) = guard.get_mut(cid) else {
+            return;
+        };
+        if !entry.running || entry.sandbox_id != sandbox_id {
+            return;
+        }
+        entry.running = false;
+        entry.paused = false;
+        entry.oom_killed = oom_killed;
+        entry.exit_code = exit_code;
+        "exited".clone_into(&mut entry.status);
+        entry.finished_at = rfc3339_now();
+        entry.bound_ports.clear();
+        if let Some(logs) = final_logs
+            && !logs.is_empty()
+        {
+            entry.buffered_stdout = logs;
+        }
+        (
+            entry.image.clone(),
+            entry.name.clone(),
+            entry.auto_remove,
+            Arc::clone(&entry.log_notify),
+            Arc::clone(&entry.exit_notify),
+        )
+    };
+    let (image, name, auto_remove, log_notify, exit_notify) = info;
+    log_notify.notify_waiters();
+    exit_notify.notify_waiters();
+    state.emit_event(
+        "container",
+        "die",
+        cid,
+        json!({
+            "image": image,
+            "name": name.trim_start_matches('/'),
+            "exitCode": exit_code.to_string(),
+        }),
+    );
+    if auto_remove {
+        if let Ok(sb) = state
+            .control_server
+            .get_sandbox_typed(tenant, sandbox_id)
+            .await
+            && !matches!(
+                sb.observed,
+                mabox_core::SandboxState::Stopped | mabox_core::SandboxState::Failed
+            )
+        {
+            let destroy_body = json!({
+                "op": "destroy",
+                "tenant": tenant,
+                "sandbox": sandbox_id,
+                "expected_revision": sb.revision,
+                "idempotency_key": format!("dkr-autorm-{}-{}", &cid[..12], unix_now_secs()),
+            })
+            .to_string()
+            .into_bytes();
+            let _ = state
+                .control_server
+                .dispatch_json("POST", "/v1/command?wait_ms=10000", None, &destroy_body)
+                .await;
+        }
+        state.containers.lock().await.remove(cid);
+        state.emit_event(
+            "container",
+            "destroy",
+            cid,
+            json!({ "image": image, "name": name.trim_start_matches('/') }),
+        );
+    }
+}
+
+async fn wait_for_shim_operation(
+    state: &Arc<DockerShimState>,
+    op_id: &str,
+    timeout_secs: u64,
+) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    while tokio::time::Instant::now() < deadline {
+        let (ost, oraw) = state
+            .control_server
+            .dispatch_json(
+                "GET",
+                &format!("/v1/operation/{op_id}?wait_ms=2000"),
+                None,
+                &[],
+            )
+            .await;
+        if ost == 200
+            && let Ok(ov) = serde_json::from_slice::<Value>(&oraw)
+        {
+            let op_obj = ov.get("operation").unwrap_or(&ov);
+            let phase = op_obj["phase"].as_str().unwrap_or_default();
+            if phase == "Succeeded" {
+                return Ok(());
+            }
+            if phase == "Failed" || phase == "Cancelled" {
+                return Err(op_obj["error"]
+                    .as_str()
+                    .unwrap_or("sandbox operation failed")
+                    .to_owned());
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    Err(format!("timed out waiting for operation {op_id}"))
+}
+
+async fn handle_container_pause(
+    state: &Arc<DockerShimState>,
+    id_or_name: &str,
+) -> DockerHttpResponse {
+    let Some(cid) = state.resolve_container_id(id_or_name).await else {
+        return DockerHttpResponse::error(404, format!("No such container: {id_or_name}"));
+    };
+    let (tenant, sandbox_id, image, name, running, paused) = {
+        let guard = state.containers.lock().await;
+        let Some(rec) = guard.get(&cid) else {
+            return DockerHttpResponse::error(404, format!("No such container: {id_or_name}"));
+        };
+        (
+            rec.tenant.clone(),
+            rec.sandbox_id.clone(),
+            rec.image.clone(),
+            rec.name.clone(),
+            rec.running,
+            rec.paused,
+        )
+    };
+    if !running {
+        return DockerHttpResponse::error(409, format!("Container {id_or_name} is not running"));
+    }
+    let Ok(sb) = state
+        .control_server
+        .get_sandbox_typed(&tenant, &sandbox_id)
+        .await
+    else {
+        return DockerHttpResponse::error(404, format!("backing sandbox {sandbox_id} not found"));
+    };
+    if paused && sb.observed == mabox_core::SandboxState::Paused {
+        return DockerHttpResponse::error(409, format!("Container {id_or_name} is already paused"));
+    }
+    let seq = DOCKER_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pause_body = json!({
+        "op": "pause",
+        "tenant": tenant,
+        "sandbox": sandbox_id,
+        "expected_revision": sb.revision,
+        "checkpoint_id": format!("dkr-pause-{}-{seq}", &cid[..12]),
+        "idempotency_key": format!("dkr-pause-{}-{seq}", &cid[..12]),
+    })
+    .to_string()
+    .into_bytes();
+    let (status, raw) = state
+        .control_server
+        .dispatch_json("POST", "/v1/command?wait_ms=30000", None, &pause_body)
+        .await;
+    if status >= 400 {
+        return DockerHttpResponse::error(
+            500,
+            format!("failed pausing sandbox: {}", String::from_utf8_lossy(&raw)),
+        );
+    }
+    if let Ok(val) = serde_json::from_slice::<Value>(&raw)
+        && let Some(op_id) = val["operation_id"].as_str()
+        && let Err(err) = wait_for_shim_operation(state, op_id, 30).await
+    {
+        return DockerHttpResponse::error(500, err);
+    }
+    {
+        let mut guard = state.containers.lock().await;
+        if let Some(entry) = guard.get_mut(&cid) {
+            entry.paused = true;
+            "paused".clone_into(&mut entry.status);
+        }
+    }
+    state.emit_event(
+        "container",
+        "pause",
+        &cid,
+        json!({ "image": image, "name": name.trim_start_matches('/') }),
+    );
+    DockerHttpResponse::no_content()
+}
+
+async fn handle_container_unpause(
+    state: &Arc<DockerShimState>,
+    id_or_name: &str,
+) -> DockerHttpResponse {
+    let Some(cid) = state.resolve_container_id(id_or_name).await else {
+        return DockerHttpResponse::error(404, format!("No such container: {id_or_name}"));
+    };
+    let (tenant, sandbox_id, image, name, paused) = {
+        let guard = state.containers.lock().await;
+        let Some(rec) = guard.get(&cid) else {
+            return DockerHttpResponse::error(404, format!("No such container: {id_or_name}"));
+        };
+        (
+            rec.tenant.clone(),
+            rec.sandbox_id.clone(),
+            rec.image.clone(),
+            rec.name.clone(),
+            rec.paused,
+        )
+    };
+    let Ok(sb) = state
+        .control_server
+        .get_sandbox_typed(&tenant, &sandbox_id)
+        .await
+    else {
+        return DockerHttpResponse::error(404, format!("backing sandbox {sandbox_id} not found"));
+    };
+    if !paused && sb.observed != mabox_core::SandboxState::Paused {
+        return DockerHttpResponse::error(409, format!("Container {id_or_name} is not paused"));
+    }
+    let seq = DOCKER_SEQ.fetch_add(1, Ordering::Relaxed);
+    let wake_body = if sb.assigned_node.is_none() {
+        let cp_id = sb
+            .checkpoint
+            .as_ref()
+            .map_or_default(|c| c.checkpoint_id.as_str());
+        json!({
+            "op": "restore",
+            "tenant": tenant,
+            "sandbox": sandbox_id,
+            "node_id": state.node_id,
+            "checkpoint_id": cp_id,
+            "expected_revision": sb.revision,
+            "idempotency_key": format!("dkr-unpause-restore-{}-{seq}", &cid[..12]),
+        })
+    } else {
+        json!({
+            "op": "resume",
+            "tenant": tenant,
+            "sandbox": sandbox_id,
+            "expected_revision": sb.revision,
+            "idempotency_key": format!("dkr-unpause-{}-{seq}", &cid[..12]),
+        })
+    }
+    .to_string()
+    .into_bytes();
+    let (status, raw) = state
+        .control_server
+        .dispatch_json("POST", "/v1/command?wait_ms=30000", None, &wake_body)
+        .await;
+    if status >= 400 {
+        return DockerHttpResponse::error(
+            500,
+            format!("failed resuming sandbox: {}", String::from_utf8_lossy(&raw)),
+        );
+    }
+    if let Ok(val) = serde_json::from_slice::<Value>(&raw)
+        && let Some(op_id) = val["operation_id"].as_str()
+        && let Err(err) = wait_for_shim_operation(state, op_id, 30).await
+    {
+        return DockerHttpResponse::error(500, err);
+    }
+    {
+        let mut guard = state.containers.lock().await;
+        if let Some(entry) = guard.get_mut(&cid) {
+            entry.paused = false;
+            entry.running = true;
+            "running".clone_into(&mut entry.status);
+        }
+    }
+    state.emit_event(
+        "container",
+        "unpause",
+        &cid,
+        json!({ "image": image, "name": name.trim_start_matches('/') }),
+    );
+    DockerHttpResponse::no_content()
+}
+
+async fn handle_container_restart(
+    state: &Arc<DockerShimState>,
+    id_or_name: &str,
+) -> DockerHttpResponse {
+    let Some(cid) = state.resolve_container_id(id_or_name).await else {
+        return DockerHttpResponse::error(404, format!("No such container: {id_or_name}"));
+    };
+    let (running, paused, auto_remove) = {
+        let mut guard = state.containers.lock().await;
+        let Some(rec) = guard.get_mut(&cid) else {
+            return DockerHttpResponse::error(404, format!("No such container: {id_or_name}"));
+        };
+        // Temporarily suppress auto_remove during restart stop so the container record survives.
+        let ar = rec.auto_remove;
+        rec.auto_remove = false;
+        (rec.running, rec.paused, ar)
+    };
+    if paused {
+        let _ = handle_container_unpause(state, &cid).await;
+    }
+    if running || paused {
+        let stop_resp = handle_container_stop(state, &cid).await;
+        if stop_resp.status >= 400 {
+            if auto_remove && let Some(rec) = state.containers.lock().await.get_mut(&cid) {
+                rec.auto_remove = true;
+            }
+            return stop_resp;
+        }
+    }
+    if auto_remove && let Some(rec) = state.containers.lock().await.get_mut(&cid) {
+        rec.auto_remove = true;
+    }
+    let start_resp = handle_container_start(state, &cid).await;
+    if start_resp.status == 204 || start_resp.status == 304 {
+        let (image, name) = {
+            let guard = state.containers.lock().await;
+            guard.get(&cid).map_or_else(
+                || (String::new(), String::new()),
+                |r| (r.image.clone(), r.name.clone()),
+            )
+        };
+        state.emit_event(
+            "container",
+            "restart",
+            &cid,
+            json!({ "image": image, "name": name.trim_start_matches('/') }),
+        );
+        DockerHttpResponse::no_content()
+    } else {
+        start_resp
+    }
+}
+
+async fn handle_containers_prune(state: &Arc<DockerShimState>) -> DockerHttpResponse {
+    let mut deleted = Vec::new();
+    let mut events = Vec::new();
+    {
+        let mut guard = state.containers.lock().await;
+        let to_remove: Vec<String> = guard
+            .iter()
+            .filter(|(_, rec)| !rec.running && !rec.paused)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for cid in to_remove {
+            if let Some(removed) = guard.remove(&cid) {
+                events.push((cid.clone(), removed.image, removed.name, removed.sandbox_id));
+                deleted.push(cid);
+            }
+        }
+    }
+    for (cid, image, name, sb_id) in events {
+        state.ingress_manager.unbind_sandbox(&sb_id).await;
+        state.emit_event(
+            "container",
+            "destroy",
+            &cid,
+            json!({ "image": image, "name": name.trim_start_matches('/') }),
+        );
+    }
+    DockerHttpResponse::json(
+        200,
+        json!({
+            "ContainersDeleted": deleted,
+            "SpaceReclaimed": 0,
+        }),
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+async fn handle_container_stop(
+    state: &Arc<DockerShimState>,
+    id_or_name: &str,
+) -> DockerHttpResponse {
     let Some(cid) = state.resolve_container_id(id_or_name).await else {
         return DockerHttpResponse::error(404, format!("No such container: {id_or_name}"));
     };
@@ -1513,11 +3061,47 @@ async fn handle_container_stop(state: &Arc<DockerShimState>, id_or_name: &str) -
 
     let mut destroy_rev = 0u64;
     let mut destroy_terminal = true;
-    if let Ok(sb) = state
+    if let Ok(mut sb) = state
         .control_server
         .get_sandbox_typed(&tenant, &sandbox_id)
         .await
     {
+        // A sandbox preempt-paused across a `mabox dev` restart has `assigned_node = None`;
+        // restore it onto the local node first so `destroy` can cleanly reclaim it.
+        if sb.assigned_node.is_none()
+            && sb.observed == mabox_core::SandboxState::Paused
+            && let Some(cp) = sb.checkpoint.as_ref()
+        {
+            let restore_seq = DOCKER_SEQ.fetch_add(1, Ordering::Relaxed);
+            let restore_body = json!({
+                "op": "restore",
+                "tenant": tenant,
+                "sandbox": sandbox_id,
+                "node_id": state.node_id,
+                "checkpoint_id": cp.checkpoint_id,
+                "expected_revision": sb.revision,
+                "idempotency_key": format!("dkr-stop-restore-{}-{restore_seq}", &cid[..12]),
+            })
+            .to_string()
+            .into_bytes();
+            let (rst, rraw) = state
+                .control_server
+                .dispatch_json("POST", "/v1/command?wait_ms=15000", None, &restore_body)
+                .await;
+            if rst < 400
+                && let Ok(rval) = serde_json::from_slice::<Value>(&rraw)
+                && let Some(op_id) = rval["operation_id"].as_str()
+            {
+                let _ = wait_for_shim_operation(state, op_id, 15).await;
+            }
+            if let Ok(refreshed) = state
+                .control_server
+                .get_sandbox_typed(&tenant, &sandbox_id)
+                .await
+            {
+                sb = refreshed;
+            }
+        }
         destroy_rev = sb.revision;
         let destroy_body = json!({
             "op": "destroy",
@@ -1550,9 +3134,7 @@ async fn handle_container_stop(state: &Arc<DockerShimState>, id_or_name: &str) -
                 if ost == 200
                     && let Ok(ov) = serde_json::from_slice::<Value>(&oraw)
                 {
-                    let phase = ov
-                        .get("operation")
-                        .unwrap_or(&ov)["phase"]
+                    let phase = ov.get("operation").unwrap_or(&ov)["phase"]
                         .as_str()
                         .unwrap_or_default();
                     if matches!(phase, "Succeeded" | "Failed" | "Cancelled") {
@@ -1600,11 +3182,14 @@ async fn handle_container_stop(state: &Arc<DockerShimState>, id_or_name: &str) -
         return DockerHttpResponse::error(500, format!("stop barrier not satisfied: {err}"));
     }
 
+    // Ensure any reconciler tick that raced with `destroy` has its port listener dropped.
+    state.ingress_manager.unbind_sandbox(&sandbox_id).await;
     let auto_remove = {
         let mut guard = state.containers.lock().await;
         if let Some(entry) = guard.get_mut(&cid) {
             "exited".clone_into(&mut entry.status);
             entry.running = false;
+            entry.paused = false;
             entry.finished_at = rfc3339_now();
             entry.bound_ports.clear();
             entry.auto_remove
@@ -1659,7 +3244,10 @@ async fn handle_container_delete(
         let _ = handle_container_stop(state, &cid).await;
     }
     if let Some(removed) = state.containers.lock().await.remove(&cid) {
-        state.ingress_manager.unbind_sandbox(&removed.sandbox_id).await;
+        state
+            .ingress_manager
+            .unbind_sandbox(&removed.sandbox_id)
+            .await;
         state.emit_event(
             "container",
             "destroy",
@@ -1670,7 +3258,10 @@ async fn handle_container_delete(
     DockerHttpResponse::no_content()
 }
 
-async fn handle_container_wait(state: &Arc<DockerShimState>, id_or_name: &str) -> DockerHttpResponse {
+async fn handle_container_wait(
+    state: &Arc<DockerShimState>,
+    id_or_name: &str,
+) -> DockerHttpResponse {
     let Some(cid) = state.resolve_container_id(id_or_name).await else {
         return DockerHttpResponse::error(404, format!("No such container: {id_or_name}"));
     };
@@ -1725,6 +3316,15 @@ async fn handle_container_list(state: &Arc<DockerShimState>, query: &str) -> Doc
                 })
             })
             .collect();
+        let status_label = if rec.paused {
+            "Up (Paused)".to_owned()
+        } else if rec.running {
+            "Up".to_owned()
+        } else if rec.status == "created" {
+            "Created".to_owned()
+        } else {
+            format!("Exited ({})", rec.exit_code)
+        };
         items.push(json!({
             "Id": rec.id,
             "Names": [rec.name],
@@ -1735,7 +3335,7 @@ async fn handle_container_list(state: &Arc<DockerShimState>, query: &str) -> Doc
             "Ports": ports,
             "Labels": rec.labels,
             "State": rec.status,
-            "Status": if rec.running { "Up" } else { "Exited (0)" },
+            "Status": status_label,
             "HostConfig": { "NetworkMode": rec.network_mode },
             "NetworkSettings": {
                 "Networks": {
@@ -1796,9 +3396,9 @@ async fn handle_container_inspect(
             "State": {
                 "Status": rec.status,
                 "Running": rec.running,
-                "Paused": false,
+                "Paused": rec.paused,
                 "Restarting": false,
-                "OOMKilled": false,
+                "OOMKilled": rec.oom_killed,
                 "Dead": false,
                 "Pid": i32::from(rec.running),
                 "ExitCode": rec.exit_code,
@@ -1838,6 +3438,33 @@ async fn handle_container_inspect(
     )
 }
 
+fn tail_log_lines(buf: &[u8], tail_param: Option<&str>) -> Vec<u8> {
+    let Some(raw) = tail_param
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all")
+    else {
+        return buf.to_vec();
+    };
+    let Ok(n) = raw.parse::<usize>() else {
+        return buf.to_vec();
+    };
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut lines_seen = 0_usize;
+    let mut start_idx = 0_usize;
+    for (idx, &b) in buf.iter().enumerate().rev() {
+        if b == b'\n' && idx + 1 < buf.len() {
+            lines_seen += 1;
+            if lines_seen == n {
+                start_idx = idx + 1;
+                break;
+            }
+        }
+    }
+    buf[start_idx..].to_vec()
+}
+
 async fn handle_container_logs(
     state: &Arc<DockerShimState>,
     id_or_name: &str,
@@ -1846,8 +3473,9 @@ async fn handle_container_logs(
     let Some(cid) = state.resolve_container_id(id_or_name).await else {
         return DockerHttpResponse::error(404, format!("No such container: {id_or_name}"));
     };
-    let _params = parse_query_params(query);
-    let (sandbox_id, tty, mut stdout_buf, stderr_buf) = {
+    let params = parse_query_params(query);
+    let tail = params.get("tail").map(String::as_str);
+    let (sandbox_id, tty, mut stdout_buf, stderr_buf, svc_flag) = {
         let guard = state.containers.lock().await;
         let Some(rec) = guard.get(&cid) else {
             return DockerHttpResponse::error(404, format!("No such container: {id_or_name}"));
@@ -1857,18 +3485,33 @@ async fn handle_container_logs(
             rec.tty,
             rec.buffered_stdout.clone(),
             rec.buffered_stderr.clone(),
+            Arc::clone(&rec.service_status_supported),
         )
     };
     #[cfg(unix)]
-    if let Ok(sb_id) = SandboxId::new(sandbox_id.clone()) {
+    if svc_flag.load(Ordering::Relaxed)
+        && let Ok(sb_id) = SandboxId::new(sandbox_id.clone())
+    {
         let shard = &state.shards[worker_shard_index(&sandbox_id, state.shards.len())];
         let guard = shard.lock().await;
-        if let Ok(status) = guard.agent().runtime().get_service_process_status(&sb_id, 65_536)
-            && !status.recent_logs.is_empty()
+        match guard
+            .agent()
+            .runtime()
+            .get_service_process_status(&sb_id, 65_536)
         {
-            stdout_buf = status.recent_logs;
+            Ok(status) if !status.recent_logs.is_empty() => {
+                stdout_buf = status.recent_logs;
+            }
+            Ok(_) => {}
+            Err(_) => {
+                svc_flag.store(false, Ordering::Relaxed);
+            }
         }
     }
+    #[cfg(not(unix))]
+    let _ = svc_flag;
+    stdout_buf = tail_log_lines(&stdout_buf, tail);
+    let stderr_buf = tail_log_lines(&stderr_buf, tail);
 
     let body = if tty {
         let mut combined = stdout_buf;
@@ -1909,7 +3552,10 @@ async fn handle_container_archive_get(
         (rec.tenant.clone(), rec.sandbox_id.clone())
     };
     let params = parse_query_params(query);
-    let target_path = params.get("path").cloned().unwrap_or_else(|| "/".to_owned());
+    let target_path = params
+        .get("path")
+        .cloned()
+        .unwrap_or_else(|| "/".to_owned());
     let path_stat_json = json!({
         "name": Path::new(&target_path)
             .file_name()
@@ -1971,7 +3617,10 @@ async fn handle_container_archive_put(
         (rec.tenant.clone(), rec.sandbox_id.clone())
     };
     let params = parse_query_params(query);
-    let target_path = params.get("path").cloned().unwrap_or_else(|| "/".to_owned());
+    let target_path = params
+        .get("path")
+        .cloned()
+        .unwrap_or_else(|| "/".to_owned());
     let (status, raw) = state
         .control_server
         .dispatch_json(
@@ -2133,12 +3782,7 @@ async fn handle_exec_start<S>(
         while tokio::time::Instant::now() < deadline {
             let (st, poll_raw) = state
                 .control_server
-                .dispatch_json(
-                    "GET",
-                    &format!("/v1/exec/{op_id}?wait_ms=5000"),
-                    None,
-                    &[],
-                )
+                .dispatch_json("GET", &format!("/v1/exec/{op_id}?wait_ms=5000"), None, &[])
                 .await;
             if st == 200
                 && let Ok(val) = serde_json::from_slice::<Value>(&poll_raw)
@@ -2206,26 +3850,310 @@ async fn handle_exec_start<S>(
     }
 }
 
+async fn write_chunked_frame<S>(stream: &mut S, data: &[u8]) -> std::io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    if data.is_empty() {
+        return Ok(());
+    }
+    let header = format!("{:x}\r\n", data.len());
+    stream.write_all(header.as_bytes()).await?;
+    stream.write_all(data).await?;
+    stream.write_all(b"\r\n").await?;
+    stream.flush().await
+}
+
+fn format_docker_stream_bytes(tty: bool, stream_id: u8, bytes: &[u8]) -> Vec<u8> {
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    if tty {
+        bytes.to_vec()
+    } else {
+        encode_docker_mux_frame(stream_id, bytes)
+    }
+}
+
+/// Streams live container output for `GET /containers/{id}/logs?follow=1` using
+/// HTTP/1.1 chunked transfer encoding until the container exits or the client disconnects.
+async fn handle_container_logs_follow<S>(
+    stream: &mut S,
+    state: &Arc<DockerShimState>,
+    id_or_name: &str,
+    query: &str,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let Some(cid) = state.resolve_container_id(id_or_name).await else {
+        let resp = DockerHttpResponse::error(404, format!("No such container: {id_or_name}"));
+        let _ = write_http_response(stream, &resp, false).await;
+        return;
+    };
+    let params = parse_query_params(query);
+    let tail = params.get("tail").map(String::as_str);
+    let (tty, log_notify, exit_notify) = {
+        let guard = state.containers.lock().await;
+        let Some(rec) = guard.get(&cid) else {
+            let resp = DockerHttpResponse::error(404, format!("No such container: {id_or_name}"));
+            let _ = write_http_response(stream, &resp, false).await;
+            return;
+        };
+        (
+            rec.tty,
+            Arc::clone(&rec.log_notify),
+            Arc::clone(&rec.exit_notify),
+        )
+    };
+    let ctype = if tty {
+        "application/vnd.docker.raw-stream"
+    } else {
+        "application/vnd.docker.multiplexed-stream"
+    };
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nTransfer-Encoding: chunked\r\nApi-Version: {DOCKER_API_VERSION}\r\n\r\n"
+    );
+    if stream.write_all(header.as_bytes()).await.is_err() {
+        return;
+    }
+
+    let mut shutdown_rx = state.shutdown_tx.subscribe();
+
+    // Emit initial snapshot (honoring `tail` when specified).
+    let (init_out, init_err, still_running) = snapshot_container_logs(state, &cid).await;
+    let mut sent_stdout_len = init_out.len();
+    let mut sent_stderr_len = init_err.len();
+    let first_out = format_docker_stream_bytes(tty, 1, &tail_log_lines(&init_out, tail));
+    let first_err = format_docker_stream_bytes(tty, 2, &tail_log_lines(&init_err, tail));
+    if write_chunked_frame(stream, &first_out).await.is_err()
+        || write_chunked_frame(stream, &first_err).await.is_err()
+    {
+        return;
+    }
+
+    if still_running {
+        loop {
+            tokio::select! {
+                () = log_notify.notified() => {}
+                () = exit_notify.notified() => {}
+                () = tokio::time::sleep(std::time::Duration::from_millis(120)) => {}
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+            let (cur_out, cur_err, running) = snapshot_container_logs(state, &cid).await;
+            if cur_out.len() > sent_stdout_len {
+                let delta = format_docker_stream_bytes(tty, 1, &cur_out[sent_stdout_len..]);
+                sent_stdout_len = cur_out.len();
+                if write_chunked_frame(stream, &delta).await.is_err() {
+                    return;
+                }
+            }
+            if cur_err.len() > sent_stderr_len {
+                let delta = format_docker_stream_bytes(tty, 2, &cur_err[sent_stderr_len..]);
+                sent_stderr_len = cur_err.len();
+                if write_chunked_frame(stream, &delta).await.is_err() {
+                    return;
+                }
+            }
+            if !running {
+                break;
+            }
+        }
+    }
+    let _ = stream.write_all(b"0\r\n\r\n").await;
+    let _ = stream.flush().await;
+}
+
+async fn snapshot_container_logs(
+    state: &Arc<DockerShimState>,
+    cid: &str,
+) -> (Vec<u8>, Vec<u8>, bool) {
+    let (sandbox_id, mut stdout_buf, stderr_buf, running, svc_flag) = {
+        let guard = state.containers.lock().await;
+        let Some(rec) = guard.get(cid) else {
+            return (Vec::new(), Vec::new(), false);
+        };
+        (
+            rec.sandbox_id.clone(),
+            rec.buffered_stdout.clone(),
+            rec.buffered_stderr.clone(),
+            rec.running || rec.paused,
+            Arc::clone(&rec.service_status_supported),
+        )
+    };
+    #[cfg(unix)]
+    if svc_flag.load(Ordering::Relaxed)
+        && let Ok(sb_id) = SandboxId::new(sandbox_id.clone())
+    {
+        let shard = &state.shards[worker_shard_index(&sandbox_id, state.shards.len())];
+        let guard = shard.lock().await;
+        match guard
+            .agent()
+            .runtime()
+            .get_service_process_status(&sb_id, 65_536)
+        {
+            Ok(status) if !status.recent_logs.is_empty() => {
+                stdout_buf = status.recent_logs;
+            }
+            Ok(_) => {}
+            Err(_) => {
+                svc_flag.store(false, Ordering::Relaxed);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = svc_flag;
+    (stdout_buf, stderr_buf, running)
+}
+
+#[allow(clippy::too_many_lines)]
 async fn handle_container_attach<S>(
     stream: &mut S,
     state: &Arc<DockerShimState>,
     id_or_name: &str,
+    query: &str,
     wants_upgrade: bool,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let logs_resp = handle_container_logs(state, id_or_name, "stdout=1&stderr=1").await;
-    if wants_upgrade && logs_resp.status == 200 {
-        let header = format!(
-            "HTTP/1.1 101 UPGRADED\r\nContent-Type: {}\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nApi-Version: {DOCKER_API_VERSION}\r\n\r\n",
-            logs_resp.content_type
-        );
-        if stream.write_all(header.as_bytes()).await.is_ok() {
-            let _ = stream.write_all(&logs_resp.body).await;
-            let _ = stream.flush().await;
-        }
+    let Some(cid) = state.resolve_container_id(id_or_name).await else {
+        let resp = DockerHttpResponse::error(404, format!("No such container: {id_or_name}"));
+        let _ = write_http_response(stream, &resp, false).await;
+        return;
+    };
+    let params = parse_query_params(query);
+    let stream_live = params.get("stream").map_or(wants_upgrade, |v| {
+        v == "1" || v.eq_ignore_ascii_case("true")
+    });
+    let include_logs = params
+        .get("logs")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+
+    let (tty, initial_status, start_notify, log_notify, exit_notify) = {
+        let guard = state.containers.lock().await;
+        let Some(rec) = guard.get(&cid) else {
+            let resp = DockerHttpResponse::error(404, format!("No such container: {id_or_name}"));
+            let _ = write_http_response(stream, &resp, false).await;
+            return;
+        };
+        (
+            rec.tty,
+            rec.status.clone(),
+            Arc::clone(&rec.start_notify),
+            Arc::clone(&rec.log_notify),
+            Arc::clone(&rec.exit_notify),
+        )
+    };
+    let ctype = if tty {
+        "application/vnd.docker.raw-stream"
     } else {
+        "application/vnd.docker.multiplexed-stream"
+    };
+
+    // Standard Docker CLI protocol: respond `101 UPGRADED` immediately BEFORE waiting
+    // for `POST /containers/{id}/start` so `docker run` can proceed to start the container.
+    if wants_upgrade {
+        let header = format!(
+            "HTTP/1.1 101 UPGRADED\r\nContent-Type: {ctype}\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nApi-Version: {DOCKER_API_VERSION}\r\n\r\n"
+        );
+        if stream.write_all(header.as_bytes()).await.is_err() || stream.flush().await.is_err() {
+            return;
+        }
+    } else if !stream_live {
+        let logs_resp = handle_container_logs(state, &cid, "stdout=1&stderr=1").await;
         let _ = write_http_response(stream, &logs_resp, false).await;
+        return;
+    } else {
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nApi-Version: {DOCKER_API_VERSION}\r\n\r\n"
+        );
+        if stream.write_all(header.as_bytes()).await.is_err() || stream.flush().await.is_err() {
+            return;
+        }
+    }
+
+    let mut sent_stdout_len = 0_usize;
+    let mut sent_stderr_len = 0_usize;
+    let mut shutdown_rx = state.shutdown_tx.subscribe();
+
+    if include_logs {
+        let (init_out, init_err, _) = snapshot_container_logs(state, &cid).await;
+        sent_stdout_len = init_out.len();
+        sent_stderr_len = init_err.len();
+        let out_bytes = format_docker_stream_bytes(tty, 1, &init_out);
+        let err_bytes = format_docker_stream_bytes(tty, 2, &init_err);
+        if (!out_bytes.is_empty() && stream.write_all(&out_bytes).await.is_err())
+            || (!err_bytes.is_empty() && stream.write_all(&err_bytes).await.is_err())
+            || stream.flush().await.is_err()
+        {
+            return;
+        }
+    }
+
+    if !stream_live {
+        return;
+    }
+
+    // If attached before `start` (`docker run`), wait up to 30s for `start` to arrive.
+    if initial_status == "created" {
+        let start_wait = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let status_now = state
+                    .containers
+                    .lock()
+                    .await
+                    .get(&cid)
+                    .map(|r| r.status.clone());
+                match status_now.as_deref() {
+                    Some("created") => {
+                        tokio::select! {
+                            () = start_notify.notified() => {}
+                            changed = shutdown_rx.changed() => {
+                                if changed.is_err() || *shutdown_rx.borrow() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    _ => return,
+                }
+            }
+        });
+        let _ = start_wait.await;
+    }
+
+    loop {
+        let (cur_out, cur_err, running) = snapshot_container_logs(state, &cid).await;
+        if cur_out.len() > sent_stdout_len {
+            let delta = format_docker_stream_bytes(tty, 1, &cur_out[sent_stdout_len..]);
+            sent_stdout_len = cur_out.len();
+            if stream.write_all(&delta).await.is_err() || stream.flush().await.is_err() {
+                return;
+            }
+        }
+        if cur_err.len() > sent_stderr_len {
+            let delta = format_docker_stream_bytes(tty, 2, &cur_err[sent_stderr_len..]);
+            sent_stderr_len = cur_err.len();
+            if stream.write_all(&delta).await.is_err() || stream.flush().await.is_err() {
+                return;
+            }
+        }
+        if !running {
+            break;
+        }
+        tokio::select! {
+            () = log_notify.notified() => {}
+            () = exit_notify.notified() => {}
+            () = tokio::time::sleep(std::time::Duration::from_millis(120)) => {}
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -2734,7 +4662,9 @@ mod tests {
             body: Option<&str>,
             upgrade: bool,
         ) -> (u16, String) {
-            let mut s = tokio::net::UnixStream::connect(sock).await.expect("connect sock");
+            let mut s = tokio::net::UnixStream::connect(sock)
+                .await
+                .expect("connect sock");
             let body_bytes = body.map_or(&[][..], str::as_bytes);
             let mut raw = format!(
                 "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n",
@@ -2896,7 +4826,421 @@ mod tests {
         assert_eq!(st, 204);
 
         running.shutdown().await;
-        assert!(!sock_path.exists(), "docker.sock must be cleaned up on shutdown");
+        assert!(
+            !sock_path.exists(),
+            "docker.sock must be cleaned up on shutdown"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn register_docker_context_writes_valid_meta_and_preserves_config() {
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-docker-ctx-test-{}-{}",
+            std::process::id(),
+            unix_now_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let cfg_path = dir.join("config.json");
+        std::fs::write(
+            &cfg_path,
+            r#"{"auths":{"example.com":{"auth":"abc"}},"currentContext":"colima"}"#,
+        )
+        .expect("write initial config");
+
+        let sock = PathBuf::from("/tmp/mabox-test/docker.sock");
+        let meta_path =
+            register_docker_context_in(&dir, "mabox", &sock, false).expect("register context");
+        assert!(meta_path.is_file());
+        let meta: Value =
+            serde_json::from_slice(&std::fs::read(&meta_path).expect("read meta")).expect("json");
+        assert_eq!(meta["Name"], "mabox");
+        assert_eq!(
+            meta["Endpoints"]["docker"]["Host"],
+            "unix:///tmp/mabox-test/docker.sock"
+        );
+        // Without set_current, existing currentContext must remain untouched.
+        let cfg: Value =
+            serde_json::from_slice(&std::fs::read(&cfg_path).expect("read cfg")).expect("json");
+        assert_eq!(cfg["currentContext"], "colima");
+        assert_eq!(cfg["auths"]["example.com"]["auth"], "abc");
+
+        // With set_current=true, currentContext flips to "mabox" while preserving auths.
+        register_docker_context_in(&dir, "mabox", &sock, true).expect("set current context");
+        let cfg2: Value =
+            serde_json::from_slice(&std::fs::read(&cfg_path).expect("read cfg2")).expect("json");
+        assert_eq!(cfg2["currentContext"], "mabox");
+        assert_eq!(cfg2["auths"]["example.com"]["auth"], "abc");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unpack_build_context_tar_accepts_gzip_and_rejects_traversal() {
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-build-tar-test-{}-{}",
+            std::process::id(),
+            unix_now_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        // Valid gzipped tar with Dockerfile
+        let mut tar_buf = Vec::new();
+        {
+            let gz = flate2::write::GzEncoder::new(&mut tar_buf, flate2::Compression::fast());
+            let mut builder = tar::Builder::new(gz);
+            let data = b"FROM alpine:3.20\nCMD [\"echo\", \"ok\"]\n";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "Dockerfile", &data[..])
+                .expect("append Dockerfile");
+            builder
+                .into_inner()
+                .expect("finish tar")
+                .finish()
+                .expect("finish gz");
+        }
+        unpack_build_context_tar(&tar_buf, &dir).expect("unpack valid gzip tar");
+        assert!(dir.join("Dockerfile").is_file());
+
+        // Malicious tar with symlink must fail closed
+        let mut bad_tar = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut bad_tar);
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            header.set_mode(0o777);
+            header.set_cksum();
+            builder
+                .append_link(&mut header, "link", "/etc/passwd")
+                .expect("append symlink");
+            builder.finish().expect("finish bad tar");
+        }
+        assert!(unpack_build_context_tar(&bad_tar, &dir).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    async fn uds_req_bytes(
+        sock: &Path,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        upgrade: bool,
+    ) -> (u16, String) {
+        let mut stream = tokio::net::UnixStream::connect(sock)
+            .await
+            .expect("connect docker.sock");
+        let payload = body.unwrap_or(&[]);
+        let upgrade_hdr = if upgrade {
+            "Connection: Upgrade\r\nUpgrade: tcp\r\n"
+        } else {
+            "Connection: close\r\n"
+        };
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{upgrade_hdr}Content-Length: {}\r\n\r\n",
+            payload.len()
+        );
+        stream.write_all(req.as_bytes()).await.expect("write head");
+        if !payload.is_empty() {
+            stream.write_all(payload).await.expect("write body");
+        }
+        stream.flush().await.expect("flush");
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.expect("read resp");
+        let text = String::from_utf8_lossy(&resp).into_owned();
+        let status_code = text
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let body_str = text
+            .split_once("\r\n\r\n")
+            .map_or_else(String::new, |(_, b)| b.to_owned());
+        (status_code, body_str)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn docker_shim_build_tag_pause_unpause_restart_prune_rehydrate_and_natural_exit_e2e() {
+        let dir = std::env::temp_dir().join(format!("mbx-dkr-full-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sock_path = dir.join("docker.sock");
+        let mut opts = crate::dev_server::DevServerOptions::local_defaults(
+            "127.0.0.1:0".to_owned(),
+            dir.clone(),
+            "docker-shim-full-test".to_owned(),
+            mabox_node::RuntimeSelection::InMemory,
+            crate::dev_server::LocalStoreKind::Sqlite,
+        );
+        opts.docker_sock = Some(sock_path.clone());
+        let running = crate::dev_server::start_dev_server(opts)
+            .await
+            .expect("start dev server with docker shim");
+
+        // 1. POST /build with tarred Dockerfile
+        let mut build_tar = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut build_tar);
+            let df = b"FROM alpine:3.20\nENV APP_ENV=prod\nEXPOSE 8080\nCMD [\"echo\", \"hi\"]\n";
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(df.len() as u64);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            builder
+                .append_data(&mut hdr, "Dockerfile", &df[..])
+                .expect("append Dockerfile");
+            builder.finish().expect("finish tar");
+        }
+        let (st, build_out) = uds_req_bytes(
+            &sock_path,
+            "POST",
+            "/v1.45/build?t=my-app:v1&t=my-app:latest",
+            Some(&build_tar),
+            false,
+        )
+        .await;
+        assert_eq!(st, 200, "build response: {build_out}");
+        assert!(build_out.contains("Successfully built"));
+        assert!(build_out.contains("Successfully tagged my-app:v1"));
+
+        // 2. POST /images/{name}/tag
+        let (st, _) = uds_req_bytes(
+            &sock_path,
+            "POST",
+            "/v1.45/images/my-app:v1/tag?repo=my-app&tag=stable",
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(st, 201);
+        let (st, _) = uds_req_bytes(
+            &sock_path,
+            "GET",
+            "/v1.45/images/my-app:stable/json",
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(st, 200);
+
+        // 3. Create + Start container from built image
+        let create_body = br#"{"Image":"my-app:stable","HostConfig":{}}"#;
+        let (st, create_out) = uds_req_bytes(
+            &sock_path,
+            "POST",
+            "/v1.45/containers/create?name=web-app",
+            Some(create_body),
+            false,
+        )
+        .await;
+        assert_eq!(st, 201, "create: {create_out}");
+        let cid = serde_json::from_str::<Value>(&create_out).unwrap()["Id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (st, start_out) = uds_req_bytes(
+            &sock_path,
+            "POST",
+            &format!("/v1.45/containers/{cid}/start"),
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(st, 204, "start: {start_out}");
+
+        // 4. Pause & Unpause (native mabox memory-preserving pause/resume)
+        let (st, pause_out) = uds_req_bytes(
+            &sock_path,
+            "POST",
+            "/v1.45/containers/web-app/pause",
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(st, 204, "pause: {pause_out}");
+        let (st, insp_paused) = uds_req_bytes(
+            &sock_path,
+            "GET",
+            "/v1.45/containers/web-app/json",
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(st, 200);
+        let insp_val: Value = serde_json::from_str(&insp_paused).unwrap();
+        assert_eq!(insp_val["State"]["Paused"], json!(true));
+        let (st, info_out) = uds_req_bytes(&sock_path, "GET", "/v1.45/info", None, false).await;
+        assert_eq!(st, 200);
+        assert_eq!(
+            serde_json::from_str::<Value>(&info_out).unwrap()["ContainersPaused"],
+            json!(1)
+        );
+
+        let (st, unpause_out) = uds_req_bytes(
+            &sock_path,
+            "POST",
+            "/v1.45/containers/web-app/unpause",
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(st, 204, "unpause: {unpause_out}");
+        let (st, insp_resumed) = uds_req_bytes(
+            &sock_path,
+            "GET",
+            "/v1.45/containers/web-app/json",
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(st, 200);
+        let insp_resumed_val: Value = serde_json::from_str(&insp_resumed).unwrap();
+        assert_eq!(insp_resumed_val["State"]["Paused"], json!(false));
+        assert_eq!(insp_resumed_val["State"]["Running"], json!(true));
+
+        // 5. Restart container (must increment start_generation and succeed cleanly)
+        let (st, restart_out) = uds_req_bytes(
+            &sock_path,
+            "POST",
+            "/v1.45/containers/web-app/restart",
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(st, 204, "restart: {restart_out}");
+
+        // 6. Restart rehydration: fresh DockerShimState against the same ControlServer
+        let rehydrated_state = Arc::new(DockerShimState::new(
+            Arc::clone(&running.control_server),
+            Arc::new(Vec::new()),
+            Arc::new(LocalIngressManager::new(
+                Arc::clone(&running.control_server),
+                Arc::new(Vec::new()),
+            )),
+            "docker-shim-full-test".to_owned(),
+        ));
+        let restored_count = rehydrated_state.rehydrate_from_control_server().await;
+        assert!(restored_count >= 1, "expected web-app to be rehydrated");
+        assert!(
+            rehydrated_state
+                .resolve_container_id("web-app")
+                .await
+                .is_some(),
+            "rehydrated shim must resolve web-app by container name"
+        );
+        rehydrated_state.signal_shutdown();
+
+        // 7. Natural exit detection -> wakes POST /containers/{id}/wait + AutoRemove
+        let (st, rm_create_out) = uds_req_bytes(
+            &sock_path,
+            "POST",
+            "/v1.45/containers/create?name=oneshot-rm",
+            Some(br#"{"Image":"alpine:3.20","Cmd":["true"],"HostConfig":{"AutoRemove":true}}"#),
+            false,
+        )
+        .await;
+        assert_eq!(st, 201);
+        let rm_cid = serde_json::from_str::<Value>(&rm_create_out).unwrap()["Id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (st, _) = uds_req_bytes(
+            &sock_path,
+            "POST",
+            &format!("/v1.45/containers/{rm_cid}/start"),
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(st, 204);
+
+        let wait_sock = sock_path.clone();
+        let wait_cid = rm_cid.clone();
+        let wait_task = tokio::spawn(async move {
+            uds_req_bytes(
+                &wait_sock,
+                "POST",
+                &format!("/v1.45/containers/{wait_cid}/wait"),
+                None,
+                false,
+            )
+            .await
+        });
+
+        // Simulate external/natural sandbox exit in ControlServer
+        let sb_id = format!("dkr-{}", &rm_cid[..12]);
+        let sb = running
+            .control_server
+            .get_sandbox_typed("default", &sb_id)
+            .await
+            .expect("get backing sandbox");
+        let destroy_body = json!({
+            "op": "destroy",
+            "tenant": "default",
+            "sandbox": sb_id,
+            "expected_revision": sb.revision,
+            "idempotency_key": "test-natural-exit",
+        })
+        .to_string()
+        .into_bytes();
+        let _ = running
+            .control_server
+            .dispatch_json("POST", "/v1/command?wait_ms=5000", None, &destroy_body)
+            .await;
+
+        let (wait_st, wait_body) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), wait_task)
+                .await
+                .expect("wait must unblock on natural exit")
+                .expect("wait task join");
+        assert_eq!(wait_st, 200);
+        assert_eq!(
+            serde_json::from_str::<Value>(&wait_body).unwrap()["StatusCode"],
+            json!(0)
+        );
+        // AutoRemove should remove the container automatically.
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let (st_gone, _) = uds_req_bytes(
+            &sock_path,
+            "GET",
+            &format!("/v1.45/containers/{rm_cid}/json"),
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(
+            st_gone, 404,
+            "AutoRemove container should be deleted on exit"
+        );
+
+        // 8. Stop web-app then POST /containers/prune
+        let (st, _) = uds_req_bytes(
+            &sock_path,
+            "POST",
+            "/v1.45/containers/web-app/stop",
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(st, 204);
+        let (st, prune_out) =
+            uds_req_bytes(&sock_path, "POST", "/v1.45/containers/prune", None, false).await;
+        assert_eq!(st, 200, "prune: {prune_out}");
+        let prune_val: Value = serde_json::from_str(&prune_out).unwrap();
+        let deleted = prune_val["ContainersDeleted"].as_array().unwrap();
+        assert!(deleted.iter().any(|v| v.as_str() == Some(cid.as_str())));
+
+        running.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

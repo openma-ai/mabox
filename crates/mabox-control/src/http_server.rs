@@ -3631,10 +3631,8 @@ impl ControlServer {
             mabox_core::SandboxState::Paused | mabox_core::SandboxState::Dormant
         ) {
             if rec.assigned_node.is_some() {
-                let idem = IdempotencyKey::new(format!(
-                    "wake-{tenant}-{sandbox}-rev{}",
-                    rec.revision
-                ))?;
+                let idem =
+                    IdempotencyKey::new(format!("wake-{tenant}-{sandbox}-rev{}", rec.revision))?;
                 let op = self
                     .repo
                     .request_node_command(
@@ -18094,6 +18092,65 @@ async fn handle_hyper_request_with_peer_and_hook(
                     .expect("valid intercepted body response");
                 return Ok(resp);
             }
+            InterceptDecision::ConsumeBodyWithHeaders {
+                max_body_bytes,
+                handler,
+            } => {
+                let collected = match tokio::time::timeout(
+                    Duration::from_secs(60),
+                    Limited::new(request.into_body(), max_body_bytes).collect(),
+                )
+                .await
+                {
+                    Ok(Ok(bytes)) => bytes.to_bytes().to_vec(),
+                    Ok(Err(error)) => {
+                        let resp = Response::builder()
+                            .status(StatusCode::PAYLOAD_TOO_LARGE)
+                            .header(CONTENT_TYPE, "application/json")
+                            .body(
+                                Full::new(Bytes::from(
+                                    serde_json::json!({
+                                        "error": format!("invalid or oversized request body: {error}")
+                                    })
+                                    .to_string(),
+                                ))
+                                .boxed(),
+                            )
+                            .expect("valid intercepted 413 response");
+                        return Ok(resp);
+                    }
+                    Err(_) => {
+                        let resp = Response::builder()
+                            .status(StatusCode::REQUEST_TIMEOUT)
+                            .header(CONTENT_TYPE, "application/json")
+                            .body(
+                                Full::new(Bytes::from(
+                                    serde_json::json!({ "error": "request body read timed out" })
+                                        .to_string(),
+                                ))
+                                .boxed(),
+                            )
+                            .expect("valid intercepted 408 response");
+                        return Ok(resp);
+                    }
+                };
+                let (status, headers, body) = handler(collected).await;
+                let code =
+                    StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                let mut builder = Response::builder().status(code);
+                for (name, val) in headers {
+                    if let (Ok(hn), Ok(hv)) = (
+                        hyper::header::HeaderName::from_bytes(name.as_bytes()),
+                        hyper::header::HeaderValue::from_str(&val),
+                    ) {
+                        builder = builder.header(hn, hv);
+                    }
+                }
+                let resp = builder
+                    .body(Full::new(Bytes::from(body)).boxed())
+                    .expect("valid intercepted proxied response");
+                return Ok(resp);
+            }
         }
     }
     let started = Instant::now();
@@ -18484,6 +18541,17 @@ pub type InterceptBodyHandler = Box<
         > + Send,
 >;
 
+/// Callback invoked once the full HTTP request body has been collected for an
+/// intercepted route that returns custom response headers (e.g. local
+/// `*.mabox.localhost` HTTP reverse proxy).
+pub type InterceptHeadersBodyHandler = Box<
+    dyn FnOnce(
+            Vec<u8>,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = (u16, Vec<(String, String)>, Vec<u8>)> + Send>,
+        > + Send,
+>;
+
 /// Decision returned by an [`HttpUpgradeInterceptor`].
 pub enum InterceptDecision {
     /// Do not intercept; dispatch through standard [`ControlServer`] routes.
@@ -18504,6 +18572,12 @@ pub enum InterceptDecision {
     ConsumeBody {
         max_body_bytes: usize,
         handler: InterceptBodyHandler,
+    },
+    /// Collect the HTTP request body up to `max_body_bytes` and run `handler`,
+    /// preserving custom upstream HTTP response headers.
+    ConsumeBodyWithHeaders {
+        max_body_bytes: usize,
+        handler: InterceptHeadersBodyHandler,
     },
 }
 

@@ -423,21 +423,36 @@ mabox template build my-app -f ./Dockerfile --context . --build-arg PY_VER=3.12
 mabox template build my-app -f ./Dockerfile --build-engine buildkit
 ```
 
-### Opt-In Docker Engine API Shim (`~/.mabox/docker.sock`)
+### Opt-In Docker Engine API Shim (`~/.mabox/docker.sock`) & Zero-Config `*.mabox.localhost`
 
-`mabox dev` remains zero-config by default. Pass `--docker-sock` (or run `mabox docker-shim`) to expose a scoped Docker Engine API Unix socket for standard `docker` commands and **Testcontainers**:
+`mabox dev` remains zero-config by default. Pass `--docker-sock` (or run `mabox docker-shim`) to expose a scoped Docker Engine API Unix socket and automatically register the `mabox` Docker CLI context (`--use-context` also sets it as the active context):
 
 ```bash
-# Start local dev server with opt-in Docker Engine API socket (default ~/.mabox/docker.sock)
-mabox dev --docker-sock
+# Start local dev server with Docker Engine API socket & register `mabox` Docker context
+mabox docker-shim
+# Or make `mabox` your active Docker context immediately:
+# mabox docker-shim --use-context
 
-# Point Docker CLI or Testcontainers at mabox
-export DOCKER_HOST=unix://$HOME/.mabox/docker.sock
+# Switch once with standard Docker CLI (no per-shell DOCKER_HOST needed)
+docker context use mabox
+
+# Standard Docker workflow: build, tag, run, attach/logs -f, pause/unpause, restart, prune
+docker build -t my-app:dev .
 docker run -d --name redis -p 6379:6379 -v redis-data:/data redis:7-alpine
+docker run --rm alpine:3.20 echo "hello from mabox"
 docker ps
 docker exec redis redis-cli ping
-docker logs redis
-docker stop redis && docker rm redis
+docker logs -f redis
+docker pause redis && docker unpause redis   # backed by native mabox memory pause/resume
+docker restart redis
+docker stop redis && docker container prune
+
+# Zero-config local domains (RFC 6761, zero /etc/hosts, zero sudo, auto-wakes paused sandboxes)
+curl http://my-app.mabox.localhost:8080/
+curl http://8080-my-app.mabox.localhost:8080/
+
+# Mix Docker CLI with mabox-native O(1) CoW branching by Docker container name
+mabox fork redis --id redis-branch
 ```
 
 Unsupported privileged or host-namespace options (`--privileged`, `--network=host`, `--pid=host`, `--cap-add`, `docker.sock` DinD bind mounts, Swarm, and `docker push`) fail closed with `501 Not Implemented`.

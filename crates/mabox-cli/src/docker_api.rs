@@ -4972,7 +4972,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn docker_shim_build_tag_pause_unpause_restart_prune_rehydrate_and_natural_exit_e2e() {
-        let dir = std::env::temp_dir().join(format!("mbx-dkr-full-{}", std::process::id(),));
+        let dir = std::env::temp_dir().join(format!("mbx-dkr-full-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let sock_path = dir.join("docker.sock");
         let mut opts = crate::dev_server::DevServerOptions::local_defaults(

@@ -34,17 +34,17 @@ concurrency:
 jobs:
   build-server-binaries:
     name: Build production server binaries (${{ matrix.arch }})
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ matrix.arch == 'x86_64' && vars.MABOX_AWS_CI_DISABLED != 'true' && fromJSON('["self-hosted","linux","x64","mabox-aws-16c"]') || matrix.fallback_runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: x86_64
-            runner: ubuntu-latest
+            fallback_runner: ubuntu-latest
             gnu_target: x86_64-unknown-linux-gnu
             musl_target: x86_64-unknown-linux-musl
           - arch: aarch64
-            runner: ubuntu-24.04-arm
+            fallback_runner: ubuntu-24.04-arm
             gnu_target: aarch64-unknown-linux-gnu
             musl_target: aarch64-unknown-linux-musl
     steps:
@@ -61,10 +61,13 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends \
             pkg-config libssl-dev musl-tools clang cmake
-      - name: Build release server, edge, worker, shim, ublk & static guest-agent binaries
+      - name: Build release CLI, server, edge, worker, shim, ublk & static guest-agent binaries
+        env:
+          CARGO_BUILD_JOBS: 6
         run: |
           set -euo pipefail
           cargo build --release --locked \
+            --bin mabox \
             --bin mabox-control-server \
             --bin mabox-edge-proxy \
             --bin mabox-node-agent \
@@ -73,19 +76,25 @@ jobs:
           cargo build --release --locked \
             --target "${{ matrix.musl_target }}" \
             --bin mabox-guest-agent
-      - name: Package production binary bundle and SHA-256
+      - name: Package production, CLI, and server binary bundles with SHA-256
         env:
           ARCH: ${{ matrix.arch }}
+          GNU_TARGET: ${{ matrix.gnu_target }}
           MUSL_TARGET: ${{ matrix.musl_target }}
           SHORT_SHA: ${{ github.sha }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && inputs.release_tag || 'nightly' }}
         run: |
           set -euo pipefail
           SHA8="${SHORT_SHA:0:8}"
           STAGE="${RUNNER_TEMP}/mabox-prod-bins-${ARCH}"
+          CLI_STAGE="${RUNNER_TEMP}/mabox-cli-${ARCH}"
+          SRV_STAGE="${RUNNER_TEMP}/mabox-server-${ARCH}"
           DIST="${RUNNER_TEMP}/dist"
           ARCHIVE="mabox-prod-bins-linux-${ARCH}-${SHA8}.tar.gz"
-          rm -rf "$STAGE" "$DIST"
-          mkdir -p "$STAGE" "$DIST"
+          CLI_ARCHIVE="mabox-${RELEASE_TAG}-${GNU_TARGET}.tar.gz"
+          SRV_ARCHIVE="mabox-server-${RELEASE_TAG}-${GNU_TARGET}.tar.gz"
+          rm -rf "$STAGE" "$CLI_STAGE" "$SRV_STAGE" "$DIST"
+          mkdir -p "$STAGE" "$CLI_STAGE" "$SRV_STAGE" "$DIST"
           for bin in mabox-control-server mabox-edge-proxy mabox-node-agent mabox-vm-shim mabox-ublk-daemon; do
             install -m 0755 "target/release/${bin}" "${STAGE}/${bin}"
           done
@@ -94,20 +103,34 @@ jobs:
           tar -C "$STAGE" -czf "${DIST}/${ARCHIVE}" .
           # Stable alias name for latest-artifact downloaders
           cp -f "${DIST}/${ARCHIVE}" "${DIST}/mabox-prod-bins-linux-${ARCH}.tar.gz"
+
+          # Standard install.sh-compatible CLI & server tarballs
+          install -m 0755 "target/release/mabox" "${CLI_STAGE}/mabox"
+          cp README.md LICENSE "$CLI_STAGE/"
+          tar -C "$CLI_STAGE" -czf "${DIST}/${CLI_ARCHIVE}" mabox README.md LICENSE
+
+          install -m 0755 "target/release/mabox-control-server" "${SRV_STAGE}/mabox-control-server"
+          install -m 0755 "target/release/mabox-node-agent" "${SRV_STAGE}/mabox-node-agent"
+          cp README.md LICENSE "$SRV_STAGE/"
+          tar -C "$SRV_STAGE" -czf "${DIST}/${SRV_ARCHIVE}" \
+            mabox-control-server mabox-node-agent README.md LICENSE
+
           (
             cd "$DIST"
             sha256sum "$ARCHIVE" > "${ARCHIVE}.sha256"
             sha256sum "mabox-prod-bins-linux-${ARCH}.tar.gz" > "mabox-prod-bins-linux-${ARCH}.tar.gz.sha256"
+            sha256sum "$CLI_ARCHIVE" > "${CLI_ARCHIVE}.sha256"
+            sha256sum "$SRV_ARCHIVE" > "${SRV_ARCHIVE}.sha256"
           )
           ls -lh "$DIST"
-          cat "${DIST}/${ARCHIVE}.sha256"
+          cat "${DIST}/${ARCHIVE}.sha256" "${DIST}/${CLI_ARCHIVE}.sha256" "${DIST}/${SRV_ARCHIVE}.sha256"
       - uses: actions/upload-artifact@v4
         with:
           name: mabox-prod-bins-linux-${{ matrix.arch }}
           retention-days: 30
           path: |
-            ${{ runner.temp }}/dist/mabox-prod-bins-linux-${{ matrix.arch }}*.tar.gz
-            ${{ runner.temp }}/dist/mabox-prod-bins-linux-${{ matrix.arch }}*.sha256
+            ${{ runner.temp }}/dist/mabox-*.tar.gz
+            ${{ runner.temp }}/dist/mabox-*.sha256
 
   build-guest-assets:
     name: Build Firecracker, vmlinux & dev-rootfs.ext4 (x86_64)
@@ -200,11 +223,11 @@ jobs:
             ${{ runner.temp }}/dist-guest/mabox-prod-guest-assets-linux-x86_64.tar.zst.sha256
 
   publish-release:
-    name: Publish prebuilt production artifacts to GitHub Release
+    name: Publish prebuilt production & server artifacts to GitHub Release
     needs:
       - build-server-binaries
       - build-guest-assets
-    if: always() && github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && needs.build-server-binaries.result == 'success' && (needs.build-guest-assets.result == 'success' || needs.build-guest-assets.result == 'skipped')
+    if: always() && needs.build-server-binaries.result == 'success' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.release_tag != ''))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -215,23 +238,32 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ inputs.release_tag }}
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && inputs.release_tag || 'nightly' }}
           TARGET_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           cd dist
           cat *.sha256 > PROD_SHA256SUMS
+          cat mabox-server-*.tar.gz.sha256 > SERVER_SHA256SUMS
+          ls -1 mabox-*.tar.gz.sha256 | grep -Ev '^mabox-(prod-bins|server)-' | xargs cat > CLI_SHA256SUMS
           cat PROD_SHA256SUMS
+          FILES=(*.tar.gz *.sha256 PROD_SHA256SUMS SERVER_SHA256SUMS CLI_SHA256SUMS)
+          if compgen -G "*.tar.zst" >/dev/null; then
+            FILES+=(*.tar.zst)
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" *.tar.gz *.tar.zst *.sha256 PROD_SHA256SUMS --clobber 2>/dev/null \
-              || gh release upload "$TAG" *.tar.gz *.sha256 PROD_SHA256SUMS --clobber
-          else
-            FILES=(*.tar.gz *.sha256 PROD_SHA256SUMS)
-            if compgen -G "*.tar.zst" >/dev/null; then
-              FILES+=(*.tar.zst)
+            gh release upload "$TAG" "${FILES[@]}" --clobber
+            if [[ "$TAG" == "nightly" ]]; then
+              gh release edit "$TAG" \
+                --target "$TARGET_SHA" \
+                --notes "Rolling prebuilt Linux x86_64 and aarch64 binaries from main (${TARGET_SHA:0:12})."
             fi
-            gh release create "$TAG" "${FILES[@]}" \
-              --target "$TARGET_SHA" \
-              --title "mabox ${TAG}" \
-              --generate-notes
+          else
+            CREATE_FLAGS=(--target "$TARGET_SHA" --title "mabox ${TAG}")
+            if [[ "$TAG" == "nightly" ]]; then
+              CREATE_FLAGS+=(--prerelease --notes "Rolling prebuilt Linux x86_64 and aarch64 binaries from main (${TARGET_SHA:0:12}).")
+            else
+              CREATE_FLAGS+=(--generate-notes)
+            fi
+            gh release create "$TAG" "${FILES[@]}" "${CREATE_FLAGS[@]}"
           fi

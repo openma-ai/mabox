@@ -1101,7 +1101,7 @@ fn build_control_backend_runtime(
             cfg.profiles = profiles.clone();
             if emit_banner {
                 eprintln!(
-                    "mabox-node-agent control transport ready runtime=gvisor preset={} platform={} network={} overlayfs={} pull_oci={} ro_rootfs={} nvproxy={} gpus={} cuda_checkpoint={} cpu_ratio={} mem_ratio={} node_id={node_id} pool={node_pool} endpoint={control_endpoint} capacity_cpu={initial_cpu} capacity_memory_mib={detected_mem}",
+                    "mabox-node-agent control transport ready runtime=gvisor preset={} platform={} network={} overlayfs={} pull_oci={} ro_rootfs={} nvproxy={} gpus={} cuda_checkpoint={} remote_storage={} cpu_ratio={} mem_ratio={} node_id={node_id} pool={node_pool} endpoint={control_endpoint} capacity_cpu={initial_cpu} capacity_memory_mib={detected_mem}",
                     host_settings.host_preset.as_str(),
                     platform.as_str(),
                     network_mode.as_str(),
@@ -1111,6 +1111,7 @@ fn build_control_backend_runtime(
                     cfg.nvproxy,
                     capacity_gpus,
                     cfg.cuda_checkpoint_available(),
+                    cfg.storage.as_ref().is_some_and(LayerStore::has_remote),
                     host_settings.overcommit.cpu_ratio,
                     host_settings.overcommit.memory_ratio,
                 );
@@ -1363,7 +1364,10 @@ fn build_control_backend_runtime(
             let detected_mem = explicit_capacity_memory_mib
                 .or_else(detect_local_host_memory_mib)
                 .unwrap_or(4096);
-            let cfg = LinuxNamespaceConfig::new(state_dir.join("linux-ns"), rootfs);
+            let mut cfg = LinuxNamespaceConfig::new(state_dir.join("linux-ns"), rootfs);
+            if let Some(storage) = shared_storage {
+                cfg.storage = storage;
+            }
             if emit_banner {
                 eprintln!(
                     "mabox-node-agent control transport ready runtime=linux-ns node_id={node_id} endpoint={control_endpoint} capacity_memory_mib={detected_mem}"
@@ -1695,6 +1699,34 @@ fn serve_control(
             .then(|| Arc::new(StdMutex::new(BTreeSet::new())))
     });
 
+    // Construct the shared node-wide `LayerStore` (including any configured
+    // remote object store such as S3/R2/GCS/OSS + Peer CAS fallback) BEFORE
+    // building the initial runtime shard for every non-Firecracker backend
+    // (`GVisor`, `Crun`, `Isolate`, `LinuxNamespace`, `AppleVz`) as well as
+    // `CacheOnly` nodes (Issue #279). Firecracker builds its own tuned
+    // `LayerStore` inside `runtime_from_env_with_peers`.
+    let prebuilt_shared_storage = if node_role.is_cache_only()
+        || matches!(
+            backend_kind,
+            RuntimeBackendKind::GVisor
+                | RuntimeBackendKind::Crun
+                | RuntimeBackendKind::Isolate
+                | RuntimeBackendKind::LinuxNamespace
+                | RuntimeBackendKind::AppleVz
+        ) {
+        Some(build_node_shared_layer_store(
+            backend_kind,
+            node_role.is_cache_only(),
+            &state_dir,
+            &unified_nvme_budget,
+            storage_min_free_bytes,
+            Some(peer_hints.clone()),
+            Some(peer_client_config.clone()),
+        )?)
+    } else {
+        None
+    };
+
     let (first_runtime, profiles, overcommit, fallback_memory_mib) = build_control_backend_runtime(
         backend_kind,
         &host_report,
@@ -1715,7 +1747,7 @@ fn serve_control(
             explicit_capacity_memory_mib
         },
         true,
-        None,
+        prebuilt_shared_storage.clone(),
         None,
         None,
         shared_macos_slots.clone(),
@@ -1727,25 +1759,8 @@ fn serve_control(
     // Share ONE initialized LayerStore (and its single GcsObjectStore Tokio runtime,
     // `known_remote`, `verified_cache`, and `lazy_memory_cache`), ONE node-wide
     // pre-allocated `TapSlotPool`, and ONE bounded `CheckpointUploadManager` pool
-    // across all worker shards. For `NodeRole::CacheOnly`, construct a dedicated
-    // NVMe `LayerStore` wired directly to the configured upstream object store
-    // without requiring microVM host capabilities.
-    let shared_storage = if node_role.is_cache_only() {
-        let storage_backend =
-            env::var("MABOX_STORAGE_BACKEND").unwrap_or_else(|_| "local".to_owned());
-        let endpoint = env::var("MABOX_OBJECT_STORE_ENDPOINT").ok();
-        let remote_backend = build_remote_artifact_backend(&storage_backend, endpoint.as_deref())?;
-        let cache_root = state_dir.join("storage");
-        let store_cfg = LayerStoreConfig {
-            hot_cache_capacity_bytes: unified_nvme_budget.total_capacity_bytes(),
-            warm_cache_capacity_bytes: unified_nvme_budget.total_capacity_bytes(),
-            ..LayerStoreConfig::default()
-        };
-        let store = match remote_backend {
-            Some(remote) => LayerStore::with_backend(cache_root, store_cfg, remote),
-            None => LayerStore::with_config(cache_root, store_cfg),
-        }
-        .with_shared_nvme_budget(Arc::clone(&unified_nvme_budget));
+    // across all worker shards.
+    let shared_storage = if let Some(store) = prebuilt_shared_storage {
         Some(store)
     } else {
         first_runtime
@@ -4430,6 +4445,85 @@ fn build_remote_artifact_backend(
     }
 }
 
+fn node_shared_layer_store_root(
+    backend_kind: RuntimeBackendKind,
+    is_cache_only: bool,
+    state_dir: &std::path::Path,
+) -> PathBuf {
+    if is_cache_only {
+        state_dir.join("storage")
+    } else {
+        match backend_kind {
+            RuntimeBackendKind::GVisor => state_dir.join("gvisor").join("storage"),
+            RuntimeBackendKind::Crun => state_dir.join("crun").join("cas"),
+            RuntimeBackendKind::Isolate => state_dir.join("isolate").join("cas"),
+            RuntimeBackendKind::LinuxNamespace => state_dir.join("linux-ns").join("cas"),
+            RuntimeBackendKind::AppleVz => state_dir.join("vz").join("cas"),
+            _ => state_dir.join("storage"),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_node_shared_layer_store(
+    backend_kind: RuntimeBackendKind,
+    is_cache_only: bool,
+    state_dir: &std::path::Path,
+    remote_backend: Option<Arc<dyn mabox_storage::ArtifactBackend>>,
+    unified_nvme_budget: &Arc<SharedNvmeCacheBudget>,
+    storage_min_free_bytes: Option<u64>,
+    peer_hints: Option<PeerHintDirectory>,
+    peer_client_config: Option<PeerClientConfig>,
+) -> LayerStore {
+    let cache_root = node_shared_layer_store_root(backend_kind, is_cache_only, state_dir);
+    let store_cfg = LayerStoreConfig {
+        hot_cache_capacity_bytes: unified_nvme_budget.total_capacity_bytes(),
+        warm_cache_capacity_bytes: unified_nvme_budget.total_capacity_bytes(),
+        ..LayerStoreConfig::default()
+    };
+    let store = match (remote_backend, is_cache_only, peer_hints) {
+        (Some(remote), false, Some(hints)) => {
+            let effective = Arc::new(PeerFallbackBackend::new(
+                Some(remote),
+                hints,
+                peer_client_config.unwrap_or_default(),
+            )) as Arc<dyn mabox_storage::ArtifactBackend>;
+            LayerStore::with_backend(cache_root, store_cfg, effective)
+        }
+        (Some(remote), _, _) => LayerStore::with_backend(cache_root, store_cfg, remote),
+        (None, _, _) => LayerStore::with_config(cache_root, store_cfg),
+    }
+    .with_shared_nvme_budget(Arc::clone(unified_nvme_budget));
+    if let Some(min_free_bytes) = storage_min_free_bytes {
+        store.set_host_disk_min_free_bytes(min_free_bytes);
+    }
+    store
+}
+
+fn build_node_shared_layer_store(
+    backend_kind: RuntimeBackendKind,
+    is_cache_only: bool,
+    state_dir: &std::path::Path,
+    unified_nvme_budget: &Arc<SharedNvmeCacheBudget>,
+    storage_min_free_bytes: Option<u64>,
+    peer_hints: Option<PeerHintDirectory>,
+    peer_client_config: Option<PeerClientConfig>,
+) -> Result<LayerStore, Box<dyn std::error::Error>> {
+    let storage_backend = env::var("MABOX_STORAGE_BACKEND").unwrap_or_else(|_| "local".to_owned());
+    let endpoint = env::var("MABOX_OBJECT_STORE_ENDPOINT").ok();
+    let remote_backend = build_remote_artifact_backend(&storage_backend, endpoint.as_deref())?;
+    Ok(assemble_node_shared_layer_store(
+        backend_kind,
+        is_cache_only,
+        state_dir,
+        remote_backend,
+        unified_nvme_budget,
+        storage_min_free_bytes,
+        peer_hints,
+        peer_client_config,
+    ))
+}
+
 #[allow(clippy::too_many_lines)]
 fn runtime_from_storage_backend_with_peers(
     config: FirecrackerRuntimeConfig,
@@ -5978,5 +6072,74 @@ MemAvailable:   12000000 kB
             .map(ToOwned::to_owned)
             .collect();
         assert!(super::parse_cli_invocation(&bad_args).is_err());
+    }
+
+    #[test]
+    fn shared_layer_store_wires_remote_backend_for_gvisor_crun_and_linux_ns() {
+        let base = std::env::temp_dir().join(format!(
+            "mabox-node-agent-shared-store-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("mkdir");
+
+        assert_eq!(
+            super::node_shared_layer_store_root(super::RuntimeBackendKind::GVisor, false, &base),
+            base.join("gvisor").join("storage")
+        );
+        assert_eq!(
+            super::node_shared_layer_store_root(super::RuntimeBackendKind::Crun, false, &base),
+            base.join("crun").join("cas")
+        );
+        assert_eq!(
+            super::node_shared_layer_store_root(
+                super::RuntimeBackendKind::LinuxNamespace,
+                false,
+                &base
+            ),
+            base.join("linux-ns").join("cas")
+        );
+        assert_eq!(
+            super::node_shared_layer_store_root(super::RuntimeBackendKind::GVisor, true, &base),
+            base.join("storage")
+        );
+
+        let budget = Arc::new(mabox_storage::SharedNvmeCacheBudget::new(64 * 1024 * 1024));
+        let remote_obj = mabox_storage::FilesystemObjectStore::new(base.join("remote-obj"));
+        let remote_backend: Arc<dyn mabox_storage::ArtifactBackend> =
+            Arc::new(mabox_storage::ObjectArtifactBackend::new(remote_obj));
+
+        let gv_store = super::assemble_node_shared_layer_store(
+            super::RuntimeBackendKind::GVisor,
+            false,
+            &base,
+            Some(Arc::clone(&remote_backend)),
+            &budget,
+            Some(128 * 1024 * 1024),
+            Some(mabox_node::PeerHintDirectory::default()),
+            Some(mabox_node::PeerClientConfig::default()),
+        );
+        assert!(
+            gv_store.has_remote(),
+            "gVisor store must wire remote backend"
+        );
+        assert_eq!(gv_store.host_disk_min_free_bytes(), 128 * 1024 * 1024);
+
+        let local_store = super::assemble_node_shared_layer_store(
+            super::RuntimeBackendKind::Crun,
+            false,
+            &base,
+            None,
+            &budget,
+            None,
+            Some(mabox_node::PeerHintDirectory::default()),
+            Some(mabox_node::PeerClientConfig::default()),
+        );
+        assert!(
+            !local_store.has_remote(),
+            "local-only store must remain non-remote"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

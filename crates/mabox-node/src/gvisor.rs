@@ -103,6 +103,23 @@ const GVISOR_PROXY_CA_REL: &str = "etc/mabox/proxy-ca.pem";
 const GVISOR_PROXY_CA_PATH: &str = "/etc/mabox/proxy-ca.pem";
 const GVISOR_PAUSE_GUEST_PATH: &str = "/.mabox/pause";
 const DEFAULT_DNS_SERVERS: &[&str] = &["1.1.1.1", "8.8.8.8"];
+/// Filename prefix of gVisor Sentry's internal overlay/tmpfs backing filestore
+/// created inside the bundle `upper/` directory (`lisafs:self` / `--overlay2=root:self`).
+///
+/// When `runsc checkpoint` writes `runsc-image/pages.img`, the Sentry filestore
+/// is already captured losslessly inside the checkpoint image; archiving
+/// `.gvisor.filestore.*` again into `rootfs.tar` causes 3×–4× local disk
+/// amplification on non-reflink `ext4` volumes (Issue #279).
+pub const GVISOR_FILESTORE_PREFIX: &str = ".gvisor.filestore.";
+
+/// Returns `true` when `entry_name` is a gVisor internal Sentry filestore file
+/// (`.gvisor.filestore.*`).
+#[must_use]
+pub fn is_gvisor_filestore_entry(entry_name: &std::ffi::OsStr) -> bool {
+    entry_name
+        .to_str()
+        .is_some_and(|name| name.starts_with(GVISOR_FILESTORE_PREFIX))
+}
 
 /// OCI annotation instructing gVisor's Sentry to mount an immutable host `.erofs`
 /// image directly as the rootfs lower layer (bypassing Gofer/LISAFS).
@@ -128,8 +145,8 @@ pub struct RunscErofsCapabilities {
     pub detail: Option<String>,
 }
 
-/// Pure, cross-platform parser evaluating `runsc --version` and `runsc --help`
-/// output for native in-Sentry EROFS & `--overlay2` readiness.
+/// Pure, cross-platform parser evaluating `runsc --version` and `runsc flags` /
+/// `runsc --help` output for native in-Sentry EROFS & `--overlay2` readiness.
 #[must_use]
 pub fn parse_runsc_erofs_probe(version_out: &str, help_out: &str) -> RunscErofsCapabilities {
     let runsc_version = version_out
@@ -166,6 +183,24 @@ pub fn parse_runsc_erofs_probe(version_out: &str, help_out: &str) -> RunscErofsC
     }
 }
 
+fn run_runsc_probe_command(runsc_bin: &Path, args: &[&str], require_success: bool) -> String {
+    Command::new(runsc_bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .ok()
+        .filter(|o| !require_success || o.status.success())
+        .map_or_default(|o| {
+            format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            )
+        })
+}
+
 fn parse_runsc_release_date(version_out: &str) -> Option<u32> {
     let idx = version_out.find("release-")?;
     let rest = &version_out[idx + "release-".len()..];
@@ -179,8 +214,11 @@ fn parse_runsc_release_date(version_out: &str) -> Option<u32> {
 
 /// Probes `runsc_bin` for native in-Sentry EROFS & `--overlay2=root:self` support.
 ///
-/// Fails closed (`supported: false`) when `runsc_bin` is missing, older than
-/// `release-20230508`, or disabled via `MABOX_GVISOR_EROFS_DISABLE=1`.
+/// Queries `runsc --version` (falling back to `runsc version`) plus `runsc flags`
+/// (where `runsc release-2026+` moved top-level flags including `--overlay2`) and
+/// `runsc --help` for backward compatibility. Fails closed (`supported: false`)
+/// when `runsc_bin` is missing, older than `release-20230508`, or disabled via
+/// `MABOX_GVISOR_EROFS_DISABLE=1`.
 #[must_use]
 pub fn probe_runsc_erofs_support(runsc_bin: &Path) -> RunscErofsCapabilities {
     if env::var("MABOX_GVISOR_EROFS_DISABLE").is_ok_and(|raw| {
@@ -197,38 +235,23 @@ pub fn probe_runsc_erofs_support(runsc_bin: &Path) -> RunscErofsCapabilities {
         };
     }
 
-    let version_out = Command::new(runsc_bin)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map_or_default(|o| {
-            format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&o.stdout),
-                String::from_utf8_lossy(&o.stderr)
-            )
-        });
+    let mut version_out = run_runsc_probe_command(runsc_bin, &["--version"], true);
+    if version_out.trim().is_empty() {
+        version_out = run_runsc_probe_command(runsc_bin, &["version"], true);
+    }
 
-    let help_out = Command::new(runsc_bin)
-        .arg("--help")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .ok()
-        .map_or_default(|o| {
-            format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&o.stdout),
-                String::from_utf8_lossy(&o.stderr)
-            )
-        });
+    // `runsc release-2026+` moved global flags (`--overlay2`, etc.) from `runsc --help`
+    // into `runsc flags`. Probe both and combine so both 2023–2025 and 2026+ releases
+    // accurately report `--overlay2` readiness.
+    let flags_out = run_runsc_probe_command(runsc_bin, &["flags"], false);
+    let help_out = run_runsc_probe_command(runsc_bin, &["--help"], false);
+    let combined_flags_and_help = if flags_out.trim().is_empty() {
+        help_out
+    } else {
+        format!("{flags_out}\n{help_out}")
+    };
 
-    parse_runsc_erofs_probe(&version_out, &help_out)
+    parse_runsc_erofs_probe(&version_out, &combined_flags_and_help)
 }
 
 const ANTI_SSRF_IPV4_CIDRS: &[&str] = &[
@@ -1341,6 +1364,117 @@ pub fn patch_nvidia_driver_params_no_modify(raw_params: &str) -> String {
     out
 }
 
+/// One read-only host NVIDIA user-space driver library or tool bind-mounted
+/// into a GPU sandbox (`libcuda.so.1`, `libnvidia-ml.so.1`, `nvidia-smi`, etc.)
+/// so plain OCI images (`ubuntu:24.04`, `python`, `pytorch`) work out of the
+/// box under standalone `runsc --nvproxy --nvproxy-docker=false` (Issue #279).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HostNvidiaUserspaceMount {
+    /// Canonical host file path (resolved past symlinks).
+    pub source: PathBuf,
+    /// Guest container absolute path (e.g. `/usr/lib/x86_64-linux-gnu/libcuda.so.1`).
+    pub destination: String,
+}
+
+/// Core NVIDIA compute/utility shared library soname prefixes auto-mounted
+/// read-only from the host when `nvproxy` allocates GPUs (Issue #279).
+const NVIDIA_USERSPACE_LIB_PREFIXES: &[&str] = &[
+    "libcuda.so",
+    "libnvidia-ml.so",
+    "libnvidia-ptxjitcompiler.so",
+    "libnvidia-nvvm.so",
+    "libnvidia-cfg.so",
+    "libnvidia-gpucomp.so",
+    "libnvidia-fatbinaryloader.so",
+    "libnvidia-opencl.so",
+];
+
+const DEFAULT_HOST_NVIDIA_LIB_DIRS: &[&str] = &[
+    "/usr/lib/x86_64-linux-gnu",
+    "/usr/lib/aarch64-linux-gnu",
+    "/usr/lib64",
+    "/lib/x86_64-linux-gnu",
+    "/lib64",
+];
+
+const DEFAULT_HOST_NVIDIA_BIN_DIRS: &[&str] = &["/usr/bin", "/usr/local/bin"];
+
+/// Discovers host NVIDIA user-space driver libraries (`libcuda.so*`,
+/// `libnvidia-ml.so*`, `libnvidia-ptxjitcompiler.so*`, `libnvidia-nvvm.so*`,
+/// `libnvidia-gpucomp.so*`, etc.) and `nvidia-smi` for read-only bind-mounting
+/// into standalone GPU sandboxes (Issue #279).
+///
+/// Pure filesystem scan with explicit `lib_dirs` / `bin_dirs` so tests can
+/// exercise discovery deterministically on any OS.
+#[must_use]
+pub fn discover_host_nvidia_userspace_mounts_in(
+    lib_dirs: &[&Path],
+    bin_dirs: &[&Path],
+) -> Vec<HostNvidiaUserspaceMount> {
+    let mut mounts: Vec<HostNvidiaUserspaceMount> = Vec::new();
+    let mut seen_dests: BTreeSet<String> = BTreeSet::new();
+
+    for dir in lib_dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        names.sort();
+        for name in names {
+            let matches_prefix = NVIDIA_USERSPACE_LIB_PREFIXES
+                .iter()
+                .any(|prefix| name == *prefix || name.starts_with(&format!("{prefix}.")));
+            if !matches_prefix {
+                continue;
+            }
+            let entry_path = dir.join(&name);
+            let Ok(canonical) = fs::canonicalize(&entry_path) else {
+                continue;
+            };
+            if !canonical.is_file() {
+                continue;
+            }
+            let dest = dir.join(&name).display().to_string();
+            if seen_dests.insert(dest.clone()) {
+                mounts.push(HostNvidiaUserspaceMount {
+                    source: canonical,
+                    destination: dest,
+                });
+            }
+        }
+    }
+
+    for dir in bin_dirs {
+        let candidate = dir.join("nvidia-smi");
+        if let Ok(canonical) = fs::canonicalize(&candidate)
+            && canonical.is_file()
+        {
+            let dest = "/usr/bin/nvidia-smi".to_owned();
+            if seen_dests.insert(dest.clone()) {
+                mounts.push(HostNvidiaUserspaceMount {
+                    source: canonical,
+                    destination: dest,
+                });
+            }
+            break;
+        }
+    }
+
+    mounts
+}
+
+/// Discovers host NVIDIA user-space driver libraries and `nvidia-smi` from
+/// standard Linux library/binary directories.
+#[must_use]
+pub fn discover_host_nvidia_userspace_mounts() -> Vec<HostNvidiaUserspaceMount> {
+    let lib_dirs: Vec<&Path> = DEFAULT_HOST_NVIDIA_LIB_DIRS.iter().map(Path::new).collect();
+    let bin_dirs: Vec<&Path> = DEFAULT_HOST_NVIDIA_BIN_DIRS.iter().map(Path::new).collect();
+    discover_host_nvidia_userspace_mounts_in(&lib_dirs, &bin_dirs)
+}
+
 /// Host-resolved NVIDIA files and character-device metadata required by standalone
 /// `runsc --nvproxy --nvproxy-docker=false` sandboxes (Issue #266 / `HW-GPU-1`).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -1355,6 +1489,9 @@ pub struct GVisorNvproxyHostSpec {
     /// Bundle-local directory containing `initstate` (`"live\n"`), bind-mounted read-only to
     /// `/sys/module/nvidia` and `/sys/module/nvidia_uvm` so `libcuda.so.1` recognizes loaded modules.
     pub module_initstate_dir: Option<PathBuf>,
+    /// Read-only host NVIDIA user-space driver libraries (`libcuda.so*`, `libnvidia-ml.so*`,
+    /// `libnvidia-ptxjitcompiler.so*`, etc.) and `nvidia-smi` auto-mounted into the sandbox (#279).
+    pub userspace_mounts: Vec<HostNvidiaUserspaceMount>,
 }
 
 pub(crate) fn probe_char_device_major(device_path: &Path) -> Option<u32> {
@@ -1396,12 +1533,14 @@ pub fn prepare_nvproxy_host_spec_for_gpus(
     fs::write(initstate_dir.join("initstate"), "live\n").ok()?;
 
     let nvidia_uvm_major = probe_char_device_major(uvm_device_path).unwrap_or(236);
+    let userspace_mounts = discover_host_nvidia_userspace_mounts();
 
     Some(GVisorNvproxyHostSpec {
         nvidia_uvm_major,
         host_proc_nvidia_dir: Some(proc_nvidia_dir.to_path_buf()),
         patched_params_path: Some(patched_params_path),
         module_initstate_dir: Some(initstate_dir),
+        userspace_mounts,
     })
 }
 
@@ -1659,6 +1798,32 @@ pub fn build_gvisor_oci_spec_json_with_options(
                 thread_pct.to_string(),
             );
         }
+        if let Some(nv_host) = &overrides.nvproxy_host_spec
+            && !nv_host.userspace_mounts.is_empty()
+        {
+            let mut lib_dirs: Vec<String> = Vec::new();
+            for m in &nv_host.userspace_mounts {
+                if m.destination.contains(".so")
+                    && let Some(parent) = Path::new(&m.destination).parent()
+                {
+                    let dir_str = parent.display().to_string();
+                    if !dir_str.is_empty() && !lib_dirs.contains(&dir_str) {
+                        lib_dirs.push(dir_str);
+                    }
+                }
+            }
+            if !lib_dirs.is_empty() {
+                let entry = env_map.entry("LD_LIBRARY_PATH".to_owned()).or_default();
+                for dir in lib_dirs {
+                    if !entry.split(':').any(|existing| existing == dir) {
+                        if !entry.is_empty() {
+                            entry.push(':');
+                        }
+                        entry.push_str(&dir);
+                    }
+                }
+            }
+        }
     }
     let env_list: Vec<String> = env_map
         .into_iter()
@@ -1899,6 +2064,17 @@ pub fn build_gvisor_oci_spec_json_with_options(
                     "type": "bind",
                     "source": src,
                     "options": ["rbind", "ro"]
+                }));
+            }
+            // 4. Bind-mount host NVIDIA user-space driver libraries (`libcuda.so*`,
+            //    `libnvidia-ml.so*`, `libnvidia-ptxjitcompiler.so*`, `nvidia-smi`, etc.)
+            //    read-only so plain OCI images find matching CUDA driver libraries (#279).
+            for nv_mount in &nv_host.userspace_mounts {
+                mounts.push(json!({
+                    "destination": nv_mount.destination,
+                    "type": "bind",
+                    "source": nv_mount.source.display().to_string(),
+                    "options": ["bind", "ro", "nosuid", "nodev"]
                 }));
             }
         }
@@ -2859,6 +3035,15 @@ fn append_dir_to_tar<W: io::Write>(
     dir: &Path,
     prefix: &Path,
 ) -> Result<u64, GVisorRuntimeError> {
+    append_dir_to_tar_filtered(builder, dir, prefix, &|_| false)
+}
+
+fn append_dir_to_tar_filtered<W: io::Write, F: Fn(&std::ffi::OsStr) -> bool>(
+    builder: &mut tar::Builder<W>,
+    dir: &Path,
+    prefix: &Path,
+    skip_entry: &F,
+) -> Result<u64, GVisorRuntimeError> {
     let mut count = 0_u64;
     let mut items: Vec<PathBuf> = fs::read_dir(dir)?
         .filter_map(Result::ok)
@@ -2869,18 +3054,61 @@ fn append_dir_to_tar<W: io::Write>(
         let Some(name) = path.file_name() else {
             continue;
         };
+        if skip_entry(name) {
+            continue;
+        }
         let rel = prefix.join(name);
         let meta = fs::symlink_metadata(&path)?;
         if meta.file_type().is_dir() {
             builder.append_dir(&rel, &path)?;
             count = count.saturating_add(1);
-            count = count.saturating_add(append_dir_to_tar(builder, &path, &rel)?);
+            count = count.saturating_add(append_dir_to_tar_filtered(
+                builder, &path, &rel, skip_entry,
+            )?);
         } else if meta.file_type().is_file() {
             builder.append_path_with_name(&path, &rel)?;
             count = count.saturating_add(1);
         }
     }
     Ok(count)
+}
+
+/// Estimates actual physical disk bytes allocated by regular files under `dir`
+/// (using `st_blocks * 512` on Unix so sparse holes are not over-counted),
+/// returning `(non_filestore_bytes, filestore_bytes)`.
+fn estimate_gvisor_dir_allocated_bytes(dir: &Path) -> (u64, u64) {
+    fn walk(path: &Path, normal: &mut u64, filestore: &mut u64) {
+        let Ok(entries) = fs::read_dir(path) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let entry_path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&entry_path) else {
+                continue;
+            };
+            let ft = meta.file_type();
+            if ft.is_dir() {
+                walk(&entry_path, normal, filestore);
+            } else if ft.is_file() {
+                #[cfg(unix)]
+                let phys = {
+                    use std::os::unix::fs::MetadataExt;
+                    meta.blocks().saturating_mul(512).min(meta.len())
+                };
+                #[cfg(not(unix))]
+                let phys = meta.len();
+                if is_gvisor_filestore_entry(&entry.file_name()) {
+                    *filestore = filestore.saturating_add(phys);
+                } else {
+                    *normal = normal.saturating_add(phys);
+                }
+            }
+        }
+    }
+    let mut normal = 0_u64;
+    let mut filestore = 0_u64;
+    walk(dir, &mut normal, &mut filestore);
+    (normal, filestore)
 }
 
 struct ResolvedGVisorImage {
@@ -4641,7 +4869,7 @@ impl GVisorRuntime {
 
         if effective_net_mode == GVisorNetworkMode::Host {
             let StartedGVisorProxy {
-                handle: proxy_handle,
+                handle: mut proxy_handle,
                 env: proxy_env,
                 ..
             } = self.start_egress_proxy_if_needed(
@@ -4651,6 +4879,20 @@ impl GVisorRuntime {
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
             )?;
+            let egress_allowed = policy.network.default_egress == NetworkAction::Allow
+                || !policy.network.allowed_hosts.is_empty()
+                || policy.network.rules.iter().any(|r| {
+                    r.direction == NetworkDirection::Egress && r.action == NetworkAction::Allow
+                });
+            if egress_allowed
+                && let Err(err) =
+                    write_gvisor_host_resolv_conf(rootfs_dir, Path::new("/etc/resolv.conf"))
+            {
+                if let Some(mut h) = proxy_handle.take() {
+                    h.shutdown();
+                }
+                return Err(err);
+            }
             return Ok(PreparedGVisorNetwork {
                 network: None,
                 proxy_handle,
@@ -4867,10 +5109,15 @@ impl GVisorRuntime {
         fs::create_dir_all(&rootfs_dir)?;
 
         // 2) Native in-Sentry EROFS fast path (P0 — zero Gofer/LISAFS hops for rootfs!).
+        // Fail safe to host overlayfs whenever a writable rootfs is requested but
+        // `runsc` did not advertise `--overlay2` support, preventing a silent
+        // read-only EROFS `/` mount (Issue #279).
+        let can_use_native_erofs = self.config.read_only_rootfs || erofs_caps.overlay2_supported;
         let mut erofs_attachment: Option<GVisorErofsAttachment> = None;
         let resolved_oci_metadata;
         let overlay_mounted = if strategy
             == mabox_core::fsm::node::GVisorRootfsStrategy::NativeSentryErofs
+            && can_use_native_erofs
             && let Some((backing, oci_meta)) = resolved_erofs
             && let Ok(erofs_host_path) =
                 backing.prepare_host_backing(DEFAULT_EROFS_LAZY_METADATA_PREFETCH_BYTES)
@@ -5978,6 +6225,26 @@ impl RuntimeControl for GVisorRuntime {
 
         let checkpoint_io_res: Result<(u64, bool, Option<GpuCheckpointState>), GVisorRuntimeError> =
             (|| {
+                let upper_dir = bundle_dir.join("upper");
+                let (archive_source, is_overlay_delta, lower_image_ref) =
+                    if overlay_mounted && upper_dir.is_dir() && !image_ref.trim().is_empty() {
+                        (upper_dir, true, Some(image_ref.clone()))
+                    } else {
+                        (rootfs_dir.clone(), false, None)
+                    };
+                // Pre-flight host disk space (`statvfs`) using actual allocated
+                // physical bytes before invoking `runsc checkpoint`, preventing
+                // host rootfs exhaustion (`ENOSPC`) on large ML sandboxes (#279).
+                if archive_source.is_dir() {
+                    let (non_filestore_bytes, filestore_bytes) =
+                        estimate_gvisor_dir_allocated_bytes(&archive_source);
+                    let archive_multiplier = if container_was_paused { 1_u64 } else { 2_u64 };
+                    let estimated_bytes = filestore_bytes
+                        .saturating_add(non_filestore_bytes.saturating_mul(archive_multiplier));
+                    self.storage
+                        .preflight_host_disk_space(estimated_bytes, &[])?;
+                }
+
                 fs::create_dir_all(&image_dir)?;
                 let mut command = self.command_for(effective_network_mode, nvproxy_enabled);
                 command
@@ -6003,36 +6270,51 @@ impl RuntimeControl for GVisorRuntime {
                 let mut archive_bytes = 0_u64;
                 let mut rootfs_archive_digest = None;
                 let mut rootfs_blob: Option<BlobRef> = None;
-                let upper_dir = bundle_dir.join("upper");
-                let (archive_source, is_overlay_delta, lower_image_ref) =
-                    if overlay_mounted && upper_dir.is_dir() && !image_ref.trim().is_empty() {
-                        (upper_dir, true, Some(image_ref.clone()))
-                    } else {
-                        (rootfs_dir.clone(), false, None)
-                    };
                 if archive_source.is_dir() {
-                    let live_stage = cp_dir.join(".live-stage");
-                    let _ = fs::remove_dir_all(&live_stage);
-                    crate::engine_kit::oci_rootfs::copy_dir_cow_live(&archive_source, &live_stage)?;
+                    // Since `has_runsc_image == true`, `runsc checkpoint` already
+                    // persisted `.gvisor.filestore.*` inside `runsc-image/pages.img`.
+                    // Skip `.gvisor.filestore.*` to eliminate 3x-4x disk amplification
+                    // (#279), and pack directly when the container is already paused
+                    // to avoid copying an unnecessary `.live-stage` duplicate on ext4.
                     let tar_path = cp_dir.join("rootfs.tar");
+                    let live_stage = (!container_was_paused).then(|| cp_dir.join(".live-stage"));
+                    let pack_root = if let Some(stage) = &live_stage {
+                        let _ = fs::remove_dir_all(stage);
+                        crate::engine_kit::oci_rootfs::copy_dir_cow_live_filtered(
+                            &archive_source,
+                            stage,
+                            &is_gvisor_filestore_entry,
+                        )?;
+                        stage.as_path()
+                    } else {
+                        archive_source.as_path()
+                    };
                     let tar_res = (|| -> Result<(), GVisorRuntimeError> {
                         if is_overlay_delta {
-                            crate::engine_kit::async_cas::pack_directory_to_tar(
-                                &live_stage,
+                            crate::engine_kit::async_cas::pack_directory_to_tar_filtered(
+                                pack_root,
                                 &tar_path,
+                                &is_gvisor_filestore_entry,
                             )
                             .map_err(GVisorRuntimeError::InvalidBundle)?;
                         } else {
                             let file = fs::File::create(&tar_path)?;
                             let writer = io::BufWriter::with_capacity(256 * 1024, file);
                             let mut builder = tar::Builder::new(writer);
-                            let _ = append_dir_to_tar(&mut builder, &live_stage, Path::new(""))?;
+                            let _ = append_dir_to_tar_filtered(
+                                &mut builder,
+                                pack_root,
+                                Path::new(""),
+                                &is_gvisor_filestore_entry,
+                            )?;
                             let mut writer = builder.into_inner()?;
                             io::Write::flush(&mut writer)?;
                         }
                         Ok(())
                     })();
-                    let _ = fs::remove_dir_all(&live_stage);
+                    if let Some(stage) = &live_stage {
+                        let _ = fs::remove_dir_all(stage);
+                    }
                     tar_res?;
                     archive_bytes = fs::metadata(&tar_path).map_or(0, |m| m.len());
                     has_rootfs_archive = true;
@@ -6828,7 +7110,9 @@ impl GVisorRuntime {
         };
 
         let erofs_caps = self.erofs_capabilities().clone();
-        let restored_erofs: Option<GVisorErofsAttachment> = if erofs_caps.supported {
+        let restored_erofs: Option<GVisorErofsAttachment> = if erofs_caps.supported
+            && (self.config.read_only_rootfs || erofs_caps.overlay2_supported)
+        {
             let sparse_cache = self.config.state_dir.join("erofs-sparse");
             let overlay2_self = erofs_caps.overlay2_supported && !self.config.read_only_rootfs;
             if let Some(raw_digest) = meta.erofs_digest.as_deref()
@@ -7130,15 +7414,76 @@ impl GVisorRuntime {
     }
 }
 
-fn write_gvisor_resolv_conf(rootfs_dir: &Path) -> Result<(), GVisorRuntimeError> {
+/// Renders `/etc/resolv.conf` content for `GVisorNetworkMode::Host` sandboxes
+/// by reusing non-loopback `nameserver` entries from the host file when present
+/// and falling back to [`DEFAULT_DNS_SERVERS`] (`1.1.1.1`, `8.8.8.8`) when the
+/// host file is empty, missing, or points only to a local stub resolver
+/// (`127.0.0.1`, `127.0.0.53`, `::1`).
+#[must_use]
+pub fn render_gvisor_host_resolv_conf(host_resolv_content: Option<&str>) -> String {
+    let mut usable_lines = Vec::new();
+    let mut has_nameserver = false;
+    if let Some(raw) = host_resolv_content {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("nameserver") {
+                let server = rest.split_whitespace().next().unwrap_or("");
+                if let Ok(ip) = server.parse::<IpAddr>()
+                    && !ip.is_loopback()
+                {
+                    usable_lines.push(format!("nameserver {ip}"));
+                    has_nameserver = true;
+                }
+            } else if trimmed.starts_with("search ")
+                || trimmed.starts_with("domain ")
+                || trimmed.starts_with("options ")
+            {
+                usable_lines.push(trimmed.to_owned());
+            }
+        }
+    }
+    if has_nameserver {
+        let mut out = usable_lines.join("\n");
+        out.push('\n');
+        out
+    } else {
+        let mut content = String::new();
+        for ns in DEFAULT_DNS_SERVERS {
+            let _ = writeln!(content, "nameserver {ns}");
+        }
+        content
+    }
+}
+
+fn write_resolv_conf_content(rootfs_dir: &Path, content: &str) -> Result<(), GVisorRuntimeError> {
     let etc = rootfs_dir.join("etc");
     fs::create_dir_all(&etc)?;
+    let resolv_path = etc.join("resolv.conf");
+    if fs::symlink_metadata(&resolv_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        let _ = fs::remove_file(&resolv_path);
+    }
+    fs::write(resolv_path, content)?;
+    Ok(())
+}
+
+fn write_gvisor_resolv_conf(rootfs_dir: &Path) -> Result<(), GVisorRuntimeError> {
     let mut content = String::new();
     for ns in DEFAULT_DNS_SERVERS {
         let _ = writeln!(content, "nameserver {ns}");
     }
-    fs::write(etc.join("resolv.conf"), content)?;
-    Ok(())
+    write_resolv_conf_content(rootfs_dir, &content)
+}
+
+fn write_gvisor_host_resolv_conf(
+    rootfs_dir: &Path,
+    host_resolv_path: &Path,
+) -> Result<(), GVisorRuntimeError> {
+    let host_content = fs::read_to_string(host_resolv_path).ok();
+    let rendered = render_gvisor_host_resolv_conf(host_content.as_deref());
+    write_resolv_conf_content(rootfs_dir, &rendered)
 }
 
 fn write_gvisor_oci_metadata_to_rootfs(
@@ -10140,6 +10485,7 @@ exit 0
                 host_proc_nvidia_dir: Some(PathBuf::from("/proc/driver/nvidia")),
                 patched_params_path: Some(PathBuf::from("/tmp/bundle/nv-params-nomod")),
                 module_initstate_dir: Some(PathBuf::from("/tmp/bundle/nv-sys-initstate")),
+                userspace_mounts: Vec::new(),
             }),
             ..GVisorSpecOverrides::default()
         };
@@ -10411,6 +10757,357 @@ exit 0
         assert_eq!(
             cfg_set.cuda_mps_pipe_directory.as_deref(),
             Some(Path::new("/tmp/mps"))
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_runsc_erofs_support_reads_runsc_flags_for_2026_releases() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = temp_dir("runsc-flags-2026");
+        let fake_runsc = dir.join("fake-runsc-2026.sh");
+        // Emulates `runsc release-20261214.0`: `--help` lists only subcommands
+        // (no `--overlay2`), while `runsc flags` prints top-level flags including
+        // `-overlay2`, and `runsc version` prints the release date.
+        let script = r#"#!/bin/sh
+case "$1" in
+  --version)
+    exit 1
+    ;;
+  version)
+    echo "runsc version release-20261214.0"
+    echo "spec: 1.1.0-rc.1"
+    ;;
+  --help)
+    echo "Usage: runsc [flags] <subcommand>"
+    echo "Subcommands: boot, checkpoint, create, delete, do, events, exec, flags, kill, list, ps, restore, run, spec, start, state, wait"
+    ;;
+  flags)
+    echo "  -overlay2 string"
+    echo "        wrap mount with overlay (default \"root:self\")"
+    echo "  -nvproxy"
+    ;;
+esac
+"#;
+        fs::write(&fake_runsc, script).expect("write fake runsc");
+        fs::set_permissions(&fake_runsc, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let caps = probe_runsc_erofs_support(&fake_runsc);
+        assert!(caps.supported, "expected EROFS supported: {caps:?}");
+        assert!(
+            caps.overlay2_supported,
+            "expected overlay2 detected via `runsc flags`: {caps:?}"
+        );
+        assert_eq!(
+            caps.runsc_version.as_deref(),
+            Some("runsc version release-20261214.0")
+        );
+
+        // Even without a parseable `release-` date, `runsc flags` advertising
+        // `-overlay2` + `erofs` must detect `overlay2_supported=true`.
+        let fake_custom = dir.join("fake-runsc-custom.sh");
+        let custom_script = r#"#!/bin/sh
+case "$1" in
+  --version)
+    echo "runsc dev build"
+    ;;
+  --help)
+    echo "Usage: runsc [flags] <subcommand>"
+    ;;
+  flags)
+    echo "  -overlay2 string"
+    echo "  erofs rootfs support"
+    ;;
+esac
+"#;
+        fs::write(&fake_custom, custom_script).expect("write fake custom runsc");
+        fs::set_permissions(&fake_custom, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let custom_caps = probe_runsc_erofs_support(&fake_custom);
+        assert!(custom_caps.supported);
+        assert!(custom_caps.overlay2_supported);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn gvisor_checkpoint_skips_filestore_and_populates_host_resolv_conf() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        assert!(is_gvisor_filestore_entry(std::ffi::OsStr::new(
+            ".gvisor.filestore.rlvr-slim"
+        )));
+        assert!(!is_gvisor_filestore_entry(std::ffi::OsStr::new(
+            "weights.safetensors"
+        )));
+        assert!(!is_gvisor_filestore_entry(std::ffi::OsStr::new(
+            ".gvisor.other"
+        )));
+
+        // Verify `render_gvisor_host_resolv_conf` preserves usable host nameservers
+        // and falls back to public resolvers for loopback stubs / empty files.
+        let stub_rendered = render_gvisor_host_resolv_conf(Some(
+            "# systemd-resolved stub\nnameserver 127.0.0.53\nnameserver ::1\noptions edns0\n",
+        ));
+        assert!(stub_rendered.contains("nameserver 1.1.1.1"));
+        assert!(stub_rendered.contains("nameserver 8.8.8.8"));
+        assert!(!stub_rendered.contains("127.0.0.53"));
+
+        let empty_rendered = render_gvisor_host_resolv_conf(None);
+        assert!(empty_rendered.contains("nameserver 1.1.1.1"));
+
+        let real_rendered = render_gvisor_host_resolv_conf(Some(
+            "# host dns\nsearch prod.internal\nnameserver 127.0.0.53\nnameserver 10.0.0.2\n",
+        ));
+        assert!(real_rendered.contains("nameserver 10.0.0.2"));
+        assert!(real_rendered.contains("search prod.internal"));
+        assert!(!real_rendered.contains("127.0.0.53"));
+
+        // Verify symlink replacement in `write_gvisor_host_resolv_conf`.
+        let dir = temp_dir("gv-filestore-dns");
+        let sym_root = dir.join("sym-root");
+        fs::create_dir_all(sym_root.join("etc")).expect("mkdir etc");
+        std::os::unix::fs::symlink(
+            "/nonexistent/stub-resolv.conf",
+            sym_root.join("etc/resolv.conf"),
+        )
+        .expect("dangling symlink");
+        let host_resolv = dir.join("host-resolv.conf");
+        fs::write(&host_resolv, "nameserver 9.9.9.9\n").expect("write host resolv");
+        write_gvisor_host_resolv_conf(&sym_root, &host_resolv).expect("overwrite dangling symlink");
+        assert_eq!(
+            fs::read_to_string(sym_root.join("etc/resolv.conf")).expect("read resolv"),
+            "nameserver 9.9.9.9\n"
+        );
+
+        // End-to-end mock runsc: launch with `GVisorNetworkMode::Host`, plant a
+        // 4 MiB `.gvisor.filestore.sb-gv-dedup` alongside a 16-byte app file,
+        // then pause + snapshot and assert `rootfs.tar` excludes the filestore.
+        let fake_runsc = dir.join("fake-runsc.sh");
+        let script = r#"#!/bin/sh
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --root) shift 2 ;;
+    --platform=*|--network=*|--nvproxy|--nvproxy-docker=*|--overlay2=*) shift ;;
+    *) break ;;
+  esac
+done
+cmd="$1"; shift
+case "$cmd" in
+  --version) echo "runsc version release-20261214.0" ;;
+  flags) echo "  -overlay2 string" ;;
+  --help) echo "Usage: runsc" ;;
+  checkpoint)
+    img=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --image-path) img="$2"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    mkdir -p "$img"
+    printf 'mock-pages' > "$img/pages.img"
+    ;;
+  run|pause|resume|kill|delete|exec|restore) exit 0 ;;
+esac
+"#;
+        fs::write(&fake_runsc, script).expect("write fake runsc");
+        fs::set_permissions(&fake_runsc, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let base_rootfs = dir.join("base-rootfs");
+        fs::create_dir_all(base_rootfs.join("etc")).expect("mkdir base etc");
+        fs::write(base_rootfs.join("etc/resolv.conf"), "").expect("empty base resolv");
+
+        let mut cfg = GVisorRuntimeConfig::new(&fake_runsc, dir.join("bundles"), dir.join("state"))
+            .with_network_mode(GVisorNetworkMode::Host)
+            .with_overlayfs(false)
+            .with_pull_remote_oci_images(false);
+        cfg.default_rootfs_dir = Some(base_rootfs.clone());
+        let mut rt = GVisorRuntime::new(cfg);
+
+        let sb = SandboxId::new("sb-gv-dedup").expect("id");
+        let spec = SandboxSpec {
+            image_ref: base_rootfs.display().to_string(),
+            vcpu_count: 2,
+            memory_mib: 512,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        let policy = SandboxPolicy {
+            network: NetworkPolicy {
+                default_egress: NetworkAction::Allow,
+                ..NetworkPolicy::default()
+            },
+            ..SandboxPolicy::default()
+        };
+        rt.launch_with_policy(&sb, &spec, &policy)
+            .expect("launch host-network gvisor sandbox");
+
+        // Confirm `/etc/resolv.conf` was populated automatically under `network=host`.
+        let bundle_rootfs = dir.join("state/bundles/sb-gv-dedup/rootfs");
+        let resolv_after =
+            fs::read_to_string(bundle_rootfs.join("etc/resolv.conf")).expect("read resolv.conf");
+        assert!(
+            resolv_after.contains("nameserver "),
+            "expected populated /etc/resolv.conf under network=host, got: {resolv_after:?}"
+        );
+
+        // Plant a 4 MiB `.gvisor.filestore.sb-gv-dedup` and a small real file.
+        fs::write(
+            bundle_rootfs.join(".gvisor.filestore.sb-gv-dedup"),
+            vec![0xAB_u8; 4 * 1024 * 1024],
+        )
+        .expect("write filestore");
+        fs::write(bundle_rootfs.join("hello.txt"), b"keep-me-in-tar\n").expect("write hello");
+
+        rt.pause(&sb).expect("pause");
+        let cp = CheckpointRef::new("cp-dedup").with_local_only(true);
+        rt.snapshot(&sb, &cp).expect("snapshot");
+
+        let tar_path = dir.join("state/checkpoints/sb-gv-dedup/cp-dedup/rootfs.tar");
+        let tar_len = fs::metadata(&tar_path).expect("stat rootfs.tar").len();
+        assert!(
+            tar_len < 1024 * 1024,
+            "rootfs.tar must skip 4 MiB .gvisor.filestore.* (got {tar_len} bytes)"
+        );
+        let tar_file = fs::File::open(&tar_path).expect("open tar");
+        let mut archive = tar::Archive::new(tar_file);
+        let entry_names: Vec<String> = archive
+            .entries()
+            .expect("entries")
+            .flatten()
+            .filter_map(|e| e.path().ok().map(|p| p.display().to_string()))
+            .collect();
+        assert!(
+            entry_names.iter().any(|n| n.ends_with("hello.txt")),
+            "expected hello.txt in rootfs.tar: {entry_names:?}"
+        );
+        assert!(
+            !entry_names.iter().any(|n| n.contains(".gvisor.filestore.")),
+            "rootfs.tar must not contain .gvisor.filestore.*: {entry_names:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn gvisor_nvproxy_discovers_and_mounts_host_nvidia_userspace_libs() {
+        let dir = temp_dir("gv-nv-userspace");
+        let lib_dir = dir.join("usr/lib/x86_64-linux-gnu");
+        let bin_dir = dir.join("usr/bin");
+        fs::create_dir_all(&lib_dir).expect("mkdir lib");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+
+        let real_cuda = lib_dir.join("libcuda.so.580.196.07");
+        fs::write(&real_cuda, b"fake-libcuda").expect("write libcuda");
+        std::os::unix::fs::symlink(&real_cuda, lib_dir.join("libcuda.so.1")).expect("sym libcuda");
+        fs::write(lib_dir.join("libnvidia-ml.so.1"), b"fake-nvml").expect("write nvml");
+        fs::write(
+            lib_dir.join("libnvidia-ptxjitcompiler.so.1"),
+            b"fake-ptxjit",
+        )
+        .expect("write ptxjit");
+        fs::write(
+            lib_dir.join("libnvidia-gpucomp.so.580.196.07"),
+            b"fake-gpucomp",
+        )
+        .expect("write gpucomp");
+        fs::write(lib_dir.join("libc.so.6"), b"unrelated").expect("write libc");
+        fs::write(bin_dir.join("nvidia-smi"), b"fake-smi").expect("write smi");
+
+        let discovered =
+            discover_host_nvidia_userspace_mounts_in(&[lib_dir.as_path()], &[bin_dir.as_path()]);
+        let dests: Vec<&str> = discovered.iter().map(|m| m.destination.as_str()).collect();
+        assert!(
+            dests.iter().any(|d| d.ends_with("/libcuda.so.1")),
+            "expected libcuda.so.1: {dests:?}"
+        );
+        assert!(
+            dests.iter().any(|d| d.ends_with("/libcuda.so.580.196.07")),
+            "expected versioned libcuda: {dests:?}"
+        );
+        assert!(
+            dests.iter().any(|d| d.ends_with("/libnvidia-ml.so.1")),
+            "expected libnvidia-ml.so.1: {dests:?}"
+        );
+        assert!(
+            dests
+                .iter()
+                .any(|d| d.ends_with("/libnvidia-ptxjitcompiler.so.1")),
+            "expected libnvidia-ptxjitcompiler.so.1: {dests:?}"
+        );
+        assert!(
+            dests
+                .iter()
+                .any(|d| d.ends_with("/libnvidia-gpucomp.so.580.196.07")),
+            "expected libnvidia-gpucomp: {dests:?}"
+        );
+        assert!(
+            dests.contains(&"/usr/bin/nvidia-smi"),
+            "expected /usr/bin/nvidia-smi: {dests:?}"
+        );
+        assert!(
+            !dests.iter().any(|d| d.ends_with("/libc.so.6")),
+            "must not mount unrelated host libc: {dests:?}"
+        );
+
+        let spec = SandboxSpec {
+            image_ref: "ubuntu:24.04".to_owned(),
+            vcpu_count: 4,
+            memory_mib: 4096,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        let policy = SandboxPolicy {
+            gpu_count: 1,
+            ..SandboxPolicy::default()
+        };
+        let doc = build_gvisor_oci_spec_json_with_options(
+            "sb-gv-nvlibs",
+            &spec,
+            &policy,
+            &["0".to_owned()],
+            GVisorNetworkMode::Host,
+            512,
+            &GVisorSpecOverrides {
+                nvproxy_host_spec: Some(GVisorNvproxyHostSpec {
+                    nvidia_uvm_major: 236,
+                    userspace_mounts: discovered,
+                    ..GVisorNvproxyHostSpec::default()
+                }),
+                ..GVisorSpecOverrides::default()
+            },
+        );
+        let mounts = doc["mounts"].as_array().expect("mounts");
+        let smi_mount = mounts
+            .iter()
+            .find(|m| m["destination"] == "/usr/bin/nvidia-smi")
+            .expect("nvidia-smi bind mount");
+        let opts: Vec<&str> = smi_mount["options"]
+            .as_array()
+            .expect("opts")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(opts.contains(&"ro") && opts.contains(&"nosuid") && opts.contains(&"nodev"));
+
+        let envs = doc["process"]["env"].as_array().expect("env");
+        let ld_path = envs
+            .iter()
+            .filter_map(Value::as_str)
+            .find(|e| e.starts_with("LD_LIBRARY_PATH="))
+            .expect("LD_LIBRARY_PATH env");
+        assert!(
+            ld_path.contains(&lib_dir.display().to_string()),
+            "LD_LIBRARY_PATH must include host NVIDIA lib dir: {ld_path}"
         );
 
         let _ = fs::remove_dir_all(&dir);

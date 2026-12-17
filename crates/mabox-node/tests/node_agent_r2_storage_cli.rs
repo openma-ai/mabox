@@ -134,5 +134,76 @@ fn node_agent_serve_control_wires_permanent_r2_storage_and_fails_closed() {
         );
     }
 
+    // 6. Compute-role `MABOX_RUNTIME=gvisor` MUST also wire `MABOX_STORAGE_BACKEND=object`
+    //    (fail-closed on missing bucket AND report `remote_storage=true` when configured, #279).
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let fake_runsc = base.join("fake-runsc-r2.sh");
+        fs::write(
+            &fake_runsc,
+            "#!/bin/sh\ncase \"$1\" in\n  --version) echo 'runsc version release-20261214.0' ;;\n  flags) echo '  -overlay2 string' ;;\n  *) exit 0 ;;\nesac\n",
+        )
+        .expect("write fake runsc");
+        fs::set_permissions(&fake_runsc, fs::Permissions::from_mode(0o755))
+            .expect("chmod fake runsc");
+
+        let out_gv_no_bucket = Command::new(bin)
+            .args(["serve-control"])
+            .env("MABOX_CONTROL_ENDPOINT", "http://127.0.0.1:1")
+            .env("MABOX_CLOUD_ONLY", "0")
+            .env("MABOX_RUNTIME", "gvisor")
+            .env("MABOX_RUNSC_BIN", &fake_runsc)
+            .env("MABOX_STATE_DIR", base.join("gv-no-bucket"))
+            .env("MABOX_STORAGE_BACKEND", "object")
+            .env(
+                "MABOX_OBJECT_STORE_ENDPOINT",
+                "https://acct.r2.cloudflarestorage.com",
+            )
+            .env("MABOX_OBJECT_STORE_PROVIDER", "r2")
+            .env_remove("MABOX_OBJECT_STORE_BUCKET")
+            .output()
+            .expect("run gvisor r2 no bucket");
+        assert!(!out_gv_no_bucket.status.success());
+        let stderr_gv = String::from_utf8_lossy(&out_gv_no_bucket.stderr);
+        assert!(
+            stderr_gv.contains("MABOX_OBJECT_STORE_BUCKET is required"),
+            "expected gvisor compute role to validate/build remote R2 backend: {stderr_gv}"
+        );
+
+        let out_gv_r2 = Command::new(bin)
+            .args(["serve-control"])
+            .env("MABOX_CONTROL_ENDPOINT", "http://127.0.0.1:1")
+            .env("MABOX_CLOUD_ONLY", "0")
+            .env("MABOX_RUNTIME", "gvisor")
+            .env("MABOX_RUNSC_BIN", &fake_runsc)
+            .env("MABOX_STATE_DIR", base.join("gv-r2-ok"))
+            .env("MABOX_STORAGE_BACKEND", "object")
+            .env(
+                "MABOX_OBJECT_STORE_ENDPOINT",
+                "https://acct.r2.cloudflarestorage.com",
+            )
+            .env("MABOX_OBJECT_STORE_PROVIDER", "r2")
+            .env("MABOX_OBJECT_STORE_BUCKET", "mabox-gpu-r2")
+            .env("MABOX_OBJECT_STORE_ACCESS_KEY_ID", "ak")
+            .env("MABOX_OBJECT_STORE_SECRET_ACCESS_KEY", "sk")
+            .env_remove("MABOX_OBJECT_STORE_REGION")
+            .env("MABOX_TELEMETRY_SPOOL_DIR", base.join("gv-r2-spool"))
+            .env("MABOX_OTLP_LISTEN_ADDR", "not-a-valid-addr")
+            .output()
+            .expect("run gvisor r2 ok");
+        assert!(!out_gv_r2.status.success());
+        let gv_combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out_gv_r2.stdout),
+            String::from_utf8_lossy(&out_gv_r2.stderr)
+        );
+        assert!(
+            gv_combined.contains("runtime=gvisor") && gv_combined.contains("remote_storage=true"),
+            "expected gvisor compute banner to confirm remote_storage=true: {gv_combined}"
+        );
+    }
+
     let _ = fs::remove_dir_all(&base);
 }

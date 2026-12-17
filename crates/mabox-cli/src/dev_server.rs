@@ -915,12 +915,9 @@ pub async fn start_dev_server(
             Arc::clone(&ingress_manager),
             options.node_id.clone(),
         ));
-        let handle = crate::docker_api::spawn_docker_shim(
-            sock_path,
-            shim_state,
-            shutdown_rx.clone(),
-        )
-        .map_err(io::Error::other)?;
+        let handle =
+            crate::docker_api::spawn_docker_shim(sock_path, shim_state, shutdown_rx.clone())
+                .map_err(io::Error::other)?;
         Some(handle)
     } else {
         None

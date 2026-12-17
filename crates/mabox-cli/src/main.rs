@@ -3945,7 +3945,11 @@ fn parse_template_build_args(
         "usage: mabox template build <ID> (--from <OCI_IMAGE> | -f <Dockerfile>) [OPTIONS]"
             .to_owned()
     })?;
-    let base_image = match (base_image, base_template_id.as_ref(), dockerfile_spec.as_ref()) {
+    let base_image = match (
+        base_image,
+        base_template_id.as_ref(),
+        dockerfile_spec.as_ref(),
+    ) {
         (Some(img), _, _) => img,
         (None, Some(_), _) | (None, None, Some(_)) => String::new(),
         (None, None, None) => {
@@ -5649,7 +5653,8 @@ fn resolve_sandbox_id_from_list(
             .and_then(Value::as_str);
 
         let matched = docker_name == Some(needle)
-            || docker_cid.is_some_and(|cid| cid == needle || (needle.len() >= 6 && cid.starts_with(needle)))
+            || docker_cid
+                .is_some_and(|cid| cid == needle || (needle.len() >= 6 && cid.starts_with(needle)))
             || compose_svc == Some(needle)
             || private_dns == Some(needle);
         if !matched {
@@ -6376,7 +6381,9 @@ fn parse_service_deploy_args(
             .to_owned()
     })?;
     if template_id.is_none() && image_ref.is_none() {
-        return Err("missing required flag --template <TEMPLATE_ID> or --image <OCI_REF>".to_owned());
+        return Err(
+            "missing required flag --template <TEMPLATE_ID> or --image <OCI_REF>".to_owned(),
+        );
     }
     let revision_id = revision_id.unwrap_or_else(|| "rev-1".to_owned());
     let hard_concurrency = hard_concurrency.max(target_concurrency);
@@ -7437,10 +7444,15 @@ async fn cmd_volume(globals: &mut GlobalOpts, args: &[String]) -> Result<(), Str
                         name = Some(other.to_owned());
                         i += 1;
                     }
-                    other => return Err(format!("unknown argument for `mabox volume create`: {other}")),
+                    other => {
+                        return Err(format!(
+                            "unknown argument for `mabox volume create`: {other}"
+                        ));
+                    }
                 }
             }
-            let vol_id = name.ok_or_else(|| "usage: mabox volume create <NAME> [--size-mib N]".to_owned())?;
+            let vol_id =
+                name.ok_or_else(|| "usage: mabox volume create <NAME> [--size-mib N]".to_owned())?;
             let mut body = json!({
                 "tenant": globals.tenant,
                 "volume_id": vol_id,
@@ -7453,7 +7465,10 @@ async fn cmd_volume(globals: &mut GlobalOpts, args: &[String]) -> Result<(), Str
                 .await
                 .map_err(|e| e.to_string())?;
             if globals.json_output {
-                println!("{}", serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+                );
             } else {
                 println!(
                     "created volume {} ({} MiB)",
@@ -7469,9 +7484,15 @@ async fn cmd_volume(globals: &mut GlobalOpts, args: &[String]) -> Result<(), Str
                 .await
                 .map_err(|e| e.to_string())?;
             if globals.json_output {
-                println!("{}", serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+                );
             } else {
-                println!("{:<28} {:<10} {:<10} ATTACHED", "VOLUME", "SIZE_MIB", "PHASE");
+                println!(
+                    "{:<28} {:<10} {:<10} ATTACHED",
+                    "VOLUME", "SIZE_MIB", "PHASE"
+                );
                 if let Some(items) = resp["volumes"].as_array() {
                     for vol in items {
                         let attached = vol["attachments"].as_array().map_or_default(|a| {
@@ -7500,7 +7521,10 @@ async fn cmd_volume(globals: &mut GlobalOpts, args: &[String]) -> Result<(), Str
                 .get_json(&format!("/v1/volumes/{vol_id}?tenant={}", globals.tenant))
                 .await
                 .map_err(|e| e.to_string())?;
-            println!("{}", serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+            );
             Ok(())
         }
         "rm" | "delete" => {
@@ -7512,7 +7536,10 @@ async fn cmd_volume(globals: &mut GlobalOpts, args: &[String]) -> Result<(), Str
                 .await
                 .map_err(|e| e.to_string())?;
             if globals.json_output {
-                println!("{}", serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+                );
             } else {
                 println!("deleted volume {vol_id}");
             }
@@ -7547,7 +7574,10 @@ async fn cmd_network(globals: &mut GlobalOpts, args: &[String]) -> Result<(), St
                 .await
                 .map_err(|e| e.to_string())?;
             if globals.json_output {
-                println!("{}", serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+                );
             } else {
                 println!(
                     "created private network {} ({})",
@@ -7563,7 +7593,10 @@ async fn cmd_network(globals: &mut GlobalOpts, args: &[String]) -> Result<(), St
                 .await
                 .map_err(|e| e.to_string())?;
             if globals.json_output {
-                println!("{}", serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+                );
             } else {
                 println!("{:<28} {:<18} IPV6_PREFIX", "NETWORK", "IPV4_CIDR");
                 if let Some(items) = resp["networks"].as_array() {
@@ -7590,7 +7623,10 @@ async fn cmd_network(globals: &mut GlobalOpts, args: &[String]) -> Result<(), St
                 ))
                 .await
                 .map_err(|e| e.to_string())?;
-            println!("{}", serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+            );
             Ok(())
         }
         "rm" | "delete" => {
@@ -7602,7 +7638,10 @@ async fn cmd_network(globals: &mut GlobalOpts, args: &[String]) -> Result<(), St
                 .await
                 .map_err(|e| e.to_string())?;
             if globals.json_output {
-                println!("{}", serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+                );
             } else {
                 println!("deleted network {net_id}");
             }
@@ -7634,15 +7673,21 @@ async fn cmd_logs(globals: &mut GlobalOpts, args: &[String]) -> Result<(), Strin
             other => return Err(format!("unknown argument for `mabox logs`: {other}")),
         }
     }
-    let sandbox_id = sandbox_id.ok_or_else(|| "usage: mabox logs <SANDBOX_ID> [--tail BYTES]".to_owned())?;
+    let sandbox_id =
+        sandbox_id.ok_or_else(|| "usage: mabox logs <SANDBOX_ID> [--tail BYTES]".to_owned())?;
     let client = globals.client()?;
     let sandbox_id = resolve_sandbox_ref(&client, &globals.tenant, &sandbox_id).await?;
     let resp: Value = client
-        .get_json(&format!("/_mabox/agent/{sandbox_id}/logs?tail={tail_bytes}"))
+        .get_json(&format!(
+            "/_mabox/agent/{sandbox_id}/logs?tail={tail_bytes}"
+        ))
         .await
         .map_err(|e| e.to_string())?;
     if globals.json_output {
-        println!("{}", serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
     } else if let Some(logs) = resp["logs"].as_str() {
         print!("{logs}");
     }

@@ -3631,10 +3631,8 @@ impl ControlServer {
             mabox_core::SandboxState::Paused | mabox_core::SandboxState::Dormant
         ) {
             if rec.assigned_node.is_some() {
-                let idem = IdempotencyKey::new(format!(
-                    "wake-{tenant}-{sandbox}-rev{}",
-                    rec.revision
-                ))?;
+                let idem =
+                    IdempotencyKey::new(format!("wake-{tenant}-{sandbox}-rev{}", rec.revision))?;
                 let op = self
                     .repo
                     .request_node_command(
@@ -18550,9 +18548,7 @@ pub type InterceptHeadersBodyHandler = Box<
     dyn FnOnce(
             Vec<u8>,
         ) -> std::pin::Pin<
-            Box<
-                dyn std::future::Future<Output = (u16, Vec<(String, String)>, Vec<u8>)> + Send,
-            >,
+            Box<dyn std::future::Future<Output = (u16, Vec<(String, String)>, Vec<u8>)> + Send>,
         > + Send,
 >;
 

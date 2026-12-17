@@ -153,10 +153,7 @@ impl LocalIngressManager {
                 .map(|(k, _)| (k.clone(), k.sandbox_id.clone()))
                 .collect();
             for (old_key, old_sb) in conflicting {
-                let old_stopped = match self
-                    .control_server
-                    .get_sandbox_typed(tenant, &old_sb)
-                    .await
+                let old_stopped = match self.control_server.get_sandbox_typed(tenant, &old_sb).await
                 {
                     Ok(sb) => matches!(
                         sb.observed,
@@ -536,7 +533,13 @@ pub(crate) fn parse_upstream_http_response(raw: &[u8]) -> Result<ParsedHttpRespo
             }
             if matches!(
                 lower.as_str(),
-                "connection" | "keep-alive" | "proxy-authenticate" | "proxy-authorization" | "te" | "trailer" | "upgrade"
+                "connection"
+                    | "keep-alive"
+                    | "proxy-authenticate"
+                    | "proxy-authorization"
+                    | "te"
+                    | "trailer"
+                    | "upgrade"
             ) {
                 continue;
             }
@@ -602,7 +605,8 @@ pub(crate) async fn intercept_local_domain_ingress(
     let Some(target) = parse_mabox_localhost_host(host_header) else {
         return InterceptDecision::PassThrough;
     };
-    let Some((tenant, sandbox_id, guest_port)) = resolve_local_domain_target(&server, &target).await
+    let Some((tenant, sandbox_id, guest_port)) =
+        resolve_local_domain_target(&server, &target).await
     else {
         return InterceptDecision::Respond {
             status: 404,
@@ -631,7 +635,9 @@ pub(crate) async fn intercept_local_domain_ingress(
 
     #[cfg(unix)]
     if is_ws_upgrade {
-        let _ = server.wake_sandbox_typed(&tenant, &sandbox_id, 15_000).await;
+        let _ = server
+            .wake_sandbox_typed(&tenant, &sandbox_id, 15_000)
+            .await;
         let Ok(sb_id) = SandboxId::new(sandbox_id.clone()) else {
             return InterceptDecision::Respond {
                 status: 502,
@@ -712,7 +718,8 @@ pub(crate) async fn intercept_local_domain_ingress(
             response_headers: resp_headers,
             on_upgraded: Box::new(move |mut client_stream| {
                 Box::pin(async move {
-                    let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut guest_stream).await;
+                    let _ =
+                        tokio::io::copy_bidirectional(&mut client_stream, &mut guest_stream).await;
                 })
             }),
         };
@@ -727,7 +734,9 @@ pub(crate) async fn intercept_local_domain_ingress(
         max_body_bytes: 32 * 1024 * 1024,
         handler: Box::new(move |body| {
             Box::pin(async move {
-                let _ = server.wake_sandbox_typed(&tenant, &sandbox_id, 15_000).await;
+                let _ = server
+                    .wake_sandbox_typed(&tenant, &sandbox_id, 15_000)
+                    .await;
                 #[cfg(unix)]
                 {
                     let Ok(sb_id) = SandboxId::new(sandbox_id.clone()) else {
@@ -798,7 +807,8 @@ pub(crate) async fn intercept_local_domain_ingress(
                             || (!body.is_empty() && guest_stream.write_all(&body).await.is_err())
                             || guest_stream.flush().await.is_err()
                         {
-                            last_err = Some((502, "failed forwarding request to sandbox".to_owned()));
+                            last_err =
+                                Some((502, "failed forwarding request to sandbox".to_owned()));
                             if attempt < 11 {
                                 tokio::time::sleep(Duration::from_millis(150)).await;
                             }
@@ -817,8 +827,13 @@ pub(crate) async fn intercept_local_domain_ingress(
                                     Ok(parsed) => parsed,
                                     Err(err) => (
                                         502,
-                                        vec![("content-type".to_owned(), "application/json".to_owned())],
-                                        serde_json::json!({ "error": err }).to_string().into_bytes(),
+                                        vec![(
+                                            "content-type".to_owned(),
+                                            "application/json".to_owned(),
+                                        )],
+                                        serde_json::json!({ "error": err })
+                                            .to_string()
+                                            .into_bytes(),
                                     ),
                                 };
                             }
@@ -838,7 +853,10 @@ pub(crate) async fn intercept_local_domain_ingress(
                             Err(_) => {
                                 return (
                                     504,
-                                    vec![("content-type".to_owned(), "application/json".to_owned())],
+                                    vec![(
+                                        "content-type".to_owned(),
+                                        "application/json".to_owned(),
+                                    )],
                                     b"{\"error\":\"timed out waiting for sandbox HTTP response\"}"
                                         .to_vec(),
                                 );
@@ -863,7 +881,15 @@ pub(crate) async fn intercept_local_domain_ingress(
                 }
                 #[cfg(not(unix))]
                 {
-                    let _ = (shards, method, headers, body, req_target, original_host, guest_port);
+                    let _ = (
+                        shards,
+                        method,
+                        headers,
+                        body,
+                        req_target,
+                        original_host,
+                        guest_port,
+                    );
                     (
                         501,
                         vec![("content-type".to_owned(), "application/json".to_owned())],
@@ -951,14 +977,26 @@ mod tests {
         let (status, headers, body) = parse_upstream_http_response(raw).expect("parse plain");
         assert_eq!(status, 200);
         assert_eq!(body, b"hello");
-        assert!(headers.iter().any(|(k, v)| k == "Set-Cookie" && v == "sid=123"));
-        assert!(!headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("connection")));
+        assert!(
+            headers
+                .iter()
+                .any(|(k, v)| k == "Set-Cookie" && v == "sid=123")
+        );
+        assert!(
+            !headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("connection"))
+        );
 
         let chunked = b"HTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\nX-Custom: yes\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
         let (st2, hdrs2, body2) = parse_upstream_http_response(chunked).expect("parse chunked");
         assert_eq!(st2, 201);
         assert_eq!(body2, b"hello world");
         assert!(hdrs2.iter().any(|(k, v)| k == "X-Custom" && v == "yes"));
-        assert!(!hdrs2.iter().any(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding")));
+        assert!(
+            !hdrs2
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding"))
+        );
     }
 }

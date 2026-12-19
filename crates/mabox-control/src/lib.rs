@@ -1484,6 +1484,16 @@ pub struct SandboxPolicy {
     /// Optional CUDA MPS co-location opt-in for fractional GPU sharing (Issue #273).
     #[serde(default, skip_serializing_if = "is_false")]
     pub gpu_mps: bool,
+    /// Optional explicit `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE` ceiling (`1..=100`)
+    /// when `gpu_mps = true` (`INV-S38`).
+    ///
+    /// When omitted (`None`), defaults to the proportional VRAM share
+    /// (`gpu_vram_mib / host_gpu_vram_mib`) for strict multi-tenant SM isolation.
+    /// Set `Some(100)` for elastic SM bursting in staggered single-tenant
+    /// inference + training co-location while keeping hard per-client VRAM
+    /// enforcement via `CUDA_MPS_PINNED_DEVICE_MEM_LIMIT`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_mps_thread_pct: Option<u8>,
     /// Optional GPU model constraint (e.g. `"nvidia-l4"`, `"nvidia-h100"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_model: Option<String>,
@@ -1811,6 +1821,7 @@ impl Default for SandboxPolicy {
             gpu_vram_mib: None,
             gpu_scheduling_class: mabox_core::fsm::node::GpuSchedulingClass::Interactive,
             gpu_mps: false,
+            gpu_mps_thread_pct: None,
             gpu_model: None,
             min_cuda_driver: None,
             shm_size_bytes: None,
@@ -2095,6 +2106,23 @@ impl SandboxPolicy {
             return Err(ControlError::InvalidSpec(
                 "policy gpu_mps requires gpu_count > 0".into(),
             ));
+        }
+        if let Some(pct) = self.gpu_mps_thread_pct {
+            if !(1..=100).contains(&pct) {
+                return Err(ControlError::InvalidSpec(format!(
+                    "policy gpu_mps_thread_pct {pct} must be within 1..=100"
+                )));
+            }
+            if self.gpu_count == 0 {
+                return Err(ControlError::InvalidSpec(
+                    "policy gpu_mps_thread_pct requires gpu_count > 0".into(),
+                ));
+            }
+            if !self.gpu_mps {
+                return Err(ControlError::InvalidSpec(
+                    "policy gpu_mps_thread_pct requires gpu_mps = true".into(),
+                ));
+            }
         }
         if let Some(model) = &self.gpu_model {
             let trimmed = model.trim();
@@ -22612,6 +22640,32 @@ mod tests {
         bad_policy.gpu_count = 0;
         bad_policy.gpu_mps = true;
         assert!(bad_policy.validate().is_err());
+
+        // Policy validation & serde for `gpu_mps_thread_pct` (INV-S38).
+        let mut mps_pct_policy = SandboxPolicy {
+            gpu_count: 1,
+            gpu_vram_mib: Some(36_864),
+            gpu_mps: true,
+            gpu_mps_thread_pct: Some(100),
+            ..SandboxPolicy::default()
+        };
+        assert!(mps_pct_policy.validate().is_ok());
+        let encoded_burst = serde_json::to_value(&mps_pct_policy).expect("encode burst policy");
+        assert_eq!(encoded_burst["gpu_mps_thread_pct"], 100);
+        mps_pct_policy.gpu_mps_thread_pct = Some(1);
+        assert!(mps_pct_policy.validate().is_ok());
+        mps_pct_policy.gpu_mps_thread_pct = Some(0);
+        assert!(mps_pct_policy.validate().is_err());
+        mps_pct_policy.gpu_mps_thread_pct = Some(101);
+        assert!(mps_pct_policy.validate().is_err());
+        mps_pct_policy.gpu_mps_thread_pct = Some(100);
+        mps_pct_policy.gpu_mps = false;
+        assert!(mps_pct_policy.validate().is_err());
+        mps_pct_policy.gpu_mps = true;
+        mps_pct_policy.gpu_count = 0;
+        assert!(mps_pct_policy.validate().is_err());
+        let default_json = serde_json::to_value(SandboxPolicy::default()).expect("encode default");
+        assert!(default_json.get("gpu_mps_thread_pct").is_none());
 
         // 2. Co-locate multiple fractional GPU sandboxes on a single 80 GiB A100 node.
         let mut plane = ControlPlane::new(MemoryStore::default());

@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "module": "gpu_mps_colocation",
+  "ilvm_version": "v1.1.0",
+  "recorded_at_utc": "2026-12-19T07:45:00Z",
+  "updated_at_utc": "2026-12-19T07:45:00Z",
+  "spec_path": "formal/ilvm/gpu_mps_colocation.ilvm",
+  "rust_fsm_path": "crates/mabox-core/src/fsm/node/gpu_backfill.rs",
+  "paper_tracks": ["ilvm", "runtime"],
+  "issue": 274,
+  "pr": null,
+  "invariants": {
+    "safety": [
+      "INV-S38 (INV_MPS_VRAM_NO_OVERSUBSCRIPTION)",
+      "INV-S38 (INV_MPS_HARD_PINNED_VRAM_LIMIT)",
+      "INV-S38 (INV_MPS_SM_CAP_BOUNDS)",
+      "INV-S38 (INV_MPS_NO_PEER_OOM_SPILLOVER)",
+      "INV-S38 (INV_MPS_NO_ILLEGAL_TRANSITION)"
+    ],
+    "liveness": [
+      "INV-L25 (LIVE_CLIENT_A_CONVERGES)",
+      "INV-L25 (LIVE_CLIENT_B_CONVERGES)"
+    ]
+  },
+  "verification": {
+    "status": "OK",
+    "states_explored": 176,
+    "edges_explored": 720,
+    "truncated": false,
+    "u64_bound_clipped": false,
+    "reachable_checkpoints": [
+      "mps_admit_a",
+      "mps_admit_b",
+      "mps_release_a",
+      "mps_release_b"
+    ],
+    "unreachable_checkpoints": 0,
+    "mutant_kill": {
+      "killed": 22,
+      "total": 22
+    }
+  },
+  "bugs_caught_by_ilvm": [
+    "Initial draft encoded SM caps as raw u64 values (50, 100), which triggered u64_bound_clipped=true and masked post-admit states; refactoring SM cap mode to typed enum SmCapMode eliminated bound clipping (u64_bound_clipped=false) and raised reachable checkpoints from 2/4 to 4/4.",
+    "Initial draft returned Err(...) after setting ever_illegal_transition=true on unapplied release effects, rolling back the fault flag and letting M_SKIP_CP_mps_release_{a,b} and M_AMB_AS_OK_mps_release_{a,b} survive (18/22); committing the fault state raised mutant kill score to 22/22 (100%)."
+  ],
+  "hardware_escaped_bugs": [],
+  "upstream_ilvm_feedback": [],
+  "repro_command": "ilvm check formal/ilvm/gpu_mps_colocation.ilvm --mutate && cargo test -p mabox-core gpu_backfill --locked && python3 scripts/check_fvdd.py"
+}

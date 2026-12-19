@@ -224,16 +224,19 @@ write_systemd_services() {
 
     cat > /etc/mabox/control-server.env <<EOF
 MABOX_CONTROL_ADDR="0.0.0.0:8443"
-MABOX_CONTROL_STORE="postgres"
-MABOX_PG_SCHEMA="normalized"
-MABOX_DATABASE_URL="postgres://mabox:${MABOX_PG_PASSWORD}@127.0.0.1:5432/mabox?sslmode=verify-ca&sslrootcert=/etc/mabox/certs/ca.pem"
+MABOX_PROFILE="cloud"
+MABOX_REQUIRE_DATABASE="true"
+MABOX_DATABASE_SCHEMA="normalized"
+MABOX_DATABASE_DSN="postgres://mabox:${MABOX_PG_PASSWORD}@127.0.0.1:5432/mabox?sslmode=verify-ca"
+MABOX_DATABASE_CA_FILE="/etc/mabox/certs/ca.pem"
+MABOX_DATABASE_MAX_CONNECTIONS="64"
 MABOX_CONTROL_API_TOKEN="${MABOX_CONTROL_API_TOKEN}"
 MABOX_NODE_REGISTRATION_TOKEN="${MABOX_NODE_REGISTRATION_TOKEN}"
+MABOX_NODE_REQUIRE_MTLS="true"
 MABOX_PREVIEW_SIGNING_SECRET="${MABOX_PREVIEW_SIGNING_SECRET}"
 MABOX_TLS_CERT_FILE="/etc/mabox/certs/server.pem"
 MABOX_TLS_KEY_FILE="/etc/mabox/certs/server.key"
 MABOX_TLS_CLIENT_CA_FILE="/etc/mabox/certs/ca.pem"
-MABOX_METRICS_ADDR="127.0.0.1:9100"
 MABOX_LOG="info"
 EOF
     chmod 0600 /etc/mabox/control-server.env
@@ -256,7 +259,7 @@ MABOX_TLS_CLIENT_KEY_FILE="/etc/mabox/certs/edge.key"
 MABOX_EDGE_ROUTE_CACHE_MS="2000"
 MABOX_EDGE_AUTO_RESUME="true"
 MABOX_EDGE_AUTO_RESUME_TIMEOUT_SECS="15"
-MABOX_METRICS_ADDR="127.0.0.1:9101"
+MABOX_EDGE_METRICS_ADDR="127.0.0.1:9101"
 MABOX_LOG="info"
 EOF
     chmod 0600 /etc/mabox/edge-proxy.env
@@ -414,6 +417,13 @@ start_and_verify() {
     fi
     curl -fsS "${curl_ca_flag[@]}" "https://${pub_host}/readyz" >/dev/null \
         || die "public HTTPS health check failed on https://${pub_host}/readyz"
+
+    local pg_tables
+    pg_tables="$(sudo -u postgres psql -d mabox -tAc "SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_name LIKE 'mabox_%'" | tr -d '[:space:]')"
+    if [[ ! "${pg_tables:-0}" =~ ^[0-9]+$ ]] || (( pg_tables < 8 )); then
+        die "PostgreSQL 17 normalized schema tables missing in database 'mabox' (found ${pg_tables:-0}); refusing silent fallback"
+    fi
+    log "Verified PostgreSQL 17 normalized schema active (${pg_tables} mabox_* tables in database 'mabox')"
 
     log "SUCCESS: Control Plane + Public TLS Edge ready at https://${pub_host}"
     log "Internal worker endpoint: https://${MABOX_PRIVATE_IP}:8443 (CN-mTLS)"

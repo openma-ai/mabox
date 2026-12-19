@@ -4064,6 +4064,13 @@ impl ControlServer {
             .ok()
             .filter(|value| !value.trim().is_empty());
         let database_schema_raw = env::var("MABOX_DATABASE_SCHEMA").ok();
+        reject_unsupported_database_env_aliases(
+            database_dsn.as_deref(),
+            database_schema_raw.as_deref(),
+            env::var("MABOX_DATABASE_URL").ok().as_deref(),
+            env::var("MABOX_PG_SCHEMA").ok().as_deref(),
+            env::var("MABOX_CONTROL_STORE").ok().as_deref(),
+        )?;
         let database_schema = DatabaseSchema::parse(database_schema_raw.as_deref())?;
         let profile = env::var("MABOX_PROFILE").unwrap_or_default();
         let require_database = env::var("MABOX_REQUIRE_DATABASE").is_ok_and(|value| {
@@ -17408,6 +17415,36 @@ fn operation_status_response_ctrl(result: OperationLookupResult) -> HttpResponse
     }
 }
 
+fn reject_unsupported_database_env_aliases(
+    database_dsn: Option<&str>,
+    database_schema: Option<&str>,
+    legacy_database_url: Option<&str>,
+    legacy_pg_schema: Option<&str>,
+    legacy_control_store: Option<&str>,
+) -> Result<(), String> {
+    let has_dsn = database_dsn.is_some_and(|value| !value.trim().is_empty());
+    let has_schema = database_schema.is_some_and(|value| !value.trim().is_empty());
+    if !has_dsn && legacy_database_url.is_some_and(|value| !value.trim().is_empty()) {
+        return Err(
+            "MABOX_DATABASE_URL is not read by mabox-control-server; set MABOX_DATABASE_DSN instead"
+                .to_owned(),
+        );
+    }
+    if !has_schema && legacy_pg_schema.is_some_and(|value| !value.trim().is_empty()) {
+        return Err(
+            "MABOX_PG_SCHEMA is not read by mabox-control-server; set MABOX_DATABASE_SCHEMA instead"
+                .to_owned(),
+        );
+    }
+    if !has_dsn && legacy_control_store.is_some_and(|value| !value.trim().is_empty()) {
+        return Err(
+            "MABOX_CONTROL_STORE is not read by mabox-control-server; set MABOX_DATABASE_DSN and MABOX_DATABASE_SCHEMA=normalized instead"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
 fn validate_database_dsn(dsn: &str, require_database: bool) -> Result<(), String> {
     if !require_database {
         return Ok(());
@@ -19109,6 +19146,88 @@ mod tests {
         )
         .expect_err("normalized without dsn must fail");
         assert!(err.contains("MABOX_DATABASE_DSN"));
+    }
+
+    #[test]
+    fn reject_unsupported_database_env_aliases_fails_closed() {
+        use super::reject_unsupported_database_env_aliases;
+
+        // Clean or whitespace-only values are allowed.
+        reject_unsupported_database_env_aliases(None, None, None, None, None)
+            .expect("empty env allowed");
+        reject_unsupported_database_env_aliases(None, None, Some("  "), Some("  "), Some("  "))
+            .expect("whitespace legacy env ignored");
+
+        // Legacy aliases without canonical variables must fail closed.
+        let err_url = reject_unsupported_database_env_aliases(
+            None,
+            None,
+            Some("postgres://mabox@127.0.0.1:5432/mabox"),
+            None,
+            None,
+        )
+        .expect_err("MABOX_DATABASE_URL without MABOX_DATABASE_DSN must fail");
+        assert!(err_url.contains("MABOX_DATABASE_DSN"));
+
+        let err_blank_dsn = reject_unsupported_database_env_aliases(
+            Some("   "),
+            None,
+            Some("postgres://mabox@127.0.0.1:5432/mabox"),
+            None,
+            None,
+        )
+        .expect_err("blank MABOX_DATABASE_DSN counts as missing");
+        assert!(err_blank_dsn.contains("MABOX_DATABASE_DSN"));
+
+        let err_schema = reject_unsupported_database_env_aliases(
+            Some("postgres://mabox@127.0.0.1:5432/mabox"),
+            None,
+            None,
+            Some("normalized"),
+            None,
+        )
+        .expect_err("MABOX_PG_SCHEMA without MABOX_DATABASE_SCHEMA must fail");
+        assert!(err_schema.contains("MABOX_DATABASE_SCHEMA"));
+
+        let err_blank_schema = reject_unsupported_database_env_aliases(
+            Some("postgres://mabox@127.0.0.1:5432/mabox"),
+            Some("  "),
+            None,
+            Some("normalized"),
+            None,
+        )
+        .expect_err("blank MABOX_DATABASE_SCHEMA counts as missing");
+        assert!(err_blank_schema.contains("MABOX_DATABASE_SCHEMA"));
+
+        let err_store =
+            reject_unsupported_database_env_aliases(None, None, None, None, Some("postgres"))
+                .expect_err("MABOX_CONTROL_STORE without MABOX_DATABASE_DSN must fail");
+        assert!(err_store.contains("MABOX_DATABASE_DSN"));
+
+        // Canonical vars present allow legacy test harness vars to coexist.
+        reject_unsupported_database_env_aliases(
+            Some("postgres://mabox@127.0.0.1:5432/mabox"),
+            Some("normalized"),
+            Some("postgres://mabox@127.0.0.1:5432/mabox"),
+            Some("normalized"),
+            Some("postgres"),
+        )
+        .expect("canonical vars take precedence cleanly");
+    }
+
+    #[test]
+    fn from_environment_constructs_default_server_in_clean_env() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let state_path = std::env::temp_dir().join(format!(
+            "mabox-from-env-{}-{stamp}.json",
+            std::process::id()
+        ));
+        let _server = ControlServer::from_environment(&state_path)
+            .expect("from_environment should succeed in clean test env");
+        let _ = std::fs::remove_file(&state_path);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

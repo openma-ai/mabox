@@ -90,6 +90,7 @@ impl GlobalOpts {
 }
 
 #[derive(Clone, Debug)]
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct CreateFlags {
     pub(crate) sandbox_id: Option<String>,
     pub(crate) node_id: Option<String>,
@@ -116,6 +117,11 @@ pub(crate) struct CreateFlags {
     pub(crate) labels: BTreeMap<String, String>,
     pub(crate) ephemeral: bool,
     pub(crate) checkpoint_durability: CheckpointDurability,
+    pub(crate) isolation: Option<mabox_core::IsolationClass>,
+    pub(crate) gpu_count: u8,
+    pub(crate) gpu_vram_mib: Option<u32>,
+    pub(crate) gpu_mps: bool,
+    pub(crate) gpu_mps_thread_pct: Option<u8>,
 }
 
 impl Default for CreateFlags {
@@ -146,6 +152,11 @@ impl Default for CreateFlags {
             labels: BTreeMap::new(),
             ephemeral: false,
             checkpoint_durability: CheckpointDurability::Remote,
+            isolation: None,
+            gpu_count: 0,
+            gpu_vram_mib: None,
+            gpu_mps: false,
+            gpu_mps_thread_pct: None,
         }
     }
 }
@@ -205,6 +216,17 @@ impl CreateFlags {
             } else {
                 self.checkpoint_durability
             },
+            isolation: match self.isolation {
+                Some(min_class) => mabox_core::IsolationRequirement {
+                    min_class,
+                    ..mabox_core::IsolationRequirement::default()
+                },
+                None => mabox_core::IsolationRequirement::default(),
+            },
+            gpu_count: self.gpu_count,
+            gpu_vram_mib: self.gpu_vram_mib,
+            gpu_mps: self.gpu_mps,
+            gpu_mps_thread_pct: self.gpu_mps_thread_pct,
             labels: self.labels.clone(),
             ..SandboxPolicy::default()
         };
@@ -4788,6 +4810,43 @@ fn parse_create_flags(
                     ..MountSpec::default()
                 });
             }
+            "--isolation" => {
+                let raw = take_value(args, &mut i, "--isolation")?;
+                flags.isolation = Some(mabox_core::IsolationClass::parse(&raw)?);
+            }
+            "--gpu" => {
+                let raw = take_value(args, &mut i, "--gpu")?;
+                flags.gpu_count = raw
+                    .parse::<u8>()
+                    .map_err(|e| format!("invalid --gpu: {e}"))?;
+            }
+            "--gpu-vram-mib" => {
+                let raw = take_value(args, &mut i, "--gpu-vram-mib")?;
+                let vram = raw
+                    .parse::<u32>()
+                    .map_err(|e| format!("invalid --gpu-vram-mib: {e}"))?;
+                if vram == 0 {
+                    return Err("invalid --gpu-vram-mib: must be > 0".to_owned());
+                }
+                flags.gpu_vram_mib = Some(vram);
+            }
+            "--gpu-mps" => {
+                flags.gpu_mps = true;
+                i += 1;
+            }
+            "--gpu-mps-thread-pct" => {
+                let raw = take_value(args, &mut i, "--gpu-mps-thread-pct")?;
+                let pct = raw
+                    .parse::<u8>()
+                    .map_err(|e| format!("invalid --gpu-mps-thread-pct: {e}"))?;
+                if !(1..=100).contains(&pct) {
+                    return Err(format!(
+                        "invalid --gpu-mps-thread-pct {pct}: must be within 1..=100"
+                    ));
+                }
+                flags.gpu_mps = true;
+                flags.gpu_mps_thread_pct = Some(pct);
+            }
             other if allow_positional && !other.starts_with('-') => {
                 positional.extend_from_slice(&args[i..]);
                 break;
@@ -4958,6 +5017,7 @@ pub(crate) async fn create_and_start_sandbox(
     let node_id = match (&flags.node_id, &flags.pool) {
         (Some(node), _) => node.clone(),
         (None, Some(_)) => "auto".to_owned(),
+        (None, None) if flags.gpu_count > 0 || flags.isolation.is_some() => "auto".to_owned(),
         (None, None) => select_healthy_node(client, flags.vcpu_count, flags.memory_mib).await?,
     };
     let policy = flags.build_policy();
@@ -7541,6 +7601,58 @@ mod tests {
             parse_create_flags(
                 &mut globals,
                 &["--checkpoint-durability".to_owned(), "invalid".to_owned()],
+                false,
+            )
+            .is_err()
+        );
+
+        // GPU, isolation, fractional VRAM, and elastic MPS SM burst flags.
+        let (gpu_flags, _) = parse_create_flags(
+            &mut globals,
+            &[
+                "--isolation".to_owned(),
+                "container".to_owned(),
+                "--gpu".to_owned(),
+                "1".to_owned(),
+                "--gpu-vram-mib".to_owned(),
+                "36864".to_owned(),
+                "--gpu-mps-thread-pct".to_owned(),
+                "100".to_owned(),
+            ],
+            false,
+        )
+        .expect("parse gpu mps flags");
+        let gpu_policy = gpu_flags.build_policy();
+        assert_eq!(
+            gpu_policy.isolation.min_class,
+            mabox_core::IsolationClass::Container
+        );
+        assert_eq!(gpu_policy.gpu_count, 1);
+        assert_eq!(gpu_policy.gpu_vram_mib, Some(36_864));
+        assert!(gpu_policy.gpu_mps);
+        assert_eq!(gpu_policy.gpu_mps_thread_pct, Some(100));
+        gpu_policy.validate().expect("valid gpu mps burst policy");
+
+        assert!(
+            parse_create_flags(
+                &mut globals,
+                &["--gpu-mps-thread-pct".to_owned(), "0".to_owned()],
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            parse_create_flags(
+                &mut globals,
+                &["--gpu-mps-thread-pct".to_owned(), "101".to_owned()],
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            parse_create_flags(
+                &mut globals,
+                &["--gpu-vram-mib".to_owned(), "0".to_owned()],
                 false,
             )
             .is_err()

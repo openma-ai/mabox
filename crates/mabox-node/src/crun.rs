@@ -1323,14 +1323,19 @@ pub fn build_crun_oci_spec_json_with_options(
                 "CUDA_MPS_PIPE_DIRECTORY".to_owned(),
                 mps_dir.display().to_string(),
             );
-            let thread_pct = mabox_core::fsm::node::compute_mps_active_thread_percentage(
+            let mps_limits = mabox_core::fsm::node::resolve_gpu_mps_client_limits(
+                overrides.allocated_gpus.len(),
                 policy.gpu_vram_mib,
                 cfg.gpu_vram_mib,
+                policy.gpu_mps_thread_pct,
             );
             env_map.insert(
                 "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE".to_owned(),
-                thread_pct.to_string(),
+                mps_limits.active_thread_percentage.to_string(),
             );
+            if let Some(mem_limit) = mps_limits.pinned_device_mem_limit {
+                env_map.insert("CUDA_MPS_PINNED_DEVICE_MEM_LIMIT".to_owned(), mem_limit);
+            }
         }
     }
     let env_vec: Vec<String> = env_map
@@ -6510,6 +6515,7 @@ esac
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn crun_nvidia_gpu_passthrough_enforces_trusted_boundary_and_wires_devices_and_mps() {
         let dir = std::env::temp_dir().join(format!("mabox-crun-gpu-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -6575,6 +6581,68 @@ esac
             envs.iter()
                 .any(|v| v == "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=25")
         );
+        assert!(
+            envs.iter()
+                .any(|v| v == "CUDA_MPS_PINNED_DEVICE_MEM_LIMIT=0=20000M")
+        );
+
+        // Elastic SM burst (`gpu_mps_thread_pct = Some(100)`) unlocks full SM utilization
+        // while still enforcing the hard per-client VRAM cap (`INV-S38`).
+        let burst_policy = SandboxPolicy {
+            gpu_count: 1,
+            gpu_vram_mib: Some(36_864),
+            gpu_mps: true,
+            gpu_mps_thread_pct: Some(100),
+            ..SandboxPolicy::default()
+        };
+        let burst_oci = build_crun_oci_spec_json_with_options(
+            "sb-crun-gpu-burst",
+            &spec,
+            &burst_policy,
+            &trusted_cfg,
+            None,
+            &CrunSpecOverrides {
+                allocated_gpus: g1.clone(),
+                nvidia_uvm_major: 508,
+                ..CrunSpecOverrides::default()
+            },
+        );
+        let burst_envs = burst_oci["process"]["env"].as_array().expect("burst env");
+        assert!(
+            burst_envs
+                .iter()
+                .any(|v| v == "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=100")
+        );
+        assert!(
+            burst_envs
+                .iter()
+                .any(|v| v == "CUDA_MPS_PINNED_DEVICE_MEM_LIMIT=0=36864M")
+        );
+
+        // Whole-GPU MPS (`gpu_vram_mib = None`) omits `CUDA_MPS_PINNED_DEVICE_MEM_LIMIT`.
+        let whole_mps_policy = SandboxPolicy {
+            gpu_count: 1,
+            gpu_vram_mib: None,
+            gpu_mps: true,
+            ..SandboxPolicy::default()
+        };
+        let whole_oci = build_crun_oci_spec_json_with_options(
+            "sb-crun-gpu-whole",
+            &spec,
+            &whole_mps_policy,
+            &trusted_cfg,
+            None,
+            &CrunSpecOverrides {
+                allocated_gpus: g1.clone(),
+                nvidia_uvm_major: 508,
+                ..CrunSpecOverrides::default()
+            },
+        );
+        let whole_envs = whole_oci["process"]["env"].as_array().expect("whole env");
+        assert!(!whole_envs.iter().any(|v| {
+            v.as_str()
+                .is_some_and(|s| s.starts_with("CUDA_MPS_PINNED_DEVICE_MEM_LIMIT="))
+        }));
         let devs = oci["linux"]["devices"].as_array().expect("linux.devices");
         assert!(
             devs.iter()

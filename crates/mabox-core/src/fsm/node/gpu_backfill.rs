@@ -133,6 +133,83 @@ pub fn compute_mps_active_thread_percentage(
     u8::try_from(scaled.min(100)).unwrap_or(100).max(1)
 }
 
+/// Resolves the effective `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE` (`1..=100`) for
+/// an MPS client (`INV-S38`).
+///
+/// - When `explicit_thread_pct` is `None` (multi-tenant safe default), derives
+///   the proportional SM share from `requested_vram_mib / total_gpu_vram_mib`.
+/// - When `explicit_thread_pct` is `Some(pct)`, honors the explicit ceiling
+///   clamped into `1..=100` (e.g. `Some(100)` for elastic SM bursting in
+///   staggered single-tenant inference + training co-location on one GPU).
+#[must_use]
+pub fn resolve_mps_active_thread_percentage(
+    requested_vram_mib: Option<u32>,
+    total_gpu_vram_mib: u32,
+    explicit_thread_pct: Option<u8>,
+) -> u8 {
+    match explicit_thread_pct {
+        Some(pct) => pct.clamp(1, 100),
+        None => compute_mps_active_thread_percentage(requested_vram_mib, total_gpu_vram_mib),
+    }
+}
+
+/// Formats NVIDIA MPS `CUDA_MPS_PINNED_DEVICE_MEM_LIMIT` (`"0=<MiB>M,1=<MiB>M,..."`)
+/// for a fractional GPU allocation (`INV-S38`).
+///
+/// Returns `None` for whole-GPU allocations (`requested_vram_mib == None` or
+/// `Some(0)`) or when `allocated_gpu_count == 0`, so exclusive whole-GPU owners
+/// retain unrestricted physical VRAM while every fractional MPS client receives
+/// a hardware-enforced per-device VRAM cap that prevents OOM spillover onto
+/// co-located peers even under 100% elastic SM burst.
+#[must_use]
+pub fn format_mps_pinned_device_mem_limit(
+    allocated_gpu_count: usize,
+    requested_vram_mib: Option<u32>,
+) -> Option<String> {
+    let vram_mib = requested_vram_mib.filter(|&v| v > 0)?;
+    if allocated_gpu_count == 0 {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(allocated_gpu_count);
+    for ordinal in 0..allocated_gpu_count {
+        parts.push(format!("{ordinal}={vram_mib}M"));
+    }
+    Some(parts.join(","))
+}
+
+/// Resolved per-client NVIDIA CUDA MPS resource limits injected into the OCI
+/// container environment (`INV-S38`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GpuMpsClientLimits {
+    /// Effective `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE` (`1..=100`).
+    pub active_thread_percentage: u8,
+    /// Optional `CUDA_MPS_PINNED_DEVICE_MEM_LIMIT` (e.g. `"0=40960M"`), set
+    /// automatically for every fractional VRAM MPS client.
+    pub pinned_device_mem_limit: Option<String>,
+}
+
+/// Single-source-of-truth Sans-I/O resolver for NVIDIA MPS client environment
+/// limits shared across L1 `crun` and L2 `gVisor` runtimes (`INV-S38`).
+#[must_use]
+pub fn resolve_gpu_mps_client_limits(
+    allocated_gpu_count: usize,
+    requested_vram_mib: Option<u32>,
+    total_gpu_vram_mib: u32,
+    explicit_thread_pct: Option<u8>,
+) -> GpuMpsClientLimits {
+    GpuMpsClientLimits {
+        active_thread_percentage: resolve_mps_active_thread_percentage(
+            requested_vram_mib,
+            total_gpu_vram_mib,
+            explicit_thread_pct,
+        ),
+        pinned_device_mem_limit: format_mps_pinned_device_mem_limit(
+            allocated_gpu_count,
+            requested_vram_mib,
+        ),
+    }
+}
+
 /// Computes the VRAM footprint (in MiB) consumed by a GPU sandbox on a node
 /// whose per-GPU VRAM capacity is `node_per_gpu_vram_mib`.
 #[must_use]
@@ -778,6 +855,63 @@ mod tests {
             25
         );
         assert_eq!(compute_mps_active_thread_percentage(Some(100), 80_000), 1);
+
+        // Elastic SM burst + hard pinned VRAM limit resolution (INV-S38).
+        assert_eq!(
+            resolve_mps_active_thread_percentage(Some(40_960), 81_920, None),
+            50
+        );
+        assert_eq!(
+            resolve_mps_active_thread_percentage(Some(40_960), 81_920, Some(100)),
+            100
+        );
+        assert_eq!(
+            resolve_mps_active_thread_percentage(Some(40_960), 81_920, Some(75)),
+            75
+        );
+        assert_eq!(
+            resolve_mps_active_thread_percentage(Some(40_960), 81_920, Some(0)),
+            1
+        );
+        assert_eq!(
+            resolve_mps_active_thread_percentage(Some(40_960), 81_920, Some(200)),
+            100
+        );
+        assert_eq!(format_mps_pinned_device_mem_limit(0, Some(40_960)), None);
+        assert_eq!(format_mps_pinned_device_mem_limit(1, None), None);
+        assert_eq!(format_mps_pinned_device_mem_limit(1, Some(0)), None);
+        assert_eq!(
+            format_mps_pinned_device_mem_limit(1, Some(36_864)).as_deref(),
+            Some("0=36864M")
+        );
+        assert_eq!(
+            format_mps_pinned_device_mem_limit(2, Some(24_576)).as_deref(),
+            Some("0=24576M,1=24576M")
+        );
+        let burst_limits = resolve_gpu_mps_client_limits(1, Some(36_864), 81_920, Some(100));
+        assert_eq!(
+            burst_limits,
+            GpuMpsClientLimits {
+                active_thread_percentage: 100,
+                pinned_device_mem_limit: Some("0=36864M".to_owned()),
+            }
+        );
+        let proportional_limits = resolve_gpu_mps_client_limits(1, Some(20_000), 80_000, None);
+        assert_eq!(
+            proportional_limits,
+            GpuMpsClientLimits {
+                active_thread_percentage: 25,
+                pinned_device_mem_limit: Some("0=20000M".to_owned()),
+            }
+        );
+        let whole_gpu_limits = resolve_gpu_mps_client_limits(1, None, 81_920, None);
+        assert_eq!(
+            whole_gpu_limits,
+            GpuMpsClientLimits {
+                active_thread_percentage: 100,
+                pinned_device_mem_limit: None,
+            }
+        );
 
         // Effective VRAM and fractional vs whole-GPU budget math.
         assert_eq!(effective_sandbox_gpu_vram_mib(0, Some(16_384), 81_920), 0);

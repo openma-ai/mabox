@@ -1,0 +1,321 @@
+// First-Principles ILVM v1.0 specification: NVIDIA CUDA MPS Fractional Co-Location
+// with Elastic SM Bursting (`CUDA_MPS_ACTIVE_THREAD_PERCENTAGE`) and Hard Pinned
+// VRAM Caps (`CUDA_MPS_PINNED_DEVICE_MEM_LIMIT`) (INV-S38 / INV-L25).
+//
+// Models a single physical GPU (`cap_vram = 2` logical VRAM slices, e.g.,
+// 1xA100-80GB hosting a Rollout/vLLM client and a GRPO Trainer client) under
+// NVIDIA MPS:
+//   - Client A (e.g., Rollout server) and Client B (e.g., Trainer) each hold
+//     1 VRAM slice (`reserved_vram = 1`) and a hardware-enforced pinned memory
+//     ceiling (`pinned_limit = 1`, `CUDA_MPS_PINNED_DEVICE_MEM_LIMIT`).
+//   - By default (multi-tenant safe), SM allocation is `Proportional` (50%).
+//   - When elastic SM burst is explicitly configured (`gpu_mps_thread_pct = 100`),
+//     either client runs with `BurstFull` (100% SM ceiling) while STILL enforcing
+//     its hard pinned VRAM cap so a memory spike in one client fails locally with
+//     OOM and NEVER spills over into or evicts the co-located peer.
+//
+// Safety invariants (INV-S38):
+//   1. INV_MPS_VRAM_NO_OVERSUBSCRIPTION: Total reserved VRAM across co-located
+//      MPS clients NEVER exceeds GPU capacity (`vram_a + vram_b <= 2`).
+//   2. INV_MPS_HARD_PINNED_VRAM_LIMIT: Every active fractional MPS client
+//      ALWAYS carries an exact hardware pinned VRAM limit matching its
+//      reserved slice (`pinned_a == vram_a`, `pinned_b == vram_b`), even under
+//      `BurstFull` (elastic SM burst NEVER disables VRAM isolation).
+//   3. INV_MPS_SM_CAP_BOUNDS: Effective `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE`
+//      mode is `Zero` when Idle/Admitting and strictly matches the policy
+//      opt-in (`BurstFull` iff `burst_opt_in == true`, else `Proportional`).
+//   4. INV_MPS_NO_PEER_OOM_SPILLOVER: A memory allocation spike past a client's
+//      pinned limit fails locally (`ever_oom_spillover == false`) without
+//      corrupting or evicting the co-located peer.
+//   5. INV_MPS_NO_ILLEGAL_TRANSITION: Every admission, burst, spike, and
+//      release transition satisfies strict preconditions and post-effect
+//      acknowledgment soundness.
+//
+// Liveness invariants (INV-L25):
+//   1. LIVE_CLIENT_A_CONVERGES: An active or bursting Client A eventually
+//      completes and returns cleanly to Idle with zero leaked VRAM.
+//   2. LIVE_CLIENT_B_CONVERGES: An active or bursting Client B eventually
+//      completes and returns cleanly to Idle with zero leaked VRAM.
+
+module gpu_mps_colocation version 1
+
+type ClientPhase = enum { Idle, Admitting, Active, Bursting, Releasing }
+type SmCapMode = enum { Zero, Proportional, BurstFull }
+
+state GpuMpsColocation {
+  phase_a: ClientPhase = Idle,
+  phase_b: ClientPhase = Idle,
+  vram_a: u64 = 0,
+  vram_b: u64 = 0,
+  pinned_a: u64 = 0,
+  pinned_b: u64 = 0,
+  sm_cap_a: SmCapMode = Zero,
+  sm_cap_b: SmCapMode = Zero,
+  burst_opt_in_a: bool = false,
+  burst_opt_in_b: bool = false,
+  ever_oom_spillover: bool = false,
+  ever_illegal_transition: bool = false,
+}
+
+effects {
+  mutating mps_admit_client_a() -> ()
+    apply {
+      if phase_a == Admitting && vram_a == 0 && vram_b <= 1 {
+        phase_a = Active;
+        vram_a = 1;
+        pinned_a = 1;
+        if burst_opt_in_a == true {
+          sm_cap_a = BurstFull;
+        } else {
+          sm_cap_a = Proportional;
+        }
+      }
+    };
+  mutating mps_admit_client_b() -> ()
+    apply {
+      if phase_b == Admitting && vram_b == 0 && vram_a <= 1 {
+        phase_b = Active;
+        vram_b = 1;
+        pinned_b = 1;
+        if burst_opt_in_b == true {
+          sm_cap_b = BurstFull;
+        } else {
+          sm_cap_b = Proportional;
+        }
+      }
+    };
+  mutating mps_release_client_a() -> ()
+    apply {
+      if phase_a == Releasing {
+        phase_a = Idle;
+        vram_a = 0;
+        pinned_a = 0;
+        sm_cap_a = Zero;
+        burst_opt_in_a = false;
+      }
+    };
+  mutating mps_release_client_b() -> ()
+    apply {
+      if phase_b == Releasing {
+        phase_b = Idle;
+        vram_b = 0;
+        pinned_b = 0;
+        sm_cap_b = Zero;
+        burst_opt_in_b = false;
+      }
+    };
+}
+
+invariant INV_MPS_VRAM_NO_OVERSUBSCRIPTION "Co-located MPS clients never oversubscribe GPU VRAM" {
+  vram_a + vram_b <= 2
+}
+
+invariant INV_MPS_HARD_PINNED_VRAM_LIMIT "Every active/bursting MPS client holds an exact pinned VRAM ceiling" {
+  (phase_a == Idle => (vram_a == 0 && pinned_a == 0 && sm_cap_a == Zero)) &&
+  (phase_a == Admitting => (vram_a == 0 && pinned_a == 0 && sm_cap_a == Zero)) &&
+  ((phase_a == Active || phase_a == Bursting) => (vram_a == 1 && pinned_a == 1)) &&
+  (phase_b == Idle => (vram_b == 0 && pinned_b == 0 && sm_cap_b == Zero)) &&
+  (phase_b == Admitting => (vram_b == 0 && pinned_b == 0 && sm_cap_b == Zero)) &&
+  ((phase_b == Active || phase_b == Bursting) => (vram_b == 1 && pinned_b == 1))
+}
+
+invariant INV_MPS_SM_CAP_BOUNDS "SM thread percentage matches proportional default or explicit burst opt-in" {
+  ((phase_a == Active || phase_a == Bursting) => ((burst_opt_in_a == true && sm_cap_a == BurstFull) || (burst_opt_in_a == false && sm_cap_a == Proportional))) &&
+  (phase_a == Bursting => (burst_opt_in_a == true && sm_cap_a == BurstFull)) &&
+  ((phase_b == Active || phase_b == Bursting) => ((burst_opt_in_b == true && sm_cap_b == BurstFull) || (burst_opt_in_b == false && sm_cap_b == Proportional))) &&
+  (phase_b == Bursting => (burst_opt_in_b == true && sm_cap_b == BurstFull))
+}
+
+invariant INV_MPS_NO_PEER_OOM_SPILLOVER "Local VRAM spike under MPS burst never spills into co-located peer" {
+  ever_oom_spillover == false
+}
+
+invariant INV_MPS_NO_ILLEGAL_TRANSITION "No illegal MPS lifecycle or post-effect transition occurs" {
+  ever_illegal_transition == false
+}
+
+eventually LIVE_CLIENT_A_CONVERGES "Admitted or bursting Client A eventually releases cleanly to Idle" {
+  (phase_a == Admitting || phase_a == Active || phase_a == Bursting || phase_a == Releasing) ~> (phase_a == Idle && vram_a == 0 && pinned_a == 0)
+}
+
+eventually LIVE_CLIENT_B_CONVERGES "Admitted or bursting Client B eventually releases cleanly to Idle" {
+  (phase_b == Admitting || phase_b == Active || phase_b == Bursting || phase_b == Releasing) ~> (phase_b == Idle && vram_b == 0 && pinned_b == 0)
+}
+
+// --- Client A lifecycle ---
+
+flow begin_admit_a_proportional() requires phase_a == Idle && vram_a == 0 && vram_b <= 1 {
+  if phase_a != Idle || vram_a != 0 || vram_b > 1 {
+    ever_illegal_transition = true;
+    return Ok();
+  }
+  burst_opt_in_a = false;
+  phase_a = Admitting;
+  return Ok();
+}
+
+flow begin_admit_a_burst() requires phase_a == Idle && vram_a == 0 && vram_b <= 1 {
+  if phase_a != Idle || vram_a != 0 || vram_b > 1 {
+    ever_illegal_transition = true;
+    return Ok();
+  }
+  burst_opt_in_a = true;
+  phase_a = Admitting;
+  return Ok();
+}
+
+flow complete_admit_a() requires phase_a == Admitting {
+  if phase_a != Admitting {
+    ever_illegal_transition = true;
+    return Ok();
+  }
+  @mps_admit_a
+  perform mps_admit_client_a() on {
+    Rejected | Ambiguous => {
+      if phase_a == Admitting {
+        phase_a = Idle;
+        burst_opt_in_a = false;
+      }
+      return Err("admit_a_retry");
+    }
+  };
+  if phase_a != Active || vram_a != 1 || pinned_a != 1 {
+    ever_illegal_transition = true;
+    return Ok();
+  }
+  return Ok();
+}
+
+flow enter_burst_a() requires phase_a == Active && burst_opt_in_a == true && sm_cap_a == BurstFull && pinned_a == 1 {
+  if phase_a != Active || burst_opt_in_a != true || sm_cap_a != BurstFull || pinned_a != 1 {
+    ever_illegal_transition = true;
+    return Ok();
+  }
+  phase_a = Bursting;
+  return Ok();
+}
+
+flow spike_vram_a_blocked_by_pin() requires (phase_a == Active || phase_a == Bursting) && pinned_a == 1 {
+  if pinned_a != 1 {
+    ever_oom_spillover = true;
+    return Ok();
+  }
+  phase_a = Releasing;
+  return Ok();
+}
+
+flow begin_release_a() requires phase_a == Active || phase_a == Bursting {
+  if phase_a != Active && phase_a != Bursting {
+    ever_illegal_transition = true;
+    return Ok();
+  }
+  phase_a = Releasing;
+  return Ok();
+}
+
+flow complete_release_a() requires phase_a == Releasing {
+  if phase_a != Releasing {
+    ever_illegal_transition = true;
+    return Ok();
+  }
+  @mps_release_a
+  perform mps_release_client_a() on {
+    Rejected | Ambiguous => {
+      return Err("release_a_retry");
+    }
+  };
+  if phase_a != Idle || vram_a != 0 || pinned_a != 0 || sm_cap_a != Zero {
+    ever_illegal_transition = true;
+    return Ok();
+  }
+  return Ok();
+}
+
+// --- Client B lifecycle ---
+
+flow begin_admit_b_proportional() requires phase_b == Idle && vram_b == 0 && vram_a <= 1 {
+  if phase_b != Idle || vram_b != 0 || vram_a > 1 {
+    ever_illegal_transition = true;
+    return Ok();
+  }
+  burst_opt_in_b = false;
+  phase_b = Admitting;
+  return Ok();
+}
+
+flow begin_admit_b_burst() requires phase_b == Idle && vram_b == 0 && vram_a <= 1 {
+  if phase_b != Idle || vram_b != 0 || vram_a > 1 {
+    ever_illegal_transition = true;
+    return Ok();
+  }
+  burst_opt_in_b = true;
+  phase_b = Admitting;
+  return Ok();
+}
+
+flow complete_admit_b() requires phase_b == Admitting {
+  if phase_b != Admitting {
+    ever_illegal_transition = true;
+    return Ok();
+  }
+  @mps_admit_b
+  perform mps_admit_client_b() on {
+    Rejected | Ambiguous => {
+      if phase_b == Admitting {
+        phase_b = Idle;
+        burst_opt_in_b = false;
+      }
+      return Err("admit_b_retry");
+    }
+  };
+  if phase_b != Active || vram_b != 1 || pinned_b != 1 {
+    ever_illegal_transition = true;
+    return Ok();
+  }
+  return Ok();
+}
+
+flow enter_burst_b() requires phase_b == Active && burst_opt_in_b == true && sm_cap_b == BurstFull && pinned_b == 1 {
+  if phase_b != Active || burst_opt_in_b != true || sm_cap_b != BurstFull || pinned_b != 1 {
+    ever_illegal_transition = true;
+    return Ok();
+  }
+  phase_b = Bursting;
+  return Ok();
+}
+
+flow spike_vram_b_blocked_by_pin() requires (phase_b == Active || phase_b == Bursting) && pinned_b == 1 {
+  if pinned_b != 1 {
+    ever_oom_spillover = true;
+    return Ok();
+  }
+  phase_b = Releasing;
+  return Ok();
+}
+
+flow begin_release_b() requires phase_b == Active || phase_b == Bursting {
+  if phase_b != Active && phase_b != Bursting {
+    ever_illegal_transition = true;
+    return Ok();
+  }
+  phase_b = Releasing;
+  return Ok();
+}
+
+flow complete_release_b() requires phase_b == Releasing {
+  if phase_b != Releasing {
+    ever_illegal_transition = true;
+    return Ok();
+  }
+  @mps_release_b
+  perform mps_release_client_b() on {
+    Rejected | Ambiguous => {
+      return Err("release_b_retry");
+    }
+  };
+  if phase_b != Idle || vram_b != 0 || pinned_b != 0 || sm_cap_b != Zero {
+    ever_illegal_transition = true;
+    return Ok();
+  }
+  return Ok();
+}

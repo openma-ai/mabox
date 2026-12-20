@@ -182,19 +182,12 @@ fn parse_runsc_release_date(version_out: &str) -> Option<u32> {
 /// `release-20230508`, or disabled via `MABOX_GVISOR_EROFS_DISABLE=1`.
 #[must_use]
 pub fn probe_runsc_erofs_support(runsc_bin: &Path) -> RunscErofsCapabilities {
-    if env::var("MABOX_GVISOR_EROFS_DISABLE").is_ok_and(|raw| {
+    let disabled_by_env = env::var("MABOX_GVISOR_EROFS_DISABLE").is_ok_and(|raw| {
         matches!(
             raw.trim().to_ascii_lowercase().as_str(),
             "1" | "true" | "yes"
         )
-    }) {
-        return RunscErofsCapabilities {
-            supported: false,
-            overlay2_supported: false,
-            runsc_version: None,
-            detail: Some("disabled via MABOX_GVISOR_EROFS_DISABLE".to_owned()),
-        };
-    }
+    });
 
     let version_out = Command::new(runsc_bin)
         .arg("--version")
@@ -227,7 +220,12 @@ pub fn probe_runsc_erofs_support(runsc_bin: &Path) -> RunscErofsCapabilities {
             )
         });
 
-    parse_runsc_erofs_probe(&version_out, &help_out)
+    let mut caps = parse_runsc_erofs_probe(&version_out, &help_out);
+    if disabled_by_env {
+        caps.supported = false;
+        caps.detail = Some("disabled via MABOX_GVISOR_EROFS_DISABLE".to_owned());
+    }
+    caps
 }
 
 const ANTI_SSRF_IPV4_CIDRS: &[&str] = &[
@@ -5405,16 +5403,17 @@ impl GVisorRuntime {
     }
 
     fn command_for(&self, network_mode: GVisorNetworkMode, nvproxy: bool) -> Command {
-        self.command_for_with_erofs(network_mode, nvproxy, false)
+        self.command_for_with_overlay2(network_mode, nvproxy, None)
     }
 
-    fn command_for_with_erofs(
+    fn command_for_with_overlay2(
         &self,
         network_mode: GVisorNetworkMode,
         nvproxy: bool,
-        erofs_overlay2_self: bool,
+        overlay2_override: Option<&str>,
     ) -> Command {
         let mut command = Command::new(&self.config.runsc_bin);
+        let erofs_overlay2_self = overlay2_override == Some("root:self");
         for arg in build_runsc_base_args_with_nvproxy_options(
             &self.config.state_dir,
             self.config.platform,
@@ -5425,6 +5424,11 @@ impl GVisorRuntime {
             self.config.nvproxy_allow_unsupported_driver,
         ) {
             command.arg(arg);
+        }
+        if let Some(mode) = overlay2_override
+            && mode != "root:self"
+        {
+            command.arg(format!("--overlay2={mode}"));
         }
         command
     }
@@ -5532,14 +5536,26 @@ impl RuntimeControl for GVisorRuntime {
             }
         };
         let nvproxy_enabled = self.config.nvproxy || !allocated_gpus.is_empty();
-        let erofs_overlay2_self = prepared
+        // Modern `runsc` defaults to `--overlay2=root:self`, which diverts guest rootfs
+        // writes into an opaque `/.gvisor.filestore.<id>` file instead of the sandbox's
+        // already-isolated host `overlayfs`/CoW `rootfs_dir` (causing template `RUN`
+        // steps to lose mutations and leak `.gvisor.filestore*`). Explicitly pass
+        // `--overlay2=none` on non-EROFS bundles whenever `runsc` supports `--overlay2`.
+        let overlay2_cli = if prepared
             .erofs_rootfs
             .as_ref()
-            .is_some_and(|e| e.overlay2_self);
-        let mut command = self.command_for_with_erofs(
+            .is_some_and(|e| e.overlay2_self)
+        {
+            Some("root:self")
+        } else if prepared.erofs_rootfs.is_none() && self.erofs_capabilities().overlay2_supported {
+            Some("none")
+        } else {
+            None
+        };
+        let mut command = self.command_for_with_overlay2(
             prepared.effective_network_mode,
             nvproxy_enabled,
-            erofs_overlay2_self,
+            overlay2_cli,
         );
         command
             .arg("run")
@@ -7018,9 +7034,18 @@ impl GVisorRuntime {
         }
 
         let nvproxy_enabled = self.config.nvproxy || !allocated_gpus.is_empty();
-        let restore_overlay2 = restored_erofs.as_ref().is_some_and(|e| e.overlay2_self);
-        let mut command =
-            self.command_for_with_erofs(effective_network_mode, nvproxy_enabled, restore_overlay2);
+        let restore_overlay2_cli = if restored_erofs.as_ref().is_some_and(|e| e.overlay2_self) {
+            Some("root:self")
+        } else if restored_erofs.is_none() && self.erofs_capabilities().overlay2_supported {
+            Some("none")
+        } else {
+            None
+        };
+        let mut command = self.command_for_with_overlay2(
+            effective_network_mode,
+            nvproxy_enabled,
+            restore_overlay2_cli,
+        );
         if meta.has_runsc_image {
             command
                 .arg("restore")
@@ -10556,10 +10581,14 @@ exit 0
         let payload = vec![0x5A_u8; 1_600_000];
         fs::write(base_rootfs.join("opt/big.bin"), &payload).expect("write big.bin");
 
+        let runsc_invocations = dir.join("runsc-292.log");
         let mock_modern = dir.join("mock-runsc-modern.sh");
         fs::write(
             &mock_modern,
-            "#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in\n    --version) echo \"runsc version release-20261214.0\"; exit 0 ;;\n    --help) echo \"Usage: runsc --overlay2=root:self (erofs supported)\"; exit 0 ;;\n  esac\ndone\nexit 0\n",
+            format!(
+                "#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in\n    --version) echo \"runsc version release-20261214.0\"; exit 0 ;;\n    --help) echo \"Usage: runsc --overlay2=root:self (erofs supported)\"; exit 0 ;;\n  esac\ndone\necho \"INVOCATION: $*\" >> '{}'\nexit 0\n",
+                runsc_invocations.display()
+            ),
         )
         .expect("write modern runsc");
         fs::set_permissions(&mock_modern, fs::Permissions::from_mode(0o755)).expect("chmod");
@@ -10672,6 +10701,29 @@ exit 0
             "runsc must receive a complete non-sparse EROFS image, never a sparse prefix"
         );
         rt.destroy(&sb_evicted).expect("destroy sb_evicted");
+
+        // 2b. Non-EROFS launch on modern runsc (such as template build containers) MUST pass
+        //     `--overlay2=none` so `runsc`'s default `root:self` filestore does not swallow
+        //     writes to `bundle_dir/rootfs` or leak `/.gvisor.filestore.*`.
+        let sb_dir_rootfs = SandboxId::new("sb-gv-dir-rootfs").expect("sb_dir");
+        let dir_spec = SandboxSpec {
+            image_ref: base_rootfs.display().to_string(),
+            vcpu_count: 1,
+            memory_mib: 512,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        rt.launch_with_policy(&sb_dir_rootfs, &dir_spec, &SandboxPolicy::default())
+            .expect("launch non-EROFS directory bundle");
+        let invocations = fs::read_to_string(&runsc_invocations).expect("read runsc log");
+        assert!(
+            invocations
+                .lines()
+                .any(|l| l.contains("sb-gv-dir-rootfs") && l.contains("--overlay2=none")),
+            "non-EROFS launch on modern runsc must pass --overlay2=none: {invocations}"
+        );
+        rt.destroy(&sb_dir_rootfs).expect("destroy sb_dir_rootfs");
 
         // 3. Even if the monolithic blob is removed remotely and ONLY the chunk index remains,
         //    `prepare_complete_host_backing` must hydrate EVERY byte before handing to runsc!

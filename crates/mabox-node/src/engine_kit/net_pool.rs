@@ -203,6 +203,7 @@ struct PoolState {
     /// slot undergoing off-lock reset can NEVER be double-allocated or reclaimed.
     fsm: NetworkSlotPoolState,
     descriptors: BTreeMap<u32, PrewarmedSlot>,
+    vmap_attached_slots: std::collections::BTreeSet<u32>,
     base_table_initialized: bool,
     total_acquired: u64,
     pool_hits: u64,
@@ -214,6 +215,7 @@ impl PoolState {
         Self {
             fsm: NetworkSlotPoolState::new(max_slots.min(16_383)),
             descriptors: BTreeMap::new(),
+            vmap_attached_slots: std::collections::BTreeSet::new(),
             base_table_initialized: false,
             total_acquired: 0,
             pool_hits: 0,
@@ -429,6 +431,7 @@ impl VethSlotPool {
     ///
     /// Returns an error if the pool is exhausted, a network rule is invalid,
     /// or Linux `ip`/`nft` provisioning fails.
+    #[allow(clippy::too_many_lines)]
     pub fn acquire_with_transparent(
         &self,
         policy: &NetworkPolicy,
@@ -493,7 +496,20 @@ impl VethSlotPool {
             from_prewarm_pool: from_prewarm,
         };
 
-        let slot_rules = match render_slot_nftables_rules(&self.inner.config, &attachment, policy) {
+        let attach_vmap = {
+            let guard = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            !guard.vmap_attached_slots.contains(&attachment.slot)
+        };
+        let slot_rules = match render_slot_nftables_rules_with_vmap(
+            &self.inner.config,
+            &attachment,
+            policy,
+            attach_vmap,
+        ) {
             Ok(r) => r,
             Err(err) => {
                 self.release_failed_slot(slot_entry, from_prewarm);
@@ -529,6 +545,14 @@ impl VethSlotPool {
                 self.release_failed_slot(slot_entry, from_prewarm);
                 return Err(err);
             }
+        }
+        if attach_vmap {
+            self.inner
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .vmap_attached_slots
+                .insert(attachment.slot);
         }
 
         Ok(attachment)
@@ -617,8 +641,11 @@ impl VethSlotPool {
             guard.descriptors.insert(att.slot, slot_entry);
             self.inner.cv.notify_all();
         } else {
+            guard.vmap_attached_slots.remove(&att.slot);
             drop(guard);
             if self.inner.config.backend == VethPoolBackend::LinuxSystem {
+                let remove = render_slot_nftables_destroy(&self.inner.config, att);
+                let _ = apply_nft_ruleset(&remove);
                 teardown_linux_veth_slot(&slot_entry);
             }
         }
@@ -782,45 +809,82 @@ pub fn render_base_host_nft_table(config: &VethPoolConfig) -> String {
     let subnet = config.subnet_cidr();
     let iface_glob = format!("{}*", config.iface_prefix);
     format!(
-        "table inet {tbl} {{\n\
+        "add table inet {tbl}\n\
+table inet {tbl} {{\n\
+  map in_dispatch {{\n\
+    type ifname : verdict\n\
+  }}\n\
+  map fwd_in_dispatch {{\n\
+    type ifname : verdict\n\
+  }}\n\
+  map fwd_out_dispatch {{\n\
+    type ifname : verdict\n\
+  }}\n\
+  map dnat_dispatch {{\n\
+    type ifname : verdict\n\
+  }}\n\
   chain input {{\n\
     type filter hook input priority 0; policy accept;\n\
-    iifname \"{iface_glob}\" ip daddr 169.254.169.254 drop\n\
-    iifname \"{iface_glob}\" ip daddr 169.254.0.0/16 drop\n\
-    iifname \"{iface_glob}\" ip6 daddr fe80::/10 drop\n\
-    iifname \"{iface_glob}\" ct state established,related accept\n\
   }}\n\
   chain forward {{\n\
     type filter hook forward priority 0; policy accept;\n\
-    ip saddr {subnet} ip daddr 169.254.169.254 drop\n\
-    ip saddr {subnet} ip daddr 169.254.0.0/16 drop\n\
-    iifname \"{iface_glob}\" ip6 daddr fe80::/10 drop\n\
-    iifname \"{iface_glob}\" ct state established,related accept\n\
-    oifname \"{iface_glob}\" ct state established,related accept\n\
   }}\n\
   chain prerouting {{\n\
     type nat hook prerouting priority dstnat; policy accept;\n\
   }}\n\
   chain postrouting {{\n\
     type nat hook postrouting priority srcnat; policy accept;\n\
-    ip saddr {subnet} oifname != \"{iface_glob}\" masquerade\n\
   }}\n\
-}}\n"
+}}\n\
+flush chain inet {tbl} input\n\
+add rule inet {tbl} input iifname \"{iface_glob}\" ip daddr 169.254.169.254 drop\n\
+add rule inet {tbl} input iifname \"{iface_glob}\" ip daddr 169.254.0.0/16 drop\n\
+add rule inet {tbl} input iifname \"{iface_glob}\" ip6 daddr fe80::/10 drop\n\
+add rule inet {tbl} input iifname \"{iface_glob}\" ct state established,related accept\n\
+add rule inet {tbl} input iifname vmap @in_dispatch\n\
+flush chain inet {tbl} forward\n\
+add rule inet {tbl} forward ip saddr {subnet} ip daddr 169.254.169.254 drop\n\
+add rule inet {tbl} forward ip saddr {subnet} ip daddr 169.254.0.0/16 drop\n\
+add rule inet {tbl} forward iifname \"{iface_glob}\" ip6 daddr fe80::/10 drop\n\
+add rule inet {tbl} forward iifname \"{iface_glob}\" ct state established,related accept\n\
+add rule inet {tbl} forward oifname \"{iface_glob}\" ct state established,related accept\n\
+add rule inet {tbl} forward iifname vmap @fwd_in_dispatch\n\
+add rule inet {tbl} forward oifname vmap @fwd_out_dispatch\n\
+flush chain inet {tbl} prerouting\n\
+add rule inet {tbl} prerouting iifname vmap @dnat_dispatch\n\
+flush chain inet {tbl} postrouting\n\
+add rule inet {tbl} postrouting ip saddr {subnet} oifname != \"{iface_glob}\" masquerade\n"
     )
 }
 
 /// Renders the atomic per-slot `nftables` update inside the shared engine table
 /// (always enforcing unconditional IMDS drop + anti-spoofing + optional proxy
-/// port + explicit L3/L4 rules + `DirectTcp` ingress).
+/// port + transparent DNAT + explicit L3/L4 rules + `DirectTcp` ingress).
+///
+/// # Errors
+///
+/// Returns an error if any explicit rule in `policy.rules` fails validation.
+pub fn render_slot_nftables_rules(
+    config: &VethPoolConfig,
+    att: &VethSlotAttachment,
+    policy: &NetworkPolicy,
+) -> Result<String, String> {
+    render_slot_nftables_rules_with_vmap(config, att, policy, true)
+}
+
+/// Renders an atomic per-slot `nftables` update, emitting O(1) `vmap` element
+/// registrations only when `attach_vmap` is `true` so slot recycling never
+/// duplicates jump rules.
 ///
 /// # Errors
 ///
 /// Returns an error if any explicit rule in `policy.rules` fails validation.
 #[allow(clippy::too_many_lines)]
-pub fn render_slot_nftables_rules(
+pub fn render_slot_nftables_rules_with_vmap(
     config: &VethPoolConfig,
     att: &VethSlotAttachment,
     policy: &NetworkPolicy,
+    attach_vmap: bool,
 ) -> Result<String, String> {
     use std::fmt::Write as _;
 
@@ -882,8 +946,12 @@ pub fn render_slot_nftables_rules(
     let _ = writeln!(out, "    iifname \"{}\" drop", att.host_veth);
     let _ = writeln!(out, "  }}");
 
+    let _ = writeln!(out, "  chain {dnat_chain} {{");
     if let Some(tp) = att.transparent_egress {
-        let _ = writeln!(out, "  chain {dnat_chain} {{");
+        // Always drop IMDS / link-local BEFORE any DNAT so port 80/443/53
+        // packets targeting 169.254.0.0/16 never reach host listeners.
+        let _ = writeln!(out, "    ip daddr 169.254.169.254 drop");
+        let _ = writeln!(out, "    ip daddr 169.254.0.0/16 drop");
         let _ = writeln!(
             out,
             "    iifname \"{}\" ip saddr {} udp dport 53 dnat ip to {}:{}",
@@ -904,10 +972,18 @@ pub fn render_slot_nftables_rules(
             "    iifname \"{}\" ip saddr {} tcp dport 443 dnat ip to {}:{}",
             att.host_veth, att.container_ip, att.host_ip, tp.tls_port
         );
-        let _ = writeln!(out, "  }}");
     }
+    let _ = writeln!(out, "  }}");
 
     let _ = writeln!(out, "  chain {fwd_chain} {{");
+    if att.transparent_egress.is_some() {
+        // Prevent IPv6 egress from bypassing IPv4 transparent L7 DNAT.
+        let _ = writeln!(
+            out,
+            "    iifname \"{}\" meta nfproto != ipv4 drop",
+            att.host_veth
+        );
+    }
     let _ = writeln!(
         out,
         "    iifname \"{}\" ip saddr != {} drop",
@@ -1011,26 +1087,26 @@ pub fn render_slot_nftables_rules(
     let _ = writeln!(atomic, "add chain inet {tbl} {dnat_chain}");
     let _ = writeln!(atomic, "flush chain inet {tbl} {dnat_chain}");
     atomic.push_str(&out);
-    let _ = writeln!(
-        atomic,
-        "add rule inet {tbl} input iifname \"{}\" comment \"slot:{}\" jump {in_chain}",
-        att.host_veth, att.slot
-    );
-    let _ = writeln!(
-        atomic,
-        "add rule inet {tbl} forward iifname \"{}\" comment \"slot:{}\" jump {fwd_chain}",
-        att.host_veth, att.slot
-    );
-    let _ = writeln!(
-        atomic,
-        "add rule inet {tbl} forward oifname \"{}\" comment \"slot:{}\" jump {fwd_chain}",
-        att.host_veth, att.slot
-    );
-    if att.transparent_egress.is_some() {
+    if attach_vmap {
         let _ = writeln!(
             atomic,
-            "add rule inet {tbl} prerouting iifname \"{}\" comment \"slot:{}\" jump {dnat_chain}",
-            att.host_veth, att.slot
+            "add element inet {tbl} in_dispatch {{ \"{}\" : jump {in_chain} }}",
+            att.host_veth
+        );
+        let _ = writeln!(
+            atomic,
+            "add element inet {tbl} fwd_in_dispatch {{ \"{}\" : jump {fwd_chain} }}",
+            att.host_veth
+        );
+        let _ = writeln!(
+            atomic,
+            "add element inet {tbl} fwd_out_dispatch {{ \"{}\" : jump {fwd_chain} }}",
+            att.host_veth
+        );
+        let _ = writeln!(
+            atomic,
+            "add element inet {tbl} dnat_dispatch {{ \"{}\" : jump {dnat_chain} }}",
+            att.host_veth
         );
     }
     Ok(atomic)
@@ -1051,6 +1127,28 @@ flush chain inet {tbl} {fwd_chain}\n\
 add rule inet {tbl} {fwd_chain} iifname \"{}\" drop\n\
 flush chain inet {tbl} {dnat_chain}\n",
         att.host_veth, att.host_veth
+    )
+}
+
+/// Renders the full vmap + chain teardown when a non-pooled slot is permanently destroyed.
+#[must_use]
+pub fn render_slot_nftables_destroy(config: &VethPoolConfig, att: &VethSlotAttachment) -> String {
+    let tbl = &config.nft_table;
+    let in_chain = format!("in_{}", att.slot);
+    let fwd_chain = format!("fwd_{}", att.slot);
+    let dnat_chain = format!("dnat_{}", att.slot);
+    let iface = &att.host_veth;
+    format!(
+        "delete element inet {tbl} in_dispatch {{ \"{iface}\" }}\n\
+delete element inet {tbl} fwd_in_dispatch {{ \"{iface}\" }}\n\
+delete element inet {tbl} fwd_out_dispatch {{ \"{iface}\" }}\n\
+delete element inet {tbl} dnat_dispatch {{ \"{iface}\" }}\n\
+flush chain inet {tbl} {in_chain}\n\
+delete chain inet {tbl} {in_chain}\n\
+flush chain inet {tbl} {fwd_chain}\n\
+delete chain inet {tbl} {fwd_chain}\n\
+flush chain inet {tbl} {dnat_chain}\n\
+delete chain inet {tbl} {dnat_chain}\n"
     )
 }
 
@@ -1379,7 +1477,6 @@ mod tests {
         let net_policy = NetworkPolicy {
             default_egress: NetworkAction::Allow,
             allowed_hosts: vec!["api.github.com".to_owned()],
-            egress_interception: mabox_control::EgressInterceptionMode::Transparent,
             ..NetworkPolicy::default()
         };
         let tp = TransparentEgressPorts {
@@ -1394,15 +1491,27 @@ mod tests {
         assert_eq!(att.transparent_egress, Some(tp));
 
         let rules = fs::read_to_string(&att.ruleset_path).expect("read nftables.conf");
-        assert!(rules.contains("udp dport 53 dnat ip to"));
+        let imds_pos = rules
+            .find("ip daddr 169.254.0.0/16 drop")
+            .expect("imds drop in rules");
+        let dnat_pos = rules
+            .find("udp dport 53 dnat ip to")
+            .expect("dns dnat in rules");
+        assert!(imds_pos < dnat_pos, "IMDS drop must precede DNAT");
         assert!(rules.contains(":15353"));
         assert!(rules.contains("tcp dport 80 dnat ip to"));
         assert!(rules.contains(":18080"));
         assert!(rules.contains("tcp dport 443 dnat ip to"));
         assert!(rules.contains(":18443"));
         assert!(rules.contains("udp dport 443 drop"));
-        assert!(rules.contains("prerouting iifname"));
+        assert!(rules.contains("meta nfproto != ipv4 drop"));
+        assert!(rules.contains("dnat_dispatch"));
         assert!(rules.contains(&format!("iifname \"{}\" drop", att.host_veth)));
+
+        // Re-rendering for a recycled slot (`attach_vmap = false`) must not duplicate vmap entries.
+        let recycled =
+            render_slot_nftables_rules_with_vmap(&cfg, &att, &net_policy, false).expect("recycle");
+        assert!(!recycled.contains("add element"));
 
         pool.shutdown();
         let _ = fs::remove_dir_all(&dir);

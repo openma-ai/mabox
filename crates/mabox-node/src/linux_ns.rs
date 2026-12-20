@@ -1129,13 +1129,6 @@ impl LinuxNamespaceRuntime {
     ) -> Result<(Option<ProxyServerHandle>, BTreeMap<String, String>), LinuxNamespaceError> {
         let mut normalized = policy.clone();
         normalized.ensure_secret_placeholders();
-        if normalized.network.egress_interception
-            == mabox_control::EgressInterceptionMode::Transparent
-        {
-            return Err(LinuxNamespaceError::Policy(
-                "transparent L7 egress interception requires a Linux netns/TAP runtime (gvisor, crun, or firecracker TAP); linux-ns uses explicit HTTP_PROXY".to_owned(),
-            ));
-        }
         if !Self::policy_uses_builtin_proxy(&normalized) {
             return Ok((None, BTreeMap::new()));
         }

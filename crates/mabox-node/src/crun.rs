@@ -215,6 +215,8 @@ pub struct CrunNetworkAttachment {
     pub container_ip: Ipv4Addr,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transparent_egress: Option<crate::engine_kit::TransparentEgressPorts>,
     pub imds_blocked: bool,
     pub nft_table: String,
     pub ruleset_path: PathBuf,
@@ -231,6 +233,7 @@ impl From<&VethSlotAttachment> for CrunNetworkAttachment {
             host_ip: att.host_ip,
             container_ip: att.container_ip,
             proxy_port: att.proxy_port,
+            transparent_egress: att.transparent_egress,
             imds_blocked: att.imds_blocked,
             nft_table: att.nft_table.clone(),
             ruleset_path: att.ruleset_path.clone(),
@@ -3594,13 +3597,6 @@ impl CrunRuntime {
     ) -> Result<StartedCrunProxy, CrunRuntimeError> {
         let mut normalized = policy.clone();
         normalized.ensure_secret_placeholders();
-        let mode = normalized.network.egress_interception;
-        if mode == mabox_control::EgressInterceptionMode::Transparent && !supports_transparent {
-            return Err(CrunRuntimeError::Config(
-                "transparent L7 egress interception requires crun VethNftables networking mode"
-                    .to_owned(),
-            ));
-        }
         if !Self::policy_uses_builtin_proxy(&normalized) {
             return Ok(StartedCrunProxy::default());
         }
@@ -3636,12 +3632,12 @@ impl CrunRuntime {
             }
         });
 
-        let use_transparent =
-            supports_transparent && mode != mabox_control::EgressInterceptionMode::ExplicitProxy;
-        let expose_explicit = mode != mabox_control::EgressInterceptionMode::Transparent;
-        let handle = if use_transparent {
-            let explicit_addr = expose_explicit.then(|| SocketAddr::new(bind_ip, 0));
-            EgressProxyServer::spawn_transparent(bind_ip, explicit_addr, proxy_policy, Some(audit))?
+        // Auto-promote pure transparent L7 interception (DNS + HTTP 80 + TLS
+        // ClientHello SNI / MITM 443 via nftables DNAT, ZERO HTTP_PROXY env vars)
+        // whenever VethNftables netns isolation is active; fall back to explicit
+        // HTTP_PROXY only in Host networking mode (Issue #286, AGENTS.md §1).
+        let handle = if supports_transparent {
+            EgressProxyServer::spawn_transparent(bind_ip, proxy_policy, Some(audit))?
         } else {
             let bind_addr = SocketAddr::new(bind_ip, 0);
             EgressProxyServer::spawn_tcp(bind_addr, proxy_policy, Some(audit))?
@@ -4509,7 +4505,10 @@ impl CrunRuntime {
             host_veth: net_attachment.as_ref().map(|a| a.host_veth.clone()),
             container_veth: net_attachment.as_ref().map(|a| a.container_veth.clone()),
             nft_table: net_attachment.as_ref().map(|a| a.nft_table.clone()),
-            proxy_port: net_attachment.as_ref().and_then(|a| a.proxy_port),
+            proxy_port: net_attachment.as_ref().and_then(|a| {
+                a.proxy_port
+                    .or_else(|| a.transparent_egress.map(|tp| tp.tls_port))
+            }),
             share_host_network,
             pinned_cpus: pinned_cpus
                 .as_ref()
@@ -5252,6 +5251,7 @@ mod tests {
             host_ip,
             container_ip,
             proxy_port: Some(18_443),
+            transparent_egress: None,
             imds_blocked: true,
             nft_table: "mbx_crun_fw_1".to_owned(),
             ruleset_path: dir.join("nftables.conf"),
@@ -5558,10 +5558,12 @@ mod tests {
         assert!(handle.stat_path(CRUN_PROXY_CA_PATH).expect("ca").exists);
         assert!(handle.stat_path("/etc/resolv.conf").expect("resolv").exists);
 
-        // Verify DirectTcp ingress target & nftables IMDS block.
+        // Verify DirectTcp ingress target, transparent L7 interception (zero HTTP_PROXY),
+        // and nftables IMDS/QUIC blocks.
         let att = rt.network_attachment(&svc_id).expect("network attachment");
         assert!(att.imds_blocked);
-        assert!(att.proxy_port.is_some());
+        assert!(att.proxy_port.is_none());
+        assert!(att.transparent_egress.is_some());
         assert_eq!(
             rt.ingress_target(&svc_id),
             Some(SandboxIngressTarget::DirectTcp {
@@ -5570,9 +5572,11 @@ mod tests {
         );
         let nft_rules = fs::read_to_string(&att.ruleset_path).expect("read nft");
         assert!(nft_rules.contains("169.254.169.254 drop"));
+        assert!(nft_rules.contains("udp dport 443 drop"));
+        assert!(nft_rules.contains("tcp dport 443 dnat ip to"));
 
         // Verify generated OCI config.json honors ENTRYPOINT+CMD, USER, WORKDIR, RW overlay,
-        // Shadow/Memory mounts, netns path, proxy env, and zero plaintext secret leak.
+        // Shadow/Memory mounts, netns path, zero HTTP_PROXY pollution, and zero plaintext secret leak.
         let raw_cfg = fs::read_to_string(dir.join("work/bundles/sb-crun-svc-1/config.json"))
             .expect("read config.json");
         assert!(!raw_cfg.contains("ghs_real_secret_do_not_leak"));
@@ -5592,10 +5596,17 @@ mod tests {
             envs.iter()
                 .any(|e| e == "GITHUB_TOKEN=mabox_gh_placeholder")
         );
-        assert!(envs.iter().any(|e| {
-            e.as_str()
-                .is_some_and(|s| s.starts_with("HTTPS_PROXY=http://10.200."))
-        }));
+        assert!(
+            !envs.iter().any(|e| {
+                e.as_str()
+                    .is_some_and(|s| s.starts_with("HTTP_PROXY=") || s.starts_with("HTTPS_PROXY="))
+            }),
+            "VethNftables transparent L7 must not inject HTTP_PROXY/HTTPS_PROXY: {envs:?}"
+        );
+        assert!(
+            envs.iter()
+                .any(|e| e == "SSL_CERT_FILE=/etc/mabox/proxy-ca.pem")
+        );
         let mounts = parsed_cfg["mounts"].as_array().expect("mounts");
         assert!(mounts.iter().any(|m| m["destination"] == "/srv/config"));
         assert!(mounts.iter().any(|m| m["destination"] == "/cache/tmp"));

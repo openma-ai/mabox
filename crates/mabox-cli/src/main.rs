@@ -106,7 +106,6 @@ pub(crate) struct CreateFlags {
     pub(crate) renewal_window_ms: u64,
     pub(crate) deny_network: bool,
     pub(crate) allow_private_ips: bool,
-    pub(crate) egress_interception_mode: mabox_control::EgressInterceptionMode,
     pub(crate) pids_limit: Option<u64>,
     pub(crate) network_mode: NetworkMode,
     pub(crate) net_rules: Vec<NetworkRule>,
@@ -138,7 +137,6 @@ impl Default for CreateFlags {
             renewal_window_ms: 30_000,
             deny_network: false,
             allow_private_ips: false,
-            egress_interception_mode: mabox_control::EgressInterceptionMode::Auto,
             pids_limit: None,
             network_mode: NetworkMode::Airgapped,
             net_rules: Vec::new(),
@@ -168,7 +166,6 @@ impl CreateFlags {
             || !self.allowed_hosts.is_empty()
             || !self.blocked_hosts.is_empty()
             || self.allow_private_ips
-            || self.egress_interception_mode != mabox_control::EgressInterceptionMode::Auto
             || self.network_mode != NetworkMode::Airgapped
             || !self.net_rules.is_empty()
         {
@@ -187,7 +184,6 @@ impl CreateFlags {
                 allowed_hosts: self.allowed_hosts.clone(),
                 blocked_hosts: self.blocked_hosts.clone(),
                 allow_private_ips: self.allow_private_ips,
-                egress_interception: self.egress_interception_mode,
                 mode: self.network_mode,
                 ..NetworkPolicy::default()
             }
@@ -529,11 +525,11 @@ fn print_version(json_output: bool) -> Result<(), String> {
 fn print_create_or_run_help(command: &str) {
     if command == "run" {
         println!(
-            "Usage: mabox run [OPTIONS] -- <CMD...>\n\nRun one command in an ephemeral sandbox and destroy it on exit.\n\nCOMMON OPTIONS\n  --template ID                     Launch from a Ready template\n  --image REF                       OCI image or rootfs path\n  --vcpu N                          Guest vCPU count (default 1)\n  --memory MIB                      Guest memory MiB (default 256)\n  --pids-limit N                    Override guest/container PID limit\n  --allow-host HOST                 Allow L7 egress host (repeatable)\n  --block-host HOST                 Block L7 egress host (repeatable)\n  --allow-private-ips               Allow RFC1918/private egress (IMDS always blocked)\n  --egress-mode auto|explicit|transparent\n                                    L7 egress interception mode (default auto)\n  --shadow HOST:/GUEST[:ro]         Mount isolated CoW shadow directory\n  --hide PATTERN                    Hide relative paths inside shadow mounts\n  --secret ENV=ref@host1,host2      Placeholder-injected egress secret\n  --stream                          Stream stdout/stderr live\n  --no-wait                         Return immediately without waiting"
+            "Usage: mabox run [OPTIONS] -- <CMD...>\n\nRun one command in an ephemeral sandbox and destroy it on exit.\n\nCOMMON OPTIONS\n  --template ID                     Launch from a Ready template\n  --image REF                       OCI image or rootfs path\n  --vcpu N                          Guest vCPU count (default 1)\n  --memory MIB                      Guest memory MiB (default 256)\n  --pids-limit N                    Override guest/container PID limit\n  --allow-host HOST                 Allow L7 egress host (repeatable)\n  --block-host HOST                 Block L7 egress host (repeatable)\n  --allow-private-ips               Allow RFC1918/private egress (IMDS always blocked)\n  --shadow HOST:/GUEST[:ro]         Mount isolated CoW shadow directory\n  --hide PATTERN                    Hide relative paths inside shadow mounts\n  --secret ENV=ref@host1,host2      Placeholder-injected egress secret\n  --stream                          Stream stdout/stderr live\n  --no-wait                         Return immediately without waiting"
         );
     } else {
         println!(
-            "Usage: mabox {command} [OPTIONS]\n\nCreate, assign, and wait for a sandbox.\n\nCOMMON OPTIONS\n  --id SANDBOX_ID                   Explicit sandbox identifier\n  --template ID                     Launch from a Ready template\n  --image REF                       OCI image or rootfs path\n  --profile NAME                    Runtime profile\n  --pool POOL                       Target worker pool\n  --vcpu N                          Guest vCPU count (default 1)\n  --memory MIB                      Guest memory MiB (default 256)\n  --disk-mib MIB                    Writable rootfs size in MiB\n  --pids-limit N                    Override guest/container PID limit\n  --allow-host HOST                 Allow L7 egress host (repeatable)\n  --block-host HOST                 Block L7 egress host (repeatable)\n  --deny-network                    Default-deny outbound egress\n  --allow-private-ips               Allow RFC1918/private egress (IMDS always blocked)\n  --egress-mode auto|explicit|transparent\n                                    L7 egress interception mode (default auto)\n  --shadow HOST:/GUEST[:ro]         Mount isolated CoW shadow directory\n  --mount HOST:/GUEST[:ro]          Mount host path directly\n  --hide PATTERN                    Hide relative paths inside shadow mounts\n  --secret ENV=ref@host1,host2      Placeholder-injected egress secret\n  -l, --label K=V                   Attach metadata label (repeatable)\n  --ephemeral                       Local-only ephemeral checkpoint durability\n  --no-wait                         Return immediately without waiting"
+            "Usage: mabox {command} [OPTIONS]\n\nCreate, assign, and wait for a sandbox.\n\nCOMMON OPTIONS\n  --id SANDBOX_ID                   Explicit sandbox identifier\n  --template ID                     Launch from a Ready template\n  --image REF                       OCI image or rootfs path\n  --profile NAME                    Runtime profile\n  --pool POOL                       Target worker pool\n  --vcpu N                          Guest vCPU count (default 1)\n  --memory MIB                      Guest memory MiB (default 256)\n  --disk-mib MIB                    Writable rootfs size in MiB\n  --pids-limit N                    Override guest/container PID limit\n  --allow-host HOST                 Allow L7 egress host (repeatable)\n  --block-host HOST                 Block L7 egress host (repeatable)\n  --deny-network                    Default-deny outbound egress\n  --allow-private-ips               Allow RFC1918/private egress (IMDS always blocked)\n  --shadow HOST:/GUEST[:ro]         Mount isolated CoW shadow directory\n  --mount HOST:/GUEST[:ro]          Mount host path directly\n  --hide PATTERN                    Hide relative paths inside shadow mounts\n  --secret ENV=ref@host1,host2      Placeholder-injected egress secret\n  -l, --label K=V                   Attach metadata label (repeatable)\n  --ephemeral                       Local-only ephemeral checkpoint durability\n  --no-wait                         Return immediately without waiting"
         );
     }
 }
@@ -5136,21 +5132,6 @@ fn parse_create_flags(
                 }
                 flags.pids_limit = Some(parsed);
             }
-            "--egress-mode" => {
-                let raw = take_value(args, &mut i, "--egress-mode")?;
-                flags.egress_interception_mode = match raw.trim().to_ascii_lowercase().as_str() {
-                    "auto" => mabox_control::EgressInterceptionMode::Auto,
-                    "explicit" | "explicit_proxy" | "explicit-proxy" | "proxy" => {
-                        mabox_control::EgressInterceptionMode::ExplicitProxy
-                    }
-                    "transparent" | "l7" => mabox_control::EgressInterceptionMode::Transparent,
-                    other => {
-                        return Err(format!(
-                            "invalid --egress-mode {other:?}; expected auto, explicit, or transparent"
-                        ));
-                    }
-                };
-            }
             "--label" | "-l" => {
                 let raw = take_value(args, &mut i, "--label")?;
                 let (k, v) = parse_label_kv(&raw, "--label")?;
@@ -8351,21 +8332,12 @@ mod tests {
         };
         let (flags, _) = parse_create_flags(
             &mut globals,
-            &[
-                "--pids-limit".to_owned(),
-                "2048".to_owned(),
-                "--egress-mode".to_owned(),
-                "transparent".to_owned(),
-            ],
+            &["--pids-limit".to_owned(), "2048".to_owned()],
             false,
         )
         .expect("parse create flags");
         let policy = flags.build_policy();
         assert_eq!(policy.pids_limit, Some(2048));
-        assert_eq!(
-            policy.network.egress_interception,
-            mabox_control::EgressInterceptionMode::Transparent
-        );
     }
 
     #[tokio::test]

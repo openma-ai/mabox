@@ -5605,21 +5605,25 @@ impl FirecrackerRuntime {
             let net_arg = att.to_guest_boot_arg();
             settings.boot_args = storage_mounts::append_boot_args(&settings.boot_args, &net_arg);
         }
-        let (mut egress_proxy, proxy_env) =
-            match self.start_builtin_egress_proxy(id, sandbox_dir, &normalized_policy) {
-                Ok(result) => result,
-                Err(error) => {
-                    if let Some(att) = tap_attachment.take() {
-                        self.release_sandbox_tap(&att, sandbox_dir);
-                    }
-                    let has_ublk = ublk_rootfs.is_some();
-                    drop(ublk_rootfs.take());
-                    let _ = self.storage.unpin_owner(id.as_str());
-                    let _ = fs::remove_file(sandbox_dir.join("policy.json"));
-                    cleanup_rootfs(self, &writable_rootfs, has_ublk);
-                    return Err(error);
+        let (mut egress_proxy, proxy_env) = match self.start_builtin_egress_proxy(
+            id,
+            sandbox_dir,
+            &normalized_policy,
+            tap_attachment.as_ref(),
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                if let Some(att) = tap_attachment.take() {
+                    self.release_sandbox_tap(&att, sandbox_dir);
                 }
-            };
+                let has_ublk = ublk_rootfs.is_some();
+                drop(ublk_rootfs.take());
+                let _ = self.storage.unpin_owner(id.as_str());
+                let _ = fs::remove_file(sandbox_dir.join("policy.json"));
+                cleanup_rootfs(self, &writable_rootfs, has_ublk);
+                return Err(error);
+            }
+        };
         let socket_path = sandbox_dir.join("firecracker.sock");
         let vsock_path = sandbox_dir.join("guest.vsock");
         let pid_path = sandbox_dir.join("firecracker.pid");
@@ -6433,17 +6437,21 @@ impl FirecrackerRuntime {
 
             let mut normalized_policy = manifest.policy.clone();
             normalized_policy.ensure_secret_placeholders();
-            let (egress_proxy, proxy_env) =
-                match self.start_builtin_egress_proxy(&id, &sandbox_dir, &normalized_policy) {
-                    Ok(res) => res,
-                    Err(error) => {
-                        report.failed.push((
-                            manifest.sandbox_id,
-                            format!("failed to rebind vsock egress proxy on reattach: {error}"),
-                        ));
-                        continue;
-                    }
-                };
+            let (egress_proxy, proxy_env) = match self.start_builtin_egress_proxy(
+                &id,
+                &sandbox_dir,
+                &normalized_policy,
+                manifest.tap_attachment.as_ref(),
+            ) {
+                Ok(res) => res,
+                Err(error) => {
+                    report.failed.push((
+                        manifest.sandbox_id,
+                        format!("failed to rebind vsock egress proxy on reattach: {error}"),
+                    ));
+                    continue;
+                }
+            };
             if let Some(att) = manifest.tap_attachment.as_ref() {
                 let _ = self.tap_allocator.reserve_slot(att.slot);
                 if let Some(pool) = &self.tap_pool {
@@ -6794,30 +6802,18 @@ impl FirecrackerRuntime {
         .map_err(FirecrackerRuntimeError::Policy)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn start_builtin_egress_proxy(
         &self,
         id: &SandboxId,
         sandbox_dir: &Path,
         policy: &SandboxPolicy,
+        tap_attachment: Option<&TapAttachment>,
     ) -> Result<(Option<ProxyServerHandle>, BTreeMap<String, String>), FirecrackerRuntimeError>
     {
-        if policy.network.egress_interception == mabox_control::EgressInterceptionMode::Transparent
-            && !policy.network.uses_tap_networking()
-        {
-            return Err(FirecrackerRuntimeError::Policy(
-                "transparent L7 egress interception on Firecracker requires TAP networking (network.mode = \"tap\"); airgapped microVMs use vsock proxy".to_owned(),
-            ));
-        }
         if !Self::policy_uses_builtin_proxy(policy) {
             return Ok((None, BTreeMap::new()));
         }
-        let mut proxy_env = BTreeMap::new();
-        proxy_env.insert("HTTP_PROXY".to_owned(), GUEST_PROXY_ENV_URL.to_owned());
-        proxy_env.insert("HTTPS_PROXY".to_owned(), GUEST_PROXY_ENV_URL.to_owned());
-        proxy_env.insert("http_proxy".to_owned(), GUEST_PROXY_ENV_URL.to_owned());
-        proxy_env.insert("https_proxy".to_owned(), GUEST_PROXY_ENV_URL.to_owned());
-        proxy_env.insert("NO_PROXY".to_owned(), "localhost,127.0.0.1".to_owned());
-        proxy_env.insert("no_proxy".to_owned(), "localhost,127.0.0.1".to_owned());
 
         let tenant = policy.labels.get("mabox.tenant").map(String::as_str);
         let (proxy_policy, secret_placeholder_env) = egress_proxy::build_egress_proxy_policy(
@@ -6831,7 +6827,6 @@ impl FirecrackerRuntime {
             },
         )
         .map_err(FirecrackerRuntimeError::Policy)?;
-        proxy_env.extend(secret_placeholder_env);
 
         let sandbox_name = id.as_str().to_owned();
         let emit_all_audit = std::env::var_os("MABOX_PROXY_AUDIT").is_some();
@@ -6847,6 +6842,70 @@ impl FirecrackerRuntime {
             }
         });
 
+        let needs_mitm_ca = egress_proxy::policy_requires_mitm_ca(policy);
+        let ca_path = sandbox_dir.join("proxy-ca.pem");
+
+        // When TAP networking is active, auto-promote pure transparent L7
+        // interception (managed DNS + HTTP 80 + TLS ClientHello SNI/MITM 443 via
+        // nftables DNAT, QUIC UDP 443 block, ZERO HTTP_PROXY env vars). Only
+        // airgapped vsock-only microVMs fall back to explicit HTTP_PROXY over
+        // vsock (Issue #286, AGENTS.md §1).
+        if let Some(tap_att) = tap_attachment {
+            let bind_ip = match self.config.tap_network.backend {
+                TapBackendKind::LinuxSystem => std::net::IpAddr::V4(tap_att.host_ip),
+                TapBackendKind::DryRun => std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            };
+            let mut handle =
+                EgressProxyServer::spawn_transparent(bind_ip, proxy_policy, Some(audit))
+                    .map_err(FirecrackerRuntimeError::Proxy)?;
+            let Some(addrs) = handle.transparent_addrs() else {
+                handle.shutdown();
+                return Err(FirecrackerRuntimeError::Policy(
+                    "transparent egress proxy did not report bound DNS/HTTP/TLS ports".to_owned(),
+                ));
+            };
+            let tp = crate::engine_kit::TransparentEgressPorts {
+                dns_port: addrs.dns_addr.port(),
+                http_port: addrs.http_addr.port(),
+                tls_port: addrs.tls_addr.port(),
+            };
+            let apply_res = if let Some(pool) = &self.tap_pool {
+                pool.apply_transparent_egress(tap_att, &policy.network, tp, sandbox_dir)
+            } else {
+                tap_network::apply_tap_transparent_egress(
+                    &self.config.tap_network,
+                    tap_att,
+                    &policy.network,
+                    tp,
+                    sandbox_dir,
+                )
+            };
+            if let Err(err) = apply_res {
+                handle.shutdown();
+                return Err(FirecrackerRuntimeError::Policy(format!(
+                    "failed to apply transparent L7 TAP nftables rules: {err}"
+                )));
+            }
+            if needs_mitm_ca {
+                if let Err(error) = fs::write(&ca_path, handle.ca_cert_pem()) {
+                    handle.shutdown();
+                    return Err(FirecrackerRuntimeError::Io(error));
+                }
+            } else {
+                let _ = remove_file_if_exists(&ca_path);
+            }
+            return Ok((Some(handle), secret_placeholder_env));
+        }
+
+        let mut proxy_env = BTreeMap::new();
+        proxy_env.insert("HTTP_PROXY".to_owned(), GUEST_PROXY_ENV_URL.to_owned());
+        proxy_env.insert("HTTPS_PROXY".to_owned(), GUEST_PROXY_ENV_URL.to_owned());
+        proxy_env.insert("http_proxy".to_owned(), GUEST_PROXY_ENV_URL.to_owned());
+        proxy_env.insert("https_proxy".to_owned(), GUEST_PROXY_ENV_URL.to_owned());
+        proxy_env.insert("NO_PROXY".to_owned(), "localhost,127.0.0.1".to_owned());
+        proxy_env.insert("no_proxy".to_owned(), "localhost,127.0.0.1".to_owned());
+        proxy_env.extend(secret_placeholder_env);
+
         let proxy_socket = sandbox_dir.join(format!("guest.vsock_{GUEST_EGRESS_PROXY_PORT}"));
         #[cfg(unix)]
         let handle = EgressProxyServer::spawn_unix(&proxy_socket, proxy_policy, Some(audit))
@@ -6859,11 +6918,14 @@ impl FirecrackerRuntime {
                 "Firecracker vsock Unix-socket proxy requires Linux/Unix",
             )));
         };
-        let ca_path = sandbox_dir.join("proxy-ca.pem");
-        if let Err(error) = fs::write(&ca_path, handle.ca_cert_pem()) {
-            let mut handle = handle;
-            handle.shutdown();
-            return Err(FirecrackerRuntimeError::Io(error));
+        if needs_mitm_ca {
+            if let Err(error) = fs::write(&ca_path, handle.ca_cert_pem()) {
+                let mut handle = handle;
+                handle.shutdown();
+                return Err(FirecrackerRuntimeError::Io(error));
+            }
+        } else {
+            let _ = remove_file_if_exists(&ca_path);
         }
         Ok((Some(handle), proxy_env))
     }
@@ -8691,18 +8753,22 @@ impl FirecrackerRuntime {
             let _ = fs::remove_file(sandbox_dir.join("policy.json"));
             return Err(error);
         }
-        let (mut egress_proxy, proxy_env) =
-            match self.start_builtin_egress_proxy(id, &sandbox_dir, &normalized_policy) {
-                Ok(result) => result,
-                Err(error) => {
-                    if let Some(att) = tap_attachment.take() {
-                        self.release_sandbox_tap(&att, &sandbox_dir);
-                    }
-                    let _ = self.storage.abort_prepared_checkpoint(&prepared);
-                    let _ = fs::remove_file(sandbox_dir.join("policy.json"));
-                    return Err(error);
+        let (mut egress_proxy, proxy_env) = match self.start_builtin_egress_proxy(
+            id,
+            &sandbox_dir,
+            &normalized_policy,
+            tap_attachment.as_ref(),
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                if let Some(att) = tap_attachment.take() {
+                    self.release_sandbox_tap(&att, &sandbox_dir);
                 }
-            };
+                let _ = self.storage.abort_prepared_checkpoint(&prepared);
+                let _ = fs::remove_file(sandbox_dir.join("policy.json"));
+                return Err(error);
+            }
+        };
         let mut lazy_memory_provider = None;
         let mut lazy_memory_lease = None;
         let mut uffd_server: Option<UffdServerHandle> = None;
@@ -14427,17 +14493,58 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         .expect("built-in TAP must satisfy network enforcement without MABOX_NETWORK_HOOK");
 
         let (mut proxy, proxy_env) = runtime
-            .start_builtin_egress_proxy(&sb_id, &tap_dir, &tap_policy)
-            .expect("L7 proxy alongside TAP");
-        assert!(proxy.is_some());
-        assert!(proxy_env.contains_key("HTTPS_PROXY"));
+            .start_builtin_egress_proxy(&sb_id, &tap_dir, &tap_policy, Some(&att))
+            .expect("transparent L7 proxy alongside TAP");
+        let handle_ref = proxy.as_ref().expect("proxy handle");
+        assert!(
+            handle_ref.transparent_addrs().is_some(),
+            "Firecracker TAP must auto-promote transparent L7 interception"
+        );
+        assert!(
+            !proxy_env.contains_key("HTTP_PROXY") && !proxy_env.contains_key("HTTPS_PROXY"),
+            "TAP transparent L7 must not inject HTTP_PROXY/HTTPS_PROXY: {proxy_env:?}"
+        );
         assert!(
             proxy_env
                 .get("GH_TOKEN")
                 .is_some_and(|v| v.starts_with("mabox_secret_")),
             "real secret must stay out of guest env"
         );
+        assert!(
+            tap_dir.join("proxy-ca.pem").is_file(),
+            "CA must be written when secrets require MITM replacement"
+        );
+        let tap_nft_rules =
+            std::fs::read_to_string(tap_dir.join(super::tap_network::NFTABLES_RULESET_FILENAME))
+                .expect("read transparent tap nftables.conf");
+        assert!(tap_nft_rules.contains("ip daddr 169.254.0.0/16 drop"));
+        assert!(tap_nft_rules.contains("udp dport 443 drop"));
+        assert!(tap_nft_rules.contains("tcp dport 443 dnat ip to"));
         if let Some(mut handle) = proxy.take() {
+            handle.shutdown();
+        }
+
+        // Domain-allowlist-only TAP policy (no secrets) must have ZERO HTTP_PROXY and ZERO proxy-ca.pem.
+        let mut sni_only_policy = tap_policy.clone();
+        sni_only_policy.secrets.clear();
+        let (mut sni_proxy, sni_env) = runtime
+            .start_builtin_egress_proxy(&sb_id, &tap_dir, &sni_only_policy, Some(&att))
+            .expect("SNI-only transparent TAP proxy");
+        assert!(
+            sni_proxy
+                .as_ref()
+                .and_then(mabox_proxy::ProxyServerHandle::transparent_addrs)
+                .is_some()
+        );
+        assert!(
+            sni_env.is_empty(),
+            "expected zero proxy/secret env: {sni_env:?}"
+        );
+        assert!(
+            !tap_dir.join("proxy-ca.pem").exists(),
+            "SNI-only transparent TAP must not write proxy-ca.pem"
+        );
+        if let Some(mut handle) = sni_proxy.take() {
             handle.shutdown();
         }
 
@@ -14583,7 +14690,7 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         let mut live_policy = SandboxPolicy::default();
         live_policy.network.allowed_hosts = vec!["api.example.com".to_owned()];
         let (egress_proxy, proxy_env) = rt1
-            .start_builtin_egress_proxy(&live_id, &live_dir, &live_policy)
+            .start_builtin_egress_proxy(&live_id, &live_dir, &live_policy, Some(&tap_att))
             .expect("start proxy");
 
         rt1.sandboxes.insert(
@@ -14680,7 +14787,15 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
             .allocate(&cfg.tap_network)
             .expect("next tap");
         assert_ne!(next_tap.slot, tap_att.slot);
-        assert!(rt2.proxy_socket_path(&live_id).is_some());
+        assert!(rt2.proxy_socket_path(&live_id).is_none());
+        assert!(
+            rt2.sandboxes
+                .get(&live_id)
+                .and_then(|rec| rec.egress_proxy.as_ref())
+                .and_then(mabox_proxy::ProxyServerHandle::transparent_addrs)
+                .is_some(),
+            "reattached TAP sandbox must rebind transparent L7 proxy"
+        );
 
         // Orphan cleanup skipping reattached sandboxes must spare `vmm_pid` & its manifest,
         // while cleaning up `sb-uffd-failclosed`'s manifest!
@@ -15571,8 +15686,12 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         );
 
         let (mut proxy_opt, guest_env) = rt
-            .start_builtin_egress_proxy(&sb_id, &sb_dir, &policy)
+            .start_builtin_egress_proxy(&sb_id, &sb_dir, &policy, None)
             .expect("start builtin proxy for upstream_proxy policy");
+        assert!(
+            !sb_dir.join("proxy-ca.pem").exists(),
+            "upstream_proxy without secrets must not write proxy-ca.pem"
+        );
         let proxy = proxy_opt.as_mut().expect("proxy must spawn");
         assert_eq!(
             proxy.upstream_route_info(),

@@ -1487,13 +1487,9 @@ mod tests {
             ..EgressProxyPolicy::default()
         };
 
-        let mut handle = EgressProxyServer::spawn_transparent(
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            None,
-            policy,
-            None,
-        )
-        .expect("spawn transparent proxy");
+        let mut handle =
+            EgressProxyServer::spawn_transparent(IpAddr::V4(Ipv4Addr::LOCALHOST), policy, None)
+                .expect("spawn transparent proxy");
         let addrs = handle.transparent_addrs().expect("transparent addrs");
         assert!(handle.local_addr().is_none());
 

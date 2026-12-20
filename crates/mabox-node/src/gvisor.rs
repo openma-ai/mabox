@@ -365,6 +365,8 @@ pub struct GVisorNetworkAttachment {
     pub container_ip: Ipv4Addr,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transparent_egress: Option<crate::engine_kit::TransparentEgressPorts>,
     pub imds_blocked: bool,
     pub nft_table: String,
     pub ruleset_path: PathBuf,
@@ -381,6 +383,7 @@ impl From<&VethSlotAttachment> for GVisorNetworkAttachment {
             host_ip: att.host_ip,
             container_ip: att.container_ip,
             proxy_port: att.proxy_port,
+            transparent_egress: att.transparent_egress,
             imds_blocked: att.imds_blocked,
             nft_table: att.nft_table.clone(),
             ruleset_path: att.ruleset_path.clone(),
@@ -4292,13 +4295,6 @@ impl GVisorRuntime {
     ) -> Result<StartedGVisorProxy, GVisorRuntimeError> {
         let mut normalized = policy.clone();
         normalized.ensure_secret_placeholders();
-        let mode = normalized.network.egress_interception;
-        if mode == mabox_control::EgressInterceptionMode::Transparent && !supports_transparent {
-            return Err(GVisorRuntimeError::InvalidBundle(
-                "transparent L7 egress interception requires gVisor Sandbox networking mode"
-                    .to_owned(),
-            ));
-        }
         if !Self::policy_uses_builtin_proxy(&normalized) {
             return Ok(StartedGVisorProxy::default());
         }
@@ -4330,12 +4326,12 @@ impl GVisorRuntime {
             }
         });
 
-        let use_transparent =
-            supports_transparent && mode != mabox_control::EgressInterceptionMode::ExplicitProxy;
-        let expose_explicit = mode != mabox_control::EgressInterceptionMode::Transparent;
-        let handle = if use_transparent {
-            let explicit_addr = expose_explicit.then(|| SocketAddr::new(bind_ip, 0));
-            EgressProxyServer::spawn_transparent(bind_ip, explicit_addr, proxy_policy, Some(audit))?
+        // Auto-promote pure transparent L7 interception (DNS + HTTP 80 + TLS
+        // ClientHello SNI / MITM 443 via nftables DNAT, ZERO HTTP_PROXY env vars)
+        // whenever gVisor Sandbox netns isolation is active; fall back to explicit
+        // HTTP_PROXY only in Host networking mode (Issue #286, AGENTS.md §1).
+        let handle = if supports_transparent {
+            EgressProxyServer::spawn_transparent(bind_ip, proxy_policy, Some(audit))?
         } else {
             let bind_addr = SocketAddr::new(bind_ip, 0);
             EgressProxyServer::spawn_tcp(bind_addr, proxy_policy, Some(audit))?
@@ -5585,7 +5581,10 @@ impl RuntimeControl for GVisorRuntime {
             host_veth: prepared.network.as_ref().map(|a| a.host_veth.clone()),
             container_veth: prepared.network.as_ref().map(|a| a.container_veth.clone()),
             nft_table: prepared.network.as_ref().map(|a| a.nft_table.clone()),
-            proxy_port: prepared.network.as_ref().and_then(|a| a.proxy_port),
+            proxy_port: prepared.network.as_ref().and_then(|a| {
+                a.proxy_port
+                    .or_else(|| a.transparent_egress.map(|tp| tp.tls_port))
+            }),
             share_host_network: prepared.effective_network_mode == GVisorNetworkMode::Host,
             pinned_cpus: prepared
                 .pinned_cpus
@@ -7152,7 +7151,10 @@ impl GVisorRuntime {
             host_veth: network.as_ref().map(|a| a.host_veth.clone()),
             container_veth: network.as_ref().map(|a| a.container_veth.clone()),
             nft_table: network.as_ref().map(|a| a.nft_table.clone()),
-            proxy_port: network.as_ref().and_then(|a| a.proxy_port),
+            proxy_port: network.as_ref().and_then(|a| {
+                a.proxy_port
+                    .or_else(|| a.transparent_egress.map(|tp| tp.tls_port))
+            }),
             share_host_network: effective_network_mode == GVisorNetworkMode::Host,
             pinned_cpus: pinned_cpus
                 .as_ref()
@@ -7701,6 +7703,7 @@ mod tests {
             host_ip,
             container_ip,
             proxy_port: Some(19443),
+            transparent_egress: None,
             imds_blocked: true,
             nft_table: "mbx_gv_fw_1".to_owned(),
             ruleset_path: PathBuf::from("/tmp/nftables.conf"),
@@ -7831,7 +7834,8 @@ mod tests {
         assert_eq!(rt.available_gpus(), 0);
         let net = rt.network_attachment(&svc_id).expect("veth attachment");
         assert!(net.imds_blocked);
-        assert!(net.proxy_port.is_some());
+        assert!(net.proxy_port.is_none());
+        assert!(net.transparent_egress.is_some());
         assert_eq!(
             rt.ingress_target(&svc_id),
             Some(SandboxIngressTarget::DirectTcp {
@@ -7865,10 +7869,13 @@ mod tests {
         assert!(envs.iter().any(|v| v == "MODEL_ENV=fp16"));
         assert!(envs.iter().any(|v| v == "PORT=8080"));
         assert!(envs.iter().any(|v| v == "NVIDIA_VISIBLE_DEVICES=gpu-0"));
-        assert!(envs.iter().any(|v| {
-            v.as_str()
-                .is_some_and(|s| s.starts_with("HTTPS_PROXY=http://10.201."))
-        }));
+        assert!(
+            !envs.iter().any(|v| {
+                v.as_str()
+                    .is_some_and(|s| s.starts_with("HTTP_PROXY=") || s.starts_with("HTTPS_PROXY="))
+            }),
+            "Sandbox transparent L7 must not inject HTTP_PROXY/HTTPS_PROXY: {envs:?}"
+        );
         assert!(
             envs.iter()
                 .any(|v| v == "SSL_CERT_FILE=/etc/mabox/proxy-ca.pem")

@@ -552,13 +552,6 @@ impl WslRuntime {
     ) -> Result<(Option<ProxyServerHandle>, BTreeMap<String, String>), WslRuntimeError> {
         let mut normalized = policy.clone();
         normalized.ensure_secret_placeholders();
-        if normalized.network.egress_interception
-            == mabox_control::EgressInterceptionMode::Transparent
-        {
-            return Err(WslRuntimeError::Policy(
-                "transparent L7 egress interception requires a Linux netns/TAP runtime (gvisor, crun, or firecracker TAP); WSL uses explicit HTTP_PROXY".to_owned(),
-            ));
-        }
         if !Self::policy_uses_builtin_proxy(&normalized) {
             return Ok((None, BTreeMap::new()));
         }

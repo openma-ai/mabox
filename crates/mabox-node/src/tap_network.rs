@@ -742,11 +742,26 @@ impl ParsedCidr {
 /// # Errors
 ///
 /// Returns a descriptive error if any rule CIDR, protocol, or config field is invalid.
-#[allow(clippy::too_many_lines)]
 pub fn render_nftables_ruleset(
     attachment: &TapAttachment,
     policy: &NetworkPolicy,
     config: &TapNetworkConfig,
+) -> Result<String, String> {
+    render_nftables_ruleset_with_transparent(attachment, policy, config, None)
+}
+
+/// Renders an atomic per-sandbox `nftables` (`nft -f -`) ruleset with optional
+/// transparent L7 DNS/HTTP/TLS DNAT + QUIC block (Issue #286).
+///
+/// # Errors
+///
+/// Returns a descriptive error if any rule CIDR, protocol, or config field is invalid.
+#[allow(clippy::too_many_lines)]
+pub fn render_nftables_ruleset_with_transparent(
+    attachment: &TapAttachment,
+    policy: &NetworkPolicy,
+    config: &TapNetworkConfig,
+    transparent: Option<crate::engine_kit::TransparentEgressPorts>,
 ) -> Result<String, String> {
     config.validate()?;
     validate_linux_iface_name(&attachment.tap_name)?;
@@ -757,6 +772,7 @@ pub fn render_nftables_ruleset(
     let table = &attachment.nft_table;
     let tap = &attachment.tap_name;
     let guest_ip = attachment.guest_ip;
+    let host_ip = attachment.host_ip;
     let mut out = String::with_capacity(2048);
 
     // Ensure idempotent atomic table replacement without failing if absent.
@@ -764,18 +780,73 @@ pub fn render_nftables_ruleset(
     let _ = writeln!(out, "delete table inet {table}");
     let _ = writeln!(out, "table inet {table} {{");
 
-    // 1. Protect host services from guest TAP packets.
+    // 1. Protect host services from guest TAP packets (permitting only local
+    //    transparent L7 DNS/HTTP/TLS proxy ports when active).
     let _ = writeln!(out, "  chain input {{");
     let _ = writeln!(
         out,
         "    type filter hook input priority -10; policy accept;"
     );
+    if let Some(tp) = transparent {
+        let _ = writeln!(
+            out,
+            "    iifname \"{tap}\" ip saddr {guest_ip} ip daddr {host_ip} udp dport {} accept",
+            tp.dns_port
+        );
+        let _ = writeln!(
+            out,
+            "    iifname \"{tap}\" ip saddr {guest_ip} ip daddr {host_ip} tcp dport {} accept",
+            tp.dns_port
+        );
+        let _ = writeln!(
+            out,
+            "    iifname \"{tap}\" ip saddr {guest_ip} ip daddr {host_ip} tcp dport {} accept",
+            tp.http_port
+        );
+        let _ = writeln!(
+            out,
+            "    iifname \"{tap}\" ip saddr {guest_ip} ip daddr {host_ip} tcp dport {} accept",
+            tp.tls_port
+        );
+    }
     let _ = writeln!(
         out,
         "    iifname \"{tap}\" ct state established,related accept"
     );
     let _ = writeln!(out, "    iifname \"{tap}\" drop");
     let _ = writeln!(out, "  }}");
+
+    if let Some(tp) = transparent {
+        let _ = writeln!(out, "  chain prerouting {{");
+        let _ = writeln!(
+            out,
+            "    type nat hook prerouting priority dstnat; policy accept;"
+        );
+        // Always drop cloud IMDS / link-local BEFORE DNAT.
+        let _ = writeln!(out, "    iifname \"{tap}\" ip daddr 169.254.169.254 drop");
+        let _ = writeln!(out, "    iifname \"{tap}\" ip daddr 169.254.0.0/16 drop");
+        let _ = writeln!(
+            out,
+            "    iifname \"{tap}\" ip saddr {guest_ip} udp dport 53 dnat ip to {host_ip}:{}",
+            tp.dns_port
+        );
+        let _ = writeln!(
+            out,
+            "    iifname \"{tap}\" ip saddr {guest_ip} tcp dport 53 dnat ip to {host_ip}:{}",
+            tp.dns_port
+        );
+        let _ = writeln!(
+            out,
+            "    iifname \"{tap}\" ip saddr {guest_ip} tcp dport 80 dnat ip to {host_ip}:{}",
+            tp.http_port
+        );
+        let _ = writeln!(
+            out,
+            "    iifname \"{tap}\" ip saddr {guest_ip} tcp dport 443 dnat ip to {host_ip}:{}",
+            tp.tls_port
+        );
+        let _ = writeln!(out, "  }}");
+    }
 
     // 2. Dispatch forwarded packets entering/leaving this sandbox's TAP only.
     let _ = writeln!(out, "  chain forward {{");
@@ -797,12 +868,16 @@ pub fn render_nftables_ruleset(
     let _ = writeln!(out, "    oifname \"{tap}\" jump ingress");
     let _ = writeln!(out, "  }}");
 
-    // 3. Egress chain: IPv4-only + anti-spoofing -> conntrack -> anti-SSRF -> ordered rules -> default.
+    // 3. Egress chain: IPv4-only + anti-spoofing -> conntrack -> QUIC block -> anti-SSRF -> ordered rules -> default.
     let _ = writeln!(out, "  chain egress {{");
     let _ = writeln!(out, "    meta nfproto != ipv4 drop");
     let _ = writeln!(out, "    ip saddr != {guest_ip} drop");
     let _ = writeln!(out, "    ct state invalid drop");
     let _ = writeln!(out, "    ct state established,related accept");
+    if transparent.is_some() {
+        let _ = writeln!(out, "    udp dport 443 drop");
+        let _ = writeln!(out, "    udp dport 80 drop");
+    }
     // Unconditional cloud IMDS / link-local drop even when allow_private_ips=true (`INV-SEC4`).
     let _ = writeln!(out, "    ip daddr {{ 169.254.0.0/16 }} drop");
     let _ = writeln!(out, "    ip6 daddr {{ fe80::/10 }} drop");
@@ -830,7 +905,12 @@ pub fn render_nftables_ruleset(
         let stmt = format_nft_rule(rule, "daddr")?;
         let _ = writeln!(out, "    {stmt}");
     }
-    let _ = writeln!(out, "    {}", nft_verdict(policy.default_egress));
+    let default_egress_verdict = if transparent.is_some() {
+        "drop"
+    } else {
+        nft_verdict(policy.default_egress)
+    };
+    let _ = writeln!(out, "    {default_egress_verdict}");
     let _ = writeln!(out, "  }}");
 
     // 4. Ingress chain: IPv4-only + dst verification -> conntrack -> ordered rules -> default.
@@ -1301,8 +1381,14 @@ pub fn render_host_table_slot_fenced_ruleset(attachment: &TapAttachment) -> Resu
     let slot = attachment.slot;
     let egress_chain = format!("slot_{slot}_egress");
     let ingress_chain = format!("slot_{slot}_ingress");
+    let input_chain = format!("slot_{slot}_input");
+    let dnat_chain = format!("slot_{slot}_dnat");
     Ok(format!(
-        "add chain inet {HOST_NFT_TABLE} {egress_chain}\n\
+        "add chain inet {HOST_NFT_TABLE} {input_chain}\n\
+         flush chain inet {HOST_NFT_TABLE} {input_chain}\n\
+         add chain inet {HOST_NFT_TABLE} {dnat_chain}\n\
+         flush chain inet {HOST_NFT_TABLE} {dnat_chain}\n\
+         add chain inet {HOST_NFT_TABLE} {egress_chain}\n\
          flush chain inet {HOST_NFT_TABLE} {egress_chain}\n\
          add rule inet {HOST_NFT_TABLE} {egress_chain} drop\n\
          add chain inet {HOST_NFT_TABLE} {ingress_chain}\n\
@@ -1429,6 +1515,9 @@ pub fn is_default_pool_policy(policy: &NetworkPolicy) -> bool {
         && policy.default_egress == NetworkAction::Allow
         && policy.default_ingress == NetworkAction::Deny
         && policy.private_network_id.is_none()
+        && policy.allowed_hosts.is_empty()
+        && policy.blocked_hosts.is_empty()
+        && policy.upstream_proxy.is_none()
 }
 
 /// Renders the idempotent single host-wide `nftables` table (`mbx_fw_host`)
@@ -1639,9 +1728,11 @@ pub fn render_host_table_slot_ruleset_with_mesh_and_transparent(
     let dnat_chain = format!("slot_{slot}_dnat");
     let mut out = String::with_capacity(2048);
 
+    let _ = writeln!(out, "add chain inet {HOST_NFT_TABLE} {input_chain}");
+    let _ = writeln!(out, "flush chain inet {HOST_NFT_TABLE} {input_chain}");
+    let _ = writeln!(out, "add chain inet {HOST_NFT_TABLE} {dnat_chain}");
+    let _ = writeln!(out, "flush chain inet {HOST_NFT_TABLE} {dnat_chain}");
     if let Some(tp) = transparent {
-        let _ = writeln!(out, "add chain inet {HOST_NFT_TABLE} {input_chain}");
-        let _ = writeln!(out, "flush chain inet {HOST_NFT_TABLE} {input_chain}");
         let _ = writeln!(
             out,
             "add rule inet {HOST_NFT_TABLE} {input_chain} ip saddr {guest_ip} ip daddr {host_ip} udp dport {} accept",
@@ -1662,8 +1753,15 @@ pub fn render_host_table_slot_ruleset_with_mesh_and_transparent(
             "add rule inet {HOST_NFT_TABLE} {input_chain} ip saddr {guest_ip} ip daddr {host_ip} tcp dport {} accept",
             tp.tls_port
         );
-        let _ = writeln!(out, "add chain inet {HOST_NFT_TABLE} {dnat_chain}");
-        let _ = writeln!(out, "flush chain inet {HOST_NFT_TABLE} {dnat_chain}");
+        // Always drop cloud IMDS / link-local BEFORE DNAT.
+        let _ = writeln!(
+            out,
+            "add rule inet {HOST_NFT_TABLE} {dnat_chain} ip daddr 169.254.169.254 drop"
+        );
+        let _ = writeln!(
+            out,
+            "add rule inet {HOST_NFT_TABLE} {dnat_chain} ip daddr {{ 169.254.0.0/16 }} drop"
+        );
         let _ = writeln!(
             out,
             "add rule inet {HOST_NFT_TABLE} {dnat_chain} ip saddr {guest_ip} udp dport 53 dnat ip to {host_ip}:{}",
@@ -1821,16 +1919,14 @@ pub fn render_host_table_slot_ruleset_with_mesh_and_transparent(
             out,
             "add element inet {HOST_NFT_TABLE} ingress_dispatch {{ \"{iface}\" : jump {ingress_chain} }}"
         );
-        if transparent.is_some() {
-            let _ = writeln!(
-                out,
-                "add element inet {HOST_NFT_TABLE} input_dispatch {{ \"{iface}\" : jump {input_chain} }}"
-            );
-            let _ = writeln!(
-                out,
-                "add element inet {HOST_NFT_TABLE} dnat_dispatch {{ \"{iface}\" : jump {dnat_chain} }}"
-            );
-        }
+        let _ = writeln!(
+            out,
+            "add element inet {HOST_NFT_TABLE} input_dispatch {{ \"{iface}\" : jump {input_chain} }}"
+        );
+        let _ = writeln!(
+            out,
+            "add element inet {HOST_NFT_TABLE} dnat_dispatch {{ \"{iface}\" : jump {dnat_chain} }}"
+        );
     }
     Ok(out)
 }
@@ -1844,11 +1940,54 @@ pub fn render_host_table_slot_remove(attachment: &TapAttachment) -> String {
     format!(
         "delete element inet {HOST_NFT_TABLE} egress_dispatch {{ \"{iface}\" }}\n\
          delete element inet {HOST_NFT_TABLE} ingress_dispatch {{ \"{iface}\" }}\n\
+         delete element inet {HOST_NFT_TABLE} input_dispatch {{ \"{iface}\" }}\n\
+         delete element inet {HOST_NFT_TABLE} dnat_dispatch {{ \"{iface}\" }}\n\
+         flush chain inet {HOST_NFT_TABLE} slot_{slot}_input\n\
+         delete chain inet {HOST_NFT_TABLE} slot_{slot}_input\n\
+         flush chain inet {HOST_NFT_TABLE} slot_{slot}_dnat\n\
+         delete chain inet {HOST_NFT_TABLE} slot_{slot}_dnat\n\
          flush chain inet {HOST_NFT_TABLE} slot_{slot}_egress\n\
          delete chain inet {HOST_NFT_TABLE} slot_{slot}_egress\n\
          flush chain inet {HOST_NFT_TABLE} slot_{slot}_ingress\n\
          delete chain inet {HOST_NFT_TABLE} slot_{slot}_ingress\n"
     )
+}
+
+/// Applies transparent L7 DNS/HTTP/TLS DNAT + QUIC-block `nftables` rules to an
+/// already-provisioned TAP attachment (both pooled host-table and standalone
+/// legacy TAP modes) and persists `<sandbox_dir>/nftables.conf` (Issue #286).
+///
+/// # Errors
+///
+/// Returns a descriptive error if ruleset rendering, file persistence, or Linux
+/// `nft -f -` application fails.
+pub fn apply_tap_transparent_egress(
+    config: &TapNetworkConfig,
+    attachment: &TapAttachment,
+    policy: &NetworkPolicy,
+    transparent: crate::engine_kit::TransparentEgressPorts,
+    sandbox_dir: &Path,
+) -> Result<(), String> {
+    let ruleset = if attachment.netns_name.is_some() {
+        render_host_table_slot_ruleset_with_mesh_and_transparent(
+            attachment,
+            policy,
+            config,
+            None,
+            Some(transparent),
+            false,
+        )?
+    } else {
+        render_nftables_ruleset_with_transparent(attachment, policy, config, Some(transparent))?
+    };
+    if config.backend == TapBackendKind::LinuxSystem {
+        update_linux_pooled_slot_firewall(attachment, &ruleset)?;
+    }
+    if sandbox_dir.exists() {
+        fs::write(sandbox_dir.join(NFTABLES_RULESET_FILENAME), &ruleset)
+            .map_err(|e| format!("failed to write {NFTABLES_RULESET_FILENAME}: {e}"))?;
+    }
+    Ok(())
 }
 
 /// Renders the static 1:1 stateless NAT ruleset installed once inside a per-slot
@@ -2357,6 +2496,40 @@ impl TapSlotPool {
             ready_at: Instant::now(),
         });
         self.inner.teardown_cv.notify_one();
+    }
+
+    /// Installs transparent L7 DNS/HTTP/TLS DNAT + QUIC-block `nftables` rules
+    /// onto an already-acquired pooled slot and marks it as having a custom
+    /// firewall so cooldown sanitization resets it before reuse (Issue #286).
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error if ruleset rendering, `nftables.conf`
+    /// persistence, or Linux `nft -f -` fails.
+    pub fn apply_transparent_egress(
+        &self,
+        attachment: &TapAttachment,
+        policy: &NetworkPolicy,
+        transparent: crate::engine_kit::TransparentEgressPorts,
+        sandbox_dir: &Path,
+    ) -> Result<(), String> {
+        apply_tap_transparent_egress(
+            &self.inner.config,
+            attachment,
+            policy,
+            transparent,
+            sandbox_dir,
+        )?;
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(slot) = guard.in_use.get_mut(&attachment.slot) {
+            slot.security.mark_custom_firewall();
+        }
+        guard.stats.firewall_mutations = guard.stats.firewall_mutations.saturating_add(1);
+        Ok(())
     }
 
     /// Releases an active slot asynchronously into the bounded teardown/cooldown
@@ -4313,9 +4486,12 @@ ens4\t0000800A\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n";
             default_egress: NetworkAction::Allow,
             allow_private_ips: true,
             allowed_hosts: vec!["api.github.com".to_owned()],
-            egress_interception: mabox_control::EgressInterceptionMode::Transparent,
             ..NetworkPolicy::default()
         };
+        assert!(
+            !is_default_pool_policy(&policy),
+            "L7 domain-filtered policy must never bypass custom firewall install"
+        );
 
         // Cloud IMDS MUST be denied even when allow_private_ips = true!
         let imds_verdict = evaluate_l3_packet(
@@ -4363,12 +4539,27 @@ ens4\t0000800A\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n";
             true,
         )
         .expect("render transparent tap rules");
+        let imds_dnat_pos = rules
+            .find("slot_7_dnat ip daddr 169.254.169.254 drop")
+            .expect("IMDS drop in dnat chain");
+        let dns_dnat_pos = rules
+            .find("udp dport 53 dnat ip to 172.16.0.29:15353")
+            .expect("DNS DNAT");
+        assert!(imds_dnat_pos < dns_dnat_pos, "IMDS drop must precede DNAT");
         assert!(rules.contains("169.254.0.0/16"));
         assert!(rules.contains("udp dport 443 drop"));
-        assert!(rules.contains("udp dport 53 dnat ip to 172.16.0.29:15353"));
         assert!(rules.contains("tcp dport 80 dnat ip to 172.16.0.29:18080"));
         assert!(rules.contains("tcp dport 443 dnat ip to 172.16.0.29:18443"));
         assert!(rules.contains("dnat_dispatch"));
         assert!(rules.contains("input_dispatch"));
+
+        let removed = render_host_table_slot_remove(&att);
+        assert!(removed.contains("delete element inet mbx_fw_host dnat_dispatch"));
+        assert!(removed.contains("delete element inet mbx_fw_host input_dispatch"));
+        assert!(removed.contains("delete chain inet mbx_fw_host slot_7_dnat"));
+
+        let fenced = render_host_table_slot_fenced_ruleset(&att).expect("fenced");
+        assert!(fenced.contains("flush chain inet mbx_fw_host slot_7_dnat"));
+        assert!(fenced.contains("flush chain inet mbx_fw_host slot_7_input"));
     }
 }

@@ -435,7 +435,10 @@ where
     if let Err(err) = write_res {
         if matches!(
             err.kind(),
-            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset | io::ErrorKind::WriteZero
+            io::ErrorKind::BrokenPipe
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::WriteZero
         ) && let Ok(resp) = read_http_response(reader).await
         {
             return Ok(resp);
@@ -469,7 +472,10 @@ where
     if let Err(err) = write_res {
         if matches!(
             err.kind(),
-            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset | io::ErrorKind::WriteZero
+            io::ErrorKind::BrokenPipe
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::WriteZero
         ) && let Ok(resp) = read_http_response(reader).await
         {
             return Ok(resp);

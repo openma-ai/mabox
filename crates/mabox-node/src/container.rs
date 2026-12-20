@@ -1671,12 +1671,6 @@ impl ContainerRuntime {
         sandbox_dir: &Path,
         policy: &SandboxPolicy,
     ) -> Result<StartedContainerProxy, ContainerRuntimeError> {
-        if policy.network.egress_interception == mabox_control::EgressInterceptionMode::Transparent
-        {
-            return Err(ContainerRuntimeError::Policy(
-                "transparent L7 egress interception requires a Linux netns/TAP runtime (gvisor, crun, or firecracker TAP); container runtime uses explicit HTTP_PROXY".to_owned(),
-            ));
-        }
         if !Self::policy_uses_builtin_proxy(policy) {
             return Ok((None, None, BTreeMap::new()));
         }

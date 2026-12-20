@@ -193,7 +193,7 @@ impl EnginePlatform {
             .zram_pool_disksize_bytes
             .unwrap_or_else(|| probe_host_zram().map_or(0, |z| z.total_disksize_bytes));
 
-        let net_pool = config.net_pool.map(|cfg| Arc::new(VethSlotPool::new(cfg)));
+        let net_pool = config.net_pool.map(VethSlotPool::shared_or_new);
         let reattach_ledger = DetachedSandboxLedger::new(&config.work_dir);
         let async_cas = AsyncCasWriteback::new(config.storage.clone());
         let cpu_pins = preset

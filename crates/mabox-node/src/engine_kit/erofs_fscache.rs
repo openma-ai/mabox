@@ -18,7 +18,7 @@ use std::io;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 static COMPLETE_EROFS_HYDRATE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1926,7 +1926,41 @@ pub struct SharedErofsMountStats {
     pub active_domains: usize,
 }
 
+type SharedErofsMgrMap = BTreeMap<(PathBuf, String), Weak<SharedErofsMountManager>>;
+static SHARED_LINUX_EROFS_MANAGERS: OnceLock<Mutex<SharedErofsMgrMap>> = OnceLock::new();
+
 impl SharedErofsMountManager {
+    /// Returns a process-wide shared [`SharedErofsMountManager`] keyed by
+    /// `(mount_root, domain_id)` for [`ErofsMountMode::LinuxKernelFscache`] so
+    /// multi-shard `CrunRuntime` workers share a single kernel EROFS mount
+    /// refcount per digest instead of double-mounting or prematurely unmounting
+    /// a lowerdir still used by a sibling shard.
+    ///
+    /// [`ErofsMountMode::SimulatedSharedDir`] always returns an isolated
+    /// manager for unit tests.
+    #[must_use]
+    pub fn shared_or_new(
+        mount_root: impl Into<PathBuf>,
+        domain_id: impl Into<String>,
+        mode: ErofsMountMode,
+        daemon: Option<Arc<CachefilesDemandDaemon>>,
+    ) -> Arc<Self> {
+        let mount_root = mount_root.into();
+        let domain_id = domain_id.into();
+        if mode != ErofsMountMode::LinuxKernelFscache {
+            return Arc::new(Self::new(mount_root, domain_id, mode, daemon));
+        }
+        let key = (mount_root.clone(), domain_id.clone());
+        let registry = SHARED_LINUX_EROFS_MANAGERS.get_or_init(|| Mutex::new(BTreeMap::new()));
+        let mut guard = registry.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let mgr = Arc::new(Self::new(mount_root, domain_id, mode, daemon));
+        guard.insert(key, Arc::downgrade(&mgr));
+        mgr
+    }
+
     /// Creates a new shared EROFS mount manager rooted at `mount_root`.
     #[must_use]
     pub fn new(
@@ -2734,6 +2768,49 @@ mod tests {
         assert!(
             err.contains("mount -t erofs -o ro,loop"),
             "expected loop mount error, got: {err}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_erofs_mount_manager_reuses_instance_across_shards_and_expires_on_drop() {
+        let dir = temp_dir("shared-mgr-shards");
+        let root = dir.join("erofs-mounts");
+        let m1 = SharedErofsMountManager::shared_or_new(
+            &root,
+            "mabox-crun-erofs",
+            ErofsMountMode::LinuxKernelFscache,
+            None,
+        );
+        let m2 = SharedErofsMountManager::shared_or_new(
+            &root,
+            "mabox-crun-erofs",
+            ErofsMountMode::LinuxKernelFscache,
+            None,
+        );
+        assert!(
+            Arc::ptr_eq(&m1, &m2),
+            "sibling shards sharing the same mount_root must share one SharedErofsMountManager"
+        );
+        let m_other = SharedErofsMountManager::shared_or_new(
+            dir.join("other-mounts"),
+            "mabox-crun-erofs",
+            ErofsMountMode::LinuxKernelFscache,
+            None,
+        );
+        assert!(!Arc::ptr_eq(&m1, &m_other));
+        drop(m1);
+        drop(m2);
+        let m3 = SharedErofsMountManager::shared_or_new(
+            &root,
+            "mabox-crun-erofs",
+            ErofsMountMode::LinuxKernelFscache,
+            None,
+        );
+        assert_eq!(
+            Arc::strong_count(&m3),
+            1,
+            "expired Weak entry must be replaced cleanly"
         );
         let _ = fs::remove_dir_all(&dir);
     }

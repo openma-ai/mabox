@@ -30,7 +30,7 @@ use std::io::Write as _;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -238,7 +238,36 @@ impl Drop for VethSlotPool {
     }
 }
 
+type SharedVethPoolMap = BTreeMap<(String, String), Weak<VethSlotPool>>;
+static SHARED_LINUX_VETH_POOLS: OnceLock<Mutex<SharedVethPoolMap>> = OnceLock::new();
+
 impl VethSlotPool {
+    /// Returns a process-wide shared [`VethSlotPool`] for `(engine_tag, nft_table)`
+    /// when `config.backend == VethPoolBackend::LinuxSystem` so multi-shard
+    /// runtimes (e.g., 16 worker shards in `mabox dev` / `mabox-node-agent`)
+    /// share one slot allocator, one pre-warmer thread, and one host `nftables`
+    /// table instead of colliding on identical `mbx_<tag>_<slot>` netns/veth
+    /// names (`RTNETLINK answers: No such device`).
+    ///
+    /// Uses [`Weak`] entries so the pool shuts down and releases automatically
+    /// once all shards drop. [`VethPoolBackend::DryRun`] always returns an
+    /// isolated pool for deterministic unit tests.
+    #[must_use]
+    pub fn shared_or_new(config: VethPoolConfig) -> Arc<Self> {
+        if config.backend != VethPoolBackend::LinuxSystem {
+            return Arc::new(Self::new(config));
+        }
+        let key = (config.engine_tag.clone(), config.nft_table.clone());
+        let registry = SHARED_LINUX_VETH_POOLS.get_or_init(|| Mutex::new(BTreeMap::new()));
+        let mut guard = registry.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let pool = Arc::new(Self::new(config));
+        guard.insert(key, Arc::downgrade(&pool));
+        pool
+    }
+
     /// Creates a new [`VethSlotPool`], initializes the single host `nftables`
     /// base table (on [`VethPoolBackend::LinuxSystem`]), and starts the
     /// background pre-warmer / recycler thread when `prewarm_target > 0`.

@@ -2613,12 +2613,12 @@ impl CrunRuntime {
         platform_cfg.net_pool = Some(VethPoolConfig::for_crun(pool_backend, prewarm_target));
         let platform = EnginePlatform::new(platform_cfg);
         let erofs_fscache_caps = probe_erofs_fscache();
-        let erofs_mounts = Arc::new(SharedErofsMountManager::new(
+        let erofs_mounts = SharedErofsMountManager::shared_or_new(
             config.work_dir.join("erofs-mounts"),
             "mabox-crun-erofs",
             ErofsMountMode::LinuxKernelFscache,
             None,
-        ));
+        );
 
         let allocated_gpu_devices = config
             .shared_allocated_gpus

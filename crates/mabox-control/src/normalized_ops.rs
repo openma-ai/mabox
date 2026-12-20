@@ -969,12 +969,12 @@ pub(crate) async fn op_assign_node_with_checkpoint_and_overrides(
                         u.checkpoint \
                  FROM updated_sb u\
              ), settle_create_op AS (\
-                 UPDATE mabox_operations\
-                 SET phase = 'Succeeded'\
-                 WHERE tenant_id = $1\
-                   AND sandbox_id = $2\
-                   AND kind = 'Create'\
-                   AND phase = 'Pending'\
+                 UPDATE mabox_operations \
+                 SET phase = 'Succeeded' \
+                 WHERE tenant_id = $1 \
+                   AND sandbox_id = $2 \
+                   AND kind = 'Create' \
+                   AND phase = 'Pending' \
                    AND EXISTS (SELECT 1 FROM updated_sb)\
              ), ins_idem AS (\
                  INSERT INTO mabox_idempotency_keys (\
@@ -3298,4 +3298,37 @@ pub(crate) async fn op_prune_history(
     }
 
     Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn sql_line_continuations_preserve_whitespace_between_tokens() {
+        let lines: Vec<&str> = include_str!("normalized_ops.rs").lines().collect();
+        for (idx, pair) in lines.windows(2).enumerate() {
+            let line = pair[0];
+            let next = pair[1].trim_start();
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            if line.ends_with("\\n\\") || line.ends_with("\\r\\n\\") || line.ends_with("\\t\\") {
+                continue;
+            }
+            let Some(before_slash) = line.strip_suffix('\\') else {
+                continue;
+            };
+            let prev_char = before_slash.chars().last();
+            let next_char = next.chars().next();
+            let glues_tokens = prev_char
+                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '\''))
+                && next_char.is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '\''));
+            assert!(
+                !glues_tokens,
+                "normalized_ops.rs:{} glues SQL tokens across line continuation: {:?} + {:?}",
+                idx + 1,
+                before_slash.trim(),
+                next
+            );
+        }
+    }
 }

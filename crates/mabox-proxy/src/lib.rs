@@ -10,11 +10,16 @@ pub mod parking;
 pub mod preview_token;
 pub mod private_mesh;
 pub mod service_router;
+pub mod transparent;
 pub mod upstream;
 
 pub use cutover_hold::{
     CutoverHoldRegistry, CutoverResolution, DEFAULT_CUTOVER_HOLD_MS,
     DEFAULT_MAX_PARKED_WAITERS_PER_SANDBOX, HoldOutcome,
+};
+pub use transparent::{
+    DnsQuestion, TlsSniParseResult, TransparentEgressAddrs, build_dns_response, parse_dns_query,
+    parse_tls_client_hello_sni,
 };
 pub use upstream::{
     ALLOWED_PRIVATE_UPSTREAMS_ENV, ParsedUpstreamEndpoint, UpstreamProxyConfig,
@@ -1190,6 +1195,7 @@ impl ObservedEgressHostsHandle {
 /// Unix domain socket file.
 pub struct ProxyServerHandle {
     local_addr: Option<SocketAddr>,
+    transparent_addrs: Option<TransparentEgressAddrs>,
     unix_socket_path: Option<PathBuf>,
     state: Arc<ProxyState>,
     shutdown_tx: Option<watch::Sender<bool>>,
@@ -1201,6 +1207,7 @@ impl fmt::Debug for ProxyServerHandle {
         formatter
             .debug_struct("ProxyServerHandle")
             .field("local_addr", &self.local_addr)
+            .field("transparent_addrs", &self.transparent_addrs)
             .field("unix_socket_path", &self.unix_socket_path)
             .field("stats", &self.stats())
             .finish_non_exhaustive()
@@ -1212,6 +1219,13 @@ impl ProxyServerHandle {
     #[must_use]
     pub fn local_addr(&self) -> Option<SocketAddr> {
         self.local_addr
+    }
+
+    /// Returns the bound transparent DNS/HTTP/TLS listener addresses when
+    /// spawned with transparent interception enabled (Issue #286).
+    #[must_use]
+    pub fn transparent_addrs(&self) -> Option<TransparentEgressAddrs> {
+        self.transparent_addrs
     }
 
     /// Returns the bound Unix socket path when spawned with [`EgressProxyServer::spawn_unix`].
@@ -1408,6 +1422,7 @@ impl EgressProxyServer {
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(ProxyServerHandle {
                 local_addr: Some(local_addr),
+                transparent_addrs: None,
                 unix_socket_path: None,
                 state,
                 shutdown_tx: Some(shutdown_tx),
@@ -1421,6 +1436,145 @@ impl EgressProxyServer {
                 let _ = join_handle.join();
                 Err(ProxyError::Runtime(format!(
                     "proxy startup channel closed unexpectedly: {err}"
+                )))
+            }
+        }
+    }
+
+    /// Spawns transparent L7 egress interception listeners (managed UDP+TCP
+    /// DNS, transparent HTTP port 80, transparent TLS SNI/MITM port 443) plus
+    /// an optional explicit TCP proxy listener, all sharing one `ProxyState`,
+    /// policy hot-reload generation, and atomic egress fence (Issue #286).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProxyError`] if CA generation, policy compilation, socket
+    /// binding, or Tokio runtime startup fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn spawn_transparent(
+        transparent_bind_ip: IpAddr,
+        explicit_bind_addr: Option<SocketAddr>,
+        policy: EgressProxyPolicy,
+        audit: Option<AuditCallback>,
+    ) -> Result<ProxyServerHandle, ProxyError> {
+        let ca = EphemeralCa::generate()?;
+        let compiled = CompiledProxyRuntime::compile(1, policy)?;
+        let bound_transparent = transparent::BoundTransparentSockets::bind(transparent_bind_ip)?;
+        let transparent_addrs = bound_transparent.addrs;
+
+        let (explicit_std, local_addr) = match explicit_bind_addr {
+            Some(addr) => {
+                let listener = std::net::TcpListener::bind(addr)?;
+                listener.set_nonblocking(true)?;
+                let bound = listener.local_addr()?;
+                (Some(listener), Some(bound))
+            }
+            None => (None, None),
+        };
+
+        let state = Arc::new(ProxyState::new(compiled, ca, audit));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<(), ProxyError>>(1);
+        let thread_state = Arc::clone(&state);
+
+        let join_handle = thread::Builder::new()
+            .name("mabox-proxy-transparent".to_owned())
+            .spawn(move || {
+                let runtime = match build_worker_runtime() {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err));
+                        return;
+                    }
+                };
+                runtime.block_on(async move {
+                    let dns_udp = match tokio::net::UdpSocket::from_std(bound_transparent.dns_udp) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            let _ = ready_tx.send(Err(ProxyError::Io(err)));
+                            return;
+                        }
+                    };
+                    let dns_tcp = match TcpListener::from_std(bound_transparent.dns_tcp) {
+                        Ok(l) => l,
+                        Err(err) => {
+                            let _ = ready_tx.send(Err(ProxyError::Io(err)));
+                            return;
+                        }
+                    };
+                    let http_tcp = match TcpListener::from_std(bound_transparent.http_tcp) {
+                        Ok(l) => l,
+                        Err(err) => {
+                            let _ = ready_tx.send(Err(ProxyError::Io(err)));
+                            return;
+                        }
+                    };
+                    let tls_tcp = match TcpListener::from_std(bound_transparent.tls_tcp) {
+                        Ok(l) => l,
+                        Err(err) => {
+                            let _ = ready_tx.send(Err(ProxyError::Io(err)));
+                            return;
+                        }
+                    };
+                    let explicit_listener = match explicit_std {
+                        Some(std_l) => match TcpListener::from_std(std_l) {
+                            Ok(l) => Some(l),
+                            Err(err) => {
+                                let _ = ready_tx.send(Err(ProxyError::Io(err)));
+                                return;
+                            }
+                        },
+                        None => None,
+                    };
+                    let _ = ready_tx.send(Ok(()));
+
+                    if let Some(exp) = explicit_listener {
+                        let exp_state = Arc::clone(&thread_state);
+                        let exp_sd = shutdown_rx.clone();
+                        tokio::join!(
+                            run_tcp_accept_loop(exp, exp_state, exp_sd),
+                            transparent::run_transparent_accept_loops(
+                                dns_udp,
+                                dns_tcp,
+                                http_tcp,
+                                tls_tcp,
+                                thread_state,
+                                shutdown_rx,
+                            ),
+                        );
+                    } else {
+                        transparent::run_transparent_accept_loops(
+                            dns_udp,
+                            dns_tcp,
+                            http_tcp,
+                            tls_tcp,
+                            thread_state,
+                            shutdown_rx,
+                        )
+                        .await;
+                    }
+                });
+                runtime.shutdown_timeout(SHUTDOWN_TIMEOUT);
+            })
+            .map_err(|err| ProxyError::Runtime(err.to_string()))?;
+
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(ProxyServerHandle {
+                local_addr,
+                transparent_addrs: Some(transparent_addrs),
+                unix_socket_path: None,
+                state,
+                shutdown_tx: Some(shutdown_tx),
+                join_handle: Some(join_handle),
+            }),
+            Ok(Err(err)) => {
+                let _ = join_handle.join();
+                Err(err)
+            }
+            Err(err) => {
+                let _ = join_handle.join();
+                Err(ProxyError::Runtime(format!(
+                    "transparent proxy startup channel closed unexpectedly: {err}"
                 )))
             }
         }
@@ -1486,6 +1640,7 @@ impl EgressProxyServer {
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(ProxyServerHandle {
                 local_addr: None,
+                transparent_addrs: None,
                 unix_socket_path: Some(socket_path),
                 state,
                 shutdown_tx: Some(shutdown_tx),

@@ -165,26 +165,24 @@ pub(crate) async fn intercept_local_agent_stdio(
 
     #[cfg(unix)]
     {
-        let vsock_path = {
+        let (vsock_path, pipe_spec) = {
             let shard = &shards[worker_shard_index(&sandbox_id, shards.len())];
             let mut guard = shard.lock().await;
             let _ = guard.agent_mut().runtime_mut().ensure_slot_resident(&sb_id);
-            guard.agent().runtime().sandbox_vsock_path(&sb_id)
-        };
-        let Some(vsock_path) = vsock_path else {
-            return json_error_decision(
-                501,
-                &format!(
-                    "sandbox {sandbox_id} runtime backend does not expose a local Virtio-VSOCK socket for stdio"
-                ),
-            );
-        };
-
-        let (guest, request_id) =
-            match start_guest_interactive_over_vsock(&vsock_path, params).await {
-                Ok(v) => v,
-                Err(msg) => return json_error_decision(502, &msg),
+            let vsock = guard.agent().runtime().sandbox_vsock_path(&sb_id);
+            let pipe = if vsock.is_none() {
+                guard.agent().runtime().local_pipe_exec_spec(
+                    &sb_id,
+                    &params.program,
+                    &params.args,
+                    params.cwd.as_deref(),
+                    &params.env,
+                )
+            } else {
+                None
             };
+            (vsock, pipe)
+        };
 
         let accept = compute_ws_accept(ws_key);
         let mut response_headers = vec![
@@ -197,10 +195,54 @@ pub(crate) async fn intercept_local_agent_stdio(
             response_headers.push(("sec-websocket-protocol".to_owned(), proto));
         }
 
+        if let Some(vsock_path) = vsock_path {
+            let (guest, request_id) =
+                match start_guest_interactive_over_vsock(&vsock_path, params).await {
+                    Ok(v) => v,
+                    Err(msg) => return json_error_decision(502, &msg),
+                };
+
+            return InterceptDecision::Upgrade {
+                response_headers,
+                on_upgraded: Box::new(move |ws_stream: BoxedAsyncStream| {
+                    Box::pin(bridge_upgraded_ws_and_guest(ws_stream, guest, request_id))
+                }),
+            };
+        }
+
+        let Some(pipe_spec) = pipe_spec else {
+            return json_error_decision(
+                501,
+                &format!(
+                    "sandbox {sandbox_id} runtime backend does not support interactive 3-pipe stdio"
+                ),
+            );
+        };
+
+        let mut cmd = tokio::process::Command::new(&pipe_spec.program);
+        cmd.args(&pipe_spec.args)
+            .envs(&pipe_spec.env)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(err) => {
+                return json_error_decision(
+                    502,
+                    &format!(
+                        "failed to spawn local stdio pipe command {}: {err}",
+                        pipe_spec.program
+                    ),
+                );
+            }
+        };
+
         InterceptDecision::Upgrade {
             response_headers,
             on_upgraded: Box::new(move |ws_stream: BoxedAsyncStream| {
-                Box::pin(bridge_upgraded_ws_and_guest(ws_stream, guest, request_id))
+                Box::pin(bridge_upgraded_ws_and_child_process(ws_stream, child))
             }),
         }
     }
@@ -411,6 +453,163 @@ where
 
     drop(ws_tx);
     client_to_guest.abort();
+    let _ = ws_writer_task.await;
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_lines)]
+async fn bridge_upgraded_ws_and_child_process<C>(client: C, mut child: tokio::process::Child)
+where
+    C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    use mabox_core::stdio::{StdioFrame, decode_stdio_frame, encode_stdio_frame};
+    use tokio::sync::mpsc;
+
+    enum WsOutbound {
+        Data { opcode: u8, payload: Vec<u8> },
+        Pong(Vec<u8>),
+        Close { code: u16, reason: String },
+    }
+
+    let (mut ws_read, mut ws_write) = tokio::io::split(client);
+    let (ws_tx, mut ws_rx) = mpsc::channel::<WsOutbound>(64);
+
+    let ws_writer_task = tokio::spawn(async move {
+        while let Some(msg) = ws_rx.recv().await {
+            let res = match msg {
+                WsOutbound::Data { opcode, payload } => {
+                    write_ws_server_frame(&mut ws_write, opcode, &payload).await
+                }
+                WsOutbound::Pong(payload) => {
+                    write_ws_server_frame(&mut ws_write, 0xA, &payload).await
+                }
+                WsOutbound::Close { code, reason } => {
+                    let trimmed = &reason.as_bytes()[..reason.len().min(123)];
+                    let mut close_payload = Vec::with_capacity(2 + trimmed.len());
+                    close_payload.extend_from_slice(&code.to_be_bytes());
+                    close_payload.extend_from_slice(trimmed);
+                    let _ = write_ws_server_frame(&mut ws_write, 0x8, &close_payload).await;
+                    break;
+                }
+            };
+            if res.is_err() {
+                break;
+            }
+        }
+        let _ = ws_write.shutdown().await;
+    });
+
+    let mut child_stdin = child.stdin.take();
+    let child_stdout = child.stdout.take();
+    let child_stderr = child.stderr.take();
+
+    let ws_tx_ctrl = ws_tx.clone();
+    let client_to_child = tokio::spawn(async move {
+        while let Ok(Some((opcode, payload))) = read_ws_client_message(&mut ws_read).await {
+            match opcode {
+                0x2 => {
+                    let Ok(frame) = decode_stdio_frame(&payload) else {
+                        continue;
+                    };
+                    match frame {
+                        StdioFrame::Stdin(data) => {
+                            if let Some(stdin) = child_stdin.as_mut()
+                                && stdin.write_all(&data).await.is_err()
+                            {
+                                child_stdin = None;
+                            }
+                        }
+                        StdioFrame::StdinEof => {
+                            child_stdin = None;
+                        }
+                        _ => {}
+                    }
+                }
+                0x9 => {
+                    let _ = ws_tx_ctrl.send(WsOutbound::Pong(payload)).await;
+                }
+                0x8 => {
+                    child_stdin = None;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        drop(child_stdin);
+    });
+
+    let ws_tx_out = ws_tx.clone();
+    let stdout_task = tokio::spawn(async move {
+        if let Some(mut out) = child_stdout {
+            let mut buf = vec![0_u8; 32 * 1024];
+            loop {
+                match out.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let encoded = encode_stdio_frame(&StdioFrame::Stdout(buf[..n].to_vec()));
+                        if ws_tx_out
+                            .send(WsOutbound::Data {
+                                opcode: 0x2,
+                                payload: encoded,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let ws_tx_err = ws_tx.clone();
+    let stderr_task = tokio::spawn(async move {
+        if let Some(mut err_pipe) = child_stderr {
+            let mut buf = vec![0_u8; 32 * 1024];
+            loop {
+                match err_pipe.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let encoded = encode_stdio_frame(&StdioFrame::Stderr(buf[..n].to_vec()));
+                        if ws_tx_err
+                            .send(WsOutbound::Data {
+                                opcode: 0x2,
+                                payload: encoded,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let exit_code = match child.wait().await {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(_) => 1,
+    };
+    let _ = stdout_task.await;
+    let _ = stderr_task.await;
+
+    let _ = ws_tx
+        .send(WsOutbound::Data {
+            opcode: 0x2,
+            payload: encode_stdio_frame(&StdioFrame::Exit(exit_code)),
+        })
+        .await;
+    let _ = ws_tx
+        .send(WsOutbound::Close {
+            code: 1000,
+            reason: String::new(),
+        })
+        .await;
+
+    drop(ws_tx);
+    client_to_child.abort();
     let _ = ws_writer_task.await;
 }
 
@@ -953,5 +1152,70 @@ mod tests {
         guest_task.await.expect("guest task");
         bridge_task.await.expect("bridge task");
         let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[tokio::test]
+    async fn local_ws_stdio_bridges_three_pipes_over_child_process() {
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "read line; printf 'out:%s\\n' \"$line\"; printf 'err:%s\\n' \"$line\" >&2; exit 7",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+        let child = cmd.spawn().expect("spawn sh");
+
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind tcp");
+        let addr = tcp_listener.local_addr().expect("local addr");
+        let bridge_task = tokio::spawn(async move {
+            let (server_stream, _) = tcp_listener.accept().await.expect("accept tcp");
+            super::bridge_upgraded_ws_and_child_process(server_stream, child).await;
+        });
+
+        let mut client = TcpStream::connect(addr).await.expect("connect tcp");
+        let send_masked = |payload: &[u8]| {
+            let mask = [0x55_u8, 0x66, 0x77, 0x88];
+            let mut frame = vec![0x82_u8, 0x80 | u8::try_from(payload.len()).expect("short")];
+            frame.extend_from_slice(&mask);
+            for (i, &b) in payload.iter().enumerate() {
+                frame.push(b ^ mask[i & 3]);
+            }
+            frame
+        };
+        client
+            .write_all(&send_masked(&encode_stdio_frame(&StdioFrame::Stdin(
+                b"container-pipe\n".to_vec(),
+            ))))
+            .await
+            .expect("send stdin");
+        client
+            .write_all(&send_masked(&encode_stdio_frame(&StdioFrame::StdinEof)))
+            .await
+            .expect("send eof");
+        client.flush().await.expect("flush client");
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut exit_code = None;
+        while let Ok(Some((opcode, payload))) = read_ws_client_message(&mut client).await {
+            if opcode == 0x8 {
+                break;
+            }
+            if opcode == 0x2 {
+                match decode_stdio_frame(&payload).expect("decode stdio") {
+                    StdioFrame::Stdout(b) => stdout.extend_from_slice(&b),
+                    StdioFrame::Stderr(b) => stderr.extend_from_slice(&b),
+                    StdioFrame::Exit(code) => exit_code = Some(code),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(stdout, b"out:container-pipe\n");
+        assert_eq!(stderr, b"err:container-pipe\n");
+        assert_eq!(exit_code, Some(7));
+
+        bridge_task.await.expect("bridge task");
     }
 }

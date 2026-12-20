@@ -142,6 +142,15 @@ impl VethPoolConfig {
     }
 }
 
+/// Bound host listener ports for transparent L7 egress interception on a
+/// Linux `veth`/`netns` or `TAP` slot (Issue #286).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TransparentEgressPorts {
+    pub dns_port: u16,
+    pub http_port: u16,
+    pub tls_port: u16,
+}
+
 /// Live `veth` + `netns` attachment leased from [`VethSlotPool`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct VethSlotAttachment {
@@ -154,6 +163,10 @@ pub struct VethSlotAttachment {
     pub container_ip: Ipv4Addr,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_port: Option<u16>,
+    /// Optional host transparent L7 DNS/HTTP/TLS interception ports (`nftables`
+    /// `prerouting` DNAT + `udp dport 443 drop`, Issue #286).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transparent_egress: Option<TransparentEgressPorts>,
     pub imds_blocked: bool,
     pub nft_table: String,
     pub ruleset_path: PathBuf,
@@ -406,6 +419,23 @@ impl VethSlotPool {
         proxy_port: Option<u16>,
         bundle_dir: &Path,
     ) -> Result<VethSlotAttachment, String> {
+        self.acquire_with_transparent(policy, proxy_port, None, bundle_dir)
+    }
+
+    /// Acquires one isolated `/30` `(netns, veth)` slot with optional
+    /// transparent L7 DNS/HTTP/TLS `nftables` DNAT + QUIC-block rules (Issue #286).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the pool is exhausted, a network rule is invalid,
+    /// or Linux `ip`/`nft` provisioning fails.
+    pub fn acquire_with_transparent(
+        &self,
+        policy: &NetworkPolicy,
+        proxy_port: Option<u16>,
+        transparent_egress: Option<TransparentEgressPorts>,
+        bundle_dir: &Path,
+    ) -> Result<VethSlotAttachment, String> {
         let (slot_entry, from_prewarm) = if let Some(ready) = self.pop_healthy_ready_slot() {
             let mut guard = self
                 .inner
@@ -456,6 +486,7 @@ impl VethSlotPool {
             host_ip: slot_entry.host_ip,
             container_ip: slot_entry.container_ip,
             proxy_port,
+            transparent_egress,
             imds_blocked: true,
             nft_table: self.inner.config.nft_table.clone(),
             ruleset_path: ruleset_path.clone(),
@@ -767,6 +798,9 @@ pub fn render_base_host_nft_table(config: &VethPoolConfig) -> String {
     iifname \"{iface_glob}\" ct state established,related accept\n\
     oifname \"{iface_glob}\" ct state established,related accept\n\
   }}\n\
+  chain prerouting {{\n\
+    type nat hook prerouting priority dstnat; policy accept;\n\
+  }}\n\
   chain postrouting {{\n\
     type nat hook postrouting priority srcnat; policy accept;\n\
     ip saddr {subnet} oifname != \"{iface_glob}\" masquerade\n\
@@ -797,6 +831,7 @@ pub fn render_slot_nftables_rules(
     let tbl = &config.nft_table;
     let in_chain = format!("in_{}", att.slot);
     let fwd_chain = format!("fwd_{}", att.slot);
+    let dnat_chain = format!("dnat_{}", att.slot);
     let mut out = String::new();
 
     // Ensure shared table + per-slot chains exist and flush stale slot rules atomically.
@@ -817,6 +852,28 @@ pub fn render_slot_nftables_rules(
             att.host_veth, att.container_ip, att.host_ip
         );
     }
+    if let Some(tp) = att.transparent_egress {
+        let _ = writeln!(
+            out,
+            "    iifname \"{}\" ip saddr {} ip daddr {} udp dport {} accept",
+            att.host_veth, att.container_ip, att.host_ip, tp.dns_port
+        );
+        let _ = writeln!(
+            out,
+            "    iifname \"{}\" ip saddr {} ip daddr {} tcp dport {} accept",
+            att.host_veth, att.container_ip, att.host_ip, tp.dns_port
+        );
+        let _ = writeln!(
+            out,
+            "    iifname \"{}\" ip saddr {} ip daddr {} tcp dport {} accept",
+            att.host_veth, att.container_ip, att.host_ip, tp.http_port
+        );
+        let _ = writeln!(
+            out,
+            "    iifname \"{}\" ip saddr {} ip daddr {} tcp dport {} accept",
+            att.host_veth, att.container_ip, att.host_ip, tp.tls_port
+        );
+    }
     let _ = writeln!(
         out,
         "    iifname \"{}\" ct state established,related accept",
@@ -824,6 +881,31 @@ pub fn render_slot_nftables_rules(
     );
     let _ = writeln!(out, "    iifname \"{}\" drop", att.host_veth);
     let _ = writeln!(out, "  }}");
+
+    if let Some(tp) = att.transparent_egress {
+        let _ = writeln!(out, "  chain {dnat_chain} {{");
+        let _ = writeln!(
+            out,
+            "    iifname \"{}\" ip saddr {} udp dport 53 dnat ip to {}:{}",
+            att.host_veth, att.container_ip, att.host_ip, tp.dns_port
+        );
+        let _ = writeln!(
+            out,
+            "    iifname \"{}\" ip saddr {} tcp dport 53 dnat ip to {}:{}",
+            att.host_veth, att.container_ip, att.host_ip, tp.dns_port
+        );
+        let _ = writeln!(
+            out,
+            "    iifname \"{}\" ip saddr {} tcp dport 80 dnat ip to {}:{}",
+            att.host_veth, att.container_ip, att.host_ip, tp.http_port
+        );
+        let _ = writeln!(
+            out,
+            "    iifname \"{}\" ip saddr {} tcp dport 443 dnat ip to {}:{}",
+            att.host_veth, att.container_ip, att.host_ip, tp.tls_port
+        );
+        let _ = writeln!(out, "  }}");
+    }
 
     let _ = writeln!(out, "  chain {fwd_chain} {{");
     let _ = writeln!(
@@ -835,6 +917,12 @@ pub fn render_slot_nftables_rules(
     let _ = writeln!(out, "    ip daddr 169.254.169.254 drop");
     let _ = writeln!(out, "    ip daddr 169.254.0.0/16 drop");
     let _ = writeln!(out, "    ip6 daddr fe80::/10 drop");
+    if att.transparent_egress.is_some() {
+        // Block QUIC/HTTP3 bypass over UDP 443/80 so all HTTPS/HTTP traffic
+        // flows through TCP SNI / MITM interception (Issue #286).
+        let _ = writeln!(out, "    iifname \"{}\" udp dport 443 drop", att.host_veth);
+        let _ = writeln!(out, "    iifname \"{}\" udp dport 80 drop", att.host_veth);
+    }
     if !policy.allow_private_ips {
         for cidr in [
             "10.0.0.0/8",
@@ -894,9 +982,20 @@ pub fn render_slot_nftables_rules(
         );
     }
 
-    let default_verdict = match policy.default_egress {
-        NetworkAction::Allow => "accept",
-        NetworkAction::Deny => "drop",
+    // When L7 egress interception or domain allowlist/blocklist/upstream proxy
+    // is active, drop non-intercepted direct L3 forward traffic by default
+    // (explicit L3 `policy.rules` above still take precedence).
+    let l7_enforced = att.transparent_egress.is_some()
+        || !policy.allowed_hosts.is_empty()
+        || !policy.blocked_hosts.is_empty()
+        || policy.upstream_proxy.is_some();
+    let default_verdict = if l7_enforced {
+        "drop"
+    } else {
+        match policy.default_egress {
+            NetworkAction::Allow => "accept",
+            NetworkAction::Deny => "drop",
+        }
     };
     let _ = writeln!(out, "    iifname \"{}\" {default_verdict}", att.host_veth);
     let _ = writeln!(out, "  }}");
@@ -909,6 +1008,8 @@ pub fn render_slot_nftables_rules(
     let _ = writeln!(atomic, "flush chain inet {tbl} {in_chain}");
     let _ = writeln!(atomic, "add chain inet {tbl} {fwd_chain}");
     let _ = writeln!(atomic, "flush chain inet {tbl} {fwd_chain}");
+    let _ = writeln!(atomic, "add chain inet {tbl} {dnat_chain}");
+    let _ = writeln!(atomic, "flush chain inet {tbl} {dnat_chain}");
     atomic.push_str(&out);
     let _ = writeln!(
         atomic,
@@ -925,6 +1026,13 @@ pub fn render_slot_nftables_rules(
         "add rule inet {tbl} forward oifname \"{}\" comment \"slot:{}\" jump {fwd_chain}",
         att.host_veth, att.slot
     );
+    if att.transparent_egress.is_some() {
+        let _ = writeln!(
+            atomic,
+            "add rule inet {tbl} prerouting iifname \"{}\" comment \"slot:{}\" jump {dnat_chain}",
+            att.host_veth, att.slot
+        );
+    }
     Ok(atomic)
 }
 
@@ -935,11 +1043,13 @@ pub fn render_slot_nftables_remove(config: &VethPoolConfig, att: &VethSlotAttach
     let tbl = &config.nft_table;
     let in_chain = format!("in_{}", att.slot);
     let fwd_chain = format!("fwd_{}", att.slot);
+    let dnat_chain = format!("dnat_{}", att.slot);
     format!(
         "flush chain inet {tbl} {in_chain}\n\
 add rule inet {tbl} {in_chain} iifname \"{}\" drop\n\
 flush chain inet {tbl} {fwd_chain}\n\
-add rule inet {tbl} {fwd_chain} iifname \"{}\" drop\n",
+add rule inet {tbl} {fwd_chain} iifname \"{}\" drop\n\
+flush chain inet {tbl} {dnat_chain}\n",
         att.host_veth, att.host_veth
     )
 }
@@ -1250,6 +1360,49 @@ mod tests {
         // Releasing recycles the slot back into the ready pool asynchronously.
         pool.release(&att1);
         assert!(pool.wait_until_ready(3, Duration::from_secs(2)));
+
+        pool.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transparent_egress_slot_renders_dns_http_tls_dnat_and_blocks_quic_udp_443() {
+        let cfg = VethPoolConfig::for_gvisor(VethPoolBackend::DryRun, 0);
+        let pool = VethSlotPool::new(cfg.clone());
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-veth-transparent-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let net_policy = NetworkPolicy {
+            default_egress: NetworkAction::Allow,
+            allowed_hosts: vec!["api.github.com".to_owned()],
+            egress_interception: mabox_control::EgressInterceptionMode::Transparent,
+            ..NetworkPolicy::default()
+        };
+        let tp = TransparentEgressPorts {
+            dns_port: 15353,
+            http_port: 18080,
+            tls_port: 18443,
+        };
+        let att = pool
+            .acquire_with_transparent(&net_policy, None, Some(tp), &dir)
+            .expect("acquire transparent slot");
+        assert!(att.proxy_port.is_none());
+        assert_eq!(att.transparent_egress, Some(tp));
+
+        let rules = fs::read_to_string(&att.ruleset_path).expect("read nftables.conf");
+        assert!(rules.contains("udp dport 53 dnat ip to"));
+        assert!(rules.contains(":15353"));
+        assert!(rules.contains("tcp dport 80 dnat ip to"));
+        assert!(rules.contains(":18080"));
+        assert!(rules.contains("tcp dport 443 dnat ip to"));
+        assert!(rules.contains(":18443"));
+        assert!(rules.contains("udp dport 443 drop"));
+        assert!(rules.contains("prerouting iifname"));
+        assert!(rules.contains(&format!("iifname \"{}\" drop", att.host_veth)));
 
         pool.shutdown();
         let _ = fs::remove_dir_all(&dir);

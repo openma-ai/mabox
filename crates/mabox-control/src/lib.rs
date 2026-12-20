@@ -2940,6 +2940,49 @@ pub fn validate_network_policy(network: &NetworkPolicy) -> Result<(), ControlErr
     Ok(())
 }
 
+/// L7 egress interception mode when domain filtering, secret injection, or
+/// upstream proxy chaining is configured (`Issue #286`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EgressInterceptionMode {
+    /// Auto-promote transparent netns/TAP interception (`nftables` DNAT TCP
+    /// 80/443 + UDP 443 QUIC block + managed DNS + TLS `ClientHello` SNI check)
+    /// on Linux runtimes that own a host `netns`/`veth`/`TAP` boundary; fall
+    /// back to explicit `HTTP_PROXY`/`HTTPS_PROXY` on runtimes without a host
+    /// netns layer (macOS Apple VZ, Docker/Podman, airgapped vsock-only).
+    #[default]
+    Auto,
+    /// Cooperative explicit `HTTP_PROXY`/`HTTPS_PROXY` proxy env vars only.
+    ExplicitProxy,
+    /// Force transparent netns/TAP interception with zero `HTTP_PROXY` env
+    /// cooperation required (fails closed if runtime lacks host netns/nftables).
+    Transparent,
+}
+
+impl EgressInterceptionMode {
+    /// Returns `true` for the default `Auto` variant (used by `serde`).
+    #[must_use]
+    pub const fn is_auto(&self) -> bool {
+        matches!(self, Self::Auto)
+    }
+
+    /// Parses a CLI / config string (`auto`, `explicit`, `explicit_proxy`, `transparent`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error for unrecognized mode names.
+    pub fn parse_name(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(Self::Auto),
+            "explicit" | "explicit_proxy" | "explicit-proxy" | "proxy" => Ok(Self::ExplicitProxy),
+            "transparent" | "tproxy" => Ok(Self::Transparent),
+            other => Err(format!(
+                "invalid egress_interception mode `{other}`; expected `auto`, `explicit_proxy`, or `transparent`"
+            )),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct NetworkPolicy {
     #[serde(default = "default_network_ingress")]
@@ -2956,6 +2999,9 @@ pub struct NetworkPolicy {
     pub allow_private_ips: bool,
     #[serde(default, skip_serializing_if = "is_default_network_mode")]
     pub mode: NetworkMode,
+    /// Optional L7 egress interception posture (`auto`, `explicit_proxy`, `transparent`).
+    #[serde(default, skip_serializing_if = "EgressInterceptionMode::is_auto")]
+    pub egress_interception: EgressInterceptionMode,
     /// Optional tenant-scoped East-West private mesh network ID (`#87`).
     /// When `None` (default), the sandbox remains completely detached from all
     /// private mesh networks (fail-closed air-gapped posture).
@@ -2995,6 +3041,7 @@ impl Default for NetworkPolicy {
             blocked_hosts: Vec::new(),
             allow_private_ips: false,
             mode: NetworkMode::Airgapped,
+            egress_interception: EgressInterceptionMode::Auto,
             private_network_id: None,
             private_dns_name: None,
             upstream_proxy: None,

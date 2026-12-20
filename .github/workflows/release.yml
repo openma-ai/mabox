@@ -25,10 +25,10 @@ jobs:
             runner: macos-latest
             os: macos
           - target: x86_64-unknown-linux-gnu
-            runner: ubuntu-latest
+            runner: ubuntu-22.04
             os: linux
           - target: aarch64-unknown-linux-gnu
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-22.04-arm
             os: linux
     steps:
       - uses: actions/checkout@v4
@@ -65,6 +65,11 @@ jobs:
           CARGO_BUILD_JOBS: 6
         run: |
           cargo build --release --locked -p mabox-cli --bin mabox --target "${{ matrix.target }}"
+      - name: Verify Linux glibc <= 2.35 compatibility
+        if: matrix.os == 'linux'
+        shell: bash
+        run: |
+          ./scripts/check-glibc-compat.sh 2.35 "target/${{ matrix.target }}/release/mabox"
       - name: Package tarball and SHA-256 checksum
         shell: bash
         env:
@@ -96,31 +101,31 @@ jobs:
 
   build-server:
     name: Build mabox server binaries (${{ matrix.target }})
-    runs-on: ${{ matrix.arch == 'x86_64' && vars.MABOX_AWS_CI_DISABLED != 'true' && fromJSON('["self-hosted","linux","x64","mabox-aws-16c"]') || matrix.fallback_runner }}
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: x86_64
             target: x86_64-unknown-linux-gnu
-            fallback_runner: ubuntu-latest
+            musl_target: x86_64-unknown-linux-musl
+            runner: ubuntu-22.04
           - arch: aarch64
             target: aarch64-unknown-linux-gnu
-            fallback_runner: ubuntu-24.04-arm
+            musl_target: aarch64-unknown-linux-musl
+            runner: ubuntu-22.04-arm
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.100.0
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.target }},${{ matrix.musl_target }}
       - uses: Swatinem/rust-cache@v2
-      - name: Ensure Linux OpenSSL build headers
+      - name: Ensure Linux OpenSSL and musl build prerequisites
         shell: bash
         run: |
           set -euo pipefail
-          if ! pkg-config --exists openssl 2>/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y pkg-config libssl-dev
-          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends pkg-config libssl-dev musl-tools
       - name: Resolve release tag
         id: tag
         shell: bash
@@ -135,7 +140,7 @@ jobs:
             TAG="${GITHUB_REF_NAME}"
           fi
           echo "value=${TAG}" >> "$GITHUB_OUTPUT"
-      - name: Build mabox-control-server and mabox-node-agent release binaries
+      - name: Build mabox-control-server, mabox-node-agent, and static mabox-pause release binaries
         shell: bash
         env:
           CARGO_BUILD_JOBS: 6
@@ -144,11 +149,22 @@ jobs:
             -p mabox-control --bin mabox-control-server \
             -p mabox-node --bin mabox-node-agent \
             --target "${{ matrix.target }}"
+          cargo build --release --locked \
+            -p mabox-pause --bin mabox-pause \
+            --target "${{ matrix.musl_target }}"
+      - name: Verify Linux glibc <= 2.35 compatibility
+        shell: bash
+        run: |
+          ./scripts/check-glibc-compat.sh 2.35 \
+            "target/${{ matrix.target }}/release/mabox-control-server" \
+            "target/${{ matrix.target }}/release/mabox-node-agent" \
+            "target/${{ matrix.musl_target }}/release/mabox-pause"
       - name: Package server tarball and SHA-256 checksum
         shell: bash
         env:
           TAG: ${{ steps.tag.outputs.value }}
           TARGET: ${{ matrix.target }}
+          MUSL_TARGET: ${{ matrix.musl_target }}
         run: |
           set -euo pipefail
           STAGE="${RUNNER_TEMP}/mabox-server-stage-${TARGET}"
@@ -158,10 +174,11 @@ jobs:
           mkdir -p "$STAGE" "$DIST"
           cp "target/${TARGET}/release/mabox-control-server" "${STAGE}/mabox-control-server"
           cp "target/${TARGET}/release/mabox-node-agent" "${STAGE}/mabox-node-agent"
-          chmod 0755 "${STAGE}/mabox-control-server" "${STAGE}/mabox-node-agent"
+          cp "target/${MUSL_TARGET}/release/mabox-pause" "${STAGE}/mabox-pause"
+          chmod 0755 "${STAGE}/mabox-control-server" "${STAGE}/mabox-node-agent" "${STAGE}/mabox-pause"
           cp README.md LICENSE "$STAGE/"
           tar -C "$STAGE" -czf "${DIST}/${ARCHIVE}" \
-            mabox-control-server mabox-node-agent README.md LICENSE
+            mabox-control-server mabox-node-agent mabox-pause README.md LICENSE
           (cd "$DIST" && sha256sum "$ARCHIVE" > "${ARCHIVE}.sha256")
           cat "${DIST}/${ARCHIVE}.sha256"
       - uses: actions/upload-artifact@v4
@@ -179,11 +196,11 @@ jobs:
       matrix:
         include:
           - arch: x86_64
-            runner: ubuntu-latest
+            runner: ubuntu-22.04
             gnu_target: x86_64-unknown-linux-gnu
             musl_target: x86_64-unknown-linux-musl
           - arch: aarch64
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-22.04-arm
             gnu_target: aarch64-unknown-linux-gnu
             musl_target: aarch64-unknown-linux-musl
     steps:
@@ -198,7 +215,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends \
             build-essential pkg-config libssl-dev libelf-dev bc flex bison \
-            e2fsprogs cpio xz-utils zstd curl python3
+            musl-tools e2fsprogs cpio xz-utils zstd curl python3
       - name: Resolve release tag
         id: tag
         env:
@@ -216,7 +233,7 @@ jobs:
         env:
           TAG: ${{ steps.tag.outputs.value }}
         run: |
-          ./scripts/build-release-bundle.sh --tag "$TAG" --out "${RUNNER_TEMP}/bundle-dist"
+          ./scripts/build-release-bundle.sh --tag "$TAG" --max-glibc 2.35 --out "${RUNNER_TEMP}/bundle-dist"
       - uses: actions/upload-artifact@v4
         with:
           name: mabox-bundle-linux-${{ matrix.arch }}

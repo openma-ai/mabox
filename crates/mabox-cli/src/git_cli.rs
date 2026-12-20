@@ -89,13 +89,16 @@ pub(crate) async fn cmd_git(
         return Ok(ExitCode::SUCCESS);
     };
 
+    if matches!(subcmd.as_str(), "-h" | "--help" | "help")
+        || crate::args_request_help_before_separator(args)
+    {
+        print_git_help();
+        return Ok(ExitCode::SUCCESS);
+    }
+
     let endpoint = resolve_git_endpoint(endpoint_override.as_deref());
 
     match subcmd.as_str() {
-        "-h" | "--help" | "help" => {
-            print_git_help();
-            Ok(ExitCode::SUCCESS)
-        }
         "status" => {
             cmd_git_status(globals, &endpoint, args).await?;
             Ok(ExitCode::SUCCESS)

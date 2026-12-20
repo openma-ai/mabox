@@ -569,6 +569,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
             rootfs_digest: Some("b".repeat(64)),
             erofs_digest: Some("e".repeat(64)),
             erofs_chunk_index_digest: Some("f".repeat(64)),
+            artifacts_by_format: BTreeMap::new(),
             golden_snapshot: Some(GoldenSnapshotRef {
                 source_sandbox: "tmpl-build-py-tck".to_owned(),
                 checkpoint_id: "tmpl-py-tck-v1".to_owned(),
@@ -782,6 +783,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
             rootfs_digest: ready.rootfs_digest.clone(),
             erofs_digest: None,
             erofs_chunk_index_digest: None,
+            artifacts_by_format: BTreeMap::new(),
             golden_snapshot: Some(GoldenSnapshotRef {
                 source_sandbox: "tmpl-tck-inc-v1".to_owned(),
                 checkpoint_id: "golden-v1".to_owned(),
@@ -945,6 +947,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
             rootfs_digest: Some("c".repeat(64)),
             erofs_digest: None,
             erofs_chunk_index_digest: None,
+            artifacts_by_format: BTreeMap::new(),
             golden_snapshot: None,
             compat_class_id: None,
             golden_vcpu_count: None,
@@ -980,6 +983,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
             rootfs_digest: Some("c".repeat(64)),
             erofs_digest: None,
             erofs_chunk_index_digest: None,
+            artifacts_by_format: BTreeMap::new(),
             golden_snapshot: None,
             compat_class_id: None,
             golden_vcpu_count: None,
@@ -2177,6 +2181,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
             rootfs_digest: None,
             erofs_digest: None,
             erofs_chunk_index_digest: None,
+            artifacts_by_format: BTreeMap::new(),
             golden_snapshot: Some(GoldenSnapshotRef {
                 source_sandbox: "tpl-ro-build-v2".to_owned(),
                 checkpoint_id: "golden-v2".to_owned(),

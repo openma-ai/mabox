@@ -100,6 +100,22 @@ For dedicated CI / ARM64 workers, add `MABOX_HOST_PRESET=ci-dedicated` and `MABO
 For an L1 nested-KVM spillover node without local NVMe, add `MABOX_ALLOW_LOOP_XFS=true`.
 Optional Prometheus scraping config for `:9100` (control), `:9101` (edge), and `:9102` (workers) is provided in [`prometheus.yml`](prometheus.yml).
 
+### 2a. Non-KVM Cloud VM Workers (`gVisor` L2 + EROFS)
+
+On standard cloud VMs without `/dev/kvm` (Ubuntu 22.04/24.04 LTS, Debian 12+, x86_64 or arm64), install the SHA-256-verified pinned gVisor release (`runsc` + `gvisor-bin/`), `erofs-utils`, `nftables`, and `mabox-node-agent` in one command using [`setup-worker-gvisor.sh`](setup-worker-gvisor.sh):
+
+```bash
+# Local dev / prerequisite-only install (for `mabox dev --runtime gvisor`):
+sudo MABOX_INSTALL_ONLY=true deploy/production/setup-worker-gvisor.sh
+
+# Full production L2 gVisor worker:
+sudo \
+  MABOX_NODE_ID=node-gvisor-a \
+  MABOX_CONTROL_ENDPOINT=https://172.31.10.10:8443 \
+  MABOX_NODE_REGISTRATION_TOKEN="<same-node-token>" \
+  deploy/production/setup-worker-gvisor.sh
+```
+
 ### 2b. Optional Per-Cgroup `zram` Compressed Memory Overcommit (2x–3x Active Density)
 
 For high-density agent or interactive sandbox pools (`balanced` / `agent-density`), provision Linux `zram` compressed in-RAM swap before starting `mabox-node-agent`:

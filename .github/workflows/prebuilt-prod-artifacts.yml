@@ -34,17 +34,17 @@ concurrency:
 jobs:
   build-server-binaries:
     name: Build production server binaries (${{ matrix.arch }})
-    runs-on: ${{ matrix.arch == 'x86_64' && vars.MABOX_AWS_CI_DISABLED != 'true' && fromJSON('["self-hosted","linux","x64","mabox-aws-16c"]') || matrix.fallback_runner }}
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: x86_64
-            fallback_runner: ubuntu-latest
+            runner: ubuntu-22.04
             gnu_target: x86_64-unknown-linux-gnu
             musl_target: x86_64-unknown-linux-musl
           - arch: aarch64
-            fallback_runner: ubuntu-24.04-arm
+            runner: ubuntu-22.04-arm
             gnu_target: aarch64-unknown-linux-gnu
             musl_target: aarch64-unknown-linux-musl
     steps:
@@ -61,7 +61,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends \
             pkg-config libssl-dev musl-tools clang cmake
-      - name: Build release CLI, server, edge, worker, shim, ublk & static guest-agent binaries
+      - name: Build release CLI, server, edge, worker, shim, ublk & static guest/pause binaries
         env:
           CARGO_BUILD_JOBS: 6
         run: |
@@ -75,7 +75,19 @@ jobs:
             --bin mabox-ublk-daemon
           cargo build --release --locked \
             --target "${{ matrix.musl_target }}" \
-            --bin mabox-guest-agent
+            --bin mabox-guest-agent \
+            --bin mabox-pause
+      - name: Verify Linux glibc <= 2.35 compatibility
+        run: |
+          ./scripts/check-glibc-compat.sh 2.35 \
+            target/release/mabox \
+            target/release/mabox-control-server \
+            target/release/mabox-edge-proxy \
+            target/release/mabox-node-agent \
+            target/release/mabox-vm-shim \
+            target/release/mabox-ublk-daemon \
+            "target/${{ matrix.musl_target }}/release/mabox-guest-agent" \
+            "target/${{ matrix.musl_target }}/release/mabox-pause"
       - name: Package production, CLI, and server binary bundles with SHA-256
         env:
           ARCH: ${{ matrix.arch }}
@@ -99,6 +111,7 @@ jobs:
             install -m 0755 "target/release/${bin}" "${STAGE}/${bin}"
           done
           install -m 0755 "target/${MUSL_TARGET}/release/mabox-guest-agent" "${STAGE}/mabox-guest-agent"
+          install -m 0755 "target/${MUSL_TARGET}/release/mabox-pause" "${STAGE}/mabox-pause"
           printf '%s\n' "$SHORT_SHA" > "${STAGE}/BUILD_SHA"
           tar -C "$STAGE" -czf "${DIST}/${ARCHIVE}" .
           # Stable alias name for latest-artifact downloaders
@@ -111,9 +124,10 @@ jobs:
 
           install -m 0755 "target/release/mabox-control-server" "${SRV_STAGE}/mabox-control-server"
           install -m 0755 "target/release/mabox-node-agent" "${SRV_STAGE}/mabox-node-agent"
+          install -m 0755 "target/${MUSL_TARGET}/release/mabox-pause" "${SRV_STAGE}/mabox-pause"
           cp README.md LICENSE "$SRV_STAGE/"
           tar -C "$SRV_STAGE" -czf "${DIST}/${SRV_ARCHIVE}" \
-            mabox-control-server mabox-node-agent README.md LICENSE
+            mabox-control-server mabox-node-agent mabox-pause README.md LICENSE
 
           (
             cd "$DIST"

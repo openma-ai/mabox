@@ -832,6 +832,7 @@ impl IsolateRuntime {
             rootfs_digest: Some(rootfs_digest),
             erofs_digest: None,
             erofs_chunk_index_digest: None,
+            artifacts_by_format: BTreeMap::new(),
             golden_snapshot: None,
             compat_class_id: None,
             golden_vcpu_count: None,
@@ -929,6 +930,13 @@ impl IsolateRuntime {
     ) -> Result<StartedIsolateProxy, IsolateRuntimeError> {
         let mut normalized = policy.clone();
         normalized.ensure_secret_placeholders();
+        if normalized.network.egress_interception
+            == mabox_control::EgressInterceptionMode::Transparent
+        {
+            return Err(IsolateRuntimeError::Config(
+                "transparent L7 egress interception requires a Linux netns/TAP runtime (gvisor, crun, or firecracker TAP); isolate runtime uses explicit HTTP_PROXY".to_owned(),
+            ));
+        }
         if !Self::policy_uses_builtin_proxy(&normalized) {
             return Ok(StartedIsolateProxy::default());
         }
@@ -970,8 +978,11 @@ impl IsolateRuntime {
             ));
         };
         let proxy_url = format!("http://{bound_addr}");
+        let needs_mitm_ca = crate::egress_proxy::policy_requires_mitm_ca(&normalized);
         let ca_path = isolate_dir.join("proxy-ca.pem");
-        fs::write(&ca_path, handle.ca_cert_pem())?;
+        if needs_mitm_ca {
+            fs::write(&ca_path, handle.ca_cert_pem())?;
+        }
         let ca_str = ca_path.display().to_string();
 
         proxy_env.insert("HTTP_PROXY".to_owned(), proxy_url.clone());
@@ -979,10 +990,12 @@ impl IsolateRuntime {
         proxy_env.insert("http_proxy".to_owned(), proxy_url.clone());
         proxy_env.insert("https_proxy".to_owned(), proxy_url);
         proxy_env.insert("NO_PROXY".to_owned(), "127.0.0.1,localhost".to_owned());
-        proxy_env.insert("SSL_CERT_FILE".to_owned(), ca_str.clone());
-        proxy_env.insert("NODE_EXTRA_CA_CERTS".to_owned(), ca_str.clone());
-        proxy_env.insert("CURL_CA_BUNDLE".to_owned(), ca_str.clone());
-        proxy_env.insert("REQUESTS_CA_BUNDLE".to_owned(), ca_str);
+        if needs_mitm_ca {
+            proxy_env.insert("SSL_CERT_FILE".to_owned(), ca_str.clone());
+            proxy_env.insert("NODE_EXTRA_CA_CERTS".to_owned(), ca_str.clone());
+            proxy_env.insert("CURL_CA_BUNDLE".to_owned(), ca_str.clone());
+            proxy_env.insert("REQUESTS_CA_BUNDLE".to_owned(), ca_str);
+        }
 
         Ok(StartedIsolateProxy {
             handle: Some(handle),

@@ -321,6 +321,18 @@ pub trait ControlTransport: Clone + Send + Sync + 'static {
         std::future::ready(Err("data RPC upload transport unsupported".to_owned()))
     }
 
+    /// Downloads a content-addressed template `--copy` blob (`blob://<sha256>`)
+    /// from the control plane directly to `dest_path` on the worker (Issue #288).
+    fn download_template_blob(
+        &self,
+        _sha256: String,
+        _dest_path: std::path::PathBuf,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        std::future::ready(Err(
+            "template blob download transport unsupported".to_owned()
+        ))
+    }
+
     /// Streams one raw binary chunk for an active `ArchiveDownload` RPC.
     fn post_data_rpc_chunk(
         &self,
@@ -2737,6 +2749,8 @@ fn is_stale_fast_handle_error(error: &crate::ManagedRuntimeError) -> bool {
             | crate::ManagedRuntimeError::AppleVz(crate::AppleVzRuntimeError::NotFound(_))
             | crate::ManagedRuntimeError::GVisor(crate::GVisorRuntimeError::NotFound(_))
             | crate::ManagedRuntimeError::Crun(crate::CrunRuntimeError::SandboxNotFound(_))
+            | crate::ManagedRuntimeError::Container(crate::ContainerRuntimeError::NotFound(_))
+            | crate::ManagedRuntimeError::LinuxNamespace(crate::LinuxNamespaceError::NotFound(_))
     )
 }
 
@@ -4134,6 +4148,7 @@ async fn execute_template_build_dispatch<T: ControlTransport>(
             rootfs_digest: None,
             erofs_digest: None,
             erofs_chunk_index_digest: None,
+            artifacts_by_format: std::collections::BTreeMap::new(),
             golden_snapshot: None,
             compat_class_id: None,
             golden_vcpu_count: None,
@@ -4149,21 +4164,78 @@ async fn execute_template_build_dispatch<T: ControlTransport>(
         })
         .await;
 
-    let build_res = match ctx.lifecycle_sem.clone().acquire_owned().await {
-        Ok(_permit) => tokio::task::spawn_blocking(move || {
-            let mut guard = shard.blocking_lock();
-            guard.agent.runtime_mut().build_template_with_parent(
-                &tenant,
-                &template_id,
-                version,
-                &spec,
-                parent.as_ref(),
-            )
-        })
-        .await
-        .map_err(|e| format!("template build task panicked: {e}"))
-        .and_then(|res| res.map_err(|e| e.to_string())),
-        Err(_) => Err("worker shutdown while awaiting template build permit".to_owned()),
+    // Issue #288: Download any uploaded `blob://<sha256>` `--copy` files from
+    // the control plane to a temporary worker directory before starting the build.
+    let mut needed_blobs: Vec<String> = Vec::new();
+    for step in &spec.steps {
+        if let mabox_control::TemplateBuildStep::Copy {
+            content_blob_ref: Some(blob_ref),
+            ..
+        } = step
+            && let Some(sha) = blob_ref.strip_prefix("blob://")
+            && !needed_blobs.iter().any(|s| s == sha)
+        {
+            needed_blobs.push(sha.to_owned());
+        }
+    }
+    let staged_blob_guard: Result<
+        Option<crate::template_builder::StagedTemplateBlobGuard>,
+        String,
+    > = if needed_blobs.is_empty() {
+        Ok(None)
+    } else {
+        let blob_stage_dir = std::env::temp_dir().join(format!(
+            "mabox-worker-blobs-{}-{}",
+            std::process::id(),
+            crate::template_builder::sanitize_template_path_segment(&op_id)
+        ));
+        if let Err(err) = tokio::fs::create_dir_all(&blob_stage_dir).await {
+            Err(format!("failed creating worker blob stage dir: {err}"))
+        } else {
+            let mut entries = Vec::with_capacity(needed_blobs.len());
+            let mut dl_err = None;
+            for sha in needed_blobs {
+                let dest = blob_stage_dir.join(&sha);
+                if let Err(err) = ctx
+                    .transport
+                    .download_template_blob(sha.clone(), dest.clone())
+                    .await
+                {
+                    dl_err = Some(format!("failed downloading template blob {sha}: {err}"));
+                    break;
+                }
+                entries.push((sha, dest));
+            }
+            if let Some(err) = dl_err {
+                let _ = tokio::fs::remove_dir_all(&blob_stage_dir).await;
+                Err(err)
+            } else {
+                Ok(Some(crate::template_builder::StagedTemplateBlobGuard::new(
+                    entries,
+                    Some(blob_stage_dir),
+                )))
+            }
+        }
+    };
+
+    let build_res = match staged_blob_guard {
+        Err(err) => Err(err),
+        Ok(_blob_guard) => match ctx.lifecycle_sem.clone().acquire_owned().await {
+            Ok(_permit) => tokio::task::spawn_blocking(move || {
+                let mut guard = shard.blocking_lock();
+                guard.agent.runtime_mut().build_template_with_parent(
+                    &tenant,
+                    &template_id,
+                    version,
+                    &spec,
+                    parent.as_ref(),
+                )
+            })
+            .await
+            .map_err(|e| format!("template build task panicked: {e}"))
+            .and_then(|res| res.map_err(|e| e.to_string())),
+            Err(_) => Err("worker shutdown while awaiting template build permit".to_owned()),
+        },
     };
 
     let at_unix_ms = SystemTime::now()
@@ -4183,6 +4255,7 @@ async fn execute_template_build_dispatch<T: ControlTransport>(
             rootfs_digest: outcome.rootfs_digest,
             erofs_digest: outcome.erofs_digest,
             erofs_chunk_index_digest: outcome.erofs_chunk_index_digest,
+            artifacts_by_format: outcome.artifacts_by_format,
             golden_snapshot: outcome.golden_snapshot,
             compat_class_id: outcome.compat_class_id,
             golden_vcpu_count: outcome.golden_vcpu_count,
@@ -4209,6 +4282,7 @@ async fn execute_template_build_dispatch<T: ControlTransport>(
             rootfs_digest: None,
             erofs_digest: None,
             erofs_chunk_index_digest: None,
+            artifacts_by_format: std::collections::BTreeMap::new(),
             golden_snapshot: None,
             compat_class_id: None,
             golden_vcpu_count: None,
@@ -7105,6 +7179,7 @@ mod tests {
                     resolved_oci_digest: Some("sha256:parent-oci".to_owned()),
                     rootfs_digest: Some(parent_digest.clone()),
                     erofs_digest: None,
+                    artifacts_by_format: BTreeMap::new(),
                     golden_snapshot: Some(mabox_control::GoldenSnapshotRef {
                         source_sandbox: "tmpl-acme-py-base-v1".to_owned(),
                         checkpoint_id: "golden-v1".to_owned(),

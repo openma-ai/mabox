@@ -31,3 +31,12 @@ uffdio_continue_min = "5.13.0"
 
 [alpine_rootfs]
 branch = "v3.20"
+
+[gvisor]
+version = "20261214.0"
+min_erofs_release = "20230508"
+sha256_x86_64 = "4d4a82bee49a3ace8e6828f33a91e5415eeac0e46f43ad1cece21d86fc49f997"
+sha256_aarch64 = "ace8e6ff46818ad6fc37c6654e3df425a112aa52676b4870f1804bf869d329ea"
+
+[erofs_utils]
+min_tar_stream_version = "1.7"

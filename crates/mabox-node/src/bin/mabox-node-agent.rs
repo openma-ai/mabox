@@ -636,6 +636,25 @@ impl ControlTransport for HttpControlTransport {
             .await
     }
 
+    async fn download_template_blob(
+        &self,
+        sha256: String,
+        dest_path: PathBuf,
+    ) -> Result<(), String> {
+        let mut client = self
+            .event_template
+            .clone_disconnected_with_timeout(Duration::from_secs(300));
+        let token = self.registration_token.clone();
+        let path = format!("/v1/node/template-blobs/{sha256}");
+        tokio::task::spawn_blocking(move || {
+            client
+                .download_binary_to_file(&path, token.as_deref(), &dest_path)
+                .map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| format!("template blob download task failed: {error}"))?
+    }
+
     async fn post_data_rpc_chunk(&self, rpc_id: String, chunk: Vec<u8>) -> Result<(), String> {
         self.post_binary_with_node_token(format!("/v1/node/data-rpc/{rpc_id}/chunk"), chunk)
             .await
@@ -3074,6 +3093,110 @@ impl ControlClient {
             .into());
         }
         Ok(response.body)
+    }
+
+    fn download_binary_to_file(
+        &mut self,
+        path: &str,
+        node_token: Option<&str>,
+        dest_path: &std::path::Path,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let full_path = format!("{}{}", self.base_path, path);
+        let mut request = Vec::with_capacity(256 + self.host_header.len() + full_path.len());
+        let _ = write!(
+            request,
+            "GET {full_path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+            self.host_header
+        );
+        if let Some(tok) = self.api_token.as_deref() {
+            let _ = write!(request, "Authorization: Bearer {tok}\r\n");
+        }
+        if let Some(tok) = node_token {
+            let _ = write!(request, "X-Mabox-Node-Token: {tok}\r\n");
+        }
+        request.extend_from_slice(b"\r\n");
+
+        let mut stream = self.connect()?;
+        stream.write_all(&request)?;
+        stream.flush()?;
+        let mut reader = BufReader::new(stream);
+
+        let mut status_line = String::new();
+        reader.read_line(&mut status_line)?;
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| io::Error::other(format!("invalid HTTP status line: {status_line}")))?;
+
+        let mut content_length: Option<u64> = None;
+        let mut chunked = false;
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line)?;
+            if n == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+            if let Some((name, val)) = line.split_once(':') {
+                if name.trim().eq_ignore_ascii_case("content-length") {
+                    content_length = val.trim().parse::<u64>().ok();
+                } else if name.trim().eq_ignore_ascii_case("transfer-encoding")
+                    && val.to_ascii_lowercase().contains("chunked")
+                {
+                    chunked = true;
+                }
+            }
+        }
+
+        if status / 100 != 2 {
+            let mut err_buf = Vec::new();
+            let _ = reader.take(4096).read_to_end(&mut err_buf);
+            return Err(io::Error::other(format!(
+                "control GET {path} failed with status {status}: {}",
+                String::from_utf8_lossy(&err_buf).trim()
+            ))
+            .into());
+        }
+
+        let mut out_file = std::fs::File::create(dest_path)?;
+        if chunked {
+            let mut buf = vec![0_u8; 64 * 1024];
+            loop {
+                let mut size_line = String::new();
+                if reader.read_line(&mut size_line)? == 0 {
+                    break;
+                }
+                let hex = size_line.split(';').next().unwrap_or("").trim();
+                let chunk_len = usize::from_str_radix(hex, 16)
+                    .map_err(|_| io::Error::other(format!("invalid chunk length: {hex}")))?;
+                if chunk_len == 0 {
+                    break;
+                }
+                let mut remaining = chunk_len;
+                while remaining > 0 {
+                    let want = remaining.min(buf.len());
+                    reader.read_exact(&mut buf[..want])?;
+                    out_file.write_all(&buf[..want])?;
+                    remaining -= want;
+                }
+                let mut crlf = [0_u8; 2];
+                reader.read_exact(&mut crlf)?;
+            }
+        } else if let Some(len) = content_length {
+            let mut limited = reader.take(len);
+            let copied = io::copy(&mut limited, &mut out_file)?;
+            if copied != len {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("truncated template blob download: got {copied} of {len} bytes"),
+                )
+                .into());
+            }
+        } else {
+            io::copy(&mut reader, &mut out_file)?;
+        }
+        out_file.flush()?;
+        Ok(())
     }
 
     fn post_binary(

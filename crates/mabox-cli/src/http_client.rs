@@ -212,11 +212,78 @@ impl ApiClient {
         }
     }
 
-    fn build_raw_request(
+    /// Streams a local file directly as an `application/octet-stream` POST
+    /// body in 64 KiB chunks (zero full-file RAM buffering) and decodes the
+    /// JSON response (Issue #288).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError`] if the file cannot be read, upload fails, or the
+    /// server returns a non-2xx status (surfacing HTTP 413 cleanly even on
+    /// early connection close).
+    pub async fn post_file_stream(
+        &self,
+        path: &str,
+        file_path: &std::path::Path,
+    ) -> Result<serde_json::Value, ApiError> {
+        let mut file = tokio::fs::File::open(file_path)
+            .await
+            .map_err(|e| ApiError {
+                status: None,
+                message: format!("failed to open {}: {e}", file_path.display()),
+            })?;
+        let file_len = file
+            .metadata()
+            .await
+            .map_err(|e| ApiError {
+                status: None,
+                message: format!("failed to stat {}: {e}", file_path.display()),
+            })?
+            .len();
+
+        let headers = self.build_raw_headers(
+            "POST",
+            path,
+            Some(file_len),
+            Some("application/octet-stream"),
+            "application/json",
+        );
+        let tcp = self.connect_tcp().await?;
+        let (status, resp_body) = match self.scheme {
+            Scheme::Http => {
+                let mut reader = BufReader::new(tcp);
+                write_headers_and_stream_file(&mut reader, &headers, &mut file).await?
+            }
+            Scheme::Https => {
+                let server_name =
+                    ServerName::try_from(self.host.clone()).map_err(|_| ApiError {
+                        status: None,
+                        message: format!("invalid TLS server name: {}", self.host),
+                    })?;
+                let connector = TlsConnector::from(Arc::clone(&self.tls));
+                let tls_stream = connector
+                    .connect(server_name, tcp)
+                    .await
+                    .map_err(|e| io_api_err(&e))?;
+                let mut reader = BufReader::new(tls_stream);
+                write_headers_and_stream_file(&mut reader, &headers, &mut file).await?
+            }
+        };
+        if (200..300).contains(&status) {
+            serde_json::from_slice(&resp_body).map_err(|error| ApiError {
+                status: Some(status),
+                message: format!("invalid JSON response from {path}: {error}"),
+            })
+        } else {
+            Err(api_error_from_response(status, &resp_body))
+        }
+    }
+
+    fn build_raw_headers(
         &self,
         method: &str,
         path: &str,
-        body: Option<&[u8]>,
+        content_len: Option<u64>,
         content_type: Option<&str>,
         accept: &str,
     ) -> Vec<u8> {
@@ -232,7 +299,6 @@ impl ApiClient {
         } else {
             format!("{}:{}", self.host, self.port)
         };
-        let payload = body.unwrap_or(&[]);
         let mut raw_req = format!(
             "{method} {full_path} HTTP/1.1\r\nHost: {host_header}\r\nAccept: {accept}\r\nConnection: close\r\n"
         );
@@ -241,14 +307,33 @@ impl ApiClient {
             raw_req.push_str(token);
             raw_req.push_str("\r\n");
         }
-        if body.is_some() {
+        if let Some(len) = content_len {
             let ct = content_type.unwrap_or("application/json");
             let _ = write!(raw_req, "Content-Type: {ct}\r\n");
-            let _ = write!(raw_req, "Content-Length: {}\r\n", payload.len());
+            let _ = write!(raw_req, "Content-Length: {len}\r\n");
         }
         raw_req.push_str("\r\n");
-        let mut req_bytes = raw_req.into_bytes();
-        req_bytes.extend_from_slice(payload);
+        raw_req.into_bytes()
+    }
+
+    fn build_raw_request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        content_type: Option<&str>,
+        accept: &str,
+    ) -> Vec<u8> {
+        let mut req_bytes = self.build_raw_headers(
+            method,
+            path,
+            body.map(|b| u64::try_from(b.len()).unwrap_or(u64::MAX)),
+            content_type,
+            accept,
+        );
+        if let Some(payload) = body {
+            req_bytes.extend_from_slice(payload);
+        }
         req_bytes
     }
 
@@ -290,15 +375,7 @@ impl ApiClient {
         let (status, resp_body) = match self.scheme {
             Scheme::Http => {
                 let mut reader = BufReader::new(tcp);
-                reader
-                    .get_mut()
-                    .write_all(&req_bytes)
-                    .await
-                    .map_err(|e| io_api_err(&e))?;
-                reader.get_mut().flush().await.map_err(|e| io_api_err(&e))?;
-                read_http_response(&mut reader)
-                    .await
-                    .map_err(|e| io_api_err(&e))?
+                write_all_or_read_early_response(&mut reader, &req_bytes).await?
             }
             Scheme::Https => {
                 let server_name =
@@ -312,39 +389,94 @@ impl ApiClient {
                     .await
                     .map_err(|e| io_api_err(&e))?;
                 let mut reader = BufReader::new(tls_stream);
-                reader
-                    .get_mut()
-                    .write_all(&req_bytes)
-                    .await
-                    .map_err(|e| io_api_err(&e))?;
-                reader.get_mut().flush().await.map_err(|e| io_api_err(&e))?;
-                read_http_response(&mut reader)
-                    .await
-                    .map_err(|e| io_api_err(&e))?
+                write_all_or_read_early_response(&mut reader, &req_bytes).await?
             }
         };
 
         if (200..300).contains(&status) {
             Ok(resp_body)
         } else {
-            let message = serde_json::from_slice::<serde_json::Value>(&resp_body)
-                .ok()
-                .and_then(|val| {
-                    val.get("error")
-                        .and_then(serde_json::Value::as_str)
-                        .map(ToOwned::to_owned)
-                })
-                .unwrap_or_else(|| String::from_utf8_lossy(&resp_body).trim().to_owned());
-            Err(ApiError {
-                status: Some(status),
-                message: if message.is_empty() {
-                    format!("HTTP {status}")
-                } else {
-                    message
-                },
-            })
+            Err(api_error_from_response(status, &resp_body))
         }
     }
+}
+
+fn api_error_from_response(status: u16, resp_body: &[u8]) -> ApiError {
+    let message = serde_json::from_slice::<serde_json::Value>(resp_body)
+        .ok()
+        .and_then(|val| {
+            val.get("error")
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(|| String::from_utf8_lossy(resp_body).trim().to_owned());
+    ApiError {
+        status: Some(status),
+        message: if message.is_empty() {
+            format!("HTTP {status}")
+        } else {
+            message
+        },
+    }
+}
+
+async fn write_all_or_read_early_response<S>(
+    reader: &mut BufReader<S>,
+    req_bytes: &[u8],
+) -> Result<(u16, Vec<u8>), ApiError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let write_res = async {
+        reader.get_mut().write_all(req_bytes).await?;
+        reader.get_mut().flush().await
+    }
+    .await;
+    if let Err(err) = write_res {
+        if matches!(
+            err.kind(),
+            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset | io::ErrorKind::WriteZero
+        ) && let Ok(resp) = read_http_response(reader).await
+        {
+            return Ok(resp);
+        }
+        return Err(io_api_err(&err));
+    }
+    read_http_response(reader).await.map_err(|e| io_api_err(&e))
+}
+
+async fn write_headers_and_stream_file<S>(
+    reader: &mut BufReader<S>,
+    headers: &[u8],
+    file: &mut tokio::fs::File,
+) -> Result<(u16, Vec<u8>), ApiError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let write_res: io::Result<()> = async {
+        reader.get_mut().write_all(headers).await?;
+        let mut buf = vec![0_u8; 64 * 1024];
+        loop {
+            let n = tokio::io::AsyncReadExt::read(file, &mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            reader.get_mut().write_all(&buf[..n]).await?;
+        }
+        reader.get_mut().flush().await
+    }
+    .await;
+    if let Err(err) = write_res {
+        if matches!(
+            err.kind(),
+            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset | io::ErrorKind::WriteZero
+        ) && let Ok(resp) = read_http_response(reader).await
+        {
+            return Ok(resp);
+        }
+        return Err(io_api_err(&err));
+    }
+    read_http_response(reader).await.map_err(|e| io_api_err(&e))
 }
 
 fn io_api_err(error: &io::Error) -> ApiError {
@@ -763,5 +895,108 @@ mod tests {
             parse_authority("[::1]:9000", Scheme::Http).expect("ipv6"),
             ("::1".to_owned(), 9000)
         );
+    }
+
+    #[tokio::test]
+    async fn post_file_stream_uploads_and_surfaces_early_413_without_broken_pipe() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let file_path = std::env::temp_dir().join(format!(
+            "mabox-cli-stream-test-{}-{stamp}.bin",
+            std::process::id()
+        ));
+        let payload: Vec<u8> = (0..(256 * 1024))
+            .map(|i| u8::try_from(i % 251).unwrap_or(0))
+            .collect();
+        std::fs::write(&file_path, &payload).expect("write test blob");
+
+        // 1. Streaming upload happy path.
+        let ok_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let ok_addr = ok_listener.local_addr().expect("addr");
+        let expected_len = payload.len();
+        let ok_server = tokio::spawn(async move {
+            let (mut sock, _) = ok_listener.accept().await.expect("accept");
+            let mut req_buf = Vec::with_capacity(expected_len + 512);
+            let mut tmp = [0_u8; 8192];
+            let mut header_end = None;
+            loop {
+                let n = sock.read(&mut tmp).await.expect("read");
+                if n == 0 {
+                    break;
+                }
+                req_buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                }
+                if let Some(body_start) = header_end
+                    && req_buf.len() - body_start >= expected_len
+                {
+                    break;
+                }
+            }
+            let body_start = header_end.expect("headers");
+            assert_eq!(req_buf.len() - body_start, expected_len);
+            let resp_body = r#"{"blob_ref":"blob://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size_bytes":262144}"#;
+            let resp = format!(
+                "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            sock.write_all(resp.as_bytes()).await.expect("write");
+        });
+
+        let ok_client =
+            super::ApiClient::new(&format!("http://127.0.0.1:{}", ok_addr.port()), None)
+                .expect("client");
+        let ok_res = ok_client
+            .post_file_stream("/v1/templates/blobs", &file_path)
+            .await
+            .expect("upload ok");
+        assert_eq!(ok_res["size_bytes"].as_u64(), Some(262_144));
+        ok_server.await.expect("server join");
+
+        // 2. Early 413 rejection before body finishes must return status 413, not Broken pipe.
+        let reject_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let reject_addr = reject_listener.local_addr().expect("addr");
+        let reject_server = tokio::spawn(async move {
+            let (mut sock, _) = reject_listener.accept().await.expect("accept");
+            let mut hdr = [0_u8; 512];
+            let _ = sock.read(&mut hdr).await;
+            let resp_body = r#"{"error":"template blob exceeds maximum allowed size"}"#;
+            let resp = format!(
+                "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        });
+
+        // Use a larger file so client writes hit the closed socket after headers.
+        let big_file_path = std::env::temp_dir().join(format!(
+            "mabox-cli-stream-big-{}-{stamp}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&big_file_path, vec![0x5A_u8; 2 * 1024 * 1024]).expect("write big");
+        let reject_client =
+            super::ApiClient::new(&format!("http://127.0.0.1:{}", reject_addr.port()), None)
+                .expect("client");
+        let err = reject_client
+            .post_file_stream("/v1/templates/blobs", &big_file_path)
+            .await
+            .expect_err("must return 413 error");
+        assert_eq!(err.status, Some(413), "got error: {err}");
+        assert!(err.message.contains("maximum allowed size"), "got: {err}");
+        reject_server.await.expect("reject server join");
+
+        let _ = std::fs::remove_file(&file_path);
+        let _ = std::fs::remove_file(&big_file_path);
     }
 }

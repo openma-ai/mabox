@@ -10,30 +10,34 @@
 //! production profiles remain fail-closed on [`crate::FirecrackerRuntime`] with
 //! `/dev/kvm`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fmt;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mabox_control::{
     GoldenSnapshotRef, MountKind, MountSpec, MountWriteMode, NetworkAction, NetworkPolicy,
-    ProfileCatalog, SandboxPolicy, TemplateSpec,
+    ProfileCatalog, SandboxPolicy, TemplateBuildStep, TemplateSpec,
 };
-use mabox_core::{SandboxId, SandboxSpec};
+use mabox_core::{SandboxId, SandboxSpec, effective_cpu_millicores};
 use mabox_proxy::{
-    AuditCallback, EgressProxyServer, ProxyAuditEvent, ProxyDecision, ProxyError, ProxyServerHandle,
+    AuditCallback, EgressProxyServer, ObservedEgressHostsHandle, ProxyAuditEvent, ProxyDecision,
+    ProxyError, ProxyServerHandle,
 };
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CheckpointRef, ExecRequest, GuestExecResult, RuntimeControl, SandboxTelemetrySnapshot,
+    ActiveExecProcess, CheckpointRef, CpuPinLease, ExecRequest, ExecSignal, GuestArchiveStats,
+    GuestDirEntry, GuestExecResult, GuestExecSignalResult, GuestFileData, GuestOutputStream,
+    GuestPathStat, PhysicalCoreAllocator, RuntimeControl, SandboxTelemetrySnapshot,
     TemplateBuildOutcome, template_builder,
 };
 
@@ -44,9 +48,78 @@ pub const DEFAULT_LOCAL_CONTAINER_IMAGE: &str = "alpine:3.20";
 const DEFAULT_CONTAINER_PROXY_HOST: &str = "host.docker.internal";
 const CONTAINER_PROXY_CA_PATH: &str = "/etc/mabox/proxy-ca.pem";
 const MAX_EXEC_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const EXEC_POLL_INTERVAL: Duration = Duration::from_millis(10);
-const DEFAULT_PIDS_LIMIT: &str = "512";
+const DEFAULT_MIN_PIDS_LIMIT: u64 = 1024;
+const DEFAULT_PIDS_PER_VCPU: u64 = 512;
+const MIN_PIDS_LIMIT: u64 = 32;
+const SIGNAL_HELPER_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Optional CPU affinity policy applied to containers via `--cpuset-cpus`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContainerCpusetMode {
+    /// Use Docker/Podman CFS `--cpus` quota only without CPU affinity pinning.
+    #[default]
+    None,
+    /// Assign a round-robin `vcpu_count`-wide `--cpuset-cpus` slice so
+    /// `nproc` / `os.availableParallelism()` aligns with `vcpu_count` while
+    /// still allowing oversubscription across concurrent containers.
+    SharedSlice,
+    /// Exclusively reserve disjoint physical host cores via
+    /// [`PhysicalCoreAllocator`] (`tpc=1`) and pass `--cpuset-cpus`.
+    Exclusive,
+}
+
+/// Summary of reclaimed local container runtime artifacts from TTL GC.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ContainerGcReport {
+    pub removed_sandbox_dirs: usize,
+    pub removed_checkpoints: usize,
+    pub removed_images: usize,
+}
+
+/// Computes the effective `--pids-limit` for a container sandbox.
+///
+/// Precedence: explicit `policy.pids_limit` -> runtime config override
+/// (`MABOX_CONTAINER_PIDS_LIMIT`) -> `max(1024, vcpu_count * 512)` (Issue #287).
+#[must_use]
+pub fn effective_container_pids_limit(
+    vcpu_count: u8,
+    policy_pids_limit: Option<u64>,
+    config_pids_limit: Option<u64>,
+) -> u64 {
+    let default_limit = u64::from(vcpu_count.max(1))
+        .saturating_mul(DEFAULT_PIDS_PER_VCPU)
+        .max(DEFAULT_MIN_PIDS_LIMIT);
+    policy_pids_limit
+        .or(config_pids_limit)
+        .unwrap_or(default_limit)
+        .max(MIN_PIDS_LIMIT)
+}
+
+fn format_docker_cpus(vcpu_count: u8, cpu_millicores: Option<u32>) -> String {
+    let mc = effective_cpu_millicores(vcpu_count, cpu_millicores);
+    let whole = mc / 1000;
+    let frac = mc % 1000;
+    if frac == 0 {
+        whole.to_string()
+    } else {
+        let mut s = format!("{whole}.{frac:03}");
+        while s.ends_with('0') {
+            s.pop();
+        }
+        s
+    }
+}
+
+fn format_cpuset_csv(cpus: &[usize]) -> String {
+    cpus.iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
 
 /// Supported local OCI container engines.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -203,6 +276,11 @@ pub struct ContainerRuntimeConfig {
     pub capacity_vcpus: u32,
     /// Maximum aggregate memory in MiB accepted by this runtime (`0` = unlimited).
     pub capacity_memory_mib: u64,
+    /// Optional default `--pids-limit` override when `policy.pids_limit` is unset.
+    /// Defaults to `max(1024, vcpu_count * 512)` (Issue #287).
+    pub default_pids_limit: Option<u64>,
+    /// Optional `--cpuset-cpus` pinning strategy (`None`, `SharedSlice`, `Exclusive`).
+    pub cpuset_mode: ContainerCpusetMode,
     /// Host bind address for per-sandbox `mabox-proxy` TCP listeners.
     pub proxy_bind_addr: String,
     /// Hostname containers use to reach host-bound `mabox-proxy` listeners.
@@ -228,6 +306,8 @@ impl fmt::Debug for ContainerRuntimeConfig {
             .field("default_image", &self.default_image)
             .field("capacity_vcpus", &self.capacity_vcpus)
             .field("capacity_memory_mib", &self.capacity_memory_mib)
+            .field("default_pids_limit", &self.default_pids_limit)
+            .field("cpuset_mode", &self.cpuset_mode)
             .field("proxy_bind_addr", &self.proxy_bind_addr)
             .field("proxy_host_alias", &self.proxy_host_alias)
             .field(
@@ -270,6 +350,12 @@ impl ContainerRuntimeConfig {
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| DEFAULT_CONTAINER_PROXY_HOST.to_owned());
 
+        let default_pids_limit = env::var("MABOX_CONTAINER_PIDS_LIMIT")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|value| *value > 0);
+        let cpuset_mode = parse_cpuset_mode_from_env();
+
         Self {
             engine_bin,
             engine_kind,
@@ -278,6 +364,8 @@ impl ContainerRuntimeConfig {
             default_image,
             capacity_vcpus: 0,
             capacity_memory_mib: 0,
+            default_pids_limit,
+            cpuset_mode,
             proxy_bind_addr,
             proxy_host_alias,
             secret_overrides: BTreeMap::new(),
@@ -300,6 +388,38 @@ impl ContainerRuntimeConfig {
         self.capacity_vcpus = vcpus;
         self.capacity_memory_mib = memory_mib;
         self
+    }
+
+    /// Overrides the default `--pids-limit` when `policy.pids_limit` is unset.
+    #[must_use]
+    pub const fn with_default_pids_limit(mut self, pids_limit: Option<u64>) -> Self {
+        self.default_pids_limit = pids_limit;
+        self
+    }
+
+    /// Sets the container `--cpuset-cpus` pinning mode.
+    #[must_use]
+    pub const fn with_cpuset_mode(mut self, mode: ContainerCpusetMode) -> Self {
+        self.cpuset_mode = mode;
+        self
+    }
+}
+
+fn parse_cpuset_mode_from_env() -> ContainerCpusetMode {
+    let is_truthy = |key: &str| {
+        env::var(key).is_ok_and(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+    };
+    if is_truthy("MABOX_CONTAINER_PIN_CPUS") || is_truthy("MABOX_PIN_CPUS") {
+        ContainerCpusetMode::Exclusive
+    } else if is_truthy("MABOX_CONTAINER_CPUSET_AUTO") {
+        ContainerCpusetMode::SharedSlice
+    } else {
+        ContainerCpusetMode::None
     }
 }
 
@@ -408,6 +528,576 @@ struct PersistedContainerCheckpoint {
     metadata: BTreeMap<String, String>,
 }
 
+#[derive(Clone, Debug)]
+struct ContainerActiveExec {
+    request_id: u64,
+    exec_id: Option<String>,
+    host_pid: u32,
+    token: String,
+    program: String,
+    started_unix_ms: u64,
+}
+
+struct ContainerExecGuard {
+    active_execs: Arc<Mutex<HashMap<String, ContainerActiveExec>>>,
+    key: String,
+}
+
+impl Drop for ContainerExecGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.active_execs.lock() {
+            guard.remove(&self.key);
+        }
+    }
+}
+
+/// Lock-free concurrent handle for executing streaming commands, signaling
+/// guest processes, and running file/archive RPCs against a live
+/// [`ContainerRuntime`] sandbox without holding the shard mutex (Issue #285).
+#[derive(Clone, Debug)]
+pub struct ContainerExecHandle {
+    sandbox_id: String,
+    engine_bin: PathBuf,
+    container_name: String,
+    template_env: BTreeMap<String, String>,
+    proxy_env: BTreeMap<String, String>,
+    template_workdir: Option<String>,
+    active_execs: Arc<Mutex<HashMap<String, ContainerActiveExec>>>,
+}
+
+impl ContainerExecHandle {
+    /// Executes one command inside the container and returns buffered output.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContainerRuntimeError`] when spawning, streaming, or timing out fails.
+    pub fn exec(&self, request: &ExecRequest) -> Result<GuestExecResult, ContainerRuntimeError> {
+        let mut noop = |_: GuestOutputStream, _: &[u8]| {};
+        self.exec_streaming(request, None, &mut noop)
+    }
+
+    /// Executes one command inside the container with live stdout/stderr chunk
+    /// streaming, active-process tracking, timeout enforcement, and orphan-safe
+    /// cancellation cleanup.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContainerRuntimeError`] on spawn failure, I/O error, or timeout.
+    pub fn exec_streaming(
+        &self,
+        request: &ExecRequest,
+        exec_id: Option<&str>,
+        on_chunk: &mut dyn FnMut(GuestOutputStream, &[u8]),
+    ) -> Result<GuestExecResult, ContainerRuntimeError> {
+        static EXEC_TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = EXEC_TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
+        let token = format!("mbx-{}-{}-{seq}", std::process::id(), request.request_id);
+
+        let mut command = Command::new(&self.engine_bin);
+        command.arg("exec");
+        if let Some(cwd) = request.cwd.as_deref().or(self.template_workdir.as_deref()) {
+            command.arg("-w").arg(cwd);
+        }
+
+        // Merge template OCI env, proxy + placeholder secret env, then caller overrides
+        // (matching FirecrackerRuntime's env precedence).
+        let mut merged_env = self.template_env.clone();
+        for (key, value) in &self.proxy_env {
+            merged_env.insert(key.clone(), value.clone());
+        }
+        for (key, value) in &request.env {
+            merged_env.insert(key.clone(), value.clone());
+        }
+        merged_env.insert("MABOX_EXEC_TOKEN".to_owned(), token.clone());
+        for (key, value) in &merged_env {
+            command.arg("-e").arg(format!("{key}={value}"));
+        }
+        command
+            .arg(&self.container_name)
+            .arg(&request.program)
+            .args(&request.args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let child = command.spawn().map_err(ContainerRuntimeError::Io)?;
+        let host_pid = child.id();
+        let key = exec_id.map_or_else(|| format!("req:{}", request.request_id), ToOwned::to_owned);
+        let started_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        {
+            let mut guard = self
+                .active_execs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.insert(
+                key.clone(),
+                ContainerActiveExec {
+                    request_id: request.request_id,
+                    exec_id: exec_id.map(ToOwned::to_owned),
+                    host_pid,
+                    token: token.clone(),
+                    program: request.program.clone(),
+                    started_unix_ms,
+                },
+            );
+        }
+        let _guard = ContainerExecGuard {
+            active_execs: Arc::clone(&self.active_execs),
+            key,
+        };
+
+        let timeout = request.timeout_ms.map(Duration::from_millis);
+        match stream_child_output_with_limits(child, timeout, MAX_EXEC_OUTPUT_BYTES, on_chunk) {
+            Ok(result) => Ok(result),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                // Best-effort terminate the guest process inside the container so
+                // timed-out commands do not linger inside the container either.
+                let _ = signal_container_guest_by_token(
+                    &self.engine_bin,
+                    &self.container_name,
+                    &token,
+                    ExecSignal::Kill,
+                );
+                Err(ContainerRuntimeError::Timeout {
+                    operation: "exec",
+                    timeout_ms: request.timeout_ms.unwrap_or(0),
+                })
+            }
+            Err(error) => Err(ContainerRuntimeError::Io(error)),
+        }
+    }
+
+    /// Sends a POSIX signal to an active `docker exec` process inside the
+    /// container and ensures the host `docker exec` client does not stay orphaned.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContainerRuntimeError`] on fatal dispatch failure.
+    pub fn signal_exec(
+        &self,
+        target_request_id: Option<u64>,
+        exec_id: Option<&str>,
+        signal: ExecSignal,
+    ) -> Result<GuestExecSignalResult, ContainerRuntimeError> {
+        let target = {
+            let guard = self
+                .active_execs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(eid) = exec_id {
+                guard.get(eid).cloned()
+            } else {
+                target_request_id.and_then(|rid| {
+                    guard
+                        .values()
+                        .find(|entry| entry.request_id == rid)
+                        .cloned()
+                })
+            }
+        };
+        let Some(entry) = target else {
+            return Ok(GuestExecSignalResult {
+                delivered: false,
+                pid: None,
+            });
+        };
+
+        // 1. Signal matching guest process(es) inside the container using the
+        //    unique `MABOX_EXEC_TOKEN` marker so the guest process group exits.
+        let guest_signaled = signal_container_guest_by_token(
+            &self.engine_bin,
+            &self.container_name,
+            &entry.token,
+            signal,
+        );
+
+        // 2. Also signal the host `docker exec` CLI child on termination
+        //    signals so client disconnects never leave orphaned `docker exec`.
+        let host_signaled = if matches!(
+            signal,
+            ExecSignal::Terminate | ExecSignal::Kill | ExecSignal::Interrupt
+        ) {
+            signal_host_pid(entry.host_pid, signal)
+        } else {
+            false
+        };
+
+        let delivered = guest_signaled || host_signaled;
+        Ok(GuestExecSignalResult {
+            delivered,
+            pid: delivered.then_some(entry.host_pid),
+        })
+    }
+
+    /// Lists active `docker exec` commands currently tracked for this sandbox.
+    ///
+    /// # Errors
+    ///
+    /// Never fails; returns tracked active processes sorted by start time.
+    pub fn list_processes(&self) -> Result<Vec<ActiveExecProcess>, ContainerRuntimeError> {
+        let guard = self
+            .active_execs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut out: Vec<ActiveExecProcess> = guard
+            .values()
+            .map(|entry| ActiveExecProcess {
+                request_id: entry.request_id,
+                exec_id: entry.exec_id.clone(),
+                pid: entry.host_pid,
+                program: entry.program.clone(),
+                started_unix_ms: entry.started_unix_ms,
+            })
+            .collect();
+        out.sort_by_key(|p| (p.started_unix_ms, p.pid));
+        Ok(out)
+    }
+
+    /// Reads binary file bytes directly from the container without base64 bloat.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContainerRuntimeError`] if path validation or reading fails.
+    pub fn read_file(
+        &self,
+        path: &str,
+        max_bytes: Option<u64>,
+    ) -> Result<GuestFileData, ContainerRuntimeError> {
+        validate_guest_file_path(path)?;
+        let limit = max_bytes.unwrap_or(u64::try_from(MAX_EXEC_OUTPUT_BYTES).unwrap_or(u64::MAX));
+        let mut cmd = Command::new(&self.engine_bin);
+        cmd.arg("exec")
+            .arg(&self.container_name)
+            .arg("/bin/sh")
+            .arg("-c")
+            .arg("if [ ! -f \"$1\" ]; then exit 44; fi; cat \"$1\"")
+            .arg("--")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn()?;
+        let mut stdout = child.stdout.take();
+        let mut stderr = child.stderr.take();
+        let mut data = Vec::new();
+        let mut truncated = false;
+        if let Some(ref mut out) = stdout {
+            let cap = limit.saturating_add(1);
+            out.take(cap).read_to_end(&mut data)?;
+            if u64::try_from(data.len()).unwrap_or(u64::MAX) > limit {
+                data.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+                truncated = true;
+                let _ = child.kill();
+            }
+        }
+        let mut err_buf = Vec::new();
+        if let Some(ref mut err) = stderr {
+            let _ = err.take(8192).read_to_end(&mut err_buf);
+        }
+        let status = child.wait()?;
+        if !truncated && !status.success() {
+            return Err(ContainerRuntimeError::CommandFailed {
+                operation: "read_file",
+                status: status.code(),
+                stderr: String::from_utf8_lossy(&err_buf).trim().to_owned(),
+            });
+        }
+        Ok(GuestFileData { data, truncated })
+    }
+
+    /// Writes binary file bytes directly into the container via `docker cp`
+    /// (bypassing shell `argv` size limits cleanly).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContainerRuntimeError`] on invalid path, staging, or copy failure.
+    pub fn write_file(
+        &self,
+        path: &str,
+        data: Vec<u8>,
+        mode: Option<u32>,
+        create_parents: bool,
+    ) -> Result<u64, ContainerRuntimeError> {
+        static WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
+        validate_guest_file_path(path)?;
+        let seq = WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = env::temp_dir().join(format!(
+            "mabox-container-write-{}-{}-{seq}.tmp",
+            sanitize_component(&self.sandbox_id),
+            std::process::id()
+        ));
+        let written = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        fs::write(&tmp_path, data)?;
+        let res = self.copy_host_file_in(&tmp_path, path, mode, create_parents);
+        let _ = fs::remove_file(&tmp_path);
+        res?;
+        Ok(written)
+    }
+
+    /// Copies a host file directly into `dest` inside the container via
+    /// `docker cp`, optionally creating parent directories and applying `mode`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContainerRuntimeError`] if path validation or engine commands fail.
+    pub fn copy_host_file_in(
+        &self,
+        host_src: &Path,
+        dest: &str,
+        mode: Option<u32>,
+        create_parents: bool,
+    ) -> Result<(), ContainerRuntimeError> {
+        validate_guest_file_path(dest)?;
+        if create_parents
+            && let Some(parent) = Path::new(dest)
+                .parent()
+                .and_then(Path::to_str)
+                .filter(|p| !p.is_empty() && *p != "/")
+        {
+            let mut mkdir = Command::new(&self.engine_bin);
+            mkdir
+                .arg("exec")
+                .arg(&self.container_name)
+                .arg("mkdir")
+                .arg("-p")
+                .arg(parent);
+            run_command("write_file_mkdir", mkdir)?;
+        }
+        let mut cp = Command::new(&self.engine_bin);
+        cp.arg("cp")
+            .arg(host_src)
+            .arg(format!("{}:{dest}", self.container_name));
+        run_command("write_file_cp", cp)?;
+        if let Some(raw_mode) = mode {
+            let mut chmod = Command::new(&self.engine_bin);
+            chmod
+                .arg("exec")
+                .arg(&self.container_name)
+                .arg("chmod")
+                .arg(format!("{:o}", raw_mode & 0o7777))
+                .arg(dest);
+            run_command("write_file_chmod", chmod)?;
+        }
+        Ok(())
+    }
+
+    /// Queries metadata for a path inside the container.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContainerRuntimeError`] on invalid path or exec failure.
+    pub fn stat_path(&self, path: &str) -> Result<GuestPathStat, ContainerRuntimeError> {
+        validate_guest_file_path(path)?;
+        let mut cmd = Command::new(&self.engine_bin);
+        cmd.arg("exec")
+            .arg(&self.container_name)
+            .arg("/bin/sh")
+            .arg("-c")
+            .arg("if [ ! -e \"$1\" ]; then printf 'MISSING\\n'; exit 0; fi; t=other; [ -d \"$1\" ] && t=dir; [ -f \"$1\" ] && t=file; sz=$(wc -c < \"$1\" 2>/dev/null || echo 0); printf '%s %s\\n' \"$t\" \"$sz\"")
+            .arg("--")
+            .arg(path);
+        let output = run_command("stat_path", cmd)?;
+        let line = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if line == "MISSING" || line.is_empty() {
+            return Ok(GuestPathStat::default());
+        }
+        let mut parts = line.split_whitespace();
+        let kind = parts.next().unwrap_or("other");
+        let size_bytes = parts
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let is_dir = kind == "dir";
+        let is_file = kind == "file";
+        let mode = if is_dir { 0o040_755 } else { 0o100_644 };
+        Ok(GuestPathStat {
+            exists: true,
+            is_dir,
+            is_file,
+            size_bytes: if is_file { size_bytes } else { 0 },
+            mode,
+        })
+    }
+
+    /// Lists entries inside a directory inside the container.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContainerRuntimeError`] on invalid path or exec failure.
+    pub fn list_dir(&self, path: &str) -> Result<Vec<GuestDirEntry>, ContainerRuntimeError> {
+        validate_guest_file_path(path)?;
+        let mut cmd = Command::new(&self.engine_bin);
+        cmd.arg("exec")
+            .arg(&self.container_name)
+            .arg("/bin/sh")
+            .arg("-c")
+            .arg("if [ ! -d \"$1\" ]; then exit 2; fi; for p in \"$1\"/* \"$1\"/.[!.]* \"$1\"/..?*; do [ -e \"$p\" ] || [ -L \"$p\" ] || continue; name=${p##*/}; t=o; sz=0; if [ -d \"$p\" ]; then t=d; elif [ -f \"$p\" ]; then t=f; sz=$(wc -c < \"$p\" 2>/dev/null || echo 0); fi; printf '%s\\t%s\\t%s\\n' \"$t\" \"$sz\" \"$name\"; done")
+            .arg("--")
+            .arg(path);
+        let output = run_command("list_dir", cmd)?;
+        let mut entries = Vec::new();
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let mut parts = line.splitn(3, '\t');
+            let kind = parts.next().unwrap_or("");
+            let size_bytes = parts
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let Some(name) = parts.next() else {
+                continue;
+            };
+            let is_dir = kind == "d";
+            let is_file = kind == "f";
+            entries.push(GuestDirEntry {
+                name: name.to_owned(),
+                is_dir,
+                is_file,
+                size_bytes: if is_file { size_bytes } else { 0 },
+                mode: if is_dir { 0o040_755 } else { 0o100_644 },
+            });
+        }
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(entries)
+    }
+
+    /// Streams a `tar` archive of a container path to `on_chunk` via `docker cp`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContainerRuntimeError`] on invalid path, size limit, or engine failure.
+    pub fn archive_download(
+        &self,
+        path: &str,
+        max_bytes: Option<u64>,
+        on_chunk: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+    ) -> Result<GuestArchiveStats, ContainerRuntimeError> {
+        validate_guest_file_path(path)?;
+        let limit = max_bytes
+            .unwrap_or(DEFAULT_MAX_ARCHIVE_BYTES)
+            .min(DEFAULT_MAX_ARCHIVE_BYTES);
+        let mut cmd = Command::new(&self.engine_bin);
+        cmd.arg("cp")
+            .arg(format!("{}:{path}", self.container_name))
+            .arg("-")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn()?;
+        let mut stdout = child.stdout.take();
+        let mut stderr = child.stderr.take();
+        let mut total_bytes = 0_u64;
+        let mut buf = vec![0_u8; 64 * 1024];
+        if let Some(ref mut out) = stdout {
+            loop {
+                let n = out.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                total_bytes = total_bytes.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+                if total_bytes > limit {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(ContainerRuntimeError::Mount(format!(
+                        "archive download exceeded limit of {limit} bytes"
+                    )));
+                }
+                on_chunk(&buf[..n])?;
+            }
+        }
+        let mut err_buf = Vec::new();
+        if let Some(ref mut err) = stderr {
+            let _ = err.take(8192).read_to_end(&mut err_buf);
+        }
+        let status = child.wait()?;
+        if !status.success() {
+            return Err(ContainerRuntimeError::CommandFailed {
+                operation: "archive_download",
+                status: status.code(),
+                stderr: String::from_utf8_lossy(&err_buf).trim().to_owned(),
+            });
+        }
+        Ok(GuestArchiveStats {
+            total_bytes,
+            entries: 0,
+        })
+    }
+
+    /// Streams a `tar` archive upload into `dest_dir` inside the container via `docker cp -`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContainerRuntimeError`] on invalid path, size limit, or engine failure.
+    pub fn archive_upload(
+        &self,
+        dest_dir: &str,
+        create_parents: bool,
+        max_bytes: Option<u64>,
+        reader: &mut dyn io::Read,
+    ) -> Result<GuestArchiveStats, ContainerRuntimeError> {
+        validate_guest_file_path(dest_dir)?;
+        let limit = max_bytes
+            .unwrap_or(DEFAULT_MAX_ARCHIVE_BYTES)
+            .min(DEFAULT_MAX_ARCHIVE_BYTES);
+        if create_parents {
+            let mut mkdir = Command::new(&self.engine_bin);
+            mkdir
+                .arg("exec")
+                .arg(&self.container_name)
+                .arg("mkdir")
+                .arg("-p")
+                .arg(dest_dir);
+            run_command("archive_upload_mkdir", mkdir)?;
+        }
+        let mut cmd = Command::new(&self.engine_bin);
+        cmd.arg("cp")
+            .arg("-")
+            .arg(format!("{}:{dest_dir}", self.container_name))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn()?;
+        let mut total_bytes = 0_u64;
+        let mut buf = vec![0_u8; 64 * 1024];
+        if let Some(mut stdin) = child.stdin.take() {
+            loop {
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                total_bytes = total_bytes.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+                if total_bytes > limit {
+                    drop(stdin);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(ContainerRuntimeError::Mount(format!(
+                        "archive upload exceeded limit of {limit} bytes"
+                    )));
+                }
+                stdin.write_all(&buf[..n])?;
+            }
+            let _ = stdin.flush();
+        }
+        let mut err_buf = Vec::new();
+        if let Some(err) = child.stderr.take() {
+            let _ = err.take(8192).read_to_end(&mut err_buf);
+        }
+        let status = child.wait()?;
+        if !status.success() {
+            return Err(ContainerRuntimeError::CommandFailed {
+                operation: "archive_upload",
+                status: status.code(),
+                stderr: String::from_utf8_lossy(&err_buf).trim().to_owned(),
+            });
+        }
+        Ok(GuestArchiveStats {
+            total_bytes,
+            entries: 0,
+        })
+    }
+}
+
 struct ContainerRecord {
     container_name: String,
     sandbox_dir: PathBuf,
@@ -416,6 +1106,8 @@ struct ContainerRecord {
     policy: SandboxPolicy,
     proxy: Option<ProxyServerHandle>,
     proxy_env: BTreeMap<String, String>,
+    active_execs: Arc<Mutex<HashMap<String, ContainerActiveExec>>>,
+    _cpu_lease: Option<CpuPinLease>,
 }
 
 impl fmt::Debug for ContainerRecord {
@@ -440,6 +1132,9 @@ pub struct ContainerRuntime {
     used_vcpus: u32,
     used_memory_mib: u64,
     secret_resolver: crate::secret_resolver::SecretResolver,
+    cpu_allocator: PhysicalCoreAllocator,
+    shared_cpuset_cursor: AtomicU64,
+    daemon_ncpu: OnceLock<usize>,
 }
 
 struct StagedShadowMount {
@@ -460,6 +1155,256 @@ impl ContainerRuntime {
             used_vcpus: 0,
             used_memory_mib: 0,
             secret_resolver: crate::secret_resolver::SecretResolver::from_env(),
+            cpu_allocator: PhysicalCoreAllocator::detect_host(),
+            shared_cpuset_cursor: AtomicU64::new(0),
+            daemon_ncpu: OnceLock::new(),
+        }
+    }
+
+    /// Returns a lock-free concurrent [`ContainerExecHandle`] for `id` so
+    /// streaming `exec`, `signal_exec`, and file/archive RPCs run without
+    /// holding the runtime shard lock (Issue #285).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContainerRuntimeError::NotFound`] if `id` is not running.
+    pub fn exec_handle(
+        &self,
+        id: &SandboxId,
+    ) -> Result<ContainerExecHandle, ContainerRuntimeError> {
+        let record = self
+            .sandboxes
+            .get(id)
+            .ok_or_else(|| ContainerRuntimeError::NotFound(id.clone()))?;
+        Ok(ContainerExecHandle {
+            sandbox_id: id.as_str().to_owned(),
+            engine_bin: self.config.engine_bin.clone(),
+            container_name: record.container_name.clone(),
+            template_env: record.policy.template_env.clone(),
+            proxy_env: record.proxy_env.clone(),
+            template_workdir: record.policy.template_workdir.clone(),
+            active_execs: Arc::clone(&record.active_execs),
+        })
+    }
+
+    /// Returns a lock-free handle for reading observed egress hostnames of `id`.
+    #[must_use]
+    pub fn observed_egress_hosts_handle(
+        &self,
+        id: &SandboxId,
+    ) -> Option<ObservedEgressHostsHandle> {
+        self.sandboxes
+            .get(id)
+            .and_then(|record| record.proxy.as_ref())
+            .map(ProxyServerHandle::observed_egress_hosts_handle)
+    }
+
+    /// Reclaims stale orphaned `container-sandboxes/` directories not in
+    /// `active_ids` and older than `min_age` (Issue #289).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContainerRuntimeError::Io`] if the sandbox state directory cannot be read.
+    #[allow(clippy::implicit_hasher)]
+    pub fn reclaim_stale_orphan_sandbox_dirs(
+        &self,
+        active_ids: &HashSet<String>,
+        min_age: Duration,
+    ) -> Result<usize, ContainerRuntimeError> {
+        let root = self.config.state_dir.join("container-sandboxes");
+        if !root.is_dir() {
+            return Ok(0);
+        }
+        let active_sanitized: HashSet<String> =
+            active_ids.iter().map(|id| sanitize_component(id)).collect();
+        let now = SystemTime::now();
+        let mut removed = 0_usize;
+        for entry in fs::read_dir(&root)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if active_sanitized.contains(&name) {
+                continue;
+            }
+            let path = entry.path();
+            if is_entry_older_than(&path, now, min_age) && remove_dir_all_if_exists(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Sweeps expired local container runtime artifacts (`container-sandboxes/`,
+    /// non-golden `container-checkpoints/`, and unreferenced `mabox-cp-*`
+    /// images) older than `max_age` (Issue #289).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContainerRuntimeError`] on fatal state-directory I/O failures.
+    #[allow(clippy::implicit_hasher)]
+    pub fn gc_local_artifacts(
+        &self,
+        active_ids: &HashSet<String>,
+        max_age: Duration,
+    ) -> Result<ContainerGcReport, ContainerRuntimeError> {
+        let mut report = ContainerGcReport {
+            removed_sandbox_dirs: self.reclaim_stale_orphan_sandbox_dirs(active_ids, max_age)?,
+            removed_checkpoints: 0,
+            removed_images: 0,
+        };
+        let now = SystemTime::now();
+        let mut referenced_tags: HashSet<String> = HashSet::new();
+        let cp_root = self.config.state_dir.join("container-checkpoints");
+        if cp_root.is_dir() {
+            for sb_entry in fs::read_dir(&cp_root)? {
+                let sb_entry = sb_entry?;
+                let sb_dir = sb_entry.path();
+                if !sb_dir.is_dir() {
+                    continue;
+                }
+                let sb_name = sb_entry.file_name().to_string_lossy().into_owned();
+                let is_active_or_template =
+                    active_ids.contains(&sb_name) || sb_name.starts_with("tmpl-");
+                let mut remaining_files = 0_usize;
+                for cp_entry in fs::read_dir(&sb_dir)? {
+                    let cp_entry = cp_entry?;
+                    let cp_path = cp_entry.path();
+                    if !cp_path.is_file() {
+                        continue;
+                    }
+                    let meta = fs::read(&cp_path).ok().and_then(|raw| {
+                        serde_json::from_slice::<PersistedContainerCheckpoint>(&raw).ok()
+                    });
+                    let is_golden = meta
+                        .as_ref()
+                        .is_some_and(|m| m.checkpoint_id.starts_with("golden-"));
+                    if is_active_or_template
+                        || is_golden
+                        || !is_entry_older_than(&cp_path, now, max_age)
+                    {
+                        if let Some(m) = meta {
+                            referenced_tags.insert(m.image_tag);
+                        }
+                        remaining_files += 1;
+                        continue;
+                    }
+                    if fs::remove_file(&cp_path).is_ok() {
+                        report.removed_checkpoints += 1;
+                        if let Some(m) = meta {
+                            let mut rmi = Command::new(&self.config.engine_bin);
+                            rmi.arg("rmi").arg("-f").arg(&m.image_tag);
+                            if rmi
+                                .stdin(Stdio::null())
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .status()
+                                .is_ok_and(|s| s.success())
+                            {
+                                report.removed_images += 1;
+                            }
+                        }
+                    } else {
+                        remaining_files += 1;
+                    }
+                }
+                if remaining_files == 0 {
+                    let _ = fs::remove_dir(&sb_dir);
+                }
+            }
+        }
+
+        // Best-effort sweep of dangling `mabox-cp-*` images that are no longer
+        // referenced by any remaining checkpoint metadata file.
+        let mut images_cmd = Command::new(&self.config.engine_bin);
+        images_cmd
+            .arg("images")
+            .arg("--format")
+            .arg("{{.Repository}}:{{.Tag}}")
+            .arg("--filter")
+            .arg("reference=mabox-cp-*")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        if let Ok(output) = run_command_with_timeout(images_cmd, PROBE_TIMEOUT)
+            && output.status.success()
+        {
+            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                let tag = line.trim();
+                if tag.is_empty() || !tag.starts_with("mabox-cp-") || referenced_tags.contains(tag)
+                {
+                    continue;
+                }
+                let mut rmi = Command::new(&self.config.engine_bin);
+                rmi.arg("rmi").arg("-f").arg(tag);
+                if rmi
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success())
+                {
+                    report.removed_images += 1;
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    fn detect_daemon_ncpu(&self) -> usize {
+        *self.daemon_ncpu.get_or_init(|| {
+            let mut cmd = Command::new(&self.config.engine_bin);
+            cmd.arg("info")
+                .arg("--format")
+                .arg("{{.NCPU}}")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            run_command_with_timeout(cmd, PROBE_TIMEOUT)
+                .ok()
+                .filter(|out| out.status.success())
+                .and_then(|out| {
+                    String::from_utf8_lossy(&out.stdout)
+                        .trim()
+                        .parse::<usize>()
+                        .ok()
+                })
+                .filter(|n| *n > 0)
+                .unwrap_or_else(|| {
+                    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+                })
+        })
+    }
+
+    fn allocate_container_cpuset(
+        &self,
+        vcpu_count: u8,
+    ) -> Result<(Option<String>, Option<CpuPinLease>), ContainerRuntimeError> {
+        let count = usize::from(vcpu_count.max(1));
+        match self.config.cpuset_mode {
+            ContainerCpusetMode::None => Ok((None, None)),
+            ContainerCpusetMode::Exclusive => {
+                let lease = self.cpu_allocator.allocate(count).ok_or_else(|| {
+                    ContainerRuntimeError::Policy(format!(
+                        "insufficient free physical CPU cores to pin {count} vCPU(s) exclusively (free={})",
+                        self.cpu_allocator.free_core_count()
+                    ))
+                })?;
+                let csv = format_cpuset_csv(lease.logical_cpus());
+                Ok((Some(csv), Some(lease)))
+            }
+            ContainerCpusetMode::SharedSlice => {
+                let ncpu = self.detect_daemon_ncpu();
+                if ncpu <= count {
+                    return Ok((None, None));
+                }
+                let start = usize::try_from(
+                    self.shared_cpuset_cursor
+                        .fetch_add(u64::try_from(count).unwrap_or(1), Ordering::Relaxed),
+                )
+                .unwrap_or(0)
+                    % ncpu;
+                let cpus: Vec<usize> = (0..count).map(|offset| (start + offset) % ncpu).collect();
+                Ok((Some(format_cpuset_csv(&cpus)), None))
+            }
         }
     }
 
@@ -726,6 +1671,12 @@ impl ContainerRuntime {
         sandbox_dir: &Path,
         policy: &SandboxPolicy,
     ) -> Result<StartedContainerProxy, ContainerRuntimeError> {
+        if policy.network.egress_interception == mabox_control::EgressInterceptionMode::Transparent
+        {
+            return Err(ContainerRuntimeError::Policy(
+                "transparent L7 egress interception requires a Linux netns/TAP runtime (gvisor, crun, or firecracker TAP); container runtime uses explicit HTTP_PROXY".to_owned(),
+            ));
+        }
         if !Self::policy_uses_builtin_proxy(policy) {
             return Ok((None, None, BTreeMap::new()));
         }
@@ -773,12 +1724,18 @@ impl ContainerRuntime {
             ));
         };
 
-        let ca_path = sandbox_dir.join("proxy-ca.pem");
-        if let Err(error) = fs::write(&ca_path, handle.ca_cert_pem()) {
-            let mut handle = handle;
-            handle.shutdown();
-            return Err(ContainerRuntimeError::Io(error));
-        }
+        let needs_mitm_ca = crate::egress_proxy::policy_requires_mitm_ca(policy);
+        let ca_path = if needs_mitm_ca {
+            let ca_path = sandbox_dir.join("proxy-ca.pem");
+            if let Err(error) = fs::write(&ca_path, handle.ca_cert_pem()) {
+                let mut handle = handle;
+                handle.shutdown();
+                return Err(ContainerRuntimeError::Io(error));
+            }
+            Some(ca_path)
+        } else {
+            None
+        };
 
         let proxy_url = format!(
             "http://{}:{}",
@@ -791,24 +1748,26 @@ impl ContainerRuntime {
         proxy_env.insert("https_proxy".to_owned(), proxy_url);
         proxy_env.insert("NO_PROXY".to_owned(), "localhost,127.0.0.1".to_owned());
         proxy_env.insert("no_proxy".to_owned(), "localhost,127.0.0.1".to_owned());
-        proxy_env.insert(
-            "SSL_CERT_FILE".to_owned(),
-            CONTAINER_PROXY_CA_PATH.to_owned(),
-        );
-        proxy_env.insert(
-            "NODE_EXTRA_CA_CERTS".to_owned(),
-            CONTAINER_PROXY_CA_PATH.to_owned(),
-        );
-        proxy_env.insert(
-            "REQUESTS_CA_BUNDLE".to_owned(),
-            CONTAINER_PROXY_CA_PATH.to_owned(),
-        );
-        proxy_env.insert(
-            "CURL_CA_BUNDLE".to_owned(),
-            CONTAINER_PROXY_CA_PATH.to_owned(),
-        );
+        if needs_mitm_ca {
+            proxy_env.insert(
+                "SSL_CERT_FILE".to_owned(),
+                CONTAINER_PROXY_CA_PATH.to_owned(),
+            );
+            proxy_env.insert(
+                "NODE_EXTRA_CA_CERTS".to_owned(),
+                CONTAINER_PROXY_CA_PATH.to_owned(),
+            );
+            proxy_env.insert(
+                "REQUESTS_CA_BUNDLE".to_owned(),
+                CONTAINER_PROXY_CA_PATH.to_owned(),
+            );
+            proxy_env.insert(
+                "CURL_CA_BUNDLE".to_owned(),
+                CONTAINER_PROXY_CA_PATH.to_owned(),
+            );
+        }
 
-        Ok((Some(handle), Some(ca_path), proxy_env))
+        Ok((Some(handle), ca_path, proxy_env))
     }
 
     fn validate_policy_unsupported(policy: &SandboxPolicy) -> Result<(), ContainerRuntimeError> {
@@ -976,12 +1935,15 @@ impl ContainerRuntime {
                 run_command("shadow_cp", cp)?;
             }
 
+            // Use `-Rh` (no-dereference) so preserved symlinks—including
+            // out-of-repo pnpm global virtual store links—do not cause `chown`
+            // to fail on dangling targets or touch read-only bind mounts.
             let mut chown = Command::new(&self.config.engine_bin);
             chown
                 .arg("exec")
                 .arg(container_name)
                 .arg("chown")
-                .arg("-R")
+                .arg("-Rh")
                 .arg("0:0")
                 .arg(&shadow.mount_path);
             run_command("shadow_chown", chown)?;
@@ -991,9 +1953,10 @@ impl ContainerRuntime {
                 chmod
                     .arg("exec")
                     .arg(container_name)
-                    .arg("chmod")
-                    .arg("-R")
-                    .arg("a-w")
+                    .arg("/bin/sh")
+                    .arg("-c")
+                    .arg("find \"$1\" ! -type l -exec chmod a-w {} +")
+                    .arg("--")
                     .arg(&shadow.mount_path);
                 run_command("shadow_readonly", chmod)?;
             }
@@ -1028,6 +1991,7 @@ impl ContainerRuntime {
     ///
     /// Returns [`ContainerRuntimeError`] if container start/fork, step
     /// execution, snapshot commit, or cleanup fails.
+    #[allow(clippy::too_many_lines)]
     pub fn build_template_with_parent(
         &mut self,
         tenant: &str,
@@ -1037,19 +2001,65 @@ impl ContainerRuntime {
         parent: Option<&mabox_control::ResolvedParentTemplate>,
     ) -> Result<TemplateBuildOutcome, ContainerRuntimeError> {
         let mut logs = vec![format!(
-            "container builder: base_image={} parent={} steps={}",
+            "container builder: base_image={} parent={} steps={} bake_snapshot={}",
             spec.base_image,
             parent.map_or("none", |p| p.template_id.as_str()),
-            spec.steps.len()
+            spec.steps.len(),
+            spec.bake_snapshot
         )];
+        let cache_key = if let Some(parent) = parent {
+            template_builder::compute_incremental_template_cache_key(parent, &spec.steps)
+        } else {
+            template_builder::compute_template_cache_key(&spec.base_image, &spec.steps)
+        };
+        let mut oci_metadata = parent.map_or_default(|p| p.oci_metadata.clone());
+
+        // Issue #284: Honor `--no-snapshot` (`bake_snapshot: false`). When there
+        // are no filesystem-mutating build steps and no parent image to layer on,
+        // avoid launching or committing an ephemeral container altogether.
+        if !spec.bake_snapshot && parent.is_none() && !template_steps_have_fs_mutations(&spec.steps)
+        {
+            for step in &spec.steps {
+                match step {
+                    TemplateBuildStep::Env { vars } => {
+                        for (k, v) in vars {
+                            oci_metadata.env.insert(k.clone(), v.clone());
+                        }
+                    }
+                    TemplateBuildStep::Workdir { path } => {
+                        oci_metadata.working_dir = Some(path.clone());
+                    }
+                    _ => {}
+                }
+            }
+            logs.push(
+                "bake_snapshot=false with metadata-only steps; skipping container commit"
+                    .to_owned(),
+            );
+            return Ok(TemplateBuildOutcome {
+                resolved_oci_digest: None,
+                rootfs_digest: None,
+                golden_snapshot: None,
+                init_path: None,
+                oci_metadata,
+                cache_key: Some(cache_key),
+                logs,
+                ..TemplateBuildOutcome::default()
+            });
+        }
+
         let bake_sandbox_name =
             template_builder::format_template_bake_sandbox_name(tenant, template_id, version);
         let bake_id = SandboxId::new(bake_sandbox_name.clone())
             .map_err(|e| ContainerRuntimeError::Policy(e.to_string()))?;
         let checkpoint_id = format!("golden-v{version}");
         let checkpoint_ref = CheckpointRef::new(checkpoint_id.clone());
+        let effective_base_image = parent
+            .and_then(|p| p.artifacts_by_format.get("container_image"))
+            .cloned()
+            .unwrap_or_else(|| spec.base_image.clone());
         let build_spec = SandboxSpec {
-            image_ref: spec.base_image.clone(),
+            image_ref: effective_base_image,
             vcpu_count: spec.vcpu_count,
             memory_mib: spec.memory_mib,
             hard_ttl: Some(Duration::from_secs(3600)),
@@ -1057,7 +2067,6 @@ impl ContainerRuntime {
             renewal_window: Duration::from_secs(30),
         };
         let mut build_policy = template_builder::build_isolated_build_policy(spec, None);
-        let mut oci_metadata = parent.map_or_default(|p| p.oci_metadata.clone());
         if let Some(parent) = parent
             && let Some(pg) = &parent.golden_snapshot
         {
@@ -1069,7 +2078,10 @@ impl ContainerRuntime {
         }
         self.launch_with_policy(&bake_id, &build_spec, &build_policy)?;
 
-        let run_res: Result<GoldenSnapshotRef, ContainerRuntimeError> = (|| {
+        let run_res: Result<
+            (Option<GoldenSnapshotRef>, BTreeMap<String, String>),
+            ContainerRuntimeError,
+        > = (|| {
             let mut req_id = 1_u64;
             template_builder::run_build_steps_on_runtime(
                 self,
@@ -1080,30 +2092,46 @@ impl ContainerRuntime {
                 &mut logs,
             )
             .map_err(ContainerRuntimeError::Policy)?;
-            self.pause(&bake_id)?;
-            self.snapshot(&bake_id, &checkpoint_ref)?;
-            logs.push(format!(
-                "committed container template snapshot {bake_sandbox_name}/{checkpoint_id}"
-            ));
-            Ok(GoldenSnapshotRef {
-                source_sandbox: bake_sandbox_name.clone(),
-                checkpoint_id: checkpoint_id.clone(),
-                working_set: None,
-            })
+            if spec.bake_snapshot {
+                self.pause(&bake_id)?;
+                self.snapshot(&bake_id, &checkpoint_ref)?;
+                logs.push(format!(
+                    "committed container template snapshot {bake_sandbox_name}/{checkpoint_id}"
+                ));
+                Ok((
+                    Some(GoldenSnapshotRef {
+                        source_sandbox: bake_sandbox_name.clone(),
+                        checkpoint_id: checkpoint_id.clone(),
+                        working_set: None,
+                    }),
+                    BTreeMap::new(),
+                ))
+            } else {
+                // Commit build layers into a regular local OCI image tag so
+                // `--no-snapshot` leaves `golden_snapshot: None` while keeping
+                // `--run` / `--copy` mutations intact for subsequent launches.
+                let image_tag = template_image_tag(tenant, template_id, version);
+                let container_name = self.container_name(&bake_id);
+                let mut commit = Command::new(&self.config.engine_bin);
+                commit.arg("commit").arg(&container_name).arg(&image_tag);
+                run_command("template_commit_image", commit)?;
+                logs.push(format!(
+                    "bake_snapshot=false: committed local container image {image_tag} without golden_snapshot"
+                ));
+                let mut formats = BTreeMap::new();
+                formats.insert("container_image".to_owned(), image_tag);
+                Ok((None, formats))
+            }
         })();
         let destroy_res = self.destroy(&bake_id);
-        let golden = run_res?;
+        let (golden_snapshot, artifacts_by_format) = run_res?;
         destroy_res?;
 
-        let cache_key = if let Some(parent) = parent {
-            template_builder::compute_incremental_template_cache_key(parent, &spec.steps)
-        } else {
-            template_builder::compute_template_cache_key(&spec.base_image, &spec.steps)
-        };
         Ok(TemplateBuildOutcome {
             resolved_oci_digest: parent.and_then(|p| p.resolved_oci_digest.clone()),
             rootfs_digest: None,
-            golden_snapshot: Some(golden),
+            artifacts_by_format,
+            golden_snapshot,
             init_path: None,
             oci_metadata,
             cache_key: Some(cache_key),
@@ -1123,10 +2151,60 @@ impl ContainerRuntime {
                 golden.source_sandbox.clone(),
                 golden.checkpoint_id.clone(),
             );
-            return self.restore_from_with_policy(id, &golden.source_sandbox, &cp, policy);
+            // Issue #284: Launching a fresh sandbox from a template's Golden
+            // Snapshot MUST stage and populate `MountKind::Shadow` mounts
+            // (unlike restoring a worktree's own checkpoint) and honor the
+            // caller's requested `spec` (`vcpu_count`, `memory_mib`).
+            return self.restore_from_with_spec_and_policy_inner(
+                id,
+                &golden.source_sandbox,
+                &cp,
+                Some(spec),
+                policy,
+                true,
+            );
         }
         let image = self.resolve_image(&spec.image_ref, policy)?;
         self.start_container(id, &image, spec.vcpu_count, spec.memory_mib, policy, true)
+    }
+
+    fn restore_from_with_spec_and_policy_inner(
+        &mut self,
+        id: &SandboxId,
+        source_sandbox: &str,
+        checkpoint: &CheckpointRef,
+        spec_override: Option<&SandboxSpec>,
+        policy: &SandboxPolicy,
+        populate_shadow_mounts: bool,
+    ) -> Result<(), ContainerRuntimeError> {
+        let checkpoint_path = self.checkpoint_path(source_sandbox, &checkpoint.id)?;
+        let raw = fs::read(&checkpoint_path).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                ContainerRuntimeError::MissingCheckpoint {
+                    source_sandbox: source_sandbox.to_owned(),
+                    checkpoint_id: checkpoint.id.clone(),
+                }
+            } else {
+                ContainerRuntimeError::Io(error)
+            }
+        })?;
+        let persisted: PersistedContainerCheckpoint = serde_json::from_slice(&raw)
+            .map_err(|error| ContainerRuntimeError::Policy(error.to_string()))?;
+        let effective_policy = if *policy == SandboxPolicy::default() {
+            &persisted.policy
+        } else {
+            policy
+        };
+        let vcpu_count = spec_override.map_or(persisted.vcpu_count, |s| s.vcpu_count);
+        let memory_mib = spec_override.map_or(persisted.memory_mib, |s| s.memory_mib);
+        self.start_container(
+            id,
+            &persisted.image_tag,
+            vcpu_count,
+            memory_mib,
+            effective_policy,
+            populate_shadow_mounts,
+        )
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1179,6 +2257,18 @@ impl ContainerRuntime {
                 }
             };
 
+        let (cpuset_cpus, cpu_lease) = match self.allocate_container_cpuset(vcpu_count) {
+            Ok(allocated) => allocated,
+            Err(error) => {
+                if let Some(ref mut handle) = proxy {
+                    handle.shutdown();
+                }
+                let _ = remove_dir_all_if_exists(&sandbox_dir);
+                self.release(vcpu_count, memory_mib);
+                return Err(error);
+            }
+        };
+
         let container_name = self.container_name(id);
         // Remove any stale container with the same deterministic name before launching.
         let mut pre_rm = Command::new(&self.config.engine_bin);
@@ -1189,7 +2279,17 @@ impl ContainerRuntime {
             .stderr(Stdio::null())
             .status();
 
-        let shm_size_mib = (memory_mib / 2).clamp(64, 2048);
+        let shm_size_arg = effective_policy.shm_size_bytes.map_or_else(
+            || format!("{}m", (memory_mib / 2).clamp(64, 2048)),
+            |bytes| bytes.to_string(),
+        );
+        let cpus_arg = format_docker_cpus(vcpu_count, effective_policy.cpu_millicores);
+        let pids_limit_arg = effective_container_pids_limit(
+            vcpu_count,
+            effective_policy.pids_limit,
+            self.config.default_pids_limit,
+        )
+        .to_string();
         let mut command = Command::new(&self.config.engine_bin);
         command
             .arg("run")
@@ -1197,13 +2297,22 @@ impl ContainerRuntime {
             .arg("--name")
             .arg(&container_name)
             .arg("--cpus")
-            .arg(vcpu_count.to_string())
+            .arg(&cpus_arg)
             .arg("--memory")
             .arg(format!("{memory_mib}m"))
             .arg("--shm-size")
-            .arg(format!("{shm_size_mib}m"))
+            .arg(&shm_size_arg)
             .arg("--pids-limit")
-            .arg(DEFAULT_PIDS_LIMIT)
+            .arg(&pids_limit_arg);
+        if let Some(ref cpuset) = cpuset_cpus {
+            command.arg("--cpuset-cpus").arg(cpuset);
+        }
+        if let Some(nofile) = effective_policy.rlimit_nofile {
+            command
+                .arg("--ulimit")
+                .arg(format!("nofile={nofile}:{nofile}"));
+        }
+        command
             .arg("--cap-drop")
             .arg("ALL")
             .arg("--cap-add")
@@ -1282,6 +2391,8 @@ impl ContainerRuntime {
                 policy: effective_policy,
                 proxy,
                 proxy_env,
+                active_execs: Arc::new(Mutex::new(HashMap::new())),
+                _cpu_lease: cpu_lease,
             },
         );
         Ok(())
@@ -1309,65 +2420,7 @@ impl RuntimeControl for ContainerRuntime {
         id: &SandboxId,
         request: &ExecRequest,
     ) -> Result<GuestExecResult, Self::Error> {
-        let record = self
-            .sandboxes
-            .get(id)
-            .ok_or_else(|| ContainerRuntimeError::NotFound(id.clone()))?;
-
-        let mut command = Command::new(&self.config.engine_bin);
-        command.arg("exec");
-        if let Some(cwd) = request
-            .cwd
-            .as_deref()
-            .or(record.policy.template_workdir.as_deref())
-        {
-            command.arg("-w").arg(cwd);
-        }
-
-        // Merge template OCI env, proxy + placeholder secret env, then caller overrides
-        // (matching FirecrackerRuntime's env precedence).
-        let mut merged_env = record.policy.template_env.clone();
-        for (key, value) in &record.proxy_env {
-            merged_env.insert(key.clone(), value.clone());
-        }
-        for (key, value) in &request.env {
-            merged_env.insert(key.clone(), value.clone());
-        }
-        for (key, value) in &merged_env {
-            command.arg("-e").arg(format!("{key}={value}"));
-        }
-        command
-            .arg(&record.container_name)
-            .arg(&request.program)
-            .args(&request.args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let timeout = request.timeout_ms.map(Duration::from_millis);
-        let output = match timeout {
-            Some(limit) => run_command_with_timeout(command, limit).map_err(|error| {
-                if error.kind() == io::ErrorKind::TimedOut {
-                    ContainerRuntimeError::Timeout {
-                        operation: "exec",
-                        timeout_ms: request.timeout_ms.unwrap_or(0),
-                    }
-                } else {
-                    ContainerRuntimeError::Io(error)
-                }
-            })?,
-            None => command.output().map_err(ContainerRuntimeError::Io)?,
-        };
-
-        let mut stdout = output.stdout;
-        let mut stderr = output.stderr;
-        truncate_combined_output(&mut stdout, &mut stderr, MAX_EXEC_OUTPUT_BYTES);
-
-        Ok(GuestExecResult {
-            stdout,
-            stderr,
-            exit_code: output.status.code().unwrap_or(-1),
-        })
+        self.exec_handle(id)?.exec(request)
     }
 
     fn pause(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
@@ -1519,30 +2572,30 @@ impl RuntimeControl for ContainerRuntime {
         checkpoint: &CheckpointRef,
         policy: &SandboxPolicy,
     ) -> Result<(), Self::Error> {
-        let checkpoint_path = self.checkpoint_path(source_sandbox, &checkpoint.id)?;
-        let raw = fs::read(&checkpoint_path).map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
-                ContainerRuntimeError::MissingCheckpoint {
-                    source_sandbox: source_sandbox.to_owned(),
-                    checkpoint_id: checkpoint.id.clone(),
-                }
-            } else {
-                ContainerRuntimeError::Io(error)
-            }
-        })?;
-        let persisted: PersistedContainerCheckpoint = serde_json::from_slice(&raw)
-            .map_err(|error| ContainerRuntimeError::Policy(error.to_string()))?;
-        let effective_policy = if *policy == SandboxPolicy::default() {
-            &persisted.policy
-        } else {
-            policy
-        };
-        self.start_container(
+        self.restore_from_with_spec_and_policy_inner(
             id,
-            &persisted.image_tag,
-            persisted.vcpu_count,
-            persisted.memory_mib,
-            effective_policy,
+            source_sandbox,
+            checkpoint,
+            None,
+            policy,
+            false,
+        )
+    }
+
+    fn restore_from_with_spec_and_policy(
+        &mut self,
+        id: &SandboxId,
+        spec: &SandboxSpec,
+        source_sandbox: &str,
+        checkpoint: &CheckpointRef,
+        policy: &SandboxPolicy,
+    ) -> Result<(), Self::Error> {
+        self.restore_from_with_spec_and_policy_inner(
+            id,
+            source_sandbox,
+            checkpoint,
+            Some(spec),
+            policy,
             false,
         )
     }
@@ -1566,6 +2619,16 @@ impl RuntimeControl for ContainerRuntime {
             .sandboxes
             .remove(id)
             .ok_or_else(|| ContainerRuntimeError::NotFound(id.clone()))?;
+        let active_pids: Vec<u32> = record
+            .active_execs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .map(|entry| entry.host_pid)
+            .collect();
+        for pid in active_pids {
+            let _ = signal_host_pid(pid, ExecSignal::Kill);
+        }
         let proxy_egress_bytes = record.proxy.as_ref().map(|handle| {
             handle
                 .stats()
@@ -1604,6 +2667,19 @@ impl RuntimeControl for ContainerRuntime {
             .get(id)
             .and_then(|record| record.proxy.as_ref())
             .is_some_and(ProxyServerHandle::is_fenced)
+    }
+
+    fn copy_host_file_into_sandbox(
+        &mut self,
+        id: &SandboxId,
+        host_src: &Path,
+        dest: &str,
+        mode: u32,
+    ) -> Result<Option<u64>, Self::Error> {
+        let len = fs::metadata(host_src)?.len();
+        self.exec_handle(id)?
+            .copy_host_file_in(host_src, dest, Some(mode), true)?;
+        Ok(Some(len))
     }
 }
 
@@ -1717,6 +2793,239 @@ fn checkpoint_image_tag(source_sandbox: &str, checkpoint_id: &str) -> String {
     format!("mabox-cp-{hash:016x}:latest")
 }
 
+fn template_image_tag(tenant: &str, template_id: &str, version: u64) -> String {
+    let ver = version.to_string();
+    let hash = fnv1a_64(&[tenant, template_id, &ver]);
+    format!("mabox-tmpl-{hash:016x}:v{version}")
+}
+
+fn template_steps_have_fs_mutations(steps: &[TemplateBuildStep]) -> bool {
+    steps.iter().any(|step| {
+        !matches!(
+            step,
+            TemplateBuildStep::Env { .. } | TemplateBuildStep::Workdir { .. }
+        )
+    })
+}
+
+fn validate_guest_file_path(path: &str) -> Result<(), ContainerRuntimeError> {
+    if !path.starts_with('/')
+        || path.contains('\0')
+        || Path::new(path)
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(ContainerRuntimeError::Mount(format!(
+            "invalid guest file path: {path}"
+        )));
+    }
+    Ok(())
+}
+
+fn is_entry_older_than(path: &Path, now: SystemTime, min_age: Duration) -> bool {
+    fs::symlink_metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|modified| now.duration_since(modified).ok())
+        .is_some_and(|age| age >= min_age)
+}
+
+fn signal_container_guest_by_token(
+    engine_bin: &Path,
+    container_name: &str,
+    token: &str,
+    signal: ExecSignal,
+) -> bool {
+    let sig_name = signal.posix_name().strip_prefix("SIG").unwrap_or("TERM");
+    let script = concat!(
+        "sig=\"$1\"; tok=\"$2\"; hit=0; ",
+        "for f in /proc/[0-9]*/environ; do ",
+        "pid=\"${f#/proc/}\"; pid=\"${pid%/environ}\"; ",
+        "[ \"$pid\" = \"$$\" ] && continue; ",
+        "if tr '\\0' '\\n' < \"$f\" 2>/dev/null | grep -Fxq \"MABOX_EXEC_TOKEN=$tok\"; then ",
+        "kill -\"$sig\" \"$pid\" 2>/dev/null && hit=1; ",
+        "fi; ",
+        "done; ",
+        "[ \"$hit\" = 1 ]"
+    );
+    let mut cmd = Command::new(engine_bin);
+    cmd.arg("exec")
+        .arg(container_name)
+        .arg("/bin/sh")
+        .arg("-c")
+        .arg(script)
+        .arg("--")
+        .arg(sig_name)
+        .arg(token)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    run_command_with_timeout(cmd, SIGNAL_HELPER_TIMEOUT).is_ok_and(|out| out.status.success())
+}
+
+fn signal_host_pid(pid: u32, signal: ExecSignal) -> bool {
+    #[cfg(unix)]
+    {
+        let sig = match signal {
+            ExecSignal::Interrupt => nix::sys::signal::Signal::SIGINT,
+            ExecSignal::Terminate => nix::sys::signal::Signal::SIGTERM,
+            ExecSignal::Kill => nix::sys::signal::Signal::SIGKILL,
+            ExecSignal::Hangup => nix::sys::signal::Signal::SIGHUP,
+            ExecSignal::Quit => nix::sys::signal::Signal::SIGQUIT,
+            ExecSignal::Usr1 => nix::sys::signal::Signal::SIGUSR1,
+            ExecSignal::Usr2 => nix::sys::signal::Signal::SIGUSR2,
+        };
+        let raw_pid = i32::try_from(pid).unwrap_or(i32::MAX);
+        nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw_pid), sig).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (pid, signal);
+        false
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn stream_child_output_with_limits(
+    mut child: Child,
+    timeout: Option<Duration>,
+    max_output_bytes: usize,
+    on_chunk: &mut dyn FnMut(GuestOutputStream, &[u8]),
+) -> io::Result<GuestExecResult> {
+    let (tx, rx) = mpsc::channel::<(GuestOutputStream, Vec<u8>)>();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let tx_out = tx.clone();
+    let stdout_thread = thread::spawn(move || {
+        if let Some(mut pipe) = stdout_pipe {
+            let mut buf = [0_u8; 8192];
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if tx_out
+                            .send((GuestOutputStream::Stdout, buf[..n].to_vec()))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+    let tx_err = tx;
+    let stderr_thread = thread::spawn(move || {
+        if let Some(mut pipe) = stderr_pipe {
+            let mut buf = [0_u8; 8192];
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if tx_err
+                            .send((GuestOutputStream::Stderr, buf[..n].to_vec()))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let deadline = timeout.map(|limit| Instant::now() + limit);
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut timed_out = false;
+
+    loop {
+        let recv_res = match deadline {
+            Some(dl) => {
+                let Some(remaining) = dl.checked_duration_since(Instant::now()) else {
+                    timed_out = true;
+                    break;
+                };
+                match rx.recv_timeout(remaining.min(Duration::from_millis(50))) {
+                    Ok(item) => Ok(Some(item)),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if Instant::now() >= dl {
+                            timed_out = true;
+                            break;
+                        }
+                        Ok(None)
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => Err(()),
+                }
+            }
+            None => rx.recv().map(Some).map_err(|_| ()),
+        };
+        match recv_res {
+            Ok(Some((stream, chunk))) => {
+                on_chunk(stream, &chunk);
+                let combined = stdout.len().saturating_add(stderr.len());
+                if combined < max_output_bytes {
+                    let avail = max_output_bytes - combined;
+                    let take = chunk.len().min(avail);
+                    match stream {
+                        GuestOutputStream::Stdout => stdout.extend_from_slice(&chunk[..take]),
+                        GuestOutputStream::Stderr => stderr.extend_from_slice(&chunk[..take]),
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(()) => break,
+        }
+    }
+
+    if timed_out {
+        let _ = child.kill();
+        let _ = child.wait();
+        drop(rx);
+        let _ = stdout_thread.join();
+        let _ = stderr_thread.join();
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "command timed out after {}ms",
+                timeout.map_or(0, |t| t.as_millis())
+            ),
+        ));
+    }
+
+    let status = match deadline {
+        Some(dl) => loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if Instant::now() >= dl {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_thread.join();
+                let _ = stderr_thread.join();
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "command timed out after {}ms",
+                        timeout.map_or(0, |t| t.as_millis())
+                    ),
+                ));
+            }
+            thread::sleep(EXEC_POLL_INTERVAL);
+        },
+        None => child.wait()?,
+    };
+    let _ = stdout_thread.join();
+    let _ = stderr_thread.join();
+
+    Ok(GuestExecResult {
+        stdout,
+        stderr,
+        exit_code: status.code().unwrap_or(-1),
+    })
+}
+
 fn normalize_hide_pattern(raw: &str) -> Result<String, ContainerRuntimeError> {
     let trimmed = raw.trim().trim_start_matches("./").trim_end_matches('/');
     if trimmed.is_empty()
@@ -1743,6 +3052,58 @@ fn path_is_hidden(rel_posix: &str, patterns: &[String]) -> bool {
     })
 }
 
+fn symlink_targets_hidden_path(
+    src_root: &Path,
+    rel_link_path: &Path,
+    target: &Path,
+    patterns: &[String],
+) -> bool {
+    if patterns.is_empty() {
+        return false;
+    }
+    if target.is_relative() {
+        let mut stack: Vec<String> = Vec::new();
+        if let Some(parent) = rel_link_path.parent() {
+            for comp in parent.components() {
+                if let Component::Normal(part) = comp {
+                    stack.push(part.to_string_lossy().into_owned());
+                }
+            }
+        }
+        let mut escaped = false;
+        for comp in target.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if stack.pop().is_none() {
+                        escaped = true;
+                        break;
+                    }
+                }
+                Component::Normal(part) => stack.push(part.to_string_lossy().into_owned()),
+                Component::RootDir | Component::Prefix(_) => {
+                    escaped = true;
+                    break;
+                }
+            }
+        }
+        if !escaped {
+            let resolved_rel = stack.join("/");
+            if path_is_hidden(&resolved_rel, patterns) {
+                return true;
+            }
+        }
+    } else if let Ok(canonical_root) = fs::canonicalize(src_root)
+        && let Ok(rel_inside) = target.strip_prefix(&canonical_root)
+    {
+        let rel_posix = rel_inside.to_string_lossy().replace('\\', "/");
+        if path_is_hidden(&rel_posix, patterns) {
+            return true;
+        }
+    }
+    false
+}
+
 fn materialize_shadow_copy(
     source: &Path,
     destination: &Path,
@@ -1767,10 +3128,11 @@ fn materialize_shadow_copy(
         )));
     }
     fs::create_dir_all(destination)?;
-    copy_dir_filtered(source, destination, Path::new(""), &patterns)
+    copy_dir_filtered(source, source, destination, Path::new(""), &patterns)
 }
 
 fn copy_dir_filtered(
+    src_root: &Path,
     src_dir: &Path,
     dst_dir: &Path,
     rel_prefix: &Path,
@@ -1792,12 +3154,34 @@ fn copy_dir_filtered(
         let dst_path = dst_dir.join(&file_name);
         let meta = fs::symlink_metadata(&src_path)?;
         if meta.file_type().is_symlink() {
-            // Skip host symlinks inside shadow copies to prevent escaping outside the repo root.
+            // Issue #289: Preserve symlinks verbatim (including out-of-repo
+            // pnpm 12 global virtual store links) because `docker cp` transfers
+            // symlinks without dereferencing and the container's mount namespace
+            // confines resolution. Block only symlinks pointing to `hide_paths`.
+            let target = fs::read_link(&src_path)?;
+            if symlink_targets_hidden_path(src_root, &rel_path, &target, patterns) {
+                continue;
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&target, &dst_path)?;
+            }
+            #[cfg(windows)]
+            {
+                let res = if fs::metadata(&src_path).is_ok_and(|m| m.is_dir()) {
+                    std::os::windows::fs::symlink_dir(&target, &dst_path)
+                } else {
+                    std::os::windows::fs::symlink_file(&target, &dst_path)
+                };
+                if res.is_err() {
+                    continue;
+                }
+            }
             continue;
         }
         if meta.is_dir() {
             fs::create_dir_all(&dst_path)?;
-            copy_dir_filtered(&src_path, &dst_path, &rel_path, patterns)?;
+            copy_dir_filtered(src_root, &src_path, &dst_path, &rel_path, patterns)?;
         } else if meta.is_file() {
             fs::copy(&src_path, &dst_path)?;
         }
@@ -1872,18 +3256,6 @@ fn run_command_with_timeout(mut command: Command, timeout: Duration) -> io::Resu
         stdout,
         stderr,
     })
-}
-
-fn truncate_combined_output(stdout: &mut Vec<u8>, stderr: &mut Vec<u8>, limit: usize) {
-    if stdout.len() > limit {
-        stdout.truncate(limit);
-        stderr.clear();
-        return;
-    }
-    let remaining = limit.saturating_sub(stdout.len());
-    if stderr.len() > remaining {
-        stderr.truncate(remaining);
-    }
 }
 
 fn remove_dir_all_if_exists(path: &Path) -> io::Result<()> {
@@ -2090,5 +3462,294 @@ mod tests {
         assert!(log.contains("commit "));
         assert!(log.contains("unpause "));
         assert!(log.contains("rm -f"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shadow_copy_preserves_relative_and_out_of_repo_symlinks_but_blocks_hidden_targets() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new("shadow-symlinks");
+        let repo = dir.0.join("repo");
+        fs::create_dir_all(repo.join("node_modules/.bin")).expect("mkdir .bin");
+        fs::create_dir_all(repo.join("node_modules/pkg")).expect("mkdir pkg");
+        fs::write(repo.join("node_modules/pkg/cli.js"), "console.log('ok')").expect("write cli");
+        fs::write(repo.join(".env"), "SECRET=1").expect("write .env");
+
+        // 1. Safe intra-repo relative symlink.
+        symlink("../pkg/cli.js", repo.join("node_modules/.bin/pkg")).expect("intra-repo symlink");
+        // 2. Out-of-repo pnpm 12 global virtual store symlink (dangling on staging,
+        //    resolved inside container mount namespace when store is bind-mounted).
+        symlink("/pnpm-store/v10/lodash", repo.join("node_modules/lodash"))
+            .expect("global store symlink");
+        // 3. Symlink targeting a hidden file MUST be skipped.
+        symlink("../.env", repo.join("node_modules/leak-env")).expect("hidden target symlink");
+
+        let staged = dir.0.join("staged");
+        materialize_shadow_copy(&repo, &staged, &[".env".to_owned()])
+            .expect("materialize shadow with symlinks");
+
+        assert_eq!(
+            fs::read_link(staged.join("node_modules/.bin/pkg")).expect("read intra-repo link"),
+            PathBuf::from("../pkg/cli.js")
+        );
+        assert_eq!(
+            fs::read_link(staged.join("node_modules/lodash")).expect("read pnpm store link"),
+            PathBuf::from("/pnpm-store/v10/lodash")
+        );
+        assert!(
+            fs::symlink_metadata(staged.join("node_modules/leak-env")).is_err(),
+            "symlink pointing to hidden .env MUST NOT be copied into shadow dir"
+        );
+    }
+
+    #[test]
+    fn effective_pids_limit_and_cpu_millicores_scaling() {
+        assert_eq!(effective_container_pids_limit(1, None, None), 1024);
+        assert_eq!(effective_container_pids_limit(2, None, None), 1024);
+        assert_eq!(effective_container_pids_limit(4, None, None), 2048);
+        assert_eq!(effective_container_pids_limit(8, None, None), 4096);
+        assert_eq!(effective_container_pids_limit(4, None, Some(3072)), 3072);
+        assert_eq!(
+            effective_container_pids_limit(4, Some(4096), Some(3072)),
+            4096
+        );
+        assert_eq!(effective_container_pids_limit(4, Some(8), None), 32);
+
+        assert_eq!(format_docker_cpus(4, None), "4");
+        assert_eq!(format_docker_cpus(1, Some(500)), "0.5");
+        assert_eq!(format_docker_cpus(2, Some(1250)), "1.25");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn template_snapshot_launch_populates_shadow_mounts_and_honors_no_snapshot_and_limits() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new("issue-284-287");
+        let log_file = dir.0.join("engine.log");
+        let fake_engine = dir.0.join("fake-docker.sh");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\ncase \"$1\" in\n  info)\n    printf '8\\n'\n    exit 0\n    ;;\n  exec)\n    printf 'ok\\n'\n    exit 0\n    ;;\n  *)\n    printf 'ok\\n'\n    exit 0\n    ;;\nesac\n",
+            log_file.display()
+        );
+        fs::write(&fake_engine, script).expect("write fake engine");
+        fs::set_permissions(&fake_engine, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let repo = dir.0.join("repo");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+        fs::write(repo.join("index.js"), "console.log(1)").expect("write index.js");
+
+        let cfg = ContainerRuntimeConfig::new(&fake_engine, dir.0.join("state"))
+            .with_node_id("dev-node")
+            .with_cpuset_mode(ContainerCpusetMode::SharedSlice);
+        let mut runtime = ContainerRuntime::new(cfg);
+
+        // 1. `--no-snapshot` with metadata-only steps skips container commit completely.
+        let mut meta_only: TemplateSpec =
+            serde_json::from_str(r#"{"base_image":"node:24-bookworm-slim"}"#).expect("spec");
+        meta_only.bake_snapshot = false;
+        meta_only.steps = vec![TemplateBuildStep::Workdir {
+            path: "/workspace".to_owned(),
+        }];
+        let out_meta = runtime
+            .build_template("default", "meta-only", 1, &meta_only)
+            .expect("build metadata-only no-snapshot template");
+        assert!(out_meta.golden_snapshot.is_none());
+        assert!(out_meta.artifacts_by_format.is_empty());
+
+        // 2. `--no-snapshot` with `--run` commits a container image tag WITHOUT golden_snapshot.
+        let mut run_nosnap: TemplateSpec =
+            serde_json::from_str(r#"{"base_image":"node:24-bookworm-slim"}"#).expect("spec");
+        run_nosnap.bake_snapshot = false;
+        run_nosnap.steps = vec![TemplateBuildStep::Run {
+            cmd: "node -v".to_owned(),
+            cwd: None,
+            env: BTreeMap::new(),
+        }];
+        let out_nosnap = runtime
+            .build_template("default", "dev-nosnap", 1, &run_nosnap)
+            .expect("build no-snapshot template with run step");
+        assert!(out_nosnap.golden_snapshot.is_none());
+        assert!(
+            out_nosnap
+                .artifacts_by_format
+                .get("container_image")
+                .is_some_and(|tag| tag.starts_with("mabox-tmpl-"))
+        );
+
+        // 3. Regular template with `bake_snapshot: true` produces golden_snapshot.
+        let mut snapped: TemplateSpec =
+            serde_json::from_str(r#"{"base_image":"node:24-bookworm-slim"}"#).expect("spec");
+        snapped.bake_snapshot = true;
+        snapped.vcpu_count = 1;
+        snapped.memory_mib = 512;
+        snapped.steps = vec![TemplateBuildStep::Run {
+            cmd: "node -v".to_owned(),
+            cwd: None,
+            env: BTreeMap::new(),
+        }];
+        let out_snap = runtime
+            .build_template("default", "dev-node24", 1, &snapped)
+            .expect("build snapped template");
+        let golden = out_snap.golden_snapshot.expect("golden snapshot");
+
+        // Clear engine log so we inspect ONLY the fresh worktree launch from template_snapshot.
+        fs::write(&log_file, "").expect("clear log");
+
+        let sb_id = SandboxId::new("wt-smoke").expect("id");
+        let spec = SandboxSpec {
+            image_ref: "node:24-bookworm-slim".to_owned(),
+            vcpu_count: 4,
+            memory_mib: 2048,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        let mut policy = SandboxPolicy {
+            template_snapshot: Some(golden),
+            rlimit_nofile: Some(65_536),
+            mounts: vec![MountSpec {
+                name: "workspace".to_owned(),
+                source: repo.display().to_string(),
+                mount_path: "/workspace".to_owned(),
+                read_only: false,
+                kind: MountKind::Shadow,
+                write_mode: MountWriteMode::Ephemeral,
+                hide_paths: Vec::new(),
+                ..MountSpec::default()
+            }],
+            ..SandboxPolicy::default()
+        };
+        policy.network.allow_private_ips = true;
+
+        runtime
+            .launch_with_policy(&sb_id, &spec, &policy)
+            .expect("launch worktree from template snapshot");
+
+        let log = fs::read_to_string(&log_file).expect("read engine log");
+        // #284: MountKind::Shadow MUST be staged and copied into /workspace!
+        assert!(
+            log.contains("cp ") && log.contains(":/workspace"),
+            "template snapshot launch must copy MountKind::Shadow into /workspace; log:\n{log}"
+        );
+        assert!(
+            log.contains("chown -Rh 0:0 /workspace"),
+            "shadow chown must use -Rh (no-dereference); log:\n{log}"
+        );
+        // #287: Caller vcpu=4 => --cpus 4, --pids-limit 2048, --cpuset-cpus, --ulimit nofile!
+        assert!(log.contains("--cpus 4"), "expected --cpus 4 in log:\n{log}");
+        assert!(
+            log.contains("--pids-limit 2048"),
+            "expected scaled --pids-limit 2048 for 4 vCPU in log:\n{log}"
+        );
+        assert!(
+            log.contains("--cpuset-cpus 2,3,4,5"),
+            "expected round-robin shared slice --cpuset-cpus in log:\n{log}"
+        );
+        assert!(
+            log.contains("--ulimit nofile=65536:65536"),
+            "expected --ulimit nofile in log:\n{log}"
+        );
+        // #286: allow_private_ips=true alone MUST NOT spawn proxy or inject HTTP_PROXY/SSL_CERT_FILE!
+        assert!(
+            !log.contains("HTTP_PROXY="),
+            "allow_private_ips alone must NOT inject HTTP_PROXY; log:\n{log}"
+        );
+        assert!(
+            !log.contains("SSL_CERT_FILE="),
+            "allow_private_ips alone must NOT inject SSL_CERT_FILE; log:\n{log}"
+        );
+
+        // #285: Lock-free concurrent streaming exec via ContainerExecHandle!
+        let handle = runtime.exec_handle(&sb_id).expect("exec_handle");
+        let mut streamed = Vec::new();
+        let res = handle
+            .exec_streaming(
+                &ExecRequest {
+                    request_id: 77,
+                    program: "/bin/echo".to_owned(),
+                    args: vec!["hi".to_owned()],
+                    cwd: Some("/workspace".to_owned()),
+                    env: BTreeMap::new(),
+                    timeout_ms: Some(5_000),
+                },
+                Some("op-77"),
+                &mut |_stream, bytes| streamed.extend_from_slice(bytes),
+            )
+            .expect("streaming exec");
+        assert_eq!(res.exit_code, 0);
+        assert_eq!(streamed, b"ok\n");
+
+        runtime.destroy(&sb_id).expect("destroy");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn container_local_gc_sweeps_expired_non_golden_checkpoints_and_orphan_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new("gc");
+        let fake_engine = dir.0.join("fake-docker.sh");
+        fs::write(
+            &fake_engine,
+            "#!/bin/sh\ncase \"$1\" in\n  images) printf 'mabox-cp-deadbeef00000001:latest\\n' ;;\n  *) exit 0 ;;\nesac\n",
+        )
+        .expect("write fake engine");
+        fs::set_permissions(&fake_engine, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let state_dir = dir.0.join("state");
+        let orphan_sb = state_dir.join("container-sandboxes/old-sb");
+        fs::create_dir_all(&orphan_sb).expect("mkdir orphan");
+        let cp_dir = state_dir.join("container-checkpoints/old-sb");
+        fs::create_dir_all(&cp_dir).expect("mkdir cp");
+        let cp_meta = PersistedContainerCheckpoint {
+            source_sandbox: "old-sb".to_owned(),
+            checkpoint_id: "cp-1".to_owned(),
+            image_tag: "mabox-cp-1111111111111111:latest".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            policy: SandboxPolicy::default(),
+            snapshot_kind: mabox_core::CheckpointKind::DiskOnly,
+            metadata: BTreeMap::new(),
+        };
+        fs::write(
+            cp_dir.join("cp-1.json"),
+            serde_json::to_vec(&cp_meta).expect("encode"),
+        )
+        .expect("write cp");
+        // Golden template checkpoint must be preserved even when min_age is 0!
+        let golden_dir = state_dir.join("container-checkpoints/tmpl-default-node-v1");
+        fs::create_dir_all(&golden_dir).expect("mkdir golden");
+        let golden_meta = PersistedContainerCheckpoint {
+            source_sandbox: "tmpl-default-node-v1".to_owned(),
+            checkpoint_id: "golden-v1".to_owned(),
+            image_tag: "mabox-cp-2222222222222222:latest".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            policy: SandboxPolicy::default(),
+            snapshot_kind: mabox_core::CheckpointKind::FullMemoryAndDisk,
+            metadata: BTreeMap::new(),
+        };
+        fs::write(
+            golden_dir.join("golden-v1.json"),
+            serde_json::to_vec(&golden_meta).expect("encode"),
+        )
+        .expect("write golden");
+
+        let runtime = ContainerRuntime::new(ContainerRuntimeConfig::new(&fake_engine, &state_dir));
+        let report = runtime
+            .gc_local_artifacts(&HashSet::new(), Duration::ZERO)
+            .expect("gc");
+        assert_eq!(report.removed_sandbox_dirs, 1);
+        assert_eq!(report.removed_checkpoints, 1);
+        assert!(report.removed_images >= 1);
+        assert!(!orphan_sb.exists());
+        assert!(!cp_dir.join("cp-1.json").exists());
+        assert!(
+            golden_dir.join("golden-v1.json").is_file(),
+            "golden template checkpoint must be preserved by TTL GC"
+        );
     }
 }

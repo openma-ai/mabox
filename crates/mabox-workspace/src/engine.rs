@@ -771,10 +771,11 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
 
         let is_local = is_local_endpoint(&self.settings.endpoint);
         let selected_template = opts.template.or(config.template.clone());
+        let backend_pref = config.effective_storage_backend();
+        let force_cloud_template = backend_pref == StorageBackend::CloudTemplate;
 
-        if is_local {
+        if is_local && !force_cloud_template {
             let stage_dir = self.project_dir().join("stages").join(&attempt_stem);
-            let backend_pref = config.effective_storage_backend();
             let reflink_ok = supports_file_reflink(&self.project_dir());
             if backend_pref == StorageBackend::BlockExt4 && !reflink_ok {
                 return Err(WorkspaceError::Config(
@@ -783,7 +784,7 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             }
             let use_block = match backend_pref {
                 StorageBackend::BlockExt4 => true,
-                StorageBackend::OverlayFs => false,
+                StorageBackend::OverlayFs | StorageBackend::CloudTemplate => false,
                 StorageBackend::Auto => reflink_ok,
             };
 
@@ -1003,8 +1004,17 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             });
         }
 
-        // Cloud template mode: boot remote sandbox from ADR-011 Template and
-        // inject any host delta cleanly.
+        // Cloud template mode (remote endpoint, or explicit local
+        // `storage_backend = "cloud-template"`): boot directly from ADR-011
+        // Template with zero host shadow copy and inject any host delta cleanly.
+        if force_cloud_template && selected_template.is_none() {
+            return Err(WorkspaceError::Config(
+                "storage_backend = \"cloud-template\" requires a template (set `template = \"...\"` in .mabox/workspace.toml or pass --template)".to_owned(),
+            ));
+        }
+        if is_local {
+            self.ensure_daemon_ready().await?;
+        }
         let effective_vcpu = opts.vcpu_count.unwrap_or_else(|| config.effective_vcpu());
         let effective_mem = opts
             .memory_mib
@@ -2411,6 +2421,16 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
         let target_commit = resolve_commit(&self.settings.repo_root, resolve_target)?;
         let effective_hide = config.effective_hide_paths(true, &[]);
 
+        if backend_pref == StorageBackend::CloudTemplate {
+            return Ok(RefreshBaseResult {
+                backend: StorageBackend::CloudTemplate,
+                base_disk_path: None,
+                checked_out_commit: target_commit,
+                synced_commits: 0,
+                rebuilt: false,
+                incremental_updated: false,
+            });
+        }
         if !is_local_endpoint(&self.settings.endpoint) || backend_pref == StorageBackend::OverlayFs
         {
             return Ok(RefreshBaseResult {

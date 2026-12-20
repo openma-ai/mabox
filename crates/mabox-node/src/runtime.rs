@@ -37,19 +37,20 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     ActiveExecProcess, AppleVzCapabilities, AppleVzRuntime, AppleVzRuntimeError, CheckpointRef,
-    ContainerCapabilities, ContainerRuntime, ContainerRuntimeError, CrunCapabilities,
-    CrunExecHandle, CrunRuntime, CrunRuntimeError, ExecRequest, ExecSignal, FirecrackerExecHandle,
-    FirecrackerRuntime, FirecrackerRuntimeError, GVisorExecHandle, GVisorRuntime,
-    GVisorRuntimeError, GuestArchiveStats, GuestDirEntry, GuestExecResult, GuestExecSignalResult,
-    GuestFileData, GuestOutputStream, GuestPathStat, HostCapabilities, HostMemoryInfo,
-    InMemoryExecHandle, InMemoryRuntime, InMemoryRuntimeError, IsolateCapabilities,
+    ContainerCapabilities, ContainerExecHandle, ContainerRuntime, ContainerRuntimeError,
+    CrunCapabilities, CrunExecHandle, CrunRuntime, CrunRuntimeError, ExecRequest, ExecSignal,
+    FirecrackerExecHandle, FirecrackerRuntime, FirecrackerRuntimeError, GVisorExecHandle,
+    GVisorRuntime, GVisorRuntimeError, GuestArchiveStats, GuestDirEntry, GuestExecResult,
+    GuestExecSignalResult, GuestFileData, GuestOutputStream, GuestPathStat, HostCapabilities,
+    HostMemoryInfo, InMemoryExecHandle, InMemoryRuntime, InMemoryRuntimeError, IsolateCapabilities,
     IsolateEngineKind, IsolateRuntime, IsolateRuntimeError, LazyMemoryCapabilities,
-    LinuxNamespaceCapabilities, LinuxNamespaceError, LinuxNamespaceRuntime, ReattachReport,
-    RunscErofsCapabilities, RuntimeControl, SandboxTelemetrySnapshot, TemplateBuildOutcome,
-    UpgradeDrainReport, VzExecHandle, WslCapabilities, WslRuntime, WslRuntimeError,
-    probe_apple_vz_capabilities, probe_container_capabilities, probe_crun_capabilities,
-    probe_host_capabilities, probe_isolate_capabilities, probe_lazy_memory_capabilities,
-    probe_linux_namespace_capabilities, probe_runsc_erofs_support, probe_wsl_capabilities,
+    LinuxNamespaceCapabilities, LinuxNamespaceError, LinuxNamespaceExecHandle,
+    LinuxNamespaceRuntime, ReattachReport, RunscErofsCapabilities, RuntimeControl,
+    SandboxTelemetrySnapshot, TemplateBuildOutcome, UpgradeDrainReport, VzExecHandle,
+    WslCapabilities, WslRuntime, WslRuntimeError, probe_apple_vz_capabilities,
+    probe_container_capabilities, probe_crun_capabilities, probe_host_capabilities,
+    probe_isolate_capabilities, probe_lazy_memory_capabilities, probe_linux_namespace_capabilities,
+    probe_runsc_erofs_support, probe_wsl_capabilities,
 };
 
 static NEXT_HANDLE_RPC_ID: AtomicU64 = AtomicU64::new(1_000_000);
@@ -1254,6 +1255,8 @@ pub enum ConcurrentExecHandle {
     AppleVz(VzExecHandle),
     GVisor(GVisorExecHandle),
     Crun(CrunExecHandle),
+    Container(ContainerExecHandle),
+    LinuxNamespace(LinuxNamespaceExecHandle),
     InMemory(InMemoryExecHandle),
 }
 
@@ -1263,7 +1266,12 @@ impl ConcurrentExecHandle {
     #[must_use]
     pub const fn is_cacheable(&self) -> bool {
         match self {
-            Self::Firecracker(_) | Self::GVisor(_) | Self::Crun(_) | Self::InMemory(_) => true,
+            Self::Firecracker(_)
+            | Self::GVisor(_)
+            | Self::Crun(_)
+            | Self::Container(_)
+            | Self::LinuxNamespace(_)
+            | Self::InMemory(_) => true,
             Self::AppleVz(handle) => handle.is_cacheable(),
         }
     }
@@ -1303,6 +1311,12 @@ impl ConcurrentExecHandle {
             Self::Crun(handle) => handle
                 .exec_streaming(request, exec_id, on_chunk)
                 .map_err(ManagedRuntimeError::Crun),
+            Self::Container(handle) => handle
+                .exec_streaming(request, exec_id, on_chunk)
+                .map_err(ManagedRuntimeError::Container),
+            Self::LinuxNamespace(handle) => handle
+                .exec_streaming(request, exec_id, on_chunk)
+                .map_err(ManagedRuntimeError::LinuxNamespace),
             Self::InMemory(handle) => handle
                 .exec_streaming(request, exec_id, on_chunk)
                 .map_err(ManagedRuntimeError::InMemory),
@@ -1334,6 +1348,12 @@ impl ConcurrentExecHandle {
             Self::Crun(handle) => handle
                 .signal_exec(target_request_id, exec_id, signal)
                 .map_err(ManagedRuntimeError::Crun),
+            Self::Container(handle) => handle
+                .signal_exec(target_request_id, exec_id, signal)
+                .map_err(ManagedRuntimeError::Container),
+            Self::LinuxNamespace(handle) => handle
+                .signal_exec(target_request_id, exec_id, signal)
+                .map_err(ManagedRuntimeError::LinuxNamespace),
             Self::InMemory(handle) => handle
                 .signal_exec(target_request_id, exec_id, signal)
                 .map_err(ManagedRuntimeError::InMemory),
@@ -1356,6 +1376,12 @@ impl ConcurrentExecHandle {
                 .map_err(ManagedRuntimeError::AppleVz),
             Self::GVisor(handle) => handle.list_processes().map_err(ManagedRuntimeError::GVisor),
             Self::Crun(handle) => handle.list_processes().map_err(ManagedRuntimeError::Crun),
+            Self::Container(handle) => handle
+                .list_processes()
+                .map_err(ManagedRuntimeError::Container),
+            Self::LinuxNamespace(handle) => handle
+                .list_processes()
+                .map_err(ManagedRuntimeError::LinuxNamespace),
             Self::InMemory(handle) => handle
                 .list_processes()
                 .map_err(ManagedRuntimeError::InMemory),
@@ -1386,6 +1412,12 @@ impl ConcurrentExecHandle {
             Self::Crun(handle) => handle
                 .read_file(path, max_bytes)
                 .map_err(ManagedRuntimeError::Crun),
+            Self::Container(handle) => handle
+                .read_file(path, max_bytes)
+                .map_err(ManagedRuntimeError::Container),
+            Self::LinuxNamespace(handle) => handle
+                .read_file(path, max_bytes)
+                .map_err(ManagedRuntimeError::LinuxNamespace),
             Self::InMemory(handle) => handle
                 .read_file(path, max_bytes)
                 .map_err(ManagedRuntimeError::InMemory),
@@ -1418,6 +1450,12 @@ impl ConcurrentExecHandle {
             Self::Crun(handle) => handle
                 .write_file_with_mode(path, &data, mode, create_parents)
                 .map_err(ManagedRuntimeError::Crun),
+            Self::Container(handle) => handle
+                .write_file(path, data, mode, create_parents)
+                .map_err(ManagedRuntimeError::Container),
+            Self::LinuxNamespace(handle) => handle
+                .write_file(path, data, mode, create_parents)
+                .map_err(ManagedRuntimeError::LinuxNamespace),
             Self::InMemory(handle) => handle
                 .write_file(path, data, mode, create_parents)
                 .map_err(ManagedRuntimeError::InMemory),
@@ -1440,6 +1478,12 @@ impl ConcurrentExecHandle {
                 .map_err(ManagedRuntimeError::AppleVz),
             Self::GVisor(handle) => handle.stat_path(path).map_err(ManagedRuntimeError::GVisor),
             Self::Crun(handle) => handle.stat_path(path).map_err(ManagedRuntimeError::Crun),
+            Self::Container(handle) => handle
+                .stat_path(path)
+                .map_err(ManagedRuntimeError::Container),
+            Self::LinuxNamespace(handle) => handle
+                .stat_path(path)
+                .map_err(ManagedRuntimeError::LinuxNamespace),
             Self::InMemory(handle) => handle
                 .stat_path(path)
                 .map_err(ManagedRuntimeError::InMemory),
@@ -1462,6 +1506,12 @@ impl ConcurrentExecHandle {
                 .map_err(ManagedRuntimeError::AppleVz),
             Self::GVisor(handle) => handle.list_dir(path).map_err(ManagedRuntimeError::GVisor),
             Self::Crun(handle) => handle.list_dir(path).map_err(ManagedRuntimeError::Crun),
+            Self::Container(handle) => handle
+                .list_dir(path)
+                .map_err(ManagedRuntimeError::Container),
+            Self::LinuxNamespace(handle) => handle
+                .list_dir(path)
+                .map_err(ManagedRuntimeError::LinuxNamespace),
             Self::InMemory(handle) => handle.list_dir(path).map_err(ManagedRuntimeError::InMemory),
         }
     }
@@ -1491,6 +1541,12 @@ impl ConcurrentExecHandle {
             Self::Crun(handle) => handle
                 .archive_download(path, max_bytes, on_chunk)
                 .map_err(ManagedRuntimeError::Crun),
+            Self::Container(handle) => handle
+                .archive_download(path, max_bytes, on_chunk)
+                .map_err(ManagedRuntimeError::Container),
+            Self::LinuxNamespace(handle) => handle
+                .archive_download(path, max_bytes, on_chunk)
+                .map_err(ManagedRuntimeError::LinuxNamespace),
             Self::InMemory(handle) => handle
                 .archive_download(path, max_bytes, on_chunk)
                 .map_err(ManagedRuntimeError::InMemory),
@@ -1523,11 +1579,26 @@ impl ConcurrentExecHandle {
             Self::Crun(handle) => handle
                 .archive_upload(dest_dir, create_parents, max_bytes, reader)
                 .map_err(ManagedRuntimeError::Crun),
+            Self::Container(handle) => handle
+                .archive_upload(dest_dir, create_parents, max_bytes, reader)
+                .map_err(ManagedRuntimeError::Container),
+            Self::LinuxNamespace(handle) => handle
+                .archive_upload(dest_dir, create_parents, max_bytes, reader)
+                .map_err(ManagedRuntimeError::LinuxNamespace),
             Self::InMemory(handle) => handle
                 .archive_upload(dest_dir, create_parents, max_bytes, reader)
                 .map_err(ManagedRuntimeError::InMemory),
         }
     }
+}
+
+/// Host-side command specification for bridging clean 3-pipe stdio into a
+/// running local sandbox that does not expose a Virtio-VSOCK socket (Issue #289).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LocalPipeExecSpec {
+    pub program: String,
+    pub args: Vec<String>,
+    pub env: std::collections::BTreeMap<String, String>,
 }
 
 impl ManagedRuntime {
@@ -1914,13 +1985,19 @@ impl ManagedRuntime {
                 .exec_handle(id)
                 .map(|handle| Some(ConcurrentExecHandle::Crun(handle)))
                 .map_err(ManagedRuntimeError::Crun),
+            Self::Container(runtime) => runtime
+                .exec_handle(id)
+                .map(|handle| Some(ConcurrentExecHandle::Container(handle)))
+                .map_err(ManagedRuntimeError::Container),
+            Self::LinuxNamespace(runtime) => runtime
+                .exec_handle(id)
+                .map(|handle| Some(ConcurrentExecHandle::LinuxNamespace(handle)))
+                .map_err(ManagedRuntimeError::LinuxNamespace),
             Self::InMemory(runtime) => runtime
                 .exec_handle(id)
                 .map(|handle| Some(ConcurrentExecHandle::InMemory(handle)))
                 .map_err(ManagedRuntimeError::InMemory),
-            Self::Isolate(_) | Self::LinuxNamespace(_) | Self::Wsl(_) | Self::Container(_) => {
-                Ok(None)
-            }
+            Self::Isolate(_) | Self::Wsl(_) => Ok(None),
         }
     }
 
@@ -2091,11 +2168,18 @@ impl ManagedRuntime {
             Self::Firecracker(runtime) => runtime
                 .reclaim_stale_orphan_sandbox_dirs(active_ids, min_age)
                 .map_err(ManagedRuntimeError::Firecracker),
+            Self::Container(runtime) => runtime
+                .reclaim_stale_orphan_sandbox_dirs(active_ids, min_age)
+                .map_err(ManagedRuntimeError::Container),
+            Self::LinuxNamespace(runtime) => runtime
+                .reclaim_stale_orphan_sandbox_dirs(active_ids, min_age)
+                .map_err(ManagedRuntimeError::LinuxNamespace),
             _ => Ok(0),
         }
     }
 
-    /// Runs local storage GC when backed by a CAS layer store.
+    /// Runs local storage GC when backed by a CAS layer store or local
+    /// container checkpoint/image store.
     ///
     /// # Errors
     ///
@@ -2128,7 +2212,24 @@ impl ManagedRuntime {
             Self::LinuxNamespace(runtime) => runtime.storage().gc(now).map(Some).map_err(|error| {
                 ManagedRuntimeError::LinuxNamespace(LinuxNamespaceError::Storage(error))
             }),
-            Self::Wsl(_) | Self::Container(_) | Self::InMemory(_) => Ok(None),
+            Self::Container(runtime) => {
+                let ttl_secs = env::var("MABOX_LOCAL_GC_TTL_SECS")
+                    .ok()
+                    .and_then(|raw| raw.trim().parse::<u64>().ok())
+                    .filter(|secs| *secs > 0)
+                    .unwrap_or(24 * 60 * 60);
+                let report = runtime
+                    .gc_local_artifacts(&HashSet::new(), std::time::Duration::from_secs(ttl_secs))
+                    .map_err(ManagedRuntimeError::Container)?;
+                let deleted = u64::try_from(report.removed_checkpoints + report.removed_images)
+                    .unwrap_or(u64::MAX);
+                Ok(Some(GcReport {
+                    scanned_blobs: deleted,
+                    deleted_blobs: deleted,
+                    retained_blobs: 0,
+                }))
+            }
+            Self::Wsl(_) | Self::InMemory(_) => Ok(None),
         }
     }
 
@@ -2485,6 +2586,146 @@ impl ManagedRuntime {
         }
     }
 
+    /// Builds a direct 3-pipe host command specification for runtimes that do
+    /// not expose a Virtio-VSOCK socket (Issue #289: `container`, `gvisor`,
+    /// `crun`, `linux-ns`, `wsl`), enabling `mabox pipe`, `mabox wt pipe`,
+    /// `mabox stdio`, and `mabox acp` over clean stdin/stdout/stderr pipes.
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn local_pipe_exec_spec(
+        &self,
+        id: &SandboxId,
+        program: &str,
+        args: &[String],
+        cwd: Option<&str>,
+        env: &std::collections::BTreeMap<String, String>,
+    ) -> Option<LocalPipeExecSpec> {
+        match self {
+            Self::Container(runtime) => {
+                let mut cmd_args = vec!["exec".to_owned(), "-i".to_owned()];
+                if let Some(dir) = cwd {
+                    cmd_args.push("-w".to_owned());
+                    cmd_args.push(dir.to_owned());
+                }
+                for (k, v) in env {
+                    cmd_args.push("-e".to_owned());
+                    cmd_args.push(format!("{k}={v}"));
+                }
+                cmd_args.push(runtime.container_name(id));
+                cmd_args.push(program.to_owned());
+                cmd_args.extend(args.iter().cloned());
+                Some(LocalPipeExecSpec {
+                    program: runtime.config().engine_bin.display().to_string(),
+                    args: cmd_args,
+                    env: std::collections::BTreeMap::new(),
+                })
+            }
+            Self::GVisor(runtime) => {
+                if !runtime.contains_sandbox(id) {
+                    return None;
+                }
+                let mut cmd_args = vec![
+                    "--root".to_owned(),
+                    runtime.state_dir().display().to_string(),
+                    "exec".to_owned(),
+                ];
+                if let Some(dir) = cwd {
+                    cmd_args.push("--cwd".to_owned());
+                    cmd_args.push(dir.to_owned());
+                }
+                for (k, v) in env {
+                    cmd_args.push("--env".to_owned());
+                    cmd_args.push(format!("{k}={v}"));
+                }
+                cmd_args.push(id.as_str().to_owned());
+                cmd_args.push(program.to_owned());
+                cmd_args.extend(args.iter().cloned());
+                Some(LocalPipeExecSpec {
+                    program: runtime.runsc_bin().display().to_string(),
+                    args: cmd_args,
+                    env: std::collections::BTreeMap::new(),
+                })
+            }
+            Self::Crun(runtime) => {
+                if !runtime.contains_sandbox(id) {
+                    return None;
+                }
+                let mut cmd_args = vec![
+                    "--root".to_owned(),
+                    runtime.state_root().display().to_string(),
+                    "exec".to_owned(),
+                ];
+                if let Some(dir) = cwd {
+                    cmd_args.push("--cwd".to_owned());
+                    cmd_args.push(dir.to_owned());
+                }
+                for (k, v) in env {
+                    cmd_args.push("--env".to_owned());
+                    cmd_args.push(format!("{k}={v}"));
+                }
+                cmd_args.push(id.as_str().to_owned());
+                cmd_args.push(program.to_owned());
+                cmd_args.extend(args.iter().cloned());
+                Some(LocalPipeExecSpec {
+                    program: runtime.crun_bin().display().to_string(),
+                    args: cmd_args,
+                    env: std::collections::BTreeMap::new(),
+                })
+            }
+            Self::LinuxNamespace(runtime) => {
+                let rootfs = runtime.sandbox_rootfs_dir(id)?;
+                let mut cmd_args = vec![
+                    "-U".to_owned(),
+                    "-r".to_owned(),
+                    "-m".to_owned(),
+                    "-p".to_owned(),
+                    "--fork".to_owned(),
+                    "chroot".to_owned(),
+                    rootfs.display().to_string(),
+                ];
+                if let Some(dir) = cwd {
+                    cmd_args.push("/bin/sh".to_owned());
+                    cmd_args.push("-c".to_owned());
+                    cmd_args.push("cd \"$1\" && shift && exec \"$@\"".to_owned());
+                    cmd_args.push("--".to_owned());
+                    cmd_args.push(dir.to_owned());
+                    cmd_args.push(program.to_owned());
+                    cmd_args.extend(args.iter().cloned());
+                } else {
+                    cmd_args.push(program.to_owned());
+                    cmd_args.extend(args.iter().cloned());
+                }
+                Some(LocalPipeExecSpec {
+                    program: "unshare".to_owned(),
+                    args: cmd_args,
+                    env: env.clone(),
+                })
+            }
+            Self::Wsl(_) => {
+                let mut cmd_args = Vec::new();
+                if let Ok(distro) = std::env::var("MABOX_WSL_DISTRO")
+                    && !distro.trim().is_empty()
+                {
+                    cmd_args.push("-d".to_owned());
+                    cmd_args.push(distro);
+                }
+                if let Some(dir) = cwd {
+                    cmd_args.push("--cd".to_owned());
+                    cmd_args.push(dir.to_owned());
+                }
+                cmd_args.push("--".to_owned());
+                cmd_args.push(program.to_owned());
+                cmd_args.extend(args.iter().cloned());
+                Some(LocalPipeExecSpec {
+                    program: "wsl.exe".to_owned(),
+                    args: cmd_args,
+                    env: env.clone(),
+                })
+            }
+            Self::Firecracker(_) | Self::AppleVz(_) | Self::Isolate(_) | Self::InMemory(_) => None,
+        }
+    }
+
     /// Returns the stored [`SandboxPolicy`] metadata for `id` when available
     /// (used to recover tenant, generation, and fence tokens on direct reattach).
     #[must_use]
@@ -2561,12 +2802,16 @@ impl ManagedRuntime {
             Self::Crun(runtime) => runtime
                 .observed_egress_hosts_handle(id)
                 .map_or(EgressHostsReader::Empty, EgressHostsReader::Proxy),
+            Self::Container(runtime) => runtime
+                .observed_egress_hosts_handle(id)
+                .map_or(EgressHostsReader::Empty, EgressHostsReader::Proxy),
+            Self::LinuxNamespace(runtime) => runtime
+                .observed_egress_hosts_handle(id)
+                .map_or(EgressHostsReader::Empty, EgressHostsReader::Proxy),
             Self::InMemory(runtime) => runtime
                 .observed_egress_hosts_shared(id)
                 .map_or(EgressHostsReader::Empty, EgressHostsReader::InMemory),
-            Self::Isolate(_) | Self::LinuxNamespace(_) | Self::Wsl(_) | Self::Container(_) => {
-                EgressHostsReader::Empty
-            }
+            Self::Isolate(_) | Self::Wsl(_) => EgressHostsReader::Empty,
         }
     }
 
@@ -3149,6 +3394,44 @@ impl RuntimeControl for ManagedRuntime {
             Self::Wsl(runtime) => runtime.is_egress_fenced(id),
             Self::Container(runtime) => runtime.is_egress_fenced(id),
             Self::InMemory(runtime) => runtime.is_egress_fenced(id),
+        }
+    }
+
+    fn copy_host_file_into_sandbox(
+        &mut self,
+        id: &SandboxId,
+        host_src: &std::path::Path,
+        dest: &str,
+        mode: u32,
+    ) -> Result<Option<u64>, Self::Error> {
+        match self {
+            Self::Firecracker(runtime) => runtime
+                .copy_host_file_into_sandbox(id, host_src, dest, mode)
+                .map_err(ManagedRuntimeError::Firecracker),
+            Self::AppleVz(runtime) => runtime
+                .copy_host_file_into_sandbox(id, host_src, dest, mode)
+                .map_err(ManagedRuntimeError::AppleVz),
+            Self::GVisor(runtime) => runtime
+                .copy_host_file_into_sandbox(id, host_src, dest, mode)
+                .map_err(ManagedRuntimeError::GVisor),
+            Self::Crun(runtime) => runtime
+                .copy_host_file_into_sandbox(id, host_src, dest, mode)
+                .map_err(ManagedRuntimeError::Crun),
+            Self::Isolate(runtime) => runtime
+                .copy_host_file_into_sandbox(id, host_src, dest, mode)
+                .map_err(ManagedRuntimeError::Isolate),
+            Self::LinuxNamespace(runtime) => runtime
+                .copy_host_file_into_sandbox(id, host_src, dest, mode)
+                .map_err(ManagedRuntimeError::LinuxNamespace),
+            Self::Wsl(runtime) => runtime
+                .copy_host_file_into_sandbox(id, host_src, dest, mode)
+                .map_err(ManagedRuntimeError::Wsl),
+            Self::Container(runtime) => runtime
+                .copy_host_file_into_sandbox(id, host_src, dest, mode)
+                .map_err(ManagedRuntimeError::Container),
+            Self::InMemory(runtime) => runtime
+                .copy_host_file_into_sandbox(id, host_src, dest, mode)
+                .map_err(ManagedRuntimeError::InMemory),
         }
     }
 }

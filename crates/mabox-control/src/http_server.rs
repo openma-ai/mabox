@@ -68,9 +68,11 @@ use crate::{
     validate_template_id, verify_api_key_against_records, verify_jwt_hs256,
 };
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Incoming;
-use hyper::header::{AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_TYPE, RETRY_AFTER};
+use hyper::header::{
+    AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, RETRY_AFTER,
+};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
@@ -87,6 +89,8 @@ use tracing::Instrument;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 const MAX_ARCHIVE_BODY_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_MAX_TEMPLATE_BLOB_BYTES: u64 = 1024 * 1024 * 1024;
+static TEMPLATE_BLOB_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 const MAX_LONG_POLL_WAIT_MS: u64 = 30_000;
 const DEFAULT_DATA_RPC_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_SIGNAL_WAIT_MS: u64 = 5_000;
@@ -2428,6 +2432,7 @@ struct ServerConfig {
     direct_exec_enabled: bool,
     route_cache_ttl_ms: u64,
     node_db_poll_interval_ms: u64,
+    max_template_blob_bytes: u64,
     cloud_isolation_policy: Option<crate::CloudIsolationPolicy>,
 }
 
@@ -2653,6 +2658,9 @@ impl ServerConfig {
                 .unwrap_or(DEFAULT_ROUTE_CACHE_TTL_MS),
             node_db_poll_interval_ms: env_u64("MABOX_NODE_DB_POLL_INTERVAL_MS")
                 .unwrap_or(DEFAULT_NODE_DB_POLL_INTERVAL_MS),
+            max_template_blob_bytes: env_u64("MABOX_MAX_TEMPLATE_BLOB_BYTES")
+                .filter(|v| *v > 0)
+                .unwrap_or(DEFAULT_MAX_TEMPLATE_BLOB_BYTES),
             cloud_isolation_policy: cloud_only.then(crate::CloudIsolationPolicy::default),
         }
     }
@@ -6869,11 +6877,306 @@ impl ControlServer {
         }
     }
 
+    /// Returns the host directory used for content-addressed streaming template
+    /// `--copy` blobs (`POST /v1/templates/blobs`, Issue #288).
+    #[must_use]
+    pub fn template_blobs_dir(&self) -> PathBuf {
+        if let Ok(raw) = std::env::var("MABOX_TEMPLATE_BLOBS_DIR") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+        if let Some(parent) = self
+            .config
+            .artifact_rootfs
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty() && *p != Path::new("/"))
+        {
+            return parent.join("template-blobs");
+        }
+        std::env::temp_dir().join("mabox-template-blobs")
+    }
+
+    /// Resolves the on-disk path for a previously uploaded template `--copy`
+    /// blob digest (`64` lowercase hex chars), returning `None` if invalid or absent.
+    #[must_use]
+    pub fn template_blob_path(&self, sha256: &str) -> Option<PathBuf> {
+        let clean = sha256.trim().to_ascii_lowercase();
+        if clean.len() != 64 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let path = self.template_blobs_dir().join(clean);
+        path.is_file().then_some(path)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn handle_upload_template_blob_hyper(
+        self: Arc<Self>,
+        authorization: Option<&str>,
+        peer_tls: Option<&PeerTlsIdentity>,
+        mut body: Incoming,
+    ) -> Response<ControlResponseBody> {
+        let route_path = "/v1/templates/blobs";
+        let release_id = self.config.release_id.as_str();
+        let draining = self.runtime.is_draining();
+        let principal = match self
+            .authenticate_request("POST", route_path, authorization, peer_tls)
+            .await
+        {
+            Ok(p) => p,
+            Err(err) => {
+                return HttpResponse::error(err.status_code(), err.message())
+                    .into_hyper(release_id, draining);
+            }
+        };
+        if let Err(err) = authorize_route(&principal, "POST", route_path, None) {
+            return HttpResponse::error(err.status_code(), err.message())
+                .into_hyper(release_id, draining);
+        }
+
+        let max_bytes = self.config.max_template_blob_bytes;
+
+        let blobs_dir = self.template_blobs_dir();
+        let seq = TEMPLATE_BLOB_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = blobs_dir.join(format!("upload-{}-{seq}.part", std::process::id()));
+        let create_dir = blobs_dir.clone();
+        let create_tmp = tmp_path.clone();
+        let opened_file = tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
+            std::fs::create_dir_all(&create_dir)?;
+            std::fs::File::create(&create_tmp)
+        })
+        .await;
+        let file = match opened_file {
+            Ok(Ok(f)) => f,
+            Ok(Err(err)) => {
+                return HttpResponse::error(500, format!("failed to stage template blob: {err}"))
+                    .into_hyper(release_id, draining);
+            }
+            Err(err) => {
+                return HttpResponse::error(500, format!("failed to stage template blob: {err}"))
+                    .into_hyper(release_id, draining);
+            }
+        };
+
+        let (chunk_tx, mut chunk_rx) = mpsc::channel::<Bytes>(8);
+        let writer_handle = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            use std::io::Write as _;
+            let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+            while let Some(chunk) = chunk_rx.blocking_recv() {
+                writer.write_all(&chunk)?;
+            }
+            writer.flush()
+        });
+
+        let mut hasher = openssl::sha::Sha256::new();
+        let mut total_bytes = 0_u64;
+        let mut upload_err: Option<(u16, String)> = None;
+        loop {
+            match tokio::time::timeout(Duration::from_secs(120), body.frame()).await {
+                Ok(Some(Ok(frame))) => {
+                    if let Ok(chunk) = frame.into_data() {
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        total_bytes = total_bytes
+                            .saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+                        if total_bytes > max_bytes {
+                            upload_err = Some((
+                                413,
+                                format!(
+                                    "template blob upload exceeds maximum allowed size of {max_bytes} bytes"
+                                ),
+                            ));
+                            break;
+                        }
+                        hasher.update(&chunk);
+                        if chunk_tx.send(chunk).await.is_err() {
+                            upload_err = Some((
+                                500,
+                                "template blob writer terminated unexpectedly".to_owned(),
+                            ));
+                            break;
+                        }
+                    }
+                }
+                Ok(Some(Err(err))) => {
+                    upload_err = Some((400, format!("invalid upload stream: {err}")));
+                    break;
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    upload_err = Some((408, "template blob upload timed out".to_owned()));
+                    break;
+                }
+            }
+        }
+        drop(chunk_tx);
+        let write_result = writer_handle.await;
+
+        if let Some((status, msg)) = upload_err {
+            let cleanup = tmp_path.clone();
+            let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(&cleanup)).await;
+            return HttpResponse::error(status, msg).into_hyper(release_id, draining);
+        }
+        match write_result {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                let cleanup = tmp_path.clone();
+                let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(&cleanup)).await;
+                return HttpResponse::error(500, format!("failed writing template blob: {err}"))
+                    .into_hyper(release_id, draining);
+            }
+            Err(err) => {
+                let cleanup = tmp_path.clone();
+                let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(&cleanup)).await;
+                return HttpResponse::error(500, format!("failed writing template blob: {err}"))
+                    .into_hyper(release_id, draining);
+            }
+        }
+
+        let digest = hasher.finish();
+        let mut sha256_hex = String::with_capacity(64);
+        for b in digest {
+            let _ = std::fmt::Write::write_fmt(&mut sha256_hex, format_args!("{b:02x}"));
+        }
+        let final_path = blobs_dir.join(&sha256_hex);
+        let move_src = tmp_path.clone();
+        let move_dst = final_path.clone();
+        match tokio::task::spawn_blocking(move || {
+            let res = std::fs::rename(&move_src, &move_dst);
+            if res.is_err() {
+                let _ = std::fs::remove_file(&move_src);
+            }
+            res
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                return HttpResponse::error(500, format!("failed finalizing template blob: {err}"))
+                    .into_hyper(release_id, draining);
+            }
+            Err(err) => {
+                return HttpResponse::error(500, format!("failed finalizing template blob: {err}"))
+                    .into_hyper(release_id, draining);
+            }
+        }
+
+        HttpResponse::json(
+            200,
+            serde_json::json!({
+                "blob_ref": format!("blob://{sha256_hex}"),
+                "sha256": sha256_hex,
+                "size_bytes": total_bytes,
+            }),
+        )
+        .into_hyper(release_id, draining)
+    }
+
+    async fn handle_download_template_blob_hyper(
+        self: Arc<Self>,
+        sha256: &str,
+        node_token_header: Option<&str>,
+        peer_tls: Option<&PeerTlsIdentity>,
+    ) -> Response<ControlResponseBody> {
+        let release_id = self.config.release_id.as_str();
+        let draining = self.runtime.is_draining();
+        if let Err((status, msg)) = self
+            .config
+            .node_auth_valid(node_token_header, peer_tls, None)
+        {
+            return HttpResponse::error(status, msg).into_hyper(release_id, draining);
+        }
+        let Some(blob_path) = self.template_blob_path(sha256) else {
+            return HttpResponse::error(404, format!("template blob not found: {sha256}"))
+                .into_hyper(release_id, draining);
+        };
+        let open_path = blob_path.clone();
+        let opened =
+            tokio::task::spawn_blocking(move || -> std::io::Result<(std::fs::File, u64)> {
+                let file = std::fs::File::open(&open_path)?;
+                let len = file.metadata().map_or(0, |m| m.len());
+                Ok((file, len))
+            })
+            .await;
+        let (mut file, len) = match opened {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(err)) => {
+                return HttpResponse::error(500, format!("failed to open template blob: {err}"))
+                    .into_hyper(release_id, draining);
+            }
+            Err(err) => {
+                return HttpResponse::error(500, format!("failed to open template blob: {err}"))
+                    .into_hyper(release_id, draining);
+            }
+        };
+        let (tx, rx) = mpsc::channel::<Bytes>(16);
+        tokio::task::spawn_blocking(move || {
+            use std::io::Read as _;
+            let mut buf = vec![0_u8; 64 * 1024];
+            loop {
+                match file.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if tx.blocking_send(Bytes::copy_from_slice(&buf[..n])).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/octet-stream")
+            .header(CONTENT_LENGTH, len.to_string())
+            .body(ChannelBody::new(rx).boxed())
+            .expect("valid template blob download response")
+    }
+
+    async fn enqueue_best_effort_exec_cancel(&self, op_id: &str, is_direct: bool) {
+        let target = if is_direct {
+            self.runtime
+                .direct_execs
+                .get(op_id)
+                .filter(|snap| !is_terminal_phase(snap.phase))
+                .map(|snap| (snap.tenant, snap.sandbox, snap.node_id, snap.request_id))
+        } else {
+            match self.get_operation_async(op_id).await {
+                Ok(Some((op, _)))
+                    if op.kind == OperationKind::Exec && !is_terminal_phase(op.phase) =>
+                {
+                    match self
+                        .resolve_running_sandbox_node(&op.tenant, &op.sandbox)
+                        .await
+                    {
+                        Ok(node_id) => Some((op.tenant, op.sandbox, node_id, 0)),
+                        Err(_) => None,
+                    }
+                }
+                _ => None,
+            }
+        };
+        if let Some((tenant, sandbox, node_id, request_id)) = target {
+            self.runtime.metrics.inc_exec_signal();
+            let (_signal_id, _rx) = self.runtime.exec_signals.enqueue(
+                &node_id,
+                tenant,
+                sandbox,
+                op_id.to_owned(),
+                request_id,
+                ExecSignal::Terminate,
+            );
+            self.runtime.notify_node_data_rpc(&node_id);
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     async fn handle_live_exec_stream_hyper(
         self: Arc<Self>,
         op_id: &str,
         wait_ms: u64,
+        cancel_on_disconnect: bool,
         authorization: Option<&str>,
         peer_tls: Option<&PeerTlsIdentity>,
     ) -> Response<ControlResponseBody> {
@@ -6939,6 +7242,11 @@ impl ControlServer {
                 operation_id: &op_id_owned,
             });
             if tx.send(accepted).await.is_err() {
+                if cancel_on_disconnect {
+                    server
+                        .enqueue_best_effort_exec_cancel(&op_id_owned, is_direct)
+                        .await;
+                }
                 return;
             }
             let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
@@ -6976,6 +7284,11 @@ impl ControlServer {
                         }
                     };
                     if tx.send(line).await.is_err() {
+                        if cancel_on_disconnect {
+                            server
+                                .enqueue_best_effort_exec_cancel(&op_id_owned, is_direct)
+                                .await;
+                        }
                         return;
                     }
                 }
@@ -7093,6 +7406,14 @@ impl ControlServer {
                 tokio::select! {
                     () = chunk_notified => {}
                     () = op_woken => {}
+                    () = tx.closed() => {
+                        if cancel_on_disconnect {
+                            server
+                                .enqueue_best_effort_exec_cancel(&op_id_owned, is_direct)
+                                .await;
+                        }
+                        return;
+                    }
                     () = tokio::time::sleep_until(deadline) => return,
                 }
             }
@@ -15754,6 +16075,8 @@ async fn command_repository_async(
                 if is_default_image {
                     if let Some(cas_ref) = tmpl.cas_rootfs_ref() {
                         spec.image_ref = cas_ref;
+                    } else if let Some(container_img) = tmpl.container_image_ref() {
+                        container_img.clone_into(&mut spec.image_ref);
                     } else {
                         spec.image_ref.clone_from(&tmpl.spec.base_image);
                     }
@@ -18071,11 +18394,14 @@ async fn handle_hyper_request_with_peer_and_hook(
                 && !op_id.contains('/')
             {
                 let wait_ms = parse_wait_ms(query);
+                let cancel_on_disconnect =
+                    parse_query_bool(query, "cancel_on_disconnect").unwrap_or(false);
                 let metrics = Arc::clone(&server.runtime.metrics);
                 let resp = server
                     .handle_live_exec_stream_hyper(
                         op_id,
                         wait_ms,
+                        cancel_on_disconnect,
                         authorization.as_deref(),
                         peer_tls.as_deref(),
                     )
@@ -18114,6 +18440,48 @@ async fn handle_hyper_request_with_peer_and_hook(
                 return Ok(resp);
             }
 
+            // Streaming upload for large `template build --copy` payloads (>100 MB, Issue #288).
+            if method == "POST" && route_path == "/v1/templates/blobs" {
+                let metrics = Arc::clone(&server.runtime.metrics);
+                let resp = server
+                    .handle_upload_template_blob_hyper(
+                        authorization.as_deref(),
+                        peer_tls.as_deref(),
+                        request.into_body(),
+                    )
+                    .await;
+                metrics.record_http_request(
+                    &method,
+                    route_path,
+                    resp.status().as_u16(),
+                    started.elapsed(),
+                );
+                return Ok(resp);
+            }
+
+            // Streaming worker download for content-addressed template `--copy` blobs.
+            if method == "GET"
+                && let Some(sha256) = route_path.strip_prefix("/v1/node/template-blobs/")
+                && !sha256.is_empty()
+                && !sha256.contains('/')
+            {
+                let metrics = Arc::clone(&server.runtime.metrics);
+                let resp = server
+                    .handle_download_template_blob_hyper(
+                        sha256,
+                        node_token_header.as_deref(),
+                        peer_tls.as_deref(),
+                    )
+                    .await;
+                metrics.record_http_request(
+                    &method,
+                    route_path,
+                    resp.status().as_u16(),
+                    started.elapsed(),
+                );
+                return Ok(resp);
+            }
+
             let is_large_binary_route = route_path.starts_with("/v1/node/data-rpc/")
                 || (method == "PUT"
                     && route_path.starts_with("/v1/sandboxes/")
@@ -18137,6 +18505,21 @@ async fn handle_hyper_request_with_peer_and_hook(
             {
                 Ok(Ok(collected)) => collected.to_bytes(),
                 Ok(Err(error)) => {
+                    if error.downcast_ref::<LengthLimitError>().is_some() {
+                        server.runtime.metrics.record_http_request(
+                            &method,
+                            route_path,
+                            413,
+                            started.elapsed(),
+                        );
+                        return Ok(HttpResponse::error(
+                            413,
+                            format!(
+                                "request body exceeds maximum allowed size of {body_limit} bytes"
+                            ),
+                        )
+                        .into_hyper(release_id, server.runtime.is_draining()));
+                    }
                     server.runtime.metrics.record_http_request(
                         &method,
                         route_path,
@@ -32180,6 +32563,143 @@ mod tests {
             .await;
         assert_eq!(open_resp.status, 200);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn template_blob_streaming_upload_download_and_413_limits() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-template-blobs-http-{}-{stamp}",
+            std::process::id()
+        ));
+        let store_path = dir.join("control.db");
+
+        let mut cfg = super::ServerConfig::from_mode(false, Some(dir.join("rootfs.ext4")));
+        cfg.max_template_blob_bytes = 256 * 1024;
+        let server = Arc::new(
+            ControlServer::build_with_config(
+                dir.join("control.json"),
+                Some(store_path),
+                None,
+                DatabaseSchema::Sqlite,
+                false,
+                cfg,
+            )
+            .expect("build server"),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let srv_handle = tokio::spawn(super::serve_on_listener_with_tls(
+            Arc::clone(&server),
+            listener,
+            None,
+            rx,
+        ));
+        let endpoint =
+            crate::http_client::HttpEndpoint::parse(&format!("http://127.0.0.1:{}", addr.port()))
+                .expect("endpoint");
+        let timeout = std::time::Duration::from_secs(5);
+
+        // 1. Streaming upload <= max_template_blob_bytes (256 KiB) succeeds.
+        let payload: Vec<u8> = (0..(128 * 1024))
+            .map(|i| u8::try_from(i % 251).unwrap_or(0))
+            .collect();
+        let ep1 = endpoint.clone();
+        let payload1 = payload.clone();
+        let (up_status, up_body) = tokio::task::spawn_blocking(move || {
+            crate::http_client::request_with_headers_and_tls(
+                &ep1,
+                None,
+                &[("Content-Type", "application/octet-stream")],
+                "POST",
+                "/v1/templates/blobs",
+                Some(&payload1),
+                timeout,
+                &crate::TlsClientOptions::default(),
+            )
+        })
+        .await
+        .expect("join")
+        .expect("upload response");
+        assert_eq!(up_status, 200, "body={}", String::from_utf8_lossy(&up_body));
+        let up_json: serde_json::Value = serde_json::from_slice(&up_body).expect("json");
+        let sha = up_json["sha256"].as_str().expect("sha256").to_owned();
+        assert_eq!(
+            up_json["blob_ref"].as_str(),
+            Some(format!("blob://{sha}").as_str())
+        );
+        assert_eq!(up_json["size_bytes"].as_u64(), Some(payload.len() as u64));
+
+        // 2. Node blob download streams back the exact uploaded bytes.
+        let ep2 = endpoint.clone();
+        let dl_path = format!("/v1/node/template-blobs/{sha}");
+        let (dl_status, dl_body) = tokio::task::spawn_blocking(move || {
+            crate::http_client::request_with_headers_and_tls(
+                &ep2,
+                None,
+                &[],
+                "GET",
+                &dl_path,
+                None,
+                timeout,
+                &crate::TlsClientOptions::default(),
+            )
+        })
+        .await
+        .expect("join")
+        .expect("download response");
+        assert_eq!(dl_status, 200);
+        assert_eq!(dl_body, payload);
+
+        // 3. Blob upload exceeding max_template_blob_bytes returns HTTP 413.
+        let oversized_blob = vec![0xAB_u8; 300 * 1024];
+        let ep3 = endpoint.clone();
+        let (too_big_status, _) = tokio::task::spawn_blocking(move || {
+            crate::http_client::request_with_headers_and_tls(
+                &ep3,
+                None,
+                &[("Content-Type", "application/octet-stream")],
+                "POST",
+                "/v1/templates/blobs",
+                Some(&oversized_blob),
+                timeout,
+                &crate::TlsClientOptions::default(),
+            )
+        })
+        .await
+        .expect("join")
+        .expect("413 blob response");
+        assert_eq!(too_big_status, 413);
+
+        // 4. Generic JSON request exceeding MAX_BODY_BYTES returns HTTP 413 (not 400).
+        let oversized_json = vec![b'a'; super::MAX_BODY_BYTES + 1024];
+        let ep4 = endpoint;
+        let (json_413_status, _) = tokio::task::spawn_blocking(move || {
+            crate::http_client::request_with_headers_and_tls(
+                &ep4,
+                None,
+                &[("Content-Type", "application/json")],
+                "POST",
+                "/v1/sandboxes",
+                Some(&oversized_json),
+                timeout,
+                &crate::TlsClientOptions::default(),
+            )
+        })
+        .await
+        .expect("join")
+        .expect("413 json response");
+        assert_eq!(json_413_status, 413);
+
+        let _ = tx.send(true);
+        let _ = srv_handle.await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

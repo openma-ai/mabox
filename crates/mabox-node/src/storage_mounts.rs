@@ -1073,18 +1073,28 @@ fn copy_dir_with_hide_paths(
             })?;
             let dst_path = dst_root.join(&child_rel);
             if meta.file_type().is_symlink() {
-                // Skip symlinks that resolve outside `canonical_src` to prevent
-                // host file exfiltration into the sandbox image.
+                // Skip symlinks that resolve outside `canonical_src` or into
+                // hidden paths (`hide_paths`) to prevent host or secret leak.
                 if let Ok(resolved) = fs::canonicalize(&src_path)
-                    && resolved.starts_with(&canonical_src)
+                    && let Ok(rel_resolved) = resolved.strip_prefix(&canonical_src)
                     && resolved.is_file()
                 {
-                    if let Some(parent) = dst_path.parent() {
-                        fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+                    let resolved_slash = rel_resolved
+                        .components()
+                        .filter_map(|c| match c {
+                            Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    if !should_hide(&resolved_slash, &normalized_hides) {
+                        if let Some(parent) = dst_path.parent() {
+                            fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+                        }
+                        fs::copy(&resolved, &dst_path).map_err(|err| {
+                            format!("failed to copy shadow file {}: {err}", resolved.display())
+                        })?;
                     }
-                    fs::copy(&resolved, &dst_path).map_err(|err| {
-                        format!("failed to copy shadow file {}: {err}", resolved.display())
-                    })?;
                 }
                 continue;
             }

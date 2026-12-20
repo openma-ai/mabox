@@ -90,10 +90,15 @@ pub enum TemplateBuildStep {
     Env { vars: BTreeMap<String, String> },
     /// Set the default working directory for sandboxes launched from this template.
     Workdir { path: String },
-    /// Write a file into the guest filesystem during build (`content_base64` decoded on worker).
+    /// Write a file into the guest filesystem during build (`content_base64`
+    /// decoded on worker, or `content_blob_ref` referencing an uploaded
+    /// `blob://<sha256>` artifact for large files >64 KiB).
     Copy {
         dest: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
         content_base64: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content_blob_ref: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<u32>,
     },
@@ -377,11 +382,30 @@ impl TemplateSpec {
                         )));
                     }
                 }
-                TemplateBuildStep::Copy { dest, .. } => {
+                TemplateBuildStep::Copy {
+                    dest,
+                    content_base64,
+                    content_blob_ref,
+                    ..
+                } => {
                     if !dest.starts_with('/') || dest.contains("..") || dest.contains('\0') {
                         return Err(ControlError::InvalidSpec(format!(
                             "template copy dest must be a clean absolute path: {dest:?}"
                         )));
+                    }
+                    if let Some(blob_ref) = content_blob_ref.as_deref() {
+                        let Some(hex) = blob_ref.strip_prefix("blob://") else {
+                            return Err(ControlError::InvalidSpec(format!(
+                                "template copy content_blob_ref must use blob://<sha256> format: {blob_ref:?}"
+                            )));
+                        };
+                        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            return Err(ControlError::InvalidSpec(format!(
+                                "template copy content_blob_ref must contain a 64-hex sha256 digest: {blob_ref:?}"
+                            )));
+                        }
+                    } else if content_base64.is_empty() && content_blob_ref.is_none() {
+                        // Allow empty file inline copy (content_base64 == "") cleanly.
                     }
                 }
                 TemplateBuildStep::StartCmd { args, .. } => {
@@ -752,6 +776,16 @@ impl TemplateRecord {
             .map(|d| format!("cas://{d}"))
     }
 
+    /// Returns the committed local container image reference when a container
+    /// template was built with `bake_snapshot = false` (`--no-snapshot`).
+    #[must_use]
+    pub fn container_image_ref(&self) -> Option<&str> {
+        self.artifacts_by_format
+            .get("container_image")
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+    }
+
     /// Returns the SHA-256 hex digest of this template's read-only `.erofs`
     /// artifact, checking [`Self::erofs_digest`] first and falling back to
     /// `artifacts_by_format["erofs"]`.
@@ -946,6 +980,8 @@ pub struct ResolvedParentTemplate {
     pub rootfs_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub erofs_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub artifacts_by_format: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub golden_snapshot: Option<GoldenSnapshotRef>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -976,6 +1012,7 @@ impl ResolvedParentTemplate {
                 .clone()
                 .or_else(|| parent.canonical_rootfs_digest.clone()),
             erofs_digest: parent.effective_erofs_digest().map(str::to_owned),
+            artifacts_by_format: parent.artifacts_by_format.clone(),
             golden_snapshot: parent.golden_snapshot.clone(),
             golden_snapshots_by_compat: parent.golden_snapshots_by_compat.clone(),
             init_path: parent.init_path.clone(),
@@ -1078,6 +1115,8 @@ pub struct TemplateBuildEvent {
     pub erofs_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub erofs_chunk_index_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub artifacts_by_format: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub golden_snapshot: Option<GoldenSnapshotRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2040,6 +2079,11 @@ fn apply_event_fields_to_build(build: &mut TemplateBuildRecord, event: &Template
             .artifacts_by_format
             .insert("erofs_chunk_index".to_owned(), erofs_idx.clone());
     }
+    for (fmt, value) in &event.artifacts_by_format {
+        if !fmt.trim().is_empty() && !value.trim().is_empty() {
+            build.artifacts_by_format.insert(fmt.clone(), value.clone());
+        }
+    }
     if let Some(golden) = &event.golden_snapshot {
         build.golden_snapshot = Some(golden.clone());
         if let Some(compat) = event.compat_class_id.as_deref().filter(|s| !s.is_empty()) {
@@ -2350,6 +2394,13 @@ pub fn apply_template_build_event(record: &mut TemplateRecord, event: &TemplateB
             .artifacts_by_format
             .insert("erofs_chunk_index".to_owned(), erofs_idx.clone());
     }
+    for (fmt, value) in &event.artifacts_by_format {
+        if !fmt.trim().is_empty() && !value.trim().is_empty() {
+            record
+                .artifacts_by_format
+                .insert(fmt.clone(), value.clone());
+        }
+    }
     if let Some(golden) = &event.golden_snapshot {
         record.golden_snapshot = Some(golden.clone());
         if let Some(compat) = event.compat_class_id.as_deref().filter(|s| !s.is_empty()) {
@@ -2590,6 +2641,7 @@ mod tests {
             rootfs_digest: None,
             erofs_digest: None,
             erofs_chunk_index_digest: None,
+            artifacts_by_format: BTreeMap::new(),
             golden_snapshot: None,
             compat_class_id: None,
             golden_vcpu_count: None,
@@ -2724,6 +2776,7 @@ mod tests {
             rootfs_digest: Some("1".repeat(64)),
             erofs_digest: None,
             erofs_chunk_index_digest: None,
+            artifacts_by_format: BTreeMap::new(),
             golden_snapshot: None,
             compat_class_id: None,
             golden_vcpu_count: None,
@@ -2859,6 +2912,7 @@ mod tests {
             rootfs_digest: Some("4".repeat(64)),
             erofs_digest: None,
             erofs_chunk_index_digest: None,
+            artifacts_by_format: BTreeMap::new(),
             golden_snapshot: None,
             compat_class_id: None,
             golden_vcpu_count: None,

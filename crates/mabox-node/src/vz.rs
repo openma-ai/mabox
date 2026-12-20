@@ -2265,7 +2265,6 @@ impl AppleVzRuntime {
     fn policy_uses_builtin_proxy(policy: &SandboxPolicy) -> bool {
         crate::egress_proxy::policy_uses_builtin_proxy(policy)
             || policy.network.default_egress == NetworkAction::Deny
-            || policy.network.allow_private_ips
     }
 
     /// Returns deduplicated, sorted lowercase egress hostnames observed by the
@@ -2362,6 +2361,13 @@ impl AppleVzRuntime {
     > {
         let mut normalized = policy.clone();
         normalized.ensure_secret_placeholders();
+        if normalized.network.egress_interception
+            == mabox_control::EgressInterceptionMode::Transparent
+        {
+            return Err(AppleVzRuntimeError::Policy(
+                "transparent L7 egress interception requires a Linux netns/TAP runtime (gvisor, crun, or firecracker TAP); Apple VZ uses explicit vsock proxy".to_owned(),
+            ));
+        }
         if !Self::policy_uses_builtin_proxy(&normalized) {
             return Ok((None, BTreeMap::new(), None));
         }
@@ -2387,16 +2393,19 @@ impl AppleVzRuntime {
             proxy_env.insert("NO_PROXY".to_owned(), "127.0.0.1,localhost".to_owned());
             proxy_env.insert("no_proxy".to_owned(), "127.0.0.1,localhost".to_owned());
         }
-        proxy_env.insert("SSL_CERT_FILE".to_owned(), GUEST_PROXY_CA_PATH.to_owned());
-        proxy_env.insert(
-            "NODE_EXTRA_CA_CERTS".to_owned(),
-            GUEST_PROXY_CA_PATH.to_owned(),
-        );
-        proxy_env.insert("CURL_CA_BUNDLE".to_owned(), GUEST_PROXY_CA_PATH.to_owned());
-        proxy_env.insert(
-            "REQUESTS_CA_BUNDLE".to_owned(),
-            GUEST_PROXY_CA_PATH.to_owned(),
-        );
+        let needs_mitm_ca = crate::egress_proxy::policy_requires_mitm_ca(&normalized);
+        if needs_mitm_ca {
+            proxy_env.insert("SSL_CERT_FILE".to_owned(), GUEST_PROXY_CA_PATH.to_owned());
+            proxy_env.insert(
+                "NODE_EXTRA_CA_CERTS".to_owned(),
+                GUEST_PROXY_CA_PATH.to_owned(),
+            );
+            proxy_env.insert("CURL_CA_BUNDLE".to_owned(), GUEST_PROXY_CA_PATH.to_owned());
+            proxy_env.insert(
+                "REQUESTS_CA_BUNDLE".to_owned(),
+                GUEST_PROXY_CA_PATH.to_owned(),
+            );
+        }
 
         let sandbox_name = id.as_str().to_owned();
         let emit_all_audit = env::var_os("MABOX_PROXY_AUDIT").is_some();
@@ -4505,18 +4514,42 @@ fn copy_dir_recursive(
         dst_root.join(rel)
     };
     fs::create_dir_all(&dst_dir)?;
+    let canonical_src_root = fs::canonicalize(src_root).ok();
     for entry in fs::read_dir(&src_dir)? {
         let entry = entry?;
         let child_rel = rel.join(entry.file_name());
         if is_hidden_path(&child_rel, hides) {
             continue;
         }
-        let meta = entry.metadata()?;
+        let src_path = entry.path();
+        let meta = fs::symlink_metadata(&src_path)?;
         let dst_path = dst_root.join(&child_rel);
-        if meta.is_dir() {
+        if meta.file_type().is_symlink() {
+            // Preserve symlinks verbatim (e.g., pnpm 12 global virtual store
+            // symlinks), while still blocking symlinks targeting hidden paths.
+            if let Some(root_canon) = &canonical_src_root
+                && let Ok(target_canon) = fs::canonicalize(&src_path)
+                && let Ok(target_rel) = target_canon.strip_prefix(root_canon)
+                && is_hidden_path(target_rel, hides)
+            {
+                continue;
+            }
+            let target = fs::read_link(&src_path)?;
+            #[cfg(unix)]
+            {
+                if dst_path.symlink_metadata().is_ok() {
+                    let _ = fs::remove_file(&dst_path);
+                }
+                std::os::unix::fs::symlink(&target, &dst_path)?;
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = target;
+            }
+        } else if meta.is_dir() {
             copy_dir_recursive(src_root, dst_root, &child_rel, hides)?;
         } else if meta.is_file() {
-            let _ = clone_file_cow(&entry.path(), &dst_path)?;
+            let _ = clone_file_cow(&src_path, &dst_path)?;
         }
     }
     Ok(())

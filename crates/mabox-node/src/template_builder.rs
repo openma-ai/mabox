@@ -233,6 +233,214 @@ pub fn pack_and_attach_golden_working_set(
     Ok((updated, report))
 }
 
+/// RAII guard registering locally staged template `--copy` blobs (`blob://<sha256>`)
+/// for the duration of a worker template build and cleaning up temporary files on drop (Issue #288).
+pub struct StagedTemplateBlobGuard {
+    registered_digests: Vec<String>,
+    temp_dir: Option<PathBuf>,
+}
+
+impl StagedTemplateBlobGuard {
+    /// Registers one `(sha256 -> host_path)` mapping in the process-wide staged
+    /// template blob map and cleans up `temp_dir` when dropped.
+    #[must_use]
+    pub fn new(entries: Vec<(String, PathBuf)>, temp_dir: Option<PathBuf>) -> Self {
+        let mut registered_digests = Vec::with_capacity(entries.len());
+        if let Ok(mut map) = staged_template_blobs().lock() {
+            for (sha256, path) in entries {
+                let key = sha256.trim().to_ascii_lowercase();
+                map.insert(key.clone(), path);
+                registered_digests.push(key);
+            }
+        }
+        Self {
+            registered_digests,
+            temp_dir,
+        }
+    }
+}
+
+impl Drop for StagedTemplateBlobGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = staged_template_blobs().lock() {
+            for key in &self.registered_digests {
+                map.remove(key);
+            }
+        }
+        if let Some(dir) = self.temp_dir.take() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+fn staged_template_blobs() -> &'static std::sync::Mutex<std::collections::HashMap<String, PathBuf>>
+{
+    static MAP: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, PathBuf>>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Resolves a `blob://<sha256>` reference to a staged local host file path.
+#[must_use]
+pub fn resolve_staged_template_blob(blob_ref: &str) -> Option<PathBuf> {
+    let sha = blob_ref
+        .trim()
+        .strip_prefix("blob://")
+        .unwrap_or(blob_ref.trim())
+        .to_ascii_lowercase();
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    if let Ok(map) = staged_template_blobs().lock()
+        && let Some(path) = map.get(&sha)
+        && path.is_file()
+    {
+        return Some(path.clone());
+    }
+    if let Ok(dir) = std::env::var("MABOX_TEMPLATE_BLOBS_DIR") {
+        let candidate = PathBuf::from(dir.trim()).join(&sha);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Encodes raw bytes to standard base64 (used by chunked `--copy` fallback).
+fn base64_encode_chunk(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(char::from(TABLE[((n >> 18) & 63) as usize]));
+        out.push(char::from(TABLE[((n >> 12) & 63) as usize]));
+        if chunk.len() > 1 {
+            out.push(char::from(TABLE[((n >> 6) & 63) as usize]));
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(char::from(TABLE[(n & 63) as usize]));
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Streams a local host file into `dest` inside `sandbox_id` using 32 KiB
+/// base64 chunks so guest shell `argv` never approaches Linux `MAX_ARG_STRLEN`
+/// (128 KiB, fixing `E2BIG` on files >96 KiB).
+#[allow(clippy::too_many_arguments)]
+fn copy_host_file_chunked_via_exec<R: RuntimeControl>(
+    runtime: &mut R,
+    sandbox_id: &SandboxId,
+    host_src: &Path,
+    dest: &str,
+    mode: u32,
+    current_workdir: Option<&str>,
+    current_env: &BTreeMap<String, String>,
+    next_req_id: &mut u64,
+) -> Result<u64, String>
+where
+    R::Error: std::fmt::Display,
+{
+    use std::io::Read as _;
+    const RAW_CHUNK_BYTES: usize = 32 * 1024;
+
+    let mut file =
+        fs::File::open(host_src).map_err(|e| format!("failed to open copy source: {e}"))?;
+    let mut buf = vec![0_u8; RAW_CHUNK_BYTES];
+    let mut total_bytes = 0_u64;
+    let mut chunk_idx = 0_usize;
+    let mode_octal = format!("{:o}", mode & 0o7777);
+
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("failed to read copy source: {e}"))?;
+        if n == 0 && chunk_idx > 0 {
+            break;
+        }
+        let encoded = base64_encode_chunk(&buf[..n]);
+        let req_id = *next_req_id;
+        *next_req_id = next_req_id.saturating_add(1);
+        let script = if chunk_idx == 0 {
+            "mkdir -p \"$(dirname \"$1\")\" && printf '%s' \"$2\" | base64 -d > \"$1\""
+        } else {
+            "printf '%s' \"$2\" | base64 -d >> \"$1\""
+        };
+        let copy_req = ExecRequest {
+            request_id: req_id,
+            program: "/bin/sh".to_owned(),
+            args: vec![
+                "-c".to_owned(),
+                script.to_owned(),
+                "--".to_owned(),
+                dest.to_owned(),
+                encoded,
+            ],
+            cwd: current_workdir.map(ToOwned::to_owned),
+            env: current_env.clone(),
+            timeout_ms: Some(60_000),
+        };
+        let res = runtime
+            .exec(sandbox_id, &copy_req)
+            .map_err(|e| format!("copy step {dest} chunk {chunk_idx} failed: {e}"))?;
+        if res.exit_code != 0 {
+            return Err(format!(
+                "copy step {dest} chunk {chunk_idx} exited {}: {}",
+                res.exit_code,
+                String::from_utf8_lossy(&res.stderr).trim()
+            ));
+        }
+        total_bytes = total_bytes.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        chunk_idx += 1;
+        if n == 0 {
+            break;
+        }
+    }
+
+    let req_id = *next_req_id;
+    *next_req_id = next_req_id.saturating_add(1);
+    let chmod_req = ExecRequest {
+        request_id: req_id,
+        program: "/bin/sh".to_owned(),
+        args: vec![
+            "-c".to_owned(),
+            "chmod \"$2\" \"$1\"".to_owned(),
+            "--".to_owned(),
+            dest.to_owned(),
+            mode_octal,
+        ],
+        cwd: current_workdir.map(ToOwned::to_owned),
+        env: current_env.clone(),
+        timeout_ms: Some(30_000),
+    };
+    let res = runtime
+        .exec(sandbox_id, &chmod_req)
+        .map_err(|e| format!("copy step {dest} chmod failed: {e}"))?;
+    if res.exit_code != 0 {
+        return Err(format!(
+            "copy step {dest} chmod exited {}: {}",
+            res.exit_code,
+            String::from_utf8_lossy(&res.stderr).trim()
+        ));
+    }
+    Ok(total_bytes)
+}
+
 /// Successful output produced by building a dynamic template on a worker node.
 #[derive(Clone, Debug, Default)]
 pub struct TemplateBuildOutcome {
@@ -240,6 +448,7 @@ pub struct TemplateBuildOutcome {
     pub rootfs_digest: Option<String>,
     pub erofs_digest: Option<String>,
     pub erofs_chunk_index_digest: Option<String>,
+    pub artifacts_by_format: BTreeMap<String, String>,
     pub golden_snapshot: Option<GoldenSnapshotRef>,
     pub compat_class_id: Option<String>,
     pub golden_vcpu_count: Option<u8>,
@@ -543,6 +752,7 @@ impl CachedFullBuildEntry {
             rootfs_digest: self.rootfs_digest.clone(),
             erofs_digest: self.erofs_digest.clone(),
             erofs_chunk_index_digest: self.erofs_chunk_index_digest.clone(),
+            artifacts_by_format: BTreeMap::new(),
             golden_snapshot: self.golden_snapshot.clone(),
             compat_class_id: self.compat_class_id.clone(),
             golden_vcpu_count: self.golden_vcpu_count,
@@ -1358,44 +1568,58 @@ where
             TemplateBuildStep::Copy {
                 dest,
                 content_base64,
+                content_blob_ref,
                 mode,
             } => {
-                // Validate base64 before sending to guest.
-                let decoded = base64_decode(content_base64)
-                    .map_err(|e| format!("copy step {dest} invalid base64: {e}"))?;
-                let mode_octal = format!("{:o}", mode.unwrap_or(0o644) & 0o7777);
-                let req_id = *next_req_id;
-                *next_req_id = next_req_id.saturating_add(1);
-                let script = "mkdir -p \"$(dirname \"$1\")\" && printf '%s' \"$2\" | base64 -d > \"$1\" && chmod \"$3\" \"$1\"";
-                let copy_req = ExecRequest {
-                    request_id: req_id,
-                    program: "/bin/sh".to_owned(),
-                    args: vec![
-                        "-c".to_owned(),
-                        script.to_owned(),
-                        "--".to_owned(),
-                        dest.clone(),
-                        content_base64.clone(),
-                        mode_octal,
-                    ],
-                    cwd: current_workdir.clone(),
-                    env: current_env.clone(),
-                    timeout_ms: Some(60_000),
-                };
-                let res = runtime
-                    .exec(sandbox_id, &copy_req)
-                    .map_err(|e| format!("copy step {dest} failed: {e}"))?;
-                if res.exit_code != 0 {
-                    return Err(format!(
-                        "copy step {dest} exited {}: {}",
-                        res.exit_code,
-                        String::from_utf8_lossy(&res.stderr).trim()
+                let mode_val = mode.unwrap_or(0o644) & 0o7777;
+                // Stage either a referenced uploaded blob (`blob://<sha256>`)
+                // or inline decoded bytes onto a host file so runtimes can use
+                // direct `docker cp` / confined rootfs copy (or chunked 32 KiB
+                // fallback without ever hitting Linux `MAX_ARG_STRLEN` `E2BIG`).
+                let mut ephemeral_tmp: Option<PathBuf> = None;
+                let host_src = if let Some(blob_ref) = content_blob_ref.as_deref() {
+                    resolve_staged_template_blob(blob_ref).ok_or_else(|| {
+                        format!(
+                            "copy step {dest}: uploaded blob {blob_ref} is not staged on worker"
+                        )
+                    })?
+                } else {
+                    let decoded = base64_decode(content_base64)
+                        .map_err(|e| format!("copy step {dest} invalid base64: {e}"))?;
+                    let tmp = std::env::temp_dir().join(format!(
+                        "mabox-copy-step-{}-{}-{idx}.bin",
+                        std::process::id(),
+                        *next_req_id
                     ));
+                    fs::write(&tmp, &decoded)
+                        .map_err(|e| format!("copy step {dest} failed staging temp file: {e}"))?;
+                    ephemeral_tmp = Some(tmp.clone());
+                    tmp
+                };
+
+                let copy_outcome = match runtime
+                    .copy_host_file_into_sandbox(sandbox_id, &host_src, dest, mode_val)
+                {
+                    Ok(Some(bytes)) => Ok(bytes),
+                    Ok(None) => copy_host_file_chunked_via_exec(
+                        runtime,
+                        sandbox_id,
+                        &host_src,
+                        dest,
+                        mode_val,
+                        current_workdir.as_deref(),
+                        &current_env,
+                        next_req_id,
+                    ),
+                    Err(e) => Err(format!("copy step {dest} failed: {e}")),
+                };
+                if let Some(tmp) = ephemeral_tmp {
+                    let _ = fs::remove_file(tmp);
                 }
+                let copied_bytes = copy_outcome?;
                 logs.push(format!(
-                    "step[{}]: copy -> {dest} ({} bytes)",
-                    idx + 1,
-                    decoded.len()
+                    "step[{}]: copy -> {dest} ({copied_bytes} bytes)",
+                    idx + 1
                 ));
             }
             TemplateBuildStep::Run { cmd, cwd, env } => {
@@ -1975,6 +2199,7 @@ mod tests {
             resolved_oci_digest: Some("sha256:parent".to_owned()),
             rootfs_digest: Some(base_blob.digest.as_str().to_owned()),
             erofs_digest: None,
+            artifacts_by_format: BTreeMap::new(),
             golden_snapshot: Some(GoldenSnapshotRef {
                 source_sandbox: "tmpl-acme-parent-v1".to_owned(),
                 checkpoint_id: "golden-v1".to_owned(),
@@ -2583,5 +2808,146 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn copy_host_file_chunked_via_exec_avoids_e2big_and_preserves_bytes_and_mode() {
+        use std::collections::BTreeMap;
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use mabox_core::{SandboxId, SandboxSpec};
+
+        use crate::{CheckpointRef, ExecRequest, GuestExecResult, RuntimeControl};
+
+        struct RecordingExecRuntime {
+            commands: Vec<ExecRequest>,
+        }
+
+        impl RuntimeControl for RecordingExecRuntime {
+            type Error = String;
+
+            fn launch(&mut self, _id: &SandboxId, _spec: &SandboxSpec) -> Result<(), Self::Error> {
+                Ok(())
+            }
+
+            fn exec(
+                &mut self,
+                _id: &SandboxId,
+                req: &ExecRequest,
+            ) -> Result<GuestExecResult, Self::Error> {
+                self.commands.push(req.clone());
+                Ok(GuestExecResult {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                })
+            }
+
+            fn snapshot(
+                &mut self,
+                _id: &SandboxId,
+                _checkpoint: &CheckpointRef,
+            ) -> Result<(), Self::Error> {
+                Ok(())
+            }
+
+            fn live_disk_snapshot(
+                &mut self,
+                _id: &SandboxId,
+                _checkpoint: &CheckpointRef,
+                _metadata: &BTreeMap<String, String>,
+            ) -> Result<(), Self::Error> {
+                Ok(())
+            }
+
+            fn restore(
+                &mut self,
+                _id: &SandboxId,
+                _checkpoint: &CheckpointRef,
+            ) -> Result<(), Self::Error> {
+                Ok(())
+            }
+
+            fn restore_from(
+                &mut self,
+                _id: &SandboxId,
+                _source_sandbox: &str,
+                _checkpoint: &CheckpointRef,
+            ) -> Result<(), Self::Error> {
+                Ok(())
+            }
+
+            fn pause(&mut self, _id: &SandboxId) -> Result<(), Self::Error> {
+                Ok(())
+            }
+
+            fn resume(&mut self, _id: &SandboxId) -> Result<(), Self::Error> {
+                Ok(())
+            }
+
+            fn destroy(&mut self, _id: &SandboxId) -> Result<(), Self::Error> {
+                Ok(())
+            }
+        }
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let src = std::env::temp_dir().join(format!(
+            "mabox-copy-chunked-test-{}-{stamp}.bin",
+            std::process::id()
+        ));
+        // 150 KiB exceeds Linux 128 KiB MAX_ARG_STRLEN if sent in a single argv.
+        let raw: Vec<u8> = (0..(150 * 1024))
+            .map(|i| u8::try_from((i * 13) % 256).unwrap_or(0))
+            .collect();
+        fs::write(&src, &raw).expect("write source");
+
+        let mut rt = RecordingExecRuntime {
+            commands: Vec::new(),
+        };
+        let sb = SandboxId::new("tmpl-copy-test").expect("sb");
+        let mut next_req = 1_u64;
+        let copied = super::copy_host_file_chunked_via_exec(
+            &mut rt,
+            &sb,
+            &src,
+            "/opt/data/model.bin",
+            0o755,
+            None,
+            &BTreeMap::new(),
+            &mut next_req,
+        )
+        .expect("chunked copy succeeds");
+        assert_eq!(copied, raw.len() as u64);
+
+        // 150 KiB / 32 KiB = 5 chunks + 1 chmod call = 6 exec invocations.
+        assert_eq!(rt.commands.len(), 6);
+        let mut decoded_bytes = Vec::with_capacity(raw.len());
+        for (idx, cmd) in rt.commands[..5].iter().enumerate() {
+            assert_eq!(cmd.program, "/bin/sh");
+            // Every individual argv stays well under Linux 128 KiB MAX_ARG_STRLEN.
+            for arg in &cmd.args {
+                assert!(
+                    arg.len() < 64 * 1024,
+                    "chunk {idx} arg length {} approached MAX_ARG_STRLEN",
+                    arg.len()
+                );
+            }
+            if idx == 0 {
+                assert!(cmd.args[1].contains(" > \"$1\""));
+            } else {
+                assert!(cmd.args[1].contains(" >> \"$1\""));
+            }
+            let chunk_bytes = openssl::base64::decode_block(&cmd.args[4]).expect("valid base64");
+            decoded_bytes.extend_from_slice(&chunk_bytes);
+        }
+        assert_eq!(rt.commands[5].args[4], "755");
+        assert_eq!(decoded_bytes, raw);
+
+        let _ = fs::remove_file(&src);
     }
 }

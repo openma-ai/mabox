@@ -36,13 +36,25 @@ pub(crate) fn resolve_proxy_secret(
 
 /// Returns `true` when `policy` requires spawning the host-side `mabox-proxy`
 /// egress daemon for secret injection, host filtering, or upstream proxy chaining.
+///
+/// Note: `policy.network.allow_private_ips` controls whether private RFC1918 /
+/// loopback destinations are allowed when an egress proxy or L3 firewall is active;
+/// it MUST NOT by itself force the built-in proxy to activate (Issue #286).
 #[must_use]
 pub(crate) fn policy_uses_builtin_proxy(policy: &SandboxPolicy) -> bool {
     !policy.secrets.is_empty()
         || !policy.network.allowed_hosts.is_empty()
         || !policy.network.blocked_hosts.is_empty()
         || policy.network.upstream_proxy.is_some()
-        || policy.network.allow_private_ips
+}
+
+/// Returns `true` when `policy` requires TLS MITM interception and therefore
+/// needs the ephemeral proxy CA certificate injected into the guest trust store
+/// (e.g. secret placeholder replacement). Pure domain allowlist/blocklist/audit
+/// rules use SNI / CONNECT passthrough and do NOT inject a custom CA (Issue #286).
+#[must_use]
+pub(crate) fn policy_requires_mitm_ca(policy: &SandboxPolicy) -> bool {
+    !policy.secrets.is_empty()
 }
 
 /// Resolves a durable [`UpstreamProxyPolicy`] (containing only secret references)
@@ -224,12 +236,36 @@ mod tests {
     fn policy_uses_builtin_proxy_activates_when_only_upstream_proxy_is_configured() {
         let mut policy = SandboxPolicy::default();
         assert!(!policy_uses_builtin_proxy(&policy));
+        assert!(!policy_requires_mitm_ca(&policy));
 
+        // Issue #286: allow_private_ips alone MUST NOT activate the built-in MITM proxy.
+        policy.network.allow_private_ips = true;
+        assert!(!policy_uses_builtin_proxy(&policy));
+        assert!(!policy_requires_mitm_ca(&policy));
+
+        policy.network.allow_private_ips = false;
         policy.network.upstream_proxy = Some(UpstreamProxyPolicy {
             endpoint: "socks5h://res.vendor.example:1080".to_owned(),
             ..UpstreamProxyPolicy::default()
         });
         assert!(policy_uses_builtin_proxy(&policy));
+        assert!(!policy_requires_mitm_ca(&policy));
+    }
+
+    #[test]
+    fn policy_requires_mitm_ca_only_when_secrets_configured() {
+        let mut policy = SandboxPolicy::default();
+        policy.network.allowed_hosts = vec!["api.github.com".to_owned()];
+        assert!(policy_uses_builtin_proxy(&policy));
+        assert!(!policy_requires_mitm_ca(&policy));
+
+        policy.secrets.push(SecretBinding {
+            env_name: "GH_TOKEN".to_owned(),
+            secret_ref: "env://GH_TOKEN".to_owned(),
+            placeholder: String::new(),
+            allowed_hosts: vec!["api.github.com".to_owned()],
+        });
+        assert!(policy_requires_mitm_ca(&policy));
     }
 
     #[test]

@@ -157,7 +157,9 @@ pub(crate) async fn cmd_duck(
         print_duck_help();
         return Ok(ExitCode::SUCCESS);
     };
-    if matches!(subcmd.as_str(), "-h" | "--help" | "help") {
+    if matches!(subcmd.as_str(), "-h" | "--help" | "help")
+        || crate::args_request_help_before_separator(args)
+    {
         print_duck_help();
         return Ok(ExitCode::SUCCESS);
     }

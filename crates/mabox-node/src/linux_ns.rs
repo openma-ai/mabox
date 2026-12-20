@@ -12,16 +12,16 @@
 //!   exact same built-in [`mabox_proxy::EgressProxyServer`] (zero plaintext
 //!   secrets inside the sandbox).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mabox_control::{
     GoldenSnapshotRef, MountKind, MountWriteMode, NetworkAction, SandboxPolicy,
@@ -29,17 +29,25 @@ use mabox_control::{
 };
 use mabox_core::{SandboxId, SandboxSpec};
 use mabox_proxy::{
-    AuditCallback, EgressProxyServer, ProxyAuditEvent, ProxyDecision, ProxyError, ProxyServerHandle,
+    AuditCallback, EgressProxyServer, ObservedEgressHostsHandle, ProxyAuditEvent, ProxyDecision,
+    ProxyError, ProxyServerHandle,
 };
 use mabox_storage::{LayerStore, StorageError, clone_file_cow};
 use serde::{Deserialize, Serialize};
 
+use crate::container::stream_child_output_with_limits;
+use crate::engine_kit::ChunkedTarWriter;
+use crate::gvisor::resolve_confined_rootfs_path;
+
 use super::{
-    CheckpointRef, ExecRequest, GuestExecResult, RuntimeControl, SandboxTelemetrySnapshot,
-    TemplateBuildOutcome, default_local_artifacts_dir, template_builder,
+    ActiveExecProcess, CheckpointRef, ExecRequest, ExecSignal, GuestArchiveStats, GuestDirEntry,
+    GuestExecResult, GuestExecSignalResult, GuestFileData, GuestOutputStream, GuestPathStat,
+    RuntimeControl, SandboxTelemetrySnapshot, TemplateBuildOutcome, default_local_artifacts_dir,
+    template_builder,
 };
 
 const MAX_EXEC_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 const SANDBOX_PROXY_CA_REL: &str = "etc/mabox/proxy-ca.pem";
 const SANDBOX_PROXY_CA_PATH: &str = "/etc/mabox/proxy-ca.pem";
 
@@ -233,6 +241,447 @@ struct LinuxNsCheckpointMeta {
     metadata: BTreeMap<String, String>,
 }
 
+#[derive(Clone, Debug)]
+struct LinuxNsActiveExec {
+    request_id: u64,
+    exec_id: Option<String>,
+    pid: u32,
+    program: String,
+    started_unix_ms: u64,
+}
+
+struct LinuxNsExecGuard {
+    active_execs: Arc<Mutex<HashMap<String, LinuxNsActiveExec>>>,
+    key: String,
+}
+
+impl Drop for LinuxNsExecGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.active_execs.lock() {
+            guard.remove(&self.key);
+        }
+    }
+}
+
+/// Lock-free concurrent handle for executing streaming commands, signaling
+/// active `nsenter` processes, and running root-confined host FS/archive RPCs
+/// against a live [`LinuxNamespaceRuntime`] sandbox (Issue #285).
+#[derive(Clone, Debug)]
+pub struct LinuxNamespaceExecHandle {
+    nsenter_bin: PathBuf,
+    holder_pid: u32,
+    rootfs_dir: PathBuf,
+    airgapped: bool,
+    template_env: BTreeMap<String, String>,
+    proxy_env: BTreeMap<String, String>,
+    template_workdir: Option<String>,
+    active_execs: Arc<Mutex<HashMap<String, LinuxNsActiveExec>>>,
+}
+
+impl LinuxNamespaceExecHandle {
+    /// Executes one command inside the namespace sandbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinuxNamespaceError`] when spawning or waiting fails.
+    pub fn exec(&self, request: &ExecRequest) -> Result<GuestExecResult, LinuxNamespaceError> {
+        let mut noop = |_: GuestOutputStream, _: &[u8]| {};
+        self.exec_streaming(request, None, &mut noop)
+    }
+
+    /// Executes one command inside the namespace sandbox with live streaming
+    /// stdout/stderr chunks and active-process signal tracking.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinuxNamespaceError`] when spawning or streaming fails.
+    pub fn exec_streaming(
+        &self,
+        request: &ExecRequest,
+        exec_id: Option<&str>,
+        on_chunk: &mut dyn FnMut(GuestOutputStream, &[u8]),
+    ) -> Result<GuestExecResult, LinuxNamespaceError> {
+        let mut cmd = Command::new(&self.nsenter_bin);
+        cmd.arg("--target").arg(self.holder_pid.to_string()).args([
+            "--preserve-credentials",
+            "--user",
+            "--mount",
+            "--pid",
+            "--ipc",
+            "--uts",
+        ]);
+        if self.airgapped {
+            cmd.arg("--net");
+        }
+        cmd.arg(format!("--root={}", self.rootfs_dir.display()));
+        if let Some(cwd) = request.cwd.as_deref().or(self.template_workdir.as_deref()) {
+            cmd.arg(format!("--wd={cwd}"));
+        }
+        cmd.arg("--").arg(&request.program).args(&request.args);
+        cmd.env_clear();
+        cmd.env(
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        );
+        cmd.env("HOME", "/root");
+        for (k, v) in &self.template_env {
+            cmd.env(k, v);
+        }
+        for (k, v) in &self.proxy_env {
+            cmd.env(k, v);
+        }
+        for (k, v) in &request.env {
+            cmd.env(k, v);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let child = cmd.spawn()?;
+        let pid = child.id();
+        let key = exec_id.map_or_else(|| format!("req:{}", request.request_id), ToOwned::to_owned);
+        let started_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        {
+            let mut guard = self
+                .active_execs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.insert(
+                key.clone(),
+                LinuxNsActiveExec {
+                    request_id: request.request_id,
+                    exec_id: exec_id.map(ToOwned::to_owned),
+                    pid,
+                    program: request.program.clone(),
+                    started_unix_ms,
+                },
+            );
+        }
+        let _guard = LinuxNsExecGuard {
+            active_execs: Arc::clone(&self.active_execs),
+            key,
+        };
+
+        let timeout = request
+            .timeout_ms
+            .map_or_else(|| Duration::from_secs(60), Duration::from_millis);
+        match stream_child_output_with_limits(child, Some(timeout), MAX_EXEC_OUTPUT_BYTES, on_chunk)
+        {
+            Ok(result) => Ok(result),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => Ok(GuestExecResult {
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                exit_code: 124,
+            }),
+            Err(error) => Err(LinuxNamespaceError::Io(error)),
+        }
+    }
+
+    /// Sends a POSIX signal to an active `nsenter` process.
+    ///
+    /// # Errors
+    ///
+    /// Never fails on missing target; returns `delivered: false`.
+    pub fn signal_exec(
+        &self,
+        target_request_id: Option<u64>,
+        exec_id: Option<&str>,
+        signal: ExecSignal,
+    ) -> Result<GuestExecSignalResult, LinuxNamespaceError> {
+        let target_pid = {
+            let guard = self
+                .active_execs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(eid) = exec_id {
+                guard.get(eid).map(|e| e.pid)
+            } else {
+                target_request_id
+                    .and_then(|rid| guard.values().find(|e| e.request_id == rid).map(|e| e.pid))
+            }
+        };
+        let Some(pid) = target_pid else {
+            return Ok(GuestExecSignalResult {
+                delivered: false,
+                pid: None,
+            });
+        };
+        #[cfg(unix)]
+        {
+            let sig = match signal {
+                ExecSignal::Interrupt => nix::sys::signal::Signal::SIGINT,
+                ExecSignal::Terminate => nix::sys::signal::Signal::SIGTERM,
+                ExecSignal::Kill => nix::sys::signal::Signal::SIGKILL,
+                ExecSignal::Hangup => nix::sys::signal::Signal::SIGHUP,
+                ExecSignal::Quit => nix::sys::signal::Signal::SIGQUIT,
+                ExecSignal::Usr1 => nix::sys::signal::Signal::SIGUSR1,
+                ExecSignal::Usr2 => nix::sys::signal::Signal::SIGUSR2,
+            };
+            let raw_pid = i32::try_from(pid).unwrap_or(i32::MAX);
+            let delivered =
+                nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw_pid), sig).is_ok();
+            Ok(GuestExecSignalResult {
+                delivered,
+                pid: delivered.then_some(pid),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (pid, signal);
+            Ok(GuestExecSignalResult {
+                delivered: false,
+                pid: None,
+            })
+        }
+    }
+
+    /// Lists active `nsenter` processes currently running inside the sandbox.
+    ///
+    /// # Errors
+    ///
+    /// Never fails.
+    pub fn list_processes(&self) -> Result<Vec<ActiveExecProcess>, LinuxNamespaceError> {
+        let guard = self
+            .active_execs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut out: Vec<ActiveExecProcess> = guard
+            .values()
+            .map(|e| ActiveExecProcess {
+                request_id: e.request_id,
+                exec_id: e.exec_id.clone(),
+                pid: e.pid,
+                program: e.program.clone(),
+                started_unix_ms: e.started_unix_ms,
+            })
+            .collect();
+        out.sort_by_key(|p| (p.started_unix_ms, p.pid));
+        Ok(out)
+    }
+
+    /// Reads binary file bytes directly from the sandbox `rootfs/`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinuxNamespaceError`] when the path is invalid or unreadable.
+    pub fn read_file(
+        &self,
+        path: &str,
+        max_bytes: Option<u64>,
+    ) -> Result<GuestFileData, LinuxNamespaceError> {
+        let host_path = resolve_confined_rootfs_path(&self.rootfs_dir, path, false)
+            .map_err(|e| LinuxNamespaceError::CommandFailed(e.to_string()))?;
+        let mut file = fs::File::open(&host_path)?;
+        let meta = file.metadata()?;
+        let limit = max_bytes.unwrap_or(u64::MAX);
+        let truncated = meta.len() > limit;
+        let mut data = Vec::new();
+        file.by_ref().take(limit).read_to_end(&mut data)?;
+        Ok(GuestFileData { data, truncated })
+    }
+
+    /// Writes binary bytes directly into the sandbox `rootfs/`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinuxNamespaceError`] when the path escapes rootfs or write fails.
+    pub fn write_file(
+        &self,
+        path: &str,
+        data: Vec<u8>,
+        mode: Option<u32>,
+        create_parents: bool,
+    ) -> Result<u64, LinuxNamespaceError> {
+        let host_path = resolve_confined_rootfs_path(&self.rootfs_dir, path, true)
+            .map_err(|e| LinuxNamespaceError::CommandFailed(e.to_string()))?;
+        let canonical_root = fs::canonicalize(&self.rootfs_dir)?;
+        if host_path == canonical_root {
+            return Err(LinuxNamespaceError::CommandFailed(
+                "cannot write to /".to_owned(),
+            ));
+        }
+        if let Some(parent) = host_path.parent() {
+            if !parent.exists() {
+                if create_parents {
+                    fs::create_dir_all(parent)?;
+                } else {
+                    return Err(LinuxNamespaceError::CommandFailed(format!(
+                        "parent directory does not exist for {path:?}"
+                    )));
+                }
+            }
+            let canonical_parent = fs::canonicalize(parent)?;
+            if !canonical_parent.starts_with(&canonical_root) {
+                return Err(LinuxNamespaceError::CommandFailed(format!(
+                    "parent directory for {path:?} escapes sandbox rootfs"
+                )));
+            }
+        }
+        let written = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        fs::write(&host_path, data)?;
+        #[cfg(unix)]
+        if let Some(raw_mode) = mode {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&host_path, fs::Permissions::from_mode(raw_mode & 0o7777))?;
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        Ok(written)
+    }
+
+    /// Queries metadata for a path inside the sandbox `rootfs/`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinuxNamespaceError`] on invalid/escaping path.
+    pub fn stat_path(&self, path: &str) -> Result<GuestPathStat, LinuxNamespaceError> {
+        let host_path = match resolve_confined_rootfs_path(&self.rootfs_dir, path, false) {
+            Ok(p) => p,
+            Err(crate::GVisorRuntimeError::Fs(msg)) if msg.starts_with("No such file") => {
+                return Ok(GuestPathStat::default());
+            }
+            Err(err) => return Err(LinuxNamespaceError::CommandFailed(err.to_string())),
+        };
+        let meta = fs::metadata(&host_path)?;
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt as _;
+            meta.permissions().mode()
+        };
+        #[cfg(not(unix))]
+        let mode = if meta.is_dir() { 0o040_755 } else { 0o100_644 };
+        Ok(GuestPathStat {
+            exists: true,
+            is_dir: meta.is_dir(),
+            is_file: meta.is_file(),
+            size_bytes: if meta.is_file() { meta.len() } else { 0 },
+            mode,
+        })
+    }
+
+    /// Lists entries inside a directory in the sandbox `rootfs/`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinuxNamespaceError`] if the path is not a directory or escapes rootfs.
+    pub fn list_dir(&self, path: &str) -> Result<Vec<GuestDirEntry>, LinuxNamespaceError> {
+        let host_path = resolve_confined_rootfs_path(&self.rootfs_dir, path, false)
+            .map_err(|e| LinuxNamespaceError::CommandFailed(e.to_string()))?;
+        if !host_path.is_dir() {
+            return Err(LinuxNamespaceError::CommandFailed(format!(
+                "path is not a directory: {path:?}"
+            )));
+        }
+        let mut entries = Vec::new();
+        for item in fs::read_dir(&host_path)? {
+            let item = item?;
+            let meta = fs::symlink_metadata(item.path())?;
+            #[cfg(unix)]
+            let mode = {
+                use std::os::unix::fs::PermissionsExt as _;
+                meta.permissions().mode()
+            };
+            #[cfg(not(unix))]
+            let mode = if meta.is_dir() { 0o040_755 } else { 0o100_644 };
+            entries.push(GuestDirEntry {
+                name: item.file_name().to_string_lossy().into_owned(),
+                is_dir: meta.is_dir(),
+                is_file: meta.is_file(),
+                size_bytes: if meta.is_file() { meta.len() } else { 0 },
+                mode,
+            });
+        }
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(entries)
+    }
+
+    /// Streams a `tar` archive of a sandbox file or directory to `on_chunk`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinuxNamespaceError`] on archiving or streaming failure.
+    pub fn archive_download(
+        &self,
+        path: &str,
+        max_bytes: Option<u64>,
+        on_chunk: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+    ) -> Result<GuestArchiveStats, LinuxNamespaceError> {
+        let host_path = resolve_confined_rootfs_path(&self.rootfs_dir, path, false)
+            .map_err(|e| LinuxNamespaceError::CommandFailed(e.to_string()))?;
+        let limit = max_bytes
+            .unwrap_or(DEFAULT_MAX_ARCHIVE_BYTES)
+            .min(DEFAULT_MAX_ARCHIVE_BYTES);
+        let mut entries = 0_u64;
+        let writer = ChunkedTarWriter::new(limit, on_chunk);
+        let mut builder = tar::Builder::new(writer);
+        if host_path.is_file() {
+            let name = host_path
+                .file_name()
+                .ok_or_else(|| LinuxNamespaceError::CommandFailed("missing file name".into()))?;
+            builder.append_path_with_name(&host_path, name)?;
+            entries = 1;
+        } else {
+            builder.append_dir_all(".", &host_path)?;
+        }
+        let writer = builder.into_inner()?;
+        let total_bytes = writer.finish()?;
+        Ok(GuestArchiveStats {
+            total_bytes,
+            entries,
+        })
+    }
+
+    /// Streams a `tar` archive upload into `dest_dir` inside the sandbox `rootfs/`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinuxNamespaceError`] if extraction or confinement fails.
+    pub fn archive_upload(
+        &self,
+        dest_dir: &str,
+        create_parents: bool,
+        max_bytes: Option<u64>,
+        reader: &mut dyn io::Read,
+    ) -> Result<GuestArchiveStats, LinuxNamespaceError> {
+        let host_dest = resolve_confined_rootfs_path(&self.rootfs_dir, dest_dir, true)
+            .map_err(|e| LinuxNamespaceError::CommandFailed(e.to_string()))?;
+        if !host_dest.exists() {
+            if create_parents {
+                fs::create_dir_all(&host_dest)?;
+            } else {
+                return Err(LinuxNamespaceError::CommandFailed(format!(
+                    "destination directory does not exist: {dest_dir:?}"
+                )));
+            }
+        }
+        let limit = max_bytes
+            .unwrap_or(DEFAULT_MAX_ARCHIVE_BYTES)
+            .min(DEFAULT_MAX_ARCHIVE_BYTES);
+        let mut limited = reader.take(limit.saturating_add(1));
+        let mut raw = Vec::new();
+        limited.read_to_end(&mut raw)?;
+        let bytes = u64::try_from(raw.len()).unwrap_or(u64::MAX);
+        if bytes > limit {
+            return Err(LinuxNamespaceError::CommandFailed(format!(
+                "archive upload exceeded limit of {limit} bytes"
+            )));
+        }
+        let mut archive = tar::Archive::new(io::Cursor::new(raw));
+        let mut entries = 0_u64;
+        for entry in archive.entries()? {
+            let mut entry = entry?;
+            entry.unpack_in(&host_dest)?;
+            entries = entries.saturating_add(1);
+        }
+        Ok(GuestArchiveStats {
+            total_bytes: bytes,
+            entries,
+        })
+    }
+}
+
 #[derive(Debug)]
 struct ManagedNsSandbox {
     holder: Option<Child>,
@@ -243,6 +692,7 @@ struct ManagedNsSandbox {
     airgapped: bool,
     proxy_handle: Option<ProxyServerHandle>,
     proxy_env: BTreeMap<String, String>,
+    active_execs: Arc<Mutex<HashMap<String, LinuxNsActiveExec>>>,
     /// Authoritative pure Sans-I/O execution & egress-fencing phase
     /// (`mabox_core::fsm::node::RuntimeInstanceLifecycleFsm`).
     lifecycle: mabox_core::fsm::node::RuntimeInstancePhase,
@@ -290,6 +740,90 @@ impl LinuxNamespaceRuntime {
     #[must_use]
     pub fn sandbox_rootfs_dir(&self, id: &SandboxId) -> Option<PathBuf> {
         self.sandboxes.get(id).map(|sb| sb.rootfs_dir.clone())
+    }
+
+    /// Returns a lock-free concurrent [`LinuxNamespaceExecHandle`] for `id` (Issue #285).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinuxNamespaceError`] when `id` is missing, paused, or stopped.
+    pub fn exec_handle(
+        &self,
+        id: &SandboxId,
+    ) -> Result<LinuxNamespaceExecHandle, LinuxNamespaceError> {
+        let sandbox = self
+            .sandboxes
+            .get(id)
+            .ok_or_else(|| LinuxNamespaceError::NotFound(id.clone()))?;
+        if sandbox.lifecycle.is_paused() {
+            return Err(LinuxNamespaceError::CommandFailed(format!(
+                "cannot exec in paused sandbox {id}"
+            )));
+        }
+        let holder_pid =
+            sandbox.holder.as_ref().map(Child::id).ok_or_else(|| {
+                LinuxNamespaceError::CommandFailed("sandbox holder stopped".into())
+            })?;
+        Ok(LinuxNamespaceExecHandle {
+            nsenter_bin: self.config.nsenter_bin.clone(),
+            holder_pid,
+            rootfs_dir: sandbox.rootfs_dir.clone(),
+            airgapped: sandbox.airgapped,
+            template_env: sandbox.policy.template_env.clone(),
+            proxy_env: sandbox.proxy_env.clone(),
+            template_workdir: sandbox.policy.template_workdir.clone(),
+            active_execs: Arc::clone(&sandbox.active_execs),
+        })
+    }
+
+    /// Returns a lock-free handle for reading observed egress hostnames of `id`.
+    #[must_use]
+    pub fn observed_egress_hosts_handle(
+        &self,
+        id: &SandboxId,
+    ) -> Option<ObservedEgressHostsHandle> {
+        self.sandboxes
+            .get(id)
+            .and_then(|sb| sb.proxy_handle.as_ref())
+            .map(ProxyServerHandle::observed_egress_hosts_handle)
+    }
+
+    /// Reclaims stale orphaned sandbox directories not in `active_ids` older than `min_age`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinuxNamespaceError::Io`] on directory scan failure.
+    #[allow(clippy::implicit_hasher)]
+    pub fn reclaim_stale_orphan_sandbox_dirs(
+        &self,
+        active_ids: &HashSet<String>,
+        min_age: Duration,
+    ) -> Result<usize, LinuxNamespaceError> {
+        let dir = self.config.work_dir.join("sandboxes");
+        if !dir.is_dir() {
+            return Ok(0);
+        }
+        let active_sanitized: HashSet<String> =
+            active_ids.iter().map(|s| sanitize_name(s)).collect();
+        let now = SystemTime::now();
+        let mut removed = 0_usize;
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if active_sanitized.contains(&name) {
+                continue;
+            }
+            let path = entry.path();
+            let older = fs::symlink_metadata(&path)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|m| now.duration_since(m).ok())
+                .is_some_and(|age| age >= min_age);
+            if older && fs::remove_dir_all(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     /// Takes and clears the most recent lifecycle metering telemetry for `id`.
@@ -447,7 +981,7 @@ impl LinuxNamespaceRuntime {
             let build_policy = template_builder::build_isolated_build_policy(spec, None);
             self.launch_with_policy(&bake_id, &build_spec, &build_policy)?;
         }
-        let run_res: Result<GoldenSnapshotRef, LinuxNamespaceError> = (|| {
+        let run_res: Result<Option<GoldenSnapshotRef>, LinuxNamespaceError> = (|| {
             let mut req_id = 1_u64;
             template_builder::run_build_steps_on_runtime(
                 self,
@@ -458,13 +992,20 @@ impl LinuxNamespaceRuntime {
                 &mut logs,
             )
             .map_err(LinuxNamespaceError::CommandFailed)?;
-            self.pause(&bake_id)?;
-            self.snapshot(&bake_id, &checkpoint_ref)?;
-            Ok(GoldenSnapshotRef {
-                source_sandbox: bake_sandbox_name.clone(),
-                checkpoint_id: checkpoint_id.clone(),
-                working_set: None,
-            })
+            if spec.bake_snapshot {
+                self.pause(&bake_id)?;
+                self.snapshot(&bake_id, &checkpoint_ref)?;
+                Ok(Some(GoldenSnapshotRef {
+                    source_sandbox: bake_sandbox_name.clone(),
+                    checkpoint_id: checkpoint_id.clone(),
+                    working_set: None,
+                }))
+            } else {
+                logs.push(
+                    "linux-ns: bake_snapshot=false; skipping golden snapshot commit".to_owned(),
+                );
+                Ok(None)
+            }
         })();
         let destroy_res = self.destroy(&bake_id);
         let golden = run_res?;
@@ -481,7 +1022,7 @@ impl LinuxNamespaceRuntime {
         Ok(TemplateBuildOutcome {
             resolved_oci_digest,
             rootfs_digest: None,
-            golden_snapshot: Some(golden),
+            golden_snapshot: golden,
             init_path: None,
             oci_metadata,
             cache_key: Some(cache_key),
@@ -588,6 +1129,13 @@ impl LinuxNamespaceRuntime {
     ) -> Result<(Option<ProxyServerHandle>, BTreeMap<String, String>), LinuxNamespaceError> {
         let mut normalized = policy.clone();
         normalized.ensure_secret_placeholders();
+        if normalized.network.egress_interception
+            == mabox_control::EgressInterceptionMode::Transparent
+        {
+            return Err(LinuxNamespaceError::Policy(
+                "transparent L7 egress interception requires a Linux netns/TAP runtime (gvisor, crun, or firecracker TAP); linux-ns uses explicit HTTP_PROXY".to_owned(),
+            ));
+        }
         if !Self::policy_uses_builtin_proxy(&normalized) {
             return Ok((None, BTreeMap::new()));
         }
@@ -627,26 +1175,31 @@ impl LinuxNamespaceRuntime {
             .ok_or_else(|| LinuxNamespaceError::Policy("TCP proxy has no bound addr".into()))?;
         let proxy_url = format!("http://127.0.0.1:{}", addr.port());
 
-        let ca_dst = rootfs_dir.join(SANDBOX_PROXY_CA_REL);
-        if let Some(parent) = ca_dst.parent() {
-            fs::create_dir_all(parent)?;
+        let needs_mitm_ca = crate::egress_proxy::policy_requires_mitm_ca(&normalized);
+        if needs_mitm_ca {
+            let ca_dst = rootfs_dir.join(SANDBOX_PROXY_CA_REL);
+            if let Some(parent) = ca_dst.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&ca_dst, handle.ca_cert_pem())?;
         }
-        fs::write(&ca_dst, handle.ca_cert_pem())?;
 
         proxy_env.insert("HTTP_PROXY".to_owned(), proxy_url.clone());
         proxy_env.insert("HTTPS_PROXY".to_owned(), proxy_url.clone());
         proxy_env.insert("http_proxy".to_owned(), proxy_url.clone());
         proxy_env.insert("https_proxy".to_owned(), proxy_url);
         proxy_env.insert("NO_PROXY".to_owned(), "127.0.0.1,localhost".to_owned());
-        proxy_env.insert("SSL_CERT_FILE".to_owned(), SANDBOX_PROXY_CA_PATH.to_owned());
-        proxy_env.insert(
-            "NODE_EXTRA_CA_CERTS".to_owned(),
-            SANDBOX_PROXY_CA_PATH.to_owned(),
-        );
-        proxy_env.insert(
-            "CURL_CA_BUNDLE".to_owned(),
-            SANDBOX_PROXY_CA_PATH.to_owned(),
-        );
+        if needs_mitm_ca {
+            proxy_env.insert("SSL_CERT_FILE".to_owned(), SANDBOX_PROXY_CA_PATH.to_owned());
+            proxy_env.insert(
+                "NODE_EXTRA_CA_CERTS".to_owned(),
+                SANDBOX_PROXY_CA_PATH.to_owned(),
+            );
+            proxy_env.insert(
+                "CURL_CA_BUNDLE".to_owned(),
+                SANDBOX_PROXY_CA_PATH.to_owned(),
+            );
+        }
 
         Ok((Some(handle), proxy_env))
     }
@@ -822,6 +1375,7 @@ impl LinuxNamespaceRuntime {
                 airgapped,
                 proxy_handle,
                 proxy_env,
+                active_execs: Arc::new(Mutex::new(HashMap::new())),
                 lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
             },
         );
@@ -835,6 +1389,7 @@ impl LinuxNamespaceRuntime {
         checkpoint: &CheckpointRef,
         spec_override: Option<&SandboxSpec>,
         policy_override: Option<&SandboxPolicy>,
+        apply_mounts: bool,
     ) -> Result<(), LinuxNamespaceError> {
         let cp_dir = self.checkpoint_dir(source_sandbox, &checkpoint.id);
         let meta_path = cp_dir.join("checkpoint.json");
@@ -865,7 +1420,7 @@ impl LinuxNamespaceRuntime {
             }
         };
         let policy = policy_override.cloned().unwrap_or(meta.policy);
-        self.launch_from_rootfs(id, &spec, &policy, &cp_dir.join("rootfs"), false)
+        self.launch_from_rootfs(id, &spec, &policy, &cp_dir.join("rootfs"), apply_mounts)
     }
 }
 
@@ -895,12 +1450,15 @@ impl RuntimeControl for LinuxNamespaceRuntime {
             let cp_dir = self.checkpoint_dir(&golden.source_sandbox, &golden.checkpoint_id);
             if cp_dir.join("checkpoint.json").is_file() {
                 let cp_ref = CheckpointRef::new(golden.checkpoint_id.clone());
+                // Issue #284: Template Golden Snapshots do not hold the
+                // caller's shadow mounts; apply them on fresh launch.
                 return self.restore_internal(
                     id,
                     &golden.source_sandbox,
                     &cp_ref,
                     Some(spec),
                     Some(policy),
+                    true,
                 );
             }
         }
@@ -1160,7 +1718,7 @@ impl RuntimeControl for LinuxNamespaceRuntime {
             .source_sandbox
             .as_deref()
             .unwrap_or_else(|| id.as_str());
-        self.restore_internal(id, source, checkpoint, None, None)
+        self.restore_internal(id, source, checkpoint, None, None, false)
     }
 
     fn restore_with_policy(
@@ -1173,7 +1731,7 @@ impl RuntimeControl for LinuxNamespaceRuntime {
             .source_sandbox
             .as_deref()
             .unwrap_or_else(|| id.as_str());
-        self.restore_internal(id, source, checkpoint, None, Some(policy))
+        self.restore_internal(id, source, checkpoint, None, Some(policy), false)
     }
 
     fn restore_from(
@@ -1182,7 +1740,7 @@ impl RuntimeControl for LinuxNamespaceRuntime {
         source_sandbox: &str,
         checkpoint: &CheckpointRef,
     ) -> Result<(), Self::Error> {
-        self.restore_internal(id, source_sandbox, checkpoint, None, None)
+        self.restore_internal(id, source_sandbox, checkpoint, None, None, false)
     }
 
     fn restore_from_with_policy(
@@ -1192,7 +1750,7 @@ impl RuntimeControl for LinuxNamespaceRuntime {
         checkpoint: &CheckpointRef,
         policy: &SandboxPolicy,
     ) -> Result<(), Self::Error> {
-        self.restore_internal(id, source_sandbox, checkpoint, None, Some(policy))
+        self.restore_internal(id, source_sandbox, checkpoint, None, Some(policy), false)
     }
 
     fn restore_from_with_spec_and_policy(
@@ -1203,7 +1761,14 @@ impl RuntimeControl for LinuxNamespaceRuntime {
         checkpoint: &CheckpointRef,
         policy: &SandboxPolicy,
     ) -> Result<(), Self::Error> {
-        self.restore_internal(id, source_sandbox, checkpoint, Some(spec), Some(policy))
+        self.restore_internal(
+            id,
+            source_sandbox,
+            checkpoint,
+            Some(spec),
+            Some(policy),
+            false,
+        )
     }
 
     fn resume(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
@@ -1269,6 +1834,33 @@ impl RuntimeControl for LinuxNamespaceRuntime {
                     .as_ref()
                     .is_some_and(ProxyServerHandle::is_fenced)
         })
+    }
+
+    fn copy_host_file_into_sandbox(
+        &mut self,
+        id: &SandboxId,
+        host_src: &Path,
+        dest: &str,
+        mode: u32,
+    ) -> Result<Option<u64>, Self::Error> {
+        let sandbox = self
+            .sandboxes
+            .get(id)
+            .ok_or_else(|| LinuxNamespaceError::NotFound(id.clone()))?;
+        let host_dest = resolve_confined_rootfs_path(&sandbox.rootfs_dir, dest, true)
+            .map_err(|e| LinuxNamespaceError::CommandFailed(e.to_string()))?;
+        if let Some(parent) = host_dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let copied = fs::copy(host_src, &host_dest)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&host_dest, fs::Permissions::from_mode(mode & 0o7777))?;
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        Ok(Some(copied))
     }
 }
 
@@ -1351,7 +1943,52 @@ fn copy_tree_recursive(
         }
         let file_type = entry.file_type()?;
         let dst_path = dst_root.join(&child_rel);
-        if file_type.is_dir() {
+        if file_type.is_symlink() {
+            let target = fs::read_link(entry.path())?;
+            let targets_hidden = if target.is_relative() && !hides.is_empty() {
+                let mut stack: Vec<std::ffi::OsString> = Vec::new();
+                if let Some(parent) = child_rel.parent() {
+                    for comp in parent.components() {
+                        if let Component::Normal(part) = comp {
+                            stack.push(part.to_os_string());
+                        }
+                    }
+                }
+                let mut escaped = false;
+                for comp in target.components() {
+                    match comp {
+                        Component::CurDir => {}
+                        Component::ParentDir => {
+                            if stack.pop().is_none() {
+                                escaped = true;
+                                break;
+                            }
+                        }
+                        Component::Normal(part) => stack.push(part.to_os_string()),
+                        Component::RootDir | Component::Prefix(_) => {
+                            escaped = true;
+                            break;
+                        }
+                    }
+                }
+                if escaped {
+                    false
+                } else {
+                    let resolved_rel: PathBuf = stack.into_iter().collect();
+                    hides
+                        .iter()
+                        .any(|hide| resolved_rel == *hide || resolved_rel.starts_with(hide))
+                }
+            } else {
+                false
+            };
+            if !targets_hidden {
+                #[cfg(unix)]
+                {
+                    std::os::unix::fs::symlink(&target, &dst_path)?;
+                }
+            }
+        } else if file_type.is_dir() {
             total_bytes = total_bytes
                 .saturating_add(copy_tree_recursive(src_root, dst_root, &child_rel, hides)?);
         } else if file_type.is_file() {

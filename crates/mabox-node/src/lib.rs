@@ -142,8 +142,9 @@ pub use template_builder::{
 };
 
 pub use container::{
-    ContainerCapabilities, ContainerEngineKind, ContainerRuntime, ContainerRuntimeConfig,
-    ContainerRuntimeError, DEFAULT_LOCAL_CONTAINER_IMAGE, probe_container_capabilities,
+    ContainerCapabilities, ContainerCpusetMode, ContainerEngineKind, ContainerExecHandle,
+    ContainerGcReport, ContainerRuntime, ContainerRuntimeConfig, ContainerRuntimeError,
+    DEFAULT_LOCAL_CONTAINER_IMAGE, effective_container_pids_limit, probe_container_capabilities,
 };
 pub use engine_kit::{
     CachefilesCodecError, CachefilesDaemonStats, CachefilesDemandDaemon, CachefilesRequest,
@@ -174,8 +175,9 @@ pub use isolate::{
     build_workerd_capnp_config_with_network, probe_isolate_capabilities,
 };
 pub use linux_ns::{
-    LinuxNamespaceCapabilities, LinuxNamespaceConfig, LinuxNamespaceError, LinuxNamespaceRuntime,
-    discover_local_rootfs_dir, probe_linux_namespace_capabilities,
+    LinuxNamespaceCapabilities, LinuxNamespaceConfig, LinuxNamespaceError,
+    LinuxNamespaceExecHandle, LinuxNamespaceRuntime, discover_local_rootfs_dir,
+    probe_linux_namespace_capabilities,
 };
 pub use local::{
     ChaosAction, ChaosReport, InMemoryExecHandle, InMemoryRuntime, InMemoryRuntimeConfig,
@@ -209,8 +211,8 @@ pub use mabox_uffd::{
 };
 pub use runtime::{
     CloudRuntimePolicy, ConcurrentExecHandle, EgressHostsReader, FirecrackerHostReport,
-    GVisorCapabilities, HostRuntimeReport, LazyMemoryReport, ManagedRuntime, ManagedRuntimeError,
-    RuntimeBackendKind, RuntimeSelection, detect_local_host_memory_info,
+    GVisorCapabilities, HostRuntimeReport, LazyMemoryReport, LocalPipeExecSpec, ManagedRuntime,
+    ManagedRuntimeError, RuntimeBackendKind, RuntimeSelection, detect_local_host_memory_info,
     detect_local_host_memory_mib, parse_macos_vm_stat, probe_gvisor_capabilities,
     probe_host_runtime_report,
 };
@@ -906,6 +908,24 @@ pub trait RuntimeControl {
     /// Returns `true` when outbound network egress for `id` is currently fenced.
     fn is_egress_fenced(&self, _id: &SandboxId) -> bool {
         false
+    }
+
+    /// Optional fast path for copying a host file directly into `dest` inside
+    /// `id` (bypassing shell `argv` size limits during `template build --copy`,
+    /// Issue #288). Returns `Ok(Some(bytes_copied))` when handled natively, or
+    /// `Ok(None)` to fall back to chunked `exec` transfer.
+    ///
+    /// # Errors
+    ///
+    /// Returns the runtime-specific error if a native copy attempt fails.
+    fn copy_host_file_into_sandbox(
+        &mut self,
+        _id: &SandboxId,
+        _host_src: &Path,
+        _dest: &str,
+        _mode: u32,
+    ) -> Result<Option<u64>, Self::Error> {
+        Ok(None)
     }
 }
 
@@ -3782,6 +3802,7 @@ impl FirecrackerRuntime {
                     rootfs_digest: Some(rootfs_digest),
                     erofs_digest: None,
                     erofs_chunk_index_digest: None,
+                    artifacts_by_format: BTreeMap::new(),
                     golden_snapshot: None,
                     compat_class_id: Some(planned_compat_id),
                     golden_vcpu_count: None,
@@ -4291,6 +4312,7 @@ impl FirecrackerRuntime {
                 rootfs_digest: Some(rootfs_digest.clone()),
                 erofs_digest: None,
                 erofs_chunk_index_digest: None,
+                artifacts_by_format: BTreeMap::new(),
                 golden_snapshot: golden_snapshot.clone(),
                 compat_class_id: golden_compat_class_id.clone(),
                 golden_vcpu_count,
@@ -6779,6 +6801,13 @@ impl FirecrackerRuntime {
         policy: &SandboxPolicy,
     ) -> Result<(Option<ProxyServerHandle>, BTreeMap<String, String>), FirecrackerRuntimeError>
     {
+        if policy.network.egress_interception == mabox_control::EgressInterceptionMode::Transparent
+            && !policy.network.uses_tap_networking()
+        {
+            return Err(FirecrackerRuntimeError::Policy(
+                "transparent L7 egress interception on Firecracker requires TAP networking (network.mode = \"tap\"); airgapped microVMs use vsock proxy".to_owned(),
+            ));
+        }
         if !Self::policy_uses_builtin_proxy(policy) {
             return Ok((None, BTreeMap::new()));
         }

@@ -462,6 +462,22 @@ impl ControlTransport for DirectControlTransport {
         )
     }
 
+    async fn download_template_blob(
+        &self,
+        sha256: String,
+        dest_path: PathBuf,
+    ) -> Result<(), String> {
+        let Some(src) = self.server.template_blob_path(&sha256) else {
+            return Err(format!(
+                "template blob {sha256} not found on local control server"
+            ));
+        };
+        tokio::fs::copy(&src, &dest_path)
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("failed staging local template blob {sha256}: {e}"))
+    }
+
     async fn post_data_rpc_chunk(&self, rpc_id: String, chunk: Vec<u8>) -> Result<(), String> {
         if self
             .server
@@ -741,7 +757,14 @@ pub async fn start_dev_server(
         active_long_poll_grace: Duration::ZERO,
         idle_poll_initial: Duration::from_millis(25),
         idle_poll_max: Duration::from_millis(250),
-        local_gc_interval: None,
+        local_gc_interval: match std::env::var("MABOX_DEV_GC_INTERVAL_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+        {
+            Some(0) => None,
+            Some(secs) => Some(Duration::from_secs(secs)),
+            None => Some(Duration::from_secs(300)),
+        },
         remote_gc_interval: None,
         cloud_only: false,
         cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),

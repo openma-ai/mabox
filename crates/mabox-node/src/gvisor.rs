@@ -1713,7 +1713,16 @@ pub fn build_gvisor_oci_spec_json_with_options(
             "destination": "/dev/shm",
             "type": "tmpfs",
             "source": "shm",
-            "options": ["nosuid", "noexec", "nodev", "mode=1777", "size=65536k"]
+            "options": [
+                "nosuid",
+                "noexec",
+                "nodev",
+                "mode=1777",
+                policy.shm_size_bytes.map_or_else(
+                    || "size=65536k".to_owned(),
+                    |bytes| format!("size={bytes}")
+                )
+            ]
         }),
         json!({
             "destination": "/sys",
@@ -1748,11 +1757,16 @@ pub fn build_gvisor_oci_spec_json_with_options(
     if let Some(swap_max_bytes) = overrides.memory_swap_max_bytes {
         memory_resources["swap"] = json!(memory_limit_bytes.saturating_add(swap_max_bytes));
     }
+    let effective_pids_limit = policy
+        .pids_limit
+        .and_then(|v| i64::try_from(v).ok())
+        .unwrap_or(pids_limit)
+        .max(16);
     let mut resources = json!({
         "cpu": cpu_resources,
         "memory": memory_resources,
         "pids": {
-            "limit": pids_limit.max(16)
+            "limit": effective_pids_limit
         }
     });
     let mut unified = serde_json::Map::new();
@@ -1973,6 +1987,15 @@ pub fn build_gvisor_oci_spec_json_with_options(
         "mounts": mounts,
         "linux": linux
     });
+    if let Some(nofile) = policy.rlimit_nofile {
+        spec_doc["process"]["rlimits"] = json!([
+            {
+                "type": "RLIMIT_NOFILE",
+                "hard": nofile,
+                "soft": nofile
+            }
+        ]);
+    }
     let mut annotations = serde_json::Map::new();
     if !allocated_gpus.is_empty() {
         annotations.insert(GVISOR_NVPROXY_ANNOTATION.to_owned(), json!("true"));
@@ -2893,6 +2916,7 @@ struct StartedGVisorProxy {
     handle: Option<ProxyServerHandle>,
     env: BTreeMap<String, String>,
     port: Option<u16>,
+    transparent_ports: Option<crate::engine_kit::TransparentEgressPorts>,
 }
 
 #[derive(Default)]
@@ -2942,6 +2966,18 @@ pub struct GVisorRuntime {
 }
 
 impl GVisorRuntime {
+    /// Returns the `runsc` binary path configured for this runtime.
+    #[must_use]
+    pub fn runsc_bin(&self) -> &Path {
+        &self.config.runsc_bin
+    }
+
+    /// Returns `true` when `id` is tracked by this runtime.
+    #[must_use]
+    pub fn contains_sandbox(&self, id: &SandboxId) -> bool {
+        self.sandboxes.contains_key(id)
+    }
+
     /// Creates an empty gVisor runtime initialized with its shared [`EnginePlatform`].
     #[must_use]
     pub fn new(mut config: GVisorRuntimeConfig) -> Self {
@@ -3818,6 +3854,7 @@ impl GVisorRuntime {
             rootfs_digest: Some(rootfs_digest),
             erofs_digest,
             erofs_chunk_index_digest,
+            artifacts_by_format: BTreeMap::new(),
             golden_snapshot,
             compat_class_id,
             golden_vcpu_count,
@@ -3999,6 +4036,7 @@ impl GVisorRuntime {
                     host_ip,
                     container_ip,
                     proxy_port: rec.proxy_port,
+                    transparent_egress: None,
                     imds_blocked: true,
                     nft_table,
                     ruleset_path: rec.bundle_dir.join("nftables.conf"),
@@ -4250,9 +4288,17 @@ impl GVisorRuntime {
         rootfs_dir: &Path,
         bind_ip: IpAddr,
         advertise_ip: IpAddr,
+        supports_transparent: bool,
     ) -> Result<StartedGVisorProxy, GVisorRuntimeError> {
         let mut normalized = policy.clone();
         normalized.ensure_secret_placeholders();
+        let mode = normalized.network.egress_interception;
+        if mode == mabox_control::EgressInterceptionMode::Transparent && !supports_transparent {
+            return Err(GVisorRuntimeError::InvalidBundle(
+                "transparent L7 egress interception requires gVisor Sandbox networking mode"
+                    .to_owned(),
+            ));
+        }
         if !Self::policy_uses_builtin_proxy(&normalized) {
             return Ok(StartedGVisorProxy::default());
         }
@@ -4284,44 +4330,61 @@ impl GVisorRuntime {
             }
         });
 
-        let bind_addr = SocketAddr::new(bind_ip, 0);
-        let handle = EgressProxyServer::spawn_tcp(bind_addr, proxy_policy, Some(audit))?;
-        let Some(bound_addr) = handle.local_addr() else {
-            let mut handle = handle;
-            handle.shutdown();
-            return Err(GVisorRuntimeError::InvalidBundle(
-                "TCP egress proxy did not report a bound local address".to_owned(),
-            ));
+        let use_transparent =
+            supports_transparent && mode != mabox_control::EgressInterceptionMode::ExplicitProxy;
+        let expose_explicit = mode != mabox_control::EgressInterceptionMode::Transparent;
+        let handle = if use_transparent {
+            let explicit_addr = expose_explicit.then(|| SocketAddr::new(bind_ip, 0));
+            EgressProxyServer::spawn_transparent(bind_ip, explicit_addr, proxy_policy, Some(audit))?
+        } else {
+            let bind_addr = SocketAddr::new(bind_ip, 0);
+            EgressProxyServer::spawn_tcp(bind_addr, proxy_policy, Some(audit))?
         };
-        let port = bound_addr.port();
-        let proxy_url = format!("http://{advertise_ip}:{port}");
+        let port = handle.local_addr().map(|a| a.port());
+        let transparent_ports =
+            handle
+                .transparent_addrs()
+                .map(|addrs| crate::engine_kit::TransparentEgressPorts {
+                    dns_port: addrs.dns_addr.port(),
+                    http_port: addrs.http_addr.port(),
+                    tls_port: addrs.tls_addr.port(),
+                });
 
-        let ca_dst = rootfs_dir.join(GVISOR_PROXY_CA_REL);
-        if let Some(parent) = ca_dst.parent() {
-            fs::create_dir_all(parent)?;
+        let needs_mitm_ca = crate::egress_proxy::policy_requires_mitm_ca(&normalized);
+        if needs_mitm_ca {
+            let ca_dst = rootfs_dir.join(GVISOR_PROXY_CA_REL);
+            if let Some(parent) = ca_dst.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&ca_dst, handle.ca_cert_pem())?;
         }
-        fs::write(&ca_dst, handle.ca_cert_pem())?;
 
-        proxy_env.insert("HTTP_PROXY".to_owned(), proxy_url.clone());
-        proxy_env.insert("HTTPS_PROXY".to_owned(), proxy_url.clone());
-        proxy_env.insert("http_proxy".to_owned(), proxy_url.clone());
-        proxy_env.insert("https_proxy".to_owned(), proxy_url);
-        proxy_env.insert("NO_PROXY".to_owned(), "127.0.0.1,localhost".to_owned());
-        proxy_env.insert("SSL_CERT_FILE".to_owned(), GVISOR_PROXY_CA_PATH.to_owned());
-        proxy_env.insert(
-            "NODE_EXTRA_CA_CERTS".to_owned(),
-            GVISOR_PROXY_CA_PATH.to_owned(),
-        );
-        proxy_env.insert("CURL_CA_BUNDLE".to_owned(), GVISOR_PROXY_CA_PATH.to_owned());
-        proxy_env.insert(
-            "REQUESTS_CA_BUNDLE".to_owned(),
-            GVISOR_PROXY_CA_PATH.to_owned(),
-        );
+        if let Some(p) = port {
+            let proxy_url = format!("http://{advertise_ip}:{p}");
+            proxy_env.insert("HTTP_PROXY".to_owned(), proxy_url.clone());
+            proxy_env.insert("HTTPS_PROXY".to_owned(), proxy_url.clone());
+            proxy_env.insert("http_proxy".to_owned(), proxy_url.clone());
+            proxy_env.insert("https_proxy".to_owned(), proxy_url);
+            proxy_env.insert("NO_PROXY".to_owned(), "127.0.0.1,localhost".to_owned());
+        }
+        if needs_mitm_ca {
+            proxy_env.insert("SSL_CERT_FILE".to_owned(), GVISOR_PROXY_CA_PATH.to_owned());
+            proxy_env.insert(
+                "NODE_EXTRA_CA_CERTS".to_owned(),
+                GVISOR_PROXY_CA_PATH.to_owned(),
+            );
+            proxy_env.insert("CURL_CA_BUNDLE".to_owned(), GVISOR_PROXY_CA_PATH.to_owned());
+            proxy_env.insert(
+                "REQUESTS_CA_BUNDLE".to_owned(),
+                GVISOR_PROXY_CA_PATH.to_owned(),
+            );
+        }
 
         Ok(StartedGVisorProxy {
             handle: Some(handle),
             env: proxy_env,
-            port: Some(port),
+            port,
+            transparent_ports,
         })
     }
 
@@ -4594,18 +4657,22 @@ impl GVisorRuntime {
                 handle: mut proxy_handle,
                 env: mut proxy_env,
                 port: proxy_port,
+                transparent_ports,
             } = self.start_egress_proxy_if_needed(
                 id,
                 policy,
                 rootfs_dir,
                 bind_ip,
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
+                true,
             )?;
 
-            match self
-                .platform
-                .acquire_network(&policy.network, proxy_port, bundle_dir)
-            {
+            match self.platform.acquire_network_with_transparent(
+                &policy.network,
+                proxy_port,
+                transparent_ports,
+                bundle_dir,
+            ) {
                 Ok(att) => {
                     if let Some(port) = proxy_port {
                         let proxy_url = format!("http://{}:{port}", att.host_ip);
@@ -4650,6 +4717,7 @@ impl GVisorRuntime {
                 rootfs_dir,
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
+                false,
             )?;
             return Ok(PreparedGVisorNetwork {
                 network: None,

@@ -106,6 +106,8 @@ pub(crate) struct CreateFlags {
     pub(crate) renewal_window_ms: u64,
     pub(crate) deny_network: bool,
     pub(crate) allow_private_ips: bool,
+    pub(crate) egress_interception_mode: mabox_control::EgressInterceptionMode,
+    pub(crate) pids_limit: Option<u64>,
     pub(crate) network_mode: NetworkMode,
     pub(crate) net_rules: Vec<NetworkRule>,
     pub(crate) allowed_hosts: Vec<String>,
@@ -136,6 +138,8 @@ impl Default for CreateFlags {
             renewal_window_ms: 30_000,
             deny_network: false,
             allow_private_ips: false,
+            egress_interception_mode: mabox_control::EgressInterceptionMode::Auto,
+            pids_limit: None,
             network_mode: NetworkMode::Airgapped,
             net_rules: Vec::new(),
             allowed_hosts: Vec::new(),
@@ -164,6 +168,7 @@ impl CreateFlags {
             || !self.allowed_hosts.is_empty()
             || !self.blocked_hosts.is_empty()
             || self.allow_private_ips
+            || self.egress_interception_mode != mabox_control::EgressInterceptionMode::Auto
             || self.network_mode != NetworkMode::Airgapped
             || !self.net_rules.is_empty()
         {
@@ -182,6 +187,7 @@ impl CreateFlags {
                 allowed_hosts: self.allowed_hosts.clone(),
                 blocked_hosts: self.blocked_hosts.clone(),
                 allow_private_ips: self.allow_private_ips,
+                egress_interception: self.egress_interception_mode,
                 mode: self.network_mode,
                 ..NetworkPolicy::default()
             }
@@ -194,6 +200,7 @@ impl CreateFlags {
             harness: self.harness.clone(),
             pool: self.pool.clone().unwrap_or_default(),
             disk_size_mib: self.disk_size_mib,
+            pids_limit: self.pids_limit,
             autopause: mabox_control::AutopausePolicy::default(),
             network,
             vaults: Vec::new(),
@@ -239,7 +246,17 @@ async fn dispatch_cli(raw_args: &[String]) -> Result<ExitCode, String> {
             print_help();
             Ok(ExitCode::SUCCESS)
         }
+        "-V" | "--version" | "version" => {
+            print_version(globals.json_output || args.iter().any(|a| a == "--json"))?;
+            Ok(ExitCode::SUCCESS)
+        }
         "doctor" => {
+            if args_request_help_before_separator(args) {
+                println!(
+                    "Usage: mabox doctor [--json]\n\nCheck KVM/Firecracker, Apple VZ, Linux namespaces, gVisor, WSL2, and container runtime readiness."
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
             let json_flag = globals.json_output || args.iter().any(|a| a == "--json");
             cmd_doctor(json_flag)?;
             Ok(ExitCode::SUCCESS)
@@ -253,11 +270,29 @@ async fn dispatch_cli(raw_args: &[String]) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         "create" | "up" => {
+            if args_request_help_before_separator(args) {
+                print_create_or_run_help(command);
+                return Ok(ExitCode::SUCCESS);
+            }
             cmd_create(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
         }
-        "run" => cmd_run(&mut globals, args).await,
-        "exec" => cmd_exec(&mut globals, args).await,
+        "run" => {
+            if args_request_help_before_separator(args) {
+                print_create_or_run_help("run");
+                return Ok(ExitCode::SUCCESS);
+            }
+            cmd_run(&mut globals, args).await
+        }
+        "exec" => {
+            if args_request_help_before_separator(args) {
+                println!(
+                    "Usage: mabox exec <SANDBOX> [--cwd DIR] [--env K=V]... [--timeout-ms MS] [--stream] [--detach] -- <CMD...>\n\nExecute a command inside a running sandbox."
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+            cmd_exec(&mut globals, args).await
+        }
         "kill" | "signal" | "cancel" => {
             cmd_kill(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
@@ -267,18 +302,42 @@ async fn dispatch_cli(raw_args: &[String]) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         "pause" => {
+            if args_request_help_before_separator(args) {
+                println!(
+                    "Usage: mabox pause <SANDBOX> [--checkpoint ID] [--no-wait] [--timeout-ms MS]\n\nPause a running sandbox and commit a durable checkpoint."
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
             cmd_pause(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
         }
         "resume" => {
+            if args_request_help_before_separator(args) {
+                println!(
+                    "Usage: mabox resume <SANDBOX> [--no-wait] [--timeout-ms MS]\n\nResume a paused sandbox."
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
             cmd_resume(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
         }
         "restore" => {
+            if args_request_help_before_separator(args) {
+                println!(
+                    "Usage: mabox restore <SANDBOX> --checkpoint <ID> [--mode memory|disk|auto] [--vcpu N] [--memory-mib MIB] [--disk-size-mib MIB] [--no-wait]\n\nRestore or roll back a sandbox to a saved checkpoint."
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
             cmd_restore(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
         }
         "fork" => {
+            if args_request_help_before_separator(args) {
+                println!(
+                    "Usage: mabox fork <SOURCE_SANDBOX> --checkpoint <ID> [--id NEW_ID] [--mode memory|disk|auto] [--vcpu N] [--memory-mib MIB] [--disk-size-mib MIB] [--no-wait]\n\nFork a new sandbox from an existing checkpoint."
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
             cmd_fork(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
         }
@@ -291,18 +350,42 @@ async fn dispatch_cli(raw_args: &[String]) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         "quotas" | "quota" => {
+            if args_request_help_before_separator(args) {
+                println!(
+                    "Usage: mabox quotas [--tenant TENANT] [--json]\n\nInspect live tenant quota usage and configured ceilings."
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
             cmd_quotas(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
         }
         "rm" | "destroy" => {
+            if args_request_help_before_separator(args) {
+                println!(
+                    "Usage: mabox rm <SANDBOX> [--no-wait] [--timeout-ms MS]\n\nDestroy a sandbox and release its compute slot."
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
             cmd_destroy(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
         }
         "ps" | "ls" => {
+            if args_request_help_before_separator(args) {
+                println!(
+                    "Usage: mabox ps [--status STATE] [--node NODE_ID] [--label K=V]... [--limit N] [--cursor TOKEN] [--all] [--json]\n\nList sandboxes for the active tenant."
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
             cmd_ps(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
         }
         "ops" | "operations" => {
+            if args_request_help_before_separator(args) {
+                println!(
+                    "Usage: mabox ops [--sandbox ID] [--kind KIND] [--phase PHASE] [--limit N] [--cursor TOKEN] [--all] [--json]\n\nList control-plane operations."
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
             cmd_ops(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
         }
@@ -319,6 +402,12 @@ async fn dispatch_cli(raw_args: &[String]) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         "profiles" => {
+            if args_request_help_before_separator(args) {
+                println!(
+                    "Usage: mabox profiles [--json]\n\nList available workload trimming profiles."
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
             cmd_profiles(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
         }
@@ -331,6 +420,10 @@ async fn dispatch_cli(raw_args: &[String]) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         "promote" => {
+            if args_request_help_before_separator(args) {
+                print_promote_help();
+                return Ok(ExitCode::SUCCESS);
+            }
             cmd_promote(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
         }
@@ -338,10 +431,22 @@ async fn dispatch_cli(raw_args: &[String]) -> Result<ExitCode, String> {
         "duck" => duck_cli::cmd_duck(&mut globals, args).await,
         "git" => git_cli::cmd_git(&mut globals, args).await,
         "inspect" => {
+            if args_request_help_before_separator(args) {
+                println!(
+                    "Usage: mabox inspect <SANDBOX> [--json]\n\nPrint the full JSON record for one sandbox."
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
             cmd_inspect(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
         }
         "cp" => {
+            if args_request_help_before_separator(args) {
+                println!(
+                    "Usage: mabox cp <LOCAL_PATH> <SANDBOX>:/GUEST/PATH\n       mabox cp <SANDBOX>:/GUEST/PATH <LOCAL_PATH>\n\nCopy a file between the host and a running sandbox."
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
             cmd_cp(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
         }
@@ -389,6 +494,48 @@ fn take_value(args: &[String], index: &mut usize, flag: &str) -> Result<String, 
         .ok_or_else(|| format!("missing value for {flag}"))?;
     *index += 1;
     Ok(value.clone())
+}
+
+/// Returns `true` if `args` contains `-h` or `--help` strictly before any `--`
+/// argument separator so guest commands like `mabox exec sb -- ls --help` pass
+/// `--help` straight through to the guest process (Issue #289).
+pub(crate) fn args_request_help_before_separator(args: &[String]) -> bool {
+    for arg in args {
+        if arg == "--" {
+            return false;
+        }
+        if arg == "-h" || arg == "--help" {
+            return true;
+        }
+    }
+    false
+}
+
+fn print_version(json_output: bool) -> Result<(), String> {
+    let version = env!("CARGO_PKG_VERSION");
+    if json_output {
+        let rendered = serde_json::to_string_pretty(&json!({
+            "name": "mabox",
+            "version": version,
+        }))
+        .map_err(|e| e.to_string())?;
+        println!("{rendered}");
+    } else {
+        println!("mabox {version}");
+    }
+    Ok(())
+}
+
+fn print_create_or_run_help(command: &str) {
+    if command == "run" {
+        println!(
+            "Usage: mabox run [OPTIONS] -- <CMD...>\n\nRun one command in an ephemeral sandbox and destroy it on exit.\n\nCOMMON OPTIONS\n  --template ID                     Launch from a Ready template\n  --image REF                       OCI image or rootfs path\n  --vcpu N                          Guest vCPU count (default 1)\n  --memory MIB                      Guest memory MiB (default 256)\n  --pids-limit N                    Override guest/container PID limit\n  --allow-host HOST                 Allow L7 egress host (repeatable)\n  --block-host HOST                 Block L7 egress host (repeatable)\n  --allow-private-ips               Allow RFC1918/private egress (IMDS always blocked)\n  --egress-mode auto|explicit|transparent\n                                    L7 egress interception mode (default auto)\n  --shadow HOST:/GUEST[:ro]         Mount isolated CoW shadow directory\n  --hide PATTERN                    Hide relative paths inside shadow mounts\n  --secret ENV=ref@host1,host2      Placeholder-injected egress secret\n  --stream                          Stream stdout/stderr live\n  --no-wait                         Return immediately without waiting"
+        );
+    } else {
+        println!(
+            "Usage: mabox {command} [OPTIONS]\n\nCreate, assign, and wait for a sandbox.\n\nCOMMON OPTIONS\n  --id SANDBOX_ID                   Explicit sandbox identifier\n  --template ID                     Launch from a Ready template\n  --image REF                       OCI image or rootfs path\n  --profile NAME                    Runtime profile\n  --pool POOL                       Target worker pool\n  --vcpu N                          Guest vCPU count (default 1)\n  --memory MIB                      Guest memory MiB (default 256)\n  --disk-mib MIB                    Writable rootfs size in MiB\n  --pids-limit N                    Override guest/container PID limit\n  --allow-host HOST                 Allow L7 egress host (repeatable)\n  --block-host HOST                 Block L7 egress host (repeatable)\n  --deny-network                    Default-deny outbound egress\n  --allow-private-ips               Allow RFC1918/private egress (IMDS always blocked)\n  --egress-mode auto|explicit|transparent\n                                    L7 egress interception mode (default auto)\n  --shadow HOST:/GUEST[:ro]         Mount isolated CoW shadow directory\n  --mount HOST:/GUEST[:ro]          Mount host path directly\n  --hide PATTERN                    Hide relative paths inside shadow mounts\n  --secret ENV=ref@host1,host2      Placeholder-injected egress secret\n  -l, --label K=V                   Attach metadata label (repeatable)\n  --ephemeral                       Local-only ephemeral checkpoint durability\n  --no-wait                         Return immediately without waiting"
+        );
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -472,6 +619,38 @@ fn cmd_doctor(json_output: bool) -> Result<(), String> {
         )
     };
     println!("  Linux Namespaces:     {linux_ns_status}");
+    let gvisor_status = if report.gvisor.available {
+        let mkfs_erofs = env::var_os("PATH").is_some_and(|paths| {
+            env::split_paths(&paths).any(|dir| dir.join("mkfs.erofs").is_file())
+        });
+        format!(
+            "ready (version={} erofs={} overlay2={} mkfs_erofs={} nvproxy={})",
+            report.gvisor.version.as_deref().unwrap_or("unknown"),
+            report.gvisor.erofs.supported,
+            report.gvisor.erofs.overlay2_supported,
+            mkfs_erofs,
+            report.gvisor.nvproxy_available,
+        )
+    } else if report.os == "linux" {
+        format!(
+            "unavailable ({}; install via `sudo MABOX_INSTALL_ONLY=true deploy/production/setup-worker-gvisor.sh`)",
+            report
+                .gvisor
+                .detail
+                .as_deref()
+                .unwrap_or("runsc not found in PATH")
+        )
+    } else {
+        format!(
+            "unavailable ({})",
+            report
+                .gvisor
+                .detail
+                .as_deref()
+                .unwrap_or("gVisor is Linux-only")
+        )
+    };
+    println!("  gVisor (runsc):       {gvisor_status}");
     let wsl_status = if report.wsl.available {
         format!(
             "ready (distro={} nested_kvm={})",
@@ -2011,14 +2190,16 @@ async fn cmd_snapshot(globals: &mut GlobalOpts, args: &[String]) -> Result<(), S
         print_snapshot_help();
         return Ok(());
     };
+    if matches!(subcmd.as_str(), "-h" | "--help" | "help")
+        || args_request_help_before_separator(rest)
+    {
+        print_snapshot_help();
+        return Ok(());
+    }
     match subcmd.as_str() {
         "ls" | "list" => cmd_snapshot_ls(globals, rest).await,
         "inspect" | "get" => cmd_snapshot_inspect(globals, rest).await,
         "rm" | "delete" => cmd_snapshot_rm(globals, rest).await,
-        "-h" | "--help" | "help" => {
-            print_snapshot_help();
-            Ok(())
-        }
         other => Err(format!(
             "unknown snapshot subcommand {other:?}; use `ls`, `inspect`, or `rm`"
         )),
@@ -2642,16 +2823,19 @@ async fn cmd_ops(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String
 }
 
 async fn cmd_nodes(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    const NODE_HELP: &str = "USAGE\n  mabox node [ls|cordon|uncordon|drain] [ARGS]\n\nSUBCOMMANDS\n  ls                                   List worker nodes, lifecycle state, release, and capacity\n  cordon <NODE_ID> [--reason TEXT]     Stop scheduling new sandboxes on a node\n  uncordon <NODE_ID>                   Return a cordoned/draining node to active scheduling\n  drain <NODE_ID> [--reason TEXT] [--deadline-ms MS] [--max-migrations N] [--dry-run]\n                                       Cordon a node and drain sandboxes respecting disruption policy";
+    if args_request_help_before_separator(args) {
+        println!("{NODE_HELP}");
+        return Ok(());
+    }
     if let Some((subcmd, rest)) = args.split_first() {
         match subcmd.as_str() {
             "ls" | "list" => return cmd_nodes_list(globals, rest).await,
             "cordon" => return cmd_node_cordon(globals, rest).await,
             "uncordon" => return cmd_node_uncordon(globals, rest).await,
             "drain" => return cmd_node_drain(globals, rest).await,
-            "-h" | "--help" | "help" => {
-                println!(
-                    "USAGE\n  mabox node [ls|cordon|uncordon|drain] [ARGS]\n\nSUBCOMMANDS\n  ls                                   List worker nodes, lifecycle state, release, and capacity\n  cordon <NODE_ID> [--reason TEXT]     Stop scheduling new sandboxes on a node\n  uncordon <NODE_ID>                   Return a cordoned/draining node to active scheduling\n  drain <NODE_ID> [--reason TEXT] [--deadline-ms MS] [--max-migrations N] [--dry-run]\n                                       Cordon a node and drain sandboxes respecting disruption policy"
-                );
+            "help" => {
+                println!("{NODE_HELP}");
                 return Ok(());
             }
             other if !other.starts_with('-') => {
@@ -2896,6 +3080,11 @@ async fn cmd_node_drain(globals: &mut GlobalOpts, args: &[String]) -> Result<(),
 }
 
 async fn cmd_release(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    const RELEASE_HELP: &str = "USAGE\n  mabox release <register|ls|inspect> [ARGS]\n\nSUBCOMMANDS\n  register <MANIFEST.json>   Register an immutable ReleaseManifest bundle\n  ls                         List registered releases newest first\n  inspect <RELEASE_ID>       Print full JSON manifest for one release";
+    if args_request_help_before_separator(args) {
+        println!("{RELEASE_HELP}");
+        return Ok(());
+    }
     let Some((subcmd, rest)) = args.split_first() else {
         return cmd_release_list(globals, &[]).await;
     };
@@ -2903,10 +3092,8 @@ async fn cmd_release(globals: &mut GlobalOpts, args: &[String]) -> Result<(), St
         "ls" | "list" => cmd_release_list(globals, rest).await,
         "register" => cmd_release_register(globals, rest).await,
         "inspect" | "get" => cmd_release_inspect(globals, rest).await,
-        "-h" | "--help" | "help" => {
-            println!(
-                "USAGE\n  mabox release <register|ls|inspect> [ARGS]\n\nSUBCOMMANDS\n  register <MANIFEST.json>   Register an immutable ReleaseManifest bundle\n  ls                         List registered releases newest first\n  inspect <RELEASE_ID>       Print full JSON manifest for one release"
-            );
+        "help" => {
+            println!("{RELEASE_HELP}");
             Ok(())
         }
         other => Err(format!(
@@ -3049,6 +3236,11 @@ async fn cmd_release_inspect(globals: &mut GlobalOpts, args: &[String]) -> Resul
 }
 
 async fn cmd_rollout(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    const ROLLOUT_HELP: &str = "USAGE\n  mabox rollout <start|ls|status|promote|pause|resume|rollback> [ARGS]\n\nSUBCOMMANDS\n  start --target <RELEASE_ID> [--pool POOL] [--from RELEASE_ID] [--strategy auto|in_place_reattach|surge_and_drain] [--max-surge N]\n  ls [--pool POOL]                     List rollouts\n  status <ROLLOUT_ID>                  Inspect live rollout phase, waves, and SLO evaluation\n  promote <ROLLOUT_ID> [--force]       Evaluate SLO gates and advance to the next phase/wave\n  pause <ROLLOUT_ID>                   Pause an active rollout\n  resume <ROLLOUT_ID>                  Resume a paused rollout\n  rollback <ROLLOUT_ID> [--reason TXT] Instant rollback: cordon v_new and uncordon v_old";
+    if args_request_help_before_separator(args) {
+        println!("{ROLLOUT_HELP}");
+        return Ok(());
+    }
     let Some((subcmd, rest)) = args.split_first() else {
         return cmd_rollout_list(globals, &[]).await;
     };
@@ -3060,10 +3252,8 @@ async fn cmd_rollout(globals: &mut GlobalOpts, args: &[String]) -> Result<(), St
         "pause" => cmd_rollout_simple_action(globals, rest, "pause").await,
         "resume" => cmd_rollout_simple_action(globals, rest, "resume").await,
         "rollback" => cmd_rollout_rollback(globals, rest).await,
-        "-h" | "--help" | "help" => {
-            println!(
-                "USAGE\n  mabox rollout <start|ls|status|promote|pause|resume|rollback> [ARGS]\n\nSUBCOMMANDS\n  start --target <RELEASE_ID> [--pool POOL] [--from RELEASE_ID] [--strategy auto|in_place_reattach|surge_and_drain] [--max-surge N]\n  ls [--pool POOL]                     List rollouts\n  status <ROLLOUT_ID>                  Inspect live rollout phase, waves, and SLO evaluation\n  promote <ROLLOUT_ID> [--force]       Evaluate SLO gates and advance to the next phase/wave\n  pause <ROLLOUT_ID>                   Pause an active rollout\n  resume <ROLLOUT_ID>                  Resume a paused rollout\n  rollback <ROLLOUT_ID> [--reason TXT] Instant rollback: cordon v_new and uncordon v_old"
-            );
+        "help" => {
+            println!("{ROLLOUT_HELP}");
             Ok(())
         }
         other => Err(format!(
@@ -3433,11 +3623,13 @@ async fn cmd_template(globals: &mut GlobalOpts, args: &[String]) -> Result<(), S
         print_template_help();
         return Ok(());
     };
+    if matches!(subcmd.as_str(), "-h" | "--help" | "help")
+        || args_request_help_before_separator(rest)
+    {
+        print_template_help();
+        return Ok(());
+    }
     match subcmd.as_str() {
-        "-h" | "--help" | "help" => {
-            print_template_help();
-            Ok(())
-        }
         "build" | "create" => cmd_template_build(globals, rest).await,
         "ls" | "list" => cmd_template_ls(globals, rest).await,
         "inspect" | "get" => cmd_template_inspect(globals, rest).await,
@@ -3564,10 +3756,17 @@ fn resolve_template_preset(name: &str) -> Result<TemplatePresetDefaults, String>
     }
 }
 
+/// Single-file inline base64 threshold for `mabox template build --copy`.
+/// Larger files stream via `POST /v1/templates/blobs` (`blob://<sha256>`),
+/// keeping the `/v1/templates` JSON body tiny and supporting >100 MB binaries (Issue #288).
+const INLINE_TEMPLATE_COPY_MAX_BYTES: u64 = 64 * 1024;
+const INLINE_TEMPLATE_COPY_TOTAL_MAX_BYTES: u64 = 256 * 1024;
+
 struct ParsedTemplateBuild {
     template_id: String,
     alias: Option<String>,
     spec: TemplateSpec,
+    pending_copy_uploads: Vec<(String, PathBuf)>,
     timeout_ms: u64,
     wait_for_ready: bool,
 }
@@ -3583,6 +3782,8 @@ fn parse_template_build_args(
     let mut preset_name: Option<String> = None;
     let mut alias: Option<String> = None;
     let mut steps: Vec<TemplateBuildStep> = Vec::new();
+    let mut pending_copy_uploads: Vec<(String, PathBuf)> = Vec::new();
+    let mut inline_copy_bytes_used: u64 = 0;
     let mut env_acc: BTreeMap<String, String> = BTreeMap::new();
     let mut build_hosts: Vec<String> = Vec::new();
     let mut registry_auth_ref: Option<String> = None;
@@ -3646,13 +3847,45 @@ fn parse_template_build_args(
             "--copy" => {
                 let raw = take_value(args, &mut i, "--copy")?;
                 let (local_path, dest) = parse_copy_flag(&raw)?;
-                let bytes = fs::read(&local_path)
-                    .map_err(|e| format!("failed to read --copy source {local_path}: {e}"))?;
-                steps.push(TemplateBuildStep::Copy {
-                    dest,
-                    content_base64: base64_encode(&bytes),
-                    mode: None,
-                });
+                let meta = fs::metadata(&local_path)
+                    .map_err(|e| format!("failed to stat --copy source {local_path}: {e}"))?;
+                if !meta.is_file() {
+                    return Err(format!("--copy source {local_path} is not a regular file"));
+                }
+                #[cfg(unix)]
+                let mode = {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let bits = meta.permissions().mode() & 0o777;
+                    (bits & 0o111 != 0).then_some(bits)
+                };
+                #[cfg(not(unix))]
+                let mode = None;
+
+                let file_len = meta.len();
+                let next_inline_total = inline_copy_bytes_used.saturating_add(file_len);
+                if file_len <= INLINE_TEMPLATE_COPY_MAX_BYTES
+                    && next_inline_total <= INLINE_TEMPLATE_COPY_TOTAL_MAX_BYTES
+                {
+                    let bytes = fs::read(&local_path)
+                        .map_err(|e| format!("failed to read --copy source {local_path}: {e}"))?;
+                    inline_copy_bytes_used = next_inline_total;
+                    steps.push(TemplateBuildStep::Copy {
+                        dest,
+                        content_base64: base64_encode(&bytes),
+                        content_blob_ref: None,
+                        mode,
+                    });
+                } else {
+                    let placeholder_key = format!("local-upload://{}", pending_copy_uploads.len());
+                    pending_copy_uploads
+                        .push((placeholder_key.clone(), PathBuf::from(&local_path)));
+                    steps.push(TemplateBuildStep::Copy {
+                        dest,
+                        content_base64: String::new(),
+                        content_blob_ref: Some(placeholder_key),
+                        mode,
+                    });
+                }
             }
             "--start-cmd" => {
                 let cmd = take_value(args, &mut i, "--start-cmd")?;
@@ -3827,21 +4060,55 @@ fn parse_template_build_args(
         template_id,
         alias,
         spec,
+        pending_copy_uploads,
         timeout_ms,
         wait_for_ready,
     })
 }
 
+#[allow(clippy::too_many_lines)]
 async fn cmd_template_build(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
     let ParsedTemplateBuild {
         template_id,
         alias,
-        spec,
+        mut spec,
+        pending_copy_uploads,
         timeout_ms,
         wait_for_ready,
     } = parse_template_build_args(globals, args)?;
 
     let client = globals.client()?;
+    if !pending_copy_uploads.is_empty() {
+        let mut uploaded_refs: BTreeMap<String, String> = BTreeMap::new();
+        for (placeholder, local_path) in &pending_copy_uploads {
+            let resp = client
+                .post_file_stream("/v1/templates/blobs", local_path)
+                .await
+                .map_err(|e| {
+                    format!("failed to upload --copy file {}: {e}", local_path.display())
+                })?;
+            let blob_ref = resp["blob_ref"]
+                .as_str()
+                .ok_or_else(|| {
+                    format!(
+                        "missing blob_ref from /v1/templates/blobs for {}",
+                        local_path.display()
+                    )
+                })?
+                .to_owned();
+            uploaded_refs.insert(placeholder.clone(), blob_ref);
+        }
+        for step in &mut spec.steps {
+            if let TemplateBuildStep::Copy {
+                content_blob_ref: Some(blob_ref),
+                ..
+            } = step
+                && let Some(resolved) = uploaded_refs.get(blob_ref.as_str())
+            {
+                *blob_ref = resolved.clone();
+            }
+        }
+    }
     let mut payload = json!({
         "tenant": globals.tenant,
         "template_id": template_id,
@@ -4558,8 +4825,115 @@ async fn cmd_pipe(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode,
                     })?;
             local_attach::attach_vsock_pipe(&vsock_socket, program, prog_args, cwd, env_vars).await
         }
+        RuntimeBackendKind::Container => {
+            let engine = meta.container_engine.unwrap_or_else(|| "docker".to_owned());
+            let sb = SandboxId::new(sandbox_id.clone()).map_err(|e| e.to_string())?;
+            let runtime_helper = ContainerRuntime::new(
+                ContainerRuntimeConfig::new(&engine, &state_dir).with_node_id(&meta.node_id),
+            );
+            let container_name = runtime_helper.container_name(&sb);
+
+            let mut cmd = Command::new(&engine);
+            cmd.arg("exec").arg("-i");
+            if let Some(dir) = &cwd {
+                cmd.arg("-w").arg(dir);
+            }
+            for (k, v) in &env_vars {
+                cmd.arg("-e").arg(format!("{k}={v}"));
+            }
+            cmd.arg(&container_name).arg(program).args(prog_args);
+            let status = cmd
+                .status()
+                .map_err(|e| format!("failed to pipe command via {engine}: {e}"))?;
+            let code = u8::try_from(status.code().unwrap_or(1).clamp(0, 255)).unwrap_or(1);
+            Ok(ExitCode::from(code))
+        }
+        RuntimeBackendKind::LinuxNamespace => {
+            let rootfs = state_dir
+                .join("linux-ns")
+                .join("sandboxes")
+                .join(&sandbox_id)
+                .join("rootfs");
+            if !rootfs.is_dir() {
+                return Err(format!(
+                    "linux-ns sandbox rootfs not found at {}",
+                    rootfs.display()
+                ));
+            }
+            let mut cmd = Command::new("unshare");
+            cmd.args(["-U", "-r", "-m", "-p", "--fork", "chroot"])
+                .arg(&rootfs);
+            if let Some(dir) = &cwd {
+                cmd.args(["/bin/sh", "-c", "cd \"$1\" && shift && exec \"$@\"", "--"])
+                    .arg(dir)
+                    .arg(program)
+                    .args(prog_args);
+            } else {
+                cmd.arg(program).args(prog_args);
+            }
+            cmd.envs(&env_vars);
+            let status = cmd
+                .status()
+                .map_err(|e| format!("failed to pipe command via linux-ns: {e}"))?;
+            let code = u8::try_from(status.code().unwrap_or(1).clamp(0, 255)).unwrap_or(1);
+            Ok(ExitCode::from(code))
+        }
+        RuntimeBackendKind::GVisor => {
+            let runsc = env::var("MABOX_RUNSC_BIN").unwrap_or_else(|_| "runsc".to_owned());
+            let mut cmd = Command::new(&runsc);
+            cmd.arg("--root").arg(state_dir.join("gvisor")).arg("exec");
+            if let Some(dir) = &cwd {
+                cmd.arg("--cwd").arg(dir);
+            }
+            for (k, v) in &env_vars {
+                cmd.arg("--env").arg(format!("{k}={v}"));
+            }
+            cmd.arg(&sandbox_id).arg(program).args(prog_args);
+            let status = cmd
+                .status()
+                .map_err(|e| format!("failed to pipe command via {runsc}: {e}"))?;
+            let code = u8::try_from(status.code().unwrap_or(1).clamp(0, 255)).unwrap_or(1);
+            Ok(ExitCode::from(code))
+        }
+        RuntimeBackendKind::Crun => {
+            let crun = env::var("MABOX_CRUN_BIN").unwrap_or_else(|_| "crun".to_owned());
+            let mut cmd = Command::new(&crun);
+            cmd.arg("--root")
+                .arg(state_dir.join("crun/crun-state"))
+                .arg("exec");
+            if let Some(dir) = &cwd {
+                cmd.arg("--cwd").arg(dir);
+            }
+            for (k, v) in &env_vars {
+                cmd.arg("--env").arg(format!("{k}={v}"));
+            }
+            cmd.arg(&sandbox_id).arg(program).args(prog_args);
+            let status = cmd
+                .status()
+                .map_err(|e| format!("failed to pipe command via {crun}: {e}"))?;
+            let code = u8::try_from(status.code().unwrap_or(1).clamp(0, 255)).unwrap_or(1);
+            Ok(ExitCode::from(code))
+        }
+        RuntimeBackendKind::Wsl => {
+            let mut cmd = Command::new("wsl.exe");
+            if let Ok(distro) = env::var("MABOX_WSL_DISTRO")
+                && !distro.trim().is_empty()
+            {
+                cmd.arg("-d").arg(distro);
+            }
+            if let Some(dir) = &cwd {
+                cmd.arg("--cd").arg(dir);
+            }
+            cmd.arg("--").arg(program).args(prog_args);
+            cmd.envs(&env_vars);
+            let status = cmd
+                .status()
+                .map_err(|e| format!("failed to pipe command via WSL2: {e}"))?;
+            let code = u8::try_from(status.code().unwrap_or(1).clamp(0, 255)).unwrap_or(1);
+            Ok(ExitCode::from(code))
+        }
         other => Err(format!(
-            "`mabox pipe` is currently supported on apple-vz and firecracker runtimes (got {other:?})"
+            "`mabox pipe` is not supported on the {other} runtime"
         )),
     }
 }
@@ -4751,6 +5125,31 @@ fn parse_create_flags(
             "--secret" => {
                 let raw = take_value(args, &mut i, "--secret")?;
                 flags.secrets.push(parse_secret_flag(&raw)?);
+            }
+            "--pids-limit" => {
+                let raw = take_value(args, &mut i, "--pids-limit")?;
+                let parsed = raw
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --pids-limit {raw:?}: {e}"))?;
+                if parsed == 0 {
+                    return Err("--pids-limit must be >= 1".to_owned());
+                }
+                flags.pids_limit = Some(parsed);
+            }
+            "--egress-mode" => {
+                let raw = take_value(args, &mut i, "--egress-mode")?;
+                flags.egress_interception_mode = match raw.trim().to_ascii_lowercase().as_str() {
+                    "auto" => mabox_control::EgressInterceptionMode::Auto,
+                    "explicit" | "explicit_proxy" | "explicit-proxy" | "proxy" => {
+                        mabox_control::EgressInterceptionMode::ExplicitProxy
+                    }
+                    "transparent" | "l7" => mabox_control::EgressInterceptionMode::Transparent,
+                    other => {
+                        return Err(format!(
+                            "invalid --egress-mode {other:?}; expected auto, explicit, or transparent"
+                        ));
+                    }
+                };
             }
             "--label" | "-l" => {
                 let raw = take_value(args, &mut i, "--label")?;
@@ -5186,7 +5585,7 @@ async fn execute_command_streaming(
 
     loop {
         let stream_path = format!(
-            "/v1/exec/{}/stream?wait_ms={DEFAULT_WAIT_MS}",
+            "/v1/exec/{}/stream?wait_ms={DEFAULT_WAIT_MS}&cancel_on_disconnect=true",
             percent_encode_query_value(op_id)
         );
         let mut terminal = false;
@@ -5575,6 +5974,8 @@ GLOBAL OPTIONS
   --token TOKEN     Bearer API token or JWT (env: MABOX_CONTROL_API_TOKEN)
   --tenant TENANT   Tenant namespace (env: MABOX_TENANT, default default)
   --json            Emit raw JSON output
+  -V, --version     Print CLI version and exit (also `mabox version`)
+  -h, --help        Print help (works on every command and subcommand)
 
 TLS / mTLS ENVIRONMENT
   MABOX_TLS_CA_FILE           Custom PEM CA bundle for HTTPS endpoints
@@ -5609,11 +6010,13 @@ SANDBOX LIFECYCLE (IDENTICAL ON LOCAL & CLOUD)
   template          Build, list, inspect, and remove dynamic OCI templates (`template build|ls|inspect|rm`)
   service | svc     Manage Serverless Services (`service deploy|ls|get|traffic|replicas|rm`)
   promote           Promote a sandbox to a Serverless Service (`promote <SANDBOX> --service <NAME> [--mode isolate|service] [--canary <PCT>]`)
-  worktree | wt     Isolated Agent Worktrees (`wt init|fork|ls|exec|shell|preview|step|diff|merge|publish|rm|mcp|ui`)
+  worktree | wt     Isolated Agent Worktrees (`wt init|fork|ls|exec|shell|pipe|preview|step|diff|merge|publish|rm|mcp|ui`)
+  duck              Serverless DuckDB + DuckLake CLI (`duck status|lake|query|branch|pause|gc|info`)
   git               AI-First Executable Forge & GitHub Shadow Companion (`git mirror|run|attach|deploy|status`)
   inspect           Print full JSON record for one sandbox
   cp                Copy files between host and <sandbox>:/path
-  shell             Attach interactive PTY shell (apple-vz, firecracker, linux-ns, wsl, container)
+  shell             Attach interactive PTY shell (apple-vz, firecracker, linux-ns, gvisor, crun, wsl, container)
+  pipe              Bridge clean 3-pipe stdio (stdin/stdout/stderr) into a running local sandbox
   acp               Run local stdio ACP proxy bridged cleanly over 3-pipe WS/VSOCK into a sandbox
   stdio             Run protocol-agnostic 3-pipe stdio passthrough into a sandbox (stream-json, app-server, rpc, MCP, LSP)
   port-forward | pf Forward local TCP ports into an air-gapped microVM over Virtio-VSOCK
@@ -6361,6 +6764,12 @@ async fn cmd_service(globals: &mut GlobalOpts, args: &[String]) -> Result<(), St
         print_service_help();
         return Ok(());
     };
+    if matches!(subcmd.as_str(), "-h" | "--help" | "help")
+        || args_request_help_before_separator(sub_args)
+    {
+        print_service_help();
+        return Ok(());
+    }
     match subcmd.as_str() {
         "deploy" | "create" | "up" => {
             let parsed = parse_service_deploy_args(globals, sub_args)?;
@@ -6669,14 +7078,16 @@ async fn cmd_key(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String
         print_key_help();
         return Ok(());
     };
+    if matches!(subcmd.as_str(), "-h" | "--help" | "help")
+        || args_request_help_before_separator(rest)
+    {
+        print_key_help();
+        return Ok(());
+    }
     match subcmd.as_str() {
         "create" => cmd_key_create(globals, rest).await,
         "ls" | "list" => cmd_key_ls(globals, rest).await,
         "rm" | "revoke" | "delete" => cmd_key_rm(globals, rest).await,
-        "-h" | "--help" | "help" => {
-            print_key_help();
-            Ok(())
-        }
         other => Err(format!(
             "unknown key subcommand {other:?}; use `create`, `ls`, or `rm`"
         )),
@@ -7846,5 +8257,143 @@ mod tests {
             .is_err()
         );
         assert!(parse_promote_args(&mut globals, &["sb-1".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn template_build_copy_spills_large_files_to_blob_uploads() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-cli-copy-spill-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let small = dir.join("small.txt");
+        let large = dir.join("large.bin");
+        std::fs::write(&small, b"hello").expect("write small");
+        std::fs::write(&large, vec![0x42_u8; 96 * 1024]).expect("write large");
+
+        let mut globals = GlobalOpts {
+            endpoint: "http://127.0.0.1:8080".to_owned(),
+            token: None,
+            tenant: "default".to_owned(),
+            json_output: false,
+        };
+        let parsed = parse_template_build_args(
+            &mut globals,
+            &[
+                "big-copy-tmpl".to_owned(),
+                "--from".to_owned(),
+                "alpine:3.20".to_owned(),
+                "--copy".to_owned(),
+                format!("{}:/tmp/small.txt", small.display()),
+                "--copy".to_owned(),
+                format!("{}:/tmp/large.bin", large.display()),
+            ],
+        )
+        .expect("parse template build args");
+
+        assert_eq!(parsed.spec.steps.len(), 2);
+        match &parsed.spec.steps[0] {
+            TemplateBuildStep::Copy {
+                dest,
+                content_base64,
+                content_blob_ref,
+                ..
+            } => {
+                assert_eq!(dest, "/tmp/small.txt");
+                assert_ne!(content_base64, "");
+                assert!(content_blob_ref.is_none());
+            }
+            other => panic!("expected inline Copy step, got {other:?}"),
+        }
+        match &parsed.spec.steps[1] {
+            TemplateBuildStep::Copy {
+                dest,
+                content_base64,
+                content_blob_ref,
+                ..
+            } => {
+                assert_eq!(dest, "/tmp/large.bin");
+                assert_eq!(content_base64, "");
+                assert_eq!(content_blob_ref.as_deref(), Some("local-upload://0"));
+            }
+            other => panic!("expected blob-spilled Copy step, got {other:?}"),
+        }
+        assert_eq!(parsed.pending_copy_uploads.len(), 1);
+        assert_eq!(parsed.pending_copy_uploads[0].1, large);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn help_detection_and_new_create_flags_work_across_subcommands() {
+        assert!(args_request_help_before_separator(&["--help".to_owned()]));
+        assert!(args_request_help_before_separator(&[
+            "fork".to_owned(),
+            "-h".to_owned()
+        ]));
+        // `--help` AFTER `--` belongs to the guest command, never the CLI!
+        assert!(!args_request_help_before_separator(&[
+            "sb-1".to_owned(),
+            "--".to_owned(),
+            "ls".to_owned(),
+            "--help".to_owned(),
+        ]));
+
+        let mut globals = GlobalOpts {
+            endpoint: "http://127.0.0.1:8080".to_owned(),
+            token: None,
+            tenant: "default".to_owned(),
+            json_output: false,
+        };
+        let (flags, _) = parse_create_flags(
+            &mut globals,
+            &[
+                "--pids-limit".to_owned(),
+                "2048".to_owned(),
+                "--egress-mode".to_owned(),
+                "transparent".to_owned(),
+            ],
+            false,
+        )
+        .expect("parse create flags");
+        let policy = flags.build_policy();
+        assert_eq!(policy.pids_limit, Some(2048));
+        assert_eq!(
+            policy.network.egress_interception,
+            mabox_control::EgressInterceptionMode::Transparent
+        );
+    }
+
+    #[tokio::test]
+    async fn cli_version_and_subcommand_help_succeed_with_zero_exit() {
+        for invocation in [
+            vec!["--version"],
+            vec!["-V"],
+            vec!["version"],
+            vec!["--json", "version"],
+            vec!["doctor", "--help"],
+            vec!["create", "--help"],
+            vec!["exec", "--help"],
+            vec!["template", "build", "--help"],
+            vec!["wt", "fork", "--help"],
+            vec!["wt", "pipe", "--help"],
+            vec!["wt", "exec", "--help"],
+            vec!["duck", "query", "--help"],
+            vec!["git", "mirror", "ls", "--help"],
+            vec!["snapshot", "ls", "--help"],
+            vec!["node", "drain", "--help"],
+            vec!["service", "deploy", "--help"],
+            vec!["key", "create", "--help"],
+        ] {
+            let owned: Vec<String> = invocation.iter().map(|s| (*s).to_owned()).collect();
+            let code = dispatch_cli(&owned)
+                .await
+                .unwrap_or_else(|e| panic!("invocation {invocation:?} failed: {e}"));
+            assert_eq!(code, ExitCode::SUCCESS, "invocation {invocation:?}");
+        }
     }
 }

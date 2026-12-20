@@ -7,7 +7,7 @@
 #   bin/         All production Rust binaries (mabox, mabox-node-agent,
 #                mabox-control-server, mabox-autoscaler, mabox-edge-proxy,
 #                mabox-daemon, mabox-dcs, mabox-ublk-daemon, mabox-vm-shim,
-#                mabox-node-supervisor, static musl mabox-guest-agent)
+#                mabox-node-supervisor, static musl mabox-guest-agent & mabox-pause)
 #   artifacts/   SHA-256 verified pinned Firecracker binary (runtime-deps.toml),
 #                pinned Firecracker guest kernel `vmlinux` (with virtio-rng,
 #                virtio-pmem/DAX, virtio-balloon, FUSE/virtiofs, nftables),
@@ -19,6 +19,7 @@
 # Usage:
 #   scripts/build-release-bundle.sh [--tag v0.2.0] [--out dist]
 #                                   [--prebuilt-kernel /path/to/vmlinux]
+#                                   [--max-glibc 2.35]
 #                                   [--skip-guest-artifacts]
 
 set -euo pipefail
@@ -56,6 +57,7 @@ sha256_of() {
 TAG="$(git -C "$ROOT_DIR" describe --tags --always 2>/dev/null || echo dev)"
 OUT_DIR="${ROOT_DIR}/dist"
 PREBUILT_KERNEL=""
+MAX_GLIBC=""
 SKIP_GUEST_ARTIFACTS=0
 HOST_ARCH="$(uname -m)"
 
@@ -64,6 +66,7 @@ while [[ $# -gt 0 ]]; do
         --tag) TAG="${2:?--tag requires a value}"; shift 2 ;;
         --out) OUT_DIR="${2:?--out requires a value}"; shift 2 ;;
         --prebuilt-kernel) PREBUILT_KERNEL="${2:?--prebuilt-kernel requires a path}"; shift 2 ;;
+        --max-glibc) MAX_GLIBC="${2:?--max-glibc requires a value}"; shift 2 ;;
         --skip-guest-artifacts) SKIP_GUEST_ARTIFACTS=1; shift ;;
         -h|--help)
             sed -n '2,25p' "$0"
@@ -97,6 +100,7 @@ esac
 
 FC_VERSION="$(read_runtime_dep firecracker version)"
 FC_MIN_FULL="$(read_runtime_dep firecracker min_full_feature)"
+GVISOR_VERSION="$(read_runtime_dep gvisor version)"
 GUEST_KERNEL_VERSION="$(read_runtime_dep guest_kernel version)"
 GUEST_KERNEL_CONFIG_REF="$(read_runtime_dep guest_kernel firecracker_config_ref)"
 HOST_KERNEL_MIN="$(read_runtime_dep host_kernel min_supported)"
@@ -125,6 +129,8 @@ echo "==> [1/4] Building production mabox binaries (${RUST_TARGET})"
         -p mabox-dcs --bin mabox-dcs \
         -p mabox-ublk --bin mabox-ublk-daemon \
         -p mabox-vm-shim --bin mabox-vm-shim --bin mabox-node-supervisor
+    cargo build --release --locked --target "${MUSL_TARGET}" \
+        -p mabox-pause --bin mabox-pause
 )
 
 BIN_NAMES=(
@@ -141,9 +147,17 @@ BIN_NAMES=(
 )
 
 TARGET_RELEASE_DIR="${ROOT_DIR}/target/${RUST_TARGET}/release"
+STAGED_GNU_BINS=()
 for bin in "${BIN_NAMES[@]}"; do
     install -m 0755 "${TARGET_RELEASE_DIR}/${bin}" "${STAGE}/bin/${bin}"
+    STAGED_GNU_BINS+=("${STAGE}/bin/${bin}")
 done
+install -m 0755 "${ROOT_DIR}/target/${MUSL_TARGET}/release/mabox-pause" "${STAGE}/bin/mabox-pause"
+
+if [[ -n "$MAX_GLIBC" ]]; then
+    echo "==> Verifying Linux glibc <= ${MAX_GLIBC} compatibility"
+    "${ROOT_DIR}/scripts/check-glibc-compat.sh" "$MAX_GLIBC" "${STAGED_GNU_BINS[@]}" "${STAGE}/bin/mabox-pause"
+fi
 
 echo "==> [2/4] Fetching & verifying pinned Firecracker v${FC_VERSION} (${BUNDLE_ARCH})"
 FC_TGZ="${WORK}/firecracker-v${FC_VERSION}-${BUNDLE_ARCH}.tgz"
@@ -198,13 +212,13 @@ BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 python3 - "$STAGE" "$TAG" "$BUNDLE_ARCH" "$GIT_SHA" "$BUILT_AT" \
     "$FC_VERSION" "$FC_MIN_FULL" "$GUEST_KERNEL_VERSION" "$GUEST_KERNEL_CONFIG_REF" \
-    "$HOST_KERNEL_MIN" "$HOST_KERNEL_FULL" "$HOST_KERNEL_REC" <<'PY'
+    "$HOST_KERNEL_MIN" "$HOST_KERNEL_FULL" "$HOST_KERNEL_REC" "$GVISOR_VERSION" "$MAX_GLIBC" <<'PY'
 import hashlib, json, os, sys
 (
     stage, tag, arch, git_sha, built_at,
     fc_ver, fc_min_full, gk_ver, gk_ref,
-    hk_min, hk_full, hk_rec
-) = sys.argv[1:13]
+    hk_min, hk_full, hk_rec, gvisor_ver, max_glibc
+) = sys.argv[1:15]
 
 files = {}
 for sub in ("bin", "artifacts"):
@@ -238,6 +252,8 @@ manifest = {
         "host_kernel_min_supported": hk_min,
         "host_kernel_min_full_feature": hk_full,
         "host_kernel_recommended": hk_rec,
+        "gvisor_version": gvisor_ver,
+        "max_glibc_version": max_glibc or None,
     },
     "files": files,
 }

@@ -686,6 +686,7 @@ pub fn authorize_route(
         || route_path == "/v1/rollouts"
         || route_path.starts_with("/v1/rollouts/")
         || route_path.starts_with("/v1/node/data-rpc/")
+        || route_path.starts_with("/v1/node/template-blobs/")
         || route_path == "/v1/event"
         || route_path == "/v1/exec/event"
         || route_path == "/v1/exec/chunk"

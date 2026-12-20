@@ -2416,6 +2416,7 @@ struct StartedCrunProxy {
     handle: Option<ProxyServerHandle>,
     env: BTreeMap<String, String>,
     port: Option<u16>,
+    transparent_ports: Option<crate::engine_kit::TransparentEgressPorts>,
 }
 
 /// Production daemonless hardened Linux OCI container runtime (`crun`).
@@ -2436,6 +2437,26 @@ impl CrunRuntime {
     /// Creates a new [`CrunRuntime`], initializing its bundle, OCI cache,
     /// `crun` state directories, and shared [`EnginePlatform`].
     ///
+    /// Returns the `crun` binary path configured for this runtime.
+    #[must_use]
+    pub fn crun_bin(&self) -> &Path {
+        &self.config.crun_bin
+    }
+
+    /// Returns the `crun --root` state directory configured for this runtime.
+    #[must_use]
+    pub fn state_root(&self) -> &Path {
+        &self.state_root
+    }
+
+    /// Returns `true` when `id` is tracked by this runtime.
+    #[must_use]
+    pub fn contains_sandbox(&self, id: &SandboxId) -> bool {
+        self.sandboxes
+            .lock()
+            .is_ok_and(|guard| guard.contains_key(id.as_str()))
+    }
+
     /// # Errors
     ///
     /// Returns [`CrunRuntimeError::Io`] if working directories cannot be created.
@@ -3105,6 +3126,7 @@ impl CrunRuntime {
             rootfs_digest: Some(rootfs_digest),
             erofs_digest,
             erofs_chunk_index_digest,
+            artifacts_by_format: BTreeMap::new(),
             golden_snapshot: None,
             compat_class_id: None,
             golden_vcpu_count: None,
@@ -3239,6 +3261,7 @@ impl CrunRuntime {
                     host_ip,
                     container_ip,
                     proxy_port: rec.proxy_port,
+                    transparent_egress: None,
                     imds_blocked: true,
                     nft_table,
                     ruleset_path: rec.bundle_dir.join("nftables.conf"),
@@ -3567,9 +3590,17 @@ impl CrunRuntime {
         rootfs_dir: &Path,
         bind_ip: IpAddr,
         advertise_ip: IpAddr,
+        supports_transparent: bool,
     ) -> Result<StartedCrunProxy, CrunRuntimeError> {
         let mut normalized = policy.clone();
         normalized.ensure_secret_placeholders();
+        let mode = normalized.network.egress_interception;
+        if mode == mabox_control::EgressInterceptionMode::Transparent && !supports_transparent {
+            return Err(CrunRuntimeError::Config(
+                "transparent L7 egress interception requires crun VethNftables networking mode"
+                    .to_owned(),
+            ));
+        }
         if !Self::policy_uses_builtin_proxy(&normalized) {
             return Ok(StartedCrunProxy::default());
         }
@@ -3605,44 +3636,61 @@ impl CrunRuntime {
             }
         });
 
-        let bind_addr = SocketAddr::new(bind_ip, 0);
-        let handle = EgressProxyServer::spawn_tcp(bind_addr, proxy_policy, Some(audit))?;
-        let Some(bound_addr) = handle.local_addr() else {
-            let mut handle = handle;
-            handle.shutdown();
-            return Err(CrunRuntimeError::Config(
-                "TCP egress proxy did not report a bound local address".to_owned(),
-            ));
+        let use_transparent =
+            supports_transparent && mode != mabox_control::EgressInterceptionMode::ExplicitProxy;
+        let expose_explicit = mode != mabox_control::EgressInterceptionMode::Transparent;
+        let handle = if use_transparent {
+            let explicit_addr = expose_explicit.then(|| SocketAddr::new(bind_ip, 0));
+            EgressProxyServer::spawn_transparent(bind_ip, explicit_addr, proxy_policy, Some(audit))?
+        } else {
+            let bind_addr = SocketAddr::new(bind_ip, 0);
+            EgressProxyServer::spawn_tcp(bind_addr, proxy_policy, Some(audit))?
         };
-        let port = bound_addr.port();
-        let proxy_url = format!("http://{advertise_ip}:{port}");
+        let port = handle.local_addr().map(|a| a.port());
+        let transparent_ports =
+            handle
+                .transparent_addrs()
+                .map(|addrs| crate::engine_kit::TransparentEgressPorts {
+                    dns_port: addrs.dns_addr.port(),
+                    http_port: addrs.http_addr.port(),
+                    tls_port: addrs.tls_addr.port(),
+                });
 
-        let ca_dst = rootfs_dir.join(CRUN_PROXY_CA_REL);
-        if let Some(parent) = ca_dst.parent() {
-            fs::create_dir_all(parent)?;
+        let needs_mitm_ca = crate::egress_proxy::policy_requires_mitm_ca(&normalized);
+        if needs_mitm_ca {
+            let ca_dst = rootfs_dir.join(CRUN_PROXY_CA_REL);
+            if let Some(parent) = ca_dst.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&ca_dst, handle.ca_cert_pem())?;
         }
-        fs::write(&ca_dst, handle.ca_cert_pem())?;
 
-        proxy_env.insert("HTTP_PROXY".to_owned(), proxy_url.clone());
-        proxy_env.insert("HTTPS_PROXY".to_owned(), proxy_url.clone());
-        proxy_env.insert("http_proxy".to_owned(), proxy_url.clone());
-        proxy_env.insert("https_proxy".to_owned(), proxy_url);
-        proxy_env.insert("NO_PROXY".to_owned(), "127.0.0.1,localhost".to_owned());
-        proxy_env.insert("SSL_CERT_FILE".to_owned(), CRUN_PROXY_CA_PATH.to_owned());
-        proxy_env.insert(
-            "NODE_EXTRA_CA_CERTS".to_owned(),
-            CRUN_PROXY_CA_PATH.to_owned(),
-        );
-        proxy_env.insert("CURL_CA_BUNDLE".to_owned(), CRUN_PROXY_CA_PATH.to_owned());
-        proxy_env.insert(
-            "REQUESTS_CA_BUNDLE".to_owned(),
-            CRUN_PROXY_CA_PATH.to_owned(),
-        );
+        if let Some(p) = port {
+            let proxy_url = format!("http://{advertise_ip}:{p}");
+            proxy_env.insert("HTTP_PROXY".to_owned(), proxy_url.clone());
+            proxy_env.insert("HTTPS_PROXY".to_owned(), proxy_url.clone());
+            proxy_env.insert("http_proxy".to_owned(), proxy_url.clone());
+            proxy_env.insert("https_proxy".to_owned(), proxy_url);
+            proxy_env.insert("NO_PROXY".to_owned(), "127.0.0.1,localhost".to_owned());
+        }
+        if needs_mitm_ca {
+            proxy_env.insert("SSL_CERT_FILE".to_owned(), CRUN_PROXY_CA_PATH.to_owned());
+            proxy_env.insert(
+                "NODE_EXTRA_CA_CERTS".to_owned(),
+                CRUN_PROXY_CA_PATH.to_owned(),
+            );
+            proxy_env.insert("CURL_CA_BUNDLE".to_owned(), CRUN_PROXY_CA_PATH.to_owned());
+            proxy_env.insert(
+                "REQUESTS_CA_BUNDLE".to_owned(),
+                CRUN_PROXY_CA_PATH.to_owned(),
+            );
+        }
 
         Ok(StartedCrunProxy {
             handle: Some(handle),
             env: proxy_env,
-            port: Some(port),
+            port,
+            transparent_ports,
         })
     }
 
@@ -4241,11 +4289,13 @@ impl CrunRuntime {
                 &rootfs_dir,
                 bind_ip,
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
+                true,
             );
             let StartedCrunProxy {
                 handle: p_handle,
                 env: mut p_env,
                 port: proxy_port,
+                transparent_ports,
             } = match proxy_res {
                 Ok(v) => v,
                 Err(err) => {
@@ -4264,10 +4314,12 @@ impl CrunRuntime {
             };
             proxy_handle = p_handle;
 
-            match self
-                .platform
-                .acquire_network(&policy.network, proxy_port, &bundle_dir)
-            {
+            match self.platform.acquire_network_with_transparent(
+                &policy.network,
+                proxy_port,
+                transparent_ports,
+                &bundle_dir,
+            ) {
                 Ok(att) => {
                     if let Some(port) = proxy_port {
                         let proxy_url = format!("http://{}:{port}", att.host_ip);
@@ -4311,6 +4363,7 @@ impl CrunRuntime {
                 &rootfs_dir,
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
+                false,
             )?;
             proxy_handle = p_handle;
             proxy_env = p_env;

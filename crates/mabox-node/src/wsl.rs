@@ -552,6 +552,13 @@ impl WslRuntime {
     ) -> Result<(Option<ProxyServerHandle>, BTreeMap<String, String>), WslRuntimeError> {
         let mut normalized = policy.clone();
         normalized.ensure_secret_placeholders();
+        if normalized.network.egress_interception
+            == mabox_control::EgressInterceptionMode::Transparent
+        {
+            return Err(WslRuntimeError::Policy(
+                "transparent L7 egress interception requires a Linux netns/TAP runtime (gvisor, crun, or firecracker TAP); WSL uses explicit HTTP_PROXY".to_owned(),
+            ));
+        }
         if !Self::policy_uses_builtin_proxy(&normalized) {
             return Ok((None, BTreeMap::new()));
         }
@@ -591,29 +598,34 @@ impl WslRuntime {
             .ok_or_else(|| WslRuntimeError::Policy("TCP proxy has no bound addr".into()))?;
         let proxy_url = format!("http://127.0.0.1:{}", addr.port());
 
+        let needs_mitm_ca = crate::egress_proxy::policy_requires_mitm_ca(&normalized);
         let ca_path_guest = format!("{guest_dir}/proxy-ca.pem");
-        let write_ca = format!("mkdir -p '{guest_dir}' && cat > '{ca_path_guest}'");
-        let mut child = self
-            .wsl_command()
-            .args(["--exec", "/bin/sh", "-c", &write_ca])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            use std::io::Write;
-            stdin.write_all(handle.ca_cert_pem().as_bytes())?;
+        if needs_mitm_ca {
+            let write_ca = format!("mkdir -p '{guest_dir}' && cat > '{ca_path_guest}'");
+            let mut child = self
+                .wsl_command()
+                .args(["--exec", "/bin/sh", "-c", &write_ca])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?;
+            if let Some(mut stdin) = child.stdin.take() {
+                use std::io::Write;
+                stdin.write_all(handle.ca_cert_pem().as_bytes())?;
+            }
+            let _ = child.wait();
         }
-        let _ = child.wait();
 
         proxy_env.insert("HTTP_PROXY".to_owned(), proxy_url.clone());
         proxy_env.insert("HTTPS_PROXY".to_owned(), proxy_url.clone());
         proxy_env.insert("http_proxy".to_owned(), proxy_url.clone());
         proxy_env.insert("https_proxy".to_owned(), proxy_url);
         proxy_env.insert("NO_PROXY".to_owned(), "127.0.0.1,localhost".to_owned());
-        proxy_env.insert("SSL_CERT_FILE".to_owned(), ca_path_guest.clone());
-        proxy_env.insert("NODE_EXTRA_CA_CERTS".to_owned(), ca_path_guest.clone());
-        proxy_env.insert("CURL_CA_BUNDLE".to_owned(), ca_path_guest);
+        if needs_mitm_ca {
+            proxy_env.insert("SSL_CERT_FILE".to_owned(), ca_path_guest.clone());
+            proxy_env.insert("NODE_EXTRA_CA_CERTS".to_owned(), ca_path_guest.clone());
+            proxy_env.insert("CURL_CA_BUNDLE".to_owned(), ca_path_guest);
+        }
 
         Ok((Some(handle), proxy_env))
     }

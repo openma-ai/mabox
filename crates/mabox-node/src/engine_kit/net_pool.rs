@@ -912,17 +912,17 @@ pub fn render_slot_nftables_rules(
     atomic.push_str(&out);
     let _ = writeln!(
         atomic,
-        "add rule inet {tbl} input iifname \"{}\" comment \"slot:{}\" jump {in_chain}",
+        "add rule inet {tbl} input iifname \"{}\" jump {in_chain} comment \"slot:{}\"",
         att.host_veth, att.slot
     );
     let _ = writeln!(
         atomic,
-        "add rule inet {tbl} forward iifname \"{}\" comment \"slot:{}\" jump {fwd_chain}",
+        "add rule inet {tbl} forward iifname \"{}\" jump {fwd_chain} comment \"slot:{}\"",
         att.host_veth, att.slot
     );
     let _ = writeln!(
         atomic,
-        "add rule inet {tbl} forward oifname \"{}\" comment \"slot:{}\" jump {fwd_chain}",
+        "add rule inet {tbl} forward oifname \"{}\" jump {fwd_chain} comment \"slot:{}\"",
         att.host_veth, att.slot
     );
     Ok(atomic)
@@ -1220,6 +1220,33 @@ mod tests {
         assert!(rules.contains("ip daddr 169.254.0.0/16 drop"));
         assert!(rules.contains("ip6 daddr fe80::/10 drop"));
         assert!(rules.contains("tcp dport 18443 accept"));
+        // Regression guard (#292): nftables requires `comment "..."` AFTER `jump <chain>`.
+        let slot = att1.slot;
+        assert!(
+            rules.contains(&format!(
+                "input iifname \"{}\" jump in_{slot} comment \"slot:{slot}\"",
+                att1.host_veth
+            )),
+            "input jump rule must place comment after jump: {rules}"
+        );
+        assert!(
+            rules.contains(&format!(
+                "forward iifname \"{}\" jump fwd_{slot} comment \"slot:{slot}\"",
+                att1.host_veth
+            )),
+            "forward iifname jump rule must place comment after jump: {rules}"
+        );
+        assert!(
+            rules.contains(&format!(
+                "forward oifname \"{}\" jump fwd_{slot} comment \"slot:{slot}\"",
+                att1.host_veth
+            )),
+            "forward oifname jump rule must place comment after jump: {rules}"
+        );
+        assert!(
+            !rules.contains(&format!("comment \"slot:{slot}\" jump")),
+            "nftables v1.0.2 rejects `comment` before `jump`: {rules}"
+        );
 
         let base = render_base_host_nft_table(&cfg);
         assert!(base.contains("table inet mbx_crun_fw"));

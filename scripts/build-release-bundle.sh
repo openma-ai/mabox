@@ -8,7 +8,7 @@
 #                mabox-control-server, mabox-autoscaler, mabox-edge-proxy,
 #                mabox-daemon, mabox-dcs, mabox-ublk-daemon, mabox-vm-shim,
 #                mabox-node-supervisor, static musl mabox-guest-agent)
-#   artifacts/   SHA-256 verified pinned Firecracker binary (runtime-deps.toml),
+#   artifacts/   SHA-256 verified pinned Firecracker & static crun binaries (runtime-deps.toml),
 #                pinned Firecracker guest kernel `vmlinux` (with virtio-rng,
 #                virtio-pmem/DAX, virtio-balloon, FUSE/virtiofs, nftables),
 #                ext4 `rootfs.ext4` (containing matching static mabox-guest-agent),
@@ -79,15 +79,19 @@ done
 case "$HOST_ARCH" in
     x86_64|amd64)
         BUNDLE_ARCH="x86_64"
+        CRUN_ARCH="amd64"
         RUST_TARGET="x86_64-unknown-linux-gnu"
         MUSL_TARGET="x86_64-unknown-linux-musl"
         FC_SHA256="$(read_runtime_dep firecracker sha256_x86_64)"
+        CRUN_SHA256="$(read_runtime_dep crun sha256_x86_64)"
         ;;
     aarch64|arm64)
         BUNDLE_ARCH="aarch64"
+        CRUN_ARCH="arm64"
         RUST_TARGET="aarch64-unknown-linux-gnu"
         MUSL_TARGET="aarch64-unknown-linux-musl"
         FC_SHA256="$(read_runtime_dep firecracker sha256_aarch64)"
+        CRUN_SHA256="$(read_runtime_dep crun sha256_aarch64)"
         ;;
     *)
         echo "error: unsupported Linux architecture: ${HOST_ARCH}" >&2
@@ -97,6 +101,7 @@ esac
 
 FC_VERSION="$(read_runtime_dep firecracker version)"
 FC_MIN_FULL="$(read_runtime_dep firecracker min_full_feature)"
+CRUN_VERSION="$(read_runtime_dep crun version)"
 GUEST_KERNEL_VERSION="$(read_runtime_dep guest_kernel version)"
 GUEST_KERNEL_CONFIG_REF="$(read_runtime_dep guest_kernel firecracker_config_ref)"
 HOST_KERNEL_MIN="$(read_runtime_dep host_kernel min_supported)"
@@ -105,6 +110,10 @@ HOST_KERNEL_REC="$(read_runtime_dep host_kernel recommended)"
 
 [[ -n "$FC_VERSION" && -n "$FC_SHA256" ]] || {
     echo "error: firecracker version/sha256 missing in ${RUNTIME_DEPS_FILE}" >&2
+    exit 1
+}
+[[ -n "$CRUN_VERSION" && -n "$CRUN_SHA256" ]] || {
+    echo "error: crun version/sha256 missing in ${RUNTIME_DEPS_FILE}" >&2
     exit 1
 }
 
@@ -159,6 +168,17 @@ install -m 0755 \
     "${WORK}/release-v${FC_VERSION}-${BUNDLE_ARCH}/firecracker-v${FC_VERSION}-${BUNDLE_ARCH}" \
     "${STAGE}/artifacts/firecracker"
 
+echo "==> [2b/4] Fetching & verifying pinned static crun v${CRUN_VERSION} (${CRUN_ARCH})"
+CRUN_BIN="${WORK}/crun-${CRUN_VERSION}-linux-${CRUN_ARCH}"
+CRUN_URL="https://github.com/containers/crun/releases/download/${CRUN_VERSION}/crun-${CRUN_VERSION}-linux-${CRUN_ARCH}"
+curl -fsSL "$CRUN_URL" -o "$CRUN_BIN"
+ACTUAL_CRUN_SHA="$(sha256_of "$CRUN_BIN")"
+if [[ "$ACTUAL_CRUN_SHA" != "$CRUN_SHA256" ]]; then
+    echo "error: crun SHA-256 mismatch: expected ${CRUN_SHA256}, got ${ACTUAL_CRUN_SHA}" >&2
+    exit 1
+fi
+install -m 0755 "$CRUN_BIN" "${STAGE}/artifacts/crun"
+
 if (( SKIP_GUEST_ARTIFACTS == 0 )); then
     echo "==> [3/4] Building static musl mabox-guest-agent, rootfs.ext4, and Firecracker vmlinux (${GUEST_KERNEL_VERSION})"
     GUEST_STAGE="${WORK}/guest-local"
@@ -197,14 +217,14 @@ GIT_SHA="$(git -C "$ROOT_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
 BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 python3 - "$STAGE" "$TAG" "$BUNDLE_ARCH" "$GIT_SHA" "$BUILT_AT" \
-    "$FC_VERSION" "$FC_MIN_FULL" "$GUEST_KERNEL_VERSION" "$GUEST_KERNEL_CONFIG_REF" \
+    "$FC_VERSION" "$FC_MIN_FULL" "$CRUN_VERSION" "$GUEST_KERNEL_VERSION" "$GUEST_KERNEL_CONFIG_REF" \
     "$HOST_KERNEL_MIN" "$HOST_KERNEL_FULL" "$HOST_KERNEL_REC" <<'PY'
 import hashlib, json, os, sys
 (
     stage, tag, arch, git_sha, built_at,
-    fc_ver, fc_min_full, gk_ver, gk_ref,
+    fc_ver, fc_min_full, crun_ver, gk_ver, gk_ref,
     hk_min, hk_full, hk_rec
-) = sys.argv[1:13]
+) = sys.argv[1:14]
 
 files = {}
 for sub in ("bin", "artifacts"):
@@ -233,6 +253,7 @@ manifest = {
     "baselines": {
         "firecracker_version": fc_ver,
         "firecracker_min_full_feature": fc_min_full,
+        "crun_version": crun_ver,
         "guest_kernel_version": gk_ver,
         "guest_kernel_config_ref": gk_ref,
         "host_kernel_min_supported": hk_min,

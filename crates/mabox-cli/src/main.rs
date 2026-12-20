@@ -32,10 +32,11 @@ use mabox_control::{
     NetworkMode, NetworkPolicy, NetworkRule, SandboxPolicy, SecretBinding, TemplateBuildStep,
     TemplateSpec,
 };
-use mabox_core::SandboxId;
+use mabox_core::{IsolationClass, SandboxId};
 use mabox_node::{
-    ContainerRuntime, ContainerRuntimeConfig, RuntimeBackendKind, RuntimeSelection,
-    default_local_artifacts_dir, probe_host_runtime_report,
+    ContainerRuntime, ContainerRuntimeConfig, PINNED_CRUN_VERSION, RuntimeBackendKind,
+    RuntimeSelection, default_local_artifacts_dir, discover_crun_binary, pinned_crun_download_url,
+    pinned_crun_sha256, probe_crun_capabilities, probe_host_runtime_report,
 };
 use mabox_protocol::ExecSignal;
 use serde_json::{Value, json};
@@ -96,6 +97,7 @@ pub(crate) struct CreateFlags {
     pub(crate) pool: Option<String>,
     pub(crate) template: Option<String>,
     pub(crate) image_ref: String,
+    pub(crate) isolation_class: Option<IsolationClass>,
     pub(crate) profile: Option<String>,
     pub(crate) harness: Option<String>,
     pub(crate) vcpu_count: u8,
@@ -126,6 +128,7 @@ impl Default for CreateFlags {
             pool: None,
             template: None,
             image_ref: "/rootfs.ext4".to_owned(),
+            isolation_class: None,
             profile: None,
             harness: None,
             vcpu_count: 1,
@@ -208,6 +211,9 @@ impl CreateFlags {
             labels: self.labels.clone(),
             ..SandboxPolicy::default()
         };
+        if let Some(min_class) = self.isolation_class {
+            policy.isolation.min_class = min_class;
+        }
         policy.ensure_secret_placeholders();
         policy
     }
@@ -452,6 +458,55 @@ fn cmd_doctor(json_output: bool) -> Result<(), String> {
         )
     };
     println!("  Apple Virtualization: {apple_vz_status}");
+    let gvisor_status = if report.gvisor.available {
+        format!(
+            "ready (version={} binary={} erofs={} overlay2_self={})",
+            report.gvisor.version.as_deref().unwrap_or("unknown"),
+            report
+                .gvisor
+                .binary
+                .as_ref()
+                .map_or("-".to_owned(), |p| p.display().to_string()),
+            report.gvisor.erofs.supported,
+            report.gvisor.erofs.overlay2_supported,
+        )
+    } else {
+        format!(
+            "unavailable ({})",
+            report
+                .gvisor
+                .detail
+                .as_deref()
+                .unwrap_or("gVisor runsc not ready")
+        )
+    };
+    println!("  gVisor (runsc):       {gvisor_status}");
+    let crun_status = if report.crun.supported {
+        format!(
+            "ready (version={} binary={} cgroup_v2={} storage_mode={} mkfs_erofs={})",
+            report.crun.crun_version.as_deref().unwrap_or("unknown"),
+            report
+                .crun
+                .binary
+                .as_ref()
+                .map_or("crun".to_owned(), |p| p.display().to_string()),
+            report.crun.cgroup_v2,
+            report.crun.storage_mode(),
+            report.crun.mkfs_erofs_available,
+        )
+    } else {
+        format!(
+            "unavailable ({}; storage_mode={} mkfs_erofs={})",
+            report
+                .crun
+                .detail
+                .as_deref()
+                .unwrap_or("daemonless crun not ready"),
+            report.crun.storage_mode(),
+            report.crun.mkfs_erofs_available,
+        )
+    };
+    println!("  Daemonless crun:      {crun_status}");
     let linux_ns_status = if report.linux_ns.available {
         format!(
             "ready (rootfs={})",
@@ -556,6 +611,7 @@ async fn cmd_init(args: &[String]) -> Result<(), String> {
     let mut artifacts_dir = default_local_artifacts_dir();
     let mut force = false;
     let mut from_source = false;
+    let mut init_runtime = "vm".to_owned();
     let mut url: Option<String> = env::var("MABOX_ARTIFACTS_URL")
         .ok()
         .map(|v| v.trim().to_owned())
@@ -570,9 +626,12 @@ async fn cmd_init(args: &[String]) -> Result<(), String> {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "Usage: mabox init [OPTIONS]\n\nInitializes local Linux kernel (vmlinux), fast-boot initramfs.img, and rootfs.ext4 with static `mabox-guest-agent` (100% zero Docker).\n\n  --dir PATH        Output artifacts directory (default ~/.mabox/artifacts)\n  --url URL         Download prebuilt verified guest artifacts .tar.gz bundle (env: MABOX_ARTIFACTS_URL)\n  --sha256 HEX      Expected SHA-256 digest for --url (auto-checks <url>.sha256 when omitted)\n  --from-source     Force local zero-Docker native build (rust-lld + Alpine HTTPS + native VZ/Linux builder)\n  --force           Rebuild or re-download artifacts even if already present"
+                    "Usage: mabox init [OPTIONS]\n\nInitializes local Linux microVM artifacts (`--runtime vm`, default) or installs the SHA-256 verified pinned static `crun` binary (`--runtime crun`) into ~/.mabox/artifacts.\n\n  --runtime KIND    vm | crun (default vm)\n  --dir PATH        Output artifacts directory (default ~/.mabox/artifacts)\n  --url URL         Download URL override (env: MABOX_ARTIFACTS_URL)\n  --sha256 HEX      Expected SHA-256 digest override (auto-verified against runtime-deps.toml for --runtime crun)\n  --from-source     Force local zero-Docker native VM build (rust-lld + Alpine HTTPS + native VZ/Linux builder)\n  --force           Rebuild or re-download artifacts even if already present"
                 );
                 return Ok(());
+            }
+            "--runtime" => {
+                init_runtime = take_value(args, &mut i, "--runtime")?.to_ascii_lowercase();
             }
             "--dir" => artifacts_dir = PathBuf::from(take_value(args, &mut i, "--dir")?),
             "--url" => url = Some(take_value(args, &mut i, "--url")?),
@@ -586,6 +645,19 @@ async fn cmd_init(args: &[String]) -> Result<(), String> {
                 i += 1;
             }
             other => return Err(format!("unknown option for `mabox init`: {other}")),
+        }
+    }
+
+    match init_runtime.as_str() {
+        "crun" => {
+            return init_crun_runtime(&artifacts_dir, url.as_deref(), sha256.as_deref(), force)
+                .await;
+        }
+        "vm" | "default" | "firecracker" | "apple-vz" => {}
+        other => {
+            return Err(format!(
+                "unsupported `mabox init --runtime` {other:?}; use `vm` or `crun`"
+            ));
         }
     }
 
@@ -637,6 +709,75 @@ async fn cmd_init(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+async fn init_crun_runtime(
+    artifacts_dir: &Path,
+    url_override: Option<&str>,
+    sha256_override: Option<&str>,
+    force: bool,
+) -> Result<(), String> {
+    if !cfg!(target_os = "linux") {
+        return Err(format!(
+            "`mabox init --runtime crun` is supported on Linux hosts only (current host: {}/{}); on macOS/Windows run `mabox init` for native VM artifacts",
+            env::consts::OS,
+            env::consts::ARCH
+        ));
+    }
+
+    let dest = artifacts_dir.join("crun");
+    if !force && dest.is_file() {
+        let caps = probe_crun_capabilities();
+        println!(
+            "mabox static crun already present at {} (version={} storage_mode={} mkfs_erofs={}; pass --force to re-download)",
+            dest.display(),
+            caps.crun_version.as_deref().unwrap_or("unknown"),
+            caps.storage_mode(),
+            caps.mkfs_erofs_available
+        );
+        return Ok(());
+    }
+
+    let arch = env::consts::ARCH;
+    let download_url = match url_override {
+        Some(custom) => custom.to_owned(),
+        None => pinned_crun_download_url(arch).ok_or_else(|| {
+            format!(
+                "no pinned static crun binary available for Linux architecture {arch:?}; install `crun` via your distro package manager or pass `--url <URL> --sha256 <HEX>`"
+            )
+        })?,
+    };
+    let expected_sha = match sha256_override {
+        Some(custom) => Some(custom.to_owned()),
+        None if url_override.is_none() => pinned_crun_sha256(arch).map(str::to_owned),
+        None => None,
+    };
+
+    local_attach::download_and_install_verified_binary(
+        &download_url,
+        expected_sha.as_deref(),
+        &dest,
+    )
+    .await?;
+
+    let caps = probe_crun_capabilities();
+    println!(
+        "mabox installed pinned static crun v{PINNED_CRUN_VERSION} -> {}",
+        dest.display()
+    );
+    println!(
+        "  rootfs storage mode: {} (cgroup_v2={} mkfs_erofs={})",
+        caps.storage_mode(),
+        caps.cgroup_v2,
+        caps.mkfs_erofs_available
+    );
+    if !caps.mkfs_erofs_available {
+        println!(
+            "  note: mabox includes a built-in pure-Rust uncompressed EROFS packer; install `erofs-utils` (`mkfs.erofs` / `fsck.erofs`) for optional compressed EROFS images"
+        );
+    }
+    println!("  next: run `mabox doctor` or `mabox dev --runtime crun`");
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines)]
 async fn cmd_dev(args: &[String]) -> Result<(), String> {
     let addr = env::var("MABOX_CONTROL_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_owned());
@@ -672,7 +813,7 @@ async fn cmd_dev(args: &[String]) -> Result<(), String> {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "Usage: mabox dev [OPTIONS]\n\n  --addr ADDR               Bind address (default 127.0.0.1:8080)\n  --state-dir DIR           State directory (default ~/.mabox/state)\n  --node-id ID              Local worker node id (default local-dev)\n  --runtime KIND            auto | firecracker | apple-vz | linux-ns | wsl | container | in-memory (default auto)\n  --store KIND              sqlite | lsm (default sqlite)\n  --concurrency N           Parallel lifecycle worker concurrency (default clamp(2*cores, 16..32))\n  --cpu-overcommit RATIO    Local CPU oversubscription multiplier (default 8.0)\n  --memory-overcommit RATIO Local memory oversubscription multiplier (default 4.0)\n  --max-host-mem-pct PCT    Hard host physical RAM OOM-guard watermark (default 90; 0 disables)\n  --balloon-pct PCT         Soft host physical RAM watermark for virtio-balloon reclaim (default 75)\n  --no-golden               Disable automatic golden hardware snapshot pre-warming/restore\n  --no-evict-on-pause       Keep VM processes alive on pause instead of evicting RAM to disk\n  --default-image IMG       Default OCI image for container fallback runtime (default alpine:3.20)\n  --cpus N                  Explicit advertised CPU capacity override\n  --memory-mib N            Explicit advertised memory capacity override (MiB)"
+                    "Usage: mabox dev [OPTIONS]\n\n  --addr ADDR               Bind address (default 127.0.0.1:8080)\n  --state-dir DIR           State directory (default ~/.mabox/state)\n  --node-id ID              Local worker node id (default local-dev)\n  --runtime KIND            auto | firecracker | apple-vz | gvisor | crun | linux-ns | wsl | container | in-memory (default auto)\n  --store KIND              sqlite | lsm (default sqlite)\n  --concurrency N           Parallel lifecycle worker concurrency (default clamp(2*cores, 16..32))\n  --cpu-overcommit RATIO    Local CPU oversubscription multiplier (default 8.0)\n  --memory-overcommit RATIO Local memory oversubscription multiplier (default 4.0)\n  --max-host-mem-pct PCT    Hard host physical RAM OOM-guard watermark (default 90; 0 disables)\n  --balloon-pct PCT         Soft host physical RAM watermark for virtio-balloon reclaim (default 75)\n  --no-golden               Disable automatic golden hardware snapshot pre-warming/restore\n  --no-evict-on-pause       Keep VM processes alive on pause instead of evicting RAM to disk\n  --default-image IMG       Default OCI image for container fallback runtime (default alpine:3.20)\n  --cpus N                  Explicit advertised CPU capacity override\n  --memory-mib N            Explicit advertised memory capacity override (MiB)"
                 );
                 return Ok(());
             }
@@ -4313,7 +4454,7 @@ async fn cmd_shell(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "Usage: mabox shell <sandbox> [OPTIONS] [-- ARGS...]\n\nAttaches an interactive PTY shell to a running local sandbox (`apple-vz`, `firecracker`, `linux-ns`, `wsl`, or `container`).\n\n  --shell PATH      Guest shell executable (default /bin/sh)\n  --cwd DIR         Initial working directory inside guest\n  --state-dir PATH  Local `mabox dev` state directory (default ~/.mabox/state)"
+                    "Usage: mabox shell <sandbox> [OPTIONS] [-- ARGS...]\n\nAttaches an interactive PTY shell to a running local sandbox (`apple-vz`, `firecracker`, `gvisor`, `crun`, `linux-ns`, `wsl`, or `container`).\n\n  --shell PATH      Guest shell executable (default /bin/sh)\n  --cwd DIR         Initial working directory inside guest\n  --state-dir PATH  Local `mabox dev` state directory (default ~/.mabox/state)"
                 );
                 return Ok(ExitCode::SUCCESS);
             }
@@ -4455,7 +4596,7 @@ async fn cmd_shell(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode
             Ok(ExitCode::from(code))
         }
         RuntimeBackendKind::Crun => {
-            let crun = env::var("MABOX_CRUN_BIN").unwrap_or_else(|_| "crun".to_owned());
+            let crun = discover_crun_binary().unwrap_or_else(|| PathBuf::from("crun"));
             let mut cmd = Command::new(&crun);
             cmd.arg("--root")
                 .arg(state_dir.join("crun/crun-state"))
@@ -4465,9 +4606,12 @@ async fn cmd_shell(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode
                 cmd.arg("--cwd").arg(dir);
             }
             cmd.arg(&sandbox_id).arg(&shell_bin).args(&shell_args);
-            let status = cmd
-                .status()
-                .map_err(|e| format!("failed to attach crun shell via {crun}: {e}"))?;
+            let status = cmd.status().map_err(|e| {
+                format!(
+                    "failed to attach crun shell via {}: {e}",
+                    crun.display()
+                )
+            })?;
             let code = u8::try_from(status.code().unwrap_or(1).clamp(0, 255)).unwrap_or(1);
             Ok(ExitCode::from(code))
         }
@@ -4672,6 +4816,12 @@ fn parse_create_flags(
             "--pool" => flags.pool = Some(take_value(args, &mut i, "--pool")?),
             "--template" | "-t" => flags.template = Some(take_value(args, &mut i, "--template")?),
             "--image" => flags.image_ref = take_value(args, &mut i, "--image")?,
+            "--isolation" => {
+                let raw = take_value(args, &mut i, "--isolation")?;
+                flags.isolation_class = Some(
+                    IsolationClass::parse(&raw).map_err(|e| format!("invalid --isolation: {e}"))?,
+                );
+            }
             "--profile" => flags.profile = Some(take_value(args, &mut i, "--profile")?),
             "--harness" => flags.harness = Some(take_value(args, &mut i, "--harness")?),
             "--ephemeral" => {
@@ -5582,13 +5732,13 @@ TLS / mTLS ENVIRONMENT
   MABOX_TLS_CLIENT_KEY_FILE   Client PEM private key for mutual TLS
 
 LOCAL SERVER & DIAGNOSTICS
-  doctor            Check KVM/Firecracker, Apple VZ, Linux namespaces, WSL2, and container fallback
-  init              Build local Linux kernel & rootfs artifacts with mabox-guest-agent (~/.mabox/artifacts)
+  doctor            Check KVM/Firecracker, Apple VZ, gVisor, daemonless crun + EROFS, Linux namespaces, WSL2, and container fallback
+  init              Build local Linux kernel/rootfs artifacts or install pinned static crun (`--runtime crun`)
   dev               Start single-process local sandbox server (cloud-identical HTTP API + SQLite/LocalFS CoW)
 
 SANDBOX LIFECYCLE (IDENTICAL ON LOCAL & CLOUD)
-  create | up       Create, assign, and wait for a sandbox (`--label K=V`, `--template`, `--profile`)
-  run               Run one command in an ephemeral sandbox (`--stream`) and destroy it on exit
+  create | up       Create, assign, and wait for a sandbox (`--label K=V`, `--template`, `--isolation`, `--profile`)
+  run               Run one command in an ephemeral sandbox (`--isolation`, `--stream`) and destroy it on exit
   exec              Execute a command in a running sandbox (`--stream`, `--detach`)
   kill              Send a POSIX signal to an active exec operation (`--signal SIGTERM|SIGINT|SIGKILL|...`)
   archive           Stream tar archives into/out of a sandbox (`archive upload|download`)
@@ -5613,7 +5763,7 @@ SANDBOX LIFECYCLE (IDENTICAL ON LOCAL & CLOUD)
   git               AI-First Executable Forge & GitHub Shadow Companion (`git mirror|run|attach|deploy|status`)
   inspect           Print full JSON record for one sandbox
   cp                Copy files between host and <sandbox>:/path
-  shell             Attach interactive PTY shell (apple-vz, firecracker, linux-ns, wsl, container)
+  shell             Attach interactive PTY shell (apple-vz, firecracker, gvisor, crun, linux-ns, wsl, container)
   acp               Run local stdio ACP proxy bridged cleanly over 3-pipe WS/VSOCK into a sandbox
   stdio             Run protocol-agnostic 3-pipe stdio passthrough into a sandbox (stream-json, app-server, rpc, MCP, LSP)
   port-forward | pf Forward local TCP ports into an air-gapped microVM over Virtio-VSOCK
@@ -7541,6 +7691,35 @@ mod tests {
             parse_create_flags(
                 &mut globals,
                 &["--checkpoint-durability".to_owned(), "invalid".to_owned()],
+                false,
+            )
+            .is_err()
+        );
+
+        let (iso_flags, _) = parse_create_flags(
+            &mut globals,
+            &["--isolation".to_owned(), "user_kernel".to_owned()],
+            false,
+        )
+        .expect("parse --isolation user_kernel");
+        assert_eq!(
+            iso_flags.build_policy().isolation.min_class,
+            IsolationClass::UserKernel
+        );
+        let (crun_flags, _) = parse_create_flags(
+            &mut globals,
+            &["--isolation".to_owned(), "container".to_owned()],
+            false,
+        )
+        .expect("parse --isolation container");
+        assert_eq!(
+            crun_flags.build_policy().isolation.min_class,
+            IsolationClass::Container
+        );
+        assert!(
+            parse_create_flags(
+                &mut globals,
+                &["--isolation".to_owned(), "bogus-tier".to_owned()],
                 false,
             )
             .is_err()

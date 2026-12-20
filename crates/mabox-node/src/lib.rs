@@ -16391,11 +16391,9 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
             .import_oci_base_rootfs(&async_ext4_path)
             .expect("async import local only");
         assert!(
-            backend
-                .list_blobs()
-                .expect("list remote")
-                .iter()
-                .all(|b| b.digest != async_blob.digest),
+            !backend
+                .contains_blob(&async_blob.digest)
+                .expect("check remote blob"),
             "async import_oci_base_rootfs must not synchronously upload base blob to remote"
         );
         let mut async_logs = Vec::new();
@@ -16408,10 +16406,8 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         );
         for _ in 0..100 {
             if backend
-                .list_blobs()
-                .expect("list remote")
-                .iter()
-                .any(|b| b.digest == async_blob.digest)
+                .contains_blob(&async_blob.digest)
+                .expect("check remote blob")
             {
                 break;
             }
@@ -16419,10 +16415,8 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         }
         assert!(
             backend
-                .list_blobs()
-                .expect("list remote")
-                .iter()
-                .any(|b| b.digest == async_blob.digest),
+                .contains_blob(&async_blob.digest)
+                .expect("check remote blob"),
             "background publisher must upload base blob to remote"
         );
 
@@ -16521,10 +16515,8 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
             .expect("sync import");
         assert!(
             backend
-                .list_blobs()
-                .expect("list remote")
-                .iter()
-                .any(|b| b.digest == sync_blob.digest),
+                .contains_blob(&sync_blob.digest)
+                .expect("check remote blob"),
             "sync import_oci_base_rootfs must publish base blob synchronously"
         );
         let mut sync_logs = Vec::new();

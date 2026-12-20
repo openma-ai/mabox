@@ -18,14 +18,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mabox_core::fsm::guest_vfs::{GuestServicePhaseKind, GuestServiceProcessState};
 use mabox_protocol::{
-    ActiveExecProcess, DirEntry, ExecSignal, Frame, GrepMatch, OutputStream, Payload,
-    ServiceProcessState, ServiceProcessStatus, WalkEntry, read_frame, read_frame_opt, write_frame,
+    ActiveExecProcess, CURRENT_VERSION, DirEntry, ExecSignal, Frame, GrepMatch, OutputStream,
+    Payload, ServiceProcessState, ServiceProcessStatus, WalkEntry, read_frame, read_frame_opt,
+    write_binary_archive_chunk, write_frame,
 };
 
 const STREAM_CHUNK_BYTES: usize = 16 * 1024;
 const STREAM_CHANNEL_CAPACITY: usize = 32;
 const MAX_READ_FILE_BYTES: u64 = 512 * 1024;
-const ARCHIVE_CHUNK_BYTES: usize = 256 * 1024;
+const ARCHIVE_CHUNK_BYTES: usize = 1024 * 1024;
 const DEFAULT_MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 const DEFAULT_SERVICE_LOG_RING_BYTES: usize = 64 * 1024;
 const DEFAULT_SERVICE_TAIL_LOG_BYTES: usize = 8 * 1024;
@@ -3211,12 +3212,10 @@ impl<'a, W: Write> ArchiveChunkWriter<'a, W> {
         if self.buf.is_empty() {
             return Ok(());
         }
-        let data = std::mem::take(&mut self.buf);
-        self.buf.reserve(ARCHIVE_CHUNK_BYTES);
-        write_frame(
-            self.writer,
-            &Frame::new(self.request_id, Payload::ArchiveChunk { data }),
-        )
+        let res =
+            write_binary_archive_chunk(self.writer, CURRENT_VERSION, self.request_id, &self.buf);
+        self.buf.clear();
+        res
     }
 }
 
@@ -4462,7 +4461,7 @@ mod tests {
                 Payload::ArchiveUploadStart {
                     dest_dir: dest.display().to_string(),
                     create_parents: true,
-                    max_bytes: Some(1024 * 1024),
+                    max_bytes: Some((super::ARCHIVE_CHUNK_BYTES as u64) * 2),
                 },
             ),
         )
@@ -4514,7 +4513,7 @@ mod tests {
                 202,
                 Payload::ArchiveDownload {
                     path: dest.display().to_string(),
-                    max_bytes: Some(1024 * 1024),
+                    max_bytes: Some((super::ARCHIVE_CHUNK_BYTES as u64) * 2),
                 },
             ),
         );

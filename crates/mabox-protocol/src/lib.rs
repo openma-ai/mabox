@@ -1582,6 +1582,50 @@ pub enum OutputStream {
     Stderr,
 }
 
+/// Writes one raw binary [`Payload::ArchiveChunk`] frame directly from a
+/// caller-owned byte slice without allocating or copying into a `Vec<u8>`.
+///
+/// Wire format: `[len: u32 BE][0x01][version: u16 BE][request_id: u64 BE][raw bytes]`.
+///
+/// # Errors
+///
+/// Returns an I/O error when the chunk exceeds [`MAX_FRAME_BYTES`] or the
+/// writer rejects the bytes.
+pub fn write_binary_archive_chunk<W: Write>(
+    writer: &mut W,
+    version: u16,
+    request_id: u64,
+    data: &[u8],
+) -> io::Result<()> {
+    let payload_len = BINARY_ARCHIVE_CHUNK_HEADER_LEN
+        .checked_add(data.len())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "frame exceeds u32 length limit",
+            )
+        })?;
+    let length = u32::try_from(payload_len).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "frame exceeds u32 length limit",
+        )
+    })?;
+    if length > MAX_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "frame exceeds configured maximum",
+        ));
+    }
+    let mut header = [0_u8; 4 + BINARY_ARCHIVE_CHUNK_HEADER_LEN];
+    header[..4].copy_from_slice(&length.to_be_bytes());
+    header[4] = BINARY_ARCHIVE_CHUNK_TAG;
+    header[5..7].copy_from_slice(&version.to_be_bytes());
+    header[7..15].copy_from_slice(&request_id.to_be_bytes());
+    writer.write_all(&header)?;
+    writer.write_all(data)
+}
+
 /// Writes one frame with a four-byte big-endian length prefix.
 ///
 /// [`Payload::ArchiveChunk`] uses the compact raw binary wire format
@@ -1595,33 +1639,7 @@ pub enum OutputStream {
 /// configured maximum, or the writer rejects the bytes.
 pub fn write_frame<W: Write>(writer: &mut W, frame: &Frame) -> io::Result<()> {
     if let Payload::ArchiveChunk { data } = &frame.payload {
-        let payload_len = BINARY_ARCHIVE_CHUNK_HEADER_LEN
-            .checked_add(data.len())
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "frame exceeds u32 length limit",
-                )
-            })?;
-        let length = u32::try_from(payload_len).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "frame exceeds u32 length limit",
-            )
-        })?;
-        if length > MAX_FRAME_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "frame exceeds configured maximum",
-            ));
-        }
-        let mut header = [0_u8; 4 + BINARY_ARCHIVE_CHUNK_HEADER_LEN];
-        header[..4].copy_from_slice(&length.to_be_bytes());
-        header[4] = BINARY_ARCHIVE_CHUNK_TAG;
-        header[5..7].copy_from_slice(&frame.version.to_be_bytes());
-        header[7..15].copy_from_slice(&frame.request_id.to_be_bytes());
-        writer.write_all(&header)?;
-        return writer.write_all(data);
+        return write_binary_archive_chunk(writer, frame.version, frame.request_id, data);
     }
 
     let mut buffer = Vec::with_capacity(256);
@@ -2827,5 +2845,27 @@ mod tests {
         bad_ver.extend_from_slice(&99_u16.to_be_bytes());
         bad_ver.extend_from_slice(&1_u64.to_be_bytes());
         assert!(read_frame(&mut bad_ver.as_slice()).is_err());
+
+        // Direct slice-based write_binary_archive_chunk enforces MAX_FRAME_BYTES boundary.
+        let mut exact_wire = Vec::new();
+        super::write_binary_archive_chunk(&mut exact_wire, super::CURRENT_VERSION, 7, &raw)
+            .expect("direct binary chunk write");
+        let decoded_direct = read_frame(&mut exact_wire.as_slice()).expect("decode direct chunk");
+        assert_eq!(
+            decoded_direct,
+            Frame::new(7, Payload::ArchiveChunk { data: raw })
+        );
+        let oversize = vec![0_u8; (super::MAX_FRAME_BYTES as usize) - 10];
+        let mut oversize_wire = Vec::new();
+        assert!(
+            super::write_binary_archive_chunk(
+                &mut oversize_wire,
+                super::CURRENT_VERSION,
+                7,
+                &oversize
+            )
+            .is_err(),
+            "binary chunk exceeding MAX_FRAME_BYTES must fail closed"
+        );
     }
 }

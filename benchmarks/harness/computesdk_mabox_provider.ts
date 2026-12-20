@@ -1017,42 +1017,23 @@ function makeSandboxHandle(client: MaboxHttpClient, sbId: string, assignedNodeId
 
   const readFileBuffer = async (absPath: string): Promise<Buffer> => {
     if (client.hasEdgeDataPlane) {
-      const first = await withTransientEdgeRetry(() =>
-        client.edgeReq<any>('POST', `/_mabox/agent/${encodeURIComponent(sbId)}/fs/read`, {
-          path: absPath,
-          offset: 0,
-          max_bytes: EDGE_READ_PAGE_BYTES,
-        }),
-      );
-      const firstBuf =
-        typeof first?.data_base64 === 'string'
-          ? Buffer.from(first.data_base64, 'base64')
-          : Array.isArray(first?.data)
-            ? Buffer.from(first.data)
-            : Buffer.from(String(first?.text ?? ''), 'utf8');
-
-      if (!first?.truncated) {
-        return firstBuf;
+      // Stream directly via binary `/archive` in a single round-trip (zero base64
+      // overhead and zero wasted 512 KiB `/fs/read` probe+throwaway on large files).
+      try {
+        const tarBuf = await withTransientEdgeRetry(() =>
+          client.edgeDownloadBytes(
+            `/_mabox/agent/${encodeURIComponent(sbId)}/archive?path=${encodeURIComponent(absPath)}`,
+            300_000,
+          ),
+        );
+        return extractSingleFileFromTar(tarBuf);
+      } catch {
+        // Fall through to offset-paginated ReadFile loop if archive route is unavailable
+        // or the file exceeds the 256 MiB archive cap.
       }
 
-      const totalSize = Number(first?.total_size_bytes ?? 0);
-      // Stream full file in one zero-pagination HTTP transfer when within the 256 MiB archive cap.
-      if (!totalSize || totalSize <= EDGE_ARCHIVE_MAX_BYTES) {
-        try {
-          const tarBuf = await withTransientEdgeRetry(() =>
-            client.edgeDownloadBytes(
-              `/_mabox/agent/${encodeURIComponent(sbId)}/archive?path=${encodeURIComponent(absPath)}`,
-              300_000,
-            ),
-          );
-          return extractSingleFileFromTar(tarBuf);
-        } catch {
-          // Fall through to offset-paginated ReadFile loop if archive route is unavailable.
-        }
-      }
-
-      const chunks: Buffer[] = [firstBuf];
-      let offset = firstBuf.length;
+      const chunks: Buffer[] = [];
+      let offset = 0;
       while (true) {
         const page = await withTransientEdgeRetry(() =>
           client.edgeReq<any>('POST', `/_mabox/agent/${encodeURIComponent(sbId)}/fs/read`, {

@@ -126,10 +126,25 @@ fn enable_cgroup_v2_subtree_controllers(cgroup_root: &std::path::Path) -> Vec<St
     })
 }
 
+/// Moves `pid` out of the root cgroup into `<cgroup_root>/init/cgroup.procs`
+/// so Linux cgroup v2's no-internal-processes rule never blocks controller
+/// delegation or nested container cgroup creation.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn migrate_pid_to_init_cgroup(cgroup_root: &std::path::Path, pid: u32) -> bool {
+    let init_dir = cgroup_root.join("init");
+    if std::fs::create_dir_all(&init_dir).is_err() {
+        return false;
+    }
+    let procs_path = init_dir.join("cgroup.procs");
+    std::fs::write(procs_path, format!("{pid}\n").as_bytes()).is_ok()
+}
+
 /// Mounts the unified Linux `cgroup2` hierarchy at `cgroup_root` with delegation
 /// options (gracefully degrading mount options for older kernels and treating
-/// `EBUSY` as idempotent success), then enables available subtree controllers
-/// for nested container runtimes (`dockerd` / `containerd` / `runc`).
+/// `EBUSY` as idempotent success), migrates the current PID into
+/// `<cgroup_root>/init` (satisfying cgroup v2's no-internal-processes rule),
+/// and enables available subtree controllers for nested container runtimes
+/// (`dockerd` / `containerd` / `runc`).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn mount_cgroup_v2_hierarchy_with<F>(
     cgroup_root: &std::path::Path,
@@ -158,6 +173,7 @@ where
     if !mounted {
         return Err(last_err.unwrap_or_else(|| "cgroup2 mount options exhausted".to_owned()));
     }
+    let _ = migrate_pid_to_init_cgroup(cgroup_root, std::process::id());
     Ok(enable_cgroup_v2_subtree_controllers(cgroup_root))
 }
 
@@ -1871,6 +1887,10 @@ mod tests {
         );
         assert_eq!(enabled, vec!["cpuset", "cpu", "io", "memory", "pids"]);
         assert_eq!(
+            std::fs::read_to_string(base.join("init/cgroup.procs")).expect("read init procs"),
+            format!("{}\n", std::process::id())
+        );
+        assert_eq!(
             std::fs::read_to_string(base.join("cgroup.subtree_control")).expect("read subtree"),
             "+cpuset +cpu +io +memory +pids"
         );
@@ -1892,6 +1912,17 @@ mod tests {
             CgroupMountOutcome::Fatal("EPERM".to_owned())
         });
         assert_eq!(fatal.unwrap_err(), "EPERM");
+
+        // 4. Direct PID migration test: succeeds on a directory and returns false
+        //    when the cgroup root is a regular file (create_dir_all fails).
+        assert!(super::migrate_pid_to_init_cgroup(&base, 42));
+        assert_eq!(
+            std::fs::read_to_string(base.join("init/cgroup.procs")).expect("read pid 42"),
+            "42\n"
+        );
+        let blocking_file = base.join("not-a-dir");
+        std::fs::write(&blocking_file, b"file").expect("write blocking file");
+        assert!(!super::migrate_pid_to_init_cgroup(&blocking_file, 42));
 
         let _ = std::fs::remove_dir_all(&base);
     }

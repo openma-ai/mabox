@@ -4723,6 +4723,19 @@ impl FirecrackerRuntime {
             .and_then(ProxyServerHandle::unix_socket_path)
     }
 
+    /// Returns the bound host transparent L7 `TPROXY` / managed DNS addresses
+    /// when a TAP-enabled sandbox auto-promoted to transparent egress (Issue #286).
+    #[must_use]
+    pub fn transparent_egress_addrs(
+        &self,
+        id: &SandboxId,
+    ) -> Option<mabox_proxy::TransparentEgressAddrs> {
+        self.sandboxes
+            .get(id)
+            .and_then(|record| record.egress_proxy.as_ref())
+            .and_then(ProxyServerHandle::transparent_addrs)
+    }
+
     /// Returns the host-injected environment variables (proxy URL and secret
     /// placeholders, never plaintext secrets) merged into guest `exec` calls.
     #[must_use]
@@ -6845,30 +6858,21 @@ impl FirecrackerRuntime {
         let needs_mitm_ca = egress_proxy::policy_requires_mitm_ca(policy);
         let ca_path = sandbox_dir.join("proxy-ca.pem");
 
-        // When TAP networking is active, auto-promote pure transparent L7
-        // interception (managed DNS + HTTP 80 + TLS ClientHello SNI/MITM 443 via
-        // nftables DNAT, QUIC UDP 443 block, ZERO HTTP_PROXY env vars). Only
-        // airgapped vsock-only microVMs fall back to explicit HTTP_PROXY over
-        // vsock (Issue #286, AGENTS.md §1).
+        // When TAP networking is active, auto-promote host-wide shared pure
+        // transparent L7 interception (`IP_TRANSPARENT` `TPROXY` + first-byte
+        // protocol sniffing for arbitrary TCP ports + managed DNS + QUIC UDP
+        // 443 block, ZERO `HTTP_PROXY` env vars). Only airgapped vsock-only
+        // microVMs fall back to explicit `HTTP_PROXY` over vsock (Issue #286,
+        // AGENTS.md §1).
         if let Some(tap_att) = tap_attachment {
-            let bind_ip = match self.config.tap_network.backend {
-                TapBackendKind::LinuxSystem => std::net::IpAddr::V4(tap_att.host_ip),
-                TapBackendKind::DryRun => std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-            };
-            let mut handle =
-                EgressProxyServer::spawn_transparent(bind_ip, proxy_policy, Some(audit))
-                    .map_err(FirecrackerRuntimeError::Proxy)?;
-            let Some(addrs) = handle.transparent_addrs() else {
-                handle.shutdown();
-                return Err(FirecrackerRuntimeError::Policy(
-                    "transparent egress proxy did not report bound DNS/HTTP/TLS ports".to_owned(),
-                ));
-            };
-            let tp = crate::engine_kit::TransparentEgressPorts {
-                dns_port: addrs.dns_addr.port(),
-                http_port: addrs.http_addr.port(),
-                tls_port: addrs.tls_addr.port(),
-            };
+            let live_linux_tproxy = self.config.tap_network.backend == TapBackendKind::LinuxSystem;
+            let (mut handle, tp) = egress_proxy::register_transparent_sandbox(
+                live_linux_tproxy,
+                std::net::IpAddr::V4(tap_att.guest_ip),
+                proxy_policy,
+                Some(audit),
+            )
+            .map_err(FirecrackerRuntimeError::Policy)?;
             let apply_res = if let Some(pool) = &self.tap_pool {
                 pool.apply_transparent_egress(tap_att, &policy.network, tp, sandbox_dir)
             } else {
@@ -14519,7 +14523,10 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
                 .expect("read transparent tap nftables.conf");
         assert!(tap_nft_rules.contains("ip daddr 169.254.0.0/16 drop"));
         assert!(tap_nft_rules.contains("udp dport 443 drop"));
-        assert!(tap_nft_rules.contains("tcp dport 443 dnat ip to"));
+        assert!(
+            tap_nft_rules
+                .contains("tcp dport != 53 meta mark set 0x4d420000 tproxy ip to 127.0.0.1:")
+        );
         if let Some(mut handle) = proxy.take() {
             handle.shutdown();
         }

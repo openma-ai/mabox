@@ -3593,7 +3593,7 @@ impl CrunRuntime {
         rootfs_dir: &Path,
         bind_ip: IpAddr,
         advertise_ip: IpAddr,
-        supports_transparent: bool,
+        transparent_sandbox_ip: Option<(bool, IpAddr)>,
     ) -> Result<StartedCrunProxy, CrunRuntimeError> {
         let mut normalized = policy.clone();
         normalized.ensure_secret_placeholders();
@@ -3632,25 +3632,27 @@ impl CrunRuntime {
             }
         });
 
-        // Auto-promote pure transparent L7 interception (DNS + HTTP 80 + TLS
-        // ClientHello SNI / MITM 443 via nftables DNAT, ZERO HTTP_PROXY env vars)
-        // whenever VethNftables netns isolation is active; fall back to explicit
-        // HTTP_PROXY only in Host networking mode (Issue #286, AGENTS.md §1).
-        let handle = if supports_transparent {
-            EgressProxyServer::spawn_transparent(bind_ip, proxy_policy, Some(audit))?
-        } else {
-            let bind_addr = SocketAddr::new(bind_ip, 0);
-            EgressProxyServer::spawn_tcp(bind_addr, proxy_policy, Some(audit))?
-        };
-        let port = handle.local_addr().map(|a| a.port());
-        let transparent_ports =
-            handle
-                .transparent_addrs()
-                .map(|addrs| crate::engine_kit::TransparentEgressPorts {
-                    dns_port: addrs.dns_addr.port(),
-                    http_port: addrs.http_addr.port(),
-                    tls_port: addrs.tls_addr.port(),
-                });
+        // Auto-promote host-wide shared pure transparent L7 interception
+        // (`IP_TRANSPARENT` `TPROXY` + first-byte protocol sniffing for
+        // arbitrary TCP ports + managed DNS, ZERO `HTTP_PROXY` env vars)
+        // whenever `VethNftables` isolation is active; fall back to explicit
+        // `HTTP_PROXY` only in `Host` networking mode (Issue #286, AGENTS.md §1).
+        let (handle, port, transparent_ports) =
+            if let Some((live_linux, sandbox_ip)) = transparent_sandbox_ip {
+                let (h, tp) = crate::egress_proxy::register_transparent_sandbox(
+                    live_linux,
+                    sandbox_ip,
+                    proxy_policy,
+                    Some(audit),
+                )
+                .map_err(CrunRuntimeError::Config)?;
+                (h, None, Some(tp))
+            } else {
+                let bind_addr = SocketAddr::new(bind_ip, 0);
+                let h = EgressProxyServer::spawn_tcp(bind_addr, proxy_policy, Some(audit))?;
+                let p = h.local_addr().map(|a| a.port());
+                (h, p, None)
+            };
 
         let needs_mitm_ca = crate::egress_proxy::policy_requires_mitm_ca(&normalized);
         if needs_mitm_ca {
@@ -4275,40 +4277,60 @@ impl CrunRuntime {
         let share_host_network = effective_net_mode == CrunNetworkMode::Host;
 
         if effective_net_mode == CrunNetworkMode::VethNftables {
-            let bind_ip = match self.config.network_backend {
-                CrunNetworkBackend::LinuxSystem => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                CrunNetworkBackend::DryRun => IpAddr::V4(Ipv4Addr::LOCALHOST),
-            };
-            let proxy_res = self.start_egress_proxy_if_needed(
-                id,
-                policy,
-                &rootfs_dir,
-                bind_ip,
-                IpAddr::V4(Ipv4Addr::LOCALHOST),
-                true,
-            );
-            let StartedCrunProxy {
-                handle: p_handle,
-                env: mut p_env,
-                port: proxy_port,
-                transparent_ports,
-            } = match proxy_res {
-                Ok(v) => v,
-                Err(err) => {
-                    if let Some(vfs_mgr) = &self.config.vfs_manager {
-                        vfs_mgr.teardown_sandbox(&id_str, None);
-                    }
-                    if overlay_mounted {
-                        unmount_overlay_if_mounted(&rootfs_dir);
-                    }
-                    if let Some(d) = erofs_lease_digest.take() {
-                        self.erofs_mounts.release(&d);
-                    }
-                    let _ = fs::remove_dir_all(&bundle_dir);
-                    return Err(err);
-                }
-            };
-            proxy_handle = p_handle;
+            let live_linux_tproxy = self.config.network_backend == CrunNetworkBackend::LinuxSystem;
+            let needs_l7_proxy = Self::policy_uses_builtin_proxy(policy);
+
+            let (mut p_handle, mut p_env, proxy_port, transparent_ports) =
+                if needs_l7_proxy && live_linux_tproxy {
+                    let tp = match crate::egress_proxy::ensure_live_tproxy_ports() {
+                        Ok(tp) => tp,
+                        Err(err) => {
+                            if let Some(vfs_mgr) = &self.config.vfs_manager {
+                                vfs_mgr.teardown_sandbox(&id_str, None);
+                            }
+                            if overlay_mounted {
+                                unmount_overlay_if_mounted(&rootfs_dir);
+                            }
+                            if let Some(d) = erofs_lease_digest.take() {
+                                self.erofs_mounts.release(&d);
+                            }
+                            let _ = fs::remove_dir_all(&bundle_dir);
+                            return Err(CrunRuntimeError::Config(err));
+                        }
+                    };
+                    (None, BTreeMap::new(), None, Some(tp))
+                } else {
+                    let proxy_res = self.start_egress_proxy_if_needed(
+                        id,
+                        policy,
+                        &rootfs_dir,
+                        IpAddr::V4(Ipv4Addr::LOCALHOST),
+                        IpAddr::V4(Ipv4Addr::LOCALHOST),
+                        Some((false, IpAddr::V4(Ipv4Addr::LOCALHOST))),
+                    );
+                    let StartedCrunProxy {
+                        handle,
+                        env,
+                        port,
+                        transparent_ports,
+                    } = match proxy_res {
+                        Ok(v) => v,
+                        Err(err) => {
+                            if let Some(vfs_mgr) = &self.config.vfs_manager {
+                                vfs_mgr.teardown_sandbox(&id_str, None);
+                            }
+                            if overlay_mounted {
+                                unmount_overlay_if_mounted(&rootfs_dir);
+                            }
+                            if let Some(d) = erofs_lease_digest.take() {
+                                self.erofs_mounts.release(&d);
+                            }
+                            let _ = fs::remove_dir_all(&bundle_dir);
+                            return Err(err);
+                        }
+                    };
+                    (handle, env, port, transparent_ports)
+                };
 
             match self.platform.acquire_network_with_transparent(
                 &policy.network,
@@ -4317,6 +4339,36 @@ impl CrunRuntime {
                 &bundle_dir,
             ) {
                 Ok(att) => {
+                    if needs_l7_proxy && live_linux_tproxy {
+                        match self.start_egress_proxy_if_needed(
+                            id,
+                            policy,
+                            &rootfs_dir,
+                            IpAddr::V4(Ipv4Addr::LOCALHOST),
+                            IpAddr::V4(Ipv4Addr::LOCALHOST),
+                            Some((true, IpAddr::V4(att.container_ip))),
+                        ) {
+                            Ok(started) => {
+                                p_handle = started.handle;
+                                p_env = started.env;
+                            }
+                            Err(err) => {
+                                self.platform.release_network(&att);
+                                if let Some(vfs_mgr) = &self.config.vfs_manager {
+                                    vfs_mgr.teardown_sandbox(&id_str, None);
+                                }
+                                if overlay_mounted {
+                                    unmount_overlay_if_mounted(&rootfs_dir);
+                                }
+                                if let Some(d) = erofs_lease_digest.take() {
+                                    self.erofs_mounts.release(&d);
+                                }
+                                let _ = fs::remove_dir_all(&bundle_dir);
+                                return Err(err);
+                            }
+                        }
+                    }
+                    proxy_handle = p_handle;
                     if let Some(port) = proxy_port {
                         let proxy_url = format!("http://{}:{port}", att.host_ip);
                         p_env.insert("HTTP_PROXY".to_owned(), proxy_url.clone());
@@ -4332,7 +4384,7 @@ impl CrunRuntime {
                     net_attachment = Some(att);
                 }
                 Err(err) => {
-                    if let Some(mut h) = proxy_handle {
+                    if let Some(mut h) = p_handle {
                         h.shutdown();
                     }
                     if let Some(vfs_mgr) = &self.config.vfs_manager {
@@ -4359,7 +4411,7 @@ impl CrunRuntime {
                 &rootfs_dir,
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
-                false,
+                None,
             )?;
             proxy_handle = p_handle;
             proxy_env = p_env;
@@ -4507,7 +4559,7 @@ impl CrunRuntime {
             nft_table: net_attachment.as_ref().map(|a| a.nft_table.clone()),
             proxy_port: net_attachment.as_ref().and_then(|a| {
                 a.proxy_port
-                    .or_else(|| a.transparent_egress.map(|tp| tp.tls_port))
+                    .or_else(|| a.transparent_egress.map(|tp| tp.tproxy_port))
             }),
             share_host_network,
             pinned_cpus: pinned_cpus
@@ -5573,7 +5625,9 @@ mod tests {
         let nft_rules = fs::read_to_string(&att.ruleset_path).expect("read nft");
         assert!(nft_rules.contains("169.254.169.254 drop"));
         assert!(nft_rules.contains("udp dport 443 drop"));
-        assert!(nft_rules.contains("tcp dport 443 dnat ip to"));
+        assert!(
+            nft_rules.contains("tcp dport != 53 meta mark set 0x4d420000 tproxy ip to 127.0.0.1:")
+        );
 
         // Verify generated OCI config.json honors ENTRYPOINT+CMD, USER, WORKDIR, RW overlay,
         // Shadow/Memory mounts, netns path, zero HTTP_PROXY pollution, and zero plaintext secret leak.

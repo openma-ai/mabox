@@ -4291,7 +4291,7 @@ impl GVisorRuntime {
         rootfs_dir: &Path,
         bind_ip: IpAddr,
         advertise_ip: IpAddr,
-        supports_transparent: bool,
+        transparent_sandbox_ip: Option<(bool, IpAddr)>,
     ) -> Result<StartedGVisorProxy, GVisorRuntimeError> {
         let mut normalized = policy.clone();
         normalized.ensure_secret_placeholders();
@@ -4326,25 +4326,27 @@ impl GVisorRuntime {
             }
         });
 
-        // Auto-promote pure transparent L7 interception (DNS + HTTP 80 + TLS
-        // ClientHello SNI / MITM 443 via nftables DNAT, ZERO HTTP_PROXY env vars)
-        // whenever gVisor Sandbox netns isolation is active; fall back to explicit
-        // HTTP_PROXY only in Host networking mode (Issue #286, AGENTS.md §1).
-        let handle = if supports_transparent {
-            EgressProxyServer::spawn_transparent(bind_ip, proxy_policy, Some(audit))?
-        } else {
-            let bind_addr = SocketAddr::new(bind_ip, 0);
-            EgressProxyServer::spawn_tcp(bind_addr, proxy_policy, Some(audit))?
-        };
-        let port = handle.local_addr().map(|a| a.port());
-        let transparent_ports =
-            handle
-                .transparent_addrs()
-                .map(|addrs| crate::engine_kit::TransparentEgressPorts {
-                    dns_port: addrs.dns_addr.port(),
-                    http_port: addrs.http_addr.port(),
-                    tls_port: addrs.tls_addr.port(),
-                });
+        // Auto-promote host-wide shared pure transparent L7 interception
+        // (`IP_TRANSPARENT` `TPROXY` + first-byte protocol sniffing for
+        // arbitrary TCP ports + managed DNS, ZERO `HTTP_PROXY` env vars)
+        // whenever gVisor `Sandbox` isolation is active; fall back to explicit
+        // `HTTP_PROXY` only in `Host` networking mode (Issue #286, AGENTS.md §1).
+        let (handle, port, transparent_ports) =
+            if let Some((live_linux, sandbox_ip)) = transparent_sandbox_ip {
+                let (h, tp) = crate::egress_proxy::register_transparent_sandbox(
+                    live_linux,
+                    sandbox_ip,
+                    proxy_policy,
+                    Some(audit),
+                )
+                .map_err(GVisorRuntimeError::InvalidBundle)?;
+                (h, None, Some(tp))
+            } else {
+                let bind_addr = SocketAddr::new(bind_ip, 0);
+                let h = EgressProxyServer::spawn_tcp(bind_addr, proxy_policy, Some(audit))?;
+                let p = h.local_addr().map(|a| a.port());
+                (h, p, None)
+            };
 
         let needs_mitm_ca = crate::egress_proxy::policy_requires_mitm_ca(&normalized);
         if needs_mitm_ca {
@@ -4636,6 +4638,7 @@ impl GVisorRuntime {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn setup_network_and_proxy(
         &mut self,
         id: &SandboxId,
@@ -4645,23 +4648,31 @@ impl GVisorRuntime {
         effective_net_mode: GVisorNetworkMode,
     ) -> Result<PreparedGVisorNetwork, GVisorRuntimeError> {
         if effective_net_mode == GVisorNetworkMode::Sandbox {
-            let bind_ip = match self.config.network_backend {
-                GVisorNetworkBackend::LinuxSystem => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                GVisorNetworkBackend::DryRun => IpAddr::V4(Ipv4Addr::LOCALHOST),
-            };
-            let StartedGVisorProxy {
-                handle: mut proxy_handle,
-                env: mut proxy_env,
-                port: proxy_port,
-                transparent_ports,
-            } = self.start_egress_proxy_if_needed(
-                id,
-                policy,
-                rootfs_dir,
-                bind_ip,
-                IpAddr::V4(Ipv4Addr::LOCALHOST),
-                true,
-            )?;
+            let live_linux_tproxy =
+                self.config.network_backend == GVisorNetworkBackend::LinuxSystem;
+            let needs_l7_proxy = Self::policy_uses_builtin_proxy(policy);
+
+            let (mut proxy_handle, mut proxy_env, proxy_port, transparent_ports) =
+                if needs_l7_proxy && live_linux_tproxy {
+                    let tp = crate::egress_proxy::ensure_live_tproxy_ports()
+                        .map_err(GVisorRuntimeError::InvalidBundle)?;
+                    (None, BTreeMap::new(), None, Some(tp))
+                } else {
+                    let StartedGVisorProxy {
+                        handle,
+                        env,
+                        port,
+                        transparent_ports,
+                    } = self.start_egress_proxy_if_needed(
+                        id,
+                        policy,
+                        rootfs_dir,
+                        IpAddr::V4(Ipv4Addr::LOCALHOST),
+                        IpAddr::V4(Ipv4Addr::LOCALHOST),
+                        Some((false, IpAddr::V4(Ipv4Addr::LOCALHOST))),
+                    )?;
+                    (handle, env, port, transparent_ports)
+                };
 
             match self.platform.acquire_network_with_transparent(
                 &policy.network,
@@ -4670,6 +4681,25 @@ impl GVisorRuntime {
                 bundle_dir,
             ) {
                 Ok(att) => {
+                    if needs_l7_proxy && live_linux_tproxy {
+                        match self.start_egress_proxy_if_needed(
+                            id,
+                            policy,
+                            rootfs_dir,
+                            IpAddr::V4(Ipv4Addr::LOCALHOST),
+                            IpAddr::V4(Ipv4Addr::LOCALHOST),
+                            Some((true, IpAddr::V4(att.container_ip))),
+                        ) {
+                            Ok(started) => {
+                                proxy_handle = started.handle;
+                                proxy_env = started.env;
+                            }
+                            Err(err) => {
+                                self.platform.release_network(&att);
+                                return Err(err);
+                            }
+                        }
+                    }
                     if let Some(port) = proxy_port {
                         let proxy_url = format!("http://{}:{port}", att.host_ip);
                         proxy_env.insert("HTTP_PROXY".to_owned(), proxy_url.clone());
@@ -4713,7 +4743,7 @@ impl GVisorRuntime {
                 rootfs_dir,
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
-                false,
+                None,
             )?;
             return Ok(PreparedGVisorNetwork {
                 network: None,
@@ -5583,7 +5613,7 @@ impl RuntimeControl for GVisorRuntime {
             nft_table: prepared.network.as_ref().map(|a| a.nft_table.clone()),
             proxy_port: prepared.network.as_ref().and_then(|a| {
                 a.proxy_port
-                    .or_else(|| a.transparent_egress.map(|tp| tp.tls_port))
+                    .or_else(|| a.transparent_egress.map(|tp| tp.tproxy_port))
             }),
             share_host_network: prepared.effective_network_mode == GVisorNetworkMode::Host,
             pinned_cpus: prepared
@@ -7153,7 +7183,7 @@ impl GVisorRuntime {
             nft_table: network.as_ref().map(|a| a.nft_table.clone()),
             proxy_port: network.as_ref().and_then(|a| {
                 a.proxy_port
-                    .or_else(|| a.transparent_egress.map(|tp| tp.tls_port))
+                    .or_else(|| a.transparent_egress.map(|tp| tp.tproxy_port))
             }),
             share_host_network: effective_network_mode == GVisorNetworkMode::Host,
             pinned_cpus: pinned_cpus

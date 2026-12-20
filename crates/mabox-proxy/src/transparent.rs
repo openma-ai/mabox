@@ -1,34 +1,43 @@
-//! Transparent L7 egress interception listeners (`Issue #286`):
+//! Transparent L7 egress interception (`Issue #286`):
 //!
-//! 1. **Managed Egress DNS Resolver** (UDP + TCP on one bound port): parses RFC
-//!    1035 queries, enforces `ProxyState` fencing and domain allowlist/blocklist
-//!    (`REFUSED` on denied domains), resolves upstream with SSRF IP filtering
-//!    (IMDS always blocked; private IPs blocked unless `allow_private_ips`), and
-//!    returns validated `A`/`AAAA` answers.
-//! 2. **Transparent HTTP Listener** (receives `nftables` DNAT/REDIRECT TCP 80):
-//!    extracts target from the `Host:` header (rejecting `CONNECT`), enforces
-//!    full L7 policy, SSRF validation, and secret exfiltration blocking without
-//!    requiring `HTTP_PROXY`.
-//! 3. **Transparent TLS/HTTPS Listener** (receives `nftables` DNAT/REDIRECT TCP
-//!    443; pair with `udp dport 443 drop` in `nftables` to block QUIC bypass):
-//!    - Peeks the raw TLS `ClientHello` SNI extension without terminating TLS.
-//!    - **Domain allowlist / audit only (`!requires_mitm(sni)`)**: zero CA
-//!      injection and zero TLS termination — forwards the exact `ClientHello`
-//!      and splices raw encrypted TLS bytes to the validated origin (or
-//!      upstream proxy).
-//!    - **Secret placeholder injection / explicit MITM (`requires_mitm(sni)`)**:
-//!      terminates TLS using the ephemeral CA via `PrefixedStream`, verifies
-//!      `Host == SNI` to prevent domain fronting, rewrites authorized secret
-//!      placeholders, blocks cross-host exfiltration, and forwards over upstream
-//!      TLS.
+//! 1. **Host-Wide Shared `TPROXY` Server (`SharedTransparentEgressServer`)**:
+//!    runs a single host-level `IP_TRANSPARENT` TCP listener + managed UDP/TCP
+//!    DNS responder for all Linux TAP/veth sandboxes on the host. Each sandbox
+//!    registers its unique source IP (`guest_ip`) in a lock-free `papaya`
+//!    routing table (`src_ip -> Arc<ProxyState>`), preserving per-sandbox
+//!    policy, ephemeral CA, atomic fencing/drain, stats, and audit isolation
+//!    with O(1) host sockets and O(1) `nftables tproxy` rules.
+//! 2. **First-Byte Protocol Sniffing (Any Port)**: inspects initial TCP bytes
+//!    without modifying packet headers (`getsockname()` recovers the untouched
+//!    original destination `IP:Port` under Linux `TPROXY`):
+//!    - **TLS `ClientHello` (`0x16 0x03`)**: extracts SNI across fragmented
+//!      records. When `!requires_mitm(sni)` (no secret bound to that host),
+//!      forwards the exact `ClientHello` and splices raw encrypted TLS bytes
+//!      with **zero CA injection** (preserving TLS 1.3, HTTP/2, gRPC, and cert
+//!      pinning). When `requires_mitm(sni)`, terminates TLS via `PrefixedStream`
+//!      and ephemeral CA, enforces `Host == SNI` (present and matching) before
+//!      secret substitution, and forwards over upstream TLS to `orig_dst_port`.
+//!    - **HTTP/1.x**: rejects `CONNECT` (`405`), preserves `orig_dst_port`
+//!      when `Host:` omits `:port`, enforces host/SSRF/anti-exfil policy.
+//!    - **Unknown / raw TCP**: fails closed so raw tunneling cannot bypass
+//!      domain allowlists.
+//! 3. **Managed Egress DNS Resolver (UDP + TCP)**: enforces per-sandbox
+//!    fencing, domain allowlist/blocklist (`REFUSED`), and SSRF/IMDS filtering
+//!    (silently dropping unregistered source IPs on UDP to prevent
+//!    amplification).
 
+use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc as std_mpsc;
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 
 use bytes::BytesMut;
+use papaya::HashMap as ConcurrentHashMap;
 use serde::{Deserialize, Serialize};
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::watch;
@@ -36,15 +45,17 @@ use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 
 use crate::{
-    AuditRouteContext, CompiledProxyRuntime, PrefixedStream, ProxyDecision, ProxyError, ProxyState,
-    ResolveError, TargetRoute, connect_upstream_tls, connect_validated_addrs,
-    evaluate_rewrite_or_respond, extract_inner_target, forward_rewritten_request,
-    handle_plain_http_request, normalize_host, read_full_inner_request, read_http_head,
-    reject_fenced_connection, resolve_and_validate_host, upstream, verify_host_header_matches,
-    wait_for_fence_drain_or_shutdown, write_json_error,
+    AuditCallback, AuditRouteContext, CompiledProxyRuntime, EgressProxyPolicy, EphemeralCa,
+    FENCE_DRAIN_TIMEOUT, PrefixedStream, ProxyDecision, ProxyError, ProxyServerHandle, ProxyState,
+    ResolveError, SHUTDOWN_TIMEOUT, TargetRoute, build_worker_runtime, connect_upstream_tls,
+    connect_validated_addrs, evaluate_rewrite_or_respond, extract_inner_target,
+    forward_rewritten_request, handle_plain_http_request_with_default_port, normalize_host,
+    read_full_inner_request, read_http_head, reject_fenced_connection, resolve_and_validate_host,
+    upstream, verify_host_header_matches, wait_for_fence_drain_or_shutdown, write_json_error,
 };
 
 const MAX_TLS_CLIENT_HELLO_BYTES: usize = 16 * 1024;
+const MAX_PROTOCOL_SNIFF_BYTES: usize = 8 * 1024;
 const MAX_DNS_UDP_PACKET_BYTES: usize = 4096;
 const MAX_DNS_TCP_MESSAGE_BYTES: usize = 8192;
 const DEFAULT_DNS_ANSWER_TTL_SECS: u32 = 30;
@@ -58,15 +69,34 @@ const DNS_QTYPE_A: u16 = 1;
 const DNS_QTYPE_AAAA: u16 = 28;
 const DNS_QTYPE_ANY: u16 = 255;
 
-/// Bound host socket addresses for transparent L7 egress interception.
+/// Bound host socket addresses for transparent L7 egress interception
+/// (managed UDP/TCP DNS + unified first-byte-sniffing `TPROXY` TCP listener).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TransparentEgressAddrs {
     /// Bound address for the managed UDP + TCP DNS responder.
     pub dns_addr: SocketAddr,
-    /// Bound address for transparent HTTP (TCP 80 DNAT) interception.
-    pub http_addr: SocketAddr,
-    /// Bound address for transparent TLS SNI / MITM (TCP 443 DNAT) interception.
-    pub tls_addr: SocketAddr,
+    /// Bound address for the unified transparent L7 TCP listener (any port:
+    /// HTTP, TLS SNI zero-CA passthrough, and on-demand secret MITM).
+    pub tproxy_addr: SocketAddr,
+}
+
+/// Configuration for spawning a host-wide [`SharedTransparentEgressServer`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SharedTransparentConfig {
+    /// Local IP to bind the shared `TPROXY` TCP listener on (typically
+    /// `127.0.0.1` on Linux with `nftables tproxy ip to 127.0.0.1:<port>`).
+    pub tproxy_bind_ip: IpAddr,
+    /// Port for the shared `TPROXY` TCP listener (`0` for ephemeral).
+    pub tproxy_port: u16,
+    /// Local IP to bind the shared UDP+TCP managed DNS responder on (typically
+    /// `0.0.0.0` on Linux so all sandbox `/30` host gateway IPs receive DNAT
+    /// DNS queries; `127.0.0.1` in loopback tests).
+    pub dns_bind_ip: IpAddr,
+    /// Port for the shared UDP+TCP managed DNS responder (`0` for ephemeral).
+    pub dns_port: u16,
+    /// Sets `IP_TRANSPARENT` on the TCP listener socket (Linux only; required
+    /// for real kernel `nftables tproxy`, disabled in `DryRun`/loopback tests).
+    pub enable_ip_transparent: bool,
 }
 
 /// Pre-bound standard-library sockets for transparent egress listeners, ready
@@ -75,43 +105,79 @@ pub(crate) struct BoundTransparentSockets {
     pub(crate) addrs: TransparentEgressAddrs,
     pub(crate) dns_udp: std::net::UdpSocket,
     pub(crate) dns_tcp: std::net::TcpListener,
-    pub(crate) http_tcp: std::net::TcpListener,
-    pub(crate) tls_tcp: std::net::TcpListener,
+    pub(crate) tproxy_tcp: std::net::TcpListener,
 }
 
 impl BoundTransparentSockets {
-    /// Synchronously binds UDP+TCP DNS (sharing one port), HTTP TCP, and TLS
-    /// TCP listeners on `bind_ip`.
-    pub(crate) fn bind(bind_ip: IpAddr) -> Result<Self, ProxyError> {
-        let (dns_udp, dns_tcp, dns_addr) = bind_udp_and_tcp_same_port(bind_ip)?;
-        let http_tcp = std::net::TcpListener::bind(SocketAddr::new(bind_ip, 0))?;
-        http_tcp.set_nonblocking(true)?;
-        let http_addr = http_tcp.local_addr()?;
-
-        let tls_tcp = std::net::TcpListener::bind(SocketAddr::new(bind_ip, 0))?;
-        tls_tcp.set_nonblocking(true)?;
-        let tls_addr = tls_tcp.local_addr()?;
+    /// Synchronously binds UDP+TCP DNS (sharing one port) and the unified
+    /// transparent L7 TCP listener (optionally with `IP_TRANSPARENT`).
+    pub(crate) fn bind(
+        tproxy_bind_ip: IpAddr,
+        tproxy_port: u16,
+        dns_bind_ip: IpAddr,
+        dns_port: u16,
+        enable_ip_transparent: bool,
+    ) -> Result<Self, ProxyError> {
+        let (dns_udp, dns_tcp, dns_addr) = bind_udp_and_tcp_same_port(dns_bind_ip, dns_port)?;
+        let tproxy_tcp =
+            bind_tproxy_tcp_listener(tproxy_bind_ip, tproxy_port, enable_ip_transparent)?;
+        let tproxy_addr = tproxy_tcp.local_addr()?;
 
         Ok(Self {
             addrs: TransparentEgressAddrs {
                 dns_addr,
-                http_addr,
-                tls_addr,
+                tproxy_addr,
             },
             dns_udp,
             dns_tcp,
-            http_tcp,
-            tls_tcp,
+            tproxy_tcp,
         })
     }
 }
 
+fn bind_tproxy_tcp_listener(
+    bind_ip: IpAddr,
+    port: u16,
+    enable_ip_transparent: bool,
+) -> Result<std::net::TcpListener, ProxyError> {
+    let addr = SocketAddr::new(bind_ip, port);
+    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    socket.set_reuse_address(true)?;
+    if enable_ip_transparent {
+        enable_socket_ip_transparent(&socket, addr.is_ipv6())?;
+    }
+    socket.set_nonblocking(true)?;
+    socket.bind(&addr.into())?;
+    socket.listen(1024)?;
+    Ok(socket.into())
+}
+
+#[cfg(target_os = "linux")]
+fn enable_socket_ip_transparent(socket: &Socket, is_ipv6: bool) -> Result<(), ProxyError> {
+    if is_ipv6 {
+        socket.set_ip_transparent_v6(true)?;
+    } else {
+        socket.set_ip_transparent_v4(true)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn enable_socket_ip_transparent(_socket: &Socket, _is_ipv6: bool) -> Result<(), ProxyError> {
+    Err(ProxyError::Io(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "IP_TRANSPARENT TPROXY listener requires Linux",
+    )))
+}
+
 fn bind_udp_and_tcp_same_port(
     bind_ip: IpAddr,
+    requested_port: u16,
 ) -> Result<(std::net::UdpSocket, std::net::TcpListener, SocketAddr), ProxyError> {
+    let attempts = if requested_port == 0 { 16 } else { 1 };
     let mut last_err = None;
-    for _ in 0..16 {
-        let udp = std::net::UdpSocket::bind(SocketAddr::new(bind_ip, 0))?;
+    for _ in 0..attempts {
+        let udp = std::net::UdpSocket::bind(SocketAddr::new(bind_ip, requested_port))?;
         let addr = udp.local_addr()?;
         match std::net::TcpListener::bind(addr) {
             Ok(tcp) => {
@@ -130,6 +196,279 @@ fn bind_udp_and_tcp_same_port(
             "failed to bind matching UDP+TCP DNS port",
         )
     })))
+}
+
+/// Drop guard stored inside a [`ProxyServerHandle`] returned by
+/// [`SharedTransparentEgressServer::register_sandbox`] that unregisters the
+/// sandbox's source IP route without disturbing any newer registration reusing
+/// the same IP.
+pub(crate) struct SharedSandboxRegistration {
+    sandbox_ip: IpAddr,
+    routes: Arc<ConcurrentHashMap<IpAddr, Arc<ProxyState>>>,
+}
+
+impl SharedSandboxRegistration {
+    pub(crate) fn unregister(self, expected: &Arc<ProxyState>) {
+        let guard = self.routes.pin();
+        let _ = guard.remove_if(&self.sandbox_ip, |_, current| {
+            Arc::ptr_eq(current, expected)
+        });
+    }
+}
+
+struct SharedServerLifecycle {
+    shutdown_tx: Option<watch::Sender<bool>>,
+    join_handle: Option<JoinHandle<()>>,
+}
+
+/// Host-wide shared transparent L7 egress server (`IP_TRANSPARENT` TCP
+/// listener + managed UDP/TCP DNS responder) multiplexing all sandboxes on a
+/// node by source IP (`guest_ip`) with O(1) sockets and zero `HTTP_PROXY`.
+pub struct SharedTransparentEgressServer {
+    addrs: TransparentEgressAddrs,
+    routes: Arc<ConcurrentHashMap<IpAddr, Arc<ProxyState>>>,
+    lifecycle: Mutex<SharedServerLifecycle>,
+}
+
+impl fmt::Debug for SharedTransparentEgressServer {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SharedTransparentEgressServer")
+            .field("addrs", &self.addrs)
+            .field("registered_sandboxes", &self.routes.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SharedTransparentEgressServer {
+    /// Synchronously binds the host-wide `TPROXY` TCP listener and managed DNS
+    /// sockets and starts the shared Tokio worker runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProxyError`] if socket binding (`IP_TRANSPARENT` requires
+    /// `CAP_NET_ADMIN` on Linux) or Tokio runtime initialization fails.
+    pub fn spawn(config: SharedTransparentConfig) -> Result<Self, ProxyError> {
+        let bound = BoundTransparentSockets::bind(
+            config.tproxy_bind_ip,
+            config.tproxy_port,
+            config.dns_bind_ip,
+            config.dns_port,
+            config.enable_ip_transparent,
+        )?;
+        let addrs = bound.addrs;
+        let routes = Arc::new(ConcurrentHashMap::new());
+        let thread_routes = Arc::clone(&routes);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<(), ProxyError>>(1);
+
+        let join_handle = thread::Builder::new()
+            .name("mabox-proxy-tproxy-shared".to_owned())
+            .spawn(move || {
+                let runtime = match build_worker_runtime() {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err));
+                        return;
+                    }
+                };
+                runtime.block_on(async move {
+                    let dns_udp = match UdpSocket::from_std(bound.dns_udp) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            let _ = ready_tx.send(Err(ProxyError::Io(err)));
+                            return;
+                        }
+                    };
+                    let dns_tcp = match TcpListener::from_std(bound.dns_tcp) {
+                        Ok(l) => l,
+                        Err(err) => {
+                            let _ = ready_tx.send(Err(ProxyError::Io(err)));
+                            return;
+                        }
+                    };
+                    let tproxy_tcp = match TcpListener::from_std(bound.tproxy_tcp) {
+                        Ok(l) => l,
+                        Err(err) => {
+                            let _ = ready_tx.send(Err(ProxyError::Io(err)));
+                            return;
+                        }
+                    };
+                    let _ = ready_tx.send(Ok(()));
+
+                    run_shared_transparent_accept_loops(
+                        dns_udp,
+                        dns_tcp,
+                        tproxy_tcp,
+                        addrs.tproxy_addr,
+                        thread_routes,
+                        shutdown_rx,
+                    )
+                    .await;
+                });
+                runtime.shutdown_timeout(SHUTDOWN_TIMEOUT);
+            })
+            .map_err(|err| ProxyError::Runtime(err.to_string()))?;
+
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                addrs,
+                routes,
+                lifecycle: Mutex::new(SharedServerLifecycle {
+                    shutdown_tx: Some(shutdown_tx),
+                    join_handle: Some(join_handle),
+                }),
+            }),
+            Ok(Err(err)) => {
+                let _ = join_handle.join();
+                Err(err)
+            }
+            Err(err) => {
+                let _ = join_handle.join();
+                Err(ProxyError::Runtime(format!(
+                    "shared transparent proxy startup channel closed unexpectedly: {err}"
+                )))
+            }
+        }
+    }
+
+    /// Returns the bound host-wide `TPROXY` TCP and managed DNS addresses.
+    #[must_use]
+    pub fn addrs(&self) -> TransparentEgressAddrs {
+        self.addrs
+    }
+
+    /// Returns the number of sandboxes currently registered in the lock-free
+    /// `src_ip -> ProxyState` routing table.
+    #[must_use]
+    pub fn registered_count(&self) -> usize {
+        self.routes.len()
+    }
+
+    /// Registers a sandbox's unique source IP (`guest_ip`) in the shared L7
+    /// transparent proxy table and returns an owning [`ProxyServerHandle`].
+    ///
+    /// Dropping or calling [`ProxyServerHandle::shutdown`] fences active
+    /// connections for this sandbox and removes only its route entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProxyError`] if per-sandbox CA generation or policy
+    /// compilation fails.
+    pub fn register_sandbox(
+        &self,
+        sandbox_ip: IpAddr,
+        policy: EgressProxyPolicy,
+        audit: Option<AuditCallback>,
+    ) -> Result<ProxyServerHandle, ProxyError> {
+        let ca = EphemeralCa::generate()?;
+        let compiled = CompiledProxyRuntime::compile(1, policy)?;
+        let state = Arc::new(ProxyState::new(compiled, ca, audit));
+        let previous = self
+            .routes
+            .pin()
+            .insert(sandbox_ip, Arc::clone(&state))
+            .cloned();
+        if let Some(stale) = previous {
+            stale.fence_and_drain(FENCE_DRAIN_TIMEOUT);
+        }
+        Ok(ProxyServerHandle::from_shared_transparent(
+            self.addrs,
+            state,
+            SharedSandboxRegistration {
+                sandbox_ip,
+                routes: Arc::clone(&self.routes),
+            },
+        ))
+    }
+
+    /// Shuts down the shared server, fencing all registered sandboxes and
+    /// joining the background worker thread.
+    pub fn shutdown(&self) {
+        {
+            let guard = self.routes.pin();
+            let states: Vec<Arc<ProxyState>> = guard.values().cloned().collect();
+            guard.clear();
+            for st in states {
+                st.fence_and_drain(FENCE_DRAIN_TIMEOUT);
+            }
+        }
+        let (tx, handle) = {
+            let mut lock = self
+                .lifecycle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (lock.shutdown_tx.take(), lock.join_handle.take())
+        };
+        if let Some(tx) = tx {
+            let _ = tx.send(true);
+        }
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for SharedTransparentEgressServer {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Application-layer protocol classified from the first buffered TCP bytes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TransparentTcpProtocol {
+    /// TLS record-layer handshake (`0x16 0x03 0x00..=0x04`).
+    Tls,
+    /// HTTP/1.x request method prefix (`GET `, `POST `, etc.).
+    Http,
+    /// More bytes are required before classifying definitively.
+    NeedMore,
+    /// Unrecognized non-HTTP / non-TLS binary protocol (rejected fail-closed).
+    Unknown,
+}
+
+const HTTP_METHOD_PREFIXES: &[&[u8]] = &[
+    b"GET ",
+    b"POST ",
+    b"PUT ",
+    b"DELETE ",
+    b"HEAD ",
+    b"OPTIONS ",
+    b"PATCH ",
+    b"TRACE ",
+    b"CONNECT ",
+];
+
+/// Pure Sans-I/O first-byte TCP payload protocol classifier for transparent L7
+/// interception on arbitrary destination ports.
+#[must_use]
+pub fn classify_transparent_tcp_preface(input: &[u8]) -> TransparentTcpProtocol {
+    if input.is_empty() {
+        return TransparentTcpProtocol::NeedMore;
+    }
+    if input[0] == 0x16 {
+        if input.len() < 3 {
+            return TransparentTcpProtocol::NeedMore;
+        }
+        if input[1] == 0x03 && input[2] <= 0x04 {
+            return TransparentTcpProtocol::Tls;
+        }
+        return TransparentTcpProtocol::Unknown;
+    }
+    for prefix in HTTP_METHOD_PREFIXES {
+        if input.starts_with(prefix) {
+            return TransparentTcpProtocol::Http;
+        }
+    }
+    if input.len() < 8
+        && HTTP_METHOD_PREFIXES
+            .iter()
+            .any(|prefix| prefix.starts_with(input))
+    {
+        return TransparentTcpProtocol::NeedMore;
+    }
+    TransparentTcpProtocol::Unknown
 }
 
 /// Result of incrementally parsing a TLS `ClientHello` SNI extension.
@@ -468,20 +807,139 @@ pub fn build_dns_response(
 }
 
 /// Runs the managed DNS (UDP+TCP), transparent HTTP (TCP 80), and transparent
-/// TLS SNI/MITM (TCP 443) accept loops concurrently until `shutdown_rx` fires.
+/// Runs standalone managed DNS (UDP+TCP) and unified first-byte-sniffing
+/// transparent TCP accept loops until `shutdown_rx` fires.
 pub(crate) async fn run_transparent_accept_loops(
     dns_udp: UdpSocket,
     dns_tcp: TcpListener,
-    http_tcp: TcpListener,
-    tls_tcp: TcpListener,
+    tproxy_tcp: TcpListener,
+    bound_tproxy_addr: SocketAddr,
     state: Arc<ProxyState>,
     shutdown_rx: watch::Receiver<bool>,
 ) {
     let dns_udp_task = run_dns_udp_loop(dns_udp, Arc::clone(&state), shutdown_rx.clone());
     let dns_tcp_task = run_dns_tcp_loop(dns_tcp, Arc::clone(&state), shutdown_rx.clone());
-    let http_task = run_transparent_http_loop(http_tcp, Arc::clone(&state), shutdown_rx.clone());
-    let tls_task = run_transparent_tls_loop(tls_tcp, state, shutdown_rx);
-    tokio::join!(dns_udp_task, dns_tcp_task, http_task, tls_task);
+    let tcp_task = run_transparent_tcp_loop(tproxy_tcp, bound_tproxy_addr, state, shutdown_rx);
+    tokio::join!(dns_udp_task, dns_tcp_task, tcp_task);
+}
+
+/// Runs the host-wide shared managed DNS (UDP+TCP) and `IP_TRANSPARENT`
+/// (`TPROXY`) TCP accept loops, routing every packet/connection by source IP
+/// (`peer.ip()`) through `routes` (fail-closed on unregistered peers).
+async fn run_shared_transparent_accept_loops(
+    dns_udp: UdpSocket,
+    dns_tcp: TcpListener,
+    tproxy_tcp: TcpListener,
+    bound_tproxy_addr: SocketAddr,
+    routes: Arc<ConcurrentHashMap<IpAddr, Arc<ProxyState>>>,
+    shutdown_rx: watch::Receiver<bool>,
+) {
+    let dns_udp_task = run_shared_dns_udp_loop(dns_udp, Arc::clone(&routes), shutdown_rx.clone());
+    let dns_tcp_task = run_shared_dns_tcp_loop(dns_tcp, Arc::clone(&routes), shutdown_rx.clone());
+    let tcp_task = run_shared_tproxy_tcp_loop(tproxy_tcp, bound_tproxy_addr, routes, shutdown_rx);
+    tokio::join!(dns_udp_task, dns_tcp_task, tcp_task);
+}
+
+async fn run_shared_dns_udp_loop(
+    socket: UdpSocket,
+    routes: Arc<ConcurrentHashMap<IpAddr, Arc<ProxyState>>>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let socket = Arc::new(socket);
+    let mut buf = vec![0_u8; MAX_DNS_UDP_PACKET_BYTES];
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            recv = socket.recv_from(&mut buf) => {
+                match recv {
+                    Ok((n, peer)) => {
+                        // Fail-closed and amplification-safe: silently drop
+                        // UDP queries from unregistered source IPs.
+                        let Some(st) = routes.pin().get(&peer.ip()).cloned() else {
+                            continue;
+                        };
+                        let packet = buf[..n].to_vec();
+                        let sock = Arc::clone(&socket);
+                        tokio::spawn(async move {
+                            let response = handle_dns_packet(&packet, &st).await;
+                            if !response.is_empty() {
+                                let _ = sock.send_to(&response, peer).await;
+                            }
+                        });
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+}
+
+async fn run_shared_dns_tcp_loop(
+    listener: TcpListener,
+    routes: Arc<ConcurrentHashMap<IpAddr, Arc<ProxyState>>>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((mut stream, peer)) => {
+                        let Some(st) = routes.pin().get(&peer.ip()).cloned() else {
+                            let _ = stream.shutdown().await;
+                            continue;
+                        };
+                        tokio::spawn(async move {
+                            handle_dns_tcp_connection(stream, st).await;
+                        });
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+}
+
+async fn run_shared_tproxy_tcp_loop(
+    listener: TcpListener,
+    bound_tproxy_addr: SocketAddr,
+    routes: Arc<ConcurrentHashMap<IpAddr, Arc<ProxyState>>>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((mut stream, peer)) => {
+                        let Some(st) = routes.pin().get(&peer.ip()).cloned() else {
+                            let _ = stream.shutdown().await;
+                            continue;
+                        };
+                        dispatch_transparent_tcp_stream(
+                            stream,
+                            bound_tproxy_addr,
+                            st,
+                            shutdown_rx.clone(),
+                        );
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    }
 }
 
 async fn run_dns_udp_loop(
@@ -664,8 +1122,9 @@ async fn handle_dns_packet(packet: &[u8], state: &ProxyState) -> Vec<u8> {
     }
 }
 
-async fn run_transparent_http_loop(
+async fn run_transparent_tcp_loop(
     listener: TcpListener,
+    bound_tproxy_addr: SocketAddr,
     state: Arc<ProxyState>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
@@ -679,43 +1138,12 @@ async fn run_transparent_http_loop(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _peer)) => {
-                        let _ = stream.set_nodelay(true);
-                        let st = Arc::clone(&state);
-                        let sd = shutdown_rx.clone();
-                        if st.is_fenced() {
-                            tokio::spawn(async move {
-                                reject_fenced_connection(stream, st).await;
-                            });
-                            continue;
-                        }
-                        let mut fence_rx = st.fence_receiver();
-                        let accepted_epoch = *fence_rx.borrow_and_update();
-                        let mut drain_rx = st.drain_receiver();
-                        let conn_runtime = st.current_runtime();
-                        let conn_generation = conn_runtime.generation;
-                        let active_guard = st.enter_active_connection(Arc::clone(&conn_runtime));
-                        if st.is_fenced() || *fence_rx.borrow() != accepted_epoch {
-                            drop(active_guard);
-                            tokio::spawn(async move {
-                                reject_fenced_connection(stream, st).await;
-                            });
-                            continue;
-                        }
-                        let mut abort_sd = sd.clone();
-                        tokio::spawn(async move {
-                            let _guard = active_guard;
-                            tokio::select! {
-                                biased;
-                                () = wait_for_fence_drain_or_shutdown(
-                                    &mut fence_rx,
-                                    &mut drain_rx,
-                                    &mut abort_sd,
-                                    accepted_epoch,
-                                    conn_generation,
-                                ) => {}
-                                () = handle_transparent_http_connection(stream, st, conn_runtime, sd) => {}
-                            }
-                        });
+                        dispatch_transparent_tcp_stream(
+                            stream,
+                            bound_tproxy_addr,
+                            Arc::clone(&state),
+                            shutdown_rx.clone(),
+                        );
                     }
                     Err(_) => break,
                 }
@@ -724,13 +1152,190 @@ async fn run_transparent_http_loop(
     }
 }
 
-async fn handle_transparent_http_connection(
+fn dispatch_transparent_tcp_stream(
+    stream: TcpStream,
+    bound_tproxy_addr: SocketAddr,
+    state: Arc<ProxyState>,
+    shutdown_rx: watch::Receiver<bool>,
+) {
+    let _ = stream.set_nodelay(true);
+    if state.is_fenced() {
+        tokio::spawn(async move {
+            reject_fenced_transparent_connection(stream, state).await;
+        });
+        return;
+    }
+    let mut fence_rx = state.fence_receiver();
+    let accepted_epoch = *fence_rx.borrow_and_update();
+    let mut drain_rx = state.drain_receiver();
+    let conn_runtime = state.current_runtime();
+    let conn_generation = conn_runtime.generation;
+    let active_guard = state.enter_active_connection(Arc::clone(&conn_runtime));
+    if state.is_fenced() || *fence_rx.borrow() != accepted_epoch {
+        drop(active_guard);
+        tokio::spawn(async move {
+            reject_fenced_transparent_connection(stream, state).await;
+        });
+        return;
+    }
+    let mut abort_sd = shutdown_rx.clone();
+    tokio::spawn(async move {
+        let _guard = active_guard;
+        tokio::select! {
+            biased;
+            () = wait_for_fence_drain_or_shutdown(
+                &mut fence_rx,
+                &mut drain_rx,
+                &mut abort_sd,
+                accepted_epoch,
+                conn_generation,
+            ) => {}
+            () = handle_transparent_tcp_connection(
+                stream,
+                bound_tproxy_addr,
+                state,
+                conn_runtime,
+                shutdown_rx,
+            ) => {}
+        }
+    });
+}
+
+async fn reject_fenced_transparent_connection(mut stream: TcpStream, state: Arc<ProxyState>) {
+    // Peek a few bytes briefly so plaintext HTTP clients get an explicit
+    // 503 `egress_fenced` response while TLS/binary clients fail closed
+    // cleanly without waiting for a full timeout.
+    let mut peek = [0_u8; 8];
+    let n = timeout(
+        std::time::Duration::from_millis(150),
+        stream.peek(&mut peek),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or(0);
+    if n > 0 && classify_transparent_tcp_preface(&peek[..n]) == TransparentTcpProtocol::Http {
+        reject_fenced_connection(stream, state).await;
+        return;
+    }
+    state.stats.requests_total.fetch_add(1, Ordering::Relaxed);
+    state.stats.blocked_fenced.fetch_add(1, Ordering::Relaxed);
+    state.emit_audit(
+        "TLS_SNI",
+        "<fenced>",
+        0,
+        ProxyDecision::BlockedFenced,
+        Vec::new(),
+        Vec::new(),
+    );
+    let _ = stream.shutdown().await;
+}
+
+/// Inspects the original TPROXY destination (`getsockname()`) and sniffs the
+/// first application-layer bytes to dispatch HTTP vs TLS (SNI passthrough or
+/// on-demand MITM) on arbitrary destination ports.
+async fn handle_transparent_tcp_connection(
     mut client: TcpStream,
+    bound_tproxy_addr: SocketAddr,
     state: Arc<ProxyState>,
     runtime: Arc<CompiledProxyRuntime>,
     shutdown_rx: watch::Receiver<bool>,
 ) {
+    // Under Linux `IP_TRANSPARENT` + `nftables tproxy`, `local_addr()`
+    // (`getsockname`) yields the untouched original destination `IP:Port`.
+    // In loopback/DryRun tests, `local_addr()` equals `bound_tproxy_addr`.
+    let orig_dst = client
+        .local_addr()
+        .ok()
+        .filter(|la| *la != bound_tproxy_addr);
+    if let Some(dst) = orig_dst
+        && upstream::is_link_local_or_metadata_ip(dst.ip())
+    {
+        state.stats.requests_total.fetch_add(1, Ordering::Relaxed);
+        state.stats.blocked_ip.fetch_add(1, Ordering::Relaxed);
+        state.emit_audit(
+            "TPROXY",
+            &dst.ip().to_string(),
+            dst.port(),
+            ProxyDecision::BlockedIp,
+            Vec::new(),
+            Vec::new(),
+        );
+        let _ = client.shutdown().await;
+        return;
+    }
+
     let mut buf = BytesMut::with_capacity(4096);
+    let mut scratch = [0_u8; 2048];
+    let protocol = loop {
+        match classify_transparent_tcp_preface(&buf) {
+            TransparentTcpProtocol::NeedMore => {
+                if buf.len() >= MAX_PROTOCOL_SNIFF_BYTES {
+                    break TransparentTcpProtocol::Unknown;
+                }
+                let Ok(Ok(n)) = timeout(runtime.policy.io_timeout, client.read(&mut scratch)).await
+                else {
+                    let _ = client.shutdown().await;
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                buf.extend_from_slice(&scratch[..n]);
+            }
+            classified => break classified,
+        }
+    };
+
+    match protocol {
+        TransparentTcpProtocol::Tls => {
+            let upstream_port = orig_dst.map_or(443, |sa| sa.port());
+            handle_transparent_tls_from_buf(
+                client,
+                buf,
+                upstream_port,
+                state,
+                runtime,
+                shutdown_rx,
+            )
+            .await;
+        }
+        TransparentTcpProtocol::Http => {
+            let default_port = orig_dst.map_or(80, |sa| sa.port());
+            handle_transparent_http_from_buf(
+                client,
+                buf,
+                default_port,
+                state,
+                runtime,
+                shutdown_rx,
+            )
+            .await;
+        }
+        TransparentTcpProtocol::Unknown | TransparentTcpProtocol::NeedMore => {
+            state.stats.requests_total.fetch_add(1, Ordering::Relaxed);
+            state.stats.blocked_host.fetch_add(1, Ordering::Relaxed);
+            state.emit_audit(
+                "TPROXY",
+                "<unknown-protocol>",
+                orig_dst.map_or(0, |sa| sa.port()),
+                ProxyDecision::BlockedHost,
+                Vec::new(),
+                Vec::new(),
+            );
+            let _ = client.shutdown().await;
+        }
+    }
+}
+
+async fn handle_transparent_http_from_buf(
+    mut client: TcpStream,
+    mut buf: BytesMut,
+    default_port: u16,
+    state: Arc<ProxyState>,
+    runtime: Arc<CompiledProxyRuntime>,
+    shutdown_rx: watch::Receiver<bool>,
+) {
     let head = match read_http_head(&mut client, &mut buf, runtime.policy.io_timeout).await {
         Ok(Some(head)) => head,
         Ok(None) => return,
@@ -758,110 +1363,47 @@ async fn handle_transparent_http_connection(
         .await;
         return;
     }
-    handle_plain_http_request(client, buf, head, state, runtime, shutdown_rx).await;
+    handle_plain_http_request_with_default_port(
+        client,
+        buf,
+        head,
+        default_port,
+        state,
+        runtime,
+        shutdown_rx,
+    )
+    .await;
 }
 
-async fn run_transparent_tls_loop(
-    listener: TcpListener,
-    state: Arc<ProxyState>,
-    mut shutdown_rx: watch::Receiver<bool>,
-) {
-    loop {
-        tokio::select! {
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    break;
-                }
-            }
-            accepted = listener.accept() => {
-                match accepted {
-                    Ok((stream, _peer)) => {
-                        let _ = stream.set_nodelay(true);
-                        let st = Arc::clone(&state);
-                        let sd = shutdown_rx.clone();
-                        if st.is_fenced() {
-                            tokio::spawn(async move {
-                                st.stats.requests_total.fetch_add(1, Ordering::Relaxed);
-                                st.stats.blocked_fenced.fetch_add(1, Ordering::Relaxed);
-                                st.emit_audit(
-                                    "TLS_SNI",
-                                    "<fenced>",
-                                    443,
-                                    ProxyDecision::BlockedFenced,
-                                    Vec::new(),
-                                    Vec::new(),
-                                );
-                                let mut s = stream;
-                                let _ = s.shutdown().await;
-                            });
-                            continue;
-                        }
-                        let mut fence_rx = st.fence_receiver();
-                        let accepted_epoch = *fence_rx.borrow_and_update();
-                        let mut drain_rx = st.drain_receiver();
-                        let conn_runtime = st.current_runtime();
-                        let conn_generation = conn_runtime.generation;
-                        let active_guard = st.enter_active_connection(Arc::clone(&conn_runtime));
-                        if st.is_fenced() || *fence_rx.borrow() != accepted_epoch {
-                            drop(active_guard);
-                            tokio::spawn(async move {
-                                st.stats.requests_total.fetch_add(1, Ordering::Relaxed);
-                                st.stats.blocked_fenced.fetch_add(1, Ordering::Relaxed);
-                                st.emit_audit(
-                                    "TLS_SNI",
-                                    "<fenced>",
-                                    443,
-                                    ProxyDecision::BlockedFenced,
-                                    Vec::new(),
-                                    Vec::new(),
-                                );
-                                let mut s = stream;
-                                let _ = s.shutdown().await;
-                            });
-                            continue;
-                        }
-                        let mut abort_sd = sd.clone();
-                        tokio::spawn(async move {
-                            let _guard = active_guard;
-                            tokio::select! {
-                                biased;
-                                () = wait_for_fence_drain_or_shutdown(
-                                    &mut fence_rx,
-                                    &mut drain_rx,
-                                    &mut abort_sd,
-                                    accepted_epoch,
-                                    conn_generation,
-                                ) => {}
-                                () = handle_transparent_tls_connection(stream, st, conn_runtime, sd) => {}
-                            }
-                        });
-                    }
-                    Err(_) => break,
-                }
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_lines)]
-async fn handle_transparent_tls_connection(
-    client: TcpStream,
-    state: Arc<ProxyState>,
-    runtime: Arc<CompiledProxyRuntime>,
-    shutdown_rx: watch::Receiver<bool>,
-) {
-    handle_transparent_tls_connection_to_port(client, 443, state, runtime, shutdown_rx).await;
-}
-
+#[cfg(test)]
 #[allow(clippy::too_many_lines)]
 async fn handle_transparent_tls_connection_to_port(
-    mut client: TcpStream,
+    client: TcpStream,
     upstream_port: u16,
     state: Arc<ProxyState>,
     runtime: Arc<CompiledProxyRuntime>,
     shutdown_rx: watch::Receiver<bool>,
 ) {
-    let mut buf = BytesMut::with_capacity(2048);
+    handle_transparent_tls_from_buf(
+        client,
+        BytesMut::with_capacity(2048),
+        upstream_port,
+        state,
+        runtime,
+        shutdown_rx,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_lines)]
+async fn handle_transparent_tls_from_buf(
+    mut client: TcpStream,
+    mut buf: BytesMut,
+    upstream_port: u16,
+    state: Arc<ProxyState>,
+    runtime: Arc<CompiledProxyRuntime>,
+    shutdown_rx: watch::Receiver<bool>,
+) {
     let mut scratch = [0_u8; 2048];
     let sni = loop {
         match parse_tls_client_hello_sni(&buf) {
@@ -872,7 +1414,7 @@ async fn handle_transparent_tls_connection_to_port(
                 state.emit_audit(
                     "TLS_SNI",
                     "<missing-sni>",
-                    443,
+                    upstream_port,
                     ProxyDecision::BlockedHost,
                     Vec::new(),
                     Vec::new(),
@@ -905,7 +1447,7 @@ async fn handle_transparent_tls_connection_to_port(
         state.emit_audit(
             "TLS_SNI",
             &sni,
-            443,
+            upstream_port,
             ProxyDecision::BlockedFenced,
             Vec::new(),
             Vec::new(),
@@ -919,7 +1461,7 @@ async fn handle_transparent_tls_connection_to_port(
         state.emit_audit(
             "TLS_SNI",
             &sni,
-            443,
+            upstream_port,
             ProxyDecision::BlockedHost,
             Vec::new(),
             Vec::new(),
@@ -1156,7 +1698,7 @@ async fn handle_transparent_tls_passthrough(
     state.emit_audit_with_route(
         "TLS_SNI",
         host,
-        443,
+        upstream_port,
         ProxyDecision::AllowedTunnel,
         Vec::new(),
         Vec::new(),
@@ -1177,7 +1719,7 @@ async fn handle_transparent_tls_passthrough(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn handle_transparent_tls_mitm(
     client: TcpStream,
     client_hello: BytesMut,
@@ -1223,7 +1765,23 @@ async fn handle_transparent_tls_mitm(
         return;
     };
 
-    if let Err(err) = verify_host_header_matches(&inner_head.headers, host, 443) {
+    let has_host_header = inner_head
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("host"));
+    if !has_host_header {
+        let _ = write_json_error(
+            &mut tls_client,
+            400,
+            "Bad Request",
+            "missing_host_header",
+            "HTTPS request requires a Host header matching TLS SNI",
+        )
+        .await;
+        let _ = tls_client.shutdown().await;
+        return;
+    }
+    if let Err(err) = verify_host_header_matches(&inner_head.headers, host, upstream_port) {
         let _ = write_json_error(
             &mut tls_client,
             400,
@@ -1276,7 +1834,7 @@ async fn handle_transparent_tls_mitm(
         &inner_head.method,
         host,
         upstream_port,
-        443,
+        upstream_port,
         &rewritten,
         None,
         &[],
@@ -1540,7 +2098,7 @@ mod tests {
         //    - cross-host secret placeholder -> 403 blocked_cross_host_exfil
         //    - CONNECT -> 405 Method Not Allowed
         let send_raw_http = |req: &str| -> String {
-            let mut s = std::net::TcpStream::connect(addrs.http_addr).expect("connect http");
+            let mut s = std::net::TcpStream::connect(addrs.tproxy_addr).expect("connect tproxy");
             s.set_read_timeout(Some(Duration::from_secs(3)))
                 .expect("timeout");
             std::io::Write::write_all(&mut s, req.as_bytes()).expect("write");
@@ -1777,5 +2335,190 @@ mod tests {
                 "placeholder must be replaced before reaching origin"
             );
         });
+    }
+
+    #[test]
+    fn tcp_preface_classifier_identifies_tls_http_fragmentation_and_unknown_binary() {
+        assert_eq!(
+            classify_transparent_tcp_preface(b""),
+            TransparentTcpProtocol::NeedMore
+        );
+        assert_eq!(
+            classify_transparent_tcp_preface(&[0x16]),
+            TransparentTcpProtocol::NeedMore
+        );
+        assert_eq!(
+            classify_transparent_tcp_preface(&[0x16, 0x03]),
+            TransparentTcpProtocol::NeedMore
+        );
+        assert_eq!(
+            classify_transparent_tcp_preface(&[0x16, 0x03, 0x01, 0x00, 0x20]),
+            TransparentTcpProtocol::Tls
+        );
+        assert_eq!(
+            classify_transparent_tcp_preface(&[0x16, 0x03, 0x03]),
+            TransparentTcpProtocol::Tls
+        );
+        assert_eq!(
+            classify_transparent_tcp_preface(&[0x16, 0x05, 0x01]),
+            TransparentTcpProtocol::Unknown
+        );
+        assert_eq!(
+            classify_transparent_tcp_preface(b"GE"),
+            TransparentTcpProtocol::NeedMore
+        );
+        assert_eq!(
+            classify_transparent_tcp_preface(b"GET / HTTP/1.1\r\n"),
+            TransparentTcpProtocol::Http
+        );
+        assert_eq!(
+            classify_transparent_tcp_preface(b"POST /v1/chat HTTP/1.1\r\n"),
+            TransparentTcpProtocol::Http
+        );
+        assert_eq!(
+            classify_transparent_tcp_preface(b"CONNECT example.com:443 HTTP/1.1\r\n"),
+            TransparentTcpProtocol::Http
+        );
+        assert_eq!(
+            classify_transparent_tcp_preface(b"SSH-2.0-OpenSSH_9.7\r\n"),
+            TransparentTcpProtocol::Unknown
+        );
+        assert_eq!(
+            classify_transparent_tcp_preface(b"\x00\x00\x00\x08\x04\xd2\x16\x2f"),
+            TransparentTcpProtocol::Unknown
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn shared_transparent_server_routes_by_src_ip_fences_and_unregisters_fail_closed() {
+        use std::collections::BTreeMap;
+        use std::net::TcpListener as StdTcpListener;
+        use std::net::UdpSocket as StdUdpSocket;
+        use std::time::Duration;
+
+        let origin = StdTcpListener::bind("127.0.0.1:0").expect("bind origin");
+        let origin_port = origin.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            for stream in origin.incoming().flatten() {
+                let mut s = stream;
+                let mut buf = [0_u8; 2048];
+                let _ = std::io::Read::read(&mut s, &mut buf);
+                let _ = std::io::Write::write_all(
+                    &mut s,
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nshared",
+                );
+            }
+        });
+
+        let server = SharedTransparentEgressServer::spawn(SharedTransparentConfig {
+            tproxy_bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            tproxy_port: 0,
+            dns_bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            dns_port: 0,
+            enable_ip_transparent: false,
+        })
+        .expect("spawn shared transparent server");
+        let addrs = server.addrs();
+        assert_eq!(server.registered_count(), 0);
+
+        // 1. Unregistered source IP fails closed (TCP closed immediately with 0 bytes).
+        {
+            let mut s = std::net::TcpStream::connect(addrs.tproxy_addr).expect("connect");
+            s.set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("timeout");
+            let _ = std::io::Write::write_all(
+                &mut s,
+                format!(
+                    "GET / HTTP/1.1\r\nHost: shared.test:{origin_port}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            let mut out = String::new();
+            let _ = std::io::Read::read_to_string(&mut s, &mut out);
+            assert!(
+                out.is_empty(),
+                "unregistered peer must fail closed, got: {out}"
+            );
+        }
+
+        // 2. Register 127.0.0.1 as a sandbox route on the shared server.
+        let mut dns_overrides = BTreeMap::new();
+        dns_overrides.insert("shared.test".to_owned(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let policy = EgressProxyPolicy {
+            default_allow: false,
+            allowed_hosts: vec!["shared.test".to_owned()],
+            allow_private_ips: true,
+            dns_overrides,
+            ..EgressProxyPolicy::default()
+        };
+        let handle = server
+            .register_sandbox(IpAddr::V4(Ipv4Addr::LOCALHOST), policy, None)
+            .expect("register sandbox");
+        assert_eq!(server.registered_count(), 1);
+        assert_eq!(handle.transparent_addrs(), Some(addrs));
+
+        // 3. Allowed HTTP on arbitrary origin port succeeds through unified TPROXY socket.
+        let send_http = |req: &str| -> String {
+            let mut s = std::net::TcpStream::connect(addrs.tproxy_addr).expect("connect");
+            s.set_read_timeout(Some(Duration::from_secs(3)))
+                .expect("timeout");
+            std::io::Write::write_all(&mut s, req.as_bytes()).expect("write");
+            let mut out = String::new();
+            let _ = std::io::Read::read_to_string(&mut s, &mut out);
+            out
+        };
+        let ok = send_http(&format!(
+            "GET /ok HTTP/1.1\r\nHost: shared.test:{origin_port}\r\nConnection: close\r\n\r\n"
+        ));
+        assert!(
+            ok.starts_with("HTTP/1.1 200 OK") && ok.ends_with("shared"),
+            "got: {ok}"
+        );
+
+        // 4. Unknown raw binary protocol fails closed.
+        let raw_ssh = send_http("SSH-2.0-OpenSSH_9.7\r\n");
+        assert!(
+            raw_ssh.is_empty(),
+            "raw non-HTTP/TLS must fail closed: {raw_ssh}"
+        );
+
+        // 5. Managed UDP DNS resolves for registered sandbox IP.
+        let udp = StdUdpSocket::bind("127.0.0.1:0").expect("udp");
+        udp.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+        let q = build_dns_query_packet(0x7777, "shared.test", DNS_QTYPE_A);
+        udp.send_to(&q, addrs.dns_addr).expect("send dns");
+        let mut rbuf = [0_u8; 512];
+        let (n, _) = udp.recv_from(&mut rbuf).expect("recv dns");
+        assert_eq!(rbuf[3] & 0x0F, DNS_RCODE_NOERROR);
+        assert_eq!(&rbuf[n - 4..n], &[127, 0, 0, 1]);
+
+        // 6. Per-sandbox fence immediately blocks HTTP with 503 egress_fenced; unfence restores.
+        handle.fence();
+        let fenced = send_http(&format!(
+            "GET /fenced HTTP/1.1\r\nHost: shared.test:{origin_port}\r\nConnection: close\r\n\r\n"
+        ));
+        assert!(
+            fenced.starts_with("HTTP/1.1 503") && fenced.contains("egress_fenced"),
+            "got: {fenced}"
+        );
+        handle.unfence();
+        let resumed = send_http(&format!(
+            "GET /resumed HTTP/1.1\r\nHost: shared.test:{origin_port}\r\nConnection: close\r\n\r\n"
+        ));
+        assert!(resumed.starts_with("HTTP/1.1 200 OK"), "got: {resumed}");
+
+        // 7. Dropping the handle unregisters the route fail-closed without stopping the shared server.
+        drop(handle);
+        assert_eq!(server.registered_count(), 0);
+        let after_drop = send_http(&format!(
+            "GET /gone HTTP/1.1\r\nHost: shared.test:{origin_port}\r\nConnection: close\r\n\r\n"
+        ));
+        assert!(
+            after_drop.is_empty(),
+            "dropped sandbox route must fail closed, got: {after_drop}"
+        );
+        server.shutdown();
     }
 }

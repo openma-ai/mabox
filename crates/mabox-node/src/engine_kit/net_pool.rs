@@ -142,13 +142,25 @@ impl VethPoolConfig {
     }
 }
 
-/// Bound host listener ports for transparent L7 egress interception on a
-/// Linux `veth`/`netns` or `TAP` slot (Issue #286).
+fn default_tproxy_fwmark() -> u32 {
+    crate::egress_proxy::MABOX_TPROXY_FWMARK
+}
+
+fn default_tproxy_route_table() -> u32 {
+    crate::egress_proxy::MABOX_TPROXY_ROUTE_TABLE
+}
+
+/// Host-wide shared transparent L7 egress ports (`IP_TRANSPARENT` `TPROXY` TCP
+/// listener for arbitrary ports + managed UDP/TCP DNS responder) and Linux
+/// fwmark routing metadata (`Issue #286`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TransparentEgressPorts {
     pub dns_port: u16,
-    pub http_port: u16,
-    pub tls_port: u16,
+    pub tproxy_port: u16,
+    #[serde(default = "default_tproxy_fwmark")]
+    pub fwmark: u32,
+    #[serde(default = "default_tproxy_route_table")]
+    pub route_table: u32,
 }
 
 /// Live `veth` + `netns` attachment leased from [`VethSlotPool`].
@@ -801,13 +813,15 @@ fn pool_worker_loop(inner: &Arc<PoolInner>) {
 }
 
 /// Renders the one-time base host `nftables` table enforcing unconditional
-/// cloud IMDS denial across the entire engine `/16` subnet and hosting dynamic
-/// per-slot chains (`in_<slot>` / `fwd_<slot>`).
+/// cloud IMDS denial across the entire engine `/16` subnet, O(1) `vmap`
+/// dispatch for `input`/`forward`/`dnat`/`tproxy`, and shared host `TPROXY`
+/// socket fast-path marking.
 #[must_use]
 pub fn render_base_host_nft_table(config: &VethPoolConfig) -> String {
     let tbl = &config.nft_table;
     let subnet = config.subnet_cidr();
     let iface_glob = format!("{}*", config.iface_prefix);
+    let fwmark = crate::egress_proxy::MABOX_TPROXY_FWMARK;
     format!(
         "add table inet {tbl}\n\
 table inet {tbl} {{\n\
@@ -823,6 +837,12 @@ table inet {tbl} {{\n\
   map dnat_dispatch {{\n\
     type ifname : verdict\n\
   }}\n\
+  map tproxy_dispatch {{\n\
+    type ifname : verdict\n\
+  }}\n\
+  chain tproxy_prerouting {{\n\
+    type filter hook prerouting priority mangle; policy accept;\n\
+  }}\n\
   chain input {{\n\
     type filter hook input priority 0; policy accept;\n\
   }}\n\
@@ -836,6 +856,11 @@ table inet {tbl} {{\n\
     type nat hook postrouting priority srcnat; policy accept;\n\
   }}\n\
 }}\n\
+flush chain inet {tbl} tproxy_prerouting\n\
+add rule inet {tbl} tproxy_prerouting iifname \"{iface_glob}\" ip daddr 169.254.169.254 drop\n\
+add rule inet {tbl} tproxy_prerouting iifname \"{iface_glob}\" ip daddr 169.254.0.0/16 drop\n\
+add rule inet {tbl} tproxy_prerouting iifname \"{iface_glob}\" meta l4proto tcp socket transparent 1 meta mark set {fwmark:#x} accept\n\
+add rule inet {tbl} tproxy_prerouting iifname vmap @tproxy_dispatch\n\
 flush chain inet {tbl} input\n\
 add rule inet {tbl} input iifname \"{iface_glob}\" ip daddr 169.254.169.254 drop\n\
 add rule inet {tbl} input iifname \"{iface_glob}\" ip daddr 169.254.0.0/16 drop\n\
@@ -896,6 +921,7 @@ pub fn render_slot_nftables_rules_with_vmap(
     let in_chain = format!("in_{}", att.slot);
     let fwd_chain = format!("fwd_{}", att.slot);
     let dnat_chain = format!("dnat_{}", att.slot);
+    let tproxy_chain = format!("tproxy_{}", att.slot);
     let mut out = String::new();
 
     // Ensure shared table + per-slot chains exist and flush stale slot rules atomically.
@@ -919,6 +945,11 @@ pub fn render_slot_nftables_rules_with_vmap(
     if let Some(tp) = att.transparent_egress {
         let _ = writeln!(
             out,
+            "    iifname \"{}\" ip saddr {} meta l4proto tcp meta mark {:#x} accept",
+            att.host_veth, att.container_ip, tp.fwmark
+        );
+        let _ = writeln!(
+            out,
             "    iifname \"{}\" ip saddr {} ip daddr {} udp dport {} accept",
             att.host_veth, att.container_ip, att.host_ip, tp.dns_port
         );
@@ -926,16 +957,6 @@ pub fn render_slot_nftables_rules_with_vmap(
             out,
             "    iifname \"{}\" ip saddr {} ip daddr {} tcp dport {} accept",
             att.host_veth, att.container_ip, att.host_ip, tp.dns_port
-        );
-        let _ = writeln!(
-            out,
-            "    iifname \"{}\" ip saddr {} ip daddr {} tcp dport {} accept",
-            att.host_veth, att.container_ip, att.host_ip, tp.http_port
-        );
-        let _ = writeln!(
-            out,
-            "    iifname \"{}\" ip saddr {} ip daddr {} tcp dport {} accept",
-            att.host_veth, att.container_ip, att.host_ip, tp.tls_port
         );
     }
     let _ = writeln!(
@@ -946,10 +967,29 @@ pub fn render_slot_nftables_rules_with_vmap(
     let _ = writeln!(out, "    iifname \"{}\" drop", att.host_veth);
     let _ = writeln!(out, "  }}");
 
+    let _ = writeln!(out, "  chain {tproxy_chain} {{");
+    if let Some(tp) = att.transparent_egress {
+        // Always drop spoofed source IPs and IMDS / link-local BEFORE TPROXY.
+        let _ = writeln!(
+            out,
+            "    iifname \"{}\" ip saddr != {} drop",
+            att.host_veth, att.container_ip
+        );
+        let _ = writeln!(out, "    ip daddr 169.254.169.254 drop");
+        let _ = writeln!(out, "    ip daddr 169.254.0.0/16 drop");
+        // Transparently steer ALL non-DNS outbound TCP (any destination port)
+        // into the host-wide IP_TRANSPARENT socket without rewriting dst_ip/port.
+        let _ = writeln!(
+            out,
+            "    iifname \"{}\" ip saddr {} ip daddr != {} tcp dport != 53 meta mark set {:#x} tproxy ip to 127.0.0.1:{} accept",
+            att.host_veth, att.container_ip, att.host_ip, tp.fwmark, tp.tproxy_port
+        );
+    }
+    let _ = writeln!(out, "  }}");
+
     let _ = writeln!(out, "  chain {dnat_chain} {{");
     if let Some(tp) = att.transparent_egress {
-        // Always drop IMDS / link-local BEFORE any DNAT so port 80/443/53
-        // packets targeting 169.254.0.0/16 never reach host listeners.
+        // Always drop IMDS / link-local BEFORE managed DNS DNAT.
         let _ = writeln!(out, "    ip daddr 169.254.169.254 drop");
         let _ = writeln!(out, "    ip daddr 169.254.0.0/16 drop");
         let _ = writeln!(
@@ -961,16 +1001,6 @@ pub fn render_slot_nftables_rules_with_vmap(
             out,
             "    iifname \"{}\" ip saddr {} tcp dport 53 dnat ip to {}:{}",
             att.host_veth, att.container_ip, att.host_ip, tp.dns_port
-        );
-        let _ = writeln!(
-            out,
-            "    iifname \"{}\" ip saddr {} tcp dport 80 dnat ip to {}:{}",
-            att.host_veth, att.container_ip, att.host_ip, tp.http_port
-        );
-        let _ = writeln!(
-            out,
-            "    iifname \"{}\" ip saddr {} tcp dport 443 dnat ip to {}:{}",
-            att.host_veth, att.container_ip, att.host_ip, tp.tls_port
         );
     }
     let _ = writeln!(out, "  }}");
@@ -1086,6 +1116,8 @@ pub fn render_slot_nftables_rules_with_vmap(
     let _ = writeln!(atomic, "flush chain inet {tbl} {fwd_chain}");
     let _ = writeln!(atomic, "add chain inet {tbl} {dnat_chain}");
     let _ = writeln!(atomic, "flush chain inet {tbl} {dnat_chain}");
+    let _ = writeln!(atomic, "add chain inet {tbl} {tproxy_chain}");
+    let _ = writeln!(atomic, "flush chain inet {tbl} {tproxy_chain}");
     atomic.push_str(&out);
     if attach_vmap {
         let _ = writeln!(
@@ -1108,6 +1140,11 @@ pub fn render_slot_nftables_rules_with_vmap(
             "add element inet {tbl} dnat_dispatch {{ \"{}\" : jump {dnat_chain} }}",
             att.host_veth
         );
+        let _ = writeln!(
+            atomic,
+            "add element inet {tbl} tproxy_dispatch {{ \"{}\" : jump {tproxy_chain} }}",
+            att.host_veth
+        );
     }
     Ok(atomic)
 }
@@ -1120,12 +1157,14 @@ pub fn render_slot_nftables_remove(config: &VethPoolConfig, att: &VethSlotAttach
     let in_chain = format!("in_{}", att.slot);
     let fwd_chain = format!("fwd_{}", att.slot);
     let dnat_chain = format!("dnat_{}", att.slot);
+    let tproxy_chain = format!("tproxy_{}", att.slot);
     format!(
         "flush chain inet {tbl} {in_chain}\n\
 add rule inet {tbl} {in_chain} iifname \"{}\" drop\n\
 flush chain inet {tbl} {fwd_chain}\n\
 add rule inet {tbl} {fwd_chain} iifname \"{}\" drop\n\
-flush chain inet {tbl} {dnat_chain}\n",
+flush chain inet {tbl} {dnat_chain}\n\
+flush chain inet {tbl} {tproxy_chain}\n",
         att.host_veth, att.host_veth
     )
 }
@@ -1137,18 +1176,22 @@ pub fn render_slot_nftables_destroy(config: &VethPoolConfig, att: &VethSlotAttac
     let in_chain = format!("in_{}", att.slot);
     let fwd_chain = format!("fwd_{}", att.slot);
     let dnat_chain = format!("dnat_{}", att.slot);
+    let tproxy_chain = format!("tproxy_{}", att.slot);
     let iface = &att.host_veth;
     format!(
         "delete element inet {tbl} in_dispatch {{ \"{iface}\" }}\n\
 delete element inet {tbl} fwd_in_dispatch {{ \"{iface}\" }}\n\
 delete element inet {tbl} fwd_out_dispatch {{ \"{iface}\" }}\n\
 delete element inet {tbl} dnat_dispatch {{ \"{iface}\" }}\n\
+delete element inet {tbl} tproxy_dispatch {{ \"{iface}\" }}\n\
 flush chain inet {tbl} {in_chain}\n\
 delete chain inet {tbl} {in_chain}\n\
 flush chain inet {tbl} {fwd_chain}\n\
 delete chain inet {tbl} {fwd_chain}\n\
 flush chain inet {tbl} {dnat_chain}\n\
-delete chain inet {tbl} {dnat_chain}\n"
+delete chain inet {tbl} {dnat_chain}\n\
+flush chain inet {tbl} {tproxy_chain}\n\
+delete chain inet {tbl} {tproxy_chain}\n"
     )
 }
 
@@ -1481,8 +1524,9 @@ mod tests {
         };
         let tp = TransparentEgressPorts {
             dns_port: 15353,
-            http_port: 18080,
-            tls_port: 18443,
+            tproxy_port: 15001,
+            fwmark: crate::egress_proxy::MABOX_TPROXY_FWMARK,
+            route_table: crate::egress_proxy::MABOX_TPROXY_ROUTE_TABLE,
         };
         let att = pool
             .acquire_with_transparent(&net_policy, None, Some(tp), &dir)
@@ -1494,17 +1538,19 @@ mod tests {
         let imds_pos = rules
             .find("ip daddr 169.254.0.0/16 drop")
             .expect("imds drop in rules");
+        let tproxy_pos = rules
+            .find("tcp dport != 53 meta mark set 0x4d420000 tproxy ip to 127.0.0.1:15001 accept")
+            .expect("tproxy rule in rules");
+        assert!(imds_pos < tproxy_pos, "IMDS drop must precede TPROXY");
         let dnat_pos = rules
             .find("udp dport 53 dnat ip to")
             .expect("dns dnat in rules");
-        assert!(imds_pos < dnat_pos, "IMDS drop must precede DNAT");
+        assert!(imds_pos < dnat_pos, "IMDS drop must precede DNS DNAT");
         assert!(rules.contains(":15353"));
-        assert!(rules.contains("tcp dport 80 dnat ip to"));
-        assert!(rules.contains(":18080"));
-        assert!(rules.contains("tcp dport 443 dnat ip to"));
-        assert!(rules.contains(":18443"));
+        assert!(rules.contains("meta l4proto tcp meta mark 0x4d420000 accept"));
         assert!(rules.contains("udp dport 443 drop"));
         assert!(rules.contains("meta nfproto != ipv4 drop"));
+        assert!(rules.contains("tproxy_dispatch"));
         assert!(rules.contains("dnat_dispatch"));
         assert!(rules.contains(&format!("iifname \"{}\" drop", att.host_veth)));
 
@@ -1512,6 +1558,10 @@ mod tests {
         let recycled =
             render_slot_nftables_rules_with_vmap(&cfg, &att, &net_policy, false).expect("recycle");
         assert!(!recycled.contains("add element"));
+
+        let destroyed = render_slot_nftables_destroy(&cfg, &att);
+        assert!(destroyed.contains("delete element inet mbx_gv_fw tproxy_dispatch"));
+        assert!(destroyed.contains("delete chain inet mbx_gv_fw tproxy_1"));
 
         pool.shutdown();
         let _ = fs::remove_dir_all(&dir);

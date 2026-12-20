@@ -250,10 +250,7 @@ impl ApiClient {
         );
         let tcp = self.connect_tcp().await?;
         let (status, resp_body) = match self.scheme {
-            Scheme::Http => {
-                let mut reader = BufReader::new(tcp);
-                write_headers_and_stream_file(&mut reader, &headers, &mut file).await?
-            }
+            Scheme::Http => write_headers_and_stream_file(tcp, &headers, &mut file).await?,
             Scheme::Https => {
                 let server_name =
                     ServerName::try_from(self.host.clone()).map_err(|_| ApiError {
@@ -265,8 +262,7 @@ impl ApiClient {
                     .connect(server_name, tcp)
                     .await
                     .map_err(|e| io_api_err(&e))?;
-                let mut reader = BufReader::new(tls_stream);
-                write_headers_and_stream_file(&mut reader, &headers, &mut file).await?
+                write_headers_and_stream_file(tls_stream, &headers, &mut file).await?
             }
         };
         if (200..300).contains(&status) {
@@ -373,10 +369,7 @@ impl ApiClient {
         let tcp = self.connect_tcp().await?;
 
         let (status, resp_body) = match self.scheme {
-            Scheme::Http => {
-                let mut reader = BufReader::new(tcp);
-                write_all_or_read_early_response(&mut reader, &req_bytes).await?
-            }
+            Scheme::Http => write_all_or_read_early_response(tcp, &req_bytes).await?,
             Scheme::Https => {
                 let server_name =
                     ServerName::try_from(self.host.clone()).map_err(|_| ApiError {
@@ -388,8 +381,7 @@ impl ApiClient {
                     .connect(server_name, tcp)
                     .await
                     .map_err(|e| io_api_err(&e))?;
-                let mut reader = BufReader::new(tls_stream);
-                write_all_or_read_early_response(&mut reader, &req_bytes).await?
+                write_all_or_read_early_response(tls_stream, &req_bytes).await?
             }
         };
 
@@ -421,68 +413,90 @@ fn api_error_from_response(status: u16, resp_body: &[u8]) -> ApiError {
 }
 
 async fn write_all_or_read_early_response<S>(
-    reader: &mut BufReader<S>,
+    stream: S,
     req_bytes: &[u8],
 ) -> Result<(u16, Vec<u8>), ApiError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let write_res = async {
-        reader.get_mut().write_all(req_bytes).await?;
-        reader.get_mut().flush().await
-    }
-    .await;
-    if let Err(err) = write_res {
-        if matches!(
-            err.kind(),
-            io::ErrorKind::BrokenPipe
-                | io::ErrorKind::ConnectionReset
-                | io::ErrorKind::ConnectionAborted
-                | io::ErrorKind::WriteZero
-        ) && let Ok(resp) = read_http_response(reader).await
-        {
-            return Ok(resp);
+    let (read_half, mut write_half) = tokio::io::split(stream);
+    let mut reader = BufReader::new(read_half);
+    let read_fut = read_http_response(&mut reader);
+    tokio::pin!(read_fut);
+    let write_fut = async {
+        write_half.write_all(req_bytes).await?;
+        write_half.flush().await
+    };
+    tokio::pin!(write_fut);
+
+    tokio::select! {
+        biased;
+        resp = &mut read_fut => resp.map_err(|e| io_api_err(&e)),
+        write_res = &mut write_fut => match write_res {
+            Ok(()) => read_fut.await.map_err(|e| io_api_err(&e)),
+            Err(err) => {
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::WriteZero
+                ) && let Ok(resp) = read_fut.await
+                {
+                    return Ok(resp);
+                }
+                Err(io_api_err(&err))
+            }
         }
-        return Err(io_api_err(&err));
     }
-    read_http_response(reader).await.map_err(|e| io_api_err(&e))
 }
 
 async fn write_headers_and_stream_file<S>(
-    reader: &mut BufReader<S>,
+    stream: S,
     headers: &[u8],
     file: &mut tokio::fs::File,
 ) -> Result<(u16, Vec<u8>), ApiError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let write_res: io::Result<()> = async {
-        reader.get_mut().write_all(headers).await?;
+    let (read_half, mut write_half) = tokio::io::split(stream);
+    let mut reader = BufReader::new(read_half);
+    let read_fut = read_http_response(&mut reader);
+    tokio::pin!(read_fut);
+    let write_fut = async {
+        write_half.write_all(headers).await?;
         let mut buf = vec![0_u8; 64 * 1024];
         loop {
             let n = tokio::io::AsyncReadExt::read(file, &mut buf).await?;
             if n == 0 {
                 break;
             }
-            reader.get_mut().write_all(&buf[..n]).await?;
+            write_half.write_all(&buf[..n]).await?;
         }
-        reader.get_mut().flush().await
-    }
-    .await;
-    if let Err(err) = write_res {
-        if matches!(
-            err.kind(),
-            io::ErrorKind::BrokenPipe
-                | io::ErrorKind::ConnectionReset
-                | io::ErrorKind::ConnectionAborted
-                | io::ErrorKind::WriteZero
-        ) && let Ok(resp) = read_http_response(reader).await
-        {
-            return Ok(resp);
+        write_half.flush().await
+    };
+    tokio::pin!(write_fut);
+
+    tokio::select! {
+        biased;
+        resp = &mut read_fut => resp.map_err(|e| io_api_err(&e)),
+        write_res = &mut write_fut => match write_res {
+            Ok(()) => read_fut.await.map_err(|e| io_api_err(&e)),
+            Err(err) => {
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::WriteZero
+                ) && let Ok(resp) = read_fut.await
+                {
+                    return Ok(resp);
+                }
+                Err(io_api_err(&err))
+            }
         }
-        return Err(io_api_err(&err));
     }
-    read_http_response(reader).await.map_err(|e| io_api_err(&e))
 }
 
 fn io_api_err(error: &io::Error) -> ApiError {

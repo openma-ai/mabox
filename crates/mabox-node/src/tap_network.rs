@@ -781,13 +781,18 @@ pub fn render_nftables_ruleset_with_transparent(
     let _ = writeln!(out, "table inet {table} {{");
 
     // 1. Protect host services from guest TAP packets (permitting only local
-    //    transparent L7 DNS/HTTP/TLS proxy ports when active).
+    //    TPROXY-marked TCP and managed DNS proxy ports when active).
     let _ = writeln!(out, "  chain input {{");
     let _ = writeln!(
         out,
         "    type filter hook input priority -10; policy accept;"
     );
     if let Some(tp) = transparent {
+        let _ = writeln!(
+            out,
+            "    iifname \"{tap}\" ip saddr {guest_ip} meta l4proto tcp meta mark {:#x} accept",
+            tp.fwmark
+        );
         let _ = writeln!(
             out,
             "    iifname \"{tap}\" ip saddr {guest_ip} ip daddr {host_ip} udp dport {} accept",
@@ -798,16 +803,6 @@ pub fn render_nftables_ruleset_with_transparent(
             "    iifname \"{tap}\" ip saddr {guest_ip} ip daddr {host_ip} tcp dport {} accept",
             tp.dns_port
         );
-        let _ = writeln!(
-            out,
-            "    iifname \"{tap}\" ip saddr {guest_ip} ip daddr {host_ip} tcp dport {} accept",
-            tp.http_port
-        );
-        let _ = writeln!(
-            out,
-            "    iifname \"{tap}\" ip saddr {guest_ip} ip daddr {host_ip} tcp dport {} accept",
-            tp.tls_port
-        );
     }
     let _ = writeln!(
         out,
@@ -817,12 +812,33 @@ pub fn render_nftables_ruleset_with_transparent(
     let _ = writeln!(out, "  }}");
 
     if let Some(tp) = transparent {
+        let _ = writeln!(out, "  chain tproxy_prerouting {{");
+        let _ = writeln!(
+            out,
+            "    type filter hook prerouting priority mangle; policy accept;"
+        );
+        // Always drop spoofed source IPs and cloud IMDS / link-local BEFORE TPROXY.
+        let _ = writeln!(out, "    iifname \"{tap}\" ip saddr != {guest_ip} drop");
+        let _ = writeln!(out, "    iifname \"{tap}\" ip daddr 169.254.169.254 drop");
+        let _ = writeln!(out, "    iifname \"{tap}\" ip daddr 169.254.0.0/16 drop");
+        let _ = writeln!(
+            out,
+            "    iifname \"{tap}\" meta l4proto tcp socket transparent 1 meta mark set {:#x} accept",
+            tp.fwmark
+        );
+        let _ = writeln!(
+            out,
+            "    iifname \"{tap}\" ip saddr {guest_ip} ip daddr != {host_ip} tcp dport != 53 meta mark set {:#x} tproxy ip to 127.0.0.1:{} accept",
+            tp.fwmark, tp.tproxy_port
+        );
+        let _ = writeln!(out, "  }}");
+
         let _ = writeln!(out, "  chain prerouting {{");
         let _ = writeln!(
             out,
             "    type nat hook prerouting priority dstnat; policy accept;"
         );
-        // Always drop cloud IMDS / link-local BEFORE DNAT.
+        // Always drop cloud IMDS / link-local BEFORE managed DNS DNAT.
         let _ = writeln!(out, "    iifname \"{tap}\" ip daddr 169.254.169.254 drop");
         let _ = writeln!(out, "    iifname \"{tap}\" ip daddr 169.254.0.0/16 drop");
         let _ = writeln!(
@@ -834,16 +850,6 @@ pub fn render_nftables_ruleset_with_transparent(
             out,
             "    iifname \"{tap}\" ip saddr {guest_ip} tcp dport 53 dnat ip to {host_ip}:{}",
             tp.dns_port
-        );
-        let _ = writeln!(
-            out,
-            "    iifname \"{tap}\" ip saddr {guest_ip} tcp dport 80 dnat ip to {host_ip}:{}",
-            tp.http_port
-        );
-        let _ = writeln!(
-            out,
-            "    iifname \"{tap}\" ip saddr {guest_ip} tcp dport 443 dnat ip to {host_ip}:{}",
-            tp.tls_port
         );
         let _ = writeln!(out, "  }}");
     }
@@ -1383,11 +1389,14 @@ pub fn render_host_table_slot_fenced_ruleset(attachment: &TapAttachment) -> Resu
     let ingress_chain = format!("slot_{slot}_ingress");
     let input_chain = format!("slot_{slot}_input");
     let dnat_chain = format!("slot_{slot}_dnat");
+    let tproxy_chain = format!("slot_{slot}_tproxy");
     Ok(format!(
         "add chain inet {HOST_NFT_TABLE} {input_chain}\n\
          flush chain inet {HOST_NFT_TABLE} {input_chain}\n\
          add chain inet {HOST_NFT_TABLE} {dnat_chain}\n\
          flush chain inet {HOST_NFT_TABLE} {dnat_chain}\n\
+         add chain inet {HOST_NFT_TABLE} {tproxy_chain}\n\
+         flush chain inet {HOST_NFT_TABLE} {tproxy_chain}\n\
          add chain inet {HOST_NFT_TABLE} {egress_chain}\n\
          flush chain inet {HOST_NFT_TABLE} {egress_chain}\n\
          add rule inet {HOST_NFT_TABLE} {egress_chain} drop\n\
@@ -1548,6 +1557,15 @@ pub fn render_host_nft_base_table(config: &TapNetworkConfig) -> Result<String, S
     let _ = writeln!(out, "  map dnat_dispatch {{");
     let _ = writeln!(out, "    type ifname : verdict");
     let _ = writeln!(out, "  }}");
+    let _ = writeln!(out, "  map tproxy_dispatch {{");
+    let _ = writeln!(out, "    type ifname : verdict");
+    let _ = writeln!(out, "  }}");
+    let _ = writeln!(out, "  chain tproxy_prerouting {{");
+    let _ = writeln!(
+        out,
+        "    type filter hook prerouting priority mangle; policy accept;"
+    );
+    let _ = writeln!(out, "  }}");
     let _ = writeln!(out, "  chain input {{");
     let _ = writeln!(
         out,
@@ -1575,6 +1593,37 @@ pub fn render_host_nft_base_table(config: &TapNetworkConfig) -> Result<String, S
         let _ = writeln!(out, "  }}");
     }
     let _ = writeln!(out, "}}");
+
+    let fwmark = crate::egress_proxy::MABOX_TPROXY_FWMARK;
+    let _ = writeln!(out, "flush chain inet {HOST_NFT_TABLE} tproxy_prerouting");
+    let _ = writeln!(
+        out,
+        "add rule inet {HOST_NFT_TABLE} tproxy_prerouting iifname \"mbxveth*\" ip daddr 169.254.169.254 drop"
+    );
+    let _ = writeln!(
+        out,
+        "add rule inet {HOST_NFT_TABLE} tproxy_prerouting iifname \"mbxveth*\" ip daddr 169.254.0.0/16 drop"
+    );
+    let _ = writeln!(
+        out,
+        "add rule inet {HOST_NFT_TABLE} tproxy_prerouting iifname \"mbxtap*\" ip daddr 169.254.169.254 drop"
+    );
+    let _ = writeln!(
+        out,
+        "add rule inet {HOST_NFT_TABLE} tproxy_prerouting iifname \"mbxtap*\" ip daddr 169.254.0.0/16 drop"
+    );
+    let _ = writeln!(
+        out,
+        "add rule inet {HOST_NFT_TABLE} tproxy_prerouting iifname \"mbxveth*\" meta l4proto tcp socket transparent 1 meta mark set {fwmark:#x} accept"
+    );
+    let _ = writeln!(
+        out,
+        "add rule inet {HOST_NFT_TABLE} tproxy_prerouting iifname \"mbxtap*\" meta l4proto tcp socket transparent 1 meta mark set {fwmark:#x} accept"
+    );
+    let _ = writeln!(
+        out,
+        "add rule inet {HOST_NFT_TABLE} tproxy_prerouting iifname vmap @tproxy_dispatch"
+    );
 
     let _ = writeln!(out, "flush chain inet {HOST_NFT_TABLE} input");
     let _ = writeln!(
@@ -1726,13 +1775,21 @@ pub fn render_host_table_slot_ruleset_with_mesh_and_transparent(
     let ingress_chain = format!("slot_{slot}_ingress");
     let input_chain = format!("slot_{slot}_input");
     let dnat_chain = format!("slot_{slot}_dnat");
+    let tproxy_chain = format!("slot_{slot}_tproxy");
     let mut out = String::with_capacity(2048);
 
     let _ = writeln!(out, "add chain inet {HOST_NFT_TABLE} {input_chain}");
     let _ = writeln!(out, "flush chain inet {HOST_NFT_TABLE} {input_chain}");
     let _ = writeln!(out, "add chain inet {HOST_NFT_TABLE} {dnat_chain}");
     let _ = writeln!(out, "flush chain inet {HOST_NFT_TABLE} {dnat_chain}");
+    let _ = writeln!(out, "add chain inet {HOST_NFT_TABLE} {tproxy_chain}");
+    let _ = writeln!(out, "flush chain inet {HOST_NFT_TABLE} {tproxy_chain}");
     if let Some(tp) = transparent {
+        let _ = writeln!(
+            out,
+            "add rule inet {HOST_NFT_TABLE} {input_chain} ip saddr {guest_ip} meta l4proto tcp meta mark {:#x} accept",
+            tp.fwmark
+        );
         let _ = writeln!(
             out,
             "add rule inet {HOST_NFT_TABLE} {input_chain} ip saddr {guest_ip} ip daddr {host_ip} udp dport {} accept",
@@ -1743,17 +1800,27 @@ pub fn render_host_table_slot_ruleset_with_mesh_and_transparent(
             "add rule inet {HOST_NFT_TABLE} {input_chain} ip saddr {guest_ip} ip daddr {host_ip} tcp dport {} accept",
             tp.dns_port
         );
+        // Always drop spoofed source IPs and cloud IMDS / link-local BEFORE TPROXY.
         let _ = writeln!(
             out,
-            "add rule inet {HOST_NFT_TABLE} {input_chain} ip saddr {guest_ip} ip daddr {host_ip} tcp dport {} accept",
-            tp.http_port
+            "add rule inet {HOST_NFT_TABLE} {tproxy_chain} ip saddr != {guest_ip} drop"
         );
         let _ = writeln!(
             out,
-            "add rule inet {HOST_NFT_TABLE} {input_chain} ip saddr {guest_ip} ip daddr {host_ip} tcp dport {} accept",
-            tp.tls_port
+            "add rule inet {HOST_NFT_TABLE} {tproxy_chain} ip daddr 169.254.169.254 drop"
         );
-        // Always drop cloud IMDS / link-local BEFORE DNAT.
+        let _ = writeln!(
+            out,
+            "add rule inet {HOST_NFT_TABLE} {tproxy_chain} ip daddr {{ 169.254.0.0/16 }} drop"
+        );
+        // Steer ALL non-DNS outbound TCP (any destination port) into the
+        // host-wide IP_TRANSPARENT TPROXY listener untouched.
+        let _ = writeln!(
+            out,
+            "add rule inet {HOST_NFT_TABLE} {tproxy_chain} ip saddr {guest_ip} ip daddr != {host_ip} tcp dport != 53 meta mark set {:#x} tproxy ip to 127.0.0.1:{} accept",
+            tp.fwmark, tp.tproxy_port
+        );
+        // Always drop cloud IMDS / link-local BEFORE managed DNS DNAT.
         let _ = writeln!(
             out,
             "add rule inet {HOST_NFT_TABLE} {dnat_chain} ip daddr 169.254.169.254 drop"
@@ -1771,16 +1838,6 @@ pub fn render_host_table_slot_ruleset_with_mesh_and_transparent(
             out,
             "add rule inet {HOST_NFT_TABLE} {dnat_chain} ip saddr {guest_ip} tcp dport 53 dnat ip to {host_ip}:{}",
             tp.dns_port
-        );
-        let _ = writeln!(
-            out,
-            "add rule inet {HOST_NFT_TABLE} {dnat_chain} ip saddr {guest_ip} tcp dport 80 dnat ip to {host_ip}:{}",
-            tp.http_port
-        );
-        let _ = writeln!(
-            out,
-            "add rule inet {HOST_NFT_TABLE} {dnat_chain} ip saddr {guest_ip} tcp dport 443 dnat ip to {host_ip}:{}",
-            tp.tls_port
         );
     }
 
@@ -1927,6 +1984,10 @@ pub fn render_host_table_slot_ruleset_with_mesh_and_transparent(
             out,
             "add element inet {HOST_NFT_TABLE} dnat_dispatch {{ \"{iface}\" : jump {dnat_chain} }}"
         );
+        let _ = writeln!(
+            out,
+            "add element inet {HOST_NFT_TABLE} tproxy_dispatch {{ \"{iface}\" : jump {tproxy_chain} }}"
+        );
     }
     Ok(out)
 }
@@ -1942,10 +2003,13 @@ pub fn render_host_table_slot_remove(attachment: &TapAttachment) -> String {
          delete element inet {HOST_NFT_TABLE} ingress_dispatch {{ \"{iface}\" }}\n\
          delete element inet {HOST_NFT_TABLE} input_dispatch {{ \"{iface}\" }}\n\
          delete element inet {HOST_NFT_TABLE} dnat_dispatch {{ \"{iface}\" }}\n\
+         delete element inet {HOST_NFT_TABLE} tproxy_dispatch {{ \"{iface}\" }}\n\
          flush chain inet {HOST_NFT_TABLE} slot_{slot}_input\n\
          delete chain inet {HOST_NFT_TABLE} slot_{slot}_input\n\
          flush chain inet {HOST_NFT_TABLE} slot_{slot}_dnat\n\
          delete chain inet {HOST_NFT_TABLE} slot_{slot}_dnat\n\
+         flush chain inet {HOST_NFT_TABLE} slot_{slot}_tproxy\n\
+         delete chain inet {HOST_NFT_TABLE} slot_{slot}_tproxy\n\
          flush chain inet {HOST_NFT_TABLE} slot_{slot}_egress\n\
          delete chain inet {HOST_NFT_TABLE} slot_{slot}_egress\n\
          flush chain inet {HOST_NFT_TABLE} slot_{slot}_ingress\n\
@@ -4465,6 +4529,7 @@ ens4\t0000800A\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n";
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn tap_network_always_blocks_imds_even_with_allow_private_ips_and_renders_transparent_dnat() {
         let cfg = TapNetworkConfig::default();
         let att = TapAttachment {
@@ -4527,8 +4592,9 @@ ens4\t0000800A\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n";
 
         let tp = crate::engine_kit::TransparentEgressPorts {
             dns_port: 15353,
-            http_port: 18080,
-            tls_port: 18443,
+            tproxy_port: 15001,
+            fwmark: crate::egress_proxy::MABOX_TPROXY_FWMARK,
+            route_table: crate::egress_proxy::MABOX_TPROXY_ROUTE_TABLE,
         };
         let rules = render_host_table_slot_ruleset_with_mesh_and_transparent(
             &att,
@@ -4539,6 +4605,16 @@ ens4\t0000800A\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n";
             true,
         )
         .expect("render transparent tap rules");
+        let imds_tproxy_pos = rules
+            .find("slot_7_tproxy ip daddr 169.254.169.254 drop")
+            .expect("IMDS drop in tproxy chain");
+        let tproxy_pos = rules
+            .find("tcp dport != 53 meta mark set 0x4d420000 tproxy ip to 127.0.0.1:15001 accept")
+            .expect("TPROXY rule");
+        assert!(
+            imds_tproxy_pos < tproxy_pos,
+            "IMDS drop must precede TPROXY"
+        );
         let imds_dnat_pos = rules
             .find("slot_7_dnat ip daddr 169.254.169.254 drop")
             .expect("IMDS drop in dnat chain");
@@ -4548,17 +4624,20 @@ ens4\t0000800A\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n";
         assert!(imds_dnat_pos < dns_dnat_pos, "IMDS drop must precede DNAT");
         assert!(rules.contains("169.254.0.0/16"));
         assert!(rules.contains("udp dport 443 drop"));
-        assert!(rules.contains("tcp dport 80 dnat ip to 172.16.0.29:18080"));
-        assert!(rules.contains("tcp dport 443 dnat ip to 172.16.0.29:18443"));
+        assert!(rules.contains("meta l4proto tcp meta mark 0x4d420000 accept"));
+        assert!(rules.contains("tproxy_dispatch"));
         assert!(rules.contains("dnat_dispatch"));
         assert!(rules.contains("input_dispatch"));
 
         let removed = render_host_table_slot_remove(&att);
+        assert!(removed.contains("delete element inet mbx_fw_host tproxy_dispatch"));
         assert!(removed.contains("delete element inet mbx_fw_host dnat_dispatch"));
         assert!(removed.contains("delete element inet mbx_fw_host input_dispatch"));
+        assert!(removed.contains("delete chain inet mbx_fw_host slot_7_tproxy"));
         assert!(removed.contains("delete chain inet mbx_fw_host slot_7_dnat"));
 
         let fenced = render_host_table_slot_fenced_ruleset(&att).expect("fenced");
+        assert!(fenced.contains("flush chain inet mbx_fw_host slot_7_tproxy"));
         assert!(fenced.contains("flush chain inet mbx_fw_host slot_7_dnat"));
         assert!(fenced.contains("flush chain inet mbx_fw_host slot_7_input"));
     }

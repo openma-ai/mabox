@@ -7,13 +7,198 @@
 //! variables, guest config files, VM checkpoints, or audit logs.
 
 use std::collections::BTreeMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use mabox_control::{NetworkAction, NetworkPolicy, SandboxPolicy, UpstreamProxyPolicy};
 use mabox_core::SandboxId;
-use mabox_proxy::{EgressProxyPolicy, ProxySecretBinding, ProxyServerHandle, UpstreamProxyConfig};
+use mabox_proxy::{
+    AuditCallback, EgressProxyPolicy, EgressProxyServer, ProxySecretBinding, ProxyServerHandle,
+    SharedTransparentConfig, SharedTransparentEgressServer, UpstreamProxyConfig,
+};
 
+use crate::engine_kit::TransparentEgressPorts;
 use crate::secret_resolver::SecretResolver;
+
+/// High-16-bit Linux `fwmark` (`"MB"` = `0x4d42`) stamped by `nftables tproxy`
+/// rules so low 16 bits remain free for host operators.
+pub const MABOX_TPROXY_FWMARK: u32 = 0x4d42_0000;
+/// Bitmask for [`MABOX_TPROXY_FWMARK`].
+pub const MABOX_TPROXY_FWMARK_MASK: u32 = 0xffff_0000;
+/// Dedicated Linux policy routing table ID delivering `TPROXY`-marked packets
+/// locally (`ip route replace local 0.0.0.0/0 dev lo table 109`).
+pub const MABOX_TPROXY_ROUTE_TABLE: u32 = 109;
+
+fn global_live_tproxy_server() -> &'static Mutex<Option<Arc<SharedTransparentEgressServer>>> {
+    static SERVER: OnceLock<Mutex<Option<Arc<SharedTransparentEgressServer>>>> = OnceLock::new();
+    SERVER.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_linux_tproxy_policy_routing() -> Result<(), String> {
+    use std::process::Command;
+
+    let fwmark_spec = format!("{MABOX_TPROXY_FWMARK:#x}/{MABOX_TPROXY_FWMARK_MASK:#x}");
+    let table_str = MABOX_TPROXY_ROUTE_TABLE.to_string();
+
+    let list_out = Command::new("ip")
+        .args(["-4", "rule", "list"])
+        .output()
+        .map_err(|err| format!("failed to run `ip -4 rule list` for TPROXY routing: {err}"))?;
+    if !list_out.status.success() {
+        return Err(format!(
+            "`ip -4 rule list` failed: {}",
+            String::from_utf8_lossy(&list_out.stderr).trim()
+        ));
+    }
+    let existing = String::from_utf8_lossy(&list_out.stdout).to_ascii_lowercase();
+    let expected_mark = format!("fwmark {MABOX_TPROXY_FWMARK:#x}/{MABOX_TPROXY_FWMARK_MASK:#x}");
+    let expected_lookup = format!("lookup {MABOX_TPROXY_ROUTE_TABLE}");
+    let rule_present = existing
+        .lines()
+        .any(|line| line.contains(&expected_mark) && line.contains(&expected_lookup));
+
+    if !rule_present {
+        let add_rule = Command::new("ip")
+            .args([
+                "-4",
+                "rule",
+                "add",
+                "fwmark",
+                &fwmark_spec,
+                "lookup",
+                &table_str,
+            ])
+            .output()
+            .map_err(|err| format!("failed to run `ip -4 rule add` for TPROXY routing: {err}"))?;
+        if !add_rule.status.success() {
+            return Err(format!(
+                "`ip -4 rule add fwmark {fwmark_spec} lookup {table_str}` failed: {}",
+                String::from_utf8_lossy(&add_rule.stderr).trim()
+            ));
+        }
+    }
+
+    let add_route = Command::new("ip")
+        .args([
+            "-4",
+            "route",
+            "replace",
+            "local",
+            "0.0.0.0/0",
+            "dev",
+            "lo",
+            "table",
+            &table_str,
+        ])
+        .output()
+        .map_err(|err| format!("failed to run `ip -4 route replace` for TPROXY routing: {err}"))?;
+    if !add_route.status.success() {
+        return Err(format!(
+            "`ip -4 route replace local 0.0.0.0/0 dev lo table {table_str}` failed: {}",
+            String::from_utf8_lossy(&add_route.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn ensure_linux_tproxy_policy_routing() -> Result<(), String> {
+    Err("Linux TPROXY policy routing is only supported on Linux".to_owned())
+}
+
+fn get_or_init_live_tproxy_server() -> Result<Arc<SharedTransparentEgressServer>, String> {
+    let mut guard = global_live_tproxy_server()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(existing) = guard.as_ref() {
+        return Ok(Arc::clone(existing));
+    }
+    ensure_linux_tproxy_policy_routing()?;
+    let spawned = Arc::new(
+        SharedTransparentEgressServer::spawn(SharedTransparentConfig {
+            tproxy_bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            tproxy_port: 0,
+            dns_bind_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            dns_port: 0,
+            enable_ip_transparent: true,
+        })
+        .map_err(|err| format!("spawn host-wide TPROXY transparent server: {err}"))?,
+    );
+    *guard = Some(Arc::clone(&spawned));
+    Ok(spawned)
+}
+
+/// Ensures the host-wide live Linux `IP_TRANSPARENT` (`TPROXY`) server and
+/// policy routing table are active, returning its fixed host ports so callers
+/// can render slot `nftables` rules in one pass before registering `sandbox_ip`.
+///
+/// # Errors
+///
+/// Returns an error if Linux policy routing or `IP_TRANSPARENT` binding fails.
+pub(crate) fn ensure_live_tproxy_ports() -> Result<TransparentEgressPorts, String> {
+    let server = get_or_init_live_tproxy_server()?;
+    let addrs = server.addrs();
+    Ok(TransparentEgressPorts {
+        dns_port: addrs.dns_addr.port(),
+        tproxy_port: addrs.tproxy_addr.port(),
+        fwmark: MABOX_TPROXY_FWMARK,
+        route_table: MABOX_TPROXY_ROUTE_TABLE,
+    })
+}
+
+/// Registers a sandbox for pure transparent L7 egress interception (zero
+/// `HTTP_PROXY` / `HTTPS_PROXY` env vars; arbitrary TCP ports via first-byte
+/// protocol sniffing + SNI zero-CA passthrough / on-demand secret MITM).
+///
+/// - On live Linux (`live_linux_tproxy == true`): uses a single process-wide
+///   shared [`SharedTransparentEgressServer`] (`IP_TRANSPARENT` TCP listener on
+///   `127.0.0.1:<port>` + shared managed DNS on `0.0.0.0:<port>` + idempotent
+///   Linux policy routing table 109), multiplexing all Firecracker / `crun` /
+///   `gVisor` sandboxes by `sandbox_ip` with O(1) host sockets.
+/// - In `DryRun` / non-Linux mode (`live_linux_tproxy == false`): spawns an
+///   isolated loopback transparent listener on `127.0.0.1:0` exercising the
+///   exact same unified first-byte-sniffing HTTP/TLS/DNS engine.
+///
+/// # Errors
+///
+/// Returns an error if Linux policy routing, `IP_TRANSPARENT` socket binding,
+/// CA generation, or policy compilation fails.
+pub(crate) fn register_transparent_sandbox(
+    live_linux_tproxy: bool,
+    sandbox_ip: IpAddr,
+    policy: EgressProxyPolicy,
+    audit: Option<AuditCallback>,
+) -> Result<(ProxyServerHandle, TransparentEgressPorts), String> {
+    if live_linux_tproxy {
+        let server = get_or_init_live_tproxy_server()?;
+        let handle = server
+            .register_sandbox(sandbox_ip, policy, audit)
+            .map_err(|err| format!("register sandbox {sandbox_ip} on host TPROXY server: {err}"))?;
+        let addrs = server.addrs();
+        let ports = TransparentEgressPorts {
+            dns_port: addrs.dns_addr.port(),
+            tproxy_port: addrs.tproxy_addr.port(),
+            fwmark: MABOX_TPROXY_FWMARK,
+            route_table: MABOX_TPROXY_ROUTE_TABLE,
+        };
+        return Ok((handle, ports));
+    }
+
+    let handle =
+        EgressProxyServer::spawn_transparent(IpAddr::V4(Ipv4Addr::LOCALHOST), policy, audit)
+            .map_err(|err| format!("spawn loopback transparent L7 egress proxy: {err}"))?;
+    let addrs = handle
+        .transparent_addrs()
+        .ok_or_else(|| "transparent proxy handle missing listener addresses".to_owned())?;
+    let ports = TransparentEgressPorts {
+        dns_port: addrs.dns_addr.port(),
+        tproxy_port: addrs.tproxy_addr.port(),
+        fwmark: MABOX_TPROXY_FWMARK,
+        route_table: MABOX_TPROXY_ROUTE_TABLE,
+    };
+    Ok((handle, ports))
+}
 
 /// Resolves a secret reference for `mabox-proxy` placeholder injection or upstream
 /// proxy credentials via [`SecretResolver`], keeping plaintext strictly in host RAM.

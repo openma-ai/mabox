@@ -6747,7 +6747,6 @@ fn egress_fencing_cuts_proxy_and_tap_before_pause_and_restores_on_resume_oracle(
     use mabox_node::tap_network::{EGRESS_FENCED_MARKER_FILENAME, TapBackendKind};
     use std::io::{Read, Write};
     use std::net::{IpAddr, Ipv4Addr, TcpListener};
-    use std::os::unix::net::UnixStream;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -6789,12 +6788,13 @@ fn egress_fencing_cuts_proxy_and_tap_before_pause_and_restores_on_resume_oracle(
         }
     });
 
-    let send_proxy_http = |socket_path: &Path, path: &str| -> String {
-        let mut s = UnixStream::connect(socket_path).expect("connect vsock proxy UDS");
+    let send_transparent_http = |tproxy_addr: std::net::SocketAddr, path: &str| -> String {
+        let mut s =
+            std::net::TcpStream::connect(tproxy_addr).expect("connect transparent L7 TPROXY");
         s.set_read_timeout(Some(Duration::from_secs(3)))
             .expect("timeout");
         let req = format!(
-            "GET http://fence.test:{upstream_port}{path} HTTP/1.1\r\nHost: fence.test:{upstream_port}\r\nConnection: close\r\n\r\n"
+            "GET {path} HTTP/1.1\r\nHost: fence.test:{upstream_port}\r\nConnection: close\r\n\r\n"
         );
         s.write_all(req.as_bytes()).expect("write req");
         s.flush().expect("flush req");
@@ -6835,41 +6835,46 @@ fn egress_fencing_cuts_proxy_and_tap_before_pause_and_restores_on_resume_oracle(
         ..SandboxPolicy::default()
     };
 
-    // 1) Launch VM with both TAP (DryRun) and built-in vsock egress proxy.
+    // 1) Launch VM with TAP (DryRun) + auto-promoted pure transparent L7 TPROXY
+    //    (zero vsock explicit HTTP_PROXY socket / env vars).
     let (launch_srv, _launch_rx) =
         spawn_mock_fc_server(sock_path.clone(), pid_path.clone(), "PUT /actions ");
     rt.launch_with_policy(&sb_id, &spec, &policy)
-        .expect("launch with proxy + TAP");
+        .expect("launch with transparent L7 + TAP");
     launch_srv.join().expect("launch srv");
 
-    let proxy_uds = rt
-        .proxy_socket_path(&sb_id)
-        .expect("built-in proxy socket")
-        .to_path_buf();
+    assert!(
+        rt.proxy_socket_path(&sb_id).is_none(),
+        "TAP sandboxes auto-promote to transparent L7 without vsock HTTP_PROXY"
+    );
+    let tproxy_addr = rt
+        .transparent_egress_addrs(&sb_id)
+        .expect("transparent L7 TPROXY addrs")
+        .tproxy_addr;
     assert!(!rt.is_egress_fenced(&sb_id));
-    let resp1 = send_proxy_http(&proxy_uds, "/before-pause");
+    let resp1 = send_transparent_http(tproxy_addr, "/before-pause");
     assert!(resp1.starts_with("HTTP/1.1 200 OK"), "got {resp1}");
     assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
 
-    // 2) Start a mock Firecracker server for `PATCH /vm {Paused}` that probes the proxy UDS
-    //    and nftables.conf *INSIDE* the PATCH /vm handler BEFORE acknowledging Pause!
-    //    This proves egress is strictly fenced BEFORE Firecracker pauses vCPUs.
+    // 2) Start a mock Firecracker server for `PATCH /vm {Paused}` that probes the transparent
+    //    TPROXY listener and nftables marker *INSIDE* the PATCH /vm handler BEFORE acknowledging
+    //    Pause! This proves egress is strictly fenced BEFORE Firecracker pauses vCPUs.
     let _ = fs::remove_file(&sock_path);
     let pause_listener =
         std::os::unix::net::UnixListener::bind(&sock_path).expect("bind pause mock fc");
-    let proxy_uds_for_pause = proxy_uds.clone();
     let fence_marker_for_pause = sb_dir.join(EGRESS_FENCED_MARKER_FILENAME);
     let pause_probe = thread::spawn(move || {
         let (mut conn, _) = pause_listener.accept().expect("accept PATCH /vm");
         let mut req_buf = [0_u8; 1024];
         let _ = conn.read(&mut req_buf);
 
-        // Probe proxy & TAP right as Firecracker receives PATCH /vm {Paused}:
-        let mut s = UnixStream::connect(&proxy_uds_for_pause).expect("connect proxy during pause");
+        // Probe transparent TPROXY & TAP right as Firecracker receives PATCH /vm {Paused}:
+        let mut s = std::net::TcpStream::connect(tproxy_addr)
+            .expect("connect transparent proxy during pause");
         s.set_read_timeout(Some(Duration::from_secs(3)))
             .expect("timeout");
         let req = format!(
-            "POST http://fence.test:{upstream_port}/during-pause HTTP/1.1\r\nHost: fence.test:{upstream_port}\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntest"
+            "POST /during-pause HTTP/1.1\r\nHost: fence.test:{upstream_port}\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntest"
         );
         s.write_all(req.as_bytes()).expect("write");
         let mut proxy_resp = String::new();
@@ -6923,7 +6928,7 @@ fn egress_fencing_cuts_proxy_and_tap_before_pause_and_restores_on_resume_oracle(
         !sb_dir.join(EGRESS_FENCED_MARKER_FILENAME).exists(),
         "TAP egress fence marker must be cleared after live resume"
     );
-    let resp_after_resume = send_proxy_http(&proxy_uds, "/after-resume");
+    let resp_after_resume = send_transparent_http(tproxy_addr, "/after-resume");
     assert!(
         resp_after_resume.starts_with("HTTP/1.1 200 OK"),
         "egress must recover after live resume; got {resp_after_resume}"

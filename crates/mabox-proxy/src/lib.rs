@@ -18,8 +18,9 @@ pub use cutover_hold::{
     DEFAULT_MAX_PARKED_WAITERS_PER_SANDBOX, HoldOutcome,
 };
 pub use transparent::{
-    DnsQuestion, TlsSniParseResult, TransparentEgressAddrs, build_dns_response, parse_dns_query,
-    parse_tls_client_hello_sni,
+    DnsQuestion, SharedTransparentConfig, SharedTransparentEgressServer, TlsSniParseResult,
+    TransparentEgressAddrs, TransparentTcpProtocol, build_dns_response,
+    classify_transparent_tcp_preface, parse_dns_query, parse_tls_client_hello_sni,
 };
 pub use upstream::{
     ALLOWED_PRIVATE_UPSTREAMS_ENV, ParsedUpstreamEndpoint, UpstreamProxyConfig,
@@ -1198,6 +1199,7 @@ pub struct ProxyServerHandle {
     transparent_addrs: Option<TransparentEgressAddrs>,
     unix_socket_path: Option<PathBuf>,
     state: Arc<ProxyState>,
+    shared_registration: Option<transparent::SharedSandboxRegistration>,
     shutdown_tx: Option<watch::Sender<bool>>,
     join_handle: Option<JoinHandle<()>>,
 }
@@ -1346,10 +1348,29 @@ impl ProxyServerHandle {
         self.state.unfence();
     }
 
+    pub(crate) fn from_shared_transparent(
+        transparent_addrs: TransparentEgressAddrs,
+        state: Arc<ProxyState>,
+        shared_registration: transparent::SharedSandboxRegistration,
+    ) -> Self {
+        Self {
+            local_addr: None,
+            transparent_addrs: Some(transparent_addrs),
+            unix_socket_path: None,
+            state,
+            shared_registration: Some(shared_registration),
+            shutdown_tx: None,
+            join_handle: None,
+        }
+    }
+
     /// Signals graceful shutdown, immediately fences all active egress, waits
     /// for the proxy thread to exit, and removes any UDS file.
     pub fn shutdown(&mut self) {
         self.fence();
+        if let Some(reg) = self.shared_registration.take() {
+            reg.unregister(&self.state);
+        }
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(true);
         }
@@ -1425,6 +1446,7 @@ impl EgressProxyServer {
                 transparent_addrs: None,
                 unix_socket_path: None,
                 state,
+                shared_registration: None,
                 shutdown_tx: Some(shutdown_tx),
                 join_handle: Some(join_handle),
             }),
@@ -1441,10 +1463,15 @@ impl EgressProxyServer {
         }
     }
 
-    /// Spawns pure transparent L7 egress interception listeners (managed UDP+TCP
-    /// DNS, transparent HTTP port 80, transparent TLS SNI/MITM port 443) with
-    /// zero explicit `HTTP_PROXY` listener, sharing one `ProxyState`, policy
-    /// hot-reload generation, and atomic egress fence (Issue #286).
+    /// Spawns a standalone transparent L7 egress interception server (managed
+    /// UDP+TCP DNS + unified first-byte-sniffing TCP listener for HTTP / TLS
+    /// SNI passthrough / on-demand MITM) with zero explicit `HTTP_PROXY`
+    /// listener, sharing one `ProxyState`, policy hot-reload generation, and
+    /// atomic egress fence (Issue #286).
+    ///
+    /// For multi-sandbox hosts, prefer [`SharedTransparentEgressServer`] so all
+    /// sandboxes share a single host-wide `IP_TRANSPARENT` (`TPROXY`) TCP
+    /// listener and managed DNS responder.
     ///
     /// # Errors
     ///
@@ -1457,7 +1484,13 @@ impl EgressProxyServer {
     ) -> Result<ProxyServerHandle, ProxyError> {
         let ca = EphemeralCa::generate()?;
         let compiled = CompiledProxyRuntime::compile(1, policy)?;
-        let bound_transparent = transparent::BoundTransparentSockets::bind(transparent_bind_ip)?;
+        let bound_transparent = transparent::BoundTransparentSockets::bind(
+            transparent_bind_ip,
+            0,
+            transparent_bind_ip,
+            0,
+            false,
+        )?;
         let transparent_addrs = bound_transparent.addrs;
 
         let state = Arc::new(ProxyState::new(compiled, ca, audit));
@@ -1490,14 +1523,7 @@ impl EgressProxyServer {
                             return;
                         }
                     };
-                    let http_tcp = match TcpListener::from_std(bound_transparent.http_tcp) {
-                        Ok(l) => l,
-                        Err(err) => {
-                            let _ = ready_tx.send(Err(ProxyError::Io(err)));
-                            return;
-                        }
-                    };
-                    let tls_tcp = match TcpListener::from_std(bound_transparent.tls_tcp) {
+                    let tproxy_tcp = match TcpListener::from_std(bound_transparent.tproxy_tcp) {
                         Ok(l) => l,
                         Err(err) => {
                             let _ = ready_tx.send(Err(ProxyError::Io(err)));
@@ -1509,8 +1535,8 @@ impl EgressProxyServer {
                     transparent::run_transparent_accept_loops(
                         dns_udp,
                         dns_tcp,
-                        http_tcp,
-                        tls_tcp,
+                        tproxy_tcp,
+                        transparent_addrs.tproxy_addr,
                         thread_state,
                         shutdown_rx,
                     )
@@ -1526,6 +1552,7 @@ impl EgressProxyServer {
                 transparent_addrs: Some(transparent_addrs),
                 unix_socket_path: None,
                 state,
+                shared_registration: None,
                 shutdown_tx: Some(shutdown_tx),
                 join_handle: Some(join_handle),
             }),
@@ -1605,6 +1632,7 @@ impl EgressProxyServer {
                 transparent_addrs: None,
                 unix_socket_path: Some(socket_path),
                 state,
+                shared_registration: None,
                 shutdown_tx: Some(shutdown_tx),
                 join_handle: Some(join_handle),
             }),
@@ -2735,8 +2763,8 @@ async fn forward_rewritten_request<C, U>(
 
 #[allow(clippy::too_many_lines)]
 async fn handle_plain_http_request<S>(
-    mut client: S,
-    mut buf: BytesMut,
+    client: S,
+    buf: BytesMut,
     head: ParsedHttpHead,
     state: Arc<ProxyState>,
     runtime: Arc<CompiledProxyRuntime>,
@@ -2744,7 +2772,25 @@ async fn handle_plain_http_request<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let Ok((host, port, origin_path)) = parse_http_proxy_target(&head.target, &head.headers) else {
+    handle_plain_http_request_with_default_port(client, buf, head, 80, state, runtime, shutdown_rx)
+        .await;
+}
+
+#[allow(clippy::too_many_lines)]
+async fn handle_plain_http_request_with_default_port<S>(
+    mut client: S,
+    mut buf: BytesMut,
+    head: ParsedHttpHead,
+    default_port: u16,
+    state: Arc<ProxyState>,
+    runtime: Arc<CompiledProxyRuntime>,
+    shutdown_rx: watch::Receiver<bool>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let Ok((host, port, origin_path)) =
+        parse_http_proxy_target_with_default_port(&head.target, &head.headers, default_port)
+    else {
         let _ = write_json_error(
             &mut client,
             400,
@@ -2756,7 +2802,7 @@ async fn handle_plain_http_request<S>(
         return;
     };
 
-    if let Err(err) = verify_host_header_matches(&head.headers, &host, 80) {
+    if let Err(err) = verify_host_header_matches(&head.headers, &host, default_port) {
         let _ = write_json_error(
             &mut client,
             400,
@@ -3372,6 +3418,14 @@ fn parse_http_proxy_target(
     target: &str,
     headers: &[(String, Vec<u8>)],
 ) -> Result<(String, u16, String), ProxyError> {
+    parse_http_proxy_target_with_default_port(target, headers, 80)
+}
+
+fn parse_http_proxy_target_with_default_port(
+    target: &str,
+    headers: &[(String, Vec<u8>)],
+    default_port: u16,
+) -> Result<(String, u16, String), ProxyError> {
     if target.len() >= 7 && target[..7].eq_ignore_ascii_case("http://") {
         let rest = &target[7..];
         let split_pos = rest.find(['/', '?']).unwrap_or(rest.len());
@@ -3384,7 +3438,7 @@ fn parse_http_proxy_target(
         } else {
             remainder.to_owned()
         };
-        let (host, port) = parse_host_port(authority, 80)?;
+        let (host, port) = parse_host_port(authority, default_port)?;
         return Ok((host, port, origin_path));
     }
 
@@ -3395,7 +3449,7 @@ fn parse_http_proxy_target(
             .and_then(|(_, val)| std::str::from_utf8(val).ok())
             .map(str::trim)
             .ok_or_else(|| ProxyError::InvalidRequest("missing Host header".to_owned()))?;
-        let (host, port) = parse_host_port(host_header, 80)?;
+        let (host, port) = parse_host_port(host_header, default_port)?;
         return Ok((host, port, target.to_owned()));
     }
 

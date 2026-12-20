@@ -1,0 +1,70 @@
+{
+  "schema_version": "1.0",
+  "run_id": "2026-12-20_pr296_oci-async-publish-and-fs-stream",
+  "timestamp_utc": "2026-12-20T15:56:00Z",
+  "profile": "exploratory",
+  "git": {
+    "commit": "91a6588e",
+    "branch": "perf/oci-cold-and-fs-stream",
+    "baseline_ref": "origin/main"
+  },
+  "paper_provenance": {
+    "paper_tracks": ["runtime", "storage"],
+    "issue": 296,
+    "pr": 296,
+    "baseline_ref": "origin/main",
+    "candidate_sha": "91a6588e",
+    "target_figure_or_table": "runtime:OciAsyncPublishAndFsStreamAblation (PR #296 OFF main sync R2 publish vs ON async local-first R2 publish + 1 MiB zero-copy archive streaming)",
+    "tenancy_sku": "Single-Host Cloud VM Engineering Ablation (Vultr ewr vhp-8c-16gb-intel + same-region Cloudflare R2 ENAM; non-production single-variable ablation)",
+    "storage_tier": "Local NVMe CAS + Real Same-Region Cloudflare R2 ENAM (32 MiB ext4-like OCI base blob + 64/128 MiB streaming archive over EdgeProxyHandle + GuestAgent)",
+    "hardware_sku": "Vultr vhp-8c-16gb-intel (8 vCPU Intel Xeon Cascadelake, 15.6 GiB RAM, ewr)",
+    "virtualization_detail": "cloud_vm_linux_6.8",
+    "kernel_version": "6.8.0-155-generic",
+    "region": "ewr",
+    "object_store": "cloudflare-r2-enam",
+    "repro_command": "mabox-lab pipeline --base main --head perf/oci-cold-and-fs-stream --pkg mabox-node --kind instance --plan vhp-8c-16gb-intel --region ewr"
+  },
+  "environment": {
+    "provider": "vultr",
+    "region": "ewr",
+    "instance_type": "vhp-8c-16gb-intel",
+    "virtualization": "l1_nested_kvm",
+    "cpu_model": "Intel Xeon Processor (Cascadelake)",
+    "vcpus": 8,
+    "memory_gib": 15.6,
+    "kernel": "6.8.0-155-generic",
+    "object_store_provider": "s3",
+    "object_store_bucket": "mabox-lab-tmp-enam-mlab60e1e8ed"
+  },
+  "production_checks": {
+    "postgres_normalized": false,
+    "mtls_and_token_auth": false,
+    "tap_and_nftables_firewall": false,
+    "memory_guardrail_85pct": true,
+    "real_remote_object_store": true,
+    "multi_node_private_network": false,
+    "single_hardware_profile": true
+  },
+  "pricing": {
+    "host_hourly_usd": 0.1429,
+    "active_2c_2g_slots_100pct": 4
+  },
+  "suites": {
+    "pr296_oci_async_publish_and_fs_stream": {
+      "oci_32mib_base_ready_off_ms": 2310.54,
+      "oci_32mib_base_ready_on_ms": 120.919,
+      "oci_32mib_base_ready_speedup_x": 19.11,
+      "oci_32mib_remote_durable_off_ms": 2310.556,
+      "oci_32mib_remote_durable_on_ms": 2087.987,
+      "oci_32mib_remote_durable_verified": true,
+      "archive_dl_64mib_off_ms": 83.548,
+      "archive_dl_64mib_on_ms": 82.634,
+      "archive_dl_64mib_off_mbps": 766.026,
+      "archive_dl_64mib_on_mbps": 774.498,
+      "archive_dl_128mib_off_ms": 161.313,
+      "archive_dl_128mib_on_ms": 162.88,
+      "archive_dl_128mib_off_mbps": 793.489,
+      "archive_dl_128mib_on_mbps": 785.857
+    }
+  }
+}

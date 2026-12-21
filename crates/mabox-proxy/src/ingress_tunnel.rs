@@ -3866,9 +3866,11 @@ mod tests {
         let (mut peer_io, worker_io) = tokio::io::duplex(512 * 1024);
         let worker_registry = Arc::new(WorkerIngressRegistry::new());
         // Register an unreachable target on localhost that stays slow/rejected or a bound listener.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
+        let sock = tokio::net::TcpSocket::new_v4().expect("sock");
+        let _ = sock.set_recv_buffer_size(65_536);
+        sock.bind("127.0.0.1:0".parse().expect("bind addr"))
             .expect("bind backend");
+        let listener = sock.listen(16).expect("listen backend");
         let backend_addr = listener.local_addr().expect("addr");
         let _accept_guard = tokio::spawn(async move {
             // Keep accepted socket open without reading so inbound window never replenishes.
@@ -3936,10 +3938,10 @@ mod tests {
         assert_eq!(open_reply.frame_type, FRAME_OPEN_OK);
         assert_eq!(open_reply.stream_id, 7);
 
-        // Overflow INITIAL_STREAM_WINDOW (4 MiB = 64 x 64 KiB) with 65 consecutive 64 KiB frames
-        // + 2 extra violating frames without waiting for window updates.
+        // Overflow INITIAL_STREAM_WINDOW (4 MiB) plus any OS loopback socket buffering before
+        // the stalled backend blocks, ensuring recv-credit violation triggers deterministically.
         let chunk = Bytes::from(vec![0xAB; MAX_MUX_PAYLOAD_BYTES]);
-        let frames_to_overflow = (INITIAL_STREAM_WINDOW as usize / MAX_MUX_PAYLOAD_BYTES) + 3;
+        let frames_to_overflow = (INITIAL_STREAM_WINDOW as usize / MAX_MUX_PAYLOAD_BYTES) * 2 + 16;
         for _ in 0..frames_to_overflow {
             write_frame(
                 &mut peer_io,

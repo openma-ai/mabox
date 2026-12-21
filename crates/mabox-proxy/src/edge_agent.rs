@@ -1447,11 +1447,9 @@ async fn handle_agent_fs_raw_download(
             if client.write_all(head.as_bytes()).await.is_err() {
                 return;
             }
-            if bytes > 0 {
-                let mut src =
-                    tokio::io::BufReader::with_capacity(RAW_COPY_BUF_BYTES, (&mut mux).take(bytes));
-                let _ = timeout(RPC_IO_TIMEOUT, tokio::io::copy_buf(&mut src, client)).await;
-            }
+            let mut src =
+                tokio::io::BufReader::with_capacity(RAW_COPY_BUF_BYTES, (&mut mux).take(bytes));
+            let _ = timeout(RPC_IO_TIMEOUT, tokio::io::copy_buf(&mut src, client)).await;
             let _ = client.flush().await;
         }
         GuestPayload::Error { code, message } => {
@@ -1568,54 +1566,47 @@ async fn handle_agent_fs_raw_upload(
         return;
     }
 
-    let mut sent = 0_usize;
-    if !leftover.is_empty() && total_bytes > 0 {
-        let take = leftover.len().min(total_bytes);
-        if let Err(err) = mux.write_all(&leftover[..take]).await {
+    let take = leftover.len().min(total_bytes);
+    if let Err(err) = mux.write_all(&leftover[..take]).await {
+        let _ = send_simple_response(
+            client,
+            502,
+            "Bad Gateway",
+            &format!("write raw file upload leftover failed: {err}"),
+        )
+        .await;
+        return;
+    }
+    let remaining = total_bytes.saturating_sub(take);
+    let mut src = tokio::io::BufReader::with_capacity(
+        RAW_COPY_BUF_BYTES,
+        (&mut *client).take(remaining as u64),
+    );
+    match timeout(RPC_IO_TIMEOUT, tokio::io::copy_buf(&mut src, &mut mux)).await {
+        Ok(Ok(copied)) if copied == remaining as u64 => {}
+        Ok(Ok(_)) => {
+            let _ = send_simple_response(client, 400, "Bad Request", "truncated HTTP body").await;
+            return;
+        }
+        Ok(Err(err)) => {
             let _ = send_simple_response(
                 client,
                 502,
                 "Bad Gateway",
-                &format!("write raw file upload leftover failed: {err}"),
+                &format!("raw file upload stream failed: {err}"),
             )
             .await;
             return;
         }
-        sent = take;
-    }
-    let remaining = total_bytes.saturating_sub(sent);
-    if remaining > 0 {
-        let mut src = tokio::io::BufReader::with_capacity(
-            RAW_COPY_BUF_BYTES,
-            (&mut *client).take(remaining as u64),
-        );
-        match timeout(RPC_IO_TIMEOUT, tokio::io::copy_buf(&mut src, &mut mux)).await {
-            Ok(Ok(copied)) if copied == remaining as u64 => {}
-            Ok(Ok(_)) => {
-                let _ =
-                    send_simple_response(client, 400, "Bad Request", "truncated HTTP body").await;
-                return;
-            }
-            Ok(Err(err)) => {
-                let _ = send_simple_response(
-                    client,
-                    502,
-                    "Bad Gateway",
-                    &format!("raw file upload stream failed: {err}"),
-                )
-                .await;
-                return;
-            }
-            Err(_) => {
-                let _ = send_simple_response(
-                    client,
-                    408,
-                    "Request Timeout",
-                    "timed out streaming raw file upload body",
-                )
-                .await;
-                return;
-            }
+        Err(_) => {
+            let _ = send_simple_response(
+                client,
+                408,
+                "Request Timeout",
+                "timed out streaming raw file upload body",
+            )
+            .await;
+            return;
         }
     }
     if let Err(err) = mux.flush().await {
@@ -6072,6 +6063,42 @@ mod tests {
             send_archive_http_request(edge.public_addr(), raw_oversize, &[], false)
                 .await
                 .starts_with("HTTP/1.1 413")
+        );
+
+        let raw_exact_limit = "PUT /_mabox/agent/sb-arch/fs/raw?path=%2Ftmp%2Fx&max_bytes=10 HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Authorization: Bearer edge-secret\r\n\
+             Content-Length: 10\r\n\
+             Connection: close\r\n\r\n";
+        assert!(
+            send_archive_http_request(edge.public_addr(), raw_exact_limit, &[b"0123456789"], false)
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+
+        // Truncated raw upload body (Content-Length: 100, only 3 bytes sent before EOF) returns 400.
+        let mut trunc_client = TcpStream::connect(edge.public_addr())
+            .await
+            .expect("connect trunc");
+        trunc_client
+            .write_all(
+                b"PUT /_mabox/agent/sb-arch/fs/raw?path=%2Ftmp%2Fx HTTP/1.1\r\n\
+                  Host: localhost\r\n\
+                  Authorization: Bearer edge-secret\r\n\
+                  Content-Length: 100\r\n\
+                  Connection: close\r\n\r\nabc",
+            )
+            .await
+            .expect("write trunc");
+        trunc_client.shutdown().await.expect("shutdown write");
+        let mut trunc_resp = Vec::new();
+        trunc_client
+            .read_to_end(&mut trunc_resp)
+            .await
+            .expect("read trunc resp");
+        assert!(
+            String::from_utf8_lossy(&trunc_resp).starts_with("HTTP/1.1 400"),
+            "expected 400 on truncated raw upload"
         );
 
         let raw_bad_path = "PUT /_mabox/agent/sb-arch/fs/raw?path=relative HTTP/1.1\r\n\

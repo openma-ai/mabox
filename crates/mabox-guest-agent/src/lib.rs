@@ -2539,7 +2539,7 @@ fn copy_exact_buffered<R: Read, W: Write>(
     const RAW_IO_BUF_BYTES: usize = 262_144;
     let mut buf = vec![0_u8; RAW_IO_BUF_BYTES];
     let mut copied = 0_u64;
-    while copied < total_bytes {
+    while copied != total_bytes {
         let remaining = total_bytes - copied;
         let want = usize::try_from(remaining)
             .unwrap_or(buf.len())
@@ -2594,17 +2594,14 @@ fn handle_raw_file_download<W: Write>(
         writer,
         &Frame::new(request_id, Payload::RawFileReady { bytes }),
     )?;
-    if bytes > 0 {
-        let copied = copy_exact_buffered(&mut file, writer, bytes)?;
-        if copied != bytes {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                format!("file truncated during raw download: expected {bytes}, copied {copied}"),
-            ));
-        }
-        writer.flush()?;
+    let copied = copy_exact_buffered(&mut file, writer, bytes)?;
+    if copied != bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("file truncated during raw download: expected {bytes}, copied {copied}"),
+        ));
     }
-    Ok(())
+    writer.flush()
 }
 
 fn handle_raw_file_upload<R: Read, W: Write>(
@@ -2616,17 +2613,38 @@ fn handle_raw_file_upload<R: Read, W: Write>(
     reader: &mut R,
     writer: &mut W,
 ) -> io::Result<()> {
+    handle_raw_file_upload_with_limit(
+        request_id,
+        raw_path,
+        bytes,
+        mode,
+        create_parents,
+        DEFAULT_MAX_ARCHIVE_BYTES,
+        reader,
+        writer,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_raw_file_upload_with_limit<R: Read, W: Write>(
+    request_id: u64,
+    raw_path: &str,
+    bytes: u64,
+    mode: Option<u32>,
+    create_parents: bool,
+    max_bytes: u64,
+    reader: &mut R,
+    writer: &mut W,
+) -> io::Result<()> {
     let path = match validate_fs_path(raw_path) {
         Ok(path) => path,
         Err(message) => return send_fs_error(writer, request_id, message),
     };
-    if bytes > DEFAULT_MAX_ARCHIVE_BYTES {
+    if bytes > max_bytes {
         return send_fs_error(
             writer,
             request_id,
-            format!(
-                "raw upload size {bytes} exceeds maximum allowed size of {DEFAULT_MAX_ARCHIVE_BYTES} bytes"
-            ),
+            format!("raw upload size {bytes} exceeds maximum allowed size of {max_bytes} bytes"),
         );
     }
     if path.file_name().is_none() {
@@ -5254,6 +5272,9 @@ mod tests {
         //    real full-duplex stream so `serve_stream` stays open until `ExecFinished`.
         let (mut client_stream, server_stream) =
             std::os::unix::net::UnixStream::pair().expect("unix stream pair");
+        client_stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("set read timeout");
         let server_reader = server_stream.try_clone().expect("clone server reader");
         let mut server_writer = server_stream;
         let agent_for_server = agent.clone();
@@ -5694,6 +5715,8 @@ mod tests {
         )
         .expect("encode upload frame");
         up_in.extend_from_slice(&payload);
+        // Trailing bytes past `payload.len()` prove `copy_exact_buffered` stops at exact `total_bytes`.
+        up_in.extend_from_slice(b"EXTRA_TRAILING_BYTES");
         let mut up_out = Vec::new();
         agent
             .serve_connection(&mut Cursor::new(up_in), &mut up_out)
@@ -5876,7 +5899,43 @@ mod tests {
             ),
         );
         assert!(
-            matches!(&oversize_up[0].payload, Payload::Error { code, .. } if code == "fs_error")
+            matches!(&oversize_up[0].payload, Payload::Error { code, message } if code == "fs_error" && message.contains("exceeds maximum allowed size"))
+        );
+
+        // Exact limit succeeds while limit + 1 fails closed with "exceeds maximum allowed size".
+        let exact_lim_path = dir.path.join("exact-lim.bin");
+        let exact_lim_str = exact_lim_path.to_string_lossy().into_owned();
+        let mut exact_lim_out = Vec::new();
+        super::handle_raw_file_upload_with_limit(
+            9581,
+            &exact_lim_str,
+            4,
+            None,
+            false,
+            4,
+            &mut Cursor::new(b"abcdEXTRA"),
+            &mut exact_lim_out,
+        )
+        .expect("exact limit upload");
+        assert_eq!(
+            decode_all_frames(exact_lim_out)[0].payload,
+            Payload::FileWritten { bytes: 4 }
+        );
+        assert_eq!(fs::read(&exact_lim_path).expect("read exact"), b"abcd");
+        let mut over_lim_out = Vec::new();
+        super::handle_raw_file_upload_with_limit(
+            9582,
+            &exact_lim_str,
+            5,
+            None,
+            false,
+            4,
+            &mut Cursor::new(b"abcde"),
+            &mut over_lim_out,
+        )
+        .expect("over limit upload");
+        assert!(
+            matches!(&decode_all_frames(over_lim_out)[0].payload, Payload::Error { code, message } if code == "fs_error" && message.contains("exceeds maximum allowed size"))
         );
 
         let missing_parent = serve_frames(
@@ -5945,6 +6004,22 @@ mod tests {
         assert_eq!(
             rm_missing_rec[0].payload,
             Payload::PathRemoved { removed: false }
+        );
+
+        // Non-NotFound metadata error (ENOTDIR: child under a regular file) must fail closed even when recursive=true.
+        let not_a_dir_child = exact_lim_path.join("child").to_string_lossy().into_owned();
+        let rm_enotdir = serve_frames(
+            &agent,
+            &Frame::new(
+                9621,
+                Payload::RemovePath {
+                    path: not_a_dir_child,
+                    recursive: true,
+                },
+            ),
+        );
+        assert!(
+            matches!(&rm_enotdir[0].payload, Payload::Error { code, .. } if code == "fs_error")
         );
 
         let rm_file = serve_frames(

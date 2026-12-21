@@ -5404,6 +5404,7 @@ mod tests {
 
     #[test]
     fn archive_chunk_writer_emits_1mib_frames_and_enforces_limit() {
+        assert_eq!(super::MAX_READ_FILE_BYTES, 524_288);
         let mut wire = Vec::new();
         let mut writer = super::ArchiveChunkWriter::new(77, &mut wire, 2 * 1024 * 1024);
         let payload = vec![0xAB_u8; super::ARCHIVE_CHUNK_BYTES + 512 * 1024];

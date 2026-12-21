@@ -166,7 +166,7 @@ impl WorkspaceControlClient for CliWorkspaceClient {
                 })
                 .collect();
 
-            let policy = json!({
+            let mut policy = json!({
                 "pool": "",
                 "autopause": autopause,
                 "network": {
@@ -181,6 +181,9 @@ impl WorkspaceControlClient for CliWorkspaceClient {
                 "mounts": mounts,
                 "secrets": secrets,
             });
+            if let Some(min_class) = &request.isolation_class {
+                policy["isolation"] = json!({ "min_class": min_class });
+            }
 
             let mut create_body = json!({
                 "op": "create",
@@ -751,7 +754,7 @@ USAGE
 
 SUBCOMMANDS
   init [DIR]                Initialize .mabox/workspace.toml (--preset auto|node|electron|rust|python, --dry-run, --no-warmup, --prepare-base)
-  fork <NAME>               Create an isolated worktree (--base working-tree|HEAD|origin/main|<ref> | --from <WT>)
+  fork <NAME>               Create an isolated worktree (--base working-tree|HEAD|origin/main|<ref> | --from <WT>, --isolation CLASS)
   ls [--all-projects]       List worktrees and live sandbox status
   exec <NAME> -- <CMD...>   Run a command inside <NAME> (auto-materializes VM on first exec)
   shell <NAME>              Attach an interactive PTY shell inside <NAME> at /repo
@@ -1033,6 +1036,12 @@ async fn cmd_wt_fork(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCo
                         .map_err(|e| format!("invalid --memory: {e}"))?,
                 );
             }
+            "--isolation" => {
+                let raw = take_value(args, &mut i, "--isolation")?;
+                let parsed = mabox_core::IsolationClass::parse(&raw)
+                    .map_err(|e| format!("invalid --isolation: {e}"))?;
+                opts.isolation_class = Some(parsed.as_str().to_owned());
+            }
             "--eager" => {
                 opts.eager = true;
                 i += 1;
@@ -1050,7 +1059,7 @@ async fn cmd_wt_fork(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCo
     }
 
     let name = name.ok_or_else(|| {
-        "usage: mabox wt fork <NAME> [--base working-tree|HEAD|origin/main|<ref>] [--from <WT>]"
+        "usage: mabox wt fork <NAME> [--base working-tree|HEAD|origin/main|<ref>] [--from <WT>] [--isolation micro_vm|user_kernel|container|isolate]"
             .to_owned()
     })?;
     opts.name = name;
@@ -1996,4 +2005,19 @@ async fn cmd_wt_refresh_base(globals: &mut GlobalOpts, args: &[String]) -> Resul
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cmd_wt_fork_rejects_unknown_flag() {
+        let mut globals = GlobalOpts::from_env();
+        assert!(
+            cmd_wt_fork(&mut globals, &["--unknown-flag".to_owned()])
+                .await
+                .is_err()
+        );
+    }
 }

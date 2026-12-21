@@ -88,8 +88,10 @@ pub use cpu_pinning::{CpuPinLease, HostCpuTopology, PhysicalCore, PhysicalCoreAl
 pub use crun::{
     CrunCapabilities, CrunExecHandle, CrunNetworkAttachment, CrunNetworkBackend, CrunNetworkMode,
     CrunRuntime, CrunRuntimeConfig, CrunRuntimeError, CrunSpecOverrides, DEFAULT_DENIED_SYSCALLS,
-    allocate_crun_slot_ips, build_crun_oci_spec_json_with_options,
-    build_hardened_crun_oci_spec_json, probe_crun_capabilities, render_crun_nftables_ruleset,
+    PINNED_CRUN_MIN_SUPPORTED, PINNED_CRUN_SHA256_AARCH64, PINNED_CRUN_SHA256_X86_64,
+    PINNED_CRUN_VERSION, allocate_crun_slot_ips, build_crun_oci_spec_json_with_options,
+    build_hardened_crun_oci_spec_json, discover_crun_binary, pinned_crun_download_url,
+    pinned_crun_sha256, probe_crun_capabilities, render_crun_nftables_ruleset,
 };
 pub use dormant_fs::{
     DormantFsHandler, DormantHandlerError, DormantLocalState, DormantSandboxSnapshot,
@@ -147,12 +149,13 @@ pub use container::{
 };
 pub use engine_kit::{
     CachefilesCodecError, CachefilesDaemonStats, CachefilesDemandDaemon, CachefilesRequest,
-    CachefilesTransport, CudaCheckpointCliMode, ErofsBackingSource, ErofsFscacheCapabilities,
-    ErofsFscacheReadiness, ErofsMountMode, InMemoryCachefilesTransport, SharedErofsLease,
-    SharedErofsMountManager, SharedErofsMountStats, cuda_checkpoint_cli_mode_for_driver,
-    decode_cachefiles_msg, encode_cachefiles_msg, evaluate_erofs_fscache_probe,
-    parse_cuda_checkpoint_cli_mode_from_help, parse_linux_kernel_major_minor, probe_erofs_fscache,
-    resolve_cas_erofs_backing,
+    CachefilesTransport, CrunRootfsStorageMode, CudaCheckpointCliMode, ErofsBackingSource,
+    ErofsFscacheCapabilities, ErofsFscacheReadiness, ErofsMountMode, InMemoryCachefilesTransport,
+    MIN_EROFS_LOOPBACK_KERNEL, SharedErofsLease, SharedErofsMountManager, SharedErofsMountStats,
+    cuda_checkpoint_cli_mode_for_driver, decode_cachefiles_msg, encode_cachefiles_msg,
+    evaluate_erofs_fscache_probe, parse_cuda_checkpoint_cli_mode_from_help,
+    parse_linux_kernel_major_minor, probe_erofs_fscache, resolve_cas_erofs_backing,
+    resolve_complete_cas_erofs_backing,
 };
 pub use gvisor::{
     GVISOR_EROFS_OVERLAY_ANNOTATION, GVISOR_EROFS_SOURCE_ANNOTATION, GVISOR_EROFS_TYPE_ANNOTATION,

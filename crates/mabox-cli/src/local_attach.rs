@@ -171,6 +171,113 @@ pub async fn download_prebuilt_artifacts(
     extract_artifacts_tar_gz(&bytes, dest_dir)
 }
 
+/// Verifies a standalone executable binary payload against `expected_sha256`
+/// (fail-closed) and installs it atomically with `0755` permissions at
+/// `dest_path`.
+///
+/// # Errors
+///
+/// Returns an error if the payload is empty, fails SHA-256 verification, or
+/// cannot be staged and atomically renamed into place.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn install_verified_binary_bytes(
+    bytes: &[u8],
+    expected_sha256: Option<&str>,
+    dest_path: &Path,
+) -> Result<String, String> {
+    if bytes.is_empty() {
+        return Err("downloaded binary payload is empty".to_owned());
+    }
+    let actual = sha256_hex(bytes);
+    if let Some(expected) = expected_sha256 {
+        let expected_norm = expected.trim().to_ascii_lowercase();
+        if actual != expected_norm {
+            return Err(format!(
+                "binary SHA-256 mismatch: expected {expected_norm}, got {actual}"
+            ));
+        }
+    }
+    if let Some(parent) = dest_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let file_name = dest_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("bin");
+    let tmp_path =
+        dest_path.with_file_name(format!(".{file_name}.tmp.{}-{nanos}", std::process::id()));
+    if let Err(err) = fs::write(&tmp_path, bytes) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed writing {}: {err}", tmp_path.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Err(err) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755)) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "failed setting executable permissions on {}: {err}",
+                tmp_path.display()
+            ));
+        }
+    }
+    #[cfg(windows)]
+    if dest_path.exists() {
+        let _ = fs::remove_file(dest_path);
+    }
+    if let Err(err) = fs::rename(&tmp_path, dest_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed installing {}: {err}", dest_path.display()));
+    }
+    Ok(actual)
+}
+
+/// Downloads a standalone binary from `url`, verifies its SHA-256 digest
+/// fail-closed, and atomically installs it at `dest_path` with `0755` mode.
+///
+/// # Errors
+///
+/// Returns an error on HTTP failure, checksum mismatch, or installation I/O error.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub async fn download_and_install_verified_binary(
+    url: &str,
+    expected_sha256: Option<&str>,
+    dest_path: &Path,
+) -> Result<String, String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(300))
+        .user_agent("mabox-cli")
+        .build()
+        .map_err(|e| format!("failed to build HTTP client: {e}"))?;
+
+    eprintln!("==> Downloading static runtime binary from {url}");
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("failed to download {url}: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "binary download failed with HTTP {} from {url}",
+            response.status()
+        ));
+    }
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|e| format!("failed reading binary body: {e}"))?;
+
+    let actual = install_verified_binary_bytes(&bytes, expected_sha256, dest_path)?;
+    if expected_sha256.is_some() {
+        eprintln!("    verified SHA-256: {actual}");
+    }
+    Ok(actual)
+}
+
 /// Extracts and atomically installs `vmlinux`, `initramfs.img`, `rootfs.ext4`,
 /// and optional `manifest.json` from a `.tar.gz` byte slice.
 ///
@@ -997,5 +1104,99 @@ mod tests {
 
         server.await.expect("server join");
         let _ = fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn install_verified_binary_bytes_enforces_sha256_and_atomic_install() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir =
+            env::temp_dir().join(format!("mabox-verified-bin-{}-{nanos}", std::process::id()));
+        let dest = dir.join("crun");
+        let payload = b"#!/bin/sh\necho crun 1.32\n";
+        let good_sha = sha256_hex(payload);
+
+        let bad = install_verified_binary_bytes(payload, Some(&"0".repeat(64)), &dest);
+        assert!(bad.is_err(), "SHA-256 mismatch must fail closed");
+        assert!(!dest.exists(), "failed install must not leave destination");
+
+        let actual = install_verified_binary_bytes(payload, Some(&good_sha), &dest)
+            .expect("verified install succeeds");
+        assert_eq!(actual, good_sha);
+        assert_eq!(fs::read(&dest).expect("read installed"), payload);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&dest).expect("stat").permissions().mode();
+            assert_ne!(mode & 0o111, 0, "installed binary must be executable");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn download_and_install_verified_binary_fetches_http_verifies_sha256_and_installs() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let payload = b"#!/bin/sh\necho downloaded-crun\n".to_vec();
+        let good_sha = sha256_hex(&payload);
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test HTTP listener");
+        let addr = listener.local_addr().expect("local addr");
+        let server_payload = payload.clone();
+        let server = tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut req_buf = [0_u8; 512];
+                let _ = stream.read(&mut req_buf).await;
+                if idx == 0 {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        server_payload.len()
+                    );
+                    stream
+                        .write_all(header.as_bytes())
+                        .await
+                        .expect("write hdr");
+                    stream.write_all(&server_payload).await.expect("write body");
+                } else {
+                    stream
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await
+                        .expect("write 404");
+                }
+            }
+        });
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir =
+            env::temp_dir().join(format!("mabox-download-bin-{}-{nanos}", std::process::id()));
+        let dest = dir.join("crun");
+
+        let actual = download_and_install_verified_binary(
+            &format!("http://{addr}/crun"),
+            Some(&good_sha),
+            &dest,
+        )
+        .await
+        .expect("verified HTTP download must succeed");
+        assert_eq!(actual, good_sha);
+        assert_eq!(fs::read(&dest).expect("read downloaded binary"), payload);
+
+        let missing = download_and_install_verified_binary(
+            &format!("http://{addr}/missing"),
+            None,
+            &dir.join("missing"),
+        )
+        .await;
+        assert!(missing.is_err(), "HTTP 404 must fail closed");
+
+        server.await.expect("server join");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

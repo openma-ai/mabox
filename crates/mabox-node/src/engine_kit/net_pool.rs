@@ -30,7 +30,7 @@ use std::io::Write as _;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -238,7 +238,36 @@ impl Drop for VethSlotPool {
     }
 }
 
+type SharedVethPoolMap = BTreeMap<(String, String), Weak<VethSlotPool>>;
+static SHARED_LINUX_VETH_POOLS: OnceLock<Mutex<SharedVethPoolMap>> = OnceLock::new();
+
 impl VethSlotPool {
+    /// Returns a process-wide shared [`VethSlotPool`] for `(engine_tag, nft_table)`
+    /// when `config.backend == VethPoolBackend::LinuxSystem` so multi-shard
+    /// runtimes (e.g., 16 worker shards in `mabox dev` / `mabox-node-agent`)
+    /// share one slot allocator, one pre-warmer thread, and one host `nftables`
+    /// table instead of colliding on identical `mbx_<tag>_<slot>` netns/veth
+    /// names (`RTNETLINK answers: No such device`).
+    ///
+    /// Uses [`Weak`] entries so the pool shuts down and releases automatically
+    /// once all shards drop. [`VethPoolBackend::DryRun`] always returns an
+    /// isolated pool for deterministic unit tests.
+    #[must_use]
+    pub fn shared_or_new(config: VethPoolConfig) -> Arc<Self> {
+        if config.backend != VethPoolBackend::LinuxSystem {
+            return Arc::new(Self::new(config));
+        }
+        let key = (config.engine_tag.clone(), config.nft_table.clone());
+        let registry = SHARED_LINUX_VETH_POOLS.get_or_init(|| Mutex::new(BTreeMap::new()));
+        let mut guard = registry.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let pool = Arc::new(Self::new(config));
+        guard.insert(key, Arc::downgrade(&pool));
+        pool
+    }
+
     /// Creates a new [`VethSlotPool`], initializes the single host `nftables`
     /// base table (on [`VethPoolBackend::LinuxSystem`]), and starts the
     /// background pre-warmer / recycler thread when `prewarm_target > 0`.
@@ -912,17 +941,17 @@ pub fn render_slot_nftables_rules(
     atomic.push_str(&out);
     let _ = writeln!(
         atomic,
-        "add rule inet {tbl} input iifname \"{}\" comment \"slot:{}\" jump {in_chain}",
+        "add rule inet {tbl} input iifname \"{}\" jump {in_chain} comment \"slot:{}\"",
         att.host_veth, att.slot
     );
     let _ = writeln!(
         atomic,
-        "add rule inet {tbl} forward iifname \"{}\" comment \"slot:{}\" jump {fwd_chain}",
+        "add rule inet {tbl} forward iifname \"{}\" jump {fwd_chain} comment \"slot:{}\"",
         att.host_veth, att.slot
     );
     let _ = writeln!(
         atomic,
-        "add rule inet {tbl} forward oifname \"{}\" comment \"slot:{}\" jump {fwd_chain}",
+        "add rule inet {tbl} forward oifname \"{}\" jump {fwd_chain} comment \"slot:{}\"",
         att.host_veth, att.slot
     );
     Ok(atomic)
@@ -1220,6 +1249,33 @@ mod tests {
         assert!(rules.contains("ip daddr 169.254.0.0/16 drop"));
         assert!(rules.contains("ip6 daddr fe80::/10 drop"));
         assert!(rules.contains("tcp dport 18443 accept"));
+        // Regression guard (#292): nftables requires `comment "..."` AFTER `jump <chain>`.
+        let slot = att1.slot;
+        assert!(
+            rules.contains(&format!(
+                "input iifname \"{}\" jump in_{slot} comment \"slot:{slot}\"",
+                att1.host_veth
+            )),
+            "input jump rule must place comment after jump: {rules}"
+        );
+        assert!(
+            rules.contains(&format!(
+                "forward iifname \"{}\" jump fwd_{slot} comment \"slot:{slot}\"",
+                att1.host_veth
+            )),
+            "forward iifname jump rule must place comment after jump: {rules}"
+        );
+        assert!(
+            rules.contains(&format!(
+                "forward oifname \"{}\" jump fwd_{slot} comment \"slot:{slot}\"",
+                att1.host_veth
+            )),
+            "forward oifname jump rule must place comment after jump: {rules}"
+        );
+        assert!(
+            !rules.contains(&format!("comment \"slot:{slot}\" jump")),
+            "nftables v1.0.2 rejects `comment` before `jump`: {rules}"
+        );
 
         let base = render_base_host_nft_table(&cfg);
         assert!(base.contains("table inet mbx_crun_fw"));
@@ -1253,5 +1309,34 @@ mod tests {
 
         pool.shutdown();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn veth_slot_pool_shared_or_new_isolates_dry_run_and_shares_linux_system() {
+        let dry_cfg = VethPoolConfig::for_crun(VethPoolBackend::DryRun, 0);
+        let d1 = VethSlotPool::shared_or_new(dry_cfg.clone());
+        let d2 = VethSlotPool::shared_or_new(dry_cfg);
+        assert!(
+            !Arc::ptr_eq(&d1, &d2),
+            "DryRun backend must return isolated pools for deterministic unit tests"
+        );
+
+        let mut linux_cfg = VethPoolConfig::for_crun(VethPoolBackend::LinuxSystem, 0);
+        linux_cfg.engine_tag = "muttest".to_owned();
+        linux_cfg.nft_table = "mbx_muttest_fw".to_owned();
+        let l1 = VethSlotPool::shared_or_new(linux_cfg.clone());
+        let l2 = VethSlotPool::shared_or_new(linux_cfg.clone());
+        assert!(
+            Arc::ptr_eq(&l1, &l2),
+            "LinuxSystem pools sharing (engine_tag, nft_table) must reuse one VethSlotPool"
+        );
+        drop(l1);
+        drop(l2);
+        let l3 = VethSlotPool::shared_or_new(linux_cfg);
+        assert_eq!(
+            Arc::strong_count(&l3),
+            1,
+            "expired Weak entry must be replaced cleanly once all holders drop"
+        );
     }
 }

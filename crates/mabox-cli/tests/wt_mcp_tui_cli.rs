@@ -431,3 +431,50 @@ fn wt_mcp_init_tool_forwards_all_options() {
     assert!(r2["config"]["runtime"]["base_warmup_cmd"].is_null());
     assert!(repo.path().join(".mabox/workspace.toml").is_file());
 }
+
+#[test]
+fn doctor_cli_reports_gvisor_and_crun_in_text_and_json() {
+    let json_out = Command::new(mabox_bin())
+        .args(["doctor", "--json"])
+        .output()
+        .expect("run mabox doctor --json");
+    assert!(
+        json_out.status.success(),
+        "doctor --json failed: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let parsed: Value =
+        serde_json::from_slice(&json_out.stdout).expect("doctor --json must emit valid JSON");
+    assert!(parsed.get("gvisor").is_some(), "missing gvisor in {parsed}");
+    assert!(parsed.get("crun").is_some(), "missing crun in {parsed}");
+
+    let text_out = Command::new(mabox_bin())
+        .arg("doctor")
+        .output()
+        .expect("run mabox doctor");
+    assert!(
+        text_out.status.success(),
+        "doctor failed: {}",
+        String::from_utf8_lossy(&text_out.stderr)
+    );
+    let text = String::from_utf8(text_out.stdout).expect("utf8 doctor output");
+    assert!(
+        text.contains("gVisor (runsc):"),
+        "doctor output missing gVisor line: {text}"
+    );
+    assert!(
+        text.contains("Daemonless crun:"),
+        "doctor output missing crun line: {text}"
+    );
+
+    let help_out = Command::new(mabox_bin())
+        .arg("--help")
+        .output()
+        .expect("run mabox --help");
+    assert!(help_out.status.success(), "--help failed");
+    let help = String::from_utf8(help_out.stdout).expect("utf8 help");
+    assert!(
+        help.contains("mabox") && help.contains("doctor"),
+        "help output missing expected usage text: {help}"
+    );
+}

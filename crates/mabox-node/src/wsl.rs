@@ -591,29 +591,34 @@ impl WslRuntime {
             .ok_or_else(|| WslRuntimeError::Policy("TCP proxy has no bound addr".into()))?;
         let proxy_url = format!("http://127.0.0.1:{}", addr.port());
 
+        let needs_mitm_ca = crate::egress_proxy::policy_requires_mitm_ca(&normalized);
         let ca_path_guest = format!("{guest_dir}/proxy-ca.pem");
-        let write_ca = format!("mkdir -p '{guest_dir}' && cat > '{ca_path_guest}'");
-        let mut child = self
-            .wsl_command()
-            .args(["--exec", "/bin/sh", "-c", &write_ca])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            use std::io::Write;
-            stdin.write_all(handle.ca_cert_pem().as_bytes())?;
+        if needs_mitm_ca {
+            let write_ca = format!("mkdir -p '{guest_dir}' && cat > '{ca_path_guest}'");
+            let mut child = self
+                .wsl_command()
+                .args(["--exec", "/bin/sh", "-c", &write_ca])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?;
+            if let Some(mut stdin) = child.stdin.take() {
+                use std::io::Write;
+                stdin.write_all(handle.ca_cert_pem().as_bytes())?;
+            }
+            let _ = child.wait();
         }
-        let _ = child.wait();
 
         proxy_env.insert("HTTP_PROXY".to_owned(), proxy_url.clone());
         proxy_env.insert("HTTPS_PROXY".to_owned(), proxy_url.clone());
         proxy_env.insert("http_proxy".to_owned(), proxy_url.clone());
         proxy_env.insert("https_proxy".to_owned(), proxy_url);
         proxy_env.insert("NO_PROXY".to_owned(), "127.0.0.1,localhost".to_owned());
-        proxy_env.insert("SSL_CERT_FILE".to_owned(), ca_path_guest.clone());
-        proxy_env.insert("NODE_EXTRA_CA_CERTS".to_owned(), ca_path_guest.clone());
-        proxy_env.insert("CURL_CA_BUNDLE".to_owned(), ca_path_guest);
+        if needs_mitm_ca {
+            proxy_env.insert("SSL_CERT_FILE".to_owned(), ca_path_guest.clone());
+            proxy_env.insert("NODE_EXTRA_CA_CERTS".to_owned(), ca_path_guest.clone());
+            proxy_env.insert("CURL_CA_BUNDLE".to_owned(), ca_path_guest);
+        }
 
         Ok((Some(handle), proxy_env))
     }
@@ -1423,6 +1428,49 @@ mod tests {
 
         runtime.destroy(&id_proxyless).expect("destroy proxyless");
         runtime.destroy(&id_proxied).expect("destroy proxied");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wsl_start_proxy_spawns_only_when_needed_and_gates_mitm_ca_on_secrets() {
+        let dir =
+            std::env::temp_dir().join(format!("mabox-wsl-start-proxy-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let cfg = super::WslRuntimeConfig::new(dir.join("state"));
+        let runtime = WslRuntime::new(cfg);
+        let id = super::SandboxId::new("wsl-proxy-test").expect("id");
+
+        // 1. Default policy (no allowlist/blocklist/secrets/upstream proxy) -> no proxy, empty env.
+        let (none_handle, none_env) = runtime
+            .start_proxy(&id, "/tmp/wsl-guest", &SandboxPolicy::default())
+            .expect("default policy start_proxy");
+        assert!(none_handle.is_none());
+        assert!(none_env.is_empty());
+
+        // 2. Domain allowlist without secrets -> spawns proxy + HTTP_PROXY env, NO MITM CA vars.
+        let mut allow_policy = SandboxPolicy::default();
+        allow_policy.network.allowed_hosts = vec!["api.github.com".to_owned()];
+        let (some_handle, some_env) = runtime
+            .start_proxy(&id, "/tmp/wsl-guest", &allow_policy)
+            .expect("allowlist start_proxy");
+        let mut handle = some_handle.expect("allowlist policy must spawn proxy");
+        let proxy_url = some_env
+            .get("HTTP_PROXY")
+            .expect("HTTP_PROXY must be populated");
+        assert!(proxy_url.starts_with("http://127.0.0.1:"));
+        assert_eq!(some_env.get("HTTPS_PROXY"), Some(proxy_url));
+        assert_eq!(
+            some_env.get("NO_PROXY").map(String::as_str),
+            Some("127.0.0.1,localhost")
+        );
+        assert!(
+            !some_env.contains_key("SSL_CERT_FILE"),
+            "domain-only allowlist must not inject MITM SSL_CERT_FILE"
+        );
+        handle.shutdown();
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

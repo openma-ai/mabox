@@ -1175,10 +1175,46 @@ impl Drop for TempFileGuard {
     }
 }
 
+/// Sweeps stale entries left inside `<trash_parent>/.trash/` whose modification
+/// timestamp is older than `max_age` (for example, if a background `rm -rf`
+/// child was interrupted on shutdown, Issue #289). Returns the number of
+/// removed entries.
+#[must_use]
+pub fn sweep_stale_trash(trash_parent: &Path, max_age: std::time::Duration) -> usize {
+    let trash_root = trash_parent.join(".trash");
+    let Ok(entries) = fs::read_dir(&trash_root) else {
+        return 0;
+    };
+    let now = std::time::SystemTime::now();
+    let mut removed = 0_usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .is_some_and(|age| age >= max_age);
+        if !stale {
+            continue;
+        }
+        let ok = if path.is_dir() {
+            fs::remove_dir_all(&path).is_ok()
+        } else {
+            fs::remove_file(&path).is_ok()
+        };
+        if ok {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// Atomically moves `target` into `<trash_parent>/.trash/<unique>` and reaps it
 /// asynchronously so worktree teardown returns in sub-millisecond time even for
 /// repositories with 10,000+ files.
 pub fn remove_dir_fast(trash_parent: &Path, target: &Path) {
+    let _ = sweep_stale_trash(trash_parent, std::time::Duration::from_secs(600));
     if !target.exists() {
         return;
     }
@@ -3727,5 +3763,31 @@ mod tests {
         assert!(!stage_dir.exists());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sweep_stale_trash_removes_expired_entries_and_preserves_fresh() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("mabox-trash-sweep-{}-{stamp}", std::process::id()));
+        let trash = root.join(".trash");
+        fs::create_dir_all(trash.join("stale-dir")).expect("mkdir stale");
+        fs::write(trash.join("stale-dir/file.txt"), b"old").expect("write");
+
+        // Fresh entry is preserved when max_age is 1 hour.
+        assert_eq!(
+            sweep_stale_trash(&root, std::time::Duration::from_secs(3600)),
+            0
+        );
+        assert!(trash.join("stale-dir").is_dir());
+
+        // Zero-age sweep removes the entry cleanly.
+        assert_eq!(sweep_stale_trash(&root, std::time::Duration::ZERO), 1);
+        assert!(!trash.join("stale-dir").exists());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

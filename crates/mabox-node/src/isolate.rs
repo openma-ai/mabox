@@ -832,6 +832,7 @@ impl IsolateRuntime {
             rootfs_digest: Some(rootfs_digest),
             erofs_digest: None,
             erofs_chunk_index_digest: None,
+            artifacts_by_format: BTreeMap::new(),
             golden_snapshot: None,
             compat_class_id: None,
             golden_vcpu_count: None,
@@ -970,8 +971,11 @@ impl IsolateRuntime {
             ));
         };
         let proxy_url = format!("http://{bound_addr}");
+        let needs_mitm_ca = crate::egress_proxy::policy_requires_mitm_ca(&normalized);
         let ca_path = isolate_dir.join("proxy-ca.pem");
-        fs::write(&ca_path, handle.ca_cert_pem())?;
+        if needs_mitm_ca {
+            fs::write(&ca_path, handle.ca_cert_pem())?;
+        }
         let ca_str = ca_path.display().to_string();
 
         proxy_env.insert("HTTP_PROXY".to_owned(), proxy_url.clone());
@@ -979,10 +983,12 @@ impl IsolateRuntime {
         proxy_env.insert("http_proxy".to_owned(), proxy_url.clone());
         proxy_env.insert("https_proxy".to_owned(), proxy_url);
         proxy_env.insert("NO_PROXY".to_owned(), "127.0.0.1,localhost".to_owned());
-        proxy_env.insert("SSL_CERT_FILE".to_owned(), ca_str.clone());
-        proxy_env.insert("NODE_EXTRA_CA_CERTS".to_owned(), ca_str.clone());
-        proxy_env.insert("CURL_CA_BUNDLE".to_owned(), ca_str.clone());
-        proxy_env.insert("REQUESTS_CA_BUNDLE".to_owned(), ca_str);
+        if needs_mitm_ca {
+            proxy_env.insert("SSL_CERT_FILE".to_owned(), ca_str.clone());
+            proxy_env.insert("NODE_EXTRA_CA_CERTS".to_owned(), ca_str.clone());
+            proxy_env.insert("CURL_CA_BUNDLE".to_owned(), ca_str.clone());
+            proxy_env.insert("REQUESTS_CA_BUNDLE".to_owned(), ca_str);
+        }
 
         Ok(StartedIsolateProxy {
             handle: Some(handle),
@@ -1866,12 +1872,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn wasmtime_rejects_posix_exec_tracks_metering_and_workerd_isolates_tenant_processes() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = unique_dir("runtime");
         let mock_bin = dir.join("mock-isolate.sh");
-        fs::write(&mock_bin, "#!/bin/sh\nsleep 30\n").expect("write mock");
-        fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::test_script_util::write_executable_test_script(&mock_bin, "#!/bin/sh\nsleep 30\n");
 
         // 1. Wasmtime engine: starts isolate, exposes FixedTcp ingress, records metering,
         // and strictly refuses PosixExec (no fake just-bash shell!).
@@ -1966,8 +1969,6 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn isolate_cas_oci_precompile_proxy_imds_readiness_and_build_template() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         use mabox_control::SecretBinding;
         use serde_json::json;
 
@@ -2082,8 +2083,7 @@ mod tests {
             compile_log.display(),
             serve_log.display()
         );
-        fs::write(&mock_wasmtime, script).expect("write mock wasmtime");
-        fs::set_permissions(&mock_wasmtime, fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::test_script_util::write_executable_test_script(&mock_wasmtime, script);
 
         let cfg = IsolateRuntimeConfig::new(dir.join("work"), IsolateEngineKind::Wasmtime)
             .with_wasmtime_bin(&mock_wasmtime)
@@ -2206,12 +2206,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn cleanup_orphaned_isolates_prunes_stale_tenant_dirs_and_preserves_live_isolates() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = unique_dir("orphan-cleanup");
         let mock_bin = dir.join("mock-wasmtime.sh");
-        fs::write(&mock_bin, "#!/bin/sh\nexec sleep 30\n").expect("write mock");
-        fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::test_script_util::write_executable_test_script(
+            &mock_bin,
+            "#!/bin/sh\nexec sleep 30\n",
+        );
         let wasm_file = dir.join("live.cwasm");
         fs::write(&wasm_file, b"\0asm").expect("write wasm");
 
@@ -2287,5 +2287,60 @@ mod tests {
         assert!(capnp.contains("(name = \"core.wasm\", wasm = embed \"core.wasm\")"));
         assert!(capnp.contains("compatibilityDate = \"2026-01-01\""));
         assert!(capnp.contains("169.254.169.254/32"));
+    }
+
+    #[test]
+    fn start_egress_proxy_injects_mitm_ca_only_when_secrets_configured() {
+        use mabox_control::SecretBinding;
+
+        let dir = unique_dir("mitm-ca-gate");
+        let cfg = IsolateRuntimeConfig::new(&dir, IsolateEngineKind::Wasmtime)
+            .with_secret_override("vault://tok", "real-secret-value");
+        let rt = IsolateRuntime::new(cfg).expect("isolate rt");
+        let id = SandboxId::new("iso-proxy-ca").expect("id");
+
+        // 1. Domain allowlist only (no secrets): proxy spawns with HTTP_PROXY,
+        //    but MUST NOT write proxy-ca.pem or inject SSL_CERT_FILE.
+        let sni_dir = dir.join("sni-only");
+        fs::create_dir_all(&sni_dir).expect("mkdir sni");
+        let mut sni_pol = SandboxPolicy::default();
+        sni_pol
+            .network
+            .allowed_hosts
+            .push("api.github.com".to_owned());
+        let mut started_sni = rt
+            .start_egress_proxy_if_needed(&id, &sni_pol, &sni_dir)
+            .expect("start sni proxy");
+        assert!(started_sni.handle.is_some());
+        assert!(started_sni.env.contains_key("HTTPS_PROXY"));
+        assert!(!started_sni.env.contains_key("SSL_CERT_FILE"));
+        assert!(!sni_dir.join("proxy-ca.pem").exists());
+        if let Some(mut h) = started_sni.handle.take() {
+            h.shutdown();
+        }
+
+        // 2. Secret binding: proxy MUST write proxy-ca.pem and inject SSL_CERT_FILE.
+        let sec_dir = dir.join("with-secret");
+        fs::create_dir_all(&sec_dir).expect("mkdir sec");
+        let mut sec_pol = sni_pol;
+        sec_pol.secrets.push(SecretBinding {
+            env_name: "API_TOKEN".to_owned(),
+            placeholder: String::new(),
+            secret_ref: "vault://tok".to_owned(),
+            allowed_hosts: vec!["api.github.com".to_owned()],
+        });
+        let mut started_sec = rt
+            .start_egress_proxy_if_needed(&id, &sec_pol, &sec_dir)
+            .expect("start secret proxy");
+        assert!(started_sec.handle.is_some());
+        assert!(started_sec.env.contains_key("HTTPS_PROXY"));
+        assert!(started_sec.env.contains_key("SSL_CERT_FILE"));
+        assert!(started_sec.env.contains_key("NODE_EXTRA_CA_CERTS"));
+        assert!(sec_dir.join("proxy-ca.pem").is_file());
+        if let Some(mut h) = started_sec.handle.take() {
+            h.shutdown();
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

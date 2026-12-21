@@ -63,10 +63,15 @@ pub enum StorageBackend {
     BlockExt4,
     /// Zero-redundancy read-only `VirtioFS` + Linux `overlayfs (redirect_dir=on)`.
     OverlayFs,
+    /// Boot directly from the configured ADR-011 Template (remote or local)
+    /// without host shadow directory copying or `base.ext4` seeding, injecting
+    /// only the host Git working-tree delta if dirty (Issue #289).
+    CloudTemplate,
 }
 
 impl StorageBackend {
-    /// Parses a storage backend name (`auto`, `block-ext4`, `overlayfs`).
+    /// Parses a storage backend name (`auto`, `block-ext4`, `overlayfs`,
+    /// `cloud-template`).
     ///
     /// # Errors
     ///
@@ -76,8 +81,9 @@ impl StorageBackend {
             "" | "auto" => Ok(Self::Auto),
             "block-ext4" | "block_ext4" | "block" | "ext4" => Ok(Self::BlockExt4),
             "overlayfs" | "overlay" | "shadow" => Ok(Self::OverlayFs),
+            "cloud-template" | "cloud_template" | "cloud" | "template" => Ok(Self::CloudTemplate),
             other => Err(WorkspaceError::Config(format!(
-                "unsupported storage_backend `{other}`; expected `auto`, `block-ext4`, or `overlayfs`"
+                "unsupported storage_backend `{other}`; expected `auto`, `block-ext4`, `overlayfs`, or `cloud-template`"
             ))),
         }
     }
@@ -89,6 +95,7 @@ impl StorageBackend {
             Self::Auto => "auto",
             Self::BlockExt4 => "block-ext4",
             Self::OverlayFs => "overlayfs",
+            Self::CloudTemplate => "cloud-template",
         }
     }
 }
@@ -1458,5 +1465,25 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn storage_backend_cloud_template_parses_and_roundtrips() {
+        for raw in ["cloud-template", "cloud_template", "cloud", "template"] {
+            assert_eq!(
+                StorageBackend::parse(raw).expect("parse cloud-template"),
+                StorageBackend::CloudTemplate
+            );
+        }
+        assert_eq!(StorageBackend::CloudTemplate.as_str(), "cloud-template");
+        let mut cfg = WorkspaceConfig::default();
+        cfg.runtime.storage_backend = StorageBackend::CloudTemplate;
+        let rendered = render_workspace_toml(&cfg);
+        assert!(rendered.contains("storage_backend = \"cloud-template\""));
+        let parsed = parse_workspace_toml(&rendered).expect("roundtrip parse");
+        assert_eq!(
+            parsed.runtime.storage_backend,
+            StorageBackend::CloudTemplate
+        );
     }
 }

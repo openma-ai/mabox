@@ -7,13 +7,204 @@
 //! variables, guest config files, VM checkpoints, or audit logs.
 
 use std::collections::BTreeMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use mabox_control::{NetworkAction, NetworkPolicy, SandboxPolicy, UpstreamProxyPolicy};
 use mabox_core::SandboxId;
-use mabox_proxy::{EgressProxyPolicy, ProxySecretBinding, ProxyServerHandle, UpstreamProxyConfig};
+use mabox_proxy::{
+    AuditCallback, EgressProxyPolicy, EgressProxyServer, ProxySecretBinding, ProxyServerHandle,
+    SharedTransparentConfig, SharedTransparentEgressServer, UpstreamProxyConfig,
+};
 
+use crate::engine_kit::TransparentEgressPorts;
 use crate::secret_resolver::SecretResolver;
+
+/// High-16-bit Linux `fwmark` (`"MB"` = `0x4d42`) stamped by `nftables tproxy`
+/// rules so low 16 bits remain free for host operators.
+pub const MABOX_TPROXY_FWMARK: u32 = 0x4d42_0000;
+/// Bitmask for [`MABOX_TPROXY_FWMARK`].
+pub const MABOX_TPROXY_FWMARK_MASK: u32 = 0xffff_0000;
+/// Dedicated Linux policy routing table ID delivering `TPROXY`-marked packets
+/// locally (`ip route replace local 0.0.0.0/0 dev lo table 109`).
+pub const MABOX_TPROXY_ROUTE_TABLE: u32 = 109;
+
+fn global_live_tproxy_server() -> &'static Mutex<Option<Arc<SharedTransparentEgressServer>>> {
+    static SERVER: OnceLock<Mutex<Option<Arc<SharedTransparentEgressServer>>>> = OnceLock::new();
+    SERVER.get_or_init(|| Mutex::new(None))
+}
+
+fn ensure_linux_tproxy_policy_routing() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        ensure_linux_tproxy_policy_routing_with_cmd("ip")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err("Linux TPROXY policy routing is only supported on Linux".to_owned())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_linux_tproxy_policy_routing_with_cmd(ip_bin: &str) -> Result<(), String> {
+    use std::process::Command;
+
+    let fwmark_spec = format!("{MABOX_TPROXY_FWMARK:#x}/{MABOX_TPROXY_FWMARK_MASK:#x}");
+    let table_str = MABOX_TPROXY_ROUTE_TABLE.to_string();
+
+    let list_out = Command::new(ip_bin)
+        .args(["-4", "rule", "list"])
+        .output()
+        .map_err(|err| format!("failed to run `ip -4 rule list` for TPROXY routing: {err}"))?;
+    if !list_out.status.success() {
+        return Err(format!(
+            "`ip -4 rule list` failed: {}",
+            String::from_utf8_lossy(&list_out.stderr).trim()
+        ));
+    }
+    let existing = String::from_utf8_lossy(&list_out.stdout).to_ascii_lowercase();
+    let expected_mark = format!("fwmark {MABOX_TPROXY_FWMARK:#x}/{MABOX_TPROXY_FWMARK_MASK:#x}");
+    let expected_lookup = format!("lookup {MABOX_TPROXY_ROUTE_TABLE}");
+    let rule_present = existing
+        .lines()
+        .any(|line| line.contains(&expected_mark) && line.contains(&expected_lookup));
+
+    if !rule_present {
+        let add_rule = Command::new(ip_bin)
+            .args([
+                "-4",
+                "rule",
+                "add",
+                "fwmark",
+                &fwmark_spec,
+                "lookup",
+                &table_str,
+            ])
+            .output()
+            .map_err(|err| format!("failed to run `ip -4 rule add` for TPROXY routing: {err}"))?;
+        if !add_rule.status.success() {
+            return Err(format!(
+                "`ip -4 rule add fwmark {fwmark_spec} lookup {table_str}` failed: {}",
+                String::from_utf8_lossy(&add_rule.stderr).trim()
+            ));
+        }
+    }
+
+    let add_route = Command::new(ip_bin)
+        .args([
+            "-4",
+            "route",
+            "replace",
+            "local",
+            "0.0.0.0/0",
+            "dev",
+            "lo",
+            "table",
+            &table_str,
+        ])
+        .output()
+        .map_err(|err| format!("failed to run `ip -4 route replace` for TPROXY routing: {err}"))?;
+    if !add_route.status.success() {
+        return Err(format!(
+            "`ip -4 route replace local 0.0.0.0/0 dev lo table {table_str}` failed: {}",
+            String::from_utf8_lossy(&add_route.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+fn get_or_init_live_tproxy_server() -> Result<Arc<SharedTransparentEgressServer>, String> {
+    let mut guard = global_live_tproxy_server()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(existing) = guard.as_ref() {
+        return Ok(Arc::clone(existing));
+    }
+    ensure_linux_tproxy_policy_routing()?;
+    let spawned = Arc::new(
+        SharedTransparentEgressServer::spawn(SharedTransparentConfig {
+            tproxy_bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            tproxy_port: 0,
+            dns_bind_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            dns_port: 0,
+            enable_ip_transparent: true,
+        })
+        .map_err(|err| format!("spawn host-wide TPROXY transparent server: {err}"))?,
+    );
+    *guard = Some(Arc::clone(&spawned));
+    Ok(spawned)
+}
+
+/// Ensures the host-wide live Linux `IP_TRANSPARENT` (`TPROXY`) server and
+/// policy routing table are active, returning its fixed host ports so callers
+/// can render slot `nftables` rules in one pass before registering `sandbox_ip`.
+///
+/// # Errors
+///
+/// Returns an error if Linux policy routing or `IP_TRANSPARENT` binding fails.
+pub(crate) fn ensure_live_tproxy_ports() -> Result<TransparentEgressPorts, String> {
+    let server = get_or_init_live_tproxy_server()?;
+    let addrs = server.addrs();
+    Ok(TransparentEgressPorts {
+        dns_port: addrs.dns_addr.port(),
+        tproxy_port: addrs.tproxy_addr.port(),
+        fwmark: MABOX_TPROXY_FWMARK,
+        route_table: MABOX_TPROXY_ROUTE_TABLE,
+    })
+}
+
+/// Registers a sandbox for pure transparent L7 egress interception (zero
+/// `HTTP_PROXY` / `HTTPS_PROXY` env vars; arbitrary TCP ports via first-byte
+/// protocol sniffing + SNI zero-CA passthrough / on-demand secret MITM).
+///
+/// - On live Linux (`live_linux_tproxy == true`): uses a single process-wide
+///   shared [`SharedTransparentEgressServer`] (`IP_TRANSPARENT` TCP listener on
+///   `127.0.0.1:<port>` + shared managed DNS on `0.0.0.0:<port>` + idempotent
+///   Linux policy routing table 109), multiplexing all Firecracker / `crun` /
+///   `gVisor` sandboxes by `sandbox_ip` with O(1) host sockets.
+/// - In `DryRun` / non-Linux mode (`live_linux_tproxy == false`): spawns an
+///   isolated loopback transparent listener on `127.0.0.1:0` exercising the
+///   exact same unified first-byte-sniffing HTTP/TLS/DNS engine.
+///
+/// # Errors
+///
+/// Returns an error if Linux policy routing, `IP_TRANSPARENT` socket binding,
+/// CA generation, or policy compilation fails.
+pub(crate) fn register_transparent_sandbox(
+    live_linux_tproxy: bool,
+    sandbox_ip: IpAddr,
+    policy: EgressProxyPolicy,
+    audit: Option<AuditCallback>,
+) -> Result<(ProxyServerHandle, TransparentEgressPorts), String> {
+    if live_linux_tproxy {
+        let server = get_or_init_live_tproxy_server()?;
+        let handle = server
+            .register_sandbox(sandbox_ip, policy, audit)
+            .map_err(|err| format!("register sandbox {sandbox_ip} on host TPROXY server: {err}"))?;
+        let addrs = server.addrs();
+        let ports = TransparentEgressPorts {
+            dns_port: addrs.dns_addr.port(),
+            tproxy_port: addrs.tproxy_addr.port(),
+            fwmark: MABOX_TPROXY_FWMARK,
+            route_table: MABOX_TPROXY_ROUTE_TABLE,
+        };
+        return Ok((handle, ports));
+    }
+
+    let handle =
+        EgressProxyServer::spawn_transparent(IpAddr::V4(Ipv4Addr::LOCALHOST), policy, audit)
+            .map_err(|err| format!("spawn loopback transparent L7 egress proxy: {err}"))?;
+    let addrs = handle
+        .transparent_addrs()
+        .ok_or_else(|| "transparent proxy handle missing listener addresses".to_owned())?;
+    let ports = TransparentEgressPorts {
+        dns_port: addrs.dns_addr.port(),
+        tproxy_port: addrs.tproxy_addr.port(),
+        fwmark: MABOX_TPROXY_FWMARK,
+        route_table: MABOX_TPROXY_ROUTE_TABLE,
+    };
+    Ok((handle, ports))
+}
 
 /// Resolves a secret reference for `mabox-proxy` placeholder injection or upstream
 /// proxy credentials via [`SecretResolver`], keeping plaintext strictly in host RAM.
@@ -36,13 +227,25 @@ pub(crate) fn resolve_proxy_secret(
 
 /// Returns `true` when `policy` requires spawning the host-side `mabox-proxy`
 /// egress daemon for secret injection, host filtering, or upstream proxy chaining.
+///
+/// Note: `policy.network.allow_private_ips` controls whether private RFC1918 /
+/// loopback destinations are allowed when an egress proxy or L3 firewall is active;
+/// it MUST NOT by itself force the built-in proxy to activate (Issue #286).
 #[must_use]
 pub(crate) fn policy_uses_builtin_proxy(policy: &SandboxPolicy) -> bool {
     !policy.secrets.is_empty()
         || !policy.network.allowed_hosts.is_empty()
         || !policy.network.blocked_hosts.is_empty()
         || policy.network.upstream_proxy.is_some()
-        || policy.network.allow_private_ips
+}
+
+/// Returns `true` when `policy` requires TLS MITM interception and therefore
+/// needs the ephemeral proxy CA certificate injected into the guest trust store
+/// (e.g. secret placeholder replacement). Pure domain allowlist/blocklist/audit
+/// rules use SNI / CONNECT passthrough and do NOT inject a custom CA (Issue #286).
+#[must_use]
+pub(crate) fn policy_requires_mitm_ca(policy: &SandboxPolicy) -> bool {
+    !policy.secrets.is_empty()
 }
 
 /// Resolves a durable [`UpstreamProxyPolicy`] (containing only secret references)
@@ -224,12 +427,36 @@ mod tests {
     fn policy_uses_builtin_proxy_activates_when_only_upstream_proxy_is_configured() {
         let mut policy = SandboxPolicy::default();
         assert!(!policy_uses_builtin_proxy(&policy));
+        assert!(!policy_requires_mitm_ca(&policy));
 
+        // Issue #286: allow_private_ips alone MUST NOT activate the built-in MITM proxy.
+        policy.network.allow_private_ips = true;
+        assert!(!policy_uses_builtin_proxy(&policy));
+        assert!(!policy_requires_mitm_ca(&policy));
+
+        policy.network.allow_private_ips = false;
         policy.network.upstream_proxy = Some(UpstreamProxyPolicy {
             endpoint: "socks5h://res.vendor.example:1080".to_owned(),
             ..UpstreamProxyPolicy::default()
         });
         assert!(policy_uses_builtin_proxy(&policy));
+        assert!(!policy_requires_mitm_ca(&policy));
+    }
+
+    #[test]
+    fn policy_requires_mitm_ca_only_when_secrets_configured() {
+        let mut policy = SandboxPolicy::default();
+        policy.network.allowed_hosts = vec!["api.github.com".to_owned()];
+        assert!(policy_uses_builtin_proxy(&policy));
+        assert!(!policy_requires_mitm_ca(&policy));
+
+        policy.secrets.push(SecretBinding {
+            env_name: "GH_TOKEN".to_owned(),
+            secret_ref: "env://GH_TOKEN".to_owned(),
+            placeholder: String::new(),
+            allowed_hosts: vec!["api.github.com".to_owned()],
+        });
+        assert!(policy_requires_mitm_ca(&policy));
     }
 
     #[test]
@@ -484,5 +711,157 @@ mod tests {
         assert!(err.contains("tenant secret isolation violation"));
 
         srv.join().expect("mock server");
+    }
+
+    #[test]
+    fn global_tproxy_server_singleton_and_loopback_registration() {
+        assert!(
+            std::ptr::eq(global_live_tproxy_server(), global_live_tproxy_server()),
+            "global_live_tproxy_server must return a single process-wide Mutex"
+        );
+
+        let mut blocked_only = SandboxPolicy::default();
+        blocked_only.network.blocked_hosts = vec!["evil.example".to_owned()];
+        assert!(policy_uses_builtin_proxy(&blocked_only));
+        assert!(!policy_requires_mitm_ca(&blocked_only));
+
+        let (mut handle, ports) = register_transparent_sandbox(
+            false,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            EgressProxyPolicy::default(),
+            None,
+        )
+        .expect("spawn loopback transparent proxy");
+        assert!(ports.dns_port > 0);
+        assert!(ports.tproxy_port > 0);
+        assert_eq!(ports.fwmark, MABOX_TPROXY_FWMARK);
+        assert_eq!(ports.route_table, MABOX_TPROXY_ROUTE_TABLE);
+        assert!(handle.transparent_addrs().is_some());
+        handle.shutdown();
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn non_linux_tproxy_policy_routing_fails_closed() {
+        let err = ensure_linux_tproxy_policy_routing().expect_err("non-linux must fail closed");
+        assert!(err.contains("Linux"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn linux_tproxy_policy_routing_handles_rule_matching_and_errors() {
+        let dir =
+            std::env::temp_dir().join(format!("mabox-tproxy-route-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let write_mock_ip = |name: &str, body: &str| -> String {
+            let path = dir.join(name);
+            crate::test_script_util::write_executable_test_script(&path, body);
+            path.to_string_lossy().into_owned()
+        };
+
+        // 1. `ip -4 rule list` failure must surface Err.
+        let ip_list_fail = write_mock_ip(
+            "ip-list-fail.sh",
+            "#!/bin/sh\necho 'list denied' >&2\nexit 1\n",
+        );
+        let err = ensure_linux_tproxy_policy_routing_with_cmd(&ip_list_fail)
+            .expect_err("rule list failure must error");
+        assert!(err.contains("rule list"));
+
+        // 2. Partial-match lines (mark without table 109, table 109 without mark) MUST
+        //    NOT satisfy `rule_present` (`&&`, not `||`) and MUST invoke `rule add` + `route replace`.
+        let log_partial = dir.join("partial.log");
+        let ip_partial = write_mock_ip(
+            "ip-partial.sh",
+            &format!(
+                "#!/bin/sh\n\
+                 echo \"$*\" >> '{}'\n\
+                 if [ \"$2\" = \"rule\" ] && [ \"$3\" = \"list\" ]; then\n\
+                   echo '100: from all fwmark 0x4d420000/0xffff0000 lookup 200'\n\
+                   echo '101: from all fwmark 0x00010000/0xffff0000 lookup 109'\n\
+                   exit 0\n\
+                 fi\n\
+                 exit 0\n",
+                log_partial.display()
+            ),
+        );
+        ensure_linux_tproxy_policy_routing_with_cmd(&ip_partial)
+            .expect("partial lines must install rule + route");
+        let calls = std::fs::read_to_string(&log_partial).expect("read partial log");
+        assert!(
+            calls.contains("-4 rule add fwmark 0x4d420000/0xffff0000 lookup 109"),
+            "missing exact rule must trigger rule add: {calls}"
+        );
+        assert!(
+            calls.contains("-4 route replace local 0.0.0.0/0 dev lo table 109"),
+            "must install local TPROXY route: {calls}"
+        );
+
+        // 3. Exact existing rule MUST skip `rule add` and only run `route replace`.
+        let log_present = dir.join("present.log");
+        let ip_present = write_mock_ip(
+            "ip-present.sh",
+            &format!(
+                "#!/bin/sh\n\
+                 echo \"$*\" >> '{}'\n\
+                 if [ \"$2\" = \"rule\" ] && [ \"$3\" = \"list\" ]; then\n\
+                   echo '100: from all fwmark 0x4d420000/0xffff0000 lookup 109'\n\
+                   exit 0\n\
+                 fi\n\
+                 if [ \"$2\" = \"rule\" ] && [ \"$3\" = \"add\" ]; then\n\
+                   echo 'duplicate rule add' >&2\n\
+                   exit 9\n\
+                 fi\n\
+                 exit 0\n",
+                log_present.display()
+            ),
+        );
+        ensure_linux_tproxy_policy_routing_with_cmd(&ip_present)
+            .expect("existing rule must skip duplicate rule add");
+        let present_calls = std::fs::read_to_string(&log_present).expect("read present log");
+        assert!(!present_calls.contains("rule add"));
+        assert!(present_calls.contains("route replace local 0.0.0.0/0 dev lo table 109"));
+
+        // 4. `ip -4 rule add` failure must surface Err.
+        let ip_add_fail = write_mock_ip(
+            "ip-add-fail.sh",
+            "#!/bin/sh\n\
+             if [ \"$2\" = \"rule\" ] && [ \"$3\" = \"list\" ]; then exit 0; fi\n\
+             if [ \"$2\" = \"rule\" ] && [ \"$3\" = \"add\" ]; then echo 'eperm' >&2; exit 1; fi\n\
+             exit 0\n",
+        );
+        let err = ensure_linux_tproxy_policy_routing_with_cmd(&ip_add_fail)
+            .expect_err("rule add failure must error");
+        assert!(err.contains("rule add"));
+
+        // 5. `ip -4 route replace` failure must surface Err.
+        let ip_route_fail = write_mock_ip(
+            "ip-route-fail.sh",
+            "#!/bin/sh\n\
+             if [ \"$2\" = \"route\" ] && [ \"$3\" = \"replace\" ]; then echo 'route err' >&2; exit 1; fi\n\
+             exit 0\n",
+        );
+        let err = ensure_linux_tproxy_policy_routing_with_cmd(&ip_route_fail)
+            .expect_err("route replace failure must error");
+        assert!(err.contains("route replace"));
+
+        // 6. On unprivileged Linux runners (non-root), the default `ip` invocation fails closed
+        //    without mutating host routing tables.
+        let uid = std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
+        if uid.as_deref() != Some("0") {
+            assert!(
+                ensure_linux_tproxy_policy_routing().is_err(),
+                "unprivileged Linux host cannot mutate policy routing table 109"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

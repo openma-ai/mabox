@@ -157,7 +157,9 @@ pub(crate) async fn cmd_duck(
         print_duck_help();
         return Ok(ExitCode::SUCCESS);
     };
-    if matches!(subcmd.as_str(), "-h" | "--help" | "help") {
+    if matches!(subcmd.as_str(), "-h" | "--help" | "help")
+        || crate::args_request_help_before_separator(args)
+    {
         print_duck_help();
         return Ok(ExitCode::SUCCESS);
     }
@@ -662,4 +664,77 @@ async fn cmd_duck_info(
             .unwrap_or(0)
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+    use std::process::ExitCode;
+
+    use super::cmd_duck;
+    use crate::GlobalOpts;
+
+    fn closed_endpoint() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().expect("local addr").port();
+        drop(listener);
+        format!("http://127.0.0.1:{port}")
+    }
+
+    #[tokio::test]
+    async fn cmd_duck_handles_help_and_rejects_unknown_subcommand() {
+        let ep = closed_endpoint();
+        let mut globals = GlobalOpts {
+            endpoint: ep.clone(),
+            token: None,
+            tenant: "default".to_owned(),
+            json_output: false,
+        };
+
+        let err = cmd_duck(
+            &mut globals,
+            &[
+                "--duck-endpoint".to_owned(),
+                ep.clone(),
+                "nonexistent-subcmd".to_owned(),
+            ],
+        )
+        .await
+        .expect_err("unknown duck subcommand must return Err");
+        assert!(err.contains("unknown"), "unexpected error: {err}");
+
+        assert_eq!(
+            cmd_duck(
+                &mut globals,
+                &[
+                    "--duck-endpoint".to_owned(),
+                    ep.clone(),
+                    "query".to_owned(),
+                    "--help".to_owned(),
+                ],
+            )
+            .await
+            .expect("duck query --help"),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            cmd_duck(
+                &mut globals,
+                &[
+                    "--duck-endpoint".to_owned(),
+                    ep.clone(),
+                    "--help".to_owned()
+                ],
+            )
+            .await
+            .expect("duck --help"),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            cmd_duck(&mut globals, &["--duck-endpoint".to_owned(), ep])
+                .await
+                .expect("duck no args"),
+            ExitCode::SUCCESS
+        );
+    }
 }

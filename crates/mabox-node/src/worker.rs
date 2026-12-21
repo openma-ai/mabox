@@ -321,6 +321,18 @@ pub trait ControlTransport: Clone + Send + Sync + 'static {
         std::future::ready(Err("data RPC upload transport unsupported".to_owned()))
     }
 
+    /// Downloads a content-addressed template `--copy` blob (`blob://<sha256>`)
+    /// from the control plane directly to `dest_path` on the worker (Issue #288).
+    fn download_template_blob(
+        &self,
+        _sha256: String,
+        _dest_path: std::path::PathBuf,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        std::future::ready(Err(
+            "template blob download transport unsupported".to_owned()
+        ))
+    }
+
     /// Streams one raw binary chunk for an active `ArchiveDownload` RPC.
     fn post_data_rpc_chunk(
         &self,
@@ -2737,6 +2749,8 @@ fn is_stale_fast_handle_error(error: &crate::ManagedRuntimeError) -> bool {
             | crate::ManagedRuntimeError::AppleVz(crate::AppleVzRuntimeError::NotFound(_))
             | crate::ManagedRuntimeError::GVisor(crate::GVisorRuntimeError::NotFound(_))
             | crate::ManagedRuntimeError::Crun(crate::CrunRuntimeError::SandboxNotFound(_))
+            | crate::ManagedRuntimeError::Container(crate::ContainerRuntimeError::NotFound(_))
+            | crate::ManagedRuntimeError::LinuxNamespace(crate::LinuxNamespaceError::NotFound(_))
     )
 }
 
@@ -4134,6 +4148,7 @@ async fn execute_template_build_dispatch<T: ControlTransport>(
             rootfs_digest: None,
             erofs_digest: None,
             erofs_chunk_index_digest: None,
+            artifacts_by_format: std::collections::BTreeMap::new(),
             golden_snapshot: None,
             compat_class_id: None,
             golden_vcpu_count: None,
@@ -4149,21 +4164,78 @@ async fn execute_template_build_dispatch<T: ControlTransport>(
         })
         .await;
 
-    let build_res = match ctx.lifecycle_sem.clone().acquire_owned().await {
-        Ok(_permit) => tokio::task::spawn_blocking(move || {
-            let mut guard = shard.blocking_lock();
-            guard.agent.runtime_mut().build_template_with_parent(
-                &tenant,
-                &template_id,
-                version,
-                &spec,
-                parent.as_ref(),
-            )
-        })
-        .await
-        .map_err(|e| format!("template build task panicked: {e}"))
-        .and_then(|res| res.map_err(|e| e.to_string())),
-        Err(_) => Err("worker shutdown while awaiting template build permit".to_owned()),
+    // Issue #288: Download any uploaded `blob://<sha256>` `--copy` files from
+    // the control plane to a temporary worker directory before starting the build.
+    let mut needed_blobs: Vec<String> = Vec::new();
+    for step in &spec.steps {
+        if let mabox_control::TemplateBuildStep::Copy {
+            content_blob_ref: Some(blob_ref),
+            ..
+        } = step
+            && let Some(sha) = blob_ref.strip_prefix("blob://")
+            && !needed_blobs.iter().any(|s| s == sha)
+        {
+            needed_blobs.push(sha.to_owned());
+        }
+    }
+    let staged_blob_guard: Result<
+        Option<crate::template_builder::StagedTemplateBlobGuard>,
+        String,
+    > = if needed_blobs.is_empty() {
+        Ok(None)
+    } else {
+        let blob_stage_dir = std::env::temp_dir().join(format!(
+            "mabox-worker-blobs-{}-{}",
+            std::process::id(),
+            crate::template_builder::sanitize_template_path_segment(&op_id)
+        ));
+        if let Err(err) = tokio::fs::create_dir_all(&blob_stage_dir).await {
+            Err(format!("failed creating worker blob stage dir: {err}"))
+        } else {
+            let mut entries = Vec::with_capacity(needed_blobs.len());
+            let mut dl_err = None;
+            for sha in needed_blobs {
+                let dest = blob_stage_dir.join(&sha);
+                if let Err(err) = ctx
+                    .transport
+                    .download_template_blob(sha.clone(), dest.clone())
+                    .await
+                {
+                    dl_err = Some(format!("failed downloading template blob {sha}: {err}"));
+                    break;
+                }
+                entries.push((sha, dest));
+            }
+            if let Some(err) = dl_err {
+                let _ = tokio::fs::remove_dir_all(&blob_stage_dir).await;
+                Err(err)
+            } else {
+                Ok(Some(crate::template_builder::StagedTemplateBlobGuard::new(
+                    entries,
+                    Some(blob_stage_dir),
+                )))
+            }
+        }
+    };
+
+    let build_res = match staged_blob_guard {
+        Err(err) => Err(err),
+        Ok(_blob_guard) => match ctx.lifecycle_sem.clone().acquire_owned().await {
+            Ok(_permit) => tokio::task::spawn_blocking(move || {
+                let mut guard = shard.blocking_lock();
+                guard.agent.runtime_mut().build_template_with_parent(
+                    &tenant,
+                    &template_id,
+                    version,
+                    &spec,
+                    parent.as_ref(),
+                )
+            })
+            .await
+            .map_err(|e| format!("template build task panicked: {e}"))
+            .and_then(|res| res.map_err(|e| e.to_string())),
+            Err(_) => Err("worker shutdown while awaiting template build permit".to_owned()),
+        },
     };
 
     let at_unix_ms = SystemTime::now()
@@ -4183,6 +4255,7 @@ async fn execute_template_build_dispatch<T: ControlTransport>(
             rootfs_digest: outcome.rootfs_digest,
             erofs_digest: outcome.erofs_digest,
             erofs_chunk_index_digest: outcome.erofs_chunk_index_digest,
+            artifacts_by_format: outcome.artifacts_by_format,
             golden_snapshot: outcome.golden_snapshot,
             compat_class_id: outcome.compat_class_id,
             golden_vcpu_count: outcome.golden_vcpu_count,
@@ -4209,6 +4282,7 @@ async fn execute_template_build_dispatch<T: ControlTransport>(
             rootfs_digest: None,
             erofs_digest: None,
             erofs_chunk_index_digest: None,
+            artifacts_by_format: std::collections::BTreeMap::new(),
             golden_snapshot: None,
             compat_class_id: None,
             golden_vcpu_count: None,
@@ -6504,6 +6578,8 @@ mod tests {
         emergency_checkpoints: Arc<StdMutex<Vec<EmergencyCheckpointReport>>>,
         data_rpc_results: Arc<StdMutex<Vec<(String, DataRpcResultPayload)>>>,
         exec_chunks: Arc<StdMutex<Vec<RecordedExecChunk>>>,
+        downloaded_template_blobs: Arc<StdMutex<Vec<String>>>,
+        fail_template_blob_error: Arc<StdMutex<Option<String>>>,
         last_poll_supports_direct_exec: Arc<StdMutex<bool>>,
         notify: Arc<Notify>,
         done_notify: Arc<Notify>,
@@ -6625,6 +6701,29 @@ mod tests {
                 .push((rpc_id, result));
             self.done_notify.notify_waiters();
             std::future::ready(Ok(()))
+        }
+
+        fn download_template_blob(
+            &self,
+            sha256: String,
+            dest_path: std::path::PathBuf,
+        ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+            self.downloaded_template_blobs
+                .lock()
+                .expect("lock downloaded_template_blobs")
+                .push(sha256.clone());
+            let fail = self
+                .fail_template_blob_error
+                .lock()
+                .expect("lock fail_template_blob_error")
+                .clone();
+            let res = if let Some(err) = fail {
+                Err(err)
+            } else {
+                std::fs::write(&dest_path, format!("blob:{sha256}").as_bytes())
+                    .map_err(|e| e.to_string())
+            };
+            std::future::ready(res)
         }
 
         fn node_notifier(&self, _node_id: &str) -> Option<Arc<Notify>> {
@@ -7119,6 +7218,7 @@ mod tests {
                     resolved_oci_digest: Some("sha256:parent-oci".to_owned()),
                     rootfs_digest: Some(parent_digest.clone()),
                     erofs_digest: None,
+                    artifacts_by_format: BTreeMap::new(),
                     golden_snapshot: Some(mabox_control::GoldenSnapshotRef {
                         source_sandbox: "tmpl-acme-py-base-v1".to_owned(),
                         checkpoint_id: "golden-v1".to_owned(),
@@ -10620,6 +10720,325 @@ mod tests {
         let _ = shutdown_tx.send(true);
         let _ = worker_handle.await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_stale_fast_handle_error_classifies_not_found_and_non_stale_errors() {
+        let id = mabox_core::SandboxId::new("sb-stale-check").expect("id");
+        assert!(super::is_stale_fast_handle_error(
+            &crate::ManagedRuntimeError::InMemory(crate::InMemoryRuntimeError::NotFound(
+                id.clone()
+            ))
+        ));
+        assert!(super::is_stale_fast_handle_error(
+            &crate::ManagedRuntimeError::InMemory(crate::InMemoryRuntimeError::InvalidTransition {
+                id: id.clone(),
+                operation: "exec",
+            })
+        ));
+        assert!(super::is_stale_fast_handle_error(
+            &crate::ManagedRuntimeError::Firecracker(crate::FirecrackerRuntimeError::NotFound(
+                id.clone()
+            ))
+        ));
+        assert!(super::is_stale_fast_handle_error(
+            &crate::ManagedRuntimeError::AppleVz(crate::AppleVzRuntimeError::NotFound(id.clone()))
+        ));
+        assert!(super::is_stale_fast_handle_error(
+            &crate::ManagedRuntimeError::GVisor(crate::GVisorRuntimeError::NotFound(id.clone()))
+        ));
+        assert!(super::is_stale_fast_handle_error(
+            &crate::ManagedRuntimeError::Crun(crate::CrunRuntimeError::SandboxNotFound(
+                id.as_str().to_owned()
+            ))
+        ));
+        assert!(super::is_stale_fast_handle_error(
+            &crate::ManagedRuntimeError::Container(crate::ContainerRuntimeError::NotFound(
+                id.clone()
+            ))
+        ));
+        assert!(super::is_stale_fast_handle_error(
+            &crate::ManagedRuntimeError::LinuxNamespace(crate::LinuxNamespaceError::NotFound(
+                id.clone()
+            ))
+        ));
+
+        assert!(!super::is_stale_fast_handle_error(
+            &crate::ManagedRuntimeError::InMemory(crate::InMemoryRuntimeError::AlreadyExists(
+                id.clone()
+            ))
+        ));
+        assert!(!super::is_stale_fast_handle_error(
+            &crate::ManagedRuntimeError::Container(crate::ContainerRuntimeError::AlreadyExists(id))
+        ));
+        assert!(!super::is_stale_fast_handle_error(
+            &crate::ManagedRuntimeError::LinuxNamespace(crate::LinuxNamespaceError::Unsupported(
+                "nope".to_owned()
+            ))
+        ));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn unified_sharded_worker_deduplicates_template_copy_blobs_and_handles_download_failure()
+    {
+        let transport = MockTransport::default();
+        let shards: Arc<Vec<NodeShard>> = Arc::new(vec![Arc::new(AsyncMutex::new(
+            LoopbackNode::new(NodeAgent::new(ManagedRuntime::InMemory(Box::new(
+                InMemoryRuntime::new(InMemoryRuntimeConfig {
+                    capacity_vcpus: 4,
+                    capacity_memory_mib: 2048,
+                    fail_every: None,
+                }),
+            )))),
+        ))]);
+        let config = ShardedWorkerConfig {
+            node_id: "builder-blob-node".to_owned(),
+            pool: DEFAULT_POOL_ID.to_owned(),
+            availability_zone: None,
+            role: mabox_control::NodeRole::Compute,
+            physical_cpu: 4,
+            overcommit: OvercommitConfig::default(),
+            explicit_cpu: Some(4),
+            explicit_memory_mib: Some(2048),
+            fallback_memory_mib: None,
+            scale_explicit_with_overcommit: false,
+            lifecycle_concurrency: 2,
+            exec_concurrency: 2,
+            drain_concurrency: 2,
+            long_poll_ms: Some(100),
+            active_long_poll_ms: None,
+            active_long_poll_grace: Duration::ZERO,
+            idle_poll_initial: Duration::from_millis(10),
+            idle_poll_max: Duration::from_millis(50),
+            local_gc_interval: None,
+            remote_gc_interval: None,
+            cloud_only: false,
+            cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
+            allowed_rootfs_dirs: Vec::new(),
+            profiles: ProfileCatalog::builtin(),
+            log_prefix: "test-builder-blobs",
+            on_sandbox_started: None,
+            preemption_checker: None,
+            ingress_registry: None,
+            on_edge_tunnel_addrs: None,
+            release_id: String::new(),
+            agent_version: String::new(),
+            supported_compat_classes: Vec::new(),
+            reattach_capable: false,
+            initial_reattached_sandboxes: Vec::new(),
+            preserved_sandboxes: Vec::new(),
+            handover_flag: None,
+            preserve_on_shutdown: false,
+            checkpoint_on_shutdown: false,
+            drain_strategy: None,
+            drain_handoff_timeout: None,
+            peer_advertise_addr: None,
+            peer_hints: None,
+            metrics: None,
+            isolation_classes: Vec::new(),
+            capabilities: Vec::new(),
+            capacity_cpu_millicores: 0,
+            capacity_gpus: 0,
+            gpu_model: None,
+            gpu_vram_mib: 0,
+            cuda_driver_version: None,
+            gpu_arch: None,
+            cuda_checkpoint_available: false,
+            trusted_tenant_scope: None,
+            dormant_handler: None,
+            mesh_advertise_addr: None,
+            private_mesh: None,
+            vfs_manager: None,
+            peer_client_config: None,
+            attestation_signer: None,
+        };
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let worker_handle = tokio::spawn(run_sharded_worker(
+            transport.clone(),
+            Arc::clone(&shards),
+            config,
+            shutdown_rx,
+            Some(ready_tx),
+        ));
+        ready_rx.await.expect("worker ready");
+
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+        let sha_c = "c".repeat(64);
+
+        // 1. Dispatch build with duplicate `blob://sha_a`, distinct `blob://sha_b`,
+        //    non-blob ref, and inline copy: must download `[sha_a, sha_b]` once each.
+        {
+            let mut pending = transport.pending.lock().expect("pending");
+            pending.template_builds.push(NodeTemplateBuildDispatch {
+                tenant: "acme".to_owned(),
+                template_id: "blob-dedup-tmpl".to_owned(),
+                version: 1,
+                build_id: Some("bld-dedup-1".to_owned()),
+                build_epoch: 1,
+                spec: TemplateSpec {
+                    base_image: "alpine:3.20".to_owned(),
+                    base_template_id: None,
+                    isolation_class: None,
+                    steps: vec![
+                        mabox_control::TemplateBuildStep::Copy {
+                            dest: "/opt/a1.bin".to_owned(),
+                            content_base64: String::new(),
+                            content_blob_ref: Some(format!("blob://{sha_a}")),
+                            mode: Some(0o644),
+                        },
+                        mabox_control::TemplateBuildStep::Copy {
+                            dest: "/opt/a2.bin".to_owned(),
+                            content_base64: String::new(),
+                            content_blob_ref: Some(format!("blob://{sha_a}")),
+                            mode: Some(0o644),
+                        },
+                        mabox_control::TemplateBuildStep::Copy {
+                            dest: "/opt/b.bin".to_owned(),
+                            content_base64: String::new(),
+                            content_blob_ref: Some(format!("blob://{sha_b}")),
+                            mode: Some(0o644),
+                        },
+                        mabox_control::TemplateBuildStep::Copy {
+                            dest: "/opt/ignored.bin".to_owned(),
+                            content_base64: String::new(),
+                            content_blob_ref: Some("https://not-a-blob".to_owned()),
+                            mode: Some(0o644),
+                        },
+                        mabox_control::TemplateBuildStep::Copy {
+                            dest: "/opt/inline.txt".to_owned(),
+                            content_base64: "aGk=".to_owned(),
+                            content_blob_ref: None,
+                            mode: Some(0o644),
+                        },
+                    ],
+                    vcpu_count: 1,
+                    memory_mib: 256,
+                    gpu_count: 0,
+                    dockerfile: None,
+                    disk_size_mib: None,
+                    arch: "amd64".to_owned(),
+                    pool: DEFAULT_POOL_ID.to_owned(),
+                    build_network_allowed_hosts: Vec::new(),
+                    registry_auth_ref: None,
+                    bake_snapshot: false,
+                    profile: None,
+                    harness: None,
+                    auto_prewarm: false,
+                    prewarm_replicas: None,
+                },
+                parent: None,
+            });
+        }
+        transport.notify.notify_waiters();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if transport
+                    .template_events
+                    .lock()
+                    .expect("events")
+                    .iter()
+                    .any(|e| {
+                        e.template_id == "blob-dedup-tmpl" && e.status == TemplateStatus::Ready
+                    })
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("dedup blob build Ready");
+
+        assert_eq!(
+            *transport
+                .downloaded_template_blobs
+                .lock()
+                .expect("downloaded"),
+            vec![sha_a, sha_b],
+            "worker must deduplicate duplicate blob refs and download each distinct blob once"
+        );
+
+        // 2. Download failure must fail the build cleanly without launching a build task.
+        *transport.fail_template_blob_error.lock().expect("fail err") =
+            Some("simulated 502".to_owned());
+        {
+            let mut pending = transport.pending.lock().expect("pending");
+            pending.template_builds.push(NodeTemplateBuildDispatch {
+                tenant: "acme".to_owned(),
+                template_id: "blob-fail-tmpl".to_owned(),
+                version: 1,
+                build_id: Some("bld-fail-1".to_owned()),
+                build_epoch: 1,
+                spec: TemplateSpec {
+                    base_image: "alpine:3.20".to_owned(),
+                    base_template_id: None,
+                    isolation_class: None,
+                    steps: vec![mabox_control::TemplateBuildStep::Copy {
+                        dest: "/opt/c.bin".to_owned(),
+                        content_base64: String::new(),
+                        content_blob_ref: Some(format!("blob://{sha_c}")),
+                        mode: Some(0o644),
+                    }],
+                    vcpu_count: 1,
+                    memory_mib: 256,
+                    gpu_count: 0,
+                    dockerfile: None,
+                    disk_size_mib: None,
+                    arch: "amd64".to_owned(),
+                    pool: DEFAULT_POOL_ID.to_owned(),
+                    build_network_allowed_hosts: Vec::new(),
+                    registry_auth_ref: None,
+                    bake_snapshot: false,
+                    profile: None,
+                    harness: None,
+                    auto_prewarm: false,
+                    prewarm_replicas: None,
+                },
+                parent: None,
+            });
+        }
+        transport.notify.notify_waiters();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if transport
+                    .template_events
+                    .lock()
+                    .expect("events")
+                    .iter()
+                    .any(|e| {
+                        e.template_id == "blob-fail-tmpl" && e.status == TemplateStatus::Failed
+                    })
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("failed blob download must emit Failed event");
+
+        let failed_event = transport
+            .template_events
+            .lock()
+            .expect("events")
+            .iter()
+            .find(|e| e.template_id == "blob-fail-tmpl" && e.status == TemplateStatus::Failed)
+            .cloned()
+            .expect("failed event");
+        assert!(
+            failed_event
+                .error
+                .as_deref()
+                .is_some_and(|msg| msg.contains("failed downloading template blob"))
+        );
+
+        let _ = shutdown_tx.send(true);
+        let _ = worker_handle.await;
     }
 
     #[test]

@@ -89,13 +89,16 @@ pub(crate) async fn cmd_git(
         return Ok(ExitCode::SUCCESS);
     };
 
+    if matches!(subcmd.as_str(), "-h" | "--help" | "help")
+        || crate::args_request_help_before_separator(args)
+    {
+        print_git_help();
+        return Ok(ExitCode::SUCCESS);
+    }
+
     let endpoint = resolve_git_endpoint(endpoint_override.as_deref());
 
     match subcmd.as_str() {
-        "-h" | "--help" | "help" => {
-            print_git_help();
-            Ok(ExitCode::SUCCESS)
-        }
         "status" => {
             cmd_git_status(globals, &endpoint, args).await?;
             Ok(ExitCode::SUCCESS)
@@ -921,5 +924,71 @@ mod tests {
         let err = parse_dataset_export_args("default", &bad_args, &mut json_flag)
             .expect_err("unknown format must fail closed");
         assert!(err.contains("unsupported dataset format"));
+    }
+
+    #[tokio::test]
+    async fn cmd_git_handles_help_and_rejects_unknown_subcommand() {
+        use std::net::TcpListener;
+        use std::process::ExitCode;
+
+        use super::cmd_git;
+        use crate::GlobalOpts;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let ep = format!(
+            "http://127.0.0.1:{}",
+            listener.local_addr().expect("local addr").port()
+        );
+        drop(listener);
+
+        let mut globals = GlobalOpts {
+            endpoint: ep.clone(),
+            token: None,
+            tenant: "default".to_owned(),
+            json_output: false,
+        };
+
+        let err = cmd_git(
+            &mut globals,
+            &[
+                "--git-endpoint".to_owned(),
+                ep.clone(),
+                "nonexistent-subcmd".to_owned(),
+            ],
+        )
+        .await
+        .expect_err("unknown git subcommand must return Err");
+        assert!(err.contains("unknown"), "unexpected error: {err}");
+
+        assert_eq!(
+            cmd_git(
+                &mut globals,
+                &[
+                    "--git-endpoint".to_owned(),
+                    ep.clone(),
+                    "mirror".to_owned(),
+                    "ls".to_owned(),
+                    "--help".to_owned(),
+                ],
+            )
+            .await
+            .expect("git mirror ls --help"),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            cmd_git(
+                &mut globals,
+                &["--git-endpoint".to_owned(), ep.clone(), "--help".to_owned()],
+            )
+            .await
+            .expect("git --help"),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            cmd_git(&mut globals, &["--git-endpoint".to_owned(), ep])
+                .await
+                .expect("git no args"),
+            ExitCode::SUCCESS
+        );
     }
 }

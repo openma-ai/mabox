@@ -636,6 +636,25 @@ impl ControlTransport for HttpControlTransport {
             .await
     }
 
+    async fn download_template_blob(
+        &self,
+        sha256: String,
+        dest_path: PathBuf,
+    ) -> Result<(), String> {
+        let mut client = self
+            .event_template
+            .clone_disconnected_with_timeout(Duration::from_secs(300));
+        let token = self.registration_token.clone();
+        let path = format!("/v1/node/template-blobs/{sha256}");
+        tokio::task::spawn_blocking(move || {
+            client
+                .download_binary_to_file(&path, token.as_deref(), &dest_path)
+                .map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| format!("template blob download task failed: {error}"))?
+    }
+
     async fn post_data_rpc_chunk(&self, rpc_id: String, chunk: Vec<u8>) -> Result<(), String> {
         self.post_binary_with_node_token(format!("/v1/node/data-rpc/{rpc_id}/chunk"), chunk)
             .await
@@ -3074,6 +3093,113 @@ impl ControlClient {
             .into());
         }
         Ok(response.body)
+    }
+
+    fn download_binary_to_file(
+        &mut self,
+        path: &str,
+        node_token: Option<&str>,
+        dest_path: &std::path::Path,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let full_path = format!("{}{}", self.base_path, path);
+        let mut request = Vec::with_capacity(256 + self.host_header.len() + full_path.len());
+        let _ = write!(
+            request,
+            "GET {full_path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+            self.host_header
+        );
+        if let Some(tok) = self.api_token.as_deref() {
+            let _ = write!(request, "Authorization: Bearer {tok}\r\n");
+        }
+        if let Some(tok) = node_token {
+            let _ = write!(request, "X-Mabox-Node-Token: {tok}\r\n");
+        }
+        request.extend_from_slice(b"\r\n");
+
+        let mut stream = self.connect()?;
+        stream.write_all(&request)?;
+        stream.flush()?;
+        let mut reader = BufReader::new(stream);
+
+        let mut status_line = String::new();
+        reader.read_line(&mut status_line)?;
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| io::Error::other(format!("invalid HTTP status line: {status_line}")))?;
+
+        let mut content_length: Option<u64> = None;
+        let mut chunked = false;
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line)?;
+            if n == 0 {
+                break;
+            }
+            if line.trim_end_matches(['\r', '\n']).is_empty() {
+                break;
+            }
+            if let Some((name, val)) = line.split_once(':') {
+                if name.trim().eq_ignore_ascii_case("content-length") {
+                    content_length = val.trim().parse::<u64>().ok();
+                } else if name.trim().eq_ignore_ascii_case("transfer-encoding")
+                    && val.to_ascii_lowercase().contains("chunked")
+                {
+                    chunked = true;
+                }
+            }
+        }
+
+        if status / 100 != 2 {
+            let mut err_buf = Vec::new();
+            let _ = reader.take(4096).read_to_end(&mut err_buf);
+            return Err(io::Error::other(format!(
+                "control GET {path} failed with status {status}: {}",
+                String::from_utf8_lossy(&err_buf).trim()
+            ))
+            .into());
+        }
+
+        let mut out_file = std::fs::File::create(dest_path)?;
+        if chunked {
+            let mut buf = vec![0_u8; 64 * 1024];
+            loop {
+                let mut size_line = String::new();
+                if reader.read_line(&mut size_line)? == 0 {
+                    break;
+                }
+                let hex = size_line.split(';').next().unwrap_or("").trim();
+                let chunk_len = usize::from_str_radix(hex, 16)
+                    .map_err(|_| io::Error::other(format!("invalid chunk length: {hex}")))?;
+                if chunk_len == 0 {
+                    break;
+                }
+                let mut remaining = chunk_len;
+                while remaining != 0 {
+                    let want = remaining.min(buf.len());
+                    reader.read_exact(&mut buf[..want])?;
+                    out_file.write_all(&buf[..want])?;
+                    remaining -= want;
+                }
+                let mut crlf = [0_u8; 2];
+                reader.read_exact(&mut crlf)?;
+            }
+        } else if let Some(len) = content_length {
+            let mut limited = reader.take(len);
+            let copied = io::copy(&mut limited, &mut out_file)?;
+            if copied != len {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("truncated template blob download: got {copied} of {len} bytes"),
+                )
+                .into());
+            }
+        } else {
+            io::copy(&mut reader, &mut out_file)?;
+        }
+        out_file.flush()?;
+        Ok(())
     }
 
     fn post_binary(
@@ -6033,5 +6159,164 @@ MemAvailable:   12000000 kB
             .map(ToOwned::to_owned)
             .collect();
         assert!(super::parse_cli_invocation(&bad_args).is_err());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn control_client_download_binary_to_file_covers_content_length_chunked_eof_and_errors() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-agent-dl-test-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        // Build a >64 KiB payload so chunked streaming executes multiple loop iterations.
+        let big_chunk: Vec<u8> = (0..(70 * 1024))
+            .map(|i| u8::try_from((i * 31) % 256).unwrap_or(0))
+            .collect();
+        let tail_chunk = b"tail!".to_vec();
+        let mut expected_chunked = big_chunk.clone();
+        expected_chunked.extend_from_slice(&tail_chunk);
+
+        let mut chunked_wire = Vec::new();
+        chunked_wire.extend_from_slice(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        );
+        chunked_wire.extend_from_slice(format!("{:x}\r\n", big_chunk.len()).as_bytes());
+        chunked_wire.extend_from_slice(&big_chunk);
+        chunked_wire.extend_from_slice(b"\r\n");
+        chunked_wire.extend_from_slice(format!("{:x};ext=1\r\n", tail_chunk.len()).as_bytes());
+        chunked_wire.extend_from_slice(&tail_chunk);
+        chunked_wire.extend_from_slice(b"\r\n0\r\n\r\n");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("addr").port();
+        let captured_requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured_clone = std::sync::Arc::clone(&captured_requests);
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..7 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut req_buf = [0_u8; 4096];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]).into_owned();
+                captured_clone.lock().expect("lock").push(req.clone());
+
+                let first_line = req.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                let resp: Vec<u8> = match path {
+                    "/ok-cl" => {
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nTransfer-Encoding: identity\r\nConnection: close\r\n\r\nhello-blob!"
+                            .to_vec()
+                    }
+                    "/ok-lf" => b"HTTP/1.1 200 OK\nContent-Length: 4\n\nabcd".to_vec(),
+                    "/truncated" => {
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort"
+                            .to_vec()
+                    }
+                    "/chunked" => chunked_wire.clone(),
+                    "/eof" => b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nraw-eof-body".to_vec(),
+                    "/not-found" => {
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 7\r\nConnection: close\r\n\r\nmissing"
+                            .to_vec()
+                    }
+                    "/v1/node/template-blobs/deadbeef" => {
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\ntmplblob"
+                            .to_vec()
+                    }
+                    _ => b"HTTP/1.1 500 Internal Server Error\r\n\r\n".to_vec(),
+                };
+                let _ = stream.write_all(&resp);
+                let _ = stream.flush();
+            }
+        });
+
+        let mut client =
+            super::ControlClient::new("127.0.0.1".to_owned(), port, Some("api-tok".to_owned()));
+
+        // 1. Happy path with Content-Length + CRLF headers + auth/node tokens.
+        let p_cl = dir.join("ok-cl.bin");
+        client
+            .download_binary_to_file("/ok-cl", Some("node-tok"), &p_cl)
+            .expect("ok-cl download");
+        assert_eq!(std::fs::read(&p_cl).expect("read ok-cl"), b"hello-blob!");
+
+        // 2. LF-only header terminator.
+        let p_lf = dir.join("ok-lf.bin");
+        client
+            .download_binary_to_file("/ok-lf", None, &p_lf)
+            .expect("ok-lf download");
+        assert_eq!(std::fs::read(&p_lf).expect("read ok-lf"), b"abcd");
+
+        // 3. Truncated Content-Length MUST error.
+        let p_trunc = dir.join("trunc.bin");
+        let err_trunc = client
+            .download_binary_to_file("/truncated", None, &p_trunc)
+            .expect_err("truncated download must fail");
+        assert!(err_trunc.to_string().contains("truncated"));
+
+        // 4. Chunked transfer encoding (>64 KiB + tail chunk).
+        let p_chunked = dir.join("chunked.bin");
+        client
+            .download_binary_to_file("/chunked", None, &p_chunked)
+            .expect("chunked download");
+        assert_eq!(
+            std::fs::read(&p_chunked).expect("read chunked"),
+            expected_chunked
+        );
+
+        // 5. Connection-close EOF body without Content-Length.
+        let p_eof = dir.join("eof.bin");
+        client
+            .download_binary_to_file("/eof", None, &p_eof)
+            .expect("eof download");
+        assert_eq!(std::fs::read(&p_eof).expect("read eof"), b"raw-eof-body");
+
+        // 6. Non-2xx HTTP status MUST error with status and message.
+        let p_404 = dir.join("404.bin");
+        let err_404 = client
+            .download_binary_to_file("/not-found", None, &p_404)
+            .expect_err("404 download must fail");
+        let err_404_msg = err_404.to_string();
+        assert!(err_404_msg.contains("404") && err_404_msg.contains("missing"));
+
+        // 7. HttpControlTransport::download_template_blob end-to-end.
+        let transport = super::HttpControlTransport::new(
+            super::ControlClient::new("127.0.0.1".to_owned(), port, Some("api-tok".to_owned())),
+            Some("node-tok".to_owned()),
+        );
+        let p_blob = dir.join("tmplblob.bin");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        rt.block_on(
+            <super::HttpControlTransport as mabox_node::ControlTransport>::download_template_blob(
+                &transport,
+                "deadbeef".to_owned(),
+                p_blob.clone(),
+            ),
+        )
+        .expect("transport download_template_blob");
+        assert_eq!(std::fs::read(&p_blob).expect("read blob"), b"tmplblob");
+
+        server.join().expect("server thread");
+
+        let reqs = captured_requests.lock().expect("lock");
+        assert!(reqs[0].contains("Authorization: Bearer api-tok\r\n"));
+        assert!(reqs[0].contains("X-Mabox-Node-Token: node-tok\r\n"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

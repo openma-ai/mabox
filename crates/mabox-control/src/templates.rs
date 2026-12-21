@@ -90,10 +90,15 @@ pub enum TemplateBuildStep {
     Env { vars: BTreeMap<String, String> },
     /// Set the default working directory for sandboxes launched from this template.
     Workdir { path: String },
-    /// Write a file into the guest filesystem during build (`content_base64` decoded on worker).
+    /// Write a file into the guest filesystem during build (`content_base64`
+    /// decoded on worker, or `content_blob_ref` referencing an uploaded
+    /// `blob://<sha256>` artifact for large files >64 KiB).
     Copy {
         dest: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
         content_base64: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content_blob_ref: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<u32>,
     },
@@ -377,11 +382,34 @@ impl TemplateSpec {
                         )));
                     }
                 }
-                TemplateBuildStep::Copy { dest, .. } => {
+                TemplateBuildStep::Copy {
+                    dest,
+                    content_base64,
+                    content_blob_ref,
+                    ..
+                } => {
                     if !dest.starts_with('/') || dest.contains("..") || dest.contains('\0') {
                         return Err(ControlError::InvalidSpec(format!(
                             "template copy dest must be a clean absolute path: {dest:?}"
                         )));
+                    }
+                    if let Some(blob_ref) = content_blob_ref.as_deref() {
+                        if !content_base64.is_empty() {
+                            return Err(ControlError::InvalidSpec(
+                                "template copy step must not specify both content_base64 and content_blob_ref"
+                                    .to_owned(),
+                            ));
+                        }
+                        let Some(hex) = blob_ref.strip_prefix("blob://") else {
+                            return Err(ControlError::InvalidSpec(format!(
+                                "template copy content_blob_ref must use blob://<sha256> format: {blob_ref:?}"
+                            )));
+                        };
+                        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            return Err(ControlError::InvalidSpec(format!(
+                                "template copy content_blob_ref must contain a 64-hex sha256 digest: {blob_ref:?}"
+                            )));
+                        }
                     }
                 }
                 TemplateBuildStep::StartCmd { args, .. } => {
@@ -752,6 +780,16 @@ impl TemplateRecord {
             .map(|d| format!("cas://{d}"))
     }
 
+    /// Returns the committed local container image reference when a container
+    /// template was built with `bake_snapshot = false` (`--no-snapshot`).
+    #[must_use]
+    pub fn container_image_ref(&self) -> Option<&str> {
+        self.artifacts_by_format
+            .get("container_image")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+    }
+
     /// Returns the SHA-256 hex digest of this template's read-only `.erofs`
     /// artifact, checking [`Self::erofs_digest`] first and falling back to
     /// `artifacts_by_format["erofs"]`.
@@ -946,6 +984,8 @@ pub struct ResolvedParentTemplate {
     pub rootfs_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub erofs_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub artifacts_by_format: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub golden_snapshot: Option<GoldenSnapshotRef>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -976,6 +1016,7 @@ impl ResolvedParentTemplate {
                 .clone()
                 .or_else(|| parent.canonical_rootfs_digest.clone()),
             erofs_digest: parent.effective_erofs_digest().map(str::to_owned),
+            artifacts_by_format: parent.artifacts_by_format.clone(),
             golden_snapshot: parent.golden_snapshot.clone(),
             golden_snapshots_by_compat: parent.golden_snapshots_by_compat.clone(),
             init_path: parent.init_path.clone(),
@@ -1078,6 +1119,8 @@ pub struct TemplateBuildEvent {
     pub erofs_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub erofs_chunk_index_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub artifacts_by_format: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub golden_snapshot: Option<GoldenSnapshotRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2040,6 +2083,11 @@ fn apply_event_fields_to_build(build: &mut TemplateBuildRecord, event: &Template
             .artifacts_by_format
             .insert("erofs_chunk_index".to_owned(), erofs_idx.clone());
     }
+    for (fmt, value) in &event.artifacts_by_format {
+        if !fmt.trim().is_empty() && !value.trim().is_empty() {
+            build.artifacts_by_format.insert(fmt.clone(), value.clone());
+        }
+    }
     if let Some(golden) = &event.golden_snapshot {
         build.golden_snapshot = Some(golden.clone());
         if let Some(compat) = event.compat_class_id.as_deref().filter(|s| !s.is_empty()) {
@@ -2350,6 +2398,13 @@ pub fn apply_template_build_event(record: &mut TemplateRecord, event: &TemplateB
             .artifacts_by_format
             .insert("erofs_chunk_index".to_owned(), erofs_idx.clone());
     }
+    for (fmt, value) in &event.artifacts_by_format {
+        if !fmt.trim().is_empty() && !value.trim().is_empty() {
+            record
+                .artifacts_by_format
+                .insert(fmt.clone(), value.clone());
+        }
+    }
     if let Some(golden) = &event.golden_snapshot {
         record.golden_snapshot = Some(golden.clone());
         if let Some(compat) = event.compat_class_id.as_deref().filter(|s| !s.is_empty()) {
@@ -2590,6 +2645,7 @@ mod tests {
             rootfs_digest: None,
             erofs_digest: None,
             erofs_chunk_index_digest: None,
+            artifacts_by_format: BTreeMap::new(),
             golden_snapshot: None,
             compat_class_id: None,
             golden_vcpu_count: None,
@@ -2724,6 +2780,7 @@ mod tests {
             rootfs_digest: Some("1".repeat(64)),
             erofs_digest: None,
             erofs_chunk_index_digest: None,
+            artifacts_by_format: BTreeMap::new(),
             golden_snapshot: None,
             compat_class_id: None,
             golden_vcpu_count: None,
@@ -2859,6 +2916,7 @@ mod tests {
             rootfs_digest: Some("4".repeat(64)),
             erofs_digest: None,
             erofs_chunk_index_digest: None,
+            artifacts_by_format: BTreeMap::new(),
             golden_snapshot: None,
             compat_class_id: None,
             golden_vcpu_count: None,
@@ -2992,5 +3050,206 @@ mod tests {
         ext4_only.artifacts_by_format.clear();
         ext4_only.rootfs_digest = Some(String::new());
         assert!(!ext4_only.has_materialized_format_for_isolation(IsolationClass::MicroVm));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn template_copy_blob_ref_validation_and_container_image_artifact_propagation() {
+        let valid_blob = format!("blob://{}", "a".repeat(64));
+        let mut valid_spec = TemplateSpec {
+            base_image: "alpine:3.20".to_owned(),
+            base_template_id: None,
+            isolation_class: None,
+            steps: vec![TemplateBuildStep::Copy {
+                dest: "/opt/app.bin".to_owned(),
+                content_base64: String::new(),
+                content_blob_ref: Some(valid_blob),
+                mode: Some(0o755),
+            }],
+            vcpu_count: 1,
+            memory_mib: 512,
+            disk_size_mib: None,
+            arch: "amd64".to_owned(),
+            pool: "default".to_owned(),
+            build_network_allowed_hosts: Vec::new(),
+            registry_auth_ref: None,
+            bake_snapshot: false,
+            profile: None,
+            harness: None,
+            auto_prewarm: false,
+            prewarm_replicas: None,
+            gpu_count: 0,
+            dockerfile: None,
+        };
+        valid_spec.validate().expect("valid blob:// copy ref");
+
+        // Reject malformed blob:// refs (wrong length, non-hex, wrong prefix).
+        for bad in [
+            "blob://short",
+            &format!("blob://{}", "z".repeat(64)),
+            "http://evil",
+        ] {
+            valid_spec.steps[0] = TemplateBuildStep::Copy {
+                dest: "/opt/app.bin".to_owned(),
+                content_base64: String::new(),
+                content_blob_ref: Some(bad.to_owned()),
+                mode: None,
+            };
+            assert!(
+                valid_spec.validate().is_err(),
+                "must reject invalid blob ref {bad}"
+            );
+        }
+        // Reject Copy step providing both inline base64 and blob_ref, while
+        // allowing an empty 0-byte inline file copy.
+        valid_spec.steps[0] = TemplateBuildStep::Copy {
+            dest: "/opt/app.bin".to_owned(),
+            content_base64: "AA==".to_owned(),
+            content_blob_ref: Some(format!("blob://{}", "a".repeat(64))),
+            mode: None,
+        };
+        assert!(valid_spec.validate().is_err());
+        valid_spec.steps[0] = TemplateBuildStep::Copy {
+            dest: "/opt/empty.bin".to_owned(),
+            content_base64: String::new(),
+            content_blob_ref: None,
+            mode: None,
+        };
+        valid_spec
+            .validate()
+            .expect("empty 0-byte inline copy is valid");
+
+        // Verify `container_image_ref()`, `apply_template_build_event`, and
+        // `apply_event_fields_to_build` propagate `artifacts_by_format["container_image"]`
+        // while ignoring empty keys/values.
+        let rec_spec = TemplateSpec {
+            steps: Vec::new(),
+            ..valid_spec
+        };
+        let mut rec = TemplateRecord {
+            tenant: "t1".to_owned(),
+            template_id: "node-nosnap".to_owned(),
+            version: 1,
+            alias: None,
+            status: TemplateStatus::Building,
+            active_build_id: None,
+            active_version: None,
+            next_build_version: 2,
+            builds: Vec::new(),
+            base_template_id: None,
+            spec: rec_spec.clone(),
+            resolved_oci_digest: None,
+            rootfs_digest: None,
+            erofs_digest: None,
+            erofs_chunk_index_digest: None,
+            canonical_rootfs_digest: None,
+            artifacts_by_format: BTreeMap::new(),
+            golden_snapshot: None,
+            golden_snapshots_by_compat: BTreeMap::new(),
+            golden_vcpu_count: None,
+            golden_memory_mib: None,
+            golden_tap_enabled: None,
+            golden_gpu_compat: None,
+            init_path: None,
+            oci_metadata: TemplateOciMetadata::default(),
+            cache_key: None,
+            assigned_builder_node: Some("node-1".to_owned()),
+            build_logs: Vec::new(),
+            error: None,
+            created_unix_ms: 100,
+            updated_unix_ms: 100,
+        };
+        assert_eq!(rec.container_image_ref(), None);
+        rec.artifacts_by_format
+            .insert("container_image".to_owned(), "   ".to_owned());
+        assert_eq!(rec.container_image_ref(), None);
+
+        let mut artifacts = BTreeMap::new();
+        artifacts.insert("container_image".to_owned(), "mabox-tmpl-abc:v1".to_owned());
+        artifacts.insert(String::new(), "ignored".to_owned());
+        artifacts.insert("empty_val".to_owned(), String::new());
+        let event = TemplateBuildEvent {
+            tenant: "t1".to_owned(),
+            template_id: "node-nosnap".to_owned(),
+            version: 1,
+            build_id: None,
+            build_epoch: None,
+            phase: None,
+            node_id: "node-1".to_owned(),
+            status: TemplateStatus::Ready,
+            resolved_oci_digest: Some("sha256:abc".to_owned()),
+            rootfs_digest: None,
+            erofs_digest: None,
+            erofs_chunk_index_digest: None,
+            artifacts_by_format: artifacts,
+            golden_snapshot: None,
+            compat_class_id: None,
+            golden_vcpu_count: None,
+            golden_memory_mib: None,
+            golden_tap_enabled: None,
+            golden_gpu_compat: None,
+            init_path: None,
+            oci_metadata: None,
+            cache_key: None,
+            logs: Vec::new(),
+            error: None,
+            at_unix_ms: 200,
+        };
+        assert!(apply_template_build_event(&mut rec, &event));
+        assert_eq!(rec.container_image_ref(), Some("mabox-tmpl-abc:v1"));
+        assert!(!rec.artifacts_by_format.contains_key(""));
+        assert!(!rec.artifacts_by_format.contains_key("empty_val"));
+        let resolved_parent = ResolvedParentTemplate::from_record(&rec);
+        assert_eq!(
+            resolved_parent
+                .artifacts_by_format
+                .get("container_image")
+                .map(String::as_str),
+            Some("mabox-tmpl-abc:v1")
+        );
+
+        let mut build_rec = TemplateBuildRecord {
+            build_id: "build-1".to_owned(),
+            tenant: "t1".to_owned(),
+            template_id: "node-nosnap".to_owned(),
+            version: 1,
+            engine: PureBuildEngine::default(),
+            phase: PureTemplateBuildPhase::Queued,
+            build_epoch: 1,
+            base_template_id: None,
+            spec: rec_spec,
+            assigned_builder_node: Some("node-1".to_owned()),
+            lease_expires_unix_ms: None,
+            orphan_expires_unix_ms: None,
+            resolved_oci_digest: None,
+            rootfs_digest: None,
+            erofs_digest: None,
+            erofs_chunk_index_digest: None,
+            canonical_rootfs_digest: None,
+            artifacts_by_format: BTreeMap::new(),
+            golden_snapshot: None,
+            golden_snapshots_by_compat: BTreeMap::new(),
+            golden_vcpu_count: None,
+            golden_memory_mib: None,
+            golden_tap_enabled: None,
+            golden_gpu_compat: None,
+            init_path: None,
+            oci_metadata: TemplateOciMetadata::default(),
+            cache_key: None,
+            build_logs: Vec::new(),
+            error: None,
+            created_unix_ms: 100,
+            updated_unix_ms: 100,
+        };
+        apply_event_fields_to_build(&mut build_rec, &event);
+        assert_eq!(
+            build_rec
+                .artifacts_by_format
+                .get("container_image")
+                .map(String::as_str),
+            Some("mabox-tmpl-abc:v1")
+        );
+        assert!(!build_rec.artifacts_by_format.contains_key(""));
+        assert!(!build_rec.artifacts_by_format.contains_key("empty_val"));
     }
 }

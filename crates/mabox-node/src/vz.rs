@@ -2265,7 +2265,6 @@ impl AppleVzRuntime {
     fn policy_uses_builtin_proxy(policy: &SandboxPolicy) -> bool {
         crate::egress_proxy::policy_uses_builtin_proxy(policy)
             || policy.network.default_egress == NetworkAction::Deny
-            || policy.network.allow_private_ips
     }
 
     /// Returns deduplicated, sorted lowercase egress hostnames observed by the
@@ -2387,16 +2386,19 @@ impl AppleVzRuntime {
             proxy_env.insert("NO_PROXY".to_owned(), "127.0.0.1,localhost".to_owned());
             proxy_env.insert("no_proxy".to_owned(), "127.0.0.1,localhost".to_owned());
         }
-        proxy_env.insert("SSL_CERT_FILE".to_owned(), GUEST_PROXY_CA_PATH.to_owned());
-        proxy_env.insert(
-            "NODE_EXTRA_CA_CERTS".to_owned(),
-            GUEST_PROXY_CA_PATH.to_owned(),
-        );
-        proxy_env.insert("CURL_CA_BUNDLE".to_owned(), GUEST_PROXY_CA_PATH.to_owned());
-        proxy_env.insert(
-            "REQUESTS_CA_BUNDLE".to_owned(),
-            GUEST_PROXY_CA_PATH.to_owned(),
-        );
+        let needs_mitm_ca = crate::egress_proxy::policy_requires_mitm_ca(&normalized);
+        if needs_mitm_ca {
+            proxy_env.insert("SSL_CERT_FILE".to_owned(), GUEST_PROXY_CA_PATH.to_owned());
+            proxy_env.insert(
+                "NODE_EXTRA_CA_CERTS".to_owned(),
+                GUEST_PROXY_CA_PATH.to_owned(),
+            );
+            proxy_env.insert("CURL_CA_BUNDLE".to_owned(), GUEST_PROXY_CA_PATH.to_owned());
+            proxy_env.insert(
+                "REQUESTS_CA_BUNDLE".to_owned(),
+                GUEST_PROXY_CA_PATH.to_owned(),
+            );
+        }
 
         let sandbox_name = id.as_str().to_owned();
         let emit_all_audit = env::var_os("MABOX_PROXY_AUDIT").is_some();
@@ -4505,18 +4507,42 @@ fn copy_dir_recursive(
         dst_root.join(rel)
     };
     fs::create_dir_all(&dst_dir)?;
+    let canonical_src_root = fs::canonicalize(src_root).ok();
     for entry in fs::read_dir(&src_dir)? {
         let entry = entry?;
         let child_rel = rel.join(entry.file_name());
         if is_hidden_path(&child_rel, hides) {
             continue;
         }
-        let meta = entry.metadata()?;
+        let src_path = entry.path();
+        let meta = fs::symlink_metadata(&src_path)?;
         let dst_path = dst_root.join(&child_rel);
-        if meta.is_dir() {
+        if meta.file_type().is_symlink() {
+            // Preserve symlinks verbatim (e.g., pnpm 12 global virtual store
+            // symlinks), while still blocking symlinks targeting hidden paths.
+            if let Some(root_canon) = &canonical_src_root
+                && let Ok(target_canon) = fs::canonicalize(&src_path)
+                && let Ok(target_rel) = target_canon.strip_prefix(root_canon)
+                && is_hidden_path(target_rel, hides)
+            {
+                continue;
+            }
+            let target = fs::read_link(&src_path)?;
+            #[cfg(unix)]
+            {
+                if dst_path.symlink_metadata().is_ok() {
+                    let _ = fs::remove_file(&dst_path);
+                }
+                std::os::unix::fs::symlink(&target, &dst_path)?;
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = target;
+            }
+        } else if meta.is_dir() {
             copy_dir_recursive(src_root, dst_root, &child_rel, hides)?;
         } else if meta.is_file() {
-            let _ = clone_file_cow(&entry.path(), &dst_path)?;
+            let _ = clone_file_cow(&src_path, &dst_path)?;
         }
     }
     Ok(())
@@ -5440,5 +5466,56 @@ testWatchdogMain()
             "WATCHDOG stdin-eof",
             "expected explicit stdin-eof trigger, got {eof_reason_text:?}"
         );
+    }
+
+    #[test]
+    fn apple_vz_policy_uses_builtin_proxy_truth_table_and_symlink_copy() {
+        // 1. Default policy (allow_egress, no hosts/secrets/upstream): false.
+        let default_policy = SandboxPolicy::default();
+        assert!(!AppleVzRuntime::policy_uses_builtin_proxy(&default_policy));
+
+        // 2. allow_private_ips alone MUST NOT force builtin proxy (#286).
+        let mut priv_only = SandboxPolicy::default();
+        priv_only.network.allow_private_ips = true;
+        assert!(!AppleVzRuntime::policy_uses_builtin_proxy(&priv_only));
+
+        // 3. default_egress = Deny alone (egress_proxy::policy_uses_builtin_proxy == false) -> true.
+        let mut deny_only = SandboxPolicy::default();
+        deny_only.network.default_egress = NetworkAction::Deny;
+        assert!(AppleVzRuntime::policy_uses_builtin_proxy(&deny_only));
+
+        // 4. allowed_hosts alone (default_egress == Allow) -> true.
+        let mut allow_host = SandboxPolicy::default();
+        allow_host.network.allowed_hosts = vec!["api.github.com".to_owned()];
+        assert!(AppleVzRuntime::policy_uses_builtin_proxy(&allow_host));
+
+        // 5. copy_dir_recursive preserves visible symlinks while blocking hidden symlink targets.
+        #[cfg(unix)]
+        {
+            let dir =
+                std::env::temp_dir().join(format!("mabox-vz-symlink-copy-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            let src = dir.join("src");
+            let dst = dir.join("dst");
+            fs::create_dir_all(&src).expect("mkdir src");
+            fs::write(src.join("visible.txt"), b"ok").expect("write visible");
+            fs::write(src.join(".env"), b"SECRET=1").expect("write .env");
+            std::os::unix::fs::symlink("visible.txt", src.join("link_ok.txt")).expect("symlink ok");
+            std::os::unix::fs::symlink(".env", src.join("link_secret.txt"))
+                .expect("symlink secret");
+
+            let hides = vec![PathBuf::from(".env")];
+            super::copy_dir_recursive(&src, &dst, Path::new(""), &hides).expect("copy");
+            assert!(dst.join("visible.txt").is_file());
+            assert!(!dst.join(".env").exists());
+            assert!(dst.join("link_ok.txt").symlink_metadata().is_ok());
+            assert!(dst.join("link_secret.txt").symlink_metadata().is_err());
+
+            // Second copy over existing symlink destination must overwrite cleanly.
+            super::copy_dir_recursive(&src, &dst, Path::new(""), &hides).expect("copy 2");
+            assert!(dst.join("link_ok.txt").symlink_metadata().is_ok());
+
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

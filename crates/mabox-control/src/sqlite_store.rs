@@ -3356,26 +3356,30 @@ mod tests {
         conn.execute_batch(SQLITE_SCHEMA_DDL).expect("init schema");
         let (tx, mut rx) = mpsc::unbounded_channel::<WriterCommand>();
 
-        let writer = thread::spawn(move || {
-            run_writer_loop(&conn, &mut rx);
-        });
-
         let trailing_waiter = Arc::new(CommitWaiter::new());
         let (async_tx, async_rx) = oneshot::channel();
+        // Queue Shutdown and both trailing commits BEFORE starting the writer loop so
+        // the writer cannot exit and close `rx` before the trailing sends run (which
+        // would leave an ignored `SendError` and deadlock `trailing_waiter.wait()`).
         tx.send(WriterCommand::Shutdown {
             meta: LsmMeta::default(),
         })
         .expect("send shutdown");
-        // Enqueue both sync and async commit responders behind Shutdown (raced before channel close).
-        let _ = tx.send(WriterCommand::Commit {
+        tx.send(WriterCommand::Commit {
             ops: Vec::new(),
             responder: CommitResponder::Sync(Arc::clone(&trailing_waiter)),
-        });
-        let _ = tx.send(WriterCommand::Commit {
+        })
+        .expect("queue trailing sync commit behind shutdown");
+        tx.send(WriterCommand::Commit {
             ops: Vec::new(),
             responder: CommitResponder::Async(async_tx),
-        });
+        })
+        .expect("queue trailing async commit behind shutdown");
         drop(tx);
+
+        let writer = thread::spawn(move || {
+            run_writer_loop(&conn, &mut rx);
+        });
         writer.join().expect("writer exits cleanly");
 
         // Bug #29 regression: queued sync and async responders after Shutdown MUST

@@ -74,6 +74,26 @@ impl SchemaMigration {
         }
         hex
     }
+
+    /// Deterministic lowercase SHA-256 hex checksum covering only the SQLite
+    /// DDL so PostgreSQL-only schema changes never invalidate local SQLite
+    /// `control.db` ledgers (Issue #289).
+    #[must_use]
+    pub fn sqlite_checksum(&self) -> String {
+        let input = format!(
+            "v={}\nname={}\nphase={}\nsqlite={}",
+            self.version,
+            self.name,
+            self.phase.as_str(),
+            self.sqlite_sql
+        );
+        let digest = sha256(input.as_bytes());
+        let mut hex = String::with_capacity(64);
+        for byte in digest {
+            let _ = write!(hex, "{byte:02x}");
+        }
+        hex
+    }
 }
 
 /// One applied row recorded in `mabox_schema_migrations`.
@@ -548,6 +568,14 @@ fn verify_applied_ledger(
     applied: &[AppliedMigration],
     catalog: &[SchemaMigration],
 ) -> Result<(u32, Vec<u32>), StoreError> {
+    verify_applied_ledger_for_backend(applied, catalog, false)
+}
+
+fn verify_applied_ledger_for_backend(
+    applied: &[AppliedMigration],
+    catalog: &[SchemaMigration],
+    is_sqlite: bool,
+) -> Result<(u32, Vec<u32>), StoreError> {
     let by_version: BTreeMap<u32, &SchemaMigration> =
         catalog.iter().map(|m| (m.version, m)).collect();
     let mut ledger =
@@ -557,8 +585,15 @@ fn verify_applied_ledger(
         let (known_in_catalog, checksum_matches, expected_info) = match by_version.get(&row.version)
         {
             Some(expected) => {
-                let expected_sum = expected.checksum();
-                let matches = row.checksum == expected_sum;
+                let expected_sum = if is_sqlite {
+                    expected.sqlite_checksum()
+                } else {
+                    expected.checksum()
+                };
+                // On SQLite, accept both the decoupled SQLite-only checksum and
+                // legacy combined (pg+sqlite) checksums written by older releases.
+                let matches = row.checksum == expected_sum
+                    || (is_sqlite && row.checksum == expected.checksum());
                 (true, matches, Some((expected.name, expected_sum)))
             }
             None => (false, false, None),
@@ -592,8 +627,13 @@ fn verify_applied_ledger(
             )),
             SchemaLedgerError::ChecksumMismatch { version } => {
                 let (name, expected_sum) = expected_info.unwrap_or(("unknown", String::new()));
+                let hint = if is_sqlite {
+                    " (hint: for a local dev state DB, remove ~/.mabox/state/control.db* and restart `mabox dev`)"
+                } else {
+                    ""
+                };
                 StoreError::Backend(format!(
-                    "migration checksum mismatch for v{version} ({name}): db={} binary={expected_sum}",
+                    "migration checksum mismatch for v{version} ({name}): db={} binary={expected_sum}{hint}",
                     row.checksum
                 ))
             }
@@ -628,7 +668,8 @@ pub fn check_sqlite_migrations(
     conn.execute_batch(SQLITE_LEDGER_DDL)
         .map_err(|e| StoreError::Backend(format!("sqlite migration ledger init failed: {e}")))?;
     let applied = load_sqlite_applied(conn)?;
-    let (current_version, pending_versions) = verify_applied_ledger(&applied, &catalog)?;
+    let (current_version, pending_versions) =
+        verify_applied_ledger_for_backend(&applied, &catalog, true)?;
     Ok(MigrationStatusReport {
         backend: "sqlite".to_owned(),
         current_version,
@@ -665,8 +706,36 @@ pub fn apply_sqlite_migrations(
             StoreError::Backend(format!("sqlite migration ledger init failed: {e}"))
         })?;
 
-        let applied_before = load_sqlite_applied(conn)?;
-        let (_, pending_versions) = verify_applied_ledger(&applied_before, &catalog)?;
+        let mut applied_before = load_sqlite_applied(conn)?;
+        // Older releases hashed PostgreSQL and SQLite baseline DDL together for
+        // v1 (`baseline_control_schema`). Reconcile historical v1 drift safely
+        // by re-applying the idempotent `CREATE TABLE IF NOT EXISTS` SQLite
+        // baseline and updating v1's ledger checksum to the SQLite-only digest
+        // (Issue #289).
+        if let Some(m1) = catalog.iter().find(|m| m.version == 1)
+            && let Some(row_v1) = applied_before
+                .iter_mut()
+                .find(|r| r.version == 1 && r.name == m1.name)
+        {
+            let sqlite_sum = m1.sqlite_checksum();
+            if row_v1.checksum != sqlite_sum {
+                conn.execute_batch(m1.sqlite_sql).map_err(|e| {
+                    StoreError::Backend(format!(
+                        "sqlite reconcile baseline migration v1 failed: {e}"
+                    ))
+                })?;
+                conn.execute(
+                    "UPDATE mabox_schema_migrations SET checksum = ?1 WHERE version = 1",
+                    params![&sqlite_sum],
+                )
+                .map_err(|e| {
+                    StoreError::Backend(format!("sqlite update reconciled v1 checksum failed: {e}"))
+                })?;
+                row_v1.checksum = sqlite_sum;
+            }
+        }
+        let (_, pending_versions) =
+            verify_applied_ledger_for_backend(&applied_before, &catalog, true)?;
         let pending_set: HashSet<u32> = pending_versions.into_iter().collect();
 
         for migration in &catalog {
@@ -687,7 +756,7 @@ pub fn apply_sqlite_migrations(
                 params![
                     i64::from(migration.version),
                     migration.name,
-                    migration.checksum(),
+                    migration.sqlite_checksum(),
                     migration.phase.as_str(),
                     now,
                     release_id,
@@ -702,7 +771,8 @@ pub fn apply_sqlite_migrations(
         }
 
         let applied_after = load_sqlite_applied(conn)?;
-        let (current_version, pending_after) = verify_applied_ledger(&applied_after, &catalog)?;
+        let (current_version, pending_after) =
+            verify_applied_ledger_for_backend(&applied_after, &catalog, true)?;
         Ok(MigrationStatusReport {
             backend: "sqlite".to_owned(),
             current_version,
@@ -1044,5 +1114,138 @@ mod tests {
         let v0_err = check_sqlite_migrations(&conn, TEST_PG_V1, TEST_SQLITE_V1)
             .expect_err("version 0 ledger row must fail closed");
         assert!(v0_err.to_string().contains("below binary min_supported"));
+    }
+
+    #[test]
+    fn sqlite_migrations_ignore_pg_ddl_changes_and_reconcile_legacy_v1_checksum() {
+        let conn = Connection::open_in_memory().expect("in-memory sqlite");
+        let applied = apply_sqlite_migrations(&conn, TEST_PG_V1, TEST_SQLITE_V1, "0.1.0-old")
+            .expect("initial apply");
+        assert_eq!(applied.current_version, CURRENT_SCHEMA_VERSION);
+
+        // 1. Changing PostgreSQL-only baseline DDL must NEVER break SQLite!
+        let new_pg_v1 = "CREATE TABLE IF NOT EXISTS t_base (id INT PRIMARY KEY, pg_only TEXT);";
+        let checked = check_sqlite_migrations(&conn, new_pg_v1, TEST_SQLITE_V1)
+            .expect("SQLite must remain unaffected by PG-only DDL changes");
+        assert_eq!(checked.current_version, CURRENT_SCHEMA_VERSION);
+
+        // 2. Legacy DB that recorded an older combined PG+SQLite v1 checksum
+        //    reconciles cleanly on `apply_sqlite_migrations` and updates to sqlite_checksum.
+        conn.execute(
+            "UPDATE mabox_schema_migrations SET checksum = 'legacy-old-pg-combined-sha' WHERE version = 1",
+            [],
+        )
+        .expect("simulate legacy v1 checksum");
+        let reconciled = apply_sqlite_migrations(&conn, new_pg_v1, TEST_SQLITE_V1, "0.1.0-new")
+            .expect("apply must reconcile legacy v1 baseline checksum");
+        assert_eq!(reconciled.current_version, CURRENT_SCHEMA_VERSION);
+        let catalog = migration_catalog(new_pg_v1, TEST_SQLITE_V1);
+        assert_eq!(reconciled.applied[0].checksum, catalog[0].sqlite_checksum());
+
+        // 3. Tampering v2 still fails closed and includes actionable local reset hint.
+        conn.execute(
+            "UPDATE mabox_schema_migrations SET checksum = 'tampered-v2' WHERE version = 2",
+            [],
+        )
+        .expect("tamper v2");
+        let err = check_sqlite_migrations(&conn, new_pg_v1, TEST_SQLITE_V1)
+            .expect_err("tampered v2 must still fail closed");
+        let msg = err.to_string();
+        assert!(msg.contains("checksum mismatch"), "msg={msg}");
+        assert!(
+            msg.contains("control.db"),
+            "expected reset hint, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn sqlite_checksum_verify_applied_ledger_and_v1_name_guard() {
+        let catalog = migration_catalog(TEST_PG_V1, TEST_SQLITE_V1);
+        let m1 = &catalog[0];
+        let m2 = &catalog[1];
+
+        // 1. `sqlite_checksum` must match the canonical SHA-256 digest of SQLite DDL
+        //    (not a constant placeholder) and vary with SQLite DDL changes.
+        let expected_input = format!(
+            "v={}\nname={}\nphase={}\nsqlite={}",
+            m1.version,
+            m1.name,
+            m1.phase.as_str(),
+            m1.sqlite_sql
+        );
+        let expected_digest = sha256(expected_input.as_bytes());
+        let mut expected_hex = String::with_capacity(64);
+        for byte in expected_digest {
+            let _ = write!(expected_hex, "{byte:02x}");
+        }
+        let actual_m1 = m1.sqlite_checksum();
+        assert_eq!(actual_m1.len(), 64);
+        assert_eq!(actual_m1, expected_hex);
+        assert_ne!(actual_m1, m2.sqlite_checksum());
+        let mut m1_changed = *m1;
+        m1_changed.sqlite_sql = "CREATE TABLE IF NOT EXISTS t_other (id INTEGER PRIMARY KEY);";
+        assert_ne!(m1_changed.sqlite_checksum(), actual_m1);
+
+        // 2. `verify_applied_ledger` (PostgreSQL backend path) returns exact max_applied
+        //    and pending versions for >=2 applied migrations, and rejects sqlite-only
+        //    or tampered checksums without the SQLite reset hint.
+        let applied_v1_v2 = vec![
+            AppliedMigration {
+                version: m1.version,
+                name: m1.name.to_owned(),
+                checksum: m1.checksum(),
+                phase: m1.phase.as_str().to_owned(),
+                applied_unix_ms: 100,
+                release_id: "0.1.0".to_owned(),
+            },
+            AppliedMigration {
+                version: m2.version,
+                name: m2.name.to_owned(),
+                checksum: m2.checksum(),
+                phase: m2.phase.as_str().to_owned(),
+                applied_unix_ms: 101,
+                release_id: "0.1.0".to_owned(),
+            },
+        ];
+        let (max_applied, pending) =
+            verify_applied_ledger(&applied_v1_v2, &catalog).expect("valid v1+v2 ledger");
+        assert_eq!(max_applied, 2);
+        let expected_pending: Vec<u32> = (3..=CURRENT_SCHEMA_VERSION).collect();
+        assert_eq!(pending, expected_pending);
+
+        let sqlite_only_row = vec![AppliedMigration {
+            version: m1.version,
+            name: m1.name.to_owned(),
+            checksum: m1.sqlite_checksum(),
+            phase: m1.phase.as_str().to_owned(),
+            applied_unix_ms: 100,
+            release_id: "0.1.0".to_owned(),
+        }];
+        let pg_err = verify_applied_ledger(&sqlite_only_row, &catalog)
+            .expect_err("PG ledger verifier must reject SQLite-only checksum");
+        let pg_err_msg = pg_err.to_string();
+        assert!(pg_err_msg.contains("checksum mismatch"), "msg={pg_err_msg}");
+        assert!(
+            !pg_err_msg.contains("control.db"),
+            "PG verifier must not emit SQLite reset hint: {pg_err_msg}"
+        );
+
+        // 3. `apply_sqlite_migrations` only auto-reconciles v1 when BOTH version == 1
+        //    AND name matches `baseline_control_schema`.
+        let conn = Connection::open_in_memory().expect("in-memory sqlite");
+        let _ = apply_sqlite_migrations(&conn, TEST_PG_V1, TEST_SQLITE_V1, "0.1.0").expect("apply");
+        conn.execute(
+            "UPDATE mabox_schema_migrations \
+             SET name = 'tampered_v1_name', checksum = 'tampered-v1-sum' \
+             WHERE version = 1",
+            [],
+        )
+        .expect("corrupt v1 name and checksum");
+        let name_guard_err = apply_sqlite_migrations(&conn, TEST_PG_V1, TEST_SQLITE_V1, "0.1.1")
+            .expect_err("mismatched v1 name must not be auto-reconciled");
+        assert!(
+            name_guard_err.to_string().contains("checksum mismatch"),
+            "unexpected error: {name_guard_err}"
+        );
     }
 }

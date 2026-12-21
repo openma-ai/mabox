@@ -10,11 +10,17 @@ pub mod parking;
 pub mod preview_token;
 pub mod private_mesh;
 pub mod service_router;
+pub mod transparent;
 pub mod upstream;
 
 pub use cutover_hold::{
     CutoverHoldRegistry, CutoverResolution, DEFAULT_CUTOVER_HOLD_MS,
     DEFAULT_MAX_PARKED_WAITERS_PER_SANDBOX, HoldOutcome,
+};
+pub use transparent::{
+    DnsQuestion, SharedTransparentConfig, SharedTransparentEgressServer, TlsSniParseResult,
+    TransparentEgressAddrs, TransparentTcpProtocol, build_dns_response,
+    classify_transparent_tcp_preface, parse_dns_query, parse_tls_client_hello_sni,
 };
 pub use upstream::{
     ALLOWED_PRIVATE_UPSTREAMS_ENV, ParsedUpstreamEndpoint, UpstreamProxyConfig,
@@ -1190,8 +1196,10 @@ impl ObservedEgressHostsHandle {
 /// Unix domain socket file.
 pub struct ProxyServerHandle {
     local_addr: Option<SocketAddr>,
+    transparent_addrs: Option<TransparentEgressAddrs>,
     unix_socket_path: Option<PathBuf>,
     state: Arc<ProxyState>,
+    shared_registration: Option<transparent::SharedSandboxRegistration>,
     shutdown_tx: Option<watch::Sender<bool>>,
     join_handle: Option<JoinHandle<()>>,
 }
@@ -1201,6 +1209,7 @@ impl fmt::Debug for ProxyServerHandle {
         formatter
             .debug_struct("ProxyServerHandle")
             .field("local_addr", &self.local_addr)
+            .field("transparent_addrs", &self.transparent_addrs)
             .field("unix_socket_path", &self.unix_socket_path)
             .field("stats", &self.stats())
             .finish_non_exhaustive()
@@ -1212,6 +1221,13 @@ impl ProxyServerHandle {
     #[must_use]
     pub fn local_addr(&self) -> Option<SocketAddr> {
         self.local_addr
+    }
+
+    /// Returns the bound transparent DNS/HTTP/TLS listener addresses when
+    /// spawned with transparent interception enabled (Issue #286).
+    #[must_use]
+    pub fn transparent_addrs(&self) -> Option<TransparentEgressAddrs> {
+        self.transparent_addrs
     }
 
     /// Returns the bound Unix socket path when spawned with [`EgressProxyServer::spawn_unix`].
@@ -1332,10 +1348,29 @@ impl ProxyServerHandle {
         self.state.unfence();
     }
 
+    pub(crate) fn from_shared_transparent(
+        transparent_addrs: TransparentEgressAddrs,
+        state: Arc<ProxyState>,
+        shared_registration: transparent::SharedSandboxRegistration,
+    ) -> Self {
+        Self {
+            local_addr: None,
+            transparent_addrs: Some(transparent_addrs),
+            unix_socket_path: None,
+            state,
+            shared_registration: Some(shared_registration),
+            shutdown_tx: None,
+            join_handle: None,
+        }
+    }
+
     /// Signals graceful shutdown, immediately fences all active egress, waits
     /// for the proxy thread to exit, and removes any UDS file.
     pub fn shutdown(&mut self) {
         self.fence();
+        if let Some(reg) = self.shared_registration.take() {
+            reg.unregister(&self.state);
+        }
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(true);
         }
@@ -1408,8 +1443,10 @@ impl EgressProxyServer {
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(ProxyServerHandle {
                 local_addr: Some(local_addr),
+                transparent_addrs: None,
                 unix_socket_path: None,
                 state,
+                shared_registration: None,
                 shutdown_tx: Some(shutdown_tx),
                 join_handle: Some(join_handle),
             }),
@@ -1421,6 +1458,112 @@ impl EgressProxyServer {
                 let _ = join_handle.join();
                 Err(ProxyError::Runtime(format!(
                     "proxy startup channel closed unexpectedly: {err}"
+                )))
+            }
+        }
+    }
+
+    /// Spawns a standalone transparent L7 egress interception server (managed
+    /// UDP+TCP DNS + unified first-byte-sniffing TCP listener for HTTP / TLS
+    /// SNI passthrough / on-demand MITM) with zero explicit `HTTP_PROXY`
+    /// listener, sharing one `ProxyState`, policy hot-reload generation, and
+    /// atomic egress fence (Issue #286).
+    ///
+    /// For multi-sandbox hosts, prefer [`SharedTransparentEgressServer`] so all
+    /// sandboxes share a single host-wide `IP_TRANSPARENT` (`TPROXY`) TCP
+    /// listener and managed DNS responder.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProxyError`] if CA generation, policy compilation, socket
+    /// binding, or Tokio runtime startup fails.
+    pub fn spawn_transparent(
+        transparent_bind_ip: IpAddr,
+        policy: EgressProxyPolicy,
+        audit: Option<AuditCallback>,
+    ) -> Result<ProxyServerHandle, ProxyError> {
+        let ca = EphemeralCa::generate()?;
+        let compiled = CompiledProxyRuntime::compile(1, policy)?;
+        let bound_transparent = transparent::BoundTransparentSockets::bind(
+            transparent_bind_ip,
+            0,
+            transparent_bind_ip,
+            0,
+            false,
+        )?;
+        let transparent_addrs = bound_transparent.addrs;
+
+        let state = Arc::new(ProxyState::new(compiled, ca, audit));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<(), ProxyError>>(1);
+        let thread_state = Arc::clone(&state);
+
+        let join_handle = thread::Builder::new()
+            .name("mabox-proxy-transparent".to_owned())
+            .spawn(move || {
+                let runtime = match build_worker_runtime() {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err));
+                        return;
+                    }
+                };
+                runtime.block_on(async move {
+                    let dns_udp = match tokio::net::UdpSocket::from_std(bound_transparent.dns_udp) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            let _ = ready_tx.send(Err(ProxyError::Io(err)));
+                            return;
+                        }
+                    };
+                    let dns_tcp = match TcpListener::from_std(bound_transparent.dns_tcp) {
+                        Ok(l) => l,
+                        Err(err) => {
+                            let _ = ready_tx.send(Err(ProxyError::Io(err)));
+                            return;
+                        }
+                    };
+                    let tproxy_tcp = match TcpListener::from_std(bound_transparent.tproxy_tcp) {
+                        Ok(l) => l,
+                        Err(err) => {
+                            let _ = ready_tx.send(Err(ProxyError::Io(err)));
+                            return;
+                        }
+                    };
+                    let _ = ready_tx.send(Ok(()));
+
+                    transparent::run_transparent_accept_loops(
+                        dns_udp,
+                        dns_tcp,
+                        tproxy_tcp,
+                        transparent_addrs.tproxy_addr,
+                        thread_state,
+                        shutdown_rx,
+                    )
+                    .await;
+                });
+                runtime.shutdown_timeout(SHUTDOWN_TIMEOUT);
+            })
+            .map_err(|err| ProxyError::Runtime(err.to_string()))?;
+
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(ProxyServerHandle {
+                local_addr: None,
+                transparent_addrs: Some(transparent_addrs),
+                unix_socket_path: None,
+                state,
+                shared_registration: None,
+                shutdown_tx: Some(shutdown_tx),
+                join_handle: Some(join_handle),
+            }),
+            Ok(Err(err)) => {
+                let _ = join_handle.join();
+                Err(err)
+            }
+            Err(err) => {
+                let _ = join_handle.join();
+                Err(ProxyError::Runtime(format!(
+                    "transparent proxy startup channel closed unexpectedly: {err}"
                 )))
             }
         }
@@ -1486,8 +1629,10 @@ impl EgressProxyServer {
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(ProxyServerHandle {
                 local_addr: None,
+                transparent_addrs: None,
                 unix_socket_path: Some(socket_path),
                 state,
+                shared_registration: None,
                 shutdown_tx: Some(shutdown_tx),
                 join_handle: Some(join_handle),
             }),
@@ -2618,8 +2763,8 @@ async fn forward_rewritten_request<C, U>(
 
 #[allow(clippy::too_many_lines)]
 async fn handle_plain_http_request<S>(
-    mut client: S,
-    mut buf: BytesMut,
+    client: S,
+    buf: BytesMut,
     head: ParsedHttpHead,
     state: Arc<ProxyState>,
     runtime: Arc<CompiledProxyRuntime>,
@@ -2627,7 +2772,25 @@ async fn handle_plain_http_request<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let Ok((host, port, origin_path)) = parse_http_proxy_target(&head.target, &head.headers) else {
+    handle_plain_http_request_with_default_port(client, buf, head, 80, state, runtime, shutdown_rx)
+        .await;
+}
+
+#[allow(clippy::too_many_lines)]
+async fn handle_plain_http_request_with_default_port<S>(
+    mut client: S,
+    mut buf: BytesMut,
+    head: ParsedHttpHead,
+    default_port: u16,
+    state: Arc<ProxyState>,
+    runtime: Arc<CompiledProxyRuntime>,
+    shutdown_rx: watch::Receiver<bool>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let Ok((host, port, origin_path)) =
+        parse_http_proxy_target_with_default_port(&head.target, &head.headers, default_port)
+    else {
         let _ = write_json_error(
             &mut client,
             400,
@@ -2639,7 +2802,7 @@ async fn handle_plain_http_request<S>(
         return;
     };
 
-    if let Err(err) = verify_host_header_matches(&head.headers, &host, 80) {
+    if let Err(err) = verify_host_header_matches(&head.headers, &host, default_port) {
         let _ = write_json_error(
             &mut client,
             400,
@@ -3255,6 +3418,14 @@ fn parse_http_proxy_target(
     target: &str,
     headers: &[(String, Vec<u8>)],
 ) -> Result<(String, u16, String), ProxyError> {
+    parse_http_proxy_target_with_default_port(target, headers, 80)
+}
+
+fn parse_http_proxy_target_with_default_port(
+    target: &str,
+    headers: &[(String, Vec<u8>)],
+    default_port: u16,
+) -> Result<(String, u16, String), ProxyError> {
     if target.len() >= 7 && target[..7].eq_ignore_ascii_case("http://") {
         let rest = &target[7..];
         let split_pos = rest.find(['/', '?']).unwrap_or(rest.len());
@@ -3267,7 +3438,7 @@ fn parse_http_proxy_target(
         } else {
             remainder.to_owned()
         };
-        let (host, port) = parse_host_port(authority, 80)?;
+        let (host, port) = parse_host_port(authority, default_port)?;
         return Ok((host, port, origin_path));
     }
 
@@ -3278,7 +3449,7 @@ fn parse_http_proxy_target(
             .and_then(|(_, val)| std::str::from_utf8(val).ok())
             .map(str::trim)
             .ok_or_else(|| ProxyError::InvalidRequest("missing Host header".to_owned()))?;
-        let (host, port) = parse_host_port(host_header, 80)?;
+        let (host, port) = parse_host_port(host_header, default_port)?;
         return Ok((host, port, target.to_owned()));
     }
 
@@ -5068,5 +5239,71 @@ mod tests {
             state.observed_egress_hosts(),
             vec!["api.github.com".to_owned(), "crates.io".to_owned()]
         );
+    }
+
+    #[test]
+    fn proxy_server_handle_debug_includes_addrs_and_stats() {
+        let mut handle = EgressProxyServer::spawn_tcp(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            EgressProxyPolicy::default(),
+            None,
+        )
+        .expect("spawn tcp proxy");
+        let addr = handle.local_addr().expect("local addr");
+        let debug_str = format!("{handle:?}");
+        assert!(debug_str.contains("ProxyServerHandle"), "got: {debug_str}");
+        assert!(debug_str.contains(&addr.to_string()), "got: {debug_str}");
+        assert!(debug_str.contains("transparent_addrs"), "got: {debug_str}");
+        assert!(debug_str.contains("unix_socket_path"), "got: {debug_str}");
+        assert!(debug_str.contains("stats"), "got: {debug_str}");
+        handle.shutdown();
+    }
+
+    #[test]
+    fn parse_http_proxy_target_handles_absolute_origin_ipv6_and_invalid_targets() {
+        assert_eq!(
+            parse_http_proxy_target("http://API.Example.COM/v1/items?a=1", &[])
+                .expect("absolute url with default port"),
+            ("api.example.com".to_owned(), 80, "/v1/items?a=1".to_owned())
+        );
+        assert_eq!(
+            parse_http_proxy_target("http://example.com:8080?x=1", &[])
+                .expect("absolute url with explicit port and query"),
+            ("example.com".to_owned(), 8080, "/?x=1".to_owned())
+        );
+        assert_eq!(
+            parse_http_proxy_target("http://example.com", &[]).expect("absolute url root"),
+            ("example.com".to_owned(), 80, "/".to_owned())
+        );
+        assert_eq!(
+            parse_http_proxy_target("http://[2001:db8::1]:8443/status", &[])
+                .expect("ipv6 authority with port"),
+            ("2001:db8::1".to_owned(), 8443, "/status".to_owned())
+        );
+        assert_eq!(
+            parse_http_proxy_target("http://[2001:db8::1]/status", &[])
+                .expect("ipv6 authority with default port"),
+            ("2001:db8::1".to_owned(), 80, "/status".to_owned())
+        );
+        assert_eq!(
+            parse_http_proxy_target(
+                "/health",
+                &[("Host".to_owned(), b"Service.Local:9000".to_vec())],
+            )
+            .expect("origin-form with explicit port"),
+            ("service.local".to_owned(), 9000, "/health".to_owned())
+        );
+        assert_eq!(
+            parse_http_proxy_target("/health", &[("Host".to_owned(), b"service.local".to_vec())])
+                .expect("origin-form with default port"),
+            ("service.local".to_owned(), 80, "/health".to_owned())
+        );
+
+        assert!(parse_http_proxy_target("", &[]).is_err());
+        assert!(parse_http_proxy_target("https://example.com/path", &[]).is_err());
+        assert!(parse_http_proxy_target("/health", &[]).is_err());
+        assert!(parse_http_proxy_target("http://user:pass@example.com/path", &[]).is_err());
+        assert!(parse_http_proxy_target("http://example.com:0/path", &[]).is_err());
+        assert!(parse_http_proxy_target("ftp://example.com/file", &[]).is_err());
     }
 }

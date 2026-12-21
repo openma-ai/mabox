@@ -70,8 +70,8 @@ pub use gpu_backfill::{
     GpuBackfillController,
 };
 pub use net_pool::{
-    EGRESS_FENCED_MARKER_FILENAME, VethPoolBackend, VethPoolConfig, VethSlotAttachment,
-    VethSlotPool, VethSlotPoolStats, parse_orphan_veth_slot_ids,
+    EGRESS_FENCED_MARKER_FILENAME, TransparentEgressPorts, VethPoolBackend, VethPoolConfig,
+    VethSlotAttachment, VethSlotPool, VethSlotPoolStats, parse_orphan_veth_slot_ids,
 };
 pub(crate) use oci_rootfs::ChunkedTarWriter;
 pub use oci_rootfs::{
@@ -275,13 +275,30 @@ impl EnginePlatform {
         proxy_port: Option<u16>,
         bundle_dir: &Path,
     ) -> Result<VethSlotAttachment, String> {
+        self.acquire_network_with_transparent(policy, proxy_port, None, bundle_dir)
+    }
+
+    /// Acquires a pre-warmed (or freshly provisioned) `(netns, veth)` slot with
+    /// optional transparent L7 DNS/HTTP/TLS `nftables` DNAT rules (Issue #286).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string when networking pool is not configured or slot
+    /// provisioning fails.
+    pub fn acquire_network_with_transparent(
+        &self,
+        policy: &NetworkPolicy,
+        proxy_port: Option<u16>,
+        transparent_egress: Option<TransparentEgressPorts>,
+        bundle_dir: &Path,
+    ) -> Result<VethSlotAttachment, String> {
         let pool = self.net_pool.as_ref().ok_or_else(|| {
             format!(
                 "engine {:?} has no configured VethSlotPool",
                 self.engine_tag
             )
         })?;
-        pool.acquire(policy, proxy_port, bundle_dir)
+        pool.acquire_with_transparent(policy, proxy_port, transparent_egress, bundle_dir)
     }
 
     /// Resets and asynchronously recycles a slot back into the warm pool.

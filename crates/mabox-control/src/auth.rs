@@ -686,6 +686,7 @@ pub fn authorize_route(
         || route_path == "/v1/rollouts"
         || route_path.starts_with("/v1/rollouts/")
         || route_path.starts_with("/v1/node/data-rpc/")
+        || route_path.starts_with("/v1/node/template-blobs/")
         || route_path == "/v1/event"
         || route_path == "/v1/exec/event"
         || route_path == "/v1/exec/chunk"
@@ -956,5 +957,17 @@ mod tests {
         // Tenants and read_only may still read their own scoped audit log via GET /v1/audit.
         assert!(authorize_route(&tenant, "GET", "/v1/audit", None).is_ok());
         assert!(authorize_route(&readonly, "GET", "/v1/audit", None).is_ok());
+
+        // Worker-internal data-rpc and template-blob routes are strictly admin-only.
+        let blob_path = format!("/v1/node/template-blobs/{}", "a".repeat(64));
+        assert!(authorize_route(&admin, "GET", &blob_path, None).is_ok());
+        assert!(authorize_route(&tenant, "GET", &blob_path, None).is_err());
+        assert!(authorize_route(&builder, "GET", &blob_path, None).is_err());
+        assert!(authorize_route(&readonly, "GET", &blob_path, None).is_err());
+        assert!(authorize_route(&admin, "POST", "/v1/node/data-rpc/rpc-1/complete", None).is_ok());
+        assert!(
+            authorize_route(&tenant, "POST", "/v1/node/data-rpc/rpc-1/complete", None).is_err()
+        );
+        assert!(authorize_route(&readonly, "GET", "/v1/node/data-rpc/rpc-1/upload", None).is_err());
     }
 }

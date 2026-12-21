@@ -362,6 +362,8 @@ pub struct GVisorNetworkAttachment {
     pub container_ip: Ipv4Addr,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transparent_egress: Option<crate::engine_kit::TransparentEgressPorts>,
     pub imds_blocked: bool,
     pub nft_table: String,
     pub ruleset_path: PathBuf,
@@ -378,6 +380,7 @@ impl From<&VethSlotAttachment> for GVisorNetworkAttachment {
             host_ip: att.host_ip,
             container_ip: att.container_ip,
             proxy_port: att.proxy_port,
+            transparent_egress: att.transparent_egress,
             imds_blocked: att.imds_blocked,
             nft_table: att.nft_table.clone(),
             ruleset_path: att.ruleset_path.clone(),
@@ -1711,7 +1714,16 @@ pub fn build_gvisor_oci_spec_json_with_options(
             "destination": "/dev/shm",
             "type": "tmpfs",
             "source": "shm",
-            "options": ["nosuid", "noexec", "nodev", "mode=1777", "size=65536k"]
+            "options": [
+                "nosuid",
+                "noexec",
+                "nodev",
+                "mode=1777",
+                policy.shm_size_bytes.map_or_else(
+                    || "size=65536k".to_owned(),
+                    |bytes| format!("size={bytes}")
+                )
+            ]
         }),
         json!({
             "destination": "/sys",
@@ -1746,11 +1758,16 @@ pub fn build_gvisor_oci_spec_json_with_options(
     if let Some(swap_max_bytes) = overrides.memory_swap_max_bytes {
         memory_resources["swap"] = json!(memory_limit_bytes.saturating_add(swap_max_bytes));
     }
+    let effective_pids_limit = policy
+        .pids_limit
+        .and_then(|v| i64::try_from(v).ok())
+        .unwrap_or(pids_limit)
+        .max(16);
     let mut resources = json!({
         "cpu": cpu_resources,
         "memory": memory_resources,
         "pids": {
-            "limit": pids_limit.max(16)
+            "limit": effective_pids_limit
         }
     });
     let mut unified = serde_json::Map::new();
@@ -1971,6 +1988,15 @@ pub fn build_gvisor_oci_spec_json_with_options(
         "mounts": mounts,
         "linux": linux
     });
+    if let Some(nofile) = policy.rlimit_nofile {
+        spec_doc["process"]["rlimits"] = json!([
+            {
+                "type": "RLIMIT_NOFILE",
+                "hard": nofile,
+                "soft": nofile
+            }
+        ]);
+    }
     let mut annotations = serde_json::Map::new();
     if !allocated_gpus.is_empty() {
         annotations.insert(GVISOR_NVPROXY_ANNOTATION.to_owned(), json!("true"));
@@ -2929,6 +2955,7 @@ struct StartedGVisorProxy {
     handle: Option<ProxyServerHandle>,
     env: BTreeMap<String, String>,
     port: Option<u16>,
+    transparent_ports: Option<crate::engine_kit::TransparentEgressPorts>,
 }
 
 #[derive(Default)]
@@ -2978,6 +3005,18 @@ pub struct GVisorRuntime {
 }
 
 impl GVisorRuntime {
+    /// Returns the `runsc` binary path configured for this runtime.
+    #[must_use]
+    pub fn runsc_bin(&self) -> &Path {
+        &self.config.runsc_bin
+    }
+
+    /// Returns `true` when `id` is tracked by this runtime.
+    #[must_use]
+    pub fn contains_sandbox(&self, id: &SandboxId) -> bool {
+        self.sandboxes.contains_key(id)
+    }
+
     /// Creates an empty gVisor runtime initialized with its shared [`EnginePlatform`].
     #[must_use]
     pub fn new(mut config: GVisorRuntimeConfig) -> Self {
@@ -3861,6 +3900,7 @@ impl GVisorRuntime {
             rootfs_digest: Some(rootfs_digest),
             erofs_digest,
             erofs_chunk_index_digest,
+            artifacts_by_format: BTreeMap::new(),
             golden_snapshot,
             compat_class_id,
             golden_vcpu_count,
@@ -4042,6 +4082,7 @@ impl GVisorRuntime {
                     host_ip,
                     container_ip,
                     proxy_port: rec.proxy_port,
+                    transparent_egress: None,
                     imds_blocked: true,
                     nft_table,
                     ruleset_path: rec.bundle_dir.join("nftables.conf"),
@@ -4293,6 +4334,7 @@ impl GVisorRuntime {
         rootfs_dir: &Path,
         bind_ip: IpAddr,
         advertise_ip: IpAddr,
+        transparent_sandbox_ip: Option<(bool, IpAddr)>,
     ) -> Result<StartedGVisorProxy, GVisorRuntimeError> {
         let mut normalized = policy.clone();
         normalized.ensure_secret_placeholders();
@@ -4327,44 +4369,63 @@ impl GVisorRuntime {
             }
         });
 
-        let bind_addr = SocketAddr::new(bind_ip, 0);
-        let handle = EgressProxyServer::spawn_tcp(bind_addr, proxy_policy, Some(audit))?;
-        let Some(bound_addr) = handle.local_addr() else {
-            let mut handle = handle;
-            handle.shutdown();
-            return Err(GVisorRuntimeError::InvalidBundle(
-                "TCP egress proxy did not report a bound local address".to_owned(),
-            ));
-        };
-        let port = bound_addr.port();
-        let proxy_url = format!("http://{advertise_ip}:{port}");
+        // Auto-promote host-wide shared pure transparent L7 interception
+        // (`IP_TRANSPARENT` `TPROXY` + first-byte protocol sniffing for
+        // arbitrary TCP ports + managed DNS, ZERO `HTTP_PROXY` env vars)
+        // whenever gVisor `Sandbox` isolation is active; fall back to explicit
+        // `HTTP_PROXY` only in `Host` networking mode (Issue #286, AGENTS.md §1).
+        let (handle, port, transparent_ports) =
+            if let Some((live_linux, sandbox_ip)) = transparent_sandbox_ip {
+                let (h, tp) = crate::egress_proxy::register_transparent_sandbox(
+                    live_linux,
+                    sandbox_ip,
+                    proxy_policy,
+                    Some(audit),
+                )
+                .map_err(GVisorRuntimeError::InvalidBundle)?;
+                (h, None, Some(tp))
+            } else {
+                let bind_addr = SocketAddr::new(bind_ip, 0);
+                let h = EgressProxyServer::spawn_tcp(bind_addr, proxy_policy, Some(audit))?;
+                let p = h.local_addr().map(|a| a.port());
+                (h, p, None)
+            };
 
-        let ca_dst = rootfs_dir.join(GVISOR_PROXY_CA_REL);
-        if let Some(parent) = ca_dst.parent() {
-            fs::create_dir_all(parent)?;
+        let needs_mitm_ca = crate::egress_proxy::policy_requires_mitm_ca(&normalized);
+        if needs_mitm_ca {
+            let ca_dst = rootfs_dir.join(GVISOR_PROXY_CA_REL);
+            if let Some(parent) = ca_dst.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&ca_dst, handle.ca_cert_pem())?;
         }
-        fs::write(&ca_dst, handle.ca_cert_pem())?;
 
-        proxy_env.insert("HTTP_PROXY".to_owned(), proxy_url.clone());
-        proxy_env.insert("HTTPS_PROXY".to_owned(), proxy_url.clone());
-        proxy_env.insert("http_proxy".to_owned(), proxy_url.clone());
-        proxy_env.insert("https_proxy".to_owned(), proxy_url);
-        proxy_env.insert("NO_PROXY".to_owned(), "127.0.0.1,localhost".to_owned());
-        proxy_env.insert("SSL_CERT_FILE".to_owned(), GVISOR_PROXY_CA_PATH.to_owned());
-        proxy_env.insert(
-            "NODE_EXTRA_CA_CERTS".to_owned(),
-            GVISOR_PROXY_CA_PATH.to_owned(),
-        );
-        proxy_env.insert("CURL_CA_BUNDLE".to_owned(), GVISOR_PROXY_CA_PATH.to_owned());
-        proxy_env.insert(
-            "REQUESTS_CA_BUNDLE".to_owned(),
-            GVISOR_PROXY_CA_PATH.to_owned(),
-        );
+        if let Some(p) = port {
+            let proxy_url = format!("http://{advertise_ip}:{p}");
+            proxy_env.insert("HTTP_PROXY".to_owned(), proxy_url.clone());
+            proxy_env.insert("HTTPS_PROXY".to_owned(), proxy_url.clone());
+            proxy_env.insert("http_proxy".to_owned(), proxy_url.clone());
+            proxy_env.insert("https_proxy".to_owned(), proxy_url);
+            proxy_env.insert("NO_PROXY".to_owned(), "127.0.0.1,localhost".to_owned());
+        }
+        if needs_mitm_ca {
+            proxy_env.insert("SSL_CERT_FILE".to_owned(), GVISOR_PROXY_CA_PATH.to_owned());
+            proxy_env.insert(
+                "NODE_EXTRA_CA_CERTS".to_owned(),
+                GVISOR_PROXY_CA_PATH.to_owned(),
+            );
+            proxy_env.insert("CURL_CA_BUNDLE".to_owned(), GVISOR_PROXY_CA_PATH.to_owned());
+            proxy_env.insert(
+                "REQUESTS_CA_BUNDLE".to_owned(),
+                GVISOR_PROXY_CA_PATH.to_owned(),
+            );
+        }
 
         Ok(StartedGVisorProxy {
             handle: Some(handle),
             env: proxy_env,
-            port: Some(port),
+            port,
+            transparent_ports,
         })
     }
 
@@ -4632,6 +4693,7 @@ impl GVisorRuntime {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn setup_network_and_proxy(
         &mut self,
         id: &SandboxId,
@@ -4641,27 +4703,58 @@ impl GVisorRuntime {
         effective_net_mode: GVisorNetworkMode,
     ) -> Result<PreparedGVisorNetwork, GVisorRuntimeError> {
         if effective_net_mode == GVisorNetworkMode::Sandbox {
-            let bind_ip = match self.config.network_backend {
-                GVisorNetworkBackend::LinuxSystem => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                GVisorNetworkBackend::DryRun => IpAddr::V4(Ipv4Addr::LOCALHOST),
-            };
-            let StartedGVisorProxy {
-                handle: mut proxy_handle,
-                env: mut proxy_env,
-                port: proxy_port,
-            } = self.start_egress_proxy_if_needed(
-                id,
-                policy,
-                rootfs_dir,
-                bind_ip,
-                IpAddr::V4(Ipv4Addr::LOCALHOST),
-            )?;
+            let live_linux_tproxy =
+                self.config.network_backend == GVisorNetworkBackend::LinuxSystem;
+            let needs_l7_proxy = Self::policy_uses_builtin_proxy(policy);
 
-            match self
-                .platform
-                .acquire_network(&policy.network, proxy_port, bundle_dir)
-            {
+            let (mut proxy_handle, mut proxy_env, proxy_port, transparent_ports) =
+                if needs_l7_proxy && live_linux_tproxy {
+                    let tp = crate::egress_proxy::ensure_live_tproxy_ports()
+                        .map_err(GVisorRuntimeError::InvalidBundle)?;
+                    (None, BTreeMap::new(), None, Some(tp))
+                } else {
+                    let StartedGVisorProxy {
+                        handle,
+                        env,
+                        port,
+                        transparent_ports,
+                    } = self.start_egress_proxy_if_needed(
+                        id,
+                        policy,
+                        rootfs_dir,
+                        IpAddr::V4(Ipv4Addr::LOCALHOST),
+                        IpAddr::V4(Ipv4Addr::LOCALHOST),
+                        Some((false, IpAddr::V4(Ipv4Addr::LOCALHOST))),
+                    )?;
+                    (handle, env, port, transparent_ports)
+                };
+
+            match self.platform.acquire_network_with_transparent(
+                &policy.network,
+                proxy_port,
+                transparent_ports,
+                bundle_dir,
+            ) {
                 Ok(att) => {
+                    if needs_l7_proxy && live_linux_tproxy {
+                        match self.start_egress_proxy_if_needed(
+                            id,
+                            policy,
+                            rootfs_dir,
+                            IpAddr::V4(Ipv4Addr::LOCALHOST),
+                            IpAddr::V4(Ipv4Addr::LOCALHOST),
+                            Some((true, IpAddr::V4(att.container_ip))),
+                        ) {
+                            Ok(started) => {
+                                proxy_handle = started.handle;
+                                proxy_env = started.env;
+                            }
+                            Err(err) => {
+                                self.platform.release_network(&att);
+                                return Err(err);
+                            }
+                        }
+                    }
                     if let Some(port) = proxy_port {
                         let proxy_url = format!("http://{}:{port}", att.host_ip);
                         proxy_env.insert("HTTP_PROXY".to_owned(), proxy_url.clone());
@@ -4705,6 +4798,7 @@ impl GVisorRuntime {
                 rootfs_dir,
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
+                None,
             )?;
             return Ok(PreparedGVisorNetwork {
                 network: None,
@@ -5611,7 +5705,10 @@ impl RuntimeControl for GVisorRuntime {
             host_veth: prepared.network.as_ref().map(|a| a.host_veth.clone()),
             container_veth: prepared.network.as_ref().map(|a| a.container_veth.clone()),
             nft_table: prepared.network.as_ref().map(|a| a.nft_table.clone()),
-            proxy_port: prepared.network.as_ref().and_then(|a| a.proxy_port),
+            proxy_port: prepared.network.as_ref().and_then(|a| {
+                a.proxy_port
+                    .or_else(|| a.transparent_egress.map(|tp| tp.tproxy_port))
+            }),
             share_host_network: prepared.effective_network_mode == GVisorNetworkMode::Host,
             pinned_cpus: prepared
                 .pinned_cpus
@@ -7186,7 +7283,10 @@ impl GVisorRuntime {
             host_veth: network.as_ref().map(|a| a.host_veth.clone()),
             container_veth: network.as_ref().map(|a| a.container_veth.clone()),
             nft_table: network.as_ref().map(|a| a.nft_table.clone()),
-            proxy_port: network.as_ref().and_then(|a| a.proxy_port),
+            proxy_port: network.as_ref().and_then(|a| {
+                a.proxy_port
+                    .or_else(|| a.transparent_egress.map(|tp| tp.tproxy_port))
+            }),
             share_host_network: effective_network_mode == GVisorNetworkMode::Host,
             pinned_cpus: pinned_cpus
                 .as_ref()
@@ -7354,8 +7454,6 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn mock_runsc_exercises_gpu_slots_sub_core_exec_fs_and_checkpoint_restore() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let root = temp_dir("mabox-gvisor-mock");
         let mock_bin = root.join("mock-runsc.sh");
         let log_file = root.join("runsc.log");
@@ -7363,8 +7461,7 @@ mod tests {
             "#!/bin/sh\necho \"$*\" >> {}\nfor a in \"$@\"; do\n  case \"$a\" in\n    exec)\n      echo \"gvisor-exec-ok\"\n      exit 0\n      ;;\n  esac\ndone\nexit 0\n",
             log_file.display()
         );
-        fs::write(&mock_bin, script).expect("write mock runsc");
-        fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::test_script_util::write_executable_test_script(&mock_bin, script);
 
         let base_rootfs = root.join("base-rootfs");
         fs::create_dir_all(base_rootfs.join("etc")).expect("mkdir etc");
@@ -7511,14 +7608,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn shared_gpu_allocator_prevents_cross_shard_double_allocation_and_releases_on_errors() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let root = temp_dir("mabox-gvisor-shared-gpu");
         let mock_bin = root.join("mock-runsc.sh");
         // Fail on `delete` to verify destroy still releases GPUs & removes sandbox record.
         let script = "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"delete\" ]; then echo \"already gone\" >&2; exit 1; fi\ndone\nexit 0\n";
-        fs::write(&mock_bin, script).expect("write mock runsc");
-        fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::test_script_util::write_executable_test_script(&mock_bin, script);
 
         let base_rootfs = root.join("base-rootfs");
         fs::create_dir_all(&base_rootfs).expect("mkdir rootfs");
@@ -7607,15 +7701,12 @@ mod tests {
 
     #[cfg(unix)]
     fn write_mock_runsc(dir: &Path, log_file: &Path) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let mock_bin = dir.join("mock-runsc.sh");
         let script = format!(
             "#!/bin/sh\necho \"$*\" >> {}\nfor a in \"$@\"; do\n  case \"$a\" in\n    exec)\n      echo \"gvisor-exec-ok\"\n      exit 0\n      ;;\n  esac\ndone\nexit 0\n",
             log_file.display()
         );
-        fs::write(&mock_bin, script).expect("write mock runsc");
-        fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::test_script_util::write_executable_test_script(&mock_bin, script);
         mock_bin
     }
 
@@ -7735,6 +7826,7 @@ mod tests {
             host_ip,
             container_ip,
             proxy_port: Some(19443),
+            transparent_egress: None,
             imds_blocked: true,
             nft_table: "mbx_gv_fw_1".to_owned(),
             ruleset_path: PathBuf::from("/tmp/nftables.conf"),
@@ -7865,7 +7957,8 @@ mod tests {
         assert_eq!(rt.available_gpus(), 0);
         let net = rt.network_attachment(&svc_id).expect("veth attachment");
         assert!(net.imds_blocked);
-        assert!(net.proxy_port.is_some());
+        assert!(net.proxy_port.is_none());
+        assert!(net.transparent_egress.is_some());
         assert_eq!(
             rt.ingress_target(&svc_id),
             Some(SandboxIngressTarget::DirectTcp {
@@ -7899,10 +7992,13 @@ mod tests {
         assert!(envs.iter().any(|v| v == "MODEL_ENV=fp16"));
         assert!(envs.iter().any(|v| v == "PORT=8080"));
         assert!(envs.iter().any(|v| v == "NVIDIA_VISIBLE_DEVICES=gpu-0"));
-        assert!(envs.iter().any(|v| {
-            v.as_str()
-                .is_some_and(|s| s.starts_with("HTTPS_PROXY=http://10.201."))
-        }));
+        assert!(
+            !envs.iter().any(|v| {
+                v.as_str()
+                    .is_some_and(|s| s.starts_with("HTTP_PROXY=") || s.starts_with("HTTPS_PROXY="))
+            }),
+            "Sandbox transparent L7 must not inject HTTP_PROXY/HTTPS_PROXY: {envs:?}"
+        );
         assert!(
             envs.iter()
                 .any(|v| v == "SSL_CERT_FILE=/etc/mabox/proxy-ca.pem")
@@ -8078,7 +8174,6 @@ mod tests {
         use mabox_storage::{
             ArtifactBackend, FilesystemObjectStore, LayerStoreConfig, ObjectArtifactBackend,
         };
-        use std::os::unix::fs::PermissionsExt as _;
 
         let root = temp_dir("gvisor-engine-kit");
         let base_rootfs = root.join("base-rootfs");
@@ -8087,7 +8182,7 @@ mod tests {
 
         // Mock `runsc` supporting `run`, `state`, `checkpoint`, `restore`, `kill`, `delete`.
         let mock_runsc = root.join("mock-runsc.sh");
-        fs::write(
+        crate::test_script_util::write_executable_test_script(
             &mock_runsc,
             r#"#!/bin/sh
 set -eu
@@ -8155,9 +8250,7 @@ case "$CMD" in
     ;;
 esac
 "#,
-        )
-        .expect("write mock runsc");
-        fs::set_permissions(&mock_runsc, fs::Permissions::from_mode(0o755)).expect("chmod mock");
+        );
 
         let remote: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(
             FilesystemObjectStore::new(root.join("remote-cas")),
@@ -8441,13 +8534,11 @@ esac
     #[cfg(unix)]
     #[test]
     fn gvisor_quarantined_reattach_preserves_fence_and_failed_pause_keeps_quarantine() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = temp_dir("gv-quarantine-reattach");
         let base_rootfs = dir.join("base-rootfs");
         fs::create_dir_all(base_rootfs.join("etc")).expect("mkdir etc");
         let mock_runsc = dir.join("mock-runsc.sh");
-        fs::write(
+        crate::test_script_util::write_executable_test_script(
             &mock_runsc,
             r#"#!/bin/sh
 ROOT=""
@@ -8491,9 +8582,7 @@ case "$CMD" in
     ;;
 esac
 "#,
-        )
-        .expect("write mock runsc");
-        fs::set_permissions(&mock_runsc, fs::Permissions::from_mode(0o755)).expect("chmod mock");
+        );
 
         let make_cfg = || {
             let mut cfg = GVisorRuntimeConfig::new(&mock_runsc, &dir, dir.join("state"))
@@ -8554,8 +8643,6 @@ esac
         fail_checkpoint_flag: Option<&Path>,
         pid: u32,
     ) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let script_path = root.join(format!("mock-gpu-runsc-{pid}.sh"));
         let fail_cp_check = fail_checkpoint_flag.map_or_else(String::new, |p| {
             format!(
@@ -8648,8 +8735,7 @@ esac
             pid = pid,
             fail_cp_check = fail_cp_check,
         );
-        fs::write(&script_path, script).expect("write mock gpu runsc");
-        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).expect("chmod runsc");
+        crate::test_script_util::write_executable_test_script(&script_path, script);
         script_path
     }
 
@@ -8660,8 +8746,6 @@ esac
         cuda_log: &Path,
         fail_action: Option<&str>,
     ) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let bin_path = root.join(name);
         let fail_case = fail_action.map_or_else(String::new, |act| {
             format!(
@@ -8685,8 +8769,7 @@ done
             log = cuda_log.display(),
             fail_case = fail_case,
         );
-        fs::write(&bin_path, script).expect("write mock cuda-checkpoint");
-        fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755)).expect("chmod cuda");
+        crate::test_script_util::write_executable_test_script(&bin_path, script);
         bin_path
     }
 
@@ -9403,7 +9486,6 @@ done
         use mabox_storage::{
             ArtifactBackend, FilesystemObjectStore, LayerStoreConfig, ObjectArtifactBackend,
         };
-        use std::os::unix::fs::PermissionsExt;
 
         let dir = temp_dir("erofs-p0-e2e");
         let src_rootfs = dir.join("src-rootfs");
@@ -9439,7 +9521,7 @@ done
         // Mock modern `runsc` advertising release-20250115.0 + --overlay2 & recording invocations.
         let runsc_log = dir.join("runsc-modern.log");
         let mock_modern = dir.join("mock-runsc-modern.sh");
-        fs::write(
+        crate::test_script_util::write_executable_test_script(
             &mock_modern,
             format!(
                 r#"#!/bin/sh
@@ -9470,9 +9552,7 @@ exit 0
 "#,
                 runsc_log.display()
             ),
-        )
-        .expect("write modern runsc");
-        fs::set_permissions(&mock_modern, fs::Permissions::from_mode(0o755)).expect("chmod");
+        );
 
         // Cold Node 2 has NO local copy of the `.erofs` blob — hydrates lazily via RootfsChunkIndex!
         let store_node2 = LayerStore::with_backend(
@@ -9616,12 +9696,10 @@ exit 0
 
         // Graceful fallback when `runsc` is legacy (`release-20220101.0`, no EROFS support).
         let mock_legacy = dir.join("mock-runsc-legacy.sh");
-        fs::write(
+        crate::test_script_util::write_executable_test_script(
             &mock_legacy,
             "#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in\n    --version) echo \"runsc version release-20220101.0\"; exit 0 ;;\n    --help) echo \"Usage: runsc\"; exit 0 ;;\n  esac\ndone\nexit 0\n",
-        )
-        .expect("write legacy runsc");
-        fs::set_permissions(&mock_legacy, fs::Permissions::from_mode(0o755)).expect("chmod");
+        );
         let mut legacy_cfg = GVisorRuntimeConfig::new(&mock_legacy, &dir, dir.join("legacy-state"))
             .with_overlayfs(false);
         legacy_cfg.default_rootfs_dir = Some(src_rootfs);
@@ -9911,8 +9989,6 @@ exit 0
     #[cfg(unix)]
     #[test]
     fn drop_releases_live_sandboxes_and_shared_gpus_when_not_upgrading() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir =
             std::env::temp_dir().join(format!("mabox-gvisor-drop-cleanup-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -9921,7 +9997,7 @@ exit 0
         fs::create_dir_all(&base_rootfs).expect("mkdir rootfs");
         let log_file = dir.join("runsc.log");
         let mock_runsc = dir.join("mock-runsc.sh");
-        fs::write(
+        crate::test_script_util::write_executable_test_script(
             &mock_runsc,
             format!(
                 r#"#!/bin/sh
@@ -9930,9 +10006,7 @@ exit 0
 "#,
                 log_file.display()
             ),
-        )
-        .expect("write mock runsc");
-        fs::set_permissions(&mock_runsc, fs::Permissions::from_mode(0o755)).expect("chmod mock");
+        );
 
         let shared_gpus = Arc::new(Mutex::new(BTreeSet::new()));
         let mut cfg = GVisorRuntimeConfig::new(&mock_runsc, &dir, dir.join("state"))
@@ -10084,12 +10158,12 @@ exit 0
 
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt as _;
-
             let dir = temp_dir("mabox-gv-nvproxy-probe");
             let ok_runsc = dir.join("runsc-ok.sh");
-            fs::write(&ok_runsc, "#!/bin/sh\nprintf '550.54.14\\n550.90.12\\n'\n").expect("write");
-            fs::set_permissions(&ok_runsc, fs::Permissions::from_mode(0o755)).expect("chmod");
+            crate::test_script_util::write_executable_test_script(
+                &ok_runsc,
+                "#!/bin/sh\nprintf '550.54.14\\n550.90.12\\n'\n",
+            );
             assert_eq!(
                 probe_runsc_nvproxy_driver_match(&ok_runsc, "550.144.03"),
                 Some(NvproxyDriverMatch::SameBranchFallback {
@@ -10099,8 +10173,10 @@ exit 0
             );
 
             let fail_runsc = dir.join("runsc-fail.sh");
-            fs::write(&fail_runsc, "#!/bin/sh\nexit 1\n").expect("write");
-            fs::set_permissions(&fail_runsc, fs::Permissions::from_mode(0o755)).expect("chmod");
+            crate::test_script_util::write_executable_test_script(
+                &fail_runsc,
+                "#!/bin/sh\nexit 1\n",
+            );
             assert_eq!(
                 probe_runsc_nvproxy_driver_match(&fail_runsc, "550.144.03"),
                 None
@@ -10583,15 +10659,13 @@ exit 0
 
         let runsc_invocations = dir.join("runsc-292.log");
         let mock_modern = dir.join("mock-runsc-modern.sh");
-        fs::write(
+        crate::test_script_util::write_executable_test_script(
             &mock_modern,
             format!(
                 "#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in\n    --version) echo \"runsc version release-20261214.0\"; exit 0 ;;\n    --help) echo \"Usage: runsc --overlay2=root:self (erofs supported)\"; exit 0 ;;\n  esac\ndone\necho \"INVOCATION: $*\" >> '{}'\nexit 0\n",
                 runsc_invocations.display()
             ),
-        )
-        .expect("write modern runsc");
-        fs::set_permissions(&mock_modern, fs::Permissions::from_mode(0o755)).expect("chmod");
+        );
 
         let remote: Arc<dyn mabox_storage::ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(
             mabox_storage::FilesystemObjectStore::new(dir.join("storage/objects")),
@@ -10847,12 +10921,10 @@ exit 0
         //    must unpack `rootfs_digest` tar with symlinks (`/bin -> usr/bin`, `/bin/sh`) intact
         //    and without `.gvisor.filestore.*`.
         let mock_legacy = dir.join("mock-runsc-no-erofs.sh");
-        fs::write(
+        crate::test_script_util::write_executable_test_script(
             &mock_legacy,
             "#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in\n    --version) echo \"runsc version release-20220101.0\"; exit 0 ;;\n    --help) echo \"Usage: runsc\"; exit 0 ;;\n  esac\ndone\nexit 0\n",
-        )
-        .expect("write legacy runsc");
-        fs::set_permissions(&mock_legacy, fs::Permissions::from_mode(0o755)).expect("chmod");
+        );
         let legacy_cfg = GVisorRuntimeConfig::new(&mock_legacy, &dir, dir.join("gv-fallback"))
             .with_overlayfs(false)
             .with_storage(storage);
@@ -10886,6 +10958,102 @@ exit 0
             "tar fallback must exclude .gvisor.filestore* artifacts"
         );
         rt_fallback.destroy(&sb_fb).expect("destroy sb_fb");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gvisor_accessors_and_oci_spec_limits_cover_runsc_bin_contains_sandbox_and_rlimits() {
+        let dir =
+            std::env::temp_dir().join(format!("mabox-gvisor-accessors-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let custom_runsc = dir.join("custom-runsc");
+        let mut cfg = GVisorRuntimeConfig::new(&custom_runsc, &dir, dir.join("state"));
+        cfg.network_backend = GVisorNetworkBackend::DryRun;
+        let rt = GVisorRuntime::new(cfg);
+        assert_eq!(rt.runsc_bin(), custom_runsc.as_path());
+
+        let missing = SandboxId::new("sb-gv-missing").expect("id");
+        assert!(!rt.contains_sandbox(&missing));
+
+        let policy = SandboxPolicy {
+            shm_size_bytes: Some(134_217_728),
+            pids_limit: Some(512),
+            rlimit_nofile: Some(65_536),
+            ..SandboxPolicy::default()
+        };
+        let spec = SandboxSpec {
+            image_ref: "alpine:latest".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(5),
+        };
+        let doc = build_gvisor_oci_spec_json_with_options(
+            "sb-gv-spec",
+            &spec,
+            &policy,
+            &[],
+            GVisorNetworkMode::Sandbox,
+            1024,
+            &GVisorSpecOverrides::default(),
+        );
+        assert_eq!(doc["linux"]["resources"]["pids"]["limit"], json!(512));
+        assert_eq!(doc["process"]["rlimits"][0]["type"], json!("RLIMIT_NOFILE"));
+        assert_eq!(doc["process"]["rlimits"][0]["hard"], json!(65_536));
+        assert_eq!(doc["process"]["rlimits"][0]["soft"], json!(65_536));
+        let shm_mount = doc["mounts"]
+            .as_array()
+            .expect("mounts")
+            .iter()
+            .find(|m| m["destination"] == json!("/dev/shm"))
+            .expect("/dev/shm mount");
+        assert!(
+            shm_mount["options"]
+                .as_array()
+                .expect("shm options")
+                .iter()
+                .any(|o| o == &json!("size=134217728"))
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gvisor_contains_sandbox_tracks_launched_and_destroyed_sandboxes() {
+        let dir =
+            std::env::temp_dir().join(format!("mabox-gvisor-contains-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let mock_runsc = dir.join("mock-runsc.sh");
+        crate::test_script_util::write_executable_test_script(&mock_runsc, "#!/bin/sh\nexit 0\n");
+
+        let mut cfg =
+            GVisorRuntimeConfig::new(&mock_runsc, &dir, dir.join("state")).with_overlayfs(false);
+        cfg.network_backend = GVisorNetworkBackend::DryRun;
+        let mut rt = GVisorRuntime::new(cfg);
+
+        let sb = SandboxId::new("sb-gv-contains").expect("id");
+        assert!(!rt.contains_sandbox(&sb));
+        let rootfs = dir.join("rootfs");
+        fs::create_dir_all(&rootfs).expect("mkdir rootfs");
+        let spec = SandboxSpec {
+            image_ref: rootfs.display().to_string(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(5),
+        };
+        rt.launch_with_policy(&sb, &spec, &SandboxPolicy::default())
+            .expect("launch");
+        assert!(rt.contains_sandbox(&sb));
+        rt.destroy(&sb).expect("destroy");
+        assert!(!rt.contains_sandbox(&sb));
 
         let _ = fs::remove_dir_all(&dir);
     }

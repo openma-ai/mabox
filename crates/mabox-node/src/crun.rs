@@ -215,6 +215,8 @@ pub struct CrunNetworkAttachment {
     pub container_ip: Ipv4Addr,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transparent_egress: Option<crate::engine_kit::TransparentEgressPorts>,
     pub imds_blocked: bool,
     pub nft_table: String,
     pub ruleset_path: PathBuf,
@@ -231,6 +233,7 @@ impl From<&VethSlotAttachment> for CrunNetworkAttachment {
             host_ip: att.host_ip,
             container_ip: att.container_ip,
             proxy_port: att.proxy_port,
+            transparent_egress: att.transparent_egress,
             imds_blocked: att.imds_blocked,
             nft_table: att.nft_table.clone(),
             ruleset_path: att.ruleset_path.clone(),
@@ -2552,6 +2555,7 @@ struct StartedCrunProxy {
     handle: Option<ProxyServerHandle>,
     env: BTreeMap<String, String>,
     port: Option<u16>,
+    transparent_ports: Option<crate::engine_kit::TransparentEgressPorts>,
 }
 
 /// Production daemonless hardened Linux OCI container runtime (`crun`).
@@ -2572,6 +2576,26 @@ impl CrunRuntime {
     /// Creates a new [`CrunRuntime`], initializing its bundle, OCI cache,
     /// `crun` state directories, and shared [`EnginePlatform`].
     ///
+    /// Returns the `crun` binary path configured for this runtime.
+    #[must_use]
+    pub fn crun_bin(&self) -> &Path {
+        &self.config.crun_bin
+    }
+
+    /// Returns the `crun --root` state directory configured for this runtime.
+    #[must_use]
+    pub fn state_root(&self) -> &Path {
+        &self.state_root
+    }
+
+    /// Returns `true` when `id` is tracked by this runtime.
+    #[must_use]
+    pub fn contains_sandbox(&self, id: &SandboxId) -> bool {
+        self.sandboxes
+            .lock()
+            .is_ok_and(|guard| guard.contains_key(id.as_str()))
+    }
+
     /// # Errors
     ///
     /// Returns [`CrunRuntimeError::Io`] if working directories cannot be created.
@@ -3279,6 +3303,7 @@ impl CrunRuntime {
             rootfs_digest: Some(rootfs_digest),
             erofs_digest,
             erofs_chunk_index_digest,
+            artifacts_by_format: BTreeMap::new(),
             golden_snapshot: None,
             compat_class_id: None,
             golden_vcpu_count: None,
@@ -3413,6 +3438,7 @@ impl CrunRuntime {
                     host_ip,
                     container_ip,
                     proxy_port: rec.proxy_port,
+                    transparent_egress: None,
                     imds_blocked: true,
                     nft_table,
                     ruleset_path: rec.bundle_dir.join("nftables.conf"),
@@ -3741,6 +3767,7 @@ impl CrunRuntime {
         rootfs_dir: &Path,
         bind_ip: IpAddr,
         advertise_ip: IpAddr,
+        transparent_sandbox_ip: Option<(bool, IpAddr)>,
     ) -> Result<StartedCrunProxy, CrunRuntimeError> {
         let mut normalized = policy.clone();
         normalized.ensure_secret_placeholders();
@@ -3779,44 +3806,63 @@ impl CrunRuntime {
             }
         });
 
-        let bind_addr = SocketAddr::new(bind_ip, 0);
-        let handle = EgressProxyServer::spawn_tcp(bind_addr, proxy_policy, Some(audit))?;
-        let Some(bound_addr) = handle.local_addr() else {
-            let mut handle = handle;
-            handle.shutdown();
-            return Err(CrunRuntimeError::Config(
-                "TCP egress proxy did not report a bound local address".to_owned(),
-            ));
-        };
-        let port = bound_addr.port();
-        let proxy_url = format!("http://{advertise_ip}:{port}");
+        // Auto-promote host-wide shared pure transparent L7 interception
+        // (`IP_TRANSPARENT` `TPROXY` + first-byte protocol sniffing for
+        // arbitrary TCP ports + managed DNS, ZERO `HTTP_PROXY` env vars)
+        // whenever `VethNftables` isolation is active; fall back to explicit
+        // `HTTP_PROXY` only in `Host` networking mode (Issue #286, AGENTS.md §1).
+        let (handle, port, transparent_ports) =
+            if let Some((live_linux, sandbox_ip)) = transparent_sandbox_ip {
+                let (h, tp) = crate::egress_proxy::register_transparent_sandbox(
+                    live_linux,
+                    sandbox_ip,
+                    proxy_policy,
+                    Some(audit),
+                )
+                .map_err(CrunRuntimeError::Config)?;
+                (h, None, Some(tp))
+            } else {
+                let bind_addr = SocketAddr::new(bind_ip, 0);
+                let h = EgressProxyServer::spawn_tcp(bind_addr, proxy_policy, Some(audit))?;
+                let p = h.local_addr().map(|a| a.port());
+                (h, p, None)
+            };
 
-        let ca_dst = rootfs_dir.join(CRUN_PROXY_CA_REL);
-        if let Some(parent) = ca_dst.parent() {
-            fs::create_dir_all(parent)?;
+        let needs_mitm_ca = crate::egress_proxy::policy_requires_mitm_ca(&normalized);
+        if needs_mitm_ca {
+            let ca_dst = rootfs_dir.join(CRUN_PROXY_CA_REL);
+            if let Some(parent) = ca_dst.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&ca_dst, handle.ca_cert_pem())?;
         }
-        fs::write(&ca_dst, handle.ca_cert_pem())?;
 
-        proxy_env.insert("HTTP_PROXY".to_owned(), proxy_url.clone());
-        proxy_env.insert("HTTPS_PROXY".to_owned(), proxy_url.clone());
-        proxy_env.insert("http_proxy".to_owned(), proxy_url.clone());
-        proxy_env.insert("https_proxy".to_owned(), proxy_url);
-        proxy_env.insert("NO_PROXY".to_owned(), "127.0.0.1,localhost".to_owned());
-        proxy_env.insert("SSL_CERT_FILE".to_owned(), CRUN_PROXY_CA_PATH.to_owned());
-        proxy_env.insert(
-            "NODE_EXTRA_CA_CERTS".to_owned(),
-            CRUN_PROXY_CA_PATH.to_owned(),
-        );
-        proxy_env.insert("CURL_CA_BUNDLE".to_owned(), CRUN_PROXY_CA_PATH.to_owned());
-        proxy_env.insert(
-            "REQUESTS_CA_BUNDLE".to_owned(),
-            CRUN_PROXY_CA_PATH.to_owned(),
-        );
+        if let Some(p) = port {
+            let proxy_url = format!("http://{advertise_ip}:{p}");
+            proxy_env.insert("HTTP_PROXY".to_owned(), proxy_url.clone());
+            proxy_env.insert("HTTPS_PROXY".to_owned(), proxy_url.clone());
+            proxy_env.insert("http_proxy".to_owned(), proxy_url.clone());
+            proxy_env.insert("https_proxy".to_owned(), proxy_url);
+            proxy_env.insert("NO_PROXY".to_owned(), "127.0.0.1,localhost".to_owned());
+        }
+        if needs_mitm_ca {
+            proxy_env.insert("SSL_CERT_FILE".to_owned(), CRUN_PROXY_CA_PATH.to_owned());
+            proxy_env.insert(
+                "NODE_EXTRA_CA_CERTS".to_owned(),
+                CRUN_PROXY_CA_PATH.to_owned(),
+            );
+            proxy_env.insert("CURL_CA_BUNDLE".to_owned(), CRUN_PROXY_CA_PATH.to_owned());
+            proxy_env.insert(
+                "REQUESTS_CA_BUNDLE".to_owned(),
+                CRUN_PROXY_CA_PATH.to_owned(),
+            );
+        }
 
         Ok(StartedCrunProxy {
             handle: Some(handle),
             env: proxy_env,
-            port: Some(port),
+            port,
+            transparent_ports,
         })
     }
 
@@ -4456,44 +4502,98 @@ impl CrunRuntime {
         let share_host_network = effective_net_mode == CrunNetworkMode::Host;
 
         if effective_net_mode == CrunNetworkMode::VethNftables {
-            let bind_ip = match self.config.network_backend {
-                CrunNetworkBackend::LinuxSystem => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                CrunNetworkBackend::DryRun => IpAddr::V4(Ipv4Addr::LOCALHOST),
-            };
-            let proxy_res = self.start_egress_proxy_if_needed(
-                id,
-                policy,
-                &rootfs_dir,
-                bind_ip,
-                IpAddr::V4(Ipv4Addr::LOCALHOST),
-            );
-            let StartedCrunProxy {
-                handle: p_handle,
-                env: mut p_env,
-                port: proxy_port,
-            } = match proxy_res {
-                Ok(v) => v,
-                Err(err) => {
-                    if let Some(vfs_mgr) = &self.config.vfs_manager {
-                        vfs_mgr.teardown_sandbox(&id_str, None);
-                    }
-                    if overlay_mounted {
-                        unmount_overlay_if_mounted(&rootfs_dir);
-                    }
-                    if let Some(d) = erofs_lease_digest.take() {
-                        self.erofs_mounts.release(&d);
-                    }
-                    let _ = fs::remove_dir_all(&bundle_dir);
-                    return Err(err);
-                }
-            };
-            proxy_handle = p_handle;
+            let live_linux_tproxy = self.config.network_backend == CrunNetworkBackend::LinuxSystem;
+            let needs_l7_proxy = Self::policy_uses_builtin_proxy(policy);
 
-            match self
-                .platform
-                .acquire_network(&policy.network, proxy_port, &bundle_dir)
-            {
+            let (mut p_handle, mut p_env, proxy_port, transparent_ports) =
+                if needs_l7_proxy && live_linux_tproxy {
+                    let tp = match crate::egress_proxy::ensure_live_tproxy_ports() {
+                        Ok(tp) => tp,
+                        Err(err) => {
+                            if let Some(vfs_mgr) = &self.config.vfs_manager {
+                                vfs_mgr.teardown_sandbox(&id_str, None);
+                            }
+                            if overlay_mounted {
+                                unmount_overlay_if_mounted(&rootfs_dir);
+                            }
+                            if let Some(d) = erofs_lease_digest.take() {
+                                self.erofs_mounts.release(&d);
+                            }
+                            let _ = fs::remove_dir_all(&bundle_dir);
+                            return Err(CrunRuntimeError::Config(err));
+                        }
+                    };
+                    (None, BTreeMap::new(), None, Some(tp))
+                } else {
+                    let proxy_res = self.start_egress_proxy_if_needed(
+                        id,
+                        policy,
+                        &rootfs_dir,
+                        IpAddr::V4(Ipv4Addr::LOCALHOST),
+                        IpAddr::V4(Ipv4Addr::LOCALHOST),
+                        Some((false, IpAddr::V4(Ipv4Addr::LOCALHOST))),
+                    );
+                    let StartedCrunProxy {
+                        handle,
+                        env,
+                        port,
+                        transparent_ports,
+                    } = match proxy_res {
+                        Ok(v) => v,
+                        Err(err) => {
+                            if let Some(vfs_mgr) = &self.config.vfs_manager {
+                                vfs_mgr.teardown_sandbox(&id_str, None);
+                            }
+                            if overlay_mounted {
+                                unmount_overlay_if_mounted(&rootfs_dir);
+                            }
+                            if let Some(d) = erofs_lease_digest.take() {
+                                self.erofs_mounts.release(&d);
+                            }
+                            let _ = fs::remove_dir_all(&bundle_dir);
+                            return Err(err);
+                        }
+                    };
+                    (handle, env, port, transparent_ports)
+                };
+
+            match self.platform.acquire_network_with_transparent(
+                &policy.network,
+                proxy_port,
+                transparent_ports,
+                &bundle_dir,
+            ) {
                 Ok(att) => {
+                    if needs_l7_proxy && live_linux_tproxy {
+                        match self.start_egress_proxy_if_needed(
+                            id,
+                            policy,
+                            &rootfs_dir,
+                            IpAddr::V4(Ipv4Addr::LOCALHOST),
+                            IpAddr::V4(Ipv4Addr::LOCALHOST),
+                            Some((true, IpAddr::V4(att.container_ip))),
+                        ) {
+                            Ok(started) => {
+                                p_handle = started.handle;
+                                p_env = started.env;
+                            }
+                            Err(err) => {
+                                self.platform.release_network(&att);
+                                if let Some(vfs_mgr) = &self.config.vfs_manager {
+                                    vfs_mgr.teardown_sandbox(&id_str, None);
+                                }
+                                if overlay_mounted {
+                                    unmount_overlay_if_mounted(&rootfs_dir);
+                                }
+                                if let Some(d) = erofs_lease_digest.take() {
+                                    self.erofs_mounts.release(&d);
+                                }
+                                let _ = fs::remove_dir_all(&bundle_dir);
+                                return Err(err);
+                            }
+                        }
+                    }
+                    proxy_handle = p_handle;
                     if let Some(port) = proxy_port {
                         let proxy_url = format!("http://{}:{port}", att.host_ip);
                         p_env.insert("HTTP_PROXY".to_owned(), proxy_url.clone());
@@ -4509,7 +4609,7 @@ impl CrunRuntime {
                     net_attachment = Some(att);
                 }
                 Err(err) => {
-                    if let Some(mut h) = proxy_handle {
+                    if let Some(mut h) = p_handle {
                         h.shutdown();
                     }
                     if let Some(vfs_mgr) = &self.config.vfs_manager {
@@ -4536,6 +4636,7 @@ impl CrunRuntime {
                 &rootfs_dir,
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
+                None,
             )?;
             proxy_handle = p_handle;
             proxy_env = p_env;
@@ -4681,7 +4782,10 @@ impl CrunRuntime {
             host_veth: net_attachment.as_ref().map(|a| a.host_veth.clone()),
             container_veth: net_attachment.as_ref().map(|a| a.container_veth.clone()),
             nft_table: net_attachment.as_ref().map(|a| a.nft_table.clone()),
-            proxy_port: net_attachment.as_ref().and_then(|a| a.proxy_port),
+            proxy_port: net_attachment.as_ref().and_then(|a| {
+                a.proxy_port
+                    .or_else(|| a.transparent_egress.map(|tp| tp.tproxy_port))
+            }),
             share_host_network,
             pinned_cpus: pinned_cpus
                 .as_ref()
@@ -5245,10 +5349,8 @@ mod tests {
 
     #[cfg(unix)]
     fn write_mock_crun(dir: &Path) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let mock_crun = dir.join("mock-crun.sh");
-        fs::write(
+        crate::test_script_util::write_executable_test_script(
             &mock_crun,
             "#!/bin/sh\n\
              while [ \"$#\" -gt 0 ]; do\n\
@@ -5269,9 +5371,7 @@ mod tests {
                esac\n\
              done\n\
              exit 0\n",
-        )
-        .expect("write mock crun");
-        fs::set_permissions(&mock_crun, fs::Permissions::from_mode(0o755)).expect("chmod");
+        );
         mock_crun
     }
 
@@ -5447,6 +5547,7 @@ mod tests {
             host_ip,
             container_ip,
             proxy_port: Some(18_443),
+            transparent_egress: None,
             imds_blocked: true,
             nft_table: "mbx_crun_fw_1".to_owned(),
             ruleset_path: dir.join("nftables.conf"),
@@ -5525,8 +5626,14 @@ mod tests {
             .labels
             .insert("mabox.tenant".to_owned(), "acme".to_owned());
         let sb_id = SandboxId::new("sb-acme-1").expect("id");
+        let missing_id = SandboxId::new("sb-missing-1").expect("missing id");
+        assert_eq!(rt.crun_bin(), mock_crun.as_path());
+        assert_eq!(rt.state_root(), dir.join("scoped").join("crun-state"));
+        assert!(!rt.contains_sandbox(&sb_id));
         rt.launch_with_policy(&sb_id, &sample_spec(), &acme_policy)
             .expect("launch acme");
+        assert!(rt.contains_sandbox(&sb_id));
+        assert!(!rt.contains_sandbox(&missing_id));
 
         let res = rt
             .exec(
@@ -5753,10 +5860,12 @@ mod tests {
         assert!(handle.stat_path(CRUN_PROXY_CA_PATH).expect("ca").exists);
         assert!(handle.stat_path("/etc/resolv.conf").expect("resolv").exists);
 
-        // Verify DirectTcp ingress target & nftables IMDS block.
+        // Verify DirectTcp ingress target, transparent L7 interception (zero HTTP_PROXY),
+        // and nftables IMDS/QUIC blocks.
         let att = rt.network_attachment(&svc_id).expect("network attachment");
         assert!(att.imds_blocked);
-        assert!(att.proxy_port.is_some());
+        assert!(att.proxy_port.is_none());
+        assert!(att.transparent_egress.is_some());
         assert_eq!(
             rt.ingress_target(&svc_id),
             Some(SandboxIngressTarget::DirectTcp {
@@ -5765,9 +5874,13 @@ mod tests {
         );
         let nft_rules = fs::read_to_string(&att.ruleset_path).expect("read nft");
         assert!(nft_rules.contains("169.254.169.254 drop"));
+        assert!(nft_rules.contains("udp dport 443 drop"));
+        assert!(
+            nft_rules.contains("tcp dport != 53 meta mark set 0x4d420000 tproxy ip to 127.0.0.1:")
+        );
 
         // Verify generated OCI config.json honors ENTRYPOINT+CMD, USER, WORKDIR, RW overlay,
-        // Shadow/Memory mounts, netns path, proxy env, and zero plaintext secret leak.
+        // Shadow/Memory mounts, netns path, zero HTTP_PROXY pollution, and zero plaintext secret leak.
         let raw_cfg = fs::read_to_string(dir.join("work/bundles/sb-crun-svc-1/config.json"))
             .expect("read config.json");
         assert!(!raw_cfg.contains("ghs_real_secret_do_not_leak"));
@@ -5787,10 +5900,17 @@ mod tests {
             envs.iter()
                 .any(|e| e == "GITHUB_TOKEN=mabox_gh_placeholder")
         );
-        assert!(envs.iter().any(|e| {
-            e.as_str()
-                .is_some_and(|s| s.starts_with("HTTPS_PROXY=http://10.200."))
-        }));
+        assert!(
+            !envs.iter().any(|e| {
+                e.as_str()
+                    .is_some_and(|s| s.starts_with("HTTP_PROXY=") || s.starts_with("HTTPS_PROXY="))
+            }),
+            "VethNftables transparent L7 must not inject HTTP_PROXY/HTTPS_PROXY: {envs:?}"
+        );
+        assert!(
+            envs.iter()
+                .any(|e| e == "SSL_CERT_FILE=/etc/mabox/proxy-ca.pem")
+        );
         let mounts = parsed_cfg["mounts"].as_array().expect("mounts");
         assert!(mounts.iter().any(|m| m["destination"] == "/srv/config"));
         assert!(mounts.iter().any(|m| m["destination"] == "/cache/tmp"));
@@ -5894,15 +6014,13 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn crun_live_streaming_exec_and_targeted_process_signaling() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = unique_dir("stream-sig");
         let base_rootfs = dir.join("base-rootfs");
         fs::create_dir_all(base_rootfs.join("etc")).expect("mkdir etc");
 
         // Mock crun binary that supports streaming multi-chunk output and sleeping execs.
         let mock_crun = dir.join("mock-crun-stream.sh");
-        fs::write(
+        crate::test_script_util::write_executable_test_script(
             &mock_crun,
             "#!/bin/sh\n\
              while [ \"$#\" -gt 0 ]; do\n\
@@ -5930,9 +6048,7 @@ mod tests {
                esac\n\
              done\n\
              exit 0\n",
-        )
-        .expect("write stream mock crun");
-        fs::set_permissions(&mock_crun, fs::Permissions::from_mode(0o755)).expect("chmod");
+        );
 
         let cfg_a = CrunRuntimeConfig::new(dir.join("node-a"), &base_rootfs)
             .with_crun_bin(&mock_crun)
@@ -6083,7 +6199,6 @@ mod tests {
         use mabox_storage::{
             ArtifactBackend, FilesystemObjectStore, LayerStoreConfig, ObjectArtifactBackend,
         };
-        use std::os::unix::fs::PermissionsExt as _;
 
         let dir = unique_dir("engine-kit-e2e");
         let base_rootfs = dir.join("base-rootfs");
@@ -6091,7 +6206,7 @@ mod tests {
 
         // Mock `crun` supporting `run`, `state`, `pause`, `resume`, `kill`, `delete`.
         let mock_crun = dir.join("mock-crun.sh");
-        fs::write(
+        crate::test_script_util::write_executable_test_script(
             &mock_crun,
             r#"#!/bin/sh
 set -eu
@@ -6127,9 +6242,7 @@ case "$CMD" in
     ;;
 esac
 "#,
-        )
-        .expect("write mock crun");
-        fs::set_permissions(&mock_crun, fs::Permissions::from_mode(0o755)).expect("chmod mock");
+        );
 
         let remote: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(
             FilesystemObjectStore::new(dir.join("remote-cas")),
@@ -6390,13 +6503,11 @@ esac
     #[cfg(unix)]
     #[test]
     fn crun_quarantined_reattach_preserves_fence_and_failed_pause_keeps_quarantine() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = unique_dir("crun-quarantine-reattach");
         let base_rootfs = dir.join("base-rootfs");
         fs::create_dir_all(base_rootfs.join("etc")).expect("mkdir etc");
         let mock_crun = dir.join("mock-crun.sh");
-        fs::write(
+        crate::test_script_util::write_executable_test_script(
             &mock_crun,
             r#"#!/bin/sh
 ROOT=""
@@ -6436,9 +6547,7 @@ case "$CMD" in
     ;;
 esac
 "#,
-        )
-        .expect("write mock crun");
-        fs::set_permissions(&mock_crun, fs::Permissions::from_mode(0o755)).expect("chmod mock");
+        );
 
         let cfg = CrunRuntimeConfig::new(dir.join("work"), &base_rootfs)
             .with_crun_bin(&mock_crun)
@@ -6496,8 +6605,6 @@ esac
     #[cfg(unix)]
     #[allow(clippy::too_many_lines)]
     fn crun_erofs_fscache_shares_single_lowerdir_across_containers_and_falls_back_cleanly() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = unique_dir("erofs-fscache-e2e");
         let base_rootfs = dir.join("base-rootfs");
         fs::create_dir_all(base_rootfs.join("bin")).expect("mkdir bin");
@@ -6514,12 +6621,10 @@ esac
             .expect("pack erofs");
 
         let mock_crun = dir.join("mock-crun.sh");
-        fs::write(
+        crate::test_script_util::write_executable_test_script(
             &mock_crun,
             "#!/bin/sh\nset -eu\nROOT=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    --root) ROOT=\"$2\"; shift 2 ;;\n    *) break ;;\n  esac\ndone\nCMD=\"${1:-}\"\nshift || true\ncase \"$CMD\" in\n  run)\n    ID=\"\"; for a in \"$@\"; do ID=\"$a\"; done\n    mkdir -p \"$ROOT/$ID\"\n    ;;\n  delete)\n    ID=\"\"; for a in \"$@\"; do ID=\"$a\"; done\n    rm -rf \"$ROOT/$ID\"\n    ;;\n  *) exit 0 ;;\nesac\n",
-        )
-        .expect("write mock crun");
-        fs::set_permissions(&mock_crun, fs::Permissions::from_mode(0o755)).expect("chmod");
+        );
 
         // Publish EROFS artifact to CAS.
         let cfg = CrunRuntimeConfig::new(dir.join("work"), &base_rootfs)
@@ -7481,7 +7586,6 @@ esac
     #[test]
     fn issue_293_crun_linux_515_erofs_loopback_and_warm_cache_eviction_recovery() {
         use mabox_storage::{FilesystemObjectStore, LayerStoreConfig, ObjectArtifactBackend};
-        use std::os::unix::fs::PermissionsExt as _;
 
         let dir = unique_dir("issue-293-linux515-erofs");
         let base_rootfs = dir.join("base-rootfs");
@@ -7496,12 +7600,10 @@ esac
             .expect("pack erofs");
 
         let mock_crun = dir.join("mock-crun.sh");
-        fs::write(
+        crate::test_script_util::write_executable_test_script(
             &mock_crun,
             "#!/bin/sh\nset -eu\nROOT=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    --root) ROOT=\"$2\"; shift 2 ;;\n    *) break ;;\n  esac\ndone\nCMD=\"${1:-}\"\nshift || true\ncase \"$CMD\" in\n  run)\n    ID=\"\"; for a in \"$@\"; do ID=\"$a\"; done\n    mkdir -p \"$ROOT/$ID\"\n    ;;\n  delete)\n    ID=\"\"; for a in \"$@\"; do ID=\"$a\"; done\n    rm -rf \"$ROOT/$ID\"\n    ;;\n  *) exit 0 ;;\nesac\n",
-        )
-        .expect("write mock crun");
-        fs::set_permissions(&mock_crun, fs::Permissions::from_mode(0o755)).expect("chmod");
+        );
 
         let remote: Arc<dyn mabox_storage::ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(
             FilesystemObjectStore::new(dir.join("storage/objects")),

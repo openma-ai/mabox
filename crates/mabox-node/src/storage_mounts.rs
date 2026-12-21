@@ -1073,18 +1073,28 @@ fn copy_dir_with_hide_paths(
             })?;
             let dst_path = dst_root.join(&child_rel);
             if meta.file_type().is_symlink() {
-                // Skip symlinks that resolve outside `canonical_src` to prevent
-                // host file exfiltration into the sandbox image.
+                // Skip symlinks that resolve outside `canonical_src` or into
+                // hidden paths (`hide_paths`) to prevent host or secret leak.
                 if let Ok(resolved) = fs::canonicalize(&src_path)
-                    && resolved.starts_with(&canonical_src)
+                    && let Ok(rel_resolved) = resolved.strip_prefix(&canonical_src)
                     && resolved.is_file()
                 {
-                    if let Some(parent) = dst_path.parent() {
-                        fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+                    let resolved_slash = rel_resolved
+                        .components()
+                        .filter_map(|c| match c {
+                            Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    if !should_hide(&resolved_slash, &normalized_hides) {
+                        if let Some(parent) = dst_path.parent() {
+                            fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+                        }
+                        fs::copy(&resolved, &dst_path).map_err(|err| {
+                            format!("failed to copy shadow file {}: {err}", resolved.display())
+                        })?;
                     }
-                    fs::copy(&resolved, &dst_path).map_err(|err| {
-                        format!("failed to copy shadow file {}: {err}", resolved.display())
-                    })?;
                 }
                 continue;
             }
@@ -1715,7 +1725,6 @@ mod tests {
 
     #[cfg(unix)]
     fn write_mock_mke2fs_script(dir: &Path) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         // Records staged directory file listing into the output `.ext4` image
         // so tests can inspect exact packed contents & `hide_paths` filtering
         // without requiring host `e2fsprogs`.
@@ -1741,8 +1750,7 @@ done
   fi
 } > "$out_img"
 "#;
-        fs::write(&script, body).expect("write mock mke2fs");
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod mock mke2fs");
+        crate::test_script_util::write_executable_test_script(&script, body);
         script
     }
 
@@ -2259,19 +2267,14 @@ done
     #[allow(clippy::too_many_lines)]
     fn firecracker_prepares_persistent_rwo_volume_preserves_bytes_on_reattach_and_fails_closed_on_shared_posix()
      {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = temp_test_dir("fc-volumes");
         let storage = LayerStore::new(dir.join("storage"));
         let volumes_root = dir.join("persistent-vols");
         let mock_mke2fs = dir.join("mock-vol-mke2fs.sh");
-        fs::write(
+        crate::test_script_util::write_executable_test_script(
             &mock_mke2fs,
             "#!/bin/sh\nfor last; do :; done\nprintf 'FORMATTED_EXT4_MARKER' > \"$last\"\n",
-        )
-        .expect("write mock mke2fs");
-        fs::set_permissions(&mock_mke2fs, fs::Permissions::from_mode(0o755))
-            .expect("chmod mock mke2fs");
+        );
 
         let opts = PrepareMountsOptions {
             mke2fs_bin: Some(mock_mke2fs.clone()),
@@ -2393,13 +2396,10 @@ done
         assert!(!kernel_image_supports_xfs(&fake_min_kernel));
 
         let mock_mkfs_xfs = dir.join("mock-mkfs-xfs.sh");
-        fs::write(
+        crate::test_script_util::write_executable_test_script(
             &mock_mkfs_xfs,
             "#!/bin/sh\nfor last; do :; done\nprintf 'XFSB_FORMATTED_MARKER' > \"$last\"\n",
-        )
-        .expect("write mock mkfs.xfs");
-        fs::set_permissions(&mock_mkfs_xfs, fs::Permissions::from_mode(0o755))
-            .expect("chmod mock mkfs.xfs");
+        );
 
         let mut xfs_policy = policy.clone();
         xfs_policy.mounts[0].volume = Some(mabox_control::VolumeMountConfig {
@@ -2436,9 +2436,10 @@ done
 
         // Failing mkfs.xfs falls back cleanly to mke2fs ext4.
         let failing_mkfs_xfs = dir.join("mock-failing-xfs.sh");
-        fs::write(&failing_mkfs_xfs, "#!/bin/sh\nexit 1\n").expect("write failing mkfs.xfs");
-        fs::set_permissions(&failing_mkfs_xfs, fs::Permissions::from_mode(0o755))
-            .expect("chmod failing mkfs.xfs");
+        crate::test_script_util::write_executable_test_script(
+            &failing_mkfs_xfs,
+            "#!/bin/sh\nexit 1\n",
+        );
         let mut fallback_policy = xfs_policy.clone();
         fallback_policy.mounts[0].volume = Some(mabox_control::VolumeMountConfig {
             volume_id: "xfs-fallback-1".into(),
@@ -2843,5 +2844,65 @@ done
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_dir_with_hide_paths_blocks_symlinks_into_hidden_or_outside_paths_and_copies_visible() {
+        use std::os::unix::fs::symlink;
+
+        let base =
+            std::env::temp_dir().join(format!("mabox-shadow-symlink-hide-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let src = base.join("src");
+        let dst = base.join("dst");
+        let outside = base.join("outside.txt");
+        fs::create_dir_all(src.join("secrets")).expect("mkdir secrets");
+        fs::create_dir_all(src.join("subdir")).expect("mkdir subdir");
+        fs::write(src.join("visible.txt"), b"public-ok").expect("write visible");
+        fs::write(src.join(".env"), b"TOP_SECRET=1").expect("write .env");
+        fs::write(src.join("secrets/api.key"), b"key-secret").expect("write api.key");
+        fs::write(&outside, b"host-file-secret").expect("write outside");
+
+        symlink(src.join("visible.txt"), src.join("link_visible.txt")).expect("symlink visible");
+        symlink(src.join(".env"), src.join("link_env.txt")).expect("symlink .env");
+        symlink(src.join("secrets/api.key"), src.join("link_nested.txt")).expect("symlink nested");
+        symlink(&outside, src.join("link_outside.txt")).expect("symlink outside");
+        symlink(src.join("subdir"), src.join("link_dir")).expect("symlink dir");
+
+        copy_dir_with_hide_paths(&src, &dst, &[".env".to_owned(), "secrets".to_owned()])
+            .expect("copy dir with hide paths");
+
+        assert_eq!(
+            fs::read(dst.join("visible.txt")).expect("visible copied"),
+            b"public-ok"
+        );
+        assert_eq!(
+            fs::read(dst.join("link_visible.txt")).expect("visible symlink copied"),
+            b"public-ok"
+        );
+        assert!(!dst.join(".env").exists(), "hidden .env must not be copied");
+        assert!(
+            !dst.join("secrets").exists(),
+            "hidden secrets dir must not be copied"
+        );
+        assert!(
+            !dst.join("link_env.txt").exists(),
+            "symlink targeting hidden .env must be skipped"
+        );
+        assert!(
+            !dst.join("link_nested.txt").exists(),
+            "symlink targeting file inside hidden dir must be skipped"
+        );
+        assert!(
+            !dst.join("link_outside.txt").exists(),
+            "symlink escaping canonical_src must be skipped"
+        );
+        assert!(
+            !dst.join("link_dir").exists(),
+            "symlink targeting directory must be skipped"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

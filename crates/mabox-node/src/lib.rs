@@ -144,8 +144,9 @@ pub use template_builder::{
 };
 
 pub use container::{
-    ContainerCapabilities, ContainerEngineKind, ContainerRuntime, ContainerRuntimeConfig,
-    ContainerRuntimeError, DEFAULT_LOCAL_CONTAINER_IMAGE, probe_container_capabilities,
+    ContainerCapabilities, ContainerCpusetMode, ContainerEngineKind, ContainerExecHandle,
+    ContainerGcReport, ContainerRuntime, ContainerRuntimeConfig, ContainerRuntimeError,
+    DEFAULT_LOCAL_CONTAINER_IMAGE, effective_container_pids_limit, probe_container_capabilities,
 };
 pub use engine_kit::{
     CachefilesCodecError, CachefilesDaemonStats, CachefilesDemandDaemon, CachefilesRequest,
@@ -177,8 +178,9 @@ pub use isolate::{
     build_workerd_capnp_config_with_network, probe_isolate_capabilities,
 };
 pub use linux_ns::{
-    LinuxNamespaceCapabilities, LinuxNamespaceConfig, LinuxNamespaceError, LinuxNamespaceRuntime,
-    discover_local_rootfs_dir, probe_linux_namespace_capabilities,
+    LinuxNamespaceCapabilities, LinuxNamespaceConfig, LinuxNamespaceError,
+    LinuxNamespaceExecHandle, LinuxNamespaceRuntime, discover_local_rootfs_dir,
+    probe_linux_namespace_capabilities,
 };
 pub use local::{
     ChaosAction, ChaosReport, InMemoryExecHandle, InMemoryRuntime, InMemoryRuntimeConfig,
@@ -212,8 +214,8 @@ pub use mabox_uffd::{
 };
 pub use runtime::{
     CloudRuntimePolicy, ConcurrentExecHandle, EgressHostsReader, FirecrackerHostReport,
-    GVisorCapabilities, HostRuntimeReport, LazyMemoryReport, ManagedRuntime, ManagedRuntimeError,
-    RuntimeBackendKind, RuntimeSelection, detect_local_host_memory_info,
+    GVisorCapabilities, HostRuntimeReport, LazyMemoryReport, LocalPipeExecSpec, ManagedRuntime,
+    ManagedRuntimeError, RuntimeBackendKind, RuntimeSelection, detect_local_host_memory_info,
     detect_local_host_memory_mib, parse_macos_vm_stat, probe_gvisor_capabilities,
     probe_host_runtime_report,
 };
@@ -909,6 +911,24 @@ pub trait RuntimeControl {
     /// Returns `true` when outbound network egress for `id` is currently fenced.
     fn is_egress_fenced(&self, _id: &SandboxId) -> bool {
         false
+    }
+
+    /// Optional fast path for copying a host file directly into `dest` inside
+    /// `id` (bypassing shell `argv` size limits during `template build --copy`,
+    /// Issue #288). Returns `Ok(Some(bytes_copied))` when handled natively, or
+    /// `Ok(None)` to fall back to chunked `exec` transfer.
+    ///
+    /// # Errors
+    ///
+    /// Returns the runtime-specific error if a native copy attempt fails.
+    fn copy_host_file_into_sandbox(
+        &mut self,
+        _id: &SandboxId,
+        _host_src: &Path,
+        _dest: &str,
+        _mode: u32,
+    ) -> Result<Option<u64>, Self::Error> {
+        Ok(None)
     }
 }
 
@@ -3942,6 +3962,7 @@ impl FirecrackerRuntime {
                     rootfs_digest: Some(rootfs_digest),
                     erofs_digest: None,
                     erofs_chunk_index_digest: None,
+                    artifacts_by_format: BTreeMap::new(),
                     golden_snapshot: None,
                     compat_class_id: Some(planned_compat_id),
                     golden_vcpu_count: None,
@@ -4429,6 +4450,7 @@ impl FirecrackerRuntime {
                 rootfs_digest: Some(rootfs_digest.clone()),
                 erofs_digest: None,
                 erofs_chunk_index_digest: None,
+                artifacts_by_format: BTreeMap::new(),
                 golden_snapshot: golden_snapshot.clone(),
                 compat_class_id: golden_compat_class_id.clone(),
                 golden_vcpu_count,
@@ -4837,6 +4859,19 @@ impl FirecrackerRuntime {
             .get(id)
             .and_then(|record| record.egress_proxy.as_ref())
             .and_then(ProxyServerHandle::unix_socket_path)
+    }
+
+    /// Returns the bound host transparent L7 `TPROXY` / managed DNS addresses
+    /// when a TAP-enabled sandbox auto-promoted to transparent egress (Issue #286).
+    #[must_use]
+    pub fn transparent_egress_addrs(
+        &self,
+        id: &SandboxId,
+    ) -> Option<mabox_proxy::TransparentEgressAddrs> {
+        self.sandboxes
+            .get(id)
+            .and_then(|record| record.egress_proxy.as_ref())
+            .and_then(ProxyServerHandle::transparent_addrs)
     }
 
     /// Returns the host-injected environment variables (proxy URL and secret
@@ -5721,21 +5756,25 @@ impl FirecrackerRuntime {
             let net_arg = att.to_guest_boot_arg();
             settings.boot_args = storage_mounts::append_boot_args(&settings.boot_args, &net_arg);
         }
-        let (mut egress_proxy, proxy_env) =
-            match self.start_builtin_egress_proxy(id, sandbox_dir, &normalized_policy) {
-                Ok(result) => result,
-                Err(error) => {
-                    if let Some(att) = tap_attachment.take() {
-                        self.release_sandbox_tap(&att, sandbox_dir);
-                    }
-                    let has_ublk = ublk_rootfs.is_some();
-                    drop(ublk_rootfs.take());
-                    let _ = self.storage.unpin_owner(id.as_str());
-                    let _ = fs::remove_file(sandbox_dir.join("policy.json"));
-                    cleanup_rootfs(self, &writable_rootfs, has_ublk);
-                    return Err(error);
+        let (mut egress_proxy, proxy_env) = match self.start_builtin_egress_proxy(
+            id,
+            sandbox_dir,
+            &normalized_policy,
+            tap_attachment.as_ref(),
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                if let Some(att) = tap_attachment.take() {
+                    self.release_sandbox_tap(&att, sandbox_dir);
                 }
-            };
+                let has_ublk = ublk_rootfs.is_some();
+                drop(ublk_rootfs.take());
+                let _ = self.storage.unpin_owner(id.as_str());
+                let _ = fs::remove_file(sandbox_dir.join("policy.json"));
+                cleanup_rootfs(self, &writable_rootfs, has_ublk);
+                return Err(error);
+            }
+        };
         let socket_path = sandbox_dir.join("firecracker.sock");
         let vsock_path = sandbox_dir.join("guest.vsock");
         let pid_path = sandbox_dir.join("firecracker.pid");
@@ -6549,17 +6588,21 @@ impl FirecrackerRuntime {
 
             let mut normalized_policy = manifest.policy.clone();
             normalized_policy.ensure_secret_placeholders();
-            let (egress_proxy, proxy_env) =
-                match self.start_builtin_egress_proxy(&id, &sandbox_dir, &normalized_policy) {
-                    Ok(res) => res,
-                    Err(error) => {
-                        report.failed.push((
-                            manifest.sandbox_id,
-                            format!("failed to rebind vsock egress proxy on reattach: {error}"),
-                        ));
-                        continue;
-                    }
-                };
+            let (egress_proxy, proxy_env) = match self.start_builtin_egress_proxy(
+                &id,
+                &sandbox_dir,
+                &normalized_policy,
+                manifest.tap_attachment.as_ref(),
+            ) {
+                Ok(res) => res,
+                Err(error) => {
+                    report.failed.push((
+                        manifest.sandbox_id,
+                        format!("failed to rebind vsock egress proxy on reattach: {error}"),
+                    ));
+                    continue;
+                }
+            };
             if let Some(att) = manifest.tap_attachment.as_ref() {
                 let _ = self.tap_allocator.reserve_slot(att.slot);
                 if let Some(pool) = &self.tap_pool {
@@ -6910,23 +6953,18 @@ impl FirecrackerRuntime {
         .map_err(FirecrackerRuntimeError::Policy)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn start_builtin_egress_proxy(
         &self,
         id: &SandboxId,
         sandbox_dir: &Path,
         policy: &SandboxPolicy,
+        tap_attachment: Option<&TapAttachment>,
     ) -> Result<(Option<ProxyServerHandle>, BTreeMap<String, String>), FirecrackerRuntimeError>
     {
         if !Self::policy_uses_builtin_proxy(policy) {
             return Ok((None, BTreeMap::new()));
         }
-        let mut proxy_env = BTreeMap::new();
-        proxy_env.insert("HTTP_PROXY".to_owned(), GUEST_PROXY_ENV_URL.to_owned());
-        proxy_env.insert("HTTPS_PROXY".to_owned(), GUEST_PROXY_ENV_URL.to_owned());
-        proxy_env.insert("http_proxy".to_owned(), GUEST_PROXY_ENV_URL.to_owned());
-        proxy_env.insert("https_proxy".to_owned(), GUEST_PROXY_ENV_URL.to_owned());
-        proxy_env.insert("NO_PROXY".to_owned(), "localhost,127.0.0.1".to_owned());
-        proxy_env.insert("no_proxy".to_owned(), "localhost,127.0.0.1".to_owned());
 
         let tenant = policy.labels.get("mabox.tenant").map(String::as_str);
         let (proxy_policy, secret_placeholder_env) = egress_proxy::build_egress_proxy_policy(
@@ -6940,7 +6978,6 @@ impl FirecrackerRuntime {
             },
         )
         .map_err(FirecrackerRuntimeError::Policy)?;
-        proxy_env.extend(secret_placeholder_env);
 
         let sandbox_name = id.as_str().to_owned();
         let emit_all_audit = std::env::var_os("MABOX_PROXY_AUDIT").is_some();
@@ -6956,6 +6993,61 @@ impl FirecrackerRuntime {
             }
         });
 
+        let needs_mitm_ca = egress_proxy::policy_requires_mitm_ca(policy);
+        let ca_path = sandbox_dir.join("proxy-ca.pem");
+
+        // When TAP networking is active, auto-promote host-wide shared pure
+        // transparent L7 interception (`IP_TRANSPARENT` `TPROXY` + first-byte
+        // protocol sniffing for arbitrary TCP ports + managed DNS + QUIC UDP
+        // 443 block, ZERO `HTTP_PROXY` env vars). Only airgapped vsock-only
+        // microVMs fall back to explicit `HTTP_PROXY` over vsock (Issue #286,
+        // AGENTS.md §1).
+        if let Some(tap_att) = tap_attachment {
+            let live_linux_tproxy = self.config.tap_network.backend == TapBackendKind::LinuxSystem;
+            let (mut handle, tp) = egress_proxy::register_transparent_sandbox(
+                live_linux_tproxy,
+                std::net::IpAddr::V4(tap_att.guest_ip),
+                proxy_policy,
+                Some(audit),
+            )
+            .map_err(FirecrackerRuntimeError::Policy)?;
+            let apply_res = if let Some(pool) = &self.tap_pool {
+                pool.apply_transparent_egress(tap_att, &policy.network, tp, sandbox_dir)
+            } else {
+                tap_network::apply_tap_transparent_egress(
+                    &self.config.tap_network,
+                    tap_att,
+                    &policy.network,
+                    tp,
+                    sandbox_dir,
+                )
+            };
+            if let Err(err) = apply_res {
+                handle.shutdown();
+                return Err(FirecrackerRuntimeError::Policy(format!(
+                    "failed to apply transparent L7 TAP nftables rules: {err}"
+                )));
+            }
+            if needs_mitm_ca {
+                if let Err(error) = fs::write(&ca_path, handle.ca_cert_pem()) {
+                    handle.shutdown();
+                    return Err(FirecrackerRuntimeError::Io(error));
+                }
+            } else {
+                let _ = remove_file_if_exists(&ca_path);
+            }
+            return Ok((Some(handle), secret_placeholder_env));
+        }
+
+        let mut proxy_env = BTreeMap::new();
+        proxy_env.insert("HTTP_PROXY".to_owned(), GUEST_PROXY_ENV_URL.to_owned());
+        proxy_env.insert("HTTPS_PROXY".to_owned(), GUEST_PROXY_ENV_URL.to_owned());
+        proxy_env.insert("http_proxy".to_owned(), GUEST_PROXY_ENV_URL.to_owned());
+        proxy_env.insert("https_proxy".to_owned(), GUEST_PROXY_ENV_URL.to_owned());
+        proxy_env.insert("NO_PROXY".to_owned(), "localhost,127.0.0.1".to_owned());
+        proxy_env.insert("no_proxy".to_owned(), "localhost,127.0.0.1".to_owned());
+        proxy_env.extend(secret_placeholder_env);
+
         let proxy_socket = sandbox_dir.join(format!("guest.vsock_{GUEST_EGRESS_PROXY_PORT}"));
         #[cfg(unix)]
         let handle = EgressProxyServer::spawn_unix(&proxy_socket, proxy_policy, Some(audit))
@@ -6968,11 +7060,14 @@ impl FirecrackerRuntime {
                 "Firecracker vsock Unix-socket proxy requires Linux/Unix",
             )));
         };
-        let ca_path = sandbox_dir.join("proxy-ca.pem");
-        if let Err(error) = fs::write(&ca_path, handle.ca_cert_pem()) {
-            let mut handle = handle;
-            handle.shutdown();
-            return Err(FirecrackerRuntimeError::Io(error));
+        if needs_mitm_ca {
+            if let Err(error) = fs::write(&ca_path, handle.ca_cert_pem()) {
+                let mut handle = handle;
+                handle.shutdown();
+                return Err(FirecrackerRuntimeError::Io(error));
+            }
+        } else {
+            let _ = remove_file_if_exists(&ca_path);
         }
         Ok((Some(handle), proxy_env))
     }
@@ -8800,18 +8895,22 @@ impl FirecrackerRuntime {
             let _ = fs::remove_file(sandbox_dir.join("policy.json"));
             return Err(error);
         }
-        let (mut egress_proxy, proxy_env) =
-            match self.start_builtin_egress_proxy(id, &sandbox_dir, &normalized_policy) {
-                Ok(result) => result,
-                Err(error) => {
-                    if let Some(att) = tap_attachment.take() {
-                        self.release_sandbox_tap(&att, &sandbox_dir);
-                    }
-                    let _ = self.storage.abort_prepared_checkpoint(&prepared);
-                    let _ = fs::remove_file(sandbox_dir.join("policy.json"));
-                    return Err(error);
+        let (mut egress_proxy, proxy_env) = match self.start_builtin_egress_proxy(
+            id,
+            &sandbox_dir,
+            &normalized_policy,
+            tap_attachment.as_ref(),
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                if let Some(att) = tap_attachment.take() {
+                    self.release_sandbox_tap(&att, &sandbox_dir);
                 }
-            };
+                let _ = self.storage.abort_prepared_checkpoint(&prepared);
+                let _ = fs::remove_file(sandbox_dir.join("policy.json"));
+                return Err(error);
+            }
+        };
         let mut lazy_memory_provider = None;
         let mut lazy_memory_lease = None;
         let mut uffd_server: Option<UffdServerHandle> = None;
@@ -13842,8 +13941,6 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     #[test]
     fn evict_on_pause_releases_process_and_disk_and_resume_restores_transparently() {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = short_unix_temp_dir().join(format!(
             "mabox-evict-{}-{}",
             std::process::id(),
@@ -13859,12 +13956,7 @@ mod tests {
 
         // Tiny POSIX shell script pretending to be Firecracker: ignores flags and sleeps.
         let fake_fc = root.join("fake-firecracker.sh");
-        std::fs::write(&fake_fc, "#!/bin/sh\nsleep 30\n").expect("write fake firecracker");
-        let mut perms = std::fs::metadata(&fake_fc)
-            .expect("stat script")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&fake_fc, perms).expect("chmod script");
+        crate::test_script_util::write_executable_test_script(&fake_fc, "#!/bin/sh\nsleep 30\n");
 
         let mut config =
             super::FirecrackerRuntimeConfig::new(&fake_fc, "/vmlinux", root.join("state"));
@@ -13999,9 +14091,9 @@ mod tests {
         runtime
             .resume(&id)
             .expect("resume should transparently restore evicted-paused sandbox");
-        restore_server.join().expect("restore server should exit");
         assert!(runtime.sandboxes.contains_key(&id));
         assert!(!runtime.evicted_paused.contains_key(&id));
+        restore_server.join().expect("restore server should exit");
 
         runtime
             .destroy(&id)
@@ -14536,17 +14628,61 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         .expect("built-in TAP must satisfy network enforcement without MABOX_NETWORK_HOOK");
 
         let (mut proxy, proxy_env) = runtime
-            .start_builtin_egress_proxy(&sb_id, &tap_dir, &tap_policy)
-            .expect("L7 proxy alongside TAP");
-        assert!(proxy.is_some());
-        assert!(proxy_env.contains_key("HTTPS_PROXY"));
+            .start_builtin_egress_proxy(&sb_id, &tap_dir, &tap_policy, Some(&att))
+            .expect("transparent L7 proxy alongside TAP");
+        let handle_ref = proxy.as_ref().expect("proxy handle");
+        assert!(
+            handle_ref.transparent_addrs().is_some(),
+            "Firecracker TAP must auto-promote transparent L7 interception"
+        );
+        assert!(
+            !proxy_env.contains_key("HTTP_PROXY") && !proxy_env.contains_key("HTTPS_PROXY"),
+            "TAP transparent L7 must not inject HTTP_PROXY/HTTPS_PROXY: {proxy_env:?}"
+        );
         assert!(
             proxy_env
                 .get("GH_TOKEN")
                 .is_some_and(|v| v.starts_with("mabox_secret_")),
             "real secret must stay out of guest env"
         );
+        assert!(
+            tap_dir.join("proxy-ca.pem").is_file(),
+            "CA must be written when secrets require MITM replacement"
+        );
+        let tap_nft_rules =
+            std::fs::read_to_string(tap_dir.join(super::tap_network::NFTABLES_RULESET_FILENAME))
+                .expect("read transparent tap nftables.conf");
+        assert!(tap_nft_rules.contains("ip daddr 169.254.0.0/16 drop"));
+        assert!(tap_nft_rules.contains("udp dport 443 drop"));
+        assert!(
+            tap_nft_rules
+                .contains("tcp dport != 53 meta mark set 0x4d420000 tproxy ip to 127.0.0.1:")
+        );
         if let Some(mut handle) = proxy.take() {
+            handle.shutdown();
+        }
+
+        // Domain-allowlist-only TAP policy (no secrets) must have ZERO HTTP_PROXY and ZERO proxy-ca.pem.
+        let mut sni_only_policy = tap_policy.clone();
+        sni_only_policy.secrets.clear();
+        let (mut sni_proxy, sni_env) = runtime
+            .start_builtin_egress_proxy(&sb_id, &tap_dir, &sni_only_policy, Some(&att))
+            .expect("SNI-only transparent TAP proxy");
+        assert!(
+            sni_proxy
+                .as_ref()
+                .and_then(mabox_proxy::ProxyServerHandle::transparent_addrs)
+                .is_some()
+        );
+        assert!(
+            sni_env.is_empty(),
+            "expected zero proxy/secret env: {sni_env:?}"
+        );
+        assert!(
+            !tap_dir.join("proxy-ca.pem").exists(),
+            "SNI-only transparent TAP must not write proxy-ca.pem"
+        );
+        if let Some(mut handle) = sni_proxy.take() {
             handle.shutdown();
         }
 
@@ -14621,6 +14757,18 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
     #[test]
     #[allow(clippy::too_many_lines)]
     fn firecracker_reattach_preserves_live_vm_tap_and_proxy_and_fails_closed_on_uffd() {
+        struct KillPidOnDrop(u32);
+        impl Drop for KillPidOnDrop {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("kill")
+                    .args(["-9", &self.0.to_string()])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+        }
+
         let root = short_unix_temp_dir().join(format!(
             "mabox-reattach-{}-{}",
             std::process::id(),
@@ -14655,11 +14803,17 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         let pid_path = live_dir.join("firecracker.pid");
 
         // Spawn a real long-lived process so `process_alive(pid)` is genuinely true.
+        // Redirect stdio to null and guard cleanup on Drop so early panics never leak
+        // a sleeper holding cargo-test pipes open.
         let child = std::process::Command::new("/bin/sleep")
             .arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn()
             .expect("spawn dummy vmm");
         let vmm_pid = child.id();
+        let _kill_guard = KillPidOnDrop(vmm_pid);
         std::fs::write(&pid_path, vmm_pid.to_string()).expect("write pid");
 
         // Mock Firecracker API Unix socket responding to `GET /`.
@@ -14692,7 +14846,7 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         let mut live_policy = SandboxPolicy::default();
         live_policy.network.allowed_hosts = vec!["api.example.com".to_owned()];
         let (egress_proxy, proxy_env) = rt1
-            .start_builtin_egress_proxy(&live_id, &live_dir, &live_policy)
+            .start_builtin_egress_proxy(&live_id, &live_dir, &live_policy, Some(&tap_att))
             .expect("start proxy");
 
         rt1.sandboxes.insert(
@@ -14769,17 +14923,20 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         drop(rt1);
 
         // 3. Brand-new FirecrackerRuntime starts up and reattaches live VM!
+        //    Assert report counts BEFORE joining `fc_server` so a regression where
+        //    `reattach_sandboxes_with_options` returns an empty report fails immediately
+        //    instead of blocking on `fc_listener.accept()`.
         let mut rt2 = FirecrackerRuntime::new(cfg.clone());
         let report = rt2
             .reattach_sandboxes_with_options(false, false, |_| true)
             .expect("reattach");
+        assert_eq!(report.reattached.len(), 1);
+        assert_eq!(report.failed.len(), 1);
         fc_server.join().expect("fc mock server join");
 
-        assert_eq!(report.reattached.len(), 1);
         assert_eq!(report.reattached[0].sandbox_id, live_id);
         assert_eq!(report.reattached[0].pid, vmm_pid);
         assert_eq!(report.reattached[0].state, SandboxState::Running);
-        assert_eq!(report.failed.len(), 1);
         assert_eq!(report.failed[0].0, "sb-uffd-failclosed");
         assert!(report.failed[0].1.contains("UFFD"));
 
@@ -14789,7 +14946,16 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
             .allocate(&cfg.tap_network)
             .expect("next tap");
         assert_ne!(next_tap.slot, tap_att.slot);
-        assert!(rt2.proxy_socket_path(&live_id).is_some());
+        assert!(rt2.proxy_socket_path(&live_id).is_none());
+        assert!(
+            rt2.transparent_egress_addrs(&live_id).is_some(),
+            "reattached TAP sandbox must expose transparent L7 proxy addresses"
+        );
+        assert!(
+            rt2.transparent_egress_addrs(&SandboxId::new("sb-missing-tp").expect("id"))
+                .is_none(),
+            "unknown sandbox must return None for transparent_egress_addrs"
+        );
 
         // Orphan cleanup skipping reattached sandboxes must spare `vmm_pid` & its manifest,
         // while cleaning up `sb-uffd-failclosed`'s manifest!
@@ -15680,8 +15846,12 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         );
 
         let (mut proxy_opt, guest_env) = rt
-            .start_builtin_egress_proxy(&sb_id, &sb_dir, &policy)
+            .start_builtin_egress_proxy(&sb_id, &sb_dir, &policy, None)
             .expect("start builtin proxy for upstream_proxy policy");
+        assert!(
+            !sb_dir.join("proxy-ca.pem").exists(),
+            "upstream_proxy without secrets must not write proxy-ca.pem"
+        );
         let proxy = proxy_opt.as_mut().expect("proxy must spawn");
         assert_eq!(
             proxy.upstream_route_info(),
@@ -15804,8 +15974,6 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
     #[cfg(unix)]
     #[test]
     fn issue_224_free_page_reporting_unconditional_for_defaults_and_auto_probed_for_custom() {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = std::env::temp_dir().join(format!(
             "mabox-issue-224-fpr-probe-{}-{}",
             std::process::id(),
@@ -15828,12 +15996,16 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
             .expect("write custom kernel minimal");
 
         let fc_new = root.join("fc-1.14.sh");
-        std::fs::write(&fc_new, "#!/bin/sh\necho 'Firecracker v1.14.0'\n").expect("fc new");
-        std::fs::set_permissions(&fc_new, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::test_script_util::write_executable_test_script(
+            &fc_new,
+            "#!/bin/sh\necho 'Firecracker v1.14.0'\n",
+        );
 
         let fc_old = root.join("fc-1.11.sh");
-        std::fs::write(&fc_old, "#!/bin/sh\necho 'Firecracker v1.11.0'\n").expect("fc old");
-        std::fs::set_permissions(&fc_old, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::test_script_util::write_executable_test_script(
+            &fc_old,
+            "#!/bin/sh\necho 'Firecracker v1.11.0'\n",
+        );
 
         // 1. Modern Firecracker + default kernel -> enabled unconditionally.
         let rt_new = FirecrackerRuntime::new(super::FirecrackerRuntimeConfig::new(
@@ -16050,7 +16222,6 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
     #[allow(clippy::too_many_lines)]
     fn configure_new_vm_attaches_route_a_and_route_b_virtio_pmem_devices_and_probes_version() {
         use std::io::{Read, Write};
-        use std::os::unix::fs::PermissionsExt;
         use std::os::unix::net::UnixListener;
 
         assert!(super::parse_firecracker_cli_version_supports_pmem(
@@ -16070,8 +16241,10 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
 
         // Probe real mock `firecracker --version` scripts (v1.18.0 -> true, v1.11.0 -> false).
         let fc_new = root.join("fc-1.18.sh");
-        std::fs::write(&fc_new, "#!/bin/sh\necho 'Firecracker v1.18.0'\n").unwrap();
-        std::fs::set_permissions(&fc_new, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_script_util::write_executable_test_script(
+            &fc_new,
+            "#!/bin/sh\necho 'Firecracker v1.18.0'\n",
+        );
         assert!(super::probe_firecracker_pmem_support(&fc_new));
         let rt_new =
             FirecrackerRuntime::new(super::FirecrackerRuntimeConfig::new(&fc_new, &root, &root));
@@ -16079,8 +16252,10 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         assert!(rt_new.firecracker_capabilities().meets_full_feature);
 
         let fc_old = root.join("fc-1.11.sh");
-        std::fs::write(&fc_old, "#!/bin/sh\necho 'Firecracker v1.11.0'\n").unwrap();
-        std::fs::set_permissions(&fc_old, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_script_util::write_executable_test_script(
+            &fc_old,
+            "#!/bin/sh\necho 'Firecracker v1.11.0'\n",
+        );
         let rt_old =
             FirecrackerRuntime::new(super::FirecrackerRuntimeConfig::new(&fc_old, &root, &root));
         assert!(!rt_old.supports_sync_snapshot_files());
@@ -16709,5 +16884,144 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         assert_eq!(hit.init_path.as_deref(), Some("/sbin/mabox-init"));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn runtime_control_default_copy_host_file_and_firecracker_fast_fail_paths() {
+        // 1. Default `RuntimeControl::copy_host_file_into_sandbox` returns `Ok(None)`.
+        let mut mem_rt = crate::InMemoryRuntime::new(crate::InMemoryRuntimeConfig::default());
+        let sb_id = SandboxId::new("sb-default-copy").expect("id");
+        let native_res = mem_rt
+            .copy_host_file_into_sandbox(
+                &sb_id,
+                std::path::Path::new("/nonexistent/host/file"),
+                "/tmp/a",
+                0o644,
+            )
+            .expect("default copy returns Ok(None)");
+        assert_eq!(native_res, None);
+
+        // 2. Fast, socket-free unit test for `FirecrackerRuntime::reattach_sandboxes_with_options`:
+        //    must report a UFFD-active manifest in `report.failed` immediately.
+        let root =
+            std::env::temp_dir().join(format!("mabox-fc-fast-reattach-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state_dir = root.join("state");
+        let uffd_dir = state_dir.join("sandboxes").join("sb-fast-uffd");
+        std::fs::create_dir_all(&uffd_dir).expect("mkdir uffd");
+        let uffd_manifest = super::ReattachManifest {
+            version: super::REATTACH_MANIFEST_VERSION,
+            sandbox_id: "sb-fast-uffd".to_owned(),
+            pid: std::process::id(),
+            socket_path: uffd_dir.join("firecracker.sock"),
+            vsock_path: uffd_dir.join("guest.vsock"),
+            base_layer_hex: "0".repeat(64),
+            writable_rootfs: uffd_dir.join("rootfs.ext4"),
+            memory_file: None,
+            owns_memory_file: false,
+            uffd_active: true,
+            balloon_enabled: false,
+            balloon_mib: 0,
+            last_checkpoint: None,
+            policy: SandboxPolicy::default(),
+            tap_attachment: None,
+            egress_fenced: false,
+            state: SandboxStateWire::Running,
+            cgroup_dir: None,
+        };
+        std::fs::write(
+            uffd_dir.join(super::REATTACH_MANIFEST_FILENAME),
+            serde_json::to_vec(&uffd_manifest).expect("encode manifest"),
+        )
+        .expect("write manifest");
+
+        let cfg = super::FirecrackerRuntimeConfig::new(
+            "/nonexistent/mabox-fc-bin",
+            "/nonexistent/vmlinux",
+            &state_dir,
+        );
+        let mut fc_rt = FirecrackerRuntime::new(cfg);
+        let report = fc_rt
+            .reattach_sandboxes_with_options(false, false, |_| true)
+            .expect("reattach report");
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].0, "sb-fast-uffd");
+        assert!(report.failed[0].1.contains("UFFD"));
+
+        // 3. `boot_cold_vm_from_prepared_rootfs` must fail cleanly when disk expansion /
+        //    VMM spawn fails (never silently returning `Ok(())`).
+        let base_rootfs = root.join("base.ext4");
+        std::fs::write(&base_rootfs, b"dummy-rootfs").expect("write base");
+        let base_blob = fc_rt.storage.put_file(&base_rootfs).expect("put base");
+        let cold_id = SandboxId::new("sb-cold-fail").expect("cold id");
+        let cold_dir = fc_rt.sandbox_dir(&cold_id);
+        std::fs::create_dir_all(&cold_dir).expect("mkdir cold");
+        let bad_policy = SandboxPolicy {
+            disk_size_mib: Some(64),
+            ..SandboxPolicy::default()
+        };
+        let settings = fc_rt.resolve_vm_settings(&bad_policy);
+        let cold_err = fc_rt.boot_cold_vm_from_prepared_rootfs(
+            &cold_id,
+            &spec(),
+            &bad_policy,
+            settings,
+            &cold_dir,
+            base_blob,
+            root.join("missing-writable-rootfs.ext4"),
+            None,
+            None,
+            None,
+        );
+        assert!(
+            cold_err.is_err(),
+            "boot_cold_vm_from_prepared_rootfs must error on missing writable rootfs"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_script_util {
+    #[cfg(unix)]
+    use std::path::Path;
+
+    /// Writes an executable test script inside a short-lived child process that
+    /// exits before returning, guaranteeing the parent test binary NEVER holds
+    /// a writable file descriptor to the script inode. On Linux, parallel test
+    /// threads calling `fork()`/`execve()` can otherwise inherit a transient
+    /// parent writable fd (`i_writecount > 0`) and fail with `ETXTBSY`
+    /// (`os error 26`, "Text file busy").
+    #[cfg(unix)]
+    pub(crate) fn write_executable_test_script(path: &Path, contents: impl AsRef<[u8]>) {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("cat > \"$1\" && chmod 0755 \"$1\"")
+            .arg("mabox-write-exec-script")
+            .arg(path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn child to write executable test script");
+        child
+            .stdin
+            .take()
+            .expect("child stdin")
+            .write_all(contents.as_ref())
+            .expect("write script bytes to child stdin");
+        let out = child
+            .wait_with_output()
+            .expect("wait for script writer child");
+        assert!(
+            out.status.success(),
+            "failed to write executable test script {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

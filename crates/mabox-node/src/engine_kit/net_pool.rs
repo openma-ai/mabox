@@ -142,6 +142,27 @@ impl VethPoolConfig {
     }
 }
 
+fn default_tproxy_fwmark() -> u32 {
+    crate::egress_proxy::MABOX_TPROXY_FWMARK
+}
+
+fn default_tproxy_route_table() -> u32 {
+    crate::egress_proxy::MABOX_TPROXY_ROUTE_TABLE
+}
+
+/// Host-wide shared transparent L7 egress ports (`IP_TRANSPARENT` `TPROXY` TCP
+/// listener for arbitrary ports + managed UDP/TCP DNS responder) and Linux
+/// fwmark routing metadata (`Issue #286`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TransparentEgressPorts {
+    pub dns_port: u16,
+    pub tproxy_port: u16,
+    #[serde(default = "default_tproxy_fwmark")]
+    pub fwmark: u32,
+    #[serde(default = "default_tproxy_route_table")]
+    pub route_table: u32,
+}
+
 /// Live `veth` + `netns` attachment leased from [`VethSlotPool`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct VethSlotAttachment {
@@ -154,6 +175,10 @@ pub struct VethSlotAttachment {
     pub container_ip: Ipv4Addr,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_port: Option<u16>,
+    /// Optional host transparent L7 DNS/HTTP/TLS interception ports (`nftables`
+    /// `prerouting` DNAT + `udp dport 443 drop`, Issue #286).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transparent_egress: Option<TransparentEgressPorts>,
     pub imds_blocked: bool,
     pub nft_table: String,
     pub ruleset_path: PathBuf,
@@ -190,6 +215,7 @@ struct PoolState {
     /// slot undergoing off-lock reset can NEVER be double-allocated or reclaimed.
     fsm: NetworkSlotPoolState,
     descriptors: BTreeMap<u32, PrewarmedSlot>,
+    vmap_attached_slots: std::collections::BTreeSet<u32>,
     base_table_initialized: bool,
     total_acquired: u64,
     pool_hits: u64,
@@ -201,6 +227,7 @@ impl PoolState {
         Self {
             fsm: NetworkSlotPoolState::new(max_slots.min(16_383)),
             descriptors: BTreeMap::new(),
+            vmap_attached_slots: std::collections::BTreeSet::new(),
             base_table_initialized: false,
             total_acquired: 0,
             pool_hits: 0,
@@ -435,6 +462,24 @@ impl VethSlotPool {
         proxy_port: Option<u16>,
         bundle_dir: &Path,
     ) -> Result<VethSlotAttachment, String> {
+        self.acquire_with_transparent(policy, proxy_port, None, bundle_dir)
+    }
+
+    /// Acquires one isolated `/30` `(netns, veth)` slot with optional
+    /// transparent L7 DNS/HTTP/TLS `nftables` DNAT + QUIC-block rules (Issue #286).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the pool is exhausted, a network rule is invalid,
+    /// or Linux `ip`/`nft` provisioning fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn acquire_with_transparent(
+        &self,
+        policy: &NetworkPolicy,
+        proxy_port: Option<u16>,
+        transparent_egress: Option<TransparentEgressPorts>,
+        bundle_dir: &Path,
+    ) -> Result<VethSlotAttachment, String> {
         let (slot_entry, from_prewarm) = if let Some(ready) = self.pop_healthy_ready_slot() {
             let mut guard = self
                 .inner
@@ -485,13 +530,27 @@ impl VethSlotPool {
             host_ip: slot_entry.host_ip,
             container_ip: slot_entry.container_ip,
             proxy_port,
+            transparent_egress,
             imds_blocked: true,
             nft_table: self.inner.config.nft_table.clone(),
             ruleset_path: ruleset_path.clone(),
             from_prewarm_pool: from_prewarm,
         };
 
-        let slot_rules = match render_slot_nftables_rules(&self.inner.config, &attachment, policy) {
+        let attach_vmap = {
+            let guard = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            !guard.vmap_attached_slots.contains(&attachment.slot)
+        };
+        let slot_rules = match render_slot_nftables_rules_with_vmap(
+            &self.inner.config,
+            &attachment,
+            policy,
+            attach_vmap,
+        ) {
             Ok(r) => r,
             Err(err) => {
                 self.release_failed_slot(slot_entry, from_prewarm);
@@ -527,6 +586,14 @@ impl VethSlotPool {
                 self.release_failed_slot(slot_entry, from_prewarm);
                 return Err(err);
             }
+        }
+        if attach_vmap {
+            self.inner
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .vmap_attached_slots
+                .insert(attachment.slot);
         }
 
         Ok(attachment)
@@ -615,8 +682,11 @@ impl VethSlotPool {
             guard.descriptors.insert(att.slot, slot_entry);
             self.inner.cv.notify_all();
         } else {
+            guard.vmap_attached_slots.remove(&att.slot);
             drop(guard);
             if self.inner.config.backend == VethPoolBackend::LinuxSystem {
+                let remove = render_slot_nftables_destroy(&self.inner.config, att);
+                let _ = apply_nft_ruleset(&remove);
                 teardown_linux_veth_slot(&slot_entry);
             }
         }
@@ -772,50 +842,103 @@ fn pool_worker_loop(inner: &Arc<PoolInner>) {
 }
 
 /// Renders the one-time base host `nftables` table enforcing unconditional
-/// cloud IMDS denial across the entire engine `/16` subnet and hosting dynamic
-/// per-slot chains (`in_<slot>` / `fwd_<slot>`).
+/// cloud IMDS denial across the entire engine `/16` subnet, O(1) `vmap`
+/// dispatch for `input`/`forward`/`dnat`/`tproxy`, and shared host `TPROXY`
+/// socket fast-path marking.
 #[must_use]
 pub fn render_base_host_nft_table(config: &VethPoolConfig) -> String {
     let tbl = &config.nft_table;
     let subnet = config.subnet_cidr();
     let iface_glob = format!("{}*", config.iface_prefix);
+    let fwmark = crate::egress_proxy::MABOX_TPROXY_FWMARK;
     format!(
-        "table inet {tbl} {{\n\
+        "add table inet {tbl}\n\
+table inet {tbl} {{\n\
+  map in_dispatch {{\n\
+    type ifname : verdict\n\
+  }}\n\
+  map fwd_in_dispatch {{\n\
+    type ifname : verdict\n\
+  }}\n\
+  map fwd_out_dispatch {{\n\
+    type ifname : verdict\n\
+  }}\n\
+  map dnat_dispatch {{\n\
+    type ifname : verdict\n\
+  }}\n\
+  map tproxy_dispatch {{\n\
+    type ifname : verdict\n\
+  }}\n\
+  chain tproxy_prerouting {{\n\
+    type filter hook prerouting priority mangle; policy accept;\n\
+  }}\n\
   chain input {{\n\
     type filter hook input priority 0; policy accept;\n\
-    iifname \"{iface_glob}\" ip daddr 169.254.169.254 drop\n\
-    iifname \"{iface_glob}\" ip daddr 169.254.0.0/16 drop\n\
-    iifname \"{iface_glob}\" ip6 daddr fe80::/10 drop\n\
-    iifname \"{iface_glob}\" ct state established,related accept\n\
   }}\n\
   chain forward {{\n\
     type filter hook forward priority 0; policy accept;\n\
-    ip saddr {subnet} ip daddr 169.254.169.254 drop\n\
-    ip saddr {subnet} ip daddr 169.254.0.0/16 drop\n\
-    iifname \"{iface_glob}\" ip6 daddr fe80::/10 drop\n\
-    iifname \"{iface_glob}\" ct state established,related accept\n\
-    oifname \"{iface_glob}\" ct state established,related accept\n\
+  }}\n\
+  chain prerouting {{\n\
+    type nat hook prerouting priority dstnat; policy accept;\n\
   }}\n\
   chain postrouting {{\n\
     type nat hook postrouting priority srcnat; policy accept;\n\
-    ip saddr {subnet} oifname != \"{iface_glob}\" masquerade\n\
   }}\n\
-}}\n"
+}}\n\
+flush chain inet {tbl} tproxy_prerouting\n\
+add rule inet {tbl} tproxy_prerouting iifname \"{iface_glob}\" ip daddr 169.254.169.254 drop\n\
+add rule inet {tbl} tproxy_prerouting iifname \"{iface_glob}\" ip daddr 169.254.0.0/16 drop\n\
+add rule inet {tbl} tproxy_prerouting iifname \"{iface_glob}\" meta l4proto tcp socket transparent 1 meta mark set {fwmark:#x} accept\n\
+add rule inet {tbl} tproxy_prerouting iifname vmap @tproxy_dispatch\n\
+flush chain inet {tbl} input\n\
+add rule inet {tbl} input iifname \"{iface_glob}\" ip daddr 169.254.169.254 drop\n\
+add rule inet {tbl} input iifname \"{iface_glob}\" ip daddr 169.254.0.0/16 drop\n\
+add rule inet {tbl} input iifname \"{iface_glob}\" ip6 daddr fe80::/10 drop\n\
+add rule inet {tbl} input iifname \"{iface_glob}\" ct state established,related accept\n\
+add rule inet {tbl} input iifname vmap @in_dispatch\n\
+flush chain inet {tbl} forward\n\
+add rule inet {tbl} forward ip saddr {subnet} ip daddr 169.254.169.254 drop\n\
+add rule inet {tbl} forward ip saddr {subnet} ip daddr 169.254.0.0/16 drop\n\
+add rule inet {tbl} forward iifname \"{iface_glob}\" ip6 daddr fe80::/10 drop\n\
+add rule inet {tbl} forward iifname \"{iface_glob}\" ct state established,related accept\n\
+add rule inet {tbl} forward oifname \"{iface_glob}\" ct state established,related accept\n\
+add rule inet {tbl} forward iifname vmap @fwd_in_dispatch\n\
+add rule inet {tbl} forward oifname vmap @fwd_out_dispatch\n\
+flush chain inet {tbl} prerouting\n\
+add rule inet {tbl} prerouting iifname vmap @dnat_dispatch\n\
+flush chain inet {tbl} postrouting\n\
+add rule inet {tbl} postrouting ip saddr {subnet} oifname != \"{iface_glob}\" masquerade\n"
     )
 }
 
 /// Renders the atomic per-slot `nftables` update inside the shared engine table
 /// (always enforcing unconditional IMDS drop + anti-spoofing + optional proxy
-/// port + explicit L3/L4 rules + `DirectTcp` ingress).
+/// port + transparent DNAT + explicit L3/L4 rules + `DirectTcp` ingress).
+///
+/// # Errors
+///
+/// Returns an error if any explicit rule in `policy.rules` fails validation.
+pub fn render_slot_nftables_rules(
+    config: &VethPoolConfig,
+    att: &VethSlotAttachment,
+    policy: &NetworkPolicy,
+) -> Result<String, String> {
+    render_slot_nftables_rules_with_vmap(config, att, policy, true)
+}
+
+/// Renders an atomic per-slot `nftables` update, emitting O(1) `vmap` element
+/// registrations only when `attach_vmap` is `true` so slot recycling never
+/// duplicates jump rules.
 ///
 /// # Errors
 ///
 /// Returns an error if any explicit rule in `policy.rules` fails validation.
 #[allow(clippy::too_many_lines)]
-pub fn render_slot_nftables_rules(
+pub fn render_slot_nftables_rules_with_vmap(
     config: &VethPoolConfig,
     att: &VethSlotAttachment,
     policy: &NetworkPolicy,
+    attach_vmap: bool,
 ) -> Result<String, String> {
     use std::fmt::Write as _;
 
@@ -826,6 +949,8 @@ pub fn render_slot_nftables_rules(
     let tbl = &config.nft_table;
     let in_chain = format!("in_{}", att.slot);
     let fwd_chain = format!("fwd_{}", att.slot);
+    let dnat_chain = format!("dnat_{}", att.slot);
+    let tproxy_chain = format!("tproxy_{}", att.slot);
     let mut out = String::new();
 
     // Ensure shared table + per-slot chains exist and flush stale slot rules atomically.
@@ -846,6 +971,23 @@ pub fn render_slot_nftables_rules(
             att.host_veth, att.container_ip, att.host_ip
         );
     }
+    if let Some(tp) = att.transparent_egress {
+        let _ = writeln!(
+            out,
+            "    iifname \"{}\" ip saddr {} meta l4proto tcp meta mark {:#x} accept",
+            att.host_veth, att.container_ip, tp.fwmark
+        );
+        let _ = writeln!(
+            out,
+            "    iifname \"{}\" ip saddr {} ip daddr {} udp dport {} accept",
+            att.host_veth, att.container_ip, att.host_ip, tp.dns_port
+        );
+        let _ = writeln!(
+            out,
+            "    iifname \"{}\" ip saddr {} ip daddr {} tcp dport {} accept",
+            att.host_veth, att.container_ip, att.host_ip, tp.dns_port
+        );
+    }
     let _ = writeln!(
         out,
         "    iifname \"{}\" ct state established,related accept",
@@ -854,7 +996,53 @@ pub fn render_slot_nftables_rules(
     let _ = writeln!(out, "    iifname \"{}\" drop", att.host_veth);
     let _ = writeln!(out, "  }}");
 
+    let _ = writeln!(out, "  chain {tproxy_chain} {{");
+    if let Some(tp) = att.transparent_egress {
+        // Always drop spoofed source IPs and IMDS / link-local BEFORE TPROXY.
+        let _ = writeln!(
+            out,
+            "    iifname \"{}\" ip saddr != {} drop",
+            att.host_veth, att.container_ip
+        );
+        let _ = writeln!(out, "    ip daddr 169.254.169.254 drop");
+        let _ = writeln!(out, "    ip daddr 169.254.0.0/16 drop");
+        // Transparently steer ALL non-DNS outbound TCP (any destination port)
+        // into the host-wide IP_TRANSPARENT socket without rewriting dst_ip/port.
+        let _ = writeln!(
+            out,
+            "    iifname \"{}\" ip saddr {} ip daddr != {} tcp dport != 53 meta mark set {:#x} tproxy ip to 127.0.0.1:{} accept",
+            att.host_veth, att.container_ip, att.host_ip, tp.fwmark, tp.tproxy_port
+        );
+    }
+    let _ = writeln!(out, "  }}");
+
+    let _ = writeln!(out, "  chain {dnat_chain} {{");
+    if let Some(tp) = att.transparent_egress {
+        // Always drop IMDS / link-local BEFORE managed DNS DNAT.
+        let _ = writeln!(out, "    ip daddr 169.254.169.254 drop");
+        let _ = writeln!(out, "    ip daddr 169.254.0.0/16 drop");
+        let _ = writeln!(
+            out,
+            "    iifname \"{}\" ip saddr {} udp dport 53 dnat ip to {}:{}",
+            att.host_veth, att.container_ip, att.host_ip, tp.dns_port
+        );
+        let _ = writeln!(
+            out,
+            "    iifname \"{}\" ip saddr {} tcp dport 53 dnat ip to {}:{}",
+            att.host_veth, att.container_ip, att.host_ip, tp.dns_port
+        );
+    }
+    let _ = writeln!(out, "  }}");
+
     let _ = writeln!(out, "  chain {fwd_chain} {{");
+    if att.transparent_egress.is_some() {
+        // Prevent IPv6 egress from bypassing IPv4 transparent L7 DNAT.
+        let _ = writeln!(
+            out,
+            "    iifname \"{}\" meta nfproto != ipv4 drop",
+            att.host_veth
+        );
+    }
     let _ = writeln!(
         out,
         "    iifname \"{}\" ip saddr != {} drop",
@@ -864,6 +1052,12 @@ pub fn render_slot_nftables_rules(
     let _ = writeln!(out, "    ip daddr 169.254.169.254 drop");
     let _ = writeln!(out, "    ip daddr 169.254.0.0/16 drop");
     let _ = writeln!(out, "    ip6 daddr fe80::/10 drop");
+    if att.transparent_egress.is_some() {
+        // Block QUIC/HTTP3 bypass over UDP 443/80 so all HTTPS/HTTP traffic
+        // flows through TCP SNI / MITM interception (Issue #286).
+        let _ = writeln!(out, "    iifname \"{}\" udp dport 443 drop", att.host_veth);
+        let _ = writeln!(out, "    iifname \"{}\" udp dport 80 drop", att.host_veth);
+    }
     if !policy.allow_private_ips {
         for cidr in [
             "10.0.0.0/8",
@@ -923,9 +1117,20 @@ pub fn render_slot_nftables_rules(
         );
     }
 
-    let default_verdict = match policy.default_egress {
-        NetworkAction::Allow => "accept",
-        NetworkAction::Deny => "drop",
+    // When L7 egress interception or domain allowlist/blocklist/upstream proxy
+    // is active, drop non-intercepted direct L3 forward traffic by default
+    // (explicit L3 `policy.rules` above still take precedence).
+    let l7_enforced = att.transparent_egress.is_some()
+        || !policy.allowed_hosts.is_empty()
+        || !policy.blocked_hosts.is_empty()
+        || policy.upstream_proxy.is_some();
+    let default_verdict = if l7_enforced {
+        "drop"
+    } else {
+        match policy.default_egress {
+            NetworkAction::Allow => "accept",
+            NetworkAction::Deny => "drop",
+        }
     };
     let _ = writeln!(out, "    iifname \"{}\" {default_verdict}", att.host_veth);
     let _ = writeln!(out, "  }}");
@@ -938,22 +1143,38 @@ pub fn render_slot_nftables_rules(
     let _ = writeln!(atomic, "flush chain inet {tbl} {in_chain}");
     let _ = writeln!(atomic, "add chain inet {tbl} {fwd_chain}");
     let _ = writeln!(atomic, "flush chain inet {tbl} {fwd_chain}");
+    let _ = writeln!(atomic, "add chain inet {tbl} {dnat_chain}");
+    let _ = writeln!(atomic, "flush chain inet {tbl} {dnat_chain}");
+    let _ = writeln!(atomic, "add chain inet {tbl} {tproxy_chain}");
+    let _ = writeln!(atomic, "flush chain inet {tbl} {tproxy_chain}");
     atomic.push_str(&out);
-    let _ = writeln!(
-        atomic,
-        "add rule inet {tbl} input iifname \"{}\" jump {in_chain} comment \"slot:{}\"",
-        att.host_veth, att.slot
-    );
-    let _ = writeln!(
-        atomic,
-        "add rule inet {tbl} forward iifname \"{}\" jump {fwd_chain} comment \"slot:{}\"",
-        att.host_veth, att.slot
-    );
-    let _ = writeln!(
-        atomic,
-        "add rule inet {tbl} forward oifname \"{}\" jump {fwd_chain} comment \"slot:{}\"",
-        att.host_veth, att.slot
-    );
+    if attach_vmap {
+        let _ = writeln!(
+            atomic,
+            "add element inet {tbl} in_dispatch {{ \"{}\" : jump {in_chain} }}",
+            att.host_veth
+        );
+        let _ = writeln!(
+            atomic,
+            "add element inet {tbl} fwd_in_dispatch {{ \"{}\" : jump {fwd_chain} }}",
+            att.host_veth
+        );
+        let _ = writeln!(
+            atomic,
+            "add element inet {tbl} fwd_out_dispatch {{ \"{}\" : jump {fwd_chain} }}",
+            att.host_veth
+        );
+        let _ = writeln!(
+            atomic,
+            "add element inet {tbl} dnat_dispatch {{ \"{}\" : jump {dnat_chain} }}",
+            att.host_veth
+        );
+        let _ = writeln!(
+            atomic,
+            "add element inet {tbl} tproxy_dispatch {{ \"{}\" : jump {tproxy_chain} }}",
+            att.host_veth
+        );
+    }
     Ok(atomic)
 }
 
@@ -964,12 +1185,42 @@ pub fn render_slot_nftables_remove(config: &VethPoolConfig, att: &VethSlotAttach
     let tbl = &config.nft_table;
     let in_chain = format!("in_{}", att.slot);
     let fwd_chain = format!("fwd_{}", att.slot);
+    let dnat_chain = format!("dnat_{}", att.slot);
+    let tproxy_chain = format!("tproxy_{}", att.slot);
     format!(
         "flush chain inet {tbl} {in_chain}\n\
 add rule inet {tbl} {in_chain} iifname \"{}\" drop\n\
 flush chain inet {tbl} {fwd_chain}\n\
-add rule inet {tbl} {fwd_chain} iifname \"{}\" drop\n",
+add rule inet {tbl} {fwd_chain} iifname \"{}\" drop\n\
+flush chain inet {tbl} {dnat_chain}\n\
+flush chain inet {tbl} {tproxy_chain}\n",
         att.host_veth, att.host_veth
+    )
+}
+
+/// Renders the full vmap + chain teardown when a non-pooled slot is permanently destroyed.
+#[must_use]
+pub fn render_slot_nftables_destroy(config: &VethPoolConfig, att: &VethSlotAttachment) -> String {
+    let tbl = &config.nft_table;
+    let in_chain = format!("in_{}", att.slot);
+    let fwd_chain = format!("fwd_{}", att.slot);
+    let dnat_chain = format!("dnat_{}", att.slot);
+    let tproxy_chain = format!("tproxy_{}", att.slot);
+    let iface = &att.host_veth;
+    format!(
+        "delete element inet {tbl} in_dispatch {{ \"{iface}\" }}\n\
+delete element inet {tbl} fwd_in_dispatch {{ \"{iface}\" }}\n\
+delete element inet {tbl} fwd_out_dispatch {{ \"{iface}\" }}\n\
+delete element inet {tbl} dnat_dispatch {{ \"{iface}\" }}\n\
+delete element inet {tbl} tproxy_dispatch {{ \"{iface}\" }}\n\
+flush chain inet {tbl} {in_chain}\n\
+delete chain inet {tbl} {in_chain}\n\
+flush chain inet {tbl} {fwd_chain}\n\
+delete chain inet {tbl} {fwd_chain}\n\
+flush chain inet {tbl} {dnat_chain}\n\
+delete chain inet {tbl} {dnat_chain}\n\
+flush chain inet {tbl} {tproxy_chain}\n\
+delete chain inet {tbl} {tproxy_chain}\n"
     )
 }
 
@@ -1249,28 +1500,29 @@ mod tests {
         assert!(rules.contains("ip daddr 169.254.0.0/16 drop"));
         assert!(rules.contains("ip6 daddr fe80::/10 drop"));
         assert!(rules.contains("tcp dport 18443 accept"));
-        // Regression guard (#292): nftables requires `comment "..."` AFTER `jump <chain>`.
+        // O(1) vmap dispatch replaces per-slot linear input/forward jump rules
+        // and preserves the #292 regression guard against invalid `comment ... jump`.
         let slot = att1.slot;
         assert!(
             rules.contains(&format!(
-                "input iifname \"{}\" jump in_{slot} comment \"slot:{slot}\"",
+                "add element inet mbx_crun_fw in_dispatch {{ \"{}\" : jump in_{slot} }}",
                 att1.host_veth
             )),
-            "input jump rule must place comment after jump: {rules}"
+            "input vmap dispatch must target in_{slot}: {rules}"
         );
         assert!(
             rules.contains(&format!(
-                "forward iifname \"{}\" jump fwd_{slot} comment \"slot:{slot}\"",
+                "add element inet mbx_crun_fw fwd_in_dispatch {{ \"{}\" : jump fwd_{slot} }}",
                 att1.host_veth
             )),
-            "forward iifname jump rule must place comment after jump: {rules}"
+            "forward iifname vmap dispatch must target fwd_{slot}: {rules}"
         );
         assert!(
             rules.contains(&format!(
-                "forward oifname \"{}\" jump fwd_{slot} comment \"slot:{slot}\"",
+                "add element inet mbx_crun_fw fwd_out_dispatch {{ \"{}\" : jump fwd_{slot} }}",
                 att1.host_veth
             )),
-            "forward oifname jump rule must place comment after jump: {rules}"
+            "forward oifname vmap dispatch must target fwd_{slot}: {rules}"
         );
         assert!(
             !rules.contains(&format!("comment \"slot:{slot}\" jump")),
@@ -1312,6 +1564,67 @@ mod tests {
     }
 
     #[test]
+    fn transparent_egress_slot_renders_dns_http_tls_dnat_and_blocks_quic_udp_443() {
+        let cfg = VethPoolConfig::for_gvisor(VethPoolBackend::DryRun, 0);
+        let pool = VethSlotPool::new(cfg.clone());
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-veth-transparent-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let net_policy = NetworkPolicy {
+            default_egress: NetworkAction::Allow,
+            allowed_hosts: vec!["api.github.com".to_owned()],
+            ..NetworkPolicy::default()
+        };
+        let tp = TransparentEgressPorts {
+            dns_port: 15353,
+            tproxy_port: 15001,
+            fwmark: crate::egress_proxy::MABOX_TPROXY_FWMARK,
+            route_table: crate::egress_proxy::MABOX_TPROXY_ROUTE_TABLE,
+        };
+        let att = pool
+            .acquire_with_transparent(&net_policy, None, Some(tp), &dir)
+            .expect("acquire transparent slot");
+        assert!(att.proxy_port.is_none());
+        assert_eq!(att.transparent_egress, Some(tp));
+
+        let rules = fs::read_to_string(&att.ruleset_path).expect("read nftables.conf");
+        let imds_pos = rules
+            .find("ip daddr 169.254.0.0/16 drop")
+            .expect("imds drop in rules");
+        let tproxy_pos = rules
+            .find("tcp dport != 53 meta mark set 0x4d420000 tproxy ip to 127.0.0.1:15001 accept")
+            .expect("tproxy rule in rules");
+        assert!(imds_pos < tproxy_pos, "IMDS drop must precede TPROXY");
+        let dnat_pos = rules
+            .find("udp dport 53 dnat ip to")
+            .expect("dns dnat in rules");
+        assert!(imds_pos < dnat_pos, "IMDS drop must precede DNS DNAT");
+        assert!(rules.contains(":15353"));
+        assert!(rules.contains("meta l4proto tcp meta mark 0x4d420000 accept"));
+        assert!(rules.contains("udp dport 443 drop"));
+        assert!(rules.contains("meta nfproto != ipv4 drop"));
+        assert!(rules.contains("tproxy_dispatch"));
+        assert!(rules.contains("dnat_dispatch"));
+        assert!(rules.contains(&format!("iifname \"{}\" drop", att.host_veth)));
+
+        // Re-rendering for a recycled slot (`attach_vmap = false`) must not duplicate vmap entries.
+        let recycled =
+            render_slot_nftables_rules_with_vmap(&cfg, &att, &net_policy, false).expect("recycle");
+        assert!(!recycled.contains("add element"));
+
+        let destroyed = render_slot_nftables_destroy(&cfg, &att);
+        assert!(destroyed.contains("delete element inet mbx_gv_fw tproxy_dispatch"));
+        assert!(destroyed.contains("delete chain inet mbx_gv_fw tproxy_1"));
+
+        pool.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn veth_slot_pool_shared_or_new_isolates_dry_run_and_shares_linux_system() {
         let dry_cfg = VethPoolConfig::for_crun(VethPoolBackend::DryRun, 0);
         let d1 = VethSlotPool::shared_or_new(dry_cfg.clone());
@@ -1338,5 +1651,153 @@ mod tests {
             1,
             "expired Weak entry must be replaced cleanly once all holders drop"
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn transparent_egress_ports_serde_defaults_l7_fwd_truth_table_and_release_cleanup() {
+        // 1. Serde defaults for `fwmark` and `route_table` when omitted from JSON.
+        let parsed: TransparentEgressPorts =
+            serde_json::from_str(r#"{"dns_port":15353,"tproxy_port":15001}"#)
+                .expect("deserialize transparent ports with defaults");
+        assert_eq!(parsed.dns_port, 15353);
+        assert_eq!(parsed.tproxy_port, 15001);
+        assert_eq!(parsed.fwmark, crate::egress_proxy::MABOX_TPROXY_FWMARK);
+        assert_eq!(
+            parsed.route_table,
+            crate::egress_proxy::MABOX_TPROXY_ROUTE_TABLE
+        );
+
+        let dir =
+            std::env::temp_dir().join(format!("mabox-veth-l7-truth-table-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        // 2. Non-pooled acquire -> direct render helpers -> release removes slot synchronously.
+        let cfg = VethPoolConfig::for_crun(VethPoolBackend::DryRun, 0);
+        let pool = VethSlotPool::new(cfg.clone());
+        let plain_allow = NetworkPolicy {
+            default_egress: NetworkAction::Allow,
+            ..NetworkPolicy::default()
+        };
+        let mut att = pool
+            .acquire(&plain_allow, None, &dir)
+            .expect("acquire slot");
+        assert!(pool.active_slot_ids().contains(&att.slot));
+
+        // Direct 3-arg `render_slot_nftables_rules` wrapper must render full rules + vmap.
+        let direct_rules =
+            render_slot_nftables_rules(&cfg, &att, &plain_allow).expect("direct render");
+        assert!(direct_rules.contains("add element inet mbx_crun_fw in_dispatch"));
+        assert!(direct_rules.contains("ip daddr 169.254.169.254 drop"));
+
+        // Direct `render_slot_nftables_remove` must flush input, forward, dnat, and tproxy chains.
+        let removed = render_slot_nftables_remove(&cfg, &att);
+        assert!(removed.contains(&format!("flush chain inet mbx_crun_fw in_{}", att.slot)));
+        assert!(removed.contains(&format!("flush chain inet mbx_crun_fw fwd_{}", att.slot)));
+        assert!(removed.contains(&format!("flush chain inet mbx_crun_fw dnat_{}", att.slot)));
+        assert!(removed.contains(&format!("flush chain inet mbx_crun_fw tproxy_{}", att.slot)));
+
+        // Helper extracting ONLY the `chain fwd_<slot> { ... }` body so `in_<slot>`'s
+        // unconditional `iifname "<veth>" drop` never masks the forward default verdict.
+        let fwd_default_is_accept = |att_ref: &VethSlotAttachment, pol: &NetworkPolicy| -> bool {
+            let rendered = render_slot_nftables_rules_with_vmap(&cfg, att_ref, pol, false)
+                .expect("render slot rules");
+            let fwd_marker = format!("chain fwd_{} {{", att_ref.slot);
+            let fwd_body = rendered
+                .split(&fwd_marker)
+                .nth(1)
+                .expect("fwd chain section")
+                .split('}')
+                .next()
+                .expect("fwd chain close");
+            let accept_line = format!("iifname \"{}\" accept", att_ref.host_veth);
+            let drop_line = format!("iifname \"{}\" drop", att_ref.host_veth);
+            let has_accept = fwd_body.contains(&accept_line);
+            let has_drop = fwd_body.contains(&drop_line);
+            assert_ne!(
+                has_accept, has_drop,
+                "fwd chain must have exactly one default verdict: {fwd_body}"
+            );
+            has_accept
+        };
+
+        // Truth table over all 4 `l7_enforced` disjuncts:
+        // Case 0: none active + default_egress Allow -> accept.
+        att.transparent_egress = None;
+        assert!(
+            fwd_default_is_accept(&att, &plain_allow),
+            "plain Allow with no L7 rules must accept forwarded traffic"
+        );
+
+        // Case 1: ONLY transparent_egress active -> drop.
+        att.transparent_egress = Some(parsed);
+        assert!(
+            !fwd_default_is_accept(&att, &plain_allow),
+            "transparent_egress alone must drop direct forwarded traffic"
+        );
+        att.transparent_egress = None;
+
+        // Case 2: ONLY allowed_hosts active -> drop.
+        let mut allowed_only = plain_allow.clone();
+        allowed_only.allowed_hosts = vec!["api.example.com".to_owned()];
+        assert!(
+            !fwd_default_is_accept(&att, &allowed_only),
+            "allowed_hosts alone must drop direct forwarded traffic"
+        );
+
+        // Case 3: ONLY blocked_hosts active -> drop.
+        let mut blocked_only = plain_allow.clone();
+        blocked_only.blocked_hosts = vec!["evil.example.com".to_owned()];
+        assert!(
+            !fwd_default_is_accept(&att, &blocked_only),
+            "blocked_hosts alone must drop direct forwarded traffic"
+        );
+
+        // Case 4: ONLY upstream_proxy active -> drop.
+        let mut upstream_only = plain_allow.clone();
+        upstream_only.upstream_proxy = Some(mabox_control::UpstreamProxyPolicy {
+            endpoint: "http://proxy.internal:8080".to_owned(),
+            ..mabox_control::UpstreamProxyPolicy::default()
+        });
+        assert!(
+            !fwd_default_is_accept(&att, &upstream_only),
+            "upstream_proxy alone must drop direct forwarded traffic"
+        );
+
+        // Releasing a non-pooled slot MUST clear it from `active_slot_ids`.
+        pool.release(&att);
+        assert!(
+            !pool.active_slot_ids().contains(&att.slot),
+            "release must remove non-pooled slot from active set"
+        );
+        pool.shutdown();
+
+        // 3. Pooled recycle attaches vmap on first acquire and omits `add element` on reuse.
+        let recycle_cfg = VethPoolConfig::for_crun(VethPoolBackend::DryRun, 1);
+        let recycle_pool = VethSlotPool::new(recycle_cfg);
+        assert!(recycle_pool.wait_until_ready(1, Duration::from_secs(2)));
+        let first = recycle_pool
+            .acquire(&plain_allow, None, &dir)
+            .expect("first pooled acquire");
+        let first_rules = fs::read_to_string(&first.ruleset_path).expect("read first rules");
+        assert!(first_rules.contains("add element inet mbx_crun_fw in_dispatch"));
+        let first_slot = first.slot;
+        recycle_pool.release(&first);
+        assert!(recycle_pool.wait_until_ready(1, Duration::from_secs(2)));
+        let second = recycle_pool
+            .acquire(&plain_allow, None, &dir)
+            .expect("second pooled acquire");
+        if second.slot == first_slot {
+            let second_rules = fs::read_to_string(&second.ruleset_path).expect("read second rules");
+            assert!(
+                !second_rules.contains("add element"),
+                "recycled slot must not duplicate vmap entries: {second_rules}"
+            );
+        }
+        recycle_pool.release(&second);
+        recycle_pool.shutdown();
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

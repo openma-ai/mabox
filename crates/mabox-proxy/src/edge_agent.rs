@@ -5785,7 +5785,14 @@ mod tests {
                                     break;
                                 }
                                 let mut buf = vec![0_u8; usize::try_from(bytes).unwrap_or(0)];
-                                if stream.read_exact(&mut buf).await.is_ok() {
+                                if matches!(
+                                    timeout(
+                                        Duration::from_millis(500),
+                                        stream.read_exact(&mut buf),
+                                    )
+                                    .await,
+                                    Ok(Ok(_))
+                                ) {
                                     let _ = write_guest_frame(
                                         &mut stream,
                                         &GuestFrame {
@@ -5894,6 +5901,7 @@ mod tests {
             client.write_all(b"0\r\n\r\n").await.expect("final chunk");
         }
         client.flush().await.expect("flush");
+        let _ = client.shutdown().await;
         let mut raw = Vec::new();
         client.read_to_end(&mut raw).await.expect("read resp");
         String::from_utf8_lossy(&raw).into_owned()

@@ -1430,4 +1430,47 @@ mod tests {
         runtime.destroy(&id_proxied).expect("destroy proxied");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn wsl_start_proxy_spawns_only_when_needed_and_gates_mitm_ca_on_secrets() {
+        let dir =
+            std::env::temp_dir().join(format!("mabox-wsl-start-proxy-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let cfg = super::WslRuntimeConfig::new(dir.join("state"));
+        let runtime = WslRuntime::new(cfg);
+        let id = super::SandboxId::new("wsl-proxy-test").expect("id");
+
+        // 1. Default policy (no allowlist/blocklist/secrets/upstream proxy) -> no proxy, empty env.
+        let (none_handle, none_env) = runtime
+            .start_proxy(&id, "/tmp/wsl-guest", &SandboxPolicy::default())
+            .expect("default policy start_proxy");
+        assert!(none_handle.is_none());
+        assert!(none_env.is_empty());
+
+        // 2. Domain allowlist without secrets -> spawns proxy + HTTP_PROXY env, NO MITM CA vars.
+        let mut allow_policy = SandboxPolicy::default();
+        allow_policy.network.allowed_hosts = vec!["api.github.com".to_owned()];
+        let (some_handle, some_env) = runtime
+            .start_proxy(&id, "/tmp/wsl-guest", &allow_policy)
+            .expect("allowlist start_proxy");
+        let mut handle = some_handle.expect("allowlist policy must spawn proxy");
+        let proxy_url = some_env
+            .get("HTTP_PROXY")
+            .expect("HTTP_PROXY must be populated");
+        assert!(proxy_url.starts_with("http://127.0.0.1:"));
+        assert_eq!(some_env.get("HTTPS_PROXY"), Some(proxy_url));
+        assert_eq!(
+            some_env.get("NO_PROXY").map(String::as_str),
+            Some("127.0.0.1,localhost")
+        );
+        assert!(
+            !some_env.contains_key("SSL_CERT_FILE"),
+            "domain-only allowlist must not inject MITM SSL_CERT_FILE"
+        );
+        handle.shutdown();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

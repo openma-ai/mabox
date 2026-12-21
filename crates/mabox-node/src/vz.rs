@@ -5467,4 +5467,55 @@ testWatchdogMain()
             "expected explicit stdin-eof trigger, got {eof_reason_text:?}"
         );
     }
+
+    #[test]
+    fn apple_vz_policy_uses_builtin_proxy_truth_table_and_symlink_copy() {
+        // 1. Default policy (allow_egress, no hosts/secrets/upstream): false.
+        let default_policy = SandboxPolicy::default();
+        assert!(!AppleVzRuntime::policy_uses_builtin_proxy(&default_policy));
+
+        // 2. allow_private_ips alone MUST NOT force builtin proxy (#286).
+        let mut priv_only = SandboxPolicy::default();
+        priv_only.network.allow_private_ips = true;
+        assert!(!AppleVzRuntime::policy_uses_builtin_proxy(&priv_only));
+
+        // 3. default_egress = Deny alone (egress_proxy::policy_uses_builtin_proxy == false) -> true.
+        let mut deny_only = SandboxPolicy::default();
+        deny_only.network.default_egress = NetworkAction::Deny;
+        assert!(AppleVzRuntime::policy_uses_builtin_proxy(&deny_only));
+
+        // 4. allowed_hosts alone (default_egress == Allow) -> true.
+        let mut allow_host = SandboxPolicy::default();
+        allow_host.network.allowed_hosts = vec!["api.github.com".to_owned()];
+        assert!(AppleVzRuntime::policy_uses_builtin_proxy(&allow_host));
+
+        // 5. copy_dir_recursive preserves visible symlinks while blocking hidden symlink targets.
+        #[cfg(unix)]
+        {
+            let dir =
+                std::env::temp_dir().join(format!("mabox-vz-symlink-copy-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            let src = dir.join("src");
+            let dst = dir.join("dst");
+            fs::create_dir_all(&src).expect("mkdir src");
+            fs::write(src.join("visible.txt"), b"ok").expect("write visible");
+            fs::write(src.join(".env"), b"SECRET=1").expect("write .env");
+            std::os::unix::fs::symlink("visible.txt", src.join("link_ok.txt")).expect("symlink ok");
+            std::os::unix::fs::symlink(".env", src.join("link_secret.txt"))
+                .expect("symlink secret");
+
+            let hides = vec![PathBuf::from(".env")];
+            super::copy_dir_recursive(&src, &dst, Path::new(""), &hides).expect("copy");
+            assert!(dst.join("visible.txt").is_file());
+            assert!(!dst.join(".env").exists());
+            assert!(dst.join("link_ok.txt").symlink_metadata().is_ok());
+            assert!(dst.join("link_secret.txt").symlink_metadata().is_err());
+
+            // Second copy over existing symlink destination must overwrite cleanly.
+            super::copy_dir_recursive(&src, &dst, Path::new(""), &hides).expect("copy 2");
+            assert!(dst.join("link_ok.txt").symlink_metadata().is_ok());
+
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
 }

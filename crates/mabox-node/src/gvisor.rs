@@ -7454,8 +7454,6 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn mock_runsc_exercises_gpu_slots_sub_core_exec_fs_and_checkpoint_restore() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let root = temp_dir("mabox-gvisor-mock");
         let mock_bin = root.join("mock-runsc.sh");
         let log_file = root.join("runsc.log");
@@ -7463,8 +7461,7 @@ mod tests {
             "#!/bin/sh\necho \"$*\" >> {}\nfor a in \"$@\"; do\n  case \"$a\" in\n    exec)\n      echo \"gvisor-exec-ok\"\n      exit 0\n      ;;\n  esac\ndone\nexit 0\n",
             log_file.display()
         );
-        fs::write(&mock_bin, script).expect("write mock runsc");
-        fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::test_script_util::write_executable_test_script(&mock_bin, script);
 
         let base_rootfs = root.join("base-rootfs");
         fs::create_dir_all(base_rootfs.join("etc")).expect("mkdir etc");
@@ -7611,14 +7608,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn shared_gpu_allocator_prevents_cross_shard_double_allocation_and_releases_on_errors() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let root = temp_dir("mabox-gvisor-shared-gpu");
         let mock_bin = root.join("mock-runsc.sh");
         // Fail on `delete` to verify destroy still releases GPUs & removes sandbox record.
         let script = "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"delete\" ]; then echo \"already gone\" >&2; exit 1; fi\ndone\nexit 0\n";
-        fs::write(&mock_bin, script).expect("write mock runsc");
-        fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::test_script_util::write_executable_test_script(&mock_bin, script);
 
         let base_rootfs = root.join("base-rootfs");
         fs::create_dir_all(&base_rootfs).expect("mkdir rootfs");
@@ -7707,15 +7701,12 @@ mod tests {
 
     #[cfg(unix)]
     fn write_mock_runsc(dir: &Path, log_file: &Path) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let mock_bin = dir.join("mock-runsc.sh");
         let script = format!(
             "#!/bin/sh\necho \"$*\" >> {}\nfor a in \"$@\"; do\n  case \"$a\" in\n    exec)\n      echo \"gvisor-exec-ok\"\n      exit 0\n      ;;\n  esac\ndone\nexit 0\n",
             log_file.display()
         );
-        fs::write(&mock_bin, script).expect("write mock runsc");
-        fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::test_script_util::write_executable_test_script(&mock_bin, script);
         mock_bin
     }
 
@@ -8183,7 +8174,6 @@ mod tests {
         use mabox_storage::{
             ArtifactBackend, FilesystemObjectStore, LayerStoreConfig, ObjectArtifactBackend,
         };
-        use std::os::unix::fs::PermissionsExt as _;
 
         let root = temp_dir("gvisor-engine-kit");
         let base_rootfs = root.join("base-rootfs");
@@ -8192,7 +8182,7 @@ mod tests {
 
         // Mock `runsc` supporting `run`, `state`, `checkpoint`, `restore`, `kill`, `delete`.
         let mock_runsc = root.join("mock-runsc.sh");
-        fs::write(
+        crate::test_script_util::write_executable_test_script(
             &mock_runsc,
             r#"#!/bin/sh
 set -eu
@@ -8260,9 +8250,7 @@ case "$CMD" in
     ;;
 esac
 "#,
-        )
-        .expect("write mock runsc");
-        fs::set_permissions(&mock_runsc, fs::Permissions::from_mode(0o755)).expect("chmod mock");
+        );
 
         let remote: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(
             FilesystemObjectStore::new(root.join("remote-cas")),
@@ -8546,13 +8534,11 @@ esac
     #[cfg(unix)]
     #[test]
     fn gvisor_quarantined_reattach_preserves_fence_and_failed_pause_keeps_quarantine() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = temp_dir("gv-quarantine-reattach");
         let base_rootfs = dir.join("base-rootfs");
         fs::create_dir_all(base_rootfs.join("etc")).expect("mkdir etc");
         let mock_runsc = dir.join("mock-runsc.sh");
-        fs::write(
+        crate::test_script_util::write_executable_test_script(
             &mock_runsc,
             r#"#!/bin/sh
 ROOT=""
@@ -8596,9 +8582,7 @@ case "$CMD" in
     ;;
 esac
 "#,
-        )
-        .expect("write mock runsc");
-        fs::set_permissions(&mock_runsc, fs::Permissions::from_mode(0o755)).expect("chmod mock");
+        );
 
         let make_cfg = || {
             let mut cfg = GVisorRuntimeConfig::new(&mock_runsc, &dir, dir.join("state"))
@@ -8659,8 +8643,6 @@ esac
         fail_checkpoint_flag: Option<&Path>,
         pid: u32,
     ) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let script_path = root.join(format!("mock-gpu-runsc-{pid}.sh"));
         let fail_cp_check = fail_checkpoint_flag.map_or_else(String::new, |p| {
             format!(
@@ -8753,8 +8735,7 @@ esac
             pid = pid,
             fail_cp_check = fail_cp_check,
         );
-        fs::write(&script_path, script).expect("write mock gpu runsc");
-        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).expect("chmod runsc");
+        crate::test_script_util::write_executable_test_script(&script_path, script);
         script_path
     }
 
@@ -8765,8 +8746,6 @@ esac
         cuda_log: &Path,
         fail_action: Option<&str>,
     ) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let bin_path = root.join(name);
         let fail_case = fail_action.map_or_else(String::new, |act| {
             format!(
@@ -8790,8 +8769,7 @@ done
             log = cuda_log.display(),
             fail_case = fail_case,
         );
-        fs::write(&bin_path, script).expect("write mock cuda-checkpoint");
-        fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755)).expect("chmod cuda");
+        crate::test_script_util::write_executable_test_script(&bin_path, script);
         bin_path
     }
 
@@ -9508,7 +9486,6 @@ done
         use mabox_storage::{
             ArtifactBackend, FilesystemObjectStore, LayerStoreConfig, ObjectArtifactBackend,
         };
-        use std::os::unix::fs::PermissionsExt;
 
         let dir = temp_dir("erofs-p0-e2e");
         let src_rootfs = dir.join("src-rootfs");
@@ -9544,7 +9521,7 @@ done
         // Mock modern `runsc` advertising release-20250115.0 + --overlay2 & recording invocations.
         let runsc_log = dir.join("runsc-modern.log");
         let mock_modern = dir.join("mock-runsc-modern.sh");
-        fs::write(
+        crate::test_script_util::write_executable_test_script(
             &mock_modern,
             format!(
                 r#"#!/bin/sh
@@ -9575,9 +9552,7 @@ exit 0
 "#,
                 runsc_log.display()
             ),
-        )
-        .expect("write modern runsc");
-        fs::set_permissions(&mock_modern, fs::Permissions::from_mode(0o755)).expect("chmod");
+        );
 
         // Cold Node 2 has NO local copy of the `.erofs` blob — hydrates lazily via RootfsChunkIndex!
         let store_node2 = LayerStore::with_backend(
@@ -9721,12 +9696,10 @@ exit 0
 
         // Graceful fallback when `runsc` is legacy (`release-20220101.0`, no EROFS support).
         let mock_legacy = dir.join("mock-runsc-legacy.sh");
-        fs::write(
+        crate::test_script_util::write_executable_test_script(
             &mock_legacy,
             "#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in\n    --version) echo \"runsc version release-20220101.0\"; exit 0 ;;\n    --help) echo \"Usage: runsc\"; exit 0 ;;\n  esac\ndone\nexit 0\n",
-        )
-        .expect("write legacy runsc");
-        fs::set_permissions(&mock_legacy, fs::Permissions::from_mode(0o755)).expect("chmod");
+        );
         let mut legacy_cfg = GVisorRuntimeConfig::new(&mock_legacy, &dir, dir.join("legacy-state"))
             .with_overlayfs(false);
         legacy_cfg.default_rootfs_dir = Some(src_rootfs);
@@ -10016,8 +9989,6 @@ exit 0
     #[cfg(unix)]
     #[test]
     fn drop_releases_live_sandboxes_and_shared_gpus_when_not_upgrading() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir =
             std::env::temp_dir().join(format!("mabox-gvisor-drop-cleanup-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -10026,7 +9997,7 @@ exit 0
         fs::create_dir_all(&base_rootfs).expect("mkdir rootfs");
         let log_file = dir.join("runsc.log");
         let mock_runsc = dir.join("mock-runsc.sh");
-        fs::write(
+        crate::test_script_util::write_executable_test_script(
             &mock_runsc,
             format!(
                 r#"#!/bin/sh
@@ -10035,9 +10006,7 @@ exit 0
 "#,
                 log_file.display()
             ),
-        )
-        .expect("write mock runsc");
-        fs::set_permissions(&mock_runsc, fs::Permissions::from_mode(0o755)).expect("chmod mock");
+        );
 
         let shared_gpus = Arc::new(Mutex::new(BTreeSet::new()));
         let mut cfg = GVisorRuntimeConfig::new(&mock_runsc, &dir, dir.join("state"))
@@ -10189,12 +10158,12 @@ exit 0
 
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt as _;
-
             let dir = temp_dir("mabox-gv-nvproxy-probe");
             let ok_runsc = dir.join("runsc-ok.sh");
-            fs::write(&ok_runsc, "#!/bin/sh\nprintf '550.54.14\\n550.90.12\\n'\n").expect("write");
-            fs::set_permissions(&ok_runsc, fs::Permissions::from_mode(0o755)).expect("chmod");
+            crate::test_script_util::write_executable_test_script(
+                &ok_runsc,
+                "#!/bin/sh\nprintf '550.54.14\\n550.90.12\\n'\n",
+            );
             assert_eq!(
                 probe_runsc_nvproxy_driver_match(&ok_runsc, "550.144.03"),
                 Some(NvproxyDriverMatch::SameBranchFallback {
@@ -10204,8 +10173,10 @@ exit 0
             );
 
             let fail_runsc = dir.join("runsc-fail.sh");
-            fs::write(&fail_runsc, "#!/bin/sh\nexit 1\n").expect("write");
-            fs::set_permissions(&fail_runsc, fs::Permissions::from_mode(0o755)).expect("chmod");
+            crate::test_script_util::write_executable_test_script(
+                &fail_runsc,
+                "#!/bin/sh\nexit 1\n",
+            );
             assert_eq!(
                 probe_runsc_nvproxy_driver_match(&fail_runsc, "550.144.03"),
                 None
@@ -10688,15 +10659,13 @@ exit 0
 
         let runsc_invocations = dir.join("runsc-292.log");
         let mock_modern = dir.join("mock-runsc-modern.sh");
-        fs::write(
+        crate::test_script_util::write_executable_test_script(
             &mock_modern,
             format!(
                 "#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in\n    --version) echo \"runsc version release-20261214.0\"; exit 0 ;;\n    --help) echo \"Usage: runsc --overlay2=root:self (erofs supported)\"; exit 0 ;;\n  esac\ndone\necho \"INVOCATION: $*\" >> '{}'\nexit 0\n",
                 runsc_invocations.display()
             ),
-        )
-        .expect("write modern runsc");
-        fs::set_permissions(&mock_modern, fs::Permissions::from_mode(0o755)).expect("chmod");
+        );
 
         let remote: Arc<dyn mabox_storage::ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(
             mabox_storage::FilesystemObjectStore::new(dir.join("storage/objects")),
@@ -10952,12 +10921,10 @@ exit 0
         //    must unpack `rootfs_digest` tar with symlinks (`/bin -> usr/bin`, `/bin/sh`) intact
         //    and without `.gvisor.filestore.*`.
         let mock_legacy = dir.join("mock-runsc-no-erofs.sh");
-        fs::write(
+        crate::test_script_util::write_executable_test_script(
             &mock_legacy,
             "#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in\n    --version) echo \"runsc version release-20220101.0\"; exit 0 ;;\n    --help) echo \"Usage: runsc\"; exit 0 ;;\n  esac\ndone\nexit 0\n",
-        )
-        .expect("write legacy runsc");
-        fs::set_permissions(&mock_legacy, fs::Permissions::from_mode(0o755)).expect("chmod");
+        );
         let legacy_cfg = GVisorRuntimeConfig::new(&mock_legacy, &dir, dir.join("gv-fallback"))
             .with_overlayfs(false)
             .with_storage(storage);
@@ -11058,15 +11025,12 @@ exit 0
     #[cfg(unix)]
     #[test]
     fn gvisor_contains_sandbox_tracks_launched_and_destroyed_sandboxes() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir =
             std::env::temp_dir().join(format!("mabox-gvisor-contains-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
         let mock_runsc = dir.join("mock-runsc.sh");
-        fs::write(&mock_runsc, "#!/bin/sh\nexit 0\n").expect("write mock runsc");
-        fs::set_permissions(&mock_runsc, fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::test_script_util::write_executable_test_script(&mock_runsc, "#!/bin/sh\nexit 0\n");
 
         let mut cfg =
             GVisorRuntimeConfig::new(&mock_runsc, &dir, dir.join("state")).with_overlayfs(false);

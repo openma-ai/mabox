@@ -1725,7 +1725,6 @@ mod tests {
 
     #[cfg(unix)]
     fn write_mock_mke2fs_script(dir: &Path) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         // Records staged directory file listing into the output `.ext4` image
         // so tests can inspect exact packed contents & `hide_paths` filtering
         // without requiring host `e2fsprogs`.
@@ -1751,8 +1750,7 @@ done
   fi
 } > "$out_img"
 "#;
-        fs::write(&script, body).expect("write mock mke2fs");
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod mock mke2fs");
+        crate::test_script_util::write_executable_test_script(&script, body);
         script
     }
 
@@ -2269,19 +2267,14 @@ done
     #[allow(clippy::too_many_lines)]
     fn firecracker_prepares_persistent_rwo_volume_preserves_bytes_on_reattach_and_fails_closed_on_shared_posix()
      {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = temp_test_dir("fc-volumes");
         let storage = LayerStore::new(dir.join("storage"));
         let volumes_root = dir.join("persistent-vols");
         let mock_mke2fs = dir.join("mock-vol-mke2fs.sh");
-        fs::write(
+        crate::test_script_util::write_executable_test_script(
             &mock_mke2fs,
             "#!/bin/sh\nfor last; do :; done\nprintf 'FORMATTED_EXT4_MARKER' > \"$last\"\n",
-        )
-        .expect("write mock mke2fs");
-        fs::set_permissions(&mock_mke2fs, fs::Permissions::from_mode(0o755))
-            .expect("chmod mock mke2fs");
+        );
 
         let opts = PrepareMountsOptions {
             mke2fs_bin: Some(mock_mke2fs.clone()),
@@ -2403,13 +2396,10 @@ done
         assert!(!kernel_image_supports_xfs(&fake_min_kernel));
 
         let mock_mkfs_xfs = dir.join("mock-mkfs-xfs.sh");
-        fs::write(
+        crate::test_script_util::write_executable_test_script(
             &mock_mkfs_xfs,
             "#!/bin/sh\nfor last; do :; done\nprintf 'XFSB_FORMATTED_MARKER' > \"$last\"\n",
-        )
-        .expect("write mock mkfs.xfs");
-        fs::set_permissions(&mock_mkfs_xfs, fs::Permissions::from_mode(0o755))
-            .expect("chmod mock mkfs.xfs");
+        );
 
         let mut xfs_policy = policy.clone();
         xfs_policy.mounts[0].volume = Some(mabox_control::VolumeMountConfig {
@@ -2446,9 +2436,10 @@ done
 
         // Failing mkfs.xfs falls back cleanly to mke2fs ext4.
         let failing_mkfs_xfs = dir.join("mock-failing-xfs.sh");
-        fs::write(&failing_mkfs_xfs, "#!/bin/sh\nexit 1\n").expect("write failing mkfs.xfs");
-        fs::set_permissions(&failing_mkfs_xfs, fs::Permissions::from_mode(0o755))
-            .expect("chmod failing mkfs.xfs");
+        crate::test_script_util::write_executable_test_script(
+            &failing_mkfs_xfs,
+            "#!/bin/sh\nexit 1\n",
+        );
         let mut fallback_policy = xfs_policy.clone();
         fallback_policy.mounts[0].volume = Some(mabox_control::VolumeMountConfig {
             volume_id: "xfs-fallback-1".into(),

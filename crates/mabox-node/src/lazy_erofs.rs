@@ -663,10 +663,11 @@ mod tests {
 
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
             let ok_bin = base.join("fake-mkfs-ok.sh");
-            fs::write(&ok_bin, "#!/bin/sh\ncat >/dev/null\nexit 0\n").expect("write ok bin");
-            fs::set_permissions(&ok_bin, fs::Permissions::from_mode(0o755)).expect("chmod ok");
+            crate::test_script_util::write_executable_test_script(
+                &ok_bin,
+                "#!/bin/sh\ncat >/dev/null\nexit 0\n",
+            );
             let ok_stats = {
                 let mut last_err = None;
                 let mut res = None;
@@ -695,8 +696,10 @@ mod tests {
             assert!(ok_stats.files >= 2);
 
             let fail_bin = base.join("fake-mkfs-fail.sh");
-            fs::write(&fail_bin, "#!/bin/sh\ncat >/dev/null\nexit 1\n").expect("write fail bin");
-            fs::set_permissions(&fail_bin, fs::Permissions::from_mode(0o755)).expect("chmod fail");
+            crate::test_script_util::write_executable_test_script(
+                &fail_bin,
+                "#!/bin/sh\ncat >/dev/null\nexit 1\n",
+            );
             assert!(
                 try_stream_ext4_to_mkfs_erofs_tar(&fail_bin, &ext4_file, &base.join("fail.erofs"))
                     .is_err()

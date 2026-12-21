@@ -2126,24 +2126,24 @@ mod tests {
 
     #[cfg(unix)]
     fn write_mock_ns_scripts(dir: &Path) -> (PathBuf, PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
         let unshare = dir.join("fake-unshare.sh");
-        fs::write(&unshare, "#!/bin/sh\nwhile true; do sleep 60; done\n").expect("write unshare");
-        fs::set_permissions(&unshare, fs::Permissions::from_mode(0o755)).expect("chmod unshare");
+        crate::test_script_util::write_executable_test_script(
+            &unshare,
+            "#!/bin/sh\nwhile true; do sleep 60; done\n",
+        );
 
         let nsenter = dir.join("fake-nsenter.sh");
-        fs::write(
+        crate::test_script_util::write_executable_test_script(
             &nsenter,
             concat!(
                 "#!/bin/sh\n",
                 "case \"$*\" in\n",
                 "  *\"sleep-forever\"*) exec sleep 5 ;;\n",
+                "  *\"reap-early\"*) (sleep 0.25) & printf 'ready\\n'; exit 0 ;;\n",
                 "  *) printf 'mock-nsenter-ok\\n'; exit 0 ;;\n",
                 "esac\n"
             ),
-        )
-        .expect("write nsenter");
-        fs::set_permissions(&nsenter, fs::Permissions::from_mode(0o755)).expect("chmod nsenter");
+        );
         (unshare, nsenter)
     }
 
@@ -2281,13 +2281,51 @@ mod tests {
             .mode();
         assert_eq!(mode_b & 0o777, 0o640);
 
-        // 5. stat_path: missing returns default (exists=false), file & dir return metadata.
+        // 5. stat_path: missing returns default (exists=false), escaping symlink errors,
+        //    file & dir return metadata.
         let st_missing = handle.stat_path("/no-such-file").expect("stat missing");
         assert!(!st_missing.exists && !st_missing.is_file && !st_missing.is_dir);
+        std::os::unix::fs::symlink("/etc/passwd", rootfs.join("escape_link"))
+            .expect("create escaping symlink");
+        assert!(
+            handle.stat_path("/escape_link").is_err(),
+            "non-'No such file' GVisorRuntimeError::Fs (symlink escape) must error"
+        );
         let st_file = handle.stat_path("/data.txt").expect("stat file");
         assert!(st_file.exists && st_file.is_file && st_file.size_bytes == 10);
         let st_dir = handle.stat_path("/existing").expect("stat dir");
         assert!(st_dir.exists && st_dir.is_dir && st_dir.size_bytes == 0);
+
+        // Non-TimedOut IO error from `stream_child_output_with_limits` (reaped child -> ECHILD)
+        // must surface as `Err(LinuxNamespaceError::Io(_))`, never `Ok(exit_code=124)`.
+        let handle_for_reap = handle.clone();
+        let mut reaped = false;
+        let reap_res = handle.exec_streaming(
+            &ExecRequest {
+                request_id: 99,
+                program: "reap-early".to_owned(),
+                args: Vec::new(),
+                cwd: None,
+                env: BTreeMap::new(),
+                timeout_ms: Some(5_000),
+            },
+            Some("op-reap"),
+            &mut |_stream, _chunk| {
+                if !reaped {
+                    reaped = true;
+                    if let Ok(procs) = handle_for_reap.list_processes()
+                        && let Some(p) = procs.iter().find(|p| p.request_id == 99)
+                        && let Ok(raw_pid) = i32::try_from(p.pid)
+                    {
+                        let _ = nix::sys::wait::waitpid(nix::unistd::Pid::from_raw(raw_pid), None);
+                    }
+                }
+            },
+        );
+        assert!(
+            matches!(reap_res, Err(LinuxNamespaceError::Io(_))),
+            "reaped child ECHILD must return Err(Io), got {reap_res:?}"
+        );
 
         // 6. list_dir: directory succeeds, file errors.
         let listed = handle.list_dir("/existing").expect("list dir");
@@ -2453,8 +2491,16 @@ mod tests {
             lease_ttl: None,
             renewal_window: Duration::from_secs(30),
         };
-        rt.launch_with_policy(&sb_id, &spec, &SandboxPolicy::default())
+        rt.launch_with_policy(&sb_id, &spec, &proxy_policy)
             .expect("launch_with_policy");
+        assert!(
+            rt.observed_egress_hosts_handle(&sb_id).is_some(),
+            "proxied linux_ns sandbox must expose observed_egress_hosts_handle"
+        );
+        assert!(
+            rt.observed_egress_hosts_handle(&SandboxId::new("missing-lns").expect("missing id"))
+                .is_none()
+        );
         let live_rootfs = rt.sandbox_rootfs_dir(&sb_id).expect("rootfs dir");
         assert!(live_rootfs.join("etc/os-release").is_file());
 

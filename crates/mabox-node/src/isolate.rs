@@ -1872,12 +1872,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn wasmtime_rejects_posix_exec_tracks_metering_and_workerd_isolates_tenant_processes() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = unique_dir("runtime");
         let mock_bin = dir.join("mock-isolate.sh");
-        fs::write(&mock_bin, "#!/bin/sh\nsleep 30\n").expect("write mock");
-        fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::test_script_util::write_executable_test_script(&mock_bin, "#!/bin/sh\nsleep 30\n");
 
         // 1. Wasmtime engine: starts isolate, exposes FixedTcp ingress, records metering,
         // and strictly refuses PosixExec (no fake just-bash shell!).
@@ -1972,8 +1969,6 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn isolate_cas_oci_precompile_proxy_imds_readiness_and_build_template() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         use mabox_control::SecretBinding;
         use serde_json::json;
 
@@ -2088,8 +2083,7 @@ mod tests {
             compile_log.display(),
             serve_log.display()
         );
-        fs::write(&mock_wasmtime, script).expect("write mock wasmtime");
-        fs::set_permissions(&mock_wasmtime, fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::test_script_util::write_executable_test_script(&mock_wasmtime, script);
 
         let cfg = IsolateRuntimeConfig::new(dir.join("work"), IsolateEngineKind::Wasmtime)
             .with_wasmtime_bin(&mock_wasmtime)
@@ -2212,12 +2206,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn cleanup_orphaned_isolates_prunes_stale_tenant_dirs_and_preserves_live_isolates() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = unique_dir("orphan-cleanup");
         let mock_bin = dir.join("mock-wasmtime.sh");
-        fs::write(&mock_bin, "#!/bin/sh\nexec sleep 30\n").expect("write mock");
-        fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::test_script_util::write_executable_test_script(
+            &mock_bin,
+            "#!/bin/sh\nexec sleep 30\n",
+        );
         let wasm_file = dir.join("live.cwasm");
         fs::write(&wasm_file, b"\0asm").expect("write wasm");
 

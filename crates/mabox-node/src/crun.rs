@@ -5349,10 +5349,8 @@ mod tests {
 
     #[cfg(unix)]
     fn write_mock_crun(dir: &Path) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let mock_crun = dir.join("mock-crun.sh");
-        fs::write(
+        crate::test_script_util::write_executable_test_script(
             &mock_crun,
             "#!/bin/sh\n\
              while [ \"$#\" -gt 0 ]; do\n\
@@ -5373,9 +5371,7 @@ mod tests {
                esac\n\
              done\n\
              exit 0\n",
-        )
-        .expect("write mock crun");
-        fs::set_permissions(&mock_crun, fs::Permissions::from_mode(0o755)).expect("chmod");
+        );
         mock_crun
     }
 
@@ -6018,15 +6014,13 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn crun_live_streaming_exec_and_targeted_process_signaling() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = unique_dir("stream-sig");
         let base_rootfs = dir.join("base-rootfs");
         fs::create_dir_all(base_rootfs.join("etc")).expect("mkdir etc");
 
         // Mock crun binary that supports streaming multi-chunk output and sleeping execs.
         let mock_crun = dir.join("mock-crun-stream.sh");
-        fs::write(
+        crate::test_script_util::write_executable_test_script(
             &mock_crun,
             "#!/bin/sh\n\
              while [ \"$#\" -gt 0 ]; do\n\
@@ -6054,9 +6048,7 @@ mod tests {
                esac\n\
              done\n\
              exit 0\n",
-        )
-        .expect("write stream mock crun");
-        fs::set_permissions(&mock_crun, fs::Permissions::from_mode(0o755)).expect("chmod");
+        );
 
         let cfg_a = CrunRuntimeConfig::new(dir.join("node-a"), &base_rootfs)
             .with_crun_bin(&mock_crun)
@@ -6207,7 +6199,6 @@ mod tests {
         use mabox_storage::{
             ArtifactBackend, FilesystemObjectStore, LayerStoreConfig, ObjectArtifactBackend,
         };
-        use std::os::unix::fs::PermissionsExt as _;
 
         let dir = unique_dir("engine-kit-e2e");
         let base_rootfs = dir.join("base-rootfs");
@@ -6215,7 +6206,7 @@ mod tests {
 
         // Mock `crun` supporting `run`, `state`, `pause`, `resume`, `kill`, `delete`.
         let mock_crun = dir.join("mock-crun.sh");
-        fs::write(
+        crate::test_script_util::write_executable_test_script(
             &mock_crun,
             r#"#!/bin/sh
 set -eu
@@ -6251,9 +6242,7 @@ case "$CMD" in
     ;;
 esac
 "#,
-        )
-        .expect("write mock crun");
-        fs::set_permissions(&mock_crun, fs::Permissions::from_mode(0o755)).expect("chmod mock");
+        );
 
         let remote: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(
             FilesystemObjectStore::new(dir.join("remote-cas")),
@@ -6514,13 +6503,11 @@ esac
     #[cfg(unix)]
     #[test]
     fn crun_quarantined_reattach_preserves_fence_and_failed_pause_keeps_quarantine() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = unique_dir("crun-quarantine-reattach");
         let base_rootfs = dir.join("base-rootfs");
         fs::create_dir_all(base_rootfs.join("etc")).expect("mkdir etc");
         let mock_crun = dir.join("mock-crun.sh");
-        fs::write(
+        crate::test_script_util::write_executable_test_script(
             &mock_crun,
             r#"#!/bin/sh
 ROOT=""
@@ -6560,9 +6547,7 @@ case "$CMD" in
     ;;
 esac
 "#,
-        )
-        .expect("write mock crun");
-        fs::set_permissions(&mock_crun, fs::Permissions::from_mode(0o755)).expect("chmod mock");
+        );
 
         let cfg = CrunRuntimeConfig::new(dir.join("work"), &base_rootfs)
             .with_crun_bin(&mock_crun)
@@ -6620,8 +6605,6 @@ esac
     #[cfg(unix)]
     #[allow(clippy::too_many_lines)]
     fn crun_erofs_fscache_shares_single_lowerdir_across_containers_and_falls_back_cleanly() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = unique_dir("erofs-fscache-e2e");
         let base_rootfs = dir.join("base-rootfs");
         fs::create_dir_all(base_rootfs.join("bin")).expect("mkdir bin");
@@ -6638,12 +6621,10 @@ esac
             .expect("pack erofs");
 
         let mock_crun = dir.join("mock-crun.sh");
-        fs::write(
+        crate::test_script_util::write_executable_test_script(
             &mock_crun,
             "#!/bin/sh\nset -eu\nROOT=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    --root) ROOT=\"$2\"; shift 2 ;;\n    *) break ;;\n  esac\ndone\nCMD=\"${1:-}\"\nshift || true\ncase \"$CMD\" in\n  run)\n    ID=\"\"; for a in \"$@\"; do ID=\"$a\"; done\n    mkdir -p \"$ROOT/$ID\"\n    ;;\n  delete)\n    ID=\"\"; for a in \"$@\"; do ID=\"$a\"; done\n    rm -rf \"$ROOT/$ID\"\n    ;;\n  *) exit 0 ;;\nesac\n",
-        )
-        .expect("write mock crun");
-        fs::set_permissions(&mock_crun, fs::Permissions::from_mode(0o755)).expect("chmod");
+        );
 
         // Publish EROFS artifact to CAS.
         let cfg = CrunRuntimeConfig::new(dir.join("work"), &base_rootfs)
@@ -7605,7 +7586,6 @@ esac
     #[test]
     fn issue_293_crun_linux_515_erofs_loopback_and_warm_cache_eviction_recovery() {
         use mabox_storage::{FilesystemObjectStore, LayerStoreConfig, ObjectArtifactBackend};
-        use std::os::unix::fs::PermissionsExt as _;
 
         let dir = unique_dir("issue-293-linux515-erofs");
         let base_rootfs = dir.join("base-rootfs");
@@ -7620,12 +7600,10 @@ esac
             .expect("pack erofs");
 
         let mock_crun = dir.join("mock-crun.sh");
-        fs::write(
+        crate::test_script_util::write_executable_test_script(
             &mock_crun,
             "#!/bin/sh\nset -eu\nROOT=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    --root) ROOT=\"$2\"; shift 2 ;;\n    *) break ;;\n  esac\ndone\nCMD=\"${1:-}\"\nshift || true\ncase \"$CMD\" in\n  run)\n    ID=\"\"; for a in \"$@\"; do ID=\"$a\"; done\n    mkdir -p \"$ROOT/$ID\"\n    ;;\n  delete)\n    ID=\"\"; for a in \"$@\"; do ID=\"$a\"; done\n    rm -rf \"$ROOT/$ID\"\n    ;;\n  *) exit 0 ;;\nesac\n",
-        )
-        .expect("write mock crun");
-        fs::set_permissions(&mock_crun, fs::Permissions::from_mode(0o755)).expect("chmod");
+        );
 
         let remote: Arc<dyn mabox_storage::ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(
             FilesystemObjectStore::new(dir.join("storage/objects")),

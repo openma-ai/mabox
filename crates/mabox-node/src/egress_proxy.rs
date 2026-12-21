@@ -750,8 +750,6 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn linux_tproxy_policy_routing_handles_rule_matching_and_errors() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir =
             std::env::temp_dir().join(format!("mabox-tproxy-route-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -759,8 +757,7 @@ mod tests {
 
         let write_mock_ip = |name: &str, body: &str| -> String {
             let path = dir.join(name);
-            std::fs::write(&path, body).expect("write mock ip");
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+            crate::test_script_util::write_executable_test_script(&path, body);
             path.to_string_lossy().into_owned()
         };
 

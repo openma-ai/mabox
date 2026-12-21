@@ -427,28 +427,27 @@ mod tests {
 
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
             let dir = std::env::temp_dir().join(format!("mabox-nvml-live-{}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).expect("mkdir");
             let smi_stub = dir.join("nvidia-smi.sh");
-            fs::write(&smi_stub, "#!/bin/sh\necho '79500, 81920, 2'\n").expect("write smi");
-            fs::set_permissions(&smi_stub, fs::Permissions::from_mode(0o755)).expect("chmod");
+            crate::test_script_util::write_executable_test_script(
+                &smi_stub,
+                "#!/bin/sh\necho '79500, 81920, 2'\n",
+            );
             let probed = probe_nvml_live_sample_with(&smi_stub).expect("probe live");
             assert_eq!(probed.free_vram_mib, 79_500);
             assert_eq!(probed.gpu_util_pct, 2);
 
             let log = dir.join("cc.log");
             let cc_stub = dir.join("cuda-checkpoint.sh");
-            fs::write(
+            crate::test_script_util::write_executable_test_script(
                 &cc_stub,
                 format!(
                     "#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then echo '--action lock checkpoint restore unlock'; exit 0; fi\necho \"$*\" >> {}\nexit 0\n",
                     log.display()
                 ),
-            )
-            .expect("write cc");
-            fs::set_permissions(&cc_stub, fs::Permissions::from_mode(0o755)).expect("chmod cc");
+            );
 
             let runner = CudaCheckpointRunner::new(PathBuf::from(&cc_stub));
             let mut hook = CudaCheckpointBackfillHook::new(runner, 4242);

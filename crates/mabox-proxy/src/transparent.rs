@@ -1682,9 +1682,7 @@ async fn handle_transparent_tls_passthrough(
         return;
     }
 
-    if upstream_stream.write_all(&client_hello).await.is_err()
-        || upstream_stream.flush().await.is_err()
-    {
+    if upstream_stream.write_all(&client_hello).await.is_err() {
         let _ = client.shutdown().await;
         return;
     }

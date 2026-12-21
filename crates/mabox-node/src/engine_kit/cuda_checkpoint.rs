@@ -845,32 +845,25 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn probe_and_runner_work_with_injectable_stub_binaries_cross_platform() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let root = temp_dir("mabox-cuda-probe");
         let stub_smi_550 = root.join("nvidia-smi-550.sh");
         let stub_smi_535 = root.join("nvidia-smi-535.sh");
         let stub_cc = root.join("cuda-checkpoint.sh");
         let log_file = root.join("cc.log");
 
-        fs::write(
+        crate::test_script_util::write_executable_test_script(
             &stub_smi_550,
             "#!/bin/sh\necho '8.9, 550.54.15, 24576, NVIDIA L4'\n",
-        )
-        .expect("write smi 550");
-        fs::write(
+        );
+        crate::test_script_util::write_executable_test_script(
             &stub_smi_535,
             "#!/bin/sh\necho '8.9, 535.129.03, 24576, NVIDIA L4'\n",
-        )
-        .expect("write smi 535");
+        );
         let cc_script = format!(
             "#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then echo 'cuda-checkpoint stub'; exit 0; fi\necho \"$*\" >> {}\nif [ \"$1\" = \"--get-state\" ]; then echo 'checkpointed'; exit 0; fi\nexit 0\n",
             log_file.display()
         );
-        fs::write(&stub_cc, cc_script).expect("write stub cuda-checkpoint");
-        for p in [&stub_smi_550, &stub_smi_535, &stub_cc] {
-            fs::set_permissions(p, fs::Permissions::from_mode(0o755)).expect("chmod");
-        }
+        crate::test_script_util::write_executable_test_script(&stub_cc, cc_script);
 
         // Driver 550 + valid cuda-checkpoint -> available = true.
         let info_ok = probe_nvidia_gpu_capabilities_with(&stub_smi_550, Some(&stub_cc));
@@ -934,8 +927,6 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn cli_mode_detection_handles_550_toggle_and_555_plus_action_protocols() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         assert_eq!(
             cuda_checkpoint_cli_mode_for_driver("549.10.01"),
             CudaCheckpointCliMode::Action
@@ -987,8 +978,7 @@ mod tests {
             "#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then printf 'Version 550.144.03\\n  --toggle --pid <value>\\n'; exit 0; fi\necho \"$*\" >> {}\nexit 0\n",
             log_550.display()
         );
-        fs::write(&stub_550, script_550).expect("write 550 stub");
-        fs::set_permissions(&stub_550, fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::test_script_util::write_executable_test_script(&stub_550, script_550);
 
         let probe_runner = CudaCheckpointRunner::new(&stub_550);
         assert_eq!(probe_runner.cli_mode(), CudaCheckpointCliMode::Action);
@@ -1032,8 +1022,7 @@ mod tests {
             "#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then printf 'Version 595.91.07\\n  --action <lock|checkpoint|restore|unlock>\\n'; exit 0; fi\necho \"$*\" >> {}\nexit 0\n",
             log_595.display()
         );
-        fs::write(&stub_595, script_595).expect("write 595 stub");
-        fs::set_permissions(&stub_595, fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::test_script_util::write_executable_test_script(&stub_595, script_595);
 
         let action_runner = CudaCheckpointRunner::new(&stub_595);
         assert_eq!(

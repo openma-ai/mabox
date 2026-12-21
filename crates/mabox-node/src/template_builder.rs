@@ -3267,4 +3267,40 @@ mod tests {
             .is_err()
         );
     }
+
+    #[test]
+    fn cached_full_build_entry_to_outcome_preserves_all_fields_and_hit_log() {
+        let entry = super::CachedFullBuildEntry {
+            tenant: "default".to_owned(),
+            resolved_oci_digest: Some("sha256:oci".to_owned()),
+            rootfs_digest: Some("sha256:rootfs".to_owned()),
+            erofs_digest: Some("sha256:erofs".to_owned()),
+            erofs_chunk_index_digest: Some("sha256:chunk-idx".to_owned()),
+            golden_snapshot: None,
+            compat_class_id: Some("compat-1".to_owned()),
+            golden_vcpu_count: Some(2),
+            golden_memory_mib: Some(1024),
+            golden_tap_enabled: Some(true),
+            golden_gpu_compat: None,
+            init_path: Some("/sbin/init".to_owned()),
+            oci_metadata: super::TemplateOciMetadata::default(),
+            cache_key: "cache-key-123".to_owned(),
+            last_used_unix_ms: 42,
+        };
+        let outcome = entry.to_outcome("cache hit".to_owned());
+        assert_eq!(outcome.resolved_oci_digest.as_deref(), Some("sha256:oci"));
+        assert_eq!(outcome.rootfs_digest.as_deref(), Some("sha256:rootfs"));
+        assert_eq!(outcome.erofs_digest.as_deref(), Some("sha256:erofs"));
+        assert_eq!(
+            outcome.erofs_chunk_index_digest.as_deref(),
+            Some("sha256:chunk-idx")
+        );
+        assert_eq!(outcome.compat_class_id.as_deref(), Some("compat-1"));
+        assert_eq!(outcome.golden_vcpu_count, Some(2));
+        assert_eq!(outcome.golden_memory_mib, Some(1024));
+        assert_eq!(outcome.golden_tap_enabled, Some(true));
+        assert_eq!(outcome.init_path.as_deref(), Some("/sbin/init"));
+        assert_eq!(outcome.cache_key.as_deref(), Some("cache-key-123"));
+        assert_eq!(outcome.logs, vec!["cache hit".to_owned()]);
+    }
 }

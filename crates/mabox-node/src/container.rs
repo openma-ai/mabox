@@ -3333,9 +3333,8 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn mock_container_engine_exercises_full_lifecycle_proxy_mounts_and_fork() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = TempDir::new("mock-lifecycle");
         let log_file = dir.0.join("engine.log");
         let fake_engine = dir.0.join("fake-docker.sh");
@@ -3343,9 +3342,7 @@ mod tests {
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\ncase \"$1\" in\n  exec)\n    printf 'hello-from-mock\\n'\n    exit 0\n    ;;\n  ps)\n    printf 'cid-orphan-1\\n'\n    exit 0\n    ;;\n  *)\n    printf 'ok\\n'\n    exit 0\n    ;;\nesac\n",
             log_file.display()
         );
-        fs::write(&fake_engine, script).expect("write mock engine");
-        fs::set_permissions(&fake_engine, fs::Permissions::from_mode(0o755))
-            .expect("chmod mock engine");
+        crate::test_script_util::write_executable_test_script(&fake_engine, script);
 
         let repo = dir.0.join("workspace-src");
         fs::create_dir_all(&repo).expect("create repo");
@@ -3398,6 +3395,15 @@ mod tests {
         runtime
             .launch_with_policy(&sb_id, &spec, &policy)
             .expect("launch");
+        assert!(
+            runtime.observed_egress_hosts_handle(&sb_id).is_some(),
+            "proxied container sandbox must expose observed_egress_hosts_handle"
+        );
+        assert!(
+            runtime
+                .observed_egress_hosts_handle(&SandboxId::new("missing-sb").expect("missing id"))
+                .is_none()
+        );
 
         let exec_res = runtime
             .exec(
@@ -3504,8 +3510,6 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn template_snapshot_launch_populates_shadow_mounts_and_honors_no_snapshot_and_limits() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = TempDir::new("issue-284-287");
         let log_file = dir.0.join("engine.log");
         let fake_engine = dir.0.join("fake-docker.sh");
@@ -3513,8 +3517,7 @@ mod tests {
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\ncase \"$1\" in\n  info)\n    printf '8\\n'\n    exit 0\n    ;;\n  exec)\n    printf 'ok\\n'\n    exit 0\n    ;;\n  *)\n    printf 'ok\\n'\n    exit 0\n    ;;\nesac\n",
             log_file.display()
         );
-        fs::write(&fake_engine, script).expect("write fake engine");
-        fs::set_permissions(&fake_engine, fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::test_script_util::write_executable_test_script(&fake_engine, script);
 
         let repo = dir.0.join("repo");
         fs::create_dir_all(&repo).expect("mkdir repo");
@@ -3537,6 +3540,13 @@ mod tests {
             .expect("build metadata-only no-snapshot template");
         assert!(out_meta.golden_snapshot.is_none());
         assert!(out_meta.artifacts_by_format.is_empty());
+        assert!(
+            out_meta
+                .cache_key
+                .as_deref()
+                .is_some_and(|key| !key.is_empty()),
+            "metadata-only template build must populate cache_key"
+        );
 
         // 2. `--no-snapshot` with `--run` commits a container image tag WITHOUT golden_snapshot.
         let mut run_nosnap: TemplateSpec =
@@ -3574,10 +3584,34 @@ mod tests {
             .expect("build snapped template");
         let golden = out_snap.golden_snapshot.expect("golden snapshot");
 
+        // 3b. Incremental child build preserves parent's resolved_oci_digest & cache_key.
+        let parent_record: mabox_control::ResolvedParentTemplate = serde_json::from_str(
+            r#"{
+                "template_id": "dev-node24",
+                "version": 1,
+                "resolved_oci_digest": "sha256:parentdigest1234"
+            }"#,
+        )
+        .expect("parent template record");
+        let out_child = runtime
+            .build_template_with_parent("default", "dev-child", 1, &snapped, Some(&parent_record))
+            .expect("build child template with parent");
+        assert_eq!(
+            out_child.resolved_oci_digest.as_deref(),
+            Some("sha256:parentdigest1234"),
+            "child template build must propagate parent resolved_oci_digest"
+        );
+        assert!(out_child.cache_key.is_some());
+
         // Clear engine log so we inspect ONLY the fresh worktree launch from template_snapshot.
         fs::write(&log_file, "").expect("clear log");
 
         let sb_id = SandboxId::new("wt-smoke").expect("id");
+        let cname = runtime.container_name(&sb_id);
+        assert!(
+            cname.starts_with("mabox-"),
+            "container_name must return deterministic mabox-* name, got {cname:?}"
+        );
         let spec = SandboxSpec {
             image_ref: "node:24-bookworm-slim".to_owned(),
             vcpu_count: 4,
@@ -3624,7 +3658,7 @@ mod tests {
             "expected scaled --pids-limit 2048 for 4 vCPU in log:\n{log}"
         );
         assert!(
-            log.contains("--cpuset-cpus 2,3,4,5"),
+            log.contains("--cpuset-cpus 3,4,5,6"),
             "expected round-robin shared slice --cpuset-cpus in log:\n{log}"
         );
         assert!(
@@ -3662,21 +3696,26 @@ mod tests {
         assert_eq!(streamed, b"ok\n");
 
         runtime.destroy(&sb_id).expect("destroy");
+        assert!(
+            runtime.destroy(&sb_id).is_err(),
+            "second destroy on already-destroyed sandbox must fail with NotFound"
+        );
+        let log_after_destroy = fs::read_to_string(&log_file).expect("read log after destroy");
+        assert!(
+            log_after_destroy.contains(&format!("rm -f {cname}")),
+            "destroy must invoke `rm -f {cname}`; log:\n{log_after_destroy}"
+        );
     }
 
     #[cfg(unix)]
     #[test]
     fn container_local_gc_sweeps_expired_non_golden_checkpoints_and_orphan_dirs() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = TempDir::new("gc");
         let fake_engine = dir.0.join("fake-docker.sh");
-        fs::write(
+        crate::test_script_util::write_executable_test_script(
             &fake_engine,
             "#!/bin/sh\ncase \"$1\" in\n  images) printf 'mabox-cp-deadbeef00000001:latest\\n' ;;\n  *) exit 0 ;;\nesac\n",
-        )
-        .expect("write fake engine");
-        fs::set_permissions(&fake_engine, fs::Permissions::from_mode(0o755)).expect("chmod");
+        );
 
         let state_dir = dir.0.join("state");
         let orphan_sb = state_dir.join("container-sandboxes/old-sb");
@@ -3787,8 +3826,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn container_gc_preserves_active_golden_fresh_and_counts_images_accurately() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = TempDir::new("gc-branches");
         let log_file = dir.0.join("docker.log");
         let fake_engine = dir.0.join("fake-docker.sh");
@@ -3796,8 +3833,7 @@ mod tests {
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\ncase \"$1\" in\n  images)\n    printf 'mabox-cp-dangling00000001:latest\\n'\n    printf 'alpine:3.20\\n'\n    printf 'mabox-cp-golden0000000001:latest\\n'\n    ;;\n  *) exit 0 ;;\nesac\n",
             log_file.display()
         );
-        fs::write(&fake_engine, script).expect("write fake engine");
-        fs::set_permissions(&fake_engine, fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::test_script_util::write_executable_test_script(&fake_engine, script);
 
         let state_dir = dir.0.join("state");
         let write_cp = |sb: &str, cp_id: &str, tag: &str| {
@@ -3874,8 +3910,10 @@ mod tests {
 
         // Third pass with NO dangling images verifies checkpoint rmi increments removed_images from 0 -> 1.
         let fake_no_dangling = dir.0.join("fake-docker-no-dangling.sh");
-        fs::write(&fake_no_dangling, "#!/bin/sh\nexit 0\n").expect("write");
-        fs::set_permissions(&fake_no_dangling, fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::test_script_util::write_executable_test_script(
+            &fake_no_dangling,
+            "#!/bin/sh\nexit 0\n",
+        );
         write_cp("old-sb-2", "cp-old-2", "mabox-cp-old0000000000002:latest");
         let rt2 = ContainerRuntime::new(ContainerRuntimeConfig::new(&fake_no_dangling, &state_dir));
         let report2 = rt2
@@ -3888,12 +3926,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn container_detect_ncpu_cpuset_metadata_only_env_and_missing_checkpoint() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = TempDir::new("ncpu-meta-cp");
         let engine_zero = dir.0.join("docker-zero.sh");
-        fs::write(&engine_zero, "#!/bin/sh\nprintf '0\\n'\n").expect("write");
-        fs::set_permissions(&engine_zero, fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::test_script_util::write_executable_test_script(
+            &engine_zero,
+            "#!/bin/sh\nprintf '0\\n'\n",
+        );
         let rt_zero = ContainerRuntime::new(ContainerRuntimeConfig::new(
             &engine_zero,
             dir.0.join("state-zero"),
@@ -3904,8 +3942,10 @@ mod tests {
         );
 
         let engine_77 = dir.0.join("docker-77.sh");
-        fs::write(&engine_77, "#!/bin/sh\nprintf '77\\n'\n").expect("write");
-        fs::set_permissions(&engine_77, fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::test_script_util::write_executable_test_script(
+            &engine_77,
+            "#!/bin/sh\nprintf '77\\n'\n",
+        );
         let rt_77 = ContainerRuntime::new(ContainerRuntimeConfig::new(
             &engine_77,
             dir.0.join("state-77"),
@@ -3914,8 +3954,10 @@ mod tests {
 
         // SharedSlice wrap-around check with ncpu=6 and vcpu_count=4.
         let engine_6 = dir.0.join("docker-6.sh");
-        fs::write(&engine_6, "#!/bin/sh\nprintf '6\\n'\n").expect("write");
-        fs::set_permissions(&engine_6, fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::test_script_util::write_executable_test_script(
+            &engine_6,
+            "#!/bin/sh\nprintf '6\\n'\n",
+        );
         let mut rt_6 = ContainerRuntime::new(
             ContainerRuntimeConfig::new(&engine_6, dir.0.join("state-6"))
                 .with_cpuset_mode(ContainerCpusetMode::SharedSlice),
@@ -3972,8 +4014,6 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn container_exec_handle_rpc_methods_and_signal_helpers_are_verified() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = TempDir::new("exec-handle-rpc");
         let log_file = dir.0.join("engine.log");
         let copied_out = dir.0.join("copied-file.bin");
@@ -4023,8 +4063,7 @@ mod tests {
             up = uploaded_out.display(),
             cp_out = copied_out.display(),
         );
-        fs::write(&fake_engine, script).expect("write fake engine");
-        fs::set_permissions(&fake_engine, fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::test_script_util::write_executable_test_script(&fake_engine, script);
 
         let mut rt = ContainerRuntime::new(ContainerRuntimeConfig::new(
             &fake_engine,
@@ -4386,5 +4425,48 @@ mod tests {
         )
         .expect("killed child");
         assert_eq!(killed_res.exit_code, -1);
+    }
+
+    #[test]
+    fn parse_cpuset_mode_from_env_honors_pin_and_auto_env_vars() {
+        if let Ok(expected) = std::env::var("MABOX_TEST_CPUSET_EXPECT") {
+            let actual = parse_cpuset_mode_from_env();
+            let expected_mode = match expected.as_str() {
+                "exclusive" => ContainerCpusetMode::Exclusive,
+                "shared" => ContainerCpusetMode::SharedSlice,
+                "none" => ContainerCpusetMode::None,
+                other => panic!("unexpected mode {other}"),
+            };
+            assert_eq!(actual, expected_mode);
+            return;
+        }
+
+        let exe = std::env::current_exe().expect("current test exe");
+        let test_name = "container::tests::parse_cpuset_mode_from_env_honors_pin_and_auto_env_vars";
+        let cases: &[(&[(&str, &str)], &str)] = &[
+            (&[], "none"),
+            (&[("MABOX_CONTAINER_PIN_CPUS", "1")], "exclusive"),
+            (&[("MABOX_PIN_CPUS", "true")], "exclusive"),
+            (&[("MABOX_CONTAINER_CPUSET_AUTO", "yes")], "shared"),
+        ];
+        for (vars, expected) in cases {
+            let mut cmd = Command::new(&exe);
+            cmd.arg("--exact")
+                .arg(test_name)
+                .env_remove("MABOX_CONTAINER_PIN_CPUS")
+                .env_remove("MABOX_PIN_CPUS")
+                .env_remove("MABOX_CONTAINER_CPUSET_AUTO")
+                .env("MABOX_TEST_CPUSET_EXPECT", expected);
+            for (k, v) in *vars {
+                cmd.env(k, v);
+            }
+            let out = cmd.output().expect("spawn cpuset env probe");
+            assert!(
+                out.status.success(),
+                "env probe failed for {vars:?} -> {expected}: stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 }

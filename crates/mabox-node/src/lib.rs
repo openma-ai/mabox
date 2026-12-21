@@ -13884,8 +13884,6 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     #[test]
     fn evict_on_pause_releases_process_and_disk_and_resume_restores_transparently() {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = short_unix_temp_dir().join(format!(
             "mabox-evict-{}-{}",
             std::process::id(),
@@ -13901,12 +13899,7 @@ mod tests {
 
         // Tiny POSIX shell script pretending to be Firecracker: ignores flags and sleeps.
         let fake_fc = root.join("fake-firecracker.sh");
-        std::fs::write(&fake_fc, "#!/bin/sh\nsleep 30\n").expect("write fake firecracker");
-        let mut perms = std::fs::metadata(&fake_fc)
-            .expect("stat script")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&fake_fc, perms).expect("chmod script");
+        crate::test_script_util::write_executable_test_script(&fake_fc, "#!/bin/sh\nsleep 30\n");
 
         let mut config =
             super::FirecrackerRuntimeConfig::new(&fake_fc, "/vmlinux", root.join("state"));
@@ -15924,8 +15917,6 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
     #[cfg(unix)]
     #[test]
     fn issue_224_free_page_reporting_unconditional_for_defaults_and_auto_probed_for_custom() {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = std::env::temp_dir().join(format!(
             "mabox-issue-224-fpr-probe-{}-{}",
             std::process::id(),
@@ -15948,12 +15939,16 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
             .expect("write custom kernel minimal");
 
         let fc_new = root.join("fc-1.14.sh");
-        std::fs::write(&fc_new, "#!/bin/sh\necho 'Firecracker v1.14.0'\n").expect("fc new");
-        std::fs::set_permissions(&fc_new, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::test_script_util::write_executable_test_script(
+            &fc_new,
+            "#!/bin/sh\necho 'Firecracker v1.14.0'\n",
+        );
 
         let fc_old = root.join("fc-1.11.sh");
-        std::fs::write(&fc_old, "#!/bin/sh\necho 'Firecracker v1.11.0'\n").expect("fc old");
-        std::fs::set_permissions(&fc_old, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::test_script_util::write_executable_test_script(
+            &fc_old,
+            "#!/bin/sh\necho 'Firecracker v1.11.0'\n",
+        );
 
         // 1. Modern Firecracker + default kernel -> enabled unconditionally.
         let rt_new = FirecrackerRuntime::new(super::FirecrackerRuntimeConfig::new(
@@ -16170,7 +16165,6 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
     #[allow(clippy::too_many_lines)]
     fn configure_new_vm_attaches_route_a_and_route_b_virtio_pmem_devices_and_probes_version() {
         use std::io::{Read, Write};
-        use std::os::unix::fs::PermissionsExt;
         use std::os::unix::net::UnixListener;
 
         assert!(super::parse_firecracker_cli_version_supports_pmem(
@@ -16190,8 +16184,10 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
 
         // Probe real mock `firecracker --version` scripts (v1.18.0 -> true, v1.11.0 -> false).
         let fc_new = root.join("fc-1.18.sh");
-        std::fs::write(&fc_new, "#!/bin/sh\necho 'Firecracker v1.18.0'\n").unwrap();
-        std::fs::set_permissions(&fc_new, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_script_util::write_executable_test_script(
+            &fc_new,
+            "#!/bin/sh\necho 'Firecracker v1.18.0'\n",
+        );
         assert!(super::probe_firecracker_pmem_support(&fc_new));
         let rt_new =
             FirecrackerRuntime::new(super::FirecrackerRuntimeConfig::new(&fc_new, &root, &root));
@@ -16199,8 +16195,10 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         assert!(rt_new.firecracker_capabilities().meets_full_feature);
 
         let fc_old = root.join("fc-1.11.sh");
-        std::fs::write(&fc_old, "#!/bin/sh\necho 'Firecracker v1.11.0'\n").unwrap();
-        std::fs::set_permissions(&fc_old, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_script_util::write_executable_test_script(
+            &fc_old,
+            "#!/bin/sh\necho 'Firecracker v1.11.0'\n",
+        );
         let rt_old =
             FirecrackerRuntime::new(super::FirecrackerRuntimeConfig::new(&fc_old, &root, &root));
         assert!(!rt_old.supports_sync_snapshot_files());
@@ -16877,5 +16875,49 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_script_util {
+    #[cfg(unix)]
+    use std::path::Path;
+
+    /// Writes an executable test script inside a short-lived child process that
+    /// exits before returning, guaranteeing the parent test binary NEVER holds
+    /// a writable file descriptor to the script inode. On Linux, parallel test
+    /// threads calling `fork()`/`execve()` can otherwise inherit a transient
+    /// parent writable fd (`i_writecount > 0`) and fail with `ETXTBSY`
+    /// (`os error 26`, "Text file busy").
+    #[cfg(unix)]
+    pub(crate) fn write_executable_test_script(path: &Path, contents: impl AsRef<[u8]>) {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("cat > \"$1\" && chmod 0755 \"$1\"")
+            .arg("mabox-write-exec-script")
+            .arg(path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn child to write executable test script");
+        child
+            .stdin
+            .take()
+            .expect("child stdin")
+            .write_all(contents.as_ref())
+            .expect("write script bytes to child stdin");
+        let out = child
+            .wait_with_output()
+            .expect("wait for script writer child");
+        assert!(
+            out.status.success(),
+            "failed to write executable test script {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

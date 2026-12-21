@@ -4149,7 +4149,6 @@ Pages occupied by compressor:                 200000.
     #[test]
     #[allow(clippy::too_many_lines)]
     fn managed_runtime_exec_handle_reclaim_gc_pipe_and_copy_cover_backends() {
-        use std::os::unix::fs::PermissionsExt;
         use std::time::{Duration, UNIX_EPOCH};
 
         let stamp = SystemTime::now()
@@ -4172,16 +4171,13 @@ Pages occupied by compressor:                 200000.
         std::fs::write(&dummy_rootfs, b"r").expect("rootfs");
         let exe = env::current_exe().expect("current_exe");
         let helper_wrapper = vz_root.join("mock-vz-helper.sh");
-        std::fs::write(
+        crate::test_script_util::write_executable_test_script(
             &helper_wrapper,
             format!(
                 "#!/bin/sh\nMABOX_MOCK_VZ_HELPER_CFG=\"$2\" exec \"{}\" --exact runtime::tests::mock_vz_helper_entry --nocapture\n",
                 exe.display()
             ),
-        )
-        .expect("write helper wrapper");
-        std::fs::set_permissions(&helper_wrapper, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod helper");
+        );
 
         let mut vz_cfg =
             crate::AppleVzRuntimeConfig::new(vz_root.join("work"), &dummy_kernel, &dummy_rootfs);
@@ -4219,14 +4215,15 @@ Pages occupied by compressor:                 200000.
         let base_rootfs = lns_dir.join("base-rootfs");
         std::fs::create_dir_all(&base_rootfs).expect("mkdir base rootfs");
         let fake_unshare = lns_dir.join("unshare.sh");
-        std::fs::write(&fake_unshare, "#!/bin/sh\nwhile true; do sleep 60; done\n")
-            .expect("write unshare");
-        std::fs::set_permissions(&fake_unshare, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod unshare");
+        crate::test_script_util::write_executable_test_script(
+            &fake_unshare,
+            "#!/bin/sh\nwhile true; do sleep 60; done\n",
+        );
         let fake_nsenter = lns_dir.join("nsenter.sh");
-        std::fs::write(&fake_nsenter, "#!/bin/sh\nexec sleep 5\n").expect("write nsenter");
-        std::fs::set_permissions(&fake_nsenter, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod nsenter");
+        crate::test_script_util::write_executable_test_script(
+            &fake_nsenter,
+            "#!/bin/sh\nexec sleep 5\n",
+        );
 
         let mut lns_cfg = crate::LinuxNamespaceConfig::new(lns_dir.join("work"), &base_rootfs);
         lns_cfg.unshare_bin = fake_unshare;
@@ -4352,9 +4349,7 @@ Pages occupied by compressor:                 200000.
         let ctr_dir = dir.join("ctr");
         let fake_docker = ctr_dir.join("docker.sh");
         std::fs::create_dir_all(&ctr_dir).expect("mkdir ctr");
-        std::fs::write(&fake_docker, "#!/bin/sh\nexit 0\n").expect("write docker");
-        std::fs::set_permissions(&fake_docker, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod docker");
+        crate::test_script_util::write_executable_test_script(&fake_docker, "#!/bin/sh\nexit 0\n");
         let ctr_state = ctr_dir.join("state");
         std::fs::create_dir_all(ctr_state.join("container-sandboxes/stale-1")).expect("s1");
         std::fs::create_dir_all(ctr_state.join("container-sandboxes/stale-2")).expect("s2");

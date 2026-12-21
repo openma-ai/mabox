@@ -1253,7 +1253,7 @@ where
         if Instant::now() >= deadline {
             return Err(format!("build sandbox readiness timed out: {last_err}"));
         }
-        std::thread::sleep(Duration::from_millis(25));
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 

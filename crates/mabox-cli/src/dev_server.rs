@@ -2743,4 +2743,56 @@ mod tests {
         assert!(err.is_err(), "invalid bind address must return Err");
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn direct_control_transport_downloads_staged_template_blob_and_errors_when_missing() {
+        let dir = TempDir::new("direct-template-blob");
+        let opts = DevServerOptions::local_defaults(
+            "127.0.0.1:0".to_owned(),
+            dir.0.clone(),
+            "dev-blob-node".to_owned(),
+            RuntimeSelection::InMemory,
+            LocalStoreKind::Sqlite,
+        );
+        let running = start_dev_server(opts).await.expect("start dev server");
+        let client = ApiClient::new(&format!("http://{}", running.addr), None).expect("client");
+
+        let src_path = dir.0.join("src.bin");
+        let expected_bytes = b"mabox-direct-transport-template-blob-payload".to_vec();
+        fs::write(&src_path, &expected_bytes).expect("write src blob");
+
+        let uploaded = client
+            .post_file_stream("/v1/templates/blobs", &src_path)
+            .await
+            .expect("upload template blob");
+        let blob_ref = uploaded["blob_ref"]
+            .as_str()
+            .expect("blob_ref in upload response");
+        let sha256 = blob_ref
+            .strip_prefix("blob://")
+            .expect("blob:// prefix")
+            .to_owned();
+
+        let transport = DirectControlTransport::new(Arc::clone(&running.control_server));
+        let dest_path = dir.0.join("staged.bin");
+        transport
+            .download_template_blob(sha256.clone(), dest_path.clone())
+            .await
+            .expect("download_template_blob must copy staged blob");
+        assert_eq!(
+            fs::read(&dest_path).expect("read staged blob"),
+            expected_bytes
+        );
+
+        let missing_dest = dir.0.join("missing.bin");
+        let err = transport
+            .download_template_blob("f".repeat(64), missing_dest.clone())
+            .await
+            .expect_err("missing template blob must return Err");
+        assert!(err.contains("not found"), "unexpected error: {err}");
+        assert!(!missing_dest.exists());
+
+        let _ = fs::remove_file(running.control_server.template_blobs_dir().join(&sha256));
+        running.shutdown().await;
+    }
 }

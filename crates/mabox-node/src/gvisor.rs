@@ -10994,4 +10994,103 @@ exit 0
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn gvisor_accessors_and_oci_spec_limits_cover_runsc_bin_contains_sandbox_and_rlimits() {
+        let dir =
+            std::env::temp_dir().join(format!("mabox-gvisor-accessors-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let custom_runsc = dir.join("custom-runsc");
+        let mut cfg = GVisorRuntimeConfig::new(&custom_runsc, &dir, dir.join("state"));
+        cfg.network_backend = GVisorNetworkBackend::DryRun;
+        let rt = GVisorRuntime::new(cfg);
+        assert_eq!(rt.runsc_bin(), custom_runsc.as_path());
+
+        let missing = SandboxId::new("sb-gv-missing").expect("id");
+        assert!(!rt.contains_sandbox(&missing));
+
+        let policy = SandboxPolicy {
+            shm_size_bytes: Some(134_217_728),
+            pids_limit: Some(512),
+            rlimit_nofile: Some(65_536),
+            ..SandboxPolicy::default()
+        };
+        let spec = SandboxSpec {
+            image_ref: "alpine:latest".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(5),
+        };
+        let doc = build_gvisor_oci_spec_json_with_options(
+            "sb-gv-spec",
+            &spec,
+            &policy,
+            &[],
+            GVisorNetworkMode::Sandbox,
+            1024,
+            &GVisorSpecOverrides::default(),
+        );
+        assert_eq!(doc["linux"]["resources"]["pids"]["limit"], json!(512));
+        assert_eq!(doc["process"]["rlimits"][0]["type"], json!("RLIMIT_NOFILE"));
+        assert_eq!(doc["process"]["rlimits"][0]["hard"], json!(65_536));
+        assert_eq!(doc["process"]["rlimits"][0]["soft"], json!(65_536));
+        let shm_mount = doc["mounts"]
+            .as_array()
+            .expect("mounts")
+            .iter()
+            .find(|m| m["destination"] == json!("/dev/shm"))
+            .expect("/dev/shm mount");
+        assert!(
+            shm_mount["options"]
+                .as_array()
+                .expect("shm options")
+                .iter()
+                .any(|o| o == &json!("size=134217728"))
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gvisor_contains_sandbox_tracks_launched_and_destroyed_sandboxes() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir =
+            std::env::temp_dir().join(format!("mabox-gvisor-contains-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let mock_runsc = dir.join("mock-runsc.sh");
+        fs::write(&mock_runsc, "#!/bin/sh\nexit 0\n").expect("write mock runsc");
+        fs::set_permissions(&mock_runsc, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let mut cfg =
+            GVisorRuntimeConfig::new(&mock_runsc, &dir, dir.join("state")).with_overlayfs(false);
+        cfg.network_backend = GVisorNetworkBackend::DryRun;
+        let mut rt = GVisorRuntime::new(cfg);
+
+        let sb = SandboxId::new("sb-gv-contains").expect("id");
+        assert!(!rt.contains_sandbox(&sb));
+        let rootfs = dir.join("rootfs");
+        fs::create_dir_all(&rootfs).expect("mkdir rootfs");
+        let spec = SandboxSpec {
+            image_ref: rootfs.display().to_string(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(5),
+        };
+        rt.launch_with_policy(&sb, &spec, &SandboxPolicy::default())
+            .expect("launch");
+        assert!(rt.contains_sandbox(&sb));
+        rt.destroy(&sb).expect("destroy");
+        assert!(!rt.contains_sandbox(&sb));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

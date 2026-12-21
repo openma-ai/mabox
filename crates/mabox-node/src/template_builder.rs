@@ -311,18 +311,10 @@ fn base64_encode_chunk(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = if chunk.len() > 1 {
-            u32::from(chunk[1])
-        } else {
-            0
-        };
-        let b2 = if chunk.len() > 2 {
-            u32::from(chunk[2])
-        } else {
-            0
-        };
-        let n = (b0 << 16) | (b1 << 8) | b2;
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        let n = u32::from_be_bytes([0, b0, b1, b2]);
         out.push(char::from(TABLE[((n >> 18) & 63) as usize]));
         out.push(char::from(TABLE[((n >> 12) & 63) as usize]));
         if chunk.len() > 1 {
@@ -2949,5 +2941,330 @@ mod tests {
         assert_eq!(decoded_bytes, raw);
 
         let _ = fs::remove_file(&src);
+    }
+
+    #[test]
+    fn staged_template_blob_guard_validates_resolves_and_cleans_up_on_drop() {
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!(
+            "mabox-staged-blob-test-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&temp_dir).expect("mkdir temp dir");
+
+        let valid_sha = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let short_hex = "deadbeef";
+        let non_hex_64 = "z".repeat(64);
+        let missing_sha = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+
+        let valid_file = temp_dir.join("valid.bin");
+        let short_file = temp_dir.join("short.bin");
+        let non_hex_file = temp_dir.join("nonhex.bin");
+        let nonexistent_file = temp_dir.join("does-not-exist.bin");
+        fs::write(&valid_file, b"blob-payload").expect("write valid");
+        fs::write(&short_file, b"short").expect("write short");
+        fs::write(&non_hex_file, b"nonhex").expect("write nonhex");
+
+        let guard = super::StagedTemplateBlobGuard::new(
+            vec![
+                (valid_sha.to_ascii_uppercase(), valid_file.clone()),
+                (short_hex.to_owned(), short_file),
+                (non_hex_64.clone(), non_hex_file),
+                (missing_sha.to_owned(), nonexistent_file),
+            ],
+            Some(temp_dir.clone()),
+        );
+
+        // Valid 64-char hex resolves with and without `blob://` prefix (case-insensitive).
+        assert_eq!(
+            super::resolve_staged_template_blob(&format!(
+                "  blob://{}  ",
+                valid_sha.to_ascii_uppercase()
+            )),
+            Some(valid_file.clone())
+        );
+        assert_eq!(
+            super::resolve_staged_template_blob(valid_sha),
+            Some(valid_file)
+        );
+        // Short valid-hex digest MUST be rejected even when present in map.
+        assert_eq!(
+            super::resolve_staged_template_blob(&format!("blob://{short_hex}")),
+            None
+        );
+        // 64-char non-hex digest MUST be rejected even when present in map.
+        assert_eq!(
+            super::resolve_staged_template_blob(&format!("blob://{non_hex_64}")),
+            None
+        );
+        // Registered digest pointing to missing file returns None.
+        assert_eq!(
+            super::resolve_staged_template_blob(&format!("blob://{missing_sha}")),
+            None
+        );
+        // Unregistered valid digest returns None.
+        assert_eq!(
+            super::resolve_staged_template_blob(
+                "blob://0000000000000000000000000000000000000000000000000000000000000000"
+            ),
+            None
+        );
+        assert!(temp_dir.is_dir());
+
+        // Dropping the guard unregisters digests and removes temp_dir.
+        drop(guard);
+        assert_eq!(
+            super::resolve_staged_template_blob(&format!("blob://{valid_sha}")),
+            None
+        );
+        assert!(
+            !temp_dir.exists(),
+            "StagedTemplateBlobGuard::drop must remove temp_dir"
+        );
+    }
+
+    #[test]
+    fn base64_encode_chunk_handles_all_padding_and_high_bit_cases() {
+        assert_eq!(super::base64_encode_chunk(b""), "");
+        assert_eq!(super::base64_encode_chunk(b"f"), "Zg==");
+        assert_eq!(super::base64_encode_chunk(b"fo"), "Zm8=");
+        assert_eq!(super::base64_encode_chunk(b"foo"), "Zm9v");
+        assert_eq!(super::base64_encode_chunk(b"foob"), "Zm9vYg==");
+        assert_eq!(super::base64_encode_chunk(b"fooba"), "Zm9vYmE=");
+        assert_eq!(super::base64_encode_chunk(b"foobar"), "Zm9vYmFy");
+        assert_eq!(
+            super::base64_encode_chunk(&[0xff, 0xfe, 0xfd, 0x00]),
+            "//79AA=="
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn run_build_steps_copy_supports_staged_blob_direct_copy_and_chunked_fallback() {
+        use std::collections::BTreeMap;
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use mabox_control::{TemplateBuildStep, TemplateOciMetadata};
+        use mabox_core::{SandboxId, SandboxSpec};
+
+        use crate::{CheckpointRef, ExecRequest, GuestExecResult, RuntimeControl};
+
+        struct CopyTestRuntime {
+            direct_copy: bool,
+            direct_copies: Vec<(String, Vec<u8>, u32)>,
+            exec_calls: Vec<ExecRequest>,
+            fail_exec_on_call: Option<usize>,
+        }
+
+        impl RuntimeControl for CopyTestRuntime {
+            type Error = String;
+            fn launch(&mut self, _id: &SandboxId, _spec: &SandboxSpec) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn exec(
+                &mut self,
+                _id: &SandboxId,
+                req: &ExecRequest,
+            ) -> Result<GuestExecResult, Self::Error> {
+                let idx = self.exec_calls.len();
+                self.exec_calls.push(req.clone());
+                let exit_code = i32::from(self.fail_exec_on_call == Some(idx));
+                Ok(GuestExecResult {
+                    exit_code,
+                    stdout: Vec::new(),
+                    stderr: if exit_code == 0 {
+                        Vec::new()
+                    } else {
+                        b"boom".to_vec()
+                    },
+                })
+            }
+            fn snapshot(
+                &mut self,
+                _id: &SandboxId,
+                _cp: &CheckpointRef,
+            ) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn live_disk_snapshot(
+                &mut self,
+                _id: &SandboxId,
+                _cp: &CheckpointRef,
+                _metadata: &BTreeMap<String, String>,
+            ) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn restore(&mut self, _id: &SandboxId, _cp: &CheckpointRef) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn restore_from(
+                &mut self,
+                _id: &SandboxId,
+                _src: &str,
+                _cp: &CheckpointRef,
+            ) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn pause(&mut self, _id: &SandboxId) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn resume(&mut self, _id: &SandboxId) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn destroy(&mut self, _id: &SandboxId) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn copy_host_file_into_sandbox(
+                &mut self,
+                _id: &SandboxId,
+                host_src: &std::path::Path,
+                dest: &str,
+                mode: u32,
+            ) -> Result<Option<u64>, Self::Error> {
+                if !self.direct_copy {
+                    return Ok(None);
+                }
+                let bytes = fs::read(host_src).map_err(|e| e.to_string())?;
+                let len = bytes.len() as u64;
+                self.direct_copies.push((dest.to_owned(), bytes, mode));
+                Ok(Some(len))
+            }
+        }
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-copy-step-test-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let blob_path = dir.join("blob.bin");
+        fs::write(&blob_path, b"from-blob-store").expect("write blob");
+        let sha = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff";
+        let _guard =
+            super::StagedTemplateBlobGuard::new(vec![(sha.to_owned(), blob_path)], Some(dir));
+
+        let sb = SandboxId::new("tmpl-copy-step").expect("sb");
+        let mut meta = TemplateOciMetadata::default();
+        let mut req_id = 1_u64;
+        let mut logs = Vec::new();
+
+        // 1. Direct copy via staged blob + inline base64.
+        let mut rt = CopyTestRuntime {
+            direct_copy: true,
+            direct_copies: Vec::new(),
+            exec_calls: Vec::new(),
+            fail_exec_on_call: None,
+        };
+        let steps = vec![
+            TemplateBuildStep::Copy {
+                dest: "/opt/blob.bin".to_owned(),
+                content_base64: String::new(),
+                content_blob_ref: Some(format!("blob://{sha}")),
+                mode: Some(0o100_750),
+            },
+            TemplateBuildStep::Copy {
+                dest: "/opt/inline.txt".to_owned(),
+                content_base64: "aGVsbG8=".to_owned(),
+                content_blob_ref: None,
+                mode: None,
+            },
+        ];
+        super::run_build_steps_on_runtime(&mut rt, &sb, &steps, &mut meta, &mut req_id, &mut logs)
+            .expect("direct copy steps succeed");
+        assert_eq!(rt.direct_copies.len(), 2);
+        assert_eq!(rt.direct_copies[0].0, "/opt/blob.bin");
+        assert_eq!(rt.direct_copies[0].1, b"from-blob-store");
+        assert_eq!(rt.direct_copies[0].2, 0o750);
+        assert_eq!(rt.direct_copies[1].0, "/opt/inline.txt");
+        assert_eq!(rt.direct_copies[1].1, b"hello");
+        assert_eq!(rt.direct_copies[1].2, 0o644);
+        // Only the final `sync` command should be invoked via `exec`.
+        assert_eq!(rt.exec_calls.len(), 1);
+        assert_eq!(rt.exec_calls[0].args, vec!["-c", "sync"]);
+
+        // 2. Missing blob fails cleanly.
+        let missing_step = vec![TemplateBuildStep::Copy {
+            dest: "/opt/missing.bin".to_owned(),
+            content_base64: String::new(),
+            content_blob_ref: Some(
+                "blob://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    .to_owned(),
+            ),
+            mode: None,
+        }];
+        assert!(
+            super::run_build_steps_on_runtime(
+                &mut rt,
+                &sb,
+                &missing_step,
+                &mut meta,
+                &mut req_id,
+                &mut logs,
+            )
+            .is_err()
+        );
+
+        // 3. Empty file chunked fallback + failing chunk / chmod errors.
+        let mut rt_fallback = CopyTestRuntime {
+            direct_copy: false,
+            direct_copies: Vec::new(),
+            exec_calls: Vec::new(),
+            fail_exec_on_call: None,
+        };
+        let empty_step = vec![TemplateBuildStep::Copy {
+            dest: "/opt/empty.txt".to_owned(),
+            content_base64: String::new(),
+            content_blob_ref: None,
+            mode: Some(0o600),
+        }];
+        super::run_build_steps_on_runtime(
+            &mut rt_fallback,
+            &sb,
+            &empty_step,
+            &mut meta,
+            &mut req_id,
+            &mut logs,
+        )
+        .expect("empty file chunked fallback succeeds");
+        // 1 empty chunk + 1 chmod + 1 final `sync`.
+        assert_eq!(rt_fallback.exec_calls.len(), 3);
+
+        rt_fallback.exec_calls.clear();
+        rt_fallback.fail_exec_on_call = Some(0);
+        assert!(
+            super::run_build_steps_on_runtime(
+                &mut rt_fallback,
+                &sb,
+                &empty_step,
+                &mut meta,
+                &mut req_id,
+                &mut logs,
+            )
+            .is_err()
+        );
+
+        rt_fallback.exec_calls.clear();
+        rt_fallback.fail_exec_on_call = Some(1);
+        assert!(
+            super::run_build_steps_on_runtime(
+                &mut rt_fallback,
+                &sb,
+                &empty_step,
+                &mut meta,
+                &mut req_id,
+                &mut logs,
+            )
+            .is_err()
+        );
     }
 }

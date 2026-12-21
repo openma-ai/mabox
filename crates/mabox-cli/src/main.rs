@@ -243,17 +243,20 @@ async fn main() -> ExitCode {
 async fn dispatch_cli(raw_args: &[String]) -> Result<ExitCode, String> {
     let (mut globals, rest) = parse_global_prefix(raw_args)?;
     let Some((command, args)) = rest.split_first() else {
-        print_help();
+        println!("{MAIN_HELP}");
         return Ok(ExitCode::SUCCESS);
     };
 
     match command.as_str() {
         "-h" | "--help" | "help" => {
-            print_help();
+            println!("{MAIN_HELP}");
             Ok(ExitCode::SUCCESS)
         }
         "-V" | "--version" | "version" => {
-            print_version(globals.json_output || args.iter().any(|a| a == "--json"))?;
+            println!(
+                "{}",
+                format_version(version_wants_json(globals.json_output, args))?
+            );
             Ok(ExitCode::SUCCESS)
         }
         "doctor" => {
@@ -277,7 +280,7 @@ async fn dispatch_cli(raw_args: &[String]) -> Result<ExitCode, String> {
         }
         "create" | "up" => {
             if args_request_help_before_separator(args) {
-                print_create_or_run_help(command);
+                println!("{}", format_create_or_run_help(command));
                 return Ok(ExitCode::SUCCESS);
             }
             cmd_create(&mut globals, args).await?;
@@ -285,7 +288,7 @@ async fn dispatch_cli(raw_args: &[String]) -> Result<ExitCode, String> {
         }
         "run" => {
             if args_request_help_before_separator(args) {
-                print_create_or_run_help("run");
+                println!("{}", format_create_or_run_help("run"));
                 return Ok(ExitCode::SUCCESS);
             }
             cmd_run(&mut globals, args).await
@@ -517,30 +520,64 @@ pub(crate) fn args_request_help_before_separator(args: &[String]) -> bool {
     false
 }
 
-fn print_version(json_output: bool) -> Result<(), String> {
+fn version_wants_json(globals_json: bool, args: &[String]) -> bool {
+    globals_json || args.iter().any(|a| a == "--json")
+}
+
+fn format_version(json_output: bool) -> Result<String, String> {
     let version = env!("CARGO_PKG_VERSION");
     if json_output {
-        let rendered = serde_json::to_string_pretty(&json!({
+        serde_json::to_string_pretty(&json!({
             "name": "mabox",
             "version": version,
         }))
-        .map_err(|e| e.to_string())?;
-        println!("{rendered}");
+        .map_err(|e| e.to_string())
     } else {
-        println!("mabox {version}");
+        Ok(format!("mabox {version}"))
     }
-    Ok(())
 }
 
-fn print_create_or_run_help(command: &str) {
+fn format_create_or_run_help(command: &str) -> String {
     if command == "run" {
-        println!(
-            "Usage: mabox run [OPTIONS] -- <CMD...>\n\nRun one command in an ephemeral sandbox and destroy it on exit.\n\nCOMMON OPTIONS\n  --template ID                     Launch from a Ready template\n  --image REF                       OCI image or rootfs path\n  --vcpu N                          Guest vCPU count (default 1)\n  --memory MIB                      Guest memory MiB (default 256)\n  --pids-limit N                    Override guest/container PID limit\n  --allow-host HOST                 Allow L7 egress host (repeatable)\n  --block-host HOST                 Block L7 egress host (repeatable)\n  --allow-private-ips               Allow RFC1918/private egress (IMDS always blocked)\n  --shadow HOST:/GUEST[:ro]         Mount isolated CoW shadow directory\n  --hide PATTERN                    Hide relative paths inside shadow mounts\n  --secret ENV=ref@host1,host2      Placeholder-injected egress secret\n  --stream                          Stream stdout/stderr live\n  --no-wait                         Return immediately without waiting"
-        );
+        "Usage: mabox run [OPTIONS] -- <CMD...>\n\nRun one command in an ephemeral sandbox and destroy it on exit.\n\nCOMMON OPTIONS\n  --template ID                     Launch from a Ready template\n  --image REF                       OCI image or rootfs path\n  --vcpu N                          Guest vCPU count (default 1)\n  --memory MIB                      Guest memory MiB (default 256)\n  --pids-limit N                    Override guest/container PID limit\n  --allow-host HOST                 Allow L7 egress host (repeatable)\n  --block-host HOST                 Block L7 egress host (repeatable)\n  --allow-private-ips               Allow RFC1918/private egress (IMDS always blocked)\n  --shadow HOST:/GUEST[:ro]         Mount isolated CoW shadow directory\n  --hide PATTERN                    Hide relative paths inside shadow mounts\n  --secret ENV=ref@host1,host2      Placeholder-injected egress secret\n  --stream                          Stream stdout/stderr live\n  --no-wait                         Return immediately without waiting".to_owned()
     } else {
-        println!(
+        format!(
             "Usage: mabox {command} [OPTIONS]\n\nCreate, assign, and wait for a sandbox.\n\nCOMMON OPTIONS\n  --id SANDBOX_ID                   Explicit sandbox identifier\n  --template ID                     Launch from a Ready template\n  --image REF                       OCI image or rootfs path\n  --profile NAME                    Runtime profile\n  --pool POOL                       Target worker pool\n  --vcpu N                          Guest vCPU count (default 1)\n  --memory MIB                      Guest memory MiB (default 256)\n  --disk-mib MIB                    Writable rootfs size in MiB\n  --pids-limit N                    Override guest/container PID limit\n  --allow-host HOST                 Allow L7 egress host (repeatable)\n  --block-host HOST                 Block L7 egress host (repeatable)\n  --deny-network                    Default-deny outbound egress\n  --allow-private-ips               Allow RFC1918/private egress (IMDS always blocked)\n  --shadow HOST:/GUEST[:ro]         Mount isolated CoW shadow directory\n  --mount HOST:/GUEST[:ro]          Mount host path directly\n  --hide PATTERN                    Hide relative paths inside shadow mounts\n  --secret ENV=ref@host1,host2      Placeholder-injected egress secret\n  -l, --label K=V                   Attach metadata label (repeatable)\n  --ephemeral                       Local-only ephemeral checkpoint durability\n  --no-wait                         Return immediately without waiting"
-        );
+        )
+    }
+}
+
+fn format_gvisor_doctor_status(
+    os: &str,
+    gvisor: &mabox_node::GVisorCapabilities,
+    mkfs_erofs: bool,
+) -> String {
+    if gvisor.available {
+        format!(
+            "ready (version={} binary={} erofs={} overlay2_self={} mkfs_erofs={} nvproxy={})",
+            gvisor.version.as_deref().unwrap_or("unknown"),
+            gvisor
+                .binary
+                .as_ref()
+                .map_or("-".to_owned(), |p| p.display().to_string()),
+            gvisor.erofs.supported,
+            gvisor.erofs.overlay2_supported,
+            mkfs_erofs,
+            gvisor.nvproxy_available,
+        )
+    } else if os == "linux" {
+        format!(
+            "unavailable ({}; install via `sudo MABOX_INSTALL_ONLY=true deploy/production/setup-worker-gvisor.sh`)",
+            gvisor
+                .detail
+                .as_deref()
+                .unwrap_or("runsc not found in PATH")
+        )
+    } else {
+        format!(
+            "unavailable ({})",
+            gvisor.detail.as_deref().unwrap_or("gVisor is Linux-only")
+        )
     }
 }
 
@@ -605,28 +642,9 @@ fn cmd_doctor(json_output: bool) -> Result<(), String> {
         )
     };
     println!("  Apple Virtualization: {apple_vz_status}");
-    let gvisor_status = if report.gvisor.available {
-        format!(
-            "ready (version={} binary={} erofs={} overlay2_self={})",
-            report.gvisor.version.as_deref().unwrap_or("unknown"),
-            report
-                .gvisor
-                .binary
-                .as_ref()
-                .map_or("-".to_owned(), |p| p.display().to_string()),
-            report.gvisor.erofs.supported,
-            report.gvisor.erofs.overlay2_supported,
-        )
-    } else {
-        format!(
-            "unavailable ({})",
-            report
-                .gvisor
-                .detail
-                .as_deref()
-                .unwrap_or("gVisor runsc not ready")
-        )
-    };
+    let mkfs_erofs = env::var_os("PATH")
+        .is_some_and(|paths| env::split_paths(&paths).any(|dir| dir.join("mkfs.erofs").is_file()));
+    let gvisor_status = format_gvisor_doctor_status(&report.os, &report.gvisor, mkfs_erofs);
     println!("  gVisor (runsc):       {gvisor_status}");
     let crun_status = if report.crun.supported {
         format!(
@@ -674,38 +692,6 @@ fn cmd_doctor(json_output: bool) -> Result<(), String> {
         )
     };
     println!("  Linux Namespaces:     {linux_ns_status}");
-    let gvisor_status = if report.gvisor.available {
-        let mkfs_erofs = env::var_os("PATH").is_some_and(|paths| {
-            env::split_paths(&paths).any(|dir| dir.join("mkfs.erofs").is_file())
-        });
-        format!(
-            "ready (version={} erofs={} overlay2={} mkfs_erofs={} nvproxy={})",
-            report.gvisor.version.as_deref().unwrap_or("unknown"),
-            report.gvisor.erofs.supported,
-            report.gvisor.erofs.overlay2_supported,
-            mkfs_erofs,
-            report.gvisor.nvproxy_available,
-        )
-    } else if report.os == "linux" {
-        format!(
-            "unavailable ({}; install via `sudo MABOX_INSTALL_ONLY=true deploy/production/setup-worker-gvisor.sh`)",
-            report
-                .gvisor
-                .detail
-                .as_deref()
-                .unwrap_or("runsc not found in PATH")
-        )
-    } else {
-        format!(
-            "unavailable ({})",
-            report
-                .gvisor
-                .detail
-                .as_deref()
-                .unwrap_or("gVisor is Linux-only")
-        )
-    };
-    println!("  gVisor (runsc):       {gvisor_status}");
     let wsl_status = if report.wsl.available {
         format!(
             "ready (distro={} nested_kvm={})",
@@ -5084,16 +5070,14 @@ async fn cmd_pipe(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode,
             Ok(ExitCode::from(code))
         }
         RuntimeBackendKind::Wsl => {
+            let distro = env::var("MABOX_WSL_DISTRO").ok();
             let mut cmd = Command::new("wsl.exe");
-            if let Ok(distro) = env::var("MABOX_WSL_DISTRO")
-                && !distro.trim().is_empty()
-            {
-                cmd.arg("-d").arg(distro);
-            }
-            if let Some(dir) = &cwd {
-                cmd.arg("--cd").arg(dir);
-            }
-            cmd.arg("--").arg(program).args(prog_args);
+            cmd.args(build_wsl_pipe_args(
+                distro.as_deref(),
+                cwd.as_deref(),
+                program,
+                prog_args,
+            ));
             cmd.envs(&env_vars);
             let status = cmd
                 .status()
@@ -5105,6 +5089,27 @@ async fn cmd_pipe(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode,
             "`mabox pipe` is not supported on the {other} runtime"
         )),
     }
+}
+
+fn build_wsl_pipe_args(
+    distro: Option<&str>,
+    cwd: Option<&str>,
+    program: &str,
+    prog_args: &[String],
+) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(d) = distro.map(str::trim).filter(|d| !d.is_empty()) {
+        args.push("-d".to_owned());
+        args.push(d.to_owned());
+    }
+    if let Some(dir) = cwd {
+        args.push("--cd".to_owned());
+        args.push(dir.to_owned());
+    }
+    args.push("--".to_owned());
+    args.push(program.to_owned());
+    args.extend(prog_args.iter().cloned());
+    args
 }
 
 async fn cmd_port_forward(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
@@ -6122,9 +6127,7 @@ fn decode_b64_digit(byte: u8) -> Result<u8, String> {
     }
 }
 
-fn print_help() {
-    println!(
-        "mabox — cloud-native & cross-platform local sandbox CLI
+const MAIN_HELP: &str = "mabox — cloud-native & cross-platform local sandbox CLI
 
 USAGE
   mabox [GLOBAL OPTIONS] <COMMAND> [ARGS]
@@ -6180,9 +6183,7 @@ SANDBOX LIFECYCLE (IDENTICAL ON LOCAL & CLOUD)
   acp               Run local stdio ACP proxy bridged cleanly over 3-pipe WS/VSOCK into a sandbox
   stdio             Run protocol-agnostic 3-pipe stdio passthrough into a sandbox (stream-json, app-server, rpc, MCP, LSP)
   port-forward | pf Forward local TCP ports into an air-gapped microVM over Virtio-VSOCK
-  verify-attestation Verify a signed execution or checkpoint attestation offline (--keys-file) or online (--endpoint)"
-    );
-}
+  verify-attestation Verify a signed execution or checkpoint attestation offline (--keys-file) or online (--endpoint)";
 
 #[derive(Debug, Eq, PartialEq)]
 struct VerifyAttestationArgs {
@@ -8517,12 +8518,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn closed_loopback_endpoint() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().expect("local addr").port();
+        drop(listener);
+        format!("http://127.0.0.1:{port}")
+    }
+
     #[test]
     fn help_detection_and_new_create_flags_work_across_subcommands() {
+        assert!(!args_request_help_before_separator(&[]));
         assert!(args_request_help_before_separator(&["--help".to_owned()]));
+        assert!(args_request_help_before_separator(&["-h".to_owned()]));
         assert!(args_request_help_before_separator(&[
             "fork".to_owned(),
             "-h".to_owned()
+        ]));
+        assert!(args_request_help_before_separator(&[
+            "-h".to_owned(),
+            "--".to_owned()
+        ]));
+        assert!(!args_request_help_before_separator(&[
+            "foo".to_owned(),
+            "bar".to_owned()
         ]));
         // `--help` AFTER `--` belongs to the guest command, never the CLI!
         assert!(!args_request_help_before_separator(&[
@@ -8530,6 +8548,10 @@ mod tests {
             "--".to_owned(),
             "ls".to_owned(),
             "--help".to_owned(),
+        ]));
+        assert!(!args_request_help_before_separator(&[
+            "--".to_owned(),
+            "-h".to_owned(),
         ]));
 
         let mut globals = GlobalOpts {
@@ -8546,30 +8568,676 @@ mod tests {
         .expect("parse create flags");
         let policy = flags.build_policy();
         assert_eq!(policy.pids_limit, Some(2048));
+
+        let zero_err = parse_create_flags(
+            &mut globals,
+            &["--pids-limit".to_owned(), "0".to_owned()],
+            false,
+        )
+        .expect_err("--pids-limit 0 must be rejected");
+        assert!(zero_err.contains("pids-limit"), "got: {zero_err}");
+    }
+
+    #[test]
+    fn version_help_and_doctor_formatters_cover_all_branches() {
+        assert!(MAIN_HELP.contains("--version"));
+        assert!(MAIN_HELP.contains("pipe"));
+        assert!(MAIN_HELP.contains("duck"));
+
+        assert!(version_wants_json(true, &[]));
+        assert!(version_wants_json(false, &["--json".to_owned()]));
+        assert!(!version_wants_json(false, &[]));
+        assert!(!version_wants_json(false, &["--other".to_owned()]));
+
+        let plain = format_version(false).expect("plain version");
+        assert_eq!(plain, format!("mabox {}", env!("CARGO_PKG_VERSION")));
+        let rendered_json = format_version(true).expect("json version");
+        let parsed: Value = serde_json::from_str(&rendered_json).expect("valid version json");
+        assert_eq!(parsed["name"], "mabox");
+        assert_eq!(parsed["version"], env!("CARGO_PKG_VERSION"));
+
+        let run_help = format_create_or_run_help("run");
+        assert!(run_help.starts_with("Usage: mabox run [OPTIONS] -- <CMD...>"));
+        assert!(!run_help.contains("Create, assign, and wait"));
+        let create_help = format_create_or_run_help("create");
+        assert!(create_help.starts_with("Usage: mabox create [OPTIONS]"));
+        assert!(create_help.contains("Create, assign, and wait"));
+        let up_help = format_create_or_run_help("up");
+        assert!(up_help.starts_with("Usage: mabox up [OPTIONS]"));
+
+        let ready_gvisor = mabox_node::GVisorCapabilities {
+            supported: true,
+            available: true,
+            binary: Some(PathBuf::from("/usr/bin/runsc")),
+            version: Some("2025.01".to_owned()),
+            nvproxy_available: true,
+            ..mabox_node::GVisorCapabilities::default()
+        };
+        let ready_text = format_gvisor_doctor_status("linux", &ready_gvisor, true);
+        assert!(
+            ready_text.contains("ready (version=2025.01 binary=/usr/bin/runsc")
+                && ready_text.contains("mkfs_erofs=true nvproxy=true"),
+            "got: {ready_text}"
+        );
+        let unavail_gvisor = mabox_node::GVisorCapabilities::default();
+        let linux_unavail = format_gvisor_doctor_status("linux", &unavail_gvisor, false);
+        assert!(
+            linux_unavail.contains("setup-worker-gvisor.sh"),
+            "linux unavailable gVisor must include install script hint: {linux_unavail}"
+        );
+        let macos_unavail = format_gvisor_doctor_status("macos", &unavail_gvisor, false);
+        assert!(
+            !macos_unavail.contains("setup-worker-gvisor.sh")
+                && macos_unavail.contains("Linux-only"),
+            "non-linux unavailable gVisor must not show linux install script: {macos_unavail}"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn template_build_copy_thresholds_and_unix_mode_boundaries() {
+        assert_eq!(INLINE_TEMPLATE_COPY_MAX_BYTES, 65_536);
+        assert_eq!(INLINE_TEMPLATE_COPY_TOTAL_MAX_BYTES, 262_144);
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-cli-copy-bounds-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        // Directory as --copy source must fail closed (`!meta.is_file()`).
+        let sub_dir = dir.join("subdir");
+        std::fs::create_dir_all(&sub_dir).expect("mkdir subdir");
+        let mut globals = GlobalOpts {
+            endpoint: closed_loopback_endpoint(),
+            token: None,
+            tenant: "default".to_owned(),
+            json_output: false,
+        };
+        let dir_err = parse_template_build_args(
+            &mut globals,
+            &[
+                "dir-copy".to_owned(),
+                "--from".to_owned(),
+                "alpine:3.20".to_owned(),
+                "--copy".to_owned(),
+                format!("{}:/tmp/d", sub_dir.display()),
+            ],
+        )
+        .err()
+        .expect("directory --copy source must fail");
+        assert!(dir_err.contains("not a regular file"), "got: {dir_err}");
+
+        // Exact 64 KiB boundary x 4 = exact 256 KiB total: all 4 inline; 5th 1-byte file spills.
+        let chunk_64k = dir.join("exact64k.bin");
+        let tiny_1b = dir.join("tiny.txt");
+        let over_64k = dir.join("over64k.bin");
+        std::fs::write(&chunk_64k, vec![0x11_u8; 64 * 1024]).expect("write 64k");
+        std::fs::write(&tiny_1b, b"x").expect("write 1b");
+        std::fs::write(&over_64k, vec![0x22_u8; 64 * 1024 + 1]).expect("write 64k+1");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&chunk_64k, std::fs::Permissions::from_mode(0o644))
+                .expect("chmod 644");
+            std::fs::set_permissions(&tiny_1b, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod 755");
+        }
+
+        let mut args = vec![
+            "bounds-tmpl".to_owned(),
+            "--from".to_owned(),
+            "alpine:3.20".to_owned(),
+        ];
+        for idx in 0..4 {
+            args.push("--copy".to_owned());
+            args.push(format!("{}:/opt/c{idx}.bin", chunk_64k.display()));
+        }
+        args.push("--copy".to_owned());
+        args.push(format!("{}:/opt/tiny.sh", tiny_1b.display()));
+
+        let parsed = parse_template_build_args(&mut globals, &args).expect("parse 4x64k + 1b");
+        assert_eq!(parsed.spec.steps.len(), 5);
+        for (idx, step) in parsed.spec.steps.iter().enumerate().take(4) {
+            match step {
+                TemplateBuildStep::Copy {
+                    content_base64,
+                    content_blob_ref,
+                    mode,
+                    ..
+                } => {
+                    assert!(!content_base64.is_empty(), "step {idx} must be inlined");
+                    assert!(content_blob_ref.is_none(), "step {idx} must not spill");
+                    #[cfg(unix)]
+                    assert_eq!(*mode, None, "0o644 non-executable file must have mode=None");
+                }
+                other => panic!("expected Copy step at {idx}, got {other:?}"),
+            }
+        }
+        match &parsed.spec.steps[4] {
+            TemplateBuildStep::Copy {
+                content_base64,
+                content_blob_ref,
+                mode,
+                ..
+            } => {
+                assert_eq!(content_base64, "");
+                assert_eq!(content_blob_ref.as_deref(), Some("local-upload://0"));
+                #[cfg(unix)]
+                assert_eq!(
+                    *mode,
+                    Some(0o755),
+                    "0o755 executable file must preserve exact 0o755 bits"
+                );
+            }
+            other => panic!("expected spilled Copy step at 4, got {other:?}"),
+        }
+        assert_eq!(parsed.pending_copy_uploads.len(), 1);
+
+        // Single file of 64 KiB + 1 byte (under 256 KiB total) must still spill.
+        let single_over = parse_template_build_args(
+            &mut globals,
+            &[
+                "over64k-tmpl".to_owned(),
+                "--from".to_owned(),
+                "alpine:3.20".to_owned(),
+                "--copy".to_owned(),
+                format!("{}:/opt/over.bin", over_64k.display()),
+            ],
+        )
+        .expect("parse 64k+1");
+        assert_eq!(single_over.pending_copy_uploads.len(), 1);
+        match &single_over.spec.steps[0] {
+            TemplateBuildStep::Copy {
+                content_blob_ref, ..
+            } => assert_eq!(content_blob_ref.as_deref(), Some("local-upload://0")),
+            other => panic!("expected spilled Copy step, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn cmd_template_build_streams_spilled_copy_blobs_and_submits_resolved_spec() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-cli-tpl-build-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let big = dir.join("big.bin");
+        let big_payload = vec![0x5A_u8; 96 * 1024];
+        std::fs::write(&big, &big_payload).expect("write big");
+
+        // Invalid args must fail before hitting network.
+        let mut bad_globals = GlobalOpts {
+            endpoint: closed_loopback_endpoint(),
+            token: None,
+            tenant: "default".to_owned(),
+            json_output: false,
+        };
+        assert!(
+            cmd_template_build(&mut bad_globals, &["--unknown-flag".to_owned()])
+                .await
+                .is_err()
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let seen_requests = Arc::new(Mutex::new(Vec::<(String, Vec<u8>)>::new()));
+        let seen_clone = Arc::clone(&seen_requests);
+        let expected_blob_len = big_payload.len();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok(Ok((mut sock, _))) =
+                    tokio::time::timeout(Duration::from_secs(2), listener.accept()).await
+                else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0_u8; 8192];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let Ok(Ok(n)) =
+                        tokio::time::timeout(Duration::from_secs(2), sock.read(&mut tmp)).await
+                    else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let hdr_str = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdr_str.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                        header_end = Some(pos + 4);
+                    }
+                    if let Some(body_start) = header_end
+                        && buf.len() - body_start >= content_len
+                    {
+                        break;
+                    }
+                }
+                let Some(body_start) = header_end else {
+                    break;
+                };
+                let first_line = String::from_utf8_lossy(&buf[..body_start])
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned();
+                let body = buf[body_start..body_start + content_len].to_vec();
+                seen_clone
+                    .lock()
+                    .expect("lock")
+                    .push((first_line.clone(), body));
+                let resp_body = if first_line.contains("/v1/templates/blobs") {
+                    format!(r#"{{"blob_ref":"blob://deadbeef","size_bytes":{expected_blob_len}}}"#)
+                } else {
+                    r#"{"status":"ready","version":1,"rootfs_digest":"sha256:abc"}"#.to_owned()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mut globals = GlobalOpts {
+            endpoint: format!("http://127.0.0.1:{}", addr.port()),
+            token: None,
+            tenant: "default".to_owned(),
+            json_output: false,
+        };
+        cmd_template_build(
+            &mut globals,
+            &[
+                "tpl-blob".to_owned(),
+                "--from".to_owned(),
+                "alpine:3.20".to_owned(),
+                "--copy".to_owned(),
+                format!("{}:/opt/big.bin", big.display()),
+            ],
+        )
+        .await
+        .expect("cmd_template_build must succeed");
+
+        let recorded = seen_requests.lock().expect("lock").clone();
+        server.abort();
+        assert_eq!(
+            recorded.len(),
+            2,
+            "expected blob upload + template create POSTs, got {}",
+            recorded.len()
+        );
+        assert!(
+            recorded[0].0.starts_with("POST /v1/templates/blobs "),
+            "first request must upload blob: {}",
+            recorded[0].0
+        );
+        assert_eq!(recorded[0].1, big_payload);
+        assert!(
+            recorded[1].0.starts_with("POST /v1/templates"),
+            "second request must create template: {}",
+            recorded[1].0
+        );
+        let tpl_req: Value = serde_json::from_slice(&recorded[1].1).expect("parse template JSON");
+        assert_eq!(
+            tpl_req["spec"]["steps"][0]["content_blob_ref"],
+            json!("blob://deadbeef")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn execute_command_streaming_sends_cancel_on_disconnect_and_returns_exit_code() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let stream_req_line = Arc::new(Mutex::new(Option::<String>::None));
+        let stream_req_clone = Arc::clone(&stream_req_line);
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok(Ok((mut sock, _))) =
+                    tokio::time::timeout(Duration::from_secs(2), listener.accept()).await
+                else {
+                    break;
+                };
+                let mut buf = [0_u8; 4096];
+                let Ok(Ok(n)) =
+                    tokio::time::timeout(Duration::from_secs(2), sock.read(&mut buf)).await
+                else {
+                    break;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or_default().to_owned();
+                let resp = if first_line.starts_with("POST /v1/exec") {
+                    let body = r#"{"operation_id":"op-stream-42","phase":"Running"}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    *stream_req_clone.lock().expect("lock") = Some(first_line);
+                    let body = "{\"kind\":\"finished\",\"exit_code\":42}\n";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client =
+            ApiClient::new(&format!("http://127.0.0.1:{}", addr.port()), None).expect("api client");
+        let code = execute_command_streaming(
+            &client,
+            "default",
+            "sb-stream",
+            &["sh".to_owned(), "-c".to_owned(), "exit 42".to_owned()],
+            None,
+            BTreeMap::new(),
+            Some(2_000),
+            false,
+        )
+        .await
+        .expect("execute_command_streaming must return exit code");
+        server.abort();
+
+        assert_eq!(code, ExitCode::from(42));
+        let path_line = stream_req_line
+            .lock()
+            .expect("lock")
+            .clone()
+            .expect("stream endpoint must be requested");
+        assert!(
+            path_line.contains("cancel_on_disconnect=true"),
+            "stream path must pass cancel_on_disconnect=true: {path_line}"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn subcommand_dispatchers_handle_help_and_reject_unknown_subcommands() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let ep = closed_loopback_endpoint();
+        let mut globals = GlobalOpts {
+            endpoint: ep.clone(),
+            token: None,
+            tenant: "default".to_owned(),
+            json_output: false,
+        };
+
+        // Top-level dispatch_cli rejects unknown command.
+        assert!(
+            dispatch_cli(&[
+                "--endpoint".to_owned(),
+                ep.clone(),
+                "nonexistent-cmd".to_owned(),
+            ])
+            .await
+            .is_err()
+        );
+
+        // cmd_snapshot: help, subcommand --help, and unknown subcommand rejection.
+        assert!(
+            cmd_snapshot(&mut globals, &["--help".to_owned()])
+                .await
+                .is_ok()
+        );
+        assert!(
+            cmd_snapshot(&mut globals, &["ls".to_owned(), "--help".to_owned()])
+                .await
+                .is_ok()
+        );
+        assert!(
+            cmd_snapshot(&mut globals, &["bogus".to_owned()])
+                .await
+                .is_err()
+        );
+
+        // cmd_nodes: help arm, drain arm (usage error vs unknown), and unknown rejection.
+        assert!(cmd_nodes(&mut globals, &["help".to_owned()]).await.is_ok());
+        assert!(
+            cmd_nodes(&mut globals, &["--help".to_owned()])
+                .await
+                .is_ok()
+        );
+        let drain_err = cmd_nodes(&mut globals, &["drain".to_owned()])
+            .await
+            .expect_err("node drain without node id must fail with usage");
+        assert!(
+            drain_err.contains("usage: mabox node drain"),
+            "got: {drain_err}"
+        );
+        let node_err = cmd_nodes(&mut globals, &["bogus".to_owned()])
+            .await
+            .expect_err("unknown node subcommand must fail");
+        assert!(
+            node_err.contains("unknown `node` subcommand"),
+            "got: {node_err}"
+        );
+
+        // cmd_release, cmd_rollout, cmd_template, cmd_service, cmd_key.
+        assert!(
+            cmd_release(&mut globals, &["help".to_owned()])
+                .await
+                .is_ok()
+        );
+        assert!(
+            cmd_release(&mut globals, &["bogus".to_owned()])
+                .await
+                .is_err()
+        );
+
+        assert!(
+            cmd_rollout(&mut globals, &["help".to_owned()])
+                .await
+                .is_ok()
+        );
+        assert!(
+            cmd_rollout(&mut globals, &["bogus".to_owned()])
+                .await
+                .is_err()
+        );
+
+        assert!(
+            cmd_template(&mut globals, &["--help".to_owned()])
+                .await
+                .is_ok()
+        );
+        assert!(
+            cmd_template(&mut globals, &["build".to_owned(), "--help".to_owned()])
+                .await
+                .is_ok()
+        );
+        assert!(
+            cmd_template(&mut globals, &["bogus".to_owned()])
+                .await
+                .is_err()
+        );
+
+        assert!(
+            cmd_service(&mut globals, &["--help".to_owned()])
+                .await
+                .is_ok()
+        );
+        assert!(
+            cmd_service(&mut globals, &["deploy".to_owned(), "--help".to_owned()])
+                .await
+                .is_ok()
+        );
+        assert!(
+            cmd_service(&mut globals, &["bogus".to_owned()])
+                .await
+                .is_err()
+        );
+
+        assert!(cmd_key(&mut globals, &["--help".to_owned()]).await.is_ok());
+        assert!(
+            cmd_key(&mut globals, &["create".to_owned(), "--help".to_owned()])
+                .await
+                .is_ok()
+        );
+        assert!(cmd_key(&mut globals, &["bogus".to_owned()]).await.is_err());
+
+        // cmd_pipe: unknown flag rejection + LinuxNamespace missing-rootfs check + WSL arg builder.
+        assert!(
+            cmd_pipe(&mut globals, &["--unknown-flag".to_owned()])
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            build_wsl_pipe_args(
+                Some("Ubuntu-24.04"),
+                Some("/repo"),
+                "sh",
+                &["-c".to_owned(), "echo hi".to_owned()],
+            ),
+            vec![
+                "-d",
+                "Ubuntu-24.04",
+                "--cd",
+                "/repo",
+                "--",
+                "sh",
+                "-c",
+                "echo hi"
+            ]
+        );
+        assert_eq!(
+            build_wsl_pipe_args(Some("   "), None, "sh", &[]),
+            vec!["--", "sh"]
+        );
+        assert_eq!(build_wsl_pipe_args(None, None, "sh", &[]), vec!["--", "sh"]);
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let state_dir =
+            std::env::temp_dir().join(format!("mabox-cli-pipe-lns-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&state_dir).expect("mkdir state_dir");
+        let meta = crate::dev_server::LocalNodeMetadata {
+            node_id: "local-lns-node".to_owned(),
+            runtime: RuntimeBackendKind::LinuxNamespace,
+            endpoint: "http://127.0.0.1:0".to_owned(),
+            store: LocalStoreKind::Sqlite,
+            container_engine: None,
+        };
+        std::fs::write(
+            state_dir.join("local-node.json"),
+            serde_json::to_vec(&meta).expect("serialize meta"),
+        )
+        .expect("write local-node.json");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let Ok(Ok((mut sock, _))) =
+                tokio::time::timeout(Duration::from_secs(2), listener.accept()).await
+            else {
+                return;
+            };
+            let mut buf = [0_u8; 2048];
+            let _ = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut buf)).await;
+            let body = r#"{"observed":"Running","assigned_node":"local-lns-node"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let mut pipe_globals = GlobalOpts {
+            endpoint: format!("http://127.0.0.1:{}", addr.port()),
+            token: None,
+            tenant: "default".to_owned(),
+            json_output: false,
+        };
+        let pipe_err = cmd_pipe(
+            &mut pipe_globals,
+            &[
+                "sb-missing-rootfs".to_owned(),
+                "--state-dir".to_owned(),
+                state_dir.display().to_string(),
+                "--".to_owned(),
+                "/bin/true".to_owned(),
+            ],
+        )
+        .await
+        .expect_err("missing linux-ns rootfs must return Err");
+        server.abort();
+        assert!(
+            pipe_err.contains("linux-ns sandbox rootfs not found"),
+            "expected missing rootfs error, got: {pipe_err}"
+        );
+        let _ = std::fs::remove_dir_all(&state_dir);
     }
 
     #[tokio::test]
     async fn cli_version_and_subcommand_help_succeed_with_zero_exit() {
+        let ep = closed_loopback_endpoint();
         for invocation in [
             vec!["--version"],
             vec!["-V"],
             vec!["version"],
             vec!["--json", "version"],
+            vec!["version", "--json"],
             vec!["doctor", "--help"],
             vec!["create", "--help"],
+            vec!["run", "--help"],
             vec!["exec", "--help"],
             vec!["template", "build", "--help"],
             vec!["wt", "fork", "--help"],
             vec!["wt", "pipe", "--help"],
             vec!["wt", "exec", "--help"],
-            vec!["duck", "query", "--help"],
-            vec!["git", "mirror", "ls", "--help"],
+            vec!["duck", "--duck-endpoint", &ep, "query", "--help"],
+            vec!["git", "--git-endpoint", &ep, "mirror", "ls", "--help"],
             vec!["snapshot", "ls", "--help"],
             vec!["node", "drain", "--help"],
+            vec!["release", "ls", "--help"],
+            vec!["rollout", "status", "--help"],
             vec!["service", "deploy", "--help"],
             vec!["key", "create", "--help"],
         ] {
-            let owned: Vec<String> = invocation.iter().map(|s| (*s).to_owned()).collect();
+            let mut owned = vec!["--endpoint".to_owned(), ep.clone()];
+            owned.extend(invocation.iter().map(|s| (*s).to_owned()));
             let code = dispatch_cli(&owned)
                 .await
                 .unwrap_or_else(|e| panic!("invocation {invocation:?} failed: {e}"));

@@ -1652,4 +1652,152 @@ mod tests {
             "expired Weak entry must be replaced cleanly once all holders drop"
         );
     }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn transparent_egress_ports_serde_defaults_l7_fwd_truth_table_and_release_cleanup() {
+        // 1. Serde defaults for `fwmark` and `route_table` when omitted from JSON.
+        let parsed: TransparentEgressPorts =
+            serde_json::from_str(r#"{"dns_port":15353,"tproxy_port":15001}"#)
+                .expect("deserialize transparent ports with defaults");
+        assert_eq!(parsed.dns_port, 15353);
+        assert_eq!(parsed.tproxy_port, 15001);
+        assert_eq!(parsed.fwmark, crate::egress_proxy::MABOX_TPROXY_FWMARK);
+        assert_eq!(
+            parsed.route_table,
+            crate::egress_proxy::MABOX_TPROXY_ROUTE_TABLE
+        );
+
+        let dir =
+            std::env::temp_dir().join(format!("mabox-veth-l7-truth-table-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        // 2. Non-pooled acquire -> direct render helpers -> release removes slot synchronously.
+        let cfg = VethPoolConfig::for_crun(VethPoolBackend::DryRun, 0);
+        let pool = VethSlotPool::new(cfg.clone());
+        let plain_allow = NetworkPolicy {
+            default_egress: NetworkAction::Allow,
+            ..NetworkPolicy::default()
+        };
+        let mut att = pool
+            .acquire(&plain_allow, None, &dir)
+            .expect("acquire slot");
+        assert!(pool.active_slot_ids().contains(&att.slot));
+
+        // Direct 3-arg `render_slot_nftables_rules` wrapper must render full rules + vmap.
+        let direct_rules =
+            render_slot_nftables_rules(&cfg, &att, &plain_allow).expect("direct render");
+        assert!(direct_rules.contains("add element inet mbx_crun_fw in_dispatch"));
+        assert!(direct_rules.contains("ip daddr 169.254.169.254 drop"));
+
+        // Direct `render_slot_nftables_remove` must flush input, forward, dnat, and tproxy chains.
+        let removed = render_slot_nftables_remove(&cfg, &att);
+        assert!(removed.contains(&format!("flush chain inet mbx_crun_fw in_{}", att.slot)));
+        assert!(removed.contains(&format!("flush chain inet mbx_crun_fw fwd_{}", att.slot)));
+        assert!(removed.contains(&format!("flush chain inet mbx_crun_fw dnat_{}", att.slot)));
+        assert!(removed.contains(&format!("flush chain inet mbx_crun_fw tproxy_{}", att.slot)));
+
+        // Helper extracting ONLY the `chain fwd_<slot> { ... }` body so `in_<slot>`'s
+        // unconditional `iifname "<veth>" drop` never masks the forward default verdict.
+        let fwd_default_is_accept = |att_ref: &VethSlotAttachment, pol: &NetworkPolicy| -> bool {
+            let rendered = render_slot_nftables_rules_with_vmap(&cfg, att_ref, pol, false)
+                .expect("render slot rules");
+            let fwd_marker = format!("chain fwd_{} {{", att_ref.slot);
+            let fwd_body = rendered
+                .split(&fwd_marker)
+                .nth(1)
+                .expect("fwd chain section")
+                .split('}')
+                .next()
+                .expect("fwd chain close");
+            let accept_line = format!("iifname \"{}\" accept", att_ref.host_veth);
+            let drop_line = format!("iifname \"{}\" drop", att_ref.host_veth);
+            let has_accept = fwd_body.contains(&accept_line);
+            let has_drop = fwd_body.contains(&drop_line);
+            assert_ne!(
+                has_accept, has_drop,
+                "fwd chain must have exactly one default verdict: {fwd_body}"
+            );
+            has_accept
+        };
+
+        // Truth table over all 4 `l7_enforced` disjuncts:
+        // Case 0: none active + default_egress Allow -> accept.
+        att.transparent_egress = None;
+        assert!(
+            fwd_default_is_accept(&att, &plain_allow),
+            "plain Allow with no L7 rules must accept forwarded traffic"
+        );
+
+        // Case 1: ONLY transparent_egress active -> drop.
+        att.transparent_egress = Some(parsed);
+        assert!(
+            !fwd_default_is_accept(&att, &plain_allow),
+            "transparent_egress alone must drop direct forwarded traffic"
+        );
+        att.transparent_egress = None;
+
+        // Case 2: ONLY allowed_hosts active -> drop.
+        let mut allowed_only = plain_allow.clone();
+        allowed_only.allowed_hosts = vec!["api.example.com".to_owned()];
+        assert!(
+            !fwd_default_is_accept(&att, &allowed_only),
+            "allowed_hosts alone must drop direct forwarded traffic"
+        );
+
+        // Case 3: ONLY blocked_hosts active -> drop.
+        let mut blocked_only = plain_allow.clone();
+        blocked_only.blocked_hosts = vec!["evil.example.com".to_owned()];
+        assert!(
+            !fwd_default_is_accept(&att, &blocked_only),
+            "blocked_hosts alone must drop direct forwarded traffic"
+        );
+
+        // Case 4: ONLY upstream_proxy active -> drop.
+        let mut upstream_only = plain_allow.clone();
+        upstream_only.upstream_proxy = Some(mabox_control::UpstreamProxyPolicy {
+            endpoint: "http://proxy.internal:8080".to_owned(),
+            ..mabox_control::UpstreamProxyPolicy::default()
+        });
+        assert!(
+            !fwd_default_is_accept(&att, &upstream_only),
+            "upstream_proxy alone must drop direct forwarded traffic"
+        );
+
+        // Releasing a non-pooled slot MUST clear it from `active_slot_ids`.
+        pool.release(&att);
+        assert!(
+            !pool.active_slot_ids().contains(&att.slot),
+            "release must remove non-pooled slot from active set"
+        );
+        pool.shutdown();
+
+        // 3. Pooled recycle attaches vmap on first acquire and omits `add element` on reuse.
+        let recycle_cfg = VethPoolConfig::for_crun(VethPoolBackend::DryRun, 1);
+        let recycle_pool = VethSlotPool::new(recycle_cfg);
+        assert!(recycle_pool.wait_until_ready(1, Duration::from_secs(2)));
+        let first = recycle_pool
+            .acquire(&plain_allow, None, &dir)
+            .expect("first pooled acquire");
+        let first_rules = fs::read_to_string(&first.ruleset_path).expect("read first rules");
+        assert!(first_rules.contains("add element inet mbx_crun_fw in_dispatch"));
+        let first_slot = first.slot;
+        recycle_pool.release(&first);
+        assert!(recycle_pool.wait_until_ready(1, Duration::from_secs(2)));
+        let second = recycle_pool
+            .acquire(&plain_allow, None, &dir)
+            .expect("second pooled acquire");
+        if second.slot == first_slot {
+            let second_rules = fs::read_to_string(&second.ruleset_path).expect("read second rules");
+            assert!(
+                !second_rules.contains("add element"),
+                "recycled slot must not duplicate vmap entries: {second_rules}"
+            );
+        }
+        recycle_pool.release(&second);
+        recycle_pool.shutdown();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

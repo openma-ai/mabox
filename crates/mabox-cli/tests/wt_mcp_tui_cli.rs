@@ -477,4 +477,27 @@ fn doctor_cli_reports_gvisor_and_crun_in_text_and_json() {
         help.contains("mabox") && help.contains("doctor"),
         "help output missing expected usage text: {help}"
     );
+
+    let ver_out = Command::new(mabox_bin())
+        .arg("--version")
+        .output()
+        .expect("run mabox --version");
+    assert!(ver_out.status.success(), "--version failed");
+    let ver = String::from_utf8(ver_out.stdout).expect("utf8 version");
+    assert!(
+        ver.starts_with("mabox "),
+        "unexpected --version output: {ver}"
+    );
+
+    for args in [vec!["--json", "version"], vec!["version", "--json"]] {
+        let out = Command::new(mabox_bin())
+            .args(&args)
+            .output()
+            .expect("run mabox version json");
+        assert!(out.status.success(), "mabox {args:?} failed");
+        let parsed: Value =
+            serde_json::from_slice(&out.stdout).expect("version json output must be valid JSON");
+        assert_eq!(parsed["name"], "mabox");
+        assert!(parsed["version"].as_str().is_some_and(|s| !s.is_empty()));
+    }
 }

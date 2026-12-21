@@ -4641,4 +4641,227 @@ ens4\t0000800A\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n";
         assert!(fenced.contains("flush chain inet mbx_fw_host slot_7_dnat"));
         assert!(fenced.contains("flush chain inet mbx_fw_host slot_7_input"));
     }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn tap_network_transparent_egress_policy_truth_table_and_pool_application() {
+        // 1. Exhaustive single-field truth table for `is_default_pool_policy`.
+        let default_pol = NetworkPolicy::default();
+        assert!(is_default_pool_policy(&default_pol));
+
+        let allowed_only = NetworkPolicy {
+            allowed_hosts: vec!["api.github.com".to_owned()],
+            ..NetworkPolicy::default()
+        };
+        assert!(!is_default_pool_policy(&allowed_only));
+
+        let blocked_only = NetworkPolicy {
+            blocked_hosts: vec!["evil.example".to_owned()],
+            ..NetworkPolicy::default()
+        };
+        assert!(!is_default_pool_policy(&blocked_only));
+
+        let upstream_only = NetworkPolicy {
+            upstream_proxy: Some(mabox_control::UpstreamProxyPolicy {
+                endpoint: "http://proxy.internal:8080".to_owned(),
+                ..mabox_control::UpstreamProxyPolicy::default()
+            }),
+            ..NetworkPolicy::default()
+        };
+        assert!(!is_default_pool_policy(&upstream_only));
+
+        let private_only = NetworkPolicy {
+            allow_private_ips: true,
+            ..NetworkPolicy::default()
+        };
+        assert!(!is_default_pool_policy(&private_only));
+
+        // 2. Full 4-case truth table for `evaluate_l3_packet` IMDS vs private vs public.
+        let cfg = TapNetworkConfig {
+            enabled: true,
+            backend: TapBackendKind::DryRun,
+            ..TapNetworkConfig::default()
+        };
+        let standalone_att = TapAttachment {
+            slot: 3,
+            tap_name: "mbxtap3".to_owned(),
+            host_veth: None,
+            netns_name: None,
+            host_ip: Ipv4Addr::new(172, 16, 0, 13),
+            guest_ip: Ipv4Addr::new(172, 16, 0, 14),
+            in_guest_ip: None,
+            in_guest_gateway: None,
+            prefix_len: 30,
+            guest_mac: "06:00:ac:10:00:0e".to_owned(),
+            dns_servers: vec!["1.1.1.1".to_owned()],
+            mtu: 1500,
+            nft_table: "mbx_tap_3".to_owned(),
+        };
+        let deny_private_pol = NetworkPolicy {
+            default_egress: NetworkAction::Allow,
+            allow_private_ips: false,
+            ..NetworkPolicy::default()
+        };
+        assert_eq!(
+            evaluate_l3_packet(
+                &deny_private_pol,
+                &standalone_att,
+                &cfg,
+                &PacketProbe {
+                    direction: NetworkDirection::Egress,
+                    src_ip: IpAddr::V4(standalone_att.guest_ip),
+                    dst_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
+                    protocol: "tcp".to_owned(),
+                    dst_port: 5432,
+                },
+            )
+            .expect("eval private blocked"),
+            NetworkAction::Deny
+        );
+        assert_eq!(
+            evaluate_l3_packet(
+                &deny_private_pol,
+                &standalone_att,
+                &cfg,
+                &PacketProbe {
+                    direction: NetworkDirection::Egress,
+                    src_ip: IpAddr::V4(standalone_att.guest_ip),
+                    dst_ip: IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+                    protocol: "tcp".to_owned(),
+                    dst_port: 443,
+                },
+            )
+            .expect("eval public allowed"),
+            NetworkAction::Allow
+        );
+
+        // 3. Direct standalone `render_nftables_ruleset` + `render_nftables_ruleset_with_transparent`
+        //    and host base table + mesh wrapper assertions.
+        let base_table = render_host_nft_base_table(&cfg).expect("render host base table");
+        assert!(base_table.contains("map tproxy_dispatch"));
+        assert!(base_table.contains("map dnat_dispatch"));
+        assert!(base_table.contains("map input_dispatch"));
+        assert!(base_table.contains("iifname vmap @tproxy_dispatch"));
+
+        let standalone_plain =
+            render_nftables_ruleset(&standalone_att, &deny_private_pol, &cfg).expect("plain rules");
+        assert!(standalone_plain.contains("table inet mbx_tap_3"));
+        assert!(standalone_plain.contains("ip daddr { 169.254.0.0/16 } drop"));
+        assert!(!standalone_plain.contains("chain tproxy_prerouting"));
+
+        let tp = crate::engine_kit::TransparentEgressPorts {
+            dns_port: 15353,
+            tproxy_port: 15001,
+            fwmark: crate::egress_proxy::MABOX_TPROXY_FWMARK,
+            route_table: crate::egress_proxy::MABOX_TPROXY_ROUTE_TABLE,
+        };
+        let standalone_tp = render_nftables_ruleset_with_transparent(
+            &standalone_att,
+            &deny_private_pol,
+            &cfg,
+            Some(tp),
+        )
+        .expect("transparent standalone rules");
+        assert!(standalone_tp.contains("chain tproxy_prerouting"));
+        assert!(standalone_tp.contains("tproxy ip to 127.0.0.1:15001 accept"));
+        assert!(standalone_tp.contains("udp dport 53 dnat ip to 172.16.0.13:15353"));
+        assert!(standalone_tp.contains("udp dport 443 drop"));
+
+        let pooled_att = TapAttachment {
+            slot: 4,
+            tap_name: "tap0".to_owned(),
+            host_veth: Some("mbxveth4".to_owned()),
+            netns_name: Some("mbx_ns_4".to_owned()),
+            host_ip: Ipv4Addr::new(172, 16, 0, 17),
+            guest_ip: Ipv4Addr::new(172, 16, 0, 18),
+            in_guest_ip: Some(Ipv4Addr::new(169, 254, 0, 21)),
+            in_guest_gateway: Some(Ipv4Addr::new(169, 254, 0, 22)),
+            prefix_len: 30,
+            guest_mac: "06:00:a9:fe:00:15".to_owned(),
+            dns_servers: vec!["1.1.1.1".to_owned()],
+            mtu: 1500,
+            nft_table: HOST_NFT_TABLE.to_owned(),
+        };
+        let mesh_rules = render_host_table_slot_ruleset_with_mesh(
+            &pooled_att,
+            &deny_private_pol,
+            &cfg,
+            None,
+            true,
+        )
+        .expect("mesh wrapper rules");
+        assert!(mesh_rules.contains("slot_4_egress"));
+        assert!(mesh_rules.contains("egress_dispatch"));
+
+        // 4. `apply_tap_transparent_egress` writes `nftables.conf` for BOTH pooled and standalone.
+        let dir = std::env::temp_dir().join(format!("mabox-tap-apply-tp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let standalone_dir = dir.join("standalone");
+        let pooled_dir = dir.join("pooled");
+        fs::create_dir_all(&standalone_dir).expect("mkdir standalone");
+        fs::create_dir_all(&pooled_dir).expect("mkdir pooled");
+
+        apply_tap_transparent_egress(&cfg, &standalone_att, &allowed_only, tp, &standalone_dir)
+            .expect("apply standalone transparent");
+        let persisted_standalone =
+            fs::read_to_string(standalone_dir.join(NFTABLES_RULESET_FILENAME))
+                .expect("read standalone nftables.conf");
+        assert!(persisted_standalone.contains("tproxy ip to 127.0.0.1:15001 accept"));
+        assert!(persisted_standalone.contains("udp dport 443 drop"));
+
+        apply_tap_transparent_egress(&cfg, &pooled_att, &allowed_only, tp, &pooled_dir)
+            .expect("apply pooled transparent");
+        let persisted_pooled = fs::read_to_string(pooled_dir.join(NFTABLES_RULESET_FILENAME))
+            .expect("read pooled nftables.conf");
+        assert!(persisted_pooled.contains("slot_4_tproxy"));
+        assert!(persisted_pooled.contains("tproxy ip to 127.0.0.1:15001 accept"));
+
+        #[cfg(target_os = "linux")]
+        {
+            let uid = std::process::Command::new("id")
+                .arg("-u")
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
+            if uid.as_deref() != Some("0") {
+                let mut linux_cfg = cfg.clone();
+                linux_cfg.backend = TapBackendKind::LinuxSystem;
+                assert!(
+                    apply_tap_transparent_egress(
+                        &linux_cfg,
+                        &pooled_att,
+                        &allowed_only,
+                        tp,
+                        &pooled_dir,
+                    )
+                    .is_err(),
+                    "LinuxSystem backend must attempt nft application and fail when unprivileged"
+                );
+            }
+        }
+
+        // 5. `TapSlotPool::apply_transparent_egress` writes ruleset & increments firewall_mutations.
+        let pool_dir = dir.join("pool-slot");
+        fs::create_dir_all(&pool_dir).expect("mkdir pool slot");
+        let pool = TapSlotPool::new(cfg).expect("tap slot pool");
+        let acquired = pool
+            .acquire(&default_pol, &pool_dir)
+            .expect("acquire tap pool slot");
+        let before_mutations = pool.stats().firewall_mutations;
+        pool.apply_transparent_egress(&acquired, &allowed_only, tp, &pool_dir)
+            .expect("pool apply_transparent_egress");
+        assert_eq!(
+            pool.stats().firewall_mutations,
+            before_mutations + 1,
+            "pool apply_transparent_egress must record firewall mutation"
+        );
+        let pool_rules =
+            fs::read_to_string(pool_dir.join(NFTABLES_RULESET_FILENAME)).expect("read pool nft");
+        assert!(pool_rules.contains("tproxy ip to 127.0.0.1:15001 accept"));
+        assert!(pool_rules.contains("udp dport 53 dnat ip to"));
+        pool.release(&acquired, &pool_dir);
+        drop(pool);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

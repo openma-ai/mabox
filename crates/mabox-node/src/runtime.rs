@@ -4063,4 +4063,372 @@ Pages occupied by compressor:                 200000.
             RuntimeBackendKind::Isolate
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn mock_vz_helper_entry() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::os::unix::net::UnixListener;
+
+        let Ok(cfg_path) = std::env::var("MABOX_MOCK_VZ_HELPER_CFG") else {
+            return;
+        };
+        let raw = std::fs::read_to_string(&cfg_path).expect("read mock vz cfg");
+        let val: serde_json::Value = serde_json::from_str(&raw).expect("parse mock vz cfg");
+        let ctl_path = PathBuf::from(val["ctl_socket_path"].as_str().expect("ctl_socket_path"));
+        let vsock_path = PathBuf::from(
+            val["vsock_socket_path"]
+                .as_str()
+                .expect("vsock_socket_path"),
+        );
+        let _ = std::fs::remove_file(&ctl_path);
+        let _ = std::fs::remove_file(&vsock_path);
+        let ctl_listener = UnixListener::bind(&ctl_path).expect("bind ctl");
+        let vsock_listener = UnixListener::bind(&vsock_path).expect("bind vsock");
+
+        std::thread::spawn(move || {
+            for stream in ctl_listener.incoming().flatten() {
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_err() {
+                    continue;
+                }
+                let mut writer = &stream;
+                let _ = writer.write_all(b"{\"ok\":true}\n");
+                if line.contains("\"stop\"") {
+                    break;
+                }
+            }
+        });
+
+        std::thread::spawn(move || {
+            for stream in vsock_listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream);
+                let mut handshake = String::new();
+                if reader.read_line(&mut handshake).is_err() {
+                    continue;
+                }
+                if reader.get_mut().write_all(b"OK 1024\n").is_err() {
+                    continue;
+                }
+                while let Ok(frame) = mabox_protocol::read_frame(&mut reader) {
+                    let reply = match frame.payload {
+                        mabox_protocol::Payload::StatPath { .. } => {
+                            mabox_protocol::Payload::PathStat {
+                                exists: true,
+                                is_dir: true,
+                                is_file: false,
+                                size_bytes: 0,
+                                mode: 0o040_755,
+                            }
+                        }
+                        mabox_protocol::Payload::ConfigureDefaults { .. } => {
+                            mabox_protocol::Payload::Accepted
+                        }
+                        _ => mabox_protocol::Payload::Accepted,
+                    };
+                    if mabox_protocol::write_frame(
+                        reader.get_mut(),
+                        &mabox_protocol::Frame::new(frame.request_id, reply),
+                    )
+                    .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        });
+
+        // Stay alive until parent drops stdin or kills the helper process.
+        let mut buf = [0_u8; 64];
+        let mut stdin = std::io::stdin();
+        while stdin.read(&mut buf).unwrap_or(0) > 0 {}
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn managed_runtime_exec_handle_reclaim_gc_pipe_and_copy_cover_backends() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = env::temp_dir().join(format!("mabox-runtime-mut-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        // 1. ConcurrentExecHandle::is_cacheable returns false for AppleVz macOS guest handle.
+        let vz_root = dir.join("vz");
+        let macos_bundle = vz_root.join("macos-bundle");
+        std::fs::create_dir_all(&macos_bundle).expect("mkdir macos bundle");
+        std::fs::write(macos_bundle.join("disk.img"), b"disk").expect("disk");
+        std::fs::write(macos_bundle.join("aux.img"), b"aux").expect("aux");
+        std::fs::write(macos_bundle.join("hardware-model.bin"), b"hw").expect("hw");
+        let dummy_kernel = vz_root.join("vmlinux");
+        let dummy_rootfs = vz_root.join("rootfs.ext4");
+        std::fs::write(&dummy_kernel, b"k").expect("kernel");
+        std::fs::write(&dummy_rootfs, b"r").expect("rootfs");
+        let exe = env::current_exe().expect("current_exe");
+        let helper_wrapper = vz_root.join("mock-vz-helper.sh");
+        std::fs::write(
+            &helper_wrapper,
+            format!(
+                "#!/bin/sh\nMABOX_MOCK_VZ_HELPER_CFG=\"$2\" exec \"{}\" --exact runtime::tests::mock_vz_helper_entry --nocapture\n",
+                exe.display()
+            ),
+        )
+        .expect("write helper wrapper");
+        std::fs::set_permissions(&helper_wrapper, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod helper");
+
+        let mut vz_cfg =
+            crate::AppleVzRuntimeConfig::new(vz_root.join("work"), &dummy_kernel, &dummy_rootfs);
+        vz_cfg.helper_bin = Some(helper_wrapper);
+        vz_cfg.macos_image_dir = Some(macos_bundle);
+        vz_cfg.golden_snapshots = false;
+        vz_cfg.startup_timeout = Duration::from_secs(3);
+        let mut vz_managed = ManagedRuntime::AppleVz(Box::new(crate::AppleVzRuntime::new(vz_cfg)));
+        let mac_id = SandboxId::new("sb-mac-cacheable").expect("id");
+        let mac_spec = SandboxSpec {
+            image_ref: "macos".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 2048,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        vz_managed
+            .launch(&mac_id, &mac_spec)
+            .expect("launch mock macos vz");
+        let mac_handle = vz_managed
+            .concurrent_exec_handle(&mac_id)
+            .expect("vz exec_handle")
+            .expect("some vz handle");
+        assert!(
+            !mac_handle.is_cacheable(),
+            "macOS AppleVz handle with slot lease MUST NOT be cacheable"
+        );
+        drop(mac_handle);
+        vz_managed.destroy(&mac_id).expect("destroy mock macos vz");
+
+        // 2. ManagedRuntime::LinuxNamespace covers ConcurrentExecHandle::{is_cacheable, signal_exec,
+        //    archive_upload}, reclaim_stale_orphan_sandbox_dirs, local_pipe_exec_spec, copy_host_file.
+        let lns_dir = dir.join("lns");
+        let base_rootfs = lns_dir.join("base-rootfs");
+        std::fs::create_dir_all(&base_rootfs).expect("mkdir base rootfs");
+        let fake_unshare = lns_dir.join("unshare.sh");
+        std::fs::write(&fake_unshare, "#!/bin/sh\nwhile true; do sleep 60; done\n")
+            .expect("write unshare");
+        std::fs::set_permissions(&fake_unshare, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod unshare");
+        let fake_nsenter = lns_dir.join("nsenter.sh");
+        std::fs::write(&fake_nsenter, "#!/bin/sh\nexec sleep 5\n").expect("write nsenter");
+        std::fs::set_permissions(&fake_nsenter, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod nsenter");
+
+        let mut lns_cfg = crate::LinuxNamespaceConfig::new(lns_dir.join("work"), &base_rootfs);
+        lns_cfg.unshare_bin = fake_unshare;
+        lns_cfg.nsenter_bin = fake_nsenter;
+        let mut lns_managed =
+            ManagedRuntime::LinuxNamespace(Box::new(LinuxNamespaceRuntime::new(lns_cfg)));
+
+        let lns_sb_root = lns_dir.join("work/sandboxes");
+        std::fs::create_dir_all(lns_sb_root.join("stale-a")).expect("mkdir stale-a");
+        std::fs::create_dir_all(lns_sb_root.join("stale-b")).expect("mkdir stale-b");
+        assert_eq!(
+            lns_managed
+                .reclaim_stale_orphan_sandbox_dirs(&HashSet::new(), Duration::ZERO)
+                .expect("reclaim lns"),
+            2
+        );
+
+        let lns_id = SandboxId::new("sb-lns-rt").expect("id");
+        let lns_spec = SandboxSpec {
+            image_ref: base_rootfs.display().to_string(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        lns_managed.launch(&lns_id, &lns_spec).expect("launch lns");
+        let lns_handle = lns_managed
+            .concurrent_exec_handle(&lns_id)
+            .expect("lns exec_handle")
+            .expect("some lns handle");
+        assert!(lns_handle.is_cacheable());
+
+        // Exercise ConcurrentExecHandle::signal_exec delivering a real signal to a running exec.
+        let sig_handle = lns_handle.clone();
+        let exec_thread = std::thread::spawn(move || {
+            let mut noop = |_: GuestOutputStream, _: &[u8]| {};
+            sig_handle.exec_streaming(
+                &ExecRequest {
+                    request_id: 501,
+                    program: "sleep".to_owned(),
+                    args: vec!["5".to_owned()],
+                    cwd: None,
+                    env: std::collections::BTreeMap::new(),
+                    timeout_ms: Some(3_000),
+                },
+                Some("op-501"),
+                &mut noop,
+            )
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut signaled = GuestExecSignalResult::default();
+        while std::time::Instant::now() < deadline {
+            if let Ok(res) = lns_handle.signal_exec(None, Some("op-501"), ExecSignal::Kill)
+                && res.delivered
+            {
+                signaled = res;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            signaled.delivered && signaled.pid.is_some(),
+            "ConcurrentExecHandle::signal_exec must deliver real signal"
+        );
+        let _ = exec_thread.join();
+
+        // Exercise ConcurrentExecHandle::archive_upload with a real tar archive.
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            let payload = b"from-rt-tar";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "uploaded.txt", &payload[..])
+                .expect("append");
+            builder.finish().expect("finish");
+        }
+        let up_stats = lns_handle
+            .archive_upload(
+                "/up-dir",
+                true,
+                Some(tar_bytes.len() as u64),
+                &mut io::Cursor::new(&tar_bytes),
+            )
+            .expect("ConcurrentExecHandle::archive_upload");
+        assert_eq!(up_stats.total_bytes, tar_bytes.len() as u64);
+        assert_eq!(up_stats.entries, 1);
+        assert_eq!(
+            lns_handle
+                .read_file("/up-dir/uploaded.txt", None)
+                .expect("read uploaded")
+                .data,
+            b"from-rt-tar"
+        );
+
+        let host_copy = dir.join("copy.bin");
+        std::fs::write(&host_copy, b"copydata").expect("write copy");
+        assert_eq!(
+            lns_managed
+                .copy_host_file_into_sandbox(&lns_id, &host_copy, "/opt/c.bin", 0o644)
+                .expect("copy_host_file_into_sandbox lns"),
+            Some(8)
+        );
+        let pipe_lns = lns_managed
+            .local_pipe_exec_spec(
+                &lns_id,
+                "/bin/sh",
+                &["-c".to_owned(), "echo hi".to_owned()],
+                Some("/opt"),
+                &std::collections::BTreeMap::new(),
+            )
+            .expect("lns pipe spec");
+        assert_eq!(pipe_lns.program, "unshare");
+        assert!(pipe_lns.args.iter().any(|a| a == "/opt"));
+        lns_managed.destroy(&lns_id).expect("destroy lns");
+
+        // 3. ManagedRuntime::Container covers reclaim_stale_orphan_sandbox_dirs (2 orphans!),
+        //    run_local_gc, and local_pipe_exec_spec.
+        let ctr_dir = dir.join("ctr");
+        let fake_docker = ctr_dir.join("docker.sh");
+        std::fs::create_dir_all(&ctr_dir).expect("mkdir ctr");
+        std::fs::write(&fake_docker, "#!/bin/sh\nexit 0\n").expect("write docker");
+        std::fs::set_permissions(&fake_docker, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod docker");
+        let ctr_state = ctr_dir.join("state");
+        std::fs::create_dir_all(ctr_state.join("container-sandboxes/stale-1")).expect("s1");
+        std::fs::create_dir_all(ctr_state.join("container-sandboxes/stale-2")).expect("s2");
+        std::fs::create_dir_all(ctr_state.join("container-sandboxes/keep-1")).expect("k1");
+        let ctr_managed = ManagedRuntime::Container(Box::new(ContainerRuntime::new(
+            crate::ContainerRuntimeConfig::new(&fake_docker, &ctr_state),
+        )));
+        let mut active_ctr = HashSet::new();
+        active_ctr.insert("keep-1".to_owned());
+        assert_eq!(
+            ctr_managed
+                .reclaim_stale_orphan_sandbox_dirs(&active_ctr, Duration::ZERO)
+                .expect("reclaim container"),
+            2
+        );
+        assert!(!ctr_state.join("container-sandboxes/stale-1").exists());
+        assert!(!ctr_state.join("container-sandboxes/stale-2").exists());
+        assert!(ctr_state.join("container-sandboxes/keep-1").is_dir());
+
+        // Exercise ManagedRuntime::run_local_gc for Self::Container with an expired checkpoint.
+        let cp_dir = ctr_state.join("container-checkpoints/old-gc-sb");
+        std::fs::create_dir_all(&cp_dir).expect("mkdir cp_dir");
+        let cp_file = cp_dir.join("cp-1.json");
+        std::fs::write(
+            &cp_file,
+            r#"{"source_sandbox":"old-gc-sb","checkpoint_id":"cp-1","image_tag":"mabox-cp-abc:latest","vcpu_count":1,"memory_mib":256,"policy":{}}"#,
+        )
+        .expect("write cp");
+        let old_time = SystemTime::now() - Duration::from_secs(90_001);
+        std::fs::File::options()
+            .write(true)
+            .open(&cp_file)
+            .expect("open cp")
+            .set_modified(old_time)
+            .expect("set_modified");
+        let gc_report = ctr_managed
+            .run_local_gc(SystemTime::now())
+            .expect("run_local_gc container")
+            .expect("some GcReport");
+        assert_eq!(gc_report.deleted_blobs, 2);
+
+        let mut pipe_env = std::collections::BTreeMap::new();
+        pipe_env.insert("K".to_owned(), "V".to_owned());
+        let pipe_ctr = ctr_managed
+            .local_pipe_exec_spec(
+                &SandboxId::new("sb-ctr-pipe").expect("id"),
+                "cat",
+                &[],
+                Some("/work"),
+                &pipe_env,
+            )
+            .expect("container pipe spec");
+        assert!(pipe_ctr.args.contains(&"-w".to_owned()));
+        assert!(pipe_ctr.args.contains(&"K=V".to_owned()));
+
+        let in_mem = ManagedRuntime::InMemory(Box::default());
+        assert_eq!(
+            in_mem
+                .reclaim_stale_orphan_sandbox_dirs(&HashSet::new(), Duration::ZERO)
+                .expect("inmem reclaim"),
+            0
+        );
+        assert!(
+            in_mem
+                .local_pipe_exec_spec(
+                    &SandboxId::new("sb-mem").expect("id"),
+                    "cat",
+                    &[],
+                    None,
+                    &std::collections::BTreeMap::new(),
+                )
+                .is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -1157,4 +1157,95 @@ mod tests {
             "expected reset hint, got: {msg}"
         );
     }
+
+    #[test]
+    fn sqlite_checksum_verify_applied_ledger_and_v1_name_guard() {
+        let catalog = migration_catalog(TEST_PG_V1, TEST_SQLITE_V1);
+        let m1 = &catalog[0];
+        let m2 = &catalog[1];
+
+        // 1. `sqlite_checksum` must match the canonical SHA-256 digest of SQLite DDL
+        //    (not a constant placeholder) and vary with SQLite DDL changes.
+        let expected_input = format!(
+            "v={}\nname={}\nphase={}\nsqlite={}",
+            m1.version,
+            m1.name,
+            m1.phase.as_str(),
+            m1.sqlite_sql
+        );
+        let expected_digest = sha256(expected_input.as_bytes());
+        let mut expected_hex = String::with_capacity(64);
+        for byte in expected_digest {
+            let _ = write!(expected_hex, "{byte:02x}");
+        }
+        let actual_m1 = m1.sqlite_checksum();
+        assert_eq!(actual_m1.len(), 64);
+        assert_eq!(actual_m1, expected_hex);
+        assert_ne!(actual_m1, m2.sqlite_checksum());
+        let mut m1_changed = *m1;
+        m1_changed.sqlite_sql = "CREATE TABLE IF NOT EXISTS t_other (id INTEGER PRIMARY KEY);";
+        assert_ne!(m1_changed.sqlite_checksum(), actual_m1);
+
+        // 2. `verify_applied_ledger` (PostgreSQL backend path) returns exact max_applied
+        //    and pending versions for >=2 applied migrations, and rejects sqlite-only
+        //    or tampered checksums without the SQLite reset hint.
+        let applied_v1_v2 = vec![
+            AppliedMigration {
+                version: m1.version,
+                name: m1.name.to_owned(),
+                checksum: m1.checksum(),
+                phase: m1.phase.as_str().to_owned(),
+                applied_unix_ms: 100,
+                release_id: "0.1.0".to_owned(),
+            },
+            AppliedMigration {
+                version: m2.version,
+                name: m2.name.to_owned(),
+                checksum: m2.checksum(),
+                phase: m2.phase.as_str().to_owned(),
+                applied_unix_ms: 101,
+                release_id: "0.1.0".to_owned(),
+            },
+        ];
+        let (max_applied, pending) =
+            verify_applied_ledger(&applied_v1_v2, &catalog).expect("valid v1+v2 ledger");
+        assert_eq!(max_applied, 2);
+        let expected_pending: Vec<u32> = (3..=CURRENT_SCHEMA_VERSION).collect();
+        assert_eq!(pending, expected_pending);
+
+        let sqlite_only_row = vec![AppliedMigration {
+            version: m1.version,
+            name: m1.name.to_owned(),
+            checksum: m1.sqlite_checksum(),
+            phase: m1.phase.as_str().to_owned(),
+            applied_unix_ms: 100,
+            release_id: "0.1.0".to_owned(),
+        }];
+        let pg_err = verify_applied_ledger(&sqlite_only_row, &catalog)
+            .expect_err("PG ledger verifier must reject SQLite-only checksum");
+        let pg_err_msg = pg_err.to_string();
+        assert!(pg_err_msg.contains("checksum mismatch"), "msg={pg_err_msg}");
+        assert!(
+            !pg_err_msg.contains("control.db"),
+            "PG verifier must not emit SQLite reset hint: {pg_err_msg}"
+        );
+
+        // 3. `apply_sqlite_migrations` only auto-reconciles v1 when BOTH version == 1
+        //    AND name matches `baseline_control_schema`.
+        let conn = Connection::open_in_memory().expect("in-memory sqlite");
+        let _ = apply_sqlite_migrations(&conn, TEST_PG_V1, TEST_SQLITE_V1, "0.1.0").expect("apply");
+        conn.execute(
+            "UPDATE mabox_schema_migrations \
+             SET name = 'tampered_v1_name', checksum = 'tampered-v1-sum' \
+             WHERE version = 1",
+            [],
+        )
+        .expect("corrupt v1 name and checksum");
+        let name_guard_err = apply_sqlite_migrations(&conn, TEST_PG_V1, TEST_SQLITE_V1, "0.1.1")
+            .expect_err("mismatched v1 name must not be auto-reconciled");
+        assert!(
+            name_guard_err.to_string().contains("checksum mismatch"),
+            "unexpected error: {name_guard_err}"
+        );
+    }
 }

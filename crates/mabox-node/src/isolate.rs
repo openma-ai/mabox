@@ -2294,4 +2294,59 @@ mod tests {
         assert!(capnp.contains("compatibilityDate = \"2026-01-01\""));
         assert!(capnp.contains("169.254.169.254/32"));
     }
+
+    #[test]
+    fn start_egress_proxy_injects_mitm_ca_only_when_secrets_configured() {
+        use mabox_control::SecretBinding;
+
+        let dir = unique_dir("mitm-ca-gate");
+        let cfg = IsolateRuntimeConfig::new(&dir, IsolateEngineKind::Wasmtime)
+            .with_secret_override("vault://tok", "real-secret-value");
+        let rt = IsolateRuntime::new(cfg).expect("isolate rt");
+        let id = SandboxId::new("iso-proxy-ca").expect("id");
+
+        // 1. Domain allowlist only (no secrets): proxy spawns with HTTP_PROXY,
+        //    but MUST NOT write proxy-ca.pem or inject SSL_CERT_FILE.
+        let sni_dir = dir.join("sni-only");
+        fs::create_dir_all(&sni_dir).expect("mkdir sni");
+        let mut sni_pol = SandboxPolicy::default();
+        sni_pol
+            .network
+            .allowed_hosts
+            .push("api.github.com".to_owned());
+        let mut started_sni = rt
+            .start_egress_proxy_if_needed(&id, &sni_pol, &sni_dir)
+            .expect("start sni proxy");
+        assert!(started_sni.handle.is_some());
+        assert!(started_sni.env.contains_key("HTTPS_PROXY"));
+        assert!(!started_sni.env.contains_key("SSL_CERT_FILE"));
+        assert!(!sni_dir.join("proxy-ca.pem").exists());
+        if let Some(mut h) = started_sni.handle.take() {
+            h.shutdown();
+        }
+
+        // 2. Secret binding: proxy MUST write proxy-ca.pem and inject SSL_CERT_FILE.
+        let sec_dir = dir.join("with-secret");
+        fs::create_dir_all(&sec_dir).expect("mkdir sec");
+        let mut sec_pol = sni_pol;
+        sec_pol.secrets.push(SecretBinding {
+            env_name: "API_TOKEN".to_owned(),
+            placeholder: String::new(),
+            secret_ref: "vault://tok".to_owned(),
+            allowed_hosts: vec!["api.github.com".to_owned()],
+        });
+        let mut started_sec = rt
+            .start_egress_proxy_if_needed(&id, &sec_pol, &sec_dir)
+            .expect("start secret proxy");
+        assert!(started_sec.handle.is_some());
+        assert!(started_sec.env.contains_key("HTTPS_PROXY"));
+        assert!(started_sec.env.contains_key("SSL_CERT_FILE"));
+        assert!(started_sec.env.contains_key("NODE_EXTRA_CA_CERTS"));
+        assert!(sec_dir.join("proxy-ca.pem").is_file());
+        if let Some(mut h) = started_sec.handle.take() {
+            h.shutdown();
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

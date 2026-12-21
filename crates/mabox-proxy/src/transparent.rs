@@ -152,29 +152,35 @@ fn bind_tproxy_tcp_listener(
     Ok(socket.into())
 }
 
-#[cfg(target_os = "linux")]
 fn enable_socket_ip_transparent(socket: &Socket, is_ipv6: bool) -> Result<(), ProxyError> {
-    if is_ipv6 {
-        socket.set_ip_transparent_v6(true)?;
-    } else {
-        socket.set_ip_transparent_v4(true)?;
+    #[cfg(target_os = "linux")]
+    {
+        if is_ipv6 {
+            socket.set_ip_transparent_v6(true)?;
+        } else {
+            socket.set_ip_transparent_v4(true)?;
+        }
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (socket, is_ipv6);
+        Err(ProxyError::Io(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "IP_TRANSPARENT TPROXY listener requires Linux",
+        )))
+    }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn enable_socket_ip_transparent(_socket: &Socket, _is_ipv6: bool) -> Result<(), ProxyError> {
-    Err(ProxyError::Io(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "IP_TRANSPARENT TPROXY listener requires Linux",
-    )))
+const fn udp_tcp_bind_attempts(requested_port: u16) -> usize {
+    if requested_port == 0 { 16 } else { 1 }
 }
 
 fn bind_udp_and_tcp_same_port(
     bind_ip: IpAddr,
     requested_port: u16,
 ) -> Result<(std::net::UdpSocket, std::net::TcpListener, SocketAddr), ProxyError> {
-    let attempts = if requested_port == 0 { 16 } else { 1 };
+    let attempts = udp_tcp_bind_attempts(requested_port);
     let mut last_err = None;
     for _ in 0..attempts {
         let udp = std::net::UdpSocket::bind(SocketAddr::new(bind_ip, requested_port))?;
@@ -461,10 +467,9 @@ pub fn classify_transparent_tcp_preface(input: &[u8]) -> TransparentTcpProtocol 
             return TransparentTcpProtocol::Http;
         }
     }
-    if input.len() < 8
-        && HTTP_METHOD_PREFIXES
-            .iter()
-            .any(|prefix| prefix.starts_with(input))
+    if HTTP_METHOD_PREFIXES
+        .iter()
+        .any(|prefix| prefix.starts_with(input))
     {
         return TransparentTcpProtocol::NeedMore;
     }
@@ -503,29 +508,24 @@ pub fn parse_tls_client_hello_sni(input: &[u8]) -> TlsSniParseResult {
     // Reassemble handshake payload across one or more TLS records (handles
     // fragmented ClientHello segments cleanly).
     let mut handshake = Vec::new();
-    let mut offset = 0_usize;
+    let mut rest = input;
     let mut expected_hs_len: Option<usize> = None;
 
-    while offset < input.len() {
-        if input.len() - offset < 5 {
-            return TlsSniParseResult::NeedMore;
-        }
-        let content_type = input[offset];
-        let major = input[offset + 1];
-        let minor = input[offset + 2];
+    while let Some((&[content_type, major, minor, len_hi, len_lo], after_hdr)) =
+        rest.split_first_chunk::<5>()
+    {
         if content_type != 0x16 || major != 0x03 || minor > 0x04 {
             return TlsSniParseResult::Invalid("unexpected TLS record inside ClientHello");
         }
-        let rec_len = usize::from(u16::from_be_bytes([input[offset + 3], input[offset + 4]]));
+        let rec_len = usize::from(u16::from_be_bytes([len_hi, len_lo]));
         if rec_len == 0 || rec_len > MAX_TLS_CLIENT_HELLO_BYTES {
             return TlsSniParseResult::Invalid("invalid TLS record length");
         }
-        offset += 5;
-        if input.len() - offset < rec_len {
+        let Some((payload, tail)) = after_hdr.split_at_checked(rec_len) else {
             return TlsSniParseResult::NeedMore;
-        }
-        handshake.extend_from_slice(&input[offset..offset + rec_len]);
-        offset += rec_len;
+        };
+        handshake.extend_from_slice(payload);
+        rest = tail;
 
         if handshake.len() >= 4 && expected_hs_len.is_none() {
             if handshake[0] != 0x01 {
@@ -533,9 +533,13 @@ pub fn parse_tls_client_hello_sni(input: &[u8]) -> TlsSniParseResult {
                     "first TLS handshake message is not ClientHello",
                 );
             }
-            let hs_len = (usize::from(handshake[1]) << 16)
-                | (usize::from(handshake[2]) << 8)
-                | usize::from(handshake[3]);
+            let hs_len = usize::try_from(u32::from_be_bytes([
+                0,
+                handshake[1],
+                handshake[2],
+                handshake[3],
+            ]))
+            .unwrap_or(usize::MAX);
             if hs_len > MAX_TLS_CLIENT_HELLO_BYTES {
                 return TlsSniParseResult::Invalid("oversized TLS ClientHello");
             }
@@ -753,7 +757,7 @@ pub fn build_dns_response(
     let q_end = question_end.clamp(12, query.len());
     let req_flags = u16::from_be_bytes([query[2], query[3]]);
     // QR=1, preserve OPCODE (bits 14..11) and RD (bit 8), set RA=1 (bit 7), RCODE (bits 3..0).
-    let resp_flags = 0x8000 | (req_flags & 0x7900) | 0x0080 | u16::from(rcode & 0x0F);
+    let resp_flags = 0x8080 + (req_flags & 0x7900) + u16::from(rcode & 0x0F);
 
     let matching_ips: Vec<IpAddr> = if rcode == DNS_RCODE_NOERROR {
         ips.iter()
@@ -779,9 +783,7 @@ pub fn build_dns_response(
     out.extend_from_slice(&ancount.to_be_bytes());
     out.extend_from_slice(&0_u16.to_be_bytes()); // NSCOUNT
     out.extend_from_slice(&0_u16.to_be_bytes()); // ARCOUNT
-    if q_end > 12 {
-        out.extend_from_slice(&query[12..q_end]);
-    }
+    out.extend_from_slice(&query[12..q_end]);
 
     for ip in matching_ips {
         // Compressed pointer to QNAME at offset 12 (0xC00C).
@@ -1152,6 +1154,14 @@ async fn run_transparent_tcp_loop(
     }
 }
 
+const fn should_reject_after_guard_registration(
+    is_fenced: bool,
+    current_epoch: u64,
+    accepted_epoch: u64,
+) -> bool {
+    is_fenced || current_epoch != accepted_epoch
+}
+
 fn dispatch_transparent_tcp_stream(
     stream: TcpStream,
     bound_tproxy_addr: SocketAddr,
@@ -1171,7 +1181,8 @@ fn dispatch_transparent_tcp_stream(
     let conn_runtime = state.current_runtime();
     let conn_generation = conn_runtime.generation;
     let active_guard = state.enter_active_connection(Arc::clone(&conn_runtime));
-    if state.is_fenced() || *fence_rx.borrow() != accepted_epoch {
+    if should_reject_after_guard_registration(state.is_fenced(), *fence_rx.borrow(), accepted_epoch)
+    {
         drop(active_guard);
         tokio::spawn(async move {
             reject_fenced_transparent_connection(stream, state).await;
@@ -1214,7 +1225,7 @@ async fn reject_fenced_transparent_connection(mut stream: TcpStream, state: Arc<
     .ok()
     .and_then(Result::ok)
     .unwrap_or(0);
-    if n > 0 && classify_transparent_tcp_preface(&peek[..n]) == TransparentTcpProtocol::Http {
+    if classify_transparent_tcp_preface(&peek[..n]) == TransparentTcpProtocol::Http {
         reject_fenced_connection(stream, state).await;
         return;
     }
@@ -2035,6 +2046,8 @@ mod tests {
             ],
             blocked_hosts: vec!["blocked.test".to_owned()],
             allow_private_ips: true,
+            connect_timeout: Duration::from_secs(2),
+            io_timeout: Duration::from_secs(2),
             dns_overrides: dns_overrides.clone(),
             secrets: vec![ProxySecretBinding {
                 env_name: "API_KEY".to_owned(),
@@ -2199,6 +2212,8 @@ mod tests {
                     allowed_hosts: vec!["allowed.test".to_owned(), "secret.test".to_owned()],
                     blocked_hosts: vec!["blocked.test".to_owned()],
                     allow_private_ips: true,
+                    connect_timeout: Duration::from_secs(2),
+                    io_timeout: Duration::from_secs(2),
                     extra_upstream_ca_pem: Some(origin_ca.ca_cert_pem().to_owned()),
                     dns_overrides,
                     secrets: vec![ProxySecretBinding {
@@ -2250,13 +2265,16 @@ mod tests {
             });
             let connector_origin_only = make_tls_client(origin_ca.ca_cert_pem());
             let tcp = TcpStream::connect(passthrough_addr).await.expect("connect");
-            let mut tls = connector_origin_only
-                .connect(
+            let mut tls = timeout(
+                Duration::from_secs(2),
+                connector_origin_only.connect(
                     rustls_pki_types::ServerName::try_from("allowed.test").expect("sni"),
                     tcp,
-                )
-                .await
-                .expect("zero-CA SNI passthrough handshake must succeed using origin cert");
+                ),
+            )
+            .await
+            .expect("passthrough handshake timed out")
+            .expect("zero-CA SNI passthrough handshake must succeed using origin cert");
             tls.write_all(b"GET / HTTP/1.1\r\nHost: allowed.test\r\nConnection: close\r\n\r\n")
                 .await
                 .expect("write");
@@ -2283,12 +2301,15 @@ mod tests {
                 }
             });
             let tcp_blocked = TcpStream::connect(blocked_addr).await.expect("connect");
-            let blocked_res = connector_origin_only
-                .connect(
+            let blocked_res = timeout(
+                Duration::from_secs(2),
+                connector_origin_only.connect(
                     rustls_pki_types::ServerName::try_from("blocked.test").expect("sni"),
                     tcp_blocked,
-                )
-                .await;
+                ),
+            )
+            .await
+            .expect("blocked SNI handshake timed out");
             assert!(blocked_res.is_err(), "blocked SNI must fail handshake closed");
 
             // (c) Transparent TLS MITM Secret Injection: client trusts proxy_ca, placeholder replaced!
@@ -2311,13 +2332,16 @@ mod tests {
             });
             let connector_proxy_ca = make_tls_client(&proxy_ca_pem);
             let tcp_secret = TcpStream::connect(mitm_addr).await.expect("connect");
-            let mut tls_secret = connector_proxy_ca
-                .connect(
+            let mut tls_secret = timeout(
+                Duration::from_secs(2),
+                connector_proxy_ca.connect(
                     rustls_pki_types::ServerName::try_from("secret.test").expect("sni"),
                     tcp_secret,
-                )
-                .await
-                .expect("transparent TLS MITM handshake");
+                ),
+            )
+            .await
+            .expect("transparent TLS MITM handshake timed out")
+            .expect("transparent TLS MITM handshake");
             tls_secret
                 .write_all(
                     b"GET /v1/models HTTP/1.1\r\nHost: secret.test\r\nAuthorization: Bearer mabox_secret_demo_123\r\nConnection: close\r\n\r\n",
@@ -2449,6 +2473,8 @@ mod tests {
             default_allow: false,
             allowed_hosts: vec!["shared.test".to_owned()],
             allow_private_ips: true,
+            connect_timeout: Duration::from_secs(2),
+            io_timeout: Duration::from_secs(2),
             dns_overrides,
             ..EgressProxyPolicy::default()
         };
@@ -2520,5 +2546,999 @@ mod tests {
             "dropped sandbox route must fail closed, got: {after_drop}"
         );
         server.shutdown();
+    }
+
+    #[test]
+    fn transparent_constants_and_pure_helpers_hold_exact_invariants() {
+        assert_eq!(MAX_TLS_CLIENT_HELLO_BYTES, 16_384);
+        assert_eq!(MAX_PROTOCOL_SNIFF_BYTES, 8_192);
+        assert_eq!(udp_tcp_bind_attempts(0), 16);
+        assert_eq!(udp_tcp_bind_attempts(5353), 1);
+
+        assert!(!should_reject_after_guard_registration(false, 1, 1));
+        assert!(should_reject_after_guard_registration(true, 1, 1));
+        assert!(should_reject_after_guard_registration(false, 2, 1));
+        assert!(should_reject_after_guard_registration(true, 2, 1));
+
+        let (udp, tcp, addr) =
+            bind_udp_and_tcp_same_port(IpAddr::V4(Ipv4Addr::LOCALHOST), 0).expect("ephemeral bind");
+        assert_eq!(udp.local_addr().expect("udp addr"), addr);
+        assert_eq!(tcp.local_addr().expect("tcp addr"), addr);
+        drop(udp);
+        // TCP listener still occupies `addr.port()`, so binding the exact same port must fail.
+        assert!(bind_udp_and_tcp_same_port(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port()).is_err());
+        drop(tcp);
+    }
+
+    #[test]
+    fn enable_socket_ip_transparent_enforces_platform_behavior() {
+        let sock_v4 =
+            Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).expect("ipv4 tcp socket");
+        #[cfg(target_os = "linux")]
+        {
+            match enable_socket_ip_transparent(&sock_v4, false) {
+                Ok(()) => {
+                    assert!(
+                        sock_v4
+                            .ip_transparent_v4()
+                            .expect("getsockopt IP_TRANSPARENT"),
+                        "IP_TRANSPARENT must be enabled when Ok(()) is returned"
+                    );
+                }
+                Err(ProxyError::Io(err)) => {
+                    assert!(
+                        matches!(
+                            err.kind(),
+                            io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported
+                        ),
+                        "unexpected IP_TRANSPARENT error: {err}"
+                    );
+                }
+                Err(other) => panic!("unexpected error variant: {other:?}"),
+            }
+            if let Ok(sock_v6) = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP)) {
+                match enable_socket_ip_transparent(&sock_v6, true) {
+                    Ok(()) => {
+                        assert!(
+                            sock_v6
+                                .ip_transparent_v6()
+                                .expect("getsockopt IPV6_TRANSPARENT"),
+                            "IPV6_TRANSPARENT must be enabled when Ok(()) is returned"
+                        );
+                    }
+                    Err(ProxyError::Io(err)) => {
+                        assert!(
+                            matches!(
+                                err.kind(),
+                                io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported
+                            ),
+                            "unexpected IPV6_TRANSPARENT error: {err}"
+                        );
+                    }
+                    Err(other) => panic!("unexpected error variant: {other:?}"),
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let err = enable_socket_ip_transparent(&sock_v4, false)
+                .expect_err("non-Linux must reject IP_TRANSPARENT");
+            assert!(
+                matches!(err, ProxyError::Io(ref io_err) if io_err.kind() == io::ErrorKind::Unsupported),
+                "unexpected error: {err:?}"
+            );
+            assert!(bind_tproxy_tcp_listener(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, true).is_err());
+        }
+    }
+
+    #[test]
+    fn shared_transparent_server_debug_tcp_dns_shutdown_and_drop() {
+        use std::collections::BTreeMap;
+        use std::time::Duration;
+
+        let server = SharedTransparentEgressServer::spawn(SharedTransparentConfig {
+            tproxy_bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            tproxy_port: 0,
+            dns_bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            dns_port: 0,
+            enable_ip_transparent: false,
+        })
+        .expect("spawn shared server");
+        let addrs = server.addrs();
+
+        let debug_str = format!("{server:?}");
+        assert!(
+            debug_str.contains("SharedTransparentEgressServer"),
+            "got: {debug_str}"
+        );
+        assert!(
+            debug_str.contains(&addrs.tproxy_addr.to_string()),
+            "got: {debug_str}"
+        );
+        assert!(
+            debug_str.contains("registered_sandboxes"),
+            "got: {debug_str}"
+        );
+
+        let query = build_dns_query_packet(0x55AA, "shared.test", DNS_QTYPE_A);
+        let send_tcp_dns = |addr: SocketAddr| -> Vec<u8> {
+            let mut stream = std::net::TcpStream::connect(addr).expect("connect tcp dns");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("timeout");
+            let len = u16::try_from(query.len()).expect("len").to_be_bytes();
+            let _ = std::io::Write::write_all(&mut stream, &len);
+            let _ = std::io::Write::write_all(&mut stream, &query);
+            let mut resp = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut stream, &mut resp);
+            resp
+        };
+
+        // Unregistered source IP fails closed over TCP DNS.
+        assert_eq!(send_tcp_dns(addrs.dns_addr), Vec::<u8>::new());
+
+        // Registered source IP resolves over TCP DNS on SharedTransparentEgressServer.
+        let mut dns_overrides = BTreeMap::new();
+        dns_overrides.insert("shared.test".to_owned(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let policy = EgressProxyPolicy {
+            default_allow: false,
+            allowed_hosts: vec!["shared.test".to_owned()],
+            allow_private_ips: true,
+            connect_timeout: Duration::from_secs(2),
+            io_timeout: Duration::from_secs(2),
+            dns_overrides,
+            ..EgressProxyPolicy::default()
+        };
+        let _handle = server
+            .register_sandbox(IpAddr::V4(Ipv4Addr::LOCALHOST), policy.clone(), None)
+            .expect("register");
+        let raw_resp = send_tcp_dns(addrs.dns_addr);
+        assert!(raw_resp.len() > 14, "expected TCP DNS response");
+        let resp_len = usize::from(u16::from_be_bytes([raw_resp[0], raw_resp[1]]));
+        assert_eq!(resp_len, raw_resp.len() - 2);
+        let body = &raw_resp[2..];
+        assert_eq!(body[3] & 0x0F, DNS_RCODE_NOERROR);
+        assert_eq!(&body[body.len() - 4..], &[127, 0, 0, 1]);
+
+        // Explicit shutdown clears routes and closes listeners synchronously.
+        server.shutdown();
+        assert_eq!(server.registered_count(), 0);
+        assert!(std::net::TcpStream::connect(addrs.tproxy_addr).is_err());
+        assert!(std::net::TcpStream::connect(addrs.dns_addr).is_err());
+
+        // Dropping SharedTransparentEgressServer without calling shutdown() must clean up.
+        let server2 = SharedTransparentEgressServer::spawn(SharedTransparentConfig {
+            tproxy_bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            tproxy_port: 0,
+            dns_bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            dns_port: 0,
+            enable_ip_transparent: false,
+        })
+        .expect("spawn shared server 2");
+        let addrs2 = server2.addrs();
+        let routes2 = Arc::clone(&server2.routes);
+        let _handle2 = server2
+            .register_sandbox(IpAddr::V4(Ipv4Addr::LOCALHOST), policy, None)
+            .expect("register 2");
+        assert_eq!(routes2.len(), 1);
+        drop(server2);
+        assert!(routes2.is_empty());
+        assert!(std::net::TcpStream::connect(addrs2.tproxy_addr).is_err());
+        assert!(std::net::TcpStream::connect(addrs2.dns_addr).is_err());
+    }
+
+    #[test]
+    fn tcp_preface_classifier_boundary_cases() {
+        assert_eq!(
+            classify_transparent_tcp_preface(b"XYZ"),
+            TransparentTcpProtocol::Unknown
+        );
+        assert_eq!(
+            classify_transparent_tcp_preface(b"CONNEC"),
+            TransparentTcpProtocol::NeedMore
+        );
+        assert_eq!(
+            classify_transparent_tcp_preface(b"CONNECT"),
+            TransparentTcpProtocol::NeedMore
+        );
+        assert_eq!(
+            classify_transparent_tcp_preface(b"CONNECTX"),
+            TransparentTcpProtocol::Unknown
+        );
+        assert_eq!(
+            classify_transparent_tcp_preface(b"OPTIONS "),
+            TransparentTcpProtocol::Http
+        );
+        assert_eq!(
+            classify_transparent_tcp_preface(&[0x16, 0x03, 0x04]),
+            TransparentTcpProtocol::Tls
+        );
+        assert_eq!(
+            classify_transparent_tcp_preface(&[0x16, 0x03, 0x05]),
+            TransparentTcpProtocol::Unknown
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn tls_sni_parser_body_and_extension_exhaustive_boundaries() {
+        fn wrap_record(content_type: u8, major: u8, minor: u8, payload: &[u8]) -> Vec<u8> {
+            let mut rec = Vec::with_capacity(5 + payload.len());
+            rec.push(content_type);
+            rec.push(major);
+            rec.push(minor);
+            rec.extend_from_slice(&u16::try_from(payload.len()).expect("len").to_be_bytes());
+            rec.extend_from_slice(payload);
+            rec
+        }
+
+        // Exact length boundaries on parse_tls_client_hello_sni.
+        assert_eq!(parse_tls_client_hello_sni(&[]), TlsSniParseResult::NeedMore);
+        assert_eq!(
+            parse_tls_client_hello_sni(&[0x16, 0x03, 0x03, 0x00]),
+            TlsSniParseResult::NeedMore
+        );
+        assert_eq!(
+            parse_tls_client_hello_sni(b"GET /"),
+            TlsSniParseResult::Invalid("not a TLS handshake record")
+        );
+        assert_eq!(
+            parse_tls_client_hello_sni(&[0x16, 0x02, 0x03, 0x00, 0x01, 0x01]),
+            TlsSniParseResult::Invalid("unsupported TLS record version")
+        );
+        assert_eq!(
+            parse_tls_client_hello_sni(&[0x16, 0x03, 0x05, 0x00, 0x01, 0x01]),
+            TlsSniParseResult::Invalid("unsupported TLS record version")
+        );
+
+        // Record minor == 0x04 is the upper inclusive bound and must be accepted.
+        let mut hello_minor4 = build_minimal_client_hello(Some("api.github.com"));
+        hello_minor4[2] = 0x04;
+        assert_eq!(
+            parse_tls_client_hello_sni(&hello_minor4),
+            TlsSniParseResult::Complete(Some("api.github.com".to_owned()))
+        );
+
+        // Fragmented ClientHello: record 1 has only 2 bytes (< 4 handshake header bytes).
+        let hello = build_minimal_client_hello(Some("api.github.com"));
+        let hs = &hello[5..];
+        let mut tiny_first_frag = wrap_record(0x16, 0x03, 0x03, &hs[..2]);
+        tiny_first_frag.extend_from_slice(&wrap_record(0x16, 0x03, 0x04, &hs[2..]));
+        assert_eq!(
+            parse_tls_client_hello_sni(&tiny_first_frag),
+            TlsSniParseResult::Complete(Some("api.github.com".to_owned()))
+        );
+
+        // Record 2 header validation: bad content_type, bad major, bad minor.
+        let rec1 = wrap_record(0x16, 0x03, 0x03, &hs[..6]);
+        let mut bad_rec2_type = rec1.clone();
+        bad_rec2_type.extend_from_slice(&wrap_record(0x17, 0x03, 0x03, &hs[6..]));
+        assert_eq!(
+            parse_tls_client_hello_sni(&bad_rec2_type),
+            TlsSniParseResult::Invalid("unexpected TLS record inside ClientHello")
+        );
+        let mut bad_rec2_major = rec1.clone();
+        bad_rec2_major.extend_from_slice(&wrap_record(0x16, 0x02, 0x03, &hs[6..]));
+        assert_eq!(
+            parse_tls_client_hello_sni(&bad_rec2_major),
+            TlsSniParseResult::Invalid("unexpected TLS record inside ClientHello")
+        );
+        let mut bad_rec2_minor = rec1;
+        bad_rec2_minor.extend_from_slice(&wrap_record(0x16, 0x03, 0x05, &hs[6..]));
+        assert_eq!(
+            parse_tls_client_hello_sni(&bad_rec2_minor),
+            TlsSniParseResult::Invalid("unexpected TLS record inside ClientHello")
+        );
+
+        // Record length boundaries: 0, exact MAX (16384 -> NeedMore), MAX + 1 (16385 -> Invalid).
+        assert_eq!(
+            parse_tls_client_hello_sni(&[0x16, 0x03, 0x03, 0x00, 0x00]),
+            TlsSniParseResult::Invalid("invalid TLS record length")
+        );
+        assert_eq!(
+            parse_tls_client_hello_sni(&[0x16, 0x03, 0x03, 0x40, 0x00]),
+            TlsSniParseResult::NeedMore
+        );
+        assert_eq!(
+            parse_tls_client_hello_sni(&[0x16, 0x03, 0x03, 0x40, 0x01]),
+            TlsSniParseResult::Invalid("invalid TLS record length")
+        );
+
+        // Non-ClientHello handshake message type.
+        let non_ch = wrap_record(0x16, 0x03, 0x03, &[0x02, 0x00, 0x00, 0x04]);
+        assert_eq!(
+            parse_tls_client_hello_sni(&non_ch),
+            TlsSniParseResult::Invalid("first TLS handshake message is not ClientHello")
+        );
+
+        // Handshake length boundaries: MAX (16384), MAX + 1 (16385), high byte set (65536),
+        // and stream length boundary (16384 -> NeedMore, 16386 -> oversized stream).
+        let hs_oversized_plus1 = wrap_record(0x16, 0x03, 0x03, &[0x01, 0x00, 0x40, 0x01]);
+        assert_eq!(
+            parse_tls_client_hello_sni(&hs_oversized_plus1),
+            TlsSniParseResult::Invalid("oversized TLS ClientHello")
+        );
+        let hs_oversized_hi = wrap_record(0x16, 0x03, 0x03, &[0x01, 0x01, 0x00, 0x00]);
+        assert_eq!(
+            parse_tls_client_hello_sni(&hs_oversized_hi),
+            TlsSniParseResult::Invalid("oversized TLS ClientHello")
+        );
+        let mut max_hs_payload = vec![0_u8; MAX_TLS_CLIENT_HELLO_BYTES];
+        max_hs_payload[0] = 0x01;
+        max_hs_payload[1] = 0x00;
+        max_hs_payload[2] = 0x40;
+        max_hs_payload[3] = 0x00; // hs_len == 16384; need 16388 bytes total
+        let exact_max_stream = wrap_record(0x16, 0x03, 0x03, &max_hs_payload);
+        assert_eq!(
+            parse_tls_client_hello_sni(&exact_max_stream),
+            TlsSniParseResult::NeedMore
+        );
+        let mut oversized_stream = exact_max_stream;
+        oversized_stream.extend_from_slice(&wrap_record(0x16, 0x03, 0x03, &[0x00, 0x00]));
+        assert_eq!(
+            parse_tls_client_hello_sni(&oversized_stream),
+            TlsSniParseResult::Invalid("oversized TLS ClientHello stream")
+        );
+
+        // Large ClientHello (> 256 bytes so hs_len middle byte is non-zero).
+        let mut big_body = vec![0x03, 0x03];
+        big_body.extend_from_slice(&[0xBB; 32]);
+        big_body.push(0); // session_id_len
+        big_body.extend_from_slice(&2_u16.to_be_bytes());
+        big_body.extend_from_slice(&[0x13, 0x01]);
+        big_body.push(1);
+        big_body.push(0);
+        let mut big_exts = Vec::new();
+        big_exts.extend_from_slice(&0x0015_u16.to_be_bytes()); // padding ext
+        big_exts.extend_from_slice(&300_u16.to_be_bytes());
+        big_exts.extend_from_slice(&[0_u8; 300]);
+        let host = b"large.example.com";
+        let list_len = u16::try_from(3 + host.len()).expect("len");
+        big_exts.extend_from_slice(&0x0000_u16.to_be_bytes());
+        big_exts.extend_from_slice(&(list_len + 2).to_be_bytes());
+        big_exts.extend_from_slice(&list_len.to_be_bytes());
+        big_exts.push(0x00);
+        big_exts.extend_from_slice(&u16::try_from(host.len()).expect("len").to_be_bytes());
+        big_exts.extend_from_slice(host);
+        big_body.extend_from_slice(&u16::try_from(big_exts.len()).expect("len").to_be_bytes());
+        big_body.extend_from_slice(&big_exts);
+        let mut big_hs = vec![
+            0x01,
+            0x00,
+            u8::try_from((big_body.len() >> 8) & 0xFF).expect("mid"),
+            u8::try_from(big_body.len() & 0xFF).expect("lo"),
+        ];
+        big_hs.extend_from_slice(&big_body);
+        assert_eq!(
+            parse_tls_client_hello_sni(&wrap_record(0x16, 0x03, 0x03, &big_hs)),
+            TlsSniParseResult::Complete(Some("large.example.com".to_owned()))
+        );
+
+        // Exhaustive parse_client_hello_body boundary tests.
+        let mut base = vec![0x03, 0x03];
+        base.extend_from_slice(&[0xAA; 32]); // 34 bytes
+        assert_eq!(
+            parse_client_hello_body(&base),
+            TlsSniParseResult::Invalid("truncated ClientHello header")
+        );
+        let mut b35 = base.clone();
+        b35.push(0); // 35 bytes, session_id_len=0, remaining=0 < 2
+        assert_eq!(
+            parse_client_hello_body(&b35),
+            TlsSniParseResult::Invalid("truncated ClientHello session_id")
+        );
+        let mut b36 = b35.clone();
+        b36.push(0); // 36 bytes, remaining=1 < 2
+        assert_eq!(
+            parse_client_hello_body(&b36),
+            TlsSniParseResult::Invalid("truncated ClientHello session_id")
+        );
+        let mut exact_sid = base.clone();
+        exact_sid.push(4);
+        exact_sid.extend_from_slice(&[1, 2, 3, 4]);
+        exact_sid.extend_from_slice(&0_u16.to_be_bytes()); // exact remaining == sid_len + 2
+        assert_eq!(
+            parse_client_hello_body(&exact_sid),
+            TlsSniParseResult::Invalid("invalid ClientHello cipher_suites")
+        );
+        // cipher_suites_len == 0 with trailing bytes.
+        let mut cs_zero = b35.clone();
+        cs_zero.extend_from_slice(&[0x00, 0x00, 0x01, 0x00]);
+        assert_eq!(
+            parse_client_hello_body(&cs_zero),
+            TlsSniParseResult::Invalid("invalid ClientHello cipher_suites")
+        );
+        // Odd cipher_suites_len with trailing bytes.
+        let mut cs_odd = b35.clone();
+        cs_odd.extend_from_slice(&[0x00, 0x03, 0x13, 0x01, 0x00, 0x01, 0x00]);
+        assert_eq!(
+            parse_client_hello_body(&cs_odd),
+            TlsSniParseResult::Invalid("invalid ClientHello cipher_suites")
+        );
+        // cipher_suites_len == 2 with missing compression_methods_len byte.
+        let mut cs_trunc = b35.clone();
+        cs_trunc.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]);
+        assert_eq!(
+            parse_client_hello_body(&cs_trunc),
+            TlsSniParseResult::Invalid("invalid ClientHello cipher_suites")
+        );
+        // Exact remaining == cipher_suites_len + 1, then missing compression method byte.
+        let mut comp_trunc = cs_trunc.clone();
+        comp_trunc.push(1);
+        assert_eq!(
+            parse_client_hello_body(&comp_trunc),
+            TlsSniParseResult::Invalid("invalid ClientHello compression_methods")
+        );
+        // comp_methods_len == 0 with trailing byte.
+        let mut comp_zero = cs_trunc.clone();
+        comp_zero.extend_from_slice(&[0x00, 0x00]);
+        assert_eq!(
+            parse_client_hello_body(&comp_zero),
+            TlsSniParseResult::Invalid("invalid ClientHello compression_methods")
+        );
+        // comp_methods_len == 2 with only 1 byte left.
+        let mut comp_short = cs_trunc.clone();
+        comp_short.extend_from_slice(&[0x02, 0x00]);
+        assert_eq!(
+            parse_client_hello_body(&comp_short),
+            TlsSniParseResult::Invalid("invalid ClientHello compression_methods")
+        );
+
+        let mut valid_prefix = cs_trunc;
+        valid_prefix.extend_from_slice(&[0x01, 0x00]); // comp_methods_len=1, null
+        // 1 trailing byte -> truncated extensions length.
+        let mut ext_len_1 = valid_prefix.clone();
+        ext_len_1.push(0x00);
+        assert_eq!(
+            parse_client_hello_body(&ext_len_1),
+            TlsSniParseResult::Invalid("truncated ClientHello extensions length")
+        );
+        // Exact 2 bytes [0, 0] -> empty extensions -> Complete(None).
+        let mut ext_empty = valid_prefix.clone();
+        ext_empty.extend_from_slice(&[0x00, 0x00]);
+        assert_eq!(
+            parse_client_hello_body(&ext_empty),
+            TlsSniParseResult::Complete(None)
+        );
+        // Extra trailing bytes after ext_total_len=0 -> Complete(None).
+        let mut ext_trailing = valid_prefix.clone();
+        ext_trailing.extend_from_slice(&[0x00, 0x00, 0xFF, 0xFF]);
+        assert_eq!(
+            parse_client_hello_body(&ext_trailing),
+            TlsSniParseResult::Complete(None)
+        );
+        // Truncated extensions block.
+        let mut ext_trunc = valid_prefix.clone();
+        ext_trunc.extend_from_slice(&[0x00, 0x0A, 0x00, 0x17, 0x00, 0x00]);
+        assert_eq!(
+            parse_client_hello_body(&ext_trunc),
+            TlsSniParseResult::Invalid("truncated ClientHello extensions")
+        );
+        // Truncated extension header (< 4 bytes).
+        let mut ext_hdr_trunc = valid_prefix.clone();
+        ext_hdr_trunc.extend_from_slice(&[0x00, 0x02, 0x00, 0x17]);
+        assert_eq!(
+            parse_client_hello_body(&ext_hdr_trunc),
+            TlsSniParseResult::Invalid("truncated ClientHello extension header")
+        );
+        // Exact 4-byte non-SNI extension (ext_len = 0).
+        let mut ext_non_sni = valid_prefix.clone();
+        ext_non_sni.extend_from_slice(&[0x00, 0x04, 0x00, 0x17, 0x00, 0x00]);
+        assert_eq!(
+            parse_client_hello_body(&ext_non_sni),
+            TlsSniParseResult::Complete(None)
+        );
+        // Truncated extension payload.
+        let mut ext_payload_trunc = valid_prefix;
+        ext_payload_trunc.extend_from_slice(&[0x00, 0x06, 0x00, 0x17, 0x00, 0x05, 0xAA, 0xBB]);
+        assert_eq!(
+            parse_client_hello_body(&ext_payload_trunc),
+            TlsSniParseResult::Invalid("truncated ClientHello extension payload")
+        );
+
+        // Exhaustive parse_sni_extension boundary tests.
+        assert_eq!(
+            parse_sni_extension(&[]),
+            TlsSniParseResult::Invalid("truncated SNI extension")
+        );
+        assert_eq!(
+            parse_sni_extension(&[0x00]),
+            TlsSniParseResult::Invalid("truncated SNI extension")
+        );
+        assert_eq!(
+            parse_sni_extension(&[0x00, 0x00]),
+            TlsSniParseResult::Complete(None)
+        );
+        assert_eq!(
+            parse_sni_extension(&[0x00, 0x00, 0xFF]),
+            TlsSniParseResult::Complete(None)
+        );
+        assert_eq!(
+            parse_sni_extension(&[0x00, 0x05, 0x00, 0x00]),
+            TlsSniParseResult::Invalid("truncated SNI server_name_list")
+        );
+        assert_eq!(
+            parse_sni_extension(&[0x00, 0x02, 0x00, 0x00]),
+            TlsSniParseResult::Invalid("truncated SNI entry")
+        );
+        assert_eq!(
+            parse_sni_extension(&[0x00, 0x03, 0x01, 0x00, 0x00]),
+            TlsSniParseResult::Complete(None)
+        );
+        assert_eq!(
+            parse_sni_extension(&[0x00, 0x04, 0x01, 0x00, 0x01, b'x']),
+            TlsSniParseResult::Complete(None)
+        );
+        assert_eq!(
+            parse_sni_extension(&[0x00, 0x05, 0x00, 0x00, 0x0A, b'a', b'b']),
+            TlsSniParseResult::Invalid("truncated SNI hostname")
+        );
+        assert_eq!(
+            parse_sni_extension(&[0x00, 0x05, 0x00, 0x00, 0x02, 0xFF, 0xFE]),
+            TlsSniParseResult::Invalid("non-UTF8 SNI hostname")
+        );
+        assert_eq!(
+            parse_sni_extension(&[0x00, 0x03, 0x00, 0x00, 0x00]),
+            TlsSniParseResult::Invalid("invalid SNI hostname")
+        );
+        // Non-0x00 entry skipped before 0x00 host_name entry.
+        let sni_host = b"example.com";
+        let mut multi_sni = Vec::new();
+        let total_list_len = u16::try_from(4 + 3 + sni_host.len()).expect("len");
+        multi_sni.extend_from_slice(&total_list_len.to_be_bytes());
+        multi_sni.extend_from_slice(&[0x01, 0x00, 0x01, b'x']);
+        multi_sni.push(0x00);
+        multi_sni.extend_from_slice(&u16::try_from(sni_host.len()).expect("len").to_be_bytes());
+        multi_sni.extend_from_slice(sni_host);
+        assert_eq!(
+            parse_sni_extension(&multi_sni),
+            TlsSniParseResult::Complete(Some("example.com".to_owned()))
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn dns_parser_and_response_builder_exhaustive_boundaries() {
+        // Short headers: 11 bytes vs exact 12 bytes.
+        assert_eq!(
+            parse_dns_query(&[0_u8; 11]),
+            Err("DNS packet shorter than 12-byte header")
+        );
+        let mut hdr12 = [0_u8; 12];
+        hdr12[5] = 1; // QDCOUNT=1
+        assert_eq!(parse_dns_query(&hdr12), Err("truncated DNS QNAME"));
+
+        // Response flag and zero QDCOUNT.
+        let mut resp_pkt = hdr12;
+        resp_pkt[2] = 0x80;
+        assert_eq!(
+            parse_dns_query(&resp_pkt),
+            Err("DNS packet is a response, not a query")
+        );
+        let mut qd0 = hdr12;
+        qd0[5] = 0;
+        assert_eq!(parse_dns_query(&qd0), Err("DNS query has zero questions"));
+
+        // Compressed label pointer rejected.
+        let mut comp = hdr12.to_vec();
+        comp.extend_from_slice(&[0xC0, 0x0C]);
+        assert_eq!(
+            parse_dns_query(&comp),
+            Err("compressed labels are not permitted in DNS question")
+        );
+
+        // Truncated label vs exact-fit label without root NUL terminator.
+        let mut trunc_lbl = hdr12.to_vec();
+        trunc_lbl.extend_from_slice(&[5, b'a', b'b']);
+        assert_eq!(parse_dns_query(&trunc_lbl), Err("truncated DNS label"));
+        let mut exact_lbl = hdr12.to_vec();
+        exact_lbl.extend_from_slice(&[3, b'a', b'b', b'c']);
+        assert_eq!(parse_dns_query(&exact_lbl), Err("truncated DNS QNAME"));
+
+        // 255-byte QNAME (3 * 64 + 63 = 255) succeeds; 256-byte QNAME (4 * 64) fails.
+        let mut pkt_255 = hdr12.to_vec();
+        for _ in 0..3 {
+            pkt_255.push(63);
+            pkt_255.extend_from_slice(&[b'a'; 63]);
+        }
+        pkt_255.push(62);
+        pkt_255.extend_from_slice(&[b'b'; 62]);
+        pkt_255.push(0);
+        pkt_255.extend_from_slice(&DNS_QTYPE_A.to_be_bytes());
+        pkt_255.extend_from_slice(&1_u16.to_be_bytes());
+        assert!(parse_dns_query(&pkt_255).is_ok());
+
+        let mut pkt_256 = hdr12.to_vec();
+        for _ in 0..4 {
+            pkt_256.push(63);
+            pkt_256.extend_from_slice(&[b'a'; 63]);
+        }
+        pkt_256.push(0);
+        pkt_256.extend_from_slice(&DNS_QTYPE_A.to_be_bytes());
+        pkt_256.extend_from_slice(&1_u16.to_be_bytes());
+        assert_eq!(
+            parse_dns_query(&pkt_256),
+            Err("DNS QNAME exceeds 255 bytes")
+        );
+
+        // Invalid label characters: control (0x01), whitespace (0x20), NUL (0x00).
+        for bad_byte in [0x01_u8, b' ', 0x00_u8] {
+            let mut bad_lbl = hdr12.to_vec();
+            bad_lbl.extend_from_slice(&[3, b'a', bad_byte, b'b', 0, 0, 1, 0, 1]);
+            assert_eq!(
+                parse_dns_query(&bad_lbl),
+                Err("invalid character in DNS label")
+            );
+        }
+
+        // Truncated QTYPE/QCLASS (only 2 bytes left).
+        let mut trunc_qt = hdr12.to_vec();
+        trunc_qt.extend_from_slice(&[3, b'f', b'o', b'o', 0, 0x00, 0x01]);
+        assert_eq!(
+            parse_dns_query(&trunc_qt),
+            Err("truncated DNS QTYPE/QCLASS")
+        );
+
+        // Distinct qtype/qclass + trailing additional section bytes.
+        let mut custom = hdr12.to_vec();
+        custom.extend_from_slice(&[3, b'f', b'o', b'o', 0]);
+        custom.extend_from_slice(&0x0102_u16.to_be_bytes()); // qtype
+        custom.extend_from_slice(&0x0304_u16.to_be_bytes()); // qclass
+        let expected_end = custom.len();
+        custom.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01]); // trailing bytes
+        let parsed = parse_dns_query(&custom).expect("parse custom");
+        assert_eq!(parsed.name, "foo");
+        assert_eq!(parsed.qtype, 0x0102);
+        assert_eq!(parsed.qclass, 0x0304);
+        assert_eq!(parsed.question_end, expected_end);
+
+        // build_dns_response boundaries.
+        assert_eq!(
+            build_dns_response(&[1, 2, 3, 4], 12, DNS_QTYPE_A, DNS_RCODE_NOERROR, &[], 0),
+            Vec::<u8>::new()
+        );
+
+        // Exact 12-byte header (q_end == 12), RD=1, FORMERR=1.
+        let mut hdr_rd1 = [0_u8; 12];
+        hdr_rd1[0..2].copy_from_slice(&0xBEEF_u16.to_be_bytes());
+        hdr_rd1[2..4].copy_from_slice(&0x0100_u16.to_be_bytes());
+        let resp_12 = build_dns_response(&hdr_rd1, 12, DNS_QTYPE_A, DNS_RCODE_FORMERR, &[], 0);
+        assert_eq!(resp_12.len(), 12);
+        assert_eq!(u16::from_be_bytes([resp_12[2], resp_12[3]]), 0x8181);
+        assert_eq!(u16::from_be_bytes([resp_12[4], resp_12[5]]), 0);
+
+        // Full query with RD=0 -> resp_flags == 0x8080, qdcount == 1, question copied.
+        let mut q_rd0 = build_dns_query_packet(0x4242, "dual.test", DNS_QTYPE_AAAA);
+        q_rd0[2] = 0x00;
+        q_rd0[3] = 0x00;
+        let q = parse_dns_query(&q_rd0).expect("parse");
+        let ips = [
+            IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
+        ];
+        let resp_aaaa = build_dns_response(
+            &q_rd0,
+            q.question_end,
+            DNS_QTYPE_AAAA,
+            DNS_RCODE_NOERROR,
+            &ips,
+            60,
+        );
+        assert_eq!(u16::from_be_bytes([resp_aaaa[2], resp_aaaa[3]]), 0x8080);
+        assert_eq!(u16::from_be_bytes([resp_aaaa[4], resp_aaaa[5]]), 1);
+        assert_eq!(u16::from_be_bytes([resp_aaaa[6], resp_aaaa[7]]), 1);
+        assert_eq!(&resp_aaaa[12..q.question_end], &q_rd0[12..q.question_end]);
+        assert_eq!(
+            &resp_aaaa[resp_aaaa.len() - 16..],
+            &Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).octets()
+        );
+
+        // DNS_QTYPE_ANY returns both A and AAAA; unknown qtype returns 0; REFUSED checks rcode bits.
+        let resp_any = build_dns_response(
+            &q_rd0,
+            q.question_end,
+            DNS_QTYPE_ANY,
+            DNS_RCODE_NOERROR,
+            &ips,
+            60,
+        );
+        assert_eq!(u16::from_be_bytes([resp_any[6], resp_any[7]]), 2);
+
+        let resp_txt = build_dns_response(&q_rd0, q.question_end, 16, DNS_RCODE_NOERROR, &ips, 60);
+        assert_eq!(u16::from_be_bytes([resp_txt[6], resp_txt[7]]), 0);
+
+        let q_rd1 = build_dns_query_packet(0x4243, "dual.test", DNS_QTYPE_A);
+        let resp_refused = build_dns_response(
+            &q_rd1,
+            q.question_end,
+            DNS_QTYPE_A,
+            DNS_RCODE_REFUSED,
+            &ips,
+            0,
+        );
+        assert_eq!(
+            u16::from_be_bytes([resp_refused[2], resp_refused[3]]),
+            0x8185
+        );
+        assert_eq!(u16::from_be_bytes([resp_refused[6], resp_refused[7]]), 0);
+    }
+
+    #[tokio::test]
+    async fn dns_tcp_handler_enforces_message_length_boundaries() {
+        use std::collections::BTreeMap;
+        use std::time::Duration;
+
+        let mut dns_overrides = BTreeMap::new();
+        dns_overrides.insert("ok.test".to_owned(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let compiled = CompiledProxyRuntime::compile(
+            1,
+            EgressProxyPolicy {
+                default_allow: false,
+                allowed_hosts: vec!["ok.test".to_owned()],
+                allow_private_ips: true,
+                io_timeout: Duration::from_secs(2),
+                dns_overrides,
+                ..EgressProxyPolicy::default()
+            },
+        )
+        .expect("compile");
+        let state = Arc::new(ProxyState::new(
+            compiled,
+            EphemeralCa::generate().expect("ca"),
+            None,
+        ));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            for _ in 0..3 {
+                if let Ok((stream, _)) = listener.accept().await {
+                    let st = Arc::clone(&srv_state);
+                    tokio::spawn(async move {
+                        handle_dns_tcp_connection(stream, st).await;
+                    });
+                }
+            }
+        });
+
+        let query = build_dns_query_packet(0x1111, "ok.test", DNS_QTYPE_A);
+
+        // 1. msg_len == 0 must close cleanly with zero response bytes.
+        {
+            let mut s = TcpStream::connect(addr).await.expect("connect 0");
+            s.write_all(&0_u16.to_be_bytes()).await.expect("write 0");
+            let mut out = Vec::new();
+            s.read_to_end(&mut out).await.expect("read 0");
+            assert!(out.is_empty(), "msg_len=0 must return empty, got {out:?}");
+        }
+
+        // 2. msg_len == MAX_DNS_TCP_MESSAGE_BYTES (8192) must be accepted.
+        {
+            let mut padded = query.clone();
+            padded.resize(MAX_DNS_TCP_MESSAGE_BYTES, 0);
+            let mut s = TcpStream::connect(addr).await.expect("connect max");
+            s.write_all(&u16::try_from(padded.len()).expect("max len").to_be_bytes())
+                .await
+                .expect("write max len");
+            s.write_all(&padded).await.expect("write max body");
+            let mut out = Vec::new();
+            s.read_to_end(&mut out).await.expect("read max");
+            assert!(out.len() > 14, "exact max DNS TCP frame must succeed");
+            assert_eq!(out[5] & 0x0F, DNS_RCODE_NOERROR);
+        }
+
+        // 3. msg_len == MAX_DNS_TCP_MESSAGE_BYTES + 1 (8193) must be rejected fail-closed.
+        {
+            let mut padded = query;
+            padded.resize(MAX_DNS_TCP_MESSAGE_BYTES + 1, 0);
+            let mut s = TcpStream::connect(addr).await.expect("connect over");
+            s.write_all(&u16::try_from(padded.len()).expect("over len").to_be_bytes())
+                .await
+                .expect("write over len");
+            let _ = s.write_all(&padded).await;
+            let mut out = Vec::new();
+            let _ = s.read_to_end(&mut out).await;
+            assert!(
+                out.is_empty(),
+                "oversized DNS TCP frame must close with 0 bytes, got {} bytes",
+                out.len()
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn transparent_tcp_orig_dst_fenced_tls_route_and_passthrough_write_err() {
+        use std::collections::BTreeMap;
+        use std::time::Duration;
+
+        use crate::{ProxyAuditEvent, UpstreamProxyConfig};
+
+        // 1. handle_transparent_tcp_connection distinguishes local_addr == vs != bound_tproxy_addr.
+        let events: Arc<Mutex<Vec<ProxyAuditEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        let audit: AuditCallback = Arc::new(move |ev| {
+            events_cb
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(ev);
+        });
+        let compiled = CompiledProxyRuntime::compile(
+            1,
+            EgressProxyPolicy {
+                io_timeout: Duration::from_secs(2),
+                connect_timeout: Duration::from_secs(2),
+                ..EgressProxyPolicy::default()
+            },
+        )
+        .expect("compile");
+        let state = Arc::new(ProxyState::new(
+            compiled,
+            EphemeralCa::generate().expect("ca"),
+            Some(audit),
+        ));
+        let (_sd_tx, sd_rx) = watch::channel(false);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let listener_addr = listener.local_addr().expect("addr");
+        let rt = state.current_runtime();
+
+        // (a) bound_tproxy_addr == listener_addr -> orig_dst is None -> audited port is 0.
+        let (srv_a, mut cli_a) = tokio::join!(
+            async { listener.accept().await.expect("accept a").0 },
+            async { TcpStream::connect(listener_addr).await.expect("connect a") }
+        );
+        cli_a.write_all(b"SSH-2.0-test\r\n").await.expect("write a");
+        let _ = cli_a.shutdown().await;
+        handle_transparent_tcp_connection(
+            srv_a,
+            listener_addr,
+            Arc::clone(&state),
+            Arc::clone(&rt),
+            sd_rx.clone(),
+        )
+        .await;
+
+        // (b) bound_tproxy_addr != listener_addr -> orig_dst is Some(listener_addr) -> audited port == listener_addr.port().
+        let (srv_b, mut cli_b) = tokio::join!(
+            async { listener.accept().await.expect("accept b").0 },
+            async { TcpStream::connect(listener_addr).await.expect("connect b") }
+        );
+        cli_b.write_all(b"SSH-2.0-test\r\n").await.expect("write b");
+        let _ = cli_b.shutdown().await;
+        let other_bound = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
+        handle_transparent_tcp_connection(
+            srv_b,
+            other_bound,
+            Arc::clone(&state),
+            Arc::clone(&rt),
+            sd_rx.clone(),
+        )
+        .await;
+
+        // (c) reject_fenced_transparent_connection fails closed cleanly for TLS ClientHello.
+        let (srv_fenced, mut cli_fenced) = tokio::join!(
+            async { listener.accept().await.expect("accept fenced").0 },
+            async {
+                TcpStream::connect(listener_addr)
+                    .await
+                    .expect("connect fenced")
+            }
+        );
+        let hello = build_minimal_client_hello(Some("example.com"));
+        cli_fenced.write_all(&hello).await.expect("write hello");
+        reject_fenced_transparent_connection(srv_fenced, Arc::clone(&state)).await;
+        let mut fenced_out = Vec::new();
+        let _ = cli_fenced.read_to_end(&mut fenced_out).await;
+        assert_eq!(fenced_out, Vec::<u8>::new());
+
+        {
+            let recorded = events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(recorded.len(), 3);
+            assert_eq!(recorded[0].port, 0);
+            assert_eq!(recorded[1].port, listener_addr.port());
+            assert_eq!(recorded[2].method, "TLS_SNI");
+            assert_eq!(recorded[2].decision, ProxyDecision::BlockedFenced);
+        }
+
+        // 2. resolve_transparent_tls_route upstream chaining, bypass, and SSRF rejection.
+        let mut dns_overrides = BTreeMap::new();
+        dns_overrides.insert(
+            "direct.test".to_owned(),
+            IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+        );
+        let upstream_compiled = CompiledProxyRuntime::compile(
+            1,
+            EgressProxyPolicy {
+                default_allow: true,
+                allow_private_ips: false,
+                dns_overrides,
+                upstream_proxy: Some(UpstreamProxyConfig {
+                    endpoint: "http://proxy.corp:8080".to_owned(),
+                    bypass_hosts: vec!["direct.test".to_owned()],
+                    ..UpstreamProxyConfig::default()
+                }),
+                ..EgressProxyPolicy::default()
+            },
+        )
+        .expect("compile upstream policy");
+        let upstream_state = Arc::new(ProxyState::new(
+            upstream_compiled,
+            EphemeralCa::generate().expect("ca"),
+            None,
+        ));
+        let upstream_rt = upstream_state.current_runtime();
+
+        let chained =
+            resolve_transparent_tls_route("api.github.com", 443, &upstream_state, &upstream_rt)
+                .await;
+        assert!(matches!(chained, Some(TargetRoute::UpstreamProxy)));
+
+        let blocked_imds =
+            resolve_transparent_tls_route("169.254.169.254", 443, &upstream_state, &upstream_rt)
+                .await;
+        assert!(blocked_imds.is_none());
+        assert_eq!(upstream_state.stats.blocked_ip.load(Ordering::Relaxed), 1);
+
+        let bypassed =
+            resolve_transparent_tls_route("direct.test", 443, &upstream_state, &upstream_rt).await;
+        assert!(matches!(
+            bypassed,
+            Some(TargetRoute::Direct {
+                bypassed_upstream: true,
+                ..
+            })
+        ));
+
+        // 3. handle_transparent_tls_passthrough must NOT count allowed_tunnel when write_all fails.
+        let rst_origin = TcpListener::bind("127.0.0.1:0").await.expect("bind rst");
+        let rst_addr = rst_origin.local_addr().expect("rst addr");
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = rst_origin.accept().await {
+                let _ = socket2::SockRef::from(&stream).set_linger(Some(Duration::ZERO));
+                drop(stream);
+            }
+        });
+        let (srv_pt, _cli_pt) = tokio::join!(
+            async { listener.accept().await.expect("accept pt").0 },
+            async { TcpStream::connect(listener_addr).await.expect("connect pt") }
+        );
+        let pt_state = Arc::new(ProxyState::new(
+            CompiledProxyRuntime::compile(
+                1,
+                EgressProxyPolicy {
+                    allow_private_ips: true,
+                    connect_timeout: Duration::from_secs(2),
+                    io_timeout: Duration::from_secs(2),
+                    ..EgressProxyPolicy::default()
+                },
+            )
+            .expect("compile pt"),
+            EphemeralCa::generate().expect("ca"),
+            None,
+        ));
+        let pt_rt = pt_state.current_runtime();
+        let big_hello = BytesMut::from(vec![0x16_u8; 8 * 1024 * 1024].as_slice());
+        handle_transparent_tls_passthrough(
+            srv_pt,
+            big_hello,
+            "broken.test",
+            rst_addr.port(),
+            TargetRoute::Direct {
+                addrs: vec![rst_addr],
+                bypassed_upstream: false,
+            },
+            Arc::clone(&pt_state),
+            pt_rt,
+            sd_rx,
+        )
+        .await;
+        assert_eq!(
+            pt_state.stats.allowed_tunnel.load(Ordering::Relaxed),
+            0,
+            "failed ClientHello write_all must abort before incrementing allowed_tunnel"
+        );
     }
 }

@@ -5240,4 +5240,70 @@ mod tests {
             vec!["api.github.com".to_owned(), "crates.io".to_owned()]
         );
     }
+
+    #[test]
+    fn proxy_server_handle_debug_includes_addrs_and_stats() {
+        let mut handle = EgressProxyServer::spawn_tcp(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            EgressProxyPolicy::default(),
+            None,
+        )
+        .expect("spawn tcp proxy");
+        let addr = handle.local_addr().expect("local addr");
+        let debug_str = format!("{handle:?}");
+        assert!(debug_str.contains("ProxyServerHandle"), "got: {debug_str}");
+        assert!(debug_str.contains(&addr.to_string()), "got: {debug_str}");
+        assert!(debug_str.contains("transparent_addrs"), "got: {debug_str}");
+        assert!(debug_str.contains("unix_socket_path"), "got: {debug_str}");
+        assert!(debug_str.contains("stats"), "got: {debug_str}");
+        handle.shutdown();
+    }
+
+    #[test]
+    fn parse_http_proxy_target_handles_absolute_origin_ipv6_and_invalid_targets() {
+        assert_eq!(
+            parse_http_proxy_target("http://API.Example.COM/v1/items?a=1", &[])
+                .expect("absolute url with default port"),
+            ("api.example.com".to_owned(), 80, "/v1/items?a=1".to_owned())
+        );
+        assert_eq!(
+            parse_http_proxy_target("http://example.com:8080?x=1", &[])
+                .expect("absolute url with explicit port and query"),
+            ("example.com".to_owned(), 8080, "/?x=1".to_owned())
+        );
+        assert_eq!(
+            parse_http_proxy_target("http://example.com", &[]).expect("absolute url root"),
+            ("example.com".to_owned(), 80, "/".to_owned())
+        );
+        assert_eq!(
+            parse_http_proxy_target("http://[2001:db8::1]:8443/status", &[])
+                .expect("ipv6 authority with port"),
+            ("2001:db8::1".to_owned(), 8443, "/status".to_owned())
+        );
+        assert_eq!(
+            parse_http_proxy_target("http://[2001:db8::1]/status", &[])
+                .expect("ipv6 authority with default port"),
+            ("2001:db8::1".to_owned(), 80, "/status".to_owned())
+        );
+        assert_eq!(
+            parse_http_proxy_target(
+                "/health",
+                &[("Host".to_owned(), b"Service.Local:9000".to_vec())],
+            )
+            .expect("origin-form with explicit port"),
+            ("service.local".to_owned(), 9000, "/health".to_owned())
+        );
+        assert_eq!(
+            parse_http_proxy_target("/health", &[("Host".to_owned(), b"service.local".to_vec())])
+                .expect("origin-form with default port"),
+            ("service.local".to_owned(), 80, "/health".to_owned())
+        );
+
+        assert!(parse_http_proxy_target("", &[]).is_err());
+        assert!(parse_http_proxy_target("https://example.com/path", &[]).is_err());
+        assert!(parse_http_proxy_target("/health", &[]).is_err());
+        assert!(parse_http_proxy_target("http://user:pass@example.com/path", &[]).is_err());
+        assert!(parse_http_proxy_target("http://example.com:0/path", &[]).is_err());
+        assert!(parse_http_proxy_target("ftp://example.com/file", &[]).is_err());
+    }
 }

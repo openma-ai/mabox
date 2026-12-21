@@ -5045,4 +5045,260 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn cloud_template_storage_backend_fork_and_refresh_base_paths() {
+        use std::sync::{Arc, Mutex};
+
+        struct CloudForkClient {
+            head_commit: String,
+            created: Arc<Mutex<Vec<CreateSandboxRequest>>>,
+        }
+
+        impl WorkspaceControlClient for CloudForkClient {
+            fn healthz(&self) -> BoxFuture<'_, bool> {
+                Box::pin(async { Ok(true) })
+            }
+            fn list_sandboxes<'a>(&'a self, _tenant: &'a str) -> BoxFuture<'a, Vec<SandboxInfo>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_sandbox<'a>(
+                &'a self,
+                _tenant: &'a str,
+                _sandbox_id: &'a str,
+            ) -> BoxFuture<'a, Option<SandboxInfo>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn create_and_start_sandbox(
+                &self,
+                request: CreateSandboxRequest,
+            ) -> BoxFuture<'_, SandboxInfo> {
+                let created = Arc::clone(&self.created);
+                Box::pin(async move {
+                    let tenant = request.tenant.clone();
+                    let sandbox = request.sandbox_id.clone();
+                    created.lock().expect("lock created").push(request);
+                    Ok(SandboxInfo {
+                        tenant,
+                        sandbox,
+                        observed: "Running".to_owned(),
+                        revision: 1,
+                        assigned_node: Some("cloud-node".to_owned()),
+                        checkpoint_id: None,
+                    })
+                })
+            }
+            fn exec(&self, _request: ExecRequest) -> BoxFuture<'_, ExecOutput> {
+                let sha = self.head_commit.clone();
+                Box::pin(async move {
+                    Ok(ExecOutput {
+                        exit_code: 0,
+                        stdout: sha.into_bytes(),
+                        stderr: Vec::new(),
+                    })
+                })
+            }
+            fn pause_sandbox<'a>(
+                &'a self,
+                _tenant: &'a str,
+                _sandbox_id: &'a str,
+                _checkpoint_id: &'a str,
+            ) -> BoxFuture<'a, SandboxInfo> {
+                Box::pin(async { Err(WorkspaceError::ControlPlane("unused".to_owned())) })
+            }
+            fn resume_sandbox<'a>(
+                &'a self,
+                _tenant: &'a str,
+                _sandbox_id: &'a str,
+            ) -> BoxFuture<'a, SandboxInfo> {
+                Box::pin(async { Err(WorkspaceError::ControlPlane("unused".to_owned())) })
+            }
+            fn fork_sandbox(&self, _request: ForkSandboxRequest) -> BoxFuture<'_, SandboxInfo> {
+                Box::pin(async { Err(WorkspaceError::ControlPlane("unused".to_owned())) })
+            }
+            fn restore_sandbox<'a>(
+                &'a self,
+                _tenant: &'a str,
+                _sandbox_id: &'a str,
+                _checkpoint_id: &'a str,
+            ) -> BoxFuture<'a, SandboxInfo> {
+                Box::pin(async { Err(WorkspaceError::ControlPlane("unused".to_owned())) })
+            }
+            fn destroy_sandbox<'a>(
+                &'a self,
+                _tenant: &'a str,
+                _sandbox_id: &'a str,
+            ) -> BoxFuture<'a, ()> {
+                Box::pin(async { Ok(()) })
+            }
+            fn write_guest_file<'a>(
+                &'a self,
+                _tenant: &'a str,
+                _sandbox_id: &'a str,
+                _guest_path: &'a str,
+                _bytes: &'a [u8],
+            ) -> BoxFuture<'a, ()> {
+                Box::pin(async { Ok(()) })
+            }
+            fn read_guest_file<'a>(
+                &'a self,
+                _tenant: &'a str,
+                _sandbox_id: &'a str,
+                _guest_path: &'a str,
+            ) -> BoxFuture<'a, Vec<u8>> {
+                Box::pin(async { Err(WorkspaceError::ControlPlane("unused".to_owned())) })
+            }
+            fn get_template<'a>(
+                &'a self,
+                _tenant: &'a str,
+                _template_id: &'a str,
+            ) -> BoxFuture<'a, Option<TemplateInfo>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn rebuild_template<'a>(
+                &'a self,
+                _tenant: &'a str,
+                _template_id: &'a str,
+                _spec: Value,
+            ) -> BoxFuture<'a, TemplateInfo> {
+                Box::pin(async { Err(WorkspaceError::ControlPlane("unused".to_owned())) })
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "mabox-ws-cloud-tmpl-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let worktrees_root = base.join("worktrees");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+        fs::create_dir_all(&worktrees_root).expect("mkdir worktrees");
+
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "core.hooksPath=/dev/null", "-C"])
+                .arg(&repo)
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["config", "user.email", "test@mabox.local"]);
+        run_git(&["config", "user.name", "mabox-test"]);
+        fs::write(repo.join("README.md"), b"hello\n").expect("write readme");
+        run_git(&["add", "."]);
+        run_git(&["commit", "-qm", "init"]);
+        let head = run_git(&["rev-parse", "HEAD"]);
+
+        let created = Arc::new(Mutex::new(Vec::new()));
+        let local_engine = WorkspaceEngine::new(
+            CloudForkClient {
+                head_commit: head.clone(),
+                created: Arc::clone(&created),
+            },
+            EngineSettings {
+                repo_root: repo.clone(),
+                endpoint: "http://127.0.0.1:1".to_owned(),
+                tenant: "default".to_owned(),
+                worktrees_root: worktrees_root.clone(),
+                mabox_bin: None,
+                auto_dev: false,
+            },
+        );
+
+        // 1. Local endpoint + storage_backend = "cloud-template" without template fails closed.
+        let mut cfg = WorkspaceConfig {
+            default_base: "HEAD".to_owned(),
+            template: None,
+            ..WorkspaceConfig::default()
+        };
+        cfg.runtime.storage_backend = StorageBackend::CloudTemplate;
+        cfg.save_to_repo(&repo).expect("save cloud-template config");
+
+        let err = local_engine
+            .fork(ForkOptions::new("missing-tmpl"))
+            .await
+            .expect_err("cloud-template without template must fail closed");
+        assert!(
+            matches!(err, WorkspaceError::Config(_)),
+            "expected Config error, got: {err:?}"
+        );
+        assert!(created.lock().expect("lock").is_empty());
+
+        // 2. Local endpoint + storage_backend = "cloud-template" WITH template takes
+        //    CloudTemplate mode (zero host lowerdir/disk) and calls create_and_start_sandbox.
+        cfg.template = Some("py-312".to_owned());
+        cfg.save_to_repo(&repo).expect("save config with template");
+        let cloud_fork = local_engine
+            .fork(ForkOptions::new("cloud-local"))
+            .await
+            .expect("local cloud-template fork must succeed");
+        assert_eq!(cloud_fork.worktree.mode, WorktreeMode::CloudTemplate);
+        assert_eq!(cloud_fork.worktree.template.as_deref(), Some("py-312"));
+        assert_eq!(cloud_fork.worktree.frozen_lowerdir, None);
+        assert_eq!(cloud_fork.worktree.disk_image, None);
+        assert_eq!(created.lock().expect("lock").len(), 1);
+
+        // 3. `refresh_base` with storage_backend = "cloud-template" returns CloudTemplate no-op,
+        //    whereas storage_backend = "overlayfs" returns OverlayFs no-op.
+        let rb_cloud = local_engine
+            .refresh_base(RefreshBaseOptions::default())
+            .await
+            .expect("refresh_base cloud-template");
+        assert_eq!(rb_cloud.backend, StorageBackend::CloudTemplate);
+        assert_eq!(rb_cloud.base_disk_path, None);
+        assert_eq!(rb_cloud.checked_out_commit, head);
+        assert_eq!(rb_cloud.synced_commits, 0);
+        assert!(!rb_cloud.rebuilt);
+        assert!(!rb_cloud.incremental_updated);
+
+        cfg.runtime.storage_backend = StorageBackend::OverlayFs;
+        cfg.save_to_repo(&repo).expect("save overlayfs config");
+        let rb_overlay = local_engine
+            .refresh_base(RefreshBaseOptions::default())
+            .await
+            .expect("refresh_base overlayfs");
+        assert_eq!(rb_overlay.backend, StorageBackend::OverlayFs);
+        assert_eq!(rb_overlay.base_disk_path, None);
+        assert_eq!(rb_overlay.checked_out_commit, head);
+
+        // 4. Remote endpoint + storage_backend = "auto" without template still boots
+        //    in CloudTemplate mode (force_cloud_template == false, selected_template == None).
+        cfg.runtime.storage_backend = StorageBackend::Auto;
+        cfg.template = None;
+        cfg.save_to_repo(&repo).expect("save auto config");
+        let remote_engine = WorkspaceEngine::new(
+            CloudForkClient {
+                head_commit: head,
+                created: Arc::clone(&created),
+            },
+            EngineSettings {
+                repo_root: repo,
+                endpoint: "https://api.mabox.example".to_owned(),
+                tenant: "default".to_owned(),
+                worktrees_root,
+                mabox_bin: None,
+                auto_dev: false,
+            },
+        );
+        let remote_fork = remote_engine
+            .fork(ForkOptions::new("remote-auto"))
+            .await
+            .expect("remote auto fork without template must succeed");
+        assert_eq!(remote_fork.worktree.mode, WorktreeMode::CloudTemplate);
+        assert_eq!(remote_fork.worktree.template, None);
+        assert_eq!(created.lock().expect("lock").len(), 2);
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

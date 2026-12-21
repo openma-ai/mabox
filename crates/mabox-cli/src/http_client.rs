@@ -419,6 +419,12 @@ async fn write_all_or_read_early_response<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    if req_bytes.is_empty() {
+        return Err(ApiError {
+            status: None,
+            message: "empty HTTP request".to_owned(),
+        });
+    }
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
     let read_fut = read_http_response(&mut reader);
@@ -459,20 +465,19 @@ async fn write_headers_and_stream_file<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    if headers.is_empty() {
+        return Err(ApiError {
+            status: None,
+            message: "empty HTTP request headers".to_owned(),
+        });
+    }
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
     let read_fut = read_http_response(&mut reader);
     tokio::pin!(read_fut);
     let write_fut = async {
         write_half.write_all(headers).await?;
-        let mut buf = vec![0_u8; 64 * 1024];
-        loop {
-            let n = tokio::io::AsyncReadExt::read(file, &mut buf).await?;
-            if n == 0 {
-                break;
-            }
-            write_half.write_all(&buf[..n]).await?;
-        }
+        tokio::io::copy(file, &mut write_half).await?;
         write_half.flush().await
     };
     tokio::pin!(write_fut);
@@ -917,8 +922,71 @@ mod tests {
         );
     }
 
+    #[test]
+    fn build_raw_headers_and_request_emit_exact_http11_wire_format() {
+        let client =
+            super::ApiClient::new("http://api.example.com:8080/prefix", Some("tok-1".into()))
+                .expect("client");
+        let headers = client.build_raw_headers(
+            "POST",
+            "/v1/templates/blobs",
+            Some(123),
+            Some("application/octet-stream"),
+            "application/json",
+        );
+        assert_eq!(
+            String::from_utf8(headers).expect("utf8 headers"),
+            concat!(
+                "POST /prefix/v1/templates/blobs HTTP/1.1\r\n",
+                "Host: api.example.com:8080\r\n",
+                "Accept: application/json\r\n",
+                "Connection: close\r\n",
+                "Authorization: Bearer tok-1\r\n",
+                "Content-Type: application/octet-stream\r\n",
+                "Content-Length: 123\r\n",
+                "\r\n",
+            )
+        );
+
+        let default_http = super::ApiClient::new("http://example.com", None).expect("http80");
+        let req = default_http.build_raw_request(
+            "POST",
+            "/v1/exec",
+            Some(b"{\"ok\":true}"),
+            None,
+            "application/json",
+        );
+        assert_eq!(
+            String::from_utf8(req).expect("utf8 req"),
+            concat!(
+                "POST /v1/exec HTTP/1.1\r\n",
+                "Host: example.com\r\n",
+                "Accept: application/json\r\n",
+                "Connection: close\r\n",
+                "Content-Type: application/json\r\n",
+                "Content-Length: 11\r\n",
+                "\r\n",
+                "{\"ok\":true}",
+            )
+        );
+
+        let get_req = default_http.build_raw_request("GET", "/healthz", None, None, "*/*");
+        assert_eq!(
+            String::from_utf8(get_req).expect("utf8 get"),
+            concat!(
+                "GET /healthz HTTP/1.1\r\n",
+                "Host: example.com\r\n",
+                "Accept: */*\r\n",
+                "Connection: close\r\n",
+                "\r\n",
+            )
+        );
+    }
+
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn post_file_stream_uploads_and_surfaces_early_413_without_broken_pipe() {
+        use std::time::Duration;
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         use tokio::net::TcpListener;
 
@@ -938,18 +1006,32 @@ mod tests {
         // 1. Streaming upload happy path.
         let ok_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let ok_addr = ok_listener.local_addr().expect("addr");
-        let expected_len = payload.len();
+        let expected_payload = payload.clone();
         let ok_server = tokio::spawn(async move {
-            let (mut sock, _) = ok_listener.accept().await.expect("accept");
+            let (mut sock, _) = tokio::time::timeout(Duration::from_secs(2), ok_listener.accept())
+                .await
+                .expect("accept timeout")
+                .expect("accept");
+            let expected_len = expected_payload.len();
             let mut req_buf = Vec::with_capacity(expected_len + 512);
             let mut tmp = [0_u8; 8192];
             let mut header_end = None;
+            let mut invalid_prefix = false;
             loop {
-                let n = sock.read(&mut tmp).await.expect("read");
+                let Ok(read_res) =
+                    tokio::time::timeout(Duration::from_secs(2), sock.read(&mut tmp)).await
+                else {
+                    break;
+                };
+                let n = read_res.expect("read");
                 if n == 0 {
                     break;
                 }
                 req_buf.extend_from_slice(&tmp[..n]);
+                if req_buf.len() >= 5 && !req_buf.starts_with(b"POST ") {
+                    invalid_prefix = true;
+                    break;
+                }
                 if header_end.is_none()
                     && let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n")
                 {
@@ -961,8 +1043,18 @@ mod tests {
                     break;
                 }
             }
+            if invalid_prefix || header_end.is_none() {
+                let _ = sock
+                    .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+                return;
+            }
             let body_start = header_end.expect("headers");
             assert_eq!(req_buf.len() - body_start, expected_len);
+            assert_eq!(
+                &req_buf[body_start..body_start + expected_len],
+                expected_payload.as_slice()
+            );
             let resp_body = r#"{"blob_ref":"blob://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size_bytes":262144}"#;
             let resp = format!(
                 "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -975,10 +1067,13 @@ mod tests {
         let ok_client =
             super::ApiClient::new(&format!("http://127.0.0.1:{}", ok_addr.port()), None)
                 .expect("client");
-        let ok_res = ok_client
-            .post_file_stream("/v1/templates/blobs", &file_path)
-            .await
-            .expect("upload ok");
+        let ok_res = tokio::time::timeout(
+            Duration::from_secs(5),
+            ok_client.post_file_stream("/v1/templates/blobs", &file_path),
+        )
+        .await
+        .expect("upload timeout")
+        .expect("upload ok");
         assert_eq!(ok_res["size_bytes"].as_u64(), Some(262_144));
         ok_server.await.expect("server join");
 
@@ -986,9 +1081,13 @@ mod tests {
         let reject_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let reject_addr = reject_listener.local_addr().expect("addr");
         let reject_server = tokio::spawn(async move {
-            let (mut sock, _) = reject_listener.accept().await.expect("accept");
+            let Ok(Ok((mut sock, _))) =
+                tokio::time::timeout(Duration::from_secs(2), reject_listener.accept()).await
+            else {
+                return;
+            };
             let mut hdr = [0_u8; 512];
-            let _ = sock.read(&mut hdr).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut hdr)).await;
             let resp_body = r#"{"error":"template blob exceeds maximum allowed size"}"#;
             let resp = format!(
                 "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -1008,10 +1107,13 @@ mod tests {
         let reject_client =
             super::ApiClient::new(&format!("http://127.0.0.1:{}", reject_addr.port()), None)
                 .expect("client");
-        let err = reject_client
-            .post_file_stream("/v1/templates/blobs", &big_file_path)
-            .await
-            .expect_err("must return 413 error");
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            reject_client.post_file_stream("/v1/templates/blobs", &big_file_path),
+        )
+        .await
+        .expect("reject upload timeout")
+        .expect_err("must return 413 error");
         assert_eq!(err.status, Some(413), "got error: {err}");
         assert!(err.message.contains("maximum allowed size"), "got: {err}");
         reject_server.await.expect("reject server join");

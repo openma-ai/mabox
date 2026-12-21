@@ -1264,7 +1264,6 @@ impl ContainerRuntime {
                 let sb_name = sb_entry.file_name().to_string_lossy().into_owned();
                 let is_active_or_template =
                     active_ids.contains(&sb_name) || sb_name.starts_with("tmpl-");
-                let mut remaining_files = 0_usize;
                 for cp_entry in fs::read_dir(&sb_dir)? {
                     let cp_entry = cp_entry?;
                     let cp_path = cp_entry.path();
@@ -1284,7 +1283,6 @@ impl ContainerRuntime {
                         if let Some(m) = meta {
                             referenced_tags.insert(m.image_tag);
                         }
-                        remaining_files += 1;
                         continue;
                     }
                     if fs::remove_file(&cp_path).is_ok() {
@@ -1302,13 +1300,9 @@ impl ContainerRuntime {
                                 report.removed_images += 1;
                             }
                         }
-                    } else {
-                        remaining_files += 1;
                     }
                 }
-                if remaining_files == 0 {
-                    let _ = fs::remove_dir(&sb_dir);
-                }
+                let _ = fs::remove_dir(&sb_dir);
             }
         }
 
@@ -1400,8 +1394,7 @@ impl ContainerRuntime {
                     self.shared_cpuset_cursor
                         .fetch_add(u64::try_from(count).unwrap_or(1), Ordering::Relaxed),
                 )
-                .unwrap_or(0)
-                    % ncpu;
+                .unwrap_or(0);
                 let cpus: Vec<usize> = (0..count).map(|offset| (start + offset) % ncpu).collect();
                 Ok((Some(format_cpuset_csv(&cpus)), None))
             }
@@ -2031,10 +2024,6 @@ impl ContainerRuntime {
                     .to_owned(),
             );
             return Ok(TemplateBuildOutcome {
-                resolved_oci_digest: None,
-                rootfs_digest: None,
-                golden_snapshot: None,
-                init_path: None,
                 oci_metadata,
                 cache_key: Some(cache_key),
                 logs,
@@ -2123,10 +2112,8 @@ impl ContainerRuntime {
 
         Ok(TemplateBuildOutcome {
             resolved_oci_digest: parent.and_then(|p| p.resolved_oci_digest.clone()),
-            rootfs_digest: None,
             artifacts_by_format,
             golden_snapshot,
-            init_path: None,
             oci_metadata,
             cache_key: Some(cache_key),
             logs,
@@ -2959,13 +2946,11 @@ pub(crate) fn stream_child_output_with_limits(
             Ok(Some((stream, chunk))) => {
                 on_chunk(stream, &chunk);
                 let combined = stdout.len().saturating_add(stderr.len());
-                if combined < max_output_bytes {
-                    let avail = max_output_bytes - combined;
-                    let take = chunk.len().min(avail);
-                    match stream {
-                        GuestOutputStream::Stdout => stdout.extend_from_slice(&chunk[..take]),
-                        GuestOutputStream::Stderr => stderr.extend_from_slice(&chunk[..take]),
-                    }
+                let avail = max_output_bytes.saturating_sub(combined);
+                let take = chunk.len().min(avail);
+                match stream {
+                    GuestOutputStream::Stdout => stdout.extend_from_slice(&chunk[..take]),
+                    GuestOutputStream::Stderr => stderr.extend_from_slice(&chunk[..take]),
                 }
             }
             Ok(None) => {}
@@ -3745,5 +3730,661 @@ mod tests {
             golden_dir.join("golden-v1.json").is_file(),
             "golden template checkpoint must be preserved by TTL GC"
         );
+    }
+
+    #[test]
+    fn container_constants_path_validation_and_age_helpers() {
+        assert_eq!(DEFAULT_MAX_ARCHIVE_BYTES, 268_435_456);
+        assert_eq!(MAX_EXEC_OUTPUT_BYTES, 16 * 1024 * 1024);
+
+        assert!(validate_guest_file_path("/workspace/file.txt").is_ok());
+        assert!(validate_guest_file_path("relative/file.txt").is_err());
+        assert!(validate_guest_file_path("/bad\0path").is_err());
+        assert!(validate_guest_file_path("/workspace/../etc/passwd").is_err());
+
+        let dir = TempDir::new("age-helper");
+        let file = dir.0.join("fresh.txt");
+        fs::write(&file, b"hi").expect("write");
+        let now = SystemTime::now();
+        assert!(!is_entry_older_than(&file, now, Duration::from_secs(3600)));
+        assert!(is_entry_older_than(
+            &file,
+            now + Duration::from_secs(10),
+            Duration::from_secs(5),
+        ));
+        assert!(!is_entry_older_than(
+            &dir.0.join("missing.txt"),
+            now,
+            Duration::ZERO,
+        ));
+
+        // ContainerExecGuard::drop removes the active exec entry on drop.
+        let active_execs = Arc::new(Mutex::new(HashMap::new()));
+        active_execs.lock().expect("lock").insert(
+            "op-1".to_owned(),
+            ContainerActiveExec {
+                request_id: 1,
+                exec_id: Some("op-1".to_owned()),
+                host_pid: 1234,
+                token: "tok-1".to_owned(),
+                program: "/bin/true".to_owned(),
+                started_unix_ms: 1,
+            },
+        );
+        {
+            let _guard = ContainerExecGuard {
+                active_execs: Arc::clone(&active_execs),
+                key: "op-1".to_owned(),
+            };
+            assert!(active_execs.lock().expect("lock").contains_key("op-1"));
+        }
+        assert!(
+            !active_execs.lock().expect("lock").contains_key("op-1"),
+            "ContainerExecGuard::drop must remove active exec key"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn container_gc_preserves_active_golden_fresh_and_counts_images_accurately() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new("gc-branches");
+        let log_file = dir.0.join("docker.log");
+        let fake_engine = dir.0.join("fake-docker.sh");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\ncase \"$1\" in\n  images)\n    printf 'mabox-cp-dangling00000001:latest\\n'\n    printf 'alpine:3.20\\n'\n    printf 'mabox-cp-golden0000000001:latest\\n'\n    ;;\n  *) exit 0 ;;\nesac\n",
+            log_file.display()
+        );
+        fs::write(&fake_engine, script).expect("write fake engine");
+        fs::set_permissions(&fake_engine, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let state_dir = dir.0.join("state");
+        let write_cp = |sb: &str, cp_id: &str, tag: &str| {
+            let d = state_dir.join("container-checkpoints").join(sb);
+            fs::create_dir_all(&d).expect("mkdir cp");
+            let meta = PersistedContainerCheckpoint {
+                source_sandbox: sb.to_owned(),
+                checkpoint_id: cp_id.to_owned(),
+                image_tag: tag.to_owned(),
+                vcpu_count: 1,
+                memory_mib: 256,
+                policy: SandboxPolicy::default(),
+                snapshot_kind: mabox_core::CheckpointKind::DiskOnly,
+                metadata: BTreeMap::new(),
+            };
+            fs::write(
+                d.join(format!("{cp_id}.json")),
+                serde_json::to_vec(&meta).expect("encode"),
+            )
+            .expect("write cp");
+        };
+
+        // 1. Active non-golden sandbox (in active_ids, not tmpl-, not golden-).
+        write_cp("active-sb", "cp-active", "mabox-cp-active0000000001:latest");
+        // 2. Non-active non-tmpl golden checkpoint (is_golden=true alone).
+        write_cp("other-sb", "golden-v1", "mabox-cp-golden0000000001:latest");
+        // 3. Expired non-active non-golden checkpoint (must be deleted).
+        write_cp("old-sb", "cp-old", "mabox-cp-old0000000000001:latest");
+
+        let runtime = ContainerRuntime::new(ContainerRuntimeConfig::new(&fake_engine, &state_dir));
+        let mut active = HashSet::new();
+        active.insert("active-sb".to_owned());
+
+        // First pass with 1h max_age: old-sb/cp-old is fresh (!is_entry_older_than=true) -> preserved!
+        let fresh_report = runtime
+            .gc_local_artifacts(&active, Duration::from_secs(3600))
+            .expect("gc fresh");
+        assert_eq!(fresh_report.removed_checkpoints, 0);
+        assert!(
+            state_dir
+                .join("container-checkpoints/old-sb/cp-old.json")
+                .is_file()
+        );
+
+        // Second pass with ZERO max_age: active-sb and other-sb/golden-v1 preserved, old-sb deleted.
+        fs::write(&log_file, "").expect("clear log");
+        let report = runtime
+            .gc_local_artifacts(&active, Duration::ZERO)
+            .expect("gc zero");
+        assert_eq!(report.removed_checkpoints, 1);
+        // 1 removed checkpoint image + 1 dangling mabox-cp-* image = 2 exactly.
+        assert_eq!(report.removed_images, 2);
+        assert!(
+            state_dir
+                .join("container-checkpoints/active-sb/cp-active.json")
+                .is_file()
+        );
+        assert!(
+            state_dir
+                .join("container-checkpoints/other-sb/golden-v1.json")
+                .is_file()
+        );
+        assert!(
+            !state_dir
+                .join("container-checkpoints/old-sb/cp-old.json")
+                .exists()
+        );
+
+        let log = fs::read_to_string(&log_file).expect("read log");
+        assert!(log.contains("rmi -f mabox-cp-old0000000000001:latest"));
+        assert!(log.contains("rmi -f mabox-cp-dangling00000001:latest"));
+        assert!(!log.contains("rmi -f alpine:3.20"));
+        assert!(!log.contains("rmi -f mabox-cp-golden0000000001:latest"));
+
+        // Third pass with NO dangling images verifies checkpoint rmi increments removed_images from 0 -> 1.
+        let fake_no_dangling = dir.0.join("fake-docker-no-dangling.sh");
+        fs::write(&fake_no_dangling, "#!/bin/sh\nexit 0\n").expect("write");
+        fs::set_permissions(&fake_no_dangling, fs::Permissions::from_mode(0o755)).expect("chmod");
+        write_cp("old-sb-2", "cp-old-2", "mabox-cp-old0000000000002:latest");
+        let rt2 = ContainerRuntime::new(ContainerRuntimeConfig::new(&fake_no_dangling, &state_dir));
+        let report2 = rt2
+            .gc_local_artifacts(&active, Duration::ZERO)
+            .expect("gc2");
+        assert_eq!(report2.removed_checkpoints, 1);
+        assert_eq!(report2.removed_images, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn container_detect_ncpu_cpuset_metadata_only_env_and_missing_checkpoint() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new("ncpu-meta-cp");
+        let engine_zero = dir.0.join("docker-zero.sh");
+        fs::write(&engine_zero, "#!/bin/sh\nprintf '0\\n'\n").expect("write");
+        fs::set_permissions(&engine_zero, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let rt_zero = ContainerRuntime::new(ContainerRuntimeConfig::new(
+            &engine_zero,
+            dir.0.join("state-zero"),
+        ));
+        assert!(
+            rt_zero.detect_daemon_ncpu() >= 1,
+            "zero NCPU from daemon must fall back to host parallelism >= 1"
+        );
+
+        let engine_77 = dir.0.join("docker-77.sh");
+        fs::write(&engine_77, "#!/bin/sh\nprintf '77\\n'\n").expect("write");
+        fs::set_permissions(&engine_77, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let rt_77 = ContainerRuntime::new(ContainerRuntimeConfig::new(
+            &engine_77,
+            dir.0.join("state-77"),
+        ));
+        assert_eq!(rt_77.detect_daemon_ncpu(), 77);
+
+        // SharedSlice wrap-around check with ncpu=6 and vcpu_count=4.
+        let engine_6 = dir.0.join("docker-6.sh");
+        fs::write(&engine_6, "#!/bin/sh\nprintf '6\\n'\n").expect("write");
+        fs::set_permissions(&engine_6, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let mut rt_6 = ContainerRuntime::new(
+            ContainerRuntimeConfig::new(&engine_6, dir.0.join("state-6"))
+                .with_cpuset_mode(ContainerCpusetMode::SharedSlice),
+        );
+        assert_eq!(
+            rt_6.allocate_container_cpuset(4)
+                .expect("slice 1")
+                .0
+                .as_deref(),
+            Some("0,1,2,3")
+        );
+        assert_eq!(
+            rt_6.allocate_container_cpuset(4)
+                .expect("slice 2")
+                .0
+                .as_deref(),
+            Some("4,5,0,1")
+        );
+
+        // Metadata-only --no-snapshot build records BOTH Env and Workdir.
+        let mut spec: TemplateSpec =
+            serde_json::from_str(r#"{"base_image":"alpine:3.20"}"#).expect("spec");
+        spec.bake_snapshot = false;
+        let mut vars = BTreeMap::new();
+        vars.insert("APP_MODE".to_owned(), "dev".to_owned());
+        spec.steps = vec![
+            TemplateBuildStep::Env { vars },
+            TemplateBuildStep::Workdir {
+                path: "/srv/app".to_owned(),
+            },
+        ];
+        let out = rt_6
+            .build_template_with_parent("acme", "meta", 1, &spec, None)
+            .expect("metadata-only build");
+        assert_eq!(
+            out.oci_metadata.env.get("APP_MODE").map(String::as_str),
+            Some("dev")
+        );
+        assert_eq!(out.oci_metadata.working_dir.as_deref(), Some("/srv/app"));
+        assert!(out.init_path.is_none());
+
+        // Missing checkpoint returns MissingCheckpoint (not generic Io).
+        let sb_id = SandboxId::new("sb-missing-cp").expect("id");
+        let err = rt_6
+            .restore_from(&sb_id, "no-such-src", &CheckpointRef::new("cp-none"))
+            .expect_err("missing checkpoint must fail");
+        assert!(
+            matches!(err, ContainerRuntimeError::MissingCheckpoint { .. }),
+            "expected MissingCheckpoint, got {err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn container_exec_handle_rpc_methods_and_signal_helpers_are_verified() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new("exec-handle-rpc");
+        let log_file = dir.0.join("engine.log");
+        let copied_out = dir.0.join("copied-file.bin");
+        let uploaded_out = dir.0.join("uploaded-tar.bin");
+        let fake_engine = dir.0.join("fake-docker.sh");
+        let script = format!(
+            concat!(
+                "#!/bin/sh\n",
+                "printf '%s\\n' \"$*\" >> \"{log}\"\n",
+                "case \"$1\" in\n",
+                "  cp)\n",
+                "    if [ \"$2\" = \"-\" ]; then\n",
+                "      cat > \"{up}\"\n",
+                "      exit 0\n",
+                "    elif [ \"$3\" = \"-\" ]; then\n",
+                "      case \"$2\" in\n",
+                "        *:/dl-5) printf '12345'; exit 0 ;;\n",
+                "        *:/dl-10) printf '0123456789'; exit 0 ;;\n",
+                "        *:/dl-12) printf '0123456789ab'; exit 0 ;;\n",
+                "        *:/dl-fail) printf 'missing' >&2; exit 1 ;;\n",
+                "      esac\n",
+                "    else\n",
+                "      cp \"$2\" \"{cp_out}\"\n",
+                "      exit 0\n",
+                "    fi\n",
+                "    ;;\n",
+                "  exec)\n",
+                "    case \"$*\" in\n",
+                "      *\"/f-3\") printf 'abc'; exit 0 ;;\n",
+                "      *\"/f-5\") printf 'hello'; exit 0 ;;\n",
+                "      *\"/f-10\") printf '0123456789'; exit 0 ;;\n",
+                "      *\"/f-missing\") printf 'no file' >&2; exit 44 ;;\n",
+                "      *\"/s-file\") printf 'file 42\\n'; exit 0 ;;\n",
+                "      *\"/s-dir\") printf 'dir 0\\n'; exit 0 ;;\n",
+                "      *\"/s-none\") printf 'MISSING\\n'; exit 0 ;;\n",
+                "      *\"/ls-dir\") printf 'f\\t12\\tz.txt\\nd\\t0\\ta_dir\\n'; exit 0 ;;\n",
+                "      *\"sleep-forever\") exec sleep 5 ;;\n",
+                "      *\"reap-early\") (sleep 0.25) & printf 'ready\\n'; exit 0 ;;\n",
+                "      *\"tok-fail\"*) exit 1 ;;\n",
+                "      *) exit 0 ;;\n",
+                "    esac\n",
+                "    ;;\n",
+                "  *) exit 0 ;;\n",
+                "esac\n"
+            ),
+            log = log_file.display(),
+            up = uploaded_out.display(),
+            cp_out = copied_out.display(),
+        );
+        fs::write(&fake_engine, script).expect("write fake engine");
+        fs::set_permissions(&fake_engine, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let mut rt = ContainerRuntime::new(ContainerRuntimeConfig::new(
+            &fake_engine,
+            dir.0.join("state"),
+        ));
+        let sb_id = SandboxId::new("sb-rpc-1").expect("id");
+        let spec = SandboxSpec {
+            image_ref: "alpine:3.20".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        rt.launch(&sb_id, &spec).expect("launch");
+        let handle = rt.exec_handle(&sb_id).expect("exec_handle");
+
+        // 1. read_file: under, exact, over limit, and error.
+        let r3 = handle.read_file("/f-3", Some(5)).expect("read 3");
+        assert_eq!(r3.data, b"abc");
+        assert!(!r3.truncated);
+        let r5 = handle.read_file("/f-5", Some(5)).expect("read 5 exact");
+        assert_eq!(r5.data, b"hello");
+        assert!(!r5.truncated);
+        let r10 = handle.read_file("/f-10", Some(5)).expect("read 10 trunc");
+        assert_eq!(r10.data, b"01234");
+        assert!(r10.truncated);
+        assert!(handle.read_file("/f-missing", Some(5)).is_err());
+
+        // 2. write_file + copy_host_file_in + RuntimeControl::copy_host_file_into_sandbox.
+        fs::write(&log_file, "").expect("clear log");
+        let written = handle
+            .write_file(
+                "/nested/dir/out.bin",
+                b"hello world".to_vec(),
+                Some(0o640),
+                true,
+            )
+            .expect("write_file");
+        assert_eq!(written, 11);
+        assert_eq!(fs::read(&copied_out).expect("copied"), b"hello world");
+        let log_w = fs::read_to_string(&log_file).expect("read log");
+        assert!(log_w.contains("mkdir -p /nested/dir"));
+        assert!(log_w.contains("chmod 640 /nested/dir/out.bin"));
+
+        // copy_host_file_in targeting "/" parent MUST NOT run `mkdir -p /`.
+        fs::write(&log_file, "").expect("clear log");
+        let src_host = dir.0.join("src7.bin");
+        fs::write(&src_host, b"1234567").expect("write src7");
+        handle
+            .copy_host_file_in(&src_host, "/top.bin", None, true)
+            .expect("copy to root");
+        let log_top = fs::read_to_string(&log_file).expect("read log");
+        assert!(!log_top.contains("mkdir -p"));
+        assert!(
+            handle
+                .copy_host_file_in(&src_host, "rel.bin", None, true)
+                .is_err()
+        );
+
+        let copied_len = rt
+            .copy_host_file_into_sandbox(&sb_id, &src_host, "/opt/d.bin", 0o644)
+            .expect("copy_host_file_into_sandbox");
+        assert_eq!(copied_len, Some(7));
+
+        // 3. stat_path: file, dir, missing.
+        let sf = handle.stat_path("/s-file").expect("stat file");
+        assert!(
+            sf.exists && sf.is_file && !sf.is_dir && sf.size_bytes == 42 && sf.mode == 0o100_644
+        );
+        let sd = handle.stat_path("/s-dir").expect("stat dir");
+        assert!(
+            sd.exists && sd.is_dir && !sd.is_file && sd.size_bytes == 0 && sd.mode == 0o040_755
+        );
+        let sm = handle.stat_path("/s-none").expect("stat none");
+        assert!(!sm.exists && !sm.is_dir && !sm.is_file);
+
+        // 4. list_dir: sorted entries with distinct file/dir metadata.
+        let entries = handle.list_dir("/ls-dir").expect("list_dir");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "a_dir");
+        assert!(
+            entries[0].is_dir
+                && !entries[0].is_file
+                && entries[0].size_bytes == 0
+                && entries[0].mode == 0o040_755
+        );
+        assert_eq!(entries[1].name, "z.txt");
+        assert!(
+            entries[1].is_file
+                && !entries[1].is_dir
+                && entries[1].size_bytes == 12
+                && entries[1].mode == 0o100_644
+        );
+
+        // 5. archive_download: under, exact, over limit, and non-zero exit.
+        let mut dl_buf = Vec::new();
+        let dl5 = handle
+            .archive_download("/dl-5", Some(10), &mut |c| {
+                dl_buf.extend_from_slice(c);
+                Ok(())
+            })
+            .expect("dl 5");
+        assert_eq!(dl5.total_bytes, 5);
+        assert_eq!(dl_buf, b"12345");
+
+        dl_buf.clear();
+        let dl10 = handle
+            .archive_download("/dl-10", Some(10), &mut |c| {
+                dl_buf.extend_from_slice(c);
+                Ok(())
+            })
+            .expect("dl 10 exact");
+        assert_eq!(dl10.total_bytes, 10);
+        assert_eq!(dl_buf, b"0123456789");
+
+        assert!(matches!(
+            handle.archive_download("/dl-12", Some(10), &mut |_| Ok(())),
+            Err(ContainerRuntimeError::Mount(_))
+        ));
+        assert!(matches!(
+            handle.archive_download("/dl-fail", Some(10), &mut |_| Ok(())),
+            Err(ContainerRuntimeError::CommandFailed {
+                operation: "archive_download",
+                ..
+            })
+        ));
+
+        // 6. archive_upload: under, exact, over limit.
+        let up5 = handle
+            .archive_upload(
+                "/up",
+                true,
+                Some(10),
+                &mut io::Cursor::new(b"12345".as_slice()),
+            )
+            .expect("up 5");
+        assert_eq!(up5.total_bytes, 5);
+        assert_eq!(fs::read(&uploaded_out).expect("up5 file"), b"12345");
+
+        let up10 = handle
+            .archive_upload(
+                "/up",
+                false,
+                Some(10),
+                &mut io::Cursor::new(b"0123456789".as_slice()),
+            )
+            .expect("up 10 exact");
+        assert_eq!(up10.total_bytes, 10);
+        assert_eq!(fs::read(&uploaded_out).expect("up10 file"), b"0123456789");
+
+        assert!(matches!(
+            handle.archive_upload(
+                "/up",
+                false,
+                Some(10),
+                &mut io::Cursor::new(b"0123456789ab".as_slice()),
+            ),
+            Err(ContainerRuntimeError::Mount(_))
+        ));
+
+        // 7. exec_streaming timeout + non-TimedOut IO error branch.
+        let mut noop = |_: GuestOutputStream, _: &[u8]| {};
+        let timeout_err = handle
+            .exec_streaming(
+                &ExecRequest {
+                    request_id: 90,
+                    program: "sleep-forever".to_owned(),
+                    args: Vec::new(),
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: Some(150),
+                },
+                Some("op-timeout"),
+                &mut noop,
+            )
+            .expect_err("sleeping exec must time out");
+        assert!(
+            matches!(
+                timeout_err,
+                ContainerRuntimeError::Timeout {
+                    operation: "exec",
+                    timeout_ms: 150,
+                }
+            ),
+            "expected Timeout, got {timeout_err:?}"
+        );
+        assert_eq!(handle.list_processes().expect("list").len(), 0);
+
+        // Reap the direct child PID while a background grandchild holds stdout open so
+        // `child.wait()` returns ECHILD (non-TimedOut IO error), killing match-guard -> true.
+        let handle_for_cb = handle.clone();
+        let mut reaped = false;
+        let io_err = handle
+            .exec_streaming(
+                &ExecRequest {
+                    request_id: 91,
+                    program: "reap-early".to_owned(),
+                    args: Vec::new(),
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: None,
+                },
+                Some("op-reap"),
+                &mut |_stream, _chunk| {
+                    if !reaped {
+                        reaped = true;
+                        if let Ok(procs) = handle_for_cb.list_processes()
+                            && let Some(p) = procs.iter().find(|p| p.request_id == 91)
+                            && let Ok(raw_pid) = i32::try_from(p.pid)
+                        {
+                            let _ =
+                                nix::sys::wait::waitpid(nix::unistd::Pid::from_raw(raw_pid), None);
+                        }
+                    }
+                },
+            )
+            .expect_err("reaped child must produce Io error, not Timeout");
+        assert!(
+            matches!(io_err, ContainerRuntimeError::Io(_)),
+            "expected Io error for ECHILD, got {io_err:?}"
+        );
+
+        // 8. signal_container_guest_by_token, signal_host_pid, and signal_exec branches.
+        assert!(!signal_container_guest_by_token(
+            &fake_engine,
+            "c1",
+            "tok-fail",
+            ExecSignal::Terminate,
+        ));
+        assert!(signal_container_guest_by_token(
+            &fake_engine,
+            "c1",
+            "tok-ok",
+            ExecSignal::Terminate,
+        ));
+        assert!(!signal_host_pid(i32::MAX as u32, ExecSignal::Terminate));
+
+        let mut direct_sig_child = Command::new("/bin/sh")
+            .args(["-c", "exec sleep 5"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn direct signal child");
+        assert!(signal_host_pid(
+            direct_sig_child.id(),
+            ExecSignal::Terminate
+        ));
+        let _ = direct_sig_child.wait();
+
+        // Active exec lookup by request_id (non-matching vs matching) + OR branches:
+        // Case A: guest_signaled=true, host_signaled=false (ExecSignal::Usr1).
+        let mut sleeper = Command::new("/bin/sh")
+            .args(["-c", "exec sleep 5"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleeper");
+        let sleeper_pid = sleeper.id();
+        handle.active_execs.lock().expect("lock").insert(
+            "req:42".to_owned(),
+            ContainerActiveExec {
+                request_id: 42,
+                exec_id: None,
+                host_pid: sleeper_pid,
+                token: "tok-ok".to_owned(),
+                program: "sleep".to_owned(),
+                started_unix_ms: 1,
+            },
+        );
+        let miss = handle
+            .signal_exec(Some(999), None, ExecSignal::Usr1)
+            .expect("signal miss");
+        assert!(!miss.delivered && miss.pid.is_none());
+        let hit_guest_only = handle
+            .signal_exec(Some(42), None, ExecSignal::Usr1)
+            .expect("signal guest only");
+        assert!(hit_guest_only.delivered && hit_guest_only.pid == Some(sleeper_pid));
+
+        // Case B: guest_signaled=false (tok-fail), host_signaled=true (Terminate kills sleeper).
+        handle.active_execs.lock().expect("lock").insert(
+            "req:43".to_owned(),
+            ContainerActiveExec {
+                request_id: 43,
+                exec_id: Some("op-43".to_owned()),
+                host_pid: sleeper_pid,
+                token: "tok-fail".to_owned(),
+                program: "sleep".to_owned(),
+                started_unix_ms: 2,
+            },
+        );
+        let hit_host_only = handle
+            .signal_exec(Some(43), None, ExecSignal::Terminate)
+            .expect("signal host only");
+        assert!(hit_host_only.delivered && hit_host_only.pid == Some(sleeper_pid));
+        handle.active_execs.lock().expect("lock").clear();
+        let _ = sleeper.wait();
+
+        rt.destroy(&sb_id).expect("destroy");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stream_child_output_handles_slow_output_caps_and_signal_exit_code() {
+        // 1. Slow child (>50ms recv_timeout poll, <2s deadline) succeeds (kills >= -> <).
+        let slow_child = Command::new("/bin/sh")
+            .args(["-c", "sleep 0.12; printf 'done\\n'"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn slow");
+        let mut streamed = Vec::new();
+        let res = stream_child_output_with_limits(
+            slow_child,
+            Some(Duration::from_secs(2)),
+            1024,
+            &mut |_, b| streamed.extend_from_slice(b),
+        )
+        .expect("slow child should succeed before deadline");
+        assert_eq!(res.exit_code, 0);
+        assert_eq!(res.stdout, b"done\n");
+        assert_eq!(streamed, b"done\n");
+
+        // 2. Output cap truncates stored buffers while streaming all chunks.
+        let loud_child = Command::new("/bin/sh")
+            .args(["-c", "printf '1234567890'; printf 'abcdefghij' >&2"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn loud");
+        let mut total_streamed = 0_usize;
+        let capped = stream_child_output_with_limits(
+            loud_child,
+            Some(Duration::from_secs(2)),
+            5,
+            &mut |_, b| total_streamed += b.len(),
+        )
+        .expect("loud child");
+        assert_eq!(capped.stdout.len() + capped.stderr.len(), 5);
+        assert_eq!(total_streamed, 20);
+
+        // 3. Signal-terminated child produces exit_code == -1 (kills delete -).
+        let killed_child = Command::new("/bin/sh")
+            .args(["-c", "kill -9 $$"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn killed");
+        let killed_res = stream_child_output_with_limits(
+            killed_child,
+            Some(Duration::from_secs(2)),
+            1024,
+            &mut |_, _| {},
+        )
+        .expect("killed child");
+        assert_eq!(killed_res.exit_code, -1);
     }
 }

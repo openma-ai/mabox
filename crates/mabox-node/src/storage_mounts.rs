@@ -2854,4 +2854,64 @@ done
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_dir_with_hide_paths_blocks_symlinks_into_hidden_or_outside_paths_and_copies_visible() {
+        use std::os::unix::fs::symlink;
+
+        let base =
+            std::env::temp_dir().join(format!("mabox-shadow-symlink-hide-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let src = base.join("src");
+        let dst = base.join("dst");
+        let outside = base.join("outside.txt");
+        fs::create_dir_all(src.join("secrets")).expect("mkdir secrets");
+        fs::create_dir_all(src.join("subdir")).expect("mkdir subdir");
+        fs::write(src.join("visible.txt"), b"public-ok").expect("write visible");
+        fs::write(src.join(".env"), b"TOP_SECRET=1").expect("write .env");
+        fs::write(src.join("secrets/api.key"), b"key-secret").expect("write api.key");
+        fs::write(&outside, b"host-file-secret").expect("write outside");
+
+        symlink(src.join("visible.txt"), src.join("link_visible.txt")).expect("symlink visible");
+        symlink(src.join(".env"), src.join("link_env.txt")).expect("symlink .env");
+        symlink(src.join("secrets/api.key"), src.join("link_nested.txt")).expect("symlink nested");
+        symlink(&outside, src.join("link_outside.txt")).expect("symlink outside");
+        symlink(src.join("subdir"), src.join("link_dir")).expect("symlink dir");
+
+        copy_dir_with_hide_paths(&src, &dst, &[".env".to_owned(), "secrets".to_owned()])
+            .expect("copy dir with hide paths");
+
+        assert_eq!(
+            fs::read(dst.join("visible.txt")).expect("visible copied"),
+            b"public-ok"
+        );
+        assert_eq!(
+            fs::read(dst.join("link_visible.txt")).expect("visible symlink copied"),
+            b"public-ok"
+        );
+        assert!(!dst.join(".env").exists(), "hidden .env must not be copied");
+        assert!(
+            !dst.join("secrets").exists(),
+            "hidden secrets dir must not be copied"
+        );
+        assert!(
+            !dst.join("link_env.txt").exists(),
+            "symlink targeting hidden .env must be skipped"
+        );
+        assert!(
+            !dst.join("link_nested.txt").exists(),
+            "symlink targeting file inside hidden dir must be skipped"
+        );
+        assert!(
+            !dst.join("link_outside.txt").exists(),
+            "symlink escaping canonical_src must be skipped"
+        );
+        assert!(
+            !dst.join("link_dir").exists(),
+            "symlink targeting directory must be skipped"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

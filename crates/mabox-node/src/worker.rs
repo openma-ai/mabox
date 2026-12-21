@@ -6564,6 +6564,8 @@ mod tests {
         emergency_checkpoints: Arc<StdMutex<Vec<EmergencyCheckpointReport>>>,
         data_rpc_results: Arc<StdMutex<Vec<(String, DataRpcResultPayload)>>>,
         exec_chunks: Arc<StdMutex<Vec<RecordedExecChunk>>>,
+        downloaded_template_blobs: Arc<StdMutex<Vec<String>>>,
+        fail_template_blob_error: Arc<StdMutex<Option<String>>>,
         last_poll_supports_direct_exec: Arc<StdMutex<bool>>,
         notify: Arc<Notify>,
         done_notify: Arc<Notify>,
@@ -6685,6 +6687,29 @@ mod tests {
                 .push((rpc_id, result));
             self.done_notify.notify_waiters();
             std::future::ready(Ok(()))
+        }
+
+        fn download_template_blob(
+            &self,
+            sha256: String,
+            dest_path: std::path::PathBuf,
+        ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+            self.downloaded_template_blobs
+                .lock()
+                .expect("lock downloaded_template_blobs")
+                .push(sha256.clone());
+            let fail = self
+                .fail_template_blob_error
+                .lock()
+                .expect("lock fail_template_blob_error")
+                .clone();
+            let res = if let Some(err) = fail {
+                Err(err)
+            } else {
+                std::fs::write(&dest_path, format!("blob:{sha256}").as_bytes())
+                    .map_err(|e| e.to_string())
+            };
+            std::future::ready(res)
         }
 
         fn node_notifier(&self, _node_id: &str) -> Option<Arc<Notify>> {
@@ -10681,5 +10706,324 @@ mod tests {
         let _ = shutdown_tx.send(true);
         let _ = worker_handle.await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_stale_fast_handle_error_classifies_not_found_and_non_stale_errors() {
+        let id = mabox_core::SandboxId::new("sb-stale-check").expect("id");
+        assert!(super::is_stale_fast_handle_error(
+            &crate::ManagedRuntimeError::InMemory(crate::InMemoryRuntimeError::NotFound(
+                id.clone()
+            ))
+        ));
+        assert!(super::is_stale_fast_handle_error(
+            &crate::ManagedRuntimeError::InMemory(crate::InMemoryRuntimeError::InvalidTransition {
+                id: id.clone(),
+                operation: "exec",
+            })
+        ));
+        assert!(super::is_stale_fast_handle_error(
+            &crate::ManagedRuntimeError::Firecracker(crate::FirecrackerRuntimeError::NotFound(
+                id.clone()
+            ))
+        ));
+        assert!(super::is_stale_fast_handle_error(
+            &crate::ManagedRuntimeError::AppleVz(crate::AppleVzRuntimeError::NotFound(id.clone()))
+        ));
+        assert!(super::is_stale_fast_handle_error(
+            &crate::ManagedRuntimeError::GVisor(crate::GVisorRuntimeError::NotFound(id.clone()))
+        ));
+        assert!(super::is_stale_fast_handle_error(
+            &crate::ManagedRuntimeError::Crun(crate::CrunRuntimeError::SandboxNotFound(
+                id.as_str().to_owned()
+            ))
+        ));
+        assert!(super::is_stale_fast_handle_error(
+            &crate::ManagedRuntimeError::Container(crate::ContainerRuntimeError::NotFound(
+                id.clone()
+            ))
+        ));
+        assert!(super::is_stale_fast_handle_error(
+            &crate::ManagedRuntimeError::LinuxNamespace(crate::LinuxNamespaceError::NotFound(
+                id.clone()
+            ))
+        ));
+
+        assert!(!super::is_stale_fast_handle_error(
+            &crate::ManagedRuntimeError::InMemory(crate::InMemoryRuntimeError::AlreadyExists(
+                id.clone()
+            ))
+        ));
+        assert!(!super::is_stale_fast_handle_error(
+            &crate::ManagedRuntimeError::Container(crate::ContainerRuntimeError::AlreadyExists(id))
+        ));
+        assert!(!super::is_stale_fast_handle_error(
+            &crate::ManagedRuntimeError::LinuxNamespace(crate::LinuxNamespaceError::Unsupported(
+                "nope".to_owned()
+            ))
+        ));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn unified_sharded_worker_deduplicates_template_copy_blobs_and_handles_download_failure()
+    {
+        let transport = MockTransport::default();
+        let shards: Arc<Vec<NodeShard>> = Arc::new(vec![Arc::new(AsyncMutex::new(
+            LoopbackNode::new(NodeAgent::new(ManagedRuntime::InMemory(Box::new(
+                InMemoryRuntime::new(InMemoryRuntimeConfig {
+                    capacity_vcpus: 4,
+                    capacity_memory_mib: 2048,
+                    fail_every: None,
+                }),
+            )))),
+        ))]);
+        let config = ShardedWorkerConfig {
+            node_id: "builder-blob-node".to_owned(),
+            pool: DEFAULT_POOL_ID.to_owned(),
+            availability_zone: None,
+            role: mabox_control::NodeRole::Compute,
+            physical_cpu: 4,
+            overcommit: OvercommitConfig::default(),
+            explicit_cpu: Some(4),
+            explicit_memory_mib: Some(2048),
+            fallback_memory_mib: None,
+            scale_explicit_with_overcommit: false,
+            lifecycle_concurrency: 2,
+            exec_concurrency: 2,
+            drain_concurrency: 2,
+            long_poll_ms: Some(100),
+            active_long_poll_ms: None,
+            active_long_poll_grace: Duration::ZERO,
+            idle_poll_initial: Duration::from_millis(10),
+            idle_poll_max: Duration::from_millis(50),
+            local_gc_interval: None,
+            remote_gc_interval: None,
+            cloud_only: false,
+            cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
+            allowed_rootfs_dirs: Vec::new(),
+            profiles: ProfileCatalog::builtin(),
+            log_prefix: "test-builder-blobs",
+            on_sandbox_started: None,
+            preemption_checker: None,
+            ingress_registry: None,
+            on_edge_tunnel_addrs: None,
+            release_id: String::new(),
+            agent_version: String::new(),
+            supported_compat_classes: Vec::new(),
+            reattach_capable: false,
+            initial_reattached_sandboxes: Vec::new(),
+            preserved_sandboxes: Vec::new(),
+            handover_flag: None,
+            preserve_on_shutdown: false,
+            checkpoint_on_shutdown: false,
+            drain_strategy: None,
+            drain_handoff_timeout: None,
+            peer_advertise_addr: None,
+            peer_hints: None,
+            metrics: None,
+            isolation_classes: Vec::new(),
+            capabilities: Vec::new(),
+            capacity_cpu_millicores: 0,
+            capacity_gpus: 0,
+            gpu_model: None,
+            gpu_vram_mib: 0,
+            cuda_driver_version: None,
+            gpu_arch: None,
+            cuda_checkpoint_available: false,
+            trusted_tenant_scope: None,
+            dormant_handler: None,
+            mesh_advertise_addr: None,
+            private_mesh: None,
+            vfs_manager: None,
+            peer_client_config: None,
+            attestation_signer: None,
+        };
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let worker_handle = tokio::spawn(run_sharded_worker(
+            transport.clone(),
+            Arc::clone(&shards),
+            config,
+            shutdown_rx,
+            Some(ready_tx),
+        ));
+        ready_rx.await.expect("worker ready");
+
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+        let sha_c = "c".repeat(64);
+
+        // 1. Dispatch build with duplicate `blob://sha_a`, distinct `blob://sha_b`,
+        //    non-blob ref, and inline copy: must download `[sha_a, sha_b]` once each.
+        {
+            let mut pending = transport.pending.lock().expect("pending");
+            pending.template_builds.push(NodeTemplateBuildDispatch {
+                tenant: "acme".to_owned(),
+                template_id: "blob-dedup-tmpl".to_owned(),
+                version: 1,
+                build_id: Some("bld-dedup-1".to_owned()),
+                build_epoch: 1,
+                spec: TemplateSpec {
+                    base_image: "alpine:3.20".to_owned(),
+                    base_template_id: None,
+                    isolation_class: None,
+                    steps: vec![
+                        mabox_control::TemplateBuildStep::Copy {
+                            dest: "/opt/a1.bin".to_owned(),
+                            content_base64: String::new(),
+                            content_blob_ref: Some(format!("blob://{sha_a}")),
+                            mode: Some(0o644),
+                        },
+                        mabox_control::TemplateBuildStep::Copy {
+                            dest: "/opt/a2.bin".to_owned(),
+                            content_base64: String::new(),
+                            content_blob_ref: Some(format!("blob://{sha_a}")),
+                            mode: Some(0o644),
+                        },
+                        mabox_control::TemplateBuildStep::Copy {
+                            dest: "/opt/b.bin".to_owned(),
+                            content_base64: String::new(),
+                            content_blob_ref: Some(format!("blob://{sha_b}")),
+                            mode: Some(0o644),
+                        },
+                        mabox_control::TemplateBuildStep::Copy {
+                            dest: "/opt/ignored.bin".to_owned(),
+                            content_base64: String::new(),
+                            content_blob_ref: Some("https://not-a-blob".to_owned()),
+                            mode: Some(0o644),
+                        },
+                        mabox_control::TemplateBuildStep::Copy {
+                            dest: "/opt/inline.txt".to_owned(),
+                            content_base64: "aGk=".to_owned(),
+                            content_blob_ref: None,
+                            mode: Some(0o644),
+                        },
+                    ],
+                    vcpu_count: 1,
+                    memory_mib: 256,
+                    gpu_count: 0,
+                    dockerfile: None,
+                    disk_size_mib: None,
+                    arch: "amd64".to_owned(),
+                    pool: DEFAULT_POOL_ID.to_owned(),
+                    build_network_allowed_hosts: Vec::new(),
+                    registry_auth_ref: None,
+                    bake_snapshot: false,
+                    profile: None,
+                    harness: None,
+                    auto_prewarm: false,
+                    prewarm_replicas: None,
+                },
+                parent: None,
+            });
+        }
+        transport.notify.notify_waiters();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if transport
+                    .template_events
+                    .lock()
+                    .expect("events")
+                    .iter()
+                    .any(|e| {
+                        e.template_id == "blob-dedup-tmpl" && e.status == TemplateStatus::Ready
+                    })
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("dedup blob build Ready");
+
+        assert_eq!(
+            *transport
+                .downloaded_template_blobs
+                .lock()
+                .expect("downloaded"),
+            vec![sha_a, sha_b],
+            "worker must deduplicate duplicate blob refs and download each distinct blob once"
+        );
+
+        // 2. Download failure must fail the build cleanly without launching a build task.
+        *transport.fail_template_blob_error.lock().expect("fail err") =
+            Some("simulated 502".to_owned());
+        {
+            let mut pending = transport.pending.lock().expect("pending");
+            pending.template_builds.push(NodeTemplateBuildDispatch {
+                tenant: "acme".to_owned(),
+                template_id: "blob-fail-tmpl".to_owned(),
+                version: 1,
+                build_id: Some("bld-fail-1".to_owned()),
+                build_epoch: 1,
+                spec: TemplateSpec {
+                    base_image: "alpine:3.20".to_owned(),
+                    base_template_id: None,
+                    isolation_class: None,
+                    steps: vec![mabox_control::TemplateBuildStep::Copy {
+                        dest: "/opt/c.bin".to_owned(),
+                        content_base64: String::new(),
+                        content_blob_ref: Some(format!("blob://{sha_c}")),
+                        mode: Some(0o644),
+                    }],
+                    vcpu_count: 1,
+                    memory_mib: 256,
+                    gpu_count: 0,
+                    dockerfile: None,
+                    disk_size_mib: None,
+                    arch: "amd64".to_owned(),
+                    pool: DEFAULT_POOL_ID.to_owned(),
+                    build_network_allowed_hosts: Vec::new(),
+                    registry_auth_ref: None,
+                    bake_snapshot: false,
+                    profile: None,
+                    harness: None,
+                    auto_prewarm: false,
+                    prewarm_replicas: None,
+                },
+                parent: None,
+            });
+        }
+        transport.notify.notify_waiters();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if transport
+                    .template_events
+                    .lock()
+                    .expect("events")
+                    .iter()
+                    .any(|e| {
+                        e.template_id == "blob-fail-tmpl" && e.status == TemplateStatus::Failed
+                    })
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("failed blob download must emit Failed event");
+
+        let failed_event = transport
+            .template_events
+            .lock()
+            .expect("events")
+            .iter()
+            .find(|e| e.template_id == "blob-fail-tmpl" && e.status == TemplateStatus::Failed)
+            .cloned()
+            .expect("failed event");
+        assert!(
+            failed_event
+                .error
+                .as_deref()
+                .is_some_and(|msg| msg.contains("failed downloading template blob"))
+        );
+
+        let _ = shutdown_tx.send(true);
+        let _ = worker_handle.await;
     }
 }

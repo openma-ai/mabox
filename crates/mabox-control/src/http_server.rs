@@ -32605,7 +32605,7 @@ mod tests {
         let endpoint =
             crate::http_client::HttpEndpoint::parse(&format!("http://127.0.0.1:{}", addr.port()))
                 .expect("endpoint");
-        let timeout = std::time::Duration::from_secs(5);
+        let timeout = std::time::Duration::from_secs(3);
 
         // 1. Streaming upload <= max_template_blob_bytes (256 KiB) succeeds.
         let payload: Vec<u8> = (0..(128 * 1024))
@@ -32658,8 +32658,35 @@ mod tests {
         assert_eq!(dl_status, 200);
         assert_eq!(dl_body, payload);
 
-        // 3. Blob upload exceeding max_template_blob_bytes returns HTTP 413.
-        let oversized_blob = vec![0xAB_u8; 300 * 1024];
+        // 2b. Blob upload at EXACT max_template_blob_bytes (256 KiB) is allowed (HTTP 200).
+        let exact_limit_blob = vec![0x42_u8; 256 * 1024];
+        let ep_exact = endpoint.clone();
+        let (exact_status, exact_body) = tokio::task::spawn_blocking(move || {
+            crate::http_client::request_with_headers_and_tls(
+                &ep_exact,
+                None,
+                &[("Content-Type", "application/octet-stream")],
+                "POST",
+                "/v1/templates/blobs",
+                Some(&exact_limit_blob),
+                timeout,
+                &crate::TlsClientOptions::default(),
+            )
+        })
+        .await
+        .expect("join")
+        .expect("exact limit response");
+        assert_eq!(
+            exact_status,
+            200,
+            "body={}",
+            String::from_utf8_lossy(&exact_body)
+        );
+        let exact_json: serde_json::Value = serde_json::from_slice(&exact_body).expect("json");
+        assert_eq!(exact_json["size_bytes"].as_u64(), Some(256 * 1024));
+
+        // 3. Blob upload exceeding max_template_blob_bytes by 1 byte returns HTTP 413.
+        let oversized_blob = vec![0xAB_u8; 256 * 1024 + 1];
         let ep3 = endpoint.clone();
         let (too_big_status, _) = tokio::task::spawn_blocking(move || {
             crate::http_client::request_with_headers_and_tls(
@@ -32700,6 +32727,407 @@ mod tests {
 
         let _ = tx.send(true);
         let _ = srv_handle.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn template_blob_config_dir_and_path_validation() {
+        const MODE_ENV: &str = "MABOX_TEST_TEMPLATE_BLOB_MODE";
+        const BASE_ENV: &str = "MABOX_TEST_TEMPLATE_BLOB_BASE";
+
+        // Exact 1 GiB default cap protects against constant arithmetic mutations.
+        assert_eq!(super::DEFAULT_MAX_TEMPLATE_BLOB_BYTES, 1_073_741_824);
+
+        if let Ok(mode) = std::env::var(MODE_ENV) {
+            let base = PathBuf::from(std::env::var(BASE_ENV).expect("base dir"));
+            let custom_dir = base.join("custom-blobs");
+            match mode.as_str() {
+                "unset" => {
+                    let cfg = super::ServerConfig::from_mode(false, None);
+                    assert_eq!(cfg.max_template_blob_bytes, 1_073_741_824);
+
+                    let mut server = ControlServer::new(base.join("control.json"));
+                    // Root parent `/` falls back to temp_dir()/mabox-template-blobs.
+                    server.config.artifact_rootfs = PathBuf::from("/rootfs.ext4");
+                    assert_eq!(
+                        server.template_blobs_dir(),
+                        std::env::temp_dir().join("mabox-template-blobs")
+                    );
+                    // Empty parent `""` falls back to temp_dir()/mabox-template-blobs.
+                    server.config.artifact_rootfs = PathBuf::from("rootfs.ext4");
+                    assert_eq!(
+                        server.template_blobs_dir(),
+                        std::env::temp_dir().join("mabox-template-blobs")
+                    );
+                    // Valid non-root parent resolves to `<parent>/template-blobs`.
+                    server.config.artifact_rootfs = base.join("rootfs.ext4");
+                    let blobs_dir = base.join("template-blobs");
+                    assert_eq!(server.template_blobs_dir(), blobs_dir);
+
+                    // `template_blob_path` requires BOTH len == 64 AND all ASCII hex digits,
+                    // even when decoy files with invalid names exist on disk.
+                    std::fs::create_dir_all(&blobs_dir).expect("mkdir blobs");
+                    let short_hex = "abcd";
+                    let non_hex_64 = "z".repeat(64);
+                    let valid_hex_64 = "a".repeat(64);
+                    let absent_hex_64 = "b".repeat(64);
+                    std::fs::write(blobs_dir.join(short_hex), b"short").expect("write short");
+                    std::fs::write(blobs_dir.join(&non_hex_64), b"nonhex").expect("write nonhex");
+                    std::fs::write(blobs_dir.join(&valid_hex_64), b"ok").expect("write valid");
+
+                    assert_eq!(server.template_blob_path(short_hex), None);
+                    assert_eq!(server.template_blob_path(&non_hex_64), None);
+                    assert_eq!(server.template_blob_path(&absent_hex_64), None);
+                    assert_eq!(
+                        server.template_blob_path(&format!("  {}  ", valid_hex_64.to_uppercase())),
+                        Some(blobs_dir.join(&valid_hex_64))
+                    );
+                }
+                "positive" => {
+                    let cfg = super::ServerConfig::from_mode(false, None);
+                    assert_eq!(cfg.max_template_blob_bytes, 4096);
+
+                    let mut server = ControlServer::new(base.join("control.json"));
+                    server.config.artifact_rootfs = base.join("rootfs.ext4");
+                    assert_eq!(server.template_blobs_dir(), custom_dir);
+                }
+                "zero_and_blank" => {
+                    let cfg = super::ServerConfig::from_mode(false, None);
+                    assert_eq!(cfg.max_template_blob_bytes, 1_073_741_824);
+
+                    let mut server = ControlServer::new(base.join("control.json"));
+                    server.config.artifact_rootfs = base.join("rootfs.ext4");
+                    assert_eq!(server.template_blobs_dir(), base.join("template-blobs"));
+                }
+                other => panic!("unexpected test mode: {other}"),
+            }
+            return;
+        }
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "mabox-template-blob-cfg-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&base).expect("mkdir base");
+
+        let exe = std::env::current_exe().expect("current test exe");
+        let test_name = "http_server::tests::template_blob_config_dir_and_path_validation";
+        let custom_dir = base.join("custom-blobs");
+
+        let st_unset = std::process::Command::new(&exe)
+            .args(["--exact", test_name])
+            .env_remove("MABOX_MAX_TEMPLATE_BLOB_BYTES")
+            .env_remove("MABOX_TEMPLATE_BLOBS_DIR")
+            .env(MODE_ENV, "unset")
+            .env(BASE_ENV, &base)
+            .status()
+            .expect("spawn unset child");
+        assert!(st_unset.success(), "unset child failed");
+
+        let st_pos = std::process::Command::new(&exe)
+            .args(["--exact", test_name])
+            .env("MABOX_MAX_TEMPLATE_BLOB_BYTES", "4096")
+            .env(
+                "MABOX_TEMPLATE_BLOBS_DIR",
+                format!("  {}  ", custom_dir.display()),
+            )
+            .env(MODE_ENV, "positive")
+            .env(BASE_ENV, &base)
+            .status()
+            .expect("spawn positive child");
+        assert!(st_pos.success(), "positive child failed");
+
+        let st_zero = std::process::Command::new(&exe)
+            .args(["--exact", test_name])
+            .env("MABOX_MAX_TEMPLATE_BLOB_BYTES", "0")
+            .env("MABOX_TEMPLATE_BLOBS_DIR", "   ")
+            .env(MODE_ENV, "zero_and_blank")
+            .env(BASE_ENV, &base)
+            .status()
+            .expect("spawn zero_and_blank child");
+        assert!(st_zero.success(), "zero_and_blank child failed");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn enqueue_best_effort_exec_cancel_filters_direct_and_durable_operations() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-exec-cancel-filter-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let store_path = dir.join("control.db");
+
+        let mut cfg = super::ServerConfig::from_mode(false, Some(dir.join("rootfs.ext4")));
+        cfg.direct_exec_enabled = false;
+        let server = ControlServer::build_with_config(
+            dir.join("control.json"),
+            Some(store_path),
+            None,
+            DatabaseSchema::Sqlite,
+            false,
+            cfg,
+        )
+        .expect("build server");
+
+        // Register worker node and bring sandbox to Running so
+        // `resolve_running_sandbox_node` succeeds for all durable cases.
+        let poll = serde_json::to_vec(&serde_json::json!({
+            "node_id": "node-cancel",
+            "capacity_cpu": 4,
+            "capacity_memory_mib": 4096,
+            "now_unix_ms": 1_000,
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/node/poll", None, &poll)
+                .await
+                .status,
+            200
+        );
+
+        let create = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "t-cancel",
+            "sandbox": "sb-cancel",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "renewal_window_ms": 5000
+            },
+            "idempotency_key": "idem-cancel-create",
+            "now_unix_ms": 1_000
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", None, &create)
+                .await
+                .status,
+            200
+        );
+
+        let assign = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "tenant": "t-cancel",
+            "sandbox": "sb-cancel",
+            "node_id": "node-cancel",
+            "expected_revision": 1,
+            "idempotency_key": "idem-cancel-assign"
+        }))
+        .expect("json");
+        let assign_resp = server
+            .dispatch_async("POST", "/v1/command", None, &assign)
+            .await;
+        assert_eq!(assign_resp.status, 200);
+        let assign_json: serde_json::Value =
+            serde_json::from_slice(&assign_resp.body).expect("assign json");
+        let start_op_id = assign_json["operation_id"]
+            .as_str()
+            .expect("start op")
+            .to_owned();
+        let generation = assign_json["generation"].as_u64().expect("generation");
+        let fence = assign_json["fence_token"].as_u64().expect("fence");
+
+        let running_event = serde_json::to_vec(&serde_json::json!({
+            "tenant": "t-cancel",
+            "sandbox": "sb-cancel",
+            "event": {
+                "operation_id": start_op_id,
+                "sandbox": "sb-cancel",
+                "generation": generation,
+                "fence_token": fence,
+                "observed": "Running",
+                "checkpoint": null,
+                "error": null
+            }
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/event", None, &running_event)
+                .await
+                .status,
+            200
+        );
+        assert_eq!(
+            server
+                .resolve_running_sandbox_node("t-cancel", "sb-cancel")
+                .await
+                .expect("sandbox must be running"),
+            "node-cancel"
+        );
+
+        // 1. Direct exec (non-terminal) enqueues a Terminate signal.
+        let direct_op = server.runtime.direct_execs.register(
+            "t-cancel".to_owned(),
+            "sb-cancel".to_owned(),
+            "node-cancel".to_owned(),
+            77,
+            generation,
+            fence,
+            None,
+        );
+        server
+            .enqueue_best_effort_exec_cancel(&direct_op, true)
+            .await;
+        let drained = server.runtime.exec_signals.drain_for_node("node-cancel");
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].operation_id, direct_op);
+        assert_eq!(drained[0].request_id, 77);
+        assert_eq!(drained[0].signal, crate::ExecSignal::Terminate);
+
+        // 2. Direct exec (terminal) does NOT enqueue any signal.
+        let _ = server.runtime.direct_execs.complete(
+            &direct_op,
+            b"done".to_vec(),
+            Vec::new(),
+            Some(0),
+            None,
+        );
+        server
+            .enqueue_best_effort_exec_cancel(&direct_op, true)
+            .await;
+        assert_eq!(
+            server
+                .runtime
+                .exec_signals
+                .drain_for_node("node-cancel")
+                .len(),
+            0
+        );
+
+        // 3. Durable Exec (non-terminal) enqueues a Terminate signal.
+        let exec_body = serde_json::to_vec(&serde_json::json!({
+            "tenant": "t-cancel",
+            "sandbox": "sb-cancel",
+            "expected_revision": 3,
+            "idempotency_key": "idem-cancel-exec",
+            "request_id": 101,
+            "program": "/bin/sh",
+            "args": ["-c", "sleep 60"]
+        }))
+        .expect("json");
+        let exec_resp = server
+            .dispatch_async("POST", "/v1/exec", None, &exec_body)
+            .await;
+        assert_eq!(exec_resp.status, 200);
+        let exec_op_id = serde_json::from_slice::<serde_json::Value>(&exec_resp.body)
+            .expect("exec json")["operation_id"]
+            .as_str()
+            .expect("exec op id")
+            .to_owned();
+
+        server
+            .enqueue_best_effort_exec_cancel(&exec_op_id, false)
+            .await;
+        let drained_durable = server.runtime.exec_signals.drain_for_node("node-cancel");
+        assert_eq!(drained_durable.len(), 1);
+        assert_eq!(drained_durable[0].operation_id, exec_op_id);
+        assert_eq!(drained_durable[0].request_id, 0);
+        assert_eq!(drained_durable[0].signal, crate::ExecSignal::Terminate);
+
+        // 4. Durable Exec (terminal) does NOT enqueue any signal even while sandbox is Running.
+        let exec_done = serde_json::to_vec(&serde_json::json!({
+            "tenant": "t-cancel",
+            "sandbox": "sb-cancel",
+            "result": {
+                "operation_id": exec_op_id,
+                "sandbox": "sb-cancel",
+                "generation": generation,
+                "fence_token": fence,
+                "request_id": 101,
+                "stdout": Vec::<u8>::new(),
+                "stderr": Vec::<u8>::new(),
+                "exit_code": 0,
+                "error": null
+            }
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/exec/event", None, &exec_done)
+                .await
+                .status,
+            200
+        );
+        server
+            .enqueue_best_effort_exec_cancel(&exec_op_id, false)
+            .await;
+        assert_eq!(
+            server
+                .runtime
+                .exec_signals
+                .drain_for_node("node-cancel")
+                .len(),
+            0
+        );
+
+        // 5. Durable non-Exec operation (non-terminal Pause while sandbox is still observed Running)
+        //    does NOT enqueue any exec signal.
+        let pause_cmd = serde_json::to_vec(&serde_json::json!({
+            "op": "pause",
+            "tenant": "t-cancel",
+            "sandbox": "sb-cancel",
+            "checkpoint_id": "ckpt-cancel-1",
+            "expected_revision": 4,
+            "idempotency_key": "idem-cancel-pause"
+        }))
+        .expect("json");
+        let pause_resp = server
+            .dispatch_async("POST", "/v1/command", None, &pause_cmd)
+            .await;
+        assert_eq!(
+            pause_resp.status,
+            200,
+            "pause body={}",
+            String::from_utf8_lossy(&pause_resp.body)
+        );
+        let pause_op_id = serde_json::from_slice::<serde_json::Value>(&pause_resp.body)
+            .expect("pause json")["operation_id"]
+            .as_str()
+            .expect("pause op id")
+            .to_owned();
+        let (pause_op, _) = server
+            .get_operation_async(&pause_op_id)
+            .await
+            .expect("lookup pause op")
+            .expect("pause op exists");
+        assert_eq!(pause_op.kind, crate::OperationKind::Snapshot);
+        assert_ne!(pause_op.kind, crate::OperationKind::Exec);
+        assert!(!super::is_terminal_phase(pause_op.phase));
+        assert_eq!(
+            server
+                .resolve_running_sandbox_node("t-cancel", "sb-cancel")
+                .await
+                .expect("sandbox still observed Running during in-flight pause"),
+            "node-cancel"
+        );
+        server
+            .enqueue_best_effort_exec_cancel(&pause_op_id, false)
+            .await;
+        assert_eq!(
+            server
+                .runtime
+                .exec_signals
+                .drain_for_node("node-cancel")
+                .len(),
+            0
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

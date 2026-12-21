@@ -948,7 +948,8 @@ fn sha1_digest(data: &[u8]) -> [u8; 20] {
     out
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use std::collections::BTreeMap;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1154,12 +1155,28 @@ mod tests {
         let _ = std::fs::remove_file(&sock_path);
     }
 
+    fn make_masked_ws_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+        let mask = [0x55_u8, 0x66, 0x77, 0x88];
+        let mut frame = vec![
+            0x80 | (opcode & 0x0F),
+            0x80 | u8::try_from(payload.len()).expect("short"),
+        ];
+        frame.extend_from_slice(&mask);
+        for (i, &b) in payload.iter().enumerate() {
+            frame.push(b ^ mask[i & 3]);
+        }
+        frame
+    }
+
     #[tokio::test]
     async fn local_ws_stdio_bridges_three_pipes_over_child_process() {
+        use std::time::Duration;
+
+        // `cat` blocks until stdin reaches EOF, verifying both Stdin forwarding and StdinEof.
         let mut cmd = tokio::process::Command::new("/bin/sh");
         cmd.args([
             "-c",
-            "read line; printf 'out:%s\\n' \"$line\"; printf 'err:%s\\n' \"$line\" >&2; exit 7",
+            "body=$(cat); printf 'out:%s\\n' \"$body\"; printf 'err:%s\\n' \"$body\" >&2; exit 7",
         ])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -1175,23 +1192,35 @@ mod tests {
         });
 
         let mut client = TcpStream::connect(addr).await.expect("connect tcp");
-        let send_masked = |payload: &[u8]| {
-            let mask = [0x55_u8, 0x66, 0x77, 0x88];
-            let mut frame = vec![0x82_u8, 0x80 | u8::try_from(payload.len()).expect("short")];
-            frame.extend_from_slice(&mask);
-            for (i, &b) in payload.iter().enumerate() {
-                frame.push(b ^ mask[i & 3]);
-            }
-            frame
-        };
+
+        // 1. Ping (0x9) must produce a matching Pong (0xA) while child waits on stdin.
         client
-            .write_all(&send_masked(&encode_stdio_frame(&StdioFrame::Stdin(
-                b"container-pipe\n".to_vec(),
-            ))))
+            .write_all(&make_masked_ws_frame(0x9, b"hb-42"))
+            .await
+            .expect("send ping");
+        client.flush().await.expect("flush ping");
+        let pong =
+            tokio::time::timeout(Duration::from_secs(2), read_ws_client_message(&mut client)).await;
+        let Ok(Ok(Some((pong_op, pong_payload)))) = pong else {
+            bridge_task.abort();
+            panic!("expected Pong response to Ping frame within timeout: {pong:?}");
+        };
+        assert_eq!(pong_op, 0xA, "expected Pong opcode 0xA");
+        assert_eq!(pong_payload, b"hb-42");
+
+        // 2. Binary Stdin + StdinEof (without closing TCP) must feed child and close its stdin.
+        client
+            .write_all(&make_masked_ws_frame(
+                0x2,
+                &encode_stdio_frame(&StdioFrame::Stdin(b"container-pipe".to_vec())),
+            ))
             .await
             .expect("send stdin");
         client
-            .write_all(&send_masked(&encode_stdio_frame(&StdioFrame::StdinEof)))
+            .write_all(&make_masked_ws_frame(
+                0x2,
+                &encode_stdio_frame(&StdioFrame::StdinEof),
+            ))
             .await
             .expect("send eof");
         client.flush().await.expect("flush client");
@@ -1199,23 +1228,86 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let mut exit_code = None;
-        while let Ok(Some((opcode, payload))) = read_ws_client_message(&mut client).await {
-            if opcode == 0x8 {
-                break;
-            }
-            if opcode == 0x2 {
-                match decode_stdio_frame(&payload).expect("decode stdio") {
-                    StdioFrame::Stdout(b) => stdout.extend_from_slice(&b),
-                    StdioFrame::Stderr(b) => stderr.extend_from_slice(&b),
-                    StdioFrame::Exit(code) => exit_code = Some(code),
-                    _ => {}
+        let read_res = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Ok(Some((opcode, payload))) = read_ws_client_message(&mut client).await {
+                if opcode == 0x8 {
+                    break;
+                }
+                if opcode == 0x2 {
+                    match decode_stdio_frame(&payload).expect("decode stdio") {
+                        StdioFrame::Stdout(b) => stdout.extend_from_slice(&b),
+                        StdioFrame::Stderr(b) => stderr.extend_from_slice(&b),
+                        StdioFrame::Exit(code) => exit_code = Some(code),
+                        _ => {}
+                    }
                 }
             }
+        })
+        .await;
+        if read_res.is_err() {
+            bridge_task.abort();
+            panic!("timed out waiting for bridged child stdio output and exit");
         }
         assert_eq!(stdout, b"out:container-pipe\n");
         assert_eq!(stderr, b"err:container-pipe\n");
         assert_eq!(exit_code, Some(7));
 
-        bridge_task.await.expect("bridge task");
+        tokio::time::timeout(Duration::from_secs(3), bridge_task)
+            .await
+            .expect("bridge task must finish promptly")
+            .expect("bridge task");
+    }
+
+    #[tokio::test]
+    async fn local_ws_stdio_child_process_closes_stdin_on_ws_close_frame() {
+        use std::time::Duration;
+
+        // `cat` stays alive until WS Close (0x8) closes child stdin without closing TCP.
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.args(["-c", "cat >/dev/null; exit 0"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let child = cmd.spawn().expect("spawn sh");
+
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind tcp");
+        let addr = tcp_listener.local_addr().expect("local addr");
+        let bridge_task = tokio::spawn(async move {
+            let (server_stream, _) = tcp_listener.accept().await.expect("accept tcp");
+            super::bridge_upgraded_ws_and_child_process(server_stream, child).await;
+        });
+
+        let mut client = TcpStream::connect(addr).await.expect("connect tcp");
+        client
+            .write_all(&make_masked_ws_frame(0x8, &1000_u16.to_be_bytes()))
+            .await
+            .expect("send ws close");
+        client.flush().await.expect("flush ws close");
+
+        let mut exit_code = None;
+        let read_res = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Ok(Some((opcode, payload))) = read_ws_client_message(&mut client).await {
+                if opcode == 0x8 {
+                    break;
+                }
+                if opcode == 0x2
+                    && let Ok(StdioFrame::Exit(code)) = decode_stdio_frame(&payload)
+                {
+                    exit_code = Some(code);
+                }
+            }
+        })
+        .await;
+        if read_res.is_err() {
+            bridge_task.abort();
+            panic!("WS Close frame (0x8) must close child stdin and finish bridge");
+        }
+        assert_eq!(exit_code, Some(0));
+
+        tokio::time::timeout(Duration::from_secs(3), bridge_task)
+            .await
+            .expect("bridge task must finish promptly after WS Close")
+            .expect("bridge task");
     }
 }

@@ -14041,9 +14041,9 @@ mod tests {
         runtime
             .resume(&id)
             .expect("resume should transparently restore evicted-paused sandbox");
-        restore_server.join().expect("restore server should exit");
         assert!(runtime.sandboxes.contains_key(&id));
         assert!(!runtime.evicted_paused.contains_key(&id));
+        restore_server.join().expect("restore server should exit");
 
         runtime
             .destroy(&id)
@@ -14707,6 +14707,18 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
     #[test]
     #[allow(clippy::too_many_lines)]
     fn firecracker_reattach_preserves_live_vm_tap_and_proxy_and_fails_closed_on_uffd() {
+        struct KillPidOnDrop(u32);
+        impl Drop for KillPidOnDrop {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("kill")
+                    .args(["-9", &self.0.to_string()])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+        }
+
         let root = short_unix_temp_dir().join(format!(
             "mabox-reattach-{}-{}",
             std::process::id(),
@@ -14741,11 +14753,17 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         let pid_path = live_dir.join("firecracker.pid");
 
         // Spawn a real long-lived process so `process_alive(pid)` is genuinely true.
+        // Redirect stdio to null and guard cleanup on Drop so early panics never leak
+        // a sleeper holding cargo-test pipes open.
         let child = std::process::Command::new("/bin/sleep")
             .arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn()
             .expect("spawn dummy vmm");
         let vmm_pid = child.id();
+        let _kill_guard = KillPidOnDrop(vmm_pid);
         std::fs::write(&pid_path, vmm_pid.to_string()).expect("write pid");
 
         // Mock Firecracker API Unix socket responding to `GET /`.
@@ -14855,17 +14873,20 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         drop(rt1);
 
         // 3. Brand-new FirecrackerRuntime starts up and reattaches live VM!
+        //    Assert report counts BEFORE joining `fc_server` so a regression where
+        //    `reattach_sandboxes_with_options` returns an empty report fails immediately
+        //    instead of blocking on `fc_listener.accept()`.
         let mut rt2 = FirecrackerRuntime::new(cfg.clone());
         let report = rt2
             .reattach_sandboxes_with_options(false, false, |_| true)
             .expect("reattach");
+        assert_eq!(report.reattached.len(), 1);
+        assert_eq!(report.failed.len(), 1);
         fc_server.join().expect("fc mock server join");
 
-        assert_eq!(report.reattached.len(), 1);
         assert_eq!(report.reattached[0].sandbox_id, live_id);
         assert_eq!(report.reattached[0].pid, vmm_pid);
         assert_eq!(report.reattached[0].state, SandboxState::Running);
-        assert_eq!(report.failed.len(), 1);
         assert_eq!(report.failed[0].0, "sb-uffd-failclosed");
         assert!(report.failed[0].1.contains("UFFD"));
 
@@ -14877,12 +14898,13 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         assert_ne!(next_tap.slot, tap_att.slot);
         assert!(rt2.proxy_socket_path(&live_id).is_none());
         assert!(
-            rt2.sandboxes
-                .get(&live_id)
-                .and_then(|rec| rec.egress_proxy.as_ref())
-                .and_then(mabox_proxy::ProxyServerHandle::transparent_addrs)
-                .is_some(),
-            "reattached TAP sandbox must rebind transparent L7 proxy"
+            rt2.transparent_egress_addrs(&live_id).is_some(),
+            "reattached TAP sandbox must expose transparent L7 proxy addresses"
+        );
+        assert!(
+            rt2.transparent_egress_addrs(&SandboxId::new("sb-missing-tp").expect("id"))
+                .is_none(),
+            "unknown sandbox must return None for transparent_egress_addrs"
         );
 
         // Orphan cleanup skipping reattached sandboxes must spare `vmm_pid` & its manifest,
@@ -16757,6 +16779,101 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         assert_eq!(
             built.rootfs_digest.as_deref(),
             Some(async_blob.digest.as_str())
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn runtime_control_default_copy_host_file_and_firecracker_fast_fail_paths() {
+        // 1. Default `RuntimeControl::copy_host_file_into_sandbox` returns `Ok(None)`.
+        let mut mem_rt = crate::InMemoryRuntime::new(crate::InMemoryRuntimeConfig::default());
+        let sb_id = SandboxId::new("sb-default-copy").expect("id");
+        let native_res = mem_rt
+            .copy_host_file_into_sandbox(
+                &sb_id,
+                std::path::Path::new("/nonexistent/host/file"),
+                "/tmp/a",
+                0o644,
+            )
+            .expect("default copy returns Ok(None)");
+        assert_eq!(native_res, None);
+
+        // 2. Fast, socket-free unit test for `FirecrackerRuntime::reattach_sandboxes_with_options`:
+        //    must report a UFFD-active manifest in `report.failed` immediately.
+        let root =
+            std::env::temp_dir().join(format!("mabox-fc-fast-reattach-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state_dir = root.join("state");
+        let uffd_dir = state_dir.join("sandboxes").join("sb-fast-uffd");
+        std::fs::create_dir_all(&uffd_dir).expect("mkdir uffd");
+        let uffd_manifest = super::ReattachManifest {
+            version: super::REATTACH_MANIFEST_VERSION,
+            sandbox_id: "sb-fast-uffd".to_owned(),
+            pid: std::process::id(),
+            socket_path: uffd_dir.join("firecracker.sock"),
+            vsock_path: uffd_dir.join("guest.vsock"),
+            base_layer_hex: "0".repeat(64),
+            writable_rootfs: uffd_dir.join("rootfs.ext4"),
+            memory_file: None,
+            owns_memory_file: false,
+            uffd_active: true,
+            balloon_enabled: false,
+            balloon_mib: 0,
+            last_checkpoint: None,
+            policy: SandboxPolicy::default(),
+            tap_attachment: None,
+            egress_fenced: false,
+            state: SandboxStateWire::Running,
+            cgroup_dir: None,
+        };
+        std::fs::write(
+            uffd_dir.join(super::REATTACH_MANIFEST_FILENAME),
+            serde_json::to_vec(&uffd_manifest).expect("encode manifest"),
+        )
+        .expect("write manifest");
+
+        let cfg = super::FirecrackerRuntimeConfig::new(
+            "/nonexistent/mabox-fc-bin",
+            "/nonexistent/vmlinux",
+            &state_dir,
+        );
+        let mut fc_rt = FirecrackerRuntime::new(cfg);
+        let report = fc_rt
+            .reattach_sandboxes_with_options(false, false, |_| true)
+            .expect("reattach report");
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].0, "sb-fast-uffd");
+        assert!(report.failed[0].1.contains("UFFD"));
+
+        // 3. `boot_cold_vm_from_prepared_rootfs` must fail cleanly when disk expansion /
+        //    VMM spawn fails (never silently returning `Ok(())`).
+        let base_rootfs = root.join("base.ext4");
+        std::fs::write(&base_rootfs, b"dummy-rootfs").expect("write base");
+        let base_blob = fc_rt.storage.put_file(&base_rootfs).expect("put base");
+        let cold_id = SandboxId::new("sb-cold-fail").expect("cold id");
+        let cold_dir = fc_rt.sandbox_dir(&cold_id);
+        std::fs::create_dir_all(&cold_dir).expect("mkdir cold");
+        let bad_policy = SandboxPolicy {
+            disk_size_mib: Some(64),
+            ..SandboxPolicy::default()
+        };
+        let settings = fc_rt.resolve_vm_settings(&bad_policy);
+        let cold_err = fc_rt.boot_cold_vm_from_prepared_rootfs(
+            &cold_id,
+            &spec(),
+            &bad_policy,
+            settings,
+            &cold_dir,
+            base_blob,
+            root.join("missing-writable-rootfs.ext4"),
+            None,
+            None,
+            None,
+        );
+        assert!(
+            cold_err.is_err(),
+            "boot_cold_vm_from_prepared_rootfs must error on missing writable rootfs"
         );
 
         let _ = std::fs::remove_dir_all(&root);

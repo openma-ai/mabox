@@ -5630,8 +5630,14 @@ mod tests {
             .labels
             .insert("mabox.tenant".to_owned(), "acme".to_owned());
         let sb_id = SandboxId::new("sb-acme-1").expect("id");
+        let missing_id = SandboxId::new("sb-missing-1").expect("missing id");
+        assert_eq!(rt.crun_bin(), mock_crun.as_path());
+        assert_eq!(rt.state_root(), dir.join("scoped").join("crun-state"));
+        assert!(!rt.contains_sandbox(&sb_id));
         rt.launch_with_policy(&sb_id, &sample_spec(), &acme_policy)
             .expect("launch acme");
+        assert!(rt.contains_sandbox(&sb_id));
+        assert!(!rt.contains_sandbox(&missing_id));
 
         let res = rt
             .exec(

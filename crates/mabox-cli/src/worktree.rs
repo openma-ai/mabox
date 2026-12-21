@@ -678,20 +678,20 @@ pub(crate) fn build_engine(
 #[allow(clippy::too_many_lines)]
 pub async fn cmd_worktree(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode, String> {
     let Some((subcmd, rest)) = args.split_first() else {
-        print_worktree_help();
+        println!("{WORKTREE_HELP}");
         return Ok(ExitCode::SUCCESS);
     };
 
     if !matches!(subcmd.as_str(), "mcp" | "ui" | "watch")
         && crate::args_request_help_before_separator(rest)
     {
-        print_worktree_subcommand_help(subcmd.as_str());
+        println!("{}", worktree_subcommand_help(subcmd.as_str()));
         return Ok(ExitCode::SUCCESS);
     }
 
     match subcmd.as_str() {
         "-h" | "--help" | "help" => {
-            print_worktree_help();
+            println!("{WORKTREE_HELP}");
             Ok(ExitCode::SUCCESS)
         }
         "init" => {
@@ -752,9 +752,7 @@ pub async fn cmd_worktree(globals: &mut GlobalOpts, args: &[String]) -> Result<E
     }
 }
 
-fn print_worktree_help() {
-    println!(
-        "mabox worktree (alias: wt) — Isolated Agent Worktrees over microVMs + Git
+const WORKTREE_HELP: &str = "mabox worktree (alias: wt) — Isolated Agent Worktrees over microVMs + Git
 
 USAGE
   mabox wt <SUBCOMMAND> [OPTIONS]
@@ -778,12 +776,10 @@ SUBCOMMANDS
   refresh                   Re-bake warm OCI template Golden Snapshot (--template ID)
   refresh-base              Build or incrementally git-fetch update shared base.ext4 (--base REF, --fetch, --force)
   mcp [--repo PATH]         Start thin JSON-RPC 2.0 MCP server over stdio exposing all wt_* tools
-  ui | watch [--once]       Launch lightweight interactive TUI dashboard for parallel agent worktrees"
-    );
-}
+  ui | watch [--once]       Launch lightweight interactive TUI dashboard for parallel agent worktrees";
 
-fn print_worktree_subcommand_help(subcmd: &str) {
-    let text = match subcmd {
+fn worktree_subcommand_help(subcmd: &str) -> &'static str {
+    match subcmd {
         "init" => {
             "Usage: mabox wt init [DIR] [--preset auto|node|electron|rust|python] [--storage-backend auto|block-ext4|overlayfs|cloud-template] [--template ID] [--dry-run] [--no-warmup] [--prepare-base]\n\nInitialize `.mabox/workspace.toml` for the current Git repository."
         }
@@ -835,12 +831,8 @@ fn print_worktree_subcommand_help(subcmd: &str) {
         "refresh-base" => {
             "Usage: mabox wt refresh-base [--base REF] [--fetch] [--force]\n\nBuild or incrementally update the shared `base.ext4` block disk."
         }
-        _ => {
-            print_worktree_help();
-            return;
-        }
-    };
-    println!("{text}");
+        _ => WORKTREE_HELP,
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2086,6 +2078,69 @@ mod tests {
             cmd_wt_fork(&mut globals, &["--unknown-flag".to_owned()])
                 .await
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn worktree_subcommand_help_covers_every_subcommand_and_fallback() {
+        let cases = [
+            ("init", "Usage: mabox wt init "),
+            ("fork", "Usage: mabox wt fork "),
+            ("create", "Usage: mabox wt fork "),
+            ("ls", "Usage: mabox wt ls "),
+            ("list", "Usage: mabox wt ls "),
+            ("ps", "Usage: mabox wt ls "),
+            ("exec", "Usage: mabox wt exec "),
+            ("shell", "Usage: mabox wt shell "),
+            ("pipe", "Usage: mabox wt pipe "),
+            ("preview", "Usage: mabox wt preview "),
+            ("step", "Usage: mabox wt step "),
+            ("commit", "Usage: mabox wt step "),
+            ("log", "Usage: mabox wt log "),
+            ("rollback", "Usage: mabox wt rollback "),
+            ("diff", "Usage: mabox wt diff "),
+            ("merge", "Usage: mabox wt merge "),
+            ("publish", "Usage: mabox wt publish "),
+            ("sync", "Usage: mabox wt sync "),
+            ("rm", "Usage: mabox wt rm "),
+            ("remove", "Usage: mabox wt rm "),
+            ("delete", "Usage: mabox wt rm "),
+            ("refresh", "Usage: mabox wt refresh ["),
+            ("refresh-base", "Usage: mabox wt refresh-base "),
+        ];
+        for (subcmd, expected_prefix) in cases {
+            let help = worktree_subcommand_help(subcmd);
+            assert_ne!(
+                help, WORKTREE_HELP,
+                "subcommand {subcmd:?} must return specific usage, not generic fallback"
+            );
+            assert!(
+                help.starts_with(expected_prefix),
+                "subcommand {subcmd:?} help mismatch: {help}"
+            );
+        }
+        assert_eq!(worktree_subcommand_help("unknown-subcmd"), WORKTREE_HELP);
+    }
+
+    #[tokio::test]
+    async fn cmd_worktree_handles_help_and_rejects_unknown_subcommand() {
+        let mut globals = GlobalOpts::from_env();
+        let err = cmd_worktree(&mut globals, &["nonexistent-subcmd".to_owned()])
+            .await
+            .expect_err("unknown wt subcommand must return Err");
+        assert!(err.contains("unknown subcommand"), "got: {err}");
+
+        assert_eq!(
+            cmd_worktree(&mut globals, &["fork".to_owned(), "--help".to_owned()])
+                .await
+                .expect("wt fork --help"),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            cmd_worktree(&mut globals, &["--help".to_owned()])
+                .await
+                .expect("wt --help"),
+            ExitCode::SUCCESS
         );
     }
 }

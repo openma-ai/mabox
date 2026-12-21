@@ -1021,9 +1021,7 @@ impl LinuxNamespaceRuntime {
         };
         Ok(TemplateBuildOutcome {
             resolved_oci_digest,
-            rootfs_digest: None,
             golden_snapshot: golden,
-            init_path: None,
             oci_metadata,
             cache_key: Some(cache_key),
             logs,
@@ -1938,7 +1936,9 @@ fn copy_tree_recursive(
         let dst_path = dst_root.join(&child_rel);
         if file_type.is_symlink() {
             let target = fs::read_link(entry.path())?;
-            let targets_hidden = if target.is_relative() && !hides.is_empty() {
+            let targets_hidden = if hides.is_empty() {
+                false
+            } else {
                 let mut stack: Vec<std::ffi::OsString> = Vec::new();
                 if let Some(parent) = child_rel.parent() {
                     for comp in parent.components() {
@@ -1972,8 +1972,6 @@ fn copy_tree_recursive(
                         .iter()
                         .any(|hide| resolved_rel == *hide || resolved_rel.starts_with(hide))
                 }
-            } else {
-                false
             };
             if !targets_hidden {
                 #[cfg(unix)]
@@ -2109,5 +2107,511 @@ mod tests {
             .join()
             .expect("reader thread");
         assert_eq!(out.len(), 1024);
+    }
+
+    fn unique_lns_dir(prefix: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = env::temp_dir().join(format!(
+            "mabox-lns-{prefix}-{}-{id}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir lns temp");
+        dir
+    }
+
+    #[cfg(unix)]
+    fn write_mock_ns_scripts(dir: &Path) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let unshare = dir.join("fake-unshare.sh");
+        fs::write(&unshare, "#!/bin/sh\nwhile true; do sleep 60; done\n").expect("write unshare");
+        fs::set_permissions(&unshare, fs::Permissions::from_mode(0o755)).expect("chmod unshare");
+
+        let nsenter = dir.join("fake-nsenter.sh");
+        fs::write(
+            &nsenter,
+            concat!(
+                "#!/bin/sh\n",
+                "case \"$*\" in\n",
+                "  *\"sleep-forever\"*) exec sleep 5 ;;\n",
+                "  *) printf 'mock-nsenter-ok\\n'; exit 0 ;;\n",
+                "esac\n"
+            ),
+        )
+        .expect("write nsenter");
+        fs::set_permissions(&nsenter, fs::Permissions::from_mode(0o755)).expect("chmod nsenter");
+        (unshare, nsenter)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn linux_ns_exec_handle_covers_streaming_signal_fs_and_archive_rpcs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = unique_lns_dir("exec-handle");
+        let rootfs = dir.join("rootfs");
+        fs::create_dir_all(rootfs.join("existing")).expect("mkdir rootfs");
+        fs::write(rootfs.join("data.txt"), b"0123456789").expect("write data.txt");
+        let (_unshare, nsenter) = write_mock_ns_scripts(&dir);
+
+        let handle = LinuxNamespaceExecHandle {
+            nsenter_bin: nsenter,
+            holder_pid: std::process::id(),
+            rootfs_dir: rootfs.clone(),
+            airgapped: false,
+            template_env: BTreeMap::new(),
+            proxy_env: BTreeMap::new(),
+            template_workdir: None,
+            active_execs: Arc::new(Mutex::new(HashMap::new())),
+        };
+
+        // 1. exec_streaming happy path + timeout exit_code 124.
+        let mut streamed = Vec::new();
+        let ok = handle
+            .exec_streaming(
+                &ExecRequest {
+                    request_id: 10,
+                    program: "/bin/echo".to_owned(),
+                    args: vec!["hi".to_owned()],
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: Some(2_000),
+                },
+                Some("op-ok"),
+                &mut |_, b| streamed.extend_from_slice(b),
+            )
+            .expect("exec_streaming ok");
+        assert_eq!(ok.exit_code, 0);
+        assert_eq!(streamed, b"mock-nsenter-ok\n");
+        assert_eq!(handle.list_processes().expect("list").len(), 0);
+
+        let mut noop = |_: GuestOutputStream, _: &[u8]| {};
+        let timed = handle
+            .exec_streaming(
+                &ExecRequest {
+                    request_id: 11,
+                    program: "sleep-forever".to_owned(),
+                    args: Vec::new(),
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: Some(150),
+                },
+                Some("op-timeout"),
+                &mut noop,
+            )
+            .expect("timeout returns Ok with exit_code 124");
+        assert_eq!(timed.exit_code, 124);
+
+        // 2. signal_exec lookup by request_id: non-matching vs matching.
+        let mut sleeper = Command::new("/bin/sh")
+            .args(["-c", "exec sleep 5"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleeper");
+        let pid = sleeper.id();
+        handle.active_execs.lock().expect("lock").insert(
+            "req:77".to_owned(),
+            LinuxNsActiveExec {
+                request_id: 77,
+                exec_id: None,
+                pid,
+                program: "sleep".to_owned(),
+                started_unix_ms: 1,
+            },
+        );
+        let miss = handle
+            .signal_exec(Some(999), None, ExecSignal::Terminate)
+            .expect("miss");
+        assert!(!miss.delivered && miss.pid.is_none());
+        let hit = handle
+            .signal_exec(Some(77), None, ExecSignal::Terminate)
+            .expect("hit");
+        assert!(hit.delivered && hit.pid == Some(pid));
+        handle.active_execs.lock().expect("lock").clear();
+        let _ = sleeper.wait();
+
+        // 3. read_file: full, exact limit, under limit.
+        let rf_all = handle.read_file("/data.txt", None).expect("read all");
+        assert_eq!(rf_all.data, b"0123456789");
+        assert!(!rf_all.truncated);
+        let rf_eq = handle.read_file("/data.txt", Some(10)).expect("read exact");
+        assert_eq!(rf_eq.data, b"0123456789");
+        assert!(!rf_eq.truncated);
+        let rf_trunc = handle.read_file("/data.txt", Some(5)).expect("read trunc");
+        assert_eq!(rf_trunc.data, b"01234");
+        assert!(rf_trunc.truncated);
+
+        // 4. write_file: reject "/", reject missing parent when create_parents=false,
+        //    succeed with existing parent & created parent, and check exact mode masking.
+        assert!(handle.write_file("/", b"x".to_vec(), None, true).is_err());
+        assert!(
+            handle
+                .write_file("/missing/file.txt", b"abc".to_vec(), None, false)
+                .is_err()
+        );
+        let w_exist = handle
+            .write_file("/existing/a.txt", b"abcd".to_vec(), Some(0o640), false)
+            .expect("write existing parent");
+        assert_eq!(w_exist, 4);
+        let mode_a = fs::metadata(rootfs.join("existing/a.txt"))
+            .expect("meta a")
+            .permissions()
+            .mode();
+        assert_eq!(mode_a & 0o777, 0o640);
+
+        let w_new = handle
+            .write_file(
+                "/created/sub/b.txt",
+                b"hello world".to_vec(),
+                Some(0o100_640),
+                true,
+            )
+            .expect("write new parent");
+        assert_eq!(w_new, 11);
+        let mode_b = fs::metadata(rootfs.join("created/sub/b.txt"))
+            .expect("meta b")
+            .permissions()
+            .mode();
+        assert_eq!(mode_b & 0o777, 0o640);
+
+        // 5. stat_path: missing returns default (exists=false), file & dir return metadata.
+        let st_missing = handle.stat_path("/no-such-file").expect("stat missing");
+        assert!(!st_missing.exists && !st_missing.is_file && !st_missing.is_dir);
+        let st_file = handle.stat_path("/data.txt").expect("stat file");
+        assert!(st_file.exists && st_file.is_file && st_file.size_bytes == 10);
+        let st_dir = handle.stat_path("/existing").expect("stat dir");
+        assert!(st_dir.exists && st_dir.is_dir && st_dir.size_bytes == 0);
+
+        // 6. list_dir: directory succeeds, file errors.
+        let listed = handle.list_dir("/existing").expect("list dir");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "a.txt");
+        assert!(handle.list_dir("/data.txt").is_err());
+
+        // 7. archive_upload: existing dir, missing dir (create_parents false/true), exact & over limit.
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            let payload = b"tar-body";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "hello.txt", &payload[..])
+                .expect("append tar entry");
+            builder.finish().expect("finish tar");
+        }
+        let tar_len = tar_bytes.len() as u64;
+
+        let up_exist = handle
+            .archive_upload(
+                "/existing",
+                false,
+                Some(tar_len),
+                &mut io::Cursor::new(&tar_bytes),
+            )
+            .expect("upload to existing dir at exact limit");
+        assert_eq!(up_exist.total_bytes, tar_len);
+        assert_eq!(up_exist.entries, 1);
+        assert_eq!(
+            fs::read(rootfs.join("existing/hello.txt")).expect("read unpacked"),
+            b"tar-body"
+        );
+
+        assert!(
+            handle
+                .archive_upload(
+                    "/no-such-dest",
+                    false,
+                    Some(tar_len),
+                    &mut io::Cursor::new(&tar_bytes),
+                )
+                .is_err()
+        );
+        assert!(
+            handle
+                .archive_upload(
+                    "/new-dest",
+                    true,
+                    Some(tar_len - 1),
+                    &mut io::Cursor::new(&tar_bytes),
+                )
+                .is_err()
+        );
+        let up_created = handle
+            .archive_upload(
+                "/new-dest/sub",
+                true,
+                Some(tar_len),
+                &mut io::Cursor::new(&tar_bytes),
+            )
+            .expect("upload with create_parents");
+        assert_eq!(up_created.entries, 1);
+        assert_eq!(
+            fs::read(rootfs.join("new-dest/sub/hello.txt")).expect("read unpacked 2"),
+            b"tar-body"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn linux_ns_runtime_covers_orphan_reclaim_proxy_restores_copy_and_template_build() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = unique_lns_dir("runtime-full");
+        let base_rootfs = dir.join("base-rootfs");
+        fs::create_dir_all(base_rootfs.join("etc")).expect("mkdir base rootfs");
+        fs::write(base_rootfs.join("etc/os-release"), b"mabox\n").expect("write os-release");
+        let (unshare, nsenter) = write_mock_ns_scripts(&dir);
+
+        let mut cfg = LinuxNamespaceConfig::new(dir.join("work"), &base_rootfs);
+        cfg.unshare_bin = unshare;
+        cfg.nsenter_bin = nsenter;
+        cfg.secret_overrides
+            .insert("env://API_KEY".to_owned(), "real-secret-value".to_owned());
+        let mut rt = LinuxNamespaceRuntime::new(cfg);
+
+        // 1. reclaim_stale_orphan_sandbox_dirs: missing dir -> 0, fresh -> 0, stale -> 2.
+        assert_eq!(
+            rt.reclaim_stale_orphan_sandbox_dirs(&HashSet::new(), Duration::ZERO)
+                .expect("reclaim missing root"),
+            0
+        );
+        let sb_root = dir.join("work/sandboxes");
+        fs::create_dir_all(sb_root.join("orphan-1")).expect("mkdir o1");
+        fs::create_dir_all(sb_root.join("orphan-2")).expect("mkdir o2");
+        fs::create_dir_all(sb_root.join("active-1")).expect("mkdir a1");
+        let mut active = HashSet::new();
+        active.insert("active-1".to_owned());
+        assert_eq!(
+            rt.reclaim_stale_orphan_sandbox_dirs(&active, Duration::from_secs(3600))
+                .expect("reclaim fresh"),
+            0
+        );
+        assert!(sb_root.join("orphan-1").is_dir());
+        assert_eq!(
+            rt.reclaim_stale_orphan_sandbox_dirs(&active, Duration::ZERO)
+                .expect("reclaim stale"),
+            2
+        );
+        assert!(!sb_root.join("orphan-1").exists());
+        assert!(!sb_root.join("orphan-2").exists());
+        assert!(sb_root.join("active-1").is_dir());
+
+        // 2. start_proxy: default policy -> None + empty; restricted+secret -> Some + CA + env.
+        let sb_proxy = SandboxId::new("sb-proxy").expect("id");
+        let proxy_rootfs = dir.join("proxy-rootfs");
+        fs::create_dir_all(&proxy_rootfs).expect("mkdir proxy rootfs");
+        let (no_handle, no_env) = rt
+            .start_proxy(&sb_proxy, &proxy_rootfs, &SandboxPolicy::default())
+            .expect("default no proxy");
+        assert!(no_handle.is_none() && no_env.is_empty());
+
+        let mut proxy_policy = SandboxPolicy::default();
+        proxy_policy.network.default_egress = NetworkAction::Deny;
+        proxy_policy.network.allowed_hosts = vec!["api.example.com".to_owned()];
+        proxy_policy.secrets.push(mabox_control::SecretBinding {
+            env_name: "MY_API_KEY".to_owned(),
+            placeholder: String::new(),
+            allowed_hosts: vec!["api.example.com".to_owned()],
+            secret_ref: "env://API_KEY".to_owned(),
+        });
+        let (proxy_handle, proxy_env) = rt
+            .start_proxy(&sb_proxy, &proxy_rootfs, &proxy_policy)
+            .expect("start_proxy");
+        let mut proxy_handle = proxy_handle.expect("proxy handle must be Some");
+        assert!(
+            proxy_env
+                .get("HTTP_PROXY")
+                .is_some_and(|v| v.starts_with("http://127.0.0.1:"))
+        );
+        assert_eq!(
+            proxy_env.get("SSL_CERT_FILE").map(String::as_str),
+            Some(SANDBOX_PROXY_CA_PATH)
+        );
+        assert!(proxy_rootfs.join(SANDBOX_PROXY_CA_REL).is_file());
+        proxy_handle.shutdown();
+
+        // 3. launch_with_policy + copy_host_file_into_sandbox + pause + snapshot + all 5 restores.
+        let sb_id = SandboxId::new("sb-lns-1").expect("id");
+        let spec = SandboxSpec {
+            image_ref: base_rootfs.display().to_string(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        rt.launch_with_policy(&sb_id, &spec, &SandboxPolicy::default())
+            .expect("launch_with_policy");
+        let live_rootfs = rt.sandbox_rootfs_dir(&sb_id).expect("rootfs dir");
+        assert!(live_rootfs.join("etc/os-release").is_file());
+
+        let host_src = dir.join("payload.bin");
+        fs::write(&host_src, b"1234567").expect("write payload");
+        let copied = rt
+            .copy_host_file_into_sandbox(&sb_id, &host_src, "/opt/copied.bin", 0o640)
+            .expect("copy_host_file_into_sandbox");
+        assert_eq!(copied, Some(7));
+        assert_eq!(
+            fs::read(live_rootfs.join("opt/copied.bin")).expect("read copied"),
+            b"1234567"
+        );
+        let copied_mode = fs::metadata(live_rootfs.join("opt/copied.bin"))
+            .expect("meta copied")
+            .permissions()
+            .mode();
+        assert_eq!(copied_mode & 0o777, 0o640);
+
+        let cp = CheckpointRef::new("cp-1");
+        rt.pause(&sb_id).expect("pause");
+        rt.snapshot(&sb_id, &cp).expect("snapshot");
+        rt.destroy(&sb_id).expect("destroy");
+
+        // All 5 restore entrypoints must recreate sandbox rootfs with persisted marker file.
+        rt.restore(&sb_id, &cp).expect("restore");
+        assert!(
+            rt.sandbox_rootfs_dir(&sb_id)
+                .expect("restored rootfs")
+                .join("opt/copied.bin")
+                .is_file()
+        );
+        rt.destroy(&sb_id).expect("destroy after restore");
+
+        rt.restore_with_policy(&sb_id, &cp, &SandboxPolicy::default())
+            .expect("restore_with_policy");
+        assert!(
+            rt.sandbox_rootfs_dir(&sb_id)
+                .expect("restored rootfs 2")
+                .join("opt/copied.bin")
+                .is_file()
+        );
+        rt.destroy(&sb_id)
+            .expect("destroy after restore_with_policy");
+
+        let fork1 = SandboxId::new("sb-lns-fork-1").expect("fork1");
+        rt.restore_from(&fork1, sb_id.as_str(), &cp)
+            .expect("restore_from");
+        assert!(
+            rt.sandbox_rootfs_dir(&fork1)
+                .expect("fork1 rootfs")
+                .join("opt/copied.bin")
+                .is_file()
+        );
+        rt.destroy(&fork1).expect("destroy fork1");
+
+        let fork2 = SandboxId::new("sb-lns-fork-2").expect("fork2");
+        rt.restore_from_with_policy(&fork2, sb_id.as_str(), &cp, &SandboxPolicy::default())
+            .expect("restore_from_with_policy");
+        assert!(
+            rt.sandbox_rootfs_dir(&fork2)
+                .expect("fork2 rootfs")
+                .join("opt/copied.bin")
+                .is_file()
+        );
+        rt.destroy(&fork2).expect("destroy fork2");
+
+        let fork3 = SandboxId::new("sb-lns-fork-3").expect("fork3");
+        rt.restore_from_with_spec_and_policy(
+            &fork3,
+            &spec,
+            sb_id.as_str(),
+            &cp,
+            &SandboxPolicy::default(),
+        )
+        .expect("restore_from_with_spec_and_policy");
+        assert!(
+            rt.sandbox_rootfs_dir(&fork3)
+                .expect("fork3 rootfs")
+                .join("opt/copied.bin")
+                .is_file()
+        );
+        rt.destroy(&fork3).expect("destroy fork3");
+
+        assert!(matches!(
+            rt.restore_from(&fork3, "missing-sb", &CheckpointRef::new("missing-cp")),
+            Err(LinuxNamespaceError::CheckpointNotFound(_))
+        ));
+
+        // 4. build_template_with_parent with local rootfs dir.
+        let mut tmpl_spec: TemplateSpec =
+            serde_json::from_str(&format!(r#"{{"base_image":"{}"}}"#, base_rootfs.display()))
+                .expect("tmpl spec");
+        tmpl_spec.bake_snapshot = true;
+        let built = rt
+            .build_template_with_parent("acme", "lns-tmpl", 1, &tmpl_spec, None)
+            .expect("build_template_with_parent");
+        assert!(built.golden_snapshot.is_some());
+        assert!(built.rootfs_digest.is_none());
+
+        drop(rt);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_tree_recursive_counts_bytes_and_filters_hidden_symlink_targets() {
+        use std::os::unix::fs::symlink;
+
+        let dir = unique_lns_dir("copy-tree");
+        let src = dir.join("src");
+        fs::create_dir_all(src.join("sub")).expect("mkdir sub");
+        fs::create_dir_all(src.join("secrets")).expect("mkdir secrets");
+        fs::write(src.join("a.txt"), b"0123456789").expect("write a.txt");
+        fs::write(src.join("sub/b.txt"), b"12345").expect("write b.txt");
+        fs::write(src.join(".env"), b"SECRET=1").expect("write .env");
+        fs::write(src.join("secrets/key.pem"), b"PRIVATE").expect("write key");
+
+        // Safe relative symlink, absolute symlink, hidden file symlink, hidden-dir child symlink.
+        symlink("../a.txt", src.join("sub/link-ok")).expect("link ok");
+        symlink("/usr/bin/env", src.join("sub/link-abs")).expect("link abs");
+        symlink("../.env", src.join("sub/link-env")).expect("link env");
+        symlink("../secrets/key.pem", src.join("sub/link-secret-child"))
+            .expect("link secret child");
+
+        let dst = dir.join("dst");
+        let bytes =
+            copy_tree_cow_with_hides(&src, &dst, &[".env".to_owned(), "secrets".to_owned()])
+                .expect("copy with hides");
+        assert_eq!(bytes, 15);
+        assert_eq!(fs::read(dst.join("a.txt")).expect("read a"), b"0123456789");
+        assert_eq!(fs::read(dst.join("sub/b.txt")).expect("read b"), b"12345");
+        assert!(!dst.join(".env").exists());
+        assert!(!dst.join("secrets").exists());
+        assert_eq!(
+            fs::read_link(dst.join("sub/link-ok")).expect("safe link"),
+            PathBuf::from("../a.txt")
+        );
+        assert_eq!(
+            fs::read_link(dst.join("sub/link-abs")).expect("abs link"),
+            PathBuf::from("/usr/bin/env")
+        );
+        assert!(
+            fs::symlink_metadata(dst.join("sub/link-env")).is_err(),
+            "symlink to hidden .env must be omitted"
+        );
+        assert!(
+            fs::symlink_metadata(dst.join("sub/link-secret-child")).is_err(),
+            "symlink to child inside hidden directory must be omitted"
+        );
+
+        // Copy with empty hides copies all symlinks and all file bytes.
+        let dst_all = dir.join("dst-all");
+        let all_bytes = copy_tree_cow_with_hides(&src, &dst_all, &[]).expect("copy no hides");
+        assert_eq!(all_bytes, 15 + 8 + 7);
+        assert!(fs::symlink_metadata(dst_all.join("sub/link-env")).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

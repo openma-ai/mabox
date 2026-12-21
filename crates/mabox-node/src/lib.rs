@@ -7537,6 +7537,13 @@ impl RuntimeControl for FirecrackerRuntime {
                 .admit_or_wait(estimated_upload_bytes, Duration::from_secs(60))
                 .map_err(FirecrackerRuntimeError::Storage)?;
         }
+        // Pre-flight host disk space (`statvfs`) before Firecracker writes the
+        // staging memory snapshot file, reclaiming remote-backed cold cache
+        // entries first when tight and failing closed (`ENOSPC`) before risking
+        // host rootfs exhaustion.
+        self.storage
+            .preflight_host_disk_space(estimated_upload_bytes, &[])
+            .map_err(FirecrackerRuntimeError::Storage)?;
         let staging_dir = self.sandbox_dir(id).join("staging");
         fs::create_dir_all(&staging_dir).map_err(FirecrackerRuntimeError::Io)?;
         let snapshot_path = staging_dir.join(format!("{}.snapshot.tmp", checkpoint.id));

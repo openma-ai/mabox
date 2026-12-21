@@ -2525,15 +2525,34 @@ mod tests {
     }
 
     #[test]
+    fn probe_erofs_fscache_returns_populated_host_capabilities() {
+        let caps = probe_erofs_fscache();
+        assert!(
+            caps.detail.is_some(),
+            "probe_erofs_fscache must populate host diagnostic detail"
+        );
+        #[cfg(target_os = "linux")]
+        assert_ne!(caps.readiness, ErofsFscacheReadiness::UnsupportedOs);
+    }
+
+    #[test]
     fn resolve_complete_cas_erofs_backing_falls_back_to_chunk_index_and_rejects_non_erofs() {
         let dir = temp_dir("complete-chunk-fallback");
         let src_rootfs = dir.join("src-rootfs");
         fs::create_dir_all(src_rootfs.join("bin")).expect("mkdir bin");
-        fs::write(src_rootfs.join("bin/hello"), b"hello-complete-fallback\n").expect("write hello");
+        fs::write(
+            src_rootfs.join("bin/hello"),
+            vec![b'H'; EROFS_BLOCK_SIZE * 2],
+        )
+        .expect("write hello");
         let erofs_path = dir.join("rootfs.erofs");
         pack_erofs_rootfs(&src_rootfs, &erofs_path, &ErofsPackOptions::default())
             .expect("pack erofs");
         let expected_erofs_bytes = fs::read(&erofs_path).expect("read packed erofs");
+        assert!(
+            expected_erofs_bytes.len() > EROFS_BLOCK_SIZE,
+            "test EROFS image must span >1 block to test truncated cache rejection"
+        );
 
         let non_erofs_path = dir.join("plain.bin");
         fs::write(&non_erofs_path, vec![0x5a_u8; EROFS_BLOCK_SIZE * 2]).expect("write non-erofs");
@@ -2587,9 +2606,23 @@ mod tests {
                 .expect("resolve chunk-only erofs")
                 .expect("chunk-only erofs must be recognized");
         assert!(resolved.is_lazy_chunked());
+
+        // Pre-seed a truncated `.complete` cache file carrying a valid block-0
+        // EROFS superblock (`len != logical`); `prepare_complete_host_backing`
+        // MUST reject the short cache entry and re-hydrate the full image.
+        fs::create_dir_all(&cache_dir).expect("mkdir cold-cache");
+        let complete_cache_path =
+            cache_dir.join(format!("{}.erofs.complete", erofs_ref.digest.as_str()));
+        fs::write(
+            &complete_cache_path,
+            &expected_erofs_bytes[..EROFS_BLOCK_SIZE],
+        )
+        .expect("seed truncated complete erofs cache");
+
         let hydrated = resolved
             .prepare_complete_host_backing()
             .expect("hydrate complete erofs");
+        assert_eq!(hydrated, complete_cache_path);
         assert_eq!(
             fs::read(&hydrated).expect("read hydrated erofs"),
             expected_erofs_bytes

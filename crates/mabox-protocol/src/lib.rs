@@ -2855,6 +2855,17 @@ mod tests {
             decoded_direct,
             Frame::new(7, Payload::ArchiveChunk { data: raw })
         );
+        let exact_max =
+            vec![0_u8; (super::MAX_FRAME_BYTES as usize) - super::BINARY_ARCHIVE_CHUNK_HEADER_LEN];
+        let mut exact_max_wire = Vec::new();
+        super::write_binary_archive_chunk(
+            &mut exact_max_wire,
+            super::CURRENT_VERSION,
+            7,
+            &exact_max,
+        )
+        .expect("binary chunk at exact MAX_FRAME_BYTES must succeed");
+        assert_eq!(exact_max_wire.len(), 4 + (super::MAX_FRAME_BYTES as usize));
         let oversize = vec![0_u8; (super::MAX_FRAME_BYTES as usize) - 10];
         let mut oversize_wire = Vec::new();
         assert!(

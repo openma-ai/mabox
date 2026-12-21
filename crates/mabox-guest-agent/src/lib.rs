@@ -26,7 +26,7 @@ use mabox_protocol::{
 const STREAM_CHUNK_BYTES: usize = 16 * 1024;
 const STREAM_CHANNEL_CAPACITY: usize = 32;
 const MAX_READ_FILE_BYTES: u64 = 512 * 1024;
-const ARCHIVE_CHUNK_BYTES: usize = 1024 * 1024;
+const ARCHIVE_CHUNK_BYTES: usize = 1_048_576;
 const DEFAULT_MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 const DEFAULT_SERVICE_LOG_RING_BYTES: usize = 64 * 1024;
 const DEFAULT_SERVICE_TAIL_LOG_BYTES: usize = 8 * 1024;
@@ -3236,6 +3236,9 @@ impl<W: Write> Write for ArchiveChunkWriter<'_, W> {
         while !src.is_empty() {
             let space = ARCHIVE_CHUNK_BYTES.saturating_sub(self.buf.len());
             let take = src.len().min(space);
+            if take == 0 {
+                return Err(io::Error::other("archive chunk buffer failed to drain"));
+            }
             self.buf.extend_from_slice(&src[..take]);
             src = &src[take..];
             if self.buf.len() >= ARCHIVE_CHUNK_BYTES {
@@ -5397,5 +5400,28 @@ mod tests {
             Payload::GrepMatches { matches, files_searched: 1, truncated: false }
                 if matches.len() == 1 && matches[0].line_number == 1
         ));
+    }
+
+    #[test]
+    fn archive_chunk_writer_emits_1mib_frames_and_enforces_limit() {
+        let mut wire = Vec::new();
+        let mut writer = super::ArchiveChunkWriter::new(77, &mut wire, 2 * 1024 * 1024);
+        let payload = vec![0xAB_u8; super::ARCHIVE_CHUNK_BYTES + 512 * 1024];
+        writer.write_all(&payload).expect("write 1.5 MiB payload");
+        writer.flush().expect("flush trailing chunk");
+        // Writing past max_bytes fails closed without emitting frames.
+        assert!(writer.write_all(&vec![0_u8; 1024 * 1024]).is_err());
+        drop(writer);
+
+        let mut cursor = wire.as_slice();
+        let mut chunks = Vec::new();
+        while let Some(frame) = super::read_frame_opt(&mut cursor).expect("decode archive frame") {
+            assert_eq!(frame.request_id, 77);
+            match frame.payload {
+                Payload::ArchiveChunk { data } => chunks.push(data.len()),
+                other => panic!("unexpected payload: {other:?}"),
+            }
+        }
+        assert_eq!(chunks, vec![1_048_576, 512 * 1024]);
     }
 }

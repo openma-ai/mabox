@@ -3655,8 +3655,13 @@ impl FirecrackerRuntime {
         }
     }
 
-    fn publish_oci_base_rootfs_remote(&self, base_digest: &Digest, logs: &mut Vec<String>) {
-        if !self.storage.has_remote() {
+    fn publish_oci_base_rootfs_remote(
+        &self,
+        base_digest: &Digest,
+        base_blob_from_cache: bool,
+        logs: &mut Vec<String>,
+    ) {
+        if base_blob_from_cache || !self.storage.has_remote() {
             return;
         }
         let rootfs_digest = base_digest.as_str().to_owned();
@@ -4073,9 +4078,7 @@ impl FirecrackerRuntime {
             };
 
             let rootfs_digest = base_blob.digest.as_str().to_owned();
-            if !base_blob_from_cache {
-                self.publish_oci_base_rootfs_remote(&base_blob.digest, &mut logs);
-            }
+            self.publish_oci_base_rootfs_remote(&base_blob.digest, base_blob_from_cache, &mut logs);
             let base_cache_seed = if let Some(parent) = parent {
                 let artifact_seed = parent
                     .cache_key
@@ -16396,8 +16399,20 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
                 .expect("check remote blob"),
             "async import_oci_base_rootfs must not synchronously upload base blob to remote"
         );
+        let mut cached_logs = Vec::new();
+        async_rt.publish_oci_base_rootfs_remote(&async_blob.digest, true, &mut cached_logs);
+        assert!(
+            cached_logs.is_empty(),
+            "cache-hit base rootfs must skip remote publish: {cached_logs:?}"
+        );
+        assert!(
+            !backend
+                .contains_blob(&async_blob.digest)
+                .expect("check remote blob"),
+            "cache-hit base rootfs must not trigger remote publish"
+        );
         let mut async_logs = Vec::new();
-        async_rt.publish_oci_base_rootfs_remote(&async_blob.digest, &mut async_logs);
+        async_rt.publish_oci_base_rootfs_remote(&async_blob.digest, false, &mut async_logs);
         assert!(
             async_logs
                 .iter()
@@ -16520,7 +16535,7 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
             "sync import_oci_base_rootfs must publish base blob synchronously"
         );
         let mut sync_logs = Vec::new();
-        sync_rt.publish_oci_base_rootfs_remote(&sync_blob.digest, &mut sync_logs);
+        sync_rt.publish_oci_base_rootfs_remote(&sync_blob.digest, false, &mut sync_logs);
         assert!(
             !sync_logs
                 .iter()

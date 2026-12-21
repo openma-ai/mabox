@@ -4345,6 +4345,16 @@ fn validated_spec(
     Ok(spec)
 }
 
+fn is_cloud_remote_oci_allowed_for_runtime(runtime_env: Option<&str>, image_ref: &str) -> bool {
+    let runtime_norm = runtime_env.unwrap_or("").trim().to_ascii_lowercase();
+    let scheme_allowed = match runtime_norm.as_str() {
+        "crun" | "gvisor" | "isolate" | "wasmtime" | "workerd" => true,
+        "" | "auto" | "firecracker" => image_ref.starts_with("oci://"),
+        _ => false,
+    };
+    scheme_allowed && mabox_control::is_valid_cloud_remote_oci_image_ref(image_ref)
+}
+
 fn validate_cloud_image_ref(
     image_ref: &str,
     cloud_only: bool,
@@ -4360,14 +4370,9 @@ fn validate_cloud_image_ref(
         "macos" | "macos://default"
     );
     let allowed_dir = mabox_control::is_path_in_allowed_rootfs_dirs(image_ref, allowed_rootfs_dirs);
-    let oci_capable_runtime = env::var("MABOX_RUNTIME").is_ok_and(|raw| {
-        matches!(
-            raw.trim().to_ascii_lowercase().as_str(),
-            "crun" | "gvisor" | "isolate" | "wasmtime" | "workerd"
-        )
-    });
+    let runtime_env = env::var("MABOX_RUNTIME").ok();
     let allowed_remote_oci =
-        oci_capable_runtime && mabox_control::is_valid_cloud_remote_oci_image_ref(image_ref);
+        is_cloud_remote_oci_allowed_for_runtime(runtime_env.as_deref(), image_ref);
     if image_ref == expected
         || profile_rootfs.is_some_and(|allowed| image_ref == allowed)
         || allowed_controlled_macos
@@ -5071,11 +5076,12 @@ mod tests {
     use super::{
         BalloonConfig, ControlClient, DrainReport, FirecrackerRuntimeConfig, HostMemoryInfo,
         HostPreset, HugePagesConfig, IdleBackoff, NodePollRequest, advertised_node_capacity,
-        drain_active_sandboxes, parse_balloon_config, parse_bool_env_default,
-        parse_compression_level, parse_compression_minimum_bytes, parse_control_long_poll_config,
-        parse_huge_pages_env, parse_max_memory_layers, parse_meminfo_total_mib,
-        parse_overcommit_config, parse_uffd_prefetch_pages, runtime_from_storage_backend,
-        sleep_interruptible, validate_cloud_image_ref, validate_storage_config,
+        drain_active_sandboxes, is_cloud_remote_oci_allowed_for_runtime, parse_balloon_config,
+        parse_bool_env_default, parse_compression_level, parse_compression_minimum_bytes,
+        parse_control_long_poll_config, parse_huge_pages_env, parse_max_memory_layers,
+        parse_meminfo_total_mib, parse_overcommit_config, parse_uffd_prefetch_pages,
+        runtime_from_storage_backend, sleep_interruptible, validate_cloud_image_ref,
+        validate_storage_config,
     };
     use mabox_core::{SandboxId, SandboxSpec};
     use mabox_node::{
@@ -5414,6 +5420,55 @@ mod tests {
         assert_eq!(parse_uffd_prefetch_pages(None), 16);
         assert_eq!(parse_uffd_prefetch_pages(Some("0")), 16);
         assert_eq!(parse_uffd_prefetch_pages(Some("32")), 32);
+    }
+
+    #[test]
+    fn cloud_remote_oci_allowed_for_runtime_admits_explicit_firecracker_oci() {
+        assert!(validate_cloud_image_ref("oci://ubuntu:24.04", true, None, &[]).is_ok());
+        assert!(validate_cloud_image_ref("python:3.12-slim", true, None, &[]).is_err());
+        assert!(
+            validate_cloud_image_ref(
+                "oci://169.254.169.254/computeMetadata/v1:latest",
+                true,
+                None,
+                &[]
+            )
+            .is_err()
+        );
+        assert!(is_cloud_remote_oci_allowed_for_runtime(
+            None,
+            "oci://ubuntu:24.04"
+        ));
+        assert!(is_cloud_remote_oci_allowed_for_runtime(
+            Some(""),
+            "oci://ubuntu:24.04"
+        ));
+        assert!(is_cloud_remote_oci_allowed_for_runtime(
+            Some("auto"),
+            "oci://ubuntu:24.04"
+        ));
+        assert!(is_cloud_remote_oci_allowed_for_runtime(
+            Some("firecracker"),
+            "oci://ubuntu:24.04"
+        ));
+        assert!(!is_cloud_remote_oci_allowed_for_runtime(
+            Some("firecracker"),
+            "python:3.12-slim"
+        ));
+        for runtime in ["crun", "gvisor", "isolate", "wasmtime", "workerd"] {
+            assert!(is_cloud_remote_oci_allowed_for_runtime(
+                Some(runtime),
+                "python:3.12-slim"
+            ));
+        }
+        assert!(!is_cloud_remote_oci_allowed_for_runtime(
+            Some("apple-vz"),
+            "oci://ubuntu:24.04"
+        ));
+        assert!(!is_cloud_remote_oci_allowed_for_runtime(
+            Some("firecracker"),
+            "oci://169.254.169.254/v1:latest"
+        ));
     }
 
     #[test]

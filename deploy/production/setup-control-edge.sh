@@ -395,6 +395,30 @@ EOF
     caddy validate --config /etc/caddy/Caddyfile
 }
 
+configure_network_sysctl() {
+    log "Applying production TCP edge sysctls (slow-start-after-idle=0, 16 MiB buffers, best-effort BBR)..."
+    cat > /etc/sysctl.d/90-mabox-edge.conf <<'EOF'
+# Mabox Control/Edge TCP throughput and keep-alive latency tuning
+net.ipv4.tcp_slow_start_after_idle = 0
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.ipv4.tcp_rmem = 4096 131072 16777216
+net.ipv4.tcp_wmem = 4096 131072 16777216
+EOF
+    sysctl --system >/dev/null 2>&1 || true
+
+    # Enable fq + BBR when supported by the host kernel (best-effort, non-fatal).
+    modprobe tcp_bbr >/dev/null 2>&1 || true
+    if sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr; then
+        cat >> /etc/sysctl.d/90-mabox-edge.conf <<'EOF'
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+EOF
+        sysctl -w net.core.default_qdisc=fq >/dev/null 2>&1 || true
+        sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null 2>&1 || true
+    fi
+}
+
 start_and_verify() {
     log "Starting systemd services (mabox-control-server, mabox-edge-proxy, caddy)..."
     systemctl daemon-reload
@@ -437,4 +461,5 @@ generate_pki
 configure_postgres
 write_systemd_services
 configure_caddy_public_tls
+configure_network_sysctl
 start_and_verify

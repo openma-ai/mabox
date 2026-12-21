@@ -731,11 +731,39 @@ class MaboxHttpClient {
           timeout: timeoutMs,
         },
         (res) => {
+          const code = res.statusCode ?? 0;
+          const clHeader = res.headers['content-length'];
+          const expectedLen =
+            code >= 200 && code < 300 && typeof clHeader === 'string' && /^\d+$/.test(clHeader)
+              ? Number(clHeader)
+              : -1;
+          let prealloc: Buffer | undefined =
+            expectedLen > 0 && expectedLen <= EDGE_ARCHIVE_MAX_BYTES
+              ? Buffer.allocUnsafe(expectedLen)
+              : undefined;
+          let preallocOffset = 0;
           const respChunks: Buffer[] = [];
-          res.on('data', (c) => respChunks.push(c));
+          res.on('data', (c: Buffer) => {
+            if (prealloc) {
+              if (preallocOffset + c.length <= prealloc.length) {
+                c.copy(prealloc, preallocOffset);
+                preallocOffset += c.length;
+                return;
+              }
+              if (preallocOffset > 0) {
+                respChunks.push(prealloc.subarray(0, preallocOffset));
+              }
+              prealloc = undefined;
+            }
+            respChunks.push(c);
+          });
           res.on('end', () => {
-            const buf = Buffer.concat(respChunks);
-            const code = res.statusCode ?? 0;
+            const buf =
+              prealloc && preallocOffset === prealloc.length
+                ? prealloc
+                : prealloc && preallocOffset > 0
+                  ? prealloc.subarray(0, preallocOffset)
+                  : Buffer.concat(respChunks);
             if (code >= 200 && code < 300) {
               resolve(buf);
             } else {
@@ -1085,8 +1113,22 @@ function makeSandboxHandle(client: MaboxHttpClient, sbId: string, assignedNodeId
 
   const readFileBuffer = async (absPath: string): Promise<Buffer> => {
     if (client.hasEdgeDataPlane) {
-      // Stream directly via binary `/archive` in a single round-trip (zero base64
-      // overhead and zero wasted 512 KiB `/fs/read` probe+throwaway on large files).
+      // Fast path: raw unframed binary passthrough (`GET /fs/raw` with exact Content-Length).
+      try {
+        return await withTransientEdgeRetry(() =>
+          client.edgeDownloadBytes(
+            `/_mabox/agent/${encodeURIComponent(sbId)}/fs/raw?path=${encodeURIComponent(absPath)}`,
+            300_000,
+          ),
+        );
+      } catch (err: any) {
+        const code = err?.statusCode;
+        if (code !== 404 && code !== 405 && code !== 501) {
+          throw err;
+        }
+      }
+
+      // Compatibility fallback for older Edge binaries lacking `/fs/raw`: binary `/archive`.
       try {
         const tarBuf = await withTransientEdgeRetry(() =>
           client.edgeDownloadBytes(
@@ -1194,6 +1236,26 @@ function makeSandboxHandle(client: MaboxHttpClient, sbId: string, assignedNodeId
           : Buffer.from(String(content), 'utf8');
 
       if (client.hasEdgeDataPlane) {
+        if (buf.length <= EDGE_ARCHIVE_MAX_BYTES) {
+          try {
+            await withTransientEdgeRetry(() =>
+              client.edgeStreamUpload(
+                'PUT',
+                `/_mabox/agent/${encodeURIComponent(sbId)}/fs/raw?path=${encodeURIComponent(absPath)}&create_parents=true`,
+                [buf],
+                'application/octet-stream',
+                300_000,
+              ),
+            );
+            return;
+          } catch (err: any) {
+            const code = err?.statusCode;
+            if (code !== 404 && code !== 405 && code !== 501) {
+              throw err;
+            }
+          }
+        }
+
         if (buf.length <= EDGE_INLINE_WRITE_MAX_BYTES) {
           await withTransientEdgeRetry(() =>
             client.edgeReq('POST', `/_mabox/agent/${encodeURIComponent(sbId)}/fs/write`, {
@@ -1275,6 +1337,22 @@ function makeSandboxHandle(client: MaboxHttpClient, sbId: string, assignedNodeId
 
     async remove(targetPath: string): Promise<void> {
       const absPath = await resolveAbsPath(targetPath);
+      if (client.hasEdgeDataPlane) {
+        try {
+          await withTransientEdgeRetry(() =>
+            client.edgeReq('POST', `/_mabox/agent/${encodeURIComponent(sbId)}/fs/remove`, {
+              path: absPath,
+              recursive: true,
+            }),
+          );
+          return;
+        } catch (err: any) {
+          const code = err?.statusCode;
+          if (code !== 404 && code !== 405 && code !== 501) {
+            throw err;
+          }
+        }
+      }
       const res = await runCommand(`rm -rf ${JSON.stringify(absPath)}`);
       if (res.exitCode !== 0) throw new Error(`remove ${absPath} failed: ${res.stderr}`);
     },

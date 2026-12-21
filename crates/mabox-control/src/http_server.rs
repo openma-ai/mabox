@@ -2382,6 +2382,36 @@ struct EmbeddedAutoscalerConfig {
     driver: Option<Arc<dyn CloudWorkerDriver>>,
 }
 
+fn is_cloud_remote_oci_admitted(
+    image_ref: &str,
+    effective_isolation: &mabox_core::IsolationRequirement,
+    cloud_isolation_policy: Option<&crate::CloudIsolationPolicy>,
+) -> bool {
+    if !crate::is_valid_cloud_remote_oci_image_ref(image_ref) {
+        return false;
+    }
+    let explicit_oci_scheme = image_ref.starts_with("oci://");
+    let class_admits = |cls: mabox_core::IsolationClass| -> bool {
+        match cls {
+            mabox_core::IsolationClass::Isolate
+            | mabox_core::IsolationClass::Container
+            | mabox_core::IsolationClass::UserKernel => true,
+            mabox_core::IsolationClass::MicroVm => explicit_oci_scheme,
+            mabox_core::IsolationClass::DedicatedVm => false,
+        }
+    };
+    if !class_admits(effective_isolation.min_class) {
+        return false;
+    }
+    cloud_isolation_policy.is_none_or(|cp| {
+        cp.allowed_classes.iter().any(|&cls| {
+            class_admits(cls)
+                && cls >= effective_isolation.min_class
+                && effective_isolation.max_class.is_none_or(|max| cls <= max)
+        })
+    })
+}
+
 #[derive(Clone)]
 #[allow(clippy::struct_excessive_bools)]
 struct ServerConfig {
@@ -2890,26 +2920,11 @@ impl ServerConfig {
             let allowed_rootfs_dir =
                 crate::is_path_in_allowed_rootfs_dirs(&spec.image_ref, &self.allowed_rootfs_dirs);
             let effective_isolation = policy.effective_isolation_requirement();
-            let oci_class_requested = matches!(
-                effective_isolation.min_class,
-                mabox_core::IsolationClass::Isolate
-                    | mabox_core::IsolationClass::Container
-                    | mabox_core::IsolationClass::UserKernel
+            let allowed_remote_oci = is_cloud_remote_oci_admitted(
+                &spec.image_ref,
+                &effective_isolation,
+                self.cloud_isolation_policy.as_ref(),
             );
-            let oci_class_permitted = self.cloud_isolation_policy.as_ref().is_none_or(|cp| {
-                cp.allowed_classes.iter().any(|&cls| {
-                    matches!(
-                        cls,
-                        mabox_core::IsolationClass::Isolate
-                            | mabox_core::IsolationClass::Container
-                            | mabox_core::IsolationClass::UserKernel
-                    ) && cls >= effective_isolation.min_class
-                        && effective_isolation.max_class.is_none_or(|max| cls <= max)
-                })
-            });
-            let allowed_remote_oci = oci_class_requested
-                && oci_class_permitted
-                && crate::is_valid_cloud_remote_oci_image_ref(&spec.image_ref);
             let allowed = spec.image_ref == default_rootfs
                 || profile_rootfs.is_some_and(|allowed_rootfs| spec.image_ref == allowed_rootfs)
                 || allowed_template_cas
@@ -2917,7 +2932,7 @@ impl ServerConfig {
                 || allowed_remote_oci;
             if !allowed {
                 return Err(ControlError::InvalidSpec(format!(
-                    "cloud profile only accepts the controlled artifact rootfs {default_rootfs}, an allowlisted rootfs directory, a Ready template CAS rootfs, or a public remote OCI image ref for Isolate/Container/UserKernel workloads"
+                    "cloud profile only accepts the controlled artifact rootfs {default_rootfs}, an allowlisted rootfs directory, a Ready template CAS rootfs, an explicit oci://<public-remote-ref> for MicroVm workloads, or a public remote OCI image ref for Isolate/Container/UserKernel workloads"
                 )));
             }
         }
@@ -26867,7 +26882,8 @@ mod tests {
             String::from_utf8_lossy(&resp_crun.body)
         );
 
-        // 2. Same remote OCI ref MUST remain rejected for default MicroVm (Firecracker).
+        // 2. Bare remote OCI ref MUST remain rejected for default MicroVm (Firecracker),
+        // because Firecracker treats non-`oci://` strings as local rootfs paths.
         let req_microvm = serde_json::to_vec(&serde_json::json!({
             "op": "create",
             "tenant": "acme",
@@ -26886,6 +26902,132 @@ mod tests {
             .dispatch_async("POST", "/v1/command", None, &req_microvm)
             .await;
         assert_eq!(resp_microvm.status, 400);
+
+        // 2b. Explicit `oci://` public remote OCI ref IS admitted for MicroVm (Firecracker),
+        // while SSRF targets with `oci://` prefix remain rejected.
+        let req_microvm_explicit = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "acme",
+            "sandbox": "sb-oci-microvm-explicit",
+            "spec": {
+                "image_ref": "oci://ubuntu:24.04",
+                "vcpu_count": 1,
+                "memory_mib": 512,
+                "renewal_window_ms": 5_000,
+            },
+            "idempotency_key": "idem-oci-microvm-explicit",
+            "now_unix_ms": now,
+        }))
+        .expect("json");
+        let resp_microvm_explicit = server
+            .dispatch_async("POST", "/v1/command", None, &req_microvm_explicit)
+            .await;
+        assert_eq!(
+            resp_microvm_explicit.status,
+            200,
+            "expected explicit oci:// MicroVm create to succeed: {}",
+            String::from_utf8_lossy(&resp_microvm_explicit.body)
+        );
+
+        let req_microvm_ssrf = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "acme",
+            "sandbox": "sb-oci-microvm-ssrf",
+            "spec": {
+                "image_ref": "oci://169.254.169.254/computeMetadata/v1:latest",
+                "vcpu_count": 1,
+                "memory_mib": 512,
+                "renewal_window_ms": 5_000,
+            },
+            "idempotency_key": "idem-oci-microvm-ssrf",
+            "now_unix_ms": now,
+        }))
+        .expect("json");
+        let resp_microvm_ssrf = server
+            .dispatch_async("POST", "/v1/command", None, &req_microvm_ssrf)
+            .await;
+        assert_eq!(resp_microvm_ssrf.status, 400);
+
+        // Pure helper unit assertions for every isolation class & policy bound.
+        let policy_microvm_only = CloudIsolationPolicy {
+            allowed_classes: vec![IsolationClass::MicroVm],
+            trusted_internal_cluster: false,
+        };
+        let policy_container_only = CloudIsolationPolicy {
+            allowed_classes: vec![IsolationClass::Container],
+            trusted_internal_cluster: false,
+        };
+        let req_isolate = mabox_core::IsolationRequirement {
+            min_class: IsolationClass::Isolate,
+            max_class: None,
+            ..Default::default()
+        };
+        let req_microvm_iso = mabox_core::IsolationRequirement::default();
+        let req_container_only = mabox_core::IsolationRequirement {
+            min_class: IsolationClass::Container,
+            max_class: Some(IsolationClass::Container),
+            ..Default::default()
+        };
+        let req_user_kernel = mabox_core::IsolationRequirement {
+            min_class: IsolationClass::UserKernel,
+            max_class: None,
+            ..Default::default()
+        };
+        let req_dedicated_vm = mabox_core::IsolationRequirement {
+            min_class: IsolationClass::DedicatedVm,
+            max_class: None,
+            ..Default::default()
+        };
+        assert!(super::is_cloud_remote_oci_admitted(
+            "python:3.12-slim",
+            &req_isolate,
+            None,
+        ));
+        assert!(super::is_cloud_remote_oci_admitted(
+            "python:3.12-slim",
+            &req_container_only,
+            Some(&policy_container_only),
+        ));
+        assert!(super::is_cloud_remote_oci_admitted(
+            "python:3.12-slim",
+            &req_user_kernel,
+            None,
+        ));
+        assert!(super::is_cloud_remote_oci_admitted(
+            "oci://ubuntu:24.04",
+            &req_microvm_iso,
+            Some(&policy_microvm_only),
+        ));
+        assert!(super::is_cloud_remote_oci_admitted(
+            "oci://ubuntu:24.04",
+            &req_microvm_iso,
+            None,
+        ));
+        assert!(!super::is_cloud_remote_oci_admitted(
+            "oci://ubuntu:24.04",
+            &req_microvm_iso,
+            Some(&policy_container_only),
+        ));
+        assert!(!super::is_cloud_remote_oci_admitted(
+            "python:3.12-slim",
+            &req_microvm_iso,
+            Some(&policy_microvm_only),
+        ));
+        assert!(!super::is_cloud_remote_oci_admitted(
+            "oci://ubuntu:24.04",
+            &req_container_only,
+            Some(&policy_microvm_only),
+        ));
+        assert!(!super::is_cloud_remote_oci_admitted(
+            "python:3.12-slim",
+            &req_user_kernel,
+            Some(&policy_container_only),
+        ));
+        assert!(!super::is_cloud_remote_oci_admitted(
+            "oci://ubuntu:24.04",
+            &req_dedicated_vm,
+            None,
+        ));
 
         // 3. SSRF / local layout / plaintext HTTP / bare CAS refs rejected even for Container.
         for (idx, bad_ref) in [

@@ -1,0 +1,67 @@
+{
+  "schema_version": "1.0",
+  "run_id": "2026-12-21_fs-raw-passthrough-and-mux-window",
+  "timestamp_utc": "2026-12-21T05:41:28Z",
+  "profile": "exploratory",
+  "git": {
+    "commit": "cf2da200",
+    "branch": "perf/fs-raw-passthrough-and-mux-window",
+    "baseline_ref": "origin/main"
+  },
+  "paper_provenance": {
+    "paper_tracks": ["runtime", "storage"],
+    "baseline_ref": "origin/main",
+    "candidate_sha": "cf2da200",
+    "target_figure_or_table": "runtime:FsRawPassthroughAndMuxWindowAblation (OFF main 256 KiB MaboxMux + /archive tar + exec rm -rf vs ON 4 MiB MaboxMux + /fs/raw zero-framing passthrough + native /fs/remove)",
+    "tenancy_sku": "Single-Host Cloud VM Engineering Ablation (Vultr ewr vhp-8c-16gb-intel; non-production single-variable ablation)",
+    "storage_tier": "Local NVMe + Real TCP EdgeProxyHandle <-> MaboxMux <-> GuestAgent (64 MiB download/upload + file remove)",
+    "hardware_sku": "Vultr vhp-8c-16gb-intel (8 vCPU Intel Xeon Cascadelake, 15.6 GiB RAM, ewr)",
+    "virtualization_detail": "cloud_vm_linux_6.8",
+    "kernel_version": "6.8.0-155-generic",
+    "region": "ewr",
+    "object_store": "cloudflare-r2-enam",
+    "repro_command": "mabox-lab pipeline --base main --head perf/fs-raw-passthrough-and-mux-window --pkg mabox-node --kind instance --plan vhp-8c-16gb-intel --region ewr"
+  },
+  "environment": {
+    "provider": "vultr",
+    "region": "ewr",
+    "instance_type": "vhp-8c-16gb-intel",
+    "virtualization": "l1_nested_kvm",
+    "cpu_model": "Intel Xeon Processor (Cascadelake)",
+    "vcpus": 8,
+    "memory_gib": 15.6,
+    "kernel": "6.8.0-155-generic",
+    "object_store_provider": "s3",
+    "object_store_bucket": "mabox-lab-tmp-enam-mlabac4fc1b7"
+  },
+  "production_checks": {
+    "postgres_normalized": false,
+    "mtls_and_token_auth": false,
+    "tap_and_nftables_firewall": false,
+    "memory_guardrail_85pct": true,
+    "real_remote_object_store": true,
+    "multi_node_private_network": false,
+    "single_hardware_profile": true
+  },
+  "pricing": {
+    "host_hourly_usd": 0.1429,
+    "active_2c_2g_slots_100pct": 4
+  },
+  "suites": {
+    "fs_raw_passthrough_and_mux_window": {
+      "fs_download_64mib_off_ms": 77.154,
+      "fs_download_64mib_on_ms": 45.79,
+      "fs_download_64mib_speedup_x": 1.69,
+      "fs_download_64mib_off_mbps": 829.508,
+      "fs_download_64mib_on_mbps": 1397.7,
+      "fs_upload_64mib_off_ms": 66.421,
+      "fs_upload_64mib_on_ms": 47.235,
+      "fs_upload_64mib_speedup_x": 1.41,
+      "fs_upload_64mib_off_mbps": 963.555,
+      "fs_upload_64mib_on_mbps": 1354.941,
+      "fs_remove_off_ms": 1.902,
+      "fs_remove_on_ms": 0.279,
+      "fs_remove_speedup_x": 6.82
+    }
+  }
+}

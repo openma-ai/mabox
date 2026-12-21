@@ -161,6 +161,13 @@ fn vm_artifact_and_dev_rootfs_scripts_expose_consistent_container_kernel_modules
     );
     assert!(dev_pkgs.iter().any(|p| p == "iptables"));
     assert!(dev_pkgs.iter().any(|p| p == "kmod"));
+    assert!(dev_pkgs.iter().any(|p| p == "docker.io"));
+    assert!(dev_pkgs.iter().any(|p| p == "fuse3"));
+    assert!(dev_pkgs.iter().any(|p| p == "fuse-overlayfs"));
+    assert!(
+        dev_json["size_mib"].as_u64().unwrap_or(0) >= 24_576,
+        "dev-rootfs.ext4 default size_mib must leave >14 GiB free (GitHub Actions floor) after toolchain + docker.io install"
+    );
 
     // Dry-run validation must succeed cleanly on any POSIX host without root/docker.
     let dry_run = Command::new("bash")

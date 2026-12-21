@@ -10,7 +10,7 @@
 #   - `git`, `curl`, `ca-certificates`, `tar`, `unzip`, `zstd`, `fio`
 #   - `python3` (`python3-venv`, `python3-pip`), `sqlite3`
 #   - `build-essential` (`gcc`, `g++`, `make`, `libc6-dev`), `pkg-config`, `libssl-dev`, `libasound2-dev`, `libdbus-1-dev`
-#   - Standard sandbox network/shell utilities (`iproute2`, `iputils-ping`, `iptables`, `kmod`, `jq`, `procps`, `openssh-client`)
+#   - Standard sandbox network/shell & container utilities (`iproute2`, `iputils-ping`, `iptables`, `kmod`, `jq`, `procps`, `openssh-client`, `docker.io`, `fuse3`, `fuse-overlayfs`)
 #
 # STRICT ANTI-GAMING CONTRACT:
 #   This image contains ONLY general-purpose developer toolchain packages.
@@ -22,12 +22,13 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUTPUT_ROOTFS="${MABOX_DEV_ROOTFS_OUT:-${ROOT_DIR}/dev-rootfs.ext4}"
-# Default 16 GiB: the GitHub Actions hosted-runner disk floor (14 GB) is the
-# de-facto baseline coding agents and CI jobs assume (`npm`/`bun install` +
-# native addon builds of large monorepos exhaust 4 GiB). The image is sparse
+# Default 24 GiB: the GitHub Actions hosted-runner disk floor (14 GB free) is
+# the de-facto baseline coding agents and CI jobs assume (`npm`/`bun install` +
+# native addon builds of large monorepos + nested Docker layers exhaust 16 GiB
+# once Node 24, Rust, Bun, and docker.io are installed). The image is sparse
 # with lazily initialised inode tables/journal, so on-disk and reflink/clone
 # cost stays ~= the used bytes and zero chunks are deduplicated remotely.
-ROOTFS_SIZE_MIB="${MABOX_DEV_ROOTFS_SIZE_MIB:-16384}"
+ROOTFS_SIZE_MIB="${MABOX_DEV_ROOTFS_SIZE_MIB:-24576}"
 DEBIAN_SUITE="${MABOX_DEBIAN_SUITE:-bookworm}"
 DEBIAN_MIRROR="${MABOX_DEBIAN_MIRROR:-http://deb.debian.org/debian}"
 NODE_MAJOR="${MABOX_NODE_MAJOR:-24}"
@@ -64,6 +65,9 @@ STANDARD_DEV_APT_PACKAGES=(
     openssh-client
     gnupg
     xz-utils
+    docker.io
+    fuse3
+    fuse-overlayfs
 )
 
 # Minimal container runtime kernel modules required by dockerd / containerd /
@@ -104,7 +108,7 @@ build-essential, and static mabox-guest-agent as /sbin/mabox-init.
 
 Options:
   --output <path>       Output ext4 file path (default: ./dev-rootfs.ext4)
-  --size-mib <int>      Sparse ext4 image size in MiB (default: 16384)
+  --size-mib <int>      Sparse ext4 image size in MiB (default: 24576)
   --arch <arch>         Target arch: x86_64/amd64 or aarch64/arm64
   --guest-agent <path>         Path to pre-built static Linux mabox-guest-agent binary
   --kernel-modules-dir <path>  Optional Debian/Linux /lib/modules/<kver> tree to stage minimal container modules from
@@ -318,6 +322,12 @@ if [[ "$METHOD" == "debootstrap" ]]; then
     mount -t sysfs sysfs "${ROOTFS_DIR}/sys"
     cp /etc/resolv.conf "${ROOTFS_DIR}/etc/resolv.conf"
 
+    cat > "${ROOTFS_DIR}/usr/sbin/policy-rc.d" <<'EOF'
+#!/bin/sh
+exit 101
+EOF
+    chmod 0755 "${ROOTFS_DIR}/usr/sbin/policy-rc.d"
+
     chroot "$ROOTFS_DIR" /usr/bin/env DEBIAN_FRONTEND=noninteractive bash -euo pipefail -c "
         apt-get update
         apt-get install -y --no-install-recommends ${STANDARD_DEV_APT_PACKAGES[*]}
@@ -341,10 +351,17 @@ if [[ "$METHOD" == "debootstrap" ]]; then
         test -x /usr/local/cargo/bin/cargo-clippy
         command -v pnpm >/dev/null
         command -v fio >/dev/null
+        command -v dockerd >/dev/null
+        command -v docker >/dev/null
+        command -v containerd >/dev/null
+        command -v runc >/dev/null
+        command -v fuse-overlayfs >/dev/null
+        command -v fusermount3 >/dev/null
         apt-get clean
         rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* /root/.npm /root/.cache /root/.bun \
             /usr/local/share/.cache /usr/local/cargo/registry /usr/local/cargo/git
     "
+    rm -f "${ROOTFS_DIR}/usr/sbin/policy-rc.d"
 
     umount -lf "${ROOTFS_DIR}/dev" || true
     umount -lf "${ROOTFS_DIR}/proc" || true
@@ -376,6 +393,12 @@ RUN apt-get update \\
     && test -x /usr/local/cargo/bin/cargo-clippy \\
     && command -v pnpm >/dev/null \\
     && command -v fio >/dev/null \\
+    && command -v dockerd >/dev/null \\
+    && command -v docker >/dev/null \\
+    && command -v containerd >/dev/null \\
+    && command -v runc >/dev/null \\
+    && command -v fuse-overlayfs >/dev/null \\
+    && command -v fusermount3 >/dev/null \\
     && apt-get clean \\
     && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* /root/.npm /root/.cache /root/.bun /usr/local/share/.cache /usr/local/cargo/registry /usr/local/cargo/git
 EOF

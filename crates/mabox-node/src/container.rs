@@ -3329,6 +3329,13 @@ mod tests {
         // Path traversal hide patterns are rejected fail-closed.
         let bad = materialize_shadow_copy(&repo, &dir.0.join("bad"), &["../escape".to_owned()]);
         assert!(bad.is_err());
+        assert!(normalize_hide_pattern("").is_err());
+        assert!(normalize_hide_pattern("/etc/passwd").is_err());
+        assert!(normalize_hide_pattern("../escape").is_err());
+        assert_eq!(
+            normalize_hide_pattern("./secrets/").expect("normalize"),
+            "secrets"
+        );
     }
 
     #[cfg(unix)]
@@ -3435,6 +3442,10 @@ mod tests {
         runtime.destroy(&child_id).expect("destroy child");
         runtime.destroy(&sb_id).expect("destroy parent");
         assert!(runtime.take_last_telemetry(&sb_id).is_some());
+        assert!(
+            runtime.take_last_telemetry(&sb_id).is_none(),
+            "take_last_telemetry must consume and return None on second call"
+        );
 
         let log = fs::read_to_string(&log_file).expect("read engine log");
         assert!(log.contains("run -d"));
@@ -3546,6 +3557,10 @@ mod tests {
                 .as_deref()
                 .is_some_and(|key| !key.is_empty()),
             "metadata-only template build must populate cache_key"
+        );
+        assert!(
+            !out_meta.logs.is_empty(),
+            "metadata-only template build must emit build logs"
         );
 
         // 2. `--no-snapshot` with `--run` commits a container image tag WITHOUT golden_snapshot.

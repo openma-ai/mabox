@@ -2221,7 +2221,7 @@ impl ManagedRuntime {
                     .ok()
                     .and_then(|raw| raw.trim().parse::<u64>().ok())
                     .filter(|secs| *secs > 0)
-                    .unwrap_or(24 * 60 * 60);
+                    .unwrap_or(86_400);
                 let report = runtime
                     .gc_local_artifacts(&HashSet::new(), std::time::Duration::from_secs(ttl_secs))
                     .map_err(ManagedRuntimeError::Container)?;
@@ -4275,16 +4275,29 @@ Pages occupied by compressor:                 200000.
             )
         });
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_running_proc = false;
         let mut signaled = GuestExecSignalResult::default();
         while std::time::Instant::now() < deadline {
-            if let Ok(res) = lns_handle.signal_exec(None, Some("op-501"), ExecSignal::Kill)
-                && res.delivered
+            if lns_handle
+                .list_processes()
+                .expect("ConcurrentExecHandle::list_processes")
+                .iter()
+                .any(|p| p.exec_id.as_deref() == Some("op-501"))
             {
-                signaled = res;
-                break;
+                saw_running_proc = true;
+                if let Ok(res) = lns_handle.signal_exec(None, Some("op-501"), ExecSignal::Kill)
+                    && res.delivered
+                {
+                    signaled = res;
+                    break;
+                }
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+        assert!(
+            saw_running_proc,
+            "ConcurrentExecHandle::list_processes must report running op-501"
+        );
         assert!(
             signaled.delivered && signaled.pid.is_some(),
             "ConcurrentExecHandle::signal_exec must deliver real signal"
@@ -4321,6 +4334,17 @@ Pages occupied by compressor:                 200000.
                 .expect("read uploaded")
                 .data,
             b"from-rt-tar"
+        );
+        let mut dl_bytes = Vec::new();
+        let dl_stats = lns_handle
+            .archive_download("/up-dir/uploaded.txt", None, &mut |chunk| {
+                dl_bytes.extend_from_slice(chunk);
+                Ok(())
+            })
+            .expect("ConcurrentExecHandle::archive_download");
+        assert!(
+            dl_stats.total_bytes > 0 && dl_stats.entries == 1 && !dl_bytes.is_empty(),
+            "ConcurrentExecHandle::archive_download must stream non-empty archive"
         );
 
         let host_copy = dir.join("copy.bin");
@@ -4423,6 +4447,141 @@ Pages occupied by compressor:                 200000.
                 )
                 .is_none()
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn managed_runtime_crun_missing_pipe_exec_and_env_guarded_gc_and_wsl_distro() {
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-rt-env-guard-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        if let Ok(mode) = std::env::var("MABOX_TEST_RT_ENV_MODE") {
+            match mode.as_str() {
+                "gc_zero_ttl" => {
+                    let fake_docker = dir.join("docker.sh");
+                    crate::test_script_util::write_executable_test_script(
+                        &fake_docker,
+                        "#!/bin/sh\nexit 0\n",
+                    );
+                    let ctr_state = dir.join("state");
+                    let cp_dir = ctr_state.join("container-checkpoints/fresh-sb");
+                    std::fs::create_dir_all(&cp_dir).expect("mkdir cp_dir");
+                    std::fs::write(
+                        cp_dir.join("cp-fresh.json"),
+                        r#"{"source_sandbox":"fresh-sb","checkpoint_id":"cp-fresh","image_tag":"mabox-cp-fresh:latest","vcpu_count":1,"memory_mib":256,"policy":{}}"#,
+                    )
+                    .expect("write fresh cp");
+                    let ctr_managed = ManagedRuntime::Container(Box::new(ContainerRuntime::new(
+                        crate::ContainerRuntimeConfig::new(&fake_docker, &ctr_state),
+                    )));
+                    let gc = ctr_managed
+                        .run_local_gc(SystemTime::now())
+                        .expect("gc")
+                        .expect("some report");
+                    // MABOX_LOCAL_GC_TTL_SECS=0 must be ignored (fallback to 86400s),
+                    // so a freshly created checkpoint must NOT be deleted.
+                    assert_eq!(gc.deleted_blobs, 0);
+                }
+                "wsl_blank_distro" => {
+                    let wsl = ManagedRuntime::Wsl(Box::new(crate::WslRuntime::new(
+                        crate::WslRuntimeConfig::new(dir.join("wsl")),
+                    )));
+                    let spec = wsl
+                        .local_pipe_exec_spec(
+                            &SandboxId::new("sb-wsl").expect("id"),
+                            "/bin/echo",
+                            &["hi".to_owned()],
+                            None,
+                            &std::collections::BTreeMap::new(),
+                        )
+                        .expect("wsl pipe spec");
+                    assert_eq!(spec.program, "wsl.exe");
+                    assert!(
+                        !spec.args.contains(&"-d".to_owned()),
+                        "blank MABOX_WSL_DISTRO must NOT emit -d flag: {:?}",
+                        spec.args
+                    );
+                }
+                "wsl_named_distro" => {
+                    let wsl = ManagedRuntime::Wsl(Box::new(crate::WslRuntime::new(
+                        crate::WslRuntimeConfig::new(dir.join("wsl")),
+                    )));
+                    let spec = wsl
+                        .local_pipe_exec_spec(
+                            &SandboxId::new("sb-wsl").expect("id"),
+                            "/bin/echo",
+                            &["hi".to_owned()],
+                            Some("/work"),
+                            &std::collections::BTreeMap::new(),
+                        )
+                        .expect("wsl pipe spec");
+                    assert_eq!(spec.program, "wsl.exe");
+                    assert_eq!(
+                        &spec.args[..2],
+                        &["-d".to_owned(), "Ubuntu-24.04".to_owned()]
+                    );
+                }
+                other => panic!("unexpected mode {other}"),
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        // 1. Crun local_pipe_exec_spec must return None when sandbox is absent (kills `!` deletion).
+        let crun = ManagedRuntime::Crun(Box::new(
+            CrunRuntime::new(crate::CrunRuntimeConfig::new(
+                dir.join("crun"),
+                dir.join("rootfs"),
+            ))
+            .expect("crun runtime"),
+        ));
+        assert!(
+            crun.local_pipe_exec_spec(
+                &SandboxId::new("missing-crun-sb").expect("id"),
+                "/bin/true",
+                &[],
+                None,
+                &std::collections::BTreeMap::new(),
+            )
+            .is_none()
+        );
+
+        // 2. Env-gated probes via safe child re-exec (zero unsafe set_var).
+        let exe = std::env::current_exe().expect("current exe");
+        let test_name = "runtime::tests::managed_runtime_crun_missing_pipe_exec_and_env_guarded_gc_and_wsl_distro";
+        let cases: &[(&str, &[(&str, &str)])] = &[
+            ("gc_zero_ttl", &[("MABOX_LOCAL_GC_TTL_SECS", "0")]),
+            ("wsl_blank_distro", &[("MABOX_WSL_DISTRO", "   ")]),
+            ("wsl_named_distro", &[("MABOX_WSL_DISTRO", "Ubuntu-24.04")]),
+        ];
+        for (mode, envs) in cases {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.arg("--exact")
+                .arg(test_name)
+                .env_remove("MABOX_LOCAL_GC_TTL_SECS")
+                .env_remove("MABOX_WSL_DISTRO")
+                .env("MABOX_TEST_RT_ENV_MODE", mode);
+            for (k, v) in *envs {
+                cmd.env(k, v);
+            }
+            let out = cmd.output().expect("spawn env probe");
+            assert!(
+                out.status.success(),
+                "env probe {mode} failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -3134,7 +3134,10 @@ impl ControlClient {
         loop {
             let mut line = String::new();
             let n = reader.read_line(&mut line)?;
-            if n == 0 || line == "\r\n" || line == "\n" {
+            if n == 0 {
+                break;
+            }
+            if line.trim_end_matches(['\r', '\n']).is_empty() {
                 break;
             }
             if let Some((name, val)) = line.split_once(':') {
@@ -6159,7 +6162,7 @@ MemAvailable:   12000000 kB
                 let path = first_line.split_whitespace().nth(1).unwrap_or("");
                 let resp: Vec<u8> = match path {
                     "/ok-cl" => {
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello-blob!"
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nTransfer-Encoding: identity\r\nConnection: close\r\n\r\nhello-blob!"
                             .to_vec()
                     }
                     "/ok-lf" => b"HTTP/1.1 200 OK\nContent-Length: 4\n\nabcd".to_vec(),

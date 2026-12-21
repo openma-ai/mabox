@@ -2170,7 +2170,24 @@ mod tests {
             active_execs: Arc::new(Mutex::new(HashMap::new())),
         };
 
-        // 1. exec_streaming happy path + timeout exit_code 124.
+        // 0. Guard exact archive/output byte cap constants against arithmetic mutations.
+        assert_eq!(MAX_EXEC_OUTPUT_BYTES, 16_777_216);
+        assert_eq!(DEFAULT_MAX_ARCHIVE_BYTES, 268_435_456);
+
+        // 1. exec & exec_streaming happy path + timeout exit_code 124.
+        let direct_ok = handle
+            .exec(&ExecRequest {
+                request_id: 9,
+                program: "/bin/echo".to_owned(),
+                args: vec!["hi".to_owned()],
+                cwd: None,
+                env: BTreeMap::new(),
+                timeout_ms: Some(2_000),
+            })
+            .expect("exec ok");
+        assert_eq!(direct_ok.exit_code, 0);
+        assert_eq!(direct_ok.stdout, b"mock-nsenter-ok\n");
+
         let mut streamed = Vec::new();
         let ok = handle
             .exec_streaming(
@@ -2600,6 +2617,30 @@ mod tests {
             .expect("build_template_with_parent");
         assert!(built.golden_snapshot.is_some());
         assert!(built.rootfs_digest.is_none());
+        assert!(built.cache_key.is_some());
+
+        let parent_record: mabox_control::ResolvedParentTemplate = serde_json::from_str(
+            r#"{
+                "template_id": "lns-tmpl",
+                "version": 1,
+                "resolved_oci_digest": "sha256:lnsparent1234"
+            }"#,
+        )
+        .expect("parent template record");
+        let child_built = rt
+            .build_template_with_parent(
+                "acme",
+                "lns-tmpl-child",
+                1,
+                &tmpl_spec,
+                Some(&parent_record),
+            )
+            .expect("build_template_with_parent child");
+        assert_eq!(
+            child_built.resolved_oci_digest.as_deref(),
+            Some("sha256:lnsparent1234")
+        );
+        assert!(child_built.cache_key.is_some());
 
         drop(rt);
         let _ = fs::remove_dir_all(&dir);

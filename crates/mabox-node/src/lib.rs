@@ -16473,7 +16473,7 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
                 sandbox_id: "sb-golden-async".to_owned(),
                 checkpoint_id: "cp-async".to_owned(),
                 blobs: vec![
-                    async_blob.digest,
+                    async_blob.digest.clone(),
                     rw_blob.digest,
                     vm_blob.digest,
                     mem_blob.digest,
@@ -16568,6 +16568,37 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
                 .runtime_compat
                 .as_ref(),
             Some(&compat)
+        );
+
+        // 3. Direct build_template_with_parent invocation on a step-less local rootfs
+        //    imports the rootfs without booting a VM and returns its CAS digest.
+        let mut build_rt = async_rt;
+        let local_spec = mabox_control::TemplateSpec {
+            base_image: async_ext4_path.to_string_lossy().into_owned(),
+            base_template_id: None,
+            isolation_class: None,
+            steps: Vec::new(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            disk_size_mib: None,
+            arch: "amd64".to_owned(),
+            pool: "default".to_owned(),
+            build_network_allowed_hosts: Vec::new(),
+            registry_auth_ref: None,
+            bake_snapshot: false,
+            profile: None,
+            harness: None,
+            auto_prewarm: false,
+            prewarm_replicas: None,
+            gpu_count: 0,
+            dockerfile: None,
+        };
+        let built = build_rt
+            .build_template_with_parent("acme", "local-fast", 1, &local_spec, None)
+            .expect("step-less local template build");
+        assert_eq!(
+            built.rootfs_digest.as_deref(),
+            Some(async_blob.digest.as_str())
         );
 
         let _ = std::fs::remove_dir_all(&root);

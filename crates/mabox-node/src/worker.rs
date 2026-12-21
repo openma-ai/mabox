@@ -4238,13 +4238,30 @@ async fn execute_template_build_dispatch<T: ControlTransport>(
     ctx.op_done_notify.notify_one();
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CloudRemoteOciMode {
+    Disabled,
+    ExplicitOciSchemeOnly,
+    AnyRegistryRef,
+}
+
+fn cloud_remote_oci_mode(backend: crate::RuntimeBackendKind) -> CloudRemoteOciMode {
+    match backend {
+        crate::RuntimeBackendKind::Crun
+        | crate::RuntimeBackendKind::GVisor
+        | crate::RuntimeBackendKind::Isolate => CloudRemoteOciMode::AnyRegistryRef,
+        crate::RuntimeBackendKind::Firecracker => CloudRemoteOciMode::ExplicitOciSchemeOnly,
+        _ => CloudRemoteOciMode::Disabled,
+    }
+}
+
 fn validate_apply_spec(
     request: &NodeApplyRequest,
     profiles: &ProfileCatalog,
     cloud_only: bool,
     cloud_artifact_rootfs: &str,
     allowed_rootfs_dirs: &[PathBuf],
-    allow_remote_oci_refs: bool,
+    remote_oci_mode: CloudRemoteOciMode,
 ) -> Result<SandboxSpec, String> {
     let spec = request.spec.to_spec().map_err(|error| error.to_string())?;
     if !cloud_only {
@@ -4266,10 +4283,17 @@ fn validate_apply_spec(
     let allowed_rootfs_dir =
         mabox_control::is_path_in_allowed_rootfs_dirs(&spec.image_ref, allowed_rootfs_dirs);
     // For cloud OCI-capable nodes (`crun`, `gVisor`, `Isolate`), admit public
-    // remote OCI registry references (`python:3.12-slim`, `ghcr.io/org/app:v1`),
-    // while strictly rejecting local host paths (`oci-layout:///...`, `/...`),
-    // plaintext `http://`, and loopback/private/IMDS SSRF targets.
-    let allowed_remote_oci = allow_remote_oci_refs
+    // remote OCI registry references (`python:3.12-slim`, `ghcr.io/org/app:v1`);
+    // for Firecracker microVM nodes, admit explicit `oci://<public-remote-ref>`
+    // references (`oci://ubuntu:24.04`) while continuing to reject bare strings,
+    // local host paths (`oci-layout:///...`, `/...`), plaintext `http://`, and
+    // loopback/private/IMDS SSRF targets.
+    let remote_oci_scheme_allowed = match remote_oci_mode {
+        CloudRemoteOciMode::Disabled => false,
+        CloudRemoteOciMode::ExplicitOciSchemeOnly => spec.image_ref.starts_with("oci://"),
+        CloudRemoteOciMode::AnyRegistryRef => true,
+    };
+    let allowed_remote_oci = remote_oci_scheme_allowed
         && mabox_control::is_valid_cloud_remote_oci_image_ref(&spec.image_ref)
         && matches!(
             mabox_oci::OciSource::parse(&spec.image_ref),
@@ -4538,19 +4562,14 @@ async fn execute_command_dispatch<T: ControlTransport>(
                 && !currently_dormant
                 && let Some(handler) = &dormant_handler
             {
-                let allow_remote_oci = matches!(
-                    node.agent().runtime().backend_kind(),
-                    crate::RuntimeBackendKind::Crun
-                        | crate::RuntimeBackendKind::GVisor
-                        | crate::RuntimeBackendKind::Isolate
-                );
+                let remote_oci_mode = cloud_remote_oci_mode(node.agent().runtime().backend_kind());
                 let event = match validate_apply_spec(
                     &dispatch.request,
                     &profiles,
                     cloud_only,
                     &cloud_rootfs,
                     &allowed_rootfs_dirs,
-                    allow_remote_oci,
+                    remote_oci_mode,
                 ) {
                     Ok(spec) => {
                         let base_dir = node
@@ -4816,19 +4835,14 @@ async fn execute_command_dispatch<T: ControlTransport>(
                 }
             }
 
-            let allow_remote_oci = matches!(
-                node.agent().runtime().backend_kind(),
-                crate::RuntimeBackendKind::Crun
-                    | crate::RuntimeBackendKind::GVisor
-                    | crate::RuntimeBackendKind::Isolate
-            );
+            let remote_oci_mode = cloud_remote_oci_mode(node.agent().runtime().backend_kind());
             let mut event = match validate_apply_spec(
                 &dispatch.request,
                 &profiles,
                 cloud_only,
                 &cloud_rootfs,
                 &allowed_rootfs_dirs,
-                allow_remote_oci,
+                remote_oci_mode,
             ) {
                 Ok(spec) => {
                     let mut effective_policy = dispatch.request.spec.policy.clone();
@@ -10606,5 +10620,132 @@ mod tests {
         let _ = shutdown_tx.send(true);
         let _ = worker_handle.await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cloud_remote_oci_mode_maps_runtime_backends() {
+        use super::{CloudRemoteOciMode, cloud_remote_oci_mode};
+
+        assert_eq!(
+            cloud_remote_oci_mode(crate::RuntimeBackendKind::Crun),
+            CloudRemoteOciMode::AnyRegistryRef
+        );
+        assert_eq!(
+            cloud_remote_oci_mode(crate::RuntimeBackendKind::GVisor),
+            CloudRemoteOciMode::AnyRegistryRef
+        );
+        assert_eq!(
+            cloud_remote_oci_mode(crate::RuntimeBackendKind::Isolate),
+            CloudRemoteOciMode::AnyRegistryRef
+        );
+        assert_eq!(
+            cloud_remote_oci_mode(crate::RuntimeBackendKind::Firecracker),
+            CloudRemoteOciMode::ExplicitOciSchemeOnly
+        );
+        assert_eq!(
+            cloud_remote_oci_mode(crate::RuntimeBackendKind::InMemory),
+            CloudRemoteOciMode::Disabled
+        );
+    }
+
+    #[test]
+    fn cloud_only_validate_apply_spec_admits_explicit_oci_for_firecracker_and_blocks_ssrf() {
+        use super::{CloudRemoteOciMode, validate_apply_spec};
+
+        let make_req = |image_ref: &str| NodeApplyRequest {
+            command: NodeCommand {
+                operation_id: "op-1".to_owned(),
+                sandbox: "sb-1".to_owned(),
+                generation: 1,
+                kind: NodeCommandKind::Start,
+                fence_token: 1,
+            },
+            spec: NodeSpec {
+                image_ref: image_ref.to_owned(),
+                vcpu_count: 1,
+                memory_mib: 512,
+                disk_size_mib: None,
+                hard_ttl_ms: None,
+                lease_ttl_ms: None,
+                renewal_window_ms: 5_000,
+                policy: SandboxPolicy::default(),
+            },
+            peer_hints: Vec::new(),
+            local_only_checkpoint: false,
+            eager_peer_handoff: false,
+        };
+        let profiles = ProfileCatalog::default();
+
+        // Firecracker (`ExplicitOciSchemeOnly`): admits explicit `oci://` public ref, rejects bare & SSRF.
+        assert!(
+            validate_apply_spec(
+                &make_req("oci://ubuntu:24.04"),
+                &profiles,
+                true,
+                "/rootfs.ext4",
+                &[],
+                CloudRemoteOciMode::ExplicitOciSchemeOnly,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_apply_spec(
+                &make_req("python:3.12-slim"),
+                &profiles,
+                true,
+                "/rootfs.ext4",
+                &[],
+                CloudRemoteOciMode::ExplicitOciSchemeOnly,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_apply_spec(
+                &make_req("oci://169.254.169.254/computeMetadata/v1:latest"),
+                &profiles,
+                true,
+                "/rootfs.ext4",
+                &[],
+                CloudRemoteOciMode::ExplicitOciSchemeOnly,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_apply_spec(
+                &make_req("oci-layout:///tmp/evil"),
+                &profiles,
+                true,
+                "/rootfs.ext4",
+                &[],
+                CloudRemoteOciMode::ExplicitOciSchemeOnly,
+            )
+            .is_err()
+        );
+
+        // Container/UserKernel (`AnyRegistryRef`): admits bare public ref.
+        assert!(
+            validate_apply_spec(
+                &make_req("python:3.12-slim"),
+                &profiles,
+                true,
+                "/rootfs.ext4",
+                &[],
+                CloudRemoteOciMode::AnyRegistryRef,
+            )
+            .is_ok()
+        );
+
+        // `Disabled`: rejects even explicit `oci://`.
+        assert!(
+            validate_apply_spec(
+                &make_req("oci://ubuntu:24.04"),
+                &profiles,
+                true,
+                "/rootfs.ext4",
+                &[],
+                CloudRemoteOciMode::Disabled,
+            )
+            .is_err()
+        );
     }
 }

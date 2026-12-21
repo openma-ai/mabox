@@ -19,14 +19,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mabox_core::fsm::guest_vfs::{GuestServicePhaseKind, GuestServiceProcessState};
 use mabox_protocol::{
-    ActiveExecProcess, DirEntry, ExecSignal, Frame, GrepMatch, OutputStream, Payload,
-    ServiceProcessState, ServiceProcessStatus, WalkEntry, read_frame, read_frame_opt, write_frame,
+    ActiveExecProcess, CURRENT_VERSION, DirEntry, ExecSignal, Frame, GrepMatch, OutputStream,
+    Payload, ServiceProcessState, ServiceProcessStatus, WalkEntry, read_frame, read_frame_opt,
+    write_binary_archive_chunk, write_frame,
 };
 
 const STREAM_CHUNK_BYTES: usize = 16 * 1024;
 const STREAM_CHANNEL_CAPACITY: usize = 32;
 const MAX_READ_FILE_BYTES: u64 = 512 * 1024;
-const ARCHIVE_CHUNK_BYTES: usize = 256 * 1024;
+const ARCHIVE_CHUNK_BYTES: usize = 1_048_576;
 const DEFAULT_MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 const DEFAULT_SERVICE_LOG_RING_BYTES: usize = 64 * 1024;
 const DEFAULT_SERVICE_TAIL_LOG_BYTES: usize = 8 * 1024;
@@ -3212,12 +3213,10 @@ impl<'a, W: Write> ArchiveChunkWriter<'a, W> {
         if self.buf.is_empty() {
             return Ok(());
         }
-        let data = std::mem::take(&mut self.buf);
-        self.buf.reserve(ARCHIVE_CHUNK_BYTES);
-        write_frame(
-            self.writer,
-            &Frame::new(self.request_id, Payload::ArchiveChunk { data }),
-        )
+        let res =
+            write_binary_archive_chunk(self.writer, CURRENT_VERSION, self.request_id, &self.buf);
+        self.buf.clear();
+        res
     }
 }
 
@@ -3238,6 +3237,9 @@ impl<W: Write> Write for ArchiveChunkWriter<'_, W> {
         while !src.is_empty() {
             let space = ARCHIVE_CHUNK_BYTES.saturating_sub(self.buf.len());
             let take = src.len().min(space);
+            if take == 0 {
+                return Err(io::Error::other("archive chunk buffer failed to drain"));
+            }
             self.buf.extend_from_slice(&src[..take]);
             src = &src[take..];
             if self.buf.len() >= ARCHIVE_CHUNK_BYTES {
@@ -4463,7 +4465,7 @@ mod tests {
                 Payload::ArchiveUploadStart {
                     dest_dir: dest.display().to_string(),
                     create_parents: true,
-                    max_bytes: Some(1024 * 1024),
+                    max_bytes: Some((super::ARCHIVE_CHUNK_BYTES as u64) * 2),
                 },
             ),
         )
@@ -4515,7 +4517,7 @@ mod tests {
                 202,
                 Payload::ArchiveDownload {
                     path: dest.display().to_string(),
-                    max_bytes: Some(1024 * 1024),
+                    max_bytes: Some((super::ARCHIVE_CHUNK_BYTES as u64) * 2),
                 },
             ),
         );
@@ -5399,5 +5401,29 @@ mod tests {
             Payload::GrepMatches { matches, files_searched: 1, truncated: false }
                 if matches.len() == 1 && matches[0].line_number == 1
         ));
+    }
+
+    #[test]
+    fn archive_chunk_writer_emits_1mib_frames_and_enforces_limit() {
+        assert_eq!(super::MAX_READ_FILE_BYTES, 524_288);
+        let mut wire = Vec::new();
+        let mut writer = super::ArchiveChunkWriter::new(77, &mut wire, 2 * 1024 * 1024);
+        let payload = vec![0xAB_u8; super::ARCHIVE_CHUNK_BYTES + 512 * 1024];
+        writer.write_all(&payload).expect("write 1.5 MiB payload");
+        writer.flush().expect("flush trailing chunk");
+        // Writing past max_bytes fails closed without emitting frames.
+        assert!(writer.write_all(&vec![0_u8; 1024 * 1024]).is_err());
+        drop(writer);
+
+        let mut cursor = wire.as_slice();
+        let mut chunks = Vec::new();
+        while let Some(frame) = super::read_frame_opt(&mut cursor).expect("decode archive frame") {
+            assert_eq!(frame.request_id, 77);
+            match frame.payload {
+                Payload::ArchiveChunk { data } => chunks.push(data.len()),
+                other => panic!("unexpected payload: {other:?}"),
+            }
+        }
+        assert_eq!(chunks, vec![1_048_576, 512 * 1024]);
     }
 }

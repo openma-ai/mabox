@@ -62,7 +62,7 @@ const GUEST_PROTOCOL_MAX_VERSION: u16 = 2;
 const MAX_GUEST_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_AGENT_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_AGENT_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
-const ARCHIVE_STREAM_CHUNK_BYTES: usize = 256 * 1024;
+const ARCHIVE_STREAM_CHUNK_BYTES: usize = 1_048_576;
 const BINARY_ARCHIVE_CHUNK_TAG: u8 = 0x01;
 const BINARY_ARCHIVE_CHUNK_HEADER_LEN: usize = 1 + 2 + 8;
 const MAX_AGENT_EXEC_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
@@ -1788,7 +1788,7 @@ async fn handle_agent_archive_download(
             GuestPayload::ArchiveChunk { data } => {
                 if !headers_sent {
                     let head = b"HTTP/1.1 200 OK\r\nContent-Type: application/x-tar\r\nTransfer-Encoding: chunked\r\nCache-Control: no-cache\r\nX-Mabox-Data-Plane: edge-direct\r\nConnection: close\r\n\r\n";
-                    if client.write_all(head).await.is_err() || client.flush().await.is_err() {
+                    if client.write_all(head).await.is_err() {
                         return;
                     }
                     headers_sent = true;
@@ -1823,9 +1823,8 @@ async fn handle_agent_archive_download(
 
 async fn write_http_chunk_bytes(client: &mut TcpStream, bytes: &[u8]) -> io::Result<()> {
     let header = format!("{:x}\r\n", bytes.len());
-    client.write_all(header.as_bytes()).await?;
-    client.write_all(bytes).await?;
-    client.write_all(b"\r\n").await
+    let framed = [header.as_bytes(), bytes, b"\r\n"].concat();
+    client.write_all(&framed).await
 }
 
 async fn write_binary_archive_chunk<S>(mux: &mut S, request_id: u64, chunk: &[u8]) -> io::Result<()>
@@ -5308,6 +5307,53 @@ mod tests {
                                 let _ = write_guest_frame(&mut stream, &reply).await;
                                 break;
                             }
+                            GuestPayload::ArchiveDownload { .. } => {
+                                let req_id = frame.request_id;
+                                let _ = write_guest_frame(
+                                    &mut stream,
+                                    &GuestFrame {
+                                        version: GUEST_PROTOCOL_VERSION,
+                                        request_id: req_id,
+                                        payload: GuestPayload::ArchiveChunk {
+                                            data: b"hello".to_vec(),
+                                        },
+                                    },
+                                )
+                                .await;
+                                let _ = write_guest_frame(
+                                    &mut stream,
+                                    &GuestFrame {
+                                        version: GUEST_PROTOCOL_VERSION,
+                                        request_id: req_id,
+                                        payload: GuestPayload::ArchiveChunk { data: Vec::new() },
+                                    },
+                                )
+                                .await;
+                                let _ = write_guest_frame(
+                                    &mut stream,
+                                    &GuestFrame {
+                                        version: GUEST_PROTOCOL_VERSION,
+                                        request_id: req_id,
+                                        payload: GuestPayload::ArchiveChunk {
+                                            data: b"-world".to_vec(),
+                                        },
+                                    },
+                                )
+                                .await;
+                                let _ = write_guest_frame(
+                                    &mut stream,
+                                    &GuestFrame {
+                                        version: GUEST_PROTOCOL_VERSION,
+                                        request_id: req_id,
+                                        payload: GuestPayload::ArchiveFinished {
+                                            total_bytes: 11,
+                                            entries: 1,
+                                        },
+                                    },
+                                )
+                                .await;
+                                break;
+                            }
                             _ => break,
                         }
                     }
@@ -5348,6 +5394,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn streaming_archive_upload_exceeds_4mib_and_enforces_limit() {
         use crate::edge_proxy::{EdgeProxyConfig, EdgeProxyHandle};
         use crate::ingress_tunnel::{
@@ -5445,6 +5492,19 @@ mod tests {
             text_413.starts_with("HTTP/1.1 413"),
             "expected 413, got: {text_413}"
         );
+
+        // 4. Stream archive download via GET /archive and verify exact HTTP/1.1 chunked framing.
+        let req_dl = "GET /_mabox/agent/sb-arch/archive?path=%2Ftmp%2Fhello HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Authorization: Bearer edge-secret\r\n\
+             Connection: close\r\n\r\n";
+        let text_dl = send_archive_http_request(edge.public_addr(), req_dl, &[], false).await;
+        assert!(
+            text_dl.starts_with("HTTP/1.1 200 OK\r\n"),
+            "expected 200 on archive download, got: {text_dl}"
+        );
+        let (_, body_dl) = text_dl.split_once("\r\n\r\n").expect("split download");
+        assert_eq!(body_dl, "5\r\nhello\r\n6\r\n-world\r\n0\r\n\r\n");
 
         live_task.abort();
         edge.shutdown();

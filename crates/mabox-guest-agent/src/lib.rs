@@ -216,11 +216,86 @@ struct RuntimeExecDefaults {
     cwd: Option<String>,
 }
 
+/// Parsed East-West `PrivateMesh` peer route configured via `MABOX_MESH_PEERS`
+/// (format: `<service_name>:<port>@<loopback_ip>`, comma-separated).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuestMeshPeerRoute {
+    pub service_name: String,
+    pub port: u16,
+    pub loopback_ip: std::net::Ipv4Addr,
+}
+
+/// Parses `MABOX_MESH_PEERS` (`postgres:5432@127.240.0.2,redis:6379@127.240.0.3`).
+#[must_use]
+pub fn parse_mesh_peers_spec(raw: &str) -> Vec<GuestMeshPeerRoute> {
+    let mut out = Vec::new();
+    for entry in raw.split(',') {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((host_port, ip_raw)) = trimmed.split_once('@') else {
+            continue;
+        };
+        let Some((name, port_raw)) = host_port.rsplit_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        let Ok(port) = port_raw.trim().parse::<u16>() else {
+            continue;
+        };
+        let Ok(ip) = ip_raw.trim().parse::<std::net::Ipv4Addr>() else {
+            continue;
+        };
+        if !name.is_empty() && port > 0 && ip.is_loopback() {
+            out.push(GuestMeshPeerRoute {
+                service_name: name.to_owned(),
+                port,
+                loopback_ip: ip,
+            });
+        }
+    }
+    out
+}
+
+/// Updates `/etc/hosts` (or a custom hosts path in tests) with deterministic
+/// `# mabox-mesh` entries mapping each peer's `<loopback_ip>` to `<name>` and
+/// `<name>.internal` without disturbing existing host entries.
+///
+/// # Errors
+///
+/// Returns an [`io::Error`] if writing `hosts_path` fails.
+pub fn sync_mesh_etc_hosts(hosts_path: &Path, routes: &[GuestMeshPeerRoute]) -> io::Result<()> {
+    let existing = fs::read_to_string(hosts_path).unwrap_or_default();
+    let mut lines: Vec<String> = existing
+        .lines()
+        .filter(|line| !line.ends_with("# mabox-mesh"))
+        .map(ToOwned::to_owned)
+        .collect();
+    let mut seen = HashSet::new();
+    for route in routes {
+        if seen.insert((route.loopback_ip, route.service_name.clone())) {
+            let short = route.service_name.trim_end_matches(".internal");
+            lines.push(format!(
+                "{} {} {}.internal # mabox-mesh",
+                route.loopback_ip, short, short
+            ));
+        }
+    }
+    let mut content = lines.join("\n");
+    if !content.is_empty() {
+        content.push('\n');
+    }
+    fs::write(hosts_path, content)
+}
+
+type MeshRouteHook = Arc<dyn Fn(&[GuestMeshPeerRoute]) + Send + Sync>;
+
 /// Guest agent implementation with bounded streaming command output,
 /// process-group signal tracking, streaming tar archives, native
 /// filesystem operations, Serverless service process supervision, and
 /// `post-restore` isolation handshakes.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct GuestAgent {
     max_output_bytes: usize,
     tracked_pids: Arc<Mutex<HashSet<u32>>>,
@@ -228,6 +303,15 @@ pub struct GuestAgent {
     service: Arc<Mutex<SupervisedServiceState>>,
     runtime_defaults: Arc<Mutex<RuntimeExecDefaults>>,
     post_restore_env: Arc<Mutex<BTreeMap<String, String>>>,
+    mesh_route_hook: Option<MeshRouteHook>,
+}
+
+impl std::fmt::Debug for GuestAgent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GuestAgent")
+            .field("max_output_bytes", &self.max_output_bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for GuestAgent {
@@ -239,7 +323,21 @@ impl Default for GuestAgent {
             service: Arc::new(Mutex::new(SupervisedServiceState::default())),
             runtime_defaults: Arc::new(Mutex::new(RuntimeExecDefaults::default())),
             post_restore_env: Arc::new(Mutex::new(BTreeMap::new())),
+            mesh_route_hook: None,
         }
+    }
+}
+
+impl GuestAgent {
+    /// Registers a transport callback invoked whenever `MABOX_MESH_PEERS` is
+    /// configured via [`Payload::ConfigureDefaults`].
+    #[must_use]
+    pub fn with_mesh_route_hook(
+        mut self,
+        hook: impl Fn(&[GuestMeshPeerRoute]) + Send + Sync + 'static,
+    ) -> Self {
+        self.mesh_route_hook = Some(Arc::new(hook));
+        self
     }
 }
 
@@ -277,6 +375,7 @@ impl GuestAgent {
             service: Arc::new(Mutex::new(SupervisedServiceState::default())),
             runtime_defaults: Arc::new(Mutex::new(RuntimeExecDefaults::default())),
             post_restore_env: Arc::new(Mutex::new(BTreeMap::new())),
+            mesh_route_hook: None,
         }
     }
 
@@ -837,6 +936,7 @@ impl GuestAgent {
                 Some(trimmed.to_owned())
             }
         });
+        let mesh_peers_raw = env.get("MABOX_MESH_PEERS").cloned();
         {
             let mut defaults = self
                 .runtime_defaults
@@ -844,6 +944,15 @@ impl GuestAgent {
                 .unwrap_or_else(PoisonError::into_inner);
             defaults.env = env;
             defaults.cwd = normalized_cwd;
+        }
+        if let Some(raw) = mesh_peers_raw {
+            let routes = parse_mesh_peers_spec(&raw);
+            if !routes.is_empty() {
+                let _ = sync_mesh_etc_hosts(Path::new("/etc/hosts"), &routes);
+                if let Some(hook) = &self.mesh_route_hook {
+                    hook(&routes);
+                }
+            }
         }
         write_and_flush(writer, &Frame::new(request_id, Payload::Accepted))
     }

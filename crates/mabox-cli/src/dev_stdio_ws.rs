@@ -70,10 +70,48 @@ pub(crate) async fn intercept_local_agent_stdio(
     let Some((sandbox_id, action)) = parse_local_agent_route(&req.path) else {
         return json_error_decision(400, "invalid /_mabox/agent/<sandbox>/<action> route");
     };
+    if action == "logs" {
+        let Ok(sb_id) = SandboxId::new(sandbox_id.clone()) else {
+            return json_error_decision(400, "invalid sandbox id");
+        };
+        let tail_bytes: u32 = req
+            .query
+            .split('&')
+            .find_map(|pair| {
+                let (k, v) = pair.split_once('=')?;
+                (k == "tail").then(|| v.parse::<u32>().ok()).flatten()
+            })
+            .unwrap_or(65_536);
+        let shard = &shards[mabox_node::worker_shard_index(&sandbox_id, shards.len())];
+        let guard = shard.lock().await;
+        return match guard
+            .agent()
+            .runtime()
+            .get_service_process_status(&sb_id, tail_bytes)
+        {
+            Ok(status) => {
+                let logs_utf8 = String::from_utf8_lossy(&status.recent_logs).into_owned();
+                let payload = serde_json::json!({
+                    "sandbox": sandbox_id,
+                    "state": format!("{:?}", status.state),
+                    "pid": status.pid,
+                    "exit_code": status.exit_code,
+                    "oom_killed": status.oom_killed,
+                    "logs": logs_utf8,
+                });
+                InterceptDecision::Respond {
+                    status: 200,
+                    content_type: "application/json",
+                    body: payload.to_string().into_bytes(),
+                }
+            }
+            Err(err) => json_error_decision(404, &err.to_string()),
+        };
+    }
     if action != "stdio" {
         return json_error_decision(
             404,
-            "local mabox dev only embeds /_mabox/agent/<sandbox>/stdio",
+            "local mabox dev embeds /_mabox/agent/<sandbox>/{stdio,logs}",
         );
     }
 

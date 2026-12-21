@@ -16,10 +16,12 @@
 
 pub mod buildkit_sandbox;
 pub mod checkpoint;
+pub mod compose_mesh;
 pub mod evacuate_hydrate;
 pub mod flat_rootfs_gc;
 pub mod guest_vfs;
 pub mod live_migration;
+pub mod local_volume_container;
 pub mod mesh;
 pub mod node;
 pub mod persistence;

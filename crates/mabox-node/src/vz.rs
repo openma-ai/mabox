@@ -933,6 +933,34 @@ struct VzShareConfig {
 struct VzExtraDiskConfig {
     path: String,
     read_only: bool,
+    #[serde(default)]
+    sync_full: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct VzSnapshottedDisk {
+    file_name: String,
+    mount_path: String,
+    #[serde(default)]
+    read_only: bool,
+    #[serde(default)]
+    sync_full: bool,
+}
+
+#[derive(Clone, Debug)]
+struct VzAttachedVolumeDisk {
+    host_path: PathBuf,
+    mount_path: String,
+    read_only: bool,
+    sync_full: bool,
+}
+
+#[derive(Clone, Debug)]
+struct VzBlockMount {
+    block_idx: usize,
+    mount_path: String,
+    read_only: bool,
+    is_persistent_volume: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -964,6 +992,8 @@ struct VzHelperConfig {
     ctl_socket_path: String,
     vsock_socket_path: String,
     proxy_vsock_port: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mesh_vsock_port: Option<u32>,
     vcpu_count: u8,
     memory_mib: u32,
     machine_identifier_path: String,
@@ -998,6 +1028,8 @@ struct VzCheckpointMetadata {
     has_vmstate: bool,
     #[serde(default)]
     has_data_disk: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    volume_disks: Vec<VzSnapshottedDisk>,
     #[serde(default)]
     has_placeholder_vdb: bool,
     #[serde(default)]
@@ -1261,6 +1293,7 @@ struct ManagedVzSandbox {
     guest_agent: GuestAgentClient,
     rootfs_path: PathBuf,
     data_disk_path: Option<PathBuf>,
+    volume_disks: Vec<VzAttachedVolumeDisk>,
     has_placeholder_vdb: bool,
     machine_id_path: PathBuf,
     hardware_model_path: Option<PathBuf>,
@@ -1309,6 +1342,74 @@ impl AppleVzRuntime {
             last_telemetry: HashMap::new(),
             secret_resolver: crate::secret_resolver::SecretResolver::from_env(),
         }
+    }
+
+    /// Returns the local directory storing persistent `MountKind::Volume` disk
+    /// images for this Apple VZ runtime (`MABOX_VOLUMES_DIR` or `<work_dir>/volumes`).
+    #[must_use]
+    pub fn volumes_root(&self) -> PathBuf {
+        env::var_os("MABOX_VOLUMES_DIR")
+            .filter(|v| !v.is_empty())
+            .map_or_else(|| self.config.work_dir.join("volumes"), PathBuf::from)
+    }
+
+    /// Removes a deleted persistent volume's backing disk image.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppleVzRuntimeError::Policy`] on invalid tenant/volume identifiers or I/O failure.
+    pub fn remove_volume(
+        &self,
+        tenant: &str,
+        volume_id: &str,
+    ) -> Result<bool, AppleVzRuntimeError> {
+        crate::storage_mounts::remove_persistent_volume_image_at_root(
+            &self.volumes_root(),
+            tenant,
+            volume_id,
+        )
+        .map_err(AppleVzRuntimeError::Policy)
+    }
+
+    /// Clones a persistent volume's backing disk image via O(1) APFS `clonefile`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppleVzRuntimeError::Policy`] on invalid identifiers or I/O failure.
+    pub fn clone_volume(
+        &self,
+        tenant: &str,
+        src_volume_id: &str,
+        dst_volume_id: &str,
+    ) -> Result<PathBuf, AppleVzRuntimeError> {
+        crate::storage_mounts::clone_persistent_volume_image(
+            &self.volumes_root(),
+            tenant,
+            src_volume_id,
+            dst_volume_id,
+        )
+        .map_err(AppleVzRuntimeError::Policy)
+    }
+
+    /// Queries the supervised OCI service process status and tail logs from a
+    /// running Apple VZ microVM.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppleVzRuntimeError`] when the sandbox is missing or the vsock RPC fails.
+    pub fn get_service_process_status(
+        &self,
+        id: &SandboxId,
+        tail_log_bytes: u32,
+    ) -> Result<mabox_protocol::ServiceProcessStatus, AppleVzRuntimeError> {
+        let sandbox = self
+            .sandboxes
+            .get(id)
+            .ok_or_else(|| AppleVzRuntimeError::NotFound(id.clone()))?;
+        sandbox
+            .guest_agent
+            .get_service_process_status(0, Some(tail_log_bytes as usize))
+            .map_err(AppleVzRuntimeError::GuestAgent)
     }
 
     /// Overrides the host-side [`crate::SecretResolver`] used for `mabox-proxy`
@@ -1433,6 +1534,7 @@ impl AppleVzRuntime {
             restore_state,
             Some(old.host_shares.clone()),
             old.data_disk_path.clone(),
+            old.volume_disks.clone(),
             true,
             false,
             &guest_boot,
@@ -1453,6 +1555,7 @@ impl AppleVzRuntime {
                     None,
                     Some(old.host_shares.clone()),
                     old.data_disk_path.clone(),
+                    old.volume_disks.clone(),
                     false,
                     false,
                     &guest_boot,
@@ -2066,6 +2169,11 @@ impl AppleVzRuntime {
         spec: &TemplateSpec,
         parent: Option<&mabox_control::ResolvedParentTemplate>,
     ) -> Result<TemplateBuildOutcome, AppleVzRuntimeError> {
+        if spec.dockerfile.is_some() {
+            return Err(AppleVzRuntimeError::Unsupported(
+                "BuildKit Dockerfile builds (`--build-engine buildkit`) require a Linux Firecracker node with MABOX_BUILDKIT_RUNNER_CMD configured; use the default native Dockerfile frontend (`--build-engine native`) on macOS Apple VZ".to_owned(),
+            ));
+        }
         let mut logs = Vec::new();
         let safe_tenant = template_builder::sanitize_template_path_segment(tenant);
         let safe_template = template_builder::sanitize_template_path_segment(template_id);
@@ -2432,8 +2540,10 @@ impl AppleVzRuntime {
         Ok((Some(handle), proxy_env, Some(ca_path)))
     }
 
+    #[allow(clippy::too_many_lines)]
     fn prepare_host_shares(
         sandbox_dir: &Path,
+        volumes_root: &Path,
         policy: &SandboxPolicy,
     ) -> Result<PreparedVzMounts, AppleVzRuntimeError> {
         let stage_dir = sandbox_dir.join("stage");
@@ -2452,6 +2562,12 @@ impl AppleVzRuntime {
         let mut extra_disks = Vec::new();
         let mut block_mounts = Vec::new();
         let mut data_disk_path = None;
+        let mut volume_disks = Vec::new();
+
+        let tenant = policy
+            .labels
+            .get("mabox.tenant")
+            .map_or("default", String::as_str);
 
         let shadow_count = policy
             .mounts
@@ -2508,13 +2624,31 @@ impl AppleVzRuntime {
                     if block_idx == 0 {
                         data_disk_path = Some(disk_path);
                     }
-                    block_mounts.push((block_idx, mount.mount_path.clone(), read_only));
+                    block_mounts.push(VzBlockMount {
+                        block_idx,
+                        mount_path: mount.mount_path.clone(),
+                        read_only,
+                        is_persistent_volume: false,
+                    });
                 }
                 MountKind::Volume => {
-                    return Err(AppleVzRuntimeError::Policy(format!(
-                        "persistent volume mount {} is currently supported on Linux Firecracker microVMs",
-                        mount.name
-                    )));
+                    let block_idx = block_mounts.len();
+                    let (disk_path, disk_cfg, read_only) =
+                        Self::prepare_volume_mount(volumes_root, tenant, mount)?;
+                    let sync_full = disk_cfg.sync_full;
+                    extra_disks.push(disk_cfg);
+                    volume_disks.push(VzAttachedVolumeDisk {
+                        host_path: disk_path,
+                        mount_path: mount.mount_path.clone(),
+                        read_only,
+                        sync_full,
+                    });
+                    block_mounts.push(VzBlockMount {
+                        block_idx,
+                        mount_path: mount.mount_path.clone(),
+                        read_only,
+                        is_persistent_volume: true,
+                    });
                 }
                 // Memory mounts are guest tmpfs; host-managed VFS mounts attach inside
                 // the Linux microVM over `GUEST_VFS_VSOCK_PORT` (`1028`, FUSE-over-vsock)
@@ -2532,7 +2666,54 @@ impl AppleVzRuntime {
             extra_disks,
             block_mounts,
             data_disk_path,
+            volume_disks,
         })
+    }
+
+    fn prepare_volume_mount(
+        volumes_root: &Path,
+        tenant: &str,
+        mount: &mabox_control::MountSpec,
+    ) -> Result<(PathBuf, VzExtraDiskConfig, bool), AppleVzRuntimeError> {
+        let vol_cfg = mount.volume.as_ref().ok_or_else(|| {
+            AppleVzRuntimeError::Policy(format!(
+                "persistent volume mount {} is missing volume metadata",
+                mount.name
+            ))
+        })?;
+        if vol_cfg.driver != mabox_core::fsm::volume::VolumeDriverKind::BlockUblk {
+            return Err(AppleVzRuntimeError::Policy(format!(
+                "persistent volume mount {} uses unsupported driver {:?} on Apple VZ",
+                mount.name, vol_cfg.driver
+            )));
+        }
+        let safe_tenant = crate::storage_mounts::sanitize_volume_path_segment(tenant, "tenant")
+            .map_err(AppleVzRuntimeError::Policy)?;
+        let safe_vol =
+            crate::storage_mounts::sanitize_volume_path_segment(&vol_cfg.volume_id, "volume_id")
+                .map_err(AppleVzRuntimeError::Policy)?;
+        let backing = crate::storage_mounts::resolve_persistent_volume_backing_path(
+            volumes_root,
+            &safe_tenant,
+            &safe_vol,
+        );
+        let read_only = mount.read_only || mount.write_mode == MountWriteMode::ReadOnly;
+        let opts = crate::storage_mounts::PrepareMountsOptions {
+            volumes_root: Some(volumes_root.to_path_buf()),
+            ..crate::storage_mounts::PrepareMountsOptions::default()
+        };
+        let _needs_guest_format = crate::storage_mounts::ensure_persistent_volume_image_or_sparse(
+            &backing,
+            vol_cfg.size_mib,
+            &opts,
+        )
+        .map_err(AppleVzRuntimeError::Policy)?;
+        let disk_cfg = VzExtraDiskConfig {
+            path: backing.display().to_string(),
+            read_only,
+            sync_full: !read_only,
+        };
+        Ok((backing, disk_cfg, read_only))
     }
 
     fn prepare_block_mount(
@@ -2558,6 +2739,7 @@ impl AppleVzRuntime {
         let disk_cfg = VzExtraDiskConfig {
             path: disk_path.display().to_string(),
             read_only: false,
+            sync_full: false,
         };
         Ok((disk_path, disk_cfg, read_only))
     }
@@ -2633,6 +2815,7 @@ impl AppleVzRuntime {
             restore_state_path,
             override_shares,
             override_data_disk,
+            Vec::new(),
             skip_mounts,
             attach_golden_placeholder_vdb,
             &VzGuestBootMode::Linux,
@@ -2652,6 +2835,7 @@ impl AppleVzRuntime {
         restore_state_path: Option<&Path>,
         override_shares: Option<Vec<VzShareConfig>>,
         override_data_disk: Option<PathBuf>,
+        override_volume_disks: Vec<VzAttachedVolumeDisk>,
         skip_mounts: bool,
         attach_golden_placeholder_vdb: bool,
         guest_boot: &VzGuestBootMode,
@@ -2707,6 +2891,7 @@ impl AppleVzRuntime {
                 extra_disks.push(VzExtraDiskConfig {
                     path: disk_path.display().to_string(),
                     read_only: false,
+                    sync_full: false,
                 });
                 if !skip_mounts
                     && let Some(block_mount) =
@@ -2714,7 +2899,28 @@ impl AppleVzRuntime {
                 {
                     let ro =
                         block_mount.read_only || block_mount.write_mode == MountWriteMode::ReadOnly;
-                    block_mounts.push((0, block_mount.mount_path.clone(), ro));
+                    block_mounts.push(VzBlockMount {
+                        block_idx: 0,
+                        mount_path: block_mount.mount_path.clone(),
+                        read_only: ro,
+                        is_persistent_volume: false,
+                    });
+                }
+            }
+            for vol in &override_volume_disks {
+                let block_idx = extra_disks.len();
+                extra_disks.push(VzExtraDiskConfig {
+                    path: vol.host_path.display().to_string(),
+                    read_only: vol.read_only,
+                    sync_full: vol.sync_full,
+                });
+                if !skip_mounts {
+                    block_mounts.push(VzBlockMount {
+                        block_idx,
+                        mount_path: vol.mount_path.clone(),
+                        read_only: vol.read_only,
+                        is_persistent_volume: true,
+                    });
                 }
             }
             PreparedVzMounts {
@@ -2724,9 +2930,11 @@ impl AppleVzRuntime {
                 extra_disks,
                 block_mounts,
                 data_disk_path: override_data_disk,
+                volume_disks: override_volume_disks,
             }
         } else {
-            Self::prepare_host_shares(&sandbox_dir, policy)?
+            let volumes_root = self.volumes_root();
+            Self::prepare_host_shares(&sandbox_dir, &volumes_root, policy)?
         };
 
         let attached_placeholder_vdb =
@@ -2737,6 +2945,7 @@ impl AppleVzRuntime {
             prepared.extra_disks.push(VzExtraDiskConfig {
                 path: empty_vdb.display().to_string(),
                 read_only: false,
+                sync_full: false,
             });
         }
 
@@ -2803,6 +3012,11 @@ impl AppleVzRuntime {
             ctl_socket_path: ctl_socket.display().to_string(),
             vsock_socket_path: vsock_socket.display().to_string(),
             proxy_vsock_port: GUEST_EGRESS_PROXY_PORT,
+            mesh_vsock_port: policy
+                .network
+                .private_network_id
+                .as_ref()
+                .map(|_| mabox_protocol::HOST_MESH_VSOCK_PORT),
             vcpu_count: spec.vcpu_count.max(1),
             memory_mib: effective_memory_mib,
             machine_identifier_path: machine_id_path.display().to_string(),
@@ -2880,6 +3094,12 @@ impl AppleVzRuntime {
                 let _ = guest_agent
                     .configure_defaults(&default_env, policy.template_workdir.as_deref());
             }
+            if guest_os == VzGuestOs::Linux
+                && !skip_mounts
+                && crate::policy_requests_oci_service(policy)
+            {
+                let _ = crate::maybe_start_oci_service_process(&guest_agent, policy, &default_env);
+            }
             if let Some(target_mib) = settings.initial_balloon_target_mib {
                 let target_bytes = target_mib.saturating_mul(1024 * 1024);
                 let cmd = serde_json::json!({
@@ -2915,6 +3135,7 @@ impl AppleVzRuntime {
             guest_agent,
             rootfs_path,
             data_disk_path: prepared.data_disk_path,
+            volume_disks: prepared.volume_disks,
             has_placeholder_vdb: attached_placeholder_vdb,
             machine_id_path,
             hardware_model_path,
@@ -3078,6 +3299,89 @@ impl AppleVzRuntime {
             None
         };
 
+        // Preserve any snapshotted `MountKind::Volume` persistent disks via O(1) APFS clonefile.
+        let is_fork = id.as_str() != source_sandbox;
+        let policy = policy_override.cloned().unwrap_or(meta.policy);
+        let volumes_root = self.volumes_root();
+        let tenant = policy
+            .labels
+            .get("mabox.tenant")
+            .map_or("default", String::as_str);
+        let mut restored_volume_disks = Vec::new();
+        for (idx, snap_disk) in meta.volume_disks.iter().enumerate() {
+            let cp_vol = cp_dir.join(&snap_disk.file_name);
+            if !cp_vol.is_file() {
+                continue;
+            }
+            let matching_policy_vol = policy
+                .mounts
+                .iter()
+                .filter(|m| m.kind == MountKind::Volume)
+                .nth(idx);
+            let dst_path = if !is_fork
+                && let Some(vol_cfg) = matching_policy_vol.and_then(|m| m.volume.as_ref())
+                && let (Ok(st), Ok(sv)) = (
+                    crate::storage_mounts::sanitize_volume_path_segment(tenant, "tenant"),
+                    crate::storage_mounts::sanitize_volume_path_segment(
+                        &vol_cfg.volume_id,
+                        "volume_id",
+                    ),
+                ) {
+                let live_path = crate::storage_mounts::resolve_persistent_volume_backing_path(
+                    &volumes_root,
+                    &st,
+                    &sv,
+                );
+                if live_path.is_file() {
+                    live_path
+                } else {
+                    if let Some(parent) = live_path.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    let _ = clone_file_cow(&cp_vol, &live_path)?;
+                    live_path
+                }
+            } else if is_fork
+                && let Some(vol_cfg) = matching_policy_vol.and_then(|m| m.volume.as_ref())
+                && let (Ok(st), Ok(sv)) = (
+                    crate::storage_mounts::sanitize_volume_path_segment(tenant, "tenant"),
+                    crate::storage_mounts::sanitize_volume_path_segment(
+                        &vol_cfg.volume_id,
+                        "volume_id",
+                    ),
+                )
+            {
+                let forked_path = crate::storage_mounts::resolve_persistent_volume_backing_path(
+                    &volumes_root,
+                    &st,
+                    &sv,
+                );
+                // If policy gave the fork a distinct volume ID that doesn't exist yet,
+                // materialize it as an APFS CoW clone of the checkpointed volume.
+                if forked_path.exists() {
+                    let local_fork = sandbox_dir.join(format!("forked_vol_{idx}.img"));
+                    let _ = clone_file_cow(&cp_vol, &local_fork)?;
+                    local_fork
+                } else {
+                    if let Some(parent) = forked_path.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    let _ = clone_file_cow(&cp_vol, &forked_path)?;
+                    forked_path
+                }
+            } else {
+                let local_fork = sandbox_dir.join(format!("forked_vol_{idx}.img"));
+                let _ = clone_file_cow(&cp_vol, &local_fork)?;
+                local_fork
+            };
+            restored_volume_disks.push(VzAttachedVolumeDisk {
+                host_path: dst_path,
+                mount_path: snap_disk.mount_path.clone(),
+                read_only: snap_disk.read_only,
+                sync_full: snap_disk.sync_full,
+            });
+        }
+
         let spec = SandboxSpec {
             image_ref: meta.spec.image_ref,
             vcpu_count: meta.spec.vcpu_count,
@@ -3086,7 +3390,6 @@ impl AppleVzRuntime {
             lease_ttl: None,
             renewal_window: Duration::from_secs(30),
         };
-        let policy = policy_override.cloned().unwrap_or(meta.policy);
         let settings = self.resolve_vz_settings(&policy, &spec);
 
         let kernel_matches = meta.kernel_fingerprint.is_empty()
@@ -3103,8 +3406,10 @@ impl AppleVzRuntime {
             None
         };
 
-        let use_policy_mounts =
-            mount_policy_additions && !meta.has_data_disk && meta.host_shares.len() <= 1;
+        let use_policy_mounts = mount_policy_additions
+            && !meta.has_data_disk
+            && restored_volume_disks.is_empty()
+            && meta.host_shares.len() <= 1;
         let override_shares = if use_policy_mounts {
             None
         } else {
@@ -3128,6 +3433,7 @@ impl AppleVzRuntime {
             restore_state_path.as_deref(),
             override_shares,
             restored_data_disk.clone(),
+            restored_volume_disks.clone(),
             skip_mounts,
             attach_placeholder_vdb,
             &guest_boot,
@@ -3154,6 +3460,7 @@ impl AppleVzRuntime {
                     None,
                     cold_override_shares,
                     restored_data_disk,
+                    restored_volume_disks,
                     false,
                     false,
                     &guest_boot,
@@ -3255,6 +3562,7 @@ impl AppleVzRuntime {
             staged_golden.as_deref(),
             None,
             None,
+            Vec::new(),
             staged_golden.is_some(),
             false,
             &guest_boot,
@@ -3281,6 +3589,7 @@ impl AppleVzRuntime {
                     None,
                     None,
                     None,
+                    Vec::new(),
                     false,
                     false,
                     &guest_boot,
@@ -3335,7 +3644,7 @@ impl AppleVzRuntime {
         let mounts_ok = !policy
             .mounts
             .iter()
-            .any(|m| matches!(m.kind, MountKind::HostPath));
+            .any(|m| matches!(m.kind, MountKind::HostPath | MountKind::Volume));
         let block_mounts: Vec<_> = policy
             .mounts
             .iter()
@@ -3646,6 +3955,19 @@ impl RuntimeControl for AppleVzRuntime {
         } else {
             false
         };
+        let mut snapshotted_volumes = Vec::new();
+        for (idx, vol) in sandbox.volume_disks.iter().enumerate() {
+            if vol.host_path.is_file() {
+                let file_name = format!("vol_{idx}.img");
+                let _ = clone_file_cow(&vol.host_path, &cp_dir.join(&file_name))?;
+                snapshotted_volumes.push(VzSnapshottedDisk {
+                    file_name,
+                    mount_path: vol.mount_path.clone(),
+                    read_only: vol.read_only,
+                    sync_full: vol.sync_full,
+                });
+            }
+        }
 
         // Preserve any zero-copy overlayfs shadow lowerdirs into the checkpoint
         // via O(1) APFS CoW so evicted/resumed/forked sandboxes keep live reads.
@@ -3674,6 +3996,7 @@ impl RuntimeControl for AppleVzRuntime {
             guest_os: sandbox.guest_os,
             has_vmstate,
             has_data_disk,
+            volume_disks: snapshotted_volumes,
             has_placeholder_vdb: !has_data_disk && sandbox.has_placeholder_vdb,
             has_auxiliary_storage,
             hardware_model_path: sandbox
@@ -3783,6 +4106,19 @@ impl RuntimeControl for AppleVzRuntime {
         } else {
             false
         };
+        let mut snapshotted_volumes = Vec::new();
+        for (idx, vol) in sandbox.volume_disks.iter().enumerate() {
+            if vol.host_path.is_file() {
+                let file_name = format!("vol_{idx}.img");
+                let _ = clone_file_cow(&vol.host_path, &cp_dir.join(&file_name))?;
+                snapshotted_volumes.push(VzSnapshottedDisk {
+                    file_name,
+                    mount_path: vol.mount_path.clone(),
+                    read_only: vol.read_only,
+                    sync_full: vol.sync_full,
+                });
+            }
+        }
         let src_stage = sandbox.sandbox_dir.join("stage");
         if src_stage.is_dir() && dir_has_entries(&src_stage) {
             let cp_stage = cp_dir.join("stage");
@@ -3804,6 +4140,7 @@ impl RuntimeControl for AppleVzRuntime {
             guest_os: sandbox.guest_os,
             has_vmstate: false,
             has_data_disk,
+            volume_disks: snapshotted_volumes,
             has_placeholder_vdb: !has_data_disk && sandbox.has_placeholder_vdb,
             has_auxiliary_storage,
             hardware_model_path: sandbox
@@ -3932,6 +4269,27 @@ impl RuntimeControl for AppleVzRuntime {
         let Some(mut sandbox) = self.sandboxes.remove(id) else {
             return Ok(());
         };
+        // Flush & cleanly unmount persistent volumes inside the Linux guest before
+        // tearing down the VM so ext4/xfs journals commit cleanly to the backing `.img`.
+        if sandbox.guest_os == VzGuestOs::Linux
+            && !sandbox.lifecycle.is_paused()
+            && !sandbox.volume_disks.is_empty()
+        {
+            let mut umount_cmds = vec!["sync".to_owned()];
+            for vol in &sandbox.volume_disks {
+                let mp = shell_single_quote(&vol.mount_path);
+                umount_cmds.push(format!("(umount {mp} || mount -o remount,ro {mp} || true)"));
+            }
+            umount_cmds.push("sync".to_owned());
+            let _ = sandbox.guest_agent.exec_with_options(
+                0,
+                "/bin/sh",
+                vec!["-c".to_owned(), umount_cmds.join("; ")],
+                None,
+                BTreeMap::new(),
+                Some(2_000),
+            );
+        }
         sandbox.lifecycle.mark_destroyed();
         if let Some(handle) = &sandbox.proxy_handle {
             handle.fence();
@@ -4001,8 +4359,9 @@ struct PreparedVzMounts {
     shadow_copies: Vec<(usize, String, bool)>,
     direct_stage_shadow: bool,
     extra_disks: Vec<VzExtraDiskConfig>,
-    block_mounts: Vec<(usize, String, bool)>,
+    block_mounts: Vec<VzBlockMount>,
     data_disk_path: Option<PathBuf>,
+    volume_disks: Vec<VzAttachedVolumeDisk>,
 }
 
 fn ensure_sparse_file(path: &Path, size_bytes: u64) -> io::Result<()> {
@@ -4019,7 +4378,7 @@ fn build_guest_mount_script(
     policy: &SandboxPolicy,
     shadow_copies: &[(usize, String, bool)],
     direct_stage_shadow: bool,
-    block_mounts: &[(usize, String, bool)],
+    block_mounts: &[VzBlockMount],
     enable_rosetta: bool,
 ) -> Option<String> {
     let mut script_lines = Vec::new();
@@ -4082,24 +4441,61 @@ fn build_guest_mount_script(
             ));
         }
     }
-    for (block_idx, mount_path, read_only) in block_mounts {
-        let dev_letter = char::from(b'b'.saturating_add(u8::try_from(*block_idx).unwrap_or(0)));
+    for bm in block_mounts {
+        let dev_letter = char::from(b'b'.saturating_add(u8::try_from(bm.block_idx).unwrap_or(0)));
         let dev = format!("/dev/vd{dev_letter}");
         // Invalidate any stale sector-0 cache left over from the blank golden
-        // snapshot placeholder before mounting the real worktree ext4 disk.
+        // snapshot placeholder before mounting the real ext4/xfs disk.
         script_lines.push(format!(
             "(blockdev --flushbufs {dev} 2>/dev/null || true) && (echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true)"
         ));
-        if !mount_path.starts_with("/dev/") {
-            let mp = shell_single_quote(mount_path);
-            let opts = if *read_only {
-                "ro,noatime,nodiratime"
+        if !bm.mount_path.starts_with("/dev/") {
+            let mp = shell_single_quote(&bm.mount_path);
+            if bm.is_persistent_volume {
+                let ext4_opts = if bm.read_only {
+                    "ro,noatime,nodiratime"
+                } else {
+                    "noatime,nodiratime"
+                };
+                let xfs_opts = if bm.read_only {
+                    "ro,noatime"
+                } else {
+                    "noatime"
+                };
+                // On macOS hosts lacking Homebrew `e2fsprogs`, the host creates a
+                // sparse backing file and lets the Linux guest format it on first mount.
+                // Delegate the blank-disk format permission to the verified pure FSM
+                // (`INV-S30`, `HW-240-VZ-2`): always try mounting first so an existing
+                // filesystem is never reformatted; only emit `mkfs.ext4` fallback when
+                // the pure FSM authorizes `FormatBlankExt4AndMount` and `blkid` is empty.
+                let blank_fallback =
+                    mabox_core::fsm::local_volume_container::evaluate_block_volume_mount_action(
+                        bm.read_only,
+                        false,
+                        false,
+                    );
+                match blank_fallback {
+                    mabox_core::fsm::local_volume_container::BlockVolumeMountAction::FormatBlankExt4AndMount => {
+                        script_lines.push(format!(
+                            "mkdir -p {mp} && (mount -t ext4 -o {ext4_opts} {dev} {mp} 2>/dev/null || mount -t xfs -o {xfs_opts} {dev} {mp} 2>/dev/null || (([ -z \"$(blkid {dev} 2>/dev/null)\" ] && (mkfs.ext4 -F -q -L mabox-vol {dev} || /sbin/mkfs.ext4 -F -q -L mabox-vol {dev} || mke2fs -t ext4 -F -q -L mabox-vol {dev})) && mount -t ext4 -o {ext4_opts} {dev} {mp}))"
+                        ));
+                    }
+                    _ => {
+                        script_lines.push(format!(
+                            "mkdir -p {mp} && (mount -t ext4 -o {ext4_opts} {dev} {mp} || mount -t xfs -o {xfs_opts} {dev} {mp})"
+                        ));
+                    }
+                }
             } else {
-                "noatime,nodiratime"
-            };
-            script_lines.push(format!(
-                "mkdir -p {mp} && mount -t ext4 -o {opts} {dev} {mp}"
-            ));
+                let opts = if bm.read_only {
+                    "ro,noatime,nodiratime"
+                } else {
+                    "noatime,nodiratime"
+                };
+                script_lines.push(format!(
+                    "mkdir -p {mp} && mount -t ext4 -o {opts} {dev} {mp}"
+                ));
+            }
         }
     }
     if enable_rosetta {
@@ -4687,6 +5083,7 @@ mod tests {
             guest_os: VzGuestOs::Linux,
             has_vmstate: true,
             has_data_disk: false,
+            volume_disks: Vec::new(),
             has_placeholder_vdb: false,
             has_auxiliary_storage: false,
             hardware_model_path: None,
@@ -4759,7 +5156,12 @@ mod tests {
             &policy,
             &[],
             false,
-            &[(0, "/repo".to_owned(), false)],
+            &[VzBlockMount {
+                block_idx: 0,
+                mount_path: "/repo".to_owned(),
+                read_only: false,
+                is_persistent_volume: false,
+            }],
             false,
         )
         .expect("block script should be generated");
@@ -4770,12 +5172,118 @@ mod tests {
             &policy,
             &[],
             false,
-            &[(0, "/dev/vdb".to_owned(), false)],
+            &[VzBlockMount {
+                block_idx: 0,
+                mount_path: "/dev/vdb".to_owned(),
+                read_only: false,
+                is_persistent_volume: false,
+            }],
             false,
         )
         .expect("raw block script should be generated");
         assert!(raw_block_script.contains("blockdev --flushbufs /dev/vdb"));
         assert!(!raw_block_script.contains("mount -t ext4"));
+
+        let vol_script = build_guest_mount_script(
+            &policy,
+            &[],
+            false,
+            &[VzBlockMount {
+                block_idx: 0,
+                mount_path: "/var/lib/postgresql/data".to_owned(),
+                read_only: false,
+                is_persistent_volume: true,
+            }],
+            false,
+        )
+        .expect("volume script should be generated");
+        assert!(vol_script.contains("mkfs.ext4 -F -q -L mabox-vol /dev/vdb"));
+        assert!(
+            vol_script.contains(
+                "mount -t ext4 -o noatime,nodiratime /dev/vdb '/var/lib/postgresql/data'"
+            )
+        );
+    }
+
+    #[test]
+    fn apple_vz_prepares_clones_and_removes_persistent_volumes() {
+        let dir = env::temp_dir().join(format!(
+            "mabox-vz-vol-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let volumes_root = dir.join("volumes");
+        let sandbox_dir = dir.join("sb-pg");
+        fs::create_dir_all(&sandbox_dir).expect("mkdir sb");
+
+        let mut policy = SandboxPolicy::default();
+        policy
+            .labels
+            .insert("mabox.tenant".to_owned(), "acme".to_owned());
+        policy.mounts.push(mabox_control::MountSpec {
+            name: "pgdata".to_owned(),
+            source: "pgdata".to_owned(),
+            mount_path: "/var/lib/postgresql/data".to_owned(),
+            read_only: false,
+            kind: MountKind::Volume,
+            write_mode: MountWriteMode::ReadWrite,
+            volume: Some(mabox_control::VolumeMountConfig {
+                volume_id: "pgdata".to_owned(),
+                driver: mabox_core::fsm::volume::VolumeDriverKind::BlockUblk,
+                size_mib: 64,
+                epoch: 1,
+                durable_lsn: 0,
+                shared_posix: None,
+            }),
+            ..mabox_control::MountSpec::default()
+        });
+
+        let prepared = AppleVzRuntime::prepare_host_shares(&sandbox_dir, &volumes_root, &policy)
+            .expect("prepare volume mount");
+        assert_eq!(prepared.extra_disks.len(), 1);
+        assert!(prepared.extra_disks[0].sync_full);
+        assert!(!prepared.extra_disks[0].read_only);
+        assert_eq!(prepared.volume_disks.len(), 1);
+        assert!(prepared.volume_disks[0].host_path.is_file());
+        assert_eq!(
+            fs::metadata(&prepared.volume_disks[0].host_path)
+                .expect("stat vol")
+                .len(),
+            64 * 1024 * 1024
+        );
+
+        let cloned = crate::storage_mounts::clone_persistent_volume_image(
+            &volumes_root,
+            "acme",
+            "pgdata",
+            "pgdata-fork",
+        )
+        .expect("cow clone volume");
+        assert!(cloned.is_file());
+        assert_eq!(
+            fs::metadata(&cloned).expect("stat clone").len(),
+            64 * 1024 * 1024
+        );
+
+        assert!(
+            crate::storage_mounts::remove_persistent_volume_image_at_root(
+                &volumes_root,
+                "acme",
+                "pgdata"
+            )
+            .expect("remove original")
+        );
+        assert!(
+            crate::storage_mounts::remove_persistent_volume_image_at_root(
+                &volumes_root,
+                "acme",
+                "pgdata-fork"
+            )
+            .expect("remove clone")
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

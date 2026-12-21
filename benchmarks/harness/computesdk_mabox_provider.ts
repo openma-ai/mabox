@@ -346,6 +346,8 @@ class MaboxHttpClient {
   private readonly shapeProfileMap: Map<string, string>;
   private discoveredProfilesPromise?: Promise<void>;
   private readonly ociTemplateInFlight = new Map<string, Promise<string>>();
+  private readonly ociTemplateReadyCache = new Set<string>();
+  private readonly ociTemplateBakeTriggered = new Set<string>();
   private rrCounter = 0;
 
   constructor(opts: MaboxProviderOptions = {}) {
@@ -475,6 +477,72 @@ class MaboxHttpClient {
     }
     await this.discoveredProfilesPromise;
     return this.shapeProfileMap.get(key);
+  }
+
+  /**
+   * Non-blocking check for whether an OCI image already has a Ready Golden Snapshot
+   * template on the cluster. Caches confirmed Ready IDs in-memory to skip redundant
+   * `GET /v1/templates/{id}` RTTs on subsequent warm creates.
+   */
+  async checkOciTemplateReady(imageRef: string, vcpu: number, memMib: number): Promise<string | undefined> {
+    const baseImage = imageRef.trim().replace(/^oci:\/\//i, '');
+    const templateId = deriveOciTemplateId(baseImage, vcpu, memMib);
+    if (this.ociTemplateReadyCache.has(templateId)) {
+      return templateId;
+    }
+    const qs = `?tenant=${encodeURIComponent(this.tenant)}`;
+    const getPath = `/v1/templates/${encodeURIComponent(templateId)}${qs}`;
+    try {
+      const current = await this.req<any>('GET', getPath, undefined, 10_000);
+      if (current?.status === 'ready') {
+        this.ociTemplateReadyCache.add(templateId);
+        return templateId;
+      }
+    } catch (err: any) {
+      if (err?.statusCode !== 404 && !String(err?.message ?? '').includes('HTTP 404')) {
+        // Best-effort lookup; fall back cleanly to direct OCI boot on transient errors.
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * Fire-and-forget single-flight trigger to bake a Golden Snapshot template for an
+   * OCI image in the background so subsequent creates restore in ~140 ms without
+   * blocking the first cold sandbox boot.
+   */
+  triggerBackgroundOciTemplateBake(imageRef: string, vcpu: number, memMib: number): void {
+    const baseImage = imageRef.trim().replace(/^oci:\/\//i, '');
+    const templateId = deriveOciTemplateId(baseImage, vcpu, memMib);
+    if (this.ociTemplateReadyCache.has(templateId) || this.ociTemplateBakeTriggered.has(templateId)) {
+      return;
+    }
+    this.ociTemplateBakeTriggered.add(templateId);
+    void this.req<any>(
+      'POST',
+      '/v1/templates',
+      {
+        tenant: this.tenant,
+        template_id: templateId,
+        spec: {
+          base_image: baseImage,
+          vcpu_count: vcpu,
+          memory_mib: memMib,
+          bake_snapshot: true,
+          auto_prewarm: true,
+        },
+        build: true,
+      },
+      60_000,
+    )
+      .then((res) => {
+        if (res?.status === 'ready') {
+          this.ociTemplateReadyCache.add(templateId);
+        }
+      })
+      .catch(() => {
+        this.ociTemplateBakeTriggered.delete(templateId);
+      });
   }
 
   /** Ensure an OCI image is materialized into a Ready template (with Golden Snapshot) on the cluster. */
@@ -1349,6 +1417,7 @@ export function mabox(opts: MaboxProviderOptions = {}) {
             : undefined;
         let effectiveImageRef = client.imageRef;
         let useAutoPlacement = volumeMounts.length > 0 && !createOpts?.nodeId;
+        let triggerAsyncOciBake = false;
 
         if (requestedImage && !resolvedTemplate) {
           if (client.ociMode === 'direct') {
@@ -1356,9 +1425,20 @@ export function mabox(opts: MaboxProviderOptions = {}) {
               ? requestedImage
               : `oci://${requestedImage}`;
           } else {
-            resolvedTemplate = await client.ensureOciTemplateReady(requestedImage, vcpu, memMib);
-            effectiveImageRef = '';
-            if (!createOpts?.nodeId) useAutoPlacement = true;
+            const readyTpl = await client.checkOciTemplateReady(requestedImage, vcpu, memMib);
+            if (readyTpl) {
+              resolvedTemplate = readyTpl;
+              effectiveImageRef = '';
+              if (!createOpts?.nodeId) useAutoPlacement = true;
+            } else {
+              // Cold OCI miss: boot immediately via direct `oci://` (avoiding synchronous
+              // Golden Snapshot bake latency) and kick off single-flight background Golden
+              // Snapshot baking once the direct sandbox is running (reusing the cached ext4).
+              effectiveImageRef = requestedImage.startsWith('oci://')
+                ? requestedImage
+                : `oci://${requestedImage}`;
+              triggerAsyncOciBake = true;
+            }
           }
         } else if (resolvedTemplate) {
           effectiveImageRef = '';
@@ -1418,6 +1498,9 @@ export function mabox(opts: MaboxProviderOptions = {}) {
           await client.waitOperation(assignedOpId, 180_000);
         } else {
           await client.waitObserved(sbId, 'Running', 180_000);
+        }
+        if (triggerAsyncOciBake && requestedImage) {
+          client.triggerBackgroundOciTemplateBake(requestedImage, vcpu, memMib);
         }
         return makeSandboxHandle(client, sbId, assignNodeId === 'auto' ? undefined : assignNodeId);
       },

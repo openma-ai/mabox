@@ -442,18 +442,38 @@ async function runIntegrationTests(): Promise<void> {
     const create4c = mock.requests.find((r) => r.url === '/v1/command' && r.body?.sandbox === sb4c.sandboxId && r.body?.op === 'create');
     assert.equal(create4c?.body?.profile, undefined);
 
-    // 2. OCI Boot passthrough (template auto-materialization + in-flight coalescing)
+    // 2. OCI Boot: cold miss boots immediately via direct oci:// and triggers single-flight
+    //    background Golden Snapshot bake; subsequent creates auto-promote to Ready template
+    //    and hit in-memory ready cache without redundant GET /v1/templates RTTs.
     const [ociA, ociB] = await Promise.all([
       compute.sandbox.create({ image: 'ubuntu:24.04' }),
       compute.sandbox.create({ image: 'ubuntu:24.04' }),
     ]);
-    assert.equal(mock.getTemplateBuildCount(), 1, 'concurrent identical OCI builds must coalesce');
-    const createOci = mock.requests.find((r) => r.url === '/v1/command' && r.body?.sandbox === ociA.sandboxId && r.body?.op === 'create');
-    assert.equal(createOci?.body?.template, deriveOciTemplateId('ubuntu:24.04', 2, 2048));
-    assert.equal(createOci?.body?.spec?.image_ref, '');
-    assert.equal(createOci?.body?.profile, undefined);
-    const assignOci = mock.requests.find((r) => r.url === '/v1/command' && r.body?.sandbox === ociB.sandboxId && r.body?.op === 'assign');
-    assert.equal(assignOci?.body?.node_id, 'auto');
+    // Give the fire-and-forget POST /v1/templates a tick to land on the mock server.
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(mock.getTemplateBuildCount(), 1, 'concurrent identical OCI cold boots must coalesce background bake');
+    const createOciCold = mock.requests.find((r) => r.url === '/v1/command' && r.body?.sandbox === ociA.sandboxId && r.body?.op === 'create');
+    assert.equal(createOciCold?.body?.spec?.image_ref, 'oci://ubuntu:24.04');
+    assert.equal(createOciCold?.body?.template, undefined);
+    assert.equal(createOciCold?.body?.profile, undefined);
+
+    // Next create discovers the Ready template and restores from Golden Snapshot with auto placement.
+    const ociWarm1 = await compute.sandbox.create({ image: 'ubuntu:24.04' });
+    const createOciWarm1 = mock.requests.find((r) => r.url === '/v1/command' && r.body?.sandbox === ociWarm1.sandboxId && r.body?.op === 'create');
+    assert.equal(createOciWarm1?.body?.template, deriveOciTemplateId('ubuntu:24.04', 2, 2048));
+    assert.equal(createOciWarm1?.body?.spec?.image_ref, '');
+    assert.equal(createOciWarm1?.body?.profile, undefined);
+    const assignOciWarm1 = mock.requests.find((r) => r.url === '/v1/command' && r.body?.sandbox === ociWarm1.sandboxId && r.body?.op === 'assign');
+    assert.equal(assignOciWarm1?.body?.node_id, 'auto');
+
+    // Subsequent create hits in-memory ready cache (zero additional GET /v1/templates RTT).
+    const tplGetsBefore = mock.requests.filter((r) => r.method === 'GET' && r.url.startsWith('/v1/templates/')).length;
+    const ociWarm2 = await compute.sandbox.create({ image: 'ubuntu:24.04' });
+    const tplGetsAfter = mock.requests.filter((r) => r.method === 'GET' && r.url.startsWith('/v1/templates/')).length;
+    assert.equal(tplGetsAfter, tplGetsBefore, 'warm OCI create must use in-memory ready cache');
+    const createOciWarm2 = mock.requests.find((r) => r.url === '/v1/command' && r.body?.sandbox === ociWarm2.sandboxId && r.body?.op === 'create');
+    assert.equal(createOciWarm2?.body?.template, deriveOciTemplateId('ubuntu:24.04', 2, 2048));
+    assert.ok(ociB.sandboxId);
 
     // Direct OCI mode (`oci://...` passthrough)
     const directCompute = mabox({

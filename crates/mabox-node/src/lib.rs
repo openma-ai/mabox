@@ -3357,11 +3357,16 @@ impl FirecrackerRuntime {
                     "direct OCI materialization did not produce rootfs.ext4".into(),
                 )
             })?;
-            let blob = self
-                .storage
-                .put_file_local_only(ext4_path)
-                .map_err(FirecrackerRuntimeError::Storage)?;
+            let blob = self.import_oci_base_rootfs(ext4_path, built.ext4_sha256.as_deref())?;
             let init_path = template_builder::default_oci_init_path();
+            self.record_direct_oci_base_cache(
+                &built.resolved_manifest_digest,
+                arch,
+                disk_size_mib,
+                &blob.digest,
+                template_builder::oci_config_to_metadata(&built.config),
+                &init_path,
+            );
             let entry = CachedDirectOciEntry {
                 cas_digest: blob.digest.as_str().to_owned(),
                 init_path: init_path.clone(),
@@ -3666,8 +3671,59 @@ impl FirecrackerRuntime {
         base_image.contains("@sha256:") || !base_cache_empty
     }
 
-    fn import_oci_base_rootfs(&self, ext4_path: &Path) -> Result<BlobRef, FirecrackerRuntimeError> {
-        if self.config.async_checkpoint_upload && self.storage.has_remote() {
+    fn record_direct_oci_base_cache(
+        &self,
+        resolved_manifest_digest: &str,
+        arch: &str,
+        disk_size_mib: Option<u32>,
+        rootfs_digest: &Digest,
+        oci_metadata: TemplateOciMetadata,
+        init_path: &str,
+    ) {
+        let cache_index_path = self
+            .config
+            .state_dir
+            .join("template-build-cache")
+            .join("index.json");
+        let mut build_cache = template_builder::TemplateBuildCacheIndex::load(&cache_index_path);
+        let guest_agent_bin = template_builder::discover_guest_agent_bin();
+        let guest_agent_sha256 =
+            template_builder::compute_guest_agent_sha256(guest_agent_bin.as_deref());
+        let base_cache_key = template_builder::compute_oci_base_cache_key(
+            "",
+            resolved_manifest_digest,
+            arch,
+            disk_size_mib,
+            &guest_agent_sha256,
+            false,
+        );
+        build_cache.put_base_rootfs(
+            base_cache_key,
+            template_builder::CachedBaseRootfsEntry {
+                resolved_oci_digest: resolved_manifest_digest.to_owned(),
+                rootfs_digest: rootfs_digest.as_str().to_owned(),
+                erofs_digest: None,
+                oci_metadata,
+                init_path: Some(init_path.to_owned()),
+                last_used_unix_ms: unix_now_ms(),
+            },
+        );
+        let _ = build_cache.save(&cache_index_path);
+    }
+
+    fn import_oci_base_rootfs(
+        &self,
+        ext4_path: &Path,
+        known_sha256: Option<&str>,
+    ) -> Result<BlobRef, FirecrackerRuntimeError> {
+        let local_only = !self.storage.has_remote() || self.config.async_checkpoint_upload;
+        if local_only {
+            if let Some(digest) = known_sha256.and_then(|hex| Digest::parse(hex).ok()) {
+                return self
+                    .storage
+                    .adopt_staged_file_local_only(ext4_path, &digest)
+                    .map_err(FirecrackerRuntimeError::Storage);
+            }
             self.storage
                 .put_file_local_only(ext4_path)
                 .map_err(FirecrackerRuntimeError::Storage)
@@ -4049,7 +4105,8 @@ impl FirecrackerRuntime {
                     resolved_oci_digest = Some(built.resolved_manifest_digest.clone());
                     oci_metadata = template_builder::oci_config_to_metadata(&built.config);
                     init_path = Some(template_builder::default_oci_init_path());
-                    let blob = self.import_oci_base_rootfs(ext4_path)?;
+                    let blob =
+                        self.import_oci_base_rootfs(ext4_path, built.ext4_sha256.as_deref())?;
                     let base_cache_key = template_builder::compute_oci_base_cache_key(
                         tenant,
                         &built.resolved_manifest_digest,
@@ -16569,7 +16626,7 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         let async_rt = FirecrackerRuntime::new_with_backend(async_cfg, Arc::clone(&backend));
 
         let async_blob = async_rt
-            .import_oci_base_rootfs(&async_ext4_path)
+            .import_oci_base_rootfs(&async_ext4_path, None)
             .expect("async import local only");
         assert!(
             !backend
@@ -16704,7 +16761,7 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         let sync_rt = FirecrackerRuntime::new_with_backend(sync_cfg, Arc::clone(&backend));
 
         let sync_blob = sync_rt
-            .import_oci_base_rootfs(&sync_ext4_path)
+            .import_oci_base_rootfs(&sync_ext4_path, None)
             .expect("sync import");
         assert!(
             backend
@@ -16778,6 +16835,53 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
             built.rootfs_digest.as_deref(),
             Some(async_blob.digest.as_str())
         );
+
+        // 4. Fast staged adopt with known_sha256 + shared TemplateBuildCacheIndex entry
+        //    from direct OCI materialization so background template bakes hit immediately.
+        let staged_oci_path = root.join("staged-oci-fast.ext4");
+        let staged_bytes = b"staged-oci-fast-ext4-payload";
+        std::fs::write(&staged_oci_path, staged_bytes).expect("write staged oci");
+        let mut known_hex = String::with_capacity(64);
+        for b in openssl::sha::sha256(staged_bytes) {
+            use std::fmt::Write as _;
+            let _ = write!(&mut known_hex, "{b:02x}");
+        }
+        let adopted = build_rt
+            .import_oci_base_rootfs(&staged_oci_path, Some(&known_hex))
+            .expect("fast adopt import");
+        assert_eq!(adopted.digest.as_str(), known_hex);
+        assert!(!staged_oci_path.exists());
+        build_rt.record_direct_oci_base_cache(
+            "sha256:ubuntu2404manifest",
+            "amd64",
+            None,
+            &adopted.digest,
+            mabox_control::TemplateOciMetadata::default(),
+            "/sbin/mabox-init",
+        );
+        let mut reloaded_cache = crate::template_builder::TemplateBuildCacheIndex::load(
+            &build_rt
+                .config
+                .state_dir
+                .join("template-build-cache")
+                .join("index.json"),
+        );
+        let guest_agent_bin = crate::template_builder::discover_guest_agent_bin();
+        let guest_agent_sha256 =
+            crate::template_builder::compute_guest_agent_sha256(guest_agent_bin.as_deref());
+        let key = crate::template_builder::compute_oci_base_cache_key(
+            "other-tenant",
+            "sha256:ubuntu2404manifest",
+            "amd64",
+            None,
+            &guest_agent_sha256,
+            false,
+        );
+        let hit = reloaded_cache
+            .lookup_verified_base(&build_rt.storage, &key, super::unix_now_ms())
+            .expect("global OCI base cache hit after direct OCI boot");
+        assert_eq!(hit.rootfs_digest, adopted.digest.as_str());
+        assert_eq!(hit.init_path.as_deref(), Some("/sbin/mabox-init"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

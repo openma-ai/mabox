@@ -9442,6 +9442,51 @@ impl LayerStore {
         self.put_file_unlocked_with_remote(source, false)
     }
 
+    /// Adopts a freshly staged regular file whose SHA-256 `known_digest` was
+    /// already computed by the caller (e.g. `mabox-oci` `ext4` packing) into
+    /// local CAS in O(1) via atomic rename, avoiding a redundant full-file
+    /// re-hash and copy. Falls back to [`Self::put_file_local_only`] if the
+    /// source resides on a different filesystem.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if `source` is not a regular file or cannot be
+    /// installed into local CAS.
+    pub fn adopt_staged_file_local_only(
+        &self,
+        source: &Path,
+        known_digest: &Digest,
+    ) -> Result<BlobRef, StorageError> {
+        let metadata = fs::symlink_metadata(source).map_err(StorageError::Io)?;
+        if !metadata.file_type().is_file() {
+            return Err(StorageError::SourceNotRegularFile(source.to_owned()));
+        }
+        let bytes = metadata.len();
+        self.ensure_layout()?;
+        let object = self.object_path(known_digest);
+        if object.is_file() {
+            touch_object_mtime(&object);
+            let _ = fs::remove_file(source);
+        } else if self.install_object(source, &object).is_err() {
+            return self.put_file_local_only(source);
+        }
+        if self.has_remote() {
+            self.promote_hot_without_eviction(known_digest)?;
+        } else {
+            self.promote_hot_with_protected(known_digest, &[])?;
+        }
+        if let Ok(obj_meta) = fs::metadata(&object) {
+            self.verified_cache.pin().insert(
+                known_digest.clone(),
+                VerifiedFingerprint::from_metadata(&obj_meta),
+            );
+        }
+        Ok(BlobRef {
+            digest: known_digest.clone(),
+            bytes,
+        })
+    }
+
     /// Commits a byte stream into local immutable CAS in a **single pass**
     /// (streaming write + inline SHA-256 + atomic rename) without writing an
     /// intermediate merged temporary file (`ADR-021`).
@@ -29262,5 +29307,72 @@ mod tests {
             .fetch_manifest("sb-compat", "cp-1")
             .expect("remote manifest published");
         assert_eq!(remote_manifest.runtime_compat.as_ref(), Some(&compat));
+    }
+
+    #[test]
+    fn adopt_staged_file_local_only_moves_file_without_rehash_and_deduplicates() {
+        let dir = TestDirectory::new("adopt-staged-local");
+        let store = LayerStore::new(dir.path.join("local"));
+
+        // Non-regular file fails closed.
+        let sub_dir = dir.path.join("not-a-file");
+        fs::create_dir_all(&sub_dir).expect("mkdir");
+        let dummy_digest = Digest::parse("a".repeat(64)).expect("digest");
+        assert!(matches!(
+            store.adopt_staged_file_local_only(&sub_dir, &dummy_digest),
+            Err(StorageError::SourceNotRegularFile(_))
+        ));
+
+        // First adopt moves staged file into CAS, updates verified_cache and affinity_generation.
+        let payload = b"deterministic-oci-ext4-image-bytes";
+        let mut hasher = Sha256::new();
+        hasher.update(payload);
+        let expected_digest = Digest(hex_encode(&hasher.finalize()));
+        let staged_a = dir.path.join("rootfs-a.ext4");
+        fs::write(&staged_a, payload).expect("write staged a");
+        let gen_before = store.affinity_generation.load(Ordering::Acquire);
+        let adopted_a = store
+            .adopt_staged_file_local_only(&staged_a, &expected_digest)
+            .expect("adopt staged a");
+        assert_eq!(adopted_a.digest, expected_digest);
+        assert_eq!(adopted_a.bytes, payload.len() as u64);
+        assert!(!staged_a.exists(), "source must be moved into CAS");
+        assert!(store.has_local_blob(&expected_digest));
+        assert!(store.affinity_generation.load(Ordering::Acquire) > gen_before);
+        assert!(store.verified_cache.pin().get(&expected_digest).is_some());
+
+        // Second adopt with matching CAS object removes duplicate staging file and preserves blob.
+        let staged_b = dir.path.join("rootfs-b.ext4");
+        fs::write(&staged_b, payload).expect("write staged b");
+        let adopted_b = store
+            .adopt_staged_file_local_only(&staged_b, &expected_digest)
+            .expect("adopt staged b");
+        assert_eq!(adopted_b, adopted_a);
+        assert!(!staged_b.exists(), "duplicate staged file must be removed");
+        assert_eq!(
+            fs::read(store.object_path(&expected_digest)).expect("read cas"),
+            payload
+        );
+
+        // Remote-backed store promotes without eviction and does not upload synchronously.
+        let fs_remote = FilesystemObjectStore::new(dir.path.join("remote"));
+        let remote: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(fs_remote));
+        let remote_store = LayerStore::with_backend(
+            dir.path.join("local-remote"),
+            LayerStoreConfig::default(),
+            Arc::clone(&remote),
+        );
+        let staged_c = dir.path.join("rootfs-c.ext4");
+        fs::write(&staged_c, payload).expect("write staged c");
+        let adopted_c = remote_store
+            .adopt_staged_file_local_only(&staged_c, &expected_digest)
+            .expect("adopt with remote");
+        assert_eq!(adopted_c.digest, expected_digest);
+        assert!(remote_store.has_local_blob(&expected_digest));
+        assert!(
+            !remote
+                .contains_blob(&expected_digest)
+                .expect("check remote")
+        );
     }
 }

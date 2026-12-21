@@ -1455,7 +1455,7 @@ where
         if Instant::now() >= deadline {
             return Err(format!("build sandbox readiness timed out: {last_err}"));
         }
-        std::thread::sleep(Duration::from_millis(25));
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -3302,5 +3302,47 @@ mod tests {
         assert_eq!(outcome.init_path.as_deref(), Some("/sbin/init"));
         assert_eq!(outcome.cache_key.as_deref(), Some("cache-key-123"));
         assert_eq!(outcome.logs, vec!["cache hit".to_owned()]);
+    }
+
+    #[test]
+    fn wait_for_build_sandbox_ready_succeeds_on_running_and_times_out_on_missing() {
+        use mabox_core::{SandboxId, SandboxSpec};
+        use std::time::Duration;
+
+        let mut rt = crate::InMemoryRuntime::default();
+        let missing_id = SandboxId::new("sb-missing-ready").expect("sandbox id");
+        let mut req_id = 1_u64;
+        let err = super::wait_for_build_sandbox_ready(
+            &mut rt,
+            &missing_id,
+            &mut req_id,
+            Duration::from_millis(20),
+        );
+        assert!(err.is_err(), "missing sandbox must time out");
+        assert!(req_id > 1, "readiness probe must issue at least one exec");
+
+        let running_id = SandboxId::new("sb-running-ready").expect("sandbox id");
+        crate::RuntimeControl::launch(
+            &mut rt,
+            &running_id,
+            &SandboxSpec {
+                image_ref: "test:latest".to_owned(),
+                vcpu_count: 1,
+                memory_mib: 128,
+                hard_ttl: None,
+                lease_ttl: None,
+                renewal_window: Duration::from_secs(10),
+            },
+        )
+        .expect("launch in-memory sandbox");
+        let before = req_id;
+        super::wait_for_build_sandbox_ready(
+            &mut rt,
+            &running_id,
+            &mut req_id,
+            Duration::from_millis(100),
+        )
+        .expect("running sandbox becomes ready");
+        assert!(req_id > before);
     }
 }

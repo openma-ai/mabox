@@ -1,0 +1,58 @@
+{
+  "schema_version": "1.0",
+  "run_id": "2026-12-21_oci-staged-adopt-and-async-golden-bake",
+  "timestamp_utc": "2026-12-21T05:52:46Z",
+  "profile": "exploratory",
+  "git": {
+    "commit": "4b443723",
+    "branch": "perf/oci-async-golden-bake",
+    "baseline_ref": "origin/main"
+  },
+  "paper_provenance": {
+    "paper_tracks": ["runtime", "storage"],
+    "baseline_ref": "origin/main",
+    "candidate_sha": "4b443723",
+    "target_figure_or_table": "runtime:OciStagedAdoptAndAsyncGoldenBakeAblation (OFF main double-hash copy put_file_local_only vs ON O(1) staged ext4 CAS adopt + shared direct-OCI base cache + async Golden Snapshot bake)",
+    "tenancy_sku": "Single-Host Cloud VM Engineering Ablation (Vultr ewr vhp-8c-16gb-intel; non-production single-variable ablation)",
+    "storage_tier": "Local NVMe CAS (3 distinct 64 MiB OCI layouts packed to 512 MiB ext4 via FirecrackerRuntime::build_template_with_parent)",
+    "hardware_sku": "Vultr vhp-8c-16gb-intel (8 vCPU Intel Xeon Cascadelake, 15.6 GiB RAM, ewr)",
+    "virtualization_detail": "cloud_vm_linux_6.8",
+    "kernel_version": "6.8.0-155-generic",
+    "region": "ewr",
+    "object_store": "cloudflare-r2-enam",
+    "repro_command": "mabox-lab pipeline --base main --head perf/oci-async-golden-bake --pkg mabox-node --kind instance --plan vhp-8c-16gb-intel --region ewr"
+  },
+  "environment": {
+    "provider": "vultr",
+    "region": "ewr",
+    "instance_type": "vhp-8c-16gb-intel",
+    "virtualization": "l1_nested_kvm",
+    "cpu_model": "Intel Xeon Processor (Cascadelake)",
+    "vcpus": 8,
+    "memory_gib": 15.6,
+    "kernel": "6.8.0-155-generic",
+    "object_store_provider": "s3",
+    "object_store_bucket": "mabox-lab-tmp-enam-mlabd2c9a9d2"
+  },
+  "production_checks": {
+    "postgres_normalized": false,
+    "mtls_and_token_auth": false,
+    "tap_and_nftables_firewall": false,
+    "memory_guardrail_85pct": true,
+    "real_remote_object_store": true,
+    "multi_node_private_network": false,
+    "single_hardware_profile": true
+  },
+  "pricing": {
+    "host_hourly_usd": 0.1429,
+    "active_2c_2g_slots_100pct": 4
+  },
+  "suites": {
+    "oci_staged_adopt_and_async_golden_bake": {
+      "oci_512mib_cold_import_off_ms": 5538.708,
+      "oci_512mib_cold_import_on_ms": 3502.992,
+      "oci_512mib_cold_import_saved_ms": 2035.716,
+      "oci_512mib_cold_import_speedup_x": 1.58
+    }
+  }
+}

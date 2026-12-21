@@ -41,7 +41,7 @@ use vsock::{VMADDR_CID_ANY, VMADDR_CID_HOST, VsockAddr, VsockListener, VsockStre
 
 const DEFAULT_GUEST_PROXY_ADDR: &str = "127.0.0.1:8118";
 #[cfg(unix)]
-const MAX_PTY_OPEN_LINE_BYTES: usize = 16 * 1024;
+const MAX_PTY_OPEN_LINE_BYTES: usize = 16_384;
 
 #[cfg(target_os = "linux")]
 fn mount_cgroup_v2_hierarchy() {

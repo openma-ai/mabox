@@ -78,13 +78,12 @@ use crate::crun::{
     sanitize_id_fragment,
 };
 use crate::engine_kit::{
-    ChunkedTarWriter, CudaCheckpointError, CudaCheckpointRunner,
-    DEFAULT_EROFS_LAZY_METADATA_PREFETCH_BYTES, DetachedSandboxRecord, EngineHostPresetConfig,
-    EnginePlatform, EnginePlatformConfig, ErofsBackingSource, PinnedEngineCpus, VethPoolBackend,
-    VethPoolConfig, VethSlotAttachment, VethSlotPoolStats, attach_lazy_oci_vfs_lowerdir,
-    clone_tree_cow, copy_tree_cow_with_hides, materialize_overlay_or_cow, read_cgroup_v2_frozen,
-    resolve_cas_erofs_backing, set_cgroup_v2_frozen, trigger_cgroup_v2_memory_reclaim,
-    unmount_overlay_if_mounted,
+    ChunkedTarWriter, CudaCheckpointError, CudaCheckpointRunner, DetachedSandboxRecord,
+    EngineHostPresetConfig, EnginePlatform, EnginePlatformConfig, ErofsBackingSource,
+    PinnedEngineCpus, VethPoolBackend, VethPoolConfig, VethSlotAttachment, VethSlotPoolStats,
+    attach_lazy_oci_vfs_lowerdir, clone_tree_cow, copy_tree_cow_with_hides, extract_erofs_to_dir,
+    materialize_overlay_or_cow, read_cgroup_v2_frozen, resolve_complete_cas_erofs_backing,
+    set_cgroup_v2_frozen, trigger_cgroup_v2_memory_reclaim, unmount_overlay_if_mounted,
 };
 use crate::template_builder::{self, TemplateBuildOutcome};
 
@@ -183,19 +182,12 @@ fn parse_runsc_release_date(version_out: &str) -> Option<u32> {
 /// `release-20230508`, or disabled via `MABOX_GVISOR_EROFS_DISABLE=1`.
 #[must_use]
 pub fn probe_runsc_erofs_support(runsc_bin: &Path) -> RunscErofsCapabilities {
-    if env::var("MABOX_GVISOR_EROFS_DISABLE").is_ok_and(|raw| {
+    let disabled_by_env = env::var("MABOX_GVISOR_EROFS_DISABLE").is_ok_and(|raw| {
         matches!(
             raw.trim().to_ascii_lowercase().as_str(),
             "1" | "true" | "yes"
         )
-    }) {
-        return RunscErofsCapabilities {
-            supported: false,
-            overlay2_supported: false,
-            runsc_version: None,
-            detail: Some("disabled via MABOX_GVISOR_EROFS_DISABLE".to_owned()),
-        };
-    }
+    });
 
     let version_out = Command::new(runsc_bin)
         .arg("--version")
@@ -228,7 +220,12 @@ pub fn probe_runsc_erofs_support(runsc_bin: &Path) -> RunscErofsCapabilities {
             )
         });
 
-    parse_runsc_erofs_probe(&version_out, &help_out)
+    let mut caps = parse_runsc_erofs_probe(&version_out, &help_out);
+    if disabled_by_env {
+        caps.supported = false;
+        caps.detail = Some("disabled via MABOX_GVISOR_EROFS_DISABLE".to_owned());
+    }
+    caps
 }
 
 const ANTI_SSRF_IPV4_CIDRS: &[&str] = &[
@@ -1509,8 +1506,9 @@ pub struct GVisorSpecOverrides {
     /// (`dev.gvisor.spec.rootfs.source`, `dev.gvisor.spec.rootfs.type=erofs`),
     /// bypassing Gofer/LISAFS completely for rootfs reads (Issue #91).
     pub erofs_rootfs_image: Option<PathBuf>,
-    /// Optional Sentry EROFS overlay annotation value (e.g. `"memory"`) when
-    /// writable rootfs is desired without CLI `--overlay2=root:self`.
+    /// Optional Sentry EROFS overlay annotation value (e.g. `"memory"`),
+    /// always injected when a writable EROFS rootfs is desired because modern
+    /// `runsc` ignores `--overlay2=root:self` for EROFS rootfs annotations (`#292`).
     pub erofs_overlay_mode: Option<String>,
     /// Optional bounded `cgroup v2` `memory.swap.max` limit (`linux.resources.memory.swap`
     /// and `linux.resources.unified["memory.swap.max"]`) when host `zram` is active.
@@ -2880,6 +2878,26 @@ pub(crate) fn stream_child_output(
     })
 }
 
+fn strip_gvisor_filestore_artifacts(rootfs_dir: &Path) {
+    let Ok(entries) = fs::read_dir(rootfs_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with(".gvisor.filestore") {
+            let path = entry.path();
+            if path.is_dir() {
+                let _ = fs::remove_dir_all(&path);
+            } else {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+}
+
 fn append_dir_to_tar<W: io::Write>(
     builder: &mut tar::Builder<W>,
     dir: &Path,
@@ -2895,6 +2913,13 @@ fn append_dir_to_tar<W: io::Write>(
         let Some(name) = path.file_name() else {
             continue;
         };
+        if prefix.as_os_str().is_empty()
+            && name
+                .to_str()
+                .is_some_and(|s| s.starts_with(".gvisor.filestore"))
+        {
+            continue;
+        }
         let rel = prefix.join(name);
         let meta = fs::symlink_metadata(&path)?;
         if meta.file_type().is_dir() {
@@ -2904,6 +2929,17 @@ fn append_dir_to_tar<W: io::Write>(
         } else if meta.file_type().is_file() {
             builder.append_path_with_name(&path, &rel)?;
             count = count.saturating_add(1);
+        } else if meta.file_type().is_symlink() {
+            #[cfg(unix)]
+            {
+                let target = fs::read_link(&path)?;
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_size(0);
+                header.set_mode(0o777);
+                builder.append_link(&mut header, &rel, &target)?;
+                count = count.saturating_add(1);
+            }
         }
     }
     Ok(count)
@@ -3796,6 +3832,10 @@ impl GVisorRuntime {
             }
         }
 
+        // Strip any temporary gVisor self-overlay filestore files left behind by
+        // the temporary build container so they are never baked into tar/EROFS (#292).
+        strip_gvisor_filestore_artifacts(&final_rootfs);
+
         // Persist updated OCI metadata inside the rootfs so downstream `cas://`
         // launches preserve ENTRYPOINT/CMD/ENV/WORKDIR/USER.
         write_gvisor_oci_metadata_to_rootfs(&final_rootfs, &oci_metadata)?;
@@ -3810,6 +3850,7 @@ impl GVisorRuntime {
         }
         let blob_ref = self.storage.put_file(&tar_path)?;
         let rootfs_digest = blob_ref.digest.as_str().to_owned();
+        let mut protected_digests = vec![blob_ref.digest.clone()];
 
         // Also pack deterministic read-only `.erofs` into the exact same CAS +
         // 256 KiB seekable zstd `RootfsChunkIndex` for zero-Gofer Sentry boots (Issue #91).
@@ -3818,6 +3859,7 @@ impl GVisorRuntime {
             match pack_erofs_rootfs(&final_rootfs, &erofs_path, &ErofsPackOptions::default()) {
                 Ok(erofs_packed) => {
                     let erofs_blob = self.storage.put_file(&erofs_packed.path)?;
+                    protected_digests.push(erofs_blob.digest.clone());
                     let chunk_digest = self
                         .storage
                         .build_and_publish_rootfs_chunk_index(&erofs_blob.digest)
@@ -3839,6 +3881,7 @@ impl GVisorRuntime {
                     (None, None)
                 }
             };
+        self.storage.mark_template_protected(&protected_digests);
 
         let cache_key = if let Some(parent) = parent {
             template_builder::compute_incremental_template_cache_key(parent, &spec.steps)
@@ -4423,7 +4466,19 @@ impl GVisorRuntime {
                 let staging = cache_entry.join("rootfs.staging");
                 let _ = fs::remove_dir_all(&staging);
                 fs::create_dir_all(&staging)?;
-                unpack_gvisor_tar_safely(&blob_path, &staging)?;
+                if is_erofs_image_file(&blob_path).unwrap_or(false) {
+                    let raw = fs::read(&blob_path)?;
+                    let reader = mabox_oci::ErofsImageReader::from_bytes(&raw).map_err(|err| {
+                        GVisorRuntimeError::InvalidBundle(format!(
+                            "invalid CAS EROFS image {}: {err}",
+                            digest.as_str()
+                        ))
+                    })?;
+                    extract_erofs_to_dir(&reader, &staging)
+                        .map_err(GVisorRuntimeError::InvalidBundle)?;
+                } else {
+                    unpack_gvisor_tar_safely(&blob_path, &staging)?;
+                }
                 let _ = fs::remove_dir_all(&cached_rootfs);
                 fs::rename(&staging, &cached_rootfs)?;
                 fs::write(&marker, b"ok\n")?;
@@ -4771,12 +4826,13 @@ impl GVisorRuntime {
     ) -> Option<(ErofsBackingSource, TemplateOciMetadata)> {
         let sparse_cache = self.config.state_dir.join("erofs-sparse");
 
-        // 1. Explicit template EROFS digest (local CAS or lazy RootfsChunkIndex).
+        // 1. Explicit template EROFS digest (complete local/recovered CAS blob,
+        //    never an unbacked sparse file — #292).
         if let Some(raw_digest) = policy.template_erofs_digest.as_deref() {
             let trimmed = raw_digest.strip_prefix("cas://").unwrap_or(raw_digest);
             if let Ok(digest) = Digest::parse(trimmed)
                 && let Ok(Some(backing)) =
-                    resolve_cas_erofs_backing(&self.storage, &sparse_cache, &digest)
+                    resolve_complete_cas_erofs_backing(&self.storage, &sparse_cache, &digest)
             {
                 return Some((backing, TemplateOciMetadata::default()));
             }
@@ -4805,18 +4861,21 @@ impl GVisorRuntime {
             ));
         }
 
-        // 3. Direct `cas://<sha256>` EROFS image (local CAS or lazy RootfsChunkIndex),
+        // 3. Direct `cas://<sha256>` EROFS image (complete local/recovered CAS blob),
         //    or on-demand zero-mount `L3 ext4 -> .erofs` lazy conversion (`singleflight`).
         if let Some(Ok(digest)) = parse_cas_ref(trimmed) {
             if let Ok(Some(backing)) =
-                resolve_cas_erofs_backing(&self.storage, &sparse_cache, &digest)
+                resolve_complete_cas_erofs_backing(&self.storage, &sparse_cache, &digest)
             {
                 return Some((backing, TemplateOciMetadata::default()));
             }
             if let Ok(Some(converted)) = crate::lazy_erofs::global_lazy_erofs_coordinator()
                 .ensure_erofs_for_cas_ext4(&self.storage, &self.config.state_dir, &digest, None)
-                && let Ok(Some(backing)) =
-                    resolve_cas_erofs_backing(&self.storage, &sparse_cache, &converted.erofs_digest)
+                && let Ok(Some(backing)) = resolve_complete_cas_erofs_backing(
+                    &self.storage,
+                    &sparse_cache,
+                    &converted.erofs_digest,
+                )
             {
                 return Some((backing, TemplateOciMetadata::default()));
             }
@@ -4966,8 +5025,7 @@ impl GVisorRuntime {
         let overlay_mounted = if strategy
             == mabox_core::fsm::node::GVisorRootfsStrategy::NativeSentryErofs
             && let Some((backing, oci_meta)) = resolved_erofs
-            && let Ok(erofs_host_path) =
-                backing.prepare_host_backing(DEFAULT_EROFS_LAZY_METADATA_PREFETCH_BYTES)
+            && let Ok(erofs_host_path) = backing.prepare_complete_host_backing()
         {
             resolved_oci_metadata = oci_meta;
             let overlay2_self = erofs_caps.overlay2_supported && !self.config.read_only_rootfs;
@@ -5021,7 +5079,22 @@ impl GVisorRuntime {
                     oci_metadata: TemplateOciMetadata::default(),
                 }
             } else {
-                self.resolve_and_materialize_oci_source(&spec.image_ref, policy)?
+                match self.resolve_and_materialize_oci_source(&spec.image_ref, policy) {
+                    Ok(img) => img,
+                    Err(err) => {
+                        if let Some(erofs_digest) = policy.template_erofs_digest.as_deref() {
+                            let cas_erofs = if erofs_digest.starts_with("cas://") {
+                                erofs_digest.to_owned()
+                            } else {
+                                format!("cas://{erofs_digest}")
+                            };
+                            self.resolve_and_materialize_oci_source(&cas_erofs, policy)
+                                .map_err(|_| err)?
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                }
             };
             resolved_oci_metadata = resolved_img.oci_metadata;
             materialize_overlay_or_cow(
@@ -5162,11 +5235,14 @@ impl GVisorRuntime {
         let memory_high_bytes = self.platform.cgroup_memory_high_bytes(mem_bytes);
         let memory_swap_max_bytes = self.platform.cgroup_memory_swap_max_bytes(mem_bytes);
 
-        let erofs_overlay_mode = erofs_attachment.as_ref().and_then(|att| {
-            if !self.config.read_only_rootfs && !att.overlay2_self {
-                Some("memory".to_owned())
-            } else {
+        // Modern `runsc` ignores `--overlay2=root:self` for `dev.gvisor.spec.rootfs.type=erofs`
+        // and mounts `/` read-only unless `dev.gvisor.spec.rootfs.overlay=memory` is explicitly
+        // set in OCI annotations (#292).
+        let erofs_overlay_mode = erofs_attachment.as_ref().and_then(|_att| {
+            if self.config.read_only_rootfs {
                 None
+            } else {
+                Some("memory".to_owned())
             }
         });
         let nvproxy_host_spec = prepare_nvproxy_host_spec_for_gpus(
@@ -5421,16 +5497,17 @@ impl GVisorRuntime {
     }
 
     fn command_for(&self, network_mode: GVisorNetworkMode, nvproxy: bool) -> Command {
-        self.command_for_with_erofs(network_mode, nvproxy, false)
+        self.command_for_with_overlay2(network_mode, nvproxy, None)
     }
 
-    fn command_for_with_erofs(
+    fn command_for_with_overlay2(
         &self,
         network_mode: GVisorNetworkMode,
         nvproxy: bool,
-        erofs_overlay2_self: bool,
+        overlay2_override: Option<&str>,
     ) -> Command {
         let mut command = Command::new(&self.config.runsc_bin);
+        let erofs_overlay2_self = overlay2_override == Some("root:self");
         for arg in build_runsc_base_args_with_nvproxy_options(
             &self.config.state_dir,
             self.config.platform,
@@ -5441,6 +5518,11 @@ impl GVisorRuntime {
             self.config.nvproxy_allow_unsupported_driver,
         ) {
             command.arg(arg);
+        }
+        if let Some(mode) = overlay2_override
+            && mode != "root:self"
+        {
+            command.arg(format!("--overlay2={mode}"));
         }
         command
     }
@@ -5548,14 +5630,26 @@ impl RuntimeControl for GVisorRuntime {
             }
         };
         let nvproxy_enabled = self.config.nvproxy || !allocated_gpus.is_empty();
-        let erofs_overlay2_self = prepared
+        // Modern `runsc` defaults to `--overlay2=root:self`, which diverts guest rootfs
+        // writes into an opaque `/.gvisor.filestore.<id>` file instead of the sandbox's
+        // already-isolated host `overlayfs`/CoW `rootfs_dir` (causing template `RUN`
+        // steps to lose mutations and leak `.gvisor.filestore*`). Explicitly pass
+        // `--overlay2=none` on non-EROFS bundles whenever `runsc` supports `--overlay2`.
+        let overlay2_cli = if prepared
             .erofs_rootfs
             .as_ref()
-            .is_some_and(|e| e.overlay2_self);
-        let mut command = self.command_for_with_erofs(
+            .is_some_and(|e| e.overlay2_self)
+        {
+            Some("root:self")
+        } else if prepared.erofs_rootfs.is_none() && self.erofs_capabilities().overlay2_supported {
+            Some("none")
+        } else {
+            None
+        };
+        let mut command = self.command_for_with_overlay2(
             prepared.effective_network_mode,
             nvproxy_enabled,
-            erofs_overlay2_self,
+            overlay2_cli,
         );
         command
             .arg("run")
@@ -6931,9 +7025,8 @@ impl GVisorRuntime {
             if let Some(raw_digest) = meta.erofs_digest.as_deref()
                 && let Ok(digest) = Digest::parse(raw_digest)
                 && let Ok(Some(backing)) =
-                    resolve_cas_erofs_backing(&self.storage, &sparse_cache, &digest)
-                && let Ok(host_path) =
-                    backing.prepare_host_backing(DEFAULT_EROFS_LAZY_METADATA_PREFETCH_BYTES)
+                    resolve_complete_cas_erofs_backing(&self.storage, &sparse_cache, &digest)
+                && let Ok(host_path) = backing.prepare_complete_host_backing()
             {
                 Some(GVisorErofsAttachment {
                     image_path: host_path,
@@ -6956,11 +7049,11 @@ impl GVisorRuntime {
             None
         };
 
-        let erofs_overlay_mode = restored_erofs.as_ref().and_then(|att| {
-            if !self.config.read_only_rootfs && !att.overlay2_self {
-                Some("memory".to_owned())
-            } else {
+        let erofs_overlay_mode = restored_erofs.as_ref().and_then(|_att| {
+            if self.config.read_only_rootfs {
                 None
+            } else {
+                Some("memory".to_owned())
             }
         });
         let pinned_cpus = self
@@ -7038,9 +7131,18 @@ impl GVisorRuntime {
         }
 
         let nvproxy_enabled = self.config.nvproxy || !allocated_gpus.is_empty();
-        let restore_overlay2 = restored_erofs.as_ref().is_some_and(|e| e.overlay2_self);
-        let mut command =
-            self.command_for_with_erofs(effective_network_mode, nvproxy_enabled, restore_overlay2);
+        let restore_overlay2_cli = if restored_erofs.as_ref().is_some_and(|e| e.overlay2_self) {
+            Some("root:self")
+        } else if restored_erofs.is_none() && self.erofs_capabilities().overlay2_supported {
+            Some("none")
+        } else {
+            None
+        };
+        let mut command = self.command_for_with_overlay2(
+            effective_network_mode,
+            nvproxy_enabled,
+            restore_overlay2_cli,
+        );
         if meta.has_runsc_image {
             command
                 .arg("restore")
@@ -9541,11 +9643,31 @@ exit 0
             cfg_json["annotations"][GVISOR_EROFS_TYPE_ANNOTATION].as_str(),
             Some("erofs")
         );
+        // #292: modern runsc ignores --overlay2=root:self for EROFS rootfs annotations;
+        // `dev.gvisor.spec.rootfs.overlay=memory` MUST be injected whenever writable.
+        assert_eq!(
+            cfg_json["annotations"][GVISOR_EROFS_OVERLAY_ANNOTATION].as_str(),
+            Some("memory")
+        );
         let erofs_src = cfg_json["annotations"][GVISOR_EROFS_SOURCE_ANNOTATION]
             .as_str()
             .expect("erofs source annotation");
         assert!(Path::new(erofs_src).is_file());
         assert!(is_erofs_image_file(Path::new(erofs_src)).expect("valid EROFS magic"));
+        // Verify the handed-over EROFS image is COMPLETE (not a sparse unbacked prefix).
+        let raw_erofs = fs::read(erofs_src).expect("read complete erofs");
+        let parsed_erofs =
+            mabox_oci::ErofsImageReader::from_bytes(&raw_erofs).expect("parse complete erofs");
+        let root_inode = parsed_erofs
+            .read_inode(u64::from(parsed_erofs.superblock().root_nid))
+            .expect("read root inode");
+        let root_entries = parsed_erofs
+            .read_dir_entries(&root_inode)
+            .expect("read root entries");
+        assert!(
+            root_entries.iter().any(|e| e.name == b"usr"),
+            "complete EROFS image must have valid directory structure"
+        );
         // Verify NVIDIA GPU + explicit Shadow bind mount + /etc/resolv.conf bind mount preserved!
         let envs = cfg_json["process"]["env"].as_array().expect("env array");
         assert!(
@@ -9590,6 +9712,10 @@ exit 0
         assert_eq!(
             restored_cfg["annotations"][GVISOR_EROFS_TYPE_ANNOTATION].as_str(),
             Some("erofs")
+        );
+        assert_eq!(
+            restored_cfg["annotations"][GVISOR_EROFS_OVERLAY_ANNOTATION].as_str(),
+            Some("memory")
         );
         rt.destroy(&sb2).expect("destroy sb2");
 
@@ -10517,6 +10643,354 @@ exit 0
             cfg_set.cuda_mps_pipe_directory.as_deref(),
             Some(Path::new("/tmp/mps"))
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn issue_292_template_build_preserves_symlinks_strips_filestore_and_survives_erofs_disable_and_eviction()
+     {
+        use mabox_storage::{LayerStoreConfig, ObjectArtifactBackend};
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let dir = temp_dir("mabox-gv-issue-292");
+        let base_rootfs = dir.join("base-rootfs");
+        fs::create_dir_all(base_rootfs.join("usr/bin")).expect("mkdir usr/bin");
+        fs::create_dir_all(base_rootfs.join("usr/local/bin")).expect("mkdir usr/local/bin");
+        fs::create_dir_all(base_rootfs.join("dev")).expect("mkdir dev");
+        fs::write(base_rootfs.join("usr/bin/dash"), b"#!/bin/sh\necho ok\n").expect("write dash");
+        fs::set_permissions(
+            base_rootfs.join("usr/bin/dash"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .expect("chmod dash");
+        symlink("dash", base_rootfs.join("usr/bin/sh")).expect("symlink usr/bin/sh");
+        symlink("usr/bin", base_rootfs.join("bin")).expect("symlink bin -> usr/bin");
+        fs::write(
+            base_rootfs.join("usr/local/bin/docker-entrypoint.sh"),
+            b"#!/bin/sh\nexec \"$@\"\n",
+        )
+        .expect("write entrypoint");
+        fs::set_permissions(
+            base_rootfs.join("usr/local/bin/docker-entrypoint.sh"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .expect("chmod entrypoint");
+        // Simulate a leftover gVisor overlay2 filestore file in the rootfs.
+        fs::write(base_rootfs.join(".gvisor.filestore.tmpl-gv-demo-v1"), b"")
+            .expect("write filestore artifact");
+        // Write > 1.5 MiB payload so EROFS spans multiple chunks past any 1 MiB prefix.
+        fs::create_dir_all(base_rootfs.join("opt")).expect("mkdir opt");
+        let payload = vec![0x5A_u8; 1_600_000];
+        fs::write(base_rootfs.join("opt/big.bin"), &payload).expect("write big.bin");
+
+        let runsc_invocations = dir.join("runsc-292.log");
+        let mock_modern = dir.join("mock-runsc-modern.sh");
+        fs::write(
+            &mock_modern,
+            format!(
+                "#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in\n    --version) echo \"runsc version release-20261214.0\"; exit 0 ;;\n    --help) echo \"Usage: runsc --overlay2=root:self (erofs supported)\"; exit 0 ;;\n  esac\ndone\necho \"INVOCATION: $*\" >> '{}'\nexit 0\n",
+                runsc_invocations.display()
+            ),
+        )
+        .expect("write modern runsc");
+        fs::set_permissions(&mock_modern, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let remote: Arc<dyn mabox_storage::ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(
+            mabox_storage::FilesystemObjectStore::new(dir.join("storage/objects")),
+        ));
+        let storage = LayerStore::with_backend(
+            dir.join("storage"),
+            LayerStoreConfig::default(),
+            Arc::clone(&remote),
+        )
+        .with_rootfs_chunk_min_bytes(4096);
+
+        let mut cfg = GVisorRuntimeConfig::new(&mock_modern, &dir, dir.join("gv-state"))
+            .with_overlayfs(false)
+            .with_storage(storage.clone());
+        cfg.default_rootfs_dir = Some(base_rootfs.clone());
+        let mut rt = GVisorRuntime::new(cfg);
+
+        let tmpl_spec = TemplateSpec {
+            base_image: base_rootfs.display().to_string(),
+            base_template_id: None,
+            isolation_class: None,
+            steps: Vec::new(),
+            vcpu_count: 1,
+            memory_mib: 512,
+            gpu_count: 0,
+            dockerfile: None,
+            disk_size_mib: None,
+            arch: OciPlatform::host_linux().architecture,
+            pool: "default".to_owned(),
+            build_network_allowed_hosts: Vec::new(),
+            registry_auth_ref: None,
+            bake_snapshot: false,
+            profile: None,
+            harness: None,
+            auto_prewarm: false,
+            prewarm_replicas: None,
+        };
+        let outcome = rt
+            .build_template_with_parent("acme", "node-app", 1, &tmpl_spec, None)
+            .expect("build gVisor template");
+        let rootfs_digest = outcome.rootfs_digest.expect("rootfs tar digest");
+        let erofs_digest = outcome.erofs_digest.expect("erofs digest");
+        let erofs_d = Digest::parse(&erofs_digest).expect("parse erofs digest");
+
+        // 1. Verify `.gvisor.filestore.*` was excluded from the packed `.erofs` image!
+        let (_, erofs_path) = storage.ensure_blob_local(&erofs_d).expect("erofs local");
+        let erofs_bytes = fs::read(&erofs_path).expect("read erofs");
+        let erofs_reader =
+            mabox_oci::ErofsImageReader::from_bytes(&erofs_bytes).expect("parse erofs");
+        let root_inode = erofs_reader
+            .read_inode(u64::from(erofs_reader.superblock().root_nid))
+            .expect("root inode");
+        let root_entries = erofs_reader
+            .read_dir_entries(&root_inode)
+            .expect("root dirents");
+        assert!(
+            !root_entries
+                .iter()
+                .any(|e| e.name.starts_with(b".gvisor.filestore")),
+            "template EROFS must exclude .gvisor.filestore* artifacts"
+        );
+
+        // 2. Simulate warm-cache eviction removing `storage/objects/sha256/<prefix>/<rest>`
+        //    (and cache/hot + cache/warm hardlinks) while `storage/objects/blobs/sha256/...`
+        //    still holds the blob (AND chunk index exists).
+        let canonical_obj = storage
+            .local_object_path(&erofs_d)
+            .expect("erofs blob initially present in objects/sha256");
+        fs::remove_file(&canonical_obj).expect("evict objects/sha256 erofs");
+        let _ = fs::remove_dir_all(dir.join("storage/cache/hot"));
+        let _ = fs::remove_dir_all(dir.join("storage/cache/warm"));
+        assert!(storage.local_object_path(&erofs_d).is_none());
+
+        let launch_spec = SandboxSpec {
+            image_ref: format!("cas://{rootfs_digest}"),
+            vcpu_count: 1,
+            memory_mib: 512,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        let erofs_policy = SandboxPolicy {
+            template_erofs_digest: Some(erofs_digest.clone()),
+            ..SandboxPolicy::default()
+        };
+        let sb_evicted = SandboxId::new("sb-gv-evicted-erofs").expect("sb");
+        rt.launch_with_policy(&sb_evicted, &launch_spec, &erofs_policy)
+            .expect("launch after warm-cache eviction");
+        let cfg_evicted: Value = serde_json::from_str(
+            &fs::read_to_string(dir.join("gv-state/bundles/sb-gv-evicted-erofs/config.json"))
+                .expect("read config"),
+        )
+        .expect("parse config");
+        assert_eq!(
+            cfg_evicted["annotations"][GVISOR_EROFS_OVERLAY_ANNOTATION].as_str(),
+            Some("memory")
+        );
+        let handed_path = PathBuf::from(
+            cfg_evicted["annotations"][GVISOR_EROFS_SOURCE_ANNOTATION]
+                .as_str()
+                .expect("erofs source"),
+        );
+        // The file handed to runsc MUST match the full original EROFS bytes (zero sparse holes!).
+        assert_eq!(
+            fs::read(&handed_path).expect("read handed erofs"),
+            erofs_bytes,
+            "runsc must receive a complete non-sparse EROFS image, never a sparse prefix"
+        );
+        rt.destroy(&sb_evicted).expect("destroy sb_evicted");
+
+        // 2b. Non-EROFS launch on modern runsc (such as template build containers) MUST pass
+        //     `--overlay2=none` so `runsc`'s default `root:self` filestore does not swallow
+        //     writes to `bundle_dir/rootfs` or leak `/.gvisor.filestore.*`.
+        let sb_dir_rootfs = SandboxId::new("sb-gv-dir-rootfs").expect("sb_dir");
+        let dir_spec = SandboxSpec {
+            image_ref: base_rootfs.display().to_string(),
+            vcpu_count: 1,
+            memory_mib: 512,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        rt.launch_with_policy(&sb_dir_rootfs, &dir_spec, &SandboxPolicy::default())
+            .expect("launch non-EROFS directory bundle");
+        let invocations = fs::read_to_string(&runsc_invocations).expect("read runsc log");
+        assert!(
+            invocations
+                .lines()
+                .any(|l| l.contains("sb-gv-dir-rootfs") && l.contains("--overlay2=none")),
+            "non-EROFS launch on modern runsc must pass --overlay2=none: {invocations}"
+        );
+        assert!(
+            !invocations
+                .lines()
+                .any(|l| l.contains("sb-gv-dir-rootfs") && l.contains("--nvproxy")),
+            "launch without nvproxy or GPUs must not pass --nvproxy: {invocations}"
+        );
+        rt.snapshot(
+            &sb_dir_rootfs,
+            &CheckpointRef {
+                id: "cp-nv-1".to_owned(),
+                source_sandbox: None,
+                local_only: false,
+                eager_handoff: false,
+            },
+        )
+        .expect("snapshot sb_dir_rootfs");
+        rt.destroy(&sb_dir_rootfs).expect("destroy sb_dir_rootfs");
+
+        // Restore with nvproxy=false and 0 GPUs must NOT pass `--nvproxy`.
+        let sb_restore_off = SandboxId::new("sb-gv-restore-nv-off").expect("sb_restore_off");
+        rt.restore(
+            &sb_restore_off,
+            &CheckpointRef {
+                id: "cp-nv-1".to_owned(),
+                source_sandbox: Some(sb_dir_rootfs.as_str().to_owned()),
+                local_only: false,
+                eager_handoff: false,
+            },
+        )
+        .expect("restore without nvproxy");
+        let restore_off_log = fs::read_to_string(&runsc_invocations).expect("read runsc log");
+        assert!(
+            !restore_off_log
+                .lines()
+                .any(|l| l.contains("sb-gv-restore-nv-off") && l.contains("--nvproxy")),
+            "restore without nvproxy or GPUs must not pass --nvproxy: {restore_off_log}"
+        );
+        rt.destroy(&sb_restore_off).expect("destroy sb_restore_off");
+
+        // 2c. Explicit `config.nvproxy = true` with zero allocated GPUs must pass `--nvproxy`
+        //     on both launch AND restore.
+        let mut nvproxy_cfg =
+            GVisorRuntimeConfig::new(&mock_modern, &dir, dir.join("gv-state-nvproxy"))
+                .with_overlayfs(false)
+                .with_storage(storage.clone());
+        nvproxy_cfg.default_rootfs_dir = Some(base_rootfs.clone());
+        nvproxy_cfg.nvproxy = true;
+        let mut rt_nvproxy = GVisorRuntime::new(nvproxy_cfg);
+        let sb_nvproxy = SandboxId::new("sb-gv-nvproxy-on").expect("sb_nvproxy");
+        rt_nvproxy
+            .launch_with_policy(&sb_nvproxy, &dir_spec, &SandboxPolicy::default())
+            .expect("launch with nvproxy enabled");
+        let nv_invocations = fs::read_to_string(&runsc_invocations).expect("read runsc log");
+        assert!(
+            nv_invocations
+                .lines()
+                .any(|l| l.contains("sb-gv-nvproxy-on") && l.contains("--nvproxy")),
+            "config.nvproxy=true must pass --nvproxy even with zero allocated GPUs: {nv_invocations}"
+        );
+        rt_nvproxy
+            .snapshot(
+                &sb_nvproxy,
+                &CheckpointRef {
+                    id: "cp-nv-on".to_owned(),
+                    source_sandbox: None,
+                    local_only: false,
+                    eager_handoff: false,
+                },
+            )
+            .expect("snapshot sb_nvproxy");
+        rt_nvproxy.destroy(&sb_nvproxy).expect("destroy sb_nvproxy");
+
+        let sb_restore_on = SandboxId::new("sb-gv-restore-nv-on").expect("sb_restore_on");
+        rt_nvproxy
+            .restore(
+                &sb_restore_on,
+                &CheckpointRef {
+                    id: "cp-nv-on".to_owned(),
+                    source_sandbox: Some(sb_nvproxy.as_str().to_owned()),
+                    local_only: false,
+                    eager_handoff: false,
+                },
+            )
+            .expect("restore with nvproxy enabled");
+        let restore_on_log = fs::read_to_string(&runsc_invocations).expect("read runsc log");
+        assert!(
+            restore_on_log
+                .lines()
+                .any(|l| l.contains("sb-gv-restore-nv-on") && l.contains("--nvproxy")),
+            "restore with config.nvproxy=true must pass --nvproxy even with 0 GPUs: {restore_on_log}"
+        );
+        rt_nvproxy
+            .destroy(&sb_restore_on)
+            .expect("destroy sb_restore_on");
+
+        // 3. Even if the monolithic blob is removed remotely and ONLY the chunk index remains,
+        //    `prepare_complete_host_backing` must hydrate EVERY byte before handing to runsc!
+        let chunk_only_store = LayerStore::with_backend(
+            dir.join("chunk-only-cas"),
+            LayerStoreConfig::default(),
+            Arc::clone(&remote),
+        )
+        .with_rootfs_chunk_min_bytes(4096);
+        let lazy_backing = crate::engine_kit::resolve_cas_erofs_backing(
+            &chunk_only_store,
+            &dir.join("chunk-sparse"),
+            &erofs_d,
+        )
+        .expect("resolve lazy")
+        .expect("some lazy backing");
+        assert!(lazy_backing.is_lazy_chunked());
+        let hydrated = lazy_backing
+            .prepare_complete_host_backing()
+            .expect("hydrate complete erofs");
+        assert_eq!(
+            fs::read(&hydrated).expect("read hydrated"),
+            erofs_bytes,
+            "prepare_complete_host_backing must hydrate all chunks past 1 MiB prefix"
+        );
+
+        // 4. Fallback when EROFS is disabled (legacy runsc / MABOX_GVISOR_EROFS_DISABLE=1):
+        //    must unpack `rootfs_digest` tar with symlinks (`/bin -> usr/bin`, `/bin/sh`) intact
+        //    and without `.gvisor.filestore.*`.
+        let mock_legacy = dir.join("mock-runsc-no-erofs.sh");
+        fs::write(
+            &mock_legacy,
+            "#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in\n    --version) echo \"runsc version release-20220101.0\"; exit 0 ;;\n    --help) echo \"Usage: runsc\"; exit 0 ;;\n  esac\ndone\nexit 0\n",
+        )
+        .expect("write legacy runsc");
+        fs::set_permissions(&mock_legacy, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let legacy_cfg = GVisorRuntimeConfig::new(&mock_legacy, &dir, dir.join("gv-fallback"))
+            .with_overlayfs(false)
+            .with_storage(storage);
+        let mut rt_fallback = GVisorRuntime::new(legacy_cfg);
+        assert!(!rt_fallback.erofs_capabilities().supported);
+        let sb_fb = SandboxId::new("sb-gv-erofs-disabled").expect("sb_fb");
+        rt_fallback
+            .launch_with_policy(&sb_fb, &launch_spec, &erofs_policy)
+            .expect("launch with EROFS disabled");
+        let unpacked_root = dir.join("gv-fallback/bundles/sb-gv-erofs-disabled/rootfs");
+        assert!(
+            unpacked_root
+                .join("usr/local/bin/docker-entrypoint.sh")
+                .is_file(),
+            "fallback bundle rootfs must contain docker-entrypoint.sh"
+        );
+        let bin_meta =
+            fs::symlink_metadata(unpacked_root.join("bin")).expect("bin symlink must exist");
+        assert!(
+            bin_meta.file_type().is_symlink(),
+            "/bin symlink must be preserved in template rootfs tar"
+        );
+        assert!(
+            unpacked_root.join("bin/sh").exists(),
+            "/bin/sh must resolve through preserved symlinks"
+        );
+        assert!(
+            !unpacked_root
+                .join(".gvisor.filestore.tmpl-gv-demo-v1")
+                .exists(),
+            "tar fallback must exclude .gvisor.filestore* artifacts"
+        );
+        rt_fallback.destroy(&sb_fb).expect("destroy sb_fb");
 
         let _ = fs::remove_dir_all(&dir);
     }

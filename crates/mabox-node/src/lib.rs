@@ -88,8 +88,10 @@ pub use cpu_pinning::{CpuPinLease, HostCpuTopology, PhysicalCore, PhysicalCoreAl
 pub use crun::{
     CrunCapabilities, CrunExecHandle, CrunNetworkAttachment, CrunNetworkBackend, CrunNetworkMode,
     CrunRuntime, CrunRuntimeConfig, CrunRuntimeError, CrunSpecOverrides, DEFAULT_DENIED_SYSCALLS,
-    allocate_crun_slot_ips, build_crun_oci_spec_json_with_options,
-    build_hardened_crun_oci_spec_json, probe_crun_capabilities, render_crun_nftables_ruleset,
+    PINNED_CRUN_MIN_SUPPORTED, PINNED_CRUN_SHA256_AARCH64, PINNED_CRUN_SHA256_X86_64,
+    PINNED_CRUN_VERSION, allocate_crun_slot_ips, build_crun_oci_spec_json_with_options,
+    build_hardened_crun_oci_spec_json, discover_crun_binary, pinned_crun_download_url,
+    pinned_crun_sha256, probe_crun_capabilities, render_crun_nftables_ruleset,
 };
 pub use dormant_fs::{
     DormantFsHandler, DormantHandlerError, DormantLocalState, DormantSandboxSnapshot,
@@ -148,12 +150,13 @@ pub use container::{
 };
 pub use engine_kit::{
     CachefilesCodecError, CachefilesDaemonStats, CachefilesDemandDaemon, CachefilesRequest,
-    CachefilesTransport, CudaCheckpointCliMode, ErofsBackingSource, ErofsFscacheCapabilities,
-    ErofsFscacheReadiness, ErofsMountMode, InMemoryCachefilesTransport, SharedErofsLease,
-    SharedErofsMountManager, SharedErofsMountStats, cuda_checkpoint_cli_mode_for_driver,
-    decode_cachefiles_msg, encode_cachefiles_msg, evaluate_erofs_fscache_probe,
-    parse_cuda_checkpoint_cli_mode_from_help, parse_linux_kernel_major_minor, probe_erofs_fscache,
-    resolve_cas_erofs_backing,
+    CachefilesTransport, CrunRootfsStorageMode, CudaCheckpointCliMode, ErofsBackingSource,
+    ErofsFscacheCapabilities, ErofsFscacheReadiness, ErofsMountMode, InMemoryCachefilesTransport,
+    MIN_EROFS_LOOPBACK_KERNEL, SharedErofsLease, SharedErofsMountManager, SharedErofsMountStats,
+    cuda_checkpoint_cli_mode_for_driver, decode_cachefiles_msg, encode_cachefiles_msg,
+    evaluate_erofs_fscache_probe, parse_cuda_checkpoint_cli_mode_from_help,
+    parse_linux_kernel_major_minor, probe_erofs_fscache, resolve_cas_erofs_backing,
+    resolve_complete_cas_erofs_backing,
 };
 pub use gvisor::{
     GVISOR_EROFS_OVERLAY_ANNOTATION, GVISOR_EROFS_SOURCE_ANNOTATION, GVISOR_EROFS_TYPE_ANNOTATION,
@@ -3356,7 +3359,7 @@ impl FirecrackerRuntime {
             })?;
             let blob = self
                 .storage
-                .put_file(ext4_path)
+                .put_file_local_only(ext4_path)
                 .map_err(FirecrackerRuntimeError::Storage)?;
             let init_path = template_builder::default_oci_init_path();
             let entry = CachedDirectOciEntry {
@@ -3659,6 +3662,107 @@ impl FirecrackerRuntime {
         self.build_template_with_parent(tenant, template_id, version, spec, None)
     }
 
+    fn should_pre_resolve_oci_manifest_digest(base_image: &str, base_cache_empty: bool) -> bool {
+        base_image.contains("@sha256:") || !base_cache_empty
+    }
+
+    fn import_oci_base_rootfs(&self, ext4_path: &Path) -> Result<BlobRef, FirecrackerRuntimeError> {
+        if self.config.async_checkpoint_upload && self.storage.has_remote() {
+            self.storage
+                .put_file_local_only(ext4_path)
+                .map_err(FirecrackerRuntimeError::Storage)
+        } else {
+            self.storage
+                .put_file(ext4_path)
+                .map_err(FirecrackerRuntimeError::Storage)
+        }
+    }
+
+    fn publish_oci_base_rootfs_remote(
+        &self,
+        base_digest: &Digest,
+        base_blob_from_cache: bool,
+        logs: &mut Vec<String>,
+    ) {
+        if base_blob_from_cache || !self.storage.has_remote() {
+            return;
+        }
+        let rootfs_digest = base_digest.as_str().to_owned();
+        if self.config.async_checkpoint_upload {
+            let storage_bg = self.storage.clone();
+            let base_digest_bg = base_digest.clone();
+            let publish_chunks = self.config.chunked_lazy_rootfs;
+            let _ = std::thread::Builder::new()
+                .name("mabox-oci-base-pub".to_owned())
+                .spawn(move || {
+                    let _ = storage_bg.publish_local_blob_remote(&base_digest_bg);
+                    if publish_chunks {
+                        let _ = storage_bg.build_and_publish_rootfs_chunk_index(&base_digest_bg);
+                    }
+                });
+            logs.push(format!(
+                "queued background remote publish for base rootfs {rootfs_digest}"
+            ));
+        } else if self.config.chunked_lazy_rootfs {
+            match self
+                .storage
+                .build_and_publish_rootfs_chunk_index(base_digest)
+            {
+                Ok(Some(idx)) => {
+                    logs.push(format!(
+                        "published lazy rootfs chunk index ({} chunks, {} compressed bytes)",
+                        idx.chunk_index.chunks.len(),
+                        idx.chunk_index.chunked_blob.bytes
+                    ));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    logs.push(format!(
+                        "warning: rootfs chunk index publish skipped ({error})"
+                    ));
+                }
+            }
+        }
+    }
+
+    fn finalize_golden_snapshot_compat(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+        compat: RuntimeCompatFingerprint,
+    ) -> Result<CheckpointManifest, FirecrackerRuntimeError> {
+        if self.config.async_checkpoint_upload
+            && let Some(uploader) = self.upload_manager.clone()
+        {
+            // Commit compat locally so this worker serves local Golden Snapshot
+            // restores immediately without blocking on remote S3 upload, then
+            // finalize the stamped remote manifest once the background upload completes.
+            let local_manifest = self
+                .storage
+                .stamp_checkpoint_compat_local(sandbox_id, checkpoint_id, compat.clone())
+                .map_err(FirecrackerRuntimeError::Storage)?;
+            let storage_bg = self.storage.clone();
+            let sb_bg = sandbox_id.to_owned();
+            let cp_bg = checkpoint_id.to_owned();
+            let _ = std::thread::Builder::new()
+                .name("mabox-golden-compat-pub".to_owned())
+                .spawn(move || {
+                    if uploader
+                        .wait_for_checkpoint(&sb_bg, &cp_bg, Duration::from_secs(120))
+                        .is_ok()
+                    {
+                        let _ = storage_bg.stamp_checkpoint_compat(&sb_bg, &cp_bg, compat);
+                    }
+                });
+            Ok(local_manifest)
+        } else {
+            self.wait_for_checkpoint_durable(sandbox_id, checkpoint_id, Duration::from_secs(120))?;
+            self.storage
+                .stamp_checkpoint_compat(sandbox_id, checkpoint_id, compat)
+                .map_err(FirecrackerRuntimeError::Storage)
+        }
+    }
+
     /// Builds a dynamic template from an OCI image, CAS blob, local rootfs, or
     /// by CoW-forking an existing `Ready` parent template (`parent`, Issue #123).
     ///
@@ -3878,10 +3982,17 @@ impl FirecrackerRuntime {
                     .split_once("@sha256:")
                     .map(|(_, hex)| format!("sha256:{hex}"))
                     .or_else(|| {
-                        template_builder::resolve_oci_manifest_digest_blocking(
-                            spec,
-                            Some(cache_dir.clone()),
+                        Self::should_pre_resolve_oci_manifest_digest(
+                            &spec.base_image,
+                            build_cache.base_rootfs.is_empty(),
                         )
+                        .then(|| {
+                            template_builder::resolve_oci_manifest_digest_blocking(
+                                spec,
+                                Some(cache_dir.clone()),
+                            )
+                        })
+                        .flatten()
                     });
                 let cached_base = pre_resolved_digest.as_deref().and_then(|resolved| {
                     let base_cache_key = template_builder::compute_oci_base_cache_key(
@@ -3938,10 +4049,7 @@ impl FirecrackerRuntime {
                     resolved_oci_digest = Some(built.resolved_manifest_digest.clone());
                     oci_metadata = template_builder::oci_config_to_metadata(&built.config);
                     init_path = Some(template_builder::default_oci_init_path());
-                    let blob = self
-                        .storage
-                        .put_file(ext4_path)
-                        .map_err(FirecrackerRuntimeError::Storage)?;
+                    let blob = self.import_oci_base_rootfs(ext4_path)?;
                     let base_cache_key = template_builder::compute_oci_base_cache_key(
                         tenant,
                         &built.resolved_manifest_digest,
@@ -3994,27 +4102,7 @@ impl FirecrackerRuntime {
             };
 
             let rootfs_digest = base_blob.digest.as_str().to_owned();
-            if !base_blob_from_cache && self.config.chunked_lazy_rootfs && self.storage.has_remote()
-            {
-                match self
-                    .storage
-                    .build_and_publish_rootfs_chunk_index(&base_blob.digest)
-                {
-                    Ok(Some(idx)) => {
-                        logs.push(format!(
-                            "published lazy rootfs chunk index ({} chunks, {} compressed bytes)",
-                            idx.chunk_index.chunks.len(),
-                            idx.chunk_index.chunked_blob.bytes
-                        ));
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        logs.push(format!(
-                            "warning: rootfs chunk index publish skipped ({error})"
-                        ));
-                    }
-                }
-            }
+            self.publish_oci_base_rootfs_remote(&base_blob.digest, base_blob_from_cache, &mut logs);
             let base_cache_seed = if let Some(parent) = parent {
                 let artifact_seed = parent
                     .cache_key
@@ -4215,14 +4303,6 @@ impl FirecrackerRuntime {
                         .map_err(FirecrackerRuntimeError::Policy)?;
                         self.pause(&bake_id)?;
                         self.snapshot(&bake_id, &checkpoint_ref)?;
-                        // Template golden snapshots are fleet-wide artifacts: wait for
-                        // remote durability before stamping runtime_compat and marking
-                        // the template Ready for cross-node fast boots.
-                        self.wait_for_checkpoint_durable(
-                            &bake_sandbox_name,
-                            &checkpoint_id,
-                            Duration::from_secs(120),
-                        )?;
                         let baked_huge_pages = self
                             .sandboxes
                             .get(&bake_id)
@@ -4236,10 +4316,11 @@ impl FirecrackerRuntime {
                             )
                             .with_huge_pages(huge_pages_compat_tag(baked_huge_pages));
                         let compat_id = compat.compat_class_id.clone();
-                        let manifest = self
-                            .storage
-                            .stamp_checkpoint_compat(&bake_sandbox_name, &checkpoint_id, compat)
-                            .map_err(FirecrackerRuntimeError::Storage)?;
+                        let manifest = self.finalize_golden_snapshot_compat(
+                            &bake_sandbox_name,
+                            &checkpoint_id,
+                            compat,
+                        )?;
                         let mut protected = vec![manifest.base_layer.digest.clone()];
                         if let Some(vm_state) = &manifest.vm_state {
                             protected.push(vm_state.digest.clone());
@@ -16408,6 +16489,275 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
             "stale orphan writable dir must be reclaimed"
         );
         assert!(active_dir.exists(), "active sandbox dir must be preserved");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn oci_template_async_and_sync_publication_helpers_respect_upload_mode() {
+        use mabox_storage::{
+            ArtifactBackend, FilesystemObjectStore, ObjectArtifactBackend, RuntimeCompatFingerprint,
+        };
+        use std::sync::Arc;
+
+        assert!(!FirecrackerRuntime::should_pre_resolve_oci_manifest_digest(
+            "ubuntu:24.04",
+            true
+        ));
+        assert!(FirecrackerRuntime::should_pre_resolve_oci_manifest_digest(
+            "ubuntu:24.04",
+            false
+        ));
+        assert!(FirecrackerRuntime::should_pre_resolve_oci_manifest_digest(
+            "ubuntu@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            true
+        ));
+
+        let root = std::env::temp_dir().join(format!(
+            "mabox-oci-pub-helpers-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let remote_dir = root.join("remote");
+        let async_state = root.join("async-state");
+        let sync_state = root.join("sync-state");
+        std::fs::create_dir_all(&remote_dir).expect("remote dir");
+        std::fs::create_dir_all(&async_state).expect("async state");
+        std::fs::create_dir_all(&sync_state).expect("sync state");
+
+        let async_ext4_path = root.join("async-rootfs.ext4");
+        let sync_ext4_path = root.join("sync-rootfs.ext4");
+        std::fs::write(&async_ext4_path, vec![0xA5_u8; 4096]).expect("write async ext4");
+        std::fs::write(&sync_ext4_path, vec![0x5A_u8; 4096]).expect("write sync ext4");
+
+        let backend: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(
+            FilesystemObjectStore::new(&remote_dir),
+        ));
+
+        // 1. Async mode: import_oci_base_rootfs stays local-only, publish_oci_base_rootfs_remote
+        //    queues background upload, and finalize_golden_snapshot_compat stamps locally immediately
+        //    and publishes compat remotely after background checkpoint upload finishes.
+        let mut async_cfg = super::FirecrackerRuntimeConfig::new(
+            root.join("firecracker"),
+            root.join("vmlinux"),
+            &async_state,
+        );
+        async_cfg.async_checkpoint_upload = true;
+        async_cfg.chunked_lazy_rootfs = true;
+        let async_rt = FirecrackerRuntime::new_with_backend(async_cfg, Arc::clone(&backend));
+
+        let async_blob = async_rt
+            .import_oci_base_rootfs(&async_ext4_path)
+            .expect("async import local only");
+        assert!(
+            !backend
+                .contains_blob(&async_blob.digest)
+                .expect("check remote blob"),
+            "async import_oci_base_rootfs must not synchronously upload base blob to remote"
+        );
+        let mut cached_logs = Vec::new();
+        async_rt.publish_oci_base_rootfs_remote(&async_blob.digest, true, &mut cached_logs);
+        assert!(
+            cached_logs.is_empty(),
+            "cache-hit base rootfs must skip remote publish: {cached_logs:?}"
+        );
+        assert!(
+            !backend
+                .contains_blob(&async_blob.digest)
+                .expect("check remote blob"),
+            "cache-hit base rootfs must not trigger remote publish"
+        );
+        let mut async_logs = Vec::new();
+        async_rt.publish_oci_base_rootfs_remote(&async_blob.digest, false, &mut async_logs);
+        assert!(
+            async_logs
+                .iter()
+                .any(|l| l.contains("queued background remote publish")),
+            "expected queued background publish log: {async_logs:?}"
+        );
+        for _ in 0..100 {
+            if backend
+                .contains_blob(&async_blob.digest)
+                .expect("check remote blob")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            backend
+                .contains_blob(&async_blob.digest)
+                .expect("check remote blob"),
+            "background publisher must upload base blob to remote"
+        );
+
+        // Commit a local checkpoint and exercise async finalize_golden_snapshot_compat.
+        let vm_file = root.join("vm.snap");
+        let mem_file = root.join("mem.bin");
+        std::fs::write(&vm_file, b"vmstate").expect("vm");
+        std::fs::write(&mem_file, b"memdata").expect("mem");
+        let vm_blob = async_rt
+            .storage
+            .put_file_local_only(&vm_file)
+            .expect("vm blob");
+        let mem_blob = async_rt
+            .storage
+            .put_file_local_only(&mem_file)
+            .expect("mem blob");
+        let rw_blob = async_rt
+            .storage
+            .put_file_local_only(&async_ext4_path)
+            .expect("rw blob");
+        async_rt
+            .storage
+            .commit_prepacked_checkpoint_manifest(
+                "sb-golden-async",
+                "cp-async",
+                async_blob.clone(),
+                rw_blob.clone(),
+                vm_blob.clone(),
+                mem_blob.clone(),
+                None,
+                false,
+            )
+            .expect("commit local checkpoint");
+        async_rt
+            .upload_manager
+            .as_ref()
+            .expect("upload manager")
+            .enqueue(mabox_storage::PendingRemoteUpload {
+                sandbox_id: "sb-golden-async".to_owned(),
+                checkpoint_id: "cp-async".to_owned(),
+                blobs: vec![
+                    async_blob.digest.clone(),
+                    rw_blob.digest,
+                    vm_blob.digest,
+                    mem_blob.digest,
+                ],
+                estimated_bytes: 128,
+                needs_memory_chunk_index: false,
+                raw_blob_digest: None,
+                enqueued_at_unix_ms: 1,
+            });
+        let compat = RuntimeCompatFingerprint::new(
+            "x86_64",
+            "firecracker",
+            "v1.18.0",
+            "v1",
+            "none",
+            "deadbeef",
+            1,
+        )
+        .with_vm_shape(Some(2), Some(2048), Some(true));
+        let stamped_local = async_rt
+            .finalize_golden_snapshot_compat("sb-golden-async", "cp-async", compat.clone())
+            .expect("async finalize compat");
+        assert_eq!(stamped_local.runtime_compat.as_ref(), Some(&compat));
+        for _ in 0..100 {
+            if let Ok(m) = backend.fetch_manifest("sb-golden-async", "cp-async")
+                && m.runtime_compat.as_ref() == Some(&compat)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            backend
+                .fetch_manifest("sb-golden-async", "cp-async")
+                .expect("remote async manifest")
+                .runtime_compat
+                .as_ref(),
+            Some(&compat)
+        );
+
+        // 2. Sync mode: import_oci_base_rootfs uploads synchronously, and
+        //    finalize_golden_snapshot_compat stamps both local and remote synchronously.
+        let mut sync_cfg = super::FirecrackerRuntimeConfig::new(
+            root.join("firecracker"),
+            root.join("vmlinux"),
+            &sync_state,
+        );
+        sync_cfg.async_checkpoint_upload = false;
+        sync_cfg.chunked_lazy_rootfs = true;
+        let sync_rt = FirecrackerRuntime::new_with_backend(sync_cfg, Arc::clone(&backend));
+
+        let sync_blob = sync_rt
+            .import_oci_base_rootfs(&sync_ext4_path)
+            .expect("sync import");
+        assert!(
+            backend
+                .contains_blob(&sync_blob.digest)
+                .expect("check remote blob"),
+            "sync import_oci_base_rootfs must publish base blob synchronously"
+        );
+        let mut sync_logs = Vec::new();
+        sync_rt.publish_oci_base_rootfs_remote(&sync_blob.digest, false, &mut sync_logs);
+        assert!(
+            !sync_logs
+                .iter()
+                .any(|l| l.contains("queued background remote publish"))
+        );
+
+        let vm_blob_s = sync_rt.storage.put_file(&vm_file).expect("vm blob sync");
+        let mem_blob_s = sync_rt.storage.put_file(&mem_file).expect("mem blob sync");
+        sync_rt
+            .storage
+            .commit_prepacked_checkpoint_manifest(
+                "sb-golden-sync",
+                "cp-sync",
+                sync_blob.clone(),
+                sync_blob,
+                vm_blob_s,
+                mem_blob_s,
+                None,
+                true,
+            )
+            .expect("commit sync checkpoint");
+        let stamped_sync = sync_rt
+            .finalize_golden_snapshot_compat("sb-golden-sync", "cp-sync", compat.clone())
+            .expect("sync finalize compat");
+        assert_eq!(stamped_sync.runtime_compat.as_ref(), Some(&compat));
+        assert_eq!(
+            backend
+                .fetch_manifest("sb-golden-sync", "cp-sync")
+                .expect("remote sync manifest")
+                .runtime_compat
+                .as_ref(),
+            Some(&compat)
+        );
+
+        // 3. Direct build_template_with_parent invocation on a step-less local rootfs
+        //    imports the rootfs without booting a VM and returns its CAS digest.
+        let mut build_rt = async_rt;
+        let local_spec = mabox_control::TemplateSpec {
+            base_image: async_ext4_path.to_string_lossy().into_owned(),
+            base_template_id: None,
+            isolation_class: None,
+            steps: Vec::new(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            disk_size_mib: None,
+            arch: "amd64".to_owned(),
+            pool: "default".to_owned(),
+            build_network_allowed_hosts: Vec::new(),
+            registry_auth_ref: None,
+            bake_snapshot: false,
+            profile: None,
+            harness: None,
+            auto_prewarm: false,
+            prewarm_replicas: None,
+            gpu_count: 0,
+            dockerfile: None,
+        };
+        let built = build_rt
+            .build_template_with_parent("acme", "local-fast", 1, &local_spec, None)
+            .expect("step-less local template build");
+        assert_eq!(
+            built.rootfs_digest.as_deref(),
+            Some(async_blob.digest.as_str())
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -67,6 +67,8 @@ pub struct CreateSandboxRequest {
     pub allow_private_ips: bool,
     pub secrets: Vec<WorkspaceSecretBinding>,
     pub idle_evict_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation_class: Option<String>,
 }
 
 /// Specification for forking a sandbox from an existing checkpoint.

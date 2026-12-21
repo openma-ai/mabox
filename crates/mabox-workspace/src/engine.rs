@@ -125,6 +125,8 @@ pub struct ForkOptions {
     pub vcpu_count: Option<u8>,
     /// Optional explicit memory override in MiB (defaults to `.mabox/workspace.toml` `[runtime].memory_mib`, then `512`).
     pub memory_mib: Option<u32>,
+    /// Optional explicit minimum isolation class (`micro_vm`, `user_kernel`, `container`, `isolate`).
+    pub isolation_class: Option<String>,
     pub eager: bool,
     pub initial_exec: Option<Vec<String>>,
 }
@@ -147,6 +149,7 @@ impl ForkOptions {
             include_default_hides: true,
             vcpu_count: None,
             memory_mib: None,
+            isolation_class: None,
             eager: false,
             initial_exec: None,
         }
@@ -607,6 +610,10 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                     template: opts.template.clone().or(parent.template.clone()),
                     vcpu_count: opts.vcpu_count.or(parent.vcpu_count),
                     memory_mib: opts.memory_mib.or(parent.memory_mib),
+                    isolation_class: opts
+                        .isolation_class
+                        .clone()
+                        .or(parent.isolation_class.clone()),
                     frozen_lowerdir: child_lower,
                     disk_image: child_disk,
                     host_delta_patch: child_host_delta,
@@ -683,6 +690,10 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                     template: opts.template.clone().or(parent.template.clone()),
                     vcpu_count: opts.vcpu_count.or(parent.vcpu_count),
                     memory_mib: opts.memory_mib.or(parent.memory_mib),
+                    isolation_class: opts
+                        .isolation_class
+                        .clone()
+                        .or(parent.isolation_class.clone()),
                     frozen_lowerdir: parent.frozen_lowerdir.clone(),
                     disk_image: None,
                     host_delta_patch: None,
@@ -879,6 +890,7 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                     template: selected_template.clone(),
                     vcpu_count: opts.vcpu_count,
                     memory_mib: opts.memory_mib,
+                    isolation_class: opts.isolation_class.clone(),
                     frozen_lowerdir: None,
                     disk_image,
                     host_delta_patch,
@@ -927,6 +939,7 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                     template: selected_template.clone(),
                     vcpu_count: opts.vcpu_count,
                     memory_mib: opts.memory_mib,
+                    isolation_class: opts.isolation_class.clone(),
                     frozen_lowerdir: Some(frozen_lowerdir),
                     disk_image: None,
                     host_delta_patch: None,
@@ -1037,6 +1050,7 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                     .unwrap_or(config.network.allow_private_ips),
                 secrets: secret_bindings,
                 idle_evict_secs: config.runtime.idle_evict_secs,
+                isolation_class: opts.isolation_class.clone(),
             })
             .await?;
 
@@ -1110,6 +1124,7 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             template: selected_template,
             vcpu_count: opts.vcpu_count,
             memory_mib: opts.memory_mib,
+            isolation_class: opts.isolation_class,
             frozen_lowerdir: None,
             disk_image: None,
             host_delta_patch: None,
@@ -2776,6 +2791,7 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                     Vec::new()
                 },
                 idle_evict_secs: if has_warmup { 1800 } else { 60 },
+                isolation_class: None,
             })
             .await;
 
@@ -3054,6 +3070,7 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                     Vec::new()
                 },
                 idle_evict_secs: if run_warmup { 1800 } else { 60 },
+                isolation_class: None,
             })
             .await;
         if let Err(err) = create_res {
@@ -3351,6 +3368,7 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                 allow_private_ips: record.allow_private_ips,
                 secrets: to_secret_bindings(secrets),
                 idle_evict_secs: config.runtime.idle_evict_secs,
+                isolation_class: record.isolation_class.clone(),
             })
             .await
         {
@@ -4208,6 +4226,7 @@ mod tests {
                         template: None,
                         vcpu_count: None,
                         memory_mib: None,
+                        isolation_class: None,
                         frozen_lowerdir: None,
                         disk_image: None,
                         host_delta_patch: Some(delta_path.clone()),
@@ -4298,6 +4317,7 @@ mod tests {
                         template: None,
                         vcpu_count: None,
                         memory_mib: None,
+                        isolation_class: None,
                         frozen_lowerdir: None,
                         disk_image: None,
                         host_delta_patch: None,

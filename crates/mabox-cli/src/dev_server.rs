@@ -509,6 +509,7 @@ pub struct RunningDevServer {
     pub addr: SocketAddr,
     pub backend: RuntimeBackendKind,
     pub store: LocalStoreKind,
+    pub storage_mode: Option<String>,
     pub node_id: String,
     pub concurrency: usize,
     pub advertised_cpu: u32,
@@ -679,37 +680,8 @@ pub async fn start_dev_server(
     };
 
     let profiles = ProfileCatalog::from_env()?;
-    let local_isolation_classes = match backend_kind {
-        RuntimeBackendKind::InMemory => vec![
-            IsolationClass::Container,
-            IsolationClass::UserKernel,
-            IsolationClass::MicroVm,
-        ],
-        RuntimeBackendKind::LinuxNamespace | RuntimeBackendKind::Container => {
-            vec![backend_kind.isolation_class(), IsolationClass::MicroVm]
-        }
-        RuntimeBackendKind::Firecracker
-        | RuntimeBackendKind::AppleVz
-        | RuntimeBackendKind::Wsl
-        | RuntimeBackendKind::GVisor
-        | RuntimeBackendKind::Crun
-        | RuntimeBackendKind::Isolate => vec![backend_kind.isolation_class()],
-    };
-    let local_capabilities = match backend_kind {
-        RuntimeBackendKind::InMemory
-        | RuntimeBackendKind::LinuxNamespace
-        | RuntimeBackendKind::Container => {
-            let mut caps = default_micro_vm_capabilities();
-            caps.push(RuntimeCapability::SubCoreCpu);
-            normalize_runtime_capabilities(caps)
-        }
-        RuntimeBackendKind::Firecracker
-        | RuntimeBackendKind::AppleVz
-        | RuntimeBackendKind::Wsl
-        | RuntimeBackendKind::GVisor
-        | RuntimeBackendKind::Crun
-        | RuntimeBackendKind::Isolate => backend_kind.default_capabilities(false),
-    };
+    let (local_isolation_classes, local_capabilities) =
+        local_dev_advertised_isolation_and_capabilities(backend_kind);
     let wake_server = Arc::clone(&server);
     let auto_wake: MeshAutoWakeCallback = Arc::new(move |req: MeshAutoWakeRequest| {
         let srv = Arc::clone(&wake_server);
@@ -819,6 +791,7 @@ pub async fn start_dev_server(
         advertised_memory_mib,
         profiles.clone(),
     )?;
+    let storage_mode = managed_runtime_storage_mode(&first_runtime);
     let cleaned = first_runtime.cleanup_orphans()?;
     if cleaned > 0 {
         eprintln!("mabox dev cleaned up {cleaned} orphaned sandbox runtime(s)");
@@ -915,6 +888,7 @@ pub async fn start_dev_server(
         addr: local_addr,
         backend: backend_kind,
         store: options.store,
+        storage_mode,
         node_id: options.node_id,
         concurrency,
         advertised_cpu,
@@ -928,12 +902,74 @@ pub async fn start_dev_server(
     })
 }
 
+/// Computes the isolation classes and runtime capabilities advertised by the
+/// embedded `mabox dev` worker node so standard CLI defaults (`min_class=micro_vm`)
+/// and explicit `--isolation <class>` flags both work seamlessly on `gvisor`,
+/// `crun`, `linux-ns`, and `container` local dev runtimes (`#292` #4, `#293` #2).
+#[must_use]
+pub(crate) fn local_dev_advertised_isolation_and_capabilities(
+    backend_kind: RuntimeBackendKind,
+) -> (Vec<IsolationClass>, Vec<RuntimeCapability>) {
+    let isolation_classes = match backend_kind {
+        RuntimeBackendKind::InMemory => vec![
+            IsolationClass::Container,
+            IsolationClass::UserKernel,
+            IsolationClass::MicroVm,
+        ],
+        RuntimeBackendKind::LinuxNamespace
+        | RuntimeBackendKind::Container
+        | RuntimeBackendKind::GVisor
+        | RuntimeBackendKind::Crun => {
+            vec![backend_kind.isolation_class(), IsolationClass::MicroVm]
+        }
+        RuntimeBackendKind::Firecracker
+        | RuntimeBackendKind::AppleVz
+        | RuntimeBackendKind::Wsl
+        | RuntimeBackendKind::Isolate => vec![backend_kind.isolation_class()],
+    };
+    let capabilities = match backend_kind {
+        RuntimeBackendKind::InMemory
+        | RuntimeBackendKind::LinuxNamespace
+        | RuntimeBackendKind::Container
+        | RuntimeBackendKind::GVisor
+        | RuntimeBackendKind::Crun => {
+            let mut caps = default_micro_vm_capabilities();
+            caps.extend(backend_kind.default_capabilities(false));
+            caps.push(RuntimeCapability::SubCoreCpu);
+            normalize_runtime_capabilities(caps)
+        }
+        RuntimeBackendKind::Firecracker
+        | RuntimeBackendKind::AppleVz
+        | RuntimeBackendKind::Wsl
+        | RuntimeBackendKind::Isolate => backend_kind.default_capabilities(false),
+    };
+    (isolation_classes, capabilities)
+}
+
 /// Runs `mabox dev` until `Ctrl-C` / `SIGTERM` / `SIGHUP` (or idle auto-exit when
 /// `options.auto_exit_idle_secs` is set), printing connection details unless
 /// `options.quiet` is enabled.
 ///
 /// # Errors
 ///
+fn gvisor_storage_mode_label(erofs_supported: bool) -> &'static str {
+    if erofs_supported {
+        "erofs"
+    } else {
+        "overlayfs"
+    }
+}
+
+fn managed_runtime_storage_mode(runtime: &ManagedRuntime) -> Option<String> {
+    match runtime {
+        ManagedRuntime::Crun(rt) => Some(rt.rootfs_storage_mode().as_str().to_owned()),
+        ManagedRuntime::GVisor(rt) => {
+            Some(gvisor_storage_mode_label(rt.erofs_capabilities().supported).to_owned())
+        }
+        _ => None,
+    }
+}
+
 /// Returns an error if startup fails.
 pub async fn run_dev_foreground(
     options: DevServerOptions,
@@ -950,13 +986,18 @@ pub async fn run_dev_foreground(
         } else {
             String::new()
         };
+        let storage_mode_suffix = running
+            .storage_mode
+            .as_deref()
+            .map_or_else(String::new, |mode| format!(" storage_mode={mode}"));
         eprintln!(
-            "mabox dev ready\n  endpoint:    http://{}{}\n  runtime:     {} (golden={} evict_on_pause={})\n  store:       {} + localfs-cow\n  scaling:     concurrency={} capacity={}vCPU/{}MiB\n  node_id:     {}\n  state_dir:   {}\n\nTry:\n  mabox run -- echo \"hello from mabox\"\n  mabox wt init && mabox wt fork demo\n  mabox ps\n  MABOX_ENDPOINT=http://{} node your-agent.ts",
+            "mabox dev ready\n  endpoint:    http://{}{}\n  runtime:     {} (golden={} evict_on_pause={}{})\n  store:       {} + localfs-cow\n  scaling:     concurrency={} capacity={}vCPU/{}MiB\n  node_id:     {}\n  state_dir:   {}\n\nTry:\n  mabox run -- echo \"hello from mabox\"\n  mabox wt init && mabox wt fork demo\n  mabox ps\n  MABOX_ENDPOINT=http://{} node your-agent.ts",
             running.addr,
             console_line,
             running.backend,
             golden_enabled,
             evict_enabled,
+            storage_mode_suffix,
             running.store,
             running.concurrency,
             running.advertised_cpu,
@@ -1150,8 +1191,11 @@ fn build_managed_runtime(
                 .with_read_only_rootfs(false)
                 .with_allow_tmp_exec(true)
                 .with_pull_remote_oci_images(true);
-            if let Some(bin) = env::var_os("MABOX_CRUN_BIN") {
-                cfg = cfg.with_crun_bin(PathBuf::from(bin));
+            if let Some(bin) = env::var_os("MABOX_CRUN_BIN")
+                .map(PathBuf::from)
+                .or_else(|| host_report.crun.binary.clone())
+            {
+                cfg = cfg.with_crun_bin(bin);
             }
             cfg.local_dev = true;
             let runtime = CrunRuntime::new(cfg)
@@ -2612,5 +2656,91 @@ mod tests {
             .await
             .expect("wait_for_shutdown_signal must resolve promptly on SIGHUP")
             .expect("waiter task must not panic");
+    }
+
+    #[test]
+    fn issue_292_293_dev_server_gvisor_and_crun_advertise_micro_vm_compat_and_native_class() {
+        for (backend, expected_native) in [
+            (RuntimeBackendKind::GVisor, IsolationClass::UserKernel),
+            (RuntimeBackendKind::Crun, IsolationClass::Container),
+        ] {
+            let (classes, caps) = local_dev_advertised_isolation_and_capabilities(backend);
+            assert!(
+                classes.contains(&expected_native),
+                "{backend} must still advertise its native class {expected_native:?}"
+            );
+            assert!(
+                classes.contains(&IsolationClass::MicroVm),
+                "{backend} must advertise local-dev MicroVm compatibility so default create/run/wt fork succeed"
+            );
+            assert!(
+                caps.contains(&RuntimeCapability::SubCoreCpu),
+                "{backend} must advertise SubCoreCpu"
+            );
+            for req_cap in default_micro_vm_capabilities() {
+                assert!(
+                    caps.contains(&req_cap),
+                    "{backend} must advertise default local-dev capability {req_cap:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn managed_runtime_storage_mode_reports_crun_gvisor_and_none_for_in_memory() {
+        assert_eq!(gvisor_storage_mode_label(true), "erofs");
+        assert_eq!(gvisor_storage_mode_label(false), "overlayfs");
+
+        let dir = env::temp_dir().join(format!("mabox-dev-storage-mode-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("rootfs")).expect("mkdir rootfs");
+
+        let crun_cfg = CrunRuntimeConfig::new(dir.join("crun"), dir.join("rootfs"));
+        let crun_rt = ManagedRuntime::Crun(Box::new(
+            CrunRuntime::new(crun_cfg).expect("init crun runtime"),
+        ));
+        assert!(
+            matches!(
+                managed_runtime_storage_mode(&crun_rt).as_deref(),
+                Some("erofs+fscache" | "erofs-loopback+overlayfs" | "overlayfs")
+            ),
+            "crun runtime must report a concrete rootfs storage mode"
+        );
+
+        let gvisor_cfg = GVisorRuntimeConfig::new(
+            PathBuf::from("runsc"),
+            dir.join("gvisor/bundles"),
+            dir.join("gvisor"),
+        );
+        let gvisor_rt = ManagedRuntime::GVisor(Box::new(GVisorRuntime::new(gvisor_cfg)));
+        assert!(
+            matches!(
+                managed_runtime_storage_mode(&gvisor_rt).as_deref(),
+                Some("erofs" | "overlayfs")
+            ),
+            "gvisor runtime must report erofs or overlayfs"
+        );
+
+        let in_mem = ManagedRuntime::InMemory(Box::new(InMemoryRuntime::new(
+            InMemoryRuntimeConfig::default(),
+        )));
+        assert_eq!(managed_runtime_storage_mode(&in_mem), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn run_dev_foreground_propagates_startup_error_on_invalid_bind_addr() {
+        let dir = env::temp_dir().join(format!("mabox-dev-fg-err-{}", std::process::id()));
+        let opts = DevServerOptions::local_defaults(
+            "not-a-valid-bind-address".to_owned(),
+            dir.clone(),
+            "test-node".to_owned(),
+            RuntimeSelection::InMemory,
+            LocalStoreKind::Sqlite,
+        );
+        let err = run_dev_foreground(opts).await;
+        assert!(err.is_err(), "invalid bind address must return Err");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -17,7 +17,11 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+
+static COMPLETE_EROFS_HYDRATE_SEQ: AtomicU64 = AtomicU64::new(1);
+const COMPLETE_EROFS_HYDRATE_CHUNK_BYTES: usize = 1_048_576;
 
 use mabox_core::fsm::PureStateMachine;
 use mabox_core::fsm::node::{
@@ -43,8 +47,47 @@ pub const CACHEFILES_IOC_READ_COMPLETE: u64 = 0x4004_9801;
 /// Default EROFS metadata prefix hydrated up front when opening a lazy chunked
 /// `.erofs` image (1 MiB covers superblock + inode table + root dirs).
 pub const DEFAULT_EROFS_LAZY_METADATA_PREFETCH_BYTES: u64 = 1024 * 1024;
+/// Minimum Linux kernel version (`5.4`) with non-staging in-tree `erofs`
+/// filesystem support for local loopback mounts (`mount -t erofs -o ro,loop`).
+pub const MIN_EROFS_LOOPBACK_KERNEL: (u32, u32) = (5, 4);
 /// Minimum Linux kernel version (`5.19`) introducing `EROFS over fscache` on-demand.
 pub const MIN_EROFS_FSCACHE_KERNEL: (u32, u32) = (5, 19);
+
+/// Active rootfs storage mode selected for L1 daemonless `crun` (`#293`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CrunRootfsStorageMode {
+    /// Linux >= 5.19 with `CONFIG_EROFS_FS_ONDEMAND` + `/dev/cachefiles`:
+    /// shared read-only EROFS over fscache (ondemand) + per-sandbox `overlayfs`.
+    ErofsFscacheOverlay,
+    /// Linux >= 5.4 (including Ubuntu 22.04 LTS kernel 5.15 and stock Ubuntu 24.04)
+    /// with kernel `erofs` module: shared read-only loopback EROFS + per-sandbox `overlayfs`.
+    ErofsLoopbackOverlay,
+    /// Unpacked OCI/CAS directory lowerdir + per-sandbox `overlayfs`.
+    #[default]
+    Overlayfs,
+    /// Direct per-sandbox `CoW` copy (when `overlayfs` is disabled).
+    CowCopy,
+}
+
+impl CrunRootfsStorageMode {
+    /// Returns the canonical human/machine label printed by `mabox dev` and `mabox doctor`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ErofsFscacheOverlay => "erofs+fscache",
+            Self::ErofsLoopbackOverlay => "erofs-loopback+overlayfs",
+            Self::Overlayfs => "overlayfs",
+            Self::CowCopy => "cow-copy",
+        }
+    }
+}
+
+impl fmt::Display for CrunRootfsStorageMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 // ---------------------------------------------------------------------------
 // 1. Host Capability Probe: `probe_erofs_fscache()`
@@ -70,10 +113,17 @@ pub enum ErofsFscacheReadiness {
     CachefilesDeviceUnavailable,
 }
 
-/// Observational host probe for Linux 5.19+ kernel `EROFS over fscache (ondemand)`.
+/// Observational host probe for Linux kernel EROFS loopback (`>= 5.4`) and
+/// `EROFS over fscache (ondemand)` (`>= 5.19`).
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ErofsFscacheCapabilities {
     pub readiness: ErofsFscacheReadiness,
+    /// `true` when the host Linux kernel (`>= 5.4`, including Ubuntu 22.04 LTS
+    /// kernel `5.15`) has `erofs` available for read-only loopback mounts
+    /// (`mount -t erofs -o ro,loop`) + `overlayfs`, even when `>= 5.19`
+    /// `fscache` on-demand is unavailable (`#293`).
+    #[serde(default)]
+    pub local_erofs_supported: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -88,18 +138,34 @@ impl ErofsFscacheCapabilities {
         matches!(self.readiness, ErofsFscacheReadiness::Ready)
     }
 
-    /// Returns `true` iff the host Linux kernel registers the `erofs` filesystem
-    /// and can mount complete local `.erofs` files read-only via loopback
-    /// (`mount -t erofs -o ro,loop`), even when `CONFIG_EROFS_FS_ONDEMAND` or
-    /// `/dev/cachefiles` is absent (for example, stock Ubuntu 24.04 kernels).
+    /// Returns `true` iff the host Linux kernel registers (or can autoload) the
+    /// `erofs` filesystem and can mount complete local `.erofs` files read-only
+    /// via loopback (`mount -t erofs -o ro,loop`), even on Linux 5.15 LTS
+    /// (`< 5.19`) or when `CONFIG_EROFS_FS_ONDEMAND` / `/dev/cachefiles` is absent.
     #[must_use]
     pub const fn supports_local_erofs(&self) -> bool {
-        matches!(
-            self.readiness,
-            ErofsFscacheReadiness::Ready
-                | ErofsFscacheReadiness::OndemandUnavailable
-                | ErofsFscacheReadiness::CachefilesDeviceUnavailable
-        )
+        self.local_erofs_supported
+            || matches!(
+                self.readiness,
+                ErofsFscacheReadiness::Ready
+                    | ErofsFscacheReadiness::OndemandUnavailable
+                    | ErofsFscacheReadiness::CachefilesDeviceUnavailable
+            )
+    }
+
+    /// Returns the active rootfs storage mode for L1 `crun` given whether
+    /// `overlayfs` layering is enabled.
+    #[must_use]
+    pub const fn crun_storage_mode(&self, use_overlayfs: bool) -> CrunRootfsStorageMode {
+        if self.supported() && use_overlayfs {
+            CrunRootfsStorageMode::ErofsFscacheOverlay
+        } else if self.supports_local_erofs() && use_overlayfs {
+            CrunRootfsStorageMode::ErofsLoopbackOverlay
+        } else if use_overlayfs {
+            CrunRootfsStorageMode::Overlayfs
+        } else {
+            CrunRootfsStorageMode::CowCopy
+        }
     }
 
     /// Returns `true` iff the host kernel can mount `backing` directly as a
@@ -146,28 +212,46 @@ pub fn evaluate_erofs_fscache_probe(
     let Some((major, minor)) = parse_linux_kernel_major_minor(kernel_release) else {
         return ErofsFscacheCapabilities {
             readiness: ErofsFscacheReadiness::KernelTooOld,
+            local_erofs_supported: false,
             kernel_version,
             detail: Some("unable to parse Linux kernel release version".to_owned()),
         };
     };
-    if (major, minor) < MIN_EROFS_FSCACHE_KERNEL {
-        return ErofsFscacheCapabilities {
-            readiness: ErofsFscacheReadiness::KernelTooOld,
-            kernel_version,
-            detail: Some(format!(
-                "kernel {major}.{minor} is older than required 5.19 for EROFS+fscache on-demand"
-            )),
-        };
-    }
 
     let has_erofs = proc_filesystems
         .lines()
-        .any(|line| line.split_whitespace().last() == Some("erofs"));
+        .any(|line| line.split_whitespace().last() == Some("erofs"))
+        || kernel_config_hint.is_some_and(|cfg| {
+            cfg.lines().any(|line| {
+                let trimmed = line.trim();
+                trimmed == "CONFIG_EROFS_FS=y" || trimmed == "CONFIG_EROFS_FS=m"
+            })
+        });
+    let local_erofs_supported = has_erofs && (major, minor) >= MIN_EROFS_LOOPBACK_KERNEL;
+
     if !has_erofs {
         return ErofsFscacheCapabilities {
             readiness: ErofsFscacheReadiness::ErofsFilesystemMissing,
+            local_erofs_supported: false,
             kernel_version,
             detail: Some("`erofs` filesystem not registered in /proc/filesystems".to_owned()),
+        };
+    }
+
+    if (major, minor) < MIN_EROFS_FSCACHE_KERNEL {
+        return ErofsFscacheCapabilities {
+            readiness: ErofsFscacheReadiness::KernelTooOld,
+            local_erofs_supported,
+            kernel_version,
+            detail: Some(if local_erofs_supported {
+                format!(
+                    "kernel {major}.{minor} supports local EROFS loopback + overlayfs; EROFS+fscache on-demand requires >= 5.19"
+                )
+            } else {
+                format!(
+                    "kernel {major}.{minor} is older than required 5.4 for local EROFS loopback and 5.19 for EROFS+fscache on-demand"
+                )
+            }),
         };
     }
 
@@ -187,9 +271,11 @@ pub fn evaluate_erofs_fscache_probe(
     if config_explicitly_disabled || (!config_explicitly_enabled && !sys_ondemand_hint) {
         return ErofsFscacheCapabilities {
             readiness: ErofsFscacheReadiness::OndemandUnavailable,
+            local_erofs_supported,
             kernel_version,
             detail: Some(
-                "CONFIG_EROFS_FS_ONDEMAND / fscache on-demand support not detected".to_owned(),
+                "CONFIG_EROFS_FS_ONDEMAND / fscache on-demand support not detected (local EROFS loopback + overlayfs active)"
+                    .to_owned(),
             ),
         };
     }
@@ -197,13 +283,18 @@ pub fn evaluate_erofs_fscache_probe(
     if !cachefiles_rw {
         return ErofsFscacheCapabilities {
             readiness: ErofsFscacheReadiness::CachefilesDeviceUnavailable,
+            local_erofs_supported,
             kernel_version,
-            detail: Some("/dev/cachefiles is missing or not accessible read/write".to_owned()),
+            detail: Some(
+                "/dev/cachefiles is missing or not accessible read/write (local EROFS loopback + overlayfs active)"
+                    .to_owned(),
+            ),
         };
     }
 
     ErofsFscacheCapabilities {
         readiness: ErofsFscacheReadiness::Ready,
+        local_erofs_supported: true,
         kernel_version,
         detail: Some(format!(
             "Linux {major}.{minor} EROFS over fscache (ondemand) ready"
@@ -211,12 +302,45 @@ pub fn evaluate_erofs_fscache_probe(
     }
 }
 
-/// Probes host Linux `>= 5.19`, `erofs`, `CONFIG_EROFS_FS_ONDEMAND`, and
-/// `/dev/cachefiles` read/write readiness.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn supplement_proc_filesystems_with_erofs_module(
+    filesystems: &str,
+    erofs_module_dir_exists: bool,
+) -> String {
+    let mut out = filesystems.to_owned();
+    // On stock Ubuntu 22.04/24.04 hosts `erofs` is built as a loadable
+    // module (`CONFIG_EROFS_FS=m`) and does not appear in `/proc/filesystems`
+    // until the first `mount -t erofs` autoloads `fs-erofs`.
+    if !out
+        .lines()
+        .any(|line| line.split_whitespace().last() == Some("erofs"))
+        && erofs_module_dir_exists
+    {
+        out.push_str("\terofs\n");
+    }
+    out
+}
+
+/// Probes host Linux kernel EROFS loopback (`>= 5.4`) and `>= 5.19`
+/// `EROFS over fscache (ondemand)` readiness.
 ///
 /// Cleanly returns [`ErofsFscacheReadiness::UnsupportedOs`] on macOS and Windows.
 #[must_use]
 pub fn probe_erofs_fscache() -> ErofsFscacheCapabilities {
+    if env::var("MABOX_CRUN_EROFS_DISABLE").is_ok_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    }) {
+        return ErofsFscacheCapabilities {
+            readiness: ErofsFscacheReadiness::ErofsFilesystemMissing,
+            local_erofs_supported: false,
+            kernel_version: None,
+            detail: Some("disabled via MABOX_CRUN_EROFS_DISABLE".to_owned()),
+        };
+    }
+
     if env::var("MABOX_EROFS_FSCACHE_DISABLE").is_ok_and(|raw| {
         matches!(
             raw.trim().to_ascii_lowercase().as_str(),
@@ -225,6 +349,7 @@ pub fn probe_erofs_fscache() -> ErofsFscacheCapabilities {
     }) {
         return ErofsFscacheCapabilities {
             readiness: ErofsFscacheReadiness::OndemandUnavailable,
+            local_erofs_supported: cfg!(target_os = "linux"),
             kernel_version: None,
             detail: Some("disabled via MABOX_EROFS_FSCACHE_DISABLE".to_owned()),
         };
@@ -234,17 +359,28 @@ pub fn probe_erofs_fscache() -> ErofsFscacheCapabilities {
     {
         ErofsFscacheCapabilities {
             readiness: ErofsFscacheReadiness::UnsupportedOs,
+            local_erofs_supported: false,
             kernel_version: None,
-            detail: Some("kernel EROFS+fscache on-demand requires Linux >= 5.19".to_owned()),
+            detail: Some(
+                "kernel EROFS requires Linux (>= 5.4 loopback, >= 5.19 fscache on-demand)"
+                    .to_owned(),
+            ),
         }
     }
 
     #[cfg(target_os = "linux")]
     {
         let release = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
-        let filesystems = fs::read_to_string("/proc/filesystems").unwrap_or_default();
-        let config_path = format!("/boot/config-{}", release.trim());
+        let release_trimmed = release.trim();
+        let raw_filesystems = fs::read_to_string("/proc/filesystems").unwrap_or_default();
+        let config_path = format!("/boot/config-{release_trimmed}");
         let kernel_config = fs::read_to_string(config_path).ok();
+        let erofs_module_dir_exists =
+            Path::new(&format!("/lib/modules/{release_trimmed}/kernel/fs/erofs")).is_dir();
+        let filesystems = supplement_proc_filesystems_with_erofs_module(
+            &raw_filesystems,
+            erofs_module_dir_exists,
+        );
         let sys_ondemand = Path::new("/sys/fs/erofs").exists()
             && (fs::read_to_string("/sys/fs/erofs/features").is_ok_and(|f| f.contains("ondemand"))
                 || Path::new("/sys/module/cachefiles/parameters").exists());
@@ -425,6 +561,108 @@ impl ErofsBackingSource {
             }
         }
     }
+
+    /// Prepares a **complete, non-sparse** host `.erofs` file path for direct
+    /// file consumers without an active kernel `/dev/cachefiles` or FUSE
+    /// on-demand pager (such as gVisor `dev.gvisor.spec.rootfs.source` or
+    /// Linux loopback `mount -t erofs -o ro,loop`).
+    ///
+    /// - For [`Self::LocalFile`], returns the verified local file directly.
+    /// - For [`Self::LazyChunked`], atomically hydrates the entire logical
+    ///   image into `<sparse_path>.complete` (validating EROFS v1 magic and
+    ///   exact logical byte length) so consumers NEVER read zeroed holes from
+    ///   an unbacked sparse file (`#292`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if the file is missing, fails EROFS v1 magic
+    /// validation, or chunk hydration / atomic installation fails.
+    pub fn prepare_complete_host_backing(&self) -> Result<PathBuf, String> {
+        match self {
+            Self::LocalFile { path, .. } => {
+                if !path.is_file() {
+                    return Err(format!(
+                        "local EROFS backing file does not exist: {}",
+                        path.display()
+                    ));
+                }
+                Ok(path.clone())
+            }
+            Self::LazyChunked { lazy, sparse_path } => {
+                let logical = lazy.logical_bytes();
+                let mut complete_os = sparse_path.as_os_str().to_os_string();
+                complete_os.push(".complete");
+                let complete_path = PathBuf::from(complete_os);
+
+                if let Ok(meta) = fs::metadata(&complete_path)
+                    && meta.is_file()
+                    && meta.len() == logical
+                    && is_erofs_image_file(&complete_path).unwrap_or(false)
+                {
+                    return Ok(complete_path);
+                }
+
+                if let Some(parent) = complete_path.parent() {
+                    fs::create_dir_all(parent).map_err(|err| {
+                        format!(
+                            "create complete EROFS cache dir {}: {err}",
+                            parent.display()
+                        )
+                    })?;
+                }
+                let seq = COMPLETE_EROFS_HYDRATE_SEQ.fetch_add(1, Ordering::Relaxed);
+                let mut tmp_os = complete_path.as_os_str().to_os_string();
+                tmp_os.push(format!(".tmp.{}.{seq}", std::process::id()));
+                let tmp_path = PathBuf::from(tmp_os);
+
+                let hydrate_res = (|| -> Result<(), String> {
+                    let mut out = File::create(&tmp_path).map_err(|err| {
+                        format!("create temp EROFS file {}: {err}", tmp_path.display())
+                    })?;
+                    let mut buf = vec![0_u8; COMPLETE_EROFS_HYDRATE_CHUNK_BYTES];
+                    let mut offset = 0_u64;
+                    while let Some(remaining) = logical.checked_sub(offset) {
+                        if remaining == 0 {
+                            break;
+                        }
+                        let to_read = usize::try_from(
+                            remaining.min(COMPLETE_EROFS_HYDRATE_CHUNK_BYTES as u64),
+                        )
+                        .map_err(|_| "EROFS hydrate chunk len overflow".to_owned())?;
+                        lazy.read_exact_at(offset, &mut buf[..to_read])
+                            .map_err(|err| {
+                                format!("hydrate complete EROFS chunk at {offset}: {err}")
+                            })?;
+                        if offset == 0 && !has_erofs_superblock_magic(&buf[..to_read]) {
+                            return Err("lazy CAS blob does not carry a valid EROFS v1 superblock"
+                                .to_owned());
+                        }
+                        out.write_all(&buf[..to_read]).map_err(|err| {
+                            format!("write complete EROFS file {}: {err}", tmp_path.display())
+                        })?;
+                        offset = offset.saturating_add(to_read as u64);
+                    }
+                    out.flush().map_err(|err| {
+                        format!("flush complete EROFS file {}: {err}", tmp_path.display())
+                    })?;
+                    Ok(())
+                })();
+
+                if let Err(err) = hydrate_res {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(err);
+                }
+                if let Err(err) = fs::rename(&tmp_path, &complete_path) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(format!(
+                        "install complete EROFS file {}: {err}",
+                        complete_path.display()
+                    ));
+                }
+                Ok(complete_path)
+            }
+        }
+    }
 }
 
 fn write_sparse_file_at(
@@ -458,6 +696,82 @@ fn write_sparse_file_at(
     file.write_all(data)
         .map_err(|err| format!("write sparse EROFS file {}: {err}", path.display()))?;
     Ok(())
+}
+
+/// Resolves a CAS `digest` into a complete local [`ErofsBackingSource`] for
+/// direct host-file consumers that do NOT attach an on-demand `/dev/cachefiles`
+/// or FUSE pager (gVisor Sentry `dev.gvisor.spec.rootfs.source`, Linux loopback
+/// `mount -t erofs -o ro,loop`).
+///
+/// Preference order:
+/// 1. Verified local CAS `.erofs` file (`storage.local_object_path`),
+/// 2. Complete monolithic blob via `storage.ensure_blob_local` (recovering
+///    instantly from local `objects/blobs/sha256/...` after warm-cache eviction
+///    or fetching from remote CAS without creating an unbacked sparse file),
+/// 3. Seekable `RootfsChunkIndex` (`open_lazy_rootfs`) ONLY when the monolithic
+///    blob is unavailable — callers must still call
+///    [`ErofsBackingSource::prepare_complete_host_backing`] so every block is
+///    hydrated before handing the path to `runsc` or `mount -o loop`.
+///
+/// Returns `Ok(None)` when the CAS blob is not an EROFS image.
+///
+/// # Errors
+///
+/// Returns an error string on storage I/O or digest verification failure.
+pub fn resolve_complete_cas_erofs_backing(
+    storage: &LayerStore,
+    cache_dir: &Path,
+    digest: &Digest,
+) -> Result<Option<ErofsBackingSource>, String> {
+    // 1. Fast local CAS hit (verified immutable file).
+    if let Some(local_path) = storage.local_object_path(digest)
+        && let Ok(blob_ref) = storage.verify(digest)
+    {
+        if is_erofs_image_file(&local_path).unwrap_or(false) {
+            return Ok(Some(ErofsBackingSource::LocalFile {
+                path: local_path,
+                digest: Some(digest.as_str().to_owned()),
+                size_bytes: blob_ref.bytes,
+            }));
+        }
+        return Ok(None);
+    }
+
+    // 2. Complete monolithic blob from remote/local object store (e.g.
+    //    `storage/objects/blobs/sha256/...` after warm-cache eviction).
+    match storage.ensure_blob_local(digest) {
+        Ok((blob_ref, local_path)) => {
+            if is_erofs_image_file(&local_path).unwrap_or(false) {
+                return Ok(Some(ErofsBackingSource::LocalFile {
+                    path: local_path,
+                    digest: Some(digest.as_str().to_owned()),
+                    size_bytes: blob_ref.bytes,
+                }));
+            }
+            Ok(None)
+        }
+        Err(ensure_err) => {
+            // 3. Fallback when only the chunked index exists remotely: open
+            //    lazy rootfs so `prepare_complete_host_backing()` can hydrate
+            //    every chunk sequentially into a verified complete file.
+            if let Ok(Some(lazy)) = storage.open_lazy_rootfs(digest) {
+                let mut block0 = [0_u8; EROFS_BLOCK_SIZE];
+                if lazy.read_exact_at(0, &mut block0).is_ok() && has_erofs_superblock_magic(&block0)
+                {
+                    let sparse_path = cache_dir.join(format!("{}.erofs", digest.as_str()));
+                    return Ok(Some(ErofsBackingSource::LazyChunked {
+                        lazy: Box::new(lazy),
+                        sparse_path,
+                    }));
+                }
+                return Ok(None);
+            }
+            Err(format!(
+                "failed to resolve CAS EROFS digest {}: {ensure_err}",
+                digest.as_str()
+            ))
+        }
+    }
 }
 
 /// Resolves a CAS `digest` into an [`ErofsBackingSource`], preferring:
@@ -1629,7 +1943,41 @@ pub struct SharedErofsMountStats {
     pub active_domains: usize,
 }
 
+type SharedErofsMgrMap = BTreeMap<(PathBuf, String), Weak<SharedErofsMountManager>>;
+static SHARED_LINUX_EROFS_MANAGERS: OnceLock<Mutex<SharedErofsMgrMap>> = OnceLock::new();
+
 impl SharedErofsMountManager {
+    /// Returns a process-wide shared [`SharedErofsMountManager`] keyed by
+    /// `(mount_root, domain_id)` for [`ErofsMountMode::LinuxKernelFscache`] so
+    /// multi-shard `CrunRuntime` workers share a single kernel EROFS mount
+    /// refcount per digest instead of double-mounting or prematurely unmounting
+    /// a lowerdir still used by a sibling shard.
+    ///
+    /// [`ErofsMountMode::SimulatedSharedDir`] always returns an isolated
+    /// manager for unit tests.
+    #[must_use]
+    pub fn shared_or_new(
+        mount_root: impl Into<PathBuf>,
+        domain_id: impl Into<String>,
+        mode: ErofsMountMode,
+        daemon: Option<Arc<CachefilesDemandDaemon>>,
+    ) -> Arc<Self> {
+        let mount_root = mount_root.into();
+        let domain_id = domain_id.into();
+        if mode != ErofsMountMode::LinuxKernelFscache {
+            return Arc::new(Self::new(mount_root, domain_id, mode, daemon));
+        }
+        let key = (mount_root.clone(), domain_id.clone());
+        let registry = SHARED_LINUX_EROFS_MANAGERS.get_or_init(|| Mutex::new(BTreeMap::new()));
+        let mut guard = registry.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let mgr = Arc::new(Self::new(mount_root, domain_id, mode, daemon));
+        guard.insert(key, Arc::downgrade(&mgr));
+        mgr
+    }
+
     /// Creates a new shared EROFS mount manager rooted at `mount_root`.
     #[must_use]
     pub fn new(
@@ -1916,7 +2264,7 @@ impl SharedErofsMountManager {
     }
 }
 
-fn extract_erofs_to_dir(
+pub(crate) fn extract_erofs_to_dir(
     reader: &mabox_oci::ErofsImageReader<'_>,
     dest_dir: &Path,
 ) -> Result<(), String> {
@@ -1997,6 +2345,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn probe_erofs_fscache_evaluator_checks_kernel_version_fs_ondemand_and_device() {
         assert_eq!(
             parse_linux_kernel_major_minor("5.19.0-42-generic"),
@@ -2008,19 +2357,60 @@ mod tests {
         );
         assert_eq!(parse_linux_kernel_major_minor("invalid"), None);
 
-        // Older than 5.19 -> KernelTooOld.
-        let old = evaluate_erofs_fscache_probe(
+        // Ubuntu 22.04 LTS kernel 5.15 (< 5.19) with `erofs` registered -> fscache on-demand
+        // reports KernelTooOld, while local loopback EROFS + overlayfs IS first-class (#293).
+        let ubuntu22 = evaluate_erofs_fscache_probe(
             "5.15.0-101-generic",
             "nodev\toverlay\n\terofs\n",
-            Some("CONFIG_EROFS_FS_ONDEMAND=y\n"),
-            true,
-            true,
+            Some("CONFIG_EROFS_FS=m\n"),
+            false,
+            false,
         );
-        assert!(!old.supported());
-        assert!(!old.supports_local_erofs());
-        assert_eq!(old.readiness, ErofsFscacheReadiness::KernelTooOld);
+        assert!(!ubuntu22.supported());
+        assert!(ubuntu22.supports_local_erofs());
+        assert_eq!(ubuntu22.readiness, ErofsFscacheReadiness::KernelTooOld);
+        assert_eq!(
+            ubuntu22.crun_storage_mode(true),
+            CrunRootfsStorageMode::ErofsLoopbackOverlay
+        );
+        assert_eq!(
+            ubuntu22.crun_storage_mode(true).as_str(),
+            "erofs-loopback+overlayfs"
+        );
 
-        // Missing erofs in /proc/filesystems -> ErofsFilesystemMissing.
+        // Ubuntu 22.04 LTS kernel 5.15 with unloaded loadable module (`CONFIG_EROFS_FS=m`,
+        // not yet in /proc/filesystems) also detects local loopback EROFS readiness.
+        let ubuntu22_module = evaluate_erofs_fscache_probe(
+            "5.15.0-101-generic",
+            "nodev\toverlay\n\text4\n",
+            Some("CONFIG_EROFS_FS=m\n"),
+            false,
+            false,
+        );
+        assert!(!ubuntu22_module.supported());
+        assert!(ubuntu22_module.supports_local_erofs());
+        assert_eq!(
+            ubuntu22_module.crun_storage_mode(true),
+            CrunRootfsStorageMode::ErofsLoopbackOverlay
+        );
+
+        // Pre-5.4 kernel (staging EROFS) -> neither fscache nor local loopback supported.
+        let ancient = evaluate_erofs_fscache_probe(
+            "4.19.0-generic",
+            "nodev\toverlay\n\terofs\n",
+            None,
+            false,
+            false,
+        );
+        assert!(!ancient.supported());
+        assert!(!ancient.supports_local_erofs());
+        assert_eq!(ancient.readiness, ErofsFscacheReadiness::KernelTooOld);
+        assert_eq!(
+            ancient.crun_storage_mode(true),
+            CrunRootfsStorageMode::Overlayfs
+        );
+
+        // Missing erofs in /proc/filesystems (and no CONFIG_EROFS_FS=y/m) -> ErofsFilesystemMissing.
         let no_fs = evaluate_erofs_fscache_probe(
             "6.6.0",
             "nodev\toverlay\n\text4\n",
@@ -2033,6 +2423,14 @@ mod tests {
         assert_eq!(
             no_fs.readiness,
             ErofsFscacheReadiness::ErofsFilesystemMissing
+        );
+        assert_eq!(
+            no_fs.crun_storage_mode(true),
+            CrunRootfsStorageMode::Overlayfs
+        );
+        assert_eq!(
+            no_fs.crun_storage_mode(false),
+            CrunRootfsStorageMode::CowCopy
         );
 
         // CONFIG_EROFS_FS_ONDEMAND explicitly disabled (e.g., stock Ubuntu 24.04) ->
@@ -2072,6 +2470,18 @@ mod tests {
         assert!(!unsupported.supported());
         assert!(!unsupported.supports_local_erofs());
 
+        // Exact 5.19 boundary -> Ready (kills `<` vs `<=` mutation on MIN_EROFS_FSCACHE_KERNEL).
+        let ready_519 = evaluate_erofs_fscache_probe(
+            "5.19.0",
+            "\terofs\n",
+            Some("CONFIG_EROFS_FS_ONDEMAND=y\n"),
+            false,
+            true,
+        );
+        assert_eq!(ready_519.readiness, ErofsFscacheReadiness::Ready);
+        assert!(ready_519.supported());
+        assert!(ready_519.supports_local_erofs());
+
         // All satisfied -> Ready (supports both ondemand and local loop EROFS).
         let ready = evaluate_erofs_fscache_probe(
             "6.6.14-cloud-amd64",
@@ -2083,6 +2493,150 @@ mod tests {
         assert!(ready.supported());
         assert!(ready.supports_local_erofs());
         assert_eq!(ready.readiness, ErofsFscacheReadiness::Ready);
+        assert_eq!(
+            ready.crun_storage_mode(true),
+            CrunRootfsStorageMode::ErofsFscacheOverlay
+        );
+        assert_eq!(ready.crun_storage_mode(true).as_str(), "erofs+fscache");
+    }
+
+    #[test]
+    fn supplement_proc_filesystems_appends_erofs_only_when_absent_and_module_dir_exists() {
+        let without_erofs = "nodev\toverlay\n\text4\n";
+        assert_eq!(
+            supplement_proc_filesystems_with_erofs_module(without_erofs, true),
+            "nodev\toverlay\n\text4\n\terofs\n"
+        );
+        assert_eq!(
+            supplement_proc_filesystems_with_erofs_module(without_erofs, false),
+            without_erofs
+        );
+
+        let with_erofs = "nodev\toverlay\n\terofs\n";
+        assert_eq!(
+            supplement_proc_filesystems_with_erofs_module(with_erofs, true),
+            with_erofs,
+            "must not duplicate erofs entry when already registered"
+        );
+        assert_eq!(
+            supplement_proc_filesystems_with_erofs_module(with_erofs, false),
+            with_erofs
+        );
+    }
+
+    #[test]
+    fn probe_erofs_fscache_returns_populated_host_capabilities() {
+        let caps = probe_erofs_fscache();
+        assert!(
+            caps.detail.is_some(),
+            "probe_erofs_fscache must populate host diagnostic detail"
+        );
+        #[cfg(target_os = "linux")]
+        assert_ne!(caps.readiness, ErofsFscacheReadiness::UnsupportedOs);
+    }
+
+    #[test]
+    fn resolve_complete_cas_erofs_backing_falls_back_to_chunk_index_and_rejects_non_erofs() {
+        let dir = temp_dir("complete-chunk-fallback");
+        let src_rootfs = dir.join("src-rootfs");
+        fs::create_dir_all(src_rootfs.join("bin")).expect("mkdir bin");
+        fs::write(
+            src_rootfs.join("bin/hello"),
+            vec![b'H'; EROFS_BLOCK_SIZE * 2],
+        )
+        .expect("write hello");
+        let erofs_path = dir.join("rootfs.erofs");
+        pack_erofs_rootfs(&src_rootfs, &erofs_path, &ErofsPackOptions::default())
+            .expect("pack erofs");
+        let expected_erofs_bytes = fs::read(&erofs_path).expect("read packed erofs");
+        assert!(
+            expected_erofs_bytes.len() > EROFS_BLOCK_SIZE,
+            "test EROFS image must span >1 block to test truncated cache rejection"
+        );
+
+        let non_erofs_path = dir.join("plain.bin");
+        fs::write(&non_erofs_path, vec![0x5a_u8; EROFS_BLOCK_SIZE * 2]).expect("write non-erofs");
+
+        let remote_root = dir.join("remote-oss");
+        let remote: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(
+            FilesystemObjectStore::new(&remote_root),
+        ));
+        let store_pub = LayerStore::with_backend(
+            dir.join("pub-cas"),
+            LayerStoreConfig::default(),
+            Arc::clone(&remote),
+        )
+        .with_rootfs_chunk_min_bytes(4096);
+
+        let erofs_ref = store_pub.put_file(&erofs_path).expect("put erofs");
+        store_pub
+            .build_and_publish_rootfs_chunk_index(&erofs_ref.digest)
+            .expect("publish erofs chunks")
+            .expect("erofs chunk index");
+
+        let plain_ref = store_pub.put_file(&non_erofs_path).expect("put plain");
+        store_pub
+            .build_and_publish_rootfs_chunk_index(&plain_ref.digest)
+            .expect("publish plain chunks")
+            .expect("plain chunk index");
+
+        // Remove only the monolithic blobs from the remote object store (keeping
+        // the published `rootfs-chunks/...` index and compressed chunk blobs) so
+        // `ensure_blob_local` fails and `resolve_complete_cas_erofs_backing`
+        // exercises branch 3 (`open_lazy_rootfs`).
+        for digest in [&erofs_ref.digest, &plain_ref.digest] {
+            let hex = digest.as_str();
+            let monolithic = remote_root
+                .join("blobs/sha256")
+                .join(&hex[..2])
+                .join(&hex[2..]);
+            fs::remove_file(&monolithic).expect("remove monolithic remote blob");
+        }
+
+        let store_cold = LayerStore::with_backend(
+            dir.join("cold-cas"),
+            LayerStoreConfig::default(),
+            Arc::clone(&remote),
+        )
+        .with_rootfs_chunk_min_bytes(4096);
+
+        let cache_dir = dir.join("cold-cache");
+        let resolved =
+            resolve_complete_cas_erofs_backing(&store_cold, &cache_dir, &erofs_ref.digest)
+                .expect("resolve chunk-only erofs")
+                .expect("chunk-only erofs must be recognized");
+        assert!(resolved.is_lazy_chunked());
+
+        // Pre-seed a truncated `.complete` cache file carrying a valid block-0
+        // EROFS superblock (`len != logical`); `prepare_complete_host_backing`
+        // MUST reject the short cache entry and re-hydrate the full image.
+        fs::create_dir_all(&cache_dir).expect("mkdir cold-cache");
+        let complete_cache_path =
+            cache_dir.join(format!("{}.erofs.complete", erofs_ref.digest.as_str()));
+        fs::write(
+            &complete_cache_path,
+            &expected_erofs_bytes[..EROFS_BLOCK_SIZE],
+        )
+        .expect("seed truncated complete erofs cache");
+
+        let hydrated = resolved
+            .prepare_complete_host_backing()
+            .expect("hydrate complete erofs");
+        assert_eq!(hydrated, complete_cache_path);
+        assert_eq!(
+            fs::read(&hydrated).expect("read hydrated erofs"),
+            expected_erofs_bytes
+        );
+
+        let non_erofs_resolved =
+            resolve_complete_cas_erofs_backing(&store_cold, &cache_dir, &plain_ref.digest)
+                .expect("resolve chunk-only non-erofs");
+        assert!(
+            non_erofs_resolved.is_none(),
+            "non-EROFS chunked blob must return Ok(None)"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2188,6 +2742,7 @@ mod tests {
         };
         let caps_for = |readiness| ErofsFscacheCapabilities {
             readiness,
+            local_erofs_supported: false,
             kernel_version: None,
             detail: None,
         };
@@ -2381,6 +2936,49 @@ mod tests {
         assert!(
             err.contains("mount -t erofs -o ro,loop"),
             "expected loop mount error, got: {err}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_erofs_mount_manager_reuses_instance_across_shards_and_expires_on_drop() {
+        let dir = temp_dir("shared-mgr-shards");
+        let root = dir.join("erofs-mounts");
+        let m1 = SharedErofsMountManager::shared_or_new(
+            &root,
+            "mabox-crun-erofs",
+            ErofsMountMode::LinuxKernelFscache,
+            None,
+        );
+        let m2 = SharedErofsMountManager::shared_or_new(
+            &root,
+            "mabox-crun-erofs",
+            ErofsMountMode::LinuxKernelFscache,
+            None,
+        );
+        assert!(
+            Arc::ptr_eq(&m1, &m2),
+            "sibling shards sharing the same mount_root must share one SharedErofsMountManager"
+        );
+        let m_other = SharedErofsMountManager::shared_or_new(
+            dir.join("other-mounts"),
+            "mabox-crun-erofs",
+            ErofsMountMode::LinuxKernelFscache,
+            None,
+        );
+        assert!(!Arc::ptr_eq(&m1, &m_other));
+        drop(m1);
+        drop(m2);
+        let m3 = SharedErofsMountManager::shared_or_new(
+            &root,
+            "mabox-crun-erofs",
+            ErofsMountMode::LinuxKernelFscache,
+            None,
+        );
+        assert_eq!(
+            Arc::strong_count(&m3),
+            1,
+            "expired Weak entry must be replaced cleanly"
         );
         let _ = fs::remove_dir_all(&dir);
     }

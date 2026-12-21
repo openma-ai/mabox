@@ -14073,6 +14073,29 @@ impl LayerStore {
         Ok(manifest)
     }
 
+    /// Atomically stamps [`RuntimeCompatFingerprint`] onto an already-committed
+    /// local checkpoint manifest without performing remote object-store I/O.
+    ///
+    /// Used when asynchronous remote upload is active so the building worker can
+    /// serve local Golden Snapshot restores immediately while the background
+    /// upload pipeline finalizes remote publication.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if the manifest does not exist or cannot be written.
+    pub fn stamp_checkpoint_compat_local(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+        compat: RuntimeCompatFingerprint,
+    ) -> Result<CheckpointManifest, StorageError> {
+        let mut manifest = self.load_checkpoint(sandbox_id, checkpoint_id)?;
+        manifest.runtime_compat = Some(compat);
+        let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
+        self.write_local_manifest(sandbox_id, checkpoint_id, &encoded)?;
+        Ok(manifest)
+    }
+
     /// Atomically stamps [`RuntimeCompatFingerprint`] (including virtualization
     /// tier and baked VM shape `(vcpu_count, memory_mib, tap_enabled)`) onto an
     /// already-committed checkpoint manifest, updating both local CAS and any
@@ -14087,10 +14110,7 @@ impl LayerStore {
         checkpoint_id: &str,
         compat: RuntimeCompatFingerprint,
     ) -> Result<CheckpointManifest, StorageError> {
-        let mut manifest = self.load_checkpoint(sandbox_id, checkpoint_id)?;
-        manifest.runtime_compat = Some(compat);
-        let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
-        self.write_local_manifest(sandbox_id, checkpoint_id, &encoded)?;
+        let manifest = self.stamp_checkpoint_compat_local(sandbox_id, checkpoint_id, compat)?;
         if let Some(remote) = self.writable_remote() {
             remote.publish_manifest(&manifest)?;
         }
@@ -29175,5 +29195,72 @@ mod tests {
         )
         .expect("construct R2 S3ObjectStore");
         assert_eq!(store.bucket.region().scheme(), "https");
+    }
+
+    #[test]
+    fn stamp_checkpoint_compat_local_updates_local_manifest_without_remote_publish() {
+        let dir = TestDirectory::new("stamp-compat-local");
+        let fs_remote = FilesystemObjectStore::new(dir.path.join("remote"));
+        let remote: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(fs_remote));
+        let store = LayerStore::with_backend(
+            dir.path.join("local"),
+            LayerStoreConfig::default(),
+            Arc::clone(&remote),
+        );
+
+        let base = dir.path.join("base.ext4");
+        let rw = dir.path.join("rw.ext4");
+        let vm = dir.path.join("vm.snap");
+        let mem = dir.path.join("mem.bin");
+        fs::write(&base, b"base-layer").expect("base");
+        fs::write(&rw, b"rw-layer").expect("rw");
+        fs::write(&vm, b"vm-state").expect("vm");
+        fs::write(&mem, b"mem-state").expect("mem");
+
+        let base_blob = store.put_file_local_only(&base).expect("base blob");
+        let rw_blob = store.put_file_local_only(&rw).expect("rw blob");
+        let vm_blob = store.put_file_local_only(&vm).expect("vm blob");
+        let mem_blob = store.put_file_local_only(&mem).expect("mem blob");
+
+        store
+            .commit_prepacked_checkpoint_manifest(
+                "sb-compat",
+                "cp-1",
+                base_blob,
+                rw_blob,
+                vm_blob,
+                mem_blob,
+                None,
+                false,
+            )
+            .expect("commit local manifest");
+
+        let compat = RuntimeCompatFingerprint::new(
+            "x86_64",
+            "firecracker",
+            "v1.18.0",
+            "v1",
+            "none",
+            "deadbeef",
+            1,
+        )
+        .with_vm_shape(Some(2), Some(2048), Some(true));
+        let local = store
+            .stamp_checkpoint_compat_local("sb-compat", "cp-1", compat.clone())
+            .expect("local compat stamp");
+        assert_eq!(local.runtime_compat.as_ref(), Some(&compat));
+        assert!(
+            remote.fetch_manifest("sb-compat", "cp-1").is_err(),
+            "local compat stamp must not publish to remote backend"
+        );
+
+        let synced = store
+            .stamp_checkpoint_compat("sb-compat", "cp-1", compat.clone())
+            .expect("remote compat stamp");
+        assert_eq!(synced.runtime_compat.as_ref(), Some(&compat));
+        let remote_manifest = remote
+            .fetch_manifest("sb-compat", "cp-1")
+            .expect("remote manifest published");
+        assert_eq!(remote_manifest.runtime_compat.as_ref(), Some(&compat));
     }
 }

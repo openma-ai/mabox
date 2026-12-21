@@ -52,16 +52,18 @@ pub use cuda_checkpoint::{
     probe_host_nvidia_gpu_capabilities, probe_nvidia_gpu_capabilities_with,
     probe_nvml_live_sample_with,
 };
+pub(crate) use erofs_fscache::extract_erofs_to_dir;
 pub use erofs_fscache::{
     CACHEFILES_IOC_READ_COMPLETE, CACHEFILES_MSG_HEADER_BYTES, CACHEFILES_OP_CLOSE,
     CACHEFILES_OP_OPEN, CACHEFILES_OP_READ, CachefilesCodecError, CachefilesDaemonStats,
-    CachefilesDemandDaemon, CachefilesRequest, CachefilesTransport,
+    CachefilesDemandDaemon, CachefilesRequest, CachefilesTransport, CrunRootfsStorageMode,
     DEFAULT_EROFS_LAZY_METADATA_PREFETCH_BYTES, ErofsBackingSource, ErofsFscacheCapabilities,
     ErofsFscacheReadiness, ErofsMountMode, InMemoryCachefilesTransport, MAX_CACHEFILES_MSG_BYTES,
-    MIN_EROFS_FSCACHE_KERNEL, SharedErofsLease, SharedErofsMountManager, SharedErofsMountStats,
-    decode_cachefiles_msg, encode_cachefiles_msg, evaluate_erofs_fscache_probe,
-    format_cachefiles_bind_commands, format_cachefiles_copen_reply, format_cachefiles_cread_reply,
-    parse_linux_kernel_major_minor, probe_erofs_fscache, resolve_cas_erofs_backing,
+    MIN_EROFS_FSCACHE_KERNEL, MIN_EROFS_LOOPBACK_KERNEL, SharedErofsLease, SharedErofsMountManager,
+    SharedErofsMountStats, decode_cachefiles_msg, encode_cachefiles_msg,
+    evaluate_erofs_fscache_probe, format_cachefiles_bind_commands, format_cachefiles_copen_reply,
+    format_cachefiles_cread_reply, parse_linux_kernel_major_minor, probe_erofs_fscache,
+    resolve_cas_erofs_backing, resolve_complete_cas_erofs_backing,
 };
 pub use gpu_backfill::{
     CudaCheckpointBackfillHook, GPU_GAP_SIGNAL_FILE_ENV, GpuBackfillActionHook,
@@ -191,7 +193,7 @@ impl EnginePlatform {
             .zram_pool_disksize_bytes
             .unwrap_or_else(|| probe_host_zram().map_or(0, |z| z.total_disksize_bytes));
 
-        let net_pool = config.net_pool.map(|cfg| Arc::new(VethSlotPool::new(cfg)));
+        let net_pool = config.net_pool.map(VethSlotPool::shared_or_new);
         let reattach_ledger = DetachedSandboxLedger::new(&config.work_dir);
         let async_cas = AsyncCasWriteback::new(config.storage.clone());
         let cpu_pins = preset

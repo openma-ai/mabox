@@ -216,6 +216,27 @@ impl Drop for OtlpHttpReceiverHandle {
     }
 }
 
+const OTLP_BIND_MAX_ATTEMPTS: usize = 8;
+
+/// Binds the OTLP HTTP listener, tolerating brief kernel `fork()` -> `execve()`
+/// `O_CLOEXEC` fd-inheritance windows (when sibling worker threads spawn
+/// `runsc`/`crun`/`nft` subprocesses) and `SIGUSR2` zero-downtime handover
+/// races, while still failing fast with `AddrInUse` on genuinely occupied ports.
+fn bind_otlp_listener(addr: SocketAddr) -> io::Result<TcpListener> {
+    for attempt in 1..=OTLP_BIND_MAX_ATTEMPTS {
+        match TcpListener::bind(addr) {
+            Ok(listener) => return Ok(listener),
+            Err(err)
+                if err.kind() == io::ErrorKind::AddrInUse && attempt < OTLP_BIND_MAX_ATTEMPTS =>
+            {
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("OTLP_BIND_MAX_ATTEMPTS >= 1 always returns inside loop")
+}
+
 /// Starts a lightweight zero-dependency OTLP/HTTP JSON receiver accepting
 /// `POST /v1/{traces,metrics,logs}` and writing verified lines into `spool`.
 ///
@@ -228,7 +249,7 @@ pub fn start_otlp_http_receiver(
     auth: OtlpIngestAuthRegistry,
     max_body_bytes: usize,
 ) -> io::Result<OtlpHttpReceiverHandle> {
-    let listener = TcpListener::bind(addr)?;
+    let listener = bind_otlp_listener(addr)?;
     let local_addr = listener.local_addr()?;
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = Arc::clone(&stop);
@@ -819,7 +840,11 @@ mod tests {
         assert!(resp4.starts_with("HTTP/1.1 200 OK"));
         assert!(resp4.contains("Content-Type: application/x-protobuf"));
 
-        // 4. Shutdown releases port immediately for SIGUSR2 handover rebind.
+        // 5. Drop client connections cleanly and verify shutdown releases port
+        //    immediately for SIGUSR2 handover rebind.
+        drop(s1);
+        drop(s3);
+        drop(s4);
         rx.shutdown();
         let mut rx2 = start_otlp_http_receiver(bound, spool, auth, 2048).expect("immediate rebind");
         rx2.shutdown();
@@ -828,5 +853,27 @@ mod tests {
         assert!(stats.requests_accepted_total >= 1);
         assert!(stats.requests_rejected_total >= 2);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bind_otlp_listener_retries_transient_addr_in_use_and_fails_on_persistent_conflict() {
+        let holder = TcpListener::bind("127.0.0.1:0").expect("bind holder");
+        let addr = holder.local_addr().expect("holder local_addr");
+
+        // While the port stays genuinely occupied, bind_otlp_listener must fail closed.
+        let persistent_err =
+            bind_otlp_listener(addr).expect_err("occupied port must return AddrInUse");
+        assert_eq!(persistent_err.kind(), io::ErrorKind::AddrInUse);
+
+        // When a transient holder (e.g., concurrent fork/exec O_CLOEXEC or SIGUSR2
+        // handover) releases the port within the retry window, bind must succeed.
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(45));
+            drop(holder);
+        });
+        let rebound =
+            bind_otlp_listener(addr).expect("bind_otlp_listener must recover after transient drop");
+        assert_eq!(rebound.local_addr().expect("rebound addr"), addr);
+        releaser.join().expect("join releaser");
     }
 }

@@ -15,6 +15,12 @@ min_full_feature = "1.14.0"
 sha256_x86_64 = "1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd"
 sha256_aarch64 = "2a6130ff0338901ff9d7fbd73ce046c6b1c6123889dc84a34d678aa53bd0c0c2"
 
+[crun]
+version = "1.32"
+min_supported = "1.8.0"
+sha256_x86_64 = "5774caf8c8829ddd80581b8cb43b49ead741bc07d647c80b857d66674764bae7"
+sha256_aarch64 = "728faf5ff2bea4c2c87f9e34f4b885f7b73325dd2670651df6711348d6f05a74"
+
 [guest_kernel]
 version = "6.1.155"
 firecracker_config_ref = "v1.18.0"

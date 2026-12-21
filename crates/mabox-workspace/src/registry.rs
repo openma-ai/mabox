@@ -406,6 +406,9 @@ pub struct WorktreeRecord {
     /// Optional explicit memory override persisted from `wt fork --memory`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_mib: Option<u32>,
+    /// Optional explicit minimum isolation class persisted from `wt fork --isolation`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation_class: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frozen_lowerdir: Option<PathBuf>,
     /// Per-worktree `CoW`-cloned `ext4` disk image when `mode == WorktreeMode::LocalBlock`.
@@ -685,6 +688,7 @@ mod tests {
             template: None,
             vcpu_count: None,
             memory_mib: None,
+            isolation_class: None,
             frozen_lowerdir: None,
             disk_image: None,
             host_delta_patch: None,

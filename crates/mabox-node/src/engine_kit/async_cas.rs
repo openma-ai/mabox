@@ -698,6 +698,7 @@ fn verify_tar_ancestors_contained(dest_dir: &Path, clean_rel: &Path) -> Result<(
 }
 
 /// Returns a descriptive error on path traversal or I/O failure.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn unpack_directory_from_tar(tar_path: &Path, dest_dir: &Path) -> Result<(), String> {
     fs::create_dir_all(dest_dir)
         .map_err(|err| format!("create unpack destination {}: {err}", dest_dir.display()))?;
@@ -761,6 +762,42 @@ pub(crate) fn unpack_directory_from_tar(tar_path: &Path, dest_dir: &Path) -> Res
             }
             #[cfg(not(unix))]
             let _ = mode;
+        } else if entry_type.is_hard_link() {
+            if let Ok(Some(link_target)) = entry.link_name() {
+                let mut clean_link = PathBuf::new();
+                for comp in link_target.components() {
+                    match comp {
+                        Component::CurDir | Component::RootDir => {}
+                        Component::Normal(seg) => clean_link.push(seg),
+                        Component::ParentDir | Component::Prefix(_) => {
+                            return Err(format!(
+                                "tar hardlink {} escapes destination via {}",
+                                rel.display(),
+                                link_target.display()
+                            ));
+                        }
+                    }
+                }
+                if !clean_link.as_os_str().is_empty() {
+                    verify_tar_ancestors_contained(dest_dir, &clean_link)?;
+                    let src = dest_dir.join(&clean_link);
+                    if src.is_file() {
+                        if let Some(parent) = target.parent() {
+                            fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+                        }
+                        if let Ok(meta) = fs::symlink_metadata(&target) {
+                            if meta.file_type().is_dir() {
+                                let _ = fs::remove_dir_all(&target);
+                            } else {
+                                let _ = fs::remove_file(&target);
+                            }
+                        }
+                        if fs::hard_link(&src, &target).is_err() {
+                            fs::copy(&src, &target).map_err(|err| err.to_string())?;
+                        }
+                    }
+                }
+            }
         } else if entry_type.is_symlink() {
             #[cfg(unix)]
             if let Ok(Some(link_target)) = entry.link_name() {
@@ -988,6 +1025,44 @@ mod tests {
         assert!(
             !outside.join("pwn.txt").exists(),
             "CRITICAL ESCAPE: unpack_directory_from_tar wrote outside dest_dir!"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unpack_directory_from_tar_restores_in_tree_hardlinks() {
+        let dir = temp_dir("async-cas-hardlink");
+        let dest = dir.join("dest");
+        fs::create_dir_all(&dest).expect("mkdir dest");
+
+        let mut tar_bytes = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut tar_bytes);
+            let payload = b"busybox-binary-bytes";
+            let mut fh = tar::Header::new_gnu();
+            fh.set_size(payload.len() as u64);
+            fh.set_mode(0o755);
+            fh.set_cksum();
+            b.append_data(&mut fh, "bin/busybox", &payload[..])
+                .expect("append regular");
+
+            let mut lh = tar::Header::new_gnu();
+            lh.set_entry_type(tar::EntryType::Link);
+            lh.set_size(0);
+            lh.set_mode(0o755);
+            lh.set_cksum();
+            b.append_link(&mut lh, "bin/sh", "bin/busybox")
+                .expect("append hardlink");
+            b.finish().expect("finish tar");
+        }
+        let tar_path = dir.join("hardlink.tar");
+        fs::write(&tar_path, &tar_bytes).expect("write tar");
+
+        unpack_directory_from_tar(&tar_path, &dest).expect("unpack hardlink tar");
+        assert_eq!(
+            fs::read(dest.join("bin/sh")).expect("read unpacked hardlink"),
+            b"busybox-binary-bytes"
         );
 
         let _ = fs::remove_dir_all(&dir);

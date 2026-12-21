@@ -713,6 +713,8 @@ impl RuntimeSelection {
                     Ok(RuntimeBackendKind::LinuxNamespace)
                 } else if report.gvisor.available {
                     Ok(RuntimeBackendKind::GVisor)
+                } else if report.crun.supported {
+                    Ok(RuntimeBackendKind::Crun)
                 } else if report.wsl.available {
                     Ok(RuntimeBackendKind::Wsl)
                 } else if report.container.available {
@@ -969,6 +971,8 @@ pub fn probe_host_runtime_report() -> HostRuntimeReport {
         Some(RuntimeBackendKind::LinuxNamespace)
     } else if gvisor.available {
         Some(RuntimeBackendKind::GVisor)
+    } else if crun.supported {
+        Some(RuntimeBackendKind::Crun)
     } else if wsl.available {
         Some(RuntimeBackendKind::Wsl)
     } else if container.available {

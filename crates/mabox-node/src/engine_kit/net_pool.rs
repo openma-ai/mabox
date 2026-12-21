@@ -1310,4 +1310,33 @@ mod tests {
         pool.shutdown();
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn veth_slot_pool_shared_or_new_isolates_dry_run_and_shares_linux_system() {
+        let dry_cfg = VethPoolConfig::for_crun(VethPoolBackend::DryRun, 0);
+        let d1 = VethSlotPool::shared_or_new(dry_cfg.clone());
+        let d2 = VethSlotPool::shared_or_new(dry_cfg);
+        assert!(
+            !Arc::ptr_eq(&d1, &d2),
+            "DryRun backend must return isolated pools for deterministic unit tests"
+        );
+
+        let mut linux_cfg = VethPoolConfig::for_crun(VethPoolBackend::LinuxSystem, 0);
+        linux_cfg.engine_tag = "muttest".to_owned();
+        linux_cfg.nft_table = "mbx_muttest_fw".to_owned();
+        let l1 = VethSlotPool::shared_or_new(linux_cfg.clone());
+        let l2 = VethSlotPool::shared_or_new(linux_cfg.clone());
+        assert!(
+            Arc::ptr_eq(&l1, &l2),
+            "LinuxSystem pools sharing (engine_tag, nft_table) must reuse one VethSlotPool"
+        );
+        drop(l1);
+        drop(l2);
+        let l3 = VethSlotPool::shared_or_new(linux_cfg);
+        assert_eq!(
+            Arc::strong_count(&l3),
+            1,
+            "expired Weak entry must be replaced cleanly once all holders drop"
+        );
+    }
 }

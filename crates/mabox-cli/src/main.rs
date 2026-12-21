@@ -33,10 +33,14 @@ use mabox_control::{
     TemplateSpec,
 };
 use mabox_core::{IsolationClass, SandboxId};
+#[cfg(any(target_os = "linux", test))]
+use mabox_node::PINNED_CRUN_VERSION;
+#[cfg(target_os = "linux")]
+use mabox_node::probe_crun_capabilities;
 use mabox_node::{
-    ContainerRuntime, ContainerRuntimeConfig, PINNED_CRUN_VERSION, RuntimeBackendKind,
-    RuntimeSelection, default_local_artifacts_dir, discover_crun_binary, pinned_crun_download_url,
-    pinned_crun_sha256, probe_crun_capabilities, probe_host_runtime_report,
+    ContainerRuntime, ContainerRuntimeConfig, RuntimeBackendKind, RuntimeSelection,
+    default_local_artifacts_dir, discover_crun_binary, pinned_crun_download_url,
+    pinned_crun_sha256, probe_host_runtime_report,
 };
 use mabox_protocol::ExecSignal;
 use serde_json::{Value, json};
@@ -709,34 +713,12 @@ async fn cmd_init(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-async fn init_crun_runtime(
-    artifacts_dir: &Path,
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn resolve_crun_install_target(
+    arch: &str,
     url_override: Option<&str>,
     sha256_override: Option<&str>,
-    force: bool,
-) -> Result<(), String> {
-    if !cfg!(target_os = "linux") {
-        return Err(format!(
-            "`mabox init --runtime crun` is supported on Linux hosts only (current host: {}/{}); on macOS/Windows run `mabox init` for native VM artifacts",
-            env::consts::OS,
-            env::consts::ARCH
-        ));
-    }
-
-    let dest = artifacts_dir.join("crun");
-    if !force && dest.is_file() {
-        let caps = probe_crun_capabilities();
-        println!(
-            "mabox static crun already present at {} (version={} storage_mode={} mkfs_erofs={}; pass --force to re-download)",
-            dest.display(),
-            caps.crun_version.as_deref().unwrap_or("unknown"),
-            caps.storage_mode(),
-            caps.mkfs_erofs_available
-        );
-        return Ok(());
-    }
-
-    let arch = env::consts::ARCH;
+) -> Result<(String, Option<String>), String> {
     let download_url = match url_override {
         Some(custom) => custom.to_owned(),
         None => pinned_crun_download_url(arch).ok_or_else(|| {
@@ -745,37 +727,84 @@ async fn init_crun_runtime(
             )
         })?,
     };
-    let expected_sha = match sha256_override {
-        Some(custom) => Some(custom.to_owned()),
-        None if url_override.is_none() => pinned_crun_sha256(arch).map(str::to_owned),
-        None => None,
+    let expected_sha = match (sha256_override, url_override) {
+        (Some(custom), _) => Some(custom.to_owned()),
+        (None, None) => pinned_crun_sha256(arch).map(str::to_owned),
+        (None, Some(_)) => None,
     };
+    Ok((download_url, expected_sha))
+}
 
-    local_attach::download_and_install_verified_binary(
-        &download_url,
-        expected_sha.as_deref(),
-        &dest,
-    )
-    .await?;
-
-    let caps = probe_crun_capabilities();
-    println!(
-        "mabox installed pinned static crun v{PINNED_CRUN_VERSION} -> {}",
-        dest.display()
-    );
-    println!(
-        "  rootfs storage mode: {} (cgroup_v2={} mkfs_erofs={})",
-        caps.storage_mode(),
-        caps.cgroup_v2,
-        caps.mkfs_erofs_available
-    );
-    if !caps.mkfs_erofs_available {
-        println!(
-            "  note: mabox includes a built-in pure-Rust uncompressed EROFS packer; install `erofs-utils` (`mkfs.erofs` / `fsck.erofs`) for optional compressed EROFS images"
-        );
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn crun_init_erofs_fallback_note(mkfs_erofs_available: bool) -> Option<&'static str> {
+    if mkfs_erofs_available {
+        None
+    } else {
+        Some(
+            "  note: mabox includes a built-in pure-Rust uncompressed EROFS packer; install `erofs-utils` (`mkfs.erofs` / `fsck.erofs`) for optional compressed EROFS images",
+        )
     }
-    println!("  next: run `mabox doctor` or `mabox dev --runtime crun`");
-    Ok(())
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(clippy::unused_async))]
+async fn init_crun_runtime(
+    artifacts_dir: &Path,
+    url_override: Option<&str>,
+    sha256_override: Option<&str>,
+    force: bool,
+) -> Result<(), String> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (artifacts_dir, url_override, sha256_override, force);
+        Err(format!(
+            "`mabox init --runtime crun` is supported on Linux hosts only (current host: {}/{}); on macOS/Windows run `mabox init` for native VM artifacts",
+            env::consts::OS,
+            env::consts::ARCH
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let dest = artifacts_dir.join("crun");
+        if !force && dest.is_file() {
+            let caps = probe_crun_capabilities();
+            println!(
+                "mabox static crun already present at {} (version={} storage_mode={} mkfs_erofs={}; pass --force to re-download)",
+                dest.display(),
+                caps.crun_version.as_deref().unwrap_or("unknown"),
+                caps.storage_mode(),
+                caps.mkfs_erofs_available
+            );
+            return Ok(());
+        }
+
+        let (download_url, expected_sha) =
+            resolve_crun_install_target(env::consts::ARCH, url_override, sha256_override)?;
+
+        local_attach::download_and_install_verified_binary(
+            &download_url,
+            expected_sha.as_deref(),
+            &dest,
+        )
+        .await?;
+
+        let caps = probe_crun_capabilities();
+        println!(
+            "mabox installed pinned static crun v{PINNED_CRUN_VERSION} -> {}",
+            dest.display()
+        );
+        println!(
+            "  rootfs storage mode: {} (cgroup_v2={} mkfs_erofs={})",
+            caps.storage_mode(),
+            caps.cgroup_v2,
+            caps.mkfs_erofs_available
+        );
+        if let Some(note) = crun_init_erofs_fallback_note(caps.mkfs_erofs_available) {
+            println!("{note}");
+        }
+        println!("  next: run `mabox doctor` or `mabox dev --runtime crun`");
+        Ok(())
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -8025,5 +8054,110 @@ mod tests {
             .is_err()
         );
         assert!(parse_promote_args(&mut globals, &["sb-1".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn resolve_crun_install_target_and_fallback_note_cover_overrides_and_defaults() {
+        let (url, sha) =
+            resolve_crun_install_target("x86_64", None, None).expect("pinned x86_64 target");
+        assert!(url.contains(PINNED_CRUN_VERSION));
+        assert_eq!(sha.as_deref(), pinned_crun_sha256("x86_64"));
+
+        let (custom_url, custom_sha) =
+            resolve_crun_install_target("x86_64", Some("https://mirror.example/crun"), None)
+                .expect("custom url without sha");
+        assert_eq!(custom_url, "https://mirror.example/crun");
+        assert_eq!(
+            custom_sha, None,
+            "custom --url without --sha256 must not inherit pinned upstream SHA-256"
+        );
+
+        let (both_url, both_sha) = resolve_crun_install_target(
+            "x86_64",
+            Some("https://mirror.example/crun"),
+            Some("deadbeef"),
+        )
+        .expect("custom url + sha");
+        assert_eq!(both_url, "https://mirror.example/crun");
+        assert_eq!(both_sha.as_deref(), Some("deadbeef"));
+
+        assert!(resolve_crun_install_target("riscv64", None, None).is_err());
+
+        assert!(crun_init_erofs_fallback_note(false).is_some_and(|s| s.contains("EROFS")));
+        assert!(crun_init_erofs_fallback_note(true).is_none());
+    }
+
+    #[tokio::test]
+    async fn cli_command_entrypoints_reject_unknown_flags_and_init_crun_respects_force() {
+        assert!(cmd_init(&["--unknown-flag".to_owned()]).await.is_err());
+        assert!(cmd_dev(&["--unknown-flag".to_owned()]).await.is_err());
+        let mut globals = GlobalOpts::from_env();
+        assert!(
+            cmd_shell(&mut globals, &["--unknown-flag".to_owned()])
+                .await
+                .is_err()
+        );
+
+        let dir = env::temp_dir().join(format!("mabox-init-crun-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir init-crun test dir");
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert!(
+                init_crun_runtime(&dir, None, None, false).await.is_err(),
+                "init_crun_runtime must reject non-Linux hosts"
+            );
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::net::TcpListener;
+
+            let dest = dir.join("crun");
+            fs::write(&dest, b"existing-crun").expect("seed existing crun");
+            // Existing binary with force=false must skip network download cleanly.
+            init_crun_runtime(&dir, Some("http://127.0.0.1:1/unreachable"), None, false)
+                .await
+                .expect("existing crun without --force must succeed");
+            assert_eq!(fs::read(&dest).expect("read existing"), b"existing-crun");
+
+            // Local HTTP server for force=true overwrite + checksum mismatch rejection.
+            let payload = b"#!/bin/sh\necho fresh-crun\n".to_vec();
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind local crun server");
+            let addr = listener.local_addr().expect("local addr");
+            let server_payload = payload.clone();
+            let server = tokio::spawn(async move {
+                for _ in 0..2 {
+                    let (mut stream, _) = listener.accept().await.expect("accept");
+                    let mut req_buf = [0_u8; 512];
+                    let _ = stream.read(&mut req_buf).await;
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        server_payload.len()
+                    );
+                    stream.write_all(hdr.as_bytes()).await.expect("write hdr");
+                    stream.write_all(&server_payload).await.expect("write body");
+                }
+            });
+
+            let url = format!("http://{addr}/crun");
+            init_crun_runtime(&dir, Some(&url), None, true)
+                .await
+                .expect("force=true must overwrite existing crun binary");
+            assert_eq!(fs::read(&dest).expect("read overwritten"), payload);
+
+            fs::remove_file(&dest).expect("remove crun");
+            let mismatch = init_crun_runtime(&dir, Some(&url), Some(&"0".repeat(64)), false).await;
+            assert!(mismatch.is_err(), "SHA-256 mismatch must fail closed");
+            assert!(!dest.exists());
+
+            server.await.expect("server join");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -768,15 +768,7 @@ pub async fn start_dev_server(
         advertised_memory_mib,
         profiles.clone(),
     )?;
-    let storage_mode = match &first_runtime {
-        ManagedRuntime::Crun(rt) => Some(rt.rootfs_storage_mode().as_str().to_owned()),
-        ManagedRuntime::GVisor(rt) => Some(if rt.erofs_capabilities().supported {
-            "erofs".to_owned()
-        } else {
-            "overlayfs".to_owned()
-        }),
-        _ => None,
-    };
+    let storage_mode = managed_runtime_storage_mode(&first_runtime);
     let cleaned = first_runtime.cleanup_orphans()?;
     if cleaned > 0 {
         eprintln!("mabox dev cleaned up {cleaned} orphaned sandbox runtime(s)");
@@ -937,6 +929,24 @@ pub(crate) fn local_dev_advertised_isolation_and_capabilities(
 ///
 /// # Errors
 ///
+fn gvisor_storage_mode_label(erofs_supported: bool) -> &'static str {
+    if erofs_supported {
+        "erofs"
+    } else {
+        "overlayfs"
+    }
+}
+
+fn managed_runtime_storage_mode(runtime: &ManagedRuntime) -> Option<String> {
+    match runtime {
+        ManagedRuntime::Crun(rt) => Some(rt.rootfs_storage_mode().as_str().to_owned()),
+        ManagedRuntime::GVisor(rt) => {
+            Some(gvisor_storage_mode_label(rt.erofs_capabilities().supported).to_owned())
+        }
+        _ => None,
+    }
+}
+
 /// Returns an error if startup fails.
 pub async fn run_dev_foreground(
     options: DevServerOptions,
@@ -2651,5 +2661,63 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn managed_runtime_storage_mode_reports_crun_gvisor_and_none_for_in_memory() {
+        assert_eq!(gvisor_storage_mode_label(true), "erofs");
+        assert_eq!(gvisor_storage_mode_label(false), "overlayfs");
+
+        let dir = env::temp_dir().join(format!("mabox-dev-storage-mode-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("rootfs")).expect("mkdir rootfs");
+
+        let crun_cfg = CrunRuntimeConfig::new(dir.join("crun"), dir.join("rootfs"));
+        let crun_rt = ManagedRuntime::Crun(Box::new(
+            CrunRuntime::new(crun_cfg).expect("init crun runtime"),
+        ));
+        assert!(
+            matches!(
+                managed_runtime_storage_mode(&crun_rt).as_deref(),
+                Some("erofs+fscache" | "erofs-loopback+overlayfs" | "overlayfs")
+            ),
+            "crun runtime must report a concrete rootfs storage mode"
+        );
+
+        let gvisor_cfg = GVisorRuntimeConfig::new(
+            PathBuf::from("runsc"),
+            dir.join("gvisor/bundles"),
+            dir.join("gvisor"),
+        );
+        let gvisor_rt = ManagedRuntime::GVisor(Box::new(GVisorRuntime::new(gvisor_cfg)));
+        assert!(
+            matches!(
+                managed_runtime_storage_mode(&gvisor_rt).as_deref(),
+                Some("erofs" | "overlayfs")
+            ),
+            "gvisor runtime must report erofs or overlayfs"
+        );
+
+        let in_mem = ManagedRuntime::InMemory(Box::new(InMemoryRuntime::new(
+            InMemoryRuntimeConfig::default(),
+        )));
+        assert_eq!(managed_runtime_storage_mode(&in_mem), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn run_dev_foreground_propagates_startup_error_on_invalid_bind_addr() {
+        let dir = env::temp_dir().join(format!("mabox-dev-fg-err-{}", std::process::id()));
+        let opts = DevServerOptions::local_defaults(
+            "not-a-valid-bind-address".to_owned(),
+            dir.clone(),
+            "test-node".to_owned(),
+            RuntimeSelection::InMemory,
+            LocalStoreKind::Sqlite,
+        );
+        let err = run_dev_foreground(opts).await;
+        assert!(err.is_err(), "invalid bind address must return Err");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

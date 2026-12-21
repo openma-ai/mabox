@@ -2006,3 +2006,18 @@ async fn cmd_wt_refresh_base(globals: &mut GlobalOpts, args: &[String]) -> Resul
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cmd_wt_fork_rejects_unknown_flag() {
+        let mut globals = GlobalOpts::from_env();
+        assert!(
+            cmd_wt_fork(&mut globals, &["--unknown-flag".to_owned()])
+                .await
+                .is_err()
+        );
+    }
+}

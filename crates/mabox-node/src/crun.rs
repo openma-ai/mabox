@@ -3924,21 +3924,8 @@ impl CrunRuntime {
                 .work_dir
                 .join("oci-cache")
                 .join(format!("oci-{}", &cache_key[..24.min(cache_key.len())]));
-            let cached_erofs = cache_entry.join("rootfs.erofs");
-            let marker = cache_entry.join(".complete");
-            if marker.is_file()
-                && cached_erofs.is_file()
-                && is_erofs_image_file(&cached_erofs).unwrap_or(false)
-                && let Ok(meta) = fs::metadata(&cached_erofs)
-            {
-                return Some((
-                    cache_key.clone(),
-                    ErofsBackingSource::LocalFile {
-                        path: cached_erofs,
-                        digest: Some(cache_key),
-                        size_bytes: meta.len(),
-                    },
-                ));
+            if let Some(cached) = load_cached_oci_erofs_backing(&cache_entry, &cache_key) {
+                return Some(cached);
             }
         }
 
@@ -5203,6 +5190,29 @@ fn append_crun_dir_to_tar<W: io::Write>(
         }
     }
     Ok(entries)
+}
+
+fn load_cached_oci_erofs_backing(
+    cache_entry: &Path,
+    cache_key: &str,
+) -> Option<(String, ErofsBackingSource)> {
+    let marker = cache_entry.join(".complete");
+    let cached_erofs = cache_entry.join("rootfs.erofs");
+    if !marker.is_file() {
+        return None;
+    }
+    if !is_erofs_image_file(&cached_erofs).unwrap_or(false) {
+        return None;
+    }
+    let meta = fs::metadata(&cached_erofs).ok()?;
+    Some((
+        cache_key.to_owned(),
+        ErofsBackingSource::LocalFile {
+            path: cached_erofs,
+            digest: Some(cache_key.to_owned()),
+            size_bytes: meta.len(),
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -7609,5 +7619,103 @@ esac
             Some(PINNED_CRUN_SHA256_AARCH64)
         );
         assert!(pinned_crun_download_url("riscv64").is_none());
+    }
+
+    #[test]
+    fn load_cached_oci_erofs_backing_requires_complete_marker_and_valid_erofs() {
+        let dir = unique_dir("crun-cached-oci-erofs");
+        let src_rootfs = dir.join("src");
+        fs::create_dir_all(src_rootfs.join("app")).expect("mkdir src");
+        fs::write(src_rootfs.join("app/hello"), b"ok\n").expect("write hello");
+
+        let cache_entry = dir.join("oci-entry");
+        fs::create_dir_all(&cache_entry).expect("mkdir cache_entry");
+        let cached_erofs = cache_entry.join("rootfs.erofs");
+        pack_erofs_rootfs(&src_rootfs, &cached_erofs, &ErofsPackOptions::default())
+            .expect("pack erofs");
+
+        // Missing `.complete` marker must be rejected even when `rootfs.erofs` is valid.
+        assert!(
+            load_cached_oci_erofs_backing(&cache_entry, "key-1").is_none(),
+            "incomplete OCI EROFS cache entry without .complete marker must be ignored"
+        );
+
+        // Both `.complete` and valid `rootfs.erofs` must return LocalFile backing.
+        fs::write(cache_entry.join(".complete"), b"ok").expect("write marker");
+        let (key, backing) =
+            load_cached_oci_erofs_backing(&cache_entry, "key-1").expect("valid cached erofs");
+        assert_eq!(key, "key-1");
+        assert!(!backing.is_lazy_chunked());
+        assert!(backing.size_bytes() >= 4096);
+
+        // Corrupt/non-EROFS bytes with `.complete` present must be rejected.
+        fs::write(&cached_erofs, vec![0x33_u8; 8192]).expect("corrupt erofs");
+        assert!(
+            load_cached_oci_erofs_backing(&cache_entry, "key-1").is_none(),
+            "non-EROFS bytes in cached rootfs.erofs must be ignored"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discover_crun_binary_resolves_env_and_home_priorities() {
+        if let Ok(mode) = env::var("MABOX_TEST_DISCOVER_CRUN_MODE") {
+            let expected = PathBuf::from(
+                env::var("MABOX_TEST_DISCOVER_CRUN_EXPECTED").expect("expected path env"),
+            );
+            let actual = discover_crun_binary();
+            assert_eq!(
+                actual.as_deref(),
+                Some(expected.as_path()),
+                "discover_crun_binary mismatch for mode={mode}"
+            );
+            return;
+        }
+
+        let dir = unique_dir("crun-discover-bin");
+        let env_bin = dir.join("custom-crun");
+        fs::write(&env_bin, b"#!/bin/sh\n").expect("write env_bin");
+
+        let home_dir = dir.join("fake-home");
+        let home_bin = home_dir.join(".mabox/bin/crun");
+        fs::create_dir_all(home_bin.parent().expect("parent")).expect("mkdir home bin");
+        fs::write(&home_bin, b"#!/bin/sh\n").expect("write home_bin");
+
+        let exe = env::current_exe().expect("current test exe");
+        let test_name = "crun::tests::discover_crun_binary_resolves_env_and_home_priorities";
+
+        // 1. MABOX_CRUN_BIN takes top priority over PATH and HOME.
+        let status_env = Command::new(&exe)
+            .args(["--exact", test_name])
+            .env_remove("MABOX_ARTIFACTS_DIR")
+            .env("PATH", "")
+            .env("HOME", &home_dir)
+            .env("USERPROFILE", &home_dir)
+            .env("MABOX_CRUN_BIN", &env_bin)
+            .env("MABOX_TEST_DISCOVER_CRUN_MODE", "env")
+            .env("MABOX_TEST_DISCOVER_CRUN_EXPECTED", &env_bin)
+            .status()
+            .expect("spawn env discovery child");
+        assert!(status_env.success(), "env priority discovery child failed");
+
+        // 2. Empty MABOX_CRUN_BIN falls through to `$HOME/.mabox/bin/crun`.
+        let status_home = Command::new(&exe)
+            .args(["--exact", test_name])
+            .env_remove("MABOX_ARTIFACTS_DIR")
+            .env("PATH", "")
+            .env("HOME", &home_dir)
+            .env("USERPROFILE", &home_dir)
+            .env("MABOX_CRUN_BIN", "")
+            .env("MABOX_TEST_DISCOVER_CRUN_MODE", "home")
+            .env("MABOX_TEST_DISCOVER_CRUN_EXPECTED", &home_bin)
+            .status()
+            .expect("spawn home discovery child");
+        assert!(
+            status_home.success(),
+            "home priority discovery child failed"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

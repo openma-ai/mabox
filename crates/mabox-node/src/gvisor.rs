@@ -10723,7 +10723,34 @@ exit 0
                 .any(|l| l.contains("sb-gv-dir-rootfs") && l.contains("--overlay2=none")),
             "non-EROFS launch on modern runsc must pass --overlay2=none: {invocations}"
         );
+        assert!(
+            !invocations
+                .lines()
+                .any(|l| l.contains("sb-gv-dir-rootfs") && l.contains("--nvproxy")),
+            "launch without nvproxy or GPUs must not pass --nvproxy: {invocations}"
+        );
         rt.destroy(&sb_dir_rootfs).expect("destroy sb_dir_rootfs");
+
+        // 2c. Explicit `config.nvproxy = true` with zero allocated GPUs must still pass `--nvproxy`.
+        let mut nvproxy_cfg =
+            GVisorRuntimeConfig::new(&mock_modern, &dir, dir.join("gv-state-nvproxy"))
+                .with_overlayfs(false)
+                .with_storage(storage.clone());
+        nvproxy_cfg.default_rootfs_dir = Some(base_rootfs.clone());
+        nvproxy_cfg.nvproxy = true;
+        let mut rt_nvproxy = GVisorRuntime::new(nvproxy_cfg);
+        let sb_nvproxy = SandboxId::new("sb-gv-nvproxy-on").expect("sb_nvproxy");
+        rt_nvproxy
+            .launch_with_policy(&sb_nvproxy, &dir_spec, &SandboxPolicy::default())
+            .expect("launch with nvproxy enabled");
+        let nv_invocations = fs::read_to_string(&runsc_invocations).expect("read runsc log");
+        assert!(
+            nv_invocations
+                .lines()
+                .any(|l| l.contains("sb-gv-nvproxy-on") && l.contains("--nvproxy")),
+            "config.nvproxy=true must pass --nvproxy even with zero allocated GPUs: {nv_invocations}"
+        );
+        rt_nvproxy.destroy(&sb_nvproxy).expect("destroy sb_nvproxy");
 
         // 3. Even if the monolithic blob is removed remotely and ONLY the chunk index remains,
         //    `prepare_complete_host_backing` must hydrate EVERY byte before handing to runsc!

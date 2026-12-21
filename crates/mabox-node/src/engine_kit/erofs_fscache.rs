@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 static COMPLETE_EROFS_HYDRATE_SEQ: AtomicU64 = AtomicU64::new(1);
+const COMPLETE_EROFS_HYDRATE_CHUNK_BYTES: usize = 1_048_576;
 
 use mabox_core::fsm::PureStateMachine;
 use mabox_core::fsm::node::{
@@ -301,6 +302,25 @@ pub fn evaluate_erofs_fscache_probe(
     }
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn supplement_proc_filesystems_with_erofs_module(
+    filesystems: &str,
+    erofs_module_dir_exists: bool,
+) -> String {
+    let mut out = filesystems.to_owned();
+    // On stock Ubuntu 22.04/24.04 hosts `erofs` is built as a loadable
+    // module (`CONFIG_EROFS_FS=m`) and does not appear in `/proc/filesystems`
+    // until the first `mount -t erofs` autoloads `fs-erofs`.
+    if !out
+        .lines()
+        .any(|line| line.split_whitespace().last() == Some("erofs"))
+        && erofs_module_dir_exists
+    {
+        out.push_str("\terofs\n");
+    }
+    out
+}
+
 /// Probes host Linux kernel EROFS loopback (`>= 5.4`) and `>= 5.19`
 /// `EROFS over fscache (ondemand)` readiness.
 ///
@@ -352,19 +372,15 @@ pub fn probe_erofs_fscache() -> ErofsFscacheCapabilities {
     {
         let release = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
         let release_trimmed = release.trim();
-        let mut filesystems = fs::read_to_string("/proc/filesystems").unwrap_or_default();
+        let raw_filesystems = fs::read_to_string("/proc/filesystems").unwrap_or_default();
         let config_path = format!("/boot/config-{release_trimmed}");
         let kernel_config = fs::read_to_string(config_path).ok();
-        // On stock Ubuntu 22.04/24.04 hosts `erofs` is built as a loadable
-        // module (`CONFIG_EROFS_FS=m`) and does not appear in `/proc/filesystems`
-        // until the first `mount -t erofs` autoloads `fs-erofs`.
-        if !filesystems
-            .lines()
-            .any(|line| line.split_whitespace().last() == Some("erofs"))
-            && Path::new(&format!("/lib/modules/{release_trimmed}/kernel/fs/erofs")).is_dir()
-        {
-            filesystems.push_str("\terofs\n");
-        }
+        let erofs_module_dir_exists =
+            Path::new(&format!("/lib/modules/{release_trimmed}/kernel/fs/erofs")).is_dir();
+        let filesystems = supplement_proc_filesystems_with_erofs_module(
+            &raw_filesystems,
+            erofs_module_dir_exists,
+        );
         let sys_ondemand = Path::new("/sys/fs/erofs").exists()
             && (fs::read_to_string("/sys/fs/erofs/features").is_ok_and(|f| f.contains("ondemand"))
                 || Path::new("/sys/module/cachefiles/parameters").exists());
@@ -603,13 +619,16 @@ impl ErofsBackingSource {
                     let mut out = File::create(&tmp_path).map_err(|err| {
                         format!("create temp EROFS file {}: {err}", tmp_path.display())
                     })?;
-                    let chunk_len: u64 = 1024 * 1024;
-                    let mut buf = vec![0_u8; usize::try_from(chunk_len).unwrap_or(1024 * 1024)];
+                    let mut buf = vec![0_u8; COMPLETE_EROFS_HYDRATE_CHUNK_BYTES];
                     let mut offset = 0_u64;
-                    while offset < logical {
-                        let remaining = logical - offset;
-                        let to_read = usize::try_from(remaining.min(chunk_len))
-                            .map_err(|_| "EROFS hydrate chunk len overflow".to_owned())?;
+                    while let Some(remaining) = logical.checked_sub(offset) {
+                        if remaining == 0 {
+                            break;
+                        }
+                        let to_read = usize::try_from(
+                            remaining.min(COMPLETE_EROFS_HYDRATE_CHUNK_BYTES as u64),
+                        )
+                        .map_err(|_| "EROFS hydrate chunk len overflow".to_owned())?;
                         lazy.read_exact_at(offset, &mut buf[..to_read])
                             .map_err(|err| {
                                 format!("hydrate complete EROFS chunk at {offset}: {err}")
@@ -737,9 +756,7 @@ pub fn resolve_complete_cas_erofs_backing(
             //    every chunk sequentially into a verified complete file.
             if let Ok(Some(lazy)) = storage.open_lazy_rootfs(digest) {
                 let mut block0 = [0_u8; EROFS_BLOCK_SIZE];
-                if lazy.logical_bytes() >= EROFS_BLOCK_SIZE as u64
-                    && lazy.read_exact_at(0, &mut block0).is_ok()
-                    && has_erofs_superblock_magic(&block0)
+                if lazy.read_exact_at(0, &mut block0).is_ok() && has_erofs_superblock_magic(&block0)
                 {
                     let sparse_path = cache_dir.join(format!("{}.erofs", digest.as_str()));
                     return Ok(Some(ErofsBackingSource::LazyChunked {
@@ -2453,6 +2470,18 @@ mod tests {
         assert!(!unsupported.supported());
         assert!(!unsupported.supports_local_erofs());
 
+        // Exact 5.19 boundary -> Ready (kills `<` vs `<=` mutation on MIN_EROFS_FSCACHE_KERNEL).
+        let ready_519 = evaluate_erofs_fscache_probe(
+            "5.19.0",
+            "\terofs\n",
+            Some("CONFIG_EROFS_FS_ONDEMAND=y\n"),
+            false,
+            true,
+        );
+        assert_eq!(ready_519.readiness, ErofsFscacheReadiness::Ready);
+        assert!(ready_519.supported());
+        assert!(ready_519.supports_local_erofs());
+
         // All satisfied -> Ready (supports both ondemand and local loop EROFS).
         let ready = evaluate_erofs_fscache_probe(
             "6.6.14-cloud-amd64",
@@ -2469,6 +2498,112 @@ mod tests {
             CrunRootfsStorageMode::ErofsFscacheOverlay
         );
         assert_eq!(ready.crun_storage_mode(true).as_str(), "erofs+fscache");
+    }
+
+    #[test]
+    fn supplement_proc_filesystems_appends_erofs_only_when_absent_and_module_dir_exists() {
+        let without_erofs = "nodev\toverlay\n\text4\n";
+        assert_eq!(
+            supplement_proc_filesystems_with_erofs_module(without_erofs, true),
+            "nodev\toverlay\n\text4\n\terofs\n"
+        );
+        assert_eq!(
+            supplement_proc_filesystems_with_erofs_module(without_erofs, false),
+            without_erofs
+        );
+
+        let with_erofs = "nodev\toverlay\n\terofs\n";
+        assert_eq!(
+            supplement_proc_filesystems_with_erofs_module(with_erofs, true),
+            with_erofs,
+            "must not duplicate erofs entry when already registered"
+        );
+        assert_eq!(
+            supplement_proc_filesystems_with_erofs_module(with_erofs, false),
+            with_erofs
+        );
+    }
+
+    #[test]
+    fn resolve_complete_cas_erofs_backing_falls_back_to_chunk_index_and_rejects_non_erofs() {
+        let dir = temp_dir("complete-chunk-fallback");
+        let src_rootfs = dir.join("src-rootfs");
+        fs::create_dir_all(src_rootfs.join("bin")).expect("mkdir bin");
+        fs::write(src_rootfs.join("bin/hello"), b"hello-complete-fallback\n").expect("write hello");
+        let erofs_path = dir.join("rootfs.erofs");
+        pack_erofs_rootfs(&src_rootfs, &erofs_path, &ErofsPackOptions::default())
+            .expect("pack erofs");
+        let expected_erofs_bytes = fs::read(&erofs_path).expect("read packed erofs");
+
+        let non_erofs_path = dir.join("plain.bin");
+        fs::write(&non_erofs_path, vec![0x5a_u8; EROFS_BLOCK_SIZE * 2]).expect("write non-erofs");
+
+        let remote_root = dir.join("remote-oss");
+        let remote: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(
+            FilesystemObjectStore::new(&remote_root),
+        ));
+        let store_pub = LayerStore::with_backend(
+            dir.join("pub-cas"),
+            LayerStoreConfig::default(),
+            Arc::clone(&remote),
+        )
+        .with_rootfs_chunk_min_bytes(4096);
+
+        let erofs_ref = store_pub.put_file(&erofs_path).expect("put erofs");
+        store_pub
+            .build_and_publish_rootfs_chunk_index(&erofs_ref.digest)
+            .expect("publish erofs chunks")
+            .expect("erofs chunk index");
+
+        let plain_ref = store_pub.put_file(&non_erofs_path).expect("put plain");
+        store_pub
+            .build_and_publish_rootfs_chunk_index(&plain_ref.digest)
+            .expect("publish plain chunks")
+            .expect("plain chunk index");
+
+        // Remove only the monolithic blobs from the remote object store (keeping
+        // the published `rootfs-chunks/...` index and compressed chunk blobs) so
+        // `ensure_blob_local` fails and `resolve_complete_cas_erofs_backing`
+        // exercises branch 3 (`open_lazy_rootfs`).
+        for digest in [&erofs_ref.digest, &plain_ref.digest] {
+            let hex = digest.as_str();
+            let monolithic = remote_root
+                .join("blobs/sha256")
+                .join(&hex[..2])
+                .join(&hex[2..]);
+            fs::remove_file(&monolithic).expect("remove monolithic remote blob");
+        }
+
+        let store_cold = LayerStore::with_backend(
+            dir.join("cold-cas"),
+            LayerStoreConfig::default(),
+            Arc::clone(&remote),
+        )
+        .with_rootfs_chunk_min_bytes(4096);
+
+        let cache_dir = dir.join("cold-cache");
+        let resolved =
+            resolve_complete_cas_erofs_backing(&store_cold, &cache_dir, &erofs_ref.digest)
+                .expect("resolve chunk-only erofs")
+                .expect("chunk-only erofs must be recognized");
+        assert!(resolved.is_lazy_chunked());
+        let hydrated = resolved
+            .prepare_complete_host_backing()
+            .expect("hydrate complete erofs");
+        assert_eq!(
+            fs::read(&hydrated).expect("read hydrated erofs"),
+            expected_erofs_bytes
+        );
+
+        let non_erofs_resolved =
+            resolve_complete_cas_erofs_backing(&store_cold, &cache_dir, &plain_ref.digest)
+                .expect("resolve chunk-only non-erofs");
+        assert!(
+            non_erofs_resolved.is_none(),
+            "non-EROFS chunked blob must return Ok(None)"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

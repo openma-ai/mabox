@@ -179,6 +179,7 @@ pub async fn download_prebuilt_artifacts(
 ///
 /// Returns an error if the payload is empty, fails SHA-256 verification, or
 /// cannot be staged and atomically renamed into place.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn install_verified_binary_bytes(
     bytes: &[u8],
     expected_sha256: Option<&str>,
@@ -224,7 +225,8 @@ pub fn install_verified_binary_bytes(
             ));
         }
     }
-    if cfg!(windows) && dest_path.exists() {
+    #[cfg(windows)]
+    if dest_path.exists() {
         let _ = fs::remove_file(dest_path);
     }
     if let Err(err) = fs::rename(&tmp_path, dest_path) {
@@ -240,6 +242,7 @@ pub fn install_verified_binary_bytes(
 /// # Errors
 ///
 /// Returns an error on HTTP failure, checksum mismatch, or installation I/O error.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub async fn download_and_install_verified_binary(
     url: &str,
     expected_sha256: Option<&str>,
@@ -1128,6 +1131,72 @@ mod tests {
             let mode = fs::metadata(&dest).expect("stat").permissions().mode();
             assert_ne!(mode & 0o111, 0, "installed binary must be executable");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn download_and_install_verified_binary_fetches_http_verifies_sha256_and_installs() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let payload = b"#!/bin/sh\necho downloaded-crun\n".to_vec();
+        let good_sha = sha256_hex(&payload);
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test HTTP listener");
+        let addr = listener.local_addr().expect("local addr");
+        let server_payload = payload.clone();
+        let server = tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut req_buf = [0_u8; 512];
+                let _ = stream.read(&mut req_buf).await;
+                if idx == 0 {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        server_payload.len()
+                    );
+                    stream
+                        .write_all(header.as_bytes())
+                        .await
+                        .expect("write hdr");
+                    stream.write_all(&server_payload).await.expect("write body");
+                } else {
+                    stream
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await
+                        .expect("write 404");
+                }
+            }
+        });
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir =
+            env::temp_dir().join(format!("mabox-download-bin-{}-{nanos}", std::process::id()));
+        let dest = dir.join("crun");
+
+        let actual = download_and_install_verified_binary(
+            &format!("http://{addr}/crun"),
+            Some(&good_sha),
+            &dest,
+        )
+        .await
+        .expect("verified HTTP download must succeed");
+        assert_eq!(actual, good_sha);
+        assert_eq!(fs::read(&dest).expect("read downloaded binary"), payload);
+
+        let missing = download_and_install_verified_binary(
+            &format!("http://{addr}/missing"),
+            None,
+            &dir.join("missing"),
+        )
+        .await;
+        assert!(missing.is_err(), "HTTP 404 must fail closed");
+
+        server.await.expect("server join");
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -503,7 +503,14 @@ impl GuestAgent {
         writer: &mut W,
     ) -> io::Result<()> {
         while let Some(request) = read_frame_opt(reader)? {
+            let closes_framed_stream = matches!(
+                request.payload,
+                Payload::RawFileDownload { .. } | Payload::RawFileUpload { .. }
+            );
             self.dispatch_request(request.request_id, request.payload, reader, writer)?;
+            if closes_framed_stream {
+                break;
+            }
         }
         Ok(())
     }
@@ -539,7 +546,14 @@ impl GuestAgent {
                     writer,
                 );
             }
+            let closes_framed_stream = matches!(
+                request.payload,
+                Payload::RawFileDownload { .. } | Payload::RawFileUpload { .. }
+            );
             self.dispatch_request(request_id, request.payload, &mut reader, writer)?;
+            if closes_framed_stream {
+                break;
+            }
         }
         Ok(())
     }
@@ -613,6 +627,26 @@ impl GuestAgent {
                 reader,
                 writer,
             ),
+            Payload::RawFileDownload { path, max_bytes } => {
+                handle_raw_file_download(request_id, &path, max_bytes, writer)
+            }
+            Payload::RawFileUpload {
+                path,
+                bytes,
+                mode,
+                create_parents,
+            } => handle_raw_file_upload(
+                request_id,
+                &path,
+                bytes,
+                mode,
+                create_parents,
+                reader,
+                writer,
+            ),
+            Payload::RemovePath { path, recursive } => {
+                handle_remove_path(request_id, &path, recursive, writer)
+            }
             Payload::InteractiveStart {
                 program,
                 args,
@@ -2495,6 +2529,208 @@ fn handle_write_file<W: Write>(
         writer,
         &Frame::new(request_id, Payload::FileWritten { bytes }),
     )
+}
+
+fn copy_exact_buffered<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    total_bytes: u64,
+) -> io::Result<u64> {
+    const RAW_IO_BUF_BYTES: usize = 262_144;
+    let mut buf = vec![0_u8; RAW_IO_BUF_BYTES];
+    let mut copied = 0_u64;
+    while copied < total_bytes {
+        let remaining = total_bytes - copied;
+        let want = usize::try_from(remaining)
+            .unwrap_or(buf.len())
+            .min(buf.len());
+        let n = reader.read(&mut buf[..want])?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n])?;
+        copied += u64::try_from(n).unwrap_or(0);
+    }
+    Ok(copied)
+}
+
+fn handle_raw_file_download<W: Write>(
+    request_id: u64,
+    raw_path: &str,
+    max_bytes: Option<u64>,
+    writer: &mut W,
+) -> io::Result<()> {
+    let path = match validate_fs_path(raw_path) {
+        Ok(path) => path,
+        Err(message) => return send_fs_error(writer, request_id, message),
+    };
+    let limit = max_bytes
+        .unwrap_or(DEFAULT_MAX_ARCHIVE_BYTES)
+        .min(DEFAULT_MAX_ARCHIVE_BYTES);
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) => return send_fs_error(writer, request_id, error.to_string()),
+    };
+    let meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(error) => return send_fs_error(writer, request_id, error.to_string()),
+    };
+    if !meta.is_file() {
+        return send_fs_error(
+            writer,
+            request_id,
+            format!("path {} is not a regular file", path.display()),
+        );
+    }
+    let bytes = meta.len();
+    if bytes > limit {
+        return send_fs_error(
+            writer,
+            request_id,
+            format!("file size {bytes} exceeds maximum allowed size of {limit} bytes"),
+        );
+    }
+    write_and_flush(
+        writer,
+        &Frame::new(request_id, Payload::RawFileReady { bytes }),
+    )?;
+    if bytes > 0 {
+        let copied = copy_exact_buffered(&mut file, writer, bytes)?;
+        if copied != bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("file truncated during raw download: expected {bytes}, copied {copied}"),
+            ));
+        }
+        writer.flush()?;
+    }
+    Ok(())
+}
+
+fn handle_raw_file_upload<R: Read, W: Write>(
+    request_id: u64,
+    raw_path: &str,
+    bytes: u64,
+    mode: Option<u32>,
+    create_parents: bool,
+    reader: &mut R,
+    writer: &mut W,
+) -> io::Result<()> {
+    let path = match validate_fs_path(raw_path) {
+        Ok(path) => path,
+        Err(message) => return send_fs_error(writer, request_id, message),
+    };
+    if bytes > DEFAULT_MAX_ARCHIVE_BYTES {
+        return send_fs_error(
+            writer,
+            request_id,
+            format!(
+                "raw upload size {bytes} exceeds maximum allowed size of {DEFAULT_MAX_ARCHIVE_BYTES} bytes"
+            ),
+        );
+    }
+    if path.file_name().is_none() {
+        return send_fs_error(writer, request_id, "path must refer to a file");
+    }
+    let Some(parent) = path.parent() else {
+        return send_fs_error(writer, request_id, "path must have a parent directory");
+    };
+    if create_parents
+        && !parent.as_os_str().is_empty()
+        && let Err(error) = fs::create_dir_all(parent)
+    {
+        return send_fs_error(writer, request_id, error.to_string());
+    }
+    let tmp_path = parent.join(format!(
+        ".mabox-raw-{}-{request_id}.tmp",
+        std::process::id()
+    ));
+    let mut tmp_file = match File::create(&tmp_path) {
+        Ok(file) => file,
+        Err(error) => return send_fs_error(writer, request_id, error.to_string()),
+    };
+    let copy_res = copy_exact_buffered(reader, &mut tmp_file, bytes);
+    drop(tmp_file);
+    let copied = match copy_res {
+        Ok(n) => n,
+        Err(error) => {
+            let _ = fs::remove_file(&tmp_path);
+            return send_fs_error(writer, request_id, error.to_string());
+        }
+    };
+    if copied != bytes {
+        let _ = fs::remove_file(&tmp_path);
+        return send_fs_error(
+            writer,
+            request_id,
+            format!("truncated raw upload: expected {bytes} bytes, received {copied}"),
+        );
+    }
+    #[cfg(unix)]
+    if let Some(mode) = mode
+        && let Err(error) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode))
+    {
+        let _ = fs::remove_file(&tmp_path);
+        return send_fs_error(writer, request_id, error.to_string());
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+
+    if let Err(error) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return send_fs_error(writer, request_id, error.to_string());
+    }
+    write_and_flush(
+        writer,
+        &Frame::new(request_id, Payload::FileWritten { bytes }),
+    )
+}
+
+fn handle_remove_path<W: Write>(
+    request_id: u64,
+    raw_path: &str,
+    recursive: bool,
+    writer: &mut W,
+) -> io::Result<()> {
+    let path = match validate_fs_path(raw_path) {
+        Ok(path) => path,
+        Err(message) => return send_fs_error(writer, request_id, message),
+    };
+    if !path
+        .components()
+        .any(|component| matches!(component, Component::Normal(_)))
+    {
+        return send_fs_error(writer, request_id, "refusing to remove filesystem root");
+    }
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if recursive {
+                return write_and_flush(
+                    writer,
+                    &Frame::new(request_id, Payload::PathRemoved { removed: false }),
+                );
+            }
+            return send_fs_error(writer, request_id, error.to_string());
+        }
+        Err(error) => return send_fs_error(writer, request_id, error.to_string()),
+    };
+    let remove_res = if meta.is_dir() {
+        if recursive {
+            fs::remove_dir_all(path)
+        } else {
+            fs::remove_dir(path)
+        }
+    } else {
+        fs::remove_file(path)
+    };
+    match remove_res {
+        Ok(()) => write_and_flush(
+            writer,
+            &Frame::new(request_id, Payload::PathRemoved { removed: true }),
+        ),
+        Err(error) => send_fs_error(writer, request_id, error.to_string()),
+    }
 }
 
 fn handle_stat_path<W: Write>(request_id: u64, raw_path: &str, writer: &mut W) -> io::Result<()> {
@@ -5425,5 +5661,334 @@ mod tests {
             }
         }
         assert_eq!(chunks, vec![1_048_576, 512 * 1024]);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn raw_file_upload_download_and_remove_path_enforce_boundaries() {
+        use std::io::Read;
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new("raw-fs-ops");
+        let agent = GuestAgent::default();
+
+        // 1. Raw upload > 256 KiB (crosses 262_144 RAW_IO_BUF_BYTES boundary) with create_parents & mode.
+        let target = dir.path.join("nested/sub/blob.bin");
+        let target_str = target.to_string_lossy().into_owned();
+        let payload: Vec<u8> = (0_usize..307_200)
+            .map(|i| u8::try_from((i * 13) % 251).expect("mod fits u8"))
+            .collect();
+        let mut up_in = Vec::new();
+        write_frame(
+            &mut up_in,
+            &Frame::new(
+                950,
+                Payload::RawFileUpload {
+                    path: target_str.clone(),
+                    bytes: payload.len() as u64,
+                    mode: Some(0o640),
+                    create_parents: true,
+                },
+            ),
+        )
+        .expect("encode upload frame");
+        up_in.extend_from_slice(&payload);
+        let mut up_out = Vec::new();
+        agent
+            .serve_connection(&mut Cursor::new(up_in), &mut up_out)
+            .expect("serve raw upload");
+        let up_frames = decode_all_frames(up_out);
+        assert_eq!(up_frames.len(), 1);
+        assert_eq!(
+            up_frames[0].payload,
+            Payload::FileWritten {
+                bytes: payload.len() as u64
+            }
+        );
+        assert_eq!(fs::read(&target).expect("read uploaded"), payload);
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&target).expect("meta").permissions().mode() & 0o777,
+            0o640
+        );
+
+        // 2. Raw download at exact max_bytes limit succeeds; limit - 1 fails closed.
+        let mut dl_in = Vec::new();
+        write_frame(
+            &mut dl_in,
+            &Frame::new(
+                951,
+                Payload::RawFileDownload {
+                    path: target_str.clone(),
+                    max_bytes: Some(payload.len() as u64),
+                },
+            ),
+        )
+        .expect("encode download frame");
+        // Trailing garbage proves serve_connection breaks cleanly after RawFileDownload.
+        dl_in.extend_from_slice(b"TRAILING_GARBAGE_NOT_A_FRAME");
+        let mut dl_out = Vec::new();
+        agent
+            .serve_connection(&mut Cursor::new(dl_in), &mut dl_out)
+            .expect("serve raw download");
+        let mut dl_cursor = Cursor::new(dl_out);
+        let ready = read_frame(&mut dl_cursor).expect("read RawFileReady");
+        assert_eq!(
+            ready.payload,
+            Payload::RawFileReady {
+                bytes: payload.len() as u64
+            }
+        );
+        let mut downloaded = Vec::new();
+        dl_cursor
+            .read_to_end(&mut downloaded)
+            .expect("read raw bytes");
+        assert_eq!(downloaded, payload);
+
+        let too_small = serve_frames(
+            &agent,
+            &Frame::new(
+                952,
+                Payload::RawFileDownload {
+                    path: target_str.clone(),
+                    max_bytes: Some((payload.len() - 1) as u64),
+                },
+            ),
+        );
+        assert!(matches!(&too_small[0].payload, Payload::Error { code, .. } if code == "fs_error"));
+
+        // Downloading a directory fails closed.
+        let dir_dl = serve_frames(
+            &agent,
+            &Frame::new(
+                953,
+                Payload::RawFileDownload {
+                    path: dir.path.to_string_lossy().into_owned(),
+                    max_bytes: None,
+                },
+            ),
+        );
+        assert!(matches!(&dir_dl[0].payload, Payload::Error { code, .. } if code == "fs_error"));
+
+        // 3. Zero-byte raw upload + zero-byte raw download round-trip.
+        let empty_path = dir.path.join("empty.bin");
+        let empty_str = empty_path.to_string_lossy().into_owned();
+        let empty_up = serve_frames(
+            &agent,
+            &Frame::new(
+                954,
+                Payload::RawFileUpload {
+                    path: empty_str.clone(),
+                    bytes: 0,
+                    mode: None,
+                    create_parents: false,
+                },
+            ),
+        );
+        assert_eq!(empty_up[0].payload, Payload::FileWritten { bytes: 0 });
+        let mut empty_dl_in = Vec::new();
+        write_frame(
+            &mut empty_dl_in,
+            &Frame::new(
+                955,
+                Payload::RawFileDownload {
+                    path: empty_str.clone(),
+                    max_bytes: None,
+                },
+            ),
+        )
+        .expect("encode empty dl");
+        let mut empty_dl_out = Vec::new();
+        agent
+            .serve_stream(Cursor::new(empty_dl_in), &mut empty_dl_out)
+            .expect("serve_stream empty dl");
+        let mut empty_cursor = Cursor::new(empty_dl_out);
+        assert_eq!(
+            read_frame(&mut empty_cursor).expect("ready").payload,
+            Payload::RawFileReady { bytes: 0 }
+        );
+        let mut rem = Vec::new();
+        empty_cursor.read_to_end(&mut rem).expect("rem");
+        assert_eq!(rem.len(), 0);
+
+        // 4. Truncated upload & invalid path (with trailing raw bytes) fail closed and stop framed loop.
+        let trunc_target = dir.path.join("trunc.bin");
+        let mut trunc_in = Vec::new();
+        write_frame(
+            &mut trunc_in,
+            &Frame::new(
+                956,
+                Payload::RawFileUpload {
+                    path: trunc_target.to_string_lossy().into_owned(),
+                    bytes: 100,
+                    mode: None,
+                    create_parents: false,
+                },
+            ),
+        )
+        .expect("encode trunc");
+        trunc_in.extend_from_slice(&[1, 2, 3]);
+        let mut trunc_out = Vec::new();
+        agent
+            .serve_connection(&mut Cursor::new(trunc_in), &mut trunc_out)
+            .expect("serve trunc");
+        let trunc_frames = decode_all_frames(trunc_out);
+        assert!(
+            matches!(&trunc_frames[0].payload, Payload::Error { code, .. } if code == "fs_error")
+        );
+        assert!(!trunc_target.exists());
+
+        let mut bad_in = Vec::new();
+        write_frame(
+            &mut bad_in,
+            &Frame::new(
+                957,
+                Payload::RawFileUpload {
+                    path: "relative.bin".to_owned(),
+                    bytes: 8,
+                    mode: None,
+                    create_parents: false,
+                },
+            ),
+        )
+        .expect("encode bad");
+        bad_in.extend_from_slice(b"RAWBYTES");
+        let mut bad_out = Vec::new();
+        agent
+            .serve_stream(Cursor::new(bad_in), &mut bad_out)
+            .expect("serve_stream stops on RawFileUpload error");
+        let bad_frames = decode_all_frames(bad_out);
+        assert!(
+            matches!(&bad_frames[0].payload, Payload::Error { code, .. } if code == "fs_error")
+        );
+
+        let oversize_up = serve_frames(
+            &agent,
+            &Frame::new(
+                958,
+                Payload::RawFileUpload {
+                    path: empty_str.clone(),
+                    bytes: super::DEFAULT_MAX_ARCHIVE_BYTES + 1,
+                    mode: None,
+                    create_parents: false,
+                },
+            ),
+        );
+        assert!(
+            matches!(&oversize_up[0].payload, Payload::Error { code, .. } if code == "fs_error")
+        );
+
+        let missing_parent = serve_frames(
+            &agent,
+            &Frame::new(
+                959,
+                Payload::RawFileUpload {
+                    path: dir
+                        .path
+                        .join("no-such-dir/x.bin")
+                        .to_string_lossy()
+                        .into_owned(),
+                    bytes: 0,
+                    mode: None,
+                    create_parents: false,
+                },
+            ),
+        );
+        assert!(
+            matches!(&missing_parent[0].payload, Payload::Error { code, .. } if code == "fs_error")
+        );
+
+        // 5. RemovePath: root rejected, missing non-recursive errors, missing recursive returns false,
+        //    file & recursive directory remove succeed, non-recursive non-empty dir errors.
+        let rm_root = serve_frames(
+            &agent,
+            &Frame::new(
+                960,
+                Payload::RemovePath {
+                    path: "/".to_owned(),
+                    recursive: true,
+                },
+            ),
+        );
+        assert!(matches!(&rm_root[0].payload, Payload::Error { code, .. } if code == "fs_error"));
+
+        let missing_path = dir
+            .path
+            .join("does-not-exist")
+            .to_string_lossy()
+            .into_owned();
+        let rm_missing_strict = serve_frames(
+            &agent,
+            &Frame::new(
+                961,
+                Payload::RemovePath {
+                    path: missing_path.clone(),
+                    recursive: false,
+                },
+            ),
+        );
+        assert!(
+            matches!(&rm_missing_strict[0].payload, Payload::Error { code, .. } if code == "fs_error")
+        );
+
+        let rm_missing_rec = serve_frames(
+            &agent,
+            &Frame::new(
+                962,
+                Payload::RemovePath {
+                    path: missing_path,
+                    recursive: true,
+                },
+            ),
+        );
+        assert_eq!(
+            rm_missing_rec[0].payload,
+            Payload::PathRemoved { removed: false }
+        );
+
+        let rm_file = serve_frames(
+            &agent,
+            &Frame::new(
+                963,
+                Payload::RemovePath {
+                    path: empty_str,
+                    recursive: false,
+                },
+            ),
+        );
+        assert_eq!(rm_file[0].payload, Payload::PathRemoved { removed: true });
+        assert!(!empty_path.exists());
+
+        let nested_dir = dir.path.join("nested").to_string_lossy().into_owned();
+        let rm_dir_nonrec = serve_frames(
+            &agent,
+            &Frame::new(
+                964,
+                Payload::RemovePath {
+                    path: nested_dir.clone(),
+                    recursive: false,
+                },
+            ),
+        );
+        assert!(
+            matches!(&rm_dir_nonrec[0].payload, Payload::Error { code, .. } if code == "fs_error")
+        );
+
+        let rm_dir_rec = serve_frames(
+            &agent,
+            &Frame::new(
+                965,
+                Payload::RemovePath {
+                    path: nested_dir,
+                    recursive: true,
+                },
+            ),
+        );
+        assert_eq!(
+            rm_dir_rec[0].payload,
+            Payload::PathRemoved { removed: true }
+        );
+        assert!(!dir.path.join("nested").exists());
     }
 }

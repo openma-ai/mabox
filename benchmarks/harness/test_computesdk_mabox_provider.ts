@@ -118,6 +118,7 @@ async function startMockServer() {
   const templates = new Map<string, { status: string; polls: number }>();
   const volumes = new Map<string, { volume_id: string; size_mib: number; driver: string }>();
   const files = new Map<string, Map<string, Buffer>>();
+  let rawFsDisabled = false;
   let archiveUploadFail413 = false;
   let archiveDownloadFail500 = false;
   let templateBuildCount = 0;
@@ -363,6 +364,38 @@ async function startMockServer() {
           return sendJson(200, { exists: sbFiles.has(jsonBody.path) });
         }
 
+        if (method === 'POST' && sub === 'fs/remove') {
+          if (rawFsDisabled) {
+            return sendJson(404, { error: 'unknown edge agent route' });
+          }
+          const removed = sbFiles.delete(jsonBody.path);
+          return sendJson(200, { removed });
+        }
+
+        if (method === 'PUT' && sub === 'fs/raw') {
+          if (rawFsDisabled) {
+            return sendJson(404, { error: 'unknown edge agent route' });
+          }
+          const targetPath = parsedUrl.searchParams.get('path') ?? '';
+          sbFiles.set(targetPath, Buffer.from(rawBody));
+          return sendJson(200, { bytes: rawBody.length });
+        }
+
+        if (method === 'GET' && sub === 'fs/raw') {
+          if (rawFsDisabled) {
+            return sendJson(404, { error: 'unknown edge agent route' });
+          }
+          const targetPath = parsedUrl.searchParams.get('path') ?? '';
+          const buf = sbFiles.get(targetPath);
+          if (!buf) return sendJson(400, { code: 'fs_error', error: 'ENOENT' });
+          res.writeHead(200, {
+            'Content-Type': 'application/octet-stream',
+            'Content-Length': buf.length,
+          });
+          res.end(buf);
+          return;
+        }
+
         if (method === 'PUT' && sub === 'archive') {
           if (archiveUploadFail413) {
             return sendJson(413, { error: 'payload too large' });
@@ -399,6 +432,9 @@ async function startMockServer() {
   return {
     baseUrl,
     requests,
+    setRawFsDisabled: (v: boolean) => {
+      rawFsDisabled = v;
+    },
     setArchiveUploadFail413: (v: boolean) => {
       archiveUploadFail413 = v;
     },
@@ -510,22 +546,38 @@ async function runIntegrationTests(): Promise<void> {
     assert.ok(readSmallBin instanceof Uint8Array);
     assert.deepEqual(Buffer.from(readSmallBin), Buffer.from(smallBin));
 
-    // Large 1.2 MiB binary file -> streams via PUT /archive and downloads via GET /archive
+    // Large 1.2 MiB binary file -> streams via raw unframed PUT /fs/raw and GET /fs/raw
     const largeBin = crypto.randomBytes(1200 * 1024);
     await sb2c.filesystem.writeFile('bench/fs-mabox/large.bin', largeBin);
     assert.ok(
-      mock.requests.some((r) => r.method === 'PUT' && r.url.includes(`/_mabox/agent/${sb2c.sandboxId}/archive`)),
-      'expected large file to stream via PUT /archive',
+      mock.requests.some((r) => r.method === 'PUT' && r.url.includes(`/_mabox/agent/${sb2c.sandboxId}/fs/raw`)),
+      'expected large file to stream via PUT /fs/raw',
     );
     const readLarge = await sb2c.filesystem.readFileBytes('bench/fs-mabox/large.bin');
     assert.equal(readLarge.length, largeBin.length);
     assert.ok(Buffer.from(readLarge).equals(largeBin), 'large binary payload must match byte-for-byte');
     assert.ok(
-      mock.requests.some((r) => r.method === 'GET' && r.url.includes(`/_mabox/agent/${sb2c.sandboxId}/archive`)),
-      'expected large file download via GET /archive',
+      mock.requests.some((r) => r.method === 'GET' && r.url.includes(`/_mabox/agent/${sb2c.sandboxId}/fs/raw`)),
+      'expected large file download via GET /fs/raw',
     );
 
-    // Fallback test when /archive returns 413 (PUT) and 500 (GET) -> shell chunk write + paginated fs/read
+    // Compatibility fallback test when /fs/raw & /fs/remove return 404 (older Edge binary):
+    // 1) falls back to PUT /archive and GET /archive
+    mock.setRawFsDisabled(true);
+    const legacyArchiveBin = crypto.randomBytes(600 * 1024);
+    await sb2c.filesystem.writeFile('/workspace/legacy-archive.bin', legacyArchiveBin);
+    assert.ok(
+      mock.requests.some((r) => r.method === 'PUT' && r.url.includes(`/_mabox/agent/${sb2c.sandboxId}/archive`)),
+      'expected fallback to PUT /archive when /fs/raw returns 404',
+    );
+    const readLegacyArchive = await sb2c.filesystem.readFileBytes('/workspace/legacy-archive.bin');
+    assert.ok(Buffer.from(readLegacyArchive).equals(legacyArchiveBin), 'legacy archive round-trip must match');
+    assert.ok(
+      mock.requests.some((r) => r.method === 'GET' && r.url.includes(`/_mabox/agent/${sb2c.sandboxId}/archive`)),
+      'expected fallback to GET /archive when /fs/raw returns 404',
+    );
+
+    // 2) Fallback when /archive ALSO returns 413 (PUT) and 500 (GET) -> shell chunk write + paginated fs/read
     mock.setArchiveUploadFail413(true);
     mock.setArchiveDownloadFail500(true);
     const fallbackBin = crypto.randomBytes(600 * 1024);
@@ -534,6 +586,7 @@ async function runIntegrationTests(): Promise<void> {
     assert.ok(Buffer.from(readFallback).equals(fallbackBin), 'fallback write+paginated read must match byte-for-byte');
     mock.setArchiveUploadFail413(false);
     mock.setArchiveDownloadFail500(false);
+    mock.setRawFsDisabled(false);
 
     // Concurrent relative writes + reads (verifies cached pwd = 1 exec only)
     const concurrentPayloads = Array.from({ length: 8 }, (_, i) => `concurrent-payload-${i}-${'x'.repeat(1024)}`);
@@ -548,6 +601,10 @@ async function runIntegrationTests(): Promise<void> {
 
     await sb2c.filesystem.remove('bench/fs-mabox/hello.txt');
     assert.equal(await sb2c.filesystem.exists('bench/fs-mabox/hello.txt'), false);
+    assert.ok(
+      mock.requests.some((r) => r.method === 'POST' && r.url.includes(`/_mabox/agent/${sb2c.sandboxId}/fs/remove`)),
+      'expected native POST /fs/remove',
+    );
 
     // 5. Volumes + getById + pause/resume + runCommand env/cwd
     const vol = await compute.volume.create({ name: 'vol-bench-1', sizeBytes: 512 * 1024 * 1024 });

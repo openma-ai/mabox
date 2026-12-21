@@ -52,13 +52,14 @@ pub const GUEST_AGENT_MUX_PORT: u16 = mabox_core::fsm::tunnel::RESERVED_GUEST_AG
 
 /// Maximum payload per `MaboxMux` frame (64 KiB) to prevent `HoL` blocking across
 /// interleaved VNC/WebSocket/HTTP streams.
-pub const MAX_MUX_PAYLOAD_BYTES: usize = 64 * 1024;
-/// Initial per-stream credit window (256 KiB).
-pub const INITIAL_STREAM_WINDOW: u32 = 256 * 1024;
-/// Upper bound on peer-granted send window (1 MiB, prevents unbounded credit overflow; Bug #32).
-const MAX_STREAM_WINDOW: u32 = INITIAL_STREAM_WINDOW * 4;
-/// Credit replenishment threshold (128 KiB).
-const WINDOW_UPDATE_THRESHOLD: u32 = INITIAL_STREAM_WINDOW / 2;
+pub const MAX_MUX_PAYLOAD_BYTES: usize = 65_536;
+/// Initial per-stream credit window (4 MiB) so high-BDP bulk transfers stream
+/// without stalling on 256 KiB window-update round-trips.
+pub const INITIAL_STREAM_WINDOW: u32 = 4_194_304;
+/// Upper bound on peer-granted send window (16 MiB, prevents unbounded credit overflow; Bug #32).
+const MAX_STREAM_WINDOW: u32 = 16_777_216;
+/// Credit replenishment threshold (2 MiB).
+const WINDOW_UPDATE_THRESHOLD: u32 = 2_097_152;
 const FRAME_HEADER_LEN: usize = 9;
 const TUNNEL_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const STREAM_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -3498,6 +3499,10 @@ mod tests {
 
     #[test]
     fn credit_window_saturates_and_worker_drain_blocks_new_stream_guards() {
+        assert_eq!(MAX_MUX_PAYLOAD_BYTES, 65_536);
+        assert_eq!(INITIAL_STREAM_WINDOW, 4_194_304);
+        assert_eq!(MAX_STREAM_WINDOW, 16_777_216);
+        assert_eq!(WINDOW_UPDATE_THRESHOLD, 2_097_152);
         let (tx, _rx) = mpsc::unbounded_channel();
         let slot = StreamSlot::new(tx);
         // Bug #32 regression: add_credit caps at MAX_STREAM_WINDOW instead of wrapping or overflowing to u32::MAX.
@@ -3931,10 +3936,11 @@ mod tests {
         assert_eq!(open_reply.frame_type, FRAME_OPEN_OK);
         assert_eq!(open_reply.stream_id, 7);
 
-        // Overflow INITIAL_STREAM_WINDOW (256 KiB) with 5 consecutive 64 KiB frames
+        // Overflow INITIAL_STREAM_WINDOW (4 MiB = 64 x 64 KiB) with 65 consecutive 64 KiB frames
         // + 2 extra violating frames without waiting for window updates.
-        let chunk = Bytes::from(vec![0xAB; 64 * 1024]);
-        for _ in 0..7 {
+        let chunk = Bytes::from(vec![0xAB; MAX_MUX_PAYLOAD_BYTES]);
+        let frames_to_overflow = (INITIAL_STREAM_WINDOW as usize / MAX_MUX_PAYLOAD_BYTES) + 3;
+        for _ in 0..frames_to_overflow {
             write_frame(
                 &mut peer_io,
                 &MuxFrame {

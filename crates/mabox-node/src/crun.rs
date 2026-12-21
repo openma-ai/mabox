@@ -7699,7 +7699,28 @@ esac
             .expect("spawn env discovery child");
         assert!(status_env.success(), "env priority discovery child failed");
 
-        // 2. Empty MABOX_CRUN_BIN falls through to `$HOME/.mabox/bin/crun`.
+        // 2. Empty MABOX_CRUN_BIN checks `PATH` before `$HOME/.mabox/bin/crun`.
+        let path_bin_dir = dir.join("fake-path-bin");
+        let path_bin = path_bin_dir.join("crun");
+        fs::create_dir_all(&path_bin_dir).expect("mkdir path bin dir");
+        fs::write(&path_bin, b"#!/bin/sh\n").expect("write path_bin");
+        let status_path = Command::new(&exe)
+            .args(["--exact", test_name])
+            .env_remove("MABOX_ARTIFACTS_DIR")
+            .env("PATH", &path_bin_dir)
+            .env("HOME", &home_dir)
+            .env("USERPROFILE", &home_dir)
+            .env("MABOX_CRUN_BIN", "")
+            .env("MABOX_TEST_DISCOVER_CRUN_MODE", "path")
+            .env("MABOX_TEST_DISCOVER_CRUN_EXPECTED", &path_bin)
+            .status()
+            .expect("spawn path discovery child");
+        assert!(
+            status_path.success(),
+            "PATH priority discovery child failed"
+        );
+
+        // 3. Empty MABOX_CRUN_BIN and empty PATH falls through to `$HOME/.mabox/bin/crun`.
         let status_home = Command::new(&exe)
             .args(["--exact", test_name])
             .env_remove("MABOX_ARTIFACTS_DIR")
@@ -7714,6 +7735,101 @@ esac
         assert!(
             status_home.success(),
             "home priority discovery child failed"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_erofs_backing_for_launch_enforces_local_erofs_and_oci_pull_policy() {
+        let dir = unique_dir("crun-oci-erofs-policy");
+        let src_rootfs = dir.join("src");
+        fs::create_dir_all(src_rootfs.join("app")).expect("mkdir src");
+        fs::write(src_rootfs.join("app/hello"), b"hi\n").expect("write hello");
+        let work_dir = dir.join("work");
+        fs::create_dir_all(&work_dir).expect("mkdir work");
+
+        let local_ref = "oci-layout:///tmp/demo-layout";
+        let remote_ref = "docker.io/library/alpine:3.20";
+        let non_oci_ref = "/nonexistent/local/rootfs";
+
+        // Seed valid cached `.erofs` entries for all three keys so only policy gates decide.
+        for image_ref in [local_ref, remote_ref, non_oci_ref] {
+            let cache_key = mabox_oci::compute_step_cache_key("crun-oci-v1", image_ref.as_bytes());
+            let entry = work_dir
+                .join("oci-cache")
+                .join(format!("oci-{}", &cache_key[..24.min(cache_key.len())]));
+            fs::create_dir_all(&entry).expect("mkdir oci-cache entry");
+            pack_erofs_rootfs(
+                &src_rootfs,
+                &entry.join("rootfs.erofs"),
+                &ErofsPackOptions::default(),
+            )
+            .expect("pack cached oci erofs");
+            fs::write(entry.join(".complete"), b"ok").expect("write marker");
+        }
+
+        let policy = SandboxPolicy::default();
+        let spec_for = |image_ref: &str| SandboxSpec {
+            image_ref: image_ref.to_owned(),
+            ..sample_spec()
+        };
+        let loopback_caps = ErofsFscacheCapabilities {
+            readiness: ErofsFscacheReadiness::OndemandUnavailable,
+            local_erofs_supported: true,
+            kernel_version: Some("6.8.0".to_owned()),
+            detail: None,
+        };
+        let no_erofs_caps = ErofsFscacheCapabilities {
+            readiness: ErofsFscacheReadiness::ErofsFilesystemMissing,
+            local_erofs_supported: false,
+            kernel_version: Some("6.8.0".to_owned()),
+            detail: None,
+        };
+
+        // A: local_erofs=true, pull_remote_oci_images=false -> local oci-layout hits, remote misses.
+        let cfg_local_only =
+            CrunRuntimeConfig::new(&work_dir, &src_rootfs).with_pull_remote_oci_images(false);
+        let mut rt_local_only = CrunRuntime::new(cfg_local_only).expect("rt local only");
+        rt_local_only.erofs_fscache_caps = loopback_caps.clone();
+        assert!(
+            rt_local_only
+                .resolve_erofs_backing_for_launch(&spec_for(local_ref), &policy)
+                .is_some(),
+            "oci-layout:// must resolve cached EROFS even when pull_remote_oci_images=false"
+        );
+        assert!(
+            rt_local_only
+                .resolve_erofs_backing_for_launch(&spec_for(remote_ref), &policy)
+                .is_none(),
+            "remote OCI image must not resolve when pull_remote_oci_images=false"
+        );
+
+        // B: local_erofs=true, pull_remote_oci_images=true -> remote hits, non-OCI misses.
+        let cfg_remote =
+            CrunRuntimeConfig::new(&work_dir, &src_rootfs).with_pull_remote_oci_images(true);
+        let mut rt_remote = CrunRuntime::new(cfg_remote).expect("rt remote");
+        rt_remote.erofs_fscache_caps = loopback_caps;
+        assert!(
+            rt_remote
+                .resolve_erofs_backing_for_launch(&spec_for(remote_ref), &policy)
+                .is_some(),
+            "remote OCI image must resolve cached EROFS when pull_remote_oci_images=true"
+        );
+        assert!(
+            rt_remote
+                .resolve_erofs_backing_for_launch(&spec_for(non_oci_ref), &policy)
+                .is_none(),
+            "non-OCI image ref must not resolve via OCI cache branch"
+        );
+
+        // C: local_erofs=false, pull_remote_oci_images=true -> remote must NOT resolve EROFS.
+        rt_remote.erofs_fscache_caps = no_erofs_caps;
+        assert!(
+            rt_remote
+                .resolve_erofs_backing_for_launch(&spec_for(remote_ref), &policy)
+                .is_none(),
+            "OCI EROFS cache must be bypassed when host lacks local EROFS support"
         );
 
         let _ = fs::remove_dir_all(&dir);

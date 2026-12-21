@@ -10729,9 +10729,41 @@ exit 0
                 .any(|l| l.contains("sb-gv-dir-rootfs") && l.contains("--nvproxy")),
             "launch without nvproxy or GPUs must not pass --nvproxy: {invocations}"
         );
+        rt.snapshot(
+            &sb_dir_rootfs,
+            &CheckpointRef {
+                id: "cp-nv-1".to_owned(),
+                source_sandbox: None,
+                local_only: false,
+                eager_handoff: false,
+            },
+        )
+        .expect("snapshot sb_dir_rootfs");
         rt.destroy(&sb_dir_rootfs).expect("destroy sb_dir_rootfs");
 
-        // 2c. Explicit `config.nvproxy = true` with zero allocated GPUs must still pass `--nvproxy`.
+        // Restore with nvproxy=false and 0 GPUs must NOT pass `--nvproxy`.
+        let sb_restore_off = SandboxId::new("sb-gv-restore-nv-off").expect("sb_restore_off");
+        rt.restore(
+            &sb_restore_off,
+            &CheckpointRef {
+                id: "cp-nv-1".to_owned(),
+                source_sandbox: Some(sb_dir_rootfs.as_str().to_owned()),
+                local_only: false,
+                eager_handoff: false,
+            },
+        )
+        .expect("restore without nvproxy");
+        let restore_off_log = fs::read_to_string(&runsc_invocations).expect("read runsc log");
+        assert!(
+            !restore_off_log
+                .lines()
+                .any(|l| l.contains("sb-gv-restore-nv-off") && l.contains("--nvproxy")),
+            "restore without nvproxy or GPUs must not pass --nvproxy: {restore_off_log}"
+        );
+        rt.destroy(&sb_restore_off).expect("destroy sb_restore_off");
+
+        // 2c. Explicit `config.nvproxy = true` with zero allocated GPUs must pass `--nvproxy`
+        //     on both launch AND restore.
         let mut nvproxy_cfg =
             GVisorRuntimeConfig::new(&mock_modern, &dir, dir.join("gv-state-nvproxy"))
                 .with_overlayfs(false)
@@ -10750,7 +10782,41 @@ exit 0
                 .any(|l| l.contains("sb-gv-nvproxy-on") && l.contains("--nvproxy")),
             "config.nvproxy=true must pass --nvproxy even with zero allocated GPUs: {nv_invocations}"
         );
+        rt_nvproxy
+            .snapshot(
+                &sb_nvproxy,
+                &CheckpointRef {
+                    id: "cp-nv-on".to_owned(),
+                    source_sandbox: None,
+                    local_only: false,
+                    eager_handoff: false,
+                },
+            )
+            .expect("snapshot sb_nvproxy");
         rt_nvproxy.destroy(&sb_nvproxy).expect("destroy sb_nvproxy");
+
+        let sb_restore_on = SandboxId::new("sb-gv-restore-nv-on").expect("sb_restore_on");
+        rt_nvproxy
+            .restore(
+                &sb_restore_on,
+                &CheckpointRef {
+                    id: "cp-nv-on".to_owned(),
+                    source_sandbox: Some(sb_nvproxy.as_str().to_owned()),
+                    local_only: false,
+                    eager_handoff: false,
+                },
+            )
+            .expect("restore with nvproxy enabled");
+        let restore_on_log = fs::read_to_string(&runsc_invocations).expect("read runsc log");
+        assert!(
+            restore_on_log
+                .lines()
+                .any(|l| l.contains("sb-gv-restore-nv-on") && l.contains("--nvproxy")),
+            "restore with config.nvproxy=true must pass --nvproxy even with 0 GPUs: {restore_on_log}"
+        );
+        rt_nvproxy
+            .destroy(&sb_restore_on)
+            .expect("destroy sb_restore_on");
 
         // 3. Even if the monolithic blob is removed remotely and ONLY the chunk index remains,
         //    `prepare_complete_host_backing` must hydrate EVERY byte before handing to runsc!

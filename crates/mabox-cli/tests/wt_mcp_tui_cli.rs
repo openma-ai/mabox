@@ -466,4 +466,15 @@ fn doctor_cli_reports_gvisor_and_crun_in_text_and_json() {
         text.contains("Daemonless crun:"),
         "doctor output missing crun line: {text}"
     );
+
+    let help_out = Command::new(mabox_bin())
+        .arg("--help")
+        .output()
+        .expect("run mabox --help");
+    assert!(help_out.status.success(), "--help failed");
+    let help = String::from_utf8(help_out.stdout).expect("utf8 help");
+    assert!(
+        help.contains("mabox") && help.contains("doctor"),
+        "help output missing expected usage text: {help}"
+    );
 }

@@ -1029,4 +1029,42 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn unpack_directory_from_tar_restores_in_tree_hardlinks() {
+        let dir = temp_dir("async-cas-hardlink");
+        let dest = dir.join("dest");
+        fs::create_dir_all(&dest).expect("mkdir dest");
+
+        let mut tar_bytes = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut tar_bytes);
+            let payload = b"busybox-binary-bytes";
+            let mut fh = tar::Header::new_gnu();
+            fh.set_size(payload.len() as u64);
+            fh.set_mode(0o755);
+            fh.set_cksum();
+            b.append_data(&mut fh, "bin/busybox", &payload[..])
+                .expect("append regular");
+
+            let mut lh = tar::Header::new_gnu();
+            lh.set_entry_type(tar::EntryType::Link);
+            lh.set_size(0);
+            lh.set_mode(0o755);
+            lh.set_cksum();
+            b.append_link(&mut lh, "bin/sh", "bin/busybox")
+                .expect("append hardlink");
+            b.finish().expect("finish tar");
+        }
+        let tar_path = dir.join("hardlink.tar");
+        fs::write(&tar_path, &tar_bytes).expect("write tar");
+
+        unpack_directory_from_tar(&tar_path, &dest).expect("unpack hardlink tar");
+        assert_eq!(
+            fs::read(dest.join("bin/sh")).expect("read unpacked hardlink"),
+            b"busybox-binary-bytes"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

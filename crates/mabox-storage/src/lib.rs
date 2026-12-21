@@ -9464,7 +9464,7 @@ impl LayerStore {
         let bytes = metadata.len();
         self.ensure_layout()?;
         let object = self.object_path(known_digest);
-        if fs::metadata(&object).is_ok_and(|meta| meta.is_file() && meta.len() == bytes) {
+        if object.is_file() {
             touch_object_mtime(&object);
             let _ = fs::remove_file(source);
         } else if self.install_object(source, &object).is_err() {

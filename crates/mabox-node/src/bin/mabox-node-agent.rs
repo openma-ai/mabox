@@ -3176,7 +3176,7 @@ impl ControlClient {
                     break;
                 }
                 let mut remaining = chunk_len;
-                while remaining > 0 {
+                while remaining != 0 {
                     let want = remaining.min(buf.len());
                     reader.read_exact(&mut buf[..want])?;
                     out_file.write_all(&buf[..want])?;

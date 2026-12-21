@@ -4346,6 +4346,14 @@ Pages occupied by compressor:                 200000.
             dl_stats.total_bytes > 0 && dl_stats.entries == 1 && !dl_bytes.is_empty(),
             "ConcurrentExecHandle::archive_download must stream non-empty archive"
         );
+        assert!(
+            lns_handle
+                .list_dir("/up-dir")
+                .expect("ConcurrentExecHandle::list_dir")
+                .iter()
+                .any(|entry| entry.name == "uploaded.txt"),
+            "ConcurrentExecHandle::list_dir must return uploaded.txt"
+        );
 
         let host_copy = dir.join("copy.bin");
         std::fs::write(&host_copy, b"copydata").expect("write copy");
@@ -4492,6 +4500,37 @@ Pages occupied by compressor:                 200000.
                     // so a freshly created checkpoint must NOT be deleted.
                     assert_eq!(gc.deleted_blobs, 0);
                 }
+                "gc_short_ttl" => {
+                    let fake_docker = dir.join("docker.sh");
+                    crate::test_script_util::write_executable_test_script(
+                        &fake_docker,
+                        "#!/bin/sh\nexit 0\n",
+                    );
+                    let ctr_state = dir.join("state");
+                    let cp_dir = ctr_state.join("container-checkpoints/aged-sb");
+                    std::fs::create_dir_all(&cp_dir).expect("mkdir cp_dir");
+                    let cp_file = cp_dir.join("cp-aged.json");
+                    std::fs::write(
+                        &cp_file,
+                        r#"{"source_sandbox":"aged-sb","checkpoint_id":"cp-aged","image_tag":"mabox-cp-aged:latest","vcpu_count":1,"memory_mib":256,"policy":{}}"#,
+                    )
+                    .expect("write aged cp");
+                    std::fs::File::options()
+                        .write(true)
+                        .open(&cp_file)
+                        .expect("open aged cp")
+                        .set_modified(SystemTime::now() - std::time::Duration::from_secs(60))
+                        .expect("set_modified");
+                    let ctr_managed = ManagedRuntime::Container(Box::new(ContainerRuntime::new(
+                        crate::ContainerRuntimeConfig::new(&fake_docker, &ctr_state),
+                    )));
+                    let gc = ctr_managed
+                        .run_local_gc(SystemTime::now())
+                        .expect("gc")
+                        .expect("some report");
+                    // MABOX_LOCAL_GC_TTL_SECS=1 must be honored (kills `> -> <` / `==` fallback to 86400s).
+                    assert_eq!(gc.deleted_blobs, 2);
+                }
                 "wsl_blank_distro" => {
                     let wsl = ManagedRuntime::Wsl(Box::new(crate::WslRuntime::new(
                         crate::WslRuntimeConfig::new(dir.join("wsl")),
@@ -4561,6 +4600,7 @@ Pages occupied by compressor:                 200000.
         let test_name = "runtime::tests::managed_runtime_crun_missing_pipe_exec_and_env_guarded_gc_and_wsl_distro";
         let cases: &[(&str, &[(&str, &str)])] = &[
             ("gc_zero_ttl", &[("MABOX_LOCAL_GC_TTL_SECS", "0")]),
+            ("gc_short_ttl", &[("MABOX_LOCAL_GC_TTL_SECS", "1")]),
             ("wsl_blank_distro", &[("MABOX_WSL_DISTRO", "   ")]),
             ("wsl_named_distro", &[("MABOX_WSL_DISTRO", "Ubuntu-24.04")]),
         ];

@@ -3363,6 +3363,13 @@ mod tests {
             "env://GH_TOKEN".to_owned(),
             "ghp_real_secret_value".to_owned(),
         );
+        let cfg_debug = format!("{cfg:?}");
+        assert!(
+            cfg_debug.contains("ContainerRuntimeConfig")
+                && cfg_debug.contains("redacted")
+                && !cfg_debug.contains("ghp_real_secret_value"),
+            "ContainerRuntimeConfig Debug must format struct and redact secrets: {cfg_debug}"
+        );
 
         let mut runtime = ContainerRuntime::new(cfg);
         let cleaned = runtime

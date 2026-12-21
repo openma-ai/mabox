@@ -34,9 +34,15 @@ fn global_live_tproxy_server() -> &'static Mutex<Option<Arc<SharedTransparentEgr
     SERVER.get_or_init(|| Mutex::new(None))
 }
 
-#[cfg(target_os = "linux")]
 fn ensure_linux_tproxy_policy_routing() -> Result<(), String> {
-    ensure_linux_tproxy_policy_routing_with_cmd("ip")
+    #[cfg(target_os = "linux")]
+    {
+        ensure_linux_tproxy_policy_routing_with_cmd("ip")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err("Linux TPROXY policy routing is only supported on Linux".to_owned())
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -105,11 +111,6 @@ fn ensure_linux_tproxy_policy_routing_with_cmd(ip_bin: &str) -> Result<(), Strin
         ));
     }
     Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn ensure_linux_tproxy_policy_routing() -> Result<(), String> {
-    Err("Linux TPROXY policy routing is only supported on Linux".to_owned())
 }
 
 fn get_or_init_live_tproxy_server() -> Result<Arc<SharedTransparentEgressServer>, String> {

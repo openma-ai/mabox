@@ -1650,14 +1650,19 @@ pub fn build_gvisor_oci_spec_json_with_options(
                 "CUDA_MPS_PIPE_DIRECTORY".to_owned(),
                 mps_dir.display().to_string(),
             );
-            let thread_pct = mabox_core::fsm::node::compute_mps_active_thread_percentage(
+            let mps_limits = mabox_core::fsm::node::resolve_gpu_mps_client_limits(
+                allocated_gpus.len(),
                 policy.gpu_vram_mib,
                 overrides.host_gpu_vram_mib,
+                policy.gpu_mps_thread_pct,
             );
             env_map.insert(
                 "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE".to_owned(),
-                thread_pct.to_string(),
+                mps_limits.active_thread_percentage.to_string(),
             );
+            if let Some(mem_limit) = mps_limits.pinned_device_mem_limit {
+                env_map.insert("CUDA_MPS_PINNED_DEVICE_MEM_LIMIT".to_owned(), mem_limit);
+            }
         }
     }
     let env_list: Vec<String> = env_map
@@ -10369,6 +10374,43 @@ exit 0
         assert!(
             envs.iter()
                 .any(|v| v == "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=25")
+        );
+        assert!(
+            envs.iter()
+                .any(|v| v == "CUDA_MPS_PINNED_DEVICE_MEM_LIMIT=0=20000M")
+        );
+
+        // Elastic SM burst (`gpu_mps_thread_pct = Some(100)`) + hard pinned VRAM limit (`INV-S38`).
+        let burst_policy = SandboxPolicy {
+            gpu_count: 1,
+            gpu_vram_mib: Some(36_864),
+            gpu_mps: true,
+            gpu_mps_thread_pct: Some(100),
+            ..SandboxPolicy::default()
+        };
+        let doc_burst = build_gvisor_oci_spec_json_with_options(
+            "sb-gv-mps-burst",
+            &spec,
+            &burst_policy,
+            &["0".to_owned()],
+            GVisorNetworkMode::None,
+            512,
+            &GVisorSpecOverrides {
+                cuda_mps_pipe_directory: Some(PathBuf::from("/var/run/nvidia-mps")),
+                host_gpu_vram_mib: 81_920,
+                ..GVisorSpecOverrides::default()
+            },
+        );
+        let burst_envs = doc_burst["process"]["env"].as_array().expect("burst env");
+        assert!(
+            burst_envs
+                .iter()
+                .any(|v| v == "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=100")
+        );
+        assert!(
+            burst_envs
+                .iter()
+                .any(|v| v == "CUDA_MPS_PINNED_DEVICE_MEM_LIMIT=0=36864M")
         );
         let mounts = doc["mounts"].as_array().expect("mounts");
         assert!(mounts.iter().any(|m| {

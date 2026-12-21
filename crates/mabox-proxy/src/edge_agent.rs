@@ -86,6 +86,9 @@ enum AgentAction {
     ExecProcesses,
     FsRead,
     FsWrite,
+    FsRemove,
+    FsRawDownload { query: String },
+    FsRawUpload { query: String },
     FsStat,
     FsList,
     FsWalk,
@@ -120,6 +123,13 @@ fn parse_agent_route(method: &str, raw_path: &str) -> Option<ParsedAgentRoute> {
         ("GET", "exec/processes") => AgentAction::ExecProcesses,
         ("POST", "fs/read") => AgentAction::FsRead,
         ("POST", "fs/write") => AgentAction::FsWrite,
+        ("POST", "fs/remove") => AgentAction::FsRemove,
+        ("GET", "fs/raw") => AgentAction::FsRawDownload {
+            query: query.to_owned(),
+        },
+        ("PUT", "fs/raw") => AgentAction::FsRawUpload {
+            query: query.to_owned(),
+        },
         ("POST", "fs/stat") => AgentAction::FsStat,
         ("POST", "fs/list") => AgentAction::FsList,
         ("POST", "fs/walk") => AgentAction::FsWalk,
@@ -233,6 +243,30 @@ enum GuestPayload {
     ArchiveFinished {
         total_bytes: u64,
         entries: u64,
+    },
+    RawFileDownload {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<u64>,
+    },
+    RawFileReady {
+        bytes: u64,
+    },
+    RawFileUpload {
+        path: String,
+        bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<u32>,
+        #[serde(default)]
+        create_parents: bool,
+    },
+    RemovePath {
+        path: String,
+        #[serde(default)]
+        recursive: bool,
+    },
+    PathRemoved {
+        removed: bool,
     },
     InteractiveStart {
         program: String,
@@ -401,6 +435,13 @@ struct FsWriteHttpRequest {
 #[derive(Deserialize)]
 struct FsPathHttpRequest {
     path: String,
+}
+
+#[derive(Deserialize)]
+struct FsRemoveHttpRequest {
+    path: String,
+    #[serde(default)]
+    recursive: bool,
 }
 
 #[derive(Deserialize)]
@@ -611,6 +652,19 @@ pub(crate) async fn handle_agent_request(
             )
             .await;
         }
+        AgentAction::FsRawUpload { query } => {
+            handle_agent_fs_raw_upload(
+                &mut client,
+                &state,
+                &route.sandbox_id,
+                expected_tenant.as_deref(),
+                &query,
+                leftover,
+                headers.content_length,
+                headers.is_chunked,
+            )
+            .await;
+        }
         action => {
             let body = match read_http_body(
                 &mut client,
@@ -688,6 +742,26 @@ pub(crate) async fn handle_agent_request(
                     )
                     .await;
                 }
+                AgentAction::FsRemove => {
+                    handle_agent_fs_remove(
+                        &mut client,
+                        &state,
+                        &route.sandbox_id,
+                        expected_tenant.as_deref(),
+                        &body,
+                    )
+                    .await;
+                }
+                AgentAction::FsRawDownload { query } => {
+                    handle_agent_fs_raw_download(
+                        &mut client,
+                        &state,
+                        &route.sandbox_id,
+                        expected_tenant.as_deref(),
+                        &query,
+                    )
+                    .await;
+                }
                 AgentAction::FsStat => {
                     handle_agent_fs_stat(
                         &mut client,
@@ -739,6 +813,7 @@ pub(crate) async fn handle_agent_request(
                     .await;
                 }
                 AgentAction::ArchiveUpload { .. }
+                | AgentAction::FsRawUpload { .. }
                 | AgentAction::Pty { .. }
                 | AgentAction::Stdio { .. }
                 | AgentAction::CodexExecServer => {}
@@ -1235,6 +1310,343 @@ async fn handle_agent_fs_write(
                 502,
                 "Bad Gateway",
                 "unexpected guest-agent reply for WriteFile",
+            )
+            .await;
+        }
+    }
+}
+
+async fn handle_agent_fs_remove(
+    client: &mut TcpStream,
+    state: &EdgeProxyState,
+    sandbox_id: &str,
+    expected_tenant: Option<&str>,
+    body: &[u8],
+) {
+    let req: FsRemoveHttpRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(err) => {
+            let _ = send_simple_response(
+                client,
+                400,
+                "Bad Request",
+                &format!("invalid fs/remove JSON: {err}"),
+            )
+            .await;
+            return;
+        }
+    };
+    let reply = match execute_single_guest_rpc_with_intent(
+        state,
+        sandbox_id,
+        expected_tenant,
+        DormantRequestIntent::LiveComputeRequired,
+        GuestPayload::RemovePath {
+            path: req.path,
+            recursive: req.recursive,
+        },
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err((status, reason, msg)) => {
+            let _ = send_simple_response(client, status, reason, &msg).await;
+            return;
+        }
+    };
+    state.stats.agent_fs_total.fetch_add(1, Ordering::Relaxed);
+    match reply {
+        GuestPayload::PathRemoved { removed } => {
+            let json = serde_json::json!({ "removed": removed }).to_string();
+            let _ = send_edge_agent_json(client, 200, "OK", &json).await;
+        }
+        GuestPayload::Error { code, message } => {
+            let json = serde_json::json!({ "code": code, "error": message }).to_string();
+            let _ = send_json_response(client, 400, "Bad Request", &json).await;
+        }
+        _ => {
+            let _ = send_simple_response(
+                client,
+                502,
+                "Bad Gateway",
+                "unexpected guest-agent reply for RemovePath",
+            )
+            .await;
+        }
+    }
+}
+
+async fn handle_agent_fs_raw_download(
+    client: &mut TcpStream,
+    state: &EdgeProxyState,
+    sandbox_id: &str,
+    expected_tenant: Option<&str>,
+    query: &str,
+) {
+    const RAW_COPY_BUF_BYTES: usize = 262_144;
+    let Some(path) = query_param_decoded(query, "path").filter(|p| p.starts_with('/')) else {
+        let _ = send_simple_response(
+            client,
+            400,
+            "Bad Request",
+            "missing or invalid absolute query parameter `path`",
+        )
+        .await;
+        return;
+    };
+    let max_bytes = query_param_decoded(query, "max_bytes").and_then(|v| v.parse::<u64>().ok());
+    let (mut mux, _) = match open_agent_stream_with_intent(
+        state,
+        sandbox_id,
+        expected_tenant,
+        DormantRequestIntent::LiveComputeRequired,
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err((status, reason, msg)) => {
+            let _ = send_simple_response(client, status, reason, &msg).await;
+            return;
+        }
+    };
+    let request_id = next_request_id();
+    let frame = GuestFrame {
+        version: GUEST_PROTOCOL_VERSION,
+        request_id,
+        payload: GuestPayload::RawFileDownload { path, max_bytes },
+    };
+    if let Err(err) = write_guest_frame(&mut mux, &frame).await {
+        let _ = send_simple_response(
+            client,
+            502,
+            "Bad Gateway",
+            &format!("write raw file download frame failed: {err}"),
+        )
+        .await;
+        return;
+    }
+    let reply = match read_guest_frame(&mut mux).await {
+        Ok(f) => f,
+        Err(err) => {
+            let _ = send_simple_response(
+                client,
+                502,
+                "Bad Gateway",
+                &format!("read raw file download reply failed: {err}"),
+            )
+            .await;
+            return;
+        }
+    };
+    state.stats.agent_fs_total.fetch_add(1, Ordering::Relaxed);
+    match reply.payload {
+        GuestPayload::RawFileReady { bytes } => {
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {bytes}\r\nCache-Control: no-cache\r\nX-Mabox-Data-Plane: edge-direct\r\nConnection: close\r\n\r\n"
+            );
+            if client.write_all(head.as_bytes()).await.is_err() {
+                return;
+            }
+            let mut src =
+                tokio::io::BufReader::with_capacity(RAW_COPY_BUF_BYTES, (&mut mux).take(bytes));
+            let _ = timeout(RPC_IO_TIMEOUT, tokio::io::copy_buf(&mut src, client)).await;
+            let _ = client.flush().await;
+        }
+        GuestPayload::Error { code, message } => {
+            let json = serde_json::json!({ "code": code, "error": message }).to_string();
+            let _ = send_json_response(client, 400, "Bad Request", &json).await;
+        }
+        _ => {
+            let _ = send_simple_response(
+                client,
+                502,
+                "Bad Gateway",
+                "unexpected guest-agent reply for RawFileDownload",
+            )
+            .await;
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+async fn handle_agent_fs_raw_upload(
+    client: &mut TcpStream,
+    state: &EdgeProxyState,
+    sandbox_id: &str,
+    expected_tenant: Option<&str>,
+    query: &str,
+    leftover: Vec<u8>,
+    content_length: Option<usize>,
+    is_chunked: bool,
+) {
+    const RAW_COPY_BUF_BYTES: usize = 262_144;
+    if content_length.is_some() && is_chunked {
+        let _ = send_simple_response(
+            client,
+            400,
+            "Bad Request",
+            "conflicting Content-Length and Transfer-Encoding headers",
+        )
+        .await;
+        return;
+    }
+    if is_chunked {
+        let _ = send_simple_response(
+            client,
+            411,
+            "Length Required",
+            "PUT /fs/raw requires Content-Length",
+        )
+        .await;
+        return;
+    }
+    let Some(path) = query_param_decoded(query, "path").filter(|p| p.starts_with('/')) else {
+        let _ = send_simple_response(
+            client,
+            400,
+            "Bad Request",
+            "missing or invalid absolute query parameter `path`",
+        )
+        .await;
+        return;
+    };
+    let create_parents = query_param_decoded(query, "create_parents")
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let mode = query_param_decoded(query, "mode").and_then(|v| v.parse::<u32>().ok());
+    let max_bytes = query_param_decoded(query, "max_bytes").and_then(|v| v.parse::<u64>().ok());
+    let effective_limit = max_bytes
+        .and_then(|v| usize::try_from(v).ok())
+        .map_or(MAX_AGENT_ARCHIVE_BYTES, |v| v.min(MAX_AGENT_ARCHIVE_BYTES));
+
+    let total_bytes = content_length.unwrap_or(leftover.len());
+    if total_bytes > effective_limit {
+        let _ = send_simple_response(
+            client,
+            413,
+            "Payload Too Large",
+            &format!("raw upload exceeds {effective_limit} bytes"),
+        )
+        .await;
+        return;
+    }
+
+    let (mut mux, _) = match open_agent_stream_with_intent(
+        state,
+        sandbox_id,
+        expected_tenant,
+        DormantRequestIntent::LiveComputeRequired,
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err((status, reason, msg)) => {
+            let _ = send_simple_response(client, status, reason, &msg).await;
+            return;
+        }
+    };
+    let request_id = next_request_id();
+    let start_frame = GuestFrame {
+        version: GUEST_PROTOCOL_VERSION,
+        request_id,
+        payload: GuestPayload::RawFileUpload {
+            path,
+            bytes: total_bytes as u64,
+            mode,
+            create_parents,
+        },
+    };
+    if let Err(err) = write_guest_frame(&mut mux, &start_frame).await {
+        let _ = send_simple_response(
+            client,
+            502,
+            "Bad Gateway",
+            &format!("write raw file upload header failed: {err}"),
+        )
+        .await;
+        return;
+    }
+
+    let take = leftover.len().min(total_bytes);
+    if let Err(err) = mux.write_all(&leftover[..take]).await {
+        let _ = send_simple_response(
+            client,
+            502,
+            "Bad Gateway",
+            &format!("write raw file upload leftover failed: {err}"),
+        )
+        .await;
+        return;
+    }
+    let remaining = total_bytes.saturating_sub(take);
+    let mut src = tokio::io::BufReader::with_capacity(
+        RAW_COPY_BUF_BYTES,
+        (&mut *client).take(remaining as u64),
+    );
+    match timeout(RPC_IO_TIMEOUT, tokio::io::copy_buf(&mut src, &mut mux)).await {
+        Ok(Ok(copied)) if copied == remaining as u64 => {}
+        Ok(Ok(_)) => {
+            let _ = send_simple_response(client, 400, "Bad Request", "truncated HTTP body").await;
+            return;
+        }
+        Ok(Err(err)) => {
+            let _ = send_simple_response(
+                client,
+                502,
+                "Bad Gateway",
+                &format!("raw file upload stream failed: {err}"),
+            )
+            .await;
+            return;
+        }
+        Err(_) => {
+            let _ = send_simple_response(
+                client,
+                408,
+                "Request Timeout",
+                "timed out streaming raw file upload body",
+            )
+            .await;
+            return;
+        }
+    }
+    if let Err(err) = mux.flush().await {
+        let _ = send_simple_response(
+            client,
+            502,
+            "Bad Gateway",
+            &format!("flush raw file upload failed: {err}"),
+        )
+        .await;
+        return;
+    }
+
+    state.stats.agent_fs_total.fetch_add(1, Ordering::Relaxed);
+    match read_guest_frame(&mut mux).await {
+        Ok(resp) => match resp.payload {
+            GuestPayload::FileWritten { bytes } => {
+                let json = serde_json::json!({ "bytes": bytes }).to_string();
+                let _ = send_edge_agent_json(client, 200, "OK", &json).await;
+            }
+            GuestPayload::Error { code, message } => {
+                let json = serde_json::json!({ "code": code, "error": message }).to_string();
+                let _ = send_json_response(client, 400, "Bad Request", &json).await;
+            }
+            _ => {
+                let _ = send_simple_response(
+                    client,
+                    502,
+                    "Bad Gateway",
+                    "unexpected guest-agent reply for RawFileUpload",
+                )
+                .await;
+            }
+        },
+        Err(err) => {
+            let _ = send_simple_response(
+                client,
+                502,
+                "Bad Gateway",
+                &format!("read raw file upload reply failed: {err}"),
             )
             .await;
         }
@@ -5273,6 +5685,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn spawn_archive_counting_guest_mock()
     -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -5354,6 +5767,106 @@ mod tests {
                                 .await;
                                 break;
                             }
+                            GuestPayload::RawFileUpload { path, bytes, .. } => {
+                                let req_id = frame.request_id;
+                                if path == "/fail" {
+                                    let _ = write_guest_frame(
+                                        &mut stream,
+                                        &GuestFrame {
+                                            version: GUEST_PROTOCOL_VERSION,
+                                            request_id: req_id,
+                                            payload: GuestPayload::Error {
+                                                code: "fs_error".to_owned(),
+                                                message: "denied".to_owned(),
+                                            },
+                                        },
+                                    )
+                                    .await;
+                                    break;
+                                }
+                                let mut buf = vec![0_u8; usize::try_from(bytes).unwrap_or(0)];
+                                if matches!(
+                                    timeout(
+                                        Duration::from_millis(500),
+                                        stream.read_exact(&mut buf),
+                                    )
+                                    .await,
+                                    Ok(Ok(_))
+                                ) {
+                                    let _ = write_guest_frame(
+                                        &mut stream,
+                                        &GuestFrame {
+                                            version: GUEST_PROTOCOL_VERSION,
+                                            request_id: req_id,
+                                            payload: GuestPayload::FileWritten { bytes },
+                                        },
+                                    )
+                                    .await;
+                                }
+                                break;
+                            }
+                            GuestPayload::RawFileDownload { path, .. } => {
+                                let req_id = frame.request_id;
+                                if path == "/missing" {
+                                    let _ = write_guest_frame(
+                                        &mut stream,
+                                        &GuestFrame {
+                                            version: GUEST_PROTOCOL_VERSION,
+                                            request_id: req_id,
+                                            payload: GuestPayload::Error {
+                                                code: "fs_error".to_owned(),
+                                                message: "not found".to_owned(),
+                                            },
+                                        },
+                                    )
+                                    .await;
+                                    break;
+                                }
+                                let data = if path == "/empty" {
+                                    Vec::new()
+                                } else {
+                                    vec![0x5A_u8; 5 * 1024 * 1024]
+                                };
+                                let _ = write_guest_frame(
+                                    &mut stream,
+                                    &GuestFrame {
+                                        version: GUEST_PROTOCOL_VERSION,
+                                        request_id: req_id,
+                                        payload: GuestPayload::RawFileReady {
+                                            bytes: data.len() as u64,
+                                        },
+                                    },
+                                )
+                                .await;
+                                if !data.is_empty() {
+                                    let _ = stream.write_all(&data).await;
+                                }
+                                let _ = stream.flush().await;
+                                break;
+                            }
+                            GuestPayload::RemovePath { path, recursive } => {
+                                let req_id = frame.request_id;
+                                let payload = if path == "/" {
+                                    GuestPayload::Error {
+                                        code: "fs_error".to_owned(),
+                                        message: "root forbidden".to_owned(),
+                                    }
+                                } else {
+                                    GuestPayload::PathRemoved {
+                                        removed: !recursive || path != "/absent",
+                                    }
+                                };
+                                let _ = write_guest_frame(
+                                    &mut stream,
+                                    &GuestFrame {
+                                        version: GUEST_PROTOCOL_VERSION,
+                                        request_id: req_id,
+                                        payload,
+                                    },
+                                )
+                                .await;
+                                break;
+                            }
                             _ => break,
                         }
                     }
@@ -5388,6 +5901,7 @@ mod tests {
             client.write_all(b"0\r\n\r\n").await.expect("final chunk");
         }
         client.flush().await.expect("flush");
+        let _ = client.shutdown().await;
         let mut raw = Vec::new();
         client.read_to_end(&mut raw).await.expect("read resp");
         String::from_utf8_lossy(&raw).into_owned()
@@ -5505,6 +6019,241 @@ mod tests {
         );
         let (_, body_dl) = text_dl.split_once("\r\n\r\n").expect("split download");
         assert_eq!(body_dl, "5\r\nhello\r\n6\r\n-world\r\n0\r\n\r\n");
+
+        // 5. Raw file upload (5 MiB > 4 MiB body limit), zero-byte, CL+TE 400, chunked 411, oversize 413, guest error 400.
+        let raw_up_head = format!(
+            "PUT /_mabox/agent/sb-arch/fs/raw?path=%2Ftmp%2Fblob.bin&create_parents=true&mode=420 HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Authorization: Bearer edge-secret\r\n\
+             Content-Length: {payload_len}\r\n\
+             Connection: close\r\n\r\n"
+        );
+        let raw_up_resp =
+            send_archive_http_request(edge.public_addr(), &raw_up_head, &[&payload], false).await;
+        assert!(
+            raw_up_resp.starts_with("HTTP/1.1 200"),
+            "expected 200 on raw upload, got: {raw_up_resp}"
+        );
+        let (_, raw_up_body) = raw_up_resp.split_once("\r\n\r\n").expect("split raw up");
+        let raw_up_json: serde_json::Value =
+            serde_json::from_str(raw_up_body.trim()).expect("raw up json");
+        assert_eq!(raw_up_json["bytes"], payload_len as u64);
+
+        let raw_cl_te = "PUT /_mabox/agent/sb-arch/fs/raw?path=%2Ftmp%2Fx HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Authorization: Bearer edge-secret\r\n\
+             Content-Length: 4\r\n\
+             Transfer-Encoding: chunked\r\n\
+             Connection: close\r\n\r\n";
+        assert!(
+            send_archive_http_request(edge.public_addr(), raw_cl_te, &[], false)
+                .await
+                .starts_with("HTTP/1.1 400")
+        );
+
+        let raw_chunked = "PUT /_mabox/agent/sb-arch/fs/raw?path=%2Ftmp%2Fx HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Authorization: Bearer edge-secret\r\n\
+             Transfer-Encoding: chunked\r\n\
+             Connection: close\r\n\r\n";
+        assert!(
+            send_archive_http_request(edge.public_addr(), raw_chunked, &[], false)
+                .await
+                .starts_with("HTTP/1.1 411")
+        );
+
+        let raw_oversize = "PUT /_mabox/agent/sb-arch/fs/raw?path=%2Ftmp%2Fx&max_bytes=10 HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Authorization: Bearer edge-secret\r\n\
+             Content-Length: 11\r\n\
+             Connection: close\r\n\r\n";
+        assert!(
+            send_archive_http_request(edge.public_addr(), raw_oversize, &[], false)
+                .await
+                .starts_with("HTTP/1.1 413")
+        );
+
+        let raw_exact_limit = "PUT /_mabox/agent/sb-arch/fs/raw?path=%2Ftmp%2Fx&max_bytes=10 HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Authorization: Bearer edge-secret\r\n\
+             Content-Length: 10\r\n\
+             Connection: close\r\n\r\n";
+        assert!(
+            send_archive_http_request(edge.public_addr(), raw_exact_limit, &[b"0123456789"], false)
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+
+        // Truncated raw upload body (Content-Length: 100, only 3 bytes sent before EOF) returns 400.
+        let mut trunc_client = TcpStream::connect(edge.public_addr())
+            .await
+            .expect("connect trunc");
+        trunc_client
+            .write_all(
+                b"PUT /_mabox/agent/sb-arch/fs/raw?path=%2Ftmp%2Fx HTTP/1.1\r\n\
+                  Host: localhost\r\n\
+                  Authorization: Bearer edge-secret\r\n\
+                  Content-Length: 100\r\n\
+                  Connection: close\r\n\r\nabc",
+            )
+            .await
+            .expect("write trunc");
+        trunc_client.shutdown().await.expect("shutdown write");
+        let mut trunc_resp = Vec::new();
+        trunc_client
+            .read_to_end(&mut trunc_resp)
+            .await
+            .expect("read trunc resp");
+        assert!(
+            String::from_utf8_lossy(&trunc_resp).starts_with("HTTP/1.1 400"),
+            "expected 400 on truncated raw upload"
+        );
+
+        let raw_bad_path = "PUT /_mabox/agent/sb-arch/fs/raw?path=relative HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Authorization: Bearer edge-secret\r\n\
+             Content-Length: 0\r\n\
+             Connection: close\r\n\r\n";
+        assert!(
+            send_archive_http_request(edge.public_addr(), raw_bad_path, &[], false)
+                .await
+                .starts_with("HTTP/1.1 400")
+        );
+
+        let raw_guest_err = "PUT /_mabox/agent/sb-arch/fs/raw?path=%2Ffail HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Authorization: Bearer edge-secret\r\n\
+             Content-Length: 0\r\n\
+             Connection: close\r\n\r\n";
+        assert!(
+            send_archive_http_request(edge.public_addr(), raw_guest_err, &[], false)
+                .await
+                .starts_with("HTTP/1.1 400")
+        );
+
+        // 6. Raw file download (5 MiB binary + 0-byte + invalid path + guest 400 error).
+        let raw_dl_head = "GET /_mabox/agent/sb-arch/fs/raw?path=%2Ftmp%2Fblob.bin HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Authorization: Bearer edge-secret\r\n\
+             Connection: close\r\n\r\n";
+        let mut dl_client = TcpStream::connect(edge.public_addr())
+            .await
+            .expect("connect");
+        dl_client
+            .write_all(raw_dl_head.as_bytes())
+            .await
+            .expect("write");
+        let mut dl_raw = Vec::new();
+        dl_client.read_to_end(&mut dl_raw).await.expect("read");
+        let split_idx = dl_raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("header separator");
+        let dl_hdr = std::str::from_utf8(&dl_raw[..split_idx]).expect("utf8 hdr");
+        assert!(dl_hdr.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(dl_hdr.contains(&format!("Content-Length: {payload_len}\r\n")));
+        let dl_body = &dl_raw[split_idx + 4..];
+        assert_eq!(dl_body.len(), payload_len);
+        assert!(dl_body.iter().all(|&b| b == 0x5A));
+
+        let raw_dl_empty = "GET /_mabox/agent/sb-arch/fs/raw?path=%2Fempty HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Authorization: Bearer edge-secret\r\n\
+             Connection: close\r\n\r\n";
+        let empty_resp =
+            send_archive_http_request(edge.public_addr(), raw_dl_empty, &[], false).await;
+        assert!(empty_resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(empty_resp.contains("Content-Length: 0\r\n"));
+
+        let raw_dl_missing = "GET /_mabox/agent/sb-arch/fs/raw?path=%2Fmissing HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Authorization: Bearer edge-secret\r\n\
+             Connection: close\r\n\r\n";
+        assert!(
+            send_archive_http_request(edge.public_addr(), raw_dl_missing, &[], false)
+                .await
+                .starts_with("HTTP/1.1 400")
+        );
+
+        let raw_dl_bad = "GET /_mabox/agent/sb-arch/fs/raw?path=relative HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Authorization: Bearer edge-secret\r\n\
+             Connection: close\r\n\r\n";
+        assert!(
+            send_archive_http_request(edge.public_addr(), raw_dl_bad, &[], false)
+                .await
+                .starts_with("HTTP/1.1 400")
+        );
+
+        // 7. POST /fs/remove (removed=true, removed=false, guest error 400, bad JSON 400).
+        let rm_ok_body = r#"{"path":"/tmp/x","recursive":true}"#;
+        let rm_ok_head = format!(
+            "POST /_mabox/agent/sb-arch/fs/remove HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Authorization: Bearer edge-secret\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n",
+            rm_ok_body.len()
+        );
+        let rm_ok_resp = send_archive_http_request(
+            edge.public_addr(),
+            &rm_ok_head,
+            &[rm_ok_body.as_bytes()],
+            false,
+        )
+        .await;
+        assert!(rm_ok_resp.starts_with("HTTP/1.1 200"));
+        assert!(rm_ok_resp.contains("\"removed\":true"));
+
+        let rm_abs_body = r#"{"path":"/absent","recursive":true}"#;
+        let rm_abs_head = format!(
+            "POST /_mabox/agent/sb-arch/fs/remove HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Authorization: Bearer edge-secret\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n",
+            rm_abs_body.len()
+        );
+        let rm_abs_resp = send_archive_http_request(
+            edge.public_addr(),
+            &rm_abs_head,
+            &[rm_abs_body.as_bytes()],
+            false,
+        )
+        .await;
+        assert!(rm_abs_resp.starts_with("HTTP/1.1 200"));
+        assert!(rm_abs_resp.contains("\"removed\":false"));
+
+        let rm_root_body = r#"{"path":"/","recursive":true}"#;
+        let rm_root_head = format!(
+            "POST /_mabox/agent/sb-arch/fs/remove HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Authorization: Bearer edge-secret\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n",
+            rm_root_body.len()
+        );
+        assert!(
+            send_archive_http_request(
+                edge.public_addr(),
+                &rm_root_head,
+                &[rm_root_body.as_bytes()],
+                false
+            )
+            .await
+            .starts_with("HTTP/1.1 400")
+        );
+
+        let rm_bad_head = "POST /_mabox/agent/sb-arch/fs/remove HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Authorization: Bearer edge-secret\r\n\
+             Content-Length: 3\r\n\
+             Connection: close\r\n\r\n";
+        assert!(
+            send_archive_http_request(edge.public_addr(), rm_bad_head, &[b"bad"], false)
+                .await
+                .starts_with("HTTP/1.1 400")
+        );
 
         live_task.abort();
         edge.shutdown();

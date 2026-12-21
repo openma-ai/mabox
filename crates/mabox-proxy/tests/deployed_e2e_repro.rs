@@ -647,11 +647,12 @@ async fn e2e_bug33_worker_tcp_tunnel_detaches_stream_on_recv_credit_violation() 
     assert_eq!(ft, FRAME_OPEN_OK);
     assert_eq!(sid, 7);
 
-    // Max possible cumulative credit is 512 KiB (256 KiB initial + at most 2 * 128 KiB
-    // replenishments before the 257 KiB combined buffer fills and blocks). Sending 10 * 64 KiB
-    // (640 KiB) + 6 follow-up frames guarantees >= 8 frames exceed recv_window on every OS.
+    // Exceed INITIAL_STREAM_WINDOW plus any buffered OS socket replenishments before the
+    // stalled backend blocks, then send follow-up frames to assert single-RST enforcement.
     let block = vec![b'X'; 64 * 1024];
-    for _ in 0..10 {
+    let overflow_blocks =
+        (mabox_proxy::ingress_tunnel::INITIAL_STREAM_WINDOW as usize / block.len()) * 2 + 4;
+    for _ in 0..overflow_blocks {
         write_mux_frame(&mut edge_sock, FRAME_DATA, 7, &block).await;
     }
     for _ in 0..6 {

@@ -1323,6 +1323,39 @@ pub enum Payload {
         total_bytes: u64,
         entries: u64,
     },
+    /// Requests a raw unframed binary file download (no tar, no per-chunk framing).
+    /// After [`Payload::RawFileReady`] is written, exact `bytes` raw file bytes
+    /// immediately follow on the stream.
+    RawFileDownload {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<u64>,
+    },
+    /// Confirms that exact `bytes` raw file bytes immediately follow this frame.
+    RawFileReady {
+        bytes: u64,
+    },
+    /// Begins a raw unframed binary file upload (no tar, no per-chunk framing).
+    /// Exact `bytes` raw payload bytes immediately follow this frame; the guest
+    /// replies with [`Payload::FileWritten`] or [`Payload::Error`].
+    RawFileUpload {
+        path: String,
+        bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<u32>,
+        #[serde(default)]
+        create_parents: bool,
+    },
+    /// Removes a file, symlink, or directory inside the sandbox.
+    RemovePath {
+        path: String,
+        #[serde(default)]
+        recursive: bool,
+    },
+    /// Response to [`Payload::RemovePath`].
+    PathRemoved {
+        removed: bool,
+    },
     Status,
     Renew {
         requested_until_unix_ms: u64,
@@ -2878,5 +2911,42 @@ mod tests {
             .is_err(),
             "binary chunk exceeding MAX_FRAME_BYTES must fail closed"
         );
+    }
+
+    #[test]
+    fn raw_file_and_remove_path_payloads_round_trip() {
+        let frames = [
+            Frame::new(
+                101,
+                Payload::RawFileDownload {
+                    path: "/tmp/blob.bin".to_owned(),
+                    max_bytes: Some(67_108_864),
+                },
+            ),
+            Frame::new(102, Payload::RawFileReady { bytes: 67_108_864 }),
+            Frame::new(
+                103,
+                Payload::RawFileUpload {
+                    path: "/tmp/out.bin".to_owned(),
+                    bytes: 1_048_576,
+                    mode: Some(0o644),
+                    create_parents: true,
+                },
+            ),
+            Frame::new(
+                104,
+                Payload::RemovePath {
+                    path: "/tmp/out.bin".to_owned(),
+                    recursive: true,
+                },
+            ),
+            Frame::new(105, Payload::PathRemoved { removed: true }),
+        ];
+        for frame in &frames {
+            let mut wire = Vec::new();
+            write_frame(&mut wire, frame).expect("encode payload");
+            let decoded = read_frame(&mut wire.as_slice()).expect("decode payload");
+            assert_eq!(&decoded, frame);
+        }
     }
 }

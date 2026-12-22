@@ -2872,6 +2872,7 @@ async fn handle_public_connection(
         let mut is_websocket_upgrade = false;
         let mut ws_key: Option<String> = None;
         let mut ws_protocols: Option<String> = None;
+        let mut range_header: Option<String> = None;
 
         for hdr in req.headers.iter() {
             let val = String::from_utf8_lossy(hdr.value).trim().to_owned();
@@ -2938,6 +2939,8 @@ async fn handle_public_connection(
                     }
                     None => ws_protocols = Some(val),
                 }
+            } else if hdr.name.eq_ignore_ascii_case("range") {
+                range_header = Some(val);
             }
         }
 
@@ -2968,6 +2971,7 @@ async fn handle_public_connection(
                     is_websocket_upgrade,
                     ws_key,
                     ws_protocols,
+                    range: range_header,
                 },
                 leftover,
                 state,

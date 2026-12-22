@@ -707,6 +707,268 @@ class MaboxHttpClient {
     });
   }
 
+  /**
+   * Downloads a single byte range `[start, endInclusive]` directly into `target`
+   * at offset `start` with zero intermediate concatenation.
+   */
+  private edgeDownloadRangeInto(
+    reqPath: string,
+    target: Buffer,
+    start: number,
+    endInclusive: number,
+    timeoutMs: number,
+  ): Promise<void> {
+    if (!this.edgeBaseUrl || !this.edgeAgent) {
+      return Promise.reject(new Error('MABOX_EDGE_URL is not configured'));
+    }
+    const targetBase = this.edgeBaseUrl;
+    const targetAgent = this.edgeAgent;
+    const expectedLen = endInclusive - start + 1;
+
+    return new Promise((resolve, reject) => {
+      const headers: Record<string, string | number> = {
+        Accept: 'application/octet-stream, */*',
+        Range: `bytes=${start}-${endInclusive}`,
+      };
+      if (this.apiToken) {
+        headers['Authorization'] = `Bearer ${this.apiToken}`;
+      }
+      const isHttps = targetBase.protocol === 'https:';
+      const mod = isHttps ? https : http;
+      const request = mod.request(
+        {
+          hostname: targetBase.hostname,
+          port: targetBase.port || (isHttps ? 443 : 80),
+          path: reqPath,
+          method: 'GET',
+          headers,
+          agent: targetAgent,
+          timeout: timeoutMs,
+        },
+        (res) => {
+          const code = res.statusCode ?? 0;
+          if (code !== 206) {
+            const errChunks: Buffer[] = [];
+            res.on('data', (c: Buffer) => errChunks.push(c));
+            res.on('end', () => {
+              const err = new Error(
+                `HTTP ${code} Range GET ${reqPath} (${start}-${endInclusive}): ${Buffer.concat(errChunks).toString('utf8').slice(0, 300)}`,
+              ) as Error & { statusCode?: number };
+              err.statusCode = code;
+              reject(err);
+            });
+            return;
+          }
+          let copied = 0;
+          res.on('data', (c: Buffer) => {
+            if (copied + c.length > expectedLen) {
+              request.destroy(
+                new Error(
+                  `Range GET ${reqPath} (${start}-${endInclusive}) overflowed expected ${expectedLen} bytes`,
+                ),
+              );
+              return;
+            }
+            c.copy(target, start + copied);
+            copied += c.length;
+          });
+          res.on('end', () => {
+            if (copied !== expectedLen) {
+              reject(
+                new Error(
+                  `Range GET ${reqPath} (${start}-${endInclusive}) truncated: got ${copied}/${expectedLen} bytes`,
+                ),
+              );
+              return;
+            }
+            resolve();
+          });
+          res.on('error', reject);
+        },
+      );
+      request.on('timeout', () => {
+        request.destroy(
+          new Error(`Timeout after ${timeoutMs}ms on Range GET ${reqPath} (${start}-${endInclusive})`),
+        );
+      });
+      request.on('error', reject);
+      request.end();
+    });
+  }
+
+  /**
+   * Zero-HEAD striped raw binary file download using RFC 9110 `Range` requests:
+   * - Files <= 4 MiB (or older Edge binaries ignoring `Range`) complete in 1 RTT.
+   * - Files > 4 MiB learn `totalSize` from the initial `206 Content-Range` header
+   *   and immediately fan out up to 4 parallel `Range` streams directly into a
+   *   single preallocated `Buffer`.
+   */
+  edgeDownloadRawFileStriped(reqPath: string, timeoutMs = 300_000): Promise<Buffer> {
+    if (!this.edgeBaseUrl || !this.edgeAgent) {
+      return Promise.reject(new Error('MABOX_EDGE_URL is not configured'));
+    }
+    const INITIAL_SLICE_BYTES = 4 * 1024 * 1024;
+    const MAX_PARALLEL_REMAINDER = 4;
+    const MIN_SLICE_BYTES = 2 * 1024 * 1024;
+    const targetBase = this.edgeBaseUrl;
+    const targetAgent = this.edgeAgent;
+
+    return new Promise((resolve, reject) => {
+      const headers: Record<string, string | number> = {
+        Accept: 'application/octet-stream, */*',
+        Range: `bytes=0-${INITIAL_SLICE_BYTES - 1}`,
+      };
+      if (this.apiToken) {
+        headers['Authorization'] = `Bearer ${this.apiToken}`;
+      }
+      const isHttps = targetBase.protocol === 'https:';
+      const mod = isHttps ? https : http;
+      const request = mod.request(
+        {
+          hostname: targetBase.hostname,
+          port: targetBase.port || (isHttps ? 443 : 80),
+          path: reqPath,
+          method: 'GET',
+          headers,
+          agent: targetAgent,
+          timeout: timeoutMs,
+        },
+        (res) => {
+          const code = res.statusCode ?? 0;
+          const contentRange = String(res.headers['content-range'] ?? '');
+
+          // RFC 9110: empty (0-byte) files reply 416 with `Content-Range: bytes */0`.
+          if (code === 416 && /^bytes\s+\*\/0$/i.test(contentRange.trim())) {
+            res.resume();
+            res.on('end', () => resolve(Buffer.alloc(0)));
+            res.on('error', reject);
+            return;
+          }
+
+          if (code === 206) {
+            const m = /^bytes\s+0-(\d+)\/(\d+)$/i.exec(contentRange.trim());
+            if (m) {
+              const firstEnd = Number(m[1]);
+              const totalSize = Number(m[2]);
+              const firstLen = firstEnd + 1;
+              if (
+                Number.isSafeInteger(totalSize) &&
+                totalSize > 0 &&
+                totalSize <= EDGE_ARCHIVE_MAX_BYTES &&
+                firstLen > 0 &&
+                firstLen <= totalSize
+              ) {
+                const out = Buffer.allocUnsafe(totalSize);
+                let firstCopied = 0;
+
+                const remainderPromises: Promise<void>[] = [];
+                if (firstLen < totalSize) {
+                  const remaining = totalSize - firstLen;
+                  const stripeCount = Math.min(
+                    MAX_PARALLEL_REMAINDER,
+                    Math.max(1, Math.ceil(remaining / MIN_SLICE_BYTES)),
+                  );
+                  const baseSlice = Math.floor(remaining / stripeCount);
+                  let cursor = firstLen;
+                  for (let i = 0; i < stripeCount; i += 1) {
+                    const endInclusive =
+                      i === stripeCount - 1 ? totalSize - 1 : cursor + baseSlice - 1;
+                    remainderPromises.push(
+                      this.edgeDownloadRangeInto(reqPath, out, cursor, endInclusive, timeoutMs),
+                    );
+                    cursor = endInclusive + 1;
+                  }
+                }
+
+                const firstDone = new Promise<void>((resFirst, rejFirst) => {
+                  res.on('data', (c: Buffer) => {
+                    if (firstCopied + c.length > firstLen) {
+                      request.destroy(
+                        new Error(
+                          `Initial Range GET ${reqPath} overflowed expected ${firstLen} bytes`,
+                        ),
+                      );
+                      return;
+                    }
+                    c.copy(out, firstCopied);
+                    firstCopied += c.length;
+                  });
+                  res.on('end', () => {
+                    if (firstCopied !== firstLen) {
+                      rejFirst(
+                        new Error(
+                          `Initial Range GET ${reqPath} truncated: got ${firstCopied}/${firstLen} bytes`,
+                        ),
+                      );
+                      return;
+                    }
+                    resFirst();
+                  });
+                  res.on('error', rejFirst);
+                });
+
+                Promise.all([firstDone, ...remainderPromises])
+                  .then(() => resolve(out))
+                  .catch(reject);
+                return;
+              }
+            }
+          }
+
+          // 200 OK (full file or legacy proxy) or error path.
+          const clHeader = res.headers['content-length'];
+          const expectedLen =
+            code >= 200 && code < 300 && typeof clHeader === 'string' && /^\d+$/.test(clHeader)
+              ? Number(clHeader)
+              : -1;
+          let prealloc: Buffer | undefined =
+            expectedLen > 0 && expectedLen <= EDGE_ARCHIVE_MAX_BYTES
+              ? Buffer.allocUnsafe(expectedLen)
+              : undefined;
+          let preallocOffset = 0;
+          const respChunks: Buffer[] = [];
+          res.on('data', (c: Buffer) => {
+            if (prealloc) {
+              if (preallocOffset + c.length <= prealloc.length) {
+                c.copy(prealloc, preallocOffset);
+                preallocOffset += c.length;
+                return;
+              }
+              if (preallocOffset > 0) {
+                respChunks.push(prealloc.subarray(0, preallocOffset));
+              }
+              prealloc = undefined;
+            }
+            respChunks.push(c);
+          });
+          res.on('end', () => {
+            const buf =
+              prealloc && preallocOffset === prealloc.length
+                ? prealloc
+                : prealloc && preallocOffset > 0
+                  ? prealloc.subarray(0, preallocOffset)
+                  : Buffer.concat(respChunks);
+            if (code >= 200 && code < 300) {
+              resolve(buf);
+            } else {
+              const err = new Error(
+                `HTTP ${code} GET ${reqPath}: ${buf.toString('utf8').slice(0, 500)}`,
+              ) as Error & { statusCode?: number };
+              err.statusCode = code;
+              reject(err);
+            }
+          });
+          res.on('error', reject);
+        },
+      );
+      request.on('timeout', () => {
+        request.destroy(new Error(`Timeout after ${timeoutMs}ms on GET ${reqPath}`));
+      });
+      request.on('error', reject);
+      request.end();
+    });
+  }
+
   /** Download raw binary response body (e.g. streaming tar archive) from an Edge endpoint. */
   edgeDownloadBytes(reqPath: string, timeoutMs = 300_000): Promise<Buffer> {
     if (!this.edgeBaseUrl || !this.edgeAgent) {
@@ -1117,10 +1379,10 @@ function makeSandboxHandle(client: MaboxHttpClient, sbId: string, assignedNodeId
 
   const readFileBuffer = async (absPath: string): Promise<Buffer> => {
     if (client.hasEdgeDataPlane) {
-      // Fast path: raw unframed binary passthrough (`GET /fs/raw` with exact Content-Length).
+      // Fast path: raw unframed binary passthrough (`GET /fs/raw` with RFC 9110 Range striping).
       try {
         return await withTransientEdgeRetry(() =>
-          client.edgeDownloadBytes(
+          client.edgeDownloadRawFileStriped(
             `/_mabox/agent/${encodeURIComponent(sbId)}/fs/raw?path=${encodeURIComponent(absPath)}`,
             300_000,
           ),

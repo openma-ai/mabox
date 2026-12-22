@@ -6344,4 +6344,107 @@ MemAvailable:   12000000 kB
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn http_control_transport_posts_consumed_cpu_usec_metadata() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let make_event = || super::NodeEvent {
+            operation_id: "op-cpu-1".to_owned(),
+            sandbox: "sb-cpu-1".to_owned(),
+            generation: 1,
+            fence_token: 1,
+            observed: mabox_control::SandboxStateWire::Stopped,
+            checkpoint: None,
+            error: None,
+            attestation: None,
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+
+        // 1. Closed-port checks immediately reject no-op `Ok(())` mutations on both
+        //    `post_event_with_metadata` and `post_event_with_full_metadata`.
+        let dead_listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+        let dead_port = dead_listener.local_addr().expect("addr").port();
+        drop(dead_listener);
+        let dead_transport = super::HttpControlTransport::new(
+            super::ControlClient::new("127.0.0.1".to_owned(), dead_port, None),
+            None,
+        );
+        assert!(
+            rt.block_on(
+                <super::HttpControlTransport as mabox_node::ControlTransport>::post_event_with_metadata(
+                    &dead_transport,
+                    "t-1".to_owned(),
+                    "sb-cpu-1".to_owned(),
+                    make_event(),
+                    mabox_node::SandboxTelemetrySnapshot::default(),
+                    None,
+                    None,
+                ),
+            )
+            .is_err()
+        );
+        assert!(
+            rt.block_on(
+                <super::HttpControlTransport as mabox_node::ControlTransport>::post_event_with_full_metadata(
+                    &dead_transport,
+                    "t-1".to_owned(),
+                    "sb-cpu-1".to_owned(),
+                    make_event(),
+                    mabox_node::SandboxTelemetrySnapshot::default(),
+                    None,
+                    None,
+                    Some(123_456),
+                ),
+            )
+            .is_err()
+        );
+
+        // 2. Live loopback capture verifies `consumed_cpu_usec` reaches `/v1/event`.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind live");
+        let port = listener.local_addr().expect("addr").port();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let captured_srv = std::sync::Arc::clone(&captured);
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut buf = [0_u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                *captured_srv.lock().expect("lock") =
+                    String::from_utf8_lossy(&buf[..n]).into_owned();
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                );
+                let _ = stream.flush();
+            }
+        });
+
+        let live_transport = super::HttpControlTransport::new(
+            super::ControlClient::new("127.0.0.1".to_owned(), port, None),
+            None,
+        );
+        rt.block_on(
+            <super::HttpControlTransport as mabox_node::ControlTransport>::post_event_with_full_metadata(
+                &live_transport,
+                "t-1".to_owned(),
+                "sb-cpu-1".to_owned(),
+                make_event(),
+                mabox_node::SandboxTelemetrySnapshot::default(),
+                None,
+                None,
+                Some(123_456),
+            ),
+        )
+        .expect("live post_event_with_full_metadata");
+        server.join().expect("server join");
+
+        let body = captured.lock().expect("lock");
+        assert!(body.contains("POST /v1/event"));
+        assert!(body.contains("\"consumed_cpu_usec\":123456"));
+    }
 }

@@ -545,6 +545,7 @@ impl ControlTransport for HttpControlTransport {
             registration_token: self.registration_token.clone(),
             proxy_egress_bytes: telemetry.proxy_egress_bytes,
             paused_storage_bytes: telemetry.paused_storage_bytes,
+            consumed_cpu_usec: telemetry.consumed_cpu_usec,
             checkpoint_remote_state,
             restore_outcome,
         };
@@ -2883,6 +2884,8 @@ struct NodeEventRequest {
     proxy_egress_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     paused_storage_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    consumed_cpu_usec: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     checkpoint_remote_state: Option<mabox_control::CheckpointRemoteState>,
     #[serde(skip_serializing_if = "Option::is_none")]

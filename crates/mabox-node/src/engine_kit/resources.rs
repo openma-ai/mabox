@@ -869,12 +869,18 @@ pub fn read_cgroup_v2_frozen(cgroup_dir: &Path) -> Option<bool> {
     }
 }
 
-/// Memory limits applied to an L3 Firecracker per-sandbox `cgroup v2` leaf.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Resource limits applied to an L3 Firecracker per-sandbox `cgroup v2` leaf.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct FirecrackerCgroupV2Limits {
     pub memory_max_bytes: u64,
     pub memory_high_bytes: Option<u64>,
     pub memory_swap_max_bytes: Option<u64>,
+    /// Optional Linux `cgroup v2` `cpu.weight` (`1..=10000`) proportional to
+    /// baseline vCPU reservation for `Burstable` `QoS` fair-share scheduling.
+    pub cpu_weight: Option<u32>,
+    /// Optional Linux `cgroup v2` `cpu.max` (`"<quota_usec> <period_usec>"`)
+    /// capping peak burst utilization at `cpu_burst_vcpus`.
+    pub cpu_max: Option<String>,
 }
 
 /// Sanitizes an arbitrary sandbox ID into a safe single-component cgroup leaf
@@ -908,19 +914,21 @@ pub fn attach_pid_to_sandbox_cgroup_v2(
     cgroup_root: &Path,
     sandbox_id: &str,
     pid: u32,
-    limits: FirecrackerCgroupV2Limits,
+    limits: &FirecrackerCgroupV2Limits,
 ) -> io::Result<PathBuf> {
     let slice_dir = cgroup_root.join("mabox.slice");
     fs::create_dir_all(&slice_dir)?;
-    // Enable the memory controller along the parent slice (best-effort; already
-    // enabled on standard systemd hosts or absent in temp-dir test fixtures).
+    // Enable the memory and cpu controllers along the parent slice (best-effort;
+    // already enabled on standard systemd hosts or absent in temp-dir test fixtures).
     let root_subtree = cgroup_root.join("cgroup.subtree_control");
     if root_subtree.exists() {
         let _ = fs::write(&root_subtree, "+memory");
+        let _ = fs::write(&root_subtree, "+cpu");
     }
     let slice_subtree = slice_dir.join("cgroup.subtree_control");
     if slice_subtree.exists() {
         let _ = fs::write(&slice_subtree, "+memory");
+        let _ = fs::write(&slice_subtree, "+cpu");
     }
 
     let leaf_dir = slice_dir.join(sanitize_cgroup_leaf_name(sandbox_id));
@@ -938,8 +946,22 @@ pub fn attach_pid_to_sandbox_cgroup_v2(
     if let Some(swap_max) = limits.memory_swap_max_bytes {
         let _ = fs::write(leaf_dir.join("memory.swap.max"), swap_max.to_string());
     }
+    if let Some(weight) = limits.cpu_weight {
+        let _ = fs::write(leaf_dir.join("cpu.weight"), weight.to_string());
+    }
+    if let Some(cpu_max) = &limits.cpu_max {
+        let _ = fs::write(leaf_dir.join("cpu.max"), cpu_max);
+    }
     fs::write(leaf_dir.join("cgroup.procs"), pid.to_string())?;
     Ok(leaf_dir)
+}
+
+/// Reads cumulative active CPU time (`usage_usec`) from a per-sandbox Linux
+/// `cgroup v2` leaf directory's `cpu.stat` file.
+#[must_use]
+pub fn read_cgroup_v2_cpu_usage_usec(cgroup_dir: &Path) -> Option<u64> {
+    let raw = fs::read_to_string(cgroup_dir.join("cpu.stat")).ok()?;
+    mabox_core::fsm::node::parse_cgroup_v2_cpu_stat_usage_usec(&raw)
 }
 
 /// Best-effort cleanup of an empty per-sandbox `cgroup v2` leaf directory after
@@ -1225,14 +1247,27 @@ mod tests {
             &cg_root,
             "../evil/sb-42",
             12345,
-            FirecrackerCgroupV2Limits {
+            &FirecrackerCgroupV2Limits {
                 memory_max_bytes: 576 * 1024 * 1024,
                 memory_high_bytes: Some(410 * 1024 * 1024),
                 memory_swap_max_bytes: Some(256 * 1024 * 1024),
+                cpu_weight: Some(100),
+                cpu_max: Some("400000 100000".to_owned()),
             },
         )
         .expect("attach pid to sandbox cgroup");
         assert!(leaf.starts_with(cg_root.join("mabox.slice")));
+        assert_eq!(fs::read_to_string(leaf.join("cpu.weight")).unwrap(), "100");
+        assert_eq!(
+            fs::read_to_string(leaf.join("cpu.max")).unwrap(),
+            "400000 100000"
+        );
+        fs::write(
+            leaf.join("cpu.stat"),
+            "usage_usec 2500400\nuser_usec 2000000\nsystem_usec 500400\n",
+        )
+        .unwrap();
+        assert_eq!(read_cgroup_v2_cpu_usage_usec(&leaf), Some(2_500_400));
         assert_eq!(
             fs::read_to_string(leaf.join("cgroup.procs")).unwrap(),
             "12345"

@@ -10,7 +10,9 @@
 //! - [`erofs`]: EROFS rootfs auto-promotion policy, shared kernel EROFS domain leases (`ErofsDomainLeaseFsm`), and Linux `/dev/cachefiles` on-demand protocol (`CachefilesDemandFsm`).
 //! - [`gpu_checkpoint`]: L2 gVisor `--nvproxy` NVIDIA `cuda-checkpoint` 2-phase pause/rollback/scale-to-zero & GPU compatibility matching (`GpuCheckpointFsm`, `evaluate_gpu_checkpoint_compat`).
 //! - [`zram`]: Per-cgroup `zram` swap-cap math, explicit anti-KSM multi-tenant guardrail (`INV-SEC1`), and idle-aware proactive reclaim (`IdleReclaimFsm`).
+//! - [`cpu_burst`]: Orthogonal Burstable CPU `QoS` (`cpu.weight` + `cpu.max`) and active-CPU `cpu.stat` (`usage_usec`) accounting.
 
+pub mod cpu_burst;
 pub mod dormant;
 pub mod erofs;
 pub mod gpu_backfill;
@@ -23,6 +25,7 @@ pub mod vz_slots;
 pub mod worker;
 pub mod zram;
 
+pub use cpu_burst::*;
 pub use dormant::*;
 pub use erofs::*;
 pub use gpu_backfill::*;

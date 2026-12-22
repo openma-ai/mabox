@@ -2088,6 +2088,7 @@ struct EffectiveVmSettings {
     huge_pages: Option<HugePagesConfig>,
     drive_rate_limiter: Option<RateLimiter>,
     pin_physical_cores: bool,
+    cpu_burst_vcpus: Option<u8>,
 }
 
 fn host_allows_io_uring() -> bool {
@@ -2203,6 +2204,8 @@ pub struct SandboxTelemetrySnapshot {
     pub proxy_egress_bytes: Option<u64>,
     /// Durable checkpoint storage bytes retained when paused (`Some(0)` after destroy).
     pub paused_storage_bytes: Option<u64>,
+    /// Host-accounted cumulative active CPU microseconds (`cgroup v2` `cpu.stat usage_usec`).
+    pub consumed_cpu_usec: Option<u64>,
 }
 
 /// Request parameters for automated Golden Snapshot baking.
@@ -3595,6 +3598,7 @@ impl FirecrackerRuntime {
                 golden_snapshot: None,
                 boot_args: None,
                 default_vcpu_count: request.spec.vcpu_count,
+                default_cpu_burst_vcpus: None,
                 default_memory_mib: request.spec.memory_mib,
                 default_disk_size_mib: None,
                 max_vcpu_count: Some(request.spec.vcpu_count.max(8)),
@@ -4978,6 +4982,7 @@ impl FirecrackerRuntime {
         id: &SandboxId,
         pid: u32,
         guest_memory_mib: u32,
+        cpu_burst: Option<&mabox_core::fsm::node::ResolvedCpuBurst>,
     ) -> Option<PathBuf> {
         let cgroup_root = if let Some(explicit) = &self.config.cgroup_v2_root {
             explicit.clone()
@@ -5000,7 +5005,11 @@ impl FirecrackerRuntime {
             .unwrap_or(zram_pool_bytes > 0);
         // Always migrate Firecracker out of mabox-node-agent.service's cgroup into
         // sibling `mabox.slice/sb-<id>` so service restarts never SIGKILL live VMs,
-        // applying memory/swap caps only when zram overcommit is active.
+        // applying memory/swap caps when zram overcommit is active and proportional
+        // CPU weight/ceiling when Burstable QoS is configured.
+        let cpu_weight = cpu_burst.and_then(|c| c.cgroup_cpu_weight);
+        let cpu_max =
+            cpu_burst.and_then(mabox_core::fsm::node::ResolvedCpuBurst::format_cgroup_cpu_max);
         let limits = if apply_zram_limits {
             let preset = crate::engine_kit::EngineHostPresetConfig::resolve(
                 RuntimeBackendKind::Firecracker,
@@ -5027,15 +5036,19 @@ impl FirecrackerRuntime {
                     swap_pct,
                     zram_pool_bytes,
                 ),
+                cpu_weight,
+                cpu_max,
             }
         } else {
             crate::engine_kit::FirecrackerCgroupV2Limits {
                 memory_max_bytes: 0,
                 memory_high_bytes: None,
                 memory_swap_max_bytes: None,
+                cpu_weight,
+                cpu_max,
             }
         };
-        crate::engine_kit::attach_pid_to_sandbox_cgroup_v2(&cgroup_root, id.as_str(), pid, limits)
+        crate::engine_kit::attach_pid_to_sandbox_cgroup_v2(&cgroup_root, id.as_str(), pid, &limits)
             .ok()
     }
 
@@ -5333,9 +5346,14 @@ impl FirecrackerRuntime {
                 profile.disk_bandwidth_mib_s,
                 profile.disk_iops_limit,
             );
-            let pin_physical_cores = profile
-                .pin_physical_cores
-                .unwrap_or(self.config.pin_physical_cores);
+            let cpu_burst_vcpus = policy.cpu_burst_vcpus.or(profile.default_cpu_burst_vcpus);
+            let pin_physical_cores = if cpu_burst_vcpus.is_some() {
+                false
+            } else {
+                profile
+                    .pin_physical_cores
+                    .unwrap_or(self.config.pin_physical_cores)
+            };
             let smt = if pin_physical_cores {
                 Some(false)
             } else {
@@ -5355,6 +5373,7 @@ impl FirecrackerRuntime {
                 huge_pages,
                 drive_rate_limiter,
                 pin_physical_cores,
+                cpu_burst_vcpus,
             }
         } else {
             let default_golden = if policy.profile.is_none()
@@ -5366,10 +5385,13 @@ impl FirecrackerRuntime {
                     if spec.image_ref.starts_with("oci://") {
                         None
                     } else {
+                        let effective_vcpus = policy
+                            .cpu_burst_vcpus
+                            .map_or(spec.vcpu_count, |b| b.max(spec.vcpu_count));
                         self.config
                             .profiles
                             .find_golden_for_shape(
-                                spec.vcpu_count,
+                                effective_vcpus,
                                 spec.memory_mib,
                                 Some(spec.image_ref.as_str()),
                             )
@@ -5399,6 +5421,12 @@ impl FirecrackerRuntime {
                     b
                 })
             };
+            let cpu_burst_vcpus = policy.cpu_burst_vcpus;
+            let pin_physical_cores = if cpu_burst_vcpus.is_some() {
+                false
+            } else {
+                self.config.pin_physical_cores
+            };
             EffectiveVmSettings {
                 kernel_image: self.config.kernel_image.clone(),
                 boot_args: self.config.boot_args.clone(),
@@ -5408,12 +5436,13 @@ impl FirecrackerRuntime {
                 prefer_uffd: self.config.uffd_lazy_memory,
                 balloon,
                 golden_snapshot: default_golden,
-                smt: self.config.pin_physical_cores.then_some(false),
+                smt: pin_physical_cores.then_some(false),
                 drive_io_engine: None,
                 rootfs_cache_type: None,
                 huge_pages: default_huge_pages,
                 drive_rate_limiter: None,
-                pin_physical_cores: self.config.pin_physical_cores,
+                pin_physical_cores,
+                cpu_burst_vcpus,
             }
         };
         if let Some(tmpl_golden) = &policy.template_snapshot {
@@ -5833,13 +5862,21 @@ impl FirecrackerRuntime {
             return Err(FirecrackerRuntimeError::Io(error));
         }
 
+        let resolved_cpu = mabox_core::fsm::node::resolve_cpu_burst(
+            spec.vcpu_count,
+            policy.cpu_millicores,
+            settings.cpu_burst_vcpus,
+            None,
+        )
+        .map_err(|msg| FirecrackerRuntimeError::Policy(msg.to_owned()))?;
         let cpu_pin_lease = self.pin_firecracker_child(
             id,
             child.id(),
             spec.vcpu_count,
-            settings.pin_physical_cores,
+            settings.pin_physical_cores && !resolved_cpu.is_burstable(),
         );
-        let cgroup_dir = self.attach_firecracker_cgroup(id, child.id(), spec.memory_mib);
+        let cgroup_dir =
+            self.attach_firecracker_cgroup(id, child.id(), spec.memory_mib, Some(&resolved_cpu));
         let fc_nic = tap_attachment
             .as_ref()
             .map(|att| att.to_firecracker_interface(&self.config.tap_network));
@@ -7303,12 +7340,15 @@ impl FirecrackerRuntime {
                 })
                 .map_err(FirecrackerRuntimeError::Api)?;
         }
+        let effective_vcpu_count = settings
+            .cpu_burst_vcpus
+            .map_or(spec.vcpu_count, |burst| burst.max(spec.vcpu_count));
         let effective_smt = settings.smt.is_some_and(|enabled| {
-            enabled && (spec.vcpu_count == 1 || spec.vcpu_count.is_multiple_of(2))
+            enabled && (effective_vcpu_count == 1 || effective_vcpu_count.is_multiple_of(2))
         });
         session
             .put_machine_config(&MachineConfig {
-                vcpu_count: spec.vcpu_count,
+                vcpu_count: effective_vcpu_count,
                 mem_size_mib: spec.memory_mib,
                 smt: Some(effective_smt),
                 track_dirty_pages: Some(settings.track_dirty_pages),
@@ -8127,11 +8167,17 @@ impl RuntimeControl for FirecrackerRuntime {
                         let stats = proxy.stats();
                         stats.bytes_tx.saturating_add(stats.bytes_rx)
                     });
+                let consumed_cpu_usec = self
+                    .sandboxes
+                    .get(id)
+                    .and_then(|record| record.cgroup_dir.as_deref())
+                    .and_then(crate::engine_kit::read_cgroup_v2_cpu_usage_usec);
                 self.last_telemetry.insert(
                     id.clone(),
                     SandboxTelemetrySnapshot {
                         proxy_egress_bytes,
                         paused_storage_bytes: Some(paused_storage_bytes),
+                        consumed_cpu_usec,
                     },
                 );
                 self.last_checkpoint_upload_pending
@@ -8353,11 +8399,17 @@ impl RuntimeControl for FirecrackerRuntime {
                 let stats = proxy.stats();
                 stats.bytes_tx.saturating_add(stats.bytes_rx)
             });
+        let consumed_cpu_usec = self
+            .sandboxes
+            .get(id)
+            .and_then(|record| record.cgroup_dir.as_deref())
+            .and_then(crate::engine_kit::read_cgroup_v2_cpu_usage_usec);
         self.last_telemetry.insert(
             id.clone(),
             SandboxTelemetrySnapshot {
                 proxy_egress_bytes,
                 paused_storage_bytes: Some(storage_bytes),
+                consumed_cpu_usec,
             },
         );
         self.last_checkpoint_upload_pending
@@ -8513,6 +8565,7 @@ impl RuntimeControl for FirecrackerRuntime {
                     SandboxTelemetrySnapshot {
                         proxy_egress_bytes: None,
                         paused_storage_bytes: Some(0),
+                        consumed_cpu_usec: None,
                     },
                 );
                 let writable_rootfs = self.storage.writable_rootfs_path(id.as_str());
@@ -8576,6 +8629,10 @@ impl RuntimeControl for FirecrackerRuntime {
                 id.as_str()
             );
         }
+        let destroy_consumed_cpu_usec = record
+            .cgroup_dir
+            .as_deref()
+            .and_then(crate::engine_kit::read_cgroup_v2_cpu_usage_usec);
         if let Some(cg) = record.cgroup_dir.take() {
             crate::engine_kit::remove_sandbox_cgroup_v2(&cg);
         }
@@ -8606,6 +8663,7 @@ impl RuntimeControl for FirecrackerRuntime {
             SandboxTelemetrySnapshot {
                 proxy_egress_bytes: destroy_proxy_egress,
                 paused_storage_bytes: Some(0),
+                consumed_cpu_usec: destroy_consumed_cpu_usec,
             },
         );
         if let (Some(provider), Some(lease)) = (
@@ -9311,9 +9369,28 @@ impl FirecrackerRuntime {
                     .map(|p| p.default_memory_mib)
             })
             .unwrap_or(512);
-        let cpu_pin_lease =
-            self.pin_firecracker_child(id, child.id(), restore_vcpus, settings.pin_physical_cores);
-        let cgroup_dir = self.attach_firecracker_cgroup(id, child.id(), restore_mem_mib);
+        let resolved_restore_cpu = mabox_core::fsm::node::resolve_cpu_burst(
+            restore_vcpus,
+            normalized_policy.cpu_millicores,
+            settings.cpu_burst_vcpus,
+            None,
+        )
+        .ok();
+        let cpu_pin_lease = self.pin_firecracker_child(
+            id,
+            child.id(),
+            restore_vcpus,
+            settings.pin_physical_cores
+                && !resolved_restore_cpu
+                    .as_ref()
+                    .is_some_and(mabox_core::fsm::node::ResolvedCpuBurst::is_burstable),
+        );
+        let cgroup_dir = self.attach_firecracker_cgroup(
+            id,
+            child.id(),
+            restore_mem_mib,
+            resolved_restore_cpu.as_ref(),
+        );
         let abs_snapshot_path =
             absolutize_path(&snapshot_path).map_err(FirecrackerRuntimeError::Io)?;
         let abs_memory_backend_path =
@@ -15675,7 +15752,7 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
 
         let sb = SandboxId::new("sb-fc-zram-1").expect("id");
         let cg_dir = rt
-            .attach_firecracker_cgroup(&sb, 4242, 512)
+            .attach_firecracker_cgroup(&sb, 4242, 512, None)
             .expect("must create and attach per-sandbox cgroup");
         assert_eq!(
             std::fs::read_to_string(cg_dir.join("memory.max"))
@@ -15740,7 +15817,7 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         no_zram_cfg.zram_pool_disksize_bytes = Some(0);
         let no_zram_rt = FirecrackerRuntime::new(no_zram_cfg);
         let isolated_cg = no_zram_rt
-            .attach_firecracker_cgroup(&sb, 4242, 512)
+            .attach_firecracker_cgroup(&sb, 4242, 512, None)
             .expect("must still isolate Firecracker PID into mabox.slice without zram");
         assert_eq!(
             std::fs::read_to_string(isolated_cg.join("cgroup.procs"))
@@ -15751,8 +15828,39 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         assert!(!isolated_cg.join("memory.max").exists());
         assert!(!isolated_cg.join("memory.high").exists());
         assert!(!isolated_cg.join("memory.swap.max").exists());
+        assert!(!isolated_cg.join("cpu.weight").exists());
+        assert!(!isolated_cg.join("cpu.max").exists());
         let _ = std::fs::remove_file(isolated_cg.join("cgroup.procs"));
         crate::engine_kit::remove_sandbox_cgroup_v2(&isolated_cg);
+
+        // 2b. Burstable QoS (1 vCPU baseline -> 4 vCPU burst) writes proportional cpu.weight
+        //     and burst cpu.max ceiling even without zram, and reads cpu.stat usage_usec.
+        let resolved_burst =
+            mabox_core::fsm::node::resolve_cpu_burst(1, None, Some(4), Some(32)).expect("burst");
+        let burst_cg = no_zram_rt
+            .attach_firecracker_cgroup(&sb, 4242, 512, Some(&resolved_burst))
+            .expect("must attach burstable cgroup");
+        assert_eq!(
+            std::fs::read_to_string(burst_cg.join("cpu.weight"))
+                .expect("cpu.weight")
+                .trim(),
+            "100"
+        );
+        assert_eq!(
+            std::fs::read_to_string(burst_cg.join("cpu.max"))
+                .expect("cpu.max")
+                .trim(),
+            "400000 100000"
+        );
+        std::fs::write(burst_cg.join("cpu.stat"), "usage_usec 1850200\n").expect("cpu.stat");
+        assert_eq!(
+            crate::engine_kit::read_cgroup_v2_cpu_usage_usec(&burst_cg),
+            Some(1_850_200)
+        );
+        for name in ["cgroup.procs", "cpu.weight", "cpu.max", "cpu.stat"] {
+            let _ = std::fs::remove_file(burst_cg.join(name));
+        }
+        crate::engine_kit::remove_sandbox_cgroup_v2(&burst_cg);
 
         // 3. HostMemoryInfo backward-compatible serde round-trip with and without `zram`.
         let legacy_json = r#"{"total_mib":16384,"available_mib":8192}"#;

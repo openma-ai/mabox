@@ -1466,6 +1466,14 @@ pub struct SandboxPolicy {
     /// `vcpu_count * 1000`). Values below `1000` automatically require `SubCoreCpu`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_millicores: Option<u32>,
+    /// Optional burstable guest vCPU ceiling (`vcpu_count..=64`). When greater than
+    /// `vcpu_count`, places the sandbox in `Burstable` `QoS`: exposes `cpu_burst_vcpus`
+    /// guest vCPUs, enforces proportional Linux `cgroup v2` `cpu.weight` tied to
+    /// baseline `vcpu_count` (`cpu_millicores`) under host contention, caps peak
+    /// execution at `cpu_burst_vcpus` via `cpu.max`, and meters actual active CPU
+    /// consumption (`consumed_cpu_ms`) from `cpu.stat`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_burst_vcpus: Option<u8>,
     /// Optional number of NVIDIA GPUs required by this sandbox (`0` = CPU-only).
     /// Non-zero values automatically require [`RuntimeCapability::GpuNvidia`].
     #[serde(default, skip_serializing_if = "is_zero_u8")]
@@ -1807,6 +1815,7 @@ impl Default for SandboxPolicy {
             required_compat_class: None,
             isolation: IsolationRequirement::default(),
             cpu_millicores: None,
+            cpu_burst_vcpus: None,
             gpu_count: 0,
             gpu_vram_mib: None,
             gpu_scheduling_class: mabox_core::fsm::node::GpuSchedulingClass::Interactive,
@@ -2077,6 +2086,14 @@ impl SandboxPolicy {
         {
             return Err(ControlError::InvalidSpec(format!(
                 "policy cpu_millicores {millicores} must be within {MIN_CPU_MILLICORES}..={MAX_CPU_MILLICORES}"
+            )));
+        }
+        if let Some(burst) = self.cpu_burst_vcpus
+            && (burst == 0 || burst > mabox_core::fsm::node::MAX_BURST_VCPUS)
+        {
+            return Err(ControlError::InvalidSpec(format!(
+                "policy cpu_burst_vcpus {burst} must be within 1..={}",
+                mabox_core::fsm::node::MAX_BURST_VCPUS
             )));
         }
         if let Some(vram) = self.gpu_vram_mib {
@@ -3235,6 +3252,10 @@ pub struct RuntimeProfile {
     pub boot_args: Option<String>,
     #[serde(default = "default_profile_vcpu")]
     pub default_vcpu_count: u8,
+    /// Optional default burstable guest vCPU ceiling inherited by sandboxes using
+    /// this profile when the caller omits `policy.cpu_burst_vcpus`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_cpu_burst_vcpus: Option<u8>,
     #[serde(default = "default_profile_memory_mib")]
     pub default_memory_mib: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3304,6 +3325,7 @@ impl RuntimeProfile {
     ///
     /// Returns [`ControlError::InvalidSpec`] when any field violates safety or
     /// path invariants.
+    #[allow(clippy::too_many_lines)]
     pub fn validate(&self) -> Result<(), ControlError> {
         validate_profile_name(&self.name)?;
         if self.default_vcpu_count == 0 {
@@ -3325,6 +3347,29 @@ impl RuntimeProfile {
                 "profile {} max_vcpu_count must be >= default_vcpu_count",
                 self.name
             )));
+        }
+        if let Some(burst) = self.default_cpu_burst_vcpus {
+            if burst == 0 || burst > mabox_core::fsm::node::MAX_BURST_VCPUS {
+                return Err(ControlError::InvalidSpec(format!(
+                    "profile {} default_cpu_burst_vcpus {burst} must be within 1..={}",
+                    self.name,
+                    mabox_core::fsm::node::MAX_BURST_VCPUS
+                )));
+            }
+            if burst < self.default_vcpu_count {
+                return Err(ControlError::InvalidSpec(format!(
+                    "profile {} default_cpu_burst_vcpus {burst} must be >= default_vcpu_count {}",
+                    self.name, self.default_vcpu_count
+                )));
+            }
+            if let Some(max_vcpu) = self.max_vcpu_count
+                && burst > max_vcpu
+            {
+                return Err(ControlError::InvalidSpec(format!(
+                    "profile {} default_cpu_burst_vcpus {burst} exceeds max_vcpu_count {max_vcpu}",
+                    self.name
+                )));
+            }
         }
         if let Some(max_mem) = self.max_memory_mib
             && (max_mem == 0 || max_mem < self.default_memory_mib)
@@ -3475,6 +3520,7 @@ impl ProfileCatalog {
                 golden_snapshot: None,
                 boot_args: None,
                 default_vcpu_count: 1,
+                default_cpu_burst_vcpus: None,
                 default_memory_mib: 256,
                 max_vcpu_count: None,
                 max_memory_mib: None,
@@ -3510,6 +3556,7 @@ impl ProfileCatalog {
                 golden_snapshot: None,
                 boot_args: None,
                 default_vcpu_count: 1,
+                default_cpu_burst_vcpus: None,
                 default_memory_mib: 256,
                 max_vcpu_count: Some(2),
                 max_memory_mib: Some(512),
@@ -3544,6 +3591,7 @@ impl ProfileCatalog {
                 golden_snapshot: None,
                 boot_args: None,
                 default_vcpu_count: 2,
+                default_cpu_burst_vcpus: None,
                 default_memory_mib: 2048,
                 max_vcpu_count: Some(8),
                 max_memory_mib: Some(16_384),
@@ -3582,6 +3630,7 @@ impl ProfileCatalog {
                 golden_snapshot: None,
                 boot_args: None,
                 default_vcpu_count: 2,
+                default_cpu_burst_vcpus: None,
                 default_memory_mib: 2048,
                 max_vcpu_count: Some(4),
                 max_memory_mib: Some(8192),
@@ -3619,6 +3668,7 @@ impl ProfileCatalog {
                 golden_snapshot: None,
                 boot_args: None,
                 default_vcpu_count: 4,
+                default_cpu_burst_vcpus: None,
                 default_memory_mib: 4096,
                 max_vcpu_count: Some(16),
                 max_memory_mib: Some(32_768),
@@ -3655,6 +3705,7 @@ impl ProfileCatalog {
                 golden_snapshot: None,
                 boot_args: None,
                 default_vcpu_count: 4,
+                default_cpu_burst_vcpus: None,
                 default_memory_mib: 8192,
                 max_vcpu_count: Some(32),
                 max_memory_mib: Some(65_536),
@@ -3694,6 +3745,7 @@ impl ProfileCatalog {
                 golden_snapshot: None,
                 boot_args: None,
                 default_vcpu_count: 2,
+                default_cpu_burst_vcpus: None,
                 default_memory_mib: 1024,
                 max_vcpu_count: Some(16),
                 max_memory_mib: Some(32_768),
@@ -10139,6 +10191,7 @@ impl ControlState {
                 total_proxy_egress_bytes: 0,
                 total_request_count: 0,
                 total_active_cpu_ms: 0,
+                total_consumed_cpu_ms: 0,
                 total_active_gpu_seconds: 0.0,
             };
         }
@@ -10295,6 +10348,7 @@ impl ControlState {
             let mut proxy_egress_bytes: u64 = 0;
             let mut paused_storage_bytes: u64 = 0;
             let mut request_count: u64 = 0;
+            let mut consumed_cpu_usec: u64 = 0;
 
             for event in telemetry {
                 let generation = event
@@ -10330,6 +10384,15 @@ impl ControlState {
                 {
                     request_count = request_count.saturating_add(reqs);
                 }
+                if event.at_unix_ms >= from_unix_ms
+                    && event.at_unix_ms <= to_unix_ms
+                    && let Some(cpu_usec) = event
+                        .details
+                        .get("consumed_cpu_usec")
+                        .and_then(serde_json::Value::as_u64)
+                {
+                    consumed_cpu_usec = consumed_cpu_usec.saturating_add(cpu_usec);
+                }
                 if event.at_unix_ms <= to_unix_ms
                     && let Some(storage) = event
                         .details
@@ -10356,6 +10419,7 @@ impl ControlState {
             let active_vcpu_seconds = active_seconds * f64::from(vcpu_count);
             let active_memory_gib_seconds = active_seconds * (f64::from(memory_mib) / 1024.0);
             let active_cpu_ms = active_ms.saturating_mul(effective_millicores) / 1_000;
+            let consumed_cpu_ms = mabox_core::fsm::node::cpu_usec_to_ms_ceil(consumed_cpu_usec);
             let active_gpu_seconds = active_seconds * f64::from(gpu_count);
 
             tenants_map
@@ -10373,6 +10437,7 @@ impl ControlState {
                     proxy_egress_bytes,
                     request_count,
                     active_cpu_ms,
+                    consumed_cpu_ms,
                     active_gpu_seconds,
                 });
         }
@@ -10384,6 +10449,7 @@ impl ControlState {
         let mut total_proxy_egress_bytes = 0_u64;
         let mut total_request_count = 0_u64;
         let mut total_active_cpu_ms = 0_u64;
+        let mut total_consumed_cpu_ms = 0_u64;
         let mut total_active_gpu_seconds = 0.0;
 
         for (tenant, sandboxes) in tenants_map {
@@ -10393,6 +10459,7 @@ impl ControlState {
             let mut tenant_egress = 0_u64;
             let mut tenant_reqs = 0_u64;
             let mut tenant_cpu_ms = 0_u64;
+            let mut tenant_consumed_cpu_ms = 0_u64;
             let mut tenant_gpu_sec = 0.0;
             for usage in &sandboxes {
                 tenant_vcpu_sec += usage.active_vcpu_seconds;
@@ -10401,6 +10468,8 @@ impl ControlState {
                 tenant_egress = tenant_egress.saturating_add(usage.proxy_egress_bytes);
                 tenant_reqs = tenant_reqs.saturating_add(usage.request_count);
                 tenant_cpu_ms = tenant_cpu_ms.saturating_add(usage.active_cpu_ms);
+                tenant_consumed_cpu_ms =
+                    tenant_consumed_cpu_ms.saturating_add(usage.consumed_cpu_ms);
                 tenant_gpu_sec += usage.active_gpu_seconds;
             }
             total_active_vcpu_seconds += tenant_vcpu_sec;
@@ -10409,6 +10478,7 @@ impl ControlState {
             total_proxy_egress_bytes = total_proxy_egress_bytes.saturating_add(tenant_egress);
             total_request_count = total_request_count.saturating_add(tenant_reqs);
             total_active_cpu_ms = total_active_cpu_ms.saturating_add(tenant_cpu_ms);
+            total_consumed_cpu_ms = total_consumed_cpu_ms.saturating_add(tenant_consumed_cpu_ms);
             total_active_gpu_seconds += tenant_gpu_sec;
             tenants.push(TenantUsage {
                 tenant,
@@ -10419,6 +10489,7 @@ impl ControlState {
                 proxy_egress_bytes: tenant_egress,
                 request_count: tenant_reqs,
                 active_cpu_ms: tenant_cpu_ms,
+                consumed_cpu_ms: tenant_consumed_cpu_ms,
                 active_gpu_seconds: tenant_gpu_sec,
                 sandboxes,
             });
@@ -10434,6 +10505,7 @@ impl ControlState {
             total_proxy_egress_bytes,
             total_request_count,
             total_active_cpu_ms,
+            total_consumed_cpu_ms,
             total_active_gpu_seconds,
         }
     }
@@ -10811,6 +10883,10 @@ pub struct SandboxUsage {
     /// Effective active CPU time in milliseconds scaled by sub-core `cpu_millicores` (ADR-014 §5).
     #[serde(default)]
     pub active_cpu_ms: u64,
+    /// Host-accounted actual active CPU time consumed in milliseconds (`cgroup v2`
+    /// `cpu.stat usage_usec`, used for Burstable active-CPU usage billing).
+    #[serde(default)]
+    pub consumed_cpu_ms: u64,
     /// Billable GPU-seconds (`active_seconds * gpu_count`, ADR-014 §5).
     #[serde(default)]
     pub active_gpu_seconds: f64,
@@ -10830,6 +10906,8 @@ pub struct TenantUsage {
     #[serde(default)]
     pub active_cpu_ms: u64,
     #[serde(default)]
+    pub consumed_cpu_ms: u64,
+    #[serde(default)]
     pub active_gpu_seconds: f64,
     pub sandboxes: Vec<SandboxUsage>,
 }
@@ -10848,6 +10926,8 @@ pub struct MeteringReport {
     pub total_request_count: u64,
     #[serde(default)]
     pub total_active_cpu_ms: u64,
+    #[serde(default)]
+    pub total_consumed_cpu_ms: u64,
     #[serde(default)]
     pub total_active_gpu_seconds: f64,
 }

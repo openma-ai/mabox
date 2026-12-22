@@ -2951,13 +2951,15 @@ impl ServerConfig {
             policy.autopause.enabled = true;
             policy.autopause.idle_ttl_ms = default_idle_ms;
         }
+        let burst_source_profile = active_profile.or_else(|| self.profiles.get("default"));
+        if policy.cpu_burst_vcpus.is_none()
+            && let Some(default_burst) =
+                burst_source_profile.and_then(|profile| profile.default_cpu_burst_vcpus)
+            && default_burst >= spec.vcpu_count
+        {
+            policy.cpu_burst_vcpus = Some(default_burst);
+        }
         if let Some(profile) = active_profile {
-            if policy.cpu_burst_vcpus.is_none()
-                && let Some(default_burst) = profile.default_cpu_burst_vcpus
-                && default_burst >= spec.vcpu_count
-            {
-                policy.cpu_burst_vcpus = Some(default_burst);
-            }
             if let Some(max_vcpu) = profile.max_vcpu_count
                 && spec.vcpu_count > max_vcpu
             {
@@ -33635,5 +33637,80 @@ mod tests {
             cfg.apply_defaults_and_validate_create(&mut spec, &mut policy, false)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn apply_defaults_and_validate_create_profileless_inherits_default_cpu_burst() {
+        let mut cfg = super::ServerConfig::from_mode(false, None);
+        cfg.max_vcpu = Some(8);
+        let mut default_profile = crate::ProfileCatalog::builtin()
+            .get("default")
+            .expect("default profile")
+            .clone();
+        default_profile.default_cpu_burst_vcpus = Some(4);
+        cfg.profiles
+            .upsert(default_profile)
+            .expect("upsert default profile");
+
+        let make_spec = |vcpu_count: u8| NodeSpec {
+            image_ref: "/rootfs.ext4".to_owned(),
+            vcpu_count,
+            memory_mib: 512,
+            disk_size_mib: None,
+            renewal_window_ms: 5_000,
+            hard_ttl_ms: None,
+            lease_ttl_ms: None,
+            policy: SandboxPolicy::default(),
+        };
+
+        // Profile-less request inherits default profile's burst when default_burst > vcpu_count.
+        let mut spec = make_spec(2);
+        let mut policy = SandboxPolicy::default();
+        cfg.apply_defaults_and_validate_create(&mut spec, &mut policy, false)
+            .expect("inherit default burst 4 for profile-less 2 vCPU");
+        assert_eq!(policy.cpu_burst_vcpus, Some(4));
+
+        // Boundary: default_burst == vcpu_count also inherits cleanly.
+        let mut spec = make_spec(4);
+        let mut policy = SandboxPolicy::default();
+        cfg.apply_defaults_and_validate_create(&mut spec, &mut policy, false)
+            .expect("inherit default burst 4 for profile-less 4 vCPU");
+        assert_eq!(policy.cpu_burst_vcpus, Some(4));
+
+        // Boundary: vcpu_count > default_burst skips inheritance instead of failing closed.
+        let mut spec = make_spec(5);
+        let mut policy = SandboxPolicy::default();
+        cfg.apply_defaults_and_validate_create(&mut spec, &mut policy, false)
+            .expect("skip default burst when vcpu_count > default_burst");
+        assert_eq!(policy.cpu_burst_vcpus, None);
+
+        // Explicit Guaranteed override (cpu_burst_vcpus == vcpu_count) is never overwritten.
+        let mut spec = make_spec(2);
+        let mut policy = SandboxPolicy {
+            cpu_burst_vcpus: Some(2),
+            ..SandboxPolicy::default()
+        };
+        cfg.apply_defaults_and_validate_create(&mut spec, &mut policy, false)
+            .expect("preserve explicit Guaranteed override");
+        assert_eq!(policy.cpu_burst_vcpus, Some(2));
+
+        // Explicit named profile without default_cpu_burst_vcpus does NOT fall back to "default".
+        let mut guaranteed_profile = crate::ProfileCatalog::builtin()
+            .get("default")
+            .expect("default profile")
+            .clone();
+        guaranteed_profile.name = "guaranteed-only".to_owned();
+        guaranteed_profile.default_cpu_burst_vcpus = None;
+        cfg.profiles
+            .upsert(guaranteed_profile)
+            .expect("upsert guaranteed profile");
+        let mut spec = make_spec(1);
+        let mut policy = SandboxPolicy {
+            profile: Some("guaranteed-only".to_owned()),
+            ..SandboxPolicy::default()
+        };
+        cfg.apply_defaults_and_validate_create(&mut spec, &mut policy, false)
+            .expect("named guaranteed-only profile keeps Guaranteed");
+        assert_eq!(policy.cpu_burst_vcpus, None);
     }
 }

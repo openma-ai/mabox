@@ -10,6 +10,8 @@
 //!   ceiling (allowing full parallel burst across idle host cores without steady-state choking),
 //!   backed by real host-accounted `cpu.stat` (`usage_usec`) active-CPU metering.
 
+use crate::fsm::{PureStateMachine, StepOutcome};
+
 /// Hard ceiling on per-sandbox `cpu_burst_vcpus` to prevent misconfigured bursts
 /// from exceeding Firecracker's architectural vCPU bounds.
 pub const MAX_BURST_VCPUS: u8 = 64;
@@ -160,9 +162,172 @@ pub const fn cpu_usec_to_ms_ceil(usec: u64) -> u64 {
     }
 }
 
+/// Lifecycle phase of per-sandbox `cgroup v2` active-CPU accounting.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum CpuBurstAccountingPhase {
+    #[default]
+    Detached,
+    Attached,
+    Terminated,
+}
+
+/// State tracked by [`CpuBurstAccountingFsm`] across attach, sample, pause, and destroy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct CpuBurstAccountingState {
+    pub phase: CpuBurstAccountingPhase,
+    pub baseline_vcpus: u8,
+    pub effective_guest_vcpus: u8,
+    pub last_cgroup_usage_usec: u64,
+    pub cumulative_billed_usec: u64,
+}
+
+impl CpuBurstAccountingState {
+    /// Creates an initial detached accounting state for a resolved CPU burst policy.
+    #[must_use]
+    pub const fn new(resolved: ResolvedCpuBurst) -> Self {
+        Self {
+            phase: CpuBurstAccountingPhase::Detached,
+            baseline_vcpus: resolved.baseline_vcpus,
+            effective_guest_vcpus: resolved.effective_guest_vcpus,
+            last_cgroup_usage_usec: 0,
+            cumulative_billed_usec: 0,
+        }
+    }
+
+    /// Checks all safety invariants of [`CpuBurstAccountingState`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the name of the violated invariant.
+    pub fn check_invariants(&self) -> Result<(), &'static str> {
+        if self.baseline_vcpus == 0 {
+            return Err("BaselineVcpusPositive");
+        }
+        if self.effective_guest_vcpus < self.baseline_vcpus
+            || self.effective_guest_vcpus > MAX_BURST_VCPUS
+        {
+            return Err("EffectiveGuestVcpusWithinBounds");
+        }
+        if self.last_cgroup_usage_usec > self.cumulative_billed_usec {
+            return Err("CumulativeBilledCoversCurrentCgroup");
+        }
+        if self.phase == CpuBurstAccountingPhase::Detached && self.last_cgroup_usage_usec != 0 {
+            return Err("DetachedHasZeroActiveCgroupUsage");
+        }
+        Ok(())
+    }
+}
+
+/// Input event driving [`CpuBurstAccountingFsm`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum CpuBurstAccountingEvent {
+    AttachCgroup,
+    SampleUsage { cgroup_usage_usec: u64 },
+    PauseEvict { final_cgroup_usage_usec: u64 },
+    Destroy { final_cgroup_usage_usec: u64 },
+}
+
+/// Declarative metering side-effect emitted by [`CpuBurstAccountingFsm`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum CpuBurstAccountingEffect {
+    Noop,
+    EmitConsumedCpuDelta { delta_usec: u64 },
+}
+
+/// Pure Sans-I/O FSM enforcing monotonic per-sandbox active-CPU accounting across
+/// `cgroup v2` attach, pause/evict (which resets the next cgroup counter), and destroy.
+pub struct CpuBurstAccountingFsm;
+
+impl PureStateMachine for CpuBurstAccountingFsm {
+    type State = CpuBurstAccountingState;
+    type Event = CpuBurstAccountingEvent;
+    type Effect = CpuBurstAccountingEffect;
+    type Error = &'static str;
+
+    fn step(
+        state: &Self::State,
+        event: &Self::Event,
+    ) -> Result<StepOutcome<Self::State, Self::Effect>, Self::Error> {
+        let mut next = *state;
+        let effect = match (state.phase, *event) {
+            (CpuBurstAccountingPhase::Detached, CpuBurstAccountingEvent::AttachCgroup) => {
+                next.phase = CpuBurstAccountingPhase::Attached;
+                next.last_cgroup_usage_usec = 0;
+                CpuBurstAccountingEffect::Noop
+            }
+            (
+                CpuBurstAccountingPhase::Attached,
+                CpuBurstAccountingEvent::SampleUsage { cgroup_usage_usec },
+            ) => {
+                let delta = cgroup_usage_usec.saturating_sub(state.last_cgroup_usage_usec);
+                next.last_cgroup_usage_usec = state.last_cgroup_usage_usec.max(cgroup_usage_usec);
+                next.cumulative_billed_usec = state.cumulative_billed_usec.saturating_add(delta);
+                if delta > 0 {
+                    CpuBurstAccountingEffect::EmitConsumedCpuDelta { delta_usec: delta }
+                } else {
+                    CpuBurstAccountingEffect::Noop
+                }
+            }
+            (
+                CpuBurstAccountingPhase::Attached,
+                CpuBurstAccountingEvent::PauseEvict {
+                    final_cgroup_usage_usec,
+                },
+            ) => {
+                let delta = final_cgroup_usage_usec.saturating_sub(state.last_cgroup_usage_usec);
+                next.cumulative_billed_usec = state.cumulative_billed_usec.saturating_add(delta);
+                next.last_cgroup_usage_usec = 0;
+                next.phase = CpuBurstAccountingPhase::Detached;
+                if delta > 0 {
+                    CpuBurstAccountingEffect::EmitConsumedCpuDelta { delta_usec: delta }
+                } else {
+                    CpuBurstAccountingEffect::Noop
+                }
+            }
+            (
+                CpuBurstAccountingPhase::Attached,
+                CpuBurstAccountingEvent::Destroy {
+                    final_cgroup_usage_usec,
+                },
+            ) => {
+                let delta = final_cgroup_usage_usec.saturating_sub(state.last_cgroup_usage_usec);
+                next.cumulative_billed_usec = state.cumulative_billed_usec.saturating_add(delta);
+                next.last_cgroup_usage_usec = 0;
+                next.phase = CpuBurstAccountingPhase::Terminated;
+                if delta > 0 {
+                    CpuBurstAccountingEffect::EmitConsumedCpuDelta { delta_usec: delta }
+                } else {
+                    CpuBurstAccountingEffect::Noop
+                }
+            }
+            (CpuBurstAccountingPhase::Detached, CpuBurstAccountingEvent::Destroy { .. }) => {
+                next.last_cgroup_usage_usec = 0;
+                next.phase = CpuBurstAccountingPhase::Terminated;
+                CpuBurstAccountingEffect::Noop
+            }
+            (CpuBurstAccountingPhase::Terminated, _)
+            | (CpuBurstAccountingPhase::Attached, CpuBurstAccountingEvent::AttachCgroup)
+            | (
+                CpuBurstAccountingPhase::Detached,
+                CpuBurstAccountingEvent::SampleUsage { .. }
+                | CpuBurstAccountingEvent::PauseEvict { .. },
+            ) => CpuBurstAccountingEffect::Noop,
+        };
+        Ok(StepOutcome {
+            state: next,
+            effects: vec![effect],
+        })
+    }
+
+    fn check_invariants(state: &Self::State) -> Result<(), &'static str> {
+        state.check_invariants()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fsm::bfs_verify;
 
     #[test]
     fn guaranteed_mode_leaves_cgroup_cpu_controls_untouched() {
@@ -224,5 +389,41 @@ mod tests {
         assert_eq!(cpu_usec_to_ms_ceil(0), 0);
         assert_eq!(cpu_usec_to_ms_ceil(1), 1);
         assert_eq!(parse_cgroup_v2_cpu_stat_usage_usec("user_usec 10\n"), None);
+    }
+
+    #[test]
+    fn cpu_burst_accounting_fsm_exhaustive_bfs_verify() {
+        let resolved = resolve_cpu_burst(1, None, Some(4), Some(32)).expect("valid burst");
+        let init = CpuBurstAccountingState::new(resolved);
+        let events = [
+            CpuBurstAccountingEvent::AttachCgroup,
+            CpuBurstAccountingEvent::SampleUsage {
+                cgroup_usage_usec: 1_000,
+            },
+            CpuBurstAccountingEvent::SampleUsage {
+                cgroup_usage_usec: 2_500,
+            },
+            CpuBurstAccountingEvent::PauseEvict {
+                final_cgroup_usage_usec: 3_000,
+            },
+            CpuBurstAccountingEvent::Destroy {
+                final_cgroup_usage_usec: 4_000,
+            },
+        ];
+        let result = bfs_verify::<CpuBurstAccountingFsm, _>(
+            init,
+            |state| {
+                if state.cumulative_billed_usec >= 12_000 {
+                    vec![CpuBurstAccountingEvent::Destroy {
+                        final_cgroup_usage_usec: state.last_cgroup_usage_usec,
+                    }]
+                } else {
+                    events.to_vec()
+                }
+            },
+            64,
+        )
+        .expect("exhaustive BFS must uphold all cpu burst accounting invariants");
+        assert!(result.states_explored >= 6);
     }
 }

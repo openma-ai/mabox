@@ -538,6 +538,28 @@ impl ControlTransport for HttpControlTransport {
         checkpoint_remote_state: Option<mabox_control::CheckpointRemoteState>,
         restore_outcome: Option<mabox_control::RestoreOutcome>,
     ) -> Result<(), String> {
+        self.post_event_with_full_metadata(
+            tenant,
+            sandbox,
+            event,
+            telemetry,
+            checkpoint_remote_state,
+            restore_outcome,
+            None,
+        )
+        .await
+    }
+
+    async fn post_event_with_full_metadata(
+        &self,
+        tenant: String,
+        sandbox: String,
+        event: NodeEvent,
+        telemetry: SandboxTelemetrySnapshot,
+        checkpoint_remote_state: Option<mabox_control::CheckpointRemoteState>,
+        restore_outcome: Option<mabox_control::RestoreOutcome>,
+        consumed_cpu_usec: Option<u64>,
+    ) -> Result<(), String> {
         let body = NodeEventRequest {
             tenant,
             sandbox,
@@ -545,7 +567,7 @@ impl ControlTransport for HttpControlTransport {
             registration_token: self.registration_token.clone(),
             proxy_egress_bytes: telemetry.proxy_egress_bytes,
             paused_storage_bytes: telemetry.paused_storage_bytes,
-            consumed_cpu_usec: telemetry.consumed_cpu_usec,
+            consumed_cpu_usec,
             checkpoint_remote_state,
             restore_outcome,
         };

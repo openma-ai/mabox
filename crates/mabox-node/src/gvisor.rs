@@ -6365,7 +6365,6 @@ impl RuntimeControl for GVisorRuntime {
             SandboxTelemetrySnapshot {
                 paused_storage_bytes: Some(archive_bytes),
                 proxy_egress_bytes: None,
-                consumed_cpu_usec: None,
             },
         );
         Ok(())
@@ -6526,7 +6525,6 @@ impl RuntimeControl for GVisorRuntime {
             SandboxTelemetrySnapshot {
                 paused_storage_bytes: Some(archive_bytes),
                 proxy_egress_bytes: None,
-                consumed_cpu_usec: None,
             },
         );
         Ok(())

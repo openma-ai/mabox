@@ -2461,7 +2461,6 @@ impl RuntimeControl for ContainerRuntime {
             SandboxTelemetrySnapshot {
                 proxy_egress_bytes,
                 paused_storage_bytes: None,
-                consumed_cpu_usec: None,
             },
         );
         Ok(())
@@ -2518,7 +2517,6 @@ impl RuntimeControl for ContainerRuntime {
             SandboxTelemetrySnapshot {
                 proxy_egress_bytes,
                 paused_storage_bytes: None,
-                consumed_cpu_usec: None,
             },
         );
         Ok(())
@@ -2631,7 +2629,6 @@ impl RuntimeControl for ContainerRuntime {
             SandboxTelemetrySnapshot {
                 proxy_egress_bytes,
                 paused_storage_bytes: Some(0),
-                consumed_cpu_usec: None,
             },
         );
         rm_result.map(|_| ())

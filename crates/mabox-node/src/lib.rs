@@ -2204,8 +2204,21 @@ pub struct SandboxTelemetrySnapshot {
     pub proxy_egress_bytes: Option<u64>,
     /// Durable checkpoint storage bytes retained when paused (`Some(0)` after destroy).
     pub paused_storage_bytes: Option<u64>,
-    /// Host-accounted cumulative active CPU microseconds (`cgroup v2` `cpu.stat usage_usec`).
-    pub consumed_cpu_usec: Option<u64>,
+}
+
+/// Computes effective Firecracker guest `vcpu_count` (incorporating any burstable
+/// ceiling) together with Firecracker-compatible `smt` enablement (`smt = true`
+/// is only accepted by Firecracker for `1` or even vCPU counts).
+pub(crate) fn resolve_effective_machine_vcpu_and_smt(
+    baseline_vcpus: u8,
+    cpu_burst_vcpus: Option<u8>,
+    smt: Option<bool>,
+) -> (u8, bool) {
+    let effective_vcpu_count = cpu_burst_vcpus.map_or(baseline_vcpus, |b| b.max(baseline_vcpus));
+    let effective_smt = smt.is_some_and(|enabled| {
+        enabled && (effective_vcpu_count == 1 || effective_vcpu_count.is_multiple_of(2))
+    });
+    (effective_vcpu_count, effective_smt)
 }
 
 /// Request parameters for automated Golden Snapshot baking.
@@ -2545,6 +2558,7 @@ pub struct FirecrackerRuntime {
     sandboxes: HashMap<SandboxId, FirecrackerRecord>,
     evicted_paused: HashMap<SandboxId, EvictedPausedRecord>,
     last_telemetry: HashMap<SandboxId, SandboxTelemetrySnapshot>,
+    last_consumed_cpu_usec: HashMap<SandboxId, u64>,
     last_checkpoint_upload_pending: HashMap<SandboxId, bool>,
     last_checkpoint_local_only: HashMap<SandboxId, bool>,
     last_restore_outcome: HashMap<SandboxId, mabox_control::RestoreOutcome>,
@@ -2621,6 +2635,7 @@ impl FirecrackerRuntime {
             sandboxes: HashMap::new(),
             evicted_paused: HashMap::new(),
             last_telemetry: HashMap::new(),
+            last_consumed_cpu_usec: HashMap::new(),
             last_checkpoint_upload_pending: HashMap::new(),
             last_checkpoint_local_only: HashMap::new(),
             last_restore_outcome: HashMap::new(),
@@ -2669,6 +2684,7 @@ impl FirecrackerRuntime {
             sandboxes: HashMap::new(),
             evicted_paused: HashMap::new(),
             last_telemetry: HashMap::new(),
+            last_consumed_cpu_usec: HashMap::new(),
             last_checkpoint_upload_pending: HashMap::new(),
             last_checkpoint_local_only: HashMap::new(),
             last_restore_outcome: HashMap::new(),
@@ -2738,6 +2754,7 @@ impl FirecrackerRuntime {
             sandboxes: HashMap::new(),
             evicted_paused: HashMap::new(),
             last_telemetry: HashMap::new(),
+            last_consumed_cpu_usec: HashMap::new(),
             last_checkpoint_upload_pending: HashMap::new(),
             last_checkpoint_local_only: HashMap::new(),
             last_restore_outcome: HashMap::new(),
@@ -3149,6 +3166,18 @@ impl FirecrackerRuntime {
     /// for `id` (populated on `pause` and `destroy`).
     pub fn take_last_telemetry(&mut self, id: &SandboxId) -> Option<SandboxTelemetrySnapshot> {
         self.last_telemetry.remove(id)
+    }
+
+    /// Takes and clears host-accounted active CPU microseconds (`cgroup v2`
+    /// `cpu.stat usage_usec`) recorded on destroy, or reads the live cgroup
+    /// counter while the sandbox is paused/running.
+    pub fn take_last_consumed_cpu_usec(&mut self, id: &SandboxId) -> Option<u64> {
+        self.last_consumed_cpu_usec.remove(id).or_else(|| {
+            self.sandboxes
+                .get(id)
+                .and_then(|record| record.cgroup_dir.as_deref())
+                .and_then(crate::engine_kit::read_cgroup_v2_cpu_usage_usec)
+        })
     }
 
     /// Returns a cloned handle to the shared background checkpoint uploader
@@ -7340,12 +7369,11 @@ impl FirecrackerRuntime {
                 })
                 .map_err(FirecrackerRuntimeError::Api)?;
         }
-        let effective_vcpu_count = settings
-            .cpu_burst_vcpus
-            .map_or(spec.vcpu_count, |burst| burst.max(spec.vcpu_count));
-        let effective_smt = settings.smt.is_some_and(|enabled| {
-            enabled && (effective_vcpu_count == 1 || effective_vcpu_count.is_multiple_of(2))
-        });
+        let (effective_vcpu_count, effective_smt) = resolve_effective_machine_vcpu_and_smt(
+            spec.vcpu_count,
+            settings.cpu_burst_vcpus,
+            settings.smt,
+        );
         session
             .put_machine_config(&MachineConfig {
                 vcpu_count: effective_vcpu_count,
@@ -8167,17 +8195,11 @@ impl RuntimeControl for FirecrackerRuntime {
                         let stats = proxy.stats();
                         stats.bytes_tx.saturating_add(stats.bytes_rx)
                     });
-                let consumed_cpu_usec = self
-                    .sandboxes
-                    .get(id)
-                    .and_then(|record| record.cgroup_dir.as_deref())
-                    .and_then(crate::engine_kit::read_cgroup_v2_cpu_usage_usec);
                 self.last_telemetry.insert(
                     id.clone(),
                     SandboxTelemetrySnapshot {
                         proxy_egress_bytes,
                         paused_storage_bytes: Some(paused_storage_bytes),
-                        consumed_cpu_usec,
                     },
                 );
                 self.last_checkpoint_upload_pending
@@ -8399,17 +8421,11 @@ impl RuntimeControl for FirecrackerRuntime {
                 let stats = proxy.stats();
                 stats.bytes_tx.saturating_add(stats.bytes_rx)
             });
-        let consumed_cpu_usec = self
-            .sandboxes
-            .get(id)
-            .and_then(|record| record.cgroup_dir.as_deref())
-            .and_then(crate::engine_kit::read_cgroup_v2_cpu_usage_usec);
         self.last_telemetry.insert(
             id.clone(),
             SandboxTelemetrySnapshot {
                 proxy_egress_bytes,
                 paused_storage_bytes: Some(storage_bytes),
-                consumed_cpu_usec,
             },
         );
         self.last_checkpoint_upload_pending
@@ -8565,7 +8581,6 @@ impl RuntimeControl for FirecrackerRuntime {
                     SandboxTelemetrySnapshot {
                         proxy_egress_bytes: None,
                         paused_storage_bytes: Some(0),
-                        consumed_cpu_usec: None,
                     },
                 );
                 let writable_rootfs = self.storage.writable_rootfs_path(id.as_str());
@@ -8658,12 +8673,14 @@ impl RuntimeControl for FirecrackerRuntime {
             emit_proxy_stats(id.as_str(), "destroy", stats);
             proxy.shutdown();
         }
+        if let Some(usec) = destroy_consumed_cpu_usec {
+            self.last_consumed_cpu_usec.insert(id.clone(), usec);
+        }
         self.last_telemetry.insert(
             id.clone(),
             SandboxTelemetrySnapshot {
                 proxy_egress_bytes: destroy_proxy_egress,
                 paused_storage_bytes: Some(0),
-                consumed_cpu_usec: destroy_consumed_cpu_usec,
             },
         );
         if let (Some(provider), Some(lease)) = (
@@ -9376,15 +9393,8 @@ impl FirecrackerRuntime {
             None,
         )
         .ok();
-        let cpu_pin_lease = self.pin_firecracker_child(
-            id,
-            child.id(),
-            restore_vcpus,
-            settings.pin_physical_cores
-                && !resolved_restore_cpu
-                    .as_ref()
-                    .is_some_and(mabox_core::fsm::node::ResolvedCpuBurst::is_burstable),
-        );
+        let cpu_pin_lease =
+            self.pin_firecracker_child(id, child.id(), restore_vcpus, settings.pin_physical_cores);
         let cgroup_dir = self.attach_firecracker_cgroup(
             id,
             child.id(),
@@ -15900,6 +15910,49 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         );
         assert!(!profile_burst.pin_physical_cores);
         assert_eq!(profile_burst.cpu_burst_vcpus, Some(4));
+
+        // 2d. Effective machine vCPU count + Firecracker SMT compatibility helper.
+        assert_eq!(
+            crate::resolve_effective_machine_vcpu_and_smt(1, None, Some(true)),
+            (1, true)
+        );
+        assert_eq!(
+            crate::resolve_effective_machine_vcpu_and_smt(2, None, Some(true)),
+            (2, true)
+        );
+        assert_eq!(
+            crate::resolve_effective_machine_vcpu_and_smt(3, None, Some(true)),
+            (3, false)
+        );
+        assert_eq!(
+            crate::resolve_effective_machine_vcpu_and_smt(1, Some(4), Some(true)),
+            (4, true)
+        );
+        assert_eq!(
+            crate::resolve_effective_machine_vcpu_and_smt(1, Some(3), Some(true)),
+            (3, false)
+        );
+        assert_eq!(
+            crate::resolve_effective_machine_vcpu_and_smt(2, None, Some(false)),
+            (2, false)
+        );
+        assert_eq!(
+            crate::resolve_effective_machine_vcpu_and_smt(2, None, None),
+            (2, false)
+        );
+
+        // 2e. take_last_consumed_cpu_usec returns and clears recorded active-CPU usage.
+        let mut cpu_rt = FirecrackerRuntime::new(no_zram_rt.config.clone());
+        assert_eq!(cpu_rt.take_last_consumed_cpu_usec(&sb), None);
+        cpu_rt.last_consumed_cpu_usec.insert(sb.clone(), 42_500);
+        assert_eq!(cpu_rt.take_last_consumed_cpu_usec(&sb), Some(42_500));
+        assert_eq!(cpu_rt.take_last_consumed_cpu_usec(&sb), None);
+        cpu_rt.last_consumed_cpu_usec.insert(sb.clone(), 99_000);
+        let mut selected_fc = crate::runtime::ManagedRuntime::Firecracker(Box::new(cpu_rt));
+        assert_eq!(selected_fc.take_last_consumed_cpu_usec(&sb), Some(99_000));
+        assert_eq!(selected_fc.take_last_consumed_cpu_usec(&sb), None);
+        let mut selected_mem = crate::runtime::ManagedRuntime::InMemory(Box::default());
+        assert_eq!(selected_mem.take_last_consumed_cpu_usec(&sb), None);
 
         // 3. HostMemoryInfo backward-compatible serde round-trip with and without `zram`.
         let legacy_json = r#"{"total_mib":16384,"available_mib":8192}"#;

@@ -3196,7 +3196,6 @@ impl AppleVzRuntime {
             SandboxTelemetrySnapshot {
                 proxy_egress_bytes: None,
                 paused_storage_bytes: Some(clone_outcome.bytes),
-                consumed_cpu_usec: None,
             },
         );
         self.sandboxes.insert(id.clone(), managed);
@@ -3312,7 +3311,6 @@ impl AppleVzRuntime {
             SandboxTelemetrySnapshot {
                 proxy_egress_bytes: None,
                 paused_storage_bytes: Some(clone_outcome.bytes),
-                consumed_cpu_usec: None,
             },
         );
         self.sandboxes.insert(id.clone(), managed);
@@ -3492,7 +3490,6 @@ impl AppleVzRuntime {
             SandboxTelemetrySnapshot {
                 proxy_egress_bytes: None,
                 paused_storage_bytes: Some(storage_bytes),
-                consumed_cpu_usec: None,
             },
         );
         self.sandboxes.insert(id.clone(), managed);
@@ -3547,7 +3544,6 @@ impl RuntimeControl for AppleVzRuntime {
                 SandboxTelemetrySnapshot {
                     proxy_egress_bytes: Some(stats.bytes_tx.saturating_add(stats.bytes_rx)),
                     paused_storage_bytes: None,
-                    consumed_cpu_usec: None,
                 },
             );
         }
@@ -3735,7 +3731,6 @@ impl RuntimeControl for AppleVzRuntime {
             SandboxTelemetrySnapshot {
                 proxy_egress_bytes: egress_bytes,
                 paused_storage_bytes: Some(rootfs_clone.bytes.saturating_add(vmstate_bytes)),
-                consumed_cpu_usec: None,
             },
         );
         Ok(())
@@ -3842,7 +3837,6 @@ impl RuntimeControl for AppleVzRuntime {
             SandboxTelemetrySnapshot {
                 proxy_egress_bytes: egress_bytes,
                 paused_storage_bytes: Some(rootfs_clone.bytes),
-                consumed_cpu_usec: None,
             },
         );
         Ok(())
@@ -3949,7 +3943,6 @@ impl RuntimeControl for AppleVzRuntime {
                 SandboxTelemetrySnapshot {
                     proxy_egress_bytes: Some(stats.bytes_tx.saturating_add(stats.bytes_rx)),
                     paused_storage_bytes: None,
-                    consumed_cpu_usec: None,
                 },
             );
         }

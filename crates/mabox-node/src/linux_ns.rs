@@ -1353,7 +1353,6 @@ impl LinuxNamespaceRuntime {
             SandboxTelemetrySnapshot {
                 proxy_egress_bytes: None,
                 paused_storage_bytes: Some(copied_bytes),
-                consumed_cpu_usec: None,
             },
         );
         self.sandboxes.insert(
@@ -1564,7 +1563,6 @@ impl RuntimeControl for LinuxNamespaceRuntime {
                         proxy_stats.bytes_tx.saturating_add(proxy_stats.bytes_rx),
                     ),
                     paused_storage_bytes: None,
-                    consumed_cpu_usec: None,
                 },
             );
         }
@@ -1648,7 +1646,6 @@ impl RuntimeControl for LinuxNamespaceRuntime {
             SandboxTelemetrySnapshot {
                 proxy_egress_bytes: None,
                 paused_storage_bytes: Some(bytes),
-                consumed_cpu_usec: None,
             },
         );
         Ok(())
@@ -1702,7 +1699,6 @@ impl RuntimeControl for LinuxNamespaceRuntime {
             SandboxTelemetrySnapshot {
                 proxy_egress_bytes: None,
                 paused_storage_bytes: Some(bytes),
-                consumed_cpu_usec: None,
             },
         );
         Ok(())

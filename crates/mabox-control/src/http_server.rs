@@ -19266,10 +19266,33 @@ pub async fn run_from_env() -> Result<(), Box<dyn std::error::Error>> {
         Some("-h" | "--help" | "help")
     ) {
         println!(
-            "mabox-control-server {}\n\nUsage:\n  mabox-control-server\n  mabox-control-server migrate --check|--apply",
+            "mabox-control-server {}\n\nUsage:\n  mabox-control-server [--force]\n  mabox-control-server migrate --check|--apply",
             env!("CARGO_PKG_VERSION")
         );
         return Ok(());
+    }
+    let force_preflight = mabox_core::preflight::parse_force_flag(&args);
+    let env_pairs: Vec<(String, String)> = env::vars().collect();
+    let mut preflight_findings = mabox_core::preflight::evaluate_env_guards(
+        &env_pairs,
+        "mabox-control-server",
+        mabox_core::preflight::CONTROL_SERVER_ENV_GUARDS,
+    );
+    preflight_findings.extend(
+        mabox_core::preflight::probe_linux_host_network_preflight_in(Path::new(
+            mabox_core::preflight::LINUX_PROC_IPV4_DIR,
+        )),
+    );
+    let preflight_warnings =
+        mabox_core::preflight::enforce_preflight(preflight_findings, force_preflight)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    for warning in preflight_warnings {
+        tracing::warn!(
+            code = warning.code,
+            hint = warning.hint.unwrap_or(""),
+            "{}",
+            warning.message
+        );
     }
     let address = env::var("MABOX_CONTROL_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".to_owned());
     let state_path = env::var_os("MABOX_CONTROL_STATE").map_or_else(

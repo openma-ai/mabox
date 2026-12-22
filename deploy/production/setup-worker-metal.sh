@@ -514,8 +514,31 @@ EOF
     log "SUCCESS: ${MABOX_NODE_ID} active (preset=${MABOX_HOST_PRESET}, pool=${MABOX_NODE_POOL}, prewarmed_netns=${netns_count})"
 }
 
+configure_worker_network_sysctl() {
+    log "Applying production TCP worker sysctls (slow-start-after-idle=0, 32 MiB buffers, best-effort BBR)..."
+    cat > /etc/sysctl.d/90-mabox-net.conf <<'EOF'
+# Mabox Worker TCP throughput and MaboxMux/Peer-CAS latency tuning (Issue #310)
+net.ipv4.tcp_slow_start_after_idle = 0
+net.core.rmem_max = 33554432
+net.core.wmem_max = 33554432
+net.ipv4.tcp_rmem = 4096 131072 33554432
+net.ipv4.tcp_wmem = 4096 65536 33554432
+EOF
+    sysctl --system >/dev/null 2>&1 || true
+    modprobe tcp_bbr >/dev/null 2>&1 || true
+    if sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr; then
+        cat >> /etc/sysctl.d/90-mabox-net.conf <<'EOF'
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+EOF
+        sysctl -w net.core.default_qdisc=fq >/dev/null 2>&1 || true
+        sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null 2>&1 || true
+    fi
+}
+
 install_host_packages
 verify_kernel_devices
+configure_worker_network_sysctl
 provision_nvme_xfs
 stage_artifacts_same_fs
 write_worker_env_and_service

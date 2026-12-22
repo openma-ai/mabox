@@ -168,6 +168,45 @@ fn env_port_set(name: &str) -> HashSet<u16> {
 #[allow(clippy::too_many_lines)]
 fn main() -> ExitCode {
     init_edge_tracing();
+    let args: Vec<String> = env::args().skip(1).collect();
+    if matches!(
+        args.first().map(String::as_str),
+        Some("-h" | "--help" | "help")
+    ) {
+        println!(
+            "mabox-edge-proxy {}\n\nUsage:\n  mabox-edge-proxy [--force]",
+            env!("CARGO_PKG_VERSION")
+        );
+        return ExitCode::SUCCESS;
+    }
+    let force_preflight = mabox_core::preflight::parse_force_flag(&args);
+    let env_pairs: Vec<(String, String)> = env::vars().collect();
+    let mut preflight_findings = mabox_core::preflight::evaluate_env_guards(
+        &env_pairs,
+        "mabox-edge-proxy",
+        mabox_core::preflight::EDGE_PROXY_ENV_GUARDS,
+    );
+    preflight_findings.extend(
+        mabox_core::preflight::probe_linux_host_network_preflight_in(std::path::Path::new(
+            mabox_core::preflight::LINUX_PROC_IPV4_DIR,
+        )),
+    );
+    match mabox_core::preflight::enforce_preflight(preflight_findings, force_preflight) {
+        Ok(warnings) => {
+            for warning in warnings {
+                tracing::warn!(
+                    code = warning.code,
+                    hint = warning.hint.unwrap_or(""),
+                    "{}",
+                    warning.message
+                );
+            }
+        }
+        Err(err) => {
+            tracing::error!("{err}");
+            return ExitCode::FAILURE;
+        }
+    }
     let public_addr: SocketAddr = match env_non_empty("MABOX_EDGE_PUBLIC_ADDR")
         .unwrap_or_else(|| "0.0.0.0:8443".to_owned())
         .parse()

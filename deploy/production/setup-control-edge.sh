@@ -396,21 +396,22 @@ EOF
 }
 
 configure_network_sysctl() {
-    log "Applying production TCP edge sysctls (slow-start-after-idle=0, 16 MiB buffers, best-effort BBR)..."
-    cat > /etc/sysctl.d/90-mabox-edge.conf <<'EOF'
-# Mabox Control/Edge TCP throughput and keep-alive latency tuning
+    log "Applying production TCP edge sysctls (slow-start-after-idle=0, 32 MiB buffers, best-effort BBR)..."
+    cat > /etc/sysctl.d/90-mabox-net.conf <<'EOF'
+# Mabox Control/Edge TCP throughput and keep-alive latency tuning (Issue #310)
 net.ipv4.tcp_slow_start_after_idle = 0
-net.core.rmem_max = 16777216
-net.core.wmem_max = 16777216
-net.ipv4.tcp_rmem = 4096 131072 16777216
-net.ipv4.tcp_wmem = 4096 131072 16777216
+net.core.rmem_max = 33554432
+net.core.wmem_max = 33554432
+net.ipv4.tcp_rmem = 4096 131072 33554432
+net.ipv4.tcp_wmem = 4096 65536 33554432
 EOF
+    rm -f /etc/sysctl.d/90-mabox-edge.conf
     sysctl --system >/dev/null 2>&1 || true
 
     # Enable fq + BBR when supported by the host kernel (best-effort, non-fatal).
     modprobe tcp_bbr >/dev/null 2>&1 || true
     if sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr; then
-        cat >> /etc/sysctl.d/90-mabox-edge.conf <<'EOF'
+        cat >> /etc/sysctl.d/90-mabox-net.conf <<'EOF'
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 EOF

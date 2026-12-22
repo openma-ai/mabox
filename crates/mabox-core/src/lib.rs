@@ -3,6 +3,7 @@
 pub mod cache;
 pub mod fsm;
 pub mod isolation;
+pub mod preflight;
 pub mod promote;
 pub mod stdio;
 

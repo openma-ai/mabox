@@ -1418,6 +1418,7 @@ async fn cmd_exec(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode,
             parsed.env_vars,
             parsed.timeout_ms,
             0,
+            false,
         )
         .await?;
         if globals.json_output {
@@ -4857,7 +4858,7 @@ async fn cmd_shell(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode
             Ok(ExitCode::from(code))
         }
         RuntimeBackendKind::GVisor => {
-            let runsc = env::var("MABOX_RUNSC_BIN").unwrap_or_else(|_| "runsc".to_owned());
+            let runsc = resolve_runsc_binary_for_attach(meta.runtime_bin.as_deref());
             let mut cmd = Command::new(&runsc);
             cmd.arg("--root")
                 .arg(state_dir.join("gvisor"))
@@ -4869,12 +4870,12 @@ async fn cmd_shell(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode
             cmd.arg(&sandbox_id).arg(&shell_bin).args(&shell_args);
             let status = cmd
                 .status()
-                .map_err(|e| format!("failed to attach gVisor shell via {runsc}: {e}"))?;
+                .map_err(|e| format!("failed to attach gVisor shell via {}: {e}", runsc.display()))?;
             let code = u8::try_from(status.code().unwrap_or(1).clamp(0, 255)).unwrap_or(1);
             Ok(ExitCode::from(code))
         }
         RuntimeBackendKind::Crun => {
-            let crun = discover_crun_binary().unwrap_or_else(|| PathBuf::from("crun"));
+            let crun = resolve_crun_binary_for_attach(meta.runtime_bin.as_deref());
             let mut cmd = Command::new(&crun);
             cmd.arg("--root")
                 .arg(state_dir.join("crun/crun-state"))
@@ -4903,11 +4904,166 @@ async fn cmd_shell(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode
     }
 }
 
+/// Normalizes an HTTP/HTTPS/WS/WSS endpoint URL into `(scheme, host, port, path)`
+/// so `local-node.json`'s `endpoint` can be reliably matched against `--endpoint`
+/// (treating `localhost` and `127.0.0.1` as equivalent loopback hosts).
+fn normalize_endpoint_key(raw: &str) -> Option<(String, String, u16, String)> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let scheme_lc = match scheme.to_ascii_lowercase().as_str() {
+        "http" | "ws" => "http".to_owned(),
+        "https" | "wss" => "https".to_owned(),
+        other => other.to_owned(),
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], rest[idx..].trim_end_matches('/').to_owned()),
+        None => (rest, String::new()),
+    };
+    let default_port: u16 = if scheme_lc == "https" { 443 } else { 80 };
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let (addr, tail) = bracketed.split_once(']')?;
+        let port = if let Some(p) = tail.strip_prefix(':') {
+            p.parse::<u16>().ok()?
+        } else {
+            default_port
+        };
+        (addr.to_ascii_lowercase(), port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        let port = p.parse::<u16>().ok()?;
+        (h.to_ascii_lowercase(), port)
+    } else {
+        (authority.to_ascii_lowercase(), default_port)
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let normalized_host = if host == "localhost" {
+        "127.0.0.1".to_owned()
+    } else {
+        host
+    };
+    Some((scheme_lc, normalized_host, port, path))
+}
+
+/// Returns `true` when two control-plane endpoints refer to the same target server.
+pub(crate) fn endpoints_match(a: &str, b: &str) -> bool {
+    match (normalize_endpoint_key(a), normalize_endpoint_key(b)) {
+        (Some(ka), Some(kb)) => ka == kb,
+        _ => a.trim().trim_end_matches('/') == b.trim().trim_end_matches('/'),
+    }
+}
+
+fn resolve_crun_binary_for_attach(meta_runtime_bin: Option<&str>) -> PathBuf {
+    resolve_crun_binary_with(
+        env::var_os("MABOX_CRUN_BIN").map(PathBuf::from),
+        meta_runtime_bin,
+        discover_crun_binary,
+    )
+}
+
+fn resolve_crun_binary_with(
+    env_override: Option<PathBuf>,
+    meta_runtime_bin: Option<&str>,
+    discover: impl FnOnce() -> Option<PathBuf>,
+) -> PathBuf {
+    if let Some(bin) = env_override.filter(|p| !p.as_os_str().is_empty()) {
+        return bin;
+    }
+    if let Some(bin) = meta_runtime_bin
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+    {
+        return bin;
+    }
+    discover().unwrap_or_else(|| PathBuf::from("crun"))
+}
+
+fn resolve_runsc_binary_for_attach(meta_runtime_bin: Option<&str>) -> PathBuf {
+    resolve_runsc_binary_with(
+        env::var_os("MABOX_RUNSC_BIN").map(PathBuf::from),
+        meta_runtime_bin,
+    )
+}
+
+fn resolve_runsc_binary_with(
+    env_override: Option<PathBuf>,
+    meta_runtime_bin: Option<&str>,
+) -> PathBuf {
+    if let Some(bin) = env_override.filter(|p| !p.as_os_str().is_empty()) {
+        return bin;
+    }
+    if let Some(bin) = meta_runtime_bin
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+    {
+        return bin;
+    }
+    PathBuf::from("runsc")
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_status_euid_is_non_root(status: &str) -> bool {
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            let euid = rest.split_whitespace().nth(1);
+            return euid.is_some_and(|v| v != "0");
+        }
+    }
+    false
+}
+
+#[cfg(any(target_os = "linux", test))]
+const fn privileged_state_needs_ws_bridge_with(
+    runtime: RuntimeBackendKind,
+    state_is_root_owned: bool,
+    process_is_non_root: bool,
+) -> bool {
+    matches!(
+        runtime,
+        RuntimeBackendKind::Crun | RuntimeBackendKind::GVisor
+    ) && state_is_root_owned
+        && process_is_non_root
+}
+
+/// Returns `true` on Linux when the current process is non-root (`euid != 0`)
+/// while `state_dir` is owned by root (`uid == 0`), so unprivileged `mabox pipe`
+/// automatically bridges over the privileged `mabox dev` server's stdio WebSocket
+/// instead of failing with `EACCES` on root-owned `crun`/`gvisor` state.
+fn direct_privileged_state_needs_ws_bridge(runtime: RuntimeBackendKind, state_dir: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let root_owned = fs::metadata(state_dir).is_ok_and(|m| m.uid() == 0);
+        let non_root = fs::read_to_string("/proc/self/status")
+            .is_ok_and(|s| parse_proc_status_euid_is_non_root(&s));
+        privileged_state_needs_ws_bridge_with(runtime, root_owned, non_root)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (runtime, state_dir);
+        false
+    }
+}
+
+fn should_use_direct_local_pipe(
+    meta: &dev_server::LocalNodeMetadata,
+    endpoint: &str,
+    assigned_node: Option<&str>,
+    state_dir: &Path,
+) -> bool {
+    endpoints_match(&meta.endpoint, endpoint)
+        && assigned_node == Some(meta.node_id.as_str())
+        && !direct_privileged_state_needs_ws_bridge(meta.runtime, state_dir)
+}
+
 #[allow(clippy::too_many_lines)]
 async fn cmd_pipe(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode, String> {
     let mut sandbox_id: Option<String> = None;
     let mut cwd: Option<String> = None;
     let mut state_dir = default_local_state_dir();
+    let mut explicit_state_dir = false;
     let mut env_vars = BTreeMap::new();
     let mut command: Vec<String> = Vec::new();
     let mut i = 0;
@@ -4915,7 +5071,7 @@ async fn cmd_pipe(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode,
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "Usage: mabox pipe <sandbox> [--cwd DIR] [--env K=V]... [--state-dir PATH] -- <CMD...>\n\nBridges clean 3-pipe stdio (stdin/stdout/stderr) to a process inside a running local sandbox."
+                    "Usage: mabox pipe <sandbox> [--cwd DIR] [--env K=V]... [--state-dir PATH] -- <CMD...>\n\nBridges clean 3-pipe stdio (stdin/stdout/stderr) to a process inside a running sandbox."
                 );
                 return Ok(ExitCode::SUCCESS);
             }
@@ -4923,7 +5079,10 @@ async fn cmd_pipe(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode,
             "--token" => globals.token = Some(take_value(args, &mut i, "--token")?),
             "--tenant" => globals.tenant = take_value(args, &mut i, "--tenant")?,
             "--cwd" | "-w" => cwd = Some(take_value(args, &mut i, "--cwd")?),
-            "--state-dir" => state_dir = PathBuf::from(take_value(args, &mut i, "--state-dir")?),
+            "--state-dir" => {
+                state_dir = PathBuf::from(take_value(args, &mut i, "--state-dir")?);
+                explicit_state_dir = true;
+            }
             "--env" | "-e" => {
                 let raw = take_value(args, &mut i, "--env")?;
                 let (k, v) = raw
@@ -4958,15 +5117,43 @@ async fn cmd_pipe(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode,
         ));
     }
 
-    let Some(meta) = read_local_node_metadata(&state_dir) else {
-        return Err(format!(
-            "`mabox pipe` could not find local node metadata under {}",
-            state_dir.display()
-        ));
+    let meta = if explicit_state_dir {
+        let Some(meta) = read_local_node_metadata(&state_dir) else {
+            return Err(format!(
+                "`mabox pipe` could not find local node metadata under {}",
+                state_dir.display()
+            ));
+        };
+        if record["assigned_node"].as_str() != Some(meta.node_id.as_str()) {
+            return Err("`mabox pipe` targets sandboxes on the local `mabox dev` node".to_owned());
+        }
+        meta
+    } else {
+        let matching_local = read_local_node_metadata(&state_dir).filter(|m| {
+            should_use_direct_local_pipe(
+                m,
+                &globals.endpoint,
+                record["assigned_node"].as_str(),
+                &state_dir,
+            )
+        });
+        if let Some(meta) = matching_local {
+            meta
+        } else {
+            // Default `~/.mabox/state/local-node.json` is absent, targets a different
+            // `--endpoint`, belongs to another node, or requires root privileges held
+            // by `mabox dev`: transparently bridge over `/_mabox/agent/<sandbox>/stdio`.
+            return acp_proxy::pipe_via_edge_stdio_ws(
+                globals,
+                &sandbox_id,
+                program,
+                prog_args,
+                cwd.as_deref(),
+                &env_vars,
+            )
+            .await;
+        }
     };
-    if record["assigned_node"].as_str() != Some(meta.node_id.as_str()) {
-        return Err("`mabox pipe` targets sandboxes on the local `mabox dev` node".to_owned());
-    }
 
     match meta.runtime {
         RuntimeBackendKind::AppleVz | RuntimeBackendKind::Firecracker => {
@@ -5034,7 +5221,7 @@ async fn cmd_pipe(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode,
             Ok(ExitCode::from(code))
         }
         RuntimeBackendKind::GVisor => {
-            let runsc = env::var("MABOX_RUNSC_BIN").unwrap_or_else(|_| "runsc".to_owned());
+            let runsc = resolve_runsc_binary_for_attach(meta.runtime_bin.as_deref());
             let mut cmd = Command::new(&runsc);
             cmd.arg("--root").arg(state_dir.join("gvisor")).arg("exec");
             if let Some(dir) = &cwd {
@@ -5046,12 +5233,12 @@ async fn cmd_pipe(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode,
             cmd.arg(&sandbox_id).arg(program).args(prog_args);
             let status = cmd
                 .status()
-                .map_err(|e| format!("failed to pipe command via {runsc}: {e}"))?;
+                .map_err(|e| format!("failed to pipe command via {}: {e}", runsc.display()))?;
             let code = u8::try_from(status.code().unwrap_or(1).clamp(0, 255)).unwrap_or(1);
             Ok(ExitCode::from(code))
         }
         RuntimeBackendKind::Crun => {
-            let crun = env::var("MABOX_CRUN_BIN").unwrap_or_else(|_| "crun".to_owned());
+            let crun = resolve_crun_binary_for_attach(meta.runtime_bin.as_deref());
             let mut cmd = Command::new(&crun);
             cmd.arg("--root")
                 .arg(state_dir.join("crun/crun-state"))
@@ -5065,7 +5252,7 @@ async fn cmd_pipe(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode,
             cmd.arg(&sandbox_id).arg(program).args(prog_args);
             let status = cmd
                 .status()
-                .map_err(|e| format!("failed to pipe command via {crun}: {e}"))?;
+                .map_err(|e| format!("failed to pipe command via {}: {e}", crun.display()))?;
             let code = u8::try_from(status.code().unwrap_or(1).clamp(0, 255)).unwrap_or(1);
             Ok(ExitCode::from(code))
         }
@@ -5648,6 +5835,7 @@ async fn submit_exec_request(
     env_vars: BTreeMap<String, String>,
     timeout_ms: Option<u64>,
     wait_ms: u64,
+    direct: bool,
 ) -> Result<Value, String> {
     let program = &command[0];
     let args = &command[1..];
@@ -5662,6 +5850,9 @@ async fn submit_exec_request(
         "cwd": cwd,
         "wait_ms": wait_ms,
     });
+    if direct {
+        payload["direct"] = json!(true);
+    }
     if !env_vars.is_empty() {
         payload["env"] = json!(env_vars);
     }
@@ -5687,7 +5878,7 @@ async fn execute_command_streaming(
     json_output: bool,
 ) -> Result<ExitCode, String> {
     let resp = submit_exec_request(
-        client, tenant, sandbox_id, command, cwd, env_vars, timeout_ms, 0,
+        client, tenant, sandbox_id, command, cwd, env_vars, timeout_ms, 0, true,
     )
     .await?;
     if resp["phase"].as_str() == Some("Failed") {
@@ -5839,9 +6030,13 @@ pub(crate) async fn run_exec_capture(
     env_vars: BTreeMap<String, String>,
     timeout_ms: Option<u64>,
 ) -> Result<(i32, Vec<u8>, Vec<u8>), String> {
-    let wait_ms = timeout_ms.map_or(DEFAULT_WAIT_MS, |t| t.min(30_000));
+    // Submit with `wait_ms=0` + `direct=true` and immediately attach to the
+    // streaming endpoint with `cancel_on_disconnect=true` so hard client
+    // disconnects (`kill -9`, Ctrl-C on `mabox wt exec` / `mabox exec`)
+    // reliably cancel both the guest process and host `docker exec` child
+    // without waiting for a long-poll `POST /v1/exec` window (Issue #301).
     let resp = submit_exec_request(
-        client, tenant, sandbox_id, command, cwd, env_vars, timeout_ms, wait_ms,
+        client, tenant, sandbox_id, command, cwd, env_vars, timeout_ms, 0, true,
     )
     .await?;
     if resp["phase"].as_str() == Some("Failed") {
@@ -5868,7 +6063,12 @@ pub(crate) async fn run_exec_capture(
     let deadline = tokio::time::Instant::now()
         + Duration::from_millis(timeout_ms.unwrap_or(60_000).max(30_000));
     loop {
-        let stream_path = format!("/v1/exec/{op_id}/stream?wait_ms={DEFAULT_WAIT_MS}");
+        stdout.clear();
+        stderr.clear();
+        let stream_path = format!(
+            "/v1/exec/{}/stream?wait_ms={DEFAULT_WAIT_MS}&cancel_on_disconnect=true",
+            percent_encode_query_value(op_id)
+        );
         let mut terminal = false;
         client
             .get_ndjson::<Value>(&stream_path, |event| match event["kind"].as_str() {
@@ -9158,6 +9358,7 @@ mod tests {
             endpoint: "http://127.0.0.1:0".to_owned(),
             store: LocalStoreKind::Sqlite,
             container_engine: None,
+            runtime_bin: None,
         };
         std::fs::write(
             state_dir.join("local-node.json"),
@@ -9348,5 +9549,443 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn run_exec_capture_sends_direct_cancel_on_disconnect_and_dedupes_reconnect() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let post_body = Arc::new(Mutex::new(String::new()));
+        let stream_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let post_body_srv = Arc::clone(&post_body);
+        let stream_lines_srv = Arc::clone(&stream_lines);
+
+        let server = tokio::spawn(async move {
+            let mut stream_calls = 0_usize;
+            for _ in 0..3 {
+                let Ok(Ok((mut sock, _))) =
+                    tokio::time::timeout(Duration::from_secs(2), listener.accept()).await
+                else {
+                    break;
+                };
+                let mut buf = [0_u8; 4096];
+                let Ok(Ok(n)) =
+                    tokio::time::timeout(Duration::from_secs(2), sock.read(&mut buf)).await
+                else {
+                    break;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let first_line = req.lines().next().unwrap_or_default().to_owned();
+                let resp = if first_line.starts_with("POST /v1/exec") {
+                    if let Some((_, b)) = req.split_once("\r\n\r\n") {
+                        *post_body_srv.lock().expect("lock") = b.to_owned();
+                    }
+                    let body = r#"{"operation_id":"op-cap-9","phase":"Running"}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    stream_lines_srv.lock().expect("lock").push(first_line);
+                    stream_calls += 1;
+                    // First stream call returns partial stdout+stderr without finished (simulating wait_ms expiry);
+                    // second stream call replays chunk 1 + chunk 2 + finished(7).
+                    let body = if stream_calls == 1 {
+                        "{\"kind\":\"stdout\",\"data\":[71,79,10]}\n{\"kind\":\"stderr\",\"data\":[69,82,82]}\n"
+                    } else {
+                        "{\"kind\":\"stdout\",\"data\":[71,79,10]}\n{\"kind\":\"stderr\",\"data\":[69,82,82]}\n{\"kind\":\"finished\",\"exit_code\":7}\n"
+                    };
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client =
+            ApiClient::new(&format!("http://127.0.0.1:{}", addr.port()), None).expect("api client");
+        let (code, stdout, stderr) = run_exec_capture(
+            &client,
+            "default",
+            "sb-wt",
+            &["sh".to_owned(), "-c".to_owned(), "echo GO".to_owned()],
+            None,
+            BTreeMap::new(),
+            Some(5_000),
+        )
+        .await
+        .expect("run_exec_capture must succeed");
+        server.abort();
+
+        assert_eq!(code, 7);
+        assert_eq!(
+            stdout, b"GO\n",
+            "reconnect must not duplicate stdout chunks"
+        );
+        assert_eq!(stderr, b"ERR", "reconnect must not duplicate stderr chunks");
+
+        let parsed_post: Value =
+            serde_json::from_str(&post_body.lock().expect("lock")).expect("parse post json");
+        assert_eq!(parsed_post["wait_ms"], json!(0));
+        assert_eq!(parsed_post["direct"], json!(true));
+
+        {
+            let streams = stream_lines.lock().expect("lock");
+            assert_eq!(streams.len(), 2);
+            for line in streams.iter() {
+                assert!(
+                    line.contains("cancel_on_disconnect=true"),
+                    "run_exec_capture stream must pass cancel_on_disconnect=true: {line}"
+                );
+            }
+        }
+
+        // Also verify direct=false omits the `"direct"` field on POST /v1/exec.
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.expect("bind 2");
+        let addr2 = listener2.local_addr().expect("addr 2");
+        let detach_body = Arc::new(Mutex::new(String::new()));
+        let detach_body_srv = Arc::clone(&detach_body);
+        let server2 = tokio::spawn(async move {
+            let (mut sock, _) = listener2.accept().await.expect("accept 2");
+            let mut buf = [0_u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            if let Some((_, b)) = req.split_once("\r\n\r\n") {
+                *detach_body_srv.lock().expect("lock") = b.to_owned();
+            }
+            let body = r#"{"operation_id":"op-detach-1","phase":"Queued"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        let client2 =
+            ApiClient::new(&format!("http://127.0.0.1:{}", addr2.port()), None).expect("client 2");
+        let _ = submit_exec_request(
+            &client2,
+            "default",
+            "sb-wt",
+            &["true".to_owned()],
+            None,
+            BTreeMap::new(),
+            None,
+            0,
+            false,
+        )
+        .await
+        .expect("submit direct=false");
+        server2.await.expect("server2");
+        let parsed_detach: Value =
+            serde_json::from_str(&detach_body.lock().expect("lock")).expect("parse detach json");
+        assert!(parsed_detach.get("direct").is_none());
+    }
+
+    #[test]
+    fn endpoints_match_and_crun_attach_binary_priority() {
+        assert!(endpoints_match(
+            "http://127.0.0.1:18199",
+            "http://127.0.0.1:18199/"
+        ));
+        assert!(endpoints_match(
+            "http://localhost:18199",
+            "http://127.0.0.1:18199"
+        ));
+        assert!(endpoints_match("ws://127.0.0.1", "http://127.0.0.1:80/"));
+        assert!(endpoints_match(
+            "https://api.mabox.dev",
+            "wss://API.MABOX.DEV:443/"
+        ));
+        assert!(endpoints_match(
+            "http://127.0.0.1:8080/prefix/",
+            "http://127.0.0.1:8080/prefix"
+        ));
+        assert!(!endpoints_match(
+            "http://127.0.0.1:8080/a",
+            "http://127.0.0.1:8080/b"
+        ));
+        assert!(endpoints_match("http://[::1]:18199", "http://[::1]:18199/"));
+        assert!(endpoints_match("http://[::1]", "http://[::1]:80"));
+        assert!(endpoints_match("https://[::1]", "https://[::1]:443"));
+        assert!(!endpoints_match(
+            "http://127.0.0.1:18200",
+            "http://127.0.0.1:18199"
+        ));
+        assert!(!endpoints_match(
+            "http://127.0.0.1:18199",
+            "https://127.0.0.1:18199"
+        ));
+        assert!(!endpoints_match(
+            "ftp://example.com:21",
+            "http://example.com:21"
+        ));
+        assert!(!endpoints_match("http:///a", "http:///b"));
+        assert!(endpoints_match("plain-endpoint/", "plain-endpoint"));
+        assert!(!endpoints_match("plain-a", "plain-b"));
+
+        // 1. MABOX_CRUN_BIN overrides metadata and discovery; empty env falls through.
+        assert_eq!(
+            resolve_crun_binary_with(Some(PathBuf::from("/env/crun")), Some("/meta/crun"), || {
+                Some(PathBuf::from("/disc/crun"))
+            },),
+            PathBuf::from("/env/crun")
+        );
+        assert_eq!(
+            resolve_crun_binary_with(
+                Some(PathBuf::from("")),
+                Some("/home/ubuntu/.mabox/artifacts/crun"),
+                || Some(PathBuf::from("/disc/crun")),
+            ),
+            PathBuf::from("/home/ubuntu/.mabox/artifacts/crun")
+        );
+        // 2. local-node.json runtime_bin overrides discovery; blank meta falls through.
+        assert_eq!(
+            resolve_crun_binary_with(None, Some("   "), || Some(PathBuf::from("/disc/crun"))),
+            PathBuf::from("/disc/crun")
+        );
+        // 3. Bare "crun" fallback when everything is absent.
+        assert_eq!(
+            resolve_crun_binary_with(None, None, || None),
+            PathBuf::from("crun")
+        );
+        // Exercise attach wrappers directly so they cannot degrade to empty PathBuf.
+        let crun_attached = resolve_crun_binary_for_attach(Some("/meta/crun"));
+        assert!(!crun_attached.as_os_str().is_empty());
+        if env::var_os("MABOX_CRUN_BIN").is_none() {
+            assert_eq!(crun_attached, PathBuf::from("/meta/crun"));
+        }
+        let runsc_attached = resolve_runsc_binary_for_attach(Some("/meta/runsc"));
+        assert!(!runsc_attached.as_os_str().is_empty());
+        if env::var_os("MABOX_RUNSC_BIN").is_none() {
+            assert_eq!(runsc_attached, PathBuf::from("/meta/runsc"));
+        }
+    }
+
+    #[test]
+    fn runsc_attach_and_privileged_ws_fallback_predicates() {
+        // runsc attach priority.
+        assert_eq!(
+            resolve_runsc_binary_with(Some(PathBuf::from("/env/runsc")), Some("/meta/runsc")),
+            PathBuf::from("/env/runsc")
+        );
+        assert_eq!(
+            resolve_runsc_binary_with(Some(PathBuf::from("")), Some("/meta/runsc")),
+            PathBuf::from("/meta/runsc")
+        );
+        assert_eq!(
+            resolve_runsc_binary_with(None, Some("   ")),
+            PathBuf::from("runsc")
+        );
+        assert_eq!(
+            resolve_runsc_binary_with(None, None),
+            PathBuf::from("runsc")
+        );
+
+        // Linux euid + privileged state_dir WS fallback predicate.
+        assert!(parse_proc_status_euid_is_non_root(
+            "Name:\tmabox\nUid:\t1000\t1000\t1000\t1000\n"
+        ));
+        assert!(!parse_proc_status_euid_is_non_root(
+            "Name:\tmabox\nUid:\t0\t0\t0\t0\n"
+        ));
+        assert!(!parse_proc_status_euid_is_non_root("Name:\tmabox\n"));
+        assert!(privileged_state_needs_ws_bridge_with(
+            RuntimeBackendKind::Crun,
+            true,
+            true
+        ));
+        assert!(privileged_state_needs_ws_bridge_with(
+            RuntimeBackendKind::GVisor,
+            true,
+            true
+        ));
+        assert!(!privileged_state_needs_ws_bridge_with(
+            RuntimeBackendKind::Container,
+            true,
+            true
+        ));
+        assert!(!privileged_state_needs_ws_bridge_with(
+            RuntimeBackendKind::Crun,
+            false,
+            true
+        ));
+        assert!(!privileged_state_needs_ws_bridge_with(
+            RuntimeBackendKind::Crun,
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn should_use_direct_local_pipe_evaluates_endpoint_node_and_privilege_guards() {
+        let local_dir =
+            std::env::temp_dir().join(format!("mabox-pipe-owner-check-{}", std::process::id()));
+        let _ = fs::create_dir_all(&local_dir);
+        let container_meta = dev_server::LocalNodeMetadata {
+            endpoint: "http://127.0.0.1:18199".to_owned(),
+            node_id: "local-dev".to_owned(),
+            runtime: RuntimeBackendKind::Container,
+            store: LocalStoreKind::default(),
+            container_engine: Some("docker".to_owned()),
+            runtime_bin: None,
+        };
+        assert!(should_use_direct_local_pipe(
+            &container_meta,
+            "http://127.0.0.1:18199",
+            Some("local-dev"),
+            &local_dir,
+        ));
+        assert!(!should_use_direct_local_pipe(
+            &container_meta,
+            "http://127.0.0.1:18200",
+            Some("local-dev"),
+            &local_dir,
+        ));
+        assert!(!should_use_direct_local_pipe(
+            &container_meta,
+            "http://127.0.0.1:18199",
+            Some("other-node"),
+            &local_dir,
+        ));
+        assert!(!should_use_direct_local_pipe(
+            &container_meta,
+            "http://127.0.0.1:18199",
+            None,
+            &local_dir,
+        ));
+
+        #[cfg(target_os = "linux")]
+        {
+            assert!(!direct_privileged_state_needs_ws_bridge(
+                RuntimeBackendKind::Container,
+                Path::new("/"),
+            ));
+            let non_root = fs::read_to_string("/proc/self/status")
+                .is_ok_and(|s| parse_proc_status_euid_is_non_root(&s));
+            if non_root {
+                assert!(direct_privileged_state_needs_ws_bridge(
+                    RuntimeBackendKind::Crun,
+                    Path::new("/"),
+                ));
+                assert!(!direct_privileged_state_needs_ws_bridge(
+                    RuntimeBackendKind::Crun,
+                    &local_dir,
+                ));
+                let crun_meta = dev_server::LocalNodeMetadata {
+                    endpoint: "http://127.0.0.1:18199".to_owned(),
+                    node_id: "local-dev".to_owned(),
+                    runtime: RuntimeBackendKind::Crun,
+                    store: LocalStoreKind::default(),
+                    container_engine: None,
+                    runtime_bin: Some("/usr/bin/crun".to_owned()),
+                };
+                assert!(should_use_direct_local_pipe(
+                    &crun_meta,
+                    "http://127.0.0.1:18199",
+                    Some("local-dev"),
+                    &local_dir,
+                ));
+                assert!(!should_use_direct_local_pipe(
+                    &crun_meta,
+                    "http://127.0.0.1:18199",
+                    Some("local-dev"),
+                    Path::new("/"),
+                ));
+            }
+        }
+        let _ = fs::remove_dir_all(&local_dir);
+    }
+
+    #[tokio::test]
+    async fn cmd_exec_rejects_invalid_arguments() {
+        let mut globals = GlobalOpts {
+            endpoint: "http://127.0.0.1:1".to_owned(),
+            token: None,
+            tenant: "default".to_owned(),
+            json_output: false,
+        };
+        let err = cmd_exec(&mut globals, &["--not-a-real-exec-flag".to_owned()])
+            .await
+            .expect_err("cmd_exec must reject invalid args");
+        assert!(!err.is_empty(), "cmd_exec error message must be non-empty");
+    }
+
+    #[tokio::test]
+    async fn cmd_pipe_falls_back_to_stdio_websocket_when_endpoint_differs_from_default_state() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let captured_ws_req = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let captured_ws_srv = std::sync::Arc::clone(&captured_ws_req);
+
+        let server = tokio::spawn(async move {
+            // Request 1: POST /v1/command (get sandbox) -> Running.
+            let (mut sock1, _) = listener.accept().await.expect("accept 1");
+            let mut buf = [0_u8; 2048];
+            let _ = sock1.read(&mut buf).await;
+            let body = r#"{"observed":"Running","assigned_node":"local-dev"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock1.write_all(resp.as_bytes()).await;
+
+            // Request 2: GET /_mabox/agent/sb-ws-fallback/stdio (WebSocket upgrade).
+            let (mut sock2, _) = listener.accept().await.expect("accept 2");
+            let n = sock2.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            *captured_ws_srv.lock().expect("lock") = req;
+            // Reject with 501 JSON so cmd_pipe returns promptly without reading stdin.
+            let err_body = r#"{"error":"ws fallback reached"}"#;
+            let resp2 = format!(
+                "HTTP/1.1 501 Not Implemented\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                err_body.len(),
+                err_body
+            );
+            let _ = sock2.write_all(resp2.as_bytes()).await;
+        });
+
+        let mut globals = GlobalOpts {
+            endpoint: format!("http://127.0.0.1:{}", addr.port()),
+            token: None,
+            tenant: "acme".to_owned(),
+            json_output: false,
+        };
+        let err = cmd_pipe(
+            &mut globals,
+            &[
+                "sb-ws-fallback".to_owned(),
+                "--cwd".to_owned(),
+                "/repo".to_owned(),
+                "--".to_owned(),
+                "cat".to_owned(),
+            ],
+        )
+        .await
+        .expect_err("501 response must propagate error");
+        server.await.expect("server join");
+
+        let ws_req = captured_ws_req.lock().expect("lock").clone();
+        assert!(
+            ws_req.starts_with("GET /_mabox/agent/sb-ws-fallback/stdio?program=cat&cwd=%2Frepo "),
+            "expected WS fallback to /_mabox/agent/sb-ws-fallback/stdio, got req={ws_req:?} err={err}"
+        );
+        assert!(
+            ws_req.contains("X-Mabox-Tenant: acme\r\n"),
+            "WS fallback must forward X-Mabox-Tenant header: {ws_req:?}"
+        );
     }
 }

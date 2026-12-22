@@ -515,12 +515,52 @@ fn find_exe_on_path(name: &str) -> Option<PathBuf> {
     None
 }
 
+/// Resolves the invoking user's home directory when running under `sudo`
+/// (reading `/etc/passwd` for `SUDO_USER` without `unsafe`), so `sudo mabox ...`
+/// can still locate binaries installed via `mabox init --runtime crun` under
+/// `~user/.mabox/artifacts/crun`.
+#[cfg(unix)]
+fn sudo_user_home_dir() -> Option<PathBuf> {
+    let sudo_user = env::var("SUDO_USER").ok()?;
+    let passwd = fs::read_to_string("/etc/passwd").ok()?;
+    resolve_sudo_user_home(Some(sudo_user.as_str()), &passwd)
+}
+
+#[cfg(unix)]
+fn resolve_sudo_user_home(sudo_user: Option<&str>, passwd_contents: &str) -> Option<PathBuf> {
+    let sudo_user = sudo_user.map(str::trim)?;
+    if sudo_user.is_empty() || sudo_user == "root" {
+        return None;
+    }
+    parse_passwd_home_dir(passwd_contents, sudo_user)
+}
+
+#[cfg(unix)]
+fn parse_passwd_home_dir(passwd_contents: &str, username: &str) -> Option<PathBuf> {
+    for line in passwd_contents.lines() {
+        let mut fields = line.split(':');
+        let Some(name) = fields.next() else {
+            continue;
+        };
+        if name != username {
+            continue;
+        }
+        // passwd format: name:passwd:uid:gid:gecos:home:shell
+        let home = fields.nth(4)?;
+        if home.starts_with('/') {
+            return Some(PathBuf::from(home));
+        }
+    }
+    None
+}
+
 /// Discovers a usable `crun` binary in deterministic priority order:
 /// 1. `MABOX_CRUN_BIN` environment variable,
 /// 2. `crun` on `PATH`,
 /// 3. `~/.mabox/artifacts/crun` (installed by `mabox init --runtime crun`),
 /// 4. `~/.mabox/bin/crun`,
-/// 5. Sibling `crun` or `../artifacts/crun` next to the current `mabox` binary
+/// 5. Under `sudo`, `~$SUDO_USER/.mabox/artifacts/crun` and `~$SUDO_USER/.mabox/bin/crun`,
+/// 6. Sibling `crun` or `../artifacts/crun` next to the current `mabox` binary
 ///    (unified Linux release bundle layout).
 #[must_use]
 pub fn discover_crun_binary() -> Option<PathBuf> {
@@ -541,6 +581,17 @@ pub fn discover_crun_binary() -> Option<PathBuf> {
         let home_bin = PathBuf::from(home).join(".mabox/bin/crun");
         if home_bin.is_file() {
             return Some(home_bin);
+        }
+    }
+    #[cfg(unix)]
+    if let Some(sudo_home) = sudo_user_home_dir() {
+        let sudo_artifacts = sudo_home.join(".mabox/artifacts/crun");
+        if sudo_artifacts.is_file() {
+            return Some(sudo_artifacts);
+        }
+        let sudo_bin = sudo_home.join(".mabox/bin/crun");
+        if sudo_bin.is_file() {
+            return Some(sudo_bin);
         }
     }
     if let Ok(exe) = env::current_exe()
@@ -3760,6 +3811,18 @@ impl CrunRuntime {
         .map_err(CrunRuntimeError::Config)
     }
 
+    pub(crate) fn effective_network_mode(&self, policy: &SandboxPolicy) -> CrunNetworkMode {
+        if self.config.network_mode == CrunNetworkMode::Airgapped
+            && (matches!(policy.network.mode, mabox_control::NetworkMode::Tap)
+                || Self::policy_uses_builtin_proxy(policy)
+                || !policy.network.rules.is_empty())
+        {
+            CrunNetworkMode::VethNftables
+        } else {
+            self.config.network_mode
+        }
+    }
+
     fn start_egress_proxy_if_needed(
         &self,
         id: &SandboxId,
@@ -4488,13 +4551,7 @@ impl CrunRuntime {
         };
 
         // Determine container networking & zero-trust egress proxy wiring via shared VethSlotPool.
-        let effective_net_mode = if matches!(policy.network.mode, mabox_control::NetworkMode::Tap)
-            && self.config.network_mode == CrunNetworkMode::Airgapped
-        {
-            CrunNetworkMode::VethNftables
-        } else {
-            self.config.network_mode
-        };
+        let effective_net_mode = self.effective_network_mode(policy);
 
         let mut net_attachment: Option<VethSlotAttachment> = None;
         let mut proxy_handle: Option<ProxyServerHandle> = None;
@@ -7935,5 +7992,196 @@ esac
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn effective_network_mode_promotes_airgapped_when_policy_requests_egress_or_rules() {
+        let dir = unique_dir("crun-effective-net");
+        let rootfs = dir.join("rootfs");
+        fs::create_dir_all(&rootfs).expect("mkdir rootfs");
+
+        let rt_airgapped = CrunRuntime::new(
+            CrunRuntimeConfig::new(dir.join("air"), &rootfs)
+                .with_network_backend(CrunNetworkBackend::DryRun),
+        )
+        .expect("airgapped runtime");
+        let rt_veth = CrunRuntime::new(
+            CrunRuntimeConfig::new(dir.join("veth"), &rootfs)
+                .with_network_mode(CrunNetworkMode::VethNftables)
+                .with_network_backend(CrunNetworkBackend::DryRun),
+        )
+        .expect("veth runtime");
+        let rt_host = CrunRuntime::new(
+            CrunRuntimeConfig::new(dir.join("host"), &rootfs)
+                .with_network_mode(CrunNetworkMode::Host)
+                .with_network_backend(CrunNetworkBackend::DryRun),
+        )
+        .expect("host runtime");
+
+        // Default policy stays Airgapped on Airgapped runtime, VethNftables on Veth runtime.
+        let default_pol = SandboxPolicy::default();
+        assert_eq!(
+            rt_airgapped.effective_network_mode(&default_pol),
+            CrunNetworkMode::Airgapped
+        );
+        assert_eq!(
+            rt_veth.effective_network_mode(&default_pol),
+            CrunNetworkMode::VethNftables
+        );
+
+        // Explicit --allow-host promotes Airgapped -> VethNftables (Issue #301 #2).
+        let mut allow_host = SandboxPolicy::default();
+        allow_host
+            .network
+            .allowed_hosts
+            .push("example.com".to_owned());
+        assert_eq!(
+            rt_airgapped.effective_network_mode(&allow_host),
+            CrunNetworkMode::VethNftables
+        );
+        // Host mode stays Host even with --allow-host.
+        assert_eq!(
+            rt_host.effective_network_mode(&allow_host),
+            CrunNetworkMode::Host
+        );
+
+        // Blocked host, secret binding, upstream proxy, L3 rules, and Tap mode also promote.
+        let mut blocked = SandboxPolicy::default();
+        blocked
+            .network
+            .blocked_hosts
+            .push("evil.example".to_owned());
+        assert_eq!(
+            rt_airgapped.effective_network_mode(&blocked),
+            CrunNetworkMode::VethNftables
+        );
+
+        let mut with_secret = SandboxPolicy::default();
+        with_secret.secrets.push(SecretBinding {
+            env_name: "API_KEY".to_owned(),
+            placeholder: "ph".to_owned(),
+            secret_ref: "env://API_KEY".to_owned(),
+            allowed_hosts: vec!["api.example.com".to_owned()],
+        });
+        assert_eq!(
+            rt_airgapped.effective_network_mode(&with_secret),
+            CrunNetworkMode::VethNftables
+        );
+
+        let mut with_rule = SandboxPolicy::default();
+        with_rule.network.rules.push(NetworkRule {
+            direction: NetworkDirection::Egress,
+            cidr: "1.1.1.1/32".to_owned(),
+            protocol: "tcp".to_owned(),
+            port_start: 443,
+            port_end: 443,
+            action: NetworkAction::Allow,
+        });
+        assert_eq!(
+            rt_airgapped.effective_network_mode(&with_rule),
+            CrunNetworkMode::VethNftables
+        );
+
+        let mut tap_pol = SandboxPolicy::default();
+        tap_pol.network.mode = mabox_control::NetworkMode::Tap;
+        assert_eq!(
+            rt_airgapped.effective_network_mode(&tap_pol),
+            CrunNetworkMode::VethNftables
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parse_passwd_home_dir_extracts_sudo_user_home() {
+        let passwd = "\
+root:x:0:0:root:/root:/bin/bash
+ubuntu:x:1000:1000:Ubuntu:/home/ubuntu:/bin/bash
+relative:x:1001:1001::relative/path:/bin/sh
+";
+        assert_eq!(
+            parse_passwd_home_dir(passwd, "ubuntu"),
+            Some(PathBuf::from("/home/ubuntu"))
+        );
+        assert_eq!(parse_passwd_home_dir(passwd, "relative"), None);
+        assert_eq!(parse_passwd_home_dir(passwd, "missing"), None);
+        assert_eq!(resolve_sudo_user_home(None, passwd), None);
+        assert_eq!(resolve_sudo_user_home(Some(""), passwd), None);
+        assert_eq!(resolve_sudo_user_home(Some("   "), passwd), None);
+        assert_eq!(resolve_sudo_user_home(Some("root"), passwd), None);
+        assert_eq!(
+            resolve_sudo_user_home(Some(" ubuntu "), passwd),
+            Some(PathBuf::from("/home/ubuntu"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sudo_user_home_dir_reads_env_and_etc_passwd() {
+        if let Ok(mode) = env::var("MABOX_TEST_SUDO_HOME_MODE") {
+            let actual = sudo_user_home_dir();
+            if mode == "none" {
+                assert_eq!(actual, None, "unset SUDO_USER must return None");
+            } else {
+                let expected = PathBuf::from(
+                    env::var("MABOX_TEST_SUDO_HOME_EXPECTED").expect("expected sudo home"),
+                );
+                assert_eq!(
+                    actual.as_deref(),
+                    Some(expected.as_path()),
+                    "SUDO_USER home mismatch"
+                );
+            }
+            return;
+        }
+
+        let passwd = fs::read_to_string("/etc/passwd").expect("read /etc/passwd");
+        let mut seen_names = std::collections::HashSet::new();
+        let (sample_user, sample_home) = passwd
+            .lines()
+            .find_map(|line| {
+                let mut fields = line.split(':');
+                let name = fields.next()?;
+                if name.is_empty() || name.starts_with('#') || !seen_names.insert(name) {
+                    return None;
+                }
+                if name == "root" {
+                    return None;
+                }
+                let home = fields.nth(4)?;
+                if home.starts_with('/') {
+                    Some((name.to_owned(), home.to_owned()))
+                } else {
+                    None
+                }
+            })
+            .expect("at least one non-root /etc/passwd entry with absolute home dir");
+
+        let exe = env::current_exe().expect("current test exe");
+        let test_name = "crun::tests::sudo_user_home_dir_reads_env_and_etc_passwd";
+
+        let status_some = Command::new(&exe)
+            .args(["--exact", test_name])
+            .env("SUDO_USER", &sample_user)
+            .env("MABOX_TEST_SUDO_HOME_MODE", "some")
+            .env("MABOX_TEST_SUDO_HOME_EXPECTED", &sample_home)
+            .status()
+            .expect("spawn sudo_user_home_dir some child");
+        assert!(
+            status_some.success(),
+            "sudo_user_home_dir some child failed for {sample_user}"
+        );
+
+        let status_none = Command::new(&exe)
+            .args(["--exact", test_name])
+            .env_remove("SUDO_USER")
+            .env("MABOX_TEST_SUDO_HOME_MODE", "none")
+            .status()
+            .expect("spawn sudo_user_home_dir none child");
+        assert!(
+            status_none.success(),
+            "sudo_user_home_dir none child failed"
+        );
     }
 }

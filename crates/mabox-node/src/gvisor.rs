@@ -5579,6 +5579,38 @@ impl GVisorRuntime {
     }
 }
 
+/// Unmounts and removes gVisor's shared `<state_dir>/null-netns` bind-mount
+/// created by `runsc` so ephemeral/temporary state directories can be removed
+/// cleanly after shutdown without `Device or resource busy` (`EBUSY`, Issue #301).
+pub(crate) fn unmount_gvisor_null_netns(state_dir: &Path) {
+    let null_netns = state_dir.join("null-netns");
+    if fs::symlink_metadata(&null_netns).is_err() {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if nix::mount::umount2(&null_netns, nix::mount::MntFlags::empty()).is_err() {
+            let _ = nix::mount::umount2(&null_netns, nix::mount::MntFlags::MNT_DETACH);
+        }
+    }
+    let _ = fs::remove_file(&null_netns);
+}
+
+/// Returns `true` when `ledger_dir` still holds at least one detached
+/// Track A reattach record (`.json`), indicating live containers were
+/// preserved across a daemon upgrade and still share `<state_dir>/null-netns`.
+fn has_detached_reattach_records(ledger_dir: &Path) -> bool {
+    fs::read_dir(ledger_dir).is_ok_and(|mut entries| {
+        entries.any(|entry| {
+            entry.is_ok_and(|e| {
+                e.path()
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+            })
+        })
+    })
+}
+
 impl Drop for GVisorRuntime {
     fn drop(&mut self) {
         // Any sandboxes remaining here were NOT detached via `prepare_for_upgrade()`.
@@ -5594,6 +5626,9 @@ impl Drop for GVisorRuntime {
         }
         self.sandboxes.clear();
         self.evicted_paused.clear();
+        if !has_detached_reattach_records(self.platform.reattach_ledger().dir()) {
+            unmount_gvisor_null_netns(&self.config.state_dir);
+        }
     }
 }
 
@@ -11054,6 +11089,71 @@ exit 0
         assert!(rt.contains_sandbox(&sb));
         rt.destroy(&sb).expect("destroy");
         assert!(!rt.contains_sandbox(&sb));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gvisor_drop_cleans_up_null_netns_unless_detached_for_upgrade() {
+        let dir =
+            std::env::temp_dir().join(format!("mabox-gvisor-null-netns-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let normal_state = dir.join("normal-state");
+        let upgrade_state = dir.join("upgrade-state");
+        let rootfs = dir.join("rootfs");
+        fs::create_dir_all(&normal_state).expect("mkdir normal");
+        fs::create_dir_all(&upgrade_state).expect("mkdir upgrade");
+        fs::create_dir_all(&rootfs).expect("mkdir rootfs");
+        let mock_runsc = dir.join("mock-runsc.sh");
+        crate::test_script_util::write_executable_test_script(&mock_runsc, "#!/bin/sh\nexit 0\n");
+        let spec = SandboxSpec {
+            image_ref: rootfs.display().to_string(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(5),
+        };
+
+        let normal_marker = normal_state.join("null-netns");
+        fs::write(&normal_marker, b"").expect("create normal null-netns");
+        // Non-.json temp file in reattach dir must not block clean null-netns teardown.
+        let normal_reattach_dir = normal_state.join("reattach");
+        fs::create_dir_all(&normal_reattach_dir).expect("mkdir reattach");
+        fs::write(normal_reattach_dir.join(".stale.tmp"), b"").expect("write tmp");
+        assert!(!has_detached_reattach_records(&normal_reattach_dir));
+        {
+            let mut cfg =
+                GVisorRuntimeConfig::new(&mock_runsc, &dir, &normal_state).with_overlayfs(false);
+            cfg.network_backend = GVisorNetworkBackend::DryRun;
+            let mut rt = GVisorRuntime::new(cfg);
+            let sb = SandboxId::new("sb-normal-drop").expect("id");
+            rt.launch_with_policy(&sb, &spec, &SandboxPolicy::default())
+                .expect("launch normal");
+        }
+        assert!(
+            !normal_marker.exists(),
+            "clean GVisorRuntime drop must remove null-netns marker/mount"
+        );
+
+        let upgrade_marker = upgrade_state.join("null-netns");
+        fs::write(&upgrade_marker, b"").expect("create upgrade null-netns");
+        {
+            let mut cfg =
+                GVisorRuntimeConfig::new(&mock_runsc, &dir, &upgrade_state).with_overlayfs(false);
+            cfg.network_backend = GVisorNetworkBackend::DryRun;
+            let mut rt = GVisorRuntime::new(cfg);
+            let sb = SandboxId::new("sb-upgrade-drop").expect("id");
+            rt.launch_with_policy(&sb, &spec, &SandboxPolicy::default())
+                .expect("launch upgrade");
+            let drain = rt.prepare_for_upgrade();
+            assert_eq!(drain.detached_for_reattach, vec!["sb-upgrade-drop"]);
+        }
+        assert!(
+            upgrade_marker.exists(),
+            "prepare_for_upgrade drop must preserve null-netns while detached containers remain"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

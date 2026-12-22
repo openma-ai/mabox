@@ -87,6 +87,7 @@ enum ResolvedTransport {
     EdgeWs {
         base_url: String,
         token: Option<String>,
+        tenant: Option<String>,
     },
     #[cfg(unix)]
     LocalVsock { socket_path: PathBuf },
@@ -111,6 +112,85 @@ impl ActiveTransport {
         drop(self.tx_in);
         self.task.abort();
     }
+}
+
+/// Bridges local stdin/stdout/stderr to a sandbox via the server's
+/// `GET /_mabox/agent/{sandbox}/stdio` WebSocket endpoint (used as a
+/// zero-config fallback by `mabox pipe` / `mabox wt pipe` when `--state-dir`
+/// does not match `--endpoint`, is absent, or targets a privileged/remote node).
+pub(crate) async fn pipe_via_edge_stdio_ws(
+    globals: &GlobalOpts,
+    sandbox: &str,
+    program: &str,
+    args: &[String],
+    cwd: Option<&str>,
+    extra_env: &BTreeMap<String, String>,
+) -> Result<ExitCode, String> {
+    let mut stdout = io::stdout();
+    let mut stderr = io::stderr();
+    pipe_via_edge_stdio_ws_io(
+        globals,
+        sandbox,
+        program,
+        args,
+        cwd,
+        extra_env,
+        io::stdin(),
+        &mut stdout,
+        &mut stderr,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn pipe_via_edge_stdio_ws_io<In, Out, Err>(
+    globals: &GlobalOpts,
+    sandbox: &str,
+    program: &str,
+    args: &[String],
+    cwd: Option<&str>,
+    extra_env: &BTreeMap<String, String>,
+    mut stdin_reader: In,
+    stdout: &mut Out,
+    stderr: &mut Err,
+) -> Result<ExitCode, String>
+where
+    In: io::Read + Send + 'static,
+    Out: io::Write,
+    Err: io::Write,
+{
+    let transport = connect_edge_stdio_ws(
+        &globals.endpoint,
+        globals.token.as_deref(),
+        Some(globals.tenant.as_str()),
+        sandbox,
+        program,
+        args,
+        cwd,
+        extra_env,
+    )
+    .await?;
+
+    let (stdin_tx, mut stdin_rx) = mpsc::channel::<Option<Vec<u8>>>(64);
+    std::thread::spawn(move || {
+        let mut buf = [0_u8; 8192];
+        loop {
+            match stdin_reader.read(&mut buf) {
+                Ok(0) | Err(_) => {
+                    let _ = stdin_tx.blocking_send(None);
+                    break;
+                }
+                Ok(n) => {
+                    if stdin_tx.blocking_send(Some(buf[..n].to_vec())).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let code = bridge_raw_stdio(transport, &mut stdin_rx, stdout, stderr, None).await?;
+    Ok(exit_code_from_i32(code))
 }
 
 /// Entrypoint for `mabox stdio` (protocol-agnostic 3-pipe passthrough).
@@ -961,6 +1041,7 @@ fn resolve_transport(globals: &GlobalOpts, args: &AcpArgs) -> Result<ResolvedTra
         return Ok(ResolvedTransport::EdgeWs {
             base_url: edge.clone(),
             token: globals.token.clone(),
+            tenant: Some(globals.tenant.clone()),
         });
     }
 
@@ -969,6 +1050,7 @@ fn resolve_transport(globals: &GlobalOpts, args: &AcpArgs) -> Result<ResolvedTra
     {
         let state_dir = default_local_state_dir();
         if let Some(meta) = read_local_node_metadata(&state_dir)
+            && crate::endpoints_match(&meta.endpoint, &globals.endpoint)
             && let Some(vsock_socket) =
                 local_attach::resolve_local_vsock_socket(&state_dir, meta.runtime, &args.sandbox)
         {
@@ -981,6 +1063,7 @@ fn resolve_transport(globals: &GlobalOpts, args: &AcpArgs) -> Result<ResolvedTra
     Ok(ResolvedTransport::EdgeWs {
         base_url: globals.endpoint.clone(),
         token: globals.token.clone(),
+        tenant: Some(globals.tenant.clone()),
     })
 }
 
@@ -1110,10 +1193,15 @@ async fn open_transport(
         .ok_or_else(|| "ACP command must not be empty".to_owned())?;
     let args = &command[1..];
     match spec {
-        ResolvedTransport::EdgeWs { base_url, token } => {
+        ResolvedTransport::EdgeWs {
+            base_url,
+            token,
+            tenant,
+        } => {
             connect_edge_stdio_ws(
                 base_url,
                 token.as_deref(),
+                tenant.as_deref(),
                 sandbox,
                 program,
                 args,
@@ -1213,9 +1301,11 @@ fn parse_ws_endpoint(raw: &str) -> Result<ParsedWsEndpoint, String> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn connect_edge_stdio_ws(
     base_url: &str,
     token: Option<&str>,
+    tenant: Option<&str>,
     sandbox: &str,
     program: &str,
     args: &[String],
@@ -1256,9 +1346,9 @@ async fn connect_edge_stdio_ws(
             .await
             .map_err(|_| "TLS handshake timed out".to_owned())?
             .map_err(|err| format!("TLS handshake failed: {err}"))?;
-        handshake_and_spawn_ws(tls_stream, &host_header, &req_path, token).await
+        handshake_and_spawn_ws(tls_stream, &host_header, &req_path, token, tenant).await
     } else {
-        handshake_and_spawn_ws(tcp, &host_header, &req_path, token).await
+        handshake_and_spawn_ws(tcp, &host_header, &req_path, token, tenant).await
     }
 }
 
@@ -1268,6 +1358,7 @@ async fn handshake_and_spawn_ws<S>(
     host_header: &str,
     req_path: &str,
     token: Option<&str>,
+    tenant: Option<&str>,
 ) -> Result<ActiveTransport, String>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1283,6 +1374,9 @@ where
     );
     if let Some(tok) = token.filter(|t| !t.trim().is_empty()) {
         let _ = write!(req, "Authorization: Bearer {tok}\r\n");
+    }
+    if let Some(t) = tenant.filter(|t| !t.trim().is_empty()) {
+        let _ = write!(req, "X-Mabox-Tenant: {t}\r\n");
     }
     req.push_str("\r\n");
 
@@ -1867,6 +1961,7 @@ mod tests {
             let req_text = String::from_utf8_lossy(&req_buf[..n]);
             assert!(req_text.starts_with("GET /_mabox/agent/sb-test/stdio?program=codex-acp"));
             assert!(req_text.contains("Authorization: Bearer tok-secret"));
+            assert!(req_text.contains("X-Mabox-Tenant: default\r\n"));
 
             let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: dummy\r\n\r\n";
             sock.write_all(resp.as_bytes()).await.expect("write 101");
@@ -1901,6 +1996,7 @@ mod tests {
         let mut transport = connect_edge_stdio_ws(
             &format!("http://{addr}"),
             Some("tok-secret"),
+            Some("default"),
             "sb-test",
             "codex-acp",
             &[],
@@ -1933,6 +2029,86 @@ mod tests {
             other => panic!("expected Exit(0), got {other:?}"),
         }
         transport.shutdown();
+        server_task.await.expect("server join");
+    }
+
+    #[tokio::test]
+    async fn pipe_via_edge_stdio_ws_io_forwards_stdin_stdout_stderr_and_exit_code() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("addr");
+
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .expect("accept timeout")
+                .expect("accept");
+            let mut req_buf = vec![0_u8; 2048];
+            let n = sock.read(&mut req_buf).await.expect("read req");
+            let req_text = String::from_utf8_lossy(&req_buf[..n]);
+            assert!(req_text.starts_with("GET /_mabox/agent/sb-pipe/stdio?program=cat"));
+            assert!(
+                !req_text.contains("X-Mabox-Tenant:"),
+                "blank tenant must omit X-Mabox-Tenant header: {req_text}"
+            );
+            let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: dummy\r\n\r\n";
+            sock.write_all(resp.as_bytes()).await.expect("write 101");
+
+            let mut reader = PrefixedBufReader::new(Vec::new(), sock);
+            let mut received = Vec::new();
+            loop {
+                let (_, payload) = read_ws_server_message(&mut reader)
+                    .await
+                    .expect("read frame")
+                    .expect("frame");
+                match decode_stdio_frame(&payload).expect("decode") {
+                    StdioFrame::Stdin(data) => received.extend_from_slice(&data),
+                    StdioFrame::StdinEof => break,
+                    other => panic!("unexpected client frame: {other:?}"),
+                }
+            }
+            assert_eq!(received, b"hello-ws\n");
+
+            let mut sock = reader.inner;
+            for frame in [
+                StdioFrame::Stdout(b"hello-ws\n".to_vec()),
+                StdioFrame::Stderr(b"warn\n".to_vec()),
+                StdioFrame::Exit(9),
+            ] {
+                let bytes = encode_stdio_frame(&frame);
+                let mut raw = vec![0x82_u8, u8::try_from(bytes.len()).expect("short")];
+                raw.extend_from_slice(&bytes);
+                sock.write_all(&raw).await.expect("write frame");
+            }
+            sock.flush().await.expect("flush");
+        });
+
+        let globals = GlobalOpts {
+            endpoint: format!("http://{addr}"),
+            token: None,
+            tenant: "   ".to_owned(),
+            json_output: false,
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = pipe_via_edge_stdio_ws_io(
+            &globals,
+            "sb-pipe",
+            "cat",
+            &[],
+            None,
+            &BTreeMap::new(),
+            io::Cursor::new(b"hello-ws\n".to_vec()),
+            &mut stdout,
+            &mut stderr,
+        )
+        .await
+        .expect("pipe over ws");
+
+        assert_eq!(code, ExitCode::from(9));
+        assert_eq!(stdout, b"hello-ws\n");
+        assert_eq!(stderr, b"warn\n");
         server_task.await.expect("server join");
     }
 

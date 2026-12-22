@@ -36,15 +36,15 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: release-cli-${{ matrix.runner }}-${{ matrix.target }}
       - name: Ensure Linux OpenSSL build headers
         if: matrix.os == 'linux'
         shell: bash
         run: |
           set -euo pipefail
-          if ! pkg-config --exists openssl 2>/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y pkg-config libssl-dev
-          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends pkg-config libssl-dev clang cmake
       - name: Resolve release tag
         id: tag
         shell: bash
@@ -120,12 +120,14 @@ jobs:
         with:
           targets: ${{ matrix.target }},${{ matrix.musl_target }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: release-server-${{ matrix.runner }}-${{ matrix.target }}
       - name: Ensure Linux OpenSSL and musl build prerequisites
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends pkg-config libssl-dev musl-tools
+          sudo apt-get install -y -qq --no-install-recommends pkg-config libssl-dev musl-tools clang cmake
       - name: Resolve release tag
         id: tag
         shell: bash
@@ -209,13 +211,15 @@ jobs:
         with:
           targets: ${{ matrix.gnu_target }},${{ matrix.musl_target }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: release-bundle-${{ matrix.runner }}-${{ matrix.arch }}
       - name: Install Linux bundle & guest kernel build prerequisites
         run: |
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends \
             build-essential pkg-config libssl-dev libelf-dev bc flex bison \
-            musl-tools e2fsprogs cpio xz-utils zstd curl python3
+            clang cmake musl-tools e2fsprogs cpio xz-utils zstd curl python3
       - name: Resolve release tag
         id: tag
         env:

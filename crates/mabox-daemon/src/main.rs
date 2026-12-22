@@ -27,13 +27,13 @@ use mabox_control::{
 };
 use mabox_core::{SandboxId, SandboxSpec};
 use mabox_node::{
-    AppleVzRuntime, AppleVzRuntimeConfig, ContainerRuntime, ContainerRuntimeConfig, CrunRuntime,
-    CrunRuntimeConfig, ExecRequest, FirecrackerRuntime, FirecrackerRuntimeConfig,
-    GVisorNetworkMode, GVisorPlatform, GVisorRuntime, GVisorRuntimeConfig, InMemoryRuntime,
-    InMemoryRuntimeConfig, IsolateEngineKind, IsolateRuntime, IsolateRuntimeConfig,
-    LinuxNamespaceConfig, LinuxNamespaceRuntime, LoopbackNode, ManagedRuntime, NodeAgent,
-    RuntimeBackendKind, RuntimeSelection, TapNetworkConfig, WslRuntime, WslRuntimeConfig,
-    probe_host_runtime_report, require_firecracker_host,
+    AppleVzRuntime, AppleVzRuntimeConfig, ContainerRuntime, ContainerRuntimeConfig,
+    CrunNetworkMode, CrunRuntime, CrunRuntimeConfig, ExecRequest, FirecrackerRuntime,
+    FirecrackerRuntimeConfig, GVisorNetworkMode, GVisorPlatform, GVisorRuntime,
+    GVisorRuntimeConfig, InMemoryRuntime, InMemoryRuntimeConfig, IsolateEngineKind, IsolateRuntime,
+    IsolateRuntimeConfig, LinuxNamespaceConfig, LinuxNamespaceRuntime, LoopbackNode,
+    ManagedRuntime, NodeAgent, RuntimeBackendKind, RuntimeSelection, TapNetworkConfig, WslRuntime,
+    WslRuntimeConfig, probe_host_runtime_report, require_firecracker_host,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -525,12 +525,20 @@ impl Daemon {
                     .map(PathBuf::from)
                     .or_else(|| host_report.linux_ns.rootfs_dir.clone())
                     .unwrap_or_else(|| state_dir.join("rootfs"));
+                let network_mode = resolve_daemon_crun_network_mode(
+                    env::var("MABOX_CRUN_NETWORK_MODE").ok().as_deref(),
+                )
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
                 let mut cfg = CrunRuntimeConfig::new(state_dir.join("crun"), default_rootfs)
                     .with_read_only_rootfs(false)
                     .with_allow_tmp_exec(true)
-                    .with_pull_remote_oci_images(true);
-                if let Some(bin) = env::var_os("MABOX_CRUN_BIN") {
-                    cfg = cfg.with_crun_bin(PathBuf::from(bin));
+                    .with_pull_remote_oci_images(true)
+                    .with_network_mode(network_mode);
+                if let Some(bin) = env::var_os("MABOX_CRUN_BIN")
+                    .map(PathBuf::from)
+                    .or_else(|| host_report.crun.binary.clone())
+                {
+                    cfg = cfg.with_crun_bin(bin);
                 }
                 if let Ok(scope) = env::var("MABOX_TRUSTED_TENANT_SCOPE")
                     && !scope.trim().is_empty()
@@ -538,7 +546,11 @@ impl Daemon {
                     cfg = cfg.with_trusted_tenant_scope(scope.trim().to_owned());
                 }
                 cfg.local_dev = true;
-                tracing::info!(runtime = "crun", "mabox-daemon ready");
+                tracing::info!(
+                    runtime = "crun",
+                    network = network_mode.as_str(),
+                    "mabox-daemon ready"
+                );
                 ManagedRuntime::Crun(Box::new(CrunRuntime::new(cfg)?))
             }
             RuntimeBackendKind::Isolate => {
@@ -1142,6 +1154,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
+fn resolve_daemon_crun_network_mode(raw_env: Option<&str>) -> Result<CrunNetworkMode, String> {
+    if let Some(raw) = raw_env.map(str::trim).filter(|v| !v.is_empty()) {
+        return CrunNetworkMode::parse(Some(raw));
+    }
+    if cfg!(target_os = "linux") {
+        Ok(CrunNetworkMode::VethNftables)
+    } else {
+        Ok(CrunNetworkMode::Airgapped)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1411,5 +1434,39 @@ mod tests {
         let mut response = String::new();
         io::Read::read_to_string(&mut good_client, &mut response).expect("read health response");
         assert!(response.contains("\"ok\":true"), "got response: {response}");
+    }
+
+    #[test]
+    fn resolve_daemon_crun_network_mode_defaults_to_veth_on_linux_and_honors_override() {
+        let expected_default = if cfg!(target_os = "linux") {
+            CrunNetworkMode::VethNftables
+        } else {
+            CrunNetworkMode::Airgapped
+        };
+        assert_eq!(
+            resolve_daemon_crun_network_mode(None).expect("none"),
+            expected_default
+        );
+        assert_eq!(
+            resolve_daemon_crun_network_mode(Some("")).expect("empty"),
+            expected_default
+        );
+        assert_eq!(
+            resolve_daemon_crun_network_mode(Some("   ")).expect("blank"),
+            expected_default
+        );
+        assert_eq!(
+            resolve_daemon_crun_network_mode(Some("veth")).expect("veth"),
+            CrunNetworkMode::VethNftables
+        );
+        assert_eq!(
+            resolve_daemon_crun_network_mode(Some("airgapped")).expect("airgapped"),
+            CrunNetworkMode::Airgapped
+        );
+        assert_eq!(
+            resolve_daemon_crun_network_mode(Some("host")).expect("host"),
+            CrunNetworkMode::Host
+        );
+        assert!(resolve_daemon_crun_network_mode(Some("invalid")).is_err());
     }
 }

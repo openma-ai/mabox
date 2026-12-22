@@ -14145,10 +14145,10 @@ mod tests {
         runtime
             .snapshot(&id, &checkpoint)
             .expect("snapshot with evict_on_pause should succeed");
-        snapshot_server.join().expect("snapshot server should exit");
-
         assert!(!runtime.sandboxes.contains_key(&id));
         assert!(runtime.evicted_paused.contains_key(&id));
+        snapshot_server.join().expect("snapshot server should exit");
+
         assert!(!super::process_alive(initial_pid));
         assert!(!writable.path.exists());
         assert!(!writable_parent.exists());

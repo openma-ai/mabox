@@ -627,9 +627,12 @@ impl GuestAgent {
                 reader,
                 writer,
             ),
-            Payload::RawFileDownload { path, max_bytes } => {
-                handle_raw_file_download(request_id, &path, max_bytes, writer)
-            }
+            Payload::RawFileDownload {
+                path,
+                max_bytes,
+                offset,
+                length,
+            } => handle_raw_file_download(request_id, &path, max_bytes, offset, length, writer),
             Payload::RawFileUpload {
                 path,
                 bytes,
@@ -2554,10 +2557,29 @@ fn copy_exact_buffered<R: Read, W: Write>(
     Ok(copied)
 }
 
+fn send_range_not_satisfiable<W: Write>(
+    writer: &mut W,
+    request_id: u64,
+    file_size: u64,
+) -> io::Result<()> {
+    write_and_flush(
+        writer,
+        &Frame::new(
+            request_id,
+            Payload::Error {
+                code: "range_not_satisfiable".to_owned(),
+                message: format!("bytes */{file_size}"),
+            },
+        ),
+    )
+}
+
 fn handle_raw_file_download<W: Write>(
     request_id: u64,
     raw_path: &str,
     max_bytes: Option<u64>,
+    offset: Option<u64>,
+    length: Option<u64>,
     writer: &mut W,
 ) -> io::Result<()> {
     let path = match validate_fs_path(raw_path) {
@@ -2582,17 +2604,51 @@ fn handle_raw_file_download<W: Write>(
             format!("path {} is not a regular file", path.display()),
         );
     }
-    let bytes = meta.len();
-    if bytes > limit {
-        return send_fs_error(
-            writer,
-            request_id,
-            format!("file size {bytes} exceeds maximum allowed size of {limit} bytes"),
-        );
-    }
+    let file_size = meta.len();
+    let bytes = if offset.is_some() || length.is_some() {
+        let start = offset.unwrap_or(0);
+        if file_size == 0 || start >= file_size {
+            return send_range_not_satisfiable(writer, request_id, file_size);
+        }
+        let avail = file_size - start;
+        let send_bytes = length.map_or(avail, |len| len.min(avail));
+        if send_bytes == 0 {
+            return send_range_not_satisfiable(writer, request_id, file_size);
+        }
+        if send_bytes > limit {
+            return send_fs_error(
+                writer,
+                request_id,
+                format!(
+                    "requested range size {send_bytes} exceeds maximum allowed size of {limit} bytes"
+                ),
+            );
+        }
+        if start > 0
+            && let Err(error) = file.seek(io::SeekFrom::Start(start))
+        {
+            return send_fs_error(writer, request_id, error.to_string());
+        }
+        send_bytes
+    } else {
+        if file_size > limit {
+            return send_fs_error(
+                writer,
+                request_id,
+                format!("file size {file_size} exceeds maximum allowed size of {limit} bytes"),
+            );
+        }
+        file_size
+    };
     write_and_flush(
         writer,
-        &Frame::new(request_id, Payload::RawFileReady { bytes }),
+        &Frame::new(
+            request_id,
+            Payload::RawFileReady {
+                bytes,
+                total_bytes: Some(file_size),
+            },
+        ),
     )?;
     let copied = copy_exact_buffered(&mut file, writer, bytes)?;
     if copied != bytes {
@@ -5745,6 +5801,8 @@ mod tests {
                 Payload::RawFileDownload {
                     path: target_str.clone(),
                     max_bytes: Some(payload.len() as u64),
+                    offset: None,
+                    length: None,
                 },
             ),
         )
@@ -5760,7 +5818,8 @@ mod tests {
         assert_eq!(
             ready.payload,
             Payload::RawFileReady {
-                bytes: payload.len() as u64
+                bytes: payload.len() as u64,
+                total_bytes: Some(payload.len() as u64),
             }
         );
         let mut downloaded = Vec::new();
@@ -5769,6 +5828,98 @@ mod tests {
             .expect("read raw bytes");
         assert_eq!(downloaded, payload);
 
+        // 2b. Ranged raw downloads: head slice, middle slice (seek > 0), open-ended tail, clamped EOF, and 416 boundaries.
+        let run_range_dl =
+            |req_id: u64, offset: Option<u64>, length: Option<u64>, max_bytes: Option<u64>| {
+                let mut req_buf = Vec::new();
+                write_frame(
+                    &mut req_buf,
+                    &Frame::new(
+                        req_id,
+                        Payload::RawFileDownload {
+                            path: target_str.clone(),
+                            max_bytes,
+                            offset,
+                            length,
+                        },
+                    ),
+                )
+                .expect("encode ranged dl");
+                let mut resp_buf = Vec::new();
+                agent
+                    .serve_connection(&mut Cursor::new(req_buf), &mut resp_buf)
+                    .expect("serve ranged dl");
+                let mut cur = Cursor::new(resp_buf);
+                let frame = read_frame(&mut cur).expect("read reply frame");
+                let mut body = Vec::new();
+                cur.read_to_end(&mut body).expect("read body");
+                (frame.payload, body)
+            };
+
+        let (head_p, head_body) = run_range_dl(960, Some(0), Some(1024), None);
+        assert_eq!(
+            head_p,
+            Payload::RawFileReady {
+                bytes: 1024,
+                total_bytes: Some(payload.len() as u64),
+            }
+        );
+        assert_eq!(head_body, &payload[..1024]);
+
+        let (mid_p, mid_body) = run_range_dl(961, Some(123_456), Some(65_536), Some(65_536));
+        assert_eq!(
+            mid_p,
+            Payload::RawFileReady {
+                bytes: 65_536,
+                total_bytes: Some(payload.len() as u64),
+            }
+        );
+        assert_eq!(mid_body, &payload[123_456..123_456 + 65_536]);
+
+        let tail_start = payload.len() - 777;
+        let (tail_p, tail_body) = run_range_dl(962, Some(tail_start as u64), None, None);
+        assert_eq!(
+            tail_p,
+            Payload::RawFileReady {
+                bytes: 777,
+                total_bytes: Some(payload.len() as u64),
+            }
+        );
+        assert_eq!(tail_body, &payload[tail_start..]);
+
+        let (clamped_p, clamped_body) =
+            run_range_dl(963, Some(tail_start as u64), Some(10_000), None);
+        assert_eq!(
+            clamped_p,
+            Payload::RawFileReady {
+                bytes: 777,
+                total_bytes: Some(payload.len() as u64),
+            }
+        );
+        assert_eq!(clamped_body, &payload[tail_start..]);
+
+        let (eof_p, eof_body) = run_range_dl(964, Some(payload.len() as u64), Some(16), None);
+        assert_eq!(
+            eof_p,
+            Payload::Error {
+                code: "range_not_satisfiable".to_owned(),
+                message: format!("bytes */{}", payload.len()),
+            }
+        );
+        assert_eq!(eof_body, Vec::<u8>::new());
+
+        let (zero_len_p, _) = run_range_dl(965, Some(0), Some(0), None);
+        assert_eq!(
+            zero_len_p,
+            Payload::Error {
+                code: "range_not_satisfiable".to_owned(),
+                message: format!("bytes */{}", payload.len()),
+            }
+        );
+
+        let (over_limit_p, _) = run_range_dl(966, Some(0), Some(100), Some(99));
+        assert!(matches!(over_limit_p, Payload::Error { code, .. } if code == "fs_error"));
+
         let too_small = serve_frames(
             &agent,
             &Frame::new(
@@ -5776,6 +5927,8 @@ mod tests {
                 Payload::RawFileDownload {
                     path: target_str.clone(),
                     max_bytes: Some((payload.len() - 1) as u64),
+                    offset: None,
+                    length: None,
                 },
             ),
         );
@@ -5789,12 +5942,14 @@ mod tests {
                 Payload::RawFileDownload {
                     path: dir.path.to_string_lossy().into_owned(),
                     max_bytes: None,
+                    offset: None,
+                    length: None,
                 },
             ),
         );
         assert!(matches!(&dir_dl[0].payload, Payload::Error { code, .. } if code == "fs_error"));
 
-        // 3. Zero-byte raw upload + zero-byte raw download round-trip.
+        // 3. Zero-byte raw upload + zero-byte raw download round-trip (and ranged 416 on empty file).
         let empty_path = dir.path.join("empty.bin");
         let empty_str = empty_path.to_string_lossy().into_owned();
         let empty_up = serve_frames(
@@ -5818,6 +5973,8 @@ mod tests {
                 Payload::RawFileDownload {
                     path: empty_str.clone(),
                     max_bytes: None,
+                    offset: None,
+                    length: None,
                 },
             ),
         )
@@ -5829,11 +5986,34 @@ mod tests {
         let mut empty_cursor = Cursor::new(empty_dl_out);
         assert_eq!(
             read_frame(&mut empty_cursor).expect("ready").payload,
-            Payload::RawFileReady { bytes: 0 }
+            Payload::RawFileReady {
+                bytes: 0,
+                total_bytes: Some(0),
+            }
         );
         let mut rem = Vec::new();
         empty_cursor.read_to_end(&mut rem).expect("rem");
         assert_eq!(rem.len(), 0);
+
+        let empty_ranged = serve_frames(
+            &agent,
+            &Frame::new(
+                967,
+                Payload::RawFileDownload {
+                    path: empty_str.clone(),
+                    max_bytes: None,
+                    offset: Some(0),
+                    length: Some(1024),
+                },
+            ),
+        );
+        assert_eq!(
+            empty_ranged[0].payload,
+            Payload::Error {
+                code: "range_not_satisfiable".to_owned(),
+                message: "bytes */0".to_owned(),
+            }
+        );
 
         // 4. Truncated upload & invalid path (with trailing raw bytes) fail closed and stop framed loop.
         let trunc_target = dir.path.join("trunc.bin");

@@ -1330,10 +1330,16 @@ pub enum Payload {
         path: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        length: Option<u64>,
     },
     /// Confirms that exact `bytes` raw file bytes immediately follow this frame.
     RawFileReady {
         bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total_bytes: Option<u64>,
     },
     /// Begins a raw unframed binary file upload (no tar, no per-chunk framing).
     /// Exact `bytes` raw payload bytes immediately follow this frame; the guest
@@ -2921,9 +2927,33 @@ mod tests {
                 Payload::RawFileDownload {
                     path: "/tmp/blob.bin".to_owned(),
                     max_bytes: Some(67_108_864),
+                    offset: None,
+                    length: None,
                 },
             ),
-            Frame::new(102, Payload::RawFileReady { bytes: 67_108_864 }),
+            Frame::new(
+                106,
+                Payload::RawFileDownload {
+                    path: "/tmp/blob.bin".to_owned(),
+                    max_bytes: Some(67_108_864),
+                    offset: Some(4_194_304),
+                    length: Some(4_194_304),
+                },
+            ),
+            Frame::new(
+                102,
+                Payload::RawFileReady {
+                    bytes: 67_108_864,
+                    total_bytes: Some(67_108_864),
+                },
+            ),
+            Frame::new(
+                107,
+                Payload::RawFileReady {
+                    bytes: 4_194_304,
+                    total_bytes: Some(67_108_864),
+                },
+            ),
             Frame::new(
                 103,
                 Payload::RawFileUpload {
@@ -2948,5 +2978,31 @@ mod tests {
             let decoded = read_frame(&mut wire.as_slice()).expect("decode payload");
             assert_eq!(&decoded, frame);
         }
+
+        // Backwards compatibility: legacy JSON frames without offset/length/total_bytes decode cleanly.
+        let legacy_req: Frame = serde_json::from_str(
+            r#"{"version":1,"request_id":108,"payload":{"kind":"raw_file_download","path":"/a"}}"#,
+        )
+        .expect("decode legacy RawFileDownload");
+        assert_eq!(
+            legacy_req.payload,
+            Payload::RawFileDownload {
+                path: "/a".to_owned(),
+                max_bytes: None,
+                offset: None,
+                length: None,
+            }
+        );
+        let legacy_ready: Frame = serde_json::from_str(
+            r#"{"version":1,"request_id":109,"payload":{"kind":"raw_file_ready","bytes":128}}"#,
+        )
+        .expect("decode legacy RawFileReady");
+        assert_eq!(
+            legacy_ready.payload,
+            Payload::RawFileReady {
+                bytes: 128,
+                total_bytes: None,
+            }
+        );
     }
 }

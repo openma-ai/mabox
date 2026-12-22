@@ -248,9 +248,15 @@ enum GuestPayload {
         path: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        length: Option<u64>,
     },
     RawFileReady {
         bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total_bytes: Option<u64>,
     },
     RawFileUpload {
         path: String,
@@ -486,6 +492,7 @@ pub(crate) struct AgentRequestHeaders {
     pub is_websocket_upgrade: bool,
     pub ws_key: Option<String>,
     pub ws_protocols: Option<String>,
+    pub range: Option<String>,
 }
 
 /// Dispatches an HTTP/WebSocket request targeting `/_mabox/agent/{sandbox}/*`.
@@ -759,6 +766,7 @@ pub(crate) async fn handle_agent_request(
                         &route.sandbox_id,
                         expected_tenant.as_deref(),
                         &query,
+                        headers.range.as_deref(),
                     )
                     .await;
                 }
@@ -1376,12 +1384,98 @@ async fn handle_agent_fs_remove(
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct HttpByteRange {
+    start: u64,
+    length: Option<u64>,
+}
+
+/// Parses a single RFC 9110 HTTP byte range header (`bytes=START-END` or `bytes=START-`).
+///
+/// Multi-range specifications (`bytes=0-1,2-3`), suffix ranges (`bytes=-500`), or
+/// syntactically invalid values return `None` so the server falls back to `200 OK`
+/// full-file delivery per RFC 9110 §14.2.
+fn parse_http_byte_range(raw: &str) -> Option<HttpByteRange> {
+    let trimmed = raw.trim();
+    let (unit, spec) = trimmed.split_once('=')?;
+    if !unit.trim().eq_ignore_ascii_case("bytes") || spec.contains(',') {
+        return None;
+    }
+    let (start_str, end_str) = spec.split_once('-')?;
+    let start = start_str.trim().parse::<u64>().ok()?;
+    let end_trimmed = end_str.trim();
+    if end_trimmed.is_empty() {
+        return Some(HttpByteRange {
+            start,
+            length: None,
+        });
+    }
+    let end = end_trimmed.parse::<u64>().ok()?;
+    let length = end.checked_sub(start)?.checked_add(1)?;
+    Some(HttpByteRange {
+        start,
+        length: Some(length),
+    })
+}
+
+fn sanitize_unsatisfiable_content_range(message: &str) -> &str {
+    if let Some(rest) = message.strip_prefix("bytes */")
+        && !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        message
+    } else {
+        "bytes */*"
+    }
+}
+
+async fn send_range_not_satisfiable_response(
+    client: &mut TcpStream,
+    content_range: &str,
+    message: &str,
+) -> io::Result<()> {
+    let json = serde_json::json!({
+        "code": "range_not_satisfiable",
+        "error": message,
+    })
+    .to_string();
+    let resp = format!(
+        "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Type: application/json\r\nAccept-Ranges: bytes\r\nContent-Range: {content_range}\r\nContent-Length: {}\r\nX-Mabox-Data-Plane: edge-direct\r\nConnection: close\r\n\r\n{json}",
+        json.len()
+    );
+    client.write_all(resp.as_bytes()).await?;
+    client.flush().await
+}
+
+fn format_raw_download_headers(
+    parsed_range: Option<HttpByteRange>,
+    bytes: u64,
+    total_bytes: Option<u64>,
+) -> Result<String, String> {
+    if let Some(range) = parsed_range {
+        let total = total_bytes.unwrap_or_else(|| range.start.saturating_add(bytes));
+        if bytes == 0 {
+            return Err(format!("bytes */{total}"));
+        }
+        let end_inclusive = range.start.saturating_add(bytes - 1);
+        Ok(format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {}-{end_inclusive}/{total}\r\nContent-Length: {bytes}\r\nCache-Control: no-cache\r\nX-Mabox-Data-Plane: edge-direct\r\nConnection: close\r\n\r\n",
+            range.start
+        ))
+    } else {
+        Ok(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nContent-Length: {bytes}\r\nCache-Control: no-cache\r\nX-Mabox-Data-Plane: edge-direct\r\nConnection: close\r\n\r\n"
+        ))
+    }
+}
+
 async fn handle_agent_fs_raw_download(
     client: &mut TcpStream,
     state: &EdgeProxyState,
     sandbox_id: &str,
     expected_tenant: Option<&str>,
     query: &str,
+    range_header: Option<&str>,
 ) {
     const RAW_COPY_BUF_BYTES: usize = 262_144;
     let Some(path) = query_param_decoded(query, "path").filter(|p| p.starts_with('/')) else {
@@ -1395,6 +1489,7 @@ async fn handle_agent_fs_raw_download(
         return;
     };
     let max_bytes = query_param_decoded(query, "max_bytes").and_then(|v| v.parse::<u64>().ok());
+    let parsed_range = range_header.and_then(parse_http_byte_range);
     let (mut mux, _) = match open_agent_stream_with_intent(
         state,
         sandbox_id,
@@ -1413,7 +1508,12 @@ async fn handle_agent_fs_raw_download(
     let frame = GuestFrame {
         version: GUEST_PROTOCOL_VERSION,
         request_id,
-        payload: GuestPayload::RawFileDownload { path, max_bytes },
+        payload: GuestPayload::RawFileDownload {
+            path,
+            max_bytes,
+            offset: parsed_range.map(|r| r.start),
+            length: parsed_range.and_then(|r| r.length),
+        },
     };
     if let Err(err) = write_guest_frame(&mut mux, &frame).await {
         let _ = send_simple_response(
@@ -1440,10 +1540,14 @@ async fn handle_agent_fs_raw_download(
     };
     state.stats.agent_fs_total.fetch_add(1, Ordering::Relaxed);
     match reply.payload {
-        GuestPayload::RawFileReady { bytes } => {
-            let head = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {bytes}\r\nCache-Control: no-cache\r\nX-Mabox-Data-Plane: edge-direct\r\nConnection: close\r\n\r\n"
-            );
+        GuestPayload::RawFileReady { bytes, total_bytes } => {
+            let head = match format_raw_download_headers(parsed_range, bytes, total_bytes) {
+                Ok(h) => h,
+                Err(cr) => {
+                    let _ = send_range_not_satisfiable_response(client, &cr, &cr).await;
+                    return;
+                }
+            };
             if client.write_all(head.as_bytes()).await.is_err() {
                 return;
             }
@@ -1451,6 +1555,10 @@ async fn handle_agent_fs_raw_download(
                 tokio::io::BufReader::with_capacity(RAW_COPY_BUF_BYTES, (&mut mux).take(bytes));
             let _ = timeout(RPC_IO_TIMEOUT, tokio::io::copy_buf(&mut src, client)).await;
             let _ = client.flush().await;
+        }
+        GuestPayload::Error { code, message } if code == "range_not_satisfiable" => {
+            let content_range = sanitize_unsatisfiable_content_range(&message);
+            let _ = send_range_not_satisfiable_response(client, content_range, &message).await;
         }
         GuestPayload::Error { code, message } => {
             let json = serde_json::json!({ "code": code, "error": message }).to_string();
@@ -5805,7 +5913,12 @@ mod tests {
                                 }
                                 break;
                             }
-                            GuestPayload::RawFileDownload { path, .. } => {
+                            GuestPayload::RawFileDownload {
+                                path,
+                                offset,
+                                length,
+                                ..
+                            } => {
                                 let req_id = frame.request_id;
                                 if path == "/missing" {
                                     let _ = write_guest_frame(
@@ -5822,10 +5935,41 @@ mod tests {
                                     .await;
                                     break;
                                 }
-                                let data = if path == "/empty" {
+                                let full_data: Vec<u8> = if path == "/empty" {
                                     Vec::new()
+                                } else if path == "/patterned" {
+                                    (0..1024_u32)
+                                        .map(|i| u8::try_from(i % 251).unwrap_or(0))
+                                        .collect()
                                 } else {
                                     vec![0x5A_u8; 5 * 1024 * 1024]
+                                };
+                                let total = full_data.len() as u64;
+                                let slice: &[u8] = if offset.is_some() || length.is_some() {
+                                    let start =
+                                        usize::try_from(offset.unwrap_or(0)).unwrap_or(usize::MAX);
+                                    if full_data.is_empty() || start >= full_data.len() {
+                                        let _ = write_guest_frame(
+                                            &mut stream,
+                                            &GuestFrame {
+                                                version: GUEST_PROTOCOL_VERSION,
+                                                request_id: req_id,
+                                                payload: GuestPayload::Error {
+                                                    code: "range_not_satisfiable".to_owned(),
+                                                    message: format!("bytes */{total}"),
+                                                },
+                                            },
+                                        )
+                                        .await;
+                                        break;
+                                    }
+                                    let avail = full_data.len() - start;
+                                    let want = length.map_or(avail, |l| {
+                                        usize::try_from(l).unwrap_or(avail).min(avail)
+                                    });
+                                    &full_data[start..start + want]
+                                } else {
+                                    &full_data
                                 };
                                 let _ = write_guest_frame(
                                     &mut stream,
@@ -5833,13 +5977,14 @@ mod tests {
                                         version: GUEST_PROTOCOL_VERSION,
                                         request_id: req_id,
                                         payload: GuestPayload::RawFileReady {
-                                            bytes: data.len() as u64,
+                                            bytes: slice.len() as u64,
+                                            total_bytes: Some(total),
                                         },
                                     },
                                 )
                                 .await;
-                                if !data.is_empty() {
-                                    let _ = stream.write_all(&data).await;
+                                if !slice.is_empty() {
+                                    let _ = stream.write_all(slice).await;
                                 }
                                 let _ = stream.flush().await;
                                 break;
@@ -6151,10 +6296,60 @@ mod tests {
             .expect("header separator");
         let dl_hdr = std::str::from_utf8(&dl_raw[..split_idx]).expect("utf8 hdr");
         assert!(dl_hdr.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(dl_hdr.contains("Accept-Ranges: bytes\r\n"));
         assert!(dl_hdr.contains(&format!("Content-Length: {payload_len}\r\n")));
         let dl_body = &dl_raw[split_idx + 4..];
         assert_eq!(dl_body.len(), payload_len);
         assert!(dl_body.iter().all(|&b| b == 0x5A));
+
+        // 6b. RFC 9110 Range download: 206 Partial Content (middle slice + open-ended tail) and 416.
+        let range_head = "GET /_mabox/agent/sb-arch/fs/raw?path=%2Fpatterned HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Authorization: Bearer edge-secret\r\n\
+             Range: bytes=100-199\r\n\
+             Connection: close\r\n\r\n";
+        let mut r_client = TcpStream::connect(edge.public_addr())
+            .await
+            .expect("connect range");
+        r_client
+            .write_all(range_head.as_bytes())
+            .await
+            .expect("write range");
+        let mut r_raw = Vec::new();
+        r_client.read_to_end(&mut r_raw).await.expect("read range");
+        let r_split = r_raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("range header separator");
+        let r_hdr = std::str::from_utf8(&r_raw[..r_split]).expect("range hdr utf8");
+        assert!(r_hdr.starts_with("HTTP/1.1 206 Partial Content\r\n"));
+        assert!(r_hdr.contains("Accept-Ranges: bytes\r\n"));
+        assert!(r_hdr.contains("Content-Range: bytes 100-199/1024\r\n"));
+        assert!(r_hdr.contains("Content-Length: 100\r\n"));
+        let expected_slice: Vec<u8> = (100_u32..200_u32)
+            .map(|i| u8::try_from(i % 251).unwrap_or(0))
+            .collect();
+        assert_eq!(&r_raw[r_split + 4..], expected_slice.as_slice());
+
+        let range_416_empty = "GET /_mabox/agent/sb-arch/fs/raw?path=%2Fempty HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Authorization: Bearer edge-secret\r\n\
+             Range: bytes=0-1023\r\n\
+             Connection: close\r\n\r\n";
+        let r416_resp =
+            send_archive_http_request(edge.public_addr(), range_416_empty, &[], false).await;
+        assert!(r416_resp.starts_with("HTTP/1.1 416 Range Not Satisfiable\r\n"));
+        assert!(r416_resp.contains("Content-Range: bytes */0\r\n"));
+
+        let range_416_oob = "GET /_mabox/agent/sb-arch/fs/raw?path=%2Fpatterned HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Authorization: Bearer edge-secret\r\n\
+             Range: bytes=1024-2047\r\n\
+             Connection: close\r\n\r\n";
+        let r416_oob =
+            send_archive_http_request(edge.public_addr(), range_416_oob, &[], false).await;
+        assert!(r416_oob.starts_with("HTTP/1.1 416 Range Not Satisfiable\r\n"));
+        assert!(r416_oob.contains("Content-Range: bytes */1024\r\n"));
 
         let raw_dl_empty = "GET /_mabox/agent/sb-arch/fs/raw?path=%2Fempty HTTP/1.1\r\n\
              Host: localhost\r\n\
@@ -6257,5 +6452,95 @@ mod tests {
 
         live_task.abort();
         edge.shutdown();
+    }
+
+    #[test]
+    fn parse_http_byte_range_and_unsatisfiable_header_boundaries() {
+        assert_eq!(
+            parse_http_byte_range("bytes=0-0"),
+            Some(HttpByteRange {
+                start: 0,
+                length: Some(1)
+            })
+        );
+        assert_eq!(
+            parse_http_byte_range("BYTES=100-199"),
+            Some(HttpByteRange {
+                start: 100,
+                length: Some(100)
+            })
+        );
+        assert_eq!(
+            parse_http_byte_range("  bytes=4096-  "),
+            Some(HttpByteRange {
+                start: 4096,
+                length: None
+            })
+        );
+        assert_eq!(parse_http_byte_range("items=0-10"), None);
+        assert_eq!(parse_http_byte_range("bytes=0-10, 20-30"), None);
+        assert_eq!(parse_http_byte_range("bytes=-500"), None);
+        assert_eq!(parse_http_byte_range("bytes=200-100"), None);
+        assert_eq!(parse_http_byte_range("bytes=0-18446744073709551615"), None);
+        assert_eq!(parse_http_byte_range("garbage"), None);
+
+        assert_eq!(
+            sanitize_unsatisfiable_content_range("bytes */0"),
+            "bytes */0"
+        );
+        assert_eq!(
+            sanitize_unsatisfiable_content_range("bytes */1024"),
+            "bytes */1024"
+        );
+        assert_eq!(
+            sanitize_unsatisfiable_content_range("bytes */"),
+            "bytes */*"
+        );
+        assert_eq!(
+            sanitize_unsatisfiable_content_range("bytes */10\r\nX-Injected: 1"),
+            "bytes */*"
+        );
+        assert_eq!(sanitize_unsatisfiable_content_range("invalid"), "bytes */*");
+
+        let h200 = format_raw_download_headers(None, 512, Some(512)).expect("200 headers");
+        assert!(h200.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(h200.contains("Accept-Ranges: bytes\r\n"));
+        assert!(h200.contains("Content-Length: 512\r\n"));
+
+        let h206 = format_raw_download_headers(
+            Some(HttpByteRange {
+                start: 100,
+                length: Some(50),
+            }),
+            50,
+            Some(1024),
+        )
+        .expect("206 headers");
+        assert!(h206.starts_with("HTTP/1.1 206 Partial Content\r\n"));
+        assert!(h206.contains("Content-Range: bytes 100-149/1024\r\n"));
+        assert!(h206.contains("Content-Length: 50\r\n"));
+
+        let h206_fallback = format_raw_download_headers(
+            Some(HttpByteRange {
+                start: 10,
+                length: Some(5),
+            }),
+            5,
+            None,
+        )
+        .expect("206 fallback total");
+        assert!(h206_fallback.contains("Content-Range: bytes 10-14/15\r\n"));
+
+        assert_eq!(
+            format_raw_download_headers(
+                Some(HttpByteRange {
+                    start: 0,
+                    length: Some(10),
+                }),
+                0,
+                Some(0),
+            ),
+            Err("bytes */0".to_owned())
+        );
     }
 }

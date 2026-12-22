@@ -339,7 +339,11 @@ mod tests {
         assert_eq!(warns[0].code, "host_tcp_congestion_not_bbr");
         assert_eq!(warns[1].severity, PreflightSeverity::Warning);
         assert_eq!(warns[1].code, "host_tcp_wmem_too_small");
+    }
 
+    #[cfg(not(miri))]
+    #[test]
+    fn probe_linux_host_network_preflight_reads_procfs_dir() {
         // Directory probe reads both sysctl files and handles missing directories cleanly.
         let unique = format!(
             "mabox-preflight-test-{}-{}",

@@ -33494,4 +33494,146 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn apply_defaults_and_validate_create_cpu_burst_boundaries() {
+        let mut cfg = super::ServerConfig::from_mode(false, None);
+        cfg.max_vcpu = Some(8);
+        let mut profile = crate::ProfileCatalog::builtin()
+            .get("default")
+            .expect("default profile")
+            .clone();
+        profile.name = "burst-prof".to_owned();
+        profile.default_vcpu_count = 1;
+        profile.default_cpu_burst_vcpus = Some(4);
+        profile.max_vcpu_count = Some(6);
+        cfg.profiles.upsert(profile).expect("upsert profile");
+
+        let make_spec = |vcpu_count: u8| NodeSpec {
+            image_ref: "/rootfs.ext4".to_owned(),
+            vcpu_count,
+            memory_mib: 512,
+            disk_size_mib: None,
+            renewal_window_ms: 5_000,
+            hard_ttl_ms: None,
+            lease_ttl_ms: None,
+            policy: SandboxPolicy::default(),
+        };
+
+        // Profile default burst inherits when default_burst >= vcpu_count (strictly > and ==).
+        let mut spec = make_spec(2);
+        let mut policy = SandboxPolicy {
+            profile: Some("burst-prof".to_owned()),
+            ..SandboxPolicy::default()
+        };
+        cfg.apply_defaults_and_validate_create(&mut spec, &mut policy, false)
+            .expect("inherit 4 for 2 vCPU");
+        assert_eq!(policy.cpu_burst_vcpus, Some(4));
+
+        let mut spec = make_spec(4);
+        let mut policy = SandboxPolicy {
+            profile: Some("burst-prof".to_owned()),
+            ..SandboxPolicy::default()
+        };
+        cfg.apply_defaults_and_validate_create(&mut spec, &mut policy, false)
+            .expect("inherit 4 for 4 vCPU");
+        assert_eq!(policy.cpu_burst_vcpus, Some(4));
+
+        // Profile default burst is NOT inherited when default_burst < vcpu_count.
+        let mut spec = make_spec(5);
+        let mut policy = SandboxPolicy {
+            profile: Some("burst-prof".to_owned()),
+            ..SandboxPolicy::default()
+        };
+        cfg.apply_defaults_and_validate_create(&mut spec, &mut policy, false)
+            .expect("skip default burst when vcpu > default_burst");
+        assert_eq!(policy.cpu_burst_vcpus, None);
+
+        // Profile max_vcpu_count (6) allows < 6 and == 6, rejects > 6.
+        let mut spec = make_spec(1);
+        let mut policy = SandboxPolicy {
+            profile: Some("burst-prof".to_owned()),
+            cpu_burst_vcpus: Some(4),
+            ..SandboxPolicy::default()
+        };
+        assert!(
+            cfg.apply_defaults_and_validate_create(&mut spec, &mut policy, false)
+                .is_ok()
+        );
+
+        let mut spec = make_spec(1);
+        let mut policy = SandboxPolicy {
+            profile: Some("burst-prof".to_owned()),
+            cpu_burst_vcpus: Some(6),
+            ..SandboxPolicy::default()
+        };
+        assert!(
+            cfg.apply_defaults_and_validate_create(&mut spec, &mut policy, false)
+                .is_ok()
+        );
+
+        let mut spec = make_spec(1);
+        let mut policy = SandboxPolicy {
+            profile: Some("burst-prof".to_owned()),
+            cpu_burst_vcpus: Some(7),
+            ..SandboxPolicy::default()
+        };
+        assert!(
+            cfg.apply_defaults_and_validate_create(&mut spec, &mut policy, false)
+                .is_err()
+        );
+
+        // Baseline lower bound: burst == vcpu_count is valid; burst < vcpu_count is rejected.
+        let mut spec = make_spec(2);
+        let mut policy = SandboxPolicy {
+            cpu_burst_vcpus: Some(2),
+            ..SandboxPolicy::default()
+        };
+        assert!(
+            cfg.apply_defaults_and_validate_create(&mut spec, &mut policy, false)
+                .is_ok()
+        );
+
+        let mut spec = make_spec(4);
+        let mut policy = SandboxPolicy {
+            cpu_burst_vcpus: Some(2),
+            ..SandboxPolicy::default()
+        };
+        assert!(
+            cfg.apply_defaults_and_validate_create(&mut spec, &mut policy, false)
+                .is_err()
+        );
+
+        // Server max_vcpu (8) allows < 8 and == 8, rejects > 8.
+        let mut spec = make_spec(1);
+        let mut policy = SandboxPolicy {
+            cpu_burst_vcpus: Some(4),
+            ..SandboxPolicy::default()
+        };
+        assert!(
+            cfg.apply_defaults_and_validate_create(&mut spec, &mut policy, false)
+                .is_ok()
+        );
+
+        let mut spec = make_spec(1);
+        let mut policy = SandboxPolicy {
+            cpu_burst_vcpus: Some(8),
+            ..SandboxPolicy::default()
+        };
+        assert!(
+            cfg.apply_defaults_and_validate_create(&mut spec, &mut policy, false)
+                .is_ok()
+        );
+
+        let mut spec = make_spec(1);
+        let mut policy = SandboxPolicy {
+            cpu_burst_vcpus: Some(9),
+            ..SandboxPolicy::default()
+        };
+        assert!(
+            cfg.apply_defaults_and_validate_create(&mut spec, &mut policy, false)
+                .is_err()
+        );
+    }
 }

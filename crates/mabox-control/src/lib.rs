@@ -23121,4 +23121,128 @@ mod tests {
         let decoded: SandboxPolicy = serde_json::from_str(&encoded).expect("decode");
         assert_eq!(decoded, hpc);
     }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn burstable_cpu_policy_profile_validation_and_metering_window_boundaries() {
+        let max_burst = mabox_core::fsm::node::MAX_BURST_VCPUS;
+
+        // SandboxPolicy::validate boundaries for cpu_burst_vcpus.
+        assert!(
+            SandboxPolicy {
+                cpu_burst_vcpus: Some(0),
+                ..SandboxPolicy::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            SandboxPolicy {
+                cpu_burst_vcpus: Some(1),
+                ..SandboxPolicy::default()
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            SandboxPolicy {
+                cpu_burst_vcpus: Some(max_burst),
+                ..SandboxPolicy::default()
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            SandboxPolicy {
+                cpu_burst_vcpus: Some(max_burst + 1),
+                ..SandboxPolicy::default()
+            }
+            .validate()
+            .is_err()
+        );
+
+        // RuntimeProfile::validate boundaries for default_cpu_burst_vcpus.
+        let base_profile = ProfileCatalog::builtin()
+            .get("default")
+            .expect("default profile")
+            .clone();
+
+        let mut p = base_profile.clone();
+        p.default_cpu_burst_vcpus = Some(0);
+        assert!(p.validate().is_err());
+
+        let mut p = base_profile.clone();
+        p.default_cpu_burst_vcpus = Some(max_burst + 1);
+        assert!(p.validate().is_err());
+
+        let mut p = base_profile.clone();
+        p.default_vcpu_count = 1;
+        p.default_cpu_burst_vcpus = Some(max_burst);
+        p.max_vcpu_count = None;
+        assert!(p.validate().is_ok());
+
+        let mut p = base_profile.clone();
+        p.default_vcpu_count = 4;
+        p.default_cpu_burst_vcpus = Some(2);
+        assert!(p.validate().is_err());
+
+        let mut p = base_profile.clone();
+        p.default_vcpu_count = 4;
+        p.default_cpu_burst_vcpus = Some(4);
+        p.max_vcpu_count = Some(4);
+        assert!(p.validate().is_ok());
+
+        let mut p = base_profile.clone();
+        p.default_vcpu_count = 2;
+        p.default_cpu_burst_vcpus = Some(3);
+        p.max_vcpu_count = Some(4);
+        assert!(p.validate().is_ok());
+
+        let mut p = base_profile;
+        p.default_vcpu_count = 2;
+        p.default_cpu_burst_vcpus = Some(5);
+        p.max_vcpu_count = Some(4);
+        assert!(p.validate().is_err());
+
+        // ControlState::compute_metering exact [from_unix_ms, to_unix_ms] window boundaries.
+        let mut state = ControlState::default();
+        state.audit_events.push(AuditEvent {
+            event_id: "ev-cpu-1".to_owned(),
+            at_unix_ms: 5_000,
+            tenant: "t-win".to_owned(),
+            sandbox: "sb-win".to_owned(),
+            action: METERING_TELEMETRY_ACTION.to_owned(),
+            actor: "node-1".to_owned(),
+            operation_id: Some("op-1".to_owned()),
+            details: serde_json::json!({
+                "generation": 1,
+                "fence_token": 1,
+                "consumed_cpu_usec": 1_500_001
+            }),
+        });
+        assert_eq!(
+            state
+                .compute_metering(Some("t-win"), 5_000, 5_001)
+                .total_consumed_cpu_ms,
+            1_501
+        );
+        assert_eq!(
+            state
+                .compute_metering(Some("t-win"), 4_999, 5_000)
+                .total_consumed_cpu_ms,
+            1_501
+        );
+        assert_eq!(
+            state
+                .compute_metering(Some("t-win"), 5_001, 6_000)
+                .total_consumed_cpu_ms,
+            0
+        );
+        assert_eq!(
+            state
+                .compute_metering(Some("t-win"), 4_000, 4_999)
+                .total_consumed_cpu_ms,
+            0
+        );
+    }
 }

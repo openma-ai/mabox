@@ -15862,6 +15862,45 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         }
         crate::engine_kit::remove_sandbox_cgroup_v2(&burst_cg);
 
+        // 2c. Burstable QoS disables exclusive core pinning in resolve_vm_settings_for_spec
+        //     across both profile-backed and direct spec paths.
+        let mut pin_cfg = no_zram_rt.config.clone();
+        pin_cfg.pin_physical_cores = true;
+        let mut burst_profile = mabox_control::ProfileCatalog::builtin()
+            .get("default")
+            .expect("default profile")
+            .clone();
+        burst_profile.name = "burst-pin-test".to_owned();
+        burst_profile.default_cpu_burst_vcpus = Some(4);
+        burst_profile.pin_physical_cores = Some(true);
+        pin_cfg.profiles.upsert(burst_profile).expect("upsert");
+        let pin_rt = FirecrackerRuntime::new(pin_cfg);
+
+        let direct_guaranteed =
+            pin_rt.resolve_vm_settings_for_spec(&SandboxPolicy::default(), None);
+        assert!(direct_guaranteed.pin_physical_cores);
+        assert_eq!(direct_guaranteed.cpu_burst_vcpus, None);
+
+        let direct_burst = pin_rt.resolve_vm_settings_for_spec(
+            &SandboxPolicy {
+                cpu_burst_vcpus: Some(4),
+                ..SandboxPolicy::default()
+            },
+            None,
+        );
+        assert!(!direct_burst.pin_physical_cores);
+        assert_eq!(direct_burst.cpu_burst_vcpus, Some(4));
+
+        let profile_burst = pin_rt.resolve_vm_settings_for_spec(
+            &SandboxPolicy {
+                profile: Some("burst-pin-test".to_owned()),
+                ..SandboxPolicy::default()
+            },
+            None,
+        );
+        assert!(!profile_burst.pin_physical_cores);
+        assert_eq!(profile_burst.cpu_burst_vcpus, Some(4));
+
         // 3. HostMemoryInfo backward-compatible serde round-trip with and without `zram`.
         let legacy_json = r#"{"total_mib":16384,"available_mib":8192}"#;
         let legacy_info: crate::HostMemoryInfo =

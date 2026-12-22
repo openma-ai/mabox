@@ -87,6 +87,7 @@ enum ResolvedTransport {
     EdgeWs {
         base_url: String,
         token: Option<String>,
+        tenant: Option<String>,
     },
     #[cfg(unix)]
     LocalVsock { socket_path: PathBuf },
@@ -111,6 +112,55 @@ impl ActiveTransport {
         drop(self.tx_in);
         self.task.abort();
     }
+}
+
+/// Bridges local stdin/stdout/stderr to a sandbox via the server's
+/// `GET /_mabox/agent/{sandbox}/stdio` WebSocket endpoint (used as a
+/// zero-config fallback by `mabox pipe` / `mabox wt pipe` when `--state-dir`
+/// does not match `--endpoint`, is absent, or targets a privileged/remote node).
+pub(crate) async fn pipe_via_edge_stdio_ws(
+    globals: &GlobalOpts,
+    sandbox: &str,
+    program: &str,
+    args: &[String],
+    cwd: Option<&str>,
+    extra_env: &BTreeMap<String, String>,
+) -> Result<ExitCode, String> {
+    let transport = connect_edge_stdio_ws(
+        &globals.endpoint,
+        globals.token.as_deref(),
+        Some(globals.tenant.as_str()),
+        sandbox,
+        program,
+        args,
+        cwd,
+        extra_env,
+    )
+    .await?;
+
+    let (stdin_tx, mut stdin_rx) = mpsc::channel::<Option<Vec<u8>>>(64);
+    std::thread::spawn(move || {
+        let mut stdin = io::stdin();
+        let mut buf = [0_u8; 8192];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) | Err(_) => {
+                    let _ = stdin_tx.blocking_send(None);
+                    break;
+                }
+                Ok(n) => {
+                    if stdin_tx.blocking_send(Some(buf[..n].to_vec())).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let mut stdout = io::stdout();
+    let mut stderr = io::stderr();
+    let code = bridge_raw_stdio(transport, &mut stdin_rx, &mut stdout, &mut stderr, None).await?;
+    Ok(exit_code_from_i32(code))
 }
 
 /// Entrypoint for `mabox stdio` (protocol-agnostic 3-pipe passthrough).
@@ -961,6 +1011,7 @@ fn resolve_transport(globals: &GlobalOpts, args: &AcpArgs) -> Result<ResolvedTra
         return Ok(ResolvedTransport::EdgeWs {
             base_url: edge.clone(),
             token: globals.token.clone(),
+            tenant: Some(globals.tenant.clone()),
         });
     }
 
@@ -969,6 +1020,7 @@ fn resolve_transport(globals: &GlobalOpts, args: &AcpArgs) -> Result<ResolvedTra
     {
         let state_dir = default_local_state_dir();
         if let Some(meta) = read_local_node_metadata(&state_dir)
+            && crate::endpoints_match(&meta.endpoint, &globals.endpoint)
             && let Some(vsock_socket) =
                 local_attach::resolve_local_vsock_socket(&state_dir, meta.runtime, &args.sandbox)
         {
@@ -981,6 +1033,7 @@ fn resolve_transport(globals: &GlobalOpts, args: &AcpArgs) -> Result<ResolvedTra
     Ok(ResolvedTransport::EdgeWs {
         base_url: globals.endpoint.clone(),
         token: globals.token.clone(),
+        tenant: Some(globals.tenant.clone()),
     })
 }
 
@@ -1110,10 +1163,15 @@ async fn open_transport(
         .ok_or_else(|| "ACP command must not be empty".to_owned())?;
     let args = &command[1..];
     match spec {
-        ResolvedTransport::EdgeWs { base_url, token } => {
+        ResolvedTransport::EdgeWs {
+            base_url,
+            token,
+            tenant,
+        } => {
             connect_edge_stdio_ws(
                 base_url,
                 token.as_deref(),
+                tenant.as_deref(),
                 sandbox,
                 program,
                 args,
@@ -1213,9 +1271,11 @@ fn parse_ws_endpoint(raw: &str) -> Result<ParsedWsEndpoint, String> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn connect_edge_stdio_ws(
     base_url: &str,
     token: Option<&str>,
+    tenant: Option<&str>,
     sandbox: &str,
     program: &str,
     args: &[String],
@@ -1256,9 +1316,9 @@ async fn connect_edge_stdio_ws(
             .await
             .map_err(|_| "TLS handshake timed out".to_owned())?
             .map_err(|err| format!("TLS handshake failed: {err}"))?;
-        handshake_and_spawn_ws(tls_stream, &host_header, &req_path, token).await
+        handshake_and_spawn_ws(tls_stream, &host_header, &req_path, token, tenant).await
     } else {
-        handshake_and_spawn_ws(tcp, &host_header, &req_path, token).await
+        handshake_and_spawn_ws(tcp, &host_header, &req_path, token, tenant).await
     }
 }
 
@@ -1268,6 +1328,7 @@ async fn handshake_and_spawn_ws<S>(
     host_header: &str,
     req_path: &str,
     token: Option<&str>,
+    tenant: Option<&str>,
 ) -> Result<ActiveTransport, String>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1283,6 +1344,9 @@ where
     );
     if let Some(tok) = token.filter(|t| !t.trim().is_empty()) {
         let _ = write!(req, "Authorization: Bearer {tok}\r\n");
+    }
+    if let Some(t) = tenant.filter(|t| !t.trim().is_empty()) {
+        let _ = write!(req, "X-Mabox-Tenant: {t}\r\n");
     }
     req.push_str("\r\n");
 
@@ -1901,6 +1965,7 @@ mod tests {
         let mut transport = connect_edge_stdio_ws(
             &format!("http://{addr}"),
             Some("tok-secret"),
+            Some("default"),
             "sb-test",
             "codex-acp",
             &[],

@@ -27,13 +27,13 @@ use mabox_control::{
 };
 use mabox_core::{SandboxId, SandboxSpec};
 use mabox_node::{
-    AppleVzRuntime, AppleVzRuntimeConfig, ContainerRuntime, ContainerRuntimeConfig, CrunRuntime,
-    CrunRuntimeConfig, ExecRequest, FirecrackerRuntime, FirecrackerRuntimeConfig,
-    GVisorNetworkMode, GVisorPlatform, GVisorRuntime, GVisorRuntimeConfig, InMemoryRuntime,
-    InMemoryRuntimeConfig, IsolateEngineKind, IsolateRuntime, IsolateRuntimeConfig,
-    LinuxNamespaceConfig, LinuxNamespaceRuntime, LoopbackNode, ManagedRuntime, NodeAgent,
-    RuntimeBackendKind, RuntimeSelection, TapNetworkConfig, WslRuntime, WslRuntimeConfig,
-    probe_host_runtime_report, require_firecracker_host,
+    AppleVzRuntime, AppleVzRuntimeConfig, ContainerRuntime, ContainerRuntimeConfig,
+    CrunNetworkMode, CrunRuntime, CrunRuntimeConfig, ExecRequest, FirecrackerRuntime,
+    FirecrackerRuntimeConfig, GVisorNetworkMode, GVisorPlatform, GVisorRuntime,
+    GVisorRuntimeConfig, InMemoryRuntime, InMemoryRuntimeConfig, IsolateEngineKind, IsolateRuntime,
+    IsolateRuntimeConfig, LinuxNamespaceConfig, LinuxNamespaceRuntime, LoopbackNode,
+    ManagedRuntime, NodeAgent, RuntimeBackendKind, RuntimeSelection, TapNetworkConfig, WslRuntime,
+    WslRuntimeConfig, probe_host_runtime_report, require_firecracker_host,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -525,12 +525,26 @@ impl Daemon {
                     .map(PathBuf::from)
                     .or_else(|| host_report.linux_ns.rootfs_dir.clone())
                     .unwrap_or_else(|| state_dir.join("rootfs"));
+                let default_net_mode = if cfg!(target_os = "linux") {
+                    CrunNetworkMode::VethNftables
+                } else {
+                    CrunNetworkMode::Airgapped
+                };
+                let network_mode = match env::var("MABOX_CRUN_NETWORK_MODE") {
+                    Ok(raw) if !raw.trim().is_empty() => CrunNetworkMode::parse(Some(&raw))
+                        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?,
+                    _ => default_net_mode,
+                };
                 let mut cfg = CrunRuntimeConfig::new(state_dir.join("crun"), default_rootfs)
                     .with_read_only_rootfs(false)
                     .with_allow_tmp_exec(true)
-                    .with_pull_remote_oci_images(true);
-                if let Some(bin) = env::var_os("MABOX_CRUN_BIN") {
-                    cfg = cfg.with_crun_bin(PathBuf::from(bin));
+                    .with_pull_remote_oci_images(true)
+                    .with_network_mode(network_mode);
+                if let Some(bin) = env::var_os("MABOX_CRUN_BIN")
+                    .map(PathBuf::from)
+                    .or_else(|| host_report.crun.binary.clone())
+                {
+                    cfg = cfg.with_crun_bin(bin);
                 }
                 if let Ok(scope) = env::var("MABOX_TRUSTED_TENANT_SCOPE")
                     && !scope.trim().is_empty()
@@ -538,7 +552,11 @@ impl Daemon {
                     cfg = cfg.with_trusted_tenant_scope(scope.trim().to_owned());
                 }
                 cfg.local_dev = true;
-                tracing::info!(runtime = "crun", "mabox-daemon ready");
+                tracing::info!(
+                    runtime = "crun",
+                    network = network_mode.as_str(),
+                    "mabox-daemon ready"
+                );
                 ManagedRuntime::Crun(Box::new(CrunRuntime::new(cfg)?))
             }
             RuntimeBackendKind::Isolate => {

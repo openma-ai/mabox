@@ -1288,13 +1288,21 @@ async fn cmd_wt_exec(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCo
 async fn cmd_wt_shell(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode, String> {
     let mut name: Option<String> = None;
     let mut cwd: Option<String> = None;
+    let mut state_dir: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "Usage: mabox wt shell <NAME> [--cwd PATH] [--state-dir PATH]\n\nOpen an interactive PTY shell inside a worktree sandbox."
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
             "--endpoint" => globals.endpoint = take_value(args, &mut i, "--endpoint")?,
             "--token" => globals.token = Some(take_value(args, &mut i, "--token")?),
             "--tenant" => globals.tenant = take_value(args, &mut i, "--tenant")?,
             "--cwd" | "-w" => cwd = Some(take_value(args, &mut i, "--cwd")?),
+            "--state-dir" => state_dir = Some(take_value(args, &mut i, "--state-dir")?),
             other if !other.starts_with('-') && name.is_none() => {
                 name = Some(other.to_owned());
                 i += 1;
@@ -1302,7 +1310,8 @@ async fn cmd_wt_shell(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitC
             other => return Err(format!("unknown option for `mabox wt shell`: {other}")),
         }
     }
-    let name = name.ok_or_else(|| "usage: mabox wt shell <NAME> [--cwd PATH]".to_owned())?;
+    let name = name
+        .ok_or_else(|| "usage: mabox wt shell <NAME> [--cwd PATH] [--state-dir PATH]".to_owned())?;
     let engine = build_engine(globals, None)?;
     let record = engine
         .get_worktree(&name, true)
@@ -1312,22 +1321,34 @@ async fn cmd_wt_shell(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitC
         .sandbox_id
         .ok_or_else(|| format!("worktree `{name}` has no running sandbox"))?;
     let effective_cwd = cwd.unwrap_or(record.mount_path);
-    let forward_args = vec![sb_id, "--cwd".to_owned(), effective_cwd];
+    let mut forward_args = vec![sb_id, "--cwd".to_owned(), effective_cwd];
+    if let Some(dir) = state_dir {
+        forward_args.push("--state-dir".to_owned());
+        forward_args.push(dir);
+    }
     cmd_shell(globals, &forward_args).await
 }
 
 async fn cmd_wt_pipe(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode, String> {
     let mut name: Option<String> = None;
     let mut cwd: Option<String> = None;
+    let mut state_dir: Option<String> = None;
     let mut env_args: Vec<String> = Vec::new();
     let mut command: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "Usage: mabox wt pipe <NAME> [--cwd PATH] [--env K=V]... [--state-dir PATH] -- <CMD...>\n\nBridge clean 3-pipe stdio (stdin/stdout/stderr) into a worktree sandbox."
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
             "--endpoint" => globals.endpoint = take_value(args, &mut i, "--endpoint")?,
             "--token" => globals.token = Some(take_value(args, &mut i, "--token")?),
             "--tenant" => globals.tenant = take_value(args, &mut i, "--tenant")?,
             "--cwd" | "-w" => cwd = Some(take_value(args, &mut i, "--cwd")?),
+            "--state-dir" => state_dir = Some(take_value(args, &mut i, "--state-dir")?),
             "--env" | "-e" => {
                 let raw = take_value(args, &mut i, "--env")?;
                 env_args.push("--env".to_owned());
@@ -1345,7 +1366,8 @@ async fn cmd_wt_pipe(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCo
         }
     }
     let name = name.ok_or_else(|| {
-        "usage: mabox wt pipe <NAME> [--cwd PATH] [--env K=V]... -- <CMD...>".to_owned()
+        "usage: mabox wt pipe <NAME> [--cwd PATH] [--env K=V]... [--state-dir PATH] -- <CMD...>"
+            .to_owned()
     })?;
     if command.is_empty() {
         return Err("missing command after `--` for `mabox wt pipe`".to_owned());
@@ -1360,6 +1382,10 @@ async fn cmd_wt_pipe(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCo
         .ok_or_else(|| format!("worktree `{name}` has no running sandbox"))?;
     let effective_cwd = cwd.unwrap_or(record.mount_path);
     let mut forward_args = vec![sb_id, "--cwd".to_owned(), effective_cwd];
+    if let Some(dir) = state_dir {
+        forward_args.push("--state-dir".to_owned());
+        forward_args.push(dir);
+    }
     forward_args.extend(env_args);
     forward_args.push("--".to_owned());
     forward_args.extend(command);
@@ -2141,6 +2167,26 @@ mod tests {
                 .await
                 .expect("wt --help"),
             ExitCode::SUCCESS
+        );
+        assert_eq!(
+            cmd_wt_pipe(&mut globals, &["--help".to_owned()])
+                .await
+                .expect("wt pipe --help"),
+            ExitCode::SUCCESS
+        );
+        let err_missing_cmd = cmd_wt_pipe(
+            &mut globals,
+            &[
+                "demo".to_owned(),
+                "--state-dir".to_owned(),
+                "/tmp/custom-state".to_owned(),
+            ],
+        )
+        .await
+        .expect_err("wt pipe without command must reject cleanly after parsing --state-dir");
+        assert!(
+            err_missing_cmd.contains("missing command"),
+            "expected missing command error after --state-dir, got: {err_missing_cmd}"
         );
     }
 }

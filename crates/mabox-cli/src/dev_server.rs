@@ -41,7 +41,7 @@ use mabox_control::{
 use mabox_node::private_mesh::{MeshAutoWakeCallback, MeshAutoWakeRequest};
 use mabox_node::{
     AppleVzRuntime, AppleVzRuntimeConfig, ContainerRuntime, ContainerRuntimeConfig,
-    ControlTransport, CrunRuntime, CrunRuntimeConfig, DEFAULT_DRAIN_CONCURRENCY,
+    ControlTransport, CrunNetworkMode, CrunRuntime, CrunRuntimeConfig, DEFAULT_DRAIN_CONCURRENCY,
     DEFAULT_WORKER_SHARDS, DormantFsHandler, FirecrackerRuntime, FirecrackerRuntimeConfig,
     GVisorNetworkMode, GVisorPlatform, GVisorRuntime, GVisorRuntimeConfig, InMemoryRuntime,
     InMemoryRuntimeConfig, IsolateEngineKind, IsolateRuntime, IsolateRuntimeConfig,
@@ -213,6 +213,8 @@ pub struct LocalNodeMetadata {
     pub store: LocalStoreKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_engine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_bin: Option<String>,
 }
 
 /// Zero-JSON in-process [`ControlTransport`] dispatching typed polls, events,
@@ -792,6 +794,7 @@ pub async fn start_dev_server(
         profiles.clone(),
     )?;
     let storage_mode = managed_runtime_storage_mode(&first_runtime);
+    let runtime_bin = managed_runtime_binary(&first_runtime);
     let cleaned = first_runtime.cleanup_orphans()?;
     if cleaned > 0 {
         eprintln!("mabox dev cleaned up {cleaned} orphaned sandbox runtime(s)");
@@ -822,6 +825,7 @@ pub async fn start_dev_server(
         runtime: backend_kind,
         store: options.store,
         container_engine: container_engine_name.clone(),
+        runtime_bin,
     };
     let _ = write_local_node_metadata_atomic(&options.state_dir, &meta);
 
@@ -866,13 +870,23 @@ pub async fn start_dev_server(
 
     let http_server = Arc::clone(&server);
     let stdio_server = Arc::clone(&server);
-    let stdio_shards = Arc::clone(&shards);
+    let stdio_shards = Arc::downgrade(&shards);
     let upgrade_interceptor: HttpUpgradeInterceptor = Arc::new(move |req| {
         let srv = Arc::clone(&stdio_server);
-        let sh = Arc::clone(&stdio_shards);
-        Box::pin(crate::dev_stdio_ws::intercept_local_agent_stdio(
-            req, srv, sh,
-        ))
+        let sh = stdio_shards.upgrade();
+        Box::pin(async move {
+            if !req.path.starts_with("/_mabox/agent/") {
+                return mabox_control::http_server::InterceptDecision::PassThrough;
+            }
+            let Some(shards) = sh else {
+                return mabox_control::http_server::InterceptDecision::Respond {
+                    status: 503,
+                    content_type: "application/json",
+                    body: br#"{"error":"dev server is shutting down"}"#.to_vec(),
+                };
+            };
+            crate::dev_stdio_ws::intercept_local_agent_stdio(req, srv, shards).await
+        })
     });
     let http_task = tokio::spawn(async move {
         serve_on_listener_with_upgrade_interceptor(
@@ -966,6 +980,15 @@ fn managed_runtime_storage_mode(runtime: &ManagedRuntime) -> Option<String> {
         ManagedRuntime::GVisor(rt) => {
             Some(gvisor_storage_mode_label(rt.erofs_capabilities().supported).to_owned())
         }
+        _ => None,
+    }
+}
+
+fn managed_runtime_binary(runtime: &ManagedRuntime) -> Option<String> {
+    match runtime {
+        ManagedRuntime::Crun(rt) => Some(rt.crun_bin().display().to_string()),
+        ManagedRuntime::GVisor(rt) => Some(rt.runsc_bin().display().to_string()),
+        ManagedRuntime::Container(rt) => Some(rt.config().engine_bin.display().to_string()),
         _ => None,
     }
 }
@@ -1083,6 +1106,17 @@ pub async fn wait_for_auto_exit_idle(server: Arc<ControlServer>, idle_duration: 
     }
 }
 
+fn resolve_crun_dev_network_mode(raw_env: Option<&str>) -> Result<CrunNetworkMode, String> {
+    if let Some(raw) = raw_env.map(str::trim).filter(|v| !v.is_empty()) {
+        return CrunNetworkMode::parse(Some(raw));
+    }
+    if cfg!(target_os = "linux") {
+        Ok(CrunNetworkMode::VethNftables)
+    } else {
+        Ok(CrunNetworkMode::Airgapped)
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn build_managed_runtime(
     backend_kind: RuntimeBackendKind,
@@ -1187,10 +1221,14 @@ fn build_managed_runtime(
                 .map(PathBuf::from)
                 .or_else(|| host_report.linux_ns.rootfs_dir.clone())
                 .unwrap_or_else(|| options.state_dir.join("rootfs"));
+            let network_mode =
+                resolve_crun_dev_network_mode(env::var("MABOX_CRUN_NETWORK_MODE").ok().as_deref())
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
             let mut cfg = CrunRuntimeConfig::new(options.state_dir.join("crun"), default_rootfs)
                 .with_read_only_rootfs(false)
                 .with_allow_tmp_exec(true)
-                .with_pull_remote_oci_images(true);
+                .with_pull_remote_oci_images(true)
+                .with_network_mode(network_mode);
             if let Some(bin) = env::var_os("MABOX_CRUN_BIN")
                 .map(PathBuf::from)
                 .or_else(|| host_report.crun.binary.clone())
@@ -2300,6 +2338,7 @@ mod tests {
             runtime: RuntimeBackendKind::InMemory,
             store: LocalStoreKind::Sqlite,
             container_engine: None,
+            runtime_bin: None,
         };
         write_local_node_metadata_atomic(&dir.0, &meta).expect("write atomic meta");
         let read_back = read_local_node_metadata(&dir.0).expect("read back meta");
@@ -2794,5 +2833,67 @@ mod tests {
 
         let _ = fs::remove_file(running.control_server.template_blobs_dir().join(&sha256));
         running.shutdown().await;
+    }
+
+    #[test]
+    fn resolve_crun_dev_network_mode_defaults_to_veth_on_linux_and_honors_override() {
+        let default_mode = resolve_crun_dev_network_mode(None).expect("default crun net mode");
+        if cfg!(target_os = "linux") {
+            assert_eq!(default_mode, CrunNetworkMode::VethNftables);
+        } else {
+            assert_eq!(default_mode, CrunNetworkMode::Airgapped);
+        }
+        assert_eq!(
+            resolve_crun_dev_network_mode(Some("veth")).expect("veth"),
+            CrunNetworkMode::VethNftables
+        );
+        assert_eq!(
+            resolve_crun_dev_network_mode(Some("airgapped")).expect("airgapped"),
+            CrunNetworkMode::Airgapped
+        );
+        assert_eq!(
+            resolve_crun_dev_network_mode(Some("host")).expect("host"),
+            CrunNetworkMode::Host
+        );
+        assert!(resolve_crun_dev_network_mode(Some("invalid-mode")).is_err());
+    }
+
+    #[test]
+    fn managed_runtime_binary_reports_resolved_crun_gvisor_and_container_binaries() {
+        let dir = TempDir::new("rt-bin");
+        let crun_cfg = CrunRuntimeConfig::new(dir.0.join("crun"), dir.0.join("rootfs"))
+            .with_crun_bin("/opt/custom/crun");
+        let crun_rt = ManagedRuntime::Crun(Box::new(CrunRuntime::new(crun_cfg).expect("crun rt")));
+        assert_eq!(
+            managed_runtime_binary(&crun_rt).as_deref(),
+            Some("/opt/custom/crun")
+        );
+
+        let gv_cfg = GVisorRuntimeConfig::new(
+            "/opt/custom/runsc",
+            dir.0.join("gv/bundles"),
+            dir.0.join("gv"),
+        );
+        let gv_rt = ManagedRuntime::GVisor(Box::new(GVisorRuntime::new(gv_cfg)));
+        assert_eq!(
+            managed_runtime_binary(&gv_rt).as_deref(),
+            Some("/opt/custom/runsc")
+        );
+
+        let ctr_rt = ManagedRuntime::Container(Box::new(ContainerRuntime::new(
+            ContainerRuntimeConfig::new("/usr/local/bin/docker", &dir.0),
+        )));
+        assert_eq!(
+            managed_runtime_binary(&ctr_rt).as_deref(),
+            Some("/usr/local/bin/docker")
+        );
+
+        let mem_rt =
+            ManagedRuntime::InMemory(Box::new(InMemoryRuntime::new(InMemoryRuntimeConfig {
+                capacity_vcpus: 1,
+                capacity_memory_mib: 256,
+                fail_every: None,
+            })));
+        assert_eq!(managed_runtime_binary(&mem_rt), None);
     }
 }

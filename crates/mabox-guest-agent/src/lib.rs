@@ -2607,7 +2607,7 @@ fn handle_raw_file_download<W: Write>(
     let file_size = meta.len();
     let bytes = if offset.is_some() || length.is_some() {
         let start = offset.unwrap_or(0);
-        if file_size == 0 || start >= file_size {
+        if start >= file_size {
             return send_range_not_satisfiable(writer, request_id, file_size);
         }
         let avail = file_size - start;
@@ -2624,9 +2624,7 @@ fn handle_raw_file_download<W: Write>(
                 ),
             );
         }
-        if start > 0
-            && let Err(error) = file.seek(io::SeekFrom::Start(start))
-        {
+        if let Err(error) = file.seek(io::SeekFrom::Start(start)) {
             return send_fs_error(writer, request_id, error.to_string());
         }
         send_bytes

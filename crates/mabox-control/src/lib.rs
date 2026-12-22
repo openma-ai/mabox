@@ -3857,8 +3857,13 @@ impl ProfileCatalog {
         image_ref: Option<&str>,
     ) -> Option<&RuntimeProfile> {
         let matches = |profile: &RuntimeProfile| -> bool {
+            let effective_vcpus = profile
+                .default_cpu_burst_vcpus
+                .map_or(profile.default_vcpu_count, |burst| {
+                    burst.max(profile.default_vcpu_count)
+                });
             profile.golden_snapshot.is_some()
-                && profile.default_vcpu_count == vcpu_count
+                && effective_vcpus == vcpu_count
                 && profile.default_memory_mib == memory_mib
                 && profile
                     .rootfs_ref
@@ -23244,5 +23249,25 @@ mod tests {
                 .total_consumed_cpu_ms,
             0
         );
+
+        // ProfileCatalog::find_golden_for_shape matches effective burstable guest vCPU count.
+        let mut catalog = ProfileCatalog::builtin();
+        let mut burst_default = catalog.get("default").expect("default").clone();
+        burst_default.default_vcpu_count = 2;
+        burst_default.default_cpu_burst_vcpus = Some(8);
+        burst_default.default_memory_mib = 2048;
+        burst_default.golden_snapshot = Some(GoldenSnapshotRef {
+            source_sandbox: "golden-default-burst8".to_owned(),
+            checkpoint_id: "golden-1".to_owned(),
+            working_set: None,
+        });
+        catalog.upsert(burst_default).expect("upsert");
+        assert_eq!(
+            catalog
+                .find_golden_for_shape(8, 2048, None)
+                .map(|p| p.name.as_str()),
+            Some("default")
+        );
+        assert!(catalog.find_golden_for_shape(2, 2048, None).is_none());
     }
 }

@@ -2206,6 +2206,12 @@ pub struct SandboxTelemetrySnapshot {
     pub paused_storage_bytes: Option<u64>,
 }
 
+/// Returns the effective guest vCPU count exposed to Firecracker (`max(baseline, burst)`).
+#[must_use]
+pub(crate) fn effective_guest_vcpu_count(baseline_vcpus: u8, cpu_burst_vcpus: Option<u8>) -> u8 {
+    cpu_burst_vcpus.map_or(baseline_vcpus, |b| b.max(baseline_vcpus))
+}
+
 /// Computes effective Firecracker guest `vcpu_count` (incorporating any burstable
 /// ceiling) together with Firecracker-compatible `smt` enablement (`smt = true`
 /// is only accepted by Firecracker for `1` or even vCPU counts).
@@ -2214,7 +2220,7 @@ pub(crate) fn resolve_effective_machine_vcpu_and_smt(
     cpu_burst_vcpus: Option<u8>,
     smt: Option<bool>,
 ) -> (u8, bool) {
-    let effective_vcpu_count = cpu_burst_vcpus.map_or(baseline_vcpus, |b| b.max(baseline_vcpus));
+    let effective_vcpu_count = effective_guest_vcpu_count(baseline_vcpus, cpu_burst_vcpus);
     let effective_smt = smt.is_some_and(|enabled| {
         enabled && (effective_vcpu_count == 1 || effective_vcpu_count.is_multiple_of(2))
     });
@@ -5563,7 +5569,10 @@ impl FirecrackerRuntime {
         }
         let wants_tap = policy.network.uses_tap_networking() && self.config.tap_network.enabled;
         if let Some(compat) = &manifest.runtime_compat {
-            if compat.vcpu_count.is_some_and(|v| v != spec.vcpu_count) {
+            let settings = self.resolve_vm_settings_for_spec(policy, Some(spec));
+            let expected_vcpus =
+                effective_guest_vcpu_count(spec.vcpu_count, settings.cpu_burst_vcpus);
+            if compat.vcpu_count.is_some_and(|v| v != expected_vcpus) {
                 return Err("vcpu_mismatch");
             }
             if compat.memory_mib.is_some_and(|m| m != spec.memory_mib) {
@@ -5589,7 +5598,6 @@ impl FirecrackerRuntime {
             if compat.tap_enabled.unwrap_or(false) != wants_tap {
                 return Err("tap_network_mismatch");
             }
-            let settings = self.resolve_vm_settings_for_spec(policy, Some(spec));
             let snapshot_is_2m = compat.is_huge_pages_2m();
             let (host_has_free_2m, uffd_ready) = if cfg!(target_os = "linux") {
                 (
@@ -5651,8 +5659,11 @@ impl FirecrackerRuntime {
         {
             return Err("kernel_digest_mismatch");
         }
+        let settings = self.resolve_vm_settings_for_spec(policy, spec_opt);
         if let Some(spec) = spec_opt {
-            if compat.vcpu_count.is_some_and(|v| v != spec.vcpu_count) {
+            let expected_vcpus =
+                effective_guest_vcpu_count(spec.vcpu_count, settings.cpu_burst_vcpus);
+            if compat.vcpu_count.is_some_and(|v| v != expected_vcpus) {
                 return Err("vcpu_mismatch");
             }
             if compat.memory_mib.is_some_and(|m| m != spec.memory_mib) {
@@ -5663,7 +5674,6 @@ impl FirecrackerRuntime {
         if compat.tap_enabled.is_some_and(|baked| baked != wants_tap) {
             return Err("tap_network_mismatch");
         }
-        let settings = self.resolve_vm_settings_for_spec(policy, spec_opt);
         let snapshot_is_2m = compat.is_huge_pages_2m();
         let required_mem_mib = spec_opt
             .map(|s| s.memory_mib)
@@ -7918,7 +7928,9 @@ impl RuntimeControl for FirecrackerRuntime {
                 ublk_cow_snapshot,
                 record.last_checkpoint.clone(),
                 incremental,
-                record.spec.as_ref().map(|spec| spec.vcpu_count),
+                record.spec.as_ref().map(|spec| {
+                    effective_guest_vcpu_count(spec.vcpu_count, settings.cpu_burst_vcpus)
+                }),
                 record.spec.as_ref().map(|spec| spec.memory_mib),
                 record.spec.as_ref().map(|spec| spec.image_ref.clone()),
                 record.tap_attachment.is_some(),
@@ -14133,10 +14145,10 @@ mod tests {
         runtime
             .snapshot(&id, &checkpoint)
             .expect("snapshot with evict_on_pause should succeed");
-        snapshot_server.join().expect("snapshot server should exit");
-
         assert!(!runtime.sandboxes.contains_key(&id));
         assert!(runtime.evicted_paused.contains_key(&id));
+        snapshot_server.join().expect("snapshot server should exit");
+
         assert!(!super::process_alive(initial_pid));
         assert!(!writable.path.exists());
         assert!(!writable_parent.exists());
@@ -15571,12 +15583,33 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
             Err("tap_network_mismatch")
         );
         // Different vCPU shape cleanly triggers fallback.
-        let mut small_spec = matching_spec;
+        let mut small_spec = matching_spec.clone();
         small_spec.vcpu_count = 1;
         assert_eq!(
             rt.check_golden_snapshot_compatibility(&golden, &small_spec, &tap_policy),
             Err("vcpu_mismatch")
         );
+        // Burstable policy whose effective guest vCPU count matches the baked snapshot
+        // passes both golden-snapshot and memory-restore compatibility checks.
+        let mut burst_tap_policy = tap_policy.clone();
+        burst_tap_policy.cpu_burst_vcpus = Some(2);
+        assert_eq!(
+            rt.check_golden_snapshot_compatibility(&golden, &small_spec, &burst_tap_policy),
+            Ok(())
+        );
+        let cp_manifest = rt
+            .storage()
+            .load_checkpoint("sb-tap", "cp-tap")
+            .expect("manifest");
+        assert_eq!(
+            rt.check_memory_restore_compat(&cp_manifest, Some(&small_spec), &burst_tap_policy),
+            Ok(())
+        );
+        assert_eq!(
+            rt.check_memory_restore_compat(&cp_manifest, Some(&small_spec), &tap_policy),
+            Err("vcpu_mismatch")
+        );
+        assert_eq!(crate::effective_guest_vcpu_count(4, Some(2)), 4);
         let _ = std::fs::remove_dir_all(&root);
     }
 

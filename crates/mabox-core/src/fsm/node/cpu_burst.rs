@@ -382,6 +382,22 @@ mod tests {
     }
 
     #[test]
+    fn burst_boundary_values_and_zero_optional_hints_are_handled_strictly() {
+        // Zero millicores falls back to baseline_vcpus * 1000 (weight = 200), not weight = 1.
+        assert_eq!(compute_cgroup_cpu_weight(2, Some(0)), 200);
+        // Exact MAX_BURST_VCPUS ceiling is accepted.
+        let max_resolved = resolve_cpu_burst(1, None, Some(MAX_BURST_VCPUS), Some(MAX_BURST_VCPUS))
+            .expect("exact MAX_BURST_VCPUS must be valid");
+        assert_eq!(max_resolved.qos, CpuQosClass::Burstable);
+        assert_eq!(max_resolved.effective_guest_vcpus, MAX_BURST_VCPUS);
+        // Zero host_logical_cpus hint is ignored rather than clamping burst down to baseline.
+        let zero_host_hint =
+            resolve_cpu_burst(1, None, Some(4), Some(0)).expect("zero host hint ignored");
+        assert_eq!(zero_host_hint.qos, CpuQosClass::Burstable);
+        assert_eq!(zero_host_hint.effective_guest_vcpus, 4);
+    }
+
+    #[test]
     fn parses_linux_cgroup_v2_cpu_stat_usage_usec() {
         let sample = "usage_usec 1482934\nuser_usec 1200000\nsystem_usec 282934\nnr_periods 0\n";
         assert_eq!(parse_cgroup_v2_cpu_stat_usage_usec(sample), Some(1_482_934));
@@ -389,6 +405,209 @@ mod tests {
         assert_eq!(cpu_usec_to_ms_ceil(0), 0);
         assert_eq!(cpu_usec_to_ms_ceil(1), 1);
         assert_eq!(parse_cgroup_v2_cpu_stat_usage_usec("user_usec 10\n"), None);
+    }
+
+    #[test]
+    fn accounting_state_invariants_accept_boundaries_and_reject_violations() {
+        // Boundary: effective == baseline, effective == MAX_BURST_VCPUS, usage == billed.
+        let equal_bounds = CpuBurstAccountingState {
+            phase: CpuBurstAccountingPhase::Attached,
+            baseline_vcpus: 2,
+            effective_guest_vcpus: 2,
+            last_cgroup_usage_usec: 500,
+            cumulative_billed_usec: 500,
+        };
+        assert_eq!(equal_bounds.check_invariants(), Ok(()));
+        assert_eq!(
+            CpuBurstAccountingFsm::check_invariants(&equal_bounds),
+            Ok(())
+        );
+
+        let max_bounds = CpuBurstAccountingState {
+            phase: CpuBurstAccountingPhase::Detached,
+            baseline_vcpus: 1,
+            effective_guest_vcpus: MAX_BURST_VCPUS,
+            last_cgroup_usage_usec: 0,
+            cumulative_billed_usec: 1_000,
+        };
+        assert_eq!(max_bounds.check_invariants(), Ok(()));
+        assert_eq!(CpuBurstAccountingFsm::check_invariants(&max_bounds), Ok(()));
+
+        // Violation: baseline == 0.
+        let mut bad = equal_bounds;
+        bad.baseline_vcpus = 0;
+        assert_eq!(bad.check_invariants(), Err("BaselineVcpusPositive"));
+        assert_eq!(
+            CpuBurstAccountingFsm::check_invariants(&bad),
+            Err("BaselineVcpusPositive")
+        );
+
+        // Violation: effective < baseline.
+        let mut bad = equal_bounds;
+        bad.effective_guest_vcpus = 1;
+        assert_eq!(
+            bad.check_invariants(),
+            Err("EffectiveGuestVcpusWithinBounds")
+        );
+        assert_eq!(
+            CpuBurstAccountingFsm::check_invariants(&bad),
+            Err("EffectiveGuestVcpusWithinBounds")
+        );
+
+        // Violation: effective > MAX_BURST_VCPUS.
+        let mut bad = max_bounds;
+        bad.effective_guest_vcpus = MAX_BURST_VCPUS + 1;
+        assert_eq!(
+            bad.check_invariants(),
+            Err("EffectiveGuestVcpusWithinBounds")
+        );
+        assert_eq!(
+            CpuBurstAccountingFsm::check_invariants(&bad),
+            Err("EffectiveGuestVcpusWithinBounds")
+        );
+
+        // Violation: current cgroup usage exceeds cumulative billed.
+        let mut bad = equal_bounds;
+        bad.last_cgroup_usage_usec = 501;
+        assert_eq!(
+            bad.check_invariants(),
+            Err("CumulativeBilledCoversCurrentCgroup")
+        );
+        assert_eq!(
+            CpuBurstAccountingFsm::check_invariants(&bad),
+            Err("CumulativeBilledCoversCurrentCgroup")
+        );
+
+        // Violation: detached with non-zero active cgroup usage.
+        let mut bad = max_bounds;
+        bad.last_cgroup_usage_usec = 1;
+        assert_eq!(
+            bad.check_invariants(),
+            Err("DetachedHasZeroActiveCgroupUsage")
+        );
+        assert_eq!(
+            CpuBurstAccountingFsm::check_invariants(&bad),
+            Err("DetachedHasZeroActiveCgroupUsage")
+        );
+    }
+
+    #[test]
+    fn accounting_fsm_step_emits_deltas_only_when_strictly_positive() {
+        let resolved = resolve_cpu_burst(1, None, Some(4), Some(32)).expect("valid burst");
+        let s0 = CpuBurstAccountingState::new(resolved);
+
+        // Attach from Detached -> Attached, Noop.
+        let o1 = CpuBurstAccountingFsm::step(&s0, &CpuBurstAccountingEvent::AttachCgroup)
+            .expect("attach");
+        assert_eq!(o1.state.phase, CpuBurstAccountingPhase::Attached);
+        assert_eq!(o1.effects, vec![CpuBurstAccountingEffect::Noop]);
+
+        // SampleUsage delta > 0 emits delta; delta == 0 (equal or regressed) emits Noop.
+        let o2 = CpuBurstAccountingFsm::step(
+            &o1.state,
+            &CpuBurstAccountingEvent::SampleUsage {
+                cgroup_usage_usec: 1_000,
+            },
+        )
+        .expect("sample positive");
+        assert_eq!(o2.state.last_cgroup_usage_usec, 1_000);
+        assert_eq!(o2.state.cumulative_billed_usec, 1_000);
+        assert_eq!(
+            o2.effects,
+            vec![CpuBurstAccountingEffect::EmitConsumedCpuDelta { delta_usec: 1_000 }]
+        );
+
+        let o3 = CpuBurstAccountingFsm::step(
+            &o2.state,
+            &CpuBurstAccountingEvent::SampleUsage {
+                cgroup_usage_usec: 1_000,
+            },
+        )
+        .expect("sample zero delta");
+        assert_eq!(o3.state.cumulative_billed_usec, 1_000);
+        assert_eq!(o3.effects, vec![CpuBurstAccountingEffect::Noop]);
+
+        let o3b = CpuBurstAccountingFsm::step(
+            &o3.state,
+            &CpuBurstAccountingEvent::SampleUsage {
+                cgroup_usage_usec: 400,
+            },
+        )
+        .expect("sample regressed");
+        assert_eq!(o3b.state.last_cgroup_usage_usec, 1_000);
+        assert_eq!(o3b.state.cumulative_billed_usec, 1_000);
+        assert_eq!(o3b.effects, vec![CpuBurstAccountingEffect::Noop]);
+
+        // PauseEvict with delta > 0 emits delta and resets last_cgroup_usage_usec.
+        let o4 = CpuBurstAccountingFsm::step(
+            &o3b.state,
+            &CpuBurstAccountingEvent::PauseEvict {
+                final_cgroup_usage_usec: 1_600,
+            },
+        )
+        .expect("pause positive");
+        assert_eq!(o4.state.phase, CpuBurstAccountingPhase::Detached);
+        assert_eq!(o4.state.last_cgroup_usage_usec, 0);
+        assert_eq!(o4.state.cumulative_billed_usec, 1_600);
+        assert_eq!(
+            o4.effects,
+            vec![CpuBurstAccountingEffect::EmitConsumedCpuDelta { delta_usec: 600 }]
+        );
+
+        // Re-attach and PauseEvict with delta == 0 emits Noop.
+        let o5 = CpuBurstAccountingFsm::step(&o4.state, &CpuBurstAccountingEvent::AttachCgroup)
+            .expect("reattach");
+        let o6 = CpuBurstAccountingFsm::step(
+            &o5.state,
+            &CpuBurstAccountingEvent::PauseEvict {
+                final_cgroup_usage_usec: 0,
+            },
+        )
+        .expect("pause zero delta");
+        assert_eq!(o6.state.phase, CpuBurstAccountingPhase::Detached);
+        assert_eq!(o6.state.cumulative_billed_usec, 1_600);
+        assert_eq!(o6.effects, vec![CpuBurstAccountingEffect::Noop]);
+
+        // Re-attach and Destroy with delta > 0 emits delta and terminates.
+        let o7 = CpuBurstAccountingFsm::step(&o6.state, &CpuBurstAccountingEvent::AttachCgroup)
+            .expect("reattach 2");
+        let o8 = CpuBurstAccountingFsm::step(
+            &o7.state,
+            &CpuBurstAccountingEvent::Destroy {
+                final_cgroup_usage_usec: 250,
+            },
+        )
+        .expect("destroy positive");
+        assert_eq!(o8.state.phase, CpuBurstAccountingPhase::Terminated);
+        assert_eq!(o8.state.cumulative_billed_usec, 1_850);
+        assert_eq!(
+            o8.effects,
+            vec![CpuBurstAccountingEffect::EmitConsumedCpuDelta { delta_usec: 250 }]
+        );
+
+        // Attached Destroy with delta == 0 emits Noop.
+        let o9 = CpuBurstAccountingFsm::step(
+            &o7.state,
+            &CpuBurstAccountingEvent::Destroy {
+                final_cgroup_usage_usec: 0,
+            },
+        )
+        .expect("destroy zero delta");
+        assert_eq!(o9.state.phase, CpuBurstAccountingPhase::Terminated);
+        assert_eq!(o9.state.cumulative_billed_usec, 1_600);
+        assert_eq!(o9.effects, vec![CpuBurstAccountingEffect::Noop]);
+
+        // Detached Destroy does not double-bill.
+        let o10 = CpuBurstAccountingFsm::step(
+            &o6.state,
+            &CpuBurstAccountingEvent::Destroy {
+                final_cgroup_usage_usec: 999,
+            },
+        )
+        .expect("destroy detached");
+        assert_eq!(o10.state.phase, CpuBurstAccountingPhase::Terminated);
+        assert_eq!(o10.state.cumulative_billed_usec, 1_600);
+        assert_eq!(o10.effects, vec![CpuBurstAccountingEffect::Noop]);
     }
 
     #[test]

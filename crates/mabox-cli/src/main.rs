@@ -4980,8 +4980,18 @@ fn resolve_crun_binary_with(
 }
 
 fn resolve_runsc_binary_for_attach(meta_runtime_bin: Option<&str>) -> PathBuf {
-    if let Some(bin) = env::var_os("MABOX_RUNSC_BIN").filter(|v| !v.is_empty()) {
-        return PathBuf::from(bin);
+    resolve_runsc_binary_with(
+        env::var_os("MABOX_RUNSC_BIN").map(PathBuf::from),
+        meta_runtime_bin,
+    )
+}
+
+fn resolve_runsc_binary_with(
+    env_override: Option<PathBuf>,
+    meta_runtime_bin: Option<&str>,
+) -> PathBuf {
+    if let Some(bin) = env_override.filter(|p| !p.as_os_str().is_empty()) {
+        return bin;
     }
     if let Some(bin) = meta_runtime_bin
         .map(str::trim)
@@ -4993,38 +5003,47 @@ fn resolve_runsc_binary_for_attach(meta_runtime_bin: Option<&str>) -> PathBuf {
     PathBuf::from("runsc")
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_status_euid_is_non_root(status: &str) -> bool {
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            let euid = rest.split_whitespace().nth(1);
+            return euid.is_some_and(|v| v != "0");
+        }
+    }
+    false
+}
+
+#[cfg(any(target_os = "linux", test))]
+const fn privileged_state_needs_ws_bridge_with(
+    runtime: RuntimeBackendKind,
+    state_is_root_owned: bool,
+    process_is_non_root: bool,
+) -> bool {
+    matches!(
+        runtime,
+        RuntimeBackendKind::Crun | RuntimeBackendKind::GVisor
+    ) && state_is_root_owned
+        && process_is_non_root
+}
+
 /// Returns `true` on Linux when the current process is non-root (`euid != 0`)
 /// while `state_dir` is owned by root (`uid == 0`), so unprivileged `mabox pipe`
 /// automatically bridges over the privileged `mabox dev` server's stdio WebSocket
 /// instead of failing with `EACCES` on root-owned `crun`/`gvisor` state.
 fn direct_privileged_state_needs_ws_bridge(runtime: RuntimeBackendKind, state_dir: &Path) -> bool {
-    if !matches!(
-        runtime,
-        RuntimeBackendKind::Crun | RuntimeBackendKind::GVisor
-    ) {
-        return false;
-    }
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::MetadataExt as _;
         let root_owned = fs::metadata(state_dir).is_ok_and(|m| m.uid() == 0);
-        if !root_owned {
-            return false;
-        }
-        let Ok(status) = fs::read_to_string("/proc/self/status") else {
-            return false;
-        };
-        for line in status.lines() {
-            if let Some(rest) = line.strip_prefix("Uid:") {
-                let euid = rest.split_whitespace().nth(1);
-                return euid != Some("0");
-            }
-        }
-        false
+        let non_root = fs::read_to_string("/proc/self/status")
+            .ok()
+            .is_some_and(|s| parse_proc_status_euid_is_non_root(&s));
+        privileged_state_needs_ws_bridge_with(runtime, root_owned, non_root)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = state_dir;
+        let _ = (runtime, state_dir);
         false
     }
 }
@@ -9562,10 +9581,10 @@ mod tests {
                 } else {
                     stream_lines_srv.lock().expect("lock").push(first_line);
                     stream_calls += 1;
-                    // First stream call returns partial stdout without finished (simulating wait_ms expiry);
+                    // First stream call returns partial stdout+stderr without finished (simulating wait_ms expiry);
                     // second stream call replays chunk 1 + chunk 2 + finished(7).
                     let body = if stream_calls == 1 {
-                        "{\"kind\":\"stdout\",\"data\":[71,79,10]}\n"
+                        "{\"kind\":\"stdout\",\"data\":[71,79,10]}\n{\"kind\":\"stderr\",\"data\":[69,82,82]}\n"
                     } else {
                         "{\"kind\":\"stdout\",\"data\":[71,79,10]}\n{\"kind\":\"stderr\",\"data\":[69,82,82]}\n{\"kind\":\"finished\",\"exit_code\":7}\n"
                     };
@@ -9599,21 +9618,64 @@ mod tests {
             stdout, b"GO\n",
             "reconnect must not duplicate stdout chunks"
         );
-        assert_eq!(stderr, b"ERR");
+        assert_eq!(stderr, b"ERR", "reconnect must not duplicate stderr chunks");
 
         let parsed_post: Value =
             serde_json::from_str(&post_body.lock().expect("lock")).expect("parse post json");
         assert_eq!(parsed_post["wait_ms"], json!(0));
         assert_eq!(parsed_post["direct"], json!(true));
 
-        let streams = stream_lines.lock().expect("lock");
-        assert_eq!(streams.len(), 2);
-        for line in streams.iter() {
-            assert!(
-                line.contains("cancel_on_disconnect=true"),
-                "run_exec_capture stream must pass cancel_on_disconnect=true: {line}"
-            );
+        {
+            let streams = stream_lines.lock().expect("lock");
+            assert_eq!(streams.len(), 2);
+            for line in streams.iter() {
+                assert!(
+                    line.contains("cancel_on_disconnect=true"),
+                    "run_exec_capture stream must pass cancel_on_disconnect=true: {line}"
+                );
+            }
         }
+
+        // Also verify direct=false omits the `"direct"` field on POST /v1/exec.
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.expect("bind 2");
+        let addr2 = listener2.local_addr().expect("addr 2");
+        let detach_body = Arc::new(Mutex::new(String::new()));
+        let detach_body_srv = Arc::clone(&detach_body);
+        let server2 = tokio::spawn(async move {
+            let (mut sock, _) = listener2.accept().await.expect("accept 2");
+            let mut buf = [0_u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            if let Some((_, b)) = req.split_once("\r\n\r\n") {
+                *detach_body_srv.lock().expect("lock") = b.to_owned();
+            }
+            let body = r#"{"operation_id":"op-detach-1","phase":"Queued"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        let client2 =
+            ApiClient::new(&format!("http://127.0.0.1:{}", addr2.port()), None).expect("client 2");
+        let _ = submit_exec_request(
+            &client2,
+            "default",
+            "sb-wt",
+            &["true".to_owned()],
+            None,
+            BTreeMap::new(),
+            None,
+            0,
+            false,
+        )
+        .await
+        .expect("submit direct=false");
+        server2.await.expect("server2");
+        let parsed_detach: Value =
+            serde_json::from_str(&detach_body.lock().expect("lock")).expect("parse detach json");
+        assert!(parsed_detach.get("direct").is_none());
     }
 
     #[test]
@@ -9626,10 +9688,22 @@ mod tests {
             "http://localhost:18199",
             "http://127.0.0.1:18199"
         ));
+        assert!(endpoints_match("ws://127.0.0.1", "http://127.0.0.1:80/"));
         assert!(endpoints_match(
             "https://api.mabox.dev",
-            "https://API.MABOX.DEV:443/"
+            "wss://API.MABOX.DEV:443/"
         ));
+        assert!(endpoints_match(
+            "http://127.0.0.1:8080/prefix/",
+            "http://127.0.0.1:8080/prefix"
+        ));
+        assert!(!endpoints_match(
+            "http://127.0.0.1:8080/a",
+            "http://127.0.0.1:8080/b"
+        ));
+        assert!(endpoints_match("http://[::1]:18199", "http://[::1]:18199/"));
+        assert!(endpoints_match("http://[::1]", "http://[::1]:80"));
+        assert!(endpoints_match("https://[::1]", "https://[::1]:443"));
         assert!(!endpoints_match(
             "http://127.0.0.1:18200",
             "http://127.0.0.1:18199"
@@ -9638,31 +9712,94 @@ mod tests {
             "http://127.0.0.1:18199",
             "https://127.0.0.1:18199"
         ));
+        assert!(!endpoints_match(
+            "ftp://example.com:21",
+            "http://example.com:21"
+        ));
+        assert!(!endpoints_match("http:///a", "http:///b"));
+        assert!(endpoints_match("plain-endpoint/", "plain-endpoint"));
+        assert!(!endpoints_match("plain-a", "plain-b"));
 
-        // 1. MABOX_CRUN_BIN overrides metadata and discovery.
+        // 1. MABOX_CRUN_BIN overrides metadata and discovery; empty env falls through.
         assert_eq!(
             resolve_crun_binary_with(Some(PathBuf::from("/env/crun")), Some("/meta/crun"), || {
                 Some(PathBuf::from("/disc/crun"))
             },),
             PathBuf::from("/env/crun")
         );
-        // 2. local-node.json runtime_bin overrides discovery (works under sudo).
         assert_eq!(
-            resolve_crun_binary_with(None, Some("/home/ubuntu/.mabox/artifacts/crun"), || Some(
-                PathBuf::from("/disc/crun")
-            )),
+            resolve_crun_binary_with(
+                Some(PathBuf::from("")),
+                Some("/home/ubuntu/.mabox/artifacts/crun"),
+                || Some(PathBuf::from("/disc/crun")),
+            ),
             PathBuf::from("/home/ubuntu/.mabox/artifacts/crun")
         );
-        // 3. Discovery overrides bare "crun" fallback.
+        // 2. local-node.json runtime_bin overrides discovery; blank meta falls through.
         assert_eq!(
-            resolve_crun_binary_with(None, None, || Some(PathBuf::from("/disc/crun"))),
+            resolve_crun_binary_with(None, Some("   "), || Some(PathBuf::from("/disc/crun"))),
             PathBuf::from("/disc/crun")
         );
-        // 4. Bare "crun" fallback when everything is absent.
+        // 3. Bare "crun" fallback when everything is absent.
         assert_eq!(
             resolve_crun_binary_with(None, None, || None),
             PathBuf::from("crun")
         );
+    }
+
+    #[test]
+    fn runsc_attach_and_privileged_ws_fallback_predicates() {
+        // runsc attach priority.
+        assert_eq!(
+            resolve_runsc_binary_with(Some(PathBuf::from("/env/runsc")), Some("/meta/runsc")),
+            PathBuf::from("/env/runsc")
+        );
+        assert_eq!(
+            resolve_runsc_binary_with(Some(PathBuf::from("")), Some("/meta/runsc")),
+            PathBuf::from("/meta/runsc")
+        );
+        assert_eq!(
+            resolve_runsc_binary_with(None, Some("   ")),
+            PathBuf::from("runsc")
+        );
+        assert_eq!(
+            resolve_runsc_binary_with(None, None),
+            PathBuf::from("runsc")
+        );
+
+        // Linux euid + privileged state_dir WS fallback predicate.
+        assert!(parse_proc_status_euid_is_non_root(
+            "Name:\tmabox\nUid:\t1000\t1000\t1000\t1000\n"
+        ));
+        assert!(!parse_proc_status_euid_is_non_root(
+            "Name:\tmabox\nUid:\t0\t0\t0\t0\n"
+        ));
+        assert!(!parse_proc_status_euid_is_non_root("Name:\tmabox\n"));
+        assert!(privileged_state_needs_ws_bridge_with(
+            RuntimeBackendKind::Crun,
+            true,
+            true
+        ));
+        assert!(privileged_state_needs_ws_bridge_with(
+            RuntimeBackendKind::GVisor,
+            true,
+            true
+        ));
+        assert!(!privileged_state_needs_ws_bridge_with(
+            RuntimeBackendKind::Container,
+            true,
+            true
+        ));
+        assert!(!privileged_state_needs_ws_bridge_with(
+            RuntimeBackendKind::Crun,
+            false,
+            true
+        ));
+        assert!(!privileged_state_needs_ws_bridge_with(
+            RuntimeBackendKind::Crun,
+            true,
+            false
+        ));
     }
 
     #[tokio::test]

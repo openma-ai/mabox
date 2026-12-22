@@ -5584,7 +5584,7 @@ impl GVisorRuntime {
 /// cleanly after shutdown without `Device or resource busy` (`EBUSY`, Issue #301).
 pub(crate) fn unmount_gvisor_null_netns(state_dir: &Path) {
     let null_netns = state_dir.join("null-netns");
-    if !null_netns.exists() && fs::symlink_metadata(&null_netns).is_err() {
+    if fs::symlink_metadata(&null_netns).is_err() {
         return;
     }
     #[cfg(target_os = "linux")]
@@ -11118,6 +11118,11 @@ exit 0
 
         let normal_marker = normal_state.join("null-netns");
         fs::write(&normal_marker, b"").expect("create normal null-netns");
+        // Non-.json temp file in reattach dir must not block clean null-netns teardown.
+        let normal_reattach_dir = normal_state.join("reattach");
+        fs::create_dir_all(&normal_reattach_dir).expect("mkdir reattach");
+        fs::write(normal_reattach_dir.join(".stale.tmp"), b"").expect("write tmp");
+        assert!(!has_detached_reattach_records(&normal_reattach_dir));
         {
             let mut cfg =
                 GVisorRuntimeConfig::new(&mock_runsc, &dir, &normal_state).with_overlayfs(false);

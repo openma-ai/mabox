@@ -525,16 +525,10 @@ impl Daemon {
                     .map(PathBuf::from)
                     .or_else(|| host_report.linux_ns.rootfs_dir.clone())
                     .unwrap_or_else(|| state_dir.join("rootfs"));
-                let default_net_mode = if cfg!(target_os = "linux") {
-                    CrunNetworkMode::VethNftables
-                } else {
-                    CrunNetworkMode::Airgapped
-                };
-                let network_mode = match env::var("MABOX_CRUN_NETWORK_MODE") {
-                    Ok(raw) if !raw.trim().is_empty() => CrunNetworkMode::parse(Some(&raw))
-                        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?,
-                    _ => default_net_mode,
-                };
+                let network_mode = resolve_daemon_crun_network_mode(
+                    env::var("MABOX_CRUN_NETWORK_MODE").ok().as_deref(),
+                )
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
                 let mut cfg = CrunRuntimeConfig::new(state_dir.join("crun"), default_rootfs)
                     .with_read_only_rootfs(false)
                     .with_allow_tmp_exec(true)
@@ -1160,6 +1154,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
+fn resolve_daemon_crun_network_mode(raw_env: Option<&str>) -> Result<CrunNetworkMode, String> {
+    if let Some(raw) = raw_env.map(str::trim).filter(|v| !v.is_empty()) {
+        return CrunNetworkMode::parse(Some(raw));
+    }
+    if cfg!(target_os = "linux") {
+        Ok(CrunNetworkMode::VethNftables)
+    } else {
+        Ok(CrunNetworkMode::Airgapped)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1429,5 +1434,39 @@ mod tests {
         let mut response = String::new();
         io::Read::read_to_string(&mut good_client, &mut response).expect("read health response");
         assert!(response.contains("\"ok\":true"), "got response: {response}");
+    }
+
+    #[test]
+    fn resolve_daemon_crun_network_mode_defaults_to_veth_on_linux_and_honors_override() {
+        let expected_default = if cfg!(target_os = "linux") {
+            CrunNetworkMode::VethNftables
+        } else {
+            CrunNetworkMode::Airgapped
+        };
+        assert_eq!(
+            resolve_daemon_crun_network_mode(None).expect("none"),
+            expected_default
+        );
+        assert_eq!(
+            resolve_daemon_crun_network_mode(Some("")).expect("empty"),
+            expected_default
+        );
+        assert_eq!(
+            resolve_daemon_crun_network_mode(Some("   ")).expect("blank"),
+            expected_default
+        );
+        assert_eq!(
+            resolve_daemon_crun_network_mode(Some("veth")).expect("veth"),
+            CrunNetworkMode::VethNftables
+        );
+        assert_eq!(
+            resolve_daemon_crun_network_mode(Some("airgapped")).expect("airgapped"),
+            CrunNetworkMode::Airgapped
+        );
+        assert_eq!(
+            resolve_daemon_crun_network_mode(Some("host")).expect("host"),
+            CrunNetworkMode::Host
+        );
+        assert!(resolve_daemon_crun_network_mode(Some("invalid")).is_err());
     }
 }

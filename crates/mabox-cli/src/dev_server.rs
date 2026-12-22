@@ -875,15 +875,8 @@ pub async fn start_dev_server(
         let srv = Arc::clone(&stdio_server);
         let sh = stdio_shards.upgrade();
         Box::pin(async move {
-            if !req.path.starts_with("/_mabox/agent/") {
-                return mabox_control::http_server::InterceptDecision::PassThrough;
-            }
             let Some(shards) = sh else {
-                return mabox_control::http_server::InterceptDecision::Respond {
-                    status: 503,
-                    content_type: "application/json",
-                    body: br#"{"error":"dev server is shutting down"}"#.to_vec(),
-                };
+                return mabox_control::http_server::InterceptDecision::PassThrough;
             };
             crate::dev_stdio_ws::intercept_local_agent_stdio(req, srv, shards).await
         })
@@ -2843,6 +2836,14 @@ mod tests {
         } else {
             assert_eq!(default_mode, CrunNetworkMode::Airgapped);
         }
+        assert_eq!(
+            resolve_crun_dev_network_mode(Some("")).expect("empty"),
+            default_mode
+        );
+        assert_eq!(
+            resolve_crun_dev_network_mode(Some("   ")).expect("blank"),
+            default_mode
+        );
         assert_eq!(
             resolve_crun_dev_network_mode(Some("veth")).expect("veth"),
             CrunNetworkMode::VethNftables

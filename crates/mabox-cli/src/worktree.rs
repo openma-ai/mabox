@@ -2174,6 +2174,22 @@ mod tests {
                 .expect("wt pipe --help"),
             ExitCode::SUCCESS
         );
+        assert_eq!(
+            cmd_wt_shell(&mut globals, &["--help".to_owned()])
+                .await
+                .expect("wt shell --help"),
+            ExitCode::SUCCESS
+        );
+        let err_shell_missing_name = cmd_wt_shell(
+            &mut globals,
+            &["--state-dir".to_owned(), "/tmp/custom-state".to_owned()],
+        )
+        .await
+        .expect_err("wt shell without name must reject cleanly after parsing --state-dir");
+        assert!(
+            err_shell_missing_name.contains("usage: mabox wt shell"),
+            "expected usage error after --state-dir, got: {err_shell_missing_name}"
+        );
         let err_missing_cmd = cmd_wt_pipe(
             &mut globals,
             &[

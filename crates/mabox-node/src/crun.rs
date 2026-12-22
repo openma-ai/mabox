@@ -522,12 +522,17 @@ fn find_exe_on_path(name: &str) -> Option<PathBuf> {
 #[cfg(unix)]
 fn sudo_user_home_dir() -> Option<PathBuf> {
     let sudo_user = env::var("SUDO_USER").ok()?;
-    let sudo_user = sudo_user.trim();
+    let passwd = fs::read_to_string("/etc/passwd").ok()?;
+    resolve_sudo_user_home(Some(sudo_user.as_str()), &passwd)
+}
+
+#[cfg(unix)]
+fn resolve_sudo_user_home(sudo_user: Option<&str>, passwd_contents: &str) -> Option<PathBuf> {
+    let sudo_user = sudo_user.map(str::trim)?;
     if sudo_user.is_empty() || sudo_user == "root" {
         return None;
     }
-    let passwd = fs::read_to_string("/etc/passwd").ok()?;
-    parse_passwd_home_dir(&passwd, sudo_user)
+    parse_passwd_home_dir(passwd_contents, sudo_user)
 }
 
 #[cfg(unix)]
@@ -8101,5 +8106,13 @@ relative:x:1001:1001::relative/path:/bin/sh
         );
         assert_eq!(parse_passwd_home_dir(passwd, "relative"), None);
         assert_eq!(parse_passwd_home_dir(passwd, "missing"), None);
+        assert_eq!(resolve_sudo_user_home(None, passwd), None);
+        assert_eq!(resolve_sudo_user_home(Some(""), passwd), None);
+        assert_eq!(resolve_sudo_user_home(Some("   "), passwd), None);
+        assert_eq!(resolve_sudo_user_home(Some("root"), passwd), None);
+        assert_eq!(
+            resolve_sudo_user_home(Some(" ubuntu "), passwd),
+            Some(PathBuf::from("/home/ubuntu"))
+        );
     }
 }

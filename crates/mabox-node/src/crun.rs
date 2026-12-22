@@ -8115,4 +8115,73 @@ relative:x:1001:1001::relative/path:/bin/sh
             Some(PathBuf::from("/home/ubuntu"))
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn sudo_user_home_dir_reads_env_and_etc_passwd() {
+        if let Ok(mode) = env::var("MABOX_TEST_SUDO_HOME_MODE") {
+            let actual = sudo_user_home_dir();
+            if mode == "none" {
+                assert_eq!(actual, None, "unset SUDO_USER must return None");
+            } else {
+                let expected = PathBuf::from(
+                    env::var("MABOX_TEST_SUDO_HOME_EXPECTED").expect("expected sudo home"),
+                );
+                assert_eq!(
+                    actual.as_deref(),
+                    Some(expected.as_path()),
+                    "SUDO_USER home mismatch"
+                );
+            }
+            return;
+        }
+
+        let passwd = fs::read_to_string("/etc/passwd").expect("read /etc/passwd");
+        let mut seen_names = std::collections::HashSet::new();
+        let (sample_user, sample_home) = passwd
+            .lines()
+            .find_map(|line| {
+                let mut fields = line.split(':');
+                let name = fields.next()?;
+                if name.is_empty() || name.starts_with('#') || !seen_names.insert(name) {
+                    return None;
+                }
+                if name == "root" {
+                    return None;
+                }
+                let home = fields.nth(4)?;
+                if home.starts_with('/') {
+                    Some((name.to_owned(), home.to_owned()))
+                } else {
+                    None
+                }
+            })
+            .expect("at least one non-root /etc/passwd entry with absolute home dir");
+
+        let exe = env::current_exe().expect("current test exe");
+        let test_name = "crun::tests::sudo_user_home_dir_reads_env_and_etc_passwd";
+
+        let status_some = Command::new(&exe)
+            .args(["--exact", test_name])
+            .env("SUDO_USER", &sample_user)
+            .env("MABOX_TEST_SUDO_HOME_MODE", "some")
+            .env("MABOX_TEST_SUDO_HOME_EXPECTED", &sample_home)
+            .status()
+            .expect("spawn sudo_user_home_dir some child");
+        assert!(
+            status_some.success(),
+            "sudo_user_home_dir some child failed for {sample_user}"
+        );
+
+        let status_none = Command::new(&exe)
+            .args(["--exact", test_name])
+            .env_remove("SUDO_USER")
+            .env("MABOX_TEST_SUDO_HOME_MODE", "none")
+            .status()
+            .expect("spawn sudo_user_home_dir none child");
+        assert!(
+            status_none.success(),
+            "sudo_user_home_dir none child failed"
+        );
+    }
 }

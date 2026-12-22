@@ -2040,7 +2040,10 @@ mod tests {
         let addr = listener.local_addr().expect("addr");
 
         let server_task = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.expect("accept");
+            let (mut sock, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .expect("accept timeout")
+                .expect("accept");
             let mut req_buf = vec![0_u8; 2048];
             let n = sock.read(&mut req_buf).await.expect("read req");
             let req_text = String::from_utf8_lossy(&req_buf[..n]);
@@ -2102,11 +2105,11 @@ mod tests {
         )
         .await
         .expect("pipe over ws");
-        server_task.await.expect("server join");
 
         assert_eq!(code, ExitCode::from(9));
         assert_eq!(stdout, b"hello-ws\n");
         assert_eq!(stderr, b"warn\n");
+        server_task.await.expect("server join");
     }
 
     #[test]

@@ -5047,6 +5047,17 @@ fn direct_privileged_state_needs_ws_bridge(runtime: RuntimeBackendKind, state_di
     }
 }
 
+fn should_use_direct_local_pipe(
+    meta: &dev_server::LocalNodeMetadata,
+    endpoint: &str,
+    assigned_node: Option<&str>,
+    state_dir: &Path,
+) -> bool {
+    endpoints_match(&meta.endpoint, endpoint)
+        && assigned_node == Some(meta.node_id.as_str())
+        && !direct_privileged_state_needs_ws_bridge(meta.runtime, state_dir)
+}
+
 #[allow(clippy::too_many_lines)]
 async fn cmd_pipe(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode, String> {
     let mut sandbox_id: Option<String> = None;
@@ -5119,9 +5130,12 @@ async fn cmd_pipe(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode,
         meta
     } else {
         let matching_local = read_local_node_metadata(&state_dir).filter(|m| {
-            endpoints_match(&m.endpoint, &globals.endpoint)
-                && record["assigned_node"].as_str() == Some(m.node_id.as_str())
-                && !direct_privileged_state_needs_ws_bridge(m.runtime, &state_dir)
+            should_use_direct_local_pipe(
+                m,
+                &globals.endpoint,
+                record["assigned_node"].as_str(),
+                &state_dir,
+            )
         });
         if let Some(meta) = matching_local {
             meta
@@ -9744,6 +9758,17 @@ mod tests {
             resolve_crun_binary_with(None, None, || None),
             PathBuf::from("crun")
         );
+        // Exercise attach wrappers directly so they cannot degrade to empty PathBuf.
+        let crun_attached = resolve_crun_binary_for_attach(Some("/meta/crun"));
+        assert!(!crun_attached.as_os_str().is_empty());
+        if env::var_os("MABOX_CRUN_BIN").is_none() {
+            assert_eq!(crun_attached, PathBuf::from("/meta/crun"));
+        }
+        let runsc_attached = resolve_runsc_binary_for_attach(Some("/meta/runsc"));
+        assert!(!runsc_attached.as_os_str().is_empty());
+        if env::var_os("MABOX_RUNSC_BIN").is_none() {
+            assert_eq!(runsc_attached, PathBuf::from("/meta/runsc"));
+        }
     }
 
     #[test]
@@ -9799,6 +9824,100 @@ mod tests {
             true,
             false
         ));
+    }
+
+    #[test]
+    fn should_use_direct_local_pipe_evaluates_endpoint_node_and_privilege_guards() {
+        let local_dir =
+            std::env::temp_dir().join(format!("mabox-pipe-owner-check-{}", std::process::id()));
+        let _ = fs::create_dir_all(&local_dir);
+        let container_meta = dev_server::LocalNodeMetadata {
+            endpoint: "http://127.0.0.1:18199".to_owned(),
+            node_id: "local-dev".to_owned(),
+            runtime: RuntimeBackendKind::Container,
+            store: LocalStoreKind::default(),
+            container_engine: Some("docker".to_owned()),
+            runtime_bin: None,
+        };
+        assert!(should_use_direct_local_pipe(
+            &container_meta,
+            "http://127.0.0.1:18199",
+            Some("local-dev"),
+            &local_dir,
+        ));
+        assert!(!should_use_direct_local_pipe(
+            &container_meta,
+            "http://127.0.0.1:18200",
+            Some("local-dev"),
+            &local_dir,
+        ));
+        assert!(!should_use_direct_local_pipe(
+            &container_meta,
+            "http://127.0.0.1:18199",
+            Some("other-node"),
+            &local_dir,
+        ));
+        assert!(!should_use_direct_local_pipe(
+            &container_meta,
+            "http://127.0.0.1:18199",
+            None,
+            &local_dir,
+        ));
+
+        #[cfg(target_os = "linux")]
+        {
+            assert!(!direct_privileged_state_needs_ws_bridge(
+                RuntimeBackendKind::Container,
+                Path::new("/"),
+            ));
+            let non_root = fs::read_to_string("/proc/self/status")
+                .is_ok_and(|s| parse_proc_status_euid_is_non_root(&s));
+            if non_root {
+                assert!(direct_privileged_state_needs_ws_bridge(
+                    RuntimeBackendKind::Crun,
+                    Path::new("/"),
+                ));
+                assert!(!direct_privileged_state_needs_ws_bridge(
+                    RuntimeBackendKind::Crun,
+                    &local_dir,
+                ));
+                let crun_meta = dev_server::LocalNodeMetadata {
+                    endpoint: "http://127.0.0.1:18199".to_owned(),
+                    node_id: "local-dev".to_owned(),
+                    runtime: RuntimeBackendKind::Crun,
+                    store: LocalStoreKind::default(),
+                    container_engine: None,
+                    runtime_bin: Some("/usr/bin/crun".to_owned()),
+                };
+                assert!(should_use_direct_local_pipe(
+                    &crun_meta,
+                    "http://127.0.0.1:18199",
+                    Some("local-dev"),
+                    &local_dir,
+                ));
+                assert!(!should_use_direct_local_pipe(
+                    &crun_meta,
+                    "http://127.0.0.1:18199",
+                    Some("local-dev"),
+                    Path::new("/"),
+                ));
+            }
+        }
+        let _ = fs::remove_dir_all(&local_dir);
+    }
+
+    #[tokio::test]
+    async fn cmd_exec_rejects_invalid_arguments() {
+        let mut globals = GlobalOpts {
+            endpoint: "http://127.0.0.1:1".to_owned(),
+            token: None,
+            tenant: "default".to_owned(),
+            json_output: false,
+        };
+        let err = cmd_exec(&mut globals, &["--not-a-real-exec-flag".to_owned()])
+            .await
+            .expect_err("cmd_exec must reject invalid args");
+        assert!(!err.is_empty(), "cmd_exec error message must be non-empty");
     }
 
     #[tokio::test]

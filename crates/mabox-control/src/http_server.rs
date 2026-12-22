@@ -823,6 +823,8 @@ struct EventRequest {
     #[serde(default)]
     paused_storage_bytes: Option<u64>,
     #[serde(default)]
+    consumed_cpu_usec: Option<u64>,
+    #[serde(default)]
     checkpoint_remote_state: Option<CheckpointRemoteState>,
     #[serde(default)]
     restore_outcome: Option<crate::RestoreOutcome>,
@@ -2950,6 +2952,12 @@ impl ServerConfig {
             policy.autopause.idle_ttl_ms = default_idle_ms;
         }
         if let Some(profile) = active_profile {
+            if policy.cpu_burst_vcpus.is_none()
+                && let Some(default_burst) = profile.default_cpu_burst_vcpus
+                && default_burst >= spec.vcpu_count
+            {
+                policy.cpu_burst_vcpus = Some(default_burst);
+            }
             if let Some(max_vcpu) = profile.max_vcpu_count
                 && spec.vcpu_count > max_vcpu
             {
@@ -2958,12 +2966,36 @@ impl ServerConfig {
                     spec.vcpu_count, profile.name
                 )));
             }
+            if let Some(burst_vcpu) = policy.cpu_burst_vcpus
+                && let Some(max_vcpu) = profile.max_vcpu_count
+                && burst_vcpu > max_vcpu
+            {
+                return Err(ControlError::InvalidSpec(format!(
+                    "requested cpu_burst_vcpus {burst_vcpu} exceeds profile {} ceiling {max_vcpu}",
+                    profile.name
+                )));
+            }
             if let Some(max_mem) = profile.max_memory_mib
                 && spec.memory_mib > max_mem
             {
                 return Err(ControlError::InvalidSpec(format!(
                     "requested memory_mib {} exceeds profile {} ceiling {max_mem}",
                     spec.memory_mib, profile.name
+                )));
+            }
+        }
+        if let Some(burst_vcpu) = policy.cpu_burst_vcpus {
+            if burst_vcpu < spec.vcpu_count {
+                return Err(ControlError::InvalidSpec(format!(
+                    "requested cpu_burst_vcpus {burst_vcpu} must be >= vcpu_count {}",
+                    spec.vcpu_count
+                )));
+            }
+            if let Some(max_vcpu) = self.max_vcpu
+                && burst_vcpu > max_vcpu
+            {
+                return Err(ControlError::InvalidSpec(format!(
+                    "requested cpu_burst_vcpus {burst_vcpu} exceeds configured ceiling {max_vcpu}"
                 )));
             }
         }
@@ -3828,6 +3860,7 @@ impl ControlServer {
             event,
             proxy_egress_bytes,
             paused_storage_bytes,
+            None,
             checkpoint_remote_state,
             restore_outcome,
         )
@@ -13918,8 +13951,10 @@ fn build_telemetry_details_fields(
     event: &NodeEvent,
     proxy_egress_bytes: Option<u64>,
     paused_storage_bytes: Option<u64>,
+    consumed_cpu_usec: Option<u64>,
 ) -> Option<Value> {
-    if proxy_egress_bytes.is_none() && paused_storage_bytes.is_none() {
+    if proxy_egress_bytes.is_none() && paused_storage_bytes.is_none() && consumed_cpu_usec.is_none()
+    {
         return None;
     }
     let mut map = serde_json::Map::new();
@@ -13928,6 +13963,9 @@ fn build_telemetry_details_fields(
     }
     if let Some(storage) = paused_storage_bytes {
         map.insert("paused_storage_bytes".to_owned(), Value::from(storage));
+    }
+    if let Some(cpu_usec) = consumed_cpu_usec {
+        map.insert("consumed_cpu_usec".to_owned(), Value::from(cpu_usec));
     }
     map.insert("generation".to_owned(), Value::from(event.generation));
     map.insert("fence_token".to_owned(), Value::from(event.fence_token));
@@ -13945,6 +13983,7 @@ async fn apply_node_event_inner(
     event: &NodeEvent,
     proxy_egress_bytes: Option<u64>,
     paused_storage_bytes: Option<u64>,
+    consumed_cpu_usec: Option<u64>,
     checkpoint_remote_state: Option<CheckpointRemoteState>,
     restore_outcome: Option<crate::RestoreOutcome>,
 ) -> Result<crate::SandboxRecord, ControlError> {
@@ -14024,8 +14063,12 @@ async fn apply_node_event_inner(
         }
     }
     if audit_store.is_enabled()
-        && let Some(telemetry_details) =
-            build_telemetry_details_fields(event, proxy_egress_bytes, paused_storage_bytes)
+        && let Some(telemetry_details) = build_telemetry_details_fields(
+            event,
+            proxy_egress_bytes,
+            paused_storage_bytes,
+            consumed_cpu_usec,
+        )
     {
         audit_store
             .record_audit(
@@ -15730,6 +15773,7 @@ async fn dispatch_repository_async(
                     &req.event,
                     req.proxy_egress_bytes,
                     req.paused_storage_bytes,
+                    req.consumed_cpu_usec,
                     req.checkpoint_remote_state,
                     req.restore_outcome,
                 )
@@ -33271,5 +33315,325 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn burstable_cpu_qos_validation_and_active_cpu_metering_round_trip() {
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-burstable-cpu-metering-{}-{}",
+            std::process::id(),
+            crate::unix_now_ms()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let store_path = dir.join("control.db");
+        let cfg = super::ServerConfig::from_mode(false, Some(dir.join("rootfs.ext4")));
+        let server = ControlServer::build_with_config(
+            dir.join("control.json"),
+            Some(store_path),
+            None,
+            DatabaseSchema::Sqlite,
+            false,
+            cfg,
+        )
+        .expect("build server");
+
+        let poll = serde_json::to_vec(&serde_json::json!({
+            "node_id": "node-burst-1",
+            "capacity_cpu": 32,
+            "capacity_memory_mib": 65536,
+            "now_unix_ms": 1_000,
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/node/poll", None, &poll)
+                .await
+                .status,
+            200
+        );
+
+        // Fail-closed: cpu_burst_vcpus < vcpu_count must be rejected with 400.
+        let bad_create = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "t-burst",
+            "sandbox": "sb-bad-burst",
+            "spec": { "image_ref": "/rootfs.ext4", "vcpu_count": 4, "memory_mib": 2048, "renewal_window_ms": 5000 },
+            "policy": { "cpu_burst_vcpus": 2 },
+            "idempotency_key": "idem-bad-burst",
+            "now_unix_ms": 1_000
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", None, &bad_create)
+                .await
+                .status,
+            400
+        );
+
+        // Valid Burstable sandbox: 1 vCPU baseline reservation with 4 vCPU burst ceiling.
+        let ok_create = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "t-burst",
+            "sandbox": "sb-ok-burst",
+            "spec": { "image_ref": "/rootfs.ext4", "vcpu_count": 1, "memory_mib": 2048, "renewal_window_ms": 5000 },
+            "policy": { "cpu_burst_vcpus": 4 },
+            "idempotency_key": "idem-ok-burst",
+            "now_unix_ms": 1_000
+        }))
+        .expect("json");
+        let create_resp = server
+            .dispatch_async("POST", "/v1/command", None, &ok_create)
+            .await;
+        assert_eq!(
+            create_resp.status,
+            200,
+            "body={}",
+            String::from_utf8_lossy(&create_resp.body)
+        );
+        let created: serde_json::Value =
+            serde_json::from_slice(&create_resp.body).expect("created json");
+        assert_eq!(created["sandbox"]["policy"]["cpu_burst_vcpus"], 4);
+
+        let assign = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "tenant": "t-burst",
+            "sandbox": "sb-ok-burst",
+            "node_id": "node-burst-1",
+            "expected_revision": 1,
+            "idempotency_key": "idem-assign-burst"
+        }))
+        .expect("json");
+        let assign_resp = server
+            .dispatch_async("POST", "/v1/command", None, &assign)
+            .await;
+        assert_eq!(assign_resp.status, 200);
+        let cmd: serde_json::Value = serde_json::from_slice(&assign_resp.body).expect("cmd");
+
+        // Node reports Running, then Stopped with host-accounted consumed_cpu_usec (2,345,678 us -> 2,346 ms).
+        let run_ev = serde_json::to_vec(&serde_json::json!({
+            "tenant": "t-burst",
+            "sandbox": "sb-ok-burst",
+            "event": {
+                "operation_id": cmd["operation_id"],
+                "sandbox": "sb-ok-burst",
+                "generation": cmd["generation"],
+                "fence_token": cmd["fence_token"],
+                "observed": "Running"
+            }
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/event", None, &run_ev)
+                .await
+                .status,
+            200
+        );
+
+        let destroy = serde_json::to_vec(&serde_json::json!({
+            "op": "destroy",
+            "tenant": "t-burst",
+            "sandbox": "sb-ok-burst",
+            "expected_revision": 3,
+            "idempotency_key": "idem-destroy-burst"
+        }))
+        .expect("json");
+        let destroy_resp = server
+            .dispatch_async("POST", "/v1/command", None, &destroy)
+            .await;
+        assert_eq!(
+            destroy_resp.status,
+            200,
+            "destroy body={}",
+            String::from_utf8_lossy(&destroy_resp.body)
+        );
+        let destroy_cmd: serde_json::Value =
+            serde_json::from_slice(&destroy_resp.body).expect("destroy cmd");
+
+        let stop_ev = serde_json::to_vec(&serde_json::json!({
+            "tenant": "t-burst",
+            "sandbox": "sb-ok-burst",
+            "consumed_cpu_usec": 2_345_678,
+            "paused_storage_bytes": 0,
+            "event": {
+                "operation_id": destroy_cmd["operation_id"],
+                "sandbox": "sb-ok-burst",
+                "generation": cmd["generation"],
+                "fence_token": cmd["fence_token"],
+                "observed": "Stopped"
+            }
+        }))
+        .expect("json");
+        let stop_resp = server
+            .dispatch_async("POST", "/v1/event", None, &stop_ev)
+            .await;
+        assert_eq!(
+            stop_resp.status,
+            200,
+            "stop_ev body={}",
+            String::from_utf8_lossy(&stop_resp.body)
+        );
+
+        let query_to = crate::unix_now_ms().saturating_add(60_000);
+        let meter_resp = server
+            .dispatch_async(
+                "GET",
+                &format!("/v1/metering/usage?tenant=t-burst&from_unix_ms=0&to_unix_ms={query_to}"),
+                None,
+                b"",
+            )
+            .await;
+        assert_eq!(meter_resp.status, 200);
+        let meter: serde_json::Value =
+            serde_json::from_slice(&meter_resp.body).expect("meter json");
+        assert_eq!(meter["total_consumed_cpu_ms"], 2346);
+        assert_eq!(meter["tenants"][0]["consumed_cpu_ms"], 2346);
+        assert_eq!(meter["tenants"][0]["sandboxes"][0]["consumed_cpu_ms"], 2346);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn apply_defaults_and_validate_create_cpu_burst_boundaries() {
+        let mut cfg = super::ServerConfig::from_mode(false, None);
+        cfg.max_vcpu = Some(8);
+        let mut profile = crate::ProfileCatalog::builtin()
+            .get("default")
+            .expect("default profile")
+            .clone();
+        profile.name = "burst-prof".to_owned();
+        profile.default_vcpu_count = 1;
+        profile.default_cpu_burst_vcpus = Some(4);
+        profile.max_vcpu_count = Some(6);
+        cfg.profiles.upsert(profile).expect("upsert profile");
+
+        let make_spec = |vcpu_count: u8| NodeSpec {
+            image_ref: "/rootfs.ext4".to_owned(),
+            vcpu_count,
+            memory_mib: 512,
+            disk_size_mib: None,
+            renewal_window_ms: 5_000,
+            hard_ttl_ms: None,
+            lease_ttl_ms: None,
+            policy: SandboxPolicy::default(),
+        };
+
+        // Profile default burst inherits when default_burst >= vcpu_count (strictly > and ==).
+        let mut spec = make_spec(2);
+        let mut policy = SandboxPolicy {
+            profile: Some("burst-prof".to_owned()),
+            ..SandboxPolicy::default()
+        };
+        cfg.apply_defaults_and_validate_create(&mut spec, &mut policy, false)
+            .expect("inherit 4 for 2 vCPU");
+        assert_eq!(policy.cpu_burst_vcpus, Some(4));
+
+        let mut spec = make_spec(4);
+        let mut policy = SandboxPolicy {
+            profile: Some("burst-prof".to_owned()),
+            ..SandboxPolicy::default()
+        };
+        cfg.apply_defaults_and_validate_create(&mut spec, &mut policy, false)
+            .expect("inherit 4 for 4 vCPU");
+        assert_eq!(policy.cpu_burst_vcpus, Some(4));
+
+        // Profile default burst is NOT inherited when default_burst < vcpu_count.
+        let mut spec = make_spec(5);
+        let mut policy = SandboxPolicy {
+            profile: Some("burst-prof".to_owned()),
+            ..SandboxPolicy::default()
+        };
+        cfg.apply_defaults_and_validate_create(&mut spec, &mut policy, false)
+            .expect("skip default burst when vcpu > default_burst");
+        assert_eq!(policy.cpu_burst_vcpus, None);
+
+        // Profile max_vcpu_count (6) allows < 6 and == 6, rejects > 6.
+        let mut spec = make_spec(1);
+        let mut policy = SandboxPolicy {
+            profile: Some("burst-prof".to_owned()),
+            cpu_burst_vcpus: Some(4),
+            ..SandboxPolicy::default()
+        };
+        assert!(
+            cfg.apply_defaults_and_validate_create(&mut spec, &mut policy, false)
+                .is_ok()
+        );
+
+        let mut spec = make_spec(1);
+        let mut policy = SandboxPolicy {
+            profile: Some("burst-prof".to_owned()),
+            cpu_burst_vcpus: Some(6),
+            ..SandboxPolicy::default()
+        };
+        assert!(
+            cfg.apply_defaults_and_validate_create(&mut spec, &mut policy, false)
+                .is_ok()
+        );
+
+        let mut spec = make_spec(1);
+        let mut policy = SandboxPolicy {
+            profile: Some("burst-prof".to_owned()),
+            cpu_burst_vcpus: Some(7),
+            ..SandboxPolicy::default()
+        };
+        assert!(
+            cfg.apply_defaults_and_validate_create(&mut spec, &mut policy, false)
+                .is_err()
+        );
+
+        // Baseline lower bound: burst == vcpu_count is valid; burst < vcpu_count is rejected.
+        let mut spec = make_spec(2);
+        let mut policy = SandboxPolicy {
+            cpu_burst_vcpus: Some(2),
+            ..SandboxPolicy::default()
+        };
+        assert!(
+            cfg.apply_defaults_and_validate_create(&mut spec, &mut policy, false)
+                .is_ok()
+        );
+
+        let mut spec = make_spec(4);
+        let mut policy = SandboxPolicy {
+            cpu_burst_vcpus: Some(2),
+            ..SandboxPolicy::default()
+        };
+        assert!(
+            cfg.apply_defaults_and_validate_create(&mut spec, &mut policy, false)
+                .is_err()
+        );
+
+        // Server max_vcpu (8) allows < 8 and == 8, rejects > 8.
+        let mut spec = make_spec(1);
+        let mut policy = SandboxPolicy {
+            cpu_burst_vcpus: Some(4),
+            ..SandboxPolicy::default()
+        };
+        assert!(
+            cfg.apply_defaults_and_validate_create(&mut spec, &mut policy, false)
+                .is_ok()
+        );
+
+        let mut spec = make_spec(1);
+        let mut policy = SandboxPolicy {
+            cpu_burst_vcpus: Some(8),
+            ..SandboxPolicy::default()
+        };
+        assert!(
+            cfg.apply_defaults_and_validate_create(&mut spec, &mut policy, false)
+                .is_ok()
+        );
+
+        let mut spec = make_spec(1);
+        let mut policy = SandboxPolicy {
+            cpu_burst_vcpus: Some(9),
+            ..SandboxPolicy::default()
+        };
+        assert!(
+            cfg.apply_defaults_and_validate_create(&mut spec, &mut policy, false)
+                .is_err()
+        );
     }
 }

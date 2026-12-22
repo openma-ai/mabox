@@ -340,6 +340,7 @@ class MaboxHttpClient {
   readonly nodeIds: string[];
   readonly defaultVcpu: number;
   readonly defaultMemMib: number;
+  readonly cpuBurstVcpus?: number;
   readonly waitSnapshotDurable: boolean;
   readonly ociMode: 'template' | 'direct';
   readonly snapshotMode: 'live_disk' | 'pause';
@@ -377,6 +378,9 @@ class MaboxHttpClient {
     this.nodeIds = opts.nodeIds ?? envNodes;
     this.defaultVcpu = opts.defaultVcpu ?? Number(process.env.MABOX_DEFAULT_VCPU ?? '2');
     this.defaultMemMib = opts.defaultMemMib ?? Number(process.env.MABOX_DEFAULT_MEM_MIB ?? '2048');
+    const rawBurstVcpus = Number(process.env.MABOX_CPU_BURST_VCPUS ?? '');
+    this.cpuBurstVcpus =
+      Number.isFinite(rawBurstVcpus) && rawBurstVcpus >= 1 ? Math.round(rawBurstVcpus) : undefined;
     this.waitSnapshotDurable =
       opts.waitSnapshotDurable ??
       (process.env.MABOX_WAIT_SNAPSHOT_DURABLE ?? '').toLowerCase() === 'true';
@@ -1540,6 +1544,9 @@ export function mabox(opts: MaboxProviderOptions = {}) {
             network: { default_ingress: 'Deny', default_egress: 'Allow', mode: 'tap', rules: [] },
             vaults: [],
             mounts: volumeMounts,
+            ...(client.cpuBurstVcpus && client.cpuBurstVcpus > vcpu
+              ? { cpu_burst_vcpus: client.cpuBurstVcpus }
+              : {}),
           },
           idempotency_key: `create-${sbId}-${nowMs}`,
           now_unix_ms: nowMs,

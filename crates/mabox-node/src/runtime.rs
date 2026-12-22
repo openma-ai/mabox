@@ -1780,6 +1780,22 @@ impl ManagedRuntime {
         }
     }
 
+    /// Takes and clears host-accounted active CPU microseconds (`cgroup v2`
+    /// `cpu.stat usage_usec`) for `id` when supported by the runtime backend.
+    pub fn take_last_consumed_cpu_usec(&mut self, id: &SandboxId) -> Option<u64> {
+        match self {
+            Self::Firecracker(runtime) => runtime.take_last_consumed_cpu_usec(id),
+            Self::AppleVz(_)
+            | Self::GVisor(_)
+            | Self::Crun(_)
+            | Self::Isolate(_)
+            | Self::LinuxNamespace(_)
+            | Self::Wsl(_)
+            | Self::Container(_)
+            | Self::InMemory(_) => None,
+        }
+    }
+
     /// Takes and clears whether the most recent snapshot for `id` queued a
     /// background remote upload (`CheckpointRemoteState::Uploading`).
     pub fn take_last_checkpoint_upload_pending(&mut self, id: &SandboxId) -> bool {

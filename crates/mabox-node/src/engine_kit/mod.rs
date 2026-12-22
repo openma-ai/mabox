@@ -95,8 +95,9 @@ pub use resources::{
     evaluate_ksm_guardrail, parse_block_stat_read_ios, parse_ksm_run_value,
     parse_proc_swaps_zram_devices, parse_proc_vmstat_pswpin, parse_zram_comp_algorithm,
     parse_zram_mm_stat, probe_host_ksm_state, probe_host_zram, probe_host_zram_from_roots,
-    probe_ksm_state_at, read_cgroup_v2_frozen, remove_sandbox_cgroup_v2, sanitize_cgroup_leaf_name,
-    set_cgroup_v2_frozen, trigger_cgroup_v2_memory_reclaim,
+    probe_ksm_state_at, read_cgroup_v2_cpu_usage_usec, read_cgroup_v2_frozen,
+    remove_sandbox_cgroup_v2, sanitize_cgroup_leaf_name, set_cgroup_v2_frozen,
+    trigger_cgroup_v2_memory_reclaim,
 };
 
 use crate::{HostPreset, RuntimeBackendKind};

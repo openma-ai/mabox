@@ -230,6 +230,31 @@ pub trait ControlTransport: Clone + Send + Sync + 'static {
         self.post_event_with_durability(tenant, sandbox, event, telemetry, checkpoint_remote_state)
     }
 
+    /// Reports a lifecycle transition event together with optional checkpoint
+    /// durability metadata, [`mabox_control::RestoreOutcome`], and host-accounted
+    /// active CPU microseconds (`cgroup v2 cpu.stat usage_usec`). Defaults to
+    /// [`Self::post_event_with_metadata`].
+    #[allow(clippy::too_many_arguments)]
+    fn post_event_with_full_metadata(
+        &self,
+        tenant: String,
+        sandbox: String,
+        event: NodeEvent,
+        telemetry: SandboxTelemetrySnapshot,
+        checkpoint_remote_state: Option<CheckpointRemoteState>,
+        restore_outcome: Option<mabox_control::RestoreOutcome>,
+        _consumed_cpu_usec: Option<u64>,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        self.post_event_with_metadata(
+            tenant,
+            sandbox,
+            event,
+            telemetry,
+            checkpoint_remote_state,
+            restore_outcome,
+        )
+    }
+
     /// Reports a background remote checkpoint durability transition (`Durable` or `Failed`).
     fn post_checkpoint_durability_event(
         &self,
@@ -5197,6 +5222,9 @@ async fn execute_command_dispatch<T: ControlTransport>(
         // Update `active_fences` BEFORE releasing the shard lock (`node`) so
         // concurrent lifecycle commands on the same sandbox can never reorder
         // fence updates, drop a live VM, or resurrect a stale fence.
+        let consumed_cpu_usec = SandboxId::new(sandbox_key.clone())
+            .ok()
+            .and_then(|sb_id| node.agent_mut().runtime_mut().take_last_consumed_cpu_usec(&sb_id));
         let sandbox_mem_bytes = SandboxId::new(sandbox_key.clone())
             .ok()
             .and_then(|sb_id| node.agent().runtime().sandbox_memory_limit_bytes(&sb_id));
@@ -5242,6 +5270,7 @@ async fn execute_command_dispatch<T: ControlTransport>(
         drop(node);
         (
             result,
+            consumed_cpu_usec,
             sandbox_mem_bytes,
             observed_egress_hosts,
             backend_isolation_class,
@@ -5258,12 +5287,14 @@ async fn execute_command_dispatch<T: ControlTransport>(
                 None,
             ),
             None,
+            None,
             Vec::new(),
             String::new(),
         )
     });
     let (
         (mut event, telemetry, checkpoint_upload_pending, checkpoint_local_only, restore_outcome),
+        consumed_cpu_usec,
         sandbox_mem_bytes,
         observed_egress_hosts,
         backend_isolation_class,
@@ -5377,13 +5408,14 @@ async fn execute_command_dispatch<T: ControlTransport>(
     let sandbox_name_for_orphan = sandbox_name.clone();
     let posted_ok = match ctx
         .transport
-        .post_event_with_metadata(
+        .post_event_with_full_metadata(
             tenant,
             sandbox_name,
             event,
             telemetry,
             checkpoint_remote_state,
             restore_outcome,
+            consumed_cpu_usec,
         )
         .await
     {

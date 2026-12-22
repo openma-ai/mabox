@@ -5037,8 +5037,7 @@ fn direct_privileged_state_needs_ws_bridge(runtime: RuntimeBackendKind, state_di
         use std::os::unix::fs::MetadataExt as _;
         let root_owned = fs::metadata(state_dir).is_ok_and(|m| m.uid() == 0);
         let non_root = fs::read_to_string("/proc/self/status")
-            .ok()
-            .is_some_and(|s| parse_proc_status_euid_is_non_root(&s));
+            .is_ok_and(|s| parse_proc_status_euid_is_non_root(&s));
         privileged_state_needs_ws_bridge_with(runtime, root_owned, non_root)
     }
     #[cfg(not(target_os = "linux"))]

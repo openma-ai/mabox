@@ -9057,18 +9057,29 @@ impl FirecrackerRuntime {
                         &prepared_ref.manifest,
                     ) {
                         Ok(lease) => {
-                            eprintln!(
-                                "mabox lazy memory acquired sandbox_id={} checkpoint_id={} lease_id={} backend={} siblings={active_sibling_restores}",
-                                id.as_str(),
-                                checkpoint.id.as_str(),
-                                lease.lease_id,
-                                lease.backend_path.display()
-                            );
-                            memory_backend_path = Some(lease.backend_path.clone());
-                            memory_backend_type = MemoryBackendType::File;
-                            lazy_memory_provider = Some(provider);
-                            lazy_memory_lease = Some(lease);
-                            remaining_prepared = None;
+                            if is_firecracker_file_memory_backend_compatible(&lease.backend_path) {
+                                eprintln!(
+                                    "mabox lazy memory acquired sandbox_id={} checkpoint_id={} lease_id={} backend={} siblings={active_sibling_restores}",
+                                    id.as_str(),
+                                    checkpoint.id.as_str(),
+                                    lease.lease_id,
+                                    lease.backend_path.display()
+                                );
+                                memory_backend_path = Some(lease.backend_path.clone());
+                                memory_backend_type = MemoryBackendType::File;
+                                lazy_memory_provider = Some(provider);
+                                lazy_memory_lease = Some(lease);
+                                remaining_prepared = None;
+                            } else {
+                                eprintln!(
+                                    "mabox lazy memory incompatible sandbox_id={} checkpoint_id={} lease_id={} backend={} reason=non_regular_or_zero_st_size fallback=uffd-or-file",
+                                    id.as_str(),
+                                    checkpoint.id.as_str(),
+                                    lease.lease_id,
+                                    lease.backend_path.display()
+                                );
+                                let _ = provider.release(&lease);
+                            }
                         }
                         Err(error) => {
                             eprintln!(
@@ -12611,6 +12622,16 @@ pub fn shared_memory_tracker_for_state_dir(state_dir: &Path) -> SnapshotMemorySh
     )
 }
 
+/// Verifies that a lazy-memory backend path is a regular file with a positive
+/// `st_size` before handing it to Firecracker `mem_backend: File`.
+///
+/// Firecracker's `vm-memory` (`GuestMemoryMmap::from_ranges_with_files`) checks
+/// `fstat(fd).st_size`; Linux block devices such as `/dev/ublkb<id>` report
+/// `st_size == 0` under `stat(2)` and fail snapshot load with HTTP 400.
+fn is_firecracker_file_memory_backend_compatible(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+}
+
 #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 fn plan_snapshot_memory_restore(
     tracker: &SnapshotMemorySharingTracker,
@@ -16034,6 +16055,24 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         assert_eq!(sib_ml2, 1);
         drop(g_ml1);
         drop(g_ml2);
+
+        // Firecracker File backend compatibility guard: regular non-empty file only.
+        let non_empty_file = storage_root.join("valid.mem");
+        std::fs::write(&non_empty_file, [0xAB_u8; 4096]).expect("write valid.mem");
+        let empty_file = storage_root.join("empty.mem");
+        std::fs::write(&empty_file, []).expect("write empty.mem");
+        assert!(super::is_firecracker_file_memory_backend_compatible(
+            &non_empty_file
+        ));
+        assert!(!super::is_firecracker_file_memory_backend_compatible(
+            &empty_file
+        ));
+        assert!(!super::is_firecracker_file_memory_backend_compatible(
+            &storage_root
+        ));
+        assert!(!super::is_firecracker_file_memory_backend_compatible(
+            &storage_root.join("missing.mem")
+        ));
         let _ = std::fs::remove_dir_all(&storage_root);
     }
 

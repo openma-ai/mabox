@@ -11656,5 +11656,30 @@ mod tests {
             node_slot.lock().await.agent().sandbox_state(&sb_creating),
             Some(SandboxState::Running)
         );
+
+        // Verify RAII `InFlightSandboxGuard::enter` + `Drop` increments and clears cleanly.
+        {
+            let _guard = super::InFlightSandboxGuard::enter(
+                Arc::clone(&shared.in_flight_sandboxes),
+                "sb-guard-drop-196".to_owned(),
+            );
+            assert_eq!(
+                shared
+                    .in_flight_sandboxes
+                    .lock()
+                    .expect("in_flight")
+                    .get("sb-guard-drop-196")
+                    .copied(),
+                Some(1)
+            );
+        }
+        assert!(
+            !shared
+                .in_flight_sandboxes
+                .lock()
+                .expect("in_flight")
+                .contains_key("sb-guard-drop-196"),
+            "InFlightSandboxGuard::drop must decrement and remove the sandbox entry"
+        );
     }
 }

@@ -343,7 +343,7 @@ async fn dispatch_cli(raw_args: &[String]) -> Result<ExitCode, String> {
         "fork" => {
             if args_request_help_before_separator(args) {
                 println!(
-                    "Usage: mabox fork <SOURCE_SANDBOX> --checkpoint <ID> [--id NEW_ID] [--mode memory|disk|auto] [--vcpu N] [--memory-mib MIB] [--disk-size-mib MIB] [--no-wait]\n\nFork a new sandbox from an existing checkpoint."
+                    "Usage: mabox fork <SOURCE_SANDBOX> [--count N] [--id CHILD] [--checkpoint ID] [--node NODE|auto] [--mode memory|disk|auto] [--vcpu N] [--memory-mib MIB] [--disk-size-mib MIB]\n\nLive-fork 1 or N copy-on-write sandboxes directly from a running sandbox (or from a specific --checkpoint)."
                 );
                 return Ok(ExitCode::SUCCESS);
             }
@@ -2205,6 +2205,7 @@ async fn cmd_restore(globals: &mut GlobalOpts, args: &[String]) -> Result<(), St
 async fn cmd_fork(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
     let mut source: Option<String> = None;
     let mut child_id: Option<String> = None;
+    let mut count: Option<usize> = None;
     let mut node_id: Option<String> = None;
     let mut checkpoint_id: Option<String> = None;
     let mut restore_mode: Option<String> = None;
@@ -2222,6 +2223,16 @@ async fn cmd_fork(globals: &mut GlobalOpts, args: &[String]) -> Result<(), Strin
                 i += 1;
             }
             "--id" => child_id = Some(take_value(args, &mut i, "--id")?),
+            "--count" | "-n" => {
+                let raw = take_value(args, &mut i, "--count")?;
+                let parsed = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --count `{raw}`"))?;
+                if parsed == 0 {
+                    return Err("--count must be >= 1".to_owned());
+                }
+                count = Some(parsed);
+            }
             "--node" => node_id = Some(take_value(args, &mut i, "--node")?),
             "--checkpoint" => checkpoint_id = Some(take_value(args, &mut i, "--checkpoint")?),
             "--mode" | "--restore-mode" => {
@@ -2260,80 +2271,70 @@ async fn cmd_fork(globals: &mut GlobalOpts, args: &[String]) -> Result<(), Strin
         }
     }
     let source = source.ok_or_else(|| {
-        "usage: mabox fork <source-sandbox> [--checkpoint ID] [--id CHILD] [--node NODE|auto] [--mode memory|disk|auto] [--vcpu N] [--memory-mib N] [--disk-size-mib N]".to_owned()
+        "usage: mabox fork <source-sandbox> [--count N] [--id CHILD] [--checkpoint ID] [--node NODE|auto] [--mode memory|disk|auto] [--vcpu N] [--memory-mib N] [--disk-size-mib N]".to_owned()
     })?;
-    let child = child_id.unwrap_or_else(|| next_id("fork"));
     let client = globals.client()?;
-    let parent = get_sandbox(&client, &globals.tenant, &source).await?;
-    let resizing = vcpu_count.is_some() || memory_mib.is_some() || disk_size_mib.is_some();
-    let target_node = match node_id {
-        Some(node) => node,
-        None if restore_mode.as_deref() == Some("disk")
-            || restore_mode.as_deref() == Some("auto")
-            || resizing =>
-        {
-            "auto".to_owned()
-        }
-        None => match parent["assigned_node"].as_str().map(ToOwned::to_owned) {
-            Some(node) => node,
-            None => select_healthy_node(&client, 1, 256).await?,
-        },
-    };
-    let mut fork_body = json!({
-        "op": "fork",
-        "source_tenant": globals.tenant,
-        "source_sandbox": source,
+    let mut body = json!({
+        "tenant": globals.tenant,
         "child_tenant": globals.tenant,
-        "child_sandbox": child,
         "idempotency_key": next_id("fork"),
         "now_unix_ms": unix_now_ms(),
+        "assign": true,
+        "wait_ms": READY_TIMEOUT_MS,
     });
+    if let Some(child) = child_id {
+        body["child_sandbox"] = json!(child);
+    }
+    if let Some(n) = count {
+        body["count"] = json!(n);
+    }
+    if let Some(node) = node_id {
+        body["node_id"] = json!(node);
+    }
     if let Some(cp_id) = checkpoint_id {
-        fork_body["checkpoint_id"] = json!(cp_id);
+        body["checkpoint_id"] = json!(cp_id);
     }
     if let Some(mode) = &restore_mode {
-        fork_body["restore_mode"] = json!(mode);
+        body["restore_mode"] = json!(mode);
     }
     if let Some(vcpu) = vcpu_count {
-        fork_body["vcpu_count"] = json!(vcpu);
+        body["vcpu_count"] = json!(vcpu);
     }
     if let Some(mem) = memory_mib {
-        fork_body["memory_mib"] = json!(mem);
+        body["memory_mib"] = json!(mem);
     }
     if let Some(disk) = disk_size_mib {
-        fork_body["disk_size_mib"] = json!(disk);
+        body["disk_size_mib"] = json!(disk);
     }
-    let forked: Value = client
-        .post_json("/v1/command", &fork_body)
+    let path = format!(
+        "/v1/sandboxes/{}/fork?tenant={}",
+        percent_encode_query_value(&source),
+        percent_encode_query_value(&globals.tenant)
+    );
+    let resp: Value = client
+        .post_json(&path, &body)
         .await
         .map_err(|e| e.to_string())?;
-    let child_rev = forked["sandbox"]["revision"].as_u64().unwrap_or(1);
-    let assigned: Value = client
-        .post_json(
-            "/v1/command",
-            &json!({
-                "op": "assign",
-                "tenant": globals.tenant,
-                "sandbox": child,
-                "node_id": target_node,
-                "expected_revision": child_rev,
-                "idempotency_key": next_id("assign"),
-            }),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    let op_id = assigned["operation_id"]
-        .as_str()
-        .ok_or_else(|| "missing operation_id from fork assign".to_owned())?;
-    wait_for_operation(&client, op_id, READY_TIMEOUT_MS).await?;
-    let running = wait_for_observed(&client, &globals.tenant, &child, "Running").await?;
     if globals.json_output {
         println!(
             "{}",
-            serde_json::to_string_pretty(&running).map_err(|e| e.to_string())?
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
         );
     } else {
-        println!("{child}");
+        let fork_source = resp["fork_source"].as_str().unwrap_or("checkpoint");
+        let cp_ms = resp["checkpoint_ms"].as_u64().unwrap_or(0);
+        let fork_ms = resp["fork_ms"].as_u64().unwrap_or(0);
+        if let Some(sandboxes) = resp["sandboxes"].as_array()
+            && !sandboxes.is_empty()
+        {
+            for sb in sandboxes {
+                let id = sb["sandbox"].as_str().unwrap_or("<unknown>");
+                println!("{id}  (source={fork_source}, checkpoint={cp_ms}ms, fork={fork_ms}ms)");
+            }
+        } else {
+            let id = resp["sandbox"]["sandbox"].as_str().unwrap_or("<unknown>");
+            println!("{id}  (source={fork_source}, checkpoint={cp_ms}ms, fork={fork_ms}ms)");
+        }
     }
     Ok(())
 }

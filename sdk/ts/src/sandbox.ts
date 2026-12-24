@@ -523,8 +523,10 @@ export interface RestoreOptions {
 export interface ForkOptions {
   /** Optional explicit child sandbox ID; auto-generated if omitted. */
   sandboxId?: string;
-  /** Optional explicit historical checkpoint ID to fork from (defaults to handle/latest checkpoint). */
+  /** Optional explicit historical checkpoint ID to fork from (omit on a Running sandbox for 1-step live fork). */
   checkpointId?: string;
+  /** Explicitly toggle 1-step live fork on a Running sandbox (defaults to true when `checkpointId` is omitted). */
+  live?: boolean;
   /** Optional target worker node ID (or `"auto"`); defaults to the parent's assigned node. */
   nodeId?: string;
   /** Optional child tenant; defaults to parent tenant. */
@@ -2299,10 +2301,17 @@ export class Sandbox {
   }
 
   /**
-   * Forks a copy-on-write child sandbox from this sandbox's specified historical
-   * `checkpointId` (or from its latest committed checkpoint when omitted).
+   * Forks an independent copy-on-write child sandbox.
+   *
+   * When `checkpointId` is omitted on a live `Running` sandbox, invokes the
+   * server-side 1-step live fork (`POST /v1/sandboxes/{id}/fork`) with
+   * automatic zero-orphan ephemeral checkpoint reclamation.
    */
   async fork(options?: ForkOptions): Promise<Sandbox> {
+    if (!options?.checkpointId || options?.live === true) {
+      const [child] = await this.forkMany(1, options);
+      return child;
+    }
     const childId = options?.sandboxId ?? randomId("fork");
     const childTenant = options?.tenant ?? this.tenant;
     const timeoutMs = options?.readyTimeoutMs ?? 30_000;
@@ -2325,7 +2334,7 @@ export class Sandbox {
       source_sandbox: this.id,
       child_tenant: childTenant,
       child_sandbox: childId,
-      ...(options?.checkpointId ? { checkpoint_id: options.checkpointId } : {}),
+      checkpoint_id: options.checkpointId,
       idempotency_key: randomId("fork"),
       now_unix_ms: Date.now(),
       ...(policyOverride ? { policy_override: policyOverride } : {}),
@@ -2353,6 +2362,62 @@ export class Sandbox {
       timeoutMs,
     );
     return Sandbox.fromRecord(this.client, running);
+  }
+
+  /**
+   * Atomically live-forks `count` independent copy-on-write child sandboxes
+   * in a single server-side request (`POST /v1/sandboxes/{id}/fork`).
+   */
+  async forkMany(count: number, options?: ForkOptions): Promise<Sandbox[]> {
+    if (!Number.isInteger(count) || count < 1) {
+      throw new RangeError("count must be a positive integer");
+    }
+    const childTenant = options?.tenant ?? this.tenant;
+    const timeoutMs = options?.readyTimeoutMs ?? 30_000;
+    const policyOverride = options?.policyOverride
+      ? buildPolicyWire(options.policyOverride)
+      : undefined;
+    const body: Record<string, unknown> = {
+      tenant: this.tenant,
+      child_tenant: childTenant,
+      count,
+      idempotency_key: randomId("fork"),
+      now_unix_ms: Date.now(),
+      assign: true,
+      wait_ms: timeoutMs,
+      ...(options?.sandboxId ? { child_sandbox: options.sandboxId } : {}),
+      ...(options?.checkpointId ? { checkpoint_id: options.checkpointId } : {}),
+      ...(options?.nodeId ? { node_id: options.nodeId } : {}),
+      ...(options?.live !== undefined ? { live: options.live } : {}),
+      ...(policyOverride ? { policy_override: policyOverride } : {}),
+      ...(options?.restoreMode ? { restore_mode: options.restoreMode } : {}),
+      ...(options?.vcpuCount !== undefined ? { vcpu_count: options.vcpuCount } : {}),
+      ...(options?.memoryMib !== undefined ? { memory_mib: options.memoryMib } : {}),
+      ...(options?.diskSizeMib !== undefined ? { disk_size_mib: options.diskSizeMib } : {}),
+    };
+    const resp = await this.client.request<{
+      sandbox?: SandboxRecordView;
+      sandboxes?: SandboxRecordView[];
+    }>(
+      "POST",
+      `/v1/sandboxes/${encodeURIComponent(this.id)}/fork?tenant=${encodeURIComponent(this.tenant)}`,
+      body,
+    );
+    const records = resp.sandboxes ?? (resp.sandbox ? [resp.sandbox] : []);
+    const out: Sandbox[] = [];
+    for (const rec of records) {
+      const running =
+        rec.observed === "Running"
+          ? rec
+          : await this.client.waitForObservedState(
+              rec.tenant ?? childTenant,
+              rec.sandbox,
+              "Running",
+              timeoutMs,
+            );
+      out.push(Sandbox.fromRecord(this.client, running));
+    }
+    return out;
   }
 
   /**

@@ -68,9 +68,11 @@ In a second terminal:
 # Run a one-off ephemeral sandbox (auto-destroyed on exit)
 mabox run -- echo "hello from mabox"
 
-# Create a persistent sandbox, execute a command, pause/resume, and clean up
+# Create a persistent sandbox, execute a command, 1-step live-fork, and clean up
 mabox create --id demo
 mabox exec demo -- uname -a
+mabox fork demo                 # 1-step live CoW fork (ephemeral checkpoint auto-reclaimed on stop)
+mabox fork demo --count 3       # 1 -> N parallel fan-out from a single live checkpoint
 mabox pause demo --checkpoint cp-1
 mabox resume demo
 mabox ps

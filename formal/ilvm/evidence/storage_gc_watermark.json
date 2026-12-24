@@ -2,16 +2,29 @@
   "schema_version": 1,
   "module": "storage_gc_watermark",
   "spec_path": "formal/ilvm/storage_gc_watermark.ilvm",
+  "rust_fsm_path": "crates/mabox-core/src/fsm/checkpoint/lifecycle.rs",
   "issue": 222,
   "pr": 228,
   "merge_commit": "815d7327",
-  "updated_at_utc": "2026-12-12T00:00:00Z",
+  "updated_at_utc": "2026-12-24T04:30:00Z",
   "paper_tracks": ["ilvm", "storage", "runtime"],
   "ilvm_version": "1.0.0",
+  "invariants": {
+    "safety": [
+      "INV_NO_REMOTE_LIVE_OR_GRACE_DELETE",
+      "INV_WATERMARK_EVICTION_SAFE",
+      "INV_DESTROY_PAUSE_RECLAIM_SAFE"
+    ],
+    "liveness": [
+      "LIVE_REMOTE_ORPHAN_RECLAIMED",
+      "LIVE_LOW_HOST_DISK_EVICTS_CACHE",
+      "LIVE_DESTROYED_PAUSE_CKPT_RECLAIMED"
+    ]
+  },
   "verification": {
     "status": "OK",
-    "states_explored": 372,
-    "edges_explored": 1512,
+    "states_explored": 580,
+    "edges_explored": 2560,
     "check_wall_ms": 5.3,
     "mutate_wall_ms": 6.7,
     "truncated": false,
@@ -33,8 +46,8 @@
       "LIVE_DESTROYED_PAUSE_CKPT_RECLAIMED"
     ],
     "mutation_testing": {
-      "killed": 16,
-      "total": 16,
+      "killed": 18,
+      "total": 18,
       "kill_rate_pct": 100.0
     }
   },
@@ -128,5 +141,13 @@
     ],
     "control_plane": "crates/mabox-control/src/http_server.rs"
   },
+  "bugs_caught_by_ilvm": [
+    {
+      "id": "BUG-312-1",
+      "category": "liveness",
+      "description": "Initial Track 3 extension allowed spawn_fork_child() after sandbox_destroyed == true; ILVM Tarjan SCC liveness check caught a 4-step alternating livelock with pin/unpin_pause_ckpt_externally violating LIVE_DESTROYED_PAUSE_CKPT_RECLAIMED. Fixed by requiring sandbox_destroyed == false on live fork spawn."
+    }
+  ],
+  "hardware_escaped_bugs": [],
   "repro_command": "ilvm check formal/ilvm/storage_gc_watermark.ilvm --mutate && cargo test -p mabox-core -p mabox-storage -p mabox-node -p mabox-control --locked"
 }

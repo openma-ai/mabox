@@ -39,9 +39,9 @@ const result = await proc;
 await sb.fs.writeFile("/workspace/hello.txt", "hello mabox\n", { createParents: true });
 const content = await sb.fs.readText("/workspace/hello.txt");
 
-// 3) Sub-100ms incremental checkpoint + parallel CoW fork
-const cp = await sb.checkpoint();
-const [branchA, branchB] = await Promise.all([cp.fork(), cp.fork()]);
+// 3) 1-step live CoW fork directly on a running sandbox (1 -> 1 or 1 -> N);
+//    ephemeral fork checkpoints auto-reclaim when parent & children stop.
+const [branchA, branchB] = await sb.forkMany(2);
 try {
   await Promise.all([branchA.exec("npm test"), branchB.exec("npm run lint")]);
 } finally {

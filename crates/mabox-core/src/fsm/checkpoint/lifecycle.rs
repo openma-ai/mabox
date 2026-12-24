@@ -242,6 +242,52 @@ pub fn is_ephemeral_pause_checkpoint_id(checkpoint_id: &str) -> bool {
         || checkpoint_id.starts_with("peer-drain-")
 }
 
+/// Returns `true` when `checkpoint_id` uses the system/ephemeral live-fork
+/// checkpoint prefix (`fork-`, Issue #312).
+#[must_use]
+pub fn is_ephemeral_fork_checkpoint_id(checkpoint_id: &str) -> bool {
+    checkpoint_id.starts_with("fork-")
+}
+
+/// Returns `true` when checkpoint origin metadata marks an ephemeral
+/// system-managed checkpoint (`"pause"` or `"fork"`).
+#[must_use]
+pub fn is_ephemeral_checkpoint_origin(origin: Option<&str>) -> bool {
+    matches!(origin, Some("pause" | "fork"))
+}
+
+/// Returns `true` when a checkpoint is an ephemeral pause or live-fork
+/// checkpoint eligible for automatic zero-orphan reclamation once all
+/// referencing sandboxes stop.
+#[must_use]
+pub fn is_ephemeral_checkpoint(checkpoint_id: &str, origin: Option<&str>) -> bool {
+    is_ephemeral_pause_checkpoint_id(checkpoint_id)
+        || is_ephemeral_fork_checkpoint_id(checkpoint_id)
+        || is_ephemeral_checkpoint_origin(origin)
+}
+
+/// Authoritative pure destroy-time ephemeral pause/fork checkpoint reclamation
+/// guard (mirrors `formal/ilvm/storage_gc_watermark.ilvm`
+/// `INV_DESTROY_PAUSE_RECLAIM_SAFE`).
+///
+/// Reclamation is allowed strictly when:
+/// 1. The owning sandbox is destroyed (`sandbox_destroyed == true`),
+/// 2. No active forked child sandbox references the checkpoint
+///    (`fork_child_active == false`),
+/// 3. The checkpoint is an ephemeral pause/fork checkpoint (`is_ephemeral == true`), AND
+/// 4. No template, active sandbox, or in-flight restore externally pins it
+///    (`pinned_externally == false`).
+#[must_use]
+#[allow(clippy::fn_params_excessive_bools)]
+pub const fn should_reclaim_ephemeral_checkpoint_on_destroy(
+    sandbox_destroyed: bool,
+    fork_child_active: bool,
+    is_ephemeral: bool,
+    pinned_externally: bool,
+) -> bool {
+    sandbox_destroyed && !fork_child_active && is_ephemeral && !pinned_externally
+}
+
 /// Authoritative pure destroy-time pause checkpoint reclamation guard
 /// (mirrors `formal/ilvm/storage_gc_watermark.ilvm`
 /// `INV_DESTROY_PAUSE_RECLAIM_SAFE`).
@@ -257,7 +303,12 @@ pub const fn should_reclaim_pause_checkpoint_on_destroy(
     is_ephemeral_pause: bool,
     pinned_externally: bool,
 ) -> bool {
-    sandbox_destroyed && is_ephemeral_pause && !pinned_externally
+    should_reclaim_ephemeral_checkpoint_on_destroy(
+        sandbox_destroyed,
+        false,
+        is_ephemeral_pause,
+        pinned_externally,
+    )
 }
 
 /// Pure checkpoint entry in [`CheckpointGcState`].
@@ -1171,5 +1222,60 @@ mod tests {
         assert!(report.states_explored >= 40);
         assert!(report.transitions_checked >= 500);
         assert!(!report.truncated);
+    }
+
+    #[test]
+    fn ephemeral_fork_and_pause_checkpoint_reclaim_guards_issue_312() {
+        assert!(is_ephemeral_fork_checkpoint_id("fork-1234"));
+        assert!(!is_ephemeral_fork_checkpoint_id("pause-1234"));
+        assert!(!is_ephemeral_fork_checkpoint_id("user-cp-1"));
+
+        assert!(is_ephemeral_checkpoint_origin(Some("pause")));
+        assert!(is_ephemeral_checkpoint_origin(Some("fork")));
+        assert!(!is_ephemeral_checkpoint_origin(Some("user")));
+        assert!(!is_ephemeral_checkpoint_origin(None));
+
+        assert!(is_ephemeral_checkpoint("pause-1", None));
+        assert!(is_ephemeral_checkpoint("fork-1", None));
+        assert!(is_ephemeral_checkpoint("custom-id", Some("fork")));
+        assert!(is_ephemeral_checkpoint("custom-id", Some("pause")));
+        assert!(!is_ephemeral_checkpoint("user-cp-1", None));
+        assert!(!is_ephemeral_checkpoint("user-cp-1", Some("manual")));
+
+        // Exhaustive 16-state truth table for should_reclaim_ephemeral_checkpoint_on_destroy
+        for sandbox_destroyed in [false, true] {
+            for fork_child_active in [false, true] {
+                for is_ephemeral in [false, true] {
+                    for pinned_externally in [false, true] {
+                        let expected = sandbox_destroyed
+                            && !fork_child_active
+                            && is_ephemeral
+                            && !pinned_externally;
+                        assert_eq!(
+                            should_reclaim_ephemeral_checkpoint_on_destroy(
+                                sandbox_destroyed,
+                                fork_child_active,
+                                is_ephemeral,
+                                pinned_externally,
+                            ),
+                            expected,
+                            "mismatch for ({sandbox_destroyed}, {fork_child_active}, {is_ephemeral}, {pinned_externally})"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(should_reclaim_pause_checkpoint_on_destroy(
+            true, true, false
+        ));
+        assert!(!should_reclaim_pause_checkpoint_on_destroy(
+            false, true, false
+        ));
+        assert!(!should_reclaim_pause_checkpoint_on_destroy(
+            true, false, false
+        ));
+        assert!(!should_reclaim_pause_checkpoint_on_destroy(
+            true, true, true
+        ));
     }
 }

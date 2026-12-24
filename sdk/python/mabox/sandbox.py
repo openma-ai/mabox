@@ -1448,8 +1448,31 @@ class Sandbox:
         vcpu_count: Optional[int] = None,
         memory_mib: Optional[int] = None,
         disk_size_mib: Optional[int] = None,
+        live: Optional[bool] = None,
         ready_timeout_ms: int = 30_000,
     ) -> Sandbox:
+        """Forks an independent CoW child sandbox.
+
+        When `checkpoint_id` is omitted on a live `Running` sandbox, invokes the
+        server-side 1-step live fork (`POST /v1/sandboxes/{id}/fork`) with
+        automatic zero-orphan ephemeral checkpoint reclamation.
+        """
+        if checkpoint_id is None or live is True:
+            children = self.fork_many(
+                1,
+                sandbox_id=sandbox_id,
+                checkpoint_id=checkpoint_id,
+                node_id=node_id,
+                tenant=tenant,
+                policy_override=policy_override,
+                restore_mode=restore_mode,
+                vcpu_count=vcpu_count,
+                memory_mib=memory_mib,
+                disk_size_mib=disk_size_mib,
+                live=live,
+                ready_timeout_ms=ready_timeout_ms,
+            )
+            return children[0]
         child_id = sandbox_id or _random_id("sb-fork")
         child_tenant = tenant or self.tenant
         fork_payload: Dict[str, Any] = {
@@ -1461,9 +1484,8 @@ class Sandbox:
             "expected_revision": self._record["revision"],
             "idempotency_key": _random_id("fork"),
             "now_unix_ms": _now_unix_ms(),
+            "checkpoint_id": checkpoint_id,
         }
-        if checkpoint_id:
-            fork_payload["checkpoint_id"] = checkpoint_id
         if restore_mode:
             fork_payload["restore_mode"] = restore_mode
         if vcpu_count is not None:
@@ -1515,6 +1537,78 @@ class Sandbox:
             child_tenant, child_id, "Running", ready_timeout_ms
         )
         return Sandbox(self.client, running)
+
+    def fork_many(
+        self,
+        count: int,
+        *,
+        sandbox_id: Optional[str] = None,
+        checkpoint_id: Optional[str] = None,
+        node_id: Optional[str] = None,
+        tenant: Optional[str] = None,
+        policy_override: Optional[Mapping[str, Any]] = None,
+        restore_mode: Optional[str] = None,
+        vcpu_count: Optional[int] = None,
+        memory_mib: Optional[int] = None,
+        disk_size_mib: Optional[int] = None,
+        live: Optional[bool] = None,
+        ready_timeout_ms: int = 30_000,
+    ) -> List[Sandbox]:
+        """Atomically live-forks `count` independent CoW child sandboxes in 1 call."""
+        if count < 1:
+            raise ValueError("count must be >= 1")
+        child_tenant = tenant or self.tenant
+        body: Dict[str, Any] = {
+            "tenant": self.tenant,
+            "child_tenant": child_tenant,
+            "count": int(count),
+            "idempotency_key": _random_id("fork"),
+            "now_unix_ms": _now_unix_ms(),
+            "assign": True,
+            "wait_ms": int(ready_timeout_ms),
+        }
+        if sandbox_id:
+            body["child_sandbox"] = sandbox_id
+        if checkpoint_id:
+            body["checkpoint_id"] = checkpoint_id
+        if node_id:
+            body["node_id"] = node_id
+        if live is not None:
+            body["live"] = bool(live)
+        if restore_mode:
+            body["restore_mode"] = restore_mode
+        if vcpu_count is not None:
+            body["vcpu_count"] = int(vcpu_count)
+        if memory_mib is not None:
+            body["memory_mib"] = int(memory_mib)
+        if disk_size_mib is not None:
+            body["disk_size_mib"] = int(disk_size_mib)
+        if policy_override:
+            body["policy_override"] = (
+                build_policy_wire(**policy_override)
+                if any(
+                    k in policy_override
+                    for k in ("disk_size_mib", "secrets", "mounts", "labels", "restore_mode")
+                )
+                else dict(policy_override)
+            )
+        resp = self.client.request(
+            "POST",
+            f"/v1/sandboxes/{quote(self.id, safe='')}/fork?tenant={quote(self.tenant, safe='')}",
+            body,
+        )
+        records = resp.get("sandboxes") or ([resp["sandbox"]] if "sandbox" in resp else [])
+        out: List[Sandbox] = []
+        for rec in records:
+            if rec.get("observed") != "Running":
+                rec = self.client.wait_for_observed_state(
+                    rec.get("tenant", child_tenant),
+                    rec["sandbox"],
+                    "Running",
+                    ready_timeout_ms,
+                )
+            out.append(Sandbox(self.client, rec))
+        return out
 
     @contextmanager
     def transaction(self, *, savepoint_id: Optional[str] = None) -> Iterator[Checkpoint]:
@@ -2930,8 +3024,26 @@ class AsyncSandbox:
         vcpu_count: Optional[int] = None,
         memory_mib: Optional[int] = None,
         disk_size_mib: Optional[int] = None,
+        live: Optional[bool] = None,
         ready_timeout_ms: int = 30_000,
     ) -> AsyncSandbox:
+        """Async 1-step live fork directly on a running sandbox (or from `checkpoint_id`)."""
+        if checkpoint_id is None or live is True:
+            children = await self.fork_many(
+                1,
+                sandbox_id=sandbox_id,
+                checkpoint_id=checkpoint_id,
+                node_id=node_id,
+                tenant=tenant,
+                policy_override=policy_override,
+                restore_mode=restore_mode,
+                vcpu_count=vcpu_count,
+                memory_mib=memory_mib,
+                disk_size_mib=disk_size_mib,
+                live=live,
+                ready_timeout_ms=ready_timeout_ms,
+            )
+            return children[0]
         child_id = sandbox_id or _random_id("sb-fork")
         child_tenant = tenant or self.tenant
         fork_payload: Dict[str, Any] = {
@@ -2943,9 +3055,8 @@ class AsyncSandbox:
             "expected_revision": self._record["revision"],
             "idempotency_key": _random_id("fork"),
             "now_unix_ms": _now_unix_ms(),
+            "checkpoint_id": checkpoint_id,
         }
-        if checkpoint_id:
-            fork_payload["checkpoint_id"] = checkpoint_id
         if restore_mode:
             fork_payload["restore_mode"] = restore_mode
         if vcpu_count is not None:
@@ -2997,6 +3108,78 @@ class AsyncSandbox:
             child_tenant, child_id, "Running", ready_timeout_ms
         )
         return AsyncSandbox(self.client, running)
+
+    async def fork_many(
+        self,
+        count: int,
+        *,
+        sandbox_id: Optional[str] = None,
+        checkpoint_id: Optional[str] = None,
+        node_id: Optional[str] = None,
+        tenant: Optional[str] = None,
+        policy_override: Optional[Mapping[str, Any]] = None,
+        restore_mode: Optional[str] = None,
+        vcpu_count: Optional[int] = None,
+        memory_mib: Optional[int] = None,
+        disk_size_mib: Optional[int] = None,
+        live: Optional[bool] = None,
+        ready_timeout_ms: int = 30_000,
+    ) -> List[AsyncSandbox]:
+        """Atomically live-forks `count` independent async CoW sandboxes in 1 call."""
+        if count < 1:
+            raise ValueError("count must be >= 1")
+        child_tenant = tenant or self.tenant
+        body: Dict[str, Any] = {
+            "tenant": self.tenant,
+            "child_tenant": child_tenant,
+            "count": int(count),
+            "idempotency_key": _random_id("fork"),
+            "now_unix_ms": _now_unix_ms(),
+            "assign": True,
+            "wait_ms": int(ready_timeout_ms),
+        }
+        if sandbox_id:
+            body["child_sandbox"] = sandbox_id
+        if checkpoint_id:
+            body["checkpoint_id"] = checkpoint_id
+        if node_id:
+            body["node_id"] = node_id
+        if live is not None:
+            body["live"] = bool(live)
+        if restore_mode:
+            body["restore_mode"] = restore_mode
+        if vcpu_count is not None:
+            body["vcpu_count"] = int(vcpu_count)
+        if memory_mib is not None:
+            body["memory_mib"] = int(memory_mib)
+        if disk_size_mib is not None:
+            body["disk_size_mib"] = int(disk_size_mib)
+        if policy_override:
+            body["policy_override"] = (
+                build_policy_wire(**policy_override)
+                if any(
+                    k in policy_override
+                    for k in ("disk_size_mib", "secrets", "mounts", "labels", "restore_mode")
+                )
+                else dict(policy_override)
+            )
+        resp = await self.client.request(
+            "POST",
+            f"/v1/sandboxes/{quote(self.id, safe='')}/fork?tenant={quote(self.tenant, safe='')}",
+            body,
+        )
+        records = resp.get("sandboxes") or ([resp["sandbox"]] if "sandbox" in resp else [])
+        out: List[AsyncSandbox] = []
+        for rec in records:
+            if rec.get("observed") != "Running":
+                rec = await self.client.wait_for_observed_state(
+                    rec.get("tenant", child_tenant),
+                    rec["sandbox"],
+                    "Running",
+                    ready_timeout_ms,
+                )
+            out.append(AsyncSandbox(self.client, rec))
+        return out
 
     @asynccontextmanager
     async def transaction(

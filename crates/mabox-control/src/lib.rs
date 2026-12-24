@@ -7876,6 +7876,20 @@ pub fn is_peer_migration_checkpoint_id(checkpoint_id: &str) -> bool {
         || checkpoint_id.starts_with("peer-drain-")
 }
 
+/// Returns `true` when an ephemeral `fork-*` snapshot should be committed strictly
+/// `LocalOnly` on node-local `NVMe` with zero remote object-store PUTs (#312).
+#[must_use]
+pub fn is_ephemeral_fork_local_only(checkpoint_id: &str, policy: &SandboxPolicy) -> bool {
+    mabox_core::fsm::checkpoint::is_ephemeral_fork_checkpoint_id(checkpoint_id)
+        && (policy.is_local_only_checkpoints()
+            || policy.profile.as_deref().is_some_and(|profile| {
+                let p = profile.trim();
+                p.eq_ignore_ascii_case("rl")
+                    || p.to_ascii_lowercase().starts_with("rl-")
+                    || p.to_ascii_lowercase().starts_with("rl_")
+            }))
+}
+
 /// Returns healthy same-pool peer artifact server URLs that hold checkpoint
 /// `(source_sandbox, checkpoint_id)` directly from a pre-fetched `nodes` slice
 /// and optional `pinned_owner` without loading full [`ControlState`].
@@ -8934,9 +8948,11 @@ impl ControlState {
         );
         match &dispatch.request.command.kind {
             NodeCommandKind::Snapshot { checkpoint_id } => {
-                if let Some(plan) = &active_peer
-                    && plan.source_node == target_node_id
-                    && plan.checkpoint_id == *checkpoint_id
+                let peer_local_only = active_peer.as_ref().is_some_and(|plan| {
+                    plan.source_node == target_node_id && plan.checkpoint_id == *checkpoint_id
+                });
+                if peer_local_only
+                    || is_ephemeral_fork_local_only(checkpoint_id, &dispatch.request.spec.policy)
                 {
                     dispatch.request.local_only_checkpoint = true;
                 }

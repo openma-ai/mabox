@@ -464,6 +464,29 @@ pub struct NodeCommand {
     pub kind: NodeCommandKind,
 }
 
+/// One live sandbox instance reported in a worker's periodic inventory snapshot
+/// for post-PITR reverse orphan-VM reconciliation (Issue #196, `INV-S39`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LiveSandboxInventoryEntry {
+    pub sandbox: String,
+    pub generation: u64,
+    pub fence_token: u64,
+    /// True while the worker has an active lifecycle command in flight for this sandbox.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_flight: bool,
+}
+
+/// Control-to-node directive instructing a worker to cleanly destroy an orphaned
+/// microVM whose DB row was rolled back (e.g., via PostgreSQL PITR) iff its local
+/// `(generation, fence_token)` still matches and no lifecycle op is in flight (`INV-S39`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NodeOrphanReapDirective {
+    pub sandbox: String,
+    pub generation: u64,
+    pub fence_token: u64,
+    pub reason: String,
+}
+
 /// A guest command requested through the native control API.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ExecRequest {

@@ -70,9 +70,31 @@ sudo \
   deploy/postgres/bootstrap-control-pg.sh --role pg
 ```
 
-To verify rendered manifests without root or `systemd`, run with `--render-only --output-dir /tmp/pg-check`.
+To verify rendered manifests without root or `systemd`, run with `--render-only --output-dir /tmp/pg-check`. Pass `--install-walg` in live mode to automatically install pinned `wal-g` and `daemontools` (`envdir`).
 
 For a 2-PG + 1-witness topology, run `--role wal-receiver` on the 3rd AZ host with `PG_WAL_RECEIVER_CONNINFO`.
+
+### Periodic WAL-G Base Backups & Cold PITR Recovery (#196)
+
+Continuous WAL archiving (`wal-g wal-push`) requires periodic base backups to form a complete PITR recovery chain. `bootstrap-control-pg.sh --role pg` provisions `/etc/mabox/walg.d` (supporting both S3/R2 `WALG_S3_PREFIX` and GCS `WALG_GS_PREFIX`), `/etc/mabox/walg-backup.env`, and enables [`mabox-pg-walg-backup.timer`](systemd/mabox-pg-walg-backup.timer) -> [`mabox-pg-walg-backup.service`](systemd/mabox-pg-walg-backup.service):
+
+- **Primary-only execution**: [`walg-backup-primary.sh`](walg-backup-primary.sh) checks `SELECT pg_is_in_recovery();` on every timer fire so standbys exit `0` cleanly while only the current primary runs `wal-g backup-push` + `wal-g delete retain FULL <N> --confirm`.
+- **Cold PITR rebuild**: [`restore-control-pg-pitr.sh`](restore-control-pg-pitr.sh) rebuilds PostgreSQL from scratch after total cluster loss in either `--mode standalone` (`wal-g backup-fetch` + `recovery.signal` + `wal-g wal-fetch`) or `--mode patroni` (renders a Patroni `bootstrap.method: walg` cold-bootstrap YAML).
+- **Post-PITR worker consistency**: After a PITR rollback, workers periodically send bounded live-sandbox inventories on `/v1/node/poll`; `mabox-control` verifies them through `OrphanVmReconcileFsm` (`INV-S39` / `INV-L26`) past a safety grace window (never harming in-flight creates) and issues generation-fenced `DestroyOrphan` directives to cleanly reclaim orphan VMs.
+
+```bash
+# Dry-run periodic primary base backup check
+deploy/postgres/walg-backup-primary.sh --env-dir /tmp/pg-check/walg.d --dry-run
+
+# Render cold PITR standalone or Patroni `bootstrap.method: walg` recovery config
+deploy/postgres/restore-control-pg-pitr.sh \
+  --mode patroni \
+  --env-dir /tmp/pg-check/walg.d \
+  --patroni-config /tmp/pg-check/patroni.yml \
+  --target-time "2026-12-24 09:30:00+00" \
+  --output-dir /tmp/pg-pitr-check \
+  --render-only
+```
 
 ### Local / Staging 3-AZ Compose Reference
 

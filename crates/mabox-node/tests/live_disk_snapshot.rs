@@ -141,6 +141,7 @@ impl ControlTransport for InProcessControlTransport {
             artifact_prewarms: out.artifact_prewarms,
             cache_nodes: out.cache_nodes,
             private_networks: out.private_networks,
+            orphan_reaps: Vec::new(),
         })
     }
 

@@ -1473,6 +1473,8 @@ pub struct ControlMetrics {
     http_duration: LatencyHistogram,
     reattached_sandboxes_total: AtomicU64,
     node_restart_failed_sandboxes_total: AtomicU64,
+    orphan_reaps_issued_total: AtomicU64,
+    orphan_reaps_confirmed_total: AtomicU64,
     exec_stream_chunks_total: AtomicU64,
     exec_signals_total: AtomicU64,
     data_rpcs_total: AtomicU64,
@@ -1504,6 +1506,8 @@ impl ControlMetrics {
             http_duration: LatencyHistogram::new(),
             reattached_sandboxes_total: AtomicU64::new(0),
             node_restart_failed_sandboxes_total: AtomicU64::new(0),
+            orphan_reaps_issued_total: AtomicU64::new(0),
+            orphan_reaps_confirmed_total: AtomicU64::new(0),
             exec_stream_chunks_total: AtomicU64::new(0),
             exec_signals_total: AtomicU64::new(0),
             data_rpcs_total: AtomicU64::new(0),
@@ -1557,6 +1561,14 @@ impl ControlMetrics {
             self.node_restart_failed_sandboxes_total
                 .fetch_add(failed, Ordering::Relaxed);
         }
+    }
+
+    /// Records post-PITR reverse orphan-VM reap directives issued and confirmed reaped (Issue #196).
+    pub fn record_orphan_vm_reconcile(&self, issued: usize, confirmed: u64) {
+        self.orphan_reaps_issued_total
+            .fetch_add(u64::try_from(issued).unwrap_or(0), Ordering::Relaxed);
+        self.orphan_reaps_confirmed_total
+            .fetch_add(confirmed, Ordering::Relaxed);
     }
 
     /// Records one live exec chunk relayed from a worker.
@@ -1699,6 +1711,34 @@ impl ControlMetrics {
             "mabox_control_node_restart_failed_sandboxes_total {}",
             self.node_restart_failed_sandboxes_total
                 .load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_control_orphan_reaps_issued_total Post-PITR reverse orphan-VM DestroyOrphan directives issued to workers."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE mabox_control_orphan_reaps_issued_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "mabox_control_orphan_reaps_issued_total {}",
+            self.orphan_reaps_issued_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_control_orphan_reaps_confirmed_total Orphan VMs confirmed destroyed and vanished from worker inventories."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE mabox_control_orphan_reaps_confirmed_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "mabox_control_orphan_reaps_confirmed_total {}",
+            self.orphan_reaps_confirmed_total.load(Ordering::Relaxed)
         );
 
         let _ = writeln!(
@@ -2038,6 +2078,16 @@ impl ControlMetrics {
                 "1",
                 self.node_restart_failed_sandboxes_total
                     .load(Ordering::Relaxed),
+            ),
+            counter(
+                "mabox_control_orphan_reaps_issued_total",
+                "1",
+                self.orphan_reaps_issued_total.load(Ordering::Relaxed),
+            ),
+            counter(
+                "mabox_control_orphan_reaps_confirmed_total",
+                "1",
+                self.orphan_reaps_confirmed_total.load(Ordering::Relaxed),
             ),
             counter(
                 "mabox_control_data_rpcs_total",
@@ -2396,5 +2446,18 @@ mod tests {
         assert!(req.contains("process_resident_memory_bytes"));
         assert!(req.contains("process_open_fds"));
         assert!(req.contains("mabox-control-server"));
+    }
+
+    #[test]
+    fn control_metrics_records_orphan_vm_reconcile_counters_issue_196() {
+        let metrics = ControlMetrics::new();
+        metrics.record_orphan_vm_reconcile(0, 0);
+        metrics.record_orphan_vm_reconcile(2, 1);
+        let prom = metrics.render_prometheus(None);
+        assert!(prom.contains("mabox_control_orphan_reaps_issued_total 2"));
+        assert!(prom.contains("mabox_control_orphan_reaps_confirmed_total 1"));
+        let otlp = metrics.otlp_metrics_json_payload("mabox-control", "host-1");
+        assert!(otlp.contains("mabox_control_orphan_reaps_issued_total"));
+        assert!(otlp.contains("mabox_control_orphan_reaps_confirmed_total"));
     }
 }

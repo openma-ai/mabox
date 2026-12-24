@@ -1,0 +1,95 @@
+{
+  "schema_version": "1.0",
+  "run_id": "2026-12-24_issue-196_pitr-orphan-reconcile",
+  "timestamp_utc": "2026-12-24T10:00:00Z",
+  "profile": "exploratory",
+  "git": {
+    "commit": "pending-pr-commit",
+    "branch": "feat/issue-196-pitr-orphan-reconcile",
+    "baseline_ref": "9d547314"
+  },
+  "paper_provenance": {
+    "paper_tracks": ["control_plane"],
+    "issue": 196,
+    "pr": 0,
+    "baseline_ref": "9d547314",
+    "candidate_sha": "pending-pr-commit",
+    "target_figure_or_table": "control_plane:Issue196PgWalgPitrAndReverseOrphanReconcileDrill (Real Ubuntu 24.04 GCP n2-standard-8 us-central1-a + PostgreSQL 17.12 + WAL-G v3.0.10 + same-region GCS US-CENTRAL1 + real mabox-control-server NormalizedPostgresStore: full PGDATA destruction, cold wal-g backup-fetch + wal-fetch PITR recovery, and post-PITR reverse orphan-VM reconciliation with grace-window protection)",
+    "tenancy_sku": "Control-Plane DR Drill Engineering Verification (GCP n2-standard-8 us-central1-a + same-region GCS US-CENTRAL1 + PostgreSQL 17.12 + WAL-G v3.0.10 + real mabox-control-server NormalizedPostgresStore; non-production single-host DR verification)",
+    "storage_tier": "Cold Remote GCS (US-CENTRAL1 same-region WAL-G base backup + continuous WAL archiving) + local pd-ssd PGDATA",
+    "hardware_sku": "GCP n2-standard-8 (8 vCPU, 32 GiB RAM, 50 GB pd-ssd)",
+    "virtualization_detail": "gcp_n2_ubuntu_2404_pg17_walg_v3_0_10",
+    "kernel_version": "6.8.0-gcp",
+    "region": "us-central1-a",
+    "object_store": "gcs-us-central1",
+    "repro_command": "Provision GCP us-central1-a n2-standard-8 + temporary US-CENTRAL1 GCS bucket -> install PG 17 + WAL-G v3.0.10 + daemontools -> run mabox-control-server migrate --apply (NormalizedPostgresStore) -> create sb-pre-backup -> run deploy/postgres/walg-backup-primary.sh -> create sb-post-backup-keep -> capture PITR_TARGET_TIME -> create sb-post-pitr-orphan + pg_switch_wal() -> stop PG & rm -rf PGDATA -> cold rebuild via deploy/postgres/restore-control-pg-pitr.sh --mode standalone --target-time --start-pg -> restart mabox-control-server -> verify pre=200, keep=200, orphan=404 -> poll /v1/node/poll with live_sandboxes -> verify 0 reaps within 30s grace, 1 DestroyOrphan strictly for sb-post-pitr-orphan past grace while keeping sb-post-backup-keep & in-flight sb-creating-inflight untouched -> confirm Prometheus counters issued=1 confirmed=1 -> delete temp VM & GCS bucket"
+  },
+  "environment": {
+    "provider": "gcp",
+    "region": "us-central1-a",
+    "instance_type": "n2-standard-8",
+    "virtualization": "l1_nested_kvm",
+    "cpu_model": "Intel Xeon (GCP n2-standard-8)",
+    "vcpus": 8,
+    "memory_gib": 32.0,
+    "kernel": "6.8.0-gcp",
+    "postgres_version": "17.12",
+    "walg_version": "v3.0.10",
+    "object_store_provider": "gcs"
+  },
+  "production_checks": {
+    "postgres_normalized": true,
+    "mtls_and_token_auth": false,
+    "tap_and_nftables_firewall": false,
+    "memory_guardrail_85pct": false,
+    "real_remote_object_store": true,
+    "multi_node_private_network": false,
+    "single_hardware_profile": true
+  },
+  "pricing": {
+    "host_hourly_usd": 0.39,
+    "active_2c_2g_slots_100pct": 4
+  },
+  "suites": {
+    "walg_base_backup_and_retention": {
+      "script": "deploy/postgres/walg-backup-primary.sh",
+      "walg_version": "v3.0.10",
+      "compression": "lz4",
+      "backup_name": "base_000000010000000000000002",
+      "backup_push_and_retain_ms": 3118,
+      "retention_retain_full": 2,
+      "backup_listed_in_gcs": true
+    },
+    "cold_pitr_total_pgdata_loss_recovery": {
+      "script": "deploy/postgres/restore-control-pg-pitr.sh",
+      "pgdata_destroyed_completely": true,
+      "pitr_target_time_utc": "2026-12-24 09:59:33.586948+00",
+      "backup_fetch_wal_replay_and_promote_ms": 4082,
+      "post_pitr_sb_pre_backup_http_status": 200,
+      "post_pitr_sb_post_backup_keep_http_status": 200,
+      "post_pitr_sb_post_pitr_orphan_http_status": 404
+    },
+    "post_pitr_reverse_orphan_vm_reconciliation": {
+      "grace_window_ms": 30000,
+      "poll1_t0_orphan_reaps": 0,
+      "poll2_within_grace_15s_orphan_reaps": 0,
+      "poll3_past_grace_31s_orphan_reaps": 1,
+      "poll3_reap_target": "sb-post-pitr-orphan",
+      "poll3_reap_reason": "missing_from_db_pitr_rollback",
+      "poll4_after_worker_destroy_orphan_reaps": 0,
+      "authoritative_live_harmed": false,
+      "in_flight_creating_harmed": false,
+      "prometheus_orphan_reaps_issued_total": 1,
+      "prometheus_orphan_reaps_confirmed_total": 1
+    },
+    "ilvm_and_rust_formal_verification": {
+      "spec": "formal/ilvm/orphan_vm_reconcile.ilvm",
+      "states_explored": 20,
+      "edges_explored": 35,
+      "ilvm_mutants_killed": 13,
+      "ilvm_mutants_total": 13,
+      "u64_bound_clipped": false,
+      "invariants": ["INV-S39", "INV-L26"]
+    }
+  }
+}

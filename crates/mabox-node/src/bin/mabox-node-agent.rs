@@ -475,6 +475,7 @@ impl ControlTransport for HttpControlTransport {
             host_zram: request.host_zram,
             attestation_public_key: request.attestation_public_key,
             in_flight_operation_ids: request.in_flight_operation_ids,
+            live_sandboxes: request.live_sandboxes,
         };
         let mut guard = self.poll_client.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || {
@@ -492,6 +493,7 @@ impl ControlTransport for HttpControlTransport {
                     artifact_prewarms: resp.artifact_prewarms,
                     private_networks: resp.private_networks,
                     cache_nodes: resp.cache_nodes,
+                    orphan_reaps: resp.orphan_reaps,
                 })
                 .map_err(|error| error.to_string())
         })
@@ -2712,6 +2714,8 @@ struct NodePollResponse {
     private_networks: Vec<mabox_control::NodePrivateNetworkSync>,
     #[serde(default)]
     cache_nodes: Vec<CacheNodeInfo>,
+    #[serde(default)]
+    orphan_reaps: Vec<mabox_control::NodeOrphanReapDirective>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2841,6 +2845,8 @@ struct NodePollRequest {
     attestation_public_key: Option<mabox_control::AttestationPublicKey>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     in_flight_operation_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    live_sandboxes: Option<Vec<mabox_control::LiveSandboxInventoryEntry>>,
 }
 
 #[derive(Serialize)]
@@ -5602,11 +5608,13 @@ MemAvailable:   12000000 kB
             host_zram: None,
             attestation_public_key: None,
             in_flight_operation_ids: Vec::new(),
+            live_sandboxes: None,
         };
         let short_json = serde_json::to_value(&short_poll).expect("short poll JSON");
         assert!(short_json.get("wait_ms").is_none());
         assert!(short_json.get("supports_direct_exec").is_none());
         assert!(short_json.get("in_flight_operation_ids").is_none());
+        assert!(short_json.get("live_sandboxes").is_none());
 
         let long_poll = NodePollRequest {
             wait_ms: Some(25_000),
@@ -6093,6 +6101,7 @@ MemAvailable:   12000000 kB
             host_zram: None,
             attestation_public_key: None,
             in_flight_operation_ids: Vec::new(),
+            live_sandboxes: None,
         };
         let encoded = serde_json::to_value(&req).expect("serialize poll");
         assert_eq!(encoded["supports_direct_exec"], true);

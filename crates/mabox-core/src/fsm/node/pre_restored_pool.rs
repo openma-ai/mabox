@@ -716,6 +716,7 @@ mod tests {
         let mut over_slots = s1.state.clone();
         over_slots.config.max_slots = 0;
         assert!(over_slots.check_invariants().is_err());
+        assert!(PreRestoredVmPoolMachine::check_invariants(&over_slots).is_err());
 
         let mut over_ram = s1.state.clone();
         over_ram.config.max_ram_bytes = 4;

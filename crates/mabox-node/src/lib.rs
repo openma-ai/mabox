@@ -18723,14 +18723,19 @@ if os.path.exists(sock_path):
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.bind(os.path.basename(sock_path))
 s.listen(4)
-while True:
-    conn, _ = s.accept()
-    with conn:
-        while True:
-            data = conn.recv(65536)
-            if not data:
-                break
-            conn.sendall(b'HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n')
+s.settimeout(20.0)
+try:
+    while True:
+        conn, _ = s.accept()
+        with conn:
+            conn.settimeout(5.0)
+            while True:
+                data = conn.recv(65536)
+                if not data:
+                    break
+                conn.sendall(b'HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n')
+except TimeoutError:
+    pass
 ",
         );
 
@@ -18748,6 +18753,9 @@ while True:
         cfg.uffd_lazy_memory = false;
         cfg.prefer_shared_local_memory = true;
         cfg.tap_network.enabled = false;
+        let cfg_debug = format!("{cfg:?}");
+        assert!(cfg_debug.contains("pre_restored_pool_max_slots: 4"));
+        assert!(cfg_debug.contains("pre_restored_pool_max_ram_bytes"));
         let policy = SandboxPolicy::default();
         let cp = CheckpointRef::from_source("golden-src", "cp-warm-1");
 
@@ -18811,7 +18819,9 @@ while True:
             assert_eq!(rt.pre_restored_pool_stats().parked_slots, 0);
             assert_eq!(rt.pre_restored_pool_stats().pending_reseed_claims, 0);
 
-            // Attach synthetic cgroup dir to test `reclaim_sandbox_memory` + `reclaim_memory_under_pressure`.
+            // Attach synthetic cgroup dir and park 1 extra slot so `reclaim_memory_under_pressure`
+            // must evict the parked slot AND reclaim the active sandbox (count == 2), while
+            // calling it on an empty runtime must return 0.
             let cg_dir = root.join("cg-warm-hit");
             std::fs::create_dir_all(&cg_dir).expect("mkdir cg");
             std::fs::write(cg_dir.join("memory.reclaim"), "").expect("seed memory.reclaim");
@@ -18819,9 +18829,19 @@ while True:
                 rec.cgroup_dir = Some(cg_dir.clone());
             }
             assert!(rt.reclaim_sandbox_memory(&sb_hit, 64 * 1024 * 1024));
-            assert!(rt.reclaim_memory_under_pressure() >= 1);
+            assert!(
+                rt.prewarm_frozen_golden_slot(&cp, &spec(), &policy)
+                    .expect("prewarm for pressure eviction")
+            );
+            assert_eq!(rt.pre_restored_pool_stats().parked_slots, 1);
+            assert_eq!(rt.reclaim_memory_under_pressure(), 2);
+            assert_eq!(rt.pre_restored_pool_stats().parked_slots, 0);
+            assert!(rt.pre_restored_pool_stats().host_under_pressure);
             rt.clear_pre_restored_pool_pressure();
+            assert!(!rt.pre_restored_pool_stats().host_under_pressure);
             rt.destroy(&sb_hit).expect("destroy warm-hit");
+            assert_eq!(rt.reclaim_memory_under_pressure(), 0);
+            rt.clear_pre_restored_pool_pressure();
 
             // 3. Park 1 more slot and verify Drop (`shutdown_pre_restored_pool`) reaps it cleanly!
             assert!(

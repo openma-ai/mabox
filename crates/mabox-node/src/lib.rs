@@ -12438,6 +12438,7 @@ pub enum SnapshotMemoryBackendDecision {
 /// Pure Sans-I/O inputs to [`select_snapshot_memory_backend`].
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+// fvdd:allow(multi-bool-struct) reason="stateless decision inputs for pure select_snapshot_memory_backend routing table"
 pub struct SnapshotMemoryRoutingInputs {
     pub is_probe: bool,
     pub snapshot_is_2m: bool,

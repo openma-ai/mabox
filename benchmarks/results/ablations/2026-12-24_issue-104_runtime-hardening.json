@@ -1,0 +1,110 @@
+{
+  "schema_version": "1.0",
+  "run_id": "2026-12-24_issue-104_runtime-hardening",
+  "timestamp_utc": "2026-12-24T07:01:00Z",
+  "profile": "exploratory",
+  "git": {
+    "commit": "30261125",
+    "branch": "feat/issue-104-runtime-hardening",
+    "baseline_ref": "4dcfbdf6"
+  },
+  "paper_provenance": {
+    "paper_tracks": ["runtime"],
+    "issue": 104,
+    "pr": 0,
+    "baseline_ref": "4dcfbdf6",
+    "candidate_sha": "30261125",
+    "target_figure_or_table": "runtime:Issue104RuntimeHardeningAblation (OFF pre_restored_pool_max_slots=0 vs ON pre_restored_pool_max_slots=4 on real Firecracker v1.18.0 + Linux 7.0.0-1027-azure + 20-fork entropy/clock verification + 2 MiB HugePages auto-promotion/fallback + process_madvise(MADV_PAGEOUT) zram reclaim)",
+    "tenancy_sku": "Single-Host KVM Engineering Ablation (Azure Standard_D16ads_v6, Linux 7.0.0-1027-azure, Firecracker v1.18.0, 2 GiB /dev/zram0, 2 MiB hugetlbfs; non-production single-variable ablation)",
+    "storage_tier": "Local NVMe/ext4 CAS + Firecracker v1.18.0 Golden Snapshot (2 vCPU / 256 MiB for fork & warm pool; 2 vCPU / 4096 MiB for 2 MiB HugePages auto-promotion)",
+    "hardware_sku": "Azure Standard_D16ads_v6 (16 vCPU AMD EPYC 9V74, 64 GiB RAM)",
+    "virtualization_detail": "l1_nested_kvm_linux_7.0_zram_hugetlbfs",
+    "kernel_version": "7.0.0-1027-azure",
+    "region": "eastus",
+    "object_store": "local",
+    "repro_command": "Run FirecrackerRuntime release ablation on Linux 7.0 KVM with /dev/kvm, /dev/zram0 (2G), and /proc/sys/vm/nr_hugepages: (1) 20 sibling forks from 1 Golden Snapshot checking 256-bit /dev/urandom uniqueness & CLOCK_REALTIME drift; (2) pre_restored_pool_max_slots=0 (OFF) vs 4 (ON) wake latency, frozen slot RSS, pressure eviction, and 0 leaked Firecracker processes; (3) 4096 MiB VM auto-promotion to 2 MiB HugePages vs 4 KiB fallback; (4) pidfd_open + process_madvise(MADV_PAGEOUT) reclaim on both idle subprocess and live Firecracker VM into zram0"
+  },
+  "environment": {
+    "provider": "azure",
+    "region": "eastus",
+    "instance_type": "Standard_D16ads_v6",
+    "virtualization": "l1_nested_kvm",
+    "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+    "vcpus": 16,
+    "memory_gib": 62.8,
+    "kernel": "7.0.0-1027-azure",
+    "firecracker_version": "1.18.0",
+    "object_store_provider": "local"
+  },
+  "production_checks": {
+    "postgres_normalized": false,
+    "mtls_and_token_auth": false,
+    "tap_and_nftables_firewall": false,
+    "memory_guardrail_85pct": true,
+    "real_remote_object_store": false,
+    "multi_node_private_network": false,
+    "single_hardware_profile": true
+  },
+  "pricing": {
+    "host_hourly_usd": 0.79,
+    "active_2c_2g_slots_100pct": 8
+  },
+  "suites": {
+    "fork_entropy_and_clock_safety": {
+      "firecracker_version": "v1.18.0",
+      "vmgenid_supported": true,
+      "entropy_device_supported": true,
+      "forks_tested": 20,
+      "unique_256bit_rng_count": 20,
+      "max_clock_drift_ms": 10
+    },
+    "pre_restored_frozen_vm_warm_pool": {
+      "off_max_slots": 0,
+      "on_max_slots": 4,
+      "off_samples": 18,
+      "off_restore_p50_ms": 673.88,
+      "off_restore_mean_ms": 673.96,
+      "on_samples": 4,
+      "on_wake_p50_ms": 72.23,
+      "on_wake_mean_ms": 71.34,
+      "on_wake_all_ms": [67.91, 72.12, 72.23, 73.12],
+      "wake_speedup_x": 9.45,
+      "warm_unique_rng_count": 4,
+      "parked_slots_before_claim": 4,
+      "avg_frozen_slot_rss_mib": 3.38,
+      "evicted_on_pressure": 2,
+      "conservation_spawned": 6,
+      "conservation_claimed": 4,
+      "conservation_reaped": 2,
+      "conservation_parked_after_evict": 0,
+      "leaked_firecracker_procs_after_drop": 0
+    },
+    "workload_tiered_2m_hugepages": {
+      "guest_memory_mib": 4096,
+      "host_has_free_2m_when_reserved": true,
+      "free_2m_pages_before": 2100,
+      "free_2m_pages_during_4g_vm": 2087,
+      "consumed_2m_pages": 13,
+      "free_2m_pages_after_destroy": 2100,
+      "host_has_free_2m_when_zero": false,
+      "fallback_4k_exec_ok": true
+    },
+    "process_madvise_madv_pageout_zram_reclaim": {
+      "subprocess_bytes_advised": 67108864,
+      "subprocess_vmas_advised": 2,
+      "subprocess_rss_before_kb": 76256,
+      "subprocess_rss_after_kb": 10828,
+      "subprocess_rss_reduction_pct": 85.8,
+      "subprocess_swap_before_kb": 0,
+      "subprocess_swap_after_kb": 65428,
+      "firecracker_bytes_advised": 67108864,
+      "firecracker_vmas_advised": 3,
+      "firecracker_rss_before_kb": 118240,
+      "firecracker_rss_after_kb": 77596,
+      "firecracker_rss_reduction_pct": 34.4,
+      "firecracker_swap_before_kb": 0,
+      "firecracker_swap_after_kb": 40640,
+      "firecracker_alive_after_reclaim": true
+    }
+  }
+}

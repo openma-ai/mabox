@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "module": "pre_restored_vm_pool",
+  "ilvm_version": "v1.0.0",
+  "recorded_at_utc": "2026-12-24T06:40:00Z",
+  "updated_at_utc": "2026-12-24T06:40:00Z",
+  "spec_path": "formal/ilvm/pre_restored_vm_pool.ilvm",
+  "rust_fsm_path": "crates/mabox-core/src/fsm/node/pre_restored_pool.rs",
+  "paper_tracks": ["ilvm", "runtime"],
+  "issue": 104,
+  "pr": 0,
+  "invariants": {
+    "safety": [
+      "INV_NO_ILLEGAL_TRANSITION",
+      "INV_SLOT_AND_RAM_BOUND",
+      "INV_ZERO_LEAK_CONSERVATION",
+      "INV_ACK_SOUNDNESS",
+      "INV_CLAIM_REQUIRES_RESEED"
+    ],
+    "liveness": [
+      "LIVE_SHUTDOWN_DRAINS_ALL",
+      "LIVE_PRESSURE_DRAINS_ALL",
+      "LIVE_INVALIDATION_DRAINS_ALL",
+      "LIVE_CLAIMS_RESEED"
+    ]
+  },
+  "verification": {
+    "status": "OK",
+    "states_explored": 2527,
+    "edges_explored": 7792,
+    "truncated": false,
+    "u64_bound_clipped": false,
+    "reachable_checkpoints": ["park_frozen", "reap_frozen"],
+    "unreachable_checkpoints": 0,
+    "mutant_kill": {
+      "killed": 13,
+      "total": 13
+    }
+  },
+  "bugs_caught_by_ilvm": [],
+  "hardware_escaped_bugs": [],
+  "upstream_ilvm_feedback": [],
+  "repro_command": "ilvm check formal/ilvm/pre_restored_vm_pool.ilvm --mutate && cargo test -p mabox-core pre_restored_pool --locked && python3 scripts/check_ilvm_ci.py"
+}

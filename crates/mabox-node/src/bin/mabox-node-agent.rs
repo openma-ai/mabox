@@ -3889,6 +3889,25 @@ fn parse_overcommit_ratio(value: Option<&str>, default: f64) -> f64 {
         .unwrap_or(default)
 }
 
+fn parse_pre_restored_pool_slots_env(raw: Option<&str>) -> Result<usize, String> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(0);
+    };
+    let parsed = raw.parse::<usize>().map_err(|_| {
+        format!(
+            "invalid MABOX_PRE_RESTORED_POOL_SLOTS `{raw}` (expected integer 0..={})",
+            mabox_core::fsm::node::MAX_PRE_RESTORED_POOL_SLOTS
+        )
+    })?;
+    if parsed > mabox_core::fsm::node::MAX_PRE_RESTORED_POOL_SLOTS {
+        return Err(format!(
+            "MABOX_PRE_RESTORED_POOL_SLOTS `{parsed}` exceeds maximum {}",
+            mabox_core::fsm::node::MAX_PRE_RESTORED_POOL_SLOTS
+        ));
+    }
+    Ok(parsed)
+}
+
 fn parse_huge_pages_env(
     raw: Option<&str>,
     default: Option<HugePagesConfig>,
@@ -4157,6 +4176,10 @@ fn runtime_config(
     config.default_huge_pages = parse_huge_pages_env(
         env::var("MABOX_HUGE_PAGES").ok().as_deref(),
         preset_defaults.default_huge_pages,
+    )
+    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+    config.pre_restored_pool_max_slots = parse_pre_restored_pool_slots_env(
+        env::var("MABOX_PRE_RESTORED_POOL_SLOTS").ok().as_deref(),
     )
     .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
     config.async_checkpoint_upload = parse_bool_env_default(
@@ -5640,6 +5663,22 @@ MemAvailable:   12000000 kB
             Some(HugePagesConfig::Hugetlbfs2M)
         );
         assert!(parse_huge_pages_env(Some("4G"), None).is_err());
+
+        assert_eq!(super::parse_pre_restored_pool_slots_env(None).unwrap(), 0);
+        assert_eq!(
+            super::parse_pre_restored_pool_slots_env(Some("  ")).unwrap(),
+            0
+        );
+        assert_eq!(
+            super::parse_pre_restored_pool_slots_env(Some("4")).unwrap(),
+            4
+        );
+        assert_eq!(
+            super::parse_pre_restored_pool_slots_env(Some("32")).unwrap(),
+            32
+        );
+        assert!(super::parse_pre_restored_pool_slots_env(Some("33")).is_err());
+        assert!(super::parse_pre_restored_pool_slots_env(Some("abc")).is_err());
     }
 
     #[test]

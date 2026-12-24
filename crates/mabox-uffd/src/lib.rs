@@ -35,6 +35,12 @@ use mabox_core::fsm::ublk_uffd::{
 };
 use serde::{Deserialize, Serialize};
 
+pub mod process_reclaim;
+pub use process_reclaim::{
+    AnonVmaRange, MIN_RECLAIM_VMA_BYTES, ProcessMadviseReclaimOutcome, parse_reclaimable_anon_vmas,
+    reclaim_process_anonymous_pages,
+};
+
 /// Default guest memory page size in bytes (4 KiB).
 pub const DEFAULT_PAGE_SIZE: usize = 4096;
 

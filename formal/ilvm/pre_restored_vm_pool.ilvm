@@ -1,0 +1,196 @@
+// First-Principles ILVM v1.0 specification: Speculative Pre-Restored Frozen
+// MicroVM Warm Pool for Hot Golden Snapshots (Issue #104).
+//
+// Universal safety & liveness invariants:
+//   1. `INV_NO_ILLEGAL_TRANSITION`: Every flow enforces its precondition guards
+//      fail-closed (no parking under pressure/invalidation/shutdown/full cap,
+//      no claiming invalidated/shutdown/empty pool, no clearing pressure/invalidation
+//      before all parked slots are reaped).
+//   2. `INV_SLOT_AND_RAM_BOUND`: Parked frozen VM slots and accounted host RAM
+//      never exceed the configured bounded caps (`max_slots`, `max_ram_units`).
+//   3. `INV_ZERO_LEAK_CONSERVATION`: Every spawned frozen microVM slot is
+//      strictly accounted for as either parked, claimed into an active sandbox,
+//      or deterministically reaped (`parked + claimed + reaped == spawned`).
+//   4. `INV_ACK_SOUNDNESS`: Acknowledged parks and reaps never exceed actual
+//      applied kernel spawn/reap effects (kills skip-effect and optimistic
+//      ambiguous-as-ok mutants).
+//   5. `INV_CLAIM_REQUIRES_RESEED`: Claiming a pre-restored frozen VM always
+//      routes into the synchronous post-restore entropy/clock reseed barrier
+//      (`pending_reseed_claims <= claimed_total`).
+//   6. `LIVE_SHUTDOWN_DRAINS_ALL`, `LIVE_PRESSURE_DRAINS_ALL`,
+//      `LIVE_INVALIDATION_DRAINS_ALL`, `LIVE_CLAIMS_RESEED`: Under shutdown,
+//      host memory pressure, or Golden Snapshot invalidation, all parked slots
+//      deterministically drain to zero with zero leaked processes/TAPs/UFFD.
+
+module pre_restored_vm_pool version 1
+
+state PreRestoredVmPool {
+  parked_slots: u64 = 0,
+  used_ram_units: u64 = 0,
+  max_slots: u64 = 2,
+  max_ram_units: u64 = 2,
+  spawned_total: u64 = 0,
+  park_acks: u64 = 0,
+  claimed_total: u64 = 0,
+  reaped_total: u64 = 0,
+  reap_acks: u64 = 0,
+  pending_reseed_claims: u64 = 0,
+  host_under_pressure: bool = false,
+  key_invalidated: bool = false,
+  shutting_down: bool = false,
+  ever_illegal_transition: bool = false,
+}
+
+effects {
+  mutating spawn_frozen_vm() -> ()
+    apply {
+      if !host_under_pressure && !key_invalidated && !shutting_down && parked_slots < max_slots && used_ram_units < max_ram_units && spawned_total < 3 {
+        parked_slots = parked_slots + 1;
+        used_ram_units = used_ram_units + 1;
+        spawned_total = spawned_total + 1;
+      }
+    };
+  mutating reap_frozen_vm() -> ()
+    apply {
+      if parked_slots > 0 && used_ram_units > 0 {
+        parked_slots = parked_slots - 1;
+        used_ram_units = used_ram_units - 1;
+        reaped_total = reaped_total + 1;
+      }
+    };
+}
+
+invariant INV_NO_ILLEGAL_TRANSITION "Pool flows enforce fail-closed guards on every state transition" {
+  ever_illegal_transition == false
+}
+
+invariant INV_SLOT_AND_RAM_BOUND "Parked slots and accounted host RAM stay strictly within bounded caps" {
+  parked_slots <= max_slots &&
+  used_ram_units <= max_ram_units &&
+  used_ram_units == parked_slots
+}
+
+invariant INV_ZERO_LEAK_CONSERVATION "Every spawned frozen microVM slot is parked, claimed, or reaped (zero leaked VMs/TAPs/UFFD)" {
+  parked_slots + claimed_total + reaped_total == spawned_total
+}
+
+invariant INV_ACK_SOUNDNESS "Acknowledged parks and reaps require underlying spawn/reap effects to have actually applied" {
+  park_acks <= spawned_total &&
+  reap_acks <= reaped_total
+}
+
+invariant INV_CLAIM_REQUIRES_RESEED "Pending post-restore reseed count never exceeds total claimed slots" {
+  pending_reseed_claims <= claimed_total
+}
+
+eventually strong_fair LIVE_SHUTDOWN_DRAINS_ALL "Pool shutdown deterministically reaps every parked frozen microVM" {
+  shutting_down ~> (parked_slots == 0 && used_ram_units == 0)
+}
+
+eventually strong_fair LIVE_PRESSURE_DRAINS_ALL "Host memory pressure deterministically reclaims every parked frozen microVM" {
+  host_under_pressure ~> (parked_slots == 0 && used_ram_units == 0)
+}
+
+eventually strong_fair LIVE_INVALIDATION_DRAINS_ALL "Golden snapshot invalidation deterministically evicts stale parked frozen microVMs" {
+  key_invalidated ~> (parked_slots == 0 && used_ram_units == 0)
+}
+
+eventually strong_fair LIVE_CLAIMS_RESEED "Every claimed pre-restored microVM completes its post-restore reseed barrier" {
+  pending_reseed_claims > 0 ~> pending_reseed_claims == 0
+}
+
+flow park_slot() requires !host_under_pressure && !key_invalidated && !shutting_down && parked_slots < max_slots && used_ram_units < max_ram_units && spawned_total < 3 {
+  if host_under_pressure || key_invalidated || shutting_down || parked_slots >= max_slots || used_ram_units >= max_ram_units || spawned_total >= 3 {
+    ever_illegal_transition = true;
+    return Err("illegal_park");
+  }
+  @park_frozen
+  perform spawn_frozen_vm() on {
+    Rejected | Ambiguous => {
+      return Err("spawn_aborted_clean");
+    }
+  };
+  park_acks = park_acks + 1;
+  return Ok();
+}
+
+flow claim_slot() requires !key_invalidated && !shutting_down && parked_slots > 0 && used_ram_units > 0 {
+  if key_invalidated || shutting_down || parked_slots == 0 || used_ram_units == 0 {
+    ever_illegal_transition = true;
+    return Err("illegal_claim");
+  }
+  parked_slots = parked_slots - 1;
+  used_ram_units = used_ram_units - 1;
+  claimed_total = claimed_total + 1;
+  pending_reseed_claims = pending_reseed_claims + 1;
+  return Ok();
+}
+
+flow complete_claim_reseed() requires pending_reseed_claims > 0 {
+  if pending_reseed_claims == 0 {
+    ever_illegal_transition = true;
+    return Err("illegal_reseed");
+  }
+  pending_reseed_claims = pending_reseed_claims - 1;
+  return Ok();
+}
+
+flow evict_one_slot() requires parked_slots > 0 && used_ram_units > 0 {
+  if parked_slots == 0 || used_ram_units == 0 {
+    ever_illegal_transition = true;
+    return Err("illegal_evict");
+  }
+  @reap_frozen
+  perform reap_frozen_vm() on {
+    Rejected | Ambiguous => {
+      return Err("reap_retry");
+    }
+  };
+  reap_acks = reap_acks + 1;
+  return Ok();
+}
+
+flow enter_pressure() requires !host_under_pressure && !shutting_down && parked_slots > 0 {
+  if host_under_pressure || shutting_down || parked_slots == 0 {
+    ever_illegal_transition = true;
+    return Err("illegal_enter_pressure");
+  }
+  host_under_pressure = true;
+  return Ok();
+}
+
+flow clear_pressure() requires host_under_pressure && parked_slots == 0 && !shutting_down {
+  if !host_under_pressure || parked_slots != 0 || shutting_down {
+    ever_illegal_transition = true;
+    return Err("illegal_clear_pressure");
+  }
+  host_under_pressure = false;
+  return Ok();
+}
+
+flow invalidate_key() requires !key_invalidated && !shutting_down && parked_slots > 0 {
+  if key_invalidated || shutting_down || parked_slots == 0 {
+    ever_illegal_transition = true;
+    return Err("illegal_invalidate");
+  }
+  key_invalidated = true;
+  return Ok();
+}
+
+flow clear_invalidation() requires key_invalidated && parked_slots == 0 && !shutting_down {
+  if !key_invalidated || parked_slots != 0 || shutting_down {
+    ever_illegal_transition = true;
+    return Err("illegal_clear_invalidation");
+  }
+  key_invalidated = false;
+  return Ok();
+}
+
+flow begin_shutdown() requires !shutting_down {
+  if shutting_down {
+    ever_illegal_transition = true;
+    return Err("illegal_shutdown");
+  }
+  shutting_down = true;
+  return Ok();
+}

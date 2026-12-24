@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "module": "orphan_vm_reconcile",
+  "ilvm_version": "v1.0.0",
+  "recorded_at_utc": "2026-12-24T10:05:00Z",
+  "updated_at_utc": "2026-12-24T10:05:00Z",
+  "spec_path": "formal/ilvm/orphan_vm_reconcile.ilvm",
+  "rust_fsm_path": "crates/mabox-core/src/fsm/node/orphan_reconcile.rs",
+  "paper_tracks": ["ilvm", "control_plane"],
+  "issue": 196,
+  "pr": 317,
+  "invariants": {
+    "safety": [
+      "INV_NO_ILLEGAL_TRANSITION",
+      "INV_NEVER_REAP_SAFE_VM",
+      "INV_GRACE_AND_POLLS_REQUIRED",
+      "INV_FENCE_AND_ACK_SOUNDNESS"
+    ],
+    "liveness": [
+      "LIVE_POST_PITR_ORPHAN_REAPED"
+    ]
+  },
+  "verification": {
+    "status": "OK",
+    "states_explored": 20,
+    "edges_explored": 35,
+    "truncated": false,
+    "u64_bound_clipped": false,
+    "reachable_checkpoints": ["destroy_orphan"],
+    "unreachable_checkpoints": 0,
+    "mutant_kill": {
+      "killed": 13,
+      "total": 13
+    }
+  },
+  "bugs_caught_by_ilvm": [],
+  "hardware_escaped_bugs": [],
+  "upstream_ilvm_feedback": [],
+  "repro_command": "ilvm check formal/ilvm/orphan_vm_reconcile.ilvm --mutate && cargo test -p mabox-core orphan_reconcile --locked && python3 scripts/check_ilvm_ci.py"
+}

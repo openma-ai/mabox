@@ -117,7 +117,6 @@ impl ControlTransport for InProcessControlTransport {
                 trusted_tenant_scope: request.trusted_tenant_scope,
                 attestation_public_key: None,
                 in_flight_operation_ids: request.in_flight_operation_ids,
-                live_sandboxes: request.live_sandboxes,
             })
             .await
             .map_err(|error| error.to_string())?;
@@ -133,7 +132,7 @@ impl ControlTransport for InProcessControlTransport {
             artifact_prewarms: out.artifact_prewarms,
             private_networks: out.private_networks,
             cache_nodes: out.cache_nodes,
-            orphan_reaps: out.orphan_reaps,
+            orphan_reaps: Vec::new(),
         })
     }
 

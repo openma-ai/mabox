@@ -191,6 +191,13 @@ pub struct TypedPollOutcome {
     pub artifact_prewarms: Vec<crate::NodeArtifactPrewarmDispatch>,
     pub private_networks: Vec<crate::NodePrivateNetworkSync>,
     pub cache_nodes: Vec<crate::CacheNodeInfo>,
+}
+
+/// Typed result of an in-process node poll carrying reverse orphan-VM
+/// reconciliation directives (`ControlServer::poll_node_with_inventory_typed`).
+#[derive(Clone, Debug, Default)]
+pub struct TypedPollOutcomeWithOrphans {
+    pub poll: TypedPollOutcome,
     pub orphan_reaps: Vec<crate::NodeOrphanReapDirective>,
 }
 
@@ -3306,6 +3313,13 @@ pub struct TypedNodePoll {
     pub preserved_sandboxes: Vec<String>,
     pub supports_direct_exec: bool,
     pub in_flight_operation_ids: Vec<String>,
+}
+
+/// Typed in-process node poll request that optionally attaches the worker's
+/// periodic live sandbox inventory snapshot for reverse orphan-VM reconciliation.
+#[derive(Clone, Debug, Default)]
+pub struct TypedNodePollWithInventory {
+    pub poll: TypedNodePoll,
     pub live_sandboxes: Option<Vec<crate::LiveSandboxInventoryEntry>>,
 }
 
@@ -3689,9 +3703,72 @@ impl ControlServer {
             preserved_sandboxes: req.preserved_sandboxes,
             supports_direct_exec: req.supports_direct_exec,
             in_flight_operation_ids: req.in_flight_operation_ids,
-            live_sandboxes: req.live_sandboxes,
+            live_sandboxes: None,
         };
         poll_repository_async(self.repo.as_ref(), &self.config, &self.runtime, poll).await
+    }
+
+    /// Executes a typed in-process node poll with optional live sandbox
+    /// inventory for post-PITR reverse orphan-VM reconciliation (#196).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] if the node id is invalid or persistence fails.
+    pub async fn poll_node_with_inventory_typed(
+        &self,
+        req: TypedNodePollWithInventory,
+    ) -> Result<TypedPollOutcomeWithOrphans, ControlError> {
+        let base = req.poll;
+        let poll = NodePollRequest {
+            node_id: base.node_id,
+            capacity_cpu: base.capacity_cpu,
+            capacity_memory_mib: base.capacity_memory_mib,
+            now_unix_ms: base.now_unix_ms,
+            registration_token: self.config.node_registration_token.clone(),
+            restarted: base.restarted,
+            wait_ms: base.wait_ms,
+            physical_cpu: base.physical_cpu,
+            physical_memory_mib: base.physical_memory_mib,
+            host_memory_used_pct: base.host_memory_used_pct,
+            host_cpu_used_pct: base.host_cpu_used_pct,
+            preempting: base.preempting,
+            pool: base.pool,
+            availability_zone: base.availability_zone,
+            role: base.role,
+            active_ingress_sandboxes: base.active_ingress_sandboxes,
+            recent_activity_sandboxes: base.recent_activity_sandboxes,
+            cached_artifacts: base.cached_artifacts,
+            peer_advertise_addr: base.peer_advertise_addr,
+            mesh_advertise_addr: base.mesh_advertise_addr,
+            release_id: base.release_id,
+            agent_version: base.agent_version,
+            supported_compat_classes: base.supported_compat_classes,
+            reattach_capable: base.reattach_capable,
+            isolation_classes: base.isolation_classes,
+            capabilities: base.capabilities,
+            capacity_cpu_millicores: base.capacity_cpu_millicores,
+            capacity_gpus: base.capacity_gpus,
+            gpu_model: base.gpu_model,
+            gpu_vram_mib: base.gpu_vram_mib,
+            cuda_driver_version: base.cuda_driver_version,
+            gpu_arch: base.gpu_arch,
+            cuda_checkpoint_available: base.cuda_checkpoint_available,
+            trusted_tenant_scope: base.trusted_tenant_scope,
+            host_zram: base.host_zram,
+            attestation_public_key: base.attestation_public_key,
+            reattach_mode: base.reattach_mode,
+            reattached_sandboxes: base
+                .reattached_sandboxes
+                .into_iter()
+                .map(ReattachedSandboxWire::Verified)
+                .collect(),
+            preserved_sandboxes: base.preserved_sandboxes,
+            supports_direct_exec: base.supports_direct_exec,
+            in_flight_operation_ids: base.in_flight_operation_ids,
+            live_sandboxes: req.live_sandboxes,
+        };
+        poll_node_with_orphan_reconcile_async(self.repo.as_ref(), &self.config, &self.runtime, poll)
+            .await
     }
 
     /// Commits a fenced emergency preemption checkpoint directly in-process
@@ -16728,7 +16805,7 @@ async fn dispatch_repository_async(
                 let pool = normalize_pool_id(&req.pool).to_owned();
                 let node_id = req.node_id.clone();
                 let poll_now_ms = req.now_unix_ms;
-                match poll_repository_async(repo, config, runtime, req).await {
+                match poll_node_with_orphan_reconcile_async(repo, config, runtime, req).await {
                     Ok(out) => {
                         let cutoff = poll_now_ms.saturating_sub(EDGE_HEARTBEAT_TTL_MS);
                         let edge_tunnel_addrs =
@@ -16742,17 +16819,17 @@ async fn dispatch_repository_async(
                         HttpResponse::json(
                             200,
                             PollView {
-                                commands: &out.commands,
-                                execs: &out.execs,
+                                commands: &out.poll.commands,
+                                execs: &out.poll.execs,
                                 edge_tunnel_addrs,
-                                template_builds: out.template_builds,
-                                checkpoint_deletes: out.checkpoint_deletes,
-                                volume_deletes: out.volume_deletes,
-                                exec_signals: out.exec_signals,
-                                data_rpcs: out.data_rpcs,
-                                artifact_prewarms: out.artifact_prewarms,
-                                private_networks: out.private_networks,
-                                cache_nodes: out.cache_nodes,
+                                template_builds: out.poll.template_builds,
+                                checkpoint_deletes: out.poll.checkpoint_deletes,
+                                volume_deletes: out.poll.volume_deletes,
+                                exec_signals: out.poll.exec_signals,
+                                data_rpcs: out.poll.data_rpcs,
+                                artifact_prewarms: out.poll.artifact_prewarms,
+                                private_networks: out.poll.private_networks,
+                                cache_nodes: out.poll.cache_nodes,
                                 orphan_reaps: out.orphan_reaps,
                             },
                         )
@@ -18180,7 +18257,6 @@ async fn poll_repository_async(
     // `Creating` sandboxes `Failed` on startup.
     if req.restarted {
         runtime.route_cache.invalidate_node(node.as_str());
-        runtime.clear_orphan_reconciler_for_node(node.as_str());
         let changed = if req.reattach_mode.as_deref() == Some("verified_shims") {
             let verified: Vec<crate::ReattachedSandbox> = req
                 .reattached_sandboxes
@@ -18280,21 +18356,9 @@ async fn poll_repository_async(
         )
         .await;
     }
-    let orphan_reaps = if let Some(live_entries) = req.live_sandboxes.as_deref() {
-        reconcile_node_live_inventory_async(
-            repo,
-            runtime,
-            node.as_str(),
-            live_entries,
-            req.now_unix_ms,
-        )
-        .await?
-    } else {
-        Vec::new()
-    };
-    // Never hold a Spot-preempting, draining, or orphan-reaping worker in long-poll
-    // sleep so preemption drain and post-PITR orphan cleanup fire immediately.
-    let wait_ms = if is_preempting || runtime.is_draining() || !orphan_reaps.is_empty() {
+    // Never hold a Spot-preempting or draining control server worker in long-poll sleep
+    // so `should_fast_wake_autoscaler` and graceful drain fire immediately.
+    let wait_ms = if is_preempting || runtime.is_draining() {
         0
     } else {
         req.wait_ms.unwrap_or(0).min(MAX_LONG_POLL_WAIT_MS)
@@ -18356,7 +18420,6 @@ async fn poll_repository_async(
             artifact_prewarms,
             private_networks,
             cache_nodes,
-            orphan_reaps,
         });
     }
     let notify = runtime.node_notifier(node.as_str());
@@ -18454,7 +18517,6 @@ async fn poll_repository_async(
                 artifact_prewarms,
                 private_networks,
                 cache_nodes,
-                orphan_reaps: Vec::new(),
             });
         }
     }
@@ -18538,8 +18600,37 @@ async fn poll_repository_async(
         artifact_prewarms,
         private_networks,
         cache_nodes,
-        orphan_reaps: Vec::new(),
     })
+}
+
+async fn poll_node_with_orphan_reconcile_async(
+    repo: &dyn ControlRepository,
+    config: &ServerConfig,
+    runtime: &ServerRuntime,
+    mut req: NodePollRequest,
+) -> Result<TypedPollOutcomeWithOrphans, ControlError> {
+    let node = NodeId::new(req.node_id.clone())?;
+    if req.restarted {
+        runtime.clear_orphan_reconciler_for_node(node.as_str());
+    }
+    let live_sandboxes = req.live_sandboxes.take();
+    let orphan_reaps = if let Some(live_entries) = live_sandboxes.as_deref() {
+        reconcile_node_live_inventory_async(
+            repo,
+            runtime,
+            node.as_str(),
+            live_entries,
+            req.now_unix_ms,
+        )
+        .await?
+    } else {
+        Vec::new()
+    };
+    if !orphan_reaps.is_empty() {
+        req.wait_ms = Some(0);
+    }
+    let poll = poll_repository_async(repo, config, runtime, req).await?;
+    Ok(TypedPollOutcomeWithOrphans { poll, orphan_reaps })
 }
 
 fn is_terminal_stopped_state(desired: DesiredState, observed: SandboxStateWire) -> bool {
@@ -26330,10 +26421,6 @@ mod tests {
                     })
                     .await
                     .expect("worker poll");
-                if out.exec_signals.is_empty() && out.data_rpcs.is_empty() {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                    continue;
-                }
                 for sig in out.exec_signals {
                     handled_signals += 1;
                     let _ = srv_worker.apply_exec_signal_event_typed(ExecSignalEvent {
@@ -32845,7 +32932,6 @@ mod tests {
                 {
                     break cmd;
                 }
-                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
@@ -35835,7 +35921,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn post_pitr_reverse_orphan_vm_reconciliation_e2e_issue_196() {
-        use super::TypedNodePoll;
+        use super::{TypedNodePoll, TypedNodePollWithInventory};
         use std::time::{Duration, Instant};
 
         let dir =
@@ -35936,36 +36022,56 @@ mod tests {
             },
         ];
         let p1 = server
-            .poll_node_all_typed(TypedNodePoll {
-                node_id: "node-1".to_owned(),
-                capacity_cpu: 8,
-                capacity_memory_mib: 16_384,
-                now_unix_ms: 10_000,
+            .poll_node_with_inventory_typed(TypedNodePollWithInventory {
+                poll: TypedNodePoll {
+                    node_id: "node-1".to_owned(),
+                    capacity_cpu: 8,
+                    capacity_memory_mib: 16_384,
+                    now_unix_ms: 10_000,
+                    ..TypedNodePoll::default()
+                },
                 live_sandboxes: Some(inv_poll.clone()),
-                ..TypedNodePoll::default()
             })
             .await
             .expect("poll 1");
         assert_eq!(p1.orphan_reaps, Vec::new());
+        assert!(
+            !p1.poll.commands.is_empty(),
+            "poll_node_with_inventory_typed must still deliver pending commands"
+        );
+        let create_op_id = p1.poll.commands[0].request.command.operation_id.clone();
 
-        // Poll 2 at t=11_500 (< 2_000 ms grace): STILL zero reaps!
+        // Poll 2 at t=11_500 (< 2_000 ms grace): STILL zero reaps, and with
+        // `wait_ms: Some(150)` and all existing commands in-flight it must honor
+        // long-poll wait (proving `if !orphan_reaps.is_empty()` is not unconditionally true).
+        let wait_started = Instant::now();
         let p2 = server
-            .poll_node_all_typed(TypedNodePoll {
-                node_id: "node-1".to_owned(),
-                capacity_cpu: 8,
-                capacity_memory_mib: 16_384,
-                now_unix_ms: 11_500,
+            .poll_node_with_inventory_typed(TypedNodePollWithInventory {
+                poll: TypedNodePoll {
+                    node_id: "node-1".to_owned(),
+                    capacity_cpu: 8,
+                    capacity_memory_mib: 16_384,
+                    now_unix_ms: 11_500,
+                    wait_ms: Some(150),
+                    in_flight_operation_ids: vec![create_op_id.clone()],
+                    ..TypedNodePoll::default()
+                },
                 live_sandboxes: Some(inv_poll.clone()),
-                ..TypedNodePoll::default()
             })
             .await
             .expect("poll 2");
         assert_eq!(p2.orphan_reaps, Vec::new());
+        assert!(
+            wait_started.elapsed() >= Duration::from_millis(80),
+            "non-reaping poll must preserve long-poll wait_ms"
+        );
 
         // Poll 3 over HTTP `/v1/node/poll` at t=12_000 (>= 2_000 ms grace, wait_ms=5000):
-        // MUST bypass long-poll wait immediately and issue DestroyOrphan ONLY for
-        // `sb-pitr-orphan` (missing) and `sb-auth@gen99` (stale generation) — NEVER
-        // for `sb-auth@gen1` (authoritative) or `sb-creating-inflight` (`in_flight: true`)!
+        // With `create_op_id` still in-flight (no other pending commands), it MUST
+        // bypass long-poll wait immediately solely because `orphan_reaps` is non-empty,
+        // and issue DestroyOrphan ONLY for `sb-pitr-orphan` (missing) and
+        // `sb-auth@gen99` (stale generation) — NEVER for `sb-auth@gen1` (authoritative)
+        // or `sb-creating-inflight` (`in_flight: true`)!
         let started = Instant::now();
         let http_resp = server
             .dispatch_async(
@@ -35978,6 +36084,7 @@ mod tests {
                     "capacity_memory_mib": 16384,
                     "now_unix_ms": 12000,
                     "wait_ms": 5000,
+                    "in_flight_operation_ids": [create_op_id],
                     "live_sandboxes": inv_poll,
                 }))
                 .unwrap(),
@@ -36007,18 +36114,20 @@ mod tests {
 
         // Poll 4 at t=13_000: worker reaped both orphans and now reports only `sb-auth@live`.
         let p4 = server
-            .poll_node_all_typed(TypedNodePoll {
-                node_id: "node-1".to_owned(),
-                capacity_cpu: 8,
-                capacity_memory_mib: 16_384,
-                now_unix_ms: 13_000,
+            .poll_node_with_inventory_typed(TypedNodePollWithInventory {
+                poll: TypedNodePoll {
+                    node_id: "node-1".to_owned(),
+                    capacity_cpu: 8,
+                    capacity_memory_mib: 16_384,
+                    now_unix_ms: 13_000,
+                    ..TypedNodePoll::default()
+                },
                 live_sandboxes: Some(vec![crate::LiveSandboxInventoryEntry {
                     sandbox: "sb-auth".to_owned(),
                     generation: auth_rec.runtime_generation,
                     fence_token: auth_rec.fence_token,
                     in_flight: false,
                 }]),
-                ..TypedNodePoll::default()
             })
             .await
             .expect("poll 4");
@@ -36031,35 +36140,39 @@ mod tests {
 
         // Verify `restarted: true` clears pending suspect state for that node.
         let _ = server
-            .poll_node_all_typed(TypedNodePoll {
-                node_id: "node-1".to_owned(),
-                capacity_cpu: 8,
-                capacity_memory_mib: 16_384,
-                now_unix_ms: 20_000,
+            .poll_node_with_inventory_typed(TypedNodePollWithInventory {
+                poll: TypedNodePoll {
+                    node_id: "node-1".to_owned(),
+                    capacity_cpu: 8,
+                    capacity_memory_mib: 16_384,
+                    now_unix_ms: 20_000,
+                    ..TypedNodePoll::default()
+                },
                 live_sandboxes: Some(vec![crate::LiveSandboxInventoryEntry {
                     sandbox: "sb-ephemeral-suspect".to_owned(),
                     generation: 1,
                     fence_token: 50,
                     in_flight: false,
                 }]),
-                ..TypedNodePoll::default()
             })
             .await
             .expect("seed suspect");
         let after_restart = server
-            .poll_node_all_typed(TypedNodePoll {
-                node_id: "node-1".to_owned(),
-                capacity_cpu: 8,
-                capacity_memory_mib: 16_384,
-                now_unix_ms: 25_000,
-                restarted: true,
+            .poll_node_with_inventory_typed(TypedNodePollWithInventory {
+                poll: TypedNodePoll {
+                    node_id: "node-1".to_owned(),
+                    capacity_cpu: 8,
+                    capacity_memory_mib: 16_384,
+                    now_unix_ms: 25_000,
+                    restarted: true,
+                    ..TypedNodePoll::default()
+                },
                 live_sandboxes: Some(vec![crate::LiveSandboxInventoryEntry {
                     sandbox: "sb-ephemeral-suspect".to_owned(),
                     generation: 1,
                     fence_token: 50,
                     in_flight: false,
                 }]),
-                ..TypedNodePoll::default()
             })
             .await
             .expect("restart poll");

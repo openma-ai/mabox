@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily WAL-G Base Backup Timer for Control-Plane PostgreSQL (#196)
+Documentation=https://github.com/openma-ai/mabox
+
+[Timer]
+OnCalendar=*-*-* 03:00:00
+RandomizedDelaySec=900
+Persistent=true
+Unit=mabox-pg-walg-backup.service
+
+[Install]
+WantedBy=timers.target

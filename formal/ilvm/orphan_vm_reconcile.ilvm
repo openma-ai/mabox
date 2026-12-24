@@ -1,0 +1,196 @@
+// First-Principles ILVM v1.0 specification: Post-PITR Reverse Orphan-VM
+// Reconciliation with Safety Grace Window & Generation Fencing (Issue #196).
+//
+// Universal safety & liveness invariants:
+//   1. `INV_NO_ILLEGAL_TRANSITION`: Every flow enforces fail-closed guards on
+//      every state transition (`ever_illegal_transition == false`).
+//   2. `INV_NEVER_REAP_SAFE_VM`: A sandbox that is authoritative in PG
+//      (`db_present == true`) or currently executing an in-flight worker create
+//      (`in_flight_create == true`) is NEVER issued `DestroyOrphan` and NEVER
+//      destroyed (`!(reap_issued && (db_present || in_flight_create))`).
+//   3. `INV_GRACE_AND_POLLS_REQUIRED`: `DestroyOrphan` is NEVER issued until
+//      BOTH consecutive missing-poll observations (`missing_polls >= 2`) AND
+//      the full safety grace window (`missing_elapsed >= 2`) have elapsed while
+//      `!db_present && !in_flight_create`.
+//   4. `INV_FENCE_AND_ACK_SOUNDNESS`: Worker destruction requires an exact
+//      `(sandbox, generation)` fence match (`reap_generation == vm_generation`),
+//      and control-plane acknowledged reaps never exceed applied kernel
+//      destructions (`reaped_total <= destroy_applied <= 1`).
+//   5. `LIVE_POST_PITR_ORPHAN_REAPED`: Any live worker VM whose DB row was
+//      rolled back by PG PITR (`pitr_rolled_back == true`) deterministically
+//      converges to destroyed and settled (`!vm_running && !reap_issued && reaped_total == 1`).
+
+module orphan_vm_reconcile version 1
+
+state OrphanVmReconcile {
+  vm_running: bool = false,
+  vm_generation: u64 = 0,
+  in_flight_create: bool = false,
+  db_present: bool = false,
+  transient_glitch: bool = false,
+  pitr_rolled_back: bool = false,
+  missing_polls: u64 = 0,
+  missing_elapsed: u64 = 0,
+  reap_issued: bool = false,
+  reap_generation: u64 = 0,
+  destroy_applied: u64 = 0,
+  reaped_total: u64 = 0,
+  ever_illegal_transition: bool = false,
+}
+
+effects {
+  mutating destroy_orphan_vm() -> ()
+    apply {
+      if vm_running && reap_issued && !in_flight_create && !db_present && !transient_glitch && reap_generation == vm_generation && destroy_applied == 0 {
+        vm_running = false;
+        destroy_applied = destroy_applied + 1;
+      }
+    };
+}
+
+invariant INV_NO_ILLEGAL_TRANSITION "Orphan reconciliation flows enforce fail-closed guards on every transition" {
+  ever_illegal_transition == false
+}
+
+invariant INV_NEVER_REAP_SAFE_VM "Authoritative DB sandboxes and in-flight creating sandboxes are never issued DestroyOrphan" {
+  !(reap_issued && (db_present || in_flight_create || transient_glitch)) &&
+  !(destroy_applied > 0 && (db_present || in_flight_create || transient_glitch))
+}
+
+invariant INV_GRACE_AND_POLLS_REQUIRED "DestroyOrphan requires both consecutive missing polls and full grace window elapsed" {
+  !reap_issued || (!vm_running || (missing_polls >= 2 && missing_elapsed >= 2 && reap_generation == vm_generation))
+}
+
+invariant INV_FENCE_AND_ACK_SOUNDNESS "Acknowledged orphan reaps never exceed applied worker VM destructions and never double-reap" {
+  reaped_total <= destroy_applied &&
+  destroy_applied <= 1 &&
+  missing_polls <= 2 &&
+  missing_elapsed <= 2
+}
+
+eventually strong_fair LIVE_POST_PITR_ORPHAN_REAPED "Every post-PITR orphan VM deterministically converges to destroyed and cleanly reaped" {
+  pitr_rolled_back ~> (!vm_running && !reap_issued && reaped_total == 1)
+}
+
+flow start_in_flight_create() requires !vm_running && !in_flight_create && !db_present && !pitr_rolled_back && vm_generation == 0 && destroy_applied == 0 {
+  if vm_running || in_flight_create || db_present || pitr_rolled_back || vm_generation != 0 || destroy_applied != 0 {
+    ever_illegal_transition = true;
+    return Err("illegal_start");
+  }
+  vm_running = true;
+  vm_generation = 1;
+  in_flight_create = true;
+  return Ok();
+}
+
+flow commit_create_in_db() requires vm_running && in_flight_create && !db_present && !pitr_rolled_back {
+  if !vm_running || !in_flight_create || db_present || pitr_rolled_back {
+    ever_illegal_transition = true;
+    return Err("illegal_commit");
+  }
+  db_present = true;
+  in_flight_create = false;
+  missing_polls = 0;
+  missing_elapsed = 0;
+  return Ok();
+}
+
+flow transient_db_glitch_begin() requires vm_running && db_present && !in_flight_create && !transient_glitch && !pitr_rolled_back && !reap_issued {
+  if !vm_running || !db_present || in_flight_create || transient_glitch || pitr_rolled_back || reap_issued {
+    ever_illegal_transition = true;
+    return Err("illegal_glitch_begin");
+  }
+  db_present = false;
+  transient_glitch = true;
+  return Ok();
+}
+
+flow transient_db_glitch_heal() requires vm_running && !db_present && transient_glitch && !pitr_rolled_back && !reap_issued {
+  if !vm_running || db_present || !transient_glitch || pitr_rolled_back || reap_issued {
+    ever_illegal_transition = true;
+    return Err("illegal_glitch_heal");
+  }
+  db_present = true;
+  transient_glitch = false;
+  return Ok();
+}
+
+flow pitr_rollback_db() requires vm_running && db_present && !in_flight_create && !transient_glitch && !pitr_rolled_back {
+  if !vm_running || !db_present || in_flight_create || transient_glitch || pitr_rolled_back {
+    ever_illegal_transition = true;
+    return Err("illegal_rollback");
+  }
+  db_present = false;
+  pitr_rolled_back = true;
+  return Ok();
+}
+
+flow poll_observe_safe() requires vm_running && (db_present || in_flight_create) && (missing_polls > 0 || missing_elapsed > 0) {
+  if !vm_running || (!db_present && !in_flight_create) {
+    ever_illegal_transition = true;
+    return Err("illegal_safe_poll");
+  }
+  missing_polls = 0;
+  missing_elapsed = 0;
+  return Ok();
+}
+
+flow poll_observe_missing() requires vm_running && !db_present && !in_flight_create && !reap_issued && missing_polls < 2 && (!transient_glitch || missing_polls == 0) {
+  if !vm_running || db_present || in_flight_create || reap_issued || missing_polls >= 2 || (transient_glitch && missing_polls > 0) {
+    ever_illegal_transition = true;
+    return Err("illegal_missing_poll");
+  }
+  missing_polls = missing_polls + 1;
+  return Ok();
+}
+
+flow advance_grace_clock() requires vm_running && !db_present && !in_flight_create && !reap_issued && missing_polls > 0 && missing_elapsed < 2 && (!transient_glitch || missing_elapsed == 0) {
+  if !vm_running || db_present || in_flight_create || reap_issued || missing_polls == 0 || missing_elapsed >= 2 || (transient_glitch && missing_elapsed > 0) {
+    ever_illegal_transition = true;
+    return Err("illegal_grace_tick");
+  }
+  missing_elapsed = missing_elapsed + 1;
+  return Ok();
+}
+
+flow issue_orphan_reap() requires vm_running && !db_present && !in_flight_create && !reap_issued && missing_polls >= 2 && missing_elapsed >= 2 {
+  if !vm_running || db_present || in_flight_create || reap_issued || missing_polls < 2 || missing_elapsed < 2 {
+    ever_illegal_transition = true;
+    return Err("illegal_issue_reap");
+  }
+  reap_issued = true;
+  reap_generation = vm_generation;
+  return Ok();
+}
+
+flow worker_execute_orphan_reap() requires vm_running && reap_issued && !in_flight_create && !db_present && !transient_glitch && reap_generation == vm_generation {
+  if !vm_running || !reap_issued || in_flight_create || db_present || transient_glitch || reap_generation != vm_generation {
+    ever_illegal_transition = true;
+    return Err("illegal_worker_reap");
+  }
+  @destroy_orphan
+  perform destroy_orphan_vm() on {
+    Rejected | Ambiguous => {
+      return Err("reap_retry");
+    }
+  };
+  reap_issued = false;
+  reap_generation = 0;
+  missing_polls = 0;
+  missing_elapsed = 0;
+  reaped_total = reaped_total + 1;
+  return Ok();
+}
+
+flow poll_confirm_reaped() requires !vm_running && reap_issued && reaped_total < destroy_applied {
+  if vm_running || !reap_issued || reaped_total >= destroy_applied {
+    ever_illegal_transition = true;
+    return Err("illegal_confirm_reaped");
+  }
+  reap_issued = false;
+  reap_generation = 0;
+  missing_polls = 0;
+  missing_elapsed = 0;
+  reaped_total = reaped_total + 1;
+  return Ok();
+}

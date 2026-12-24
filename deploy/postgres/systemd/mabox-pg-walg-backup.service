@@ -1,0 +1,16 @@
+[Unit]
+Description=Mabox Control-Plane PostgreSQL WAL-G Base Backup (Primary Only, #196)
+Documentation=https://github.com/openma-ai/mabox
+After=network-online.target mabox-control-pg.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=postgres
+Group=postgres
+EnvironmentFile=-/etc/mabox/walg-backup.env
+ExecStart=/opt/mabox/postgres/walg-backup-primary.sh
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+TimeoutStartSec=7200

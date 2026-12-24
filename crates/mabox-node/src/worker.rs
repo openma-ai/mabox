@@ -26,12 +26,12 @@ use mabox_control::{
     ATTESTATION_SCHEMA_VERSION, AttestationKind, AttestationPublicKey, AttestationSigner,
     CheckpointDeleteEvent, CheckpointDurabilityEvent, CheckpointRef as ControlCheckpointRef,
     CheckpointRemoteState, DataRpcResultPayload, EmergencyCheckpointReport, ExecSignalEvent,
-    ExecutionAttestationPayload, MountKind, NodeApplyRequest, NodeCheckpointDeleteDispatch,
-    NodeCommand, NodeCommandKind, NodeDataRpcDispatch, NodeDispatch, NodeEvent, NodeExecDispatch,
-    NodeExecRequest, NodeExecResult, NodeExecSignalDispatch, NodeTemplateBuildDispatch,
-    OutputStream, ProfileCatalog, ReattachedSandbox, SandboxDataRpcKind, SandboxStateWire,
-    TemplateBuildEvent, TemplateStatus, compute_command_digest, normalize_egress_hosts,
-    normalize_pool_id,
+    ExecutionAttestationPayload, LiveSandboxInventoryEntry, MountKind, NodeApplyRequest,
+    NodeCheckpointDeleteDispatch, NodeCommand, NodeCommandKind, NodeDataRpcDispatch, NodeDispatch,
+    NodeEvent, NodeExecDispatch, NodeExecRequest, NodeExecResult, NodeExecSignalDispatch,
+    NodeOrphanReapDirective, NodeTemplateBuildDispatch, OutputStream, ProfileCatalog,
+    ReattachedSandbox, SandboxDataRpcKind, SandboxStateWire, TemplateBuildEvent, TemplateStatus,
+    compute_command_digest, normalize_egress_hosts, normalize_pool_id,
 };
 use mabox_core::fsm::FenceStamp;
 use mabox_core::fsm::node::{
@@ -85,6 +85,7 @@ pub const DEFAULT_DRAIN_CONCURRENCY: usize = 8;
 pub const MAX_DRAIN_CONCURRENCY: usize = 64;
 
 const PRESSURE_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+const ORPHAN_INVENTORY_RECONCILE_INTERVAL: Duration = Duration::from_secs(15);
 const AFFINITY_SAFETY_RECONCILE_INTERVAL: Duration = Duration::from_secs(60);
 const DRAIN_IN_FLIGHT_WAIT: Duration = Duration::from_secs(5);
 const DIRECT_EXEC_CHUNK_COALESCE_DELAY: Duration = Duration::from_millis(40);
@@ -141,6 +142,9 @@ pub struct WorkerPollRequest {
     /// server-side long-poll (`IN_FLIGHT_LONG_POLL_CAP_MS`) that wakes in `<1ms`
     /// on newly arriving burst commands instead of forcing a 250ms local sleep.
     pub in_flight_operation_ids: Vec<String>,
+    /// Periodic bounded live-sandbox inventory snapshot for post-PITR reverse
+    /// orphan-VM reconciliation (`Issue #196`, `INV-S39`). `None` on fast polls.
+    pub live_sandboxes: Option<Vec<LiveSandboxInventoryEntry>>,
 }
 
 /// Typed poll response returned by a [`ControlTransport`].
@@ -157,6 +161,7 @@ pub struct WorkerPollResponse {
     pub artifact_prewarms: Vec<mabox_control::NodeArtifactPrewarmDispatch>,
     pub private_networks: Vec<mabox_control::NodePrivateNetworkSync>,
     pub cache_nodes: Vec<mabox_control::CacheNodeInfo>,
+    pub orphan_reaps: Vec<NodeOrphanReapDirective>,
 }
 
 /// Default timeout waiting for a target peer node to eagerly materialize and
@@ -896,6 +901,8 @@ struct WorkerShared<T> {
     prewarm_sem: Arc<Semaphore>,
     layer_store: Option<mabox_storage::LayerStore>,
     in_flight: Arc<StdMutex<HashSet<String>>>,
+    in_flight_sandboxes: Arc<StdMutex<HashMap<String, usize>>>,
+    orphan_inventory_dirty: Arc<AtomicBool>,
     completed_ops: Arc<StdMutex<CompletedOpCache>>,
     dormant_start_ops: Arc<StdMutex<HashMap<String, String>>>,
     sandbox_tenants: Arc<StdMutex<HashMap<String, String>>>,
@@ -999,6 +1006,8 @@ impl<T: Clone> Clone for WorkerShared<T> {
             prewarm_sem: Arc::clone(&self.prewarm_sem),
             layer_store: self.layer_store.clone(),
             in_flight: Arc::clone(&self.in_flight),
+            in_flight_sandboxes: Arc::clone(&self.in_flight_sandboxes),
+            orphan_inventory_dirty: Arc::clone(&self.orphan_inventory_dirty),
             completed_ops: Arc::clone(&self.completed_ops),
             dormant_start_ops: Arc::clone(&self.dormant_start_ops),
             sandbox_tenants: Arc::clone(&self.sandbox_tenants),
@@ -1287,6 +1296,8 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         prewarm_sem: Arc::new(Semaphore::new(2)),
         layer_store: shared_layer_store,
         in_flight: Arc::new(StdMutex::new(HashSet::new())),
+        in_flight_sandboxes: Arc::new(StdMutex::new(HashMap::new())),
+        orphan_inventory_dirty: Arc::new(AtomicBool::new(false)),
         completed_ops: Arc::new(StdMutex::new(CompletedOpCache::default())),
         dormant_start_ops: Arc::new(StdMutex::new(HashMap::new())),
         sandbox_tenants: Arc::new(StdMutex::new(initial_sandbox_tenants)),
@@ -1408,6 +1419,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
     // spans a full `PRESSURE_CHECK_INTERVAL` instead of microseconds (preventing
     // spurious 100% CPU soft-cordon on worker startup).
     let mut last_pressure_check = Instant::now();
+    let mut last_orphan_inventory_at = Instant::now();
     let mut last_local_gc = Instant::now();
     let local_gc_running = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut last_remote_gc = Instant::now();
@@ -1831,6 +1843,18 @@ pub async fn run_sharded_worker<T: ControlTransport>(
                 .as_ref()
                 .map(|signer| signer.public_key()),
             in_flight_operation_ids,
+            live_sandboxes: if !restarted
+                && (last_orphan_inventory_at.elapsed() >= ORPHAN_INVENTORY_RECONCILE_INTERVAL
+                    || shared.orphan_inventory_dirty.swap(false, Ordering::AcqRel))
+            {
+                last_orphan_inventory_at = Instant::now();
+                Some(snapshot_live_sandbox_inventory(
+                    &shared.active_fences,
+                    &shared.in_flight_sandboxes,
+                ))
+            } else {
+                None
+            },
         };
 
         let poll_result = if let Some(notify) = &node_notify {
@@ -2367,6 +2391,10 @@ fn dispatch_batch<T: ControlTransport>(
         if !inserted {
             continue;
         }
+        increment_in_flight_sandbox(
+            &shared.in_flight_sandboxes,
+            &dispatch.request.command.sandbox,
+        );
         dispatched_new += 1;
         let ctx = shared.clone();
         tokio::spawn(async move {
@@ -2521,7 +2549,178 @@ fn dispatch_batch<T: ControlTransport>(
         });
     }
 
+    for directive in response.orphan_reaps {
+        let op_id = format!(
+            "orphan-reap:{}:{}:{}",
+            directive.sandbox, directive.generation, directive.fence_token
+        );
+        let inserted = shared
+            .in_flight
+            .lock()
+            .is_ok_and(|mut guard| guard.insert(op_id.clone()));
+        if !inserted {
+            continue;
+        }
+        dispatched_new += 1;
+        let ctx = shared.clone();
+        tokio::spawn(async move {
+            execute_orphan_reap_directive(ctx, directive, op_id).await;
+        });
+    }
+
     dispatched_new
+}
+
+struct InFlightSandboxGuard {
+    map: Arc<StdMutex<HashMap<String, usize>>>,
+    sandbox: String,
+}
+
+impl Drop for InFlightSandboxGuard {
+    fn drop(&mut self) {
+        decrement_in_flight_sandbox(&self.map, &self.sandbox);
+    }
+}
+
+fn increment_in_flight_sandbox(map: &StdMutex<HashMap<String, usize>>, sandbox: &str) {
+    if let Ok(mut guard) = map.lock() {
+        *guard.entry(sandbox.to_owned()).or_insert(0) += 1;
+    }
+}
+
+fn decrement_in_flight_sandbox(map: &StdMutex<HashMap<String, usize>>, sandbox: &str) {
+    if let Ok(mut guard) = map.lock()
+        && let Some(count) = guard.get_mut(sandbox)
+    {
+        if *count <= 1 {
+            guard.remove(sandbox);
+        } else {
+            *count -= 1;
+        }
+    }
+}
+
+fn is_sandbox_in_flight(map: &StdMutex<HashMap<String, usize>>, sandbox: &str) -> bool {
+    map.lock()
+        .is_ok_and(|guard| guard.get(sandbox).copied().unwrap_or(0) > 0)
+}
+
+fn snapshot_live_sandbox_inventory(
+    active_fences: &StdMutex<HashMap<String, ActiveSandboxFence>>,
+    in_flight_sandboxes: &StdMutex<HashMap<String, usize>>,
+) -> Vec<LiveSandboxInventoryEntry> {
+    let mut entries: Vec<LiveSandboxInventoryEntry> =
+        active_fences.lock().map_or_default(|fences| {
+            fences
+                .iter()
+                .map(|(sandbox, fence)| LiveSandboxInventoryEntry {
+                    sandbox: sandbox.clone(),
+                    generation: fence.generation,
+                    fence_token: fence.fence_token,
+                    in_flight: is_sandbox_in_flight(in_flight_sandboxes, sandbox),
+                })
+                .collect()
+        });
+    entries.sort_by(|a, b| a.sandbox.cmp(&b.sandbox));
+    entries.truncate(mabox_core::fsm::node::MAX_LIVE_SANDBOX_INVENTORY_PER_POLL);
+    entries
+}
+
+async fn reap_fenced_orphan_sandbox_local<T: ControlTransport>(
+    ctx: &WorkerShared<T>,
+    sb_name: String,
+    expected_generation: u64,
+    expected_fence_token: u64,
+    respect_in_flight: bool,
+) -> bool {
+    let orphan_shard = Arc::clone(&ctx.shards[worker_shard_index(&sb_name, ctx.shards.len())]);
+    let owned_guard = orphan_shard.lock_owned().await;
+    let active_fences = Arc::clone(&ctx.active_fences);
+    let in_flight_sandboxes = Arc::clone(&ctx.in_flight_sandboxes);
+    let fast_handles = Arc::clone(&ctx.fast_handles);
+    let idle_reclaim_states = Arc::clone(&ctx.idle_reclaim_states);
+    let ingress_registry = ctx.ingress_registry.clone();
+    let private_mesh = ctx.private_mesh.clone();
+    let vfs_manager = ctx.vfs_manager.clone();
+    let dormant_handler = ctx.dormant_handler.clone();
+    let dormant_start_ops = Arc::clone(&ctx.dormant_start_ops);
+    let sandbox_attestation_meta = Arc::clone(&ctx.sandbox_attestation_meta);
+    tokio::task::spawn_blocking(move || {
+        let mut node = owned_guard;
+        let in_flight = respect_in_flight && is_sandbox_in_flight(&in_flight_sandboxes, &sb_name);
+        let current_fence = active_fences
+            .lock()
+            .ok()
+            .and_then(|fences| fences.get(&sb_name).map(|e| (e.generation, e.fence_token)));
+        if !mabox_core::fsm::node::should_execute_worker_orphan_reap(
+            in_flight,
+            current_fence,
+            expected_generation,
+            expected_fence_token,
+        ) {
+            return false;
+        }
+        fast_handles.pin().remove(&sb_name);
+        if let Ok(mut fences) = active_fences.lock() {
+            fences.remove(&sb_name);
+        }
+        if let Ok(mut meta_map) = sandbox_attestation_meta.lock() {
+            meta_map.remove(&sb_name);
+        }
+        remove_sandbox_idle_state(&idle_reclaim_states, &sb_name);
+        if let Some(reg) = &ingress_registry {
+            reg.unregister(&sb_name);
+        }
+        if let Some(mesh) = &private_mesh {
+            mesh.on_sandbox_stopped_immediate(&sb_name);
+        }
+        if let Some(vfs) = &vfs_manager {
+            vfs.teardown_sandbox(&sb_name, Some(expected_fence_token));
+        }
+        if let Some(handler) = &dormant_handler {
+            handler.unregister(&sb_name);
+            if let Ok(mut map) = dormant_start_ops.lock() {
+                map.remove(&sb_name);
+            }
+        }
+        if let Ok(sb_id) = SandboxId::new(sb_name) {
+            let _ = node.agent_mut().destroy(&sb_id);
+        }
+        true
+    })
+    .await
+    .unwrap_or(false)
+}
+
+async fn execute_orphan_reap_directive<T: ControlTransport>(
+    ctx: WorkerShared<T>,
+    directive: NodeOrphanReapDirective,
+    op_id: String,
+) {
+    let reaped = reap_fenced_orphan_sandbox_local(
+        &ctx,
+        directive.sandbox.clone(),
+        directive.generation,
+        directive.fence_token,
+        true,
+    )
+    .await;
+    if reaped {
+        tracing::warn!(
+            component = ctx.log_prefix,
+            node_id = %ctx.node_id,
+            sandbox_id = %directive.sandbox,
+            generation = directive.generation,
+            fence_token = directive.fence_token,
+            reason = %directive.reason,
+            "reaped post-PITR orphan VM cleanly with full resource teardown"
+        );
+        ctx.orphan_inventory_dirty.store(true, Ordering::Release);
+    }
+    if let Ok(mut guard) = ctx.in_flight.lock() {
+        guard.remove(&op_id);
+    }
+    ctx.op_done_notify.notify_one();
 }
 
 #[allow(clippy::too_many_lines)]
@@ -4467,6 +4666,10 @@ async fn execute_command_dispatch<T: ControlTransport>(
     dispatch: NodeDispatch,
     op_id: String,
 ) {
+    let _in_flight_sandbox_guard = InFlightSandboxGuard {
+        map: Arc::clone(&ctx.in_flight_sandboxes),
+        sandbox: dispatch.request.command.sandbox.clone(),
+    };
     let started_at_unix_ms = unix_now_ms();
     let command = dispatch.request.command.clone();
     let spec_template_digest = extract_template_digest_from_apply(&dispatch.request);
@@ -5430,58 +5633,13 @@ async fn execute_command_dispatch<T: ControlTransport>(
                 // Control plane already fenced this (generation, fence_token) — e.g.,
                 // a short `hard_ttl_ms` expired while the VM was still `Creating`.
                 // Immediately tear down the local VM/TAP slot if no newer fence took over.
-                let orphan_shard = Arc::clone(
-                    &ctx.shards[worker_shard_index(&sandbox_name_for_orphan, ctx.shards.len())],
-                );
-                let owned_guard = orphan_shard.lock_owned().await;
-                let active_fences = Arc::clone(&ctx.active_fences);
-                let fast_handles = Arc::clone(&ctx.fast_handles);
-                let idle_reclaim_states = Arc::clone(&ctx.idle_reclaim_states);
-                let ingress_registry = ctx.ingress_registry.clone();
-                let private_mesh = ctx.private_mesh.clone();
-                let vfs_manager = ctx.vfs_manager.clone();
-                let dormant_handler = ctx.dormant_handler.clone();
-                let dormant_start_ops = Arc::clone(&ctx.dormant_start_ops);
-                let sandbox_attestation_meta = Arc::clone(&ctx.sandbox_attestation_meta);
-                let sb_name = sandbox_name_for_orphan;
-                let _ = tokio::task::spawn_blocking(move || {
-                    let mut node = owned_guard;
-                    let still_same_fence = active_fences.lock().is_ok_and(|fences| {
-                        fences.get(&sb_name).is_some_and(|entry| {
-                            entry.generation == event_generation
-                                && entry.fence_token == event_fence_token
-                        })
-                    });
-                    if !still_same_fence {
-                        return;
-                    }
-                    fast_handles.pin().remove(&sb_name);
-                    if let Ok(mut fences) = active_fences.lock() {
-                        fences.remove(&sb_name);
-                    }
-                    if let Ok(mut meta_map) = sandbox_attestation_meta.lock() {
-                        meta_map.remove(&sb_name);
-                    }
-                    remove_sandbox_idle_state(&idle_reclaim_states, &sb_name);
-                    if let Some(reg) = &ingress_registry {
-                        reg.unregister(&sb_name);
-                    }
-                    if let Some(mesh) = &private_mesh {
-                        mesh.on_sandbox_stopped_immediate(&sb_name);
-                    }
-                    if let Some(vfs) = &vfs_manager {
-                        vfs.teardown_sandbox(&sb_name, Some(event_fence_token));
-                    }
-                    if let Some(handler) = &dormant_handler {
-                        handler.unregister(&sb_name);
-                        if let Ok(mut map) = dormant_start_ops.lock() {
-                            map.remove(&sb_name);
-                        }
-                    }
-                    if let Ok(sb_id) = SandboxId::new(sb_name) {
-                        let _ = node.agent_mut().destroy(&sb_id);
-                    }
-                })
+                let _ = reap_fenced_orphan_sandbox_local(
+                    &ctx,
+                    sandbox_name_for_orphan,
+                    event_generation,
+                    event_fence_token,
+                    false,
+                )
                 .await;
                 true
             } else {
@@ -11197,6 +11355,257 @@ mod tests {
                 CloudRemoteOciMode::Disabled,
             )
             .is_err()
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn worker_orphan_inventory_and_double_fenced_reap_issue_196() {
+        use super::*;
+        use crate::{InMemoryRuntime, LoopbackNode, ManagedRuntime, NodeAgent};
+
+        #[derive(Clone)]
+        struct NoopTransport;
+        impl ControlTransport for NoopTransport {
+            fn poll(
+                &self,
+                _: WorkerPollRequest,
+            ) -> impl Future<Output = Result<WorkerPollResponse, String>> + Send {
+                std::future::ready(Ok(WorkerPollResponse::default()))
+            }
+            fn post_event(
+                &self,
+                _: String,
+                _: String,
+                _: NodeEvent,
+                _: SandboxTelemetrySnapshot,
+            ) -> impl Future<Output = Result<(), String>> + Send {
+                std::future::ready(Ok(()))
+            }
+            fn post_exec_event(
+                &self,
+                _: String,
+                _: String,
+                _: NodeExecResult,
+            ) -> impl Future<Output = Result<(), String>> + Send {
+                std::future::ready(Ok(()))
+            }
+        }
+
+        // 1. Verify refcounted in-flight sandbox tracking + sorted inventory snapshot.
+        let in_flight_map = StdMutex::new(HashMap::new());
+        assert!(!is_sandbox_in_flight(&in_flight_map, "sb-b"));
+        increment_in_flight_sandbox(&in_flight_map, "sb-b");
+        increment_in_flight_sandbox(&in_flight_map, "sb-b");
+        assert!(is_sandbox_in_flight(&in_flight_map, "sb-b"));
+        decrement_in_flight_sandbox(&in_flight_map, "sb-b");
+        assert!(is_sandbox_in_flight(&in_flight_map, "sb-b"));
+
+        let active_fences = StdMutex::new(HashMap::from([
+            (
+                "sb-b".to_owned(),
+                ActiveSandboxFence {
+                    tenant: "acme".to_owned(),
+                    generation: 2,
+                    fence_token: 20,
+                    compat_class_id: None,
+                    checkpoint_on_shutdown: false,
+                },
+            ),
+            (
+                "sb-a".to_owned(),
+                ActiveSandboxFence {
+                    tenant: "acme".to_owned(),
+                    generation: 1,
+                    fence_token: 10,
+                    compat_class_id: None,
+                    checkpoint_on_shutdown: false,
+                },
+            ),
+        ]));
+        let inv = snapshot_live_sandbox_inventory(&active_fences, &in_flight_map);
+        assert_eq!(
+            inv,
+            vec![
+                LiveSandboxInventoryEntry {
+                    sandbox: "sb-a".to_owned(),
+                    generation: 1,
+                    fence_token: 10,
+                    in_flight: false,
+                },
+                LiveSandboxInventoryEntry {
+                    sandbox: "sb-b".to_owned(),
+                    generation: 2,
+                    fence_token: 20,
+                    in_flight: true,
+                },
+            ]
+        );
+        decrement_in_flight_sandbox(&in_flight_map, "sb-b");
+        assert!(!is_sandbox_in_flight(&in_flight_map, "sb-b"));
+
+        // 2. Verify double-fenced local orphan teardown destroys matching orphan VM
+        //    on a real LoopbackNode shard while refusing stale fences & in-flight creates.
+        let mut node = LoopbackNode::new(NodeAgent::new(ManagedRuntime::InMemory(Box::new(
+            InMemoryRuntime::new(crate::InMemoryRuntimeConfig::default()),
+        ))));
+        let sb_orphan = SandboxId::new("sb-orphan-196").expect("id");
+        let sb_creating = SandboxId::new("sb-creating-196").expect("id");
+        let test_spec = SandboxSpec {
+            image_ref: "rootfs.ext4".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        node.agent_mut()
+            .create(&sb_orphan, &test_spec)
+            .expect("create orphan");
+        node.agent_mut()
+            .create(&sb_creating, &test_spec)
+            .expect("create in-flight");
+        assert_eq!(
+            node.agent().sandbox_state(&sb_orphan),
+            Some(SandboxState::Running)
+        );
+        assert_eq!(
+            node.agent().sandbox_state(&sb_creating),
+            Some(SandboxState::Running)
+        );
+
+        let node_slot = Arc::new(AsyncMutex::new(node));
+        let shared = WorkerShared {
+            node_id: "node-196".to_owned(),
+            transport: NoopTransport,
+            shards: Arc::new(vec![Arc::clone(&node_slot)]),
+            fast_handles: Arc::new(papaya::HashMap::new()),
+            lifecycle_sem: Arc::new(Semaphore::new(4)),
+            exec_sem: Arc::new(Semaphore::new(4)),
+            prewarm_sem: Arc::new(Semaphore::new(2)),
+            layer_store: None,
+            in_flight: Arc::new(StdMutex::new(HashSet::new())),
+            in_flight_sandboxes: Arc::new(StdMutex::new(HashMap::from([(
+                "sb-creating-196".to_owned(),
+                1,
+            )]))),
+            orphan_inventory_dirty: Arc::new(AtomicBool::new(false)),
+            completed_ops: Arc::new(StdMutex::new(CompletedOpCache::default())),
+            dormant_start_ops: Arc::new(StdMutex::new(HashMap::new())),
+            sandbox_tenants: Arc::new(StdMutex::new(HashMap::new())),
+            op_done_notify: Arc::new(Notify::new()),
+            cache_scan_dirty: Arc::new(AtomicBool::new(false)),
+            profiles: ProfileCatalog::builtin(),
+            cloud_only: false,
+            cloud_artifact_rootfs: String::new(),
+            allowed_rootfs_dirs: Vec::new(),
+            log_prefix: "test-196",
+            on_sandbox_started: None,
+            ingress_registry: None,
+            on_edge_tunnel_addrs: None,
+            active_fences: Arc::new(StdMutex::new(HashMap::from([
+                (
+                    "sb-orphan-196".to_owned(),
+                    ActiveSandboxFence {
+                        tenant: "acme".to_owned(),
+                        generation: 3,
+                        fence_token: 33,
+                        compat_class_id: None,
+                        checkpoint_on_shutdown: false,
+                    },
+                ),
+                (
+                    "sb-creating-196".to_owned(),
+                    ActiveSandboxFence {
+                        tenant: "acme".to_owned(),
+                        generation: 1,
+                        fence_token: 11,
+                        compat_class_id: None,
+                        checkpoint_on_shutdown: false,
+                    },
+                ),
+            ]))),
+            idle_reclaim_states: Arc::new(StdMutex::new(HashMap::new())),
+            idle_reclaim_policy: IdleReclaimPolicy::default(),
+            warmed_affinity_keys: Arc::new(StdMutex::new(HashSet::new())),
+            peer_hints: None,
+            metrics: None,
+            dormant_handler: None,
+            vfs_manager: None,
+            private_mesh: None,
+            attestation_signer: None,
+            sandbox_attestation_meta: Arc::new(StdMutex::new(HashMap::new())),
+        };
+
+        // In-flight sandbox MUST be refused even with exact matching fence!
+        assert!(
+            !super::reap_fenced_orphan_sandbox_local(
+                &shared,
+                "sb-creating-196".to_owned(),
+                1,
+                11,
+                true
+            )
+            .await
+        );
+        assert_eq!(
+            node_slot.lock().await.agent().sandbox_state(&sb_creating),
+            Some(SandboxState::Running)
+        );
+
+        // Stale generation/fence on orphan MUST be refused!
+        assert!(
+            !super::reap_fenced_orphan_sandbox_local(
+                &shared,
+                "sb-orphan-196".to_owned(),
+                2,
+                33,
+                true
+            )
+            .await
+        );
+        assert_eq!(
+            node_slot.lock().await.agent().sandbox_state(&sb_orphan),
+            Some(SandboxState::Running)
+        );
+
+        // Exact matching directive via `dispatch_batch` MUST destroy the orphan, clear its fence,
+        // and mark `orphan_inventory_dirty` so the next poll confirms the reap cleanly!
+        let resp = WorkerPollResponse {
+            orphan_reaps: vec![NodeOrphanReapDirective {
+                sandbox: "sb-orphan-196".to_owned(),
+                generation: 3,
+                fence_token: 33,
+                reason: "missing_from_db_pitr_rollback".to_owned(),
+            }],
+            ..WorkerPollResponse::default()
+        };
+        let dispatched = super::dispatch_batch(&shared, resp);
+        assert_eq!(dispatched, 1);
+
+        // Wait briefly for the spawned reap task to finish.
+        for _ in 0..50 {
+            if shared.orphan_inventory_dirty.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(shared.orphan_inventory_dirty.load(Ordering::Acquire));
+        assert_eq!(
+            node_slot.lock().await.agent().sandbox_state(&sb_orphan),
+            None
+        );
+        assert!(
+            !shared
+                .active_fences
+                .lock()
+                .expect("fences")
+                .contains_key("sb-orphan-196")
+        );
+        // `sb-creating-196` remains completely unharmed!
+        assert_eq!(
+            node_slot.lock().await.agent().sandbox_state(&sb_creating),
+            Some(SandboxState::Running)
         );
     }
 }

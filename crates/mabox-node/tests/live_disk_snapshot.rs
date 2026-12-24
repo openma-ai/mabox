@@ -126,6 +126,7 @@ impl ControlTransport for InProcessControlTransport {
                 mesh_advertise_addr: request.mesh_advertise_addr,
                 attestation_public_key: None,
                 in_flight_operation_ids: request.in_flight_operation_ids,
+                live_sandboxes: request.live_sandboxes,
             })
             .await
             .map_err(|error| error.to_string())?;
@@ -141,6 +142,7 @@ impl ControlTransport for InProcessControlTransport {
             artifact_prewarms: out.artifact_prewarms,
             cache_nodes: out.cache_nodes,
             private_networks: out.private_networks,
+            orphan_reaps: out.orphan_reaps,
         })
     }
 

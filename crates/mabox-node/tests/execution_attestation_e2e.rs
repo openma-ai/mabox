@@ -70,6 +70,7 @@ impl ControlTransport for InProcessTransport {
                     host_zram: request.host_zram,
                     attestation_public_key: request.attestation_public_key,
                     in_flight_operation_ids: request.in_flight_operation_ids,
+                    live_sandboxes: request.live_sandboxes,
                 })
                 .await
                 .map_err(|e| e.to_string())?;
@@ -85,6 +86,7 @@ impl ControlTransport for InProcessTransport {
                 artifact_prewarms: out.artifact_prewarms,
                 private_networks: out.private_networks,
                 cache_nodes: out.cache_nodes,
+                orphan_reaps: out.orphan_reaps,
             })
         }
     }

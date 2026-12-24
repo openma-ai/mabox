@@ -816,10 +816,117 @@ class TestPatroniMaboxDCS(unittest.TestCase):
             self.assertNotIn("${", rendered, "unexpanded template placeholder remained in patroni.yml")
             self.assertTrue((Path(tmpdir) / "mabox-dcs.env").is_file())
             self.assertTrue((Path(tmpdir) / "control-pg-wal-receiver.env").is_file())
+            self.assertTrue((Path(tmpdir) / "walg-backup.env").is_file())
             self.assertEqual(
                 (Path(tmpdir) / "walg.d" / "WALG_S3_PREFIX").read_text(encoding="utf-8"),
                 "s3://mabox-ctrl-wal/prod",
             )
+            self.assertEqual(
+                (Path(tmpdir) / "walg.d" / "WALG_COMPRESSION_METHOD").read_text(encoding="utf-8"),
+                "lz4",
+            )
+
+            # Verify primary-only WAL-G base backup script dry-run (#196).
+            backup_script = Path(__file__).resolve().parent / "walg-backup-primary.sh"
+            backup_proc = subprocess.run(
+                [
+                    "bash",
+                    str(backup_script),
+                    "--env-dir",
+                    str(Path(tmpdir) / "walg.d"),
+                    "--pg-data-dir",
+                    "/var/lib/postgresql/17/mabox",
+                    "--retention-count",
+                    "5",
+                    "--dry-run",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(backup_proc.returncode, 0, backup_proc.stderr)
+            self.assertIn("wal-g backup-push", backup_proc.stdout)
+            self.assertIn("wal-g delete retain FULL 5 --confirm", backup_proc.stdout)
+
+            # Verify cold PITR standalone & Patroni `bootstrap.method: walg` render modes (#196).
+            pitr_script = Path(__file__).resolve().parent / "restore-control-pg-pitr.sh"
+            standalone_dir = Path(tmpdir) / "pitr-standalone"
+            pitr_standalone = subprocess.run(
+                [
+                    "bash",
+                    str(pitr_script),
+                    "--mode",
+                    "standalone",
+                    "--env-dir",
+                    str(Path(tmpdir) / "walg.d"),
+                    "--target-time",
+                    "2026-12-24 09:30:00+00",
+                    "--output-dir",
+                    str(standalone_dir),
+                    "--render-only",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(pitr_standalone.returncode, 0, pitr_standalone.stderr)
+            auto_conf = (standalone_dir / "postgresql.pitr.auto.conf").read_text(encoding="utf-8")
+            self.assertIn("wal-g wal-fetch %f %p", auto_conf)
+            self.assertIn("recovery_target_time = '2026-12-24 09:30:00+00'", auto_conf)
+            self.assertIn("recovery_target_action = 'promote'", auto_conf)
+            self.assertTrue((standalone_dir / "recovery.signal").is_file())
+
+            patroni_pitr = subprocess.run(
+                [
+                    "bash",
+                    str(pitr_script),
+                    "--mode",
+                    "patroni",
+                    "--env-dir",
+                    str(Path(tmpdir) / "walg.d"),
+                    "--patroni-config",
+                    str(Path(tmpdir) / "patroni.yml"),
+                    "--target-time",
+                    "2026-12-24 09:30:00+00",
+                    "--output-dir",
+                    tmpdir,
+                    "--render-only",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(patroni_pitr.returncode, 0, patroni_pitr.stderr)
+            patroni_pitr_yaml = (Path(tmpdir) / "patroni-pitr.yml").read_text(encoding="utf-8")
+            for required in (
+                "method: walg",
+                "wal-g backup-fetch",
+                "wal-g wal-fetch %f %p",
+                "recovery_target_time: '2026-12-24 09:30:00+00'",
+                "recovery_target_action: promote",
+            ):
+                self.assertIn(required, patroni_pitr_yaml)
+
+            # Mutually exclusive target flags must fail closed.
+            bad_pitr = subprocess.run(
+                [
+                    "bash",
+                    str(pitr_script),
+                    "--mode",
+                    "standalone",
+                    "--env-dir",
+                    str(Path(tmpdir) / "walg.d"),
+                    "--target-time",
+                    "2026-12-24 09:30:00+00",
+                    "--target-lsn",
+                    "0/16B3748",
+                    "--render-only",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(bad_pitr.returncode, 0)
 
 
 if __name__ == "__main__":

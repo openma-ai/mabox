@@ -112,6 +112,7 @@ fn empty_poll(node_id: &str, mesh_advertise_addr: Option<&str>) -> TypedNodePoll
         host_zram: None,
         attestation_public_key: None,
         in_flight_operation_ids: Vec::new(),
+        live_sandboxes: None,
     }
 }
 
@@ -385,6 +386,7 @@ impl ControlTransport for InProcessControlTransport {
                 host_zram: request.host_zram,
                 attestation_public_key: None,
                 in_flight_operation_ids: request.in_flight_operation_ids,
+                live_sandboxes: request.live_sandboxes,
             })
             .await
             .map_err(|e| e.to_string())?;
@@ -400,6 +402,7 @@ impl ControlTransport for InProcessControlTransport {
             artifact_prewarms: out.artifact_prewarms,
             cache_nodes: out.cache_nodes,
             private_networks: out.private_networks,
+            orphan_reaps: out.orphan_reaps,
         })
     }
 

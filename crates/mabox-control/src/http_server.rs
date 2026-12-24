@@ -174,6 +174,8 @@ struct PollView<'a> {
     private_networks: Vec<crate::NodePrivateNetworkSync>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     cache_nodes: Vec<crate::CacheNodeInfo>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    orphan_reaps: Vec<crate::NodeOrphanReapDirective>,
 }
 
 /// Typed result of an in-process node poll (`ControlServer::poll_node_all_typed`).
@@ -189,6 +191,7 @@ pub struct TypedPollOutcome {
     pub artifact_prewarms: Vec<crate::NodeArtifactPrewarmDispatch>,
     pub private_networks: Vec<crate::NodePrivateNetworkSync>,
     pub cache_nodes: Vec<crate::CacheNodeInfo>,
+    pub orphan_reaps: Vec<crate::NodeOrphanReapDirective>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1105,6 +1108,8 @@ struct NodePollRequest {
     supports_direct_exec: bool,
     #[serde(default)]
     in_flight_operation_ids: Vec<String>,
+    #[serde(default)]
+    live_sandboxes: Option<Vec<crate::LiveSandboxInventoryEntry>>,
 }
 
 impl NodePollRequest {
@@ -1672,6 +1677,7 @@ struct ServerRuntime {
     attestation_keys: LockFreeMap<String, crate::AttestationPublicKey>,
     pg_wakeup_started: AtomicBool,
     pg_wakeup_handle: OnceLock<crate::pg_notify::PgNotifyListenerHandle>,
+    orphan_reconciler: std::sync::Mutex<mabox_core::fsm::node::OrphanVmReconcileFsm>,
     metrics: Arc<ControlMetrics>,
 }
 
@@ -1717,6 +1723,11 @@ impl Default for ServerRuntime {
             attestation_keys: LockFreeMap::new(),
             pg_wakeup_started: AtomicBool::new(false),
             pg_wakeup_handle: OnceLock::new(),
+            orphan_reconciler: std::sync::Mutex::new(
+                mabox_core::fsm::node::OrphanVmReconcileFsm::new(
+                    mabox_core::fsm::node::OrphanReconcileConfig::default(),
+                ),
+            ),
             metrics: Arc::new(ControlMetrics::new()),
         }
     }
@@ -1751,8 +1762,34 @@ impl ServerRuntime {
                 config.tenant_rate_limit_burst,
             ),
             route_cache: SandboxRouteCache::new(Duration::from_millis(config.route_cache_ttl_ms)),
+            orphan_reconciler: std::sync::Mutex::new(
+                mabox_core::fsm::node::OrphanVmReconcileFsm::new(
+                    mabox_core::fsm::node::OrphanReconcileConfig {
+                        grace_window_ms: config.orphan_reconcile_grace_ms,
+                        ..mabox_core::fsm::node::OrphanReconcileConfig::default()
+                    },
+                ),
+            ),
             ..Self::default()
         }
+    }
+
+    fn clear_orphan_reconciler_for_node(&self, node_id: &str) {
+        if let Ok(mut guard) = self.orphan_reconciler.lock() {
+            guard.clear_node(node_id);
+        }
+    }
+
+    fn reconcile_orphan_inventory(
+        &self,
+        node_id: &str,
+        reported: &[mabox_core::fsm::node::ReportedLiveSandbox],
+        now_unix_ms: u64,
+    ) -> mabox_core::fsm::node::OrphanPollOutcome {
+        self.orphan_reconciler.lock().map_or_else(
+            |_| mabox_core::fsm::node::OrphanPollOutcome::default(),
+            |mut guard| guard.reconcile_node_inventory(node_id, reported, now_unix_ms),
+        )
     }
     fn record_restore_outcome(&self, tenant: &str, sandbox: &str, outcome: crate::RestoreOutcome) {
         self.restore_outcomes
@@ -2473,6 +2510,7 @@ struct ServerConfig {
     route_cache_ttl_ms: u64,
     node_db_poll_interval_ms: u64,
     max_template_blob_bytes: u64,
+    orphan_reconcile_grace_ms: u64,
     cloud_isolation_policy: Option<crate::CloudIsolationPolicy>,
 }
 
@@ -2701,6 +2739,7 @@ impl ServerConfig {
             max_template_blob_bytes: env_u64("MABOX_MAX_TEMPLATE_BLOB_BYTES")
                 .filter(|v| *v > 0)
                 .unwrap_or(DEFAULT_MAX_TEMPLATE_BLOB_BYTES),
+            orphan_reconcile_grace_ms: mabox_core::fsm::node::DEFAULT_ORPHAN_RECONCILE_GRACE_MS,
             cloud_isolation_policy: cloud_only.then(crate::CloudIsolationPolicy::default),
         }
     }
@@ -3267,6 +3306,7 @@ pub struct TypedNodePoll {
     pub preserved_sandboxes: Vec<String>,
     pub supports_direct_exec: bool,
     pub in_flight_operation_ids: Vec<String>,
+    pub live_sandboxes: Option<Vec<crate::LiveSandboxInventoryEntry>>,
 }
 
 /// Shared lock-free native HTTP control-plane server.
@@ -3649,6 +3689,7 @@ impl ControlServer {
             preserved_sandboxes: req.preserved_sandboxes,
             supports_direct_exec: req.supports_direct_exec,
             in_flight_operation_ids: req.in_flight_operation_ids,
+            live_sandboxes: req.live_sandboxes,
         };
         poll_repository_async(self.repo.as_ref(), &self.config, &self.runtime, poll).await
     }
@@ -16712,6 +16753,7 @@ async fn dispatch_repository_async(
                                 artifact_prewarms: out.artifact_prewarms,
                                 private_networks: out.private_networks,
                                 cache_nodes: out.cache_nodes,
+                                orphan_reaps: out.orphan_reaps,
                             },
                         )
                     }
@@ -18138,6 +18180,7 @@ async fn poll_repository_async(
     // `Creating` sandboxes `Failed` on startup.
     if req.restarted {
         runtime.route_cache.invalidate_node(node.as_str());
+        runtime.clear_orphan_reconciler_for_node(node.as_str());
         let changed = if req.reattach_mode.as_deref() == Some("verified_shims") {
             let verified: Vec<crate::ReattachedSandbox> = req
                 .reattached_sandboxes
@@ -18237,9 +18280,21 @@ async fn poll_repository_async(
         )
         .await;
     }
-    // Never hold a Spot-preempting or draining control server worker in long-poll sleep
-    // so `should_fast_wake_autoscaler` and graceful drain fire immediately.
-    let wait_ms = if is_preempting || runtime.is_draining() {
+    let orphan_reaps = if let Some(live_entries) = req.live_sandboxes.as_deref() {
+        reconcile_node_live_inventory_async(
+            repo,
+            runtime,
+            node.as_str(),
+            live_entries,
+            req.now_unix_ms,
+        )
+        .await?
+    } else {
+        Vec::new()
+    };
+    // Never hold a Spot-preempting, draining, or orphan-reaping worker in long-poll
+    // sleep so preemption drain and post-PITR orphan cleanup fire immediately.
+    let wait_ms = if is_preempting || runtime.is_draining() || !orphan_reaps.is_empty() {
         0
     } else {
         req.wait_ms.unwrap_or(0).min(MAX_LONG_POLL_WAIT_MS)
@@ -18301,6 +18356,7 @@ async fn poll_repository_async(
             artifact_prewarms,
             private_networks,
             cache_nodes,
+            orphan_reaps,
         });
     }
     let notify = runtime.node_notifier(node.as_str());
@@ -18398,6 +18454,7 @@ async fn poll_repository_async(
                 artifact_prewarms,
                 private_networks,
                 cache_nodes,
+                orphan_reaps: Vec::new(),
             });
         }
     }
@@ -18481,7 +18538,75 @@ async fn poll_repository_async(
         artifact_prewarms,
         private_networks,
         cache_nodes,
+        orphan_reaps: Vec::new(),
     })
+}
+
+async fn reconcile_node_live_inventory_async(
+    repo: &dyn ControlRepository,
+    runtime: &ServerRuntime,
+    node_id: &str,
+    entries: &[crate::LiveSandboxInventoryEntry],
+    now_unix_ms: u64,
+) -> Result<Vec<crate::NodeOrphanReapDirective>, ControlError> {
+    let mut reported = Vec::with_capacity(
+        entries
+            .len()
+            .min(mabox_core::fsm::node::MAX_LIVE_SANDBOX_INVENTORY_PER_POLL),
+    );
+    for entry in entries
+        .iter()
+        .take(mabox_core::fsm::node::MAX_LIVE_SANDBOX_INVENTORY_PER_POLL)
+    {
+        let db_presence = if entry.in_flight {
+            mabox_core::fsm::node::DbSandboxPresence::AuthoritativeLive
+        } else {
+            let row = repo.find_sandbox_by_id(&entry.sandbox).await?;
+            mabox_core::fsm::node::classify_db_sandbox_presence(
+                node_id,
+                entry.generation,
+                row.as_ref().map(|sb| {
+                    (
+                        sb.assigned_node.as_deref(),
+                        sb.runtime_generation,
+                        sb.desired == DesiredState::Stopped
+                            && sb.observed == SandboxStateWire::Stopped,
+                    )
+                }),
+            )
+        };
+        reported.push(mabox_core::fsm::node::ReportedLiveSandbox {
+            sandbox_id: entry.sandbox.clone(),
+            generation: entry.generation,
+            fence_token: entry.fence_token,
+            in_flight: entry.in_flight,
+            db_presence,
+        });
+    }
+    let outcome = runtime.reconcile_orphan_inventory(node_id, &reported, now_unix_ms);
+    runtime
+        .metrics
+        .record_orphan_vm_reconcile(outcome.reaps_to_issue.len(), outcome.newly_reaped_count);
+    Ok(outcome
+        .reaps_to_issue
+        .into_iter()
+        .map(|decision| {
+            tracing::warn!(
+                node_id,
+                sandbox_id = %decision.sandbox_id,
+                generation = decision.generation,
+                fence_token = decision.fence_token,
+                reason = decision.reason.reason_tag(),
+                "issuing DestroyOrphan directive for post-PITR orphan VM"
+            );
+            crate::NodeOrphanReapDirective {
+                sandbox: decision.sandbox_id,
+                generation: decision.generation,
+                fence_token: decision.fence_token,
+                reason: decision.reason.reason_tag().to_owned(),
+            }
+        })
+        .collect())
 }
 
 async fn collect_node_private_network_syncs_async(
@@ -35697,5 +35822,240 @@ mod tests {
             "expected injected restore error, got: {}",
             String::from_utf8_lossy(&fail_resp.body)
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn post_pitr_reverse_orphan_vm_reconciliation_e2e_issue_196() {
+        use super::TypedNodePoll;
+        use std::time::{Duration, Instant};
+
+        let dir =
+            std::env::temp_dir().join(format!("mabox-post-pitr-orphan-196-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut server = ControlServer::new(dir.join("control.json"));
+        server.config.orphan_reconcile_grace_ms = 2_000;
+        server.runtime = Arc::new(super::ServerRuntime::from_config(&server.config));
+
+        // Register worker node-1 and create one authoritative live sandbox (`sb-auth`).
+        let _ = server
+            .poll_node_all_typed(TypedNodePoll {
+                node_id: "node-1".to_owned(),
+                capacity_cpu: 8,
+                capacity_memory_mib: 16_384,
+                now_unix_ms: 1_000,
+                restarted: true,
+                ..TypedNodePoll::default()
+            })
+            .await
+            .expect("register node-1");
+
+        let create_auth = server
+            .dispatch_async(
+                "POST",
+                "/v1/command",
+                None,
+                &serde_json::to_vec(&serde_json::json!({
+                    "op": "create",
+                    "tenant": "acme",
+                    "sandbox": "sb-auth",
+                    "idempotency_key": "create-auth-196",
+                    "now_unix_ms": 1_500,
+                    "spec": {
+                        "image_ref": "rootfs.ext4",
+                        "vcpu_count": 1,
+                        "memory_mib": 256,
+                        "renewal_window_ms": 30_000
+                    }
+                }))
+                .unwrap(),
+            )
+            .await;
+        assert_eq!(create_auth.status, 200);
+        let create_body: serde_json::Value =
+            serde_json::from_slice(&create_auth.body).expect("create json");
+        let assign_auth = server
+            .dispatch_async(
+                "POST",
+                "/v1/command",
+                None,
+                &serde_json::to_vec(&serde_json::json!({
+                    "op": "assign",
+                    "tenant": "acme",
+                    "sandbox": "sb-auth",
+                    "node_id": "node-1",
+                    "expected_revision": create_body["sandbox"]["revision"],
+                    "idempotency_key": "assign-auth-196"
+                }))
+                .unwrap(),
+            )
+            .await;
+        assert_eq!(assign_auth.status, 200);
+        let auth_rec = server
+            .get_sandbox_typed("acme", "sb-auth")
+            .await
+            .expect("get sb-auth");
+
+        // Poll 1 at t=10_000: worker reports 4 live VMs:
+        // - `sb-auth` (authoritative in DB, matching node + gen)
+        // - `sb-pitr-orphan` (absent from DB after PITR rollback)
+        // - `sb-creating-inflight` (absent from DB, but `in_flight: true`!)
+        // - `sb-auth@gen99` (stale generation mismatch)
+        let inv_poll = vec![
+            crate::LiveSandboxInventoryEntry {
+                sandbox: "sb-auth".to_owned(),
+                generation: auth_rec.runtime_generation,
+                fence_token: auth_rec.fence_token,
+                in_flight: false,
+            },
+            crate::LiveSandboxInventoryEntry {
+                sandbox: "sb-pitr-orphan".to_owned(),
+                generation: 1,
+                fence_token: 42,
+                in_flight: false,
+            },
+            crate::LiveSandboxInventoryEntry {
+                sandbox: "sb-creating-inflight".to_owned(),
+                generation: 1,
+                fence_token: 43,
+                in_flight: true,
+            },
+            crate::LiveSandboxInventoryEntry {
+                sandbox: "sb-auth".to_owned(),
+                generation: 99,
+                fence_token: 44,
+                in_flight: false,
+            },
+        ];
+        let p1 = server
+            .poll_node_all_typed(TypedNodePoll {
+                node_id: "node-1".to_owned(),
+                capacity_cpu: 8,
+                capacity_memory_mib: 16_384,
+                now_unix_ms: 10_000,
+                live_sandboxes: Some(inv_poll.clone()),
+                ..TypedNodePoll::default()
+            })
+            .await
+            .expect("poll 1");
+        assert_eq!(p1.orphan_reaps, Vec::new());
+
+        // Poll 2 at t=11_500 (< 2_000 ms grace): STILL zero reaps!
+        let p2 = server
+            .poll_node_all_typed(TypedNodePoll {
+                node_id: "node-1".to_owned(),
+                capacity_cpu: 8,
+                capacity_memory_mib: 16_384,
+                now_unix_ms: 11_500,
+                live_sandboxes: Some(inv_poll.clone()),
+                ..TypedNodePoll::default()
+            })
+            .await
+            .expect("poll 2");
+        assert_eq!(p2.orphan_reaps, Vec::new());
+
+        // Poll 3 over HTTP `/v1/node/poll` at t=12_000 (>= 2_000 ms grace, wait_ms=5000):
+        // MUST bypass long-poll wait immediately and issue DestroyOrphan ONLY for
+        // `sb-pitr-orphan` (missing) and `sb-auth@gen99` (stale generation) — NEVER
+        // for `sb-auth@gen1` (authoritative) or `sb-creating-inflight` (`in_flight: true`)!
+        let started = Instant::now();
+        let http_resp = server
+            .dispatch_async(
+                "POST",
+                "/v1/node/poll",
+                None,
+                &serde_json::to_vec(&serde_json::json!({
+                    "node_id": "node-1",
+                    "capacity_cpu": 8,
+                    "capacity_memory_mib": 16384,
+                    "now_unix_ms": 12000,
+                    "wait_ms": 5000,
+                    "live_sandboxes": inv_poll,
+                }))
+                .unwrap(),
+            )
+            .await;
+        assert_eq!(http_resp.status, 200);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "orphan_reaps must bypass long-poll wait immediately"
+        );
+        let body: serde_json::Value = serde_json::from_slice(&http_resp.body).expect("json");
+        let reaps = body["orphan_reaps"].as_array().expect("orphan_reaps array");
+        assert_eq!(reaps.len(), 2);
+        assert!(reaps.iter().any(|r| {
+            r["sandbox"] == "sb-pitr-orphan"
+                && r["generation"] == 1
+                && r["fence_token"] == 42
+                && r["reason"] == "missing_from_db_pitr_rollback"
+        }));
+        assert!(reaps.iter().any(|r| {
+            r["sandbox"] == "sb-auth"
+                && r["generation"] == 99
+                && r["fence_token"] == 44
+                && r["reason"] == "reassigned_or_stale_generation"
+        }));
+        assert!(!reaps.iter().any(|r| r["sandbox"] == "sb-creating-inflight"));
+
+        // Poll 4 at t=13_000: worker reaped both orphans and now reports only `sb-auth@live`.
+        let p4 = server
+            .poll_node_all_typed(TypedNodePoll {
+                node_id: "node-1".to_owned(),
+                capacity_cpu: 8,
+                capacity_memory_mib: 16_384,
+                now_unix_ms: 13_000,
+                live_sandboxes: Some(vec![crate::LiveSandboxInventoryEntry {
+                    sandbox: "sb-auth".to_owned(),
+                    generation: auth_rec.runtime_generation,
+                    fence_token: auth_rec.fence_token,
+                    in_flight: false,
+                }]),
+                ..TypedNodePoll::default()
+            })
+            .await
+            .expect("poll 4");
+        assert_eq!(p4.orphan_reaps, Vec::new());
+
+        let metrics_resp = server.dispatch_async("GET", "/metrics", None, b"").await;
+        let metrics_text = String::from_utf8_lossy(&metrics_resp.body);
+        assert!(metrics_text.contains("mabox_control_orphan_reaps_issued_total 2"));
+        assert!(metrics_text.contains("mabox_control_orphan_reaps_confirmed_total 2"));
+
+        // Verify `restarted: true` clears pending suspect state for that node.
+        let _ = server
+            .poll_node_all_typed(TypedNodePoll {
+                node_id: "node-1".to_owned(),
+                capacity_cpu: 8,
+                capacity_memory_mib: 16_384,
+                now_unix_ms: 20_000,
+                live_sandboxes: Some(vec![crate::LiveSandboxInventoryEntry {
+                    sandbox: "sb-ephemeral-suspect".to_owned(),
+                    generation: 1,
+                    fence_token: 50,
+                    in_flight: false,
+                }]),
+                ..TypedNodePoll::default()
+            })
+            .await
+            .expect("seed suspect");
+        let after_restart = server
+            .poll_node_all_typed(TypedNodePoll {
+                node_id: "node-1".to_owned(),
+                capacity_cpu: 8,
+                capacity_memory_mib: 16_384,
+                now_unix_ms: 25_000,
+                restarted: true,
+                live_sandboxes: Some(vec![crate::LiveSandboxInventoryEntry {
+                    sandbox: "sb-ephemeral-suspect".to_owned(),
+                    generation: 1,
+                    fence_token: 50,
+                    in_flight: false,
+                }]),
+                ..TypedNodePoll::default()
+            })
+            .await
+            .expect("restart poll");
+        // Must NOT reap immediately after `restarted: true` cleared the prior suspect!
+        assert_eq!(after_restart.orphan_reaps, Vec::new());
     }
 }

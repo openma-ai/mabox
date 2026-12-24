@@ -14320,6 +14320,11 @@ async fn record_migration_audit(
     }
 }
 
+fn is_ephemeral_fork_checkpoint(checkpoint_id: &str, origin: Option<&str>) -> bool {
+    mabox_core::fsm::checkpoint::is_ephemeral_fork_checkpoint_id(checkpoint_id)
+        || origin == Some("fork")
+}
+
 async fn reclaim_ephemeral_pause_checkpoints_on_destroy(
     repo: &dyn ControlRepository,
     runtime: &ServerRuntime,
@@ -14389,12 +14394,7 @@ async fn reclaim_ephemeral_pause_checkpoints_on_destroy(
             .metadata
             .get("mabox.checkpoint_origin")
             .map(String::as_str);
-        let is_ephemeral_fork =
-            mabox_core::fsm::checkpoint::is_ephemeral_checkpoint(&cp.checkpoint_id, origin)
-                && !mabox_core::fsm::checkpoint::is_ephemeral_pause_checkpoint_id(
-                    &cp.checkpoint_id,
-                )
-                && origin != Some("pause");
+        let is_ephemeral_fork = is_ephemeral_fork_checkpoint(&cp.checkpoint_id, origin);
         if mabox_core::fsm::checkpoint::should_reclaim_ephemeral_checkpoint_on_destroy(
             true,
             false,
@@ -15053,7 +15053,7 @@ async fn execute_fork_request_async(
         }
 
         for (child_key, assigned_cmd, replayed) in assign_pending {
-            if params.wait_ms > 0
+            if params.wait_ms != 0
                 && let Some((done_op, _)) = wait_for_operation_on_repo(
                     repo,
                     runtime,
@@ -17665,7 +17665,7 @@ async fn command_repository_async(
                     default_live_on_running: false,
                     auto_assign,
                     node_id,
-                    wait_ms: wait_ms.unwrap_or(30_000),
+                    wait_ms: wait_ms.unwrap_or(0),
                 },
             ))
             .await
@@ -34970,6 +34970,7 @@ mod tests {
                 &serde_json::to_vec(&serde_json::json!({
                     "child_sandbox": "sb-hist-child",
                     "checkpoint_id": "user-cp-1",
+                    "restore_mode": "memory",
                     "assign": false
                 }))
                 .unwrap(),
@@ -35039,9 +35040,14 @@ mod tests {
         use super::{
             MAX_FORK_FANOUT_COUNT, child_fork_idempotency_key, classify_live_fork_wait,
             command_fork_should_auto_assign, compute_fork_disk_quota_bytes, fork_source_label,
-            merge_fork_policy_override, next_fork_seq, resolve_fork_target_node, should_live_fork,
-            validate_fork_fanout,
+            is_ephemeral_fork_checkpoint, merge_fork_policy_override, next_fork_seq,
+            resolve_fork_target_node, should_live_fork, validate_fork_fanout,
         };
+
+        assert!(is_ephemeral_fork_checkpoint("fork-1", None));
+        assert!(is_ephemeral_fork_checkpoint("custom-1", Some("fork")));
+        assert!(!is_ephemeral_fork_checkpoint("pause-1", Some("pause")));
+        assert!(!is_ephemeral_fork_checkpoint("user-1", None));
 
         let s1 = next_fork_seq();
         let s2 = next_fork_seq();

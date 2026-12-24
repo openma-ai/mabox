@@ -956,6 +956,8 @@ pub struct FirecrackerCapabilities {
     pub meets_full_feature: bool,
     /// `PUT /entropy` (`virtio-rng`, Firecracker `>= 1.4`).
     pub entropy_device: bool,
+    /// ACPI `VMGENID` snapshot fork entropy notification (Firecracker `>= 1.10`).
+    pub vmgenid: bool,
     /// `PUT /pmem/{id}` (`virtio-pmem` + DAX, Firecracker `>= 1.12`).
     pub virtio_pmem: bool,
     /// `PUT /snapshot/create` `sync_snapshot_files` field (Firecracker `>= 1.12`).
@@ -974,6 +976,7 @@ impl FirecrackerCapabilities {
             meets_min_supported: version_at_least(version, MIN_SUPPORTED_FIRECRACKER_VERSION),
             meets_full_feature: version_at_least(version, MIN_FULL_FEATURE_FIRECRACKER_VERSION),
             entropy_device: major > 1 || (major == 1 && minor >= 4),
+            vmgenid: major > 1 || (major == 1 && minor >= 10),
             virtio_pmem: major > 1 || (major == 1 && minor >= 12),
             sync_snapshot_files: major > 1 || (major == 1 && minor >= 12),
             free_page_reporting: major > 1 || (major == 1 && minor >= 14),
@@ -3153,6 +3156,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn unified_firecracker_and_host_kernel_capabilities_match_runtime_deps_toml() {
         let toml_text = include_str!("../../../runtime-deps.toml");
         let lookup = |section: &str, key: &str| -> String {
@@ -3217,10 +3221,24 @@ mod tests {
             Some(super::UFFDIO_CONTINUE_HOST_KERNEL_MIN)
         );
 
+        let v19 = super::FirecrackerCapabilities::from_version_str("Firecracker v1.9.0\n");
+        assert!(!v19.meets_min_supported);
+        assert!(v19.entropy_device);
+        assert!(!v19.vmgenid);
+
+        let v110 = super::FirecrackerCapabilities::from_version_str("Firecracker v1.10.0\n");
+        assert!(v110.meets_min_supported);
+        assert!(v110.vmgenid);
+
+        let v20 = super::FirecrackerCapabilities::from_version_str("Firecracker v2.0.0\n");
+        assert!(v20.vmgenid);
+        assert!(v20.free_page_reporting);
+
         let v111 = super::FirecrackerCapabilities::from_version_str("Firecracker v1.11.0\n");
         assert!(v111.meets_min_supported);
         assert!(!v111.meets_full_feature);
         assert!(v111.entropy_device);
+        assert!(v111.vmgenid);
         assert!(!v111.virtio_pmem);
         assert!(!v111.sync_snapshot_files);
         assert!(!v111.free_page_reporting);

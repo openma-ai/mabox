@@ -1564,6 +1564,15 @@ pub struct FirecrackerRuntimeConfig {
     /// Snapshot publication (`build_template` / `bake_golden_snapshot`).
     /// When `None`, no post-build probe restore is run (zero overhead).
     pub golden_working_set_capture: Option<WorkingSetCaptureConfig>,
+    /// Maximum number of pre-restored frozen (paused) microVMs kept in the
+    /// per-node Golden Snapshot warm pool (`0` disables; clamped to `<= 32`, Issue #104).
+    pub pre_restored_pool_max_slots: usize,
+    /// Host RAM ceiling in bytes across all parked frozen warm-pool microVMs
+    /// (default `128 MiB`, Issue #104).
+    pub pre_restored_pool_max_ram_bytes: u64,
+    /// Maximum age in milliseconds before an unclaimed frozen warm-pool microVM
+    /// is automatically reaped (default `300_000 ms`, Issue #104).
+    pub pre_restored_pool_slot_ttl_ms: u64,
 }
 
 /// Semantic host preset (`MABOX_HOST_PRESET`) selecting genuine Pareto frontier
@@ -1866,6 +1875,18 @@ impl fmt::Debug for FirecrackerRuntimeConfig {
                 "golden_working_set_capture",
                 &self.golden_working_set_capture,
             )
+            .field(
+                "pre_restored_pool_max_slots",
+                &self.pre_restored_pool_max_slots,
+            )
+            .field(
+                "pre_restored_pool_max_ram_bytes",
+                &self.pre_restored_pool_max_ram_bytes,
+            )
+            .field(
+                "pre_restored_pool_slot_ttl_ms",
+                &self.pre_restored_pool_slot_ttl_ms,
+            )
             .finish()
     }
 }
@@ -1922,6 +1943,10 @@ impl FirecrackerRuntimeConfig {
             zram_pool_disksize_bytes: None,
             cgroup_v2_root: None,
             golden_working_set_capture: None,
+            pre_restored_pool_max_slots: 0,
+            pre_restored_pool_max_ram_bytes:
+                mabox_core::fsm::node::DEFAULT_PRE_RESTORED_MAX_RAM_BYTES,
+            pre_restored_pool_slot_ttl_ms: mabox_core::fsm::node::DEFAULT_PRE_RESTORED_SLOT_TTL_MS,
         }
     }
 }
@@ -2447,6 +2472,109 @@ struct FirecrackerRecord {
     /// Authoritative pure Sans-I/O post-restore entropy & clock admission
     /// barrier (`mabox_core::fsm::node::PostRestoreAdmissionFsm`, Issue #104).
     admission: mabox_core::fsm::node::PostRestoreAdmissionFsm,
+    /// Optional synthetic warm-pool sandbox directory to delete on `destroy`
+    /// when this sandbox was woken from a pre-restored frozen slot (Issue #104).
+    pre_restored_slot_dir: Option<PathBuf>,
+    /// Optional synthetic warm-pool storage owner ID to unpin on `destroy`
+    /// when this sandbox was woken from a pre-restored frozen slot (Issue #104).
+    pre_restored_owner_id: Option<String>,
+}
+
+/// Frozen (pre-loaded, still-paused) Firecracker microVM parked in the per-node
+/// Golden Snapshot warm pool (`Issue #104`). Has already completed Firecracker
+/// process spawn, TAP/vsock/drive setup, and `load_snapshot(resume_vm: false)`,
+/// waiting only for `session.resume()` + `PostRestoreHandshake` on claim.
+#[derive(Debug)]
+// fvdd:allow(multi-bool-struct) reason="Orthogonal resource ownership/hardware flags mirrored from FirecrackerRecord; pool lifecycle phase lives in PreRestoredVmPoolFsm"
+struct PreRestoredVmSlot {
+    slot_sandbox_id: SandboxId,
+    slot_dir: PathBuf,
+    child: Child,
+    session: FirecrackerSession,
+    socket_path: PathBuf,
+    vsock_path: PathBuf,
+    base_layer: Digest,
+    writable_rootfs: PathBuf,
+    ublk_rootfs: Option<ActiveUblkRootfs>,
+    memory_file: Option<PathBuf>,
+    owns_memory_file: bool,
+    uffd_server: Option<UffdServerHandle>,
+    lazy_memory_view: Option<MemorySnapshotView>,
+    egress_proxy: Option<ProxyServerHandle>,
+    proxy_env: BTreeMap<String, String>,
+    balloon_enabled: bool,
+    balloon_mib: u32,
+    snapshot_is_2m: bool,
+    lazy_memory_provider: Option<UnixLazyMemoryProvider>,
+    lazy_memory_lease: Option<LazyMemoryLease>,
+    memory_sharing_guard: Option<SnapshotMemorySharingGuard>,
+    pid_path: PathBuf,
+    tap_attachment: Option<TapAttachment>,
+    cpu_pin_lease: Option<CpuPinLease>,
+    cgroup_dir: Option<PathBuf>,
+    vfs_pmem_slab: Option<storage_mounts::PreparedVfsPmemSlab>,
+}
+
+fn next_prewarm_slot_seq() -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+fn is_pre_restored_pool_eligible(policy: &SandboxPolicy) -> bool {
+    policy.mounts.is_empty()
+        && policy.vaults.is_empty()
+        && policy.network.rules.is_empty()
+        && policy.network.allowed_hosts.is_empty()
+        && policy.network.blocked_hosts.is_empty()
+        && policy.network.private_network_id.is_none()
+        && policy.network.upstream_proxy.is_none()
+}
+
+fn build_pre_restored_pool_key(
+    source_sandbox: &str,
+    checkpoint_id: &str,
+    vcpu_count: u8,
+    memory_mib: u32,
+    huge_pages_2m: bool,
+    policy: &SandboxPolicy,
+) -> mabox_core::fsm::node::PreRestoredPoolKey {
+    mabox_core::fsm::node::PreRestoredPoolKey {
+        source_sandbox: source_sandbox.to_owned(),
+        checkpoint_id: checkpoint_id.to_owned(),
+        vcpu_count,
+        memory_mib,
+        huge_pages_2m,
+        network_tag: format!(
+            "{:?}:{:?}:{:?}:{}",
+            policy.network.mode,
+            policy.network.default_ingress,
+            policy.network.default_egress,
+            policy.profile.as_deref().unwrap_or("default"),
+        ),
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_proc_statm_rss_bytes(statm: &str) -> Option<u64> {
+    let resident_pages = statm.split_whitespace().nth(1)?.parse::<u64>().ok()?;
+    if resident_pages == 0 {
+        return None;
+    }
+    Some(resident_pages.saturating_mul(4096))
+}
+
+fn estimate_frozen_vm_rss_bytes(pid: u32) -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(statm) = fs::read_to_string(format!("/proc/{pid}/statm"))
+            && let Some(bytes) = parse_proc_statm_rss_bytes(&statm)
+        {
+            return bytes.max(1024 * 1024);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = pid;
+    mabox_core::fsm::node::DEFAULT_PRE_RESTORED_SLOT_RAM_BYTES
 }
 
 impl FirecrackerRecord {
@@ -2591,6 +2719,11 @@ pub struct FirecrackerRuntime {
     /// so sibling multi-layer restores automatically promote to shared `ublk`
     /// memory while `N = 1` restores stay on `UFFD` (Issue #313).
     memory_snapshot_tracker: SnapshotMemorySharingTracker,
+    /// Pure Sans-I/O FSM governing the bounded speculative pre-restored frozen
+    /// microVM warm pool for hot Golden Snapshots (Issue #104).
+    pre_restored_fsm: mabox_core::fsm::node::PreRestoredVmPoolFsm,
+    /// Parked frozen (still-paused) microVM slots keyed by FSM `slot_id` (Issue #104).
+    pre_restored_slots: HashMap<u64, PreRestoredVmSlot>,
 }
 
 impl FirecrackerRuntime {
@@ -2640,6 +2773,7 @@ impl FirecrackerRuntime {
         let tap_allocator = TapSlotAllocator::new(&config.tap_network.subnet_cidr)
             .unwrap_or_else(|_| TapSlotAllocator::default_subnet());
         let tap_pool = Self::build_tap_pool(&config);
+        let pre_restored_fsm = Self::build_pre_restored_fsm(&config);
         Self {
             storage,
             upload_manager: None,
@@ -2661,6 +2795,8 @@ impl FirecrackerRuntime {
             kernel_pmem_cache: Mutex::new(HashMap::new()),
             kernel_balloon_fpr_cache: Mutex::new(HashMap::new()),
             memory_snapshot_tracker: shared_memory_tracker_for_state_dir(&state_dir),
+            pre_restored_fsm,
+            pre_restored_slots: HashMap::new(),
         }
     }
 
@@ -2691,6 +2827,7 @@ impl FirecrackerRuntime {
         let tap_allocator = TapSlotAllocator::new(&config.tap_network.subnet_cidr)
             .unwrap_or_else(|_| TapSlotAllocator::default_subnet());
         let tap_pool = Self::build_tap_pool(&config);
+        let pre_restored_fsm = Self::build_pre_restored_fsm(&config);
         Self {
             storage,
             upload_manager,
@@ -2712,6 +2849,8 @@ impl FirecrackerRuntime {
             kernel_pmem_cache: Mutex::new(HashMap::new()),
             kernel_balloon_fpr_cache: Mutex::new(HashMap::new()),
             memory_snapshot_tracker: shared_memory_tracker_for_state_dir(&state_dir),
+            pre_restored_fsm,
+            pre_restored_slots: HashMap::new(),
         }
     }
 
@@ -2763,6 +2902,7 @@ impl FirecrackerRuntime {
         let tap_allocator = TapSlotAllocator::new(&config.tap_network.subnet_cidr)
             .unwrap_or_else(|_| TapSlotAllocator::default_subnet());
         let state_dir = config.state_dir.clone();
+        let pre_restored_fsm = Self::build_pre_restored_fsm(&config);
         Self {
             storage,
             upload_manager,
@@ -2784,6 +2924,183 @@ impl FirecrackerRuntime {
             kernel_pmem_cache: Mutex::new(HashMap::new()),
             kernel_balloon_fpr_cache: Mutex::new(HashMap::new()),
             memory_snapshot_tracker: shared_memory_tracker_for_state_dir(&state_dir),
+            pre_restored_fsm,
+            pre_restored_slots: HashMap::new(),
+        }
+    }
+
+    const fn build_pre_restored_fsm(
+        config: &FirecrackerRuntimeConfig,
+    ) -> mabox_core::fsm::node::PreRestoredVmPoolFsm {
+        mabox_core::fsm::node::PreRestoredVmPoolFsm::new(
+            mabox_core::fsm::node::PreRestoredPoolConfig {
+                max_slots: config.pre_restored_pool_max_slots,
+                max_ram_bytes: config.pre_restored_pool_max_ram_bytes,
+                slot_ttl_ms: config.pre_restored_pool_slot_ttl_ms,
+            },
+        )
+    }
+
+    /// Returns bounded observability counters for the speculative pre-restored
+    /// frozen microVM warm pool (Issue #104).
+    #[must_use]
+    pub fn pre_restored_pool_stats(&self) -> mabox_core::fsm::node::PreRestoredPoolStats {
+        self.pre_restored_fsm.stats()
+    }
+
+    fn reap_pre_restored_slot(&mut self, mut slot: PreRestoredVmSlot) {
+        Self::cleanup_failed_child(&mut slot.child, &slot.socket_path);
+        if let Some(cg) = slot.cgroup_dir.as_deref() {
+            crate::engine_kit::remove_sandbox_cgroup_v2(cg);
+        }
+        if let Some(mut ublk) = slot.ublk_rootfs.take() {
+            ublk.shutdown_and_cleanup();
+        }
+        if let Some(mut uffd) = slot.uffd_server.take() {
+            uffd.shutdown();
+        }
+        if let Some(mut proxy) = slot.egress_proxy.take() {
+            proxy.shutdown();
+        }
+        if let Some(att) = slot.tap_attachment.take() {
+            self.release_sandbox_tap(&att, &slot.slot_dir);
+        }
+        drop(slot.cpu_pin_lease.take());
+        if let (Some(provider), Some(lease)) = (
+            slot.lazy_memory_provider.as_ref(),
+            slot.lazy_memory_lease.as_ref(),
+        ) {
+            let _ = provider.release(lease);
+        }
+        drop(slot.memory_sharing_guard.take());
+        let _ = self.storage.unpin_owner(slot.slot_sandbox_id.as_str());
+        if slot.owns_memory_file
+            && let Some(memory_file) = slot.memory_file.as_ref()
+        {
+            let _ = fs::remove_file(memory_file);
+        }
+        let _ = fs::remove_file(&slot.pid_path);
+        let _ = fs::remove_file(&slot.vsock_path);
+        self.cleanup_writable_rootfs(&slot.writable_rootfs);
+        let _ = remove_dir_all_if_exists(&slot.slot_dir);
+    }
+
+    fn reap_pre_restored_slots_by_ids(&mut self, ids: &[u64]) -> usize {
+        let mut reaped = 0_usize;
+        for &slot_id in ids {
+            if let Some(slot) = self.pre_restored_slots.remove(&slot_id) {
+                self.reap_pre_restored_slot(slot);
+                reaped += 1;
+            }
+        }
+        reaped
+    }
+
+    /// Invalidates and deterministically reaps all parked frozen microVMs bound
+    /// to `(source_sandbox, checkpoint_id)`.
+    pub fn invalidate_pre_restored_pool_for_checkpoint(
+        &mut self,
+        source_sandbox: &str,
+        checkpoint_id: &str,
+    ) -> usize {
+        let ids = self
+            .pre_restored_fsm
+            .invalidate_checkpoint(source_sandbox, checkpoint_id);
+        self.reap_pre_restored_slots_by_ids(&ids)
+    }
+
+    /// Latches host memory pressure on the warm pool and immediately reaps all
+    /// parked frozen microVMs to free host RAM and TAP/UFFD resources.
+    pub fn evict_pre_restored_pool_under_pressure(&mut self) -> usize {
+        let ids = self.pre_restored_fsm.set_host_pressure(true);
+        self.reap_pre_restored_slots_by_ids(&ids)
+    }
+
+    /// Clears the host memory pressure latch on the warm pool once pressure subsides.
+    pub fn clear_pre_restored_pool_pressure(&mut self) {
+        let _ = self.pre_restored_fsm.set_host_pressure(false);
+    }
+
+    fn shutdown_pre_restored_pool(&mut self) {
+        let ids = self.pre_restored_fsm.begin_shutdown();
+        let _ = self.reap_pre_restored_slots_by_ids(&ids);
+        let leftovers: Vec<u64> = self.pre_restored_slots.keys().copied().collect();
+        let _ = self.reap_pre_restored_slots_by_ids(&leftovers);
+    }
+
+    /// Speculatively prepares one pre-restored, still-paused Firecracker microVM
+    /// for a hot Golden Snapshot and parks it in the bounded per-node warm pool
+    /// (Issue #104).
+    ///
+    /// Returns `Ok(true)` when a frozen slot was parked, or `Ok(false)` when the
+    /// pool is disabled, full, over host RAM budget, under host memory pressure,
+    /// or the policy is ineligible for speculative pooling.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerRuntimeError`] if Firecracker fails to load the
+    /// snapshot into the speculative paused process (all partial resources are
+    /// cleaned up before returning).
+    pub fn prewarm_frozen_golden_slot(
+        &mut self,
+        checkpoint: &CheckpointRef,
+        spec: &SandboxSpec,
+        policy: &SandboxPolicy,
+    ) -> Result<bool, FirecrackerRuntimeError> {
+        let mut normalized_policy = policy.clone();
+        normalized_policy.ensure_secret_placeholders();
+        if !is_pre_restored_pool_eligible(&normalized_policy) {
+            return Ok(false);
+        }
+        let expired = self.pre_restored_fsm.evict_expired(unix_now_ms());
+        let _ = self.reap_pre_restored_slots_by_ids(&expired);
+        if self
+            .pre_restored_fsm
+            .can_admit_park(mabox_core::fsm::node::DEFAULT_PRE_RESTORED_SLOT_RAM_BYTES)
+            .is_err()
+        {
+            return Ok(false);
+        }
+        if self
+            .check_overcommit_admission(Some(spec), detect_host_memory().as_ref())
+            .is_err()
+        {
+            let _ = self.evict_pre_restored_pool_under_pressure();
+            return Ok(false);
+        }
+        let settings = self.resolve_vm_settings(&normalized_policy);
+        let slot_sb_id = SandboxId::new(format!("prewarm-{}", next_prewarm_slot_seq()))
+            .map_err(|err| FirecrackerRuntimeError::Policy(err.to_string()))?;
+        let slot = self.prepare_frozen_restored_vm(
+            &slot_sb_id,
+            Some(spec),
+            checkpoint,
+            &normalized_policy,
+            &settings,
+            RestoreTraceMode::Normal,
+        )?;
+        let source_sandbox = checkpoint
+            .source_sandbox
+            .as_deref()
+            .unwrap_or_else(|| slot_sb_id.as_str());
+        let key = build_pre_restored_pool_key(
+            source_sandbox,
+            checkpoint.id.as_str(),
+            spec.vcpu_count,
+            spec.memory_mib,
+            slot.snapshot_is_2m,
+            &normalized_policy,
+        );
+        let ram_bytes = estimate_frozen_vm_rss_bytes(slot.child.id());
+        if let Ok(slot_id) = self
+            .pre_restored_fsm
+            .record_parked(key, ram_bytes, unix_now_ms())
+        {
+            self.pre_restored_slots.insert(slot_id, slot);
+            Ok(true)
+        } else {
+            self.reap_pre_restored_slot(slot);
+            Ok(false)
         }
     }
 
@@ -3678,6 +3995,10 @@ impl FirecrackerRuntime {
             profile.huge_pages = None;
         }
         profile.golden_snapshot = Some(golden_snapshot.clone());
+        let _ = self.invalidate_pre_restored_pool_for_checkpoint(
+            &golden_snapshot.source_sandbox,
+            &golden_snapshot.checkpoint_id,
+        );
 
         Ok(GoldenBakeResult {
             profile_name: request.profile_name.clone(),
@@ -5010,14 +5331,35 @@ impl FirecrackerRuntime {
             .map(|spec| u64::from(spec.memory_mib).saturating_mul(1024 * 1024))
     }
 
-    /// Triggers bounded `cgroup v2` `memory.reclaim` toward `zram` on one
-    /// Firecracker sandbox without pausing the VM or dropping TCP connections.
+    /// Attempts targeted Linux 5.10+ `pidfd_open` + `process_madvise(MADV_PAGEOUT)`
+    /// reclaim of cold private anonymous pages for a specific live sandbox into `zram`,
+    /// returning a structured outcome (and degrading cleanly to `Unsupported` on
+    /// older kernels / non-Linux hosts, Issue #104).
+    #[must_use]
+    pub fn reclaim_sandbox_process_madvise(
+        &self,
+        id: &SandboxId,
+        max_bytes: u64,
+    ) -> mabox_uffd::ProcessMadviseReclaimOutcome {
+        let Some(record) = self.sandboxes.get(id) else {
+            return mabox_uffd::ProcessMadviseReclaimOutcome::NothingToReclaim;
+        };
+        mabox_uffd::reclaim_process_anonymous_pages(record.process.pid(), max_bytes)
+    }
+
+    /// Triggers precision `process_madvise(MADV_PAGEOUT)` reclaim (Linux 5.10+)
+    /// with transparent fallback to `cgroup v2` `memory.reclaim` toward `zram`
+    /// on one Firecracker sandbox without pausing the VM or dropping TCP connections.
     pub fn reclaim_sandbox_memory(&mut self, id: &SandboxId, reclaim_bytes: u64) -> bool {
-        let Some(cgroup_dir) = self
-            .sandboxes
-            .get(id)
-            .and_then(|record| record.cgroup_dir.as_deref())
-        else {
+        let Some(record) = self.sandboxes.get(id) else {
+            return false;
+        };
+        if mabox_uffd::reclaim_process_anonymous_pages(record.process.pid(), reclaim_bytes)
+            .is_reclaimed()
+        {
+            return true;
+        }
+        let Some(cgroup_dir) = record.cgroup_dir.as_deref() else {
             return false;
         };
         crate::engine_kit::trigger_cgroup_v2_memory_reclaim(cgroup_dir, reclaim_bytes)
@@ -5098,11 +5440,12 @@ impl FirecrackerRuntime {
             .ok()
     }
 
-    /// Proactively inflates `virtio-balloon` and/or triggers `cgroup v2`
-    /// `memory.reclaim` on active microVMs when host physical memory crosses
-    /// the soft reclaim threshold. Returns the number of microVMs reclaimed.
+    /// Proactively evicts speculative warm-pool slots, inflates `virtio-balloon`,
+    /// issues precision `process_madvise(MADV_PAGEOUT)` reclaim, and/or triggers
+    /// `cgroup v2` `memory.reclaim` on active microVMs when host physical memory
+    /// crosses the soft reclaim threshold. Returns the number of microVMs reclaimed.
     pub fn reclaim_memory_under_pressure(&mut self) -> usize {
-        let mut reclaimed = 0_usize;
+        let mut reclaimed = self.evict_pre_restored_pool_under_pressure();
         for (id, record) in &mut self.sandboxes {
             let mut did_reclaim = false;
             if record.balloon_enabled
@@ -5129,15 +5472,22 @@ impl FirecrackerRuntime {
                     }
                 }
             }
-            if !did_reclaim && let Some(cgroup_dir) = &record.cgroup_dir {
-                let mem_mib = record
-                    .spec
-                    .as_ref()
-                    .map_or(512_u64, |s| u64::from(s.memory_mib).max(64));
-                let step_bytes = (mem_mib.saturating_mul(1024 * 1024)) / 4;
-                if crate::engine_kit::trigger_cgroup_v2_memory_reclaim(cgroup_dir, step_bytes) {
-                    did_reclaim = true;
-                }
+            let mem_mib = record
+                .spec
+                .as_ref()
+                .map_or(512_u64, |s| u64::from(s.memory_mib).max(64));
+            let step_bytes = (mem_mib.saturating_mul(1024 * 1024)) / 4;
+            if !did_reclaim
+                && mabox_uffd::reclaim_process_anonymous_pages(record.process.pid(), step_bytes)
+                    .is_reclaimed()
+            {
+                did_reclaim = true;
+            }
+            if !did_reclaim
+                && let Some(cgroup_dir) = &record.cgroup_dir
+                && crate::engine_kit::trigger_cgroup_v2_memory_reclaim(cgroup_dir, step_bytes)
+            {
+                did_reclaim = true;
             }
             if did_reclaim {
                 reclaimed += 1;
@@ -6012,6 +6362,8 @@ impl FirecrackerRuntime {
             vfs_pmem_slab: prepared_mounts.vfs_pmem_slab,
             lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
             admission: mabox_core::fsm::node::PostRestoreAdmissionFsm::new_fresh_boot(),
+            pre_restored_slot_dir: None,
+            pre_restored_owner_id: None,
         };
         let _ = self.write_reattach_manifest(id, &record);
         self.evicted_paused.remove(id);
@@ -6754,6 +7106,8 @@ impl FirecrackerRuntime {
                 vfs_pmem_slab: None,
                 lifecycle,
                 admission: mabox_core::fsm::node::PostRestoreAdmissionFsm::new_fresh_boot(),
+                pre_restored_slot_dir: None,
+                pre_restored_owner_id: None,
             };
             let _ = self.write_reattach_manifest(&id, &record);
             self.sandboxes.insert(id.clone(), record);
@@ -7479,6 +7833,9 @@ impl FirecrackerRuntime {
 
 impl Drop for FirecrackerRuntime {
     fn drop(&mut self) {
+        // Reap every parked frozen warm-pool microVM first so zero processes,
+        // TAP slots, UFFD handles, or CoW rootfs files leak on teardown (#104).
+        self.shutdown_pre_restored_pool();
         // Any sandboxes remaining here were NOT detached via `prepare_for_upgrade()`.
         // Destroy them cleanly so live Firecracker child VMM processes, UFFD/ublk
         // handles, TAP slots, and cgroups are never leaked on runtime teardown.
@@ -8752,9 +9109,16 @@ impl RuntimeControl for FirecrackerRuntime {
         {
             let _ = remove_file_if_exists(&memory_file);
         }
+        if let Some(slot_owner) = record.pre_restored_owner_id.take() {
+            let _ = self.storage.unpin_owner(&slot_owner);
+        }
+        let _ = remove_file_if_exists(&record.vsock_path);
         let _ = remove_file_if_exists(&sandbox_dir.join(REATTACH_MANIFEST_FILENAME));
         let _ = remove_file_if_exists(&record.pid_path);
         self.cleanup_writable_rootfs(&record.writable_rootfs);
+        if let Some(slot_dir) = record.pre_restored_slot_dir.take() {
+            let _ = remove_dir_all_if_exists(&slot_dir);
+        }
         let _ = remove_dir_all_if_exists(&sandbox_dir);
         Ok(())
     }
@@ -8807,13 +9171,6 @@ impl FirecrackerRuntime {
         trace_mode: RestoreTraceMode,
     ) -> Result<(), FirecrackerRuntimeError> {
         let is_probe = matches!(trace_mode, RestoreTraceMode::Probe { .. });
-        let (probe_uffd_recorder, probe_rootfs_recorder) = match trace_mode {
-            RestoreTraceMode::Normal => (None, None),
-            RestoreTraceMode::Probe {
-                uffd_recorder,
-                rootfs_recorder,
-            } => (Some(uffd_recorder), Some(rootfs_recorder)),
-        };
         validate_path_component(id.as_str())?;
         if self.sandboxes.contains_key(id) {
             return Err(FirecrackerRuntimeError::AlreadyRunning(id.clone()));
@@ -8827,6 +9184,89 @@ impl FirecrackerRuntime {
         let mut normalized_policy = policy.clone();
         normalized_policy.ensure_secret_placeholders();
         let settings = self.resolve_vm_settings(&normalized_policy);
+        let source_sandbox = checkpoint
+            .source_sandbox
+            .as_deref()
+            .unwrap_or_else(|| id.as_str());
+
+        if !is_probe
+            && is_pre_restored_pool_eligible(&normalized_policy)
+            && self.pre_restored_fsm.stats().max_slots > 0
+        {
+            let pool_vcpus = admission_spec
+                .map(|s| s.vcpu_count)
+                .or_else(|| {
+                    normalized_policy
+                        .profile
+                        .as_deref()
+                        .and_then(|name| self.config.profiles.get(name))
+                        .map(|p| p.default_vcpu_count)
+                })
+                .unwrap_or(1);
+            let pool_mem_mib = admission_spec
+                .map(|s| s.memory_mib)
+                .or_else(|| {
+                    normalized_policy
+                        .profile
+                        .as_deref()
+                        .and_then(|name| self.config.profiles.get(name))
+                        .map(|p| p.default_memory_mib)
+                })
+                .unwrap_or(512);
+            let key = build_pre_restored_pool_key(
+                source_sandbox,
+                checkpoint.id.as_str(),
+                pool_vcpus,
+                pool_mem_mib,
+                settings.huge_pages == Some(HugePagesConfig::Hugetlbfs2M),
+                &normalized_policy,
+            );
+            let (claimed_slot_id, expired_ids) =
+                self.pre_restored_fsm.claim_matching(&key, unix_now_ms());
+            let _ = self.reap_pre_restored_slots_by_ids(&expired_ids);
+            if let Some(slot_id) = claimed_slot_id
+                && let Some(slot) = self.pre_restored_slots.remove(&slot_id)
+            {
+                return self.activate_frozen_restored_vm(
+                    id,
+                    slot,
+                    spec_opt,
+                    checkpoint,
+                    normalized_policy,
+                    true,
+                );
+            }
+        }
+
+        let slot = self.prepare_frozen_restored_vm(
+            id,
+            spec_opt,
+            checkpoint,
+            &normalized_policy,
+            &settings,
+            trace_mode,
+        )?;
+        self.activate_frozen_restored_vm(id, slot, spec_opt, checkpoint, normalized_policy, false)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn prepare_frozen_restored_vm(
+        &mut self,
+        id: &SandboxId,
+        spec_opt: Option<&SandboxSpec>,
+        checkpoint: &CheckpointRef,
+        normalized_policy: &SandboxPolicy,
+        settings: &EffectiveVmSettings,
+        trace_mode: RestoreTraceMode,
+    ) -> Result<PreRestoredVmSlot, FirecrackerRuntimeError> {
+        let is_probe = matches!(trace_mode, RestoreTraceMode::Probe { .. });
+        let (probe_uffd_recorder, probe_rootfs_recorder) = match trace_mode {
+            RestoreTraceMode::Normal => (None, None),
+            RestoreTraceMode::Probe {
+                uffd_recorder,
+                rootfs_recorder,
+            } => (Some(uffd_recorder), Some(rootfs_recorder)),
+        };
         let source_sandbox = checkpoint
             .source_sandbox
             .as_deref()
@@ -8983,7 +9423,7 @@ impl FirecrackerRuntime {
             id,
             &sandbox_dir,
             &writable_rootfs,
-            &normalized_policy,
+            normalized_policy,
             mount_hook_required,
             vault_hook_required,
             tap_attachment.is_some(),
@@ -8998,7 +9438,7 @@ impl FirecrackerRuntime {
         let (mut egress_proxy, proxy_env) = match self.start_builtin_egress_proxy(
             id,
             &sandbox_dir,
-            &normalized_policy,
+            normalized_policy,
             tap_attachment.as_ref(),
         ) {
             Ok(result) => result,
@@ -9028,7 +9468,7 @@ impl FirecrackerRuntime {
                 &self.memory_snapshot_tracker,
                 &self.storage,
                 &self.config,
-                &normalized_policy,
+                normalized_policy,
                 remaining_prepared.as_ref().map(|p| &p.manifest),
                 is_probe,
                 snapshot_is_2m,
@@ -9464,13 +9904,12 @@ impl FirecrackerRuntime {
                     network_overrides,
                 })
                 .map_err(FirecrackerRuntimeError::Api)?;
-            session.resume().map_err(FirecrackerRuntimeError::Api)?;
             Ok(session)
         });
         emit_checkpoint_timing(
             id.as_str(),
             checkpoint.id.as_str(),
-            "firecracker_restore",
+            "firecracker_load_snapshot",
             restore_started_at.elapsed(),
         );
 
@@ -9512,18 +9951,81 @@ impl FirecrackerRuntime {
             }
         };
 
+        let (balloon_enabled, balloon_mib) = settings.balloon.as_ref().map_or((false, 0), |b| {
+            let enabled = b.amount_mib > 0 || b.free_page_reporting == Some(true);
+            (enabled, if enabled { b.amount_mib } else { 0 })
+        });
+        Ok(PreRestoredVmSlot {
+            slot_sandbox_id: id.clone(),
+            slot_dir: sandbox_dir,
+            child,
+            session,
+            socket_path,
+            vsock_path,
+            base_layer,
+            writable_rootfs,
+            ublk_rootfs,
+            memory_file: mem_file_path,
+            owns_memory_file,
+            uffd_server,
+            lazy_memory_view,
+            egress_proxy,
+            proxy_env,
+            balloon_enabled: balloon_enabled && !snapshot_is_2m,
+            balloon_mib: if snapshot_is_2m { 0 } else { balloon_mib },
+            snapshot_is_2m,
+            lazy_memory_provider,
+            lazy_memory_lease,
+            memory_sharing_guard,
+            pid_path,
+            tap_attachment,
+            cpu_pin_lease,
+            cgroup_dir,
+            vfs_pmem_slab: restored_vfs_pmem_slab,
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn activate_frozen_restored_vm(
+        &mut self,
+        id: &SandboxId,
+        mut slot: PreRestoredVmSlot,
+        spec_opt: Option<&SandboxSpec>,
+        checkpoint: &CheckpointRef,
+        normalized_policy: SandboxPolicy,
+        from_warm_pool: bool,
+    ) -> Result<(), FirecrackerRuntimeError> {
+        let resume_started_at = Instant::now();
+        if let Err(error) = slot.session.resume().map_err(FirecrackerRuntimeError::Api) {
+            if from_warm_pool {
+                self.pre_restored_fsm.complete_claim_reseed();
+            }
+            self.reap_pre_restored_slot(slot);
+            return Err(error);
+        }
+        emit_checkpoint_timing(
+            id.as_str(),
+            checkpoint.id.as_str(),
+            if from_warm_pool {
+                "firecracker_warm_pool_resume"
+            } else {
+                "firecracker_resume"
+            },
+            resume_started_at.elapsed(),
+        );
+
+        let source_sandbox = checkpoint
+            .source_sandbox
+            .as_deref()
+            .unwrap_or_else(|| id.as_str());
         self.evicted_paused.remove(id);
         let _ = self
             .storage
             .release_migration_pin(source_sandbox, checkpoint.id.as_str());
-        let guest_agent = GuestAgentClient::new(&vsock_path, GUEST_AGENT_PORT)
+        let guest_agent = GuestAgentClient::new(&slot.vsock_path, GUEST_AGENT_PORT)
             .with_boot_ready_window(Duration::from_secs(2));
-        // Best-effort wall-clock resync after snapshot load so TLS/JWT/SigV4
-        // inside restored microVMs do not fail with stale snapshot timestamps.
-        // On cold cross-node lazy remote restores, run this asynchronously so
-        // `restore_with_policy` returns immediately while parallel background
-        // prefetchers and guest-agent warm-up overlap.
-        let tap_rebind_script = tap_attachment
+        let tap_rebind_script = slot
+            .tap_attachment
             .as_ref()
             .filter(|att| {
                 self.config.tap_network.backend != TapBackendKind::DryRun
@@ -9538,7 +10040,7 @@ impl FirecrackerRuntime {
                     att.guest_ip, att.prefix_len, att.mtu, att.host_ip
                 )
             });
-        let default_env = merged_sandbox_default_env(&normalized_policy, &proxy_env);
+        let default_env = merged_sandbox_default_env(&normalized_policy, &slot.proxy_env);
         let default_cwd = normalized_policy.template_workdir.clone();
         let is_fork_or_clone = checkpoint
             .source_sandbox
@@ -9550,9 +10052,9 @@ impl FirecrackerRuntime {
             false,
         );
         // INV-S31/S32/S33: Always run PostRestoreHandshake synchronously BEFORE
-        // admitting user exec (even on lazy remote UFFD restores), injecting a
-        // fresh 256-bit host CSPRNG seed, triggering guest RNDRESEEDCRNG, and
-        // syncing CLOCK_REALTIME so sibling forks never share CRNG keystreams.
+        // admitting user exec (including warm-pool wakes!), injecting a fresh
+        // 256-bit host CSPRNG seed, triggering guest RNDRESEEDCRNG, and syncing
+        // CLOCK_REALTIME so sibling forks never share CRNG keystreams.
         execute_post_restore_barrier(
             &mut admission,
             &guest_agent,
@@ -9560,6 +10062,9 @@ impl FirecrackerRuntime {
             checkpoint.id.as_str(),
             &default_env,
         );
+        if from_warm_pool {
+            self.pre_restored_fsm.complete_claim_reseed();
+        }
         let _ = guest_agent.configure_defaults(&default_env, default_cwd.as_deref());
         if let Some(script) = tap_rebind_script {
             let mut noop = |_: OutputStream, _: &[u8]| {};
@@ -9574,41 +10079,42 @@ impl FirecrackerRuntime {
                 &mut noop,
             );
         }
-        let (balloon_enabled, balloon_mib) = settings.balloon.as_ref().map_or((false, 0), |b| {
-            let enabled = b.amount_mib > 0 || b.free_page_reporting == Some(true);
-            (enabled, if enabled { b.amount_mib } else { 0 })
-        });
+        let pre_restored_slot_dir = from_warm_pool.then_some(slot.slot_dir);
+        let pre_restored_owner_id =
+            from_warm_pool.then(|| slot.slot_sandbox_id.as_str().to_owned());
         let record = FirecrackerRecord {
-            process: FirecrackerProcess::Spawned(child),
-            session,
+            process: FirecrackerProcess::Spawned(slot.child),
+            session: slot.session,
             guest_agent,
-            socket_path,
-            vsock_path,
-            base_layer,
-            writable_rootfs,
-            ublk_rootfs,
-            memory_file: mem_file_path,
-            owns_memory_file,
-            uffd_server,
-            lazy_memory_view,
-            egress_proxy,
-            proxy_env,
-            balloon_enabled: balloon_enabled && !snapshot_is_2m,
-            balloon_mib: if snapshot_is_2m { 0 } else { balloon_mib },
-            huge_pages: snapshot_is_2m.then_some(HugePagesConfig::Hugetlbfs2M),
-            lazy_memory_provider,
-            lazy_memory_lease,
-            _memory_sharing_guard: memory_sharing_guard,
-            pid_path,
+            socket_path: slot.socket_path,
+            vsock_path: slot.vsock_path,
+            base_layer: slot.base_layer,
+            writable_rootfs: slot.writable_rootfs,
+            ublk_rootfs: slot.ublk_rootfs,
+            memory_file: slot.memory_file,
+            owns_memory_file: slot.owns_memory_file,
+            uffd_server: slot.uffd_server,
+            lazy_memory_view: slot.lazy_memory_view,
+            egress_proxy: slot.egress_proxy,
+            proxy_env: slot.proxy_env,
+            balloon_enabled: slot.balloon_enabled,
+            balloon_mib: slot.balloon_mib,
+            huge_pages: slot.snapshot_is_2m.then_some(HugePagesConfig::Hugetlbfs2M),
+            lazy_memory_provider: slot.lazy_memory_provider,
+            lazy_memory_lease: slot.lazy_memory_lease,
+            _memory_sharing_guard: slot.memory_sharing_guard,
+            pid_path: slot.pid_path,
             last_checkpoint: Some(checkpoint.clone()),
             spec: spec_opt.cloned(),
             policy: normalized_policy,
-            tap_attachment,
-            cpu_pin_lease,
-            cgroup_dir,
-            vfs_pmem_slab: restored_vfs_pmem_slab,
+            tap_attachment: slot.tap_attachment,
+            cpu_pin_lease: slot.cpu_pin_lease,
+            cgroup_dir: slot.cgroup_dir,
+            vfs_pmem_slab: slot.vfs_pmem_slab,
             lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
             admission,
+            pre_restored_slot_dir,
+            pre_restored_owner_id,
         };
         let _ = self.write_reattach_manifest(id, &record);
         self.evicted_paused.remove(id);
@@ -14276,6 +14782,8 @@ mod tests {
                 vfs_pmem_slab: None,
                 lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
                 admission: mabox_core::fsm::node::PostRestoreAdmissionFsm::new_fresh_boot(),
+                pre_restored_slot_dir: None,
+                pre_restored_owner_id: None,
             },
         );
 
@@ -14425,6 +14933,8 @@ mod tests {
                 vfs_pmem_slab: None,
                 lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
                 admission: mabox_core::fsm::node::PostRestoreAdmissionFsm::new_fresh_boot(),
+                pre_restored_slot_dir: None,
+                pre_restored_owner_id: None,
             },
         );
 
@@ -15268,6 +15778,8 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
                 vfs_pmem_slab: None,
                 lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
                 admission: mabox_core::fsm::node::PostRestoreAdmissionFsm::new_fresh_boot(),
+                pre_restored_slot_dir: None,
+                pre_restored_owner_id: None,
             },
         );
 
@@ -15447,6 +15959,8 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
                     vfs_pmem_slab: None,
                     lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
                     admission: mabox_core::fsm::node::PostRestoreAdmissionFsm::new_fresh_boot(),
+                    pre_restored_slot_dir: None,
+                    pre_restored_owner_id: None,
                 },
             );
             // Drop `rt` without calling `destroy` or `prepare_for_upgrade`.
@@ -17914,6 +18428,132 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
             "boot_cold_vm_from_prepared_rootfs must error on missing writable rootfs"
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn pre_restored_pool_helpers_and_process_madvise_guards_issue_104() {
+        let s1 = super::next_prewarm_slot_seq();
+        let s2 = super::next_prewarm_slot_seq();
+        assert!(s1 >= 1 && s2 > s1);
+
+        let default_policy = SandboxPolicy::default();
+        assert!(super::is_pre_restored_pool_eligible(&default_policy));
+
+        let mut with_host = default_policy.clone();
+        with_host
+            .network
+            .allowed_hosts
+            .push("example.com".to_owned());
+        assert!(!super::is_pre_restored_pool_eligible(&with_host));
+
+        let mut with_blocked = default_policy.clone();
+        with_blocked
+            .network
+            .blocked_hosts
+            .push("evil.com".to_owned());
+        assert!(!super::is_pre_restored_pool_eligible(&with_blocked));
+
+        let mut with_mesh = default_policy.clone();
+        with_mesh.network.private_network_id = Some("mesh-1".to_owned());
+        assert!(!super::is_pre_restored_pool_eligible(&with_mesh));
+
+        let mut with_mount = default_policy.clone();
+        with_mount.mounts.push(mabox_control::MountSpec {
+            kind: mabox_control::MountKind::HostPath,
+            mount_path: "/mnt/data".to_owned(),
+            read_only: true,
+            ..mabox_control::MountSpec::default()
+        });
+        assert!(!super::is_pre_restored_pool_eligible(&with_mount));
+
+        let mut with_vault = default_policy.clone();
+        with_vault.vaults.push(
+            serde_json::from_value(serde_json::json!({
+                "name": "api_key",
+                "secret_ref": "env://API_KEY",
+                "mount_path": "/run/secrets/api_key",
+                "read_only": true
+            }))
+            .expect("vault"),
+        );
+        assert!(!super::is_pre_restored_pool_eligible(&with_vault));
+
+        let mut with_rule = default_policy.clone();
+        with_rule.network.rules.push(mabox_control::NetworkRule {
+            direction: mabox_control::NetworkDirection::Egress,
+            action: mabox_control::NetworkAction::Allow,
+            cidr: "1.1.1.1/32".to_owned(),
+            port_start: 443,
+            port_end: 443,
+            protocol: "tcp".to_owned(),
+        });
+        assert!(!super::is_pre_restored_pool_eligible(&with_rule));
+
+        let mut with_proxy = default_policy.clone();
+        with_proxy.network.upstream_proxy = Some(
+            serde_json::from_value(serde_json::json!({
+                "endpoint": "http://proxy.internal:8080"
+            }))
+            .expect("upstream proxy"),
+        );
+        assert!(!super::is_pre_restored_pool_eligible(&with_proxy));
+
+        let key1 = super::build_pre_restored_pool_key(
+            "golden-src",
+            "cp-1",
+            2,
+            512,
+            false,
+            &default_policy,
+        );
+        let key2 =
+            super::build_pre_restored_pool_key("golden-src", "cp-1", 2, 512, true, &default_policy);
+        assert_ne!(key1, key2);
+        assert_eq!(key1.source_sandbox, "golden-src");
+        assert_eq!(key1.checkpoint_id, "cp-1");
+        assert_eq!(key1.vcpu_count, 2);
+        assert_eq!(key1.memory_mib, 512);
+
+        assert_eq!(
+            super::parse_proc_statm_rss_bytes("100 256 0 0 0 0 0"),
+            Some(256 * 4096)
+        );
+        assert_eq!(super::parse_proc_statm_rss_bytes("100 0 0 0 0 0 0"), None);
+        assert_eq!(super::parse_proc_statm_rss_bytes("invalid"), None);
+        assert!(super::estimate_frozen_vm_rss_bytes(0) >= 1024 * 1024);
+
+        let root =
+            std::env::temp_dir().join(format!("mabox-issue-104-pool-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut cfg = super::FirecrackerRuntimeConfig::new("/bin/true", "/tmp/rootfs.ext4", &root);
+        cfg.pre_restored_pool_max_slots = 4;
+        let mut rt = FirecrackerRuntime::new(cfg);
+        assert_eq!(rt.pre_restored_pool_stats().max_slots, 4);
+        assert_eq!(rt.pre_restored_pool_stats().parked_slots, 0);
+        assert_eq!(
+            rt.invalidate_pre_restored_pool_for_checkpoint("golden-src", "cp-1"),
+            0
+        );
+        assert_eq!(rt.evict_pre_restored_pool_under_pressure(), 0);
+        assert!(rt.pre_restored_pool_stats().host_under_pressure);
+        let cp = CheckpointRef::from_source("golden-src", "cp-1");
+        assert!(
+            !rt.prewarm_frozen_golden_slot(&cp, &spec(), &default_policy)
+                .expect("pressure rejects cleanly")
+        );
+        rt.clear_pre_restored_pool_pressure();
+        assert!(!rt.pre_restored_pool_stats().host_under_pressure);
+        assert!(
+            !rt.prewarm_frozen_golden_slot(&cp, &spec(), &with_host)
+                .expect("ineligible policy skips cleanly")
+        );
+        let missing = SandboxId::new("missing-sb-104").expect("id");
+        assert_eq!(
+            rt.reclaim_sandbox_process_madvise(&missing, 64 * 1024),
+            mabox_uffd::ProcessMadviseReclaimOutcome::NothingToReclaim
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

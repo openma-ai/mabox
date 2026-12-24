@@ -195,7 +195,7 @@ pub struct TypedPollOutcome {
 
 /// Typed result of an in-process node poll carrying reverse orphan-VM
 /// reconciliation directives (`ControlServer::poll_node_with_inventory_typed`).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct TypedPollOutcomeWithOrphans {
     pub poll: TypedPollOutcome,
     pub orphan_reaps: Vec<crate::NodeOrphanReapDirective>,

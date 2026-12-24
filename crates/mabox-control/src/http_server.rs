@@ -18542,6 +18542,10 @@ async fn poll_repository_async(
     })
 }
 
+fn is_terminal_stopped_state(desired: DesiredState, observed: SandboxStateWire) -> bool {
+    desired == DesiredState::Stopped && observed == SandboxStateWire::Stopped
+}
+
 async fn reconcile_node_live_inventory_async(
     repo: &dyn ControlRepository,
     runtime: &ServerRuntime,
@@ -18569,8 +18573,7 @@ async fn reconcile_node_live_inventory_async(
                     (
                         sb.assigned_node.as_deref(),
                         sb.runtime_generation,
-                        sb.desired == DesiredState::Stopped
-                            && sb.observed == SandboxStateWire::Stopped,
+                        is_terminal_stopped_state(sb.desired, sb.observed),
                     )
                 }),
             )
@@ -26327,6 +26330,10 @@ mod tests {
                     })
                     .await
                     .expect("worker poll");
+                if out.exec_signals.is_empty() && out.data_rpcs.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    continue;
+                }
                 for sig in out.exec_signals {
                     handled_signals += 1;
                     let _ = srv_worker.apply_exec_signal_event_typed(ExecSignalEvent {
@@ -32838,6 +32845,7 @@ mod tests {
                 {
                     break cmd;
                 }
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
@@ -36057,5 +36065,23 @@ mod tests {
             .expect("restart poll");
         // Must NOT reap immediately after `restarted: true` cleared the prior suspect!
         assert_eq!(after_restart.orphan_reaps, Vec::new());
+
+        // Exhaustive truth table for `is_terminal_stopped_state` (kills == / && mutants).
+        assert!(!super::is_terminal_stopped_state(
+            crate::DesiredState::Running,
+            crate::SandboxStateWire::Running
+        ));
+        assert!(!super::is_terminal_stopped_state(
+            crate::DesiredState::Stopped,
+            crate::SandboxStateWire::Running
+        ));
+        assert!(!super::is_terminal_stopped_state(
+            crate::DesiredState::Running,
+            crate::SandboxStateWire::Stopped
+        ));
+        assert!(super::is_terminal_stopped_state(
+            crate::DesiredState::Stopped,
+            crate::SandboxStateWire::Stopped
+        ));
     }
 }

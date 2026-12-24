@@ -56,20 +56,10 @@ impl Default for OrphanReconcileConfig {
 impl OrphanReconcileConfig {
     /// Clamps configuration into fail-closed safety bounds (`>= 1s`, `>= 2` polls).
     #[must_use]
-    pub const fn normalized(self) -> Self {
-        let grace_window_ms = if self.grace_window_ms < MIN_ORPHAN_RECONCILE_GRACE_MS {
-            MIN_ORPHAN_RECONCILE_GRACE_MS
-        } else {
-            self.grace_window_ms
-        };
-        let min_missing_polls = if self.min_missing_polls < MIN_ORPHAN_MISSING_POLLS {
-            MIN_ORPHAN_MISSING_POLLS
-        } else {
-            self.min_missing_polls
-        };
+    pub fn normalized(self) -> Self {
         Self {
-            grace_window_ms,
-            min_missing_polls,
+            grace_window_ms: self.grace_window_ms.max(MIN_ORPHAN_RECONCILE_GRACE_MS),
+            min_missing_polls: self.min_missing_polls.max(MIN_ORPHAN_MISSING_POLLS),
         }
     }
 }

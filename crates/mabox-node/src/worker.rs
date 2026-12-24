@@ -1843,17 +1843,24 @@ pub async fn run_sharded_worker<T: ControlTransport>(
                 .as_ref()
                 .map(|signer| signer.public_key()),
             in_flight_operation_ids,
-            live_sandboxes: if !restarted
-                && (last_orphan_inventory_at.elapsed() >= ORPHAN_INVENTORY_RECONCILE_INTERVAL
-                    || shared.orphan_inventory_dirty.swap(false, Ordering::AcqRel))
-            {
-                last_orphan_inventory_at = Instant::now();
-                Some(snapshot_live_sandbox_inventory(
-                    &shared.active_fences,
-                    &shared.in_flight_sandboxes,
-                ))
-            } else {
-                None
+            live_sandboxes: {
+                let dirty = shared.orphan_inventory_dirty.load(Ordering::Acquire);
+                if should_attach_live_sandbox_inventory(
+                    restarted,
+                    last_orphan_inventory_at.elapsed(),
+                    dirty,
+                ) {
+                    shared
+                        .orphan_inventory_dirty
+                        .store(false, Ordering::Release);
+                    last_orphan_inventory_at = Instant::now();
+                    Some(snapshot_live_sandbox_inventory(
+                        &shared.active_fences,
+                        &shared.in_flight_sandboxes,
+                    ))
+                } else {
+                    None
+                }
             },
         };
 
@@ -2603,6 +2610,10 @@ fn decrement_in_flight_sandbox(map: &StdMutex<HashMap<String, usize>>, sandbox: 
 fn is_sandbox_in_flight(map: &StdMutex<HashMap<String, usize>>, sandbox: &str) -> bool {
     map.lock()
         .is_ok_and(|guard| guard.get(sandbox).copied().unwrap_or(0) > 0)
+}
+
+fn should_attach_live_sandbox_inventory(restarted: bool, elapsed: Duration, dirty: bool) -> bool {
+    !restarted && (elapsed >= ORPHAN_INVENTORY_RECONCILE_INTERVAL || dirty)
 }
 
 fn snapshot_live_sandbox_inventory(
@@ -11392,7 +11403,28 @@ mod tests {
             }
         }
 
-        // 1. Verify refcounted in-flight sandbox tracking + sorted inventory snapshot.
+        // 1. Verify inventory attach cadence helper + refcounted in-flight tracking + sorted snapshot.
+        assert!(!should_attach_live_sandbox_inventory(
+            true,
+            ORPHAN_INVENTORY_RECONCILE_INTERVAL,
+            true
+        ));
+        assert!(!should_attach_live_sandbox_inventory(
+            false,
+            ORPHAN_INVENTORY_RECONCILE_INTERVAL.saturating_sub(Duration::from_millis(1)),
+            false
+        ));
+        assert!(should_attach_live_sandbox_inventory(
+            false,
+            ORPHAN_INVENTORY_RECONCILE_INTERVAL,
+            false
+        ));
+        assert!(should_attach_live_sandbox_inventory(
+            false,
+            Duration::ZERO,
+            true
+        ));
+
         let in_flight_map = StdMutex::new(HashMap::new());
         assert!(!is_sandbox_in_flight(&in_flight_map, "sb-b"));
         increment_in_flight_sandbox(&in_flight_map, "sb-b");

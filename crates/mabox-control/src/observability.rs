@@ -1565,14 +1565,10 @@ impl ControlMetrics {
 
     /// Records post-PITR reverse orphan-VM reap directives issued and confirmed reaped (Issue #196).
     pub fn record_orphan_vm_reconcile(&self, issued: usize, confirmed: u64) {
-        if issued > 0 {
-            self.orphan_reaps_issued_total
-                .fetch_add(u64::try_from(issued).unwrap_or(0), Ordering::Relaxed);
-        }
-        if confirmed > 0 {
-            self.orphan_reaps_confirmed_total
-                .fetch_add(confirmed, Ordering::Relaxed);
-        }
+        self.orphan_reaps_issued_total
+            .fetch_add(u64::try_from(issued).unwrap_or(0), Ordering::Relaxed);
+        self.orphan_reaps_confirmed_total
+            .fetch_add(confirmed, Ordering::Relaxed);
     }
 
     /// Records one live exec chunk relayed from a worker.

@@ -1890,7 +1890,8 @@ pub async fn run_sharded_worker<T: ControlTransport>(
                 continue;
             };
             match poll_outcome {
-                Ok(resp) => {
+                Ok(mut resp) => {
+                    let _ = dispatch_orphan_reaps(&shared, std::mem::take(&mut resp.orphan_reaps));
                     if let Some(metrics) = &shared.metrics {
                         metrics.inc_poll();
                     }
@@ -1901,10 +1902,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
                     if let Some(tx) = ready_tx.take() {
                         let _ = tx.send(());
                     }
-                    let mut resp = resp;
-                    let orphan_reaps = std::mem::take(&mut resp.orphan_reaps);
-                    let dispatched = dispatch_batch(&shared, resp)
-                        .saturating_add(dispatch_orphan_reaps(&shared, orphan_reaps));
+                    let dispatched = dispatch_batch(&shared, resp);
                     let still_in_flight =
                         shared.in_flight.lock().is_ok_and(|guard| !guard.is_empty());
                     if dispatched == 0
@@ -1953,7 +1951,8 @@ pub async fn run_sharded_worker<T: ControlTransport>(
                 continue;
             };
             match poll_outcome {
-                Ok(resp) => {
+                Ok(mut resp) => {
+                    let _ = dispatch_orphan_reaps(&shared, std::mem::take(&mut resp.orphan_reaps));
                     if let Some(metrics) = &shared.metrics {
                         metrics.inc_poll();
                     }
@@ -1977,10 +1976,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
                         || !resp.exec_signals.is_empty()
                         || !resp.data_rpcs.is_empty()
                         || !resp.artifact_prewarms.is_empty();
-                    let mut resp = resp;
-                    let orphan_reaps = std::mem::take(&mut resp.orphan_reaps);
-                    let dispatched = dispatch_batch(&shared, resp)
-                        .saturating_add(dispatch_orphan_reaps(&shared, orphan_reaps));
+                    let dispatched = dispatch_batch(&shared, resp);
                     if dispatched > 0 {
                         last_active_at = Some(Instant::now());
                         current_idle = config.idle_poll_initial;
@@ -11629,8 +11625,12 @@ mod tests {
             fence_token: 33,
             reason: "missing_from_db_pitr_rollback".to_owned(),
         };
-        let dispatched = super::dispatch_orphan_reaps(&shared, vec![directive.clone(), directive]);
-        assert_eq!(dispatched, 1);
+        assert_eq!(
+            super::dispatch_orphan_reaps(&shared, vec![directive.clone()]),
+            1
+        );
+        // Immediate duplicate while in-flight must be skipped (kills `!inserted` mutant).
+        assert_eq!(super::dispatch_orphan_reaps(&shared, vec![directive]), 0);
 
         // Wait briefly for the spawned reap task to finish.
         for _ in 0..50 {

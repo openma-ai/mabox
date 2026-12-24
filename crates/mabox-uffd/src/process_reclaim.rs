@@ -192,8 +192,11 @@ mod linux_impl {
                 _ => ProcessMadviseReclaimOutcome::Unsupported,
             };
         }
-        // SAFETY: `pidfd_raw >= 0` is a freshly opened pidfd owned exclusively here.
-        let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd_raw as libc::c_int) };
+        let Ok(pidfd_fd) = libc::c_int::try_from(pidfd_raw) else {
+            return ProcessMadviseReclaimOutcome::Unsupported;
+        };
+        // SAFETY: `pidfd_fd >= 0` is a freshly opened pidfd owned exclusively here.
+        let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd_fd) };
 
         let mut total_bytes: u64 = 0;
         let mut total_vmas: usize = 0;

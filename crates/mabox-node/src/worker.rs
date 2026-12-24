@@ -1901,7 +1901,10 @@ pub async fn run_sharded_worker<T: ControlTransport>(
                     if let Some(tx) = ready_tx.take() {
                         let _ = tx.send(());
                     }
-                    let dispatched = dispatch_batch(&shared, resp);
+                    let mut resp = resp;
+                    let orphan_reaps = std::mem::take(&mut resp.orphan_reaps);
+                    let dispatched = dispatch_batch(&shared, resp)
+                        .saturating_add(dispatch_orphan_reaps(&shared, orphan_reaps));
                     let still_in_flight =
                         shared.in_flight.lock().is_ok_and(|guard| !guard.is_empty());
                     if dispatched == 0
@@ -1974,7 +1977,10 @@ pub async fn run_sharded_worker<T: ControlTransport>(
                         || !resp.exec_signals.is_empty()
                         || !resp.data_rpcs.is_empty()
                         || !resp.artifact_prewarms.is_empty();
-                    let dispatched = dispatch_batch(&shared, resp);
+                    let mut resp = resp;
+                    let orphan_reaps = std::mem::take(&mut resp.orphan_reaps);
+                    let dispatched = dispatch_batch(&shared, resp)
+                        .saturating_add(dispatch_orphan_reaps(&shared, orphan_reaps));
                     if dispatched > 0 {
                         last_active_at = Some(Instant::now());
                         current_idle = config.idle_poll_initial;
@@ -2398,10 +2404,6 @@ fn dispatch_batch<T: ControlTransport>(
         if !inserted {
             continue;
         }
-        increment_in_flight_sandbox(
-            &shared.in_flight_sandboxes,
-            &dispatch.request.command.sandbox,
-        );
         dispatched_new += 1;
         let ctx = shared.clone();
         tokio::spawn(async move {
@@ -2556,7 +2558,15 @@ fn dispatch_batch<T: ControlTransport>(
         });
     }
 
-    for directive in response.orphan_reaps {
+    dispatched_new
+}
+
+fn dispatch_orphan_reaps<T: ControlTransport>(
+    shared: &WorkerShared<T>,
+    directives: Vec<NodeOrphanReapDirective>,
+) -> usize {
+    let mut dispatched_new = 0_usize;
+    for directive in directives {
         let op_id = format!(
             "orphan-reap:{}:{}:{}",
             directive.sandbox, directive.generation, directive.fence_token
@@ -2568,19 +2578,25 @@ fn dispatch_batch<T: ControlTransport>(
         if !inserted {
             continue;
         }
-        dispatched_new += 1;
+        dispatched_new = dispatched_new.saturating_add(1);
         let ctx = shared.clone();
         tokio::spawn(async move {
             execute_orphan_reap_directive(ctx, directive, op_id).await;
         });
     }
-
     dispatched_new
 }
 
 struct InFlightSandboxGuard {
     map: Arc<StdMutex<HashMap<String, usize>>>,
     sandbox: String,
+}
+
+impl InFlightSandboxGuard {
+    fn enter(map: Arc<StdMutex<HashMap<String, usize>>>, sandbox: String) -> Self {
+        increment_in_flight_sandbox(&map, &sandbox);
+        Self { map, sandbox }
+    }
 }
 
 impl Drop for InFlightSandboxGuard {
@@ -4677,10 +4693,10 @@ async fn execute_command_dispatch<T: ControlTransport>(
     dispatch: NodeDispatch,
     op_id: String,
 ) {
-    let _in_flight_sandbox_guard = InFlightSandboxGuard {
-        map: Arc::clone(&ctx.in_flight_sandboxes),
-        sandbox: dispatch.request.command.sandbox.clone(),
-    };
+    let _in_flight_sandbox_guard = InFlightSandboxGuard::enter(
+        Arc::clone(&ctx.in_flight_sandboxes),
+        dispatch.request.command.sandbox.clone(),
+    );
     let started_at_unix_ms = unix_now_ms();
     let command = dispatch.request.command.clone();
     let spec_template_digest = extract_template_digest_from_apply(&dispatch.request);
@@ -11601,18 +11617,19 @@ mod tests {
             Some(SandboxState::Running)
         );
 
-        // Exact matching directive via `dispatch_batch` MUST destroy the orphan, clear its fence,
-        // and mark `orphan_inventory_dirty` so the next poll confirms the reap cleanly!
-        let resp = WorkerPollResponse {
-            orphan_reaps: vec![NodeOrphanReapDirective {
-                sandbox: "sb-orphan-196".to_owned(),
-                generation: 3,
-                fence_token: 33,
-                reason: "missing_from_db_pitr_rollback".to_owned(),
-            }],
-            ..WorkerPollResponse::default()
+        // Empty directives batch must return 0 (kills -> 1 mutant).
+        assert_eq!(super::dispatch_orphan_reaps(&shared, Vec::new()), 0);
+
+        // Exact matching directive via `dispatch_orphan_reaps` MUST destroy the orphan,
+        // deduplicate repeated directives while in-flight, clear its fence, and mark
+        // `orphan_inventory_dirty` so the next poll confirms the reap cleanly!
+        let directive = NodeOrphanReapDirective {
+            sandbox: "sb-orphan-196".to_owned(),
+            generation: 3,
+            fence_token: 33,
+            reason: "missing_from_db_pitr_rollback".to_owned(),
         };
-        let dispatched = super::dispatch_batch(&shared, resp);
+        let dispatched = super::dispatch_orphan_reaps(&shared, vec![directive.clone(), directive]);
         assert_eq!(dispatched, 1);
 
         // Wait briefly for the spawned reap task to finish.

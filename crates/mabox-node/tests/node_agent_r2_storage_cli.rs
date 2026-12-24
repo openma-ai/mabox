@@ -136,3 +136,90 @@ fn node_agent_serve_control_wires_permanent_r2_storage_and_fails_closed() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn node_agent_http_control_transport_posts_node_poll_issue_196() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let bin = env!("CARGO_BIN_EXE_mabox-node-agent");
+    let base = std::env::temp_dir().join(format!(
+        "mabox-node-agent-http-poll-196-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).expect("mkdir");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock control");
+    let addr = listener.local_addr().expect("local_addr");
+    listener
+        .set_nonblocking(true)
+        .expect("set_nonblocking mock control");
+
+    let saw_poll = Arc::new(AtomicBool::new(false));
+    let stop_server = Arc::new(AtomicBool::new(false));
+    let saw_poll_srv = Arc::clone(&saw_poll);
+    let stop_srv = Arc::clone(&stop_server);
+    let server_handle = thread::spawn(move || {
+        while !stop_srv.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0_u8; 4096];
+                    if let Ok(n) = stream.read(&mut buf) {
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        if req.starts_with("POST /v1/node/poll ") {
+                            saw_poll_srv.store(true, Ordering::Release);
+                        }
+                    }
+                    let body = r#"{"commands":[],"execs":[],"orphan_reaps":[]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let mut child = Command::new(bin)
+        .args(["serve-control", "--role", "cache-only"])
+        .env("MABOX_CONTROL_ENDPOINT", format!("http://{addr}"))
+        .env("MABOX_CLOUD_ONLY", "0")
+        .env("MABOX_STATE_DIR", &base)
+        .env("MABOX_PEER_LISTEN_ADDR", "127.0.0.1:0")
+        .env("MABOX_PEER_AUTH_TOKEN", "test-peer-token")
+        .env("MABOX_POLL_INTERVAL_MS", "20")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn mabox-node-agent");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !saw_poll.load(Ordering::Acquire) {
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    stop_server.store(true, Ordering::Release);
+    let _ = server_handle.join();
+    let _ = fs::remove_dir_all(&base);
+
+    assert!(
+        saw_poll.load(Ordering::Acquire),
+        "mabox-node-agent must invoke HttpControlTransport::poll against POST /v1/node/poll"
+    );
+}

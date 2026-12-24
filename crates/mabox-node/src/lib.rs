@@ -2428,6 +2428,7 @@ struct FirecrackerRecord {
     huge_pages: Option<HugePagesConfig>,
     lazy_memory_provider: Option<UnixLazyMemoryProvider>,
     lazy_memory_lease: Option<LazyMemoryLease>,
+    _memory_sharing_guard: Option<SnapshotMemorySharingGuard>,
     pid_path: PathBuf,
     last_checkpoint: Option<CheckpointRef>,
     spec: Option<SandboxSpec>,
@@ -2586,6 +2587,10 @@ pub struct FirecrackerRuntime {
     /// Per-custom-kernel cache of whether the uncompressed kernel image
     /// contains `virtio_balloon\0` for automatic `free_page_reporting`.
     kernel_balloon_fpr_cache: Mutex<HashMap<PathBuf, bool>>,
+    /// Node-wide refcount tracker for active/in-flight restored memory snapshots
+    /// so sibling multi-layer restores automatically promote to shared `ublk`
+    /// memory while `N = 1` restores stay on `UFFD` (Issue #313).
+    memory_snapshot_tracker: SnapshotMemorySharingTracker,
 }
 
 impl FirecrackerRuntime {
@@ -2619,6 +2624,7 @@ impl FirecrackerRuntime {
     #[must_use]
     pub fn new(config: FirecrackerRuntimeConfig) -> Self {
         let storage_root = config.state_dir.join("storage");
+        let state_dir = config.state_dir.clone();
         let ublk_clone_backend: Arc<dyn mabox_storage::WritableCloneBackend> =
             Arc::new(mabox_ublk::UblkCowWritableCloneBackend::new(
                 &storage_root,
@@ -2654,6 +2660,7 @@ impl FirecrackerRuntime {
             firecracker_caps: std::sync::OnceLock::new(),
             kernel_pmem_cache: Mutex::new(HashMap::new()),
             kernel_balloon_fpr_cache: Mutex::new(HashMap::new()),
+            memory_snapshot_tracker: shared_memory_tracker_for_state_dir(&state_dir),
         }
     }
 
@@ -2666,6 +2673,7 @@ impl FirecrackerRuntime {
         backend: Arc<dyn ArtifactBackend>,
     ) -> Self {
         let storage_root = config.state_dir.join("storage");
+        let state_dir = config.state_dir.clone();
         let ublk_clone_backend: Arc<dyn mabox_storage::WritableCloneBackend> =
             Arc::new(mabox_ublk::UblkCowWritableCloneBackend::new(
                 &storage_root,
@@ -2703,6 +2711,7 @@ impl FirecrackerRuntime {
             firecracker_caps: std::sync::OnceLock::new(),
             kernel_pmem_cache: Mutex::new(HashMap::new()),
             kernel_balloon_fpr_cache: Mutex::new(HashMap::new()),
+            memory_snapshot_tracker: shared_memory_tracker_for_state_dir(&state_dir),
         }
     }
 
@@ -2753,6 +2762,7 @@ impl FirecrackerRuntime {
     ) -> Self {
         let tap_allocator = TapSlotAllocator::new(&config.tap_network.subnet_cidr)
             .unwrap_or_else(|_| TapSlotAllocator::default_subnet());
+        let state_dir = config.state_dir.clone();
         Self {
             storage,
             upload_manager,
@@ -2773,6 +2783,7 @@ impl FirecrackerRuntime {
             firecracker_caps: std::sync::OnceLock::new(),
             kernel_pmem_cache: Mutex::new(HashMap::new()),
             kernel_balloon_fpr_cache: Mutex::new(HashMap::new()),
+            memory_snapshot_tracker: shared_memory_tracker_for_state_dir(&state_dir),
         }
     }
 
@@ -5990,6 +6001,7 @@ impl FirecrackerRuntime {
             huge_pages: settings.huge_pages,
             lazy_memory_provider: None,
             lazy_memory_lease: None,
+            _memory_sharing_guard: None,
             pid_path,
             last_checkpoint,
             spec: Some(spec.clone()),
@@ -6731,6 +6743,7 @@ impl FirecrackerRuntime {
                 huge_pages: None,
                 lazy_memory_provider: None,
                 lazy_memory_lease: None,
+                _memory_sharing_guard: None,
                 pid_path,
                 last_checkpoint: manifest.last_checkpoint.clone(),
                 spec: None,
@@ -9010,74 +9023,73 @@ impl FirecrackerRuntime {
 
         let memory_materialization_started_at = Instant::now();
         let lazy_memory_ready = probe_lazy_memory_capabilities().lazy_restore_ready();
-        // 2 MiB `hugetlbfs` snapshots strictly require `MemoryBackendType::Uffd`;
-        // external file-backed lazy memory providers cannot serve `hugetlbfs` pages.
-        if !is_probe
-            && !snapshot_is_2m
-            && let Some(socket_path) = self
-                .config
-                .lazy_memory_socket
-                .clone()
-                .filter(|_| lazy_memory_ready)
-            && let Some(prepared_ref) = remaining_prepared.as_ref()
-        {
-            let provider =
-                UnixLazyMemoryProvider::new(socket_path, self.config.lazy_memory_timeout);
-            match provider.acquire(id.as_str(), checkpoint.id.as_str(), &prepared_ref.manifest) {
-                Ok(lease) => {
-                    eprintln!(
-                        "mabox lazy memory acquired sandbox_id={} checkpoint_id={} lease_id={} backend={}",
+        let (backend_decision, active_sibling_restores, memory_sharing_guard) =
+            plan_snapshot_memory_restore(
+                &self.memory_snapshot_tracker,
+                &self.storage,
+                &self.config,
+                &normalized_policy,
+                remaining_prepared.as_ref().map(|p| &p.manifest),
+                is_probe,
+                snapshot_is_2m,
+                lazy_memory_ready,
+                settings.prefer_uffd,
+                mabox_uffd::is_supported(),
+            );
+
+        // Pareto routing (#313):
+        // 1. 2 MiB hugetlbfs & probe -> UFFD
+        // 2. Single-layer local CAS -> direct File (O_RDONLY + MAP_PRIVATE), bypassing ublk
+        // 3. Multi-layer with expected cross-VM sharing -> ublk shared memory (with UFFD fallback)
+        // 4. Multi-layer N=1 -> UFFD + WorkingSetReplayPlan (zero double-caching)
+        let mut use_shared_local_file = false;
+        match backend_decision {
+            SnapshotMemoryBackendDecision::UblkSharedMemory => {
+                if let (Some(socket_path), Some(prepared_ref)) = (
+                    self.config.lazy_memory_socket.clone(),
+                    remaining_prepared.as_ref(),
+                ) {
+                    let provider =
+                        UnixLazyMemoryProvider::new(socket_path, self.config.lazy_memory_timeout);
+                    match provider.acquire(
                         id.as_str(),
                         checkpoint.id.as_str(),
-                        lease.lease_id,
-                        lease.backend_path.display()
-                    );
-                    memory_backend_path = Some(lease.backend_path.clone());
-                    memory_backend_type = MemoryBackendType::File;
-                    lazy_memory_provider = Some(provider);
-                    lazy_memory_lease = Some(lease);
-                    remaining_prepared = None;
-                }
-                Err(error) => {
-                    eprintln!(
-                        "mabox lazy memory unavailable sandbox_id={} checkpoint_id={} fallback=uffd-or-file error={error}",
-                        id.as_str(),
-                        checkpoint.id.as_str()
-                    );
+                        &prepared_ref.manifest,
+                    ) {
+                        Ok(lease) => {
+                            eprintln!(
+                                "mabox lazy memory acquired sandbox_id={} checkpoint_id={} lease_id={} backend={} siblings={active_sibling_restores}",
+                                id.as_str(),
+                                checkpoint.id.as_str(),
+                                lease.lease_id,
+                                lease.backend_path.display()
+                            );
+                            memory_backend_path = Some(lease.backend_path.clone());
+                            memory_backend_type = MemoryBackendType::File;
+                            lazy_memory_provider = Some(provider);
+                            lazy_memory_lease = Some(lease);
+                            remaining_prepared = None;
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "mabox lazy memory unavailable sandbox_id={} checkpoint_id={} fallback=uffd-or-file error={error}",
+                                id.as_str(),
+                                checkpoint.id.as_str()
+                            );
+                        }
+                    }
                 }
             }
-        } else if self.config.lazy_memory_socket.is_some() && !lazy_memory_ready {
-            eprintln!(
-                "mabox lazy memory unavailable sandbox_id={} checkpoint_id={} fallback=uffd-or-file reason=host-capability-miss",
-                id.as_str(),
-                checkpoint.id.as_str()
-            );
-        }
-
-        // Local single-layer full memory snapshots (`memory_layers.is_empty()` and
-        // already present in local CAS) bypass userspace `UffdMemoryServer` when
-        // `prefer_shared_local_memory` is enabled (the default), falling straight
-        // through to `resolve_prepared_full_memory_readonly` (`MemoryBackendType::File`,
-        // `O_RDONLY + MAP_PRIVATE`) so the kernel performs lazy demand paging and
-        // shares read-only page-cache frames across concurrent forks.
-        let use_shared_local_file = !is_probe
-            && remaining_prepared.as_ref().is_some_and(|prepared_ref| {
-                should_use_shared_local_memory_file(
-                    self.config.prefer_shared_local_memory,
-                    &prepared_ref.manifest,
-                    prepared_ref
-                        .manifest
-                        .memory
-                        .as_ref()
-                        .is_some_and(|m| self.storage.has_local_blob(&m.digest)),
-                )
-            });
-        if use_shared_local_file {
-            eprintln!(
-                "mabox shared_local_memory active sandbox_id={} checkpoint_id={} backend=file_map_private",
-                id.as_str(),
-                checkpoint.id.as_str(),
-            );
+            SnapshotMemoryBackendDecision::DirectSharedLocalFile => {
+                use_shared_local_file = true;
+                eprintln!(
+                    "mabox shared_local_memory active sandbox_id={} checkpoint_id={} backend=file_map_private",
+                    id.as_str(),
+                    checkpoint.id.as_str(),
+                );
+            }
+            SnapshotMemoryBackendDecision::Uffd
+            | SnapshotMemoryBackendDecision::MaterializedFile => {}
         }
 
         if let Some(prepared_ref) = remaining_prepared.as_ref()
@@ -9575,6 +9587,7 @@ impl FirecrackerRuntime {
             huge_pages: snapshot_is_2m.then_some(HugePagesConfig::Hugetlbfs2M),
             lazy_memory_provider,
             lazy_memory_lease,
+            _memory_sharing_guard: memory_sharing_guard,
             pid_path,
             last_checkpoint: Some(checkpoint.clone()),
             spec: spec_opt.cloned(),
@@ -12397,6 +12410,256 @@ pub fn should_use_shared_local_memory_file(
         && base_memory_is_local
 }
 
+/// Selected Firecracker snapshot restore memory backend along the
+/// `(latency, host RSS density, zero-double-cache)` Pareto frontier (#313).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SnapshotMemoryBackendDecision {
+    /// Direct immutable local CAS file (`MemoryBackendType::File`, `O_RDONLY + MAP_PRIVATE`).
+    DirectSharedLocalFile,
+    /// Shared `mabox-ublk-daemon` `/dev/ublkb<id>` block-backed `MAP_PRIVATE` memory.
+    UblkSharedMemory,
+    /// Built-in `UffdMemoryServer` (`WorkingSetReplayPlan` + `UFFDIO_ZEROPAGE`).
+    Uffd,
+    /// Ephemeral materialized local memory file fallback (`MemoryBackendType::File`).
+    MaterializedFile,
+}
+
+/// Pure Sans-I/O inputs to [`select_snapshot_memory_backend`].
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SnapshotMemoryRoutingInputs {
+    pub is_probe: bool,
+    pub snapshot_is_2m: bool,
+    pub prefer_shared_local_memory: bool,
+    pub is_single_layer: bool,
+    pub base_memory_is_local: bool,
+    pub lazy_memory_socket_configured: bool,
+    pub lazy_memory_ready: bool,
+    pub uffd_preferred: bool,
+    pub uffd_supported: bool,
+    pub cross_vm_sharing_expected: bool,
+}
+
+/// Selects the Pareto-optimal Firecracker restore memory backend (#313):
+/// 1. `2 MiB hugetlbfs` snapshots and working-set probes strictly require `UFFD`.
+/// 2. Single-layer local CAS snapshots bypass `ublk` and map directly via
+///    `MemoryBackendType::File` (`O_RDONLY + MAP_PRIVATE`) so the Linux page cache
+///    shares frames across VMs with zero daemon hop and zero double caching.
+/// 3. Multi-layer (or remote) snapshots route to `mabox-ublk-daemon` when
+///    cross-VM sharing is expected (or when UFFD is disabled/unavailable);
+///    `N = 1` personal pause/resume stays on `UFFD` + `WorkingSetReplayPlan`.
+#[must_use]
+pub fn select_snapshot_memory_backend(
+    inputs: SnapshotMemoryRoutingInputs,
+) -> SnapshotMemoryBackendDecision {
+    if inputs.is_probe || inputs.snapshot_is_2m {
+        return if inputs.uffd_supported {
+            SnapshotMemoryBackendDecision::Uffd
+        } else {
+            SnapshotMemoryBackendDecision::MaterializedFile
+        };
+    }
+    if inputs.prefer_shared_local_memory && inputs.is_single_layer && inputs.base_memory_is_local {
+        return SnapshotMemoryBackendDecision::DirectSharedLocalFile;
+    }
+    if inputs.lazy_memory_socket_configured
+        && inputs.lazy_memory_ready
+        && (inputs.cross_vm_sharing_expected || !inputs.uffd_preferred || !inputs.uffd_supported)
+    {
+        return SnapshotMemoryBackendDecision::UblkSharedMemory;
+    }
+    if inputs.uffd_preferred && inputs.uffd_supported {
+        return SnapshotMemoryBackendDecision::Uffd;
+    }
+    SnapshotMemoryBackendDecision::MaterializedFile
+}
+
+/// Returns whether a multi-layer snapshot restore is expected to share clean
+/// memory pages across multiple co-located microVMs on this host (#313).
+///
+/// Precedence:
+/// 1. Explicit label override `mabox.memory_sharing` (`"ublk"`/`"shared"` -> `true`,
+///    `"uffd"`/`"private"` -> `false`).
+/// 2. `HostPreset::AgentDensity` -> `true`.
+/// 3. RL profile (`profile == "rl"` or prefix `"rl-"` / `"rl_"`, case-insensitive) -> `true`.
+/// 4. Concurrent or already-running sibling restore on the same memory snapshot
+///    (`active_sibling_restores >= 1`) -> `true`.
+#[must_use]
+pub fn is_cross_vm_memory_sharing_expected(
+    host_preset: HostPreset,
+    policy: &SandboxPolicy,
+    active_sibling_restores: usize,
+) -> bool {
+    if let Some(raw) = policy.labels.get("mabox.memory_sharing") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ublk" | "shared" => return true,
+            "uffd" | "private" => return false,
+            _ => {}
+        }
+    }
+    if host_preset == HostPreset::AgentDensity {
+        return true;
+    }
+    if let Some(profile) = policy.profile.as_deref() {
+        let lower = profile.trim().to_ascii_lowercase();
+        if lower == "rl" || lower.starts_with("rl-") || lower.starts_with("rl_") {
+            return true;
+        }
+    }
+    active_sibling_restores >= 1
+}
+
+/// Derives a deterministic composite sharing key identifying the memory
+/// content of `manifest` across base + incremental memory layers.
+#[must_use]
+pub fn memory_snapshot_sharing_key(manifest: &CheckpointManifest) -> Option<String> {
+    if manifest.memory.is_none() && manifest.memory_layers.is_empty() {
+        return None;
+    }
+    let mut key = String::new();
+    if let Some(base) = manifest.memory.as_ref() {
+        key.push_str(base.digest.as_str());
+    }
+    for layer in &manifest.memory_layers {
+        key.push('|');
+        if let Some(packed) = layer.packed_blob.as_ref() {
+            key.push_str(packed.digest.as_str());
+        } else {
+            for chunk in &layer.chunks {
+                key.push(':');
+                key.push_str(chunk.blob.digest.as_str());
+            }
+        }
+    }
+    Some(key)
+}
+
+/// Thread-safe, shard-shareable refcount tracker for active/in-flight restored
+/// memory snapshots on a node (#313).
+#[derive(Clone, Debug, Default)]
+pub struct SnapshotMemorySharingTracker {
+    counts: Arc<Mutex<HashMap<String, usize>>>,
+}
+
+impl SnapshotMemorySharingTracker {
+    /// Returns the number of active/in-flight sandboxes on this node currently
+    /// referencing `key`.
+    #[must_use]
+    pub fn active_count(&self, key: &str) -> usize {
+        self.counts
+            .lock()
+            .ok()
+            .and_then(|map| map.get(key).copied())
+            .unwrap_or(0)
+    }
+
+    /// Atomically reads the prior sibling count for `key`, increments the
+    /// refcount by 1, and returns `(prior_siblings, guard)`. Dropping `guard`
+    /// decrements the refcount and removes the entry when it reaches zero.
+    #[must_use]
+    pub fn acquire(&self, key: String) -> (usize, SnapshotMemorySharingGuard) {
+        let prior = self.counts.lock().map_or(0, |mut map| {
+            let entry = map.entry(key.clone()).or_insert(0);
+            let prior = *entry;
+            *entry = entry.saturating_add(1);
+            prior
+        });
+        (
+            prior,
+            SnapshotMemorySharingGuard {
+                counts: Arc::clone(&self.counts),
+                key,
+            },
+        )
+    }
+}
+
+/// RAII lease decrementing [`SnapshotMemorySharingTracker`] on sandbox drop or
+/// restore failure so sibling fan-out counts never leak.
+#[derive(Debug)]
+pub struct SnapshotMemorySharingGuard {
+    counts: Arc<Mutex<HashMap<String, usize>>>,
+    key: String,
+}
+
+impl Drop for SnapshotMemorySharingGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.counts.lock()
+            && let Some(count) = map.get_mut(&self.key)
+        {
+            if *count <= 1 {
+                map.remove(&self.key);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+/// Returns the process-wide [`SnapshotMemorySharingTracker`] scoped to
+/// `state_dir` so all Firecracker worker shards sharing one node state
+/// directory automatically observe concurrent sibling restores (#313).
+#[must_use]
+pub fn shared_memory_tracker_for_state_dir(state_dir: &Path) -> SnapshotMemorySharingTracker {
+    static REGISTRY: std::sync::OnceLock<Mutex<HashMap<PathBuf, SnapshotMemorySharingTracker>>> =
+        std::sync::OnceLock::new();
+    let registry = REGISTRY.get_or_init(|| Mutex::new(HashMap::new()));
+    let canonical = fs::canonicalize(state_dir).unwrap_or_else(|_| state_dir.to_path_buf());
+    registry.lock().map_or_else(
+        |_| SnapshotMemorySharingTracker::default(),
+        |mut map| map.entry(canonical).or_default().clone(),
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+fn plan_snapshot_memory_restore(
+    tracker: &SnapshotMemorySharingTracker,
+    storage: &LayerStore,
+    config: &FirecrackerRuntimeConfig,
+    policy: &SandboxPolicy,
+    manifest: Option<&CheckpointManifest>,
+    is_probe: bool,
+    snapshot_is_2m: bool,
+    lazy_memory_ready: bool,
+    uffd_preferred: bool,
+    uffd_supported: bool,
+) -> (
+    SnapshotMemoryBackendDecision,
+    usize,
+    Option<SnapshotMemorySharingGuard>,
+) {
+    let (active_sibling_restores, guard) = if !is_probe
+        && let Some(m) = manifest
+        && let Some(sharing_key) = memory_snapshot_sharing_key(m)
+    {
+        let (prior, guard) = tracker.acquire(sharing_key);
+        (prior, Some(guard))
+    } else {
+        (0, None)
+    };
+    let is_single_layer = manifest.is_some_and(|m| m.memory_layers.is_empty());
+    let base_memory_is_local = manifest.is_some_and(|m| {
+        m.memory
+            .as_ref()
+            .is_some_and(|blob| storage.has_local_blob(&blob.digest))
+    });
+    let cross_vm_sharing_expected =
+        is_cross_vm_memory_sharing_expected(config.host_preset, policy, active_sibling_restores);
+    let decision = select_snapshot_memory_backend(SnapshotMemoryRoutingInputs {
+        is_probe,
+        snapshot_is_2m,
+        prefer_shared_local_memory: config.prefer_shared_local_memory,
+        is_single_layer,
+        base_memory_is_local,
+        lazy_memory_socket_configured: config.lazy_memory_socket.is_some(),
+        lazy_memory_ready,
+        uffd_preferred,
+        uffd_supported,
+        cross_vm_sharing_expected,
+    });
+    (decision, active_sibling_restores, guard)
+}
+
 fn compute_posix_base_identity_digest(base_path: &Path, logical_bytes: u64) -> Digest {
     let canonical = fs::canonicalize(base_path).unwrap_or_else(|_| base_path.to_path_buf());
     let mtime_nanos = fs::metadata(&canonical)
@@ -13980,6 +14243,7 @@ mod tests {
                 huge_pages: None,
                 lazy_memory_provider: None,
                 lazy_memory_lease: None,
+                _memory_sharing_guard: None,
                 pid_path,
                 last_checkpoint: None,
                 spec: Some(spec()),
@@ -14128,6 +14392,7 @@ mod tests {
                 huge_pages: None,
                 lazy_memory_provider: None,
                 lazy_memory_lease: None,
+                _memory_sharing_guard: None,
                 pid_path: pid_path.clone(),
                 last_checkpoint: None,
                 spec: Some(spec()),
@@ -14970,6 +15235,7 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
                 huge_pages: None,
                 lazy_memory_provider: None,
                 lazy_memory_lease: None,
+                _memory_sharing_guard: None,
                 pid_path: pid_path.clone(),
                 last_checkpoint: None,
                 spec: Some(spec()),
@@ -15148,6 +15414,7 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
                     huge_pages: None,
                     lazy_memory_provider: None,
                     lazy_memory_lease: None,
+                    _memory_sharing_guard: None,
                     pid_path,
                     last_checkpoint: None,
                     spec: Some(spec()),
@@ -15372,6 +15639,402 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
             !should_use_shared_local_memory_file(true, &manifest_4k, true),
             "2 MiB hugetlbfs snapshot must bypass MemoryBackendType::File shared local mmap"
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn snapshot_memory_backend_pareto_routing_matrix_issue_313() {
+        use super::{
+            SnapshotMemoryBackendDecision, SnapshotMemoryRoutingInputs,
+            select_snapshot_memory_backend,
+        };
+
+        let base_inputs = SnapshotMemoryRoutingInputs {
+            is_probe: false,
+            snapshot_is_2m: false,
+            prefer_shared_local_memory: true,
+            is_single_layer: true,
+            base_memory_is_local: true,
+            lazy_memory_socket_configured: true,
+            lazy_memory_ready: true,
+            uffd_preferred: true,
+            uffd_supported: true,
+            cross_vm_sharing_expected: false,
+        };
+
+        // Row 1a: 2 MiB hugetlbfs strictly requires UFFD (even when local single-layer + ublk socket).
+        assert_eq!(
+            select_snapshot_memory_backend(SnapshotMemoryRoutingInputs {
+                snapshot_is_2m: true,
+                cross_vm_sharing_expected: true,
+                ..base_inputs
+            }),
+            SnapshotMemoryBackendDecision::Uffd
+        );
+        assert_eq!(
+            select_snapshot_memory_backend(SnapshotMemoryRoutingInputs {
+                snapshot_is_2m: true,
+                uffd_supported: false,
+                ..base_inputs
+            }),
+            SnapshotMemoryBackendDecision::MaterializedFile
+        );
+        // Row 1b: working-set probe requires UFFD.
+        assert_eq!(
+            select_snapshot_memory_backend(SnapshotMemoryRoutingInputs {
+                is_probe: true,
+                ..base_inputs
+            }),
+            SnapshotMemoryBackendDecision::Uffd
+        );
+
+        // Row 2: Single-layer local CAS MUST prefer direct File MAP_PRIVATE over ublk
+        // even when lazy_memory_socket is configured and cross-VM sharing is expected.
+        assert_eq!(
+            select_snapshot_memory_backend(SnapshotMemoryRoutingInputs {
+                cross_vm_sharing_expected: true,
+                ..base_inputs
+            }),
+            SnapshotMemoryBackendDecision::DirectSharedLocalFile
+        );
+        // When prefer_shared_local_memory is explicitly disabled, ublk can be used for sharing.
+        assert_eq!(
+            select_snapshot_memory_backend(SnapshotMemoryRoutingInputs {
+                prefer_shared_local_memory: false,
+                cross_vm_sharing_expected: true,
+                ..base_inputs
+            }),
+            SnapshotMemoryBackendDecision::UblkSharedMemory
+        );
+        // When base memory is not local (cold node), N=1 single-layer uses UFFD.
+        assert_eq!(
+            select_snapshot_memory_backend(SnapshotMemoryRoutingInputs {
+                base_memory_is_local: false,
+                cross_vm_sharing_expected: false,
+                ..base_inputs
+            }),
+            SnapshotMemoryBackendDecision::Uffd
+        );
+
+        // Row 3: Multi-layer N=1 personal pause/resume stays on UFFD + WorkingSetReplayPlan
+        // even when mabox-ublk-daemon socket is configured and ready.
+        assert_eq!(
+            select_snapshot_memory_backend(SnapshotMemoryRoutingInputs {
+                is_single_layer: false,
+                cross_vm_sharing_expected: false,
+                ..base_inputs
+            }),
+            SnapshotMemoryBackendDecision::Uffd
+        );
+        // Multi-layer N=1 with UFFD disabled or unsupported promotes to ublk before eager File.
+        assert_eq!(
+            select_snapshot_memory_backend(SnapshotMemoryRoutingInputs {
+                is_single_layer: false,
+                cross_vm_sharing_expected: false,
+                uffd_preferred: false,
+                ..base_inputs
+            }),
+            SnapshotMemoryBackendDecision::UblkSharedMemory
+        );
+        assert_eq!(
+            select_snapshot_memory_backend(SnapshotMemoryRoutingInputs {
+                is_single_layer: false,
+                cross_vm_sharing_expected: false,
+                uffd_supported: false,
+                ..base_inputs
+            }),
+            SnapshotMemoryBackendDecision::UblkSharedMemory
+        );
+
+        // Row 4: Multi-layer same-node fan-out (N >= 2 / AgentDensity / RL) routes to ublk.
+        assert_eq!(
+            select_snapshot_memory_backend(SnapshotMemoryRoutingInputs {
+                is_single_layer: false,
+                cross_vm_sharing_expected: true,
+                ..base_inputs
+            }),
+            SnapshotMemoryBackendDecision::UblkSharedMemory
+        );
+        // Without lazy_memory_ready or lazy_memory_socket, falls back cleanly to UFFD / File.
+        assert_eq!(
+            select_snapshot_memory_backend(SnapshotMemoryRoutingInputs {
+                is_single_layer: false,
+                cross_vm_sharing_expected: true,
+                lazy_memory_ready: false,
+                ..base_inputs
+            }),
+            SnapshotMemoryBackendDecision::Uffd
+        );
+        assert_eq!(
+            select_snapshot_memory_backend(SnapshotMemoryRoutingInputs {
+                is_single_layer: false,
+                cross_vm_sharing_expected: true,
+                lazy_memory_socket_configured: false,
+                uffd_preferred: false,
+                ..base_inputs
+            }),
+            SnapshotMemoryBackendDecision::MaterializedFile
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn snapshot_memory_sharing_policy_and_tracker_issue_313() {
+        use super::{
+            HostPreset, SnapshotMemorySharingTracker, is_cross_vm_memory_sharing_expected,
+            memory_snapshot_sharing_key,
+        };
+        use mabox_storage::{
+            BlobRef, CheckpointKind, CheckpointManifest, Digest, MemoryChunkRef, MemoryLayerRef,
+        };
+
+        // Cross-VM sharing policy detection & overrides.
+        let default_policy = SandboxPolicy::default();
+        assert!(!is_cross_vm_memory_sharing_expected(
+            HostPreset::Balanced,
+            &default_policy,
+            0
+        ));
+        assert!(is_cross_vm_memory_sharing_expected(
+            HostPreset::Balanced,
+            &default_policy,
+            1
+        ));
+        assert!(is_cross_vm_memory_sharing_expected(
+            HostPreset::AgentDensity,
+            &default_policy,
+            0
+        ));
+
+        let mut rl_policy = SandboxPolicy {
+            profile: Some("RL-grpo".to_owned()),
+            ..SandboxPolicy::default()
+        };
+        assert!(is_cross_vm_memory_sharing_expected(
+            HostPreset::Balanced,
+            &rl_policy,
+            0
+        ));
+        rl_policy.profile = Some("rl".to_owned());
+        assert!(is_cross_vm_memory_sharing_expected(
+            HostPreset::Balanced,
+            &rl_policy,
+            0
+        ));
+        rl_policy.profile = Some("rl_eval".to_owned());
+        assert!(is_cross_vm_memory_sharing_expected(
+            HostPreset::Balanced,
+            &rl_policy,
+            0
+        ));
+        rl_policy.profile = Some("default".to_owned());
+        assert!(!is_cross_vm_memory_sharing_expected(
+            HostPreset::Balanced,
+            &rl_policy,
+            0
+        ));
+
+        let mut force_private = SandboxPolicy::default();
+        force_private
+            .labels
+            .insert("mabox.memory_sharing".to_owned(), "uffd".to_owned());
+        assert!(!is_cross_vm_memory_sharing_expected(
+            HostPreset::AgentDensity,
+            &force_private,
+            8
+        ));
+        let mut force_ublk = SandboxPolicy::default();
+        force_ublk
+            .labels
+            .insert("mabox.memory_sharing".to_owned(), "shared".to_owned());
+        assert!(is_cross_vm_memory_sharing_expected(
+            HostPreset::Balanced,
+            &force_ublk,
+            0
+        ));
+
+        // Sharing key & RAII tracker refcount lifecycle.
+        let base_blob = BlobRef {
+            digest: Digest::from_bytes(b"base-mem"),
+            bytes: 4096,
+        };
+        let layer_blob = BlobRef {
+            digest: Digest::from_bytes(b"layer-1"),
+            bytes: 4096,
+        };
+        let chunk_blob = BlobRef {
+            digest: Digest::from_bytes(b"chunk-1"),
+            bytes: 4096,
+        };
+        let mut manifest = CheckpointManifest {
+            schema_version: 1,
+            checkpoint_id: "cp-1".to_owned(),
+            sandbox_id: "sb-1".to_owned(),
+            snapshot_kind: CheckpointKind::FullMemoryAndDisk,
+            base_layer: base_blob.clone(),
+            writable_layer: base_blob.clone(),
+            writable_delta: None,
+            vm_state: Some(base_blob.clone()),
+            memory: None,
+            memory_chunk_index: None,
+            memory_layers: Vec::new(),
+            working_set: None,
+            runtime_compat: None,
+            metadata: std::collections::BTreeMap::new(),
+            created_at_unix_ms: 1,
+        };
+        assert_eq!(memory_snapshot_sharing_key(&manifest), None);
+        // Layer-only manifest (memory=None, non-empty memory_layers) still yields a key.
+        manifest.memory_layers.push(MemoryLayerRef {
+            logical_bytes: 4096,
+            chunks: Vec::new(),
+            packed_blob: Some(layer_blob.clone()),
+            shared: true,
+        });
+        assert!(memory_snapshot_sharing_key(&manifest).is_some());
+        manifest.memory_layers.clear();
+        manifest.memory = Some(base_blob);
+        let key1 = memory_snapshot_sharing_key(&manifest).expect("base key");
+        manifest.memory_layers.push(MemoryLayerRef {
+            logical_bytes: 4096,
+            chunks: Vec::new(),
+            packed_blob: Some(layer_blob),
+            shared: true,
+        });
+        let key2 = memory_snapshot_sharing_key(&manifest).expect("packed layer key");
+        assert_ne!(key1, key2);
+        manifest.memory_layers.push(MemoryLayerRef {
+            logical_bytes: 4096,
+            chunks: vec![MemoryChunkRef {
+                offset_bytes: 0,
+                blob: chunk_blob,
+                blob_offset_bytes: 0,
+            }],
+            packed_blob: None,
+            shared: false,
+        });
+        let key3 = memory_snapshot_sharing_key(&manifest).expect("unpacked chunk layer key");
+        assert_ne!(key2, key3);
+
+        // Acquire 3 guards to cover 0->1->2->3->2->1->0 (kills `-=` -> `/=` and `<=` -> `>`).
+        let tracker = SnapshotMemorySharingTracker::default();
+        assert_eq!(tracker.active_count(&key3), 0);
+        let (p0, g1) = tracker.acquire(key3.clone());
+        assert_eq!(p0, 0);
+        assert_eq!(tracker.active_count(&key3), 1);
+        let (p1, g2) = tracker.acquire(key3.clone());
+        assert_eq!(p1, 1);
+        assert_eq!(tracker.active_count(&key3), 2);
+        let (p2, g3) = tracker.acquire(key3.clone());
+        assert_eq!(p2, 2);
+        assert_eq!(tracker.active_count(&key3), 3);
+        drop(g1);
+        assert_eq!(tracker.active_count(&key3), 2);
+        drop(g2);
+        assert_eq!(tracker.active_count(&key3), 1);
+        drop(g3);
+        assert_eq!(tracker.active_count(&key3), 0);
+
+        // State-dir tracker shares across shards for the same dir and isolates distinct dirs.
+        let dir_a = std::env::temp_dir().join(format!("mabox-313-a-{}", std::process::id()));
+        let dir_b = std::env::temp_dir().join(format!("mabox-313-b-{}", std::process::id()));
+        let ta1 = super::shared_memory_tracker_for_state_dir(&dir_a);
+        let ta2 = super::shared_memory_tracker_for_state_dir(&dir_a);
+        let tb = super::shared_memory_tracker_for_state_dir(&dir_b);
+        let (_, ga) = ta1.acquire("snap-shared".to_owned());
+        assert_eq!(ta2.active_count("snap-shared"), 1);
+        assert_eq!(tb.active_count("snap-shared"), 0);
+        drop(ga);
+        assert_eq!(ta2.active_count("snap-shared"), 0);
+
+        // Exercise `plan_snapshot_memory_restore` end-to-end across single-layer local,
+        // probe, and multi-layer N=1 vs N=2 restores.
+        let storage_root =
+            std::env::temp_dir().join(format!("mabox-313-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&storage_root);
+        let store = mabox_storage::LayerStore::new(&storage_root);
+        let stored_blob = store.put_bytes(b"local-base-mem").expect("put base mem");
+        let mut local_manifest = manifest.clone();
+        local_manifest.memory = Some(stored_blob);
+        local_manifest.memory_layers.clear();
+
+        let mut cfg = super::FirecrackerRuntimeConfig::new("/bin/true", "/vmlinux", &storage_root);
+        cfg.lazy_memory_socket = Some(storage_root.join("ublk.sock"));
+        let policy = SandboxPolicy::default();
+
+        // Single-layer local CAS routes to DirectSharedLocalFile even with ublk socket.
+        let (dec_single, sib_single, g_single) = super::plan_snapshot_memory_restore(
+            &tracker,
+            &store,
+            &cfg,
+            &policy,
+            Some(&local_manifest),
+            false,
+            false,
+            true,
+            true,
+            true,
+        );
+        assert_eq!(
+            dec_single,
+            super::SnapshotMemoryBackendDecision::DirectSharedLocalFile
+        );
+        assert_eq!(sib_single, 0);
+        assert!(g_single.is_some());
+        drop(g_single);
+
+        // Probe skips sharing guard and routes to UFFD.
+        let (dec_probe, sib_probe, g_probe) = super::plan_snapshot_memory_restore(
+            &tracker,
+            &store,
+            &cfg,
+            &policy,
+            Some(&local_manifest),
+            true,
+            false,
+            true,
+            true,
+            true,
+        );
+        assert_eq!(dec_probe, super::SnapshotMemoryBackendDecision::Uffd);
+        assert_eq!(sib_probe, 0);
+        assert!(g_probe.is_none());
+
+        // Multi-layer N=1 -> UFFD; concurrent N=2 sibling -> UblkSharedMemory.
+        let (dec_ml1, sib_ml1, g_ml1) = super::plan_snapshot_memory_restore(
+            &tracker,
+            &store,
+            &cfg,
+            &policy,
+            Some(&manifest),
+            false,
+            false,
+            true,
+            true,
+            true,
+        );
+        assert_eq!(dec_ml1, super::SnapshotMemoryBackendDecision::Uffd);
+        assert_eq!(sib_ml1, 0);
+        let (dec_ml2, sib_ml2, g_ml2) = super::plan_snapshot_memory_restore(
+            &tracker,
+            &store,
+            &cfg,
+            &policy,
+            Some(&manifest),
+            false,
+            false,
+            true,
+            true,
+            true,
+        );
+        assert_eq!(
+            dec_ml2,
+            super::SnapshotMemoryBackendDecision::UblkSharedMemory
+        );
+        assert_eq!(sib_ml2, 1);
+        drop(g_ml1);
+        drop(g_ml2);
+        let _ = std::fs::remove_dir_all(&storage_root);
     }
 
     #[test]

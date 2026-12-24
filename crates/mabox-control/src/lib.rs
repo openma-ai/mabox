@@ -7876,6 +7876,20 @@ pub fn is_peer_migration_checkpoint_id(checkpoint_id: &str) -> bool {
         || checkpoint_id.starts_with("peer-drain-")
 }
 
+/// Returns `true` when an ephemeral `fork-*` snapshot should be committed strictly
+/// `LocalOnly` on node-local `NVMe` with zero remote object-store PUTs (#312).
+#[must_use]
+pub fn is_ephemeral_fork_local_only(checkpoint_id: &str, policy: &SandboxPolicy) -> bool {
+    mabox_core::fsm::checkpoint::is_ephemeral_fork_checkpoint_id(checkpoint_id)
+        && (policy.is_local_only_checkpoints()
+            || policy.profile.as_deref().is_some_and(|profile| {
+                let p = profile.trim();
+                p.eq_ignore_ascii_case("rl")
+                    || p.to_ascii_lowercase().starts_with("rl-")
+                    || p.to_ascii_lowercase().starts_with("rl_")
+            }))
+}
+
 /// Returns healthy same-pool peer artifact server URLs that hold checkpoint
 /// `(source_sandbox, checkpoint_id)` directly from a pre-fetched `nodes` slice
 /// and optional `pinned_owner` without loading full [`ControlState`].
@@ -23269,5 +23283,40 @@ mod tests {
             Some("default")
         );
         assert!(catalog.find_golden_for_shape(2, 2048, None).is_none());
+    }
+
+    #[test]
+    fn is_ephemeral_fork_local_only_covers_rl_ephemeral_and_non_fork_issue_312() {
+        let default_policy = SandboxPolicy::default();
+        assert!(!is_ephemeral_fork_local_only("fork-1", &default_policy));
+        assert!(!is_ephemeral_fork_local_only("cp-1", &default_policy));
+
+        let ephemeral_policy = SandboxPolicy {
+            ephemeral: true,
+            ..SandboxPolicy::default()
+        };
+        assert!(is_ephemeral_fork_local_only("fork-1", &ephemeral_policy));
+        assert!(!is_ephemeral_fork_local_only("cp-1", &ephemeral_policy));
+
+        let local_only_policy = SandboxPolicy {
+            checkpoint_durability: CheckpointDurability::LocalOnly,
+            ..SandboxPolicy::default()
+        };
+        assert!(is_ephemeral_fork_local_only("fork-1", &local_only_policy));
+
+        for rl_profile in ["rl", "RL", "rl-ppo", "rl_grpo"] {
+            let p = SandboxPolicy {
+                profile: Some(rl_profile.to_owned()),
+                ..SandboxPolicy::default()
+            };
+            assert!(is_ephemeral_fork_local_only("fork-1", &p), "{rl_profile}");
+            assert!(!is_ephemeral_fork_local_only("cp-1", &p), "{rl_profile}");
+        }
+
+        let coding = SandboxPolicy {
+            profile: Some("coding".to_owned()),
+            ..SandboxPolicy::default()
+        };
+        assert!(!is_ephemeral_fork_local_only("fork-1", &coding));
     }
 }

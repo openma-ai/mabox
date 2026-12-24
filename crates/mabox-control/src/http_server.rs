@@ -764,6 +764,14 @@ enum CommandRequest {
         memory_mib: Option<u32>,
         #[serde(default)]
         disk_size_mib: Option<u32>,
+        #[serde(default)]
+        live: Option<bool>,
+        #[serde(default)]
+        count: Option<usize>,
+        #[serde(default)]
+        node_id: Option<String>,
+        #[serde(default)]
+        wait_ms: Option<u64>,
     },
     Get {
         #[serde(default)]
@@ -5403,56 +5411,7 @@ impl ControlServer {
     }
 
     async fn wait_for_operation_async(&self, op_id: &str, wait_ms: u64) -> OperationLookupResult {
-        let wait_ms = wait_ms.min(MAX_LONG_POLL_WAIT_MS);
-        let initial = self.get_operation_async(op_id).await?;
-        if wait_ms == 0 {
-            return Ok(initial);
-        }
-        let Some((op, res)) = initial else {
-            return Ok(None);
-        };
-        if is_terminal_phase(op.phase) {
-            return Ok(Some((op, res)));
-        }
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
-        loop {
-            let notify = self.runtime.op_notifier(op_id);
-            let notified = notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-
-            let current = self.get_operation_async(op_id).await?;
-            match &current {
-                None => {
-                    self.runtime.notify_operation(op_id);
-                    return Ok(None);
-                }
-                Some((cur_op, _)) if is_terminal_phase(cur_op.phase) => {
-                    self.runtime.notify_operation(op_id);
-                    return Ok(current);
-                }
-                Some(_) => {}
-            }
-
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                return Ok(current);
-            }
-            let remaining = deadline.saturating_duration_since(now);
-            tokio::select! {
-                () = notified => {}
-                () = tokio::time::sleep(remaining) => {
-                    let final_state = self.get_operation_async(op_id).await?;
-                    if final_state
-                        .as_ref()
-                        .is_some_and(|(cur_op, _)| is_terminal_phase(cur_op.phase))
-                    {
-                        self.runtime.notify_operation(op_id);
-                    }
-                    return Ok(final_state);
-                }
-            }
-        }
+        wait_for_operation_on_repo(self.repo.as_ref(), &self.runtime, op_id, wait_ms).await
     }
 
     async fn submit_exec_async(
@@ -8385,6 +8344,17 @@ impl ControlServer {
         }
         if method == "POST"
             && let Some(rest) = route_path.strip_prefix("/v1/sandboxes/")
+            && let Some(sandbox_id) = rest.strip_suffix("/fork")
+            && !sandbox_id.is_empty()
+            && !sandbox_id.contains('/')
+        {
+            return Box::pin(
+                self.handle_fork_sandbox_rest_async(sandbox_id, query, body, &principal),
+            )
+            .await;
+        }
+        if method == "POST"
+            && let Some(rest) = route_path.strip_prefix("/v1/sandboxes/")
             && let Some(sandbox_id) = rest.strip_suffix("/live-disk-snapshots")
             && !sandbox_id.is_empty()
             && !sandbox_id.contains('/')
@@ -9948,6 +9918,126 @@ impl ControlServer {
                 HttpResponse::json(200, CheckpointsView { checkpoints })
             }
             Err(error) => error_response(error),
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn handle_fork_sandbox_rest_async(
+        &self,
+        sandbox_id: &str,
+        query: Option<&str>,
+        body: &[u8],
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        #[derive(Deserialize)]
+        struct ForkRestBody {
+            #[serde(default)]
+            tenant: Option<String>,
+            #[serde(default)]
+            child_tenant: Option<String>,
+            #[serde(default)]
+            child_sandbox: Option<String>,
+            #[serde(default)]
+            child_sandboxes: Vec<String>,
+            #[serde(default)]
+            count: Option<usize>,
+            #[serde(default)]
+            checkpoint_id: Option<String>,
+            #[serde(default)]
+            live: Option<bool>,
+            #[serde(default)]
+            node_id: Option<String>,
+            #[serde(default)]
+            assign: Option<bool>,
+            #[serde(default)]
+            wait_ms: Option<u64>,
+            #[serde(default)]
+            idempotency_key: Option<String>,
+            #[serde(default)]
+            now_unix_ms: Option<u64>,
+            #[serde(default)]
+            policy_override: Option<Box<SandboxPolicy>>,
+            #[serde(default)]
+            restore_mode: Option<crate::RestoreMode>,
+            #[serde(default)]
+            vcpu_count: Option<u8>,
+            #[serde(default)]
+            memory_mib: Option<u32>,
+            #[serde(default)]
+            disk_size_mib: Option<u32>,
+        }
+        let parsed: ForkRestBody = if body.is_empty() {
+            match serde_json::from_str("{}") {
+                Ok(v) => v,
+                Err(error) => {
+                    return HttpResponse::error(400, format!("invalid fork payload: {error}"));
+                }
+            }
+        } else {
+            match serde_json::from_slice(body) {
+                Ok(v) => v,
+                Err(error) => {
+                    return HttpResponse::error(400, format!("invalid fork payload: {error}"));
+                }
+            }
+        };
+        let requested_tenant = parsed
+            .tenant
+            .or_else(|| parse_query_string(query, "tenant"));
+        let source_tenant = match resolve_request_tenant(principal, requested_tenant.as_deref()) {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+        let child_tenant = match resolve_request_tenant(
+            principal,
+            parsed
+                .child_tenant
+                .as_deref()
+                .or(Some(source_tenant.as_str())),
+        ) {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+        let now_unix_ms = parsed.now_unix_ms.unwrap_or_else(unix_now_ms);
+        let idempotency_key = parsed
+            .idempotency_key
+            .unwrap_or_else(|| format!("fork-rest-{sandbox_id}-{now_unix_ms}-{}", next_fork_seq()));
+        let wait_ms = parsed
+            .wait_ms
+            .or_else(|| parse_wait_ms_opt(query))
+            .unwrap_or(30_000);
+        match Box::pin(execute_fork_request_async(
+            self.repo.as_ref(),
+            self.audit_store.as_ref(),
+            &self.config,
+            &self.runtime,
+            principal,
+            ForkRequestParams {
+                source_tenant,
+                source_sandbox: sandbox_id.to_owned(),
+                child_tenant,
+                child_sandbox: parsed.child_sandbox,
+                child_sandboxes: parsed.child_sandboxes,
+                count: parsed.count,
+                idempotency_key,
+                now_unix_ms,
+                policy_override: parsed.policy_override,
+                checkpoint_id: parsed.checkpoint_id,
+                restore_mode: parsed.restore_mode,
+                vcpu_count: parsed.vcpu_count,
+                memory_mib: parsed.memory_mib,
+                disk_size_mib: parsed.disk_size_mib,
+                live: parsed.live,
+                default_live_on_running: true,
+                auto_assign: parsed.assign.unwrap_or(true),
+                node_id: parsed.node_id,
+                wait_ms,
+            },
+        ))
+        .await
+        {
+            Ok(resp) => resp,
+            Err(err) => error_response(err),
         }
     }
 
@@ -14000,6 +14090,7 @@ async fn apply_node_event_inner(
                 tenant,
                 sandbox,
                 record.assigned_node.as_ref().map(NodeId::as_str),
+                record.checkpoint.as_ref(),
             )
             .await;
         }
@@ -14023,20 +14114,28 @@ async fn apply_node_event_inner(
                     cp.checkpoint_id.clone(),
                 ))
                 .is_some();
-        let needs_pause_origin_tag = is_recorded_pause
-            || mabox_core::fsm::checkpoint::is_ephemeral_pause_checkpoint_id(&cp.checkpoint_id);
+        let inferred_origin =
+            if mabox_core::fsm::checkpoint::is_ephemeral_fork_checkpoint_id(&cp.checkpoint_id) {
+                Some("fork")
+            } else if is_recorded_pause
+                || mabox_core::fsm::checkpoint::is_ephemeral_pause_checkpoint_id(&cp.checkpoint_id)
+            {
+                Some("pause")
+            } else {
+                None
+            };
         if (paused_storage_bytes.is_some()
             || checkpoint_remote_state.is_some()
-            || needs_pause_origin_tag)
+            || inferred_origin.is_some())
             && let Ok(Some(mut cp_rec)) = repo
                 .get_checkpoint(tenant, &cp.source_sandbox, &cp.checkpoint_id)
                 .await
         {
-            if needs_pause_origin_tag {
+            if let Some(origin) = inferred_origin {
                 cp_rec
                     .metadata
                     .entry("mabox.checkpoint_origin".to_owned())
-                    .or_insert_with(|| "pause".to_owned());
+                    .or_insert_with(|| origin.to_owned());
             }
             if let Some(bytes) = paused_storage_bytes {
                 cp_rec.storage_bytes = Some(bytes);
@@ -14221,51 +14320,88 @@ async fn record_migration_audit(
     }
 }
 
+fn is_ephemeral_fork_checkpoint(checkpoint_id: &str, origin: Option<&str>) -> bool {
+    mabox_core::fsm::checkpoint::is_ephemeral_fork_checkpoint_id(checkpoint_id)
+        || origin == Some("fork")
+}
+
 async fn reclaim_ephemeral_pause_checkpoints_on_destroy(
     repo: &dyn ControlRepository,
     runtime: &ServerRuntime,
     tenant: &str,
     sandbox: &str,
     assigned_node: Option<&str>,
+    referenced_checkpoint: Option<&crate::CheckpointRef>,
 ) {
-    let Ok(checkpoints) = repo.list_checkpoints(Some(tenant), Some(sandbox)).await else {
-        return;
-    };
     let now = unix_now_ms();
     let mut nodes_to_notify: HashSet<String> = HashSet::new();
-    for cp in checkpoints {
-        if cp.status != crate::CheckpointStatus::Active {
-            continue;
-        }
-        let recorded_pause = runtime
-            .ephemeral_pause_checkpoints
-            .pin()
-            .remove(&(
-                tenant.to_owned(),
-                sandbox.to_owned(),
-                cp.checkpoint_id.clone(),
-            ))
-            .is_some();
-        let is_ephemeral = recorded_pause
-            || mabox_core::fsm::checkpoint::is_ephemeral_pause_checkpoint_id(&cp.checkpoint_id)
-            || cp
+
+    if let Ok(checkpoints) = repo.list_checkpoints(Some(tenant), Some(sandbox)).await {
+        for cp in checkpoints {
+            if cp.status != crate::CheckpointStatus::Active {
+                continue;
+            }
+            let recorded_pause = runtime
+                .ephemeral_pause_checkpoints
+                .pin()
+                .remove(&(
+                    tenant.to_owned(),
+                    sandbox.to_owned(),
+                    cp.checkpoint_id.clone(),
+                ))
+                .is_some();
+            let origin = cp
                 .metadata
                 .get("mabox.checkpoint_origin")
-                .map(String::as_str)
-                == Some("pause");
-        if !mabox_core::fsm::checkpoint::should_reclaim_pause_checkpoint_on_destroy(
-            true,
-            is_ephemeral,
-            false,
-        ) {
-            continue;
+                .map(String::as_str);
+            let is_ephemeral = recorded_pause
+                || mabox_core::fsm::checkpoint::is_ephemeral_checkpoint(&cp.checkpoint_id, origin);
+            if !mabox_core::fsm::checkpoint::should_reclaim_ephemeral_checkpoint_on_destroy(
+                true,
+                false,
+                is_ephemeral,
+                false,
+            ) {
+                continue;
+            }
+            // `request_delete_checkpoint` enforces `check_checkpoint_delete_safety`
+            // across templates, active sandboxes (including forked children),
+            // sandbox templates, and in-flight restores, so pinned checkpoints
+            // return `InvalidNodeState` and are conservatively preserved
+            // (`INV_DESTROY_PAUSE_RECLAIM_SAFE`).
+            if repo
+                .request_delete_checkpoint(tenant, sandbox, &cp.checkpoint_id, now)
+                .await
+                .is_ok()
+                && let Some(node) = cp.node_id.as_deref().or(assigned_node)
+            {
+                nodes_to_notify.insert(node.to_owned());
+            }
         }
-        // `request_delete_checkpoint` enforces `check_checkpoint_delete_safety`
-        // across templates, active sandboxes, sandbox templates, and in-flight
-        // restores, so externally pinned checkpoints return `Conflict` and are
-        // conservatively preserved (`INV_DESTROY_PAUSE_RECLAIM_SAFE`).
-        if repo
-            .request_delete_checkpoint(tenant, sandbox, &cp.checkpoint_id, now)
+    }
+
+    // Cascading zero-orphan reclamation (#312): when a forked child stops, try
+    // reclaiming its parent's ephemeral `fork-*` checkpoint if no active parent,
+    // sibling child, template, or in-flight restore pins it anymore.
+    if let Some(cp_ref) = referenced_checkpoint
+        && cp_ref.source_sandbox != sandbox
+        && let Ok(Some(cp)) = repo
+            .get_checkpoint(tenant, &cp_ref.source_sandbox, &cp_ref.checkpoint_id)
+            .await
+        && cp.status == crate::CheckpointStatus::Active
+    {
+        let origin = cp
+            .metadata
+            .get("mabox.checkpoint_origin")
+            .map(String::as_str);
+        let is_ephemeral_fork = is_ephemeral_fork_checkpoint(&cp.checkpoint_id, origin);
+        if mabox_core::fsm::checkpoint::should_reclaim_ephemeral_checkpoint_on_destroy(
+            true,
+            false,
+            is_ephemeral_fork,
+            false,
+        ) && repo
+            .request_delete_checkpoint(tenant, &cp_ref.source_sandbox, &cp_ref.checkpoint_id, now)
             .await
             .is_ok()
             && let Some(node) = cp.node_id.as_deref().or(assigned_node)
@@ -14273,9 +14409,742 @@ async fn reclaim_ephemeral_pause_checkpoints_on_destroy(
             nodes_to_notify.insert(node.to_owned());
         }
     }
+
     for node in nodes_to_notify {
         runtime.notify_node(&node);
     }
+}
+
+fn next_fork_seq() -> u64 {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+async fn wait_for_operation_on_repo(
+    repo: &dyn ControlRepository,
+    runtime: &ServerRuntime,
+    op_id: &str,
+    wait_ms: u64,
+) -> OperationLookupResult {
+    let wait_ms = wait_ms.min(MAX_LONG_POLL_WAIT_MS);
+    let initial = repo.get_operation(op_id).await?;
+    if wait_ms == 0 {
+        return Ok(initial);
+    }
+    let Some((op, res)) = initial else {
+        return Ok(None);
+    };
+    if is_terminal_phase(op.phase) {
+        return Ok(Some((op, res)));
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+    loop {
+        let notify = runtime.op_notifier(op_id);
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let current = repo.get_operation(op_id).await?;
+        match &current {
+            None => {
+                runtime.notify_operation(op_id);
+                return Ok(None);
+            }
+            Some((cur_op, _)) if is_terminal_phase(cur_op.phase) => {
+                runtime.notify_operation(op_id);
+                return Ok(current);
+            }
+            Some(_) => {}
+        }
+
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Ok(current);
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        tokio::select! {
+            () = notified => {}
+            () = tokio::time::sleep(remaining) => {
+                let final_state = repo.get_operation(op_id).await?;
+                if final_state
+                    .as_ref()
+                    .is_some_and(|(cur_op, _)| is_terminal_phase(cur_op.phase))
+                {
+                    runtime.notify_operation(op_id);
+                }
+                return Ok(final_state);
+            }
+        }
+    }
+}
+
+struct ForkRequestParams {
+    source_tenant: String,
+    source_sandbox: String,
+    child_tenant: String,
+    child_sandbox: Option<String>,
+    child_sandboxes: Vec<String>,
+    count: Option<usize>,
+    idempotency_key: String,
+    now_unix_ms: u64,
+    policy_override: Option<Box<SandboxPolicy>>,
+    checkpoint_id: Option<String>,
+    restore_mode: Option<crate::RestoreMode>,
+    vcpu_count: Option<u8>,
+    memory_mib: Option<u32>,
+    disk_size_mib: Option<u32>,
+    live: Option<bool>,
+    default_live_on_running: bool,
+    auto_assign: bool,
+    node_id: Option<String>,
+    wait_ms: u64,
+}
+
+#[derive(Serialize)]
+struct LiveForkOperationItem<'a> {
+    operation_id: &'a str,
+    replayed: bool,
+    command: Option<&'a crate::NodeCommand>,
+    sandbox: RecordView<'a>,
+}
+
+#[derive(Serialize)]
+struct LiveForkResponseView<'a> {
+    #[serde(flatten)]
+    primary: LiveForkOperationItem<'a>,
+    fork_source: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ephemeral_checkpoint_id: Option<&'a str>,
+    checkpoint_ms: u64,
+    fork_ms: u64,
+    sandboxes: Vec<RecordView<'a>>,
+    operations: Vec<LiveForkOperationItem<'a>>,
+}
+
+struct OwnedForkResult {
+    operation_id: String,
+    replayed: bool,
+    command: Option<crate::NodeCommand>,
+    sandbox: crate::SandboxRecord,
+}
+
+const MAX_FORK_FANOUT_COUNT: usize = 128;
+
+fn validate_fork_fanout(child_sandboxes_len: usize, count: Option<usize>) -> Result<usize, String> {
+    let requested = if child_sandboxes_len == 0 {
+        count.unwrap_or(1)
+    } else {
+        if let Some(c) = count
+            && c != child_sandboxes_len
+        {
+            return Err(format!(
+                "count ({c}) must match child_sandboxes length ({child_sandboxes_len})"
+            ));
+        }
+        child_sandboxes_len
+    };
+    if requested == 0 || requested > MAX_FORK_FANOUT_COUNT {
+        return Err(format!(
+            "fork count must be between 1 and {MAX_FORK_FANOUT_COUNT}"
+        ));
+    }
+    Ok(requested)
+}
+
+fn child_fork_idempotency_key(base_key: &str, idx: usize, total: usize) -> String {
+    if idx == 0 && total == 1 {
+        base_key.to_owned()
+    } else {
+        format!("{base_key}-{idx}")
+    }
+}
+
+#[allow(clippy::fn_params_excessive_bools)]
+fn should_live_fork(
+    is_replay: bool,
+    has_explicit_checkpoint: bool,
+    observed: Option<SandboxStateWire>,
+    has_existing_checkpoint: bool,
+    live: Option<bool>,
+    default_live_on_running: bool,
+) -> bool {
+    !is_replay
+        && !has_explicit_checkpoint
+        && observed == Some(SandboxStateWire::Running)
+        && match live {
+            Some(flag) => flag,
+            None => default_live_on_running || !has_existing_checkpoint,
+        }
+}
+
+fn classify_live_fork_wait(
+    phase: Option<OperationPhase>,
+    error: Option<String>,
+    fail_default: &str,
+    timeout_msg: String,
+) -> Result<(), (u16, String)> {
+    match phase {
+        Some(OperationPhase::Succeeded) => Ok(()),
+        Some(OperationPhase::Failed) => {
+            Err((502, error.unwrap_or_else(|| fail_default.to_owned())))
+        }
+        _ => Err((504, timeout_msg)),
+    }
+}
+
+fn fork_source_label(
+    wants_live: bool,
+    observed: Option<SandboxStateWire>,
+    has_explicit_checkpoint: bool,
+) -> &'static str {
+    if wants_live {
+        "live"
+    } else if observed == Some(SandboxStateWire::Dormant) && !has_explicit_checkpoint {
+        "dormant"
+    } else {
+        "checkpoint"
+    }
+}
+
+fn merge_fork_policy_override(
+    source_policy: &SandboxPolicy,
+    override_policy: Option<&SandboxPolicy>,
+) -> SandboxPolicy {
+    if let Some(ov) = override_policy {
+        let mut p = ov.clone();
+        if p.pool.trim().is_empty() || is_default_pool_id(&p.pool) {
+            p.pool.clone_from(&source_policy.pool);
+        }
+        if p.template.is_none() {
+            p.template.clone_from(&source_policy.template);
+        }
+        p
+    } else {
+        source_policy.clone()
+    }
+}
+
+fn compute_fork_disk_quota_bytes(requested_disk_mib: u32, count: usize) -> u64 {
+    const MIB_BYTES: u64 = 1_048_576;
+    u64::from(requested_disk_mib)
+        .saturating_mul(u64::try_from(count).unwrap_or(1))
+        .saturating_mul(MIB_BYTES)
+}
+
+fn resolve_fork_target_node(
+    explicit_node: Option<&str>,
+    parent_node: Option<&str>,
+    restore_mode: Option<crate::RestoreMode>,
+    vcpu_count: Option<u8>,
+    memory_mib: Option<u32>,
+    disk_size_mib: Option<u32>,
+) -> String {
+    if let Some(node) = explicit_node {
+        return node.to_owned();
+    }
+    let resizing = vcpu_count.is_some() || memory_mib.is_some() || disk_size_mib.is_some();
+    if matches!(
+        restore_mode,
+        Some(crate::RestoreMode::Disk | crate::RestoreMode::Auto)
+    ) || resizing
+    {
+        "auto".to_owned()
+    } else {
+        parent_node.unwrap_or("auto").to_owned()
+    }
+}
+
+fn command_fork_should_auto_assign(node_id: Option<&str>, count: Option<usize>) -> bool {
+    node_id.is_some() || count.is_some_and(|c| c > 1)
+}
+
+#[allow(clippy::too_many_lines)]
+async fn execute_fork_request_async(
+    repo: &dyn ControlRepository,
+    audit_store: &dyn AuditStore,
+    config: &ServerConfig,
+    runtime: &ServerRuntime,
+    principal: &AuthPrincipal,
+    mut params: ForkRequestParams,
+) -> Result<HttpResponse, ControlError> {
+    if let Some(ov) = params.policy_override.as_deref_mut() {
+        config.resolve_policy_harness(ov)?;
+    }
+    let requested_count = match validate_fork_fanout(params.child_sandboxes.len(), params.count) {
+        Ok(n) => n,
+        Err(msg) => return Ok(HttpResponse::error(400, msg)),
+    };
+
+    let mut child_ids = Vec::with_capacity(requested_count);
+    let mut child_idem_keys = Vec::with_capacity(requested_count);
+    if !params.child_sandboxes.is_empty() {
+        for (idx, explicit_id) in params.child_sandboxes.iter().enumerate() {
+            let idem = child_fork_idempotency_key(&params.idempotency_key, idx, requested_count);
+            let resolved = resolve_create_sandbox_id(
+                repo,
+                config,
+                principal,
+                &params.child_tenant,
+                Some(explicit_id.clone()),
+                &idem,
+            )
+            .await?;
+            child_ids.push(resolved);
+            child_idem_keys.push(idem);
+        }
+    } else if requested_count == 1 {
+        let resolved = resolve_create_sandbox_id(
+            repo,
+            config,
+            principal,
+            &params.child_tenant,
+            params.child_sandbox.clone(),
+            &params.idempotency_key,
+        )
+        .await?;
+        child_ids.push(resolved);
+        child_idem_keys.push(params.idempotency_key.clone());
+    } else {
+        let prefix = params
+            .child_sandbox
+            .clone()
+            .unwrap_or_else(|| format!("fork-{}-{}", params.now_unix_ms, next_fork_seq()));
+        for idx in 0..requested_count {
+            let idem = child_fork_idempotency_key(&params.idempotency_key, idx, requested_count);
+            let candidate = format!("{prefix}-{idx}");
+            let resolved = resolve_create_sandbox_id(
+                repo,
+                config,
+                principal,
+                &params.child_tenant,
+                Some(candidate),
+                &idem,
+            )
+            .await?;
+            child_ids.push(resolved);
+            child_idem_keys.push(idem);
+        }
+    }
+
+    let is_primary_replay = repo
+        .lookup_idempotency_sandbox(&params.child_tenant, &child_idem_keys[0])
+        .await
+        .map_err(ControlError::Store)?
+        .is_some_and(|existing| existing == child_ids[0]);
+
+    if !is_primary_replay {
+        if let Err(resp) = check_egress_quota(repo, audit_store, config, &params.child_tenant).await
+        {
+            return Ok(resp);
+        }
+        if config.max_sandboxes_per_tenant.is_some() {
+            let active = repo.active_sandbox_count(&params.child_tenant).await?;
+            let extra = u64::try_from(requested_count.saturating_sub(1)).unwrap_or(u64::MAX);
+            config.check_tenant_quota(&params.child_tenant, active.saturating_add(extra))?;
+        }
+    }
+
+    let restore_options = crate::RestoreOptions {
+        restore_mode: params.restore_mode,
+        vcpu_count: params.vcpu_count,
+        memory_mib: params.memory_mib,
+        disk_size_mib: params.disk_size_mib,
+        policy_override: None,
+    };
+
+    let source_sb_opt = repo
+        .find_sandbox_by_id(&params.source_sandbox)
+        .await?
+        .filter(|s| s.tenant == params.source_tenant);
+
+    let wants_live = should_live_fork(
+        is_primary_replay,
+        params.checkpoint_id.is_some(),
+        source_sb_opt.as_ref().map(|s| s.observed),
+        source_sb_opt
+            .as_ref()
+            .is_some_and(|s| s.checkpoint.is_some()),
+        params.live,
+        params.default_live_on_running,
+    );
+    let fork_source = fork_source_label(
+        wants_live,
+        source_sb_opt.as_ref().map(|s| s.observed),
+        params.checkpoint_id.is_some(),
+    );
+
+    let mut effective_checkpoint_id = params.checkpoint_id.clone();
+    let mut ephemeral_checkpoint_id: Option<String> = None;
+    let mut checkpoint_ms: u64 = 0;
+
+    if wants_live {
+        let Some(source_sb) = source_sb_opt.as_ref() else {
+            return Err(ControlError::NotFound(make_key(
+                &params.source_tenant,
+                &params.source_sandbox,
+            )?));
+        };
+        if let Err(resp) =
+            check_storage_quota(repo, audit_store, config, &params.source_tenant, 0).await
+        {
+            return Ok(resp);
+        }
+        let cp_id = format!("fork-{:x}-{}", params.now_unix_ms, next_fork_seq());
+        let source_key = make_key(&params.source_tenant, &params.source_sandbox)?;
+        let cp_started = Instant::now();
+
+        let snap_idem = IdempotencyKey::new(format!("live-fork-snap-{}", params.idempotency_key))?;
+        let snap_op = repo
+            .request_node_command(
+                &source_key,
+                source_sb.revision,
+                &snap_idem,
+                OperationKind::Snapshot,
+                DesiredState::Paused,
+                &NodeCommandKind::Snapshot {
+                    checkpoint_id: cp_id.clone(),
+                },
+            )
+            .await?;
+        runtime.route_cache.invalidate(&params.source_sandbox);
+        if let Some(node) = &snap_op.sandbox.assigned_node {
+            runtime.notify_node(node.as_str());
+        }
+        let snap_res =
+            wait_for_operation_on_repo(repo, runtime, &snap_op.operation_id, params.wait_ms.max(1))
+                .await?;
+        if let Err((status, msg)) = classify_live_fork_wait(
+            snap_res.as_ref().map(|(op, _)| op.phase),
+            snap_res.and_then(|(op, _)| op.error),
+            "live fork ephemeral snapshot failed on worker",
+            format!(
+                "timed out waiting for live fork snapshot {cp_id} on sandbox {}",
+                params.source_sandbox
+            ),
+        ) {
+            return Ok(HttpResponse::error(status, msg));
+        }
+
+        // Immediately resume the parent sandbox back to Running so live fork is non-destructive.
+        let paused_parent = repo.get_public_sandbox(&source_key).await?;
+        let resume_idem =
+            IdempotencyKey::new(format!("live-fork-resume-{}", params.idempotency_key))?;
+        let resume_op = repo
+            .request_node_command(
+                &source_key,
+                paused_parent.revision,
+                &resume_idem,
+                OperationKind::Resume,
+                DesiredState::Running,
+                &NodeCommandKind::Resume,
+            )
+            .await?;
+        if let Some(node) = &resume_op.sandbox.assigned_node {
+            runtime.notify_node(node.as_str());
+        }
+        let resume_res = wait_for_operation_on_repo(
+            repo,
+            runtime,
+            &resume_op.operation_id,
+            params.wait_ms.max(1),
+        )
+        .await?;
+        if let Err((status, msg)) = classify_live_fork_wait(
+            resume_res.as_ref().map(|(op, _)| op.phase),
+            resume_res.and_then(|(op, _)| op.error),
+            "live fork parent resume failed on worker",
+            format!(
+                "timed out waiting for live fork resume on parent sandbox {}",
+                params.source_sandbox
+            ),
+        ) {
+            return Ok(HttpResponse::error(status, msg));
+        }
+
+        checkpoint_ms = u64::try_from(cp_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        effective_checkpoint_id = Some(cp_id.clone());
+        ephemeral_checkpoint_id = Some(cp_id);
+    }
+
+    // Re-fetch source sandbox after optional live checkpoint and validate quotas/spec once.
+    let source_sb_after = repo
+        .find_sandbox_by_id(&params.source_sandbox)
+        .await?
+        .filter(|s| s.tenant == params.source_tenant);
+    if !is_primary_replay && let Some(source_sb) = source_sb_after.as_ref() {
+        let mut eff_spec = source_sb.spec.clone();
+        let mut eff_policy =
+            merge_fork_policy_override(&source_sb.policy, params.policy_override.as_deref());
+        let snapshot_kind = if fork_source == "dormant" {
+            CheckpointKind::DiskOnly
+        } else {
+            resolve_checkpoint_meta_narrow(
+                repo,
+                source_sb,
+                effective_checkpoint_id.as_deref(),
+                false,
+            )
+            .await?
+            .snapshot_kind
+            .unwrap_or(CheckpointKind::FullMemoryAndDisk)
+        };
+        restore_options.validate_and_apply_for_snapshot_kind(
+            &mut eff_spec,
+            &mut eff_policy,
+            snapshot_kind,
+        )?;
+        let mut probe_node_spec = NodeSpec {
+            image_ref: eff_spec.image_ref.clone(),
+            vcpu_count: eff_spec.vcpu_count,
+            memory_mib: eff_spec.memory_mib,
+            disk_size_mib: eff_policy.disk_size_mib,
+            hard_ttl_ms: eff_spec.hard_ttl_ms,
+            lease_ttl_ms: eff_spec.lease_ttl_ms,
+            renewal_window_ms: eff_spec.renewal_window_ms,
+            policy: eff_policy.clone(),
+        };
+        config.apply_defaults_and_validate_create(&mut probe_node_spec, &mut eff_policy, true)?;
+        if let Some(requested_disk_mib) = eff_policy.disk_size_mib {
+            let total_disk_mib = u64::from(requested_disk_mib)
+                .saturating_mul(u64::try_from(requested_count).unwrap_or(1));
+            if config.max_tenant_disk_mib.is_some() {
+                let allocated = repo.tenant_allocated_disk_mib(&params.child_tenant).await?;
+                config.check_tenant_disk_quota(&params.child_tenant, allocated, total_disk_mib)?;
+            }
+            if config.max_storage_bytes_per_tenant.is_some()
+                && let Err(resp) = check_storage_quota(
+                    repo,
+                    audit_store,
+                    config,
+                    &params.child_tenant,
+                    compute_fork_disk_quota_bytes(requested_disk_mib, requested_count),
+                )
+                .await
+            {
+                return Ok(resp);
+            }
+        }
+    }
+
+    let fork_started = Instant::now();
+    let source_key = make_key(&params.source_tenant, &params.source_sandbox)?;
+    let mut forked_ops = Vec::with_capacity(requested_count);
+    for (child_id, idem) in child_ids.iter().zip(child_idem_keys.iter()) {
+        let op = repo
+            .fork_from_checkpoint_with_options(
+                &source_key,
+                &make_key(&params.child_tenant, child_id)?,
+                &IdempotencyKey::new(idem.clone())?,
+                params.now_unix_ms,
+                params.policy_override.as_deref(),
+                effective_checkpoint_id.as_deref(),
+                &restore_options,
+            )
+            .await?;
+        if let Some(deadline) = op.sandbox.lease.hard_deadline_unix_ms {
+            runtime.register_hard_deadline(
+                op.sandbox.key.tenant.as_str(),
+                op.sandbox.key.sandbox.as_str(),
+                deadline,
+            );
+        }
+        forked_ops.push(op);
+    }
+
+    let mut owned_results: Vec<OwnedForkResult> = Vec::with_capacity(requested_count);
+
+    if params.auto_assign {
+        let requested_node = resolve_fork_target_node(
+            params.node_id.as_deref(),
+            source_sb_after
+                .as_ref()
+                .and_then(|sb| sb.assigned_node.as_deref()),
+            params.restore_mode,
+            params.vcpu_count,
+            params.memory_mib,
+            params.disk_size_mib,
+        );
+        let mut assign_pending: Vec<(crate::SandboxKey, crate::NodeCommand, bool)> =
+            Vec::with_capacity(requested_count);
+
+        for (idx, op) in forked_ops.iter().enumerate() {
+            if op.sandbox.assigned_node.is_some() {
+                owned_results.push(OwnedForkResult {
+                    operation_id: op.operation_id.clone(),
+                    replayed: op.replayed,
+                    command: op.command.clone(),
+                    sandbox: op.sandbox.clone(),
+                });
+                continue;
+            }
+            let child_key = make_key(&params.child_tenant, &child_ids[idx])?;
+            let assign_idem = format!("assign-{}", child_idem_keys[idx]);
+            let (node, assigned_volume_mounts) = if requested_node == "auto" {
+                let (volume_preferred_node, vol_mounts) =
+                    resolve_volume_affinity_node_async(repo, config, &child_key).await?;
+                let chosen = if let Some(preferred) = volume_preferred_node {
+                    preferred
+                } else {
+                    match resolve_auto_node_narrow_async(
+                        repo,
+                        runtime,
+                        &child_key,
+                        &assign_idem,
+                        config.scheduler_strategy,
+                        false,
+                        None,
+                        None,
+                        &config.profiles,
+                        config.cloud_isolation_policy.as_ref(),
+                        None,
+                        None,
+                    )
+                    .await
+                    {
+                        Ok(Some(node)) => node,
+                        Ok(None) => {
+                            return Ok(HttpResponse::error(
+                                503,
+                                "no healthy node available for fork assignment",
+                            ));
+                        }
+                        Err(response) => return Ok(response),
+                    }
+                };
+                (chosen, vol_mounts)
+            } else {
+                let explicit_node = NodeId::new(requested_node.clone())?;
+                let mut vol_mounts = Vec::new();
+                if let Some(sb) = repo.find_sandbox_by_id(child_key.sandbox.as_str()).await? {
+                    validate_explicit_target_node_narrow(
+                        repo,
+                        config,
+                        &sb,
+                        &explicit_node,
+                        None,
+                        None,
+                        false,
+                        "assignment",
+                        None,
+                    )
+                    .await?;
+                    vol_mounts = sb.policy.mounts;
+                }
+                (explicit_node, vol_mounts)
+            };
+            let assigned_cmd = repo
+                .assign_node(
+                    &child_key,
+                    &node,
+                    op.sandbox.revision,
+                    &IdempotencyKey::new(assign_idem)?,
+                )
+                .await?;
+            record_volume_assignment_node_async(
+                repo,
+                &params.child_tenant,
+                &child_ids[idx],
+                node.as_str(),
+                &assigned_volume_mounts,
+            )
+            .await;
+            runtime.notify_node(node.as_str());
+            assign_pending.push((child_key, assigned_cmd, op.replayed));
+        }
+
+        for (child_key, assigned_cmd, replayed) in assign_pending {
+            if params.wait_ms != 0
+                && let Some((done_op, _)) = wait_for_operation_on_repo(
+                    repo,
+                    runtime,
+                    &assigned_cmd.operation_id,
+                    params.wait_ms,
+                )
+                .await?
+                && done_op.phase == OperationPhase::Failed
+            {
+                return Ok(HttpResponse::error(
+                    502,
+                    done_op.error.unwrap_or_else(|| {
+                        format!("fork restore failed for sandbox {}", child_key.sandbox)
+                    }),
+                ));
+            }
+            let latest = repo.get_public_sandbox(&child_key).await?;
+            owned_results.push(OwnedForkResult {
+                operation_id: assigned_cmd.operation_id.clone(),
+                replayed,
+                command: Some(assigned_cmd),
+                sandbox: latest,
+            });
+        }
+    } else {
+        for op in forked_ops {
+            owned_results.push(OwnedForkResult {
+                operation_id: op.operation_id,
+                replayed: op.replayed,
+                command: op.command,
+                sandbox: op.sandbox,
+            });
+        }
+    }
+
+    let fork_ms = u64::try_from(fork_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let primary_op_id = owned_results[0].operation_id.clone();
+
+    let audit_details = serde_json::json!({
+        "fork_source": fork_source,
+        "ephemeral_checkpoint_id": ephemeral_checkpoint_id,
+        "checkpoint_ms": checkpoint_ms,
+        "fork_ms": fork_ms,
+        "child_count": requested_count,
+        "children": child_ids,
+    });
+    record_migration_audit(
+        repo,
+        audit_store,
+        &params.source_tenant,
+        &params.source_sandbox,
+        "sandbox.fork",
+        &principal.subject,
+        params.now_unix_ms,
+        Some(&primary_op_id),
+        &audit_details,
+    )
+    .await;
+
+    let sandboxes: Vec<RecordView<'_>> = owned_results
+        .iter()
+        .map(|item| RecordView::from_record_with_runtime(&item.sandbox, runtime))
+        .collect();
+    let operations: Vec<LiveForkOperationItem<'_>> = owned_results
+        .iter()
+        .map(|item| LiveForkOperationItem {
+            operation_id: &item.operation_id,
+            replayed: item.replayed,
+            command: item.command.as_ref(),
+            sandbox: RecordView::from_record_with_runtime(&item.sandbox, runtime),
+        })
+        .collect();
+    let primary = LiveForkOperationItem {
+        operation_id: &owned_results[0].operation_id,
+        replayed: owned_results[0].replayed,
+        command: owned_results[0].command.as_ref(),
+        sandbox: RecordView::from_record_with_runtime(&owned_results[0].sandbox, runtime),
+    };
+
+    Ok(HttpResponse::json(
+        200,
+        LiveForkResponseView {
+            primary,
+            fork_source,
+            ephemeral_checkpoint_id: ephemeral_checkpoint_id.as_deref(),
+            checkpoint_ms,
+            fork_ms,
+            sandboxes,
+            operations,
+        },
+    ))
 }
 
 async fn advance_peer_migration_on_paused(
@@ -16748,16 +17617,17 @@ async fn command_repository_async(
             child_sandbox,
             idempotency_key,
             now_unix_ms,
-            mut policy_override,
+            policy_override,
             checkpoint_id,
             restore_mode,
             vcpu_count,
             memory_mib,
             disk_size_mib,
+            live,
+            count,
+            node_id,
+            wait_ms,
         } => {
-            if let Some(ov) = policy_override.as_deref_mut() {
-                config.resolve_policy_harness(ov)?;
-            }
             let source_tenant = match resolve_request_tenant(principal, source_tenant.as_deref()) {
                 Ok(t) => t,
                 Err(err) => return Ok(HttpResponse::error(err.status_code(), err.message())),
@@ -16769,134 +17639,36 @@ async fn command_repository_async(
                 Ok(t) => t,
                 Err(err) => return Ok(HttpResponse::error(err.status_code(), err.message())),
             };
-            let child_sandbox = resolve_create_sandbox_id(
+            let auto_assign = command_fork_should_auto_assign(node_id.as_deref(), count);
+            Box::pin(execute_fork_request_async(
                 repo,
+                audit_store,
                 config,
+                runtime,
                 principal,
-                &child_tenant,
-                child_sandbox,
-                &idempotency_key,
-            )
-            .await?;
-            let is_idempotency_replay = repo
-                .lookup_idempotency_sandbox(&child_tenant, &idempotency_key)
-                .await
-                .map_err(ControlError::Store)?
-                .is_some_and(|existing| existing == child_sandbox);
-            if !is_idempotency_replay {
-                if let Err(resp) =
-                    check_egress_quota(repo, audit_store, config, &child_tenant).await
-                {
-                    return Ok(resp);
-                }
-                if config.max_sandboxes_per_tenant.is_some() {
-                    let active = repo.active_sandbox_count(&child_tenant).await?;
-                    config.check_tenant_quota(&child_tenant, active)?;
-                }
-            }
-            let restore_options = crate::RestoreOptions {
-                restore_mode,
-                vcpu_count,
-                memory_mib,
-                disk_size_mib,
-                policy_override: None,
-            };
-            if !is_idempotency_replay
-                && let Some(source_sb) = repo
-                    .find_sandbox_by_id(&source_sandbox)
-                    .await?
-                    .filter(|s| s.tenant == source_tenant)
-            {
-                let mut eff_spec = source_sb.spec.clone();
-                let mut eff_policy = if let Some(override_policy) = policy_override.as_deref() {
-                    let mut p = override_policy.clone();
-                    if p.pool.trim().is_empty() || is_default_pool_id(&p.pool) {
-                        p.pool.clone_from(&source_sb.policy.pool);
-                    }
-                    if p.template.is_none() {
-                        p.template.clone_from(&source_sb.policy.template);
-                    }
-                    p
-                } else {
-                    source_sb.policy.clone()
-                };
-                let snapshot_kind =
-                    if source_sb.observed == SandboxStateWire::Dormant && checkpoint_id.is_none() {
-                        CheckpointKind::DiskOnly
-                    } else {
-                        resolve_checkpoint_meta_narrow(
-                            repo,
-                            &source_sb,
-                            checkpoint_id.as_deref(),
-                            false,
-                        )
-                        .await?
-                        .snapshot_kind
-                        .unwrap_or(CheckpointKind::FullMemoryAndDisk)
-                    };
-                restore_options.validate_and_apply_for_snapshot_kind(
-                    &mut eff_spec,
-                    &mut eff_policy,
-                    snapshot_kind,
-                )?;
-                let mut probe_node_spec = NodeSpec {
-                    image_ref: eff_spec.image_ref.clone(),
-                    vcpu_count: eff_spec.vcpu_count,
-                    memory_mib: eff_spec.memory_mib,
-                    disk_size_mib: eff_policy.disk_size_mib,
-                    hard_ttl_ms: eff_spec.hard_ttl_ms,
-                    lease_ttl_ms: eff_spec.lease_ttl_ms,
-                    renewal_window_ms: eff_spec.renewal_window_ms,
-                    policy: eff_policy.clone(),
-                };
-                config.apply_defaults_and_validate_create(
-                    &mut probe_node_spec,
-                    &mut eff_policy,
-                    true,
-                )?;
-                if let Some(requested_disk_mib) = eff_policy.disk_size_mib {
-                    if config.max_tenant_disk_mib.is_some() {
-                        let allocated = repo.tenant_allocated_disk_mib(&child_tenant).await?;
-                        config.check_tenant_disk_quota(
-                            &child_tenant,
-                            allocated,
-                            u64::from(requested_disk_mib),
-                        )?;
-                    }
-                    if config.max_storage_bytes_per_tenant.is_some()
-                        && let Err(resp) = check_storage_quota(
-                            repo,
-                            audit_store,
-                            config,
-                            &child_tenant,
-                            u64::from(requested_disk_mib).saturating_mul(1024 * 1024),
-                        )
-                        .await
-                    {
-                        return Ok(resp);
-                    }
-                }
-            }
-            repo.fork_from_checkpoint_with_options(
-                &make_key(&source_tenant, &source_sandbox)?,
-                &make_key(&child_tenant, &child_sandbox)?,
-                &IdempotencyKey::new(idempotency_key)?,
-                now_unix_ms,
-                policy_override.as_deref(),
-                checkpoint_id.as_deref(),
-                &restore_options,
-            )
+                ForkRequestParams {
+                    source_tenant,
+                    source_sandbox,
+                    child_tenant,
+                    child_sandbox,
+                    child_sandboxes: Vec::new(),
+                    count,
+                    idempotency_key,
+                    now_unix_ms,
+                    policy_override,
+                    checkpoint_id,
+                    restore_mode,
+                    vcpu_count,
+                    memory_mib,
+                    disk_size_mib,
+                    live,
+                    default_live_on_running: false,
+                    auto_assign,
+                    node_id,
+                    wait_ms: wait_ms.unwrap_or(0),
+                },
+            ))
             .await
-            .map(|op| {
-                if let Some(deadline) = op.sandbox.lease.hard_deadline_unix_ms {
-                    runtime.register_hard_deadline(
-                        op.sandbox.key.tenant.as_str(),
-                        op.sandbox.key.sandbox.as_str(),
-                        deadline,
-                    );
-                }
-                HttpResponse::json(200, OperationView::from_operation(&op))
-            })
         }
         CommandRequest::Get { tenant, sandbox } => {
             let tenant = match resolve_request_tenant(principal, tenant.as_deref()) {
@@ -17231,6 +18003,13 @@ async fn attach_peer_hints_to_commands(
                 }
                 _ => false,
             });
+    for dispatch in commands.iter_mut() {
+        if let NodeCommandKind::Snapshot { checkpoint_id } = &dispatch.request.command.kind
+            && crate::is_ephemeral_fork_local_only(checkpoint_id, &dispatch.request.spec.policy)
+        {
+            dispatch.request.local_only_checkpoint = true;
+        }
+    }
     if !needs_full_migration_state {
         let Ok(nodes) = repo.list_nodes().await else {
             return;
@@ -33735,5 +34514,1188 @@ mod tests {
         cfg.apply_defaults_and_validate_create(&mut spec, &mut policy, false)
             .expect("named guaranteed-only profile keeps Guaranteed");
         assert_eq!(policy.cpu_burst_vcpus, None);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn live_fork_one_step_rl_local_only_fanout_and_zero_orphan_cascading_reclaim_issue_312() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        use serde_json::Value;
+
+        use super::make_key;
+
+        let dir = std::env::temp_dir().join(format!("mabox-live-fork-312-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let server = Arc::new(ControlServer::new(dir.join("control.json")));
+
+        // Register a healthy node.
+        let hb = serde_json::to_vec(&serde_json::json!({
+            "op": "heartbeat",
+            "node_id": "node-rl",
+            "capacity_cpu": 16,
+            "capacity_memory_mib": 16384,
+            "now_unix_ms": 1_000,
+        }))
+        .expect("hb");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", None, &hb)
+                .await
+                .status,
+            200
+        );
+
+        // Background mock worker loop that records `local_only_checkpoint` on Snapshot dispatches.
+        let stop = Arc::new(AtomicBool::new(false));
+        let seen_local_only_snapshots =
+            Arc::new(std::sync::Mutex::new(Vec::<(String, bool)>::new()));
+        let worker_server = Arc::clone(&server);
+        let worker_stop = Arc::clone(&stop);
+        let worker_seen = Arc::clone(&seen_local_only_snapshots);
+        let worker = tokio::spawn(async move {
+            while !worker_stop.load(Ordering::Acquire) {
+                let poll_body = serde_json::to_vec(&serde_json::json!({
+                    "node_id": "node-rl",
+                    "capacity_cpu": 16,
+                    "capacity_memory_mib": 16384,
+                    "now_unix_ms": 2_000,
+                    "wait_ms": 20,
+                }))
+                .unwrap();
+                let poll = worker_server
+                    .dispatch_async("POST", "/v1/node/poll", None, &poll_body)
+                    .await;
+                if poll.status != 200 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    continue;
+                }
+                let body: Value = serde_json::from_slice(&poll.body).unwrap_or(Value::Null);
+                let Some(dispatches) = body["commands"].as_array() else {
+                    continue;
+                };
+                for d in dispatches {
+                    let tenant = d["tenant"].as_str().unwrap_or("rl");
+                    let cmd = &d["request"]["command"];
+                    let op_id = cmd["operation_id"].as_str().unwrap_or("");
+                    let sb = cmd["sandbox"].as_str().unwrap_or("");
+                    let generation = cmd["generation"].as_u64().unwrap_or(1);
+                    let fence = cmd["fence_token"].as_u64().unwrap_or(1);
+                    let kind = &cmd["kind"];
+                    let local_only = d["request"]["local_only_checkpoint"]
+                        .as_bool()
+                        .unwrap_or(false);
+
+                    let (observed, cp_val, remote_state) =
+                        if kind.as_str() == Some("Start") || kind.as_str() == Some("Resume") {
+                            ("Running", Value::Null, Value::Null)
+                        } else if kind.as_str() == Some("Destroy") {
+                            ("Stopped", Value::Null, Value::Null)
+                        } else if let Some(snap) = kind.get("Snapshot") {
+                            let cp_id = snap["checkpoint_id"].as_str().unwrap_or("").to_owned();
+                            worker_seen
+                                .lock()
+                                .unwrap()
+                                .push((cp_id.clone(), local_only));
+                            (
+                                "Paused",
+                                serde_json::json!({
+                                    "source_sandbox": sb,
+                                    "checkpoint_id": cp_id,
+                                }),
+                                serde_json::json!({
+                                    "state": "local_only",
+                                    "owner_node_id": "node-rl"
+                                }),
+                            )
+                        } else if let Some(rest) = kind.get("Restore") {
+                            ("Running", rest["checkpoint"].clone(), Value::Null)
+                        } else {
+                            continue;
+                        };
+
+                    let mut ev = serde_json::json!({
+                        "tenant": tenant,
+                        "sandbox": sb,
+                        "event": {
+                            "operation_id": op_id,
+                            "sandbox": sb,
+                            "generation": generation,
+                            "fence_token": fence,
+                            "observed": observed,
+                        }
+                    });
+                    if !cp_val.is_null() {
+                        ev["event"]["checkpoint"] = cp_val;
+                    }
+                    if !remote_state.is_null() {
+                        ev["checkpoint_remote_state"] = remote_state;
+                    }
+                    let _ = worker_server
+                        .dispatch_async(
+                            "POST",
+                            "/v1/event",
+                            None,
+                            &serde_json::to_vec(&ev).unwrap(),
+                        )
+                        .await;
+                }
+            }
+        });
+
+        // Create and start an ephemeral `profile: "rl"` parent sandbox.
+        let create = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "rl",
+            "sandbox": "rl-parent",
+            "idempotency_key": "create-rl-parent",
+            "now_unix_ms": 2_000,
+            "spec": {
+                "image_ref": "rootfs.ext4",
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "renewal_window_ms": 30_000,
+                "policy": { "profile": "rl" }
+            }
+        }))
+        .expect("create");
+        let cr = server
+            .dispatch_async("POST", "/v1/command", None, &create)
+            .await;
+        assert_eq!(cr.status, 200);
+        let cr_json: Value = serde_json::from_slice(&cr.body).unwrap();
+        let assign = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "tenant": "rl",
+            "sandbox": "rl-parent",
+            "node_id": "node-rl",
+            "expected_revision": cr_json["sandbox"]["revision"],
+            "idempotency_key": "assign-rl-parent",
+        }))
+        .expect("assign");
+        let ar = server
+            .dispatch_async("POST", "/v1/command", None, &assign)
+            .await;
+        assert_eq!(ar.status, 200);
+        let ar_json: Value = serde_json::from_slice(&ar.body).unwrap();
+        let _ = server
+            .wait_for_operation_async(ar_json["operation_id"].as_str().unwrap(), 3_000)
+            .await;
+
+        // 1 -> 1 live fork directly on Running sandbox via REST endpoint.
+        let fork1_resp = server
+            .dispatch_async(
+                "POST",
+                "/v1/sandboxes/rl-parent/fork?tenant=rl",
+                None,
+                &serde_json::to_vec(&serde_json::json!({
+                    "child_sandbox": "rl-child-solo",
+                    "wait_ms": 3_000
+                }))
+                .unwrap(),
+            )
+            .await;
+        assert_eq!(
+            fork1_resp.status,
+            200,
+            "1->1 live fork failed: {}",
+            String::from_utf8_lossy(&fork1_resp.body)
+        );
+        let fork1_json: Value = serde_json::from_slice(&fork1_resp.body).unwrap();
+        assert_eq!(fork1_json["fork_source"], "live");
+        let cp1_id = fork1_json["ephemeral_checkpoint_id"]
+            .as_str()
+            .expect("ephemeral_checkpoint_id")
+            .to_owned();
+        assert!(cp1_id.starts_with("fork-"));
+        assert!(fork1_json["checkpoint_ms"].is_u64());
+        assert!(fork1_json["fork_ms"].is_u64());
+        assert_eq!(fork1_json["sandbox"]["sandbox"], "rl-child-solo");
+        assert_eq!(fork1_json["sandbox"]["observed"], "Running");
+        assert_eq!(fork1_json["sandboxes"].as_array().unwrap().len(), 1);
+
+        // Verify local_only_checkpoint=true (zero remote PUTs) and origin="fork".
+        {
+            let seen = seen_local_only_snapshots.lock().unwrap();
+            assert!(
+                seen.iter().any(|(id, local)| id == &cp1_id && *local),
+                "expected local_only_checkpoint=true for {cp1_id}, saw {seen:?}"
+            );
+        }
+        let cp1_rec = server
+            .repo
+            .get_checkpoint("rl", "rl-parent", &cp1_id)
+            .await
+            .unwrap()
+            .expect("cp1 exists");
+        assert_eq!(cp1_rec.status, crate::CheckpointStatus::Active);
+        assert_eq!(
+            cp1_rec
+                .metadata
+                .get("mabox.checkpoint_origin")
+                .map(String::as_str),
+            Some("fork")
+        );
+
+        // 1 -> 3 batch fan-out live fork on the still-Running parent.
+        let fork3_resp = server
+            .dispatch_async(
+                "POST",
+                "/v1/sandboxes/rl-parent/fork?tenant=rl",
+                None,
+                &serde_json::to_vec(&serde_json::json!({
+                    "child_sandbox": "rl-fan",
+                    "count": 3,
+                    "wait_ms": 3_000
+                }))
+                .unwrap(),
+            )
+            .await;
+        assert_eq!(
+            fork3_resp.status,
+            200,
+            "1->3 live fork failed: {}",
+            String::from_utf8_lossy(&fork3_resp.body)
+        );
+        let fork3_json: Value = serde_json::from_slice(&fork3_resp.body).unwrap();
+        assert_eq!(fork3_json["fork_source"], "live");
+        let cp3_id = fork3_json["ephemeral_checkpoint_id"]
+            .as_str()
+            .expect("cp3")
+            .to_owned();
+        assert_eq!(fork3_json["sandboxes"].as_array().unwrap().len(), 3);
+        for sb in fork3_json["sandboxes"].as_array().unwrap() {
+            assert_eq!(sb["observed"], "Running");
+        }
+
+        // Helper to destroy a sandbox and await Stopped without any client cp.delete().
+        let destroy_sb = |sb_id: &'static str, idem: &'static str| {
+            let s = Arc::clone(&server);
+            async move {
+                let rec = s
+                    .repo
+                    .get_public_sandbox(&make_key("rl", sb_id).unwrap())
+                    .await
+                    .unwrap();
+                let req = serde_json::to_vec(&serde_json::json!({
+                    "op": "destroy",
+                    "tenant": "rl",
+                    "sandbox": sb_id,
+                    "expected_revision": rec.revision,
+                    "idempotency_key": idem,
+                }))
+                .unwrap();
+                let resp = s.dispatch_async("POST", "/v1/command", None, &req).await;
+                assert_eq!(resp.status, 200);
+                let j: Value = serde_json::from_slice(&resp.body).unwrap();
+                let _ = s
+                    .wait_for_operation_async(j["operation_id"].as_str().unwrap(), 3_000)
+                    .await;
+            }
+        };
+
+        // Stop solo child first: parent moved to cp3_id so cp1_id is immediately reclaimed!
+        destroy_sb("rl-child-solo", "del-solo").await;
+        let cp1_after = server
+            .repo
+            .get_checkpoint("rl", "rl-parent", &cp1_id)
+            .await
+            .unwrap()
+            .expect("cp1 tombstone");
+        assert_eq!(cp1_after.status, crate::CheckpointStatus::Deleting);
+
+        // Stop parent while all 3 fan-out children are still alive: cp3_id MUST stay Active!
+        destroy_sb("rl-parent", "del-parent").await;
+        let cp3_mid1 = server
+            .repo
+            .get_checkpoint("rl", "rl-parent", &cp3_id)
+            .await
+            .unwrap()
+            .expect("cp3 mid1");
+        assert_eq!(cp3_mid1.status, crate::CheckpointStatus::Active);
+
+        // Stop first 2 children: 3rd child still pins cp3_id -> MUST stay Active!
+        destroy_sb("rl-fan-0", "del-fan-0").await;
+        destroy_sb("rl-fan-1", "del-fan-1").await;
+        let cp3_mid2 = server
+            .repo
+            .get_checkpoint("rl", "rl-parent", &cp3_id)
+            .await
+            .unwrap()
+            .expect("cp3 mid2");
+        assert_eq!(cp3_mid2.status, crate::CheckpointStatus::Active);
+
+        // Stop final 3rd child: zero active references -> cp3_id automatically transitions to Deleting!
+        destroy_sb("rl-fan-2", "del-fan-2").await;
+        let cp3_final = server
+            .repo
+            .get_checkpoint("rl", "rl-parent", &cp3_id)
+            .await
+            .unwrap()
+            .expect("cp3 final");
+        assert_eq!(cp3_final.status, crate::CheckpointStatus::Deleting);
+
+        stop.store(true, Ordering::Release);
+        let _ = worker.await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn explicit_checkpoint_fork_preserves_historical_target_and_never_auto_reclaims_user_checkpoint_issue_312()
+     {
+        use serde_json::Value;
+
+        use super::make_key;
+
+        let dir = std::env::temp_dir().join(format!("mabox-hist-fork-312-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let server = ControlServer::new(dir.join("control.json"));
+        let hb = serde_json::to_vec(&serde_json::json!({
+            "op": "heartbeat",
+            "node_id": "node-hist",
+            "capacity_cpu": 8,
+            "capacity_memory_mib": 8192,
+            "now_unix_ms": 1_000,
+        }))
+        .unwrap();
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", None, &hb)
+                .await
+                .status,
+            200
+        );
+
+        let create = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "acme",
+            "sandbox": "sb-hist",
+            "idempotency_key": "create-hist",
+            "now_unix_ms": 2_000,
+            "spec": {
+                "image_ref": "rootfs.ext4",
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "renewal_window_ms": 30_000,
+            }
+        }))
+        .unwrap();
+        let cr = server
+            .dispatch_async("POST", "/v1/command", None, &create)
+            .await;
+        let cr_json: Value = serde_json::from_slice(&cr.body).unwrap();
+        let assign = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "tenant": "acme",
+            "sandbox": "sb-hist",
+            "node_id": "node-hist",
+            "expected_revision": cr_json["sandbox"]["revision"],
+            "idempotency_key": "assign-hist",
+        }))
+        .unwrap();
+        let ar = server
+            .dispatch_async("POST", "/v1/command", None, &assign)
+            .await;
+        let ar_json: Value = serde_json::from_slice(&ar.body).unwrap();
+        let start_ev = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "sandbox": "sb-hist",
+            "event": {
+                "operation_id": ar_json["operation_id"],
+                "sandbox": "sb-hist",
+                "generation": 1,
+                "fence_token": 1,
+                "observed": "Running",
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/event", None, &start_ev)
+                .await
+                .status,
+            200
+        );
+
+        // User takes an explicit durable checkpoint `user-cp-1` and resumes.
+        let rec = server
+            .repo
+            .get_public_sandbox(&make_key("acme", "sb-hist").unwrap())
+            .await
+            .unwrap();
+        let snap = serde_json::to_vec(&serde_json::json!({
+            "op": "snapshot",
+            "tenant": "acme",
+            "sandbox": "sb-hist",
+            "expected_revision": rec.revision,
+            "idempotency_key": "snap-user-cp-1",
+            "checkpoint_id": "user-cp-1",
+        }))
+        .unwrap();
+        let sr = server
+            .dispatch_async("POST", "/v1/command", None, &snap)
+            .await;
+        let sr_json: Value = serde_json::from_slice(&sr.body).unwrap();
+        let snap_ev = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "sandbox": "sb-hist",
+            "event": {
+                "operation_id": sr_json["operation_id"],
+                "sandbox": "sb-hist",
+                "generation": 1,
+                "fence_token": 1,
+                "observed": "Paused",
+                "checkpoint": {
+                    "source_sandbox": "sb-hist",
+                    "checkpoint_id": "user-cp-1",
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/event", None, &snap_ev)
+                .await
+                .status,
+            200
+        );
+
+        // Explicit `checkpoint_id: "user-cp-1"` via POST /v1/sandboxes/sb-hist/fork MUST NOT live-snapshot.
+        let fork_resp = server
+            .dispatch_async(
+                "POST",
+                "/v1/sandboxes/sb-hist/fork?tenant=acme",
+                None,
+                &serde_json::to_vec(&serde_json::json!({
+                    "child_sandbox": "sb-hist-child",
+                    "checkpoint_id": "user-cp-1",
+                    "restore_mode": "memory",
+                    "assign": false
+                }))
+                .unwrap(),
+            )
+            .await;
+        assert_eq!(fork_resp.status, 200);
+        let fj: Value = serde_json::from_slice(&fork_resp.body).unwrap();
+        assert_eq!(fj["fork_source"], "checkpoint");
+        assert!(fj.get("ephemeral_checkpoint_id").is_none());
+        assert_eq!(fj["sandbox"]["checkpoint"]["checkpoint_id"], "user-cp-1");
+
+        // Destroy parent: user-created durable checkpoint `user-cp-1` MUST stay Active!
+        let rec2 = server
+            .repo
+            .get_public_sandbox(&make_key("acme", "sb-hist").unwrap())
+            .await
+            .unwrap();
+        let del = serde_json::to_vec(&serde_json::json!({
+            "op": "destroy",
+            "tenant": "acme",
+            "sandbox": "sb-hist",
+            "expected_revision": rec2.revision,
+            "idempotency_key": "del-hist",
+        }))
+        .unwrap();
+        let dr = server
+            .dispatch_async("POST", "/v1/command", None, &del)
+            .await;
+        let dr_json: Value = serde_json::from_slice(&dr.body).unwrap();
+        let stop_ev = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "sandbox": "sb-hist",
+            "event": {
+                "operation_id": dr_json["operation_id"],
+                "sandbox": "sb-hist",
+                "generation": 1,
+                "fence_token": 1,
+                "observed": "Stopped",
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/event", None, &stop_ev)
+                .await
+                .status,
+            200
+        );
+        let cp_rec = server
+            .repo
+            .get_checkpoint("acme", "sb-hist", "user-cp-1")
+            .await
+            .unwrap()
+            .expect("user-cp-1 preserved");
+        assert_eq!(cp_rec.status, crate::CheckpointStatus::Active);
+        assert!(
+            !cp_rec.metadata.contains_key("mabox.checkpoint_origin"),
+            "manual user checkpoint must not be tagged with ephemeral origin"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn live_fork_pure_decision_helpers_issue_312() {
+        use crate::{OperationPhase, SandboxStateWire};
+
+        use super::{
+            MAX_FORK_FANOUT_COUNT, child_fork_idempotency_key, classify_live_fork_wait,
+            command_fork_should_auto_assign, compute_fork_disk_quota_bytes, fork_source_label,
+            is_ephemeral_fork_checkpoint, merge_fork_policy_override, next_fork_seq,
+            resolve_fork_target_node, should_live_fork, validate_fork_fanout,
+        };
+
+        assert!(is_ephemeral_fork_checkpoint("fork-1", None));
+        assert!(is_ephemeral_fork_checkpoint("custom-1", Some("fork")));
+        assert!(!is_ephemeral_fork_checkpoint("pause-1", Some("pause")));
+        assert!(!is_ephemeral_fork_checkpoint("user-1", None));
+
+        let s1 = next_fork_seq();
+        let s2 = next_fork_seq();
+        assert!(s1 >= 1 && s2 > s1);
+
+        assert_eq!(validate_fork_fanout(0, None), Ok(1));
+        assert!(validate_fork_fanout(0, Some(0)).is_err());
+        assert_eq!(validate_fork_fanout(0, Some(1)), Ok(1));
+        assert_eq!(
+            validate_fork_fanout(0, Some(MAX_FORK_FANOUT_COUNT)),
+            Ok(MAX_FORK_FANOUT_COUNT)
+        );
+        assert!(validate_fork_fanout(0, Some(MAX_FORK_FANOUT_COUNT + 1)).is_err());
+        assert_eq!(validate_fork_fanout(2, None), Ok(2));
+        assert_eq!(validate_fork_fanout(2, Some(2)), Ok(2));
+        assert!(validate_fork_fanout(2, Some(3)).is_err());
+
+        assert_eq!(child_fork_idempotency_key("k", 0, 1), "k");
+        assert_eq!(child_fork_idempotency_key("k", 0, 2), "k-0");
+        assert_eq!(child_fork_idempotency_key("k", 1, 1), "k-1");
+        assert_eq!(child_fork_idempotency_key("k", 1, 2), "k-1");
+
+        assert!(!should_live_fork(
+            true,
+            false,
+            Some(SandboxStateWire::Running),
+            false,
+            Some(true),
+            true
+        ));
+        assert!(!should_live_fork(
+            false,
+            true,
+            Some(SandboxStateWire::Running),
+            false,
+            Some(true),
+            true
+        ));
+        assert!(!should_live_fork(
+            false,
+            false,
+            Some(SandboxStateWire::Paused),
+            false,
+            Some(true),
+            true
+        ));
+        assert!(!should_live_fork(
+            false,
+            false,
+            None,
+            false,
+            Some(true),
+            true
+        ));
+        assert!(should_live_fork(
+            false,
+            false,
+            Some(SandboxStateWire::Running),
+            true,
+            Some(true),
+            false
+        ));
+        assert!(!should_live_fork(
+            false,
+            false,
+            Some(SandboxStateWire::Running),
+            false,
+            Some(false),
+            true
+        ));
+        assert!(should_live_fork(
+            false,
+            false,
+            Some(SandboxStateWire::Running),
+            true,
+            None,
+            true
+        ));
+        assert!(!should_live_fork(
+            false,
+            false,
+            Some(SandboxStateWire::Running),
+            true,
+            None,
+            false
+        ));
+        assert!(should_live_fork(
+            false,
+            false,
+            Some(SandboxStateWire::Running),
+            false,
+            None,
+            false
+        ));
+
+        assert_eq!(
+            classify_live_fork_wait(
+                Some(OperationPhase::Succeeded),
+                None,
+                "def",
+                "to".to_owned()
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            classify_live_fork_wait(
+                Some(OperationPhase::Failed),
+                Some("boom".to_owned()),
+                "def",
+                "to".to_owned()
+            ),
+            Err((502, "boom".to_owned()))
+        );
+        assert_eq!(
+            classify_live_fork_wait(Some(OperationPhase::Failed), None, "def", "to".to_owned()),
+            Err((502, "def".to_owned()))
+        );
+        assert_eq!(
+            classify_live_fork_wait(Some(OperationPhase::Pending), None, "def", "to".to_owned()),
+            Err((504, "to".to_owned()))
+        );
+        assert_eq!(
+            classify_live_fork_wait(None, None, "def", "to".to_owned()),
+            Err((504, "to".to_owned()))
+        );
+
+        assert_eq!(
+            fork_source_label(true, Some(SandboxStateWire::Dormant), false),
+            "live"
+        );
+        assert_eq!(
+            fork_source_label(false, Some(SandboxStateWire::Dormant), false),
+            "dormant"
+        );
+        assert_eq!(
+            fork_source_label(false, Some(SandboxStateWire::Dormant), true),
+            "checkpoint"
+        );
+        assert_eq!(
+            fork_source_label(false, Some(SandboxStateWire::Running), false),
+            "checkpoint"
+        );
+        assert_eq!(fork_source_label(false, None, false), "checkpoint");
+
+        let src_policy = SandboxPolicy {
+            pool: "gpu-pool".to_owned(),
+            template: Some("tmpl-base".to_owned()),
+            ..SandboxPolicy::default()
+        };
+        assert_eq!(merge_fork_policy_override(&src_policy, None), src_policy);
+        let empty_pool_ov = SandboxPolicy {
+            pool: "   ".to_owned(),
+            template: None,
+            ..SandboxPolicy::default()
+        };
+        let merged_empty = merge_fork_policy_override(&src_policy, Some(&empty_pool_ov));
+        assert_eq!(merged_empty.pool, "gpu-pool");
+        assert_eq!(merged_empty.template.as_deref(), Some("tmpl-base"));
+        let default_pool_ov = SandboxPolicy {
+            pool: "default".to_owned(),
+            template: None,
+            ..SandboxPolicy::default()
+        };
+        let merged_default = merge_fork_policy_override(&src_policy, Some(&default_pool_ov));
+        assert_eq!(merged_default.pool, "gpu-pool");
+        assert_eq!(merged_default.template.as_deref(), Some("tmpl-base"));
+        let custom_ov = SandboxPolicy {
+            pool: "cpu-pool".to_owned(),
+            template: Some("tmpl-custom".to_owned()),
+            ..SandboxPolicy::default()
+        };
+        let merged_custom = merge_fork_policy_override(&src_policy, Some(&custom_ov));
+        assert_eq!(merged_custom.pool, "cpu-pool");
+        assert_eq!(merged_custom.template.as_deref(), Some("tmpl-custom"));
+
+        assert_eq!(compute_fork_disk_quota_bytes(4, 3), 12 * 1_048_576);
+
+        assert_eq!(
+            resolve_fork_target_node(
+                Some("n-explicit"),
+                Some("n-parent"),
+                Some(crate::RestoreMode::Disk),
+                Some(4),
+                Some(1024),
+                Some(2048),
+            ),
+            "n-explicit"
+        );
+        assert_eq!(
+            resolve_fork_target_node(
+                None,
+                Some("n-parent"),
+                Some(crate::RestoreMode::Disk),
+                None,
+                None,
+                None,
+            ),
+            "auto"
+        );
+        assert_eq!(
+            resolve_fork_target_node(
+                None,
+                Some("n-parent"),
+                Some(crate::RestoreMode::Auto),
+                None,
+                None,
+                None,
+            ),
+            "auto"
+        );
+        assert_eq!(
+            resolve_fork_target_node(None, Some("n-parent"), None, Some(2), None, None),
+            "auto"
+        );
+        assert_eq!(
+            resolve_fork_target_node(None, Some("n-parent"), None, None, Some(512), None),
+            "auto"
+        );
+        assert_eq!(
+            resolve_fork_target_node(None, Some("n-parent"), None, None, None, Some(1024)),
+            "auto"
+        );
+        assert_eq!(
+            resolve_fork_target_node(
+                None,
+                Some("n-parent"),
+                Some(crate::RestoreMode::Memory),
+                None,
+                None,
+                None,
+            ),
+            "n-parent"
+        );
+        assert_eq!(
+            resolve_fork_target_node(None, None, None, None, None, None),
+            "auto"
+        );
+
+        assert!(command_fork_should_auto_assign(Some("n1"), None));
+        assert!(command_fork_should_auto_assign(None, Some(2)));
+        assert!(!command_fork_should_auto_assign(None, Some(1)));
+        assert!(!command_fork_should_auto_assign(None, Some(0)));
+        assert!(!command_fork_should_auto_assign(None, None));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn live_fork_edge_paths_replay_quota_auto_node_and_reclaim_guards_issue_312() {
+        use serde_json::Value;
+
+        use super::make_key;
+
+        let dir = std::env::temp_dir().join(format!("mabox-edge-fork-312-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut server = ControlServer::new(dir.join("control.json"));
+        server.config.max_sandboxes_per_tenant = Some(3);
+        let server = Arc::new(server);
+
+        // Method guard: GET /v1/sandboxes/{id}/fork must not route to fork handler.
+        let get_fork = server
+            .dispatch_async("GET", "/v1/sandboxes/sb-edge/fork", None, b"")
+            .await;
+        assert_eq!(get_fork.status, 404);
+
+        // Register a healthy node with a current timestamp so `node_id: "auto"` sees it as live.
+        let now_ms = super::unix_now_ms();
+        let hb = serde_json::to_vec(&serde_json::json!({
+            "op": "heartbeat",
+            "node_id": "node-edge",
+            "capacity_cpu": 16,
+            "capacity_memory_mib": 16384,
+            "now_unix_ms": now_ms,
+        }))
+        .unwrap();
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", None, &hb)
+                .await
+                .status,
+            200
+        );
+
+        // Create and start parent sandbox.
+        let create = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "acme",
+            "sandbox": "sb-edge",
+            "idempotency_key": "create-edge",
+            "now_unix_ms": 2_000,
+            "spec": {
+                "image_ref": "rootfs.ext4",
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "renewal_window_ms": 30_000,
+            }
+        }))
+        .unwrap();
+        let cr: Value = serde_json::from_slice(
+            &server
+                .dispatch_async("POST", "/v1/command", None, &create)
+                .await
+                .body,
+        )
+        .unwrap();
+        let assign = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "tenant": "acme",
+            "sandbox": "sb-edge",
+            "node_id": "node-edge",
+            "expected_revision": cr["sandbox"]["revision"],
+            "idempotency_key": "assign-edge",
+        }))
+        .unwrap();
+        let ar: Value = serde_json::from_slice(
+            &server
+                .dispatch_async("POST", "/v1/command", None, &assign)
+                .await
+                .body,
+        )
+        .unwrap();
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/event",
+                    None,
+                    &serde_json::to_vec(&serde_json::json!({
+                        "tenant": "acme",
+                        "sandbox": "sb-edge",
+                        "event": {
+                            "operation_id": ar["operation_id"],
+                            "sandbox": "sb-edge",
+                            "generation": 1,
+                            "fence_token": 1,
+                            "observed": "Running",
+                        }
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .status,
+            200
+        );
+
+        // Take an ephemeral pause checkpoint `pause-edge-1` (no remote state / no bytes)
+        // to verify `inferred_origin == Some("pause")` is persisted AND NOT reclaimed on child stop.
+        let rec = server
+            .repo
+            .get_public_sandbox(&make_key("acme", "sb-edge").unwrap())
+            .await
+            .unwrap();
+        let snap_pause = serde_json::to_vec(&serde_json::json!({
+            "op": "snapshot",
+            "tenant": "acme",
+            "sandbox": "sb-edge",
+            "expected_revision": rec.revision,
+            "idempotency_key": "snap-pause-edge",
+            "checkpoint_id": "pause-edge-1",
+        }))
+        .unwrap();
+        let sp: Value = serde_json::from_slice(
+            &server
+                .dispatch_async("POST", "/v1/command", None, &snap_pause)
+                .await
+                .body,
+        )
+        .unwrap();
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/event",
+                    None,
+                    &serde_json::to_vec(&serde_json::json!({
+                        "tenant": "acme",
+                        "sandbox": "sb-edge",
+                        "event": {
+                            "operation_id": sp["operation_id"],
+                            "sandbox": "sb-edge",
+                            "generation": 1,
+                            "fence_token": 1,
+                            "observed": "Paused",
+                            "checkpoint": {
+                                "source_sandbox": "sb-edge",
+                                "checkpoint_id": "pause-edge-1",
+                            }
+                        }
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .status,
+            200
+        );
+        let pause_cp = server
+            .repo
+            .get_checkpoint("acme", "sb-edge", "pause-edge-1")
+            .await
+            .unwrap()
+            .expect("pause-edge-1");
+        assert_eq!(
+            pause_cp
+                .metadata
+                .get("mabox.checkpoint_origin")
+                .map(String::as_str),
+            Some("pause")
+        );
+
+        // Fork 2 explicit `child_sandboxes` with `node_id: "auto"` and `wait_ms: 0` (non-blocking).
+        // Active count becomes 1 + 2 = 3 == max_sandboxes_per_tenant.
+        let batch_resp = server
+            .dispatch_async(
+                "POST",
+                "/v1/sandboxes/sb-edge/fork?tenant=acme",
+                None,
+                &serde_json::to_vec(&serde_json::json!({
+                    "child_sandboxes": ["edge-c0", "edge-c1"],
+                    "checkpoint_id": "pause-edge-1",
+                    "node_id": "auto",
+                    "wait_ms": 0,
+                    "idempotency_key": "edge-batch-idem",
+                }))
+                .unwrap(),
+            )
+            .await;
+        assert_eq!(
+            batch_resp.status,
+            200,
+            "batch auto-node wait_ms=0 fork failed: {}",
+            String::from_utf8_lossy(&batch_resp.body)
+        );
+        let batch_json: Value = serde_json::from_slice(&batch_resp.body).unwrap();
+        assert_eq!(batch_json["sandboxes"].as_array().unwrap().len(), 2);
+        assert_eq!(batch_json["sandboxes"][0]["assigned_node"], "node-edge");
+        assert_eq!(batch_json["sandboxes"][1]["assigned_node"], "node-edge");
+
+        // Quota exceeded for a NEW fork (active == 3, limit == 3).
+        let over_quota = server
+            .dispatch_async(
+                "POST",
+                "/v1/sandboxes/sb-edge/fork?tenant=acme",
+                None,
+                &serde_json::to_vec(&serde_json::json!({
+                    "child_sandbox": "edge-c2",
+                    "checkpoint_id": "pause-edge-1",
+                    "assign": false,
+                    "idempotency_key": "edge-over-quota",
+                }))
+                .unwrap(),
+            )
+            .await;
+        assert_eq!(over_quota.status, 400);
+
+        // Idempotent replay with the SAME key MUST bypass quota and succeed!
+        let replay = server
+            .dispatch_async(
+                "POST",
+                "/v1/sandboxes/sb-edge/fork?tenant=acme",
+                None,
+                &serde_json::to_vec(&serde_json::json!({
+                    "child_sandboxes": ["edge-c0", "edge-c1"],
+                    "checkpoint_id": "pause-edge-1",
+                    "node_id": "auto",
+                    "wait_ms": 0,
+                    "idempotency_key": "edge-batch-idem",
+                }))
+                .unwrap(),
+            )
+            .await;
+        assert_eq!(
+            replay.status,
+            200,
+            "replay failed: {}",
+            String::from_utf8_lossy(&replay.body)
+        );
+
+        // Empty body on Paused sandbox with existing checkpoint must parse cleanly (fails quota here,
+        // proving body.is_empty() was accepted without a 400 JSON parse error).
+        let empty_body_resp = server
+            .dispatch_async("POST", "/v1/sandboxes/sb-edge/fork?tenant=acme", None, b"")
+            .await;
+        assert_eq!(empty_body_resp.status, 400);
+        assert!(
+            String::from_utf8_lossy(&empty_body_resp.body).contains("quota"),
+            "empty body should parse as default ForkRestBody, got: {}",
+            String::from_utf8_lossy(&empty_body_resp.body)
+        );
+
+        // Complete edge-c0 restore and then stop it: parent's `pause-edge-1` MUST NOT be
+        // reclaimed by child stop (only ephemeral `fork-*` checkpoints cascade-reclaim on child stop).
+        let c0_op = batch_json["operations"][0]["operation_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let c0_gen = batch_json["operations"][0]["command"]["generation"]
+            .as_u64()
+            .unwrap_or(1);
+        let c0_fence = batch_json["operations"][0]["command"]["fence_token"]
+            .as_u64()
+            .unwrap_or(1);
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/event",
+                    None,
+                    &serde_json::to_vec(&serde_json::json!({
+                        "tenant": "acme",
+                        "sandbox": "edge-c0",
+                        "event": {
+                            "operation_id": c0_op,
+                            "sandbox": "edge-c0",
+                            "generation": c0_gen,
+                            "fence_token": c0_fence,
+                            "observed": "Running",
+                        }
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .status,
+            200
+        );
+        let c0_rec = server
+            .repo
+            .get_public_sandbox(&make_key("acme", "edge-c0").unwrap())
+            .await
+            .unwrap();
+        let del_c0: Value = serde_json::from_slice(
+            &server
+                .dispatch_async(
+                    "POST",
+                    "/v1/command",
+                    None,
+                    &serde_json::to_vec(&serde_json::json!({
+                        "op": "destroy",
+                        "tenant": "acme",
+                        "sandbox": "edge-c0",
+                        "expected_revision": c0_rec.revision,
+                        "idempotency_key": "del-edge-c0",
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .body,
+        )
+        .unwrap();
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/event",
+                    None,
+                    &serde_json::to_vec(&serde_json::json!({
+                        "tenant": "acme",
+                        "sandbox": "edge-c0",
+                        "event": {
+                            "operation_id": del_c0["operation_id"],
+                            "sandbox": "edge-c0",
+                            "generation": del_c0["command"]["generation"].as_u64().unwrap_or(c0_gen),
+                            "fence_token": del_c0["command"]["fence_token"].as_u64().unwrap_or(c0_fence),
+                            "observed": "Stopped",
+                        }
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .status,
+            200
+        );
+        let pause_after = server
+            .repo
+            .get_checkpoint("acme", "sb-edge", "pause-edge-1")
+            .await
+            .unwrap()
+            .expect("pause-edge-1 still present");
+        assert_eq!(pause_after.status, crate::CheckpointStatus::Active);
+
+        // Verify wait_ms > 0 surfaces child restore failure as HTTP 502.
+        let srv_bg = Arc::clone(&server);
+        let fail_worker = tokio::spawn(async move {
+            for _ in 0..40 {
+                let poll = srv_bg
+                    .dispatch_async(
+                        "POST",
+                        "/v1/node/poll",
+                        None,
+                        &serde_json::to_vec(&serde_json::json!({
+                            "node_id": "node-edge",
+                            "capacity_cpu": 16,
+                            "capacity_memory_mib": 16384,
+                            "now_unix_ms": 2_500,
+                            "wait_ms": 20,
+                        }))
+                        .unwrap(),
+                    )
+                    .await;
+                let body: Value = serde_json::from_slice(&poll.body).unwrap_or(Value::Null);
+                if let Some(cmds) = body["commands"].as_array() {
+                    for d in cmds {
+                        let cmd = &d["request"]["command"];
+                        if cmd["sandbox"].as_str() == Some("edge-fail-child") {
+                            let _ = srv_bg
+                                .dispatch_async(
+                                    "POST",
+                                    "/v1/event",
+                                    None,
+                                    &serde_json::to_vec(&serde_json::json!({
+                                        "tenant": "acme",
+                                        "sandbox": "edge-fail-child",
+                                        "event": {
+                                            "operation_id": cmd["operation_id"],
+                                            "sandbox": "edge-fail-child",
+                                            "generation": cmd["generation"],
+                                            "fence_token": cmd["fence_token"],
+                                            "observed": "Failed",
+                                            "error": "injected restore error",
+                                        }
+                                    }))
+                                    .unwrap(),
+                                )
+                                .await;
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        let fail_resp = server
+            .dispatch_async(
+                "POST",
+                "/v1/sandboxes/sb-edge/fork?tenant=acme",
+                None,
+                &serde_json::to_vec(&serde_json::json!({
+                    "child_sandbox": "edge-fail-child",
+                    "checkpoint_id": "pause-edge-1",
+                    "wait_ms": 2_000,
+                    "idempotency_key": "edge-fail-idem",
+                }))
+                .unwrap(),
+            )
+            .await;
+        let _ = fail_worker.await;
+        assert_eq!(fail_resp.status, 502);
+        assert!(
+            String::from_utf8_lossy(&fail_resp.body).contains("injected restore error"),
+            "expected injected restore error, got: {}",
+            String::from_utf8_lossy(&fail_resp.body)
+        );
     }
 }

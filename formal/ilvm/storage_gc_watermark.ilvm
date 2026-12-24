@@ -17,8 +17,9 @@ state StorageGcWatermarkFsm {
   host_below_watermark: bool = false,
   watermark_evict_acked: bool = false,
 
-  // --- Track 3: Destroy-time ephemeral pause checkpoint reclamation ---
+  // --- Track 3: Destroy-time ephemeral pause/fork checkpoint reclamation ---
   sandbox_destroyed: bool = false,
+  fork_child_active: bool = false,
   pause_ckpt_local: bool = true,
   pause_ckpt_pinned_external: bool = false,
   pause_ckpt_reclaim_acked: bool = false,
@@ -58,13 +59,14 @@ effects {
       }
     };
 
-  // Reclaim sandbox-owned ephemeral pause checkpoint manifest and unreferenced
-  // blobs strictly after sandbox destroy and only when not externally pinned
-  // by a template, active sandbox, or in-flight restore. Idempotent on retry.
+  // Reclaim sandbox-owned ephemeral pause/fork checkpoint manifest and unreferenced
+  // blobs strictly after both the owning sandbox and any forked children stop and
+  // only when not externally pinned by a template, active sandbox, or in-flight
+  // restore. Idempotent on retry.
   mutating reclaim_ephemeral_pause_ckpt() -> ()
     apply {
       if pause_ckpt_local == true {
-        if sandbox_destroyed == true && pause_ckpt_pinned_external == false {
+        if sandbox_destroyed == true && fork_child_active == false && pause_ckpt_pinned_external == false {
           pause_ckpt_local = false;
         } else {
           reclaimed_live_or_pinned_pause_ckpt = true;
@@ -87,9 +89,9 @@ invariant INV_WATERMARK_EVICTION_SAFE "Host statvfs watermark eviction only recl
   (watermark_evict_acked == true => local_cache_present == false)
 }
 
-invariant INV_DESTROY_PAUSE_RECLAIM_SAFE "Destroy-time pause checkpoint cleanup never removes manifests of live sandboxes or externally pinned snapshots/templates" {
+invariant INV_DESTROY_PAUSE_RECLAIM_SAFE "Destroy-time ephemeral pause/fork checkpoint cleanup never removes manifests of live sandboxes, active forked children, or externally pinned snapshots/templates" {
   reclaimed_live_or_pinned_pause_ckpt == false &&
-  (pause_ckpt_local == false => sandbox_destroyed == true && pause_ckpt_pinned_external == false) &&
+  (pause_ckpt_local == false => sandbox_destroyed == true && fork_child_active == false && pause_ckpt_pinned_external == false) &&
   (pause_ckpt_reclaim_acked == true => pause_ckpt_local == false)
 }
 
@@ -103,8 +105,8 @@ eventually strong_fair LIVE_LOW_HOST_DISK_EVICTS_CACHE "Unprotected cached blobs
     ~> (local_cache_present == false)
 }
 
-eventually strong_fair LIVE_DESTROYED_PAUSE_CKPT_RECLAIMED "Unpinned ephemeral pause checkpoints of destroyed sandboxes are eventually reclaimed" {
-  (sandbox_destroyed == true && pause_ckpt_local == true && pause_ckpt_pinned_external == false)
+eventually strong_fair LIVE_DESTROYED_PAUSE_CKPT_RECLAIMED "Unpinned ephemeral pause/fork checkpoints are eventually reclaimed once the owning sandbox and all forked children stop" {
+  (sandbox_destroyed == true && fork_child_active == false && pause_ckpt_local == true && pause_ckpt_pinned_external == false)
     ~> (pause_ckpt_local == false)
 }
 
@@ -200,6 +202,24 @@ flow unpin_pause_ckpt_externally()
   return Ok();
 }
 
+flow spawn_fork_child()
+  requires sandbox_destroyed == false && pause_ckpt_local == true && fork_child_active == false
+{
+  fork_child_active = true;
+  return Ok();
+}
+
+flow destroy_fork_child()
+  requires fork_child_active == true
+{
+  if fork_child_active == false {
+    refcount_or_lifecycle_violation = true;
+  } else {
+    fork_child_active = false;
+  }
+  return Ok();
+}
+
 flow destroy_sandbox()
   requires sandbox_destroyed == false
 {
@@ -212,7 +232,7 @@ flow destroy_sandbox()
 }
 
 flow run_destroy_pause_ckpt_reclaim()
-  requires sandbox_destroyed == true && pause_ckpt_local == true && pause_ckpt_pinned_external == false && pause_ckpt_reclaim_acked == false
+  requires sandbox_destroyed == true && fork_child_active == false && pause_ckpt_local == true && pause_ckpt_pinned_external == false && pause_ckpt_reclaim_acked == false
 {
   @destroy_pause_reclaim
   perform reclaim_ephemeral_pause_ckpt() on {

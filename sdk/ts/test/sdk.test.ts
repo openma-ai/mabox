@@ -319,6 +319,62 @@ async function startMockControlServer() {
       return;
     }
 
+    if (method === "POST" && pathname.startsWith("/v1/sandboxes/") && pathname.endsWith("/fork")) {
+      const body = await readJson(req);
+      recordedRequests.push({ method, url: pathname, body });
+      const sbId = decodeURIComponent(
+        pathname.slice("/v1/sandboxes/".length, -"/fork".length),
+      );
+      const tenant = String(body.tenant ?? urlObj.searchParams.get("tenant") ?? "default");
+      const childTenant = String(body.child_tenant ?? tenant);
+      const count = Number(body.count ?? 1);
+      const baseId = String(body.child_sandbox ?? `fork-${sbId}`);
+      const parent = sandboxes.get(`${tenant}/${sbId}`);
+      if (!parent) {
+        sendJson(res, 404, { error: "parent not found" });
+        return;
+      }
+      const cpId =
+        typeof body.checkpoint_id === "string"
+          ? body.checkpoint_id
+          : `fork-ephem-${recordedRequests.length}`;
+      const forkSource = typeof body.checkpoint_id === "string" ? "checkpoint" : "live";
+      const children: MockSandbox[] = [];
+      for (let i = 0; i < count; i += 1) {
+        const cid = count === 1 ? baseId : `${baseId}-${i}`;
+        const child: MockSandbox = {
+          ...structuredClone(parent),
+          tenant: childTenant,
+          sandbox: cid,
+          desired: "Running",
+          observed: "Running",
+          checkpoint: { source_sandbox: sbId, checkpoint_id: cpId },
+          revision: 1,
+          ...(body.policy_override
+            ? { policy: structuredClone(body.policy_override as Record<string, unknown>) }
+            : {}),
+        };
+        sandboxes.set(`${childTenant}/${cid}`, child);
+        children.push(child);
+      }
+      sendJson(res, 200, {
+        operation_id: `op-live-fork-${recordedRequests.length}`,
+        replayed: false,
+        fork_source: forkSource,
+        ...(forkSource === "live" ? { ephemeral_checkpoint_id: cpId } : {}),
+        checkpoint_ms: forkSource === "live" ? 12 : 0,
+        fork_ms: 18,
+        sandbox: children[0],
+        sandboxes: children,
+        operations: children.map((c, i) => ({
+          operation_id: `op-fork-${i}`,
+          replayed: false,
+          sandbox: c,
+        })),
+      });
+      return;
+    }
+
     if (pathname.startsWith("/v1/sandboxes/") && pathname.includes("/checkpoints")) {
       const rest = pathname.slice("/v1/sandboxes/".length);
       const splitIdx = rest.indexOf("/checkpoints");
@@ -2547,5 +2603,37 @@ test("getAttestationPublicKeys fetches active and rotated keys and exec surfaces
     assert.deepEqual(execRes.attestation?.payload.egress_hosts_observed, ["api.github.com"]);
   } finally {
     await new Promise<void>((resolve) => srv.close(() => resolve()));
+  }
+});
+
+test("Issue #312: 1-step live fork() and forkMany(N) via POST /v1/sandboxes/{id}/fork", async () => {
+  const mock = await startMockControlServer();
+  try {
+    await using parent = await Sandbox.create({
+      endpoint: mock.endpoint,
+      token: "test-token",
+      tenant: "acme",
+      sandboxId: "sb-ts-live-parent",
+    });
+
+    await using solo = await parent.fork({ sandboxId: "sb-ts-live-solo" });
+    assert.equal(solo.id, "sb-ts-live-solo");
+    assert.equal(solo.record.observed, "Running");
+
+    const fanout = await parent.forkMany(3, { sandboxId: "sb-ts-live-fan" });
+    assert.deepEqual(
+      fanout.map((c) => c.id),
+      ["sb-ts-live-fan-0", "sb-ts-live-fan-1", "sb-ts-live-fan-2"],
+    );
+    await Promise.all(fanout.map((c) => c.destroy()));
+
+    const restForks = mock.recordedRequests.filter(
+      (r) => r.method === "POST" && r.url.startsWith("/v1/sandboxes/sb-ts-live-parent/fork"),
+    );
+    assert.equal(restForks.length, 2);
+    assert.equal(restForks[0]?.body.count, 1);
+    assert.equal(restForks[1]?.body.count, 3);
+  } finally {
+    await mock.close();
   }
 });

@@ -536,6 +536,48 @@ def start_mock_server(state: MockState) -> Tuple[ThreadingHTTPServer, str]:
             sb_id = parts[2]
             sub = "/".join(parts[3:])
 
+            if sub == "fork" and method == "POST":
+                tenant = str(body_json.get("tenant") or (qs.get("tenant") or ["default"])[0])
+                child_tenant = str(body_json.get("child_tenant") or tenant)
+                count = int(body_json.get("count") or 1)
+                base_id = str(body_json.get("child_sandbox") or f"fork-{sb_id}")
+                with state.lock:
+                    parent = state.sandboxes[f"{tenant}/{sb_id}"]
+                    cp_id = body_json.get("checkpoint_id") or f"fork-ephem-{len(state.recorded)}"
+                    fork_source = "checkpoint" if body_json.get("checkpoint_id") else "live"
+                    children = []
+                    for idx in range(count):
+                        cid = base_id if count == 1 else f"{base_id}-{idx}"
+                        child = json.loads(json.dumps(parent))
+                        child["tenant"] = child_tenant
+                        child["sandbox"] = cid
+                        child["desired"] = "Running"
+                        child["observed"] = "Running"
+                        child["checkpoint"] = {"source_sandbox": sb_id, "checkpoint_id": cp_id}
+                        child["revision"] = 1
+                        if body_json.get("policy_override"):
+                            child["policy"] = dict(body_json["policy_override"])
+                        state.sandboxes[f"{child_tenant}/{cid}"] = child
+                        children.append(child)
+                self._send_json(
+                    200,
+                    {
+                        "operation_id": f"op-live-fork-{len(state.recorded)}",
+                        "replayed": False,
+                        "fork_source": fork_source,
+                        "ephemeral_checkpoint_id": None if fork_source == "checkpoint" else cp_id,
+                        "checkpoint_ms": 12 if fork_source == "live" else 0,
+                        "fork_ms": 18,
+                        "sandbox": children[0],
+                        "sandboxes": children,
+                        "operations": [
+                            {"operation_id": f"op-fork-{i}", "replayed": False, "sandbox": c}
+                            for i, c in enumerate(children)
+                        ],
+                    },
+                )
+                return
+
             if sub == "preview-url" and method == "POST":
                 port = int(body_json["port"])
                 p = body_json.get("path", "/")
@@ -1472,6 +1514,56 @@ class TestPythonSdk(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_live_fork_and_fork_many_issue_312(self) -> None:
+        state = MockState()
+        server, endpoint = start_mock_server(state)
+        try:
+            with Sandbox.create(
+                endpoint=endpoint,
+                token="test-token",
+                tenant="acme",
+                sandbox_id="sb-live-parent",
+            ) as parent:
+                # 1-step live fork (1 -> 1) directly on Running sandbox without manual checkpoint().
+                with parent.fork(sandbox_id="sb-live-solo") as child:
+                    self.assertEqual(child.id, "sb-live-solo")
+                    self.assertEqual(child.record["observed"], "Running")
+
+                # 1-step batch fan-out (1 -> 3) via fork_many.
+                children = parent.fork_many(3, sandbox_id="sb-live-fan")
+                self.assertEqual([c.id for c in children], ["sb-live-fan-0", "sb-live-fan-1", "sb-live-fan-2"])
+                for c in children:
+                    c.destroy()
+
+                fork_rest_calls = [
+                    (m, p, b)
+                    for m, p, b in state.recorded
+                    if m == "POST" and p.startswith("/v1/sandboxes/sb-live-parent/fork")
+                ]
+                self.assertEqual(len(fork_rest_calls), 2)
+                self.assertEqual(fork_rest_calls[0][2]["count"], 1)
+                self.assertEqual(fork_rest_calls[1][2]["count"], 3)
+
+            async def _run_async() -> None:
+                async with await AsyncSandbox.create(
+                    endpoint=endpoint,
+                    token="test-token",
+                    tenant="acme",
+                    sandbox_id="sb-async-parent",
+                ) as ap:
+                    solo = await ap.fork(sandbox_id="sb-async-solo")
+                    self.assertEqual(solo.id, "sb-async-solo")
+                    await solo.destroy()
+                    many = await ap.fork_many(2, sandbox_id="sb-async-fan")
+                    self.assertEqual([c.id for c in many], ["sb-async-fan-0", "sb-async-fan-1"])
+                    for c in many:
+                        await c.destroy()
+
+            asyncio.run(_run_async())
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

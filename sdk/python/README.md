@@ -10,7 +10,7 @@ Mabox Firecracker microVM sandboxes, with full parity to `@mabox/sdk`.
 - **Fluent OCI `Template` builder**: `Template.from_image(...).run_cmd(...).copy(...).build(...)` / `.abuild(...)`.
 - **Live chunked NDJSON streaming exec & signals**: `proc.lines()`, `proc.stdout()`, `proc.signal("SIGTERM")`, `proc.cancel()`, `proc.kill("SIGKILL")`.
 - **Direct binary FS & streaming tar archives**: `sb.fs.read_file`, `write_file`, `stat`, `list_dir`, `upload_archive`, `download_archive` with automatic `/bin/sh` fallback for legacy servers.
-- **Checkpoints, CoW Forks & Transactions**: `sb.checkpoint()`, `cp.fork()`, `with sb.transaction():` / `async with sb.transaction():`.
+- **1-Step Live CoW Forks, Checkpoints & Transactions**: `sb.fork()`, `sb.fork_many(N)` (crash-safe ephemeral checkpoints auto-reclaimed when parent & children stop), `sb.checkpoint()`, `with sb.transaction():` / `async with sb.transaction():`.
 - **AI Agent & MCP Tool Helpers**: `sb.as_tools()`, `to_mcp_tools`, `to_openai_tools`, `to_anthropic_tools`.
 - **Paginated list & multi-tenant APIs**: `list_sandboxes`, `list_operations`, API keys, quotas, and zero-DB `edge_endpoint` routing.
 - **Automatic Linux-primary / macOS-offload Apple Routing**: `AppleRouter` & `AsyncAppleRouter` keep normal agent/CI work on `pool="default"` Linux microVMs and transparently offload direct or nested Apple tool calls (`xcodebuild`, `xcrun`, `simctl`, `codesign`, `notarytool`, `productbuild`, `pod`, etc.) to `pool="macos-arm64"` with workspace tar sync and 2-slot LRU pause/resume lifecycle control.
@@ -55,6 +55,15 @@ with Sandbox.create(
     sb.fs.write_file("/workspace/hello.py", "print('hello from mabox')\n", create_parents=True)
     for line in sb.exec(["python3", "/workspace/hello.py"], stream=True).lines():
         print(line)
+
+    # 1-step live CoW fork directly on a running sandbox (1 -> 1 or 1 -> N);
+    # ephemeral fork checkpoints auto-reclaim once parent & children stop.
+    branches = sb.fork_many(2)
+    try:
+        print([b.exec(["python3", "/workspace/hello.py"]).text().strip() for b in branches])
+    finally:
+        for b in branches:
+            b.destroy()
 
     mcp_schema = to_mcp_tools(sb.as_tools())
 ```

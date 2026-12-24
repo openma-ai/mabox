@@ -16,7 +16,6 @@ use mabox_storage::{MemoryReadKind, MemorySnapshotView};
 
 use crate::UblkError;
 use crate::lease::UblkProviderStats;
-use crate::linux_ublk::is_ublk_supported;
 
 /// Page-cache chunk granularity (64 KiB = 16 guest 4 KiB pages).
 pub const SHARED_CACHE_CHUNK_BYTES: usize = 64 * 1024;
@@ -27,14 +26,18 @@ pub const DEFAULT_GRAPH_CACHE_BYTES: usize = 64 * 1024 * 1024;
 /// Backend selection policy for `mabox-ublk-daemon`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum BackendMode {
-    /// Uses native Linux `/dev/ublk-control` when available, otherwise falls back
-    /// to a shared read-only page-cache file (`0o444`) deduplicated per graph digest.
+    /// Automatically selects a deduplicated read-only shared page-cache file
+    /// (`0o444`, `MAP_PRIVATE`), which works natively with Firecracker
+    /// `mem_backend: File` (`fstat().st_size == logical_bytes`, zero per-fault
+    /// userspace `io_uring` hop). Native `/dev/ublkb<id>` block devices report
+    /// `st_size == 0` under `stat(2)` and are rejected by Firecracker `vm-memory`
+    /// with `Total sum of memory regions exceeds largest possible file offset`;
+    /// pass `BackendMode::Ublk` explicitly only for block-device consumers.
     #[default]
     Auto,
-    /// Strictly requires native Linux `/dev/ublk-control` + `io_uring`.
+    /// Strictly requires native Linux `/dev/ublk-control` + `io_uring` block devices.
     Ublk,
-    /// Always uses deduplicated read-only page-cache files under the cache directory
-    /// (ideal for non-ublk kernels, CI, and macOS integration tests).
+    /// Always uses deduplicated read-only page-cache files under the cache directory.
     SharedFile,
 }
 
@@ -652,11 +655,12 @@ impl MemoryBackendFactory for AutoBackendFactory {
         graph_digest: &str,
         cache: Arc<SharedPageCache>,
     ) -> Result<Box<dyn SharedMemoryBackend>, UblkError> {
-        let use_ublk = match self.mode {
-            BackendMode::Ublk => true,
-            BackendMode::SharedFile => false,
-            BackendMode::Auto => is_ublk_supported(),
-        };
+        // Firecracker `vm-memory` validates `fstat(fd).st_size` on `mem_backend: File`,
+        // which is always 0 for Linux block devices (`/dev/ublkb<id>`). Auto mode
+        // therefore selects the deduplicated read-only `SharedFileBackend` regular file
+        // (native Linux page-cache `MAP_PRIVATE` sharing without per-fault io_uring hops),
+        // reserving `BackendMode::Ublk` for explicit block-device opt-in.
+        let use_ublk = matches!(self.mode, BackendMode::Ublk);
 
         if use_ublk {
             #[cfg(target_os = "linux")]
@@ -1064,5 +1068,56 @@ mod tests {
             .expect("warm zero hit");
         assert_eq!(zero_kind, super::MemoryReadKind::Zero);
         assert_eq!(zero_buf, vec![0_u8; 4096]);
+    }
+
+    #[test]
+    fn auto_backend_factory_selects_firecracker_compatible_shared_file() {
+        use super::{AutoBackendFactory, BackendMode, MemoryBackendFactory};
+
+        let dir = TestDir::new("auto-shared-file");
+        let store = mabox_storage::LayerStore::new(dir.0.join("storage"));
+        let rootfs = dir.0.join("rootfs.ext4");
+        fs::write(&rootfs, vec![0x11_u8; 8192]).expect("write rootfs");
+        let base = store.put_file(&rootfs).expect("put base");
+        let writable = store
+            .create_writable_layer("sb-auto-fc", &base.digest)
+            .expect("writable");
+        let vmstate_path = dir.0.join("vm.state");
+        fs::write(&vmstate_path, b"vmstate").expect("write vmstate");
+        let mem_path = dir.0.join("guest.mem");
+        let mem_data = vec![0x42_u8; SHARED_CACHE_CHUNK_BYTES];
+        fs::write(&mem_path, &mem_data).expect("write mem");
+        let manifest = store
+            .commit_checkpoint(
+                "sb-auto-fc",
+                "cp-0",
+                &base.digest,
+                &writable.path,
+                &vmstate_path,
+                &mem_path,
+            )
+            .expect("commit");
+        let view = Arc::new(
+            store
+                .open_memory_snapshot_view(&manifest)
+                .expect("open view"),
+        );
+        let stats = Arc::new(UblkProviderStats::new());
+        let cache = Arc::new(SharedPageCache::new(view, stats, DEFAULT_GRAPH_CACHE_BYTES));
+        let factory = AutoBackendFactory::new(BackendMode::Auto, dir.0.join("cache"));
+        let backend = factory
+            .create("digest-auto-test", cache)
+            .expect("create auto backend");
+        assert_eq!(backend.backend_kind(), "shared-file");
+        let meta = fs::metadata(backend.backend_path()).expect("stat shared file");
+        assert!(
+            meta.is_file(),
+            "Firecracker File backend requires a regular file"
+        );
+        assert_eq!(
+            meta.len(),
+            mem_data.len() as u64,
+            "Firecracker vm-memory requires non-zero st_size matching guest memory"
+        );
     }
 }

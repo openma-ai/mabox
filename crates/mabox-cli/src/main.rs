@@ -2202,6 +2202,29 @@ async fn cmd_restore(globals: &mut GlobalOpts, args: &[String]) -> Result<(), St
 }
 
 #[allow(clippy::too_many_lines)]
+fn format_fork_output(resp: &Value) -> Vec<String> {
+    let fork_source = resp["fork_source"].as_str().unwrap_or("checkpoint");
+    let cp_ms = resp["checkpoint_ms"].as_u64().unwrap_or(0);
+    let fork_ms = resp["fork_ms"].as_u64().unwrap_or(0);
+    if let Some(sandboxes) = resp["sandboxes"].as_array()
+        && !sandboxes.is_empty()
+    {
+        sandboxes
+            .iter()
+            .map(|sb| {
+                let id = sb["sandbox"].as_str().unwrap_or("<unknown>");
+                format!("{id}  (source={fork_source}, checkpoint={cp_ms}ms, fork={fork_ms}ms)")
+            })
+            .collect()
+    } else {
+        let id = resp["sandbox"]["sandbox"].as_str().unwrap_or("<unknown>");
+        vec![format!(
+            "{id}  (source={fork_source}, checkpoint={cp_ms}ms, fork={fork_ms}ms)"
+        )]
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 async fn cmd_fork(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
     let mut source: Option<String> = None;
     let mut child_id: Option<String> = None;
@@ -2321,19 +2344,8 @@ async fn cmd_fork(globals: &mut GlobalOpts, args: &[String]) -> Result<(), Strin
             serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
         );
     } else {
-        let fork_source = resp["fork_source"].as_str().unwrap_or("checkpoint");
-        let cp_ms = resp["checkpoint_ms"].as_u64().unwrap_or(0);
-        let fork_ms = resp["fork_ms"].as_u64().unwrap_or(0);
-        if let Some(sandboxes) = resp["sandboxes"].as_array()
-            && !sandboxes.is_empty()
-        {
-            for sb in sandboxes {
-                let id = sb["sandbox"].as_str().unwrap_or("<unknown>");
-                println!("{id}  (source={fork_source}, checkpoint={cp_ms}ms, fork={fork_ms}ms)");
-            }
-        } else {
-            let id = resp["sandbox"]["sandbox"].as_str().unwrap_or("<unknown>");
-            println!("{id}  (source={fork_source}, checkpoint={cp_ms}ms, fork={fork_ms}ms)");
+        for line in format_fork_output(&resp) {
+            println!("{line}");
         }
     }
     Ok(())
@@ -9987,6 +9999,100 @@ mod tests {
         assert!(
             ws_req.contains("X-Mabox-Tenant: acme\r\n"),
             "WS fallback must forward X-Mabox-Tenant header: {ws_req:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cmd_fork_validates_count_calls_live_fork_rest_and_formats_output_issue_312() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Pure output formatter covers both non-empty `sandboxes` array and single `sandbox` fallback.
+        let fanout_lines = format_fork_output(&json!({
+            "fork_source": "live",
+            "checkpoint_ms": 15,
+            "fork_ms": 22,
+            "sandboxes": [{"sandbox": "c-0"}, {"sandbox": "c-1"}]
+        }));
+        assert_eq!(
+            fanout_lines,
+            vec![
+                "c-0  (source=live, checkpoint=15ms, fork=22ms)".to_owned(),
+                "c-1  (source=live, checkpoint=15ms, fork=22ms)".to_owned(),
+            ]
+        );
+        let fallback_lines = format_fork_output(&json!({
+            "fork_source": "checkpoint",
+            "checkpoint_ms": 0,
+            "fork_ms": 9,
+            "sandboxes": [],
+            "sandbox": {"sandbox": "c-solo"}
+        }));
+        assert_eq!(
+            fallback_lines,
+            vec!["c-solo  (source=checkpoint, checkpoint=0ms, fork=9ms)".to_owned()]
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let captured_srv = std::sync::Arc::clone(&captured);
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut buf = vec![0_u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            *captured_srv.lock().expect("lock") = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let body = r#"{"fork_source":"live","checkpoint_ms":12,"fork_ms":18,"sandbox":{"sandbox":"c-0"},"sandboxes":[{"sandbox":"c-0"},{"sandbox":"c-1"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let mut globals = GlobalOpts {
+            endpoint: format!("http://127.0.0.1:{}", addr.port()),
+            token: None,
+            tenant: "acme".to_owned(),
+            json_output: false,
+        };
+
+        // `--count 0` must be rejected.
+        let zero_err = cmd_fork(
+            &mut globals,
+            &["sb-parent".to_owned(), "--count".to_owned(), "0".to_owned()],
+        )
+        .await
+        .expect_err("--count 0 must fail");
+        assert!(zero_err.contains("--count must be >= 1"));
+
+        // `--count 2` hits POST /v1/sandboxes/sb-parent/fork?tenant=acme with count=2.
+        cmd_fork(
+            &mut globals,
+            &[
+                "sb-parent".to_owned(),
+                "--count".to_owned(),
+                "2".to_owned(),
+                "--id".to_owned(),
+                "c".to_owned(),
+            ],
+        )
+        .await
+        .expect("cmd_fork should succeed");
+        server.await.expect("server join");
+
+        let req = captured.lock().expect("lock").clone();
+        assert!(
+            req.starts_with("POST /v1/sandboxes/sb-parent/fork?tenant=acme "),
+            "unexpected request: {req}"
+        );
+        assert!(req.contains("\"count\":2"), "missing count=2: {req}");
+        assert!(
+            req.contains("\"child_sandbox\":\"c\""),
+            "missing child_sandbox: {req}"
         );
     }
 }

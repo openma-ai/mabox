@@ -9,7 +9,7 @@
 
 /// Minimum VMA length (64 KiB) worth issuing a `process_madvise(MADV_PAGEOUT)`
 /// call against (avoids syscall overhead on tiny guard/TLS pages).
-pub const MIN_RECLAIM_VMA_BYTES: u64 = 64 * 1024;
+pub const MIN_RECLAIM_VMA_BYTES: u64 = 65_536;
 
 /// Page alignment for `process_madvise` byte budgets (4 KiB).
 const PAGE_ALIGN_BYTES: u64 = 4096;

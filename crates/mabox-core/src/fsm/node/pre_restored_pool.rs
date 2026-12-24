@@ -13,21 +13,23 @@
 
 use std::collections::VecDeque;
 
+use crate::fsm::{PureStateMachine, StepOutcome};
+
 /// Hard upper bound on parked frozen microVM slots per node.
 pub const MAX_PRE_RESTORED_POOL_SLOTS: usize = 32;
 
 /// Default per-slot frozen host RAM estimate (8 MiB) for a pre-loaded paused
 /// Firecracker microVM sharing its read-only Golden Snapshot memory baseline.
-pub const DEFAULT_PRE_RESTORED_SLOT_RAM_BYTES: u64 = 8 * 1024 * 1024;
+pub const DEFAULT_PRE_RESTORED_SLOT_RAM_BYTES: u64 = 8_388_608;
 
 /// Default per-node host RAM ceiling (128 MiB) for parked frozen microVMs.
-pub const DEFAULT_PRE_RESTORED_MAX_RAM_BYTES: u64 = 128 * 1024 * 1024;
+pub const DEFAULT_PRE_RESTORED_MAX_RAM_BYTES: u64 = 134_217_728;
 
 /// Default TTL (5 minutes) after which an unclaimed frozen slot is reaped.
 pub const DEFAULT_PRE_RESTORED_SLOT_TTL_MS: u64 = 300_000;
 
 /// Exact compatibility key required to claim a pre-restored frozen microVM.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct PreRestoredPoolKey {
     pub source_sandbox: String,
     pub checkpoint_id: String,
@@ -38,7 +40,7 @@ pub struct PreRestoredPoolKey {
 }
 
 /// Bounded configuration for [`PreRestoredVmPoolFsm`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct PreRestoredPoolConfig {
     /// Maximum parked frozen microVMs (`0` disables the pool; clamped to `<= 32`).
     pub max_slots: usize,
@@ -61,13 +63,9 @@ impl Default for PreRestoredPoolConfig {
 impl PreRestoredPoolConfig {
     /// Returns a clamped, safe configuration bounded by [`MAX_PRE_RESTORED_POOL_SLOTS`].
     #[must_use]
-    pub const fn normalized(self) -> Self {
+    pub fn normalized(self) -> Self {
         Self {
-            max_slots: if self.max_slots > MAX_PRE_RESTORED_POOL_SLOTS {
-                MAX_PRE_RESTORED_POOL_SLOTS
-            } else {
-                self.max_slots
-            },
+            max_slots: self.max_slots.min(MAX_PRE_RESTORED_POOL_SLOTS),
             max_ram_bytes: self.max_ram_bytes,
             slot_ttl_ms: self.slot_ttl_ms,
         }
@@ -75,7 +73,7 @@ impl PreRestoredPoolConfig {
 }
 
 /// Metadata tracked by [`PreRestoredVmPoolFsm`] for one parked frozen microVM slot.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ParkedVmSlotMeta {
     pub slot_id: u64,
     pub key: PreRestoredPoolKey,
@@ -110,7 +108,7 @@ pub struct PreRestoredPoolStats {
 }
 
 /// Pure Sans-I/O state machine managing bounded parked frozen microVM slots.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct PreRestoredVmPoolFsm {
     config: PreRestoredPoolConfig,
     next_slot_id: u64,
@@ -127,7 +125,7 @@ pub struct PreRestoredVmPoolFsm {
 impl PreRestoredVmPoolFsm {
     /// Creates a new bounded pre-restored warm-pool state machine.
     #[must_use]
-    pub const fn new(config: PreRestoredPoolConfig) -> Self {
+    pub fn new(config: PreRestoredPoolConfig) -> Self {
         Self {
             config: config.normalized(),
             next_slot_id: 1,
@@ -232,17 +230,15 @@ impl PreRestoredVmPoolFsm {
     pub fn evict_expired(&mut self, now_unix_ms: u64) -> Vec<u64> {
         let ttl = self.config.slot_ttl_ms;
         let mut reaped = Vec::new();
-        let mut idx = 0;
-        while idx < self.slots.len() {
-            let age = now_unix_ms.saturating_sub(self.slots[idx].parked_at_unix_ms);
+        let prev = std::mem::take(&mut self.slots);
+        for slot in prev {
+            let age = now_unix_ms.saturating_sub(slot.parked_at_unix_ms);
             if ttl > 0 && age >= ttl {
-                if let Some(slot) = self.slots.remove(idx) {
-                    self.used_ram_bytes = self.used_ram_bytes.saturating_sub(slot.ram_bytes);
-                    self.reaped_total = self.reaped_total.saturating_add(1);
-                    reaped.push(slot.slot_id);
-                }
+                self.used_ram_bytes = self.used_ram_bytes.saturating_sub(slot.ram_bytes);
+                self.reaped_total = self.reaped_total.saturating_add(1);
+                reaped.push(slot.slot_id);
             } else {
-                idx += 1;
+                self.slots.push_back(slot);
             }
         }
         reaped
@@ -252,18 +248,16 @@ impl PreRestoredVmPoolFsm {
     #[must_use]
     pub fn invalidate_checkpoint(&mut self, source_sandbox: &str, checkpoint_id: &str) -> Vec<u64> {
         let mut reaped = Vec::new();
-        let mut idx = 0;
-        while idx < self.slots.len() {
-            let matches = self.slots[idx].key.source_sandbox == source_sandbox
-                && self.slots[idx].key.checkpoint_id == checkpoint_id;
+        let prev = std::mem::take(&mut self.slots);
+        for slot in prev {
+            let matches = slot.key.source_sandbox == source_sandbox
+                && slot.key.checkpoint_id == checkpoint_id;
             if matches {
-                if let Some(slot) = self.slots.remove(idx) {
-                    self.used_ram_bytes = self.used_ram_bytes.saturating_sub(slot.ram_bytes);
-                    self.reaped_total = self.reaped_total.saturating_add(1);
-                    reaped.push(slot.slot_id);
-                }
+                self.used_ram_bytes = self.used_ram_bytes.saturating_sub(slot.ram_bytes);
+                self.reaped_total = self.reaped_total.saturating_add(1);
+                reaped.push(slot.slot_id);
             } else {
-                idx += 1;
+                self.slots.push_back(slot);
             }
         }
         reaped
@@ -316,10 +310,156 @@ impl PreRestoredVmPoolFsm {
             shutting_down: self.shutting_down,
         }
     }
+
+    /// Verifies all universal safety invariants on this pool state (`INV-S38`).
+    ///
+    /// # Errors
+    ///
+    /// Returns the violated invariant label when any invariant does not hold.
+    pub fn check_invariants(&self) -> Result<(), &'static str> {
+        if self.slots.len() > self.config.max_slots {
+            return Err("INV-S38: parked slots exceeded max_slots");
+        }
+        if self.used_ram_bytes > self.config.max_ram_bytes {
+            return Err("INV-S38: accounted host RAM exceeded max_ram_bytes");
+        }
+        let summed_ram = self
+            .slots
+            .iter()
+            .fold(0_u64, |acc, s| acc.saturating_add(s.ram_bytes));
+        if summed_ram != self.used_ram_bytes {
+            return Err("INV-S38: used_ram_bytes diverged from parked slots");
+        }
+        let accounted = u64::try_from(self.slots.len())
+            .unwrap_or(u64::MAX)
+            .saturating_add(self.claimed_total)
+            .saturating_add(self.reaped_total);
+        if accounted != self.spawned_total {
+            return Err(
+                "INV-S38: slot conservation violated (parked + claimed + reaped != spawned)",
+            );
+        }
+        if self.pending_reseed_claims > self.claimed_total {
+            return Err("INV-S38: pending_reseed_claims exceeded claimed_total");
+        }
+        Ok(())
+    }
+}
+
+/// Command event for [`PureStateMachine`] exhaustive BFS verification of [`PreRestoredVmPoolFsm`].
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum PreRestoredVmPoolEvent {
+    Park {
+        key: PreRestoredPoolKey,
+        ram_bytes: u64,
+        now_unix_ms: u64,
+    },
+    Claim {
+        key: PreRestoredPoolKey,
+        now_unix_ms: u64,
+    },
+    CompleteReseed,
+    InvalidateCheckpoint {
+        source_sandbox: String,
+        checkpoint_id: String,
+    },
+    SetHostPressure(bool),
+    BeginShutdown,
+}
+
+/// Pure side-effect intent emitted by [`PreRestoredVmPoolMachine::step`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PreRestoredVmPoolEffect {
+    Parked {
+        slot_id: u64,
+    },
+    Claimed {
+        slot_id: Option<u64>,
+        expired: Vec<u64>,
+    },
+    ReseedCompleted,
+    Reaped {
+        slot_ids: Vec<u64>,
+    },
+}
+
+/// Zero-sized [`PureStateMachine`] adapter for [`PreRestoredVmPoolFsm`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PreRestoredVmPoolMachine;
+
+impl PureStateMachine for PreRestoredVmPoolMachine {
+    type State = PreRestoredVmPoolFsm;
+    type Event = PreRestoredVmPoolEvent;
+    type Effect = PreRestoredVmPoolEffect;
+    type Error = PreRestoredParkReject;
+
+    fn step(
+        state: &Self::State,
+        event: &Self::Event,
+    ) -> Result<StepOutcome<Self::State, Self::Effect>, Self::Error> {
+        let mut next = state.clone();
+        match event {
+            PreRestoredVmPoolEvent::Park {
+                key,
+                ram_bytes,
+                now_unix_ms,
+            } => {
+                let slot_id = next.record_parked(key.clone(), *ram_bytes, *now_unix_ms)?;
+                Ok(StepOutcome {
+                    state: next,
+                    effects: vec![PreRestoredVmPoolEffect::Parked { slot_id }],
+                })
+            }
+            PreRestoredVmPoolEvent::Claim { key, now_unix_ms } => {
+                let (slot_id, expired) = next.claim_matching(key, *now_unix_ms);
+                Ok(StepOutcome {
+                    state: next,
+                    effects: vec![PreRestoredVmPoolEffect::Claimed { slot_id, expired }],
+                })
+            }
+            PreRestoredVmPoolEvent::CompleteReseed => {
+                next.complete_claim_reseed();
+                Ok(StepOutcome {
+                    state: next,
+                    effects: vec![PreRestoredVmPoolEffect::ReseedCompleted],
+                })
+            }
+            PreRestoredVmPoolEvent::InvalidateCheckpoint {
+                source_sandbox,
+                checkpoint_id,
+            } => {
+                let slot_ids = next.invalidate_checkpoint(source_sandbox, checkpoint_id);
+                Ok(StepOutcome {
+                    state: next,
+                    effects: vec![PreRestoredVmPoolEffect::Reaped { slot_ids }],
+                })
+            }
+            PreRestoredVmPoolEvent::SetHostPressure(under_pressure) => {
+                let slot_ids = next.set_host_pressure(*under_pressure);
+                Ok(StepOutcome {
+                    state: next,
+                    effects: vec![PreRestoredVmPoolEffect::Reaped { slot_ids }],
+                })
+            }
+            PreRestoredVmPoolEvent::BeginShutdown => {
+                let slot_ids = next.begin_shutdown();
+                Ok(StepOutcome {
+                    state: next,
+                    effects: vec![PreRestoredVmPoolEffect::Reaped { slot_ids }],
+                })
+            }
+        }
+    }
+
+    fn check_invariants(state: &Self::State) -> Result<(), &'static str> {
+        state.check_invariants()
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::fsm::bfs_verify;
+
     use super::*;
 
     fn sample_key(cp: &str) -> PreRestoredPoolKey {
@@ -485,5 +625,112 @@ mod tests {
             .expect("park z");
         assert_eq!(no_ttl.evict_expired(u64::MAX), Vec::<u64>::new());
         assert_conservation(&no_ttl);
+    }
+
+    #[test]
+    fn exhaustive_bfs_pre_restored_vm_pool_fsm_and_anti_vacuity() {
+        let init = PreRestoredVmPoolFsm::new(PreRestoredPoolConfig {
+            max_slots: 2,
+            max_ram_bytes: 16,
+            slot_ttl_ms: 100,
+        });
+        let key_a = sample_key("cp-a");
+        let events = vec![
+            PreRestoredVmPoolEvent::Park {
+                key: key_a.clone(),
+                ram_bytes: 8,
+                now_unix_ms: 10,
+            },
+            PreRestoredVmPoolEvent::Claim {
+                key: key_a.clone(),
+                now_unix_ms: 50,
+            },
+            PreRestoredVmPoolEvent::Claim {
+                key: key_a,
+                now_unix_ms: 200,
+            },
+            PreRestoredVmPoolEvent::CompleteReseed,
+            PreRestoredVmPoolEvent::InvalidateCheckpoint {
+                source_sandbox: "golden-base".to_owned(),
+                checkpoint_id: "cp-a".to_owned(),
+            },
+            PreRestoredVmPoolEvent::SetHostPressure(true),
+            PreRestoredVmPoolEvent::SetHostPressure(false),
+            PreRestoredVmPoolEvent::BeginShutdown,
+        ];
+        let report = bfs_verify::<PreRestoredVmPoolMachine, _>(
+            init.clone(),
+            |state| {
+                let mut list = events.clone();
+                if state.stats().spawned_total >= 2 {
+                    list.retain(|ev| !matches!(ev, PreRestoredVmPoolEvent::Park { .. }));
+                }
+                list
+            },
+            4_000,
+        )
+        .expect("all INV-S38 pool invariants must hold across BFS state space");
+        assert!(report.states_explored >= 20);
+        assert!(report.transitions_checked >= 100);
+        assert!(!report.truncated);
+
+        // Verify PureStateMachine::step returns exact effects for every event variant.
+        let s1 = PreRestoredVmPoolMachine::step(&init, &events[0]).expect("park");
+        assert_eq!(
+            s1.effects,
+            vec![PreRestoredVmPoolEffect::Parked { slot_id: 1 }]
+        );
+        let s2 = PreRestoredVmPoolMachine::step(&s1.state, &events[1]).expect("claim");
+        assert_eq!(
+            s2.effects,
+            vec![PreRestoredVmPoolEffect::Claimed {
+                slot_id: Some(1),
+                expired: vec![],
+            }]
+        );
+        let s3 = PreRestoredVmPoolMachine::step(&s2.state, &events[3]).expect("reseed");
+        assert_eq!(s3.effects, vec![PreRestoredVmPoolEffect::ReseedCompleted]);
+        let s4 = PreRestoredVmPoolMachine::step(&s1.state, &events[4]).expect("invalidate");
+        assert_eq!(
+            s4.effects,
+            vec![PreRestoredVmPoolEffect::Reaped { slot_ids: vec![1] }]
+        );
+        let s5 = PreRestoredVmPoolMachine::step(&s1.state, &events[5]).expect("pressure");
+        assert_eq!(
+            s5.effects,
+            vec![PreRestoredVmPoolEffect::Reaped { slot_ids: vec![1] }]
+        );
+        let s6 = PreRestoredVmPoolMachine::step(&s1.state, &events[7]).expect("shutdown");
+        assert_eq!(
+            s6.effects,
+            vec![PreRestoredVmPoolEffect::Reaped { slot_ids: vec![1] }]
+        );
+
+        // Negative anti-vacuity: every corrupted invariant branch MUST fail check_invariants().
+        assert_eq!(s1.state.check_invariants(), Ok(()));
+        assert_eq!(
+            PreRestoredVmPoolMachine::check_invariants(&s1.state),
+            Ok(())
+        );
+
+        let mut over_slots = s1.state.clone();
+        over_slots.config.max_slots = 0;
+        assert!(over_slots.check_invariants().is_err());
+
+        let mut over_ram = s1.state.clone();
+        over_ram.config.max_ram_bytes = 4;
+        assert!(over_ram.check_invariants().is_err());
+
+        let mut bad_ram_sum = s1.state.clone();
+        bad_ram_sum.used_ram_bytes = 9;
+        assert!(bad_ram_sum.check_invariants().is_err());
+
+        let mut bad_conservation = s1.state.clone();
+        bad_conservation.spawned_total = 99;
+        assert!(bad_conservation.check_invariants().is_err());
+
+        let mut bad_reseed = s2.state.clone();
+        bad_reseed.pending_reseed_claims = 2;
+        assert!(bad_reseed.check_invariants().is_err());
     }
 }

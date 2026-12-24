@@ -2530,6 +2530,40 @@ fn is_pre_restored_pool_eligible(policy: &SandboxPolicy) -> bool {
         && policy.network.upstream_proxy.is_none()
 }
 
+fn should_try_pre_restored_pool(is_probe: bool, policy: &SandboxPolicy, max_slots: usize) -> bool {
+    !is_probe && max_slots > 0 && is_pre_restored_pool_eligible(policy)
+}
+
+const fn is_huge_pages_2m_setting(huge_pages: Option<HugePagesConfig>) -> bool {
+    matches!(huge_pages, Some(HugePagesConfig::Hugetlbfs2M))
+}
+
+fn resolve_restored_balloon_state(
+    balloon: Option<&BalloonConfig>,
+    snapshot_is_2m: bool,
+) -> (bool, u32) {
+    if snapshot_is_2m {
+        return (false, 0);
+    }
+    balloon.map_or((false, 0), |b| {
+        let enabled = b.amount_mib > 0 || b.free_page_reporting == Some(true);
+        (enabled, if enabled { b.amount_mib } else { 0 })
+    })
+}
+
+fn pressure_reclaim_step_bytes(memory_mib: u32) -> u64 {
+    const QUARTER_MIB_BYTES: u64 = 262_144;
+    u64::from(memory_mib.max(64)).saturating_mul(QUARTER_MIB_BYTES)
+}
+
+fn run_pressure_reclaim_cascade(
+    balloon_reclaimed: bool,
+    try_madvise: impl FnOnce() -> bool,
+    try_cgroup: impl FnOnce() -> bool,
+) -> bool {
+    balloon_reclaimed || try_madvise() || try_cgroup()
+}
+
 fn build_pre_restored_pool_key(
     source_sandbox: &str,
     checkpoint_id: &str,
@@ -2569,7 +2603,7 @@ fn estimate_frozen_vm_rss_bytes(pid: u32) -> u64 {
         if let Ok(statm) = fs::read_to_string(format!("/proc/{pid}/statm"))
             && let Some(bytes) = parse_proc_statm_rss_bytes(&statm)
         {
-            return bytes.max(1024 * 1024);
+            return bytes.max(1_048_576);
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -2929,7 +2963,7 @@ impl FirecrackerRuntime {
         }
     }
 
-    const fn build_pre_restored_fsm(
+    fn build_pre_restored_fsm(
         config: &FirecrackerRuntimeConfig,
     ) -> mabox_core::fsm::node::PreRestoredVmPoolFsm {
         mabox_core::fsm::node::PreRestoredVmPoolFsm::new(
@@ -5472,23 +5506,19 @@ impl FirecrackerRuntime {
                     }
                 }
             }
-            let mem_mib = record
-                .spec
-                .as_ref()
-                .map_or(512_u64, |s| u64::from(s.memory_mib).max(64));
-            let step_bytes = (mem_mib.saturating_mul(1024 * 1024)) / 4;
-            if !did_reclaim
-                && mabox_uffd::reclaim_process_anonymous_pages(record.process.pid(), step_bytes)
-                    .is_reclaimed()
-            {
-                did_reclaim = true;
-            }
-            if !did_reclaim
-                && let Some(cgroup_dir) = &record.cgroup_dir
-                && crate::engine_kit::trigger_cgroup_v2_memory_reclaim(cgroup_dir, step_bytes)
-            {
-                did_reclaim = true;
-            }
+            let mem_mib = record.spec.as_ref().map_or(512_u32, |s| s.memory_mib);
+            let step_bytes = pressure_reclaim_step_bytes(mem_mib);
+            let pid = record.process.pid();
+            let cgroup_dir = record.cgroup_dir.as_deref();
+            let did_reclaim = run_pressure_reclaim_cascade(
+                did_reclaim,
+                || mabox_uffd::reclaim_process_anonymous_pages(pid, step_bytes).is_reclaimed(),
+                || {
+                    cgroup_dir.is_some_and(|dir| {
+                        crate::engine_kit::trigger_cgroup_v2_memory_reclaim(dir, step_bytes)
+                    })
+                },
+            );
             if did_reclaim {
                 reclaimed += 1;
             }
@@ -9189,10 +9219,11 @@ impl FirecrackerRuntime {
             .as_deref()
             .unwrap_or_else(|| id.as_str());
 
-        if !is_probe
-            && is_pre_restored_pool_eligible(&normalized_policy)
-            && self.pre_restored_fsm.stats().max_slots > 0
-        {
+        if should_try_pre_restored_pool(
+            is_probe,
+            &normalized_policy,
+            self.pre_restored_fsm.stats().max_slots,
+        ) {
             let pool_vcpus = admission_spec
                 .map(|s| s.vcpu_count)
                 .or_else(|| {
@@ -9218,7 +9249,7 @@ impl FirecrackerRuntime {
                 checkpoint.id.as_str(),
                 pool_vcpus,
                 pool_mem_mib,
-                settings.huge_pages == Some(HugePagesConfig::Hugetlbfs2M),
+                is_huge_pages_2m_setting(settings.huge_pages),
                 &normalized_policy,
             );
             let (claimed_slot_id, expired_ids) =
@@ -9951,10 +9982,8 @@ impl FirecrackerRuntime {
             }
         };
 
-        let (balloon_enabled, balloon_mib) = settings.balloon.as_ref().map_or((false, 0), |b| {
-            let enabled = b.amount_mib > 0 || b.free_page_reporting == Some(true);
-            (enabled, if enabled { b.amount_mib } else { 0 })
-        });
+        let (balloon_enabled, balloon_mib) =
+            resolve_restored_balloon_state(settings.balloon.as_ref(), snapshot_is_2m);
         Ok(PreRestoredVmSlot {
             slot_sandbox_id: id.clone(),
             slot_dir: sandbox_dir,
@@ -9971,8 +10000,8 @@ impl FirecrackerRuntime {
             lazy_memory_view,
             egress_proxy,
             proxy_env,
-            balloon_enabled: balloon_enabled && !snapshot_is_2m,
-            balloon_mib: if snapshot_is_2m { 0 } else { balloon_mib },
+            balloon_enabled,
+            balloon_mib,
             snapshot_is_2m,
             lazy_memory_provider,
             lazy_memory_lease,
@@ -18553,6 +18582,265 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         assert_eq!(
             rt.reclaim_sandbox_process_madvise(&missing, 64 * 1024),
             mabox_uffd::ProcessMadviseReclaimOutcome::NothingToReclaim
+        );
+
+        // Pure decision helpers covering all remaining mutation boundaries (#104).
+        assert!(super::should_try_pre_restored_pool(
+            false,
+            &default_policy,
+            1
+        ));
+        assert!(!super::should_try_pre_restored_pool(
+            true,
+            &default_policy,
+            1
+        ));
+        assert!(!super::should_try_pre_restored_pool(
+            false,
+            &default_policy,
+            0
+        ));
+        assert!(!super::should_try_pre_restored_pool(false, &with_host, 2));
+
+        assert!(super::is_huge_pages_2m_setting(Some(
+            mabox_firecracker::HugePagesConfig::Hugetlbfs2M
+        )));
+        assert!(!super::is_huge_pages_2m_setting(Some(
+            mabox_firecracker::HugePagesConfig::None
+        )));
+        assert!(!super::is_huge_pages_2m_setting(None));
+
+        assert_eq!(
+            super::resolve_restored_balloon_state(None, false),
+            (false, 0)
+        );
+        let b_zero = mabox_firecracker::BalloonConfig {
+            amount_mib: 0,
+            deflate_on_oom: true,
+            stats_polling_interval_s: 0,
+            free_page_reporting: Some(false),
+        };
+        assert_eq!(
+            super::resolve_restored_balloon_state(Some(&b_zero), false),
+            (false, 0)
+        );
+        let b_fpr = mabox_firecracker::BalloonConfig {
+            free_page_reporting: Some(true),
+            ..b_zero.clone()
+        };
+        assert_eq!(
+            super::resolve_restored_balloon_state(Some(&b_fpr), false),
+            (true, 0)
+        );
+        let b_128 = mabox_firecracker::BalloonConfig {
+            amount_mib: 128,
+            ..b_zero
+        };
+        assert_eq!(
+            super::resolve_restored_balloon_state(Some(&b_128), false),
+            (true, 128)
+        );
+        assert_eq!(
+            super::resolve_restored_balloon_state(Some(&b_128), true),
+            (false, 0)
+        );
+
+        assert_eq!(super::pressure_reclaim_step_bytes(512), 128 * 1024 * 1024);
+        assert_eq!(super::pressure_reclaim_step_bytes(32), 16 * 1024 * 1024);
+
+        let mut mad_called = false;
+        let mut cg_called = false;
+        assert!(super::run_pressure_reclaim_cascade(
+            true,
+            || {
+                mad_called = true;
+                false
+            },
+            || {
+                cg_called = true;
+                false
+            },
+        ));
+        assert!(!mad_called && !cg_called);
+        assert!(super::run_pressure_reclaim_cascade(
+            false,
+            || {
+                mad_called = true;
+                true
+            },
+            || {
+                cg_called = true;
+                false
+            },
+        ));
+        assert!(mad_called && !cg_called);
+        assert!(super::run_pressure_reclaim_cascade(
+            false,
+            || false,
+            || {
+                cg_called = true;
+                true
+            },
+        ));
+        assert!(cg_called);
+        assert!(!super::run_pressure_reclaim_cascade(
+            false,
+            || false,
+            || false
+        ));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn pre_restored_warm_pool_fake_firecracker_lifecycle_and_reclaim_issue_104() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        // Keep UDS path well under macOS SUN_LEN (104 bytes).
+        let root = PathBuf::from("/tmp").join(format!(
+            "mbx-p104-{}-{}",
+            std::process::id(),
+            nanos % 1_000_000_000
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("mkdir");
+
+        // Minimal mock Firecracker binary listening on `--api-sock <path>` and answering
+        // HTTP 204 No Content to `PUT /snapshot/load` and `PATCH /vm`.
+        let fake_fc = root.join("fake-fc.py");
+        crate::test_script_util::write_executable_test_script(
+            &fake_fc,
+            r"#!/usr/bin/env python3
+import os, socket, sys
+args = sys.argv[1:]
+sock_path = args[args.index('--api-sock') + 1]
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(os.path.basename(sock_path))
+s.listen(4)
+while True:
+    conn, _ = s.accept()
+    with conn:
+        while True:
+            data = conn.recv(65536)
+            if not data:
+                break
+            conn.sendall(b'HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n')
+",
+        );
+
+        let kernel = root.join("vmlinux");
+        let rootfs = root.join("rootfs.ext4");
+        let vmstate = root.join("vmstate.bin");
+        let mem = root.join("mem.bin");
+        std::fs::write(&kernel, b"kernel").expect("kernel");
+        std::fs::write(&rootfs, vec![0_u8; 4096]).expect("rootfs");
+        std::fs::write(&vmstate, vec![1_u8; 4096]).expect("vmstate");
+        std::fs::write(&mem, vec![2_u8; 4096]).expect("mem");
+
+        let mut cfg = super::FirecrackerRuntimeConfig::new(&fake_fc, &kernel, root.join("st"));
+        cfg.pre_restored_pool_max_slots = 4;
+        cfg.uffd_lazy_memory = false;
+        cfg.prefer_shared_local_memory = true;
+        cfg.tap_network.enabled = false;
+        let policy = SandboxPolicy::default();
+        let cp = CheckpointRef::from_source("golden-src", "cp-warm-1");
+
+        let dropped_slot_pid: u32;
+        let dropped_slot_dir: PathBuf;
+        {
+            let mut rt = FirecrackerRuntime::new(cfg);
+            let base_blob = rt.storage().put_file(&rootfs).expect("import rootfs");
+            rt.storage()
+                .commit_checkpoint(
+                    "golden-src",
+                    "cp-warm-1",
+                    &base_blob.digest,
+                    &rootfs,
+                    &vmstate,
+                    &mem,
+                )
+                .expect("commit checkpoint");
+
+            // 1. Prewarm 2 frozen slots and invalidate them deterministically.
+            assert!(
+                rt.prewarm_frozen_golden_slot(&cp, &spec(), &policy)
+                    .expect("prewarm 1")
+            );
+            assert!(
+                rt.prewarm_frozen_golden_slot(&cp, &spec(), &policy)
+                    .expect("prewarm 2")
+            );
+            assert_eq!(rt.pre_restored_pool_stats().parked_slots, 2);
+            let invalidated_dirs: Vec<PathBuf> = rt
+                .pre_restored_slots
+                .values()
+                .map(|s| s.slot_dir.clone())
+                .collect();
+            let invalidated_pids: Vec<u32> = rt
+                .pre_restored_slots
+                .values()
+                .map(|s| s.child.id())
+                .collect();
+            assert_eq!(
+                rt.invalidate_pre_restored_pool_for_checkpoint("golden-src", "cp-warm-1"),
+                2
+            );
+            assert_eq!(rt.pre_restored_pool_stats().parked_slots, 0);
+            for dir in &invalidated_dirs {
+                assert!(!dir.exists(), "invalidated slot dir must be removed");
+            }
+            for pid in invalidated_pids {
+                assert!(!super::process_alive(pid), "invalidated child must be dead");
+            }
+
+            // 2. Prewarm 1 slot, claim it via warm-pool hit, test cgroup reclaim fallback.
+            assert!(
+                rt.prewarm_frozen_golden_slot(&cp, &spec(), &policy)
+                    .expect("prewarm 3")
+            );
+            let sb_hit = SandboxId::new("sb-warm-hit").expect("id");
+            rt.restore_from_with_spec_and_policy(&sb_hit, &spec(), "golden-src", &cp, &policy)
+                .expect("warm pool claim restore");
+            assert_eq!(rt.pre_restored_pool_stats().claimed_total, 1);
+            assert_eq!(rt.pre_restored_pool_stats().parked_slots, 0);
+            assert_eq!(rt.pre_restored_pool_stats().pending_reseed_claims, 0);
+
+            // Attach synthetic cgroup dir to test `reclaim_sandbox_memory` + `reclaim_memory_under_pressure`.
+            let cg_dir = root.join("cg-warm-hit");
+            std::fs::create_dir_all(&cg_dir).expect("mkdir cg");
+            std::fs::write(cg_dir.join("memory.reclaim"), "").expect("seed memory.reclaim");
+            if let Some(rec) = rt.sandboxes.get_mut(&sb_hit) {
+                rec.cgroup_dir = Some(cg_dir.clone());
+            }
+            assert!(rt.reclaim_sandbox_memory(&sb_hit, 64 * 1024 * 1024));
+            assert!(rt.reclaim_memory_under_pressure() >= 1);
+            rt.clear_pre_restored_pool_pressure();
+            rt.destroy(&sb_hit).expect("destroy warm-hit");
+
+            // 3. Park 1 more slot and verify Drop (`shutdown_pre_restored_pool`) reaps it cleanly!
+            assert!(
+                rt.prewarm_frozen_golden_slot(&cp, &spec(), &policy)
+                    .expect("prewarm 4")
+            );
+            let slot = rt.pre_restored_slots.values().next().expect("parked slot");
+            dropped_slot_pid = slot.child.id();
+            dropped_slot_dir = slot.slot_dir.clone();
+            assert!(dropped_slot_dir.exists());
+        }
+
+        assert!(
+            !super::process_alive(dropped_slot_pid),
+            "Drop must reap parked warm-pool Firecracker child"
+        );
+        assert!(
+            !dropped_slot_dir.exists(),
+            "Drop must clean parked warm-pool slot dir"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

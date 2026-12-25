@@ -3217,6 +3217,10 @@ mod tests {
         use super::{LinuxUblkCowBackend, is_ublk_zero_copy_supported};
         use crate::rootfs::{COW_BLOCK_BYTES, LazyCowRootfsDevice};
 
+        // Page-aligned 4 KiB buffer for O_DIRECT.
+        #[repr(C, align(4096))]
+        struct AlignedPage([u8; COW_BLOCK_BYTES]);
+
         assert!(
             is_ublk_zero_copy_supported(),
             "host kernel must advertise UBLK_F_SUPPORT_ZERO_COPY | UBLK_F_USER_COPY"
@@ -3246,9 +3250,6 @@ mod tests {
             .open(backend.block_path())
             .expect("open /dev/ublkb<id> O_DIRECT");
 
-        // Page-aligned 4 KiB buffer for O_DIRECT.
-        #[repr(C, align(4096))]
-        struct AlignedPage([u8; COW_BLOCK_BYTES]);
         let mut page_w = Box::new(AlignedPage([0xC3_u8; COW_BLOCK_BYTES]));
         let mut page_r = Box::new(AlignedPage([0_u8; COW_BLOCK_BYTES]));
 

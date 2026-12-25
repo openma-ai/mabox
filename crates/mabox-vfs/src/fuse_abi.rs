@@ -4,8 +4,9 @@
 //! Used both by the Linux host `/dev/fuse` transport ([`crate::HostFuseMount`])
 //! and (in Phase 2) by the Firecracker `FUSE-over-vsock` bridge (`port 1028`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::engine::{MaboxVfsEngine, OpenDirCursor, OpenFlags, VfsAttr, VfsDirEntry, VfsStatFs};
@@ -70,10 +71,13 @@ pub mod init_flags {
     pub const FUSE_PASSTHROUGH: u64 = 1 << 37;
 }
 
-/// FUSE `OPEN` response flags (`fuse_open_out.open_flags`).
+/// FUSE `OPEN` response flags (`include/uapi/linux/fuse.h`).
 pub mod open_flags {
     pub const FOPEN_KEEP_CACHE: u32 = 1 << 1;
-    pub const FOPEN_PASSTHROUGH: u32 = 1 << 6;
+    pub const FOPEN_NOFLUSH: u32 = 1 << 5;
+    pub const FOPEN_PARALLEL_DIRECT_WRITES: u32 = 1 << 6;
+    /// Linux 6.9+ `FOPEN_PASSTHROUGH` (must NOT be combined with `FOPEN_KEEP_CACHE`).
+    pub const FOPEN_PASSTHROUGH: u32 = 1 << 7;
 }
 
 /// Optional platform hook that binds a cached host file path to a Linux 6.9+
@@ -128,6 +132,39 @@ pub struct FuseNegotiatedCaps {
     pub max_write: u32,
 }
 
+/// Live observability counters for a [`FuseSession`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FuseSessionStats {
+    pub passthrough_opens: u64,
+    pub passthrough_backing_reuses: u64,
+    pub cached_opens: u64,
+    pub userspace_reads: u64,
+    pub backing_opens: u64,
+    pub backing_closes: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InodeIoMode {
+    Cached { handles: u32 },
+    Passthrough { backing_id: i32, handles: u32 },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HandleIoMode {
+    Cached,
+    Passthrough,
+}
+
+#[derive(Debug, Default)]
+struct SessionHandles {
+    /// Per-inode active FUSE IO mode ensuring Linux `fs/fuse/iomode.c` invariants:
+    /// - Never mix `FOPEN_PASSTHROUGH` with active cached opens on the same inode.
+    /// - Share one identical `backing_id` across concurrent passthrough opens of an inode.
+    inode_modes: HashMap<u64, InodeIoMode>,
+    /// Active file handles keyed by `fh -> (ino, mode)` for leak-free `RELEASE`/`DESTROY`/`Drop`.
+    open_fhs: HashMap<u64, (u64, HandleIoMode)>,
+}
+
 type OpenDirEntry = (u64, Arc<Mutex<OpenDirCursor>>);
 
 /// Pure-Rust FUSE ABI 7.38+ request dispatcher backed by [`MaboxVfsEngine`].
@@ -135,14 +172,16 @@ pub struct FuseSession {
     engine: Arc<MaboxVfsEngine>,
     passthrough_binder: Option<Arc<dyn PassthroughBinder>>,
     caps: Mutex<FuseNegotiatedCaps>,
-    /// Tracks open `FUSE_PASSTHROUGH` backing IDs keyed by `fh -> (ino, backing_id)`
-    /// so `RELEASE` / `DESTROY` / `Drop` close kernel backing fds and release pins before handle close.
-    passthrough_backings: Mutex<HashMap<u64, (u64, i32)>>,
-    /// Tracks active file handles opened through this session for leak-free `DESTROY`/`Drop`.
-    open_fhs: Mutex<HashSet<u64>>,
+    handles: Mutex<SessionHandles>,
     /// Streaming paginated open directory cursors (`dh -> (dir_ino, cursor)`).
     open_dirs: Mutex<HashMap<u64, OpenDirEntry>>,
     next_dh: Mutex<u64>,
+    passthrough_opens: AtomicU64,
+    passthrough_backing_reuses: AtomicU64,
+    cached_opens: AtomicU64,
+    userspace_reads: AtomicU64,
+    backing_opens: AtomicU64,
+    backing_closes: AtomicU64,
 }
 
 impl FuseSession {
@@ -156,10 +195,15 @@ impl FuseSession {
             engine,
             passthrough_binder,
             caps: Mutex::new(FuseNegotiatedCaps::default()),
-            passthrough_backings: Mutex::new(HashMap::new()),
-            open_fhs: Mutex::new(HashSet::new()),
+            handles: Mutex::new(SessionHandles::default()),
             open_dirs: Mutex::new(HashMap::new()),
             next_dh: Mutex::new(1),
+            passthrough_opens: AtomicU64::new(0),
+            passthrough_backing_reuses: AtomicU64::new(0),
+            cached_opens: AtomicU64::new(0),
+            userspace_reads: AtomicU64::new(0),
+            backing_opens: AtomicU64::new(0),
+            backing_closes: AtomicU64::new(0),
         }
     }
 
@@ -169,25 +213,41 @@ impl FuseSession {
         *self.caps.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Returns a point-in-time snapshot of FUSE session passthrough & read counters.
+    #[must_use]
+    pub fn stats(&self) -> FuseSessionStats {
+        FuseSessionStats {
+            passthrough_opens: self.passthrough_opens.load(Ordering::Relaxed),
+            passthrough_backing_reuses: self.passthrough_backing_reuses.load(Ordering::Relaxed),
+            cached_opens: self.cached_opens.load(Ordering::Relaxed),
+            userspace_reads: self.userspace_reads.load(Ordering::Relaxed),
+            backing_opens: self.backing_opens.load(Ordering::Relaxed),
+            backing_closes: self.backing_closes.load(Ordering::Relaxed),
+        }
+    }
+
     fn close_all_session_resources(&self) {
         // Close FUSE_PASSTHROUGH backing fds and unpin them STRICTLY before finalizing handles.
-        let leaked_backings: Vec<(u64, i32)> = {
-            let mut guard = self
-                .passthrough_backings
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            guard.drain().map(|(_, pair)| pair).collect()
+        let (leaked_backings, leaked_fhs): (Vec<(u64, i32)>, Vec<u64>) = {
+            let mut guard = self.handles.lock().unwrap_or_else(PoisonError::into_inner);
+            let backings = guard
+                .inode_modes
+                .drain()
+                .filter_map(|(ino, mode)| match mode {
+                    InodeIoMode::Passthrough { backing_id, .. } => Some((ino, backing_id)),
+                    InodeIoMode::Cached { .. } => None,
+                })
+                .collect();
+            let fhs = guard.open_fhs.drain().map(|(fh, _)| fh).collect();
+            (backings, fhs)
         };
         for (ino, backing_id) in leaked_backings {
             if let Some(ref binder) = self.passthrough_binder {
                 binder.close_backing(backing_id);
+                self.backing_closes.fetch_add(1, Ordering::Relaxed);
             }
             self.engine.unpin_backing_fd(ino);
         }
-        let leaked_fhs: Vec<u64> = {
-            let mut guard = self.open_fhs.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.drain().collect()
-        };
         for fh in leaked_fhs {
             let _ = self.engine.finalize_handle(fh, true);
         }
@@ -552,43 +612,103 @@ impl FuseSession {
             return encode_error_reply(unique, posix_errno::ENOENT);
         };
         let flags = OpenFlags::from_posix(raw_flags);
-        match self.engine.open_file(&rel_path, flags) {
-            Ok(opened) => {
-                let (mut resp_flags, backing_id) = (open_flags::FOPEN_KEEP_CACHE, 0_i32);
-                let negotiated_pt = self
-                    .caps
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .passthrough_enabled;
-                let mut final_backing_id = backing_id;
-                self.open_fhs
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(opened.fh);
-                if negotiated_pt
-                    && !flags.write
-                    && let Some(ref backing_path) = opened.passthrough_backing_path
-                    && let Some(ref binder) = self.passthrough_binder
-                    && let Some(id) = binder.open_backing(backing_path)
-                {
-                    if self.engine.pin_backing_fd(opened.attr.ino).is_ok() {
-                        resp_flags |= open_flags::FOPEN_PASSTHROUGH;
-                        final_backing_id = id;
-                        self.passthrough_backings
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .insert(opened.fh, (opened.attr.ino, id));
+        let opened = match self.engine.open_file(&rel_path, flags) {
+            Ok(opened) => opened,
+            Err(err) => return encode_error_reply(unique, err.errno()),
+        };
+
+        let target_ino = opened.attr.ino;
+        let negotiated_pt = self
+            .caps
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .passthrough_enabled;
+
+        // Hold `self.handles` across mode selection and `open_backing` so Linux
+        // `fs/fuse/iomode.c` per-inode invariants hold atomically:
+        // - Active Passthrough inode -> concurrent read-only opens reuse the exact
+        //   same `backing_id` with `FOPEN_PASSTHROUGH`; write opens return `-EBUSY`.
+        // - Active Cached inode -> concurrent opens stay cached (`FOPEN_KEEP_CACHE`).
+        let (resp_flags, final_backing_id) = {
+            let mut guard = self.handles.lock().unwrap_or_else(PoisonError::into_inner);
+            match guard.inode_modes.get_mut(&target_ino) {
+                Some(InodeIoMode::Passthrough {
+                    backing_id,
+                    handles,
+                }) => {
+                    if flags.write {
+                        drop(guard);
+                        let _ = self.engine.finalize_handle(opened.fh, true);
+                        return encode_error_reply(unique, posix_errno::EBUSY);
+                    }
+                    let shared_id = *backing_id;
+                    *handles = handles.saturating_add(1);
+                    guard
+                        .open_fhs
+                        .insert(opened.fh, (target_ino, HandleIoMode::Passthrough));
+                    self.passthrough_opens.fetch_add(1, Ordering::Relaxed);
+                    self.passthrough_backing_reuses
+                        .fetch_add(1, Ordering::Relaxed);
+                    (open_flags::FOPEN_PASSTHROUGH, shared_id)
+                }
+                Some(InodeIoMode::Cached { handles }) => {
+                    *handles = handles.saturating_add(1);
+                    guard
+                        .open_fhs
+                        .insert(opened.fh, (target_ino, HandleIoMode::Cached));
+                    self.cached_opens.fetch_add(1, Ordering::Relaxed);
+                    (open_flags::FOPEN_KEEP_CACHE, 0)
+                }
+                None => {
+                    let pt_id = if negotiated_pt
+                        && !flags.write
+                        && let Some(ref backing_path) = opened.passthrough_backing_path
+                        && let Some(ref binder) = self.passthrough_binder
+                        && let Some(id) = binder.open_backing(backing_path)
+                    {
+                        if self.engine.pin_backing_fd(target_ino).is_ok() {
+                            Some(id)
+                        } else {
+                            binder.close_backing(id);
+                            None
+                        }
                     } else {
-                        binder.close_backing(id);
+                        None
+                    };
+                    if let Some(id) = pt_id {
+                        guard.inode_modes.insert(
+                            target_ino,
+                            InodeIoMode::Passthrough {
+                                backing_id: id,
+                                handles: 1,
+                            },
+                        );
+                        guard
+                            .open_fhs
+                            .insert(opened.fh, (target_ino, HandleIoMode::Passthrough));
+                        self.backing_opens.fetch_add(1, Ordering::Relaxed);
+                        self.passthrough_opens.fetch_add(1, Ordering::Relaxed);
+                        // Linux `fs/fuse/iomode.c` strictly forbids combining
+                        // `FOPEN_KEEP_CACHE` with `FOPEN_PASSTHROUGH`.
+                        (open_flags::FOPEN_PASSTHROUGH, id)
+                    } else {
+                        guard
+                            .inode_modes
+                            .insert(target_ino, InodeIoMode::Cached { handles: 1 });
+                        guard
+                            .open_fhs
+                            .insert(opened.fh, (target_ino, HandleIoMode::Cached));
+                        self.cached_opens.fetch_add(1, Ordering::Relaxed);
+                        (open_flags::FOPEN_KEEP_CACHE, 0)
                     }
                 }
-                encode_ok_reply(
-                    unique,
-                    &encode_open_out(opened.fh, resp_flags, final_backing_id),
-                )
             }
-            Err(err) => encode_error_reply(unique, err.errno()),
-        }
+        };
+
+        encode_ok_reply(
+            unique,
+            &encode_open_out(opened.fh, resp_flags, final_backing_id),
+        )
     }
 
     fn handle_create(&self, unique: u64, parent_ino: u64, body: &[u8]) -> Vec<u8> {
@@ -614,10 +734,23 @@ impl FuseSession {
         match self.engine.open_file(&target, flags) {
             Ok(opened) => {
                 self.engine.inc_nlookup(opened.attr.ino, 1);
-                self.open_fhs
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(opened.fh);
+                {
+                    let mut guard = self.handles.lock().unwrap_or_else(PoisonError::into_inner);
+                    let next_handles = match guard.inode_modes.get(&opened.attr.ino) {
+                        Some(InodeIoMode::Cached { handles }) => handles.saturating_add(1),
+                        _ => 1,
+                    };
+                    guard.inode_modes.insert(
+                        opened.attr.ino,
+                        InodeIoMode::Cached {
+                            handles: next_handles,
+                        },
+                    );
+                    guard
+                        .open_fhs
+                        .insert(opened.fh, (opened.attr.ino, HandleIoMode::Cached));
+                }
+                self.cached_opens.fetch_add(1, Ordering::Relaxed);
                 let mut payload = encode_entry_out(&opened.attr);
                 payload.extend_from_slice(&encode_open_out(opened.fh, 0, 0));
                 encode_ok_reply(unique, &payload)
@@ -633,6 +766,7 @@ impl FuseSession {
         else {
             return encode_error_reply(unique, posix_errno::EINVAL);
         };
+        self.userspace_reads.fetch_add(1, Ordering::Relaxed);
         // Cap single FUSE read replies to `FUSE_MAX_READAHEAD_BYTES` (1 MiB) so
         // untrusted guests over FUSE-over-vsock cannot trigger unbounded host
         // allocations or exceed `MAX_VFS_VSOCK_FRAME_BYTES` (2 MiB).
@@ -681,21 +815,43 @@ impl FuseSession {
         let Some(fh) = read_u64(body, 0) else {
             return encode_error_reply(unique, posix_errno::EINVAL);
         };
-        if let Some((ino, backing_id)) = self
-            .passthrough_backings
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&fh)
-        {
+        let closing_backing: Option<(u64, i32)> = {
+            let mut guard = self.handles.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((ino, _handle_mode)) = guard.open_fhs.remove(&fh) {
+                match guard.inode_modes.get_mut(&ino) {
+                    Some(InodeIoMode::Passthrough {
+                        backing_id,
+                        handles,
+                    }) => {
+                        *handles = handles.saturating_sub(1);
+                        if *handles == 0 {
+                            let id = *backing_id;
+                            guard.inode_modes.remove(&ino);
+                            Some((ino, id))
+                        } else {
+                            None
+                        }
+                    }
+                    Some(InodeIoMode::Cached { handles }) => {
+                        *handles = handles.saturating_sub(1);
+                        if *handles == 0 {
+                            guard.inode_modes.remove(&ino);
+                        }
+                        None
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((ino, backing_id)) = closing_backing {
             if let Some(ref binder) = self.passthrough_binder {
                 binder.close_backing(backing_id);
+                self.backing_closes.fetch_add(1, Ordering::Relaxed);
             }
             self.engine.unpin_backing_fd(ino);
         }
-        self.open_fhs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&fh);
         match self.engine.finalize_handle(fh, true) {
             Ok(()) => encode_ok_reply(unique, &[]),
             Err(err) => encode_error_reply(unique, err.errno()),
@@ -1104,14 +1260,25 @@ mod tests {
         assert_eq!(&read_reply[FUSE_OUT_HEADER_LEN..], b"world!");
         let _ = session.handle_frame(&make_req(opcode::FUSE_RELEASE, 5, ino, &fh1.to_ne_bytes()));
 
-        // 4) Second open hits NVMe chunk cache and binds FUSE_PASSTHROUGH backing_id=77!
+        // 4) Second open hits NVMe chunk cache and binds FUSE_PASSTHROUGH backing_id=77
+        //    with strictly FOPEN_PASSTHROUGH (1 << 7) and NEVER FOPEN_KEEP_CACHE (Linux iomode.c).
         let open2 = session
             .handle_frame(&make_req(opcode::FUSE_OPEN, 6, ino, &[0_u8; 8]))
             .unwrap();
         let resp_flags = read_u32(&open2, FUSE_OUT_HEADER_LEN + 8).unwrap();
         let backing_id = read_u32(&open2, FUSE_OUT_HEADER_LEN + 12).unwrap();
-        assert_ne!(resp_flags & open_flags::FOPEN_PASSTHROUGH, 0);
+        assert_eq!(resp_flags, open_flags::FOPEN_PASSTHROUGH);
+        assert_eq!(open_flags::FOPEN_KEEP_CACHE, 2);
+        assert_eq!(open_flags::FOPEN_NOFLUSH, 32);
+        assert_eq!(open_flags::FOPEN_PARALLEL_DIRECT_WRITES, 64);
+        assert_eq!(open_flags::FOPEN_PASSTHROUGH, 128);
+        assert_eq!(resp_flags & open_flags::FOPEN_KEEP_CACHE, 0);
         assert_eq!(backing_id, 77);
+        let stats = session.stats();
+        assert_eq!(stats.cached_opens, 1);
+        assert_eq!(stats.passthrough_opens, 1);
+        assert_eq!(stats.backing_opens, 1);
+        assert_eq!(stats.userspace_reads, 1);
 
         // 5) FUSE_IOCTL is blocked with -EOPNOTSUPP, while optional unimplemented
         // opcodes such as Linux 6.2+ FUSE_STATX (52) return -ENOSYS so the kernel
@@ -1265,22 +1432,295 @@ mod tests {
         push_u64(&mut read_body, 0);
         push_u32(&mut read_body, 16);
         let _ = session.handle_frame(&make_req(opcode::FUSE_READ, 4, ino, &read_body));
+        // Release the initial cached handle before reopening so the inode can transition
+        // cleanly from Cached IO mode to Passthrough IO mode (Linux `fs/fuse/iomode.c`).
+        let _ = session.handle_frame(&make_req(opcode::FUSE_RELEASE, 41, ino, &fh.to_ne_bytes()));
         let _ = session.handle_frame(&make_req(opcode::FUSE_OPEN, 5, ino, &[0_u8; 8]));
         let _ = session.handle_frame(&make_req(opcode::FUSE_OPENDIR, 6, ROOT_INO, &[]));
-        assert_eq!(session.passthrough_backings.lock().unwrap().len(), 1);
+        assert_eq!(session.handles.lock().unwrap().inode_modes.len(), 1);
         assert_eq!(session.open_dirs.lock().unwrap().len(), 1);
 
         // FUSE_DESTROY must close all leaked passthrough backings and open_dirs.
         let _ = session.handle_frame(&make_req(opcode::FUSE_DESTROY, 7, 0, &[]));
-        assert!(session.passthrough_backings.lock().unwrap().is_empty());
+        assert!(session.handles.lock().unwrap().inode_modes.is_empty());
+        assert!(session.handles.lock().unwrap().open_fhs.is_empty());
         assert!(session.open_dirs.lock().unwrap().is_empty());
         assert_eq!(*binder.closed.lock().unwrap(), vec![10]);
+        assert_eq!(session.stats().backing_opens, 1);
+        assert_eq!(session.stats().backing_closes, 1);
 
         // Open another passthrough backing and drop the session without FUSE_RELEASE/FUSE_DESTROY.
         let _ = session.handle_frame(&make_req(opcode::FUSE_OPEN, 8, ino, &[0_u8; 8]));
-        assert_eq!(session.passthrough_backings.lock().unwrap().len(), 1);
+        assert_eq!(session.handles.lock().unwrap().inode_modes.len(), 1);
         drop(session);
         assert_eq!(*binder.closed.lock().unwrap(), vec![10, 11]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn fuse_passthrough_enforces_linux_inode_io_mode_invariants() {
+        struct CountingBinder {
+            next_id: AtomicI32,
+            opened: AtomicU64,
+            closed: Mutex<Vec<i32>>,
+        }
+        impl PassthroughBinder for CountingBinder {
+            fn open_backing(&self, _path: &Path) -> Option<i32> {
+                self.opened.fetch_add(1, Ordering::SeqCst);
+                Some(self.next_id.fetch_add(1, Ordering::SeqCst))
+            }
+            fn close_backing(&self, backing_id: i32) {
+                self.closed.lock().unwrap().push(backing_id);
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "mabox-fuse-iomode-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let store = Arc::new(InMemoryObjectStore::new("https://oss.example.com", "iom"));
+        store.seed_object("alpha.txt", b"hello-passthrough".to_vec());
+        let cache =
+            Arc::new(TenantReadCache::new(VfsCacheConfig::new(root.join("cache"))).unwrap());
+        let cfg = ObjectStoreMountConfig {
+            endpoint: "https://oss.example.com".into(),
+            bucket: "iom".into(),
+            permissions: ObjectStorePermissions {
+                allow_create: true,
+                allow_overwrite: true,
+                ..ObjectStorePermissions::default()
+            },
+            ..ObjectStoreMountConfig::default()
+        };
+        let engine = Arc::new(
+            MaboxVfsEngine::new(
+                VfsEngineOptions::new("iom", "t1", "/mnt/iom", root.join("stage"), 1, cfg),
+                store,
+                cache,
+            )
+            .unwrap(),
+        );
+        let binder = Arc::new(CountingBinder {
+            next_id: AtomicI32::new(50),
+            opened: AtomicU64::new(0),
+            closed: Mutex::new(Vec::new()),
+        });
+        let binder_trait: Arc<dyn PassthroughBinder> = binder.clone();
+        let session = FuseSession::new(Arc::clone(&engine), Some(binder_trait));
+
+        let mut init_body = Vec::new();
+        push_u32(&mut init_body, 7);
+        push_u32(&mut init_body, 40);
+        push_u32(&mut init_body, 65536);
+        let flags = init_flags::FUSE_INIT_EXT | init_flags::FUSE_PASSTHROUGH;
+        #[allow(clippy::cast_possible_truncation)]
+        push_u32(&mut init_body, (flags & 0xffff_ffff) as u32);
+        #[allow(clippy::cast_possible_truncation)]
+        push_u32(&mut init_body, (flags >> 32) as u32);
+        let _ = session.handle_frame(&make_req(opcode::FUSE_INIT, 1, 0, &init_body));
+
+        let lookup = session
+            .handle_frame(&make_req(opcode::FUSE_LOOKUP, 2, ROOT_INO, b"alpha.txt\0"))
+            .unwrap();
+        let ino = read_u64(&lookup, FUSE_OUT_HEADER_LEN).unwrap();
+
+        // 1) Open cached handle #1 and warm chunk cache while handle #1 remains open.
+        let cached_open_first = session
+            .handle_frame(&make_req(opcode::FUSE_OPEN, 3, ino, &[0_u8; 8]))
+            .unwrap();
+        let cached_fh_first = read_u64(&cached_open_first, FUSE_OUT_HEADER_LEN).unwrap();
+        assert_eq!(
+            read_u32(&cached_open_first, FUSE_OUT_HEADER_LEN + 8),
+            Some(open_flags::FOPEN_KEEP_CACHE)
+        );
+        let mut rd = Vec::new();
+        push_u64(&mut rd, cached_fh_first);
+        push_u64(&mut rd, 0);
+        push_u32(&mut rd, 64);
+        let _ = session.handle_frame(&make_req(opcode::FUSE_READ, 4, ino, &rd));
+
+        // 2) Concurrent open #2 while cached handle #1 is open MUST stay cached (never EIO!).
+        let cached_open_second = session
+            .handle_frame(&make_req(opcode::FUSE_OPEN, 5, ino, &[0_u8; 8]))
+            .unwrap();
+        let cached_fh_second = read_u64(&cached_open_second, FUSE_OUT_HEADER_LEN).unwrap();
+        assert_eq!(
+            read_u32(&cached_open_second, FUSE_OUT_HEADER_LEN + 8),
+            Some(open_flags::FOPEN_KEEP_CACHE)
+        );
+        assert_eq!(
+            read_u32(&cached_open_second, FUSE_OUT_HEADER_LEN + 12),
+            Some(0)
+        );
+        assert_eq!(binder.opened.load(Ordering::SeqCst), 0);
+
+        // Release both cached handles so the inode exits Cached mode.
+        let _ = session.handle_frame(&make_req(
+            opcode::FUSE_RELEASE,
+            6,
+            ino,
+            &cached_fh_first.to_ne_bytes(),
+        ));
+        let _ = session.handle_frame(&make_req(
+            opcode::FUSE_RELEASE,
+            7,
+            ino,
+            &cached_fh_second.to_ne_bytes(),
+        ));
+
+        // 3) Reopen twice concurrently: both MUST receive FOPEN_PASSTHROUGH (without KEEP_CACHE)
+        //    and share the EXACT SAME backing_id=50 (only 1 open_backing ioctl!).
+        let pt_open_first = session
+            .handle_frame(&make_req(opcode::FUSE_OPEN, 8, ino, &[0_u8; 8]))
+            .unwrap();
+        let pt_fh_first = read_u64(&pt_open_first, FUSE_OUT_HEADER_LEN).unwrap();
+        assert_eq!(
+            read_u32(&pt_open_first, FUSE_OUT_HEADER_LEN + 8),
+            Some(open_flags::FOPEN_PASSTHROUGH)
+        );
+        assert_eq!(read_u32(&pt_open_first, FUSE_OUT_HEADER_LEN + 12), Some(50));
+
+        let pt_open_second = session
+            .handle_frame(&make_req(opcode::FUSE_OPEN, 9, ino, &[0_u8; 8]))
+            .unwrap();
+        let pt_fh_second = read_u64(&pt_open_second, FUSE_OUT_HEADER_LEN).unwrap();
+        assert_eq!(
+            read_u32(&pt_open_second, FUSE_OUT_HEADER_LEN + 8),
+            Some(open_flags::FOPEN_PASSTHROUGH)
+        );
+        assert_eq!(
+            read_u32(&pt_open_second, FUSE_OUT_HEADER_LEN + 12),
+            Some(50)
+        );
+        assert_eq!(binder.opened.load(Ordering::SeqCst), 1);
+
+        // 4) Write open (`O_WRONLY | O_TRUNC`) while passthrough read handle is open returns -EBUSY.
+        let mut wr_body = Vec::new();
+        push_u32(&mut wr_body, 1 | 0x200);
+        push_u32(&mut wr_body, 0);
+        let wr_open = session
+            .handle_frame(&make_req(opcode::FUSE_OPEN, 10, ino, &wr_body))
+            .unwrap();
+        let wr_err = i32::from_ne_bytes(wr_open[4..8].try_into().unwrap());
+        assert_eq!(wr_err, -posix_errno::EBUSY);
+
+        // 5) Releasing handle #1 keeps backing_id=50 open; releasing handle #2 closes it ONCE!
+        let _ = session.handle_frame(&make_req(
+            opcode::FUSE_RELEASE,
+            11,
+            ino,
+            &pt_fh_first.to_ne_bytes(),
+        ));
+        assert!(binder.closed.lock().unwrap().is_empty());
+        let _ = session.handle_frame(&make_req(
+            opcode::FUSE_RELEASE,
+            12,
+            ino,
+            &pt_fh_second.to_ne_bytes(),
+        ));
+        assert_eq!(*binder.closed.lock().unwrap(), vec![50]);
+
+        let st = session.stats();
+        assert_eq!(st.cached_opens, 2);
+        assert_eq!(st.passthrough_opens, 2);
+        assert_eq!(st.passthrough_backing_reuses, 1);
+        assert_eq!(st.backing_opens, 1);
+        assert_eq!(st.backing_closes, 1);
+        assert_eq!(st.userspace_reads, 1);
+
+        // 6) FUSE_CREATE records the created inode in Cached mode while open, and
+        //    increments an existing Cached inode handle count when called concurrently.
+        let mut create_body = Vec::new();
+        push_u32(&mut create_body, 1 | 0x40);
+        push_u32(&mut create_body, 0o644);
+        push_u32(&mut create_body, 0);
+        push_u32(&mut create_body, 0);
+        create_body.extend_from_slice(b"created.txt\0");
+        let created = session
+            .handle_frame(&make_req(opcode::FUSE_CREATE, 13, ROOT_INO, &create_body))
+            .unwrap();
+        assert_eq!(read_u32(&created, 4), Some(0));
+        assert_eq!(session.stats().cached_opens, 3);
+        let created_ino = read_u64(&created, FUSE_OUT_HEADER_LEN).unwrap();
+        let created_fh = read_u64(&created, FUSE_OUT_HEADER_LEN + 128).unwrap();
+        // Second FUSE_CREATE (O_TRUNC) while created.txt is open in Cached mode bumps handles to 2.
+        let mut recreate_body = Vec::new();
+        push_u32(&mut recreate_body, 1 | 0x40 | 0x200);
+        push_u32(&mut recreate_body, 0o644);
+        push_u32(&mut recreate_body, 0);
+        push_u32(&mut recreate_body, 0);
+        recreate_body.extend_from_slice(b"created.txt\0");
+        let recreated = session
+            .handle_frame(&make_req(
+                opcode::FUSE_CREATE,
+                131,
+                ROOT_INO,
+                &recreate_body,
+            ))
+            .unwrap();
+        assert_eq!(read_u32(&recreated, 4), Some(0));
+        let recreated_fh = read_u64(&recreated, FUSE_OUT_HEADER_LEN + 128).unwrap();
+        let _ = session.handle_frame(&make_req(
+            opcode::FUSE_RELEASE,
+            14,
+            created_ino,
+            &created_fh.to_ne_bytes(),
+        ));
+        assert!(
+            session
+                .handles
+                .lock()
+                .unwrap()
+                .inode_modes
+                .contains_key(&created_ino)
+        );
+        let _ = session.handle_frame(&make_req(
+            opcode::FUSE_RELEASE,
+            141,
+            created_ino,
+            &recreated_fh.to_ne_bytes(),
+        ));
+        assert!(session.handles.lock().unwrap().inode_modes.is_empty());
+
+        // 7) Write open (`O_WRONLY | O_TRUNC`) on a cached file with NO active handles
+        //    MUST stay in Cached mode (never bind passthrough backing on write opens!).
+        let mut wr_fresh_body = Vec::new();
+        push_u32(&mut wr_fresh_body, 1 | 0x200);
+        push_u32(&mut wr_fresh_body, 0);
+        let wr_fresh = session
+            .handle_frame(&make_req(opcode::FUSE_OPEN, 15, ino, &wr_fresh_body))
+            .unwrap();
+        assert_eq!(
+            read_u32(&wr_fresh, FUSE_OUT_HEADER_LEN + 8),
+            Some(open_flags::FOPEN_KEEP_CACHE)
+        );
+        assert_eq!(read_u32(&wr_fresh, FUSE_OUT_HEADER_LEN + 12), Some(0));
+        let wr_fresh_fh = read_u64(&wr_fresh, FUSE_OUT_HEADER_LEN).unwrap();
+        let _ = session.handle_frame(&make_req(
+            opcode::FUSE_RELEASE,
+            16,
+            ino,
+            &wr_fresh_fh.to_ne_bytes(),
+        ));
+        assert!(session.handles.lock().unwrap().inode_modes.is_empty());
+
+        // 8) Session without negotiated FUSE_PASSTHROUGH (or without binder) never binds passthrough.
+        let uninit_session = FuseSession::new(Arc::clone(&engine), Some(binder.clone()));
+        let uninit_open = uninit_session
+            .handle_frame(&make_req(opcode::FUSE_OPEN, 17, ino, &[0_u8; 8]))
+            .unwrap();
+        assert_eq!(
+            read_u32(&uninit_open, FUSE_OUT_HEADER_LEN + 8),
+            Some(open_flags::FOPEN_KEEP_CACHE)
+        );
+        assert_eq!(read_u32(&uninit_open, FUSE_OUT_HEADER_LEN + 12), Some(0));
 
         let _ = fs::remove_dir_all(&root);
     }

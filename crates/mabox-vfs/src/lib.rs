@@ -60,16 +60,20 @@ pub use exchange::{
 pub use fuse_abi::{
     FUSE_IN_HEADER_LEN, FUSE_KERNEL_MINOR_VERSION, FUSE_KERNEL_VERSION, FUSE_MAX_READAHEAD_BYTES,
     FUSE_MAX_WRITE_BYTES, FUSE_MIN_MINOR_VERSION, FUSE_OUT_HEADER_LEN, FuseInHeader,
-    FuseNegotiatedCaps, FuseSession, PassthroughBinder, encode_error_reply, encode_ok_reply,
-    init_flags, opcode, open_flags,
+    FuseNegotiatedCaps, FuseSession, FuseSessionStats, PassthroughBinder, encode_error_reply,
+    encode_ok_reply, init_flags, opcode, open_flags,
 };
-pub use host_fuse::{HostFuseCapabilities, HostFuseMount, probe_host_fuse_capabilities};
+pub use host_fuse::{
+    HostFuseCapabilities, HostFuseMount, evaluate_host_fuse_capabilities,
+    parse_kernel_release_supports_fuse_passthrough, parse_proc_status_has_cap_sys_admin,
+    probe_host_fuse_capabilities,
+};
 pub use lisafs::{
     LISAFS_HEADER_LEN, LisafsMessage, LisafsSession, LisafsUnixServer, MAX_LISAFS_MESSAGE_BYTES,
     msg_id as lisafs_msg_id, read_lisafs_message_opt, write_lisafs_message,
 };
 pub use mabox_control::{NvmeCacheDomain, SharedNvmeCacheBudget};
-pub use manager::{PreparedHostVfsBind, SandboxVfsManager};
+pub use manager::{PreparedHostVfsBind, PreparedLisafsMount, SandboxVfsManager};
 pub use oci_backend::{
     ESTARGZ_FOOTER_LEN, ESTARGZ_FOOTER_MAGIC, EstargzToc, EstargzTocEntry, FileLazyLayerReader,
     InMemoryLazyLayerReader, LazyLayerReader, OciManifestAuthorizer, OciVfsBackend,

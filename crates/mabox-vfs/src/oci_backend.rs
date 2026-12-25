@@ -801,6 +801,23 @@ impl VfsObjectStore for OciVfsBackend {
         None
     }
 
+    fn local_backing_path(&self, key: &str) -> Option<PathBuf> {
+        let rel = key.trim_matches('/');
+        if rel.is_empty() {
+            return None;
+        }
+        match &self.backing {
+            OciTreeBacking::UnpackedDir { root_dir, .. } => {
+                let path = safe_join_under(root_dir, rel).ok().flatten()?;
+                fs::symlink_metadata(&path)
+                    .ok()
+                    .filter(fs::Metadata::is_file)
+                    .map(|_| path)
+            }
+            OciTreeBacking::LazyEstargz { .. } => None,
+        }
+    }
+
     fn head_object(&self, key: &str) -> Result<Option<ObjectMeta>, VfsError> {
         let rel = key.trim_matches('/');
         if rel.is_empty() {
@@ -1510,6 +1527,41 @@ mod tests {
             backend.put_object("x", b"y", None),
             Err(VfsError::ReadOnlyFs(_))
         ));
+        // LazyEstargz layers do not expose a single local file backing path.
+        assert_eq!(backend.local_backing_path("README.md"), None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn oci_unpacked_dir_exposes_local_backing_path_only_for_regular_files() {
+        let root =
+            std::env::temp_dir().join(format!("mabox-oci-local-backing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("sub")).unwrap();
+        let model_file = root.join("sub/weights.bin");
+        fs::write(&model_file, vec![0x33_u8; 320 * 1024]).unwrap();
+
+        let cfg = OciImageMountConfig {
+            image_ref: "ghcr.io/mabox/model:v1".to_owned(),
+            ..OciImageMountConfig::default()
+        };
+        let backend = OciVfsBackend::from_unpacked_dir(
+            root.clone(),
+            &format!("sha256:{}", "b".repeat(64)),
+            &cfg,
+        )
+        .unwrap();
+
+        assert_eq!(
+            backend.local_backing_path("/sub/weights.bin"),
+            Some(fs::canonicalize(&model_file).unwrap())
+        );
+        assert_eq!(backend.local_backing_path(""), None);
+        assert_eq!(backend.local_backing_path("/"), None);
+        assert_eq!(backend.local_backing_path("sub"), None);
+        assert_eq!(backend.local_backing_path("missing.bin"), None);
+        assert_eq!(backend.local_backing_path("../escape"), None);
+
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -36,7 +36,53 @@ use std::time::Duration;
 
 use mabox_control::{NetworkAction, NetworkDirection, NetworkPolicy, validate_network_rule};
 use mabox_core::fsm::node::resource_pool::NetworkSlotPoolState;
+use mabox_ebpf::{EbpfFirewallPlane, EbpfFirewallStats, FirewallBackendMode, MAX_EBPF_SLOT_RULES};
 use serde::{Deserialize, Serialize};
+
+/// Returns `true` when [`VethSlotPool::acquire_with_transparent`] can enforce
+/// `policy` purely via O(1) eBPF `TCX` + `BPF_MAP_TYPE_HASH` with zero
+/// per-sandbox `nftables` netlink mutations (standard L3/L4 policies with
+/// `<= MAX_EBPF_SLOT_RULES` egress rules and no transparent L7 TPROXY steering).
+#[must_use]
+pub const fn can_enforce_veth_policy_via_ebpf_only(
+    ebpf_active: bool,
+    has_transparent_egress: bool,
+    egress_rule_count: usize,
+) -> bool {
+    ebpf_active && !has_transparent_egress && egress_rule_count <= MAX_EBPF_SLOT_RULES
+}
+
+#[must_use]
+const fn should_apply_linux_veth_slot_nft(ebpf_enforced_only: bool) -> bool {
+    !ebpf_enforced_only
+}
+
+#[must_use]
+const fn should_record_veth_vmap_slot(attach_vmap: bool, ebpf_enforced_only: bool) -> bool {
+    attach_vmap && !ebpf_enforced_only
+}
+
+#[must_use]
+const fn should_flush_linux_veth_nft_on_release(
+    backend: VethPoolBackend,
+    ebpf_reset_ok: bool,
+    has_vmap_nft: bool,
+) -> bool {
+    matches!(backend, VethPoolBackend::LinuxSystem) && (!ebpf_reset_ok || has_vmap_nft)
+}
+
+#[must_use]
+const fn should_destroy_linux_veth_nft_on_release(
+    backend: VethPoolBackend,
+    had_vmap: bool,
+) -> bool {
+    matches!(backend, VethPoolBackend::LinuxSystem) && had_vmap
+}
+
+#[must_use]
+const fn should_teardown_linux_veth_slot(backend: VethPoolBackend) -> bool {
+    matches!(backend, VethPoolBackend::LinuxSystem)
+}
 
 /// Marker file written in `<bundle_dir>` while a slot's L2/L3 egress is fenced (PR #68).
 pub const EGRESS_FENCED_MARKER_FILENAME: &str = "egress-fenced";
@@ -697,6 +743,7 @@ impl PoolState {
 
 struct PoolInner {
     config: VethPoolConfig,
+    ebpf: EbpfFirewallPlane,
     state: Mutex<PoolState>,
     cv: Condvar,
 }
@@ -754,14 +801,28 @@ impl VethSlotPool {
         pool
     }
 
-    /// Creates a new [`VethSlotPool`], initializes the single host `nftables`
-    /// base table (on [`VethPoolBackend::LinuxSystem`]), and starts the
-    /// background pre-warmer / recycler thread when `prewarm_target > 0`.
+    /// Creates a new [`VethSlotPool`], auto-negotiates eBPF `TCX` enforcement
+    /// (falling back seamlessly to `nftables`), initializes the single host
+    /// `nftables` base table (on [`VethPoolBackend::LinuxSystem`]), and starts
+    /// the background pre-warmer / recycler thread when `prewarm_target > 0`.
     #[must_use]
     pub fn new(config: VethPoolConfig) -> Self {
+        let ebpf = if config.backend == VethPoolBackend::LinuxSystem {
+            EbpfFirewallPlane::new_auto(&config.engine_tag)
+        } else {
+            EbpfFirewallPlane::new_dry_run(FirewallBackendMode::Nftables)
+        };
+        Self::new_with_ebpf_plane(config, ebpf)
+    }
+
+    /// Creates a new [`VethSlotPool`] with an explicit [`EbpfFirewallPlane`]
+    /// (used for deterministic eBPF `TCX` vs `nftables` dry-run testing).
+    #[must_use]
+    pub fn new_with_ebpf_plane(config: VethPoolConfig, ebpf: EbpfFirewallPlane) -> Self {
         let max_slots = config.max_slots;
         let inner = Arc::new(PoolInner {
             config,
+            ebpf,
             state: Mutex::new(PoolState::new(max_slots)),
             cv: Condvar::new(),
         });
@@ -816,6 +877,18 @@ impl VethSlotPool {
     #[must_use]
     pub fn config(&self) -> &VethPoolConfig {
         &self.inner.config
+    }
+
+    /// Returns the active negotiated firewall backend (`EbpfTc` vs `Nftables`).
+    #[must_use]
+    pub fn firewall_backend(&self) -> FirewallBackendMode {
+        self.inner.ebpf.mode()
+    }
+
+    /// Returns live O(1) eBPF `TCX` map update telemetry for this pool.
+    #[must_use]
+    pub fn ebpf_stats(&self) -> EbpfFirewallStats {
+        self.inner.ebpf.stats()
     }
 
     /// Returns a point-in-time snapshot of pool utilization and hit counters.
@@ -1065,6 +1138,53 @@ impl VethSlotPool {
             return Err(format!("write {}: {err}", ruleset_path.display()));
         }
 
+        let egress_rule_count = policy
+            .rules
+            .iter()
+            .filter(|r| r.direction == NetworkDirection::Egress)
+            .count();
+        let ebpf_only_candidate = can_enforce_veth_policy_via_ebpf_only(
+            self.inner.ebpf.is_ebpf_active(),
+            transparent_egress.is_some(),
+            egress_rule_count,
+        );
+        let mut ebpf_enforced_only = false;
+        if self.inner.ebpf.is_ebpf_active() {
+            if ebpf_only_candidate {
+                if self
+                    .inner
+                    .ebpf
+                    .apply_slot_policy(
+                        &attachment.host_veth,
+                        policy,
+                        attachment.container_ip,
+                        attachment.host_ip,
+                        attachment.proxy_port,
+                        Some(53),
+                    )
+                    .is_ok()
+                {
+                    ebpf_enforced_only = true;
+                }
+            } else {
+                // Transparent L7 TPROXY or >16-rule policies still retain O(1) eBPF
+                // IMDS blocking, anti-spoofing, and atomic `fenced = 1` cutover while
+                // delegating TPROXY / extended rule sets to `nftables`.
+                let passthrough_policy = NetworkPolicy {
+                    allow_private_ips: true,
+                    ..NetworkPolicy::default()
+                };
+                let _ = self.inner.ebpf.apply_slot_policy(
+                    &attachment.host_veth,
+                    &passthrough_policy,
+                    attachment.container_ip,
+                    attachment.host_ip,
+                    attachment.proxy_port,
+                    Some(53),
+                );
+            }
+        }
+
         if self.inner.config.backend == VethPoolBackend::LinuxSystem {
             // Ensure the shared base table exists (in case `nft flush ruleset` ran externally).
             let needs_base = !self
@@ -1085,12 +1205,14 @@ impl VethSlotPool {
                     .unwrap_or_else(PoisonError::into_inner)
                     .base_table_initialized = true;
             }
-            if let Err(err) = apply_nft_ruleset(&slot_rules) {
+            if should_apply_linux_veth_slot_nft(ebpf_enforced_only)
+                && let Err(err) = apply_nft_ruleset(&slot_rules)
+            {
                 self.release_failed_slot(slot_entry, from_prewarm);
                 return Err(err);
             }
         }
-        if attach_vmap {
+        if should_record_veth_vmap_slot(attach_vmap, ebpf_enforced_only) {
             self.inner
                 .state
                 .lock()
@@ -1104,6 +1226,7 @@ impl VethSlotPool {
 
     fn release_failed_slot(&self, slot_entry: PrewarmedSlot, from_prewarm: bool) {
         if self.inner.config.backend == VethPoolBackend::LinuxSystem && !from_prewarm {
+            self.inner.ebpf.detach_interface(&slot_entry.host_veth);
             teardown_linux_veth_slot(&slot_entry);
         }
         let mut guard = self
@@ -1120,19 +1243,28 @@ impl VethSlotPool {
 
     /// Immediately fences a sandbox's L2/L3 `veth` egress channel prior to
     /// `pause`, migration, preemption drain, or `destroy` (migrating PR #68):
-    /// brings `<host_veth>` `DOWN` (instant L2 carrier drop severing even
-    /// established TCP flows without mutating the shared `nftables` base table),
-    /// flushes slot `conntrack`, and writes `<bundle_dir>/egress-fenced`.
+    /// when eBPF `TCX` is active, flips `fenced = 1` in the per-slot BPF
+    /// `HashMap` in O(1) microseconds (zero netlink reload); otherwise brings
+    /// `<host_veth>` `DOWN`, flushes slot `conntrack`, and writes
+    /// `<bundle_dir>/egress-fenced`.
     ///
     /// # Errors
     ///
-    /// Returns an error string if bringing the Linux host interface down fails.
+    /// Returns an error string if fencing the host interface fails.
     pub fn fence_slot(&self, att: &VethSlotAttachment, bundle_dir: &Path) -> Result<(), String> {
         if bundle_dir.exists() {
+            let state_label = if self.inner.ebpf.is_ebpf_active() {
+                "ebpf_fenced"
+            } else {
+                "down"
+            };
             let _ = fs::write(
                 bundle_dir.join(EGRESS_FENCED_MARKER_FILENAME),
-                format!("iface={} state=down\n", att.host_veth),
+                format!("iface={} state={state_label}\n", att.host_veth),
             );
+        }
+        if self.inner.ebpf.try_fence_interface(&att.host_veth) {
+            return Ok(());
         }
         if self.inner.config.backend == VethPoolBackend::LinuxSystem {
             let link_res = set_linux_veth_state(&att.host_veth, false);
@@ -1143,12 +1275,17 @@ impl VethSlotPool {
     }
 
     /// Lifts a previous [`Self::fence_slot`] on a live same-node `resume`:
-    /// brings `<host_veth>` back `UP` and removes `<bundle_dir>/egress-fenced`.
+    /// restores `fenced = 0` in the eBPF `HashMap` in O(1) when active (or
+    /// brings `<host_veth>` back `UP`) and removes `<bundle_dir>/egress-fenced`.
     ///
     /// # Errors
     ///
-    /// Returns an error string if bringing the Linux host interface up fails.
+    /// Returns an error string if lifting the fence fails.
     pub fn unfence_slot(&self, att: &VethSlotAttachment, bundle_dir: &Path) -> Result<(), String> {
+        if self.inner.ebpf.try_unfence_interface(&att.host_veth) {
+            let _ = fs::remove_file(bundle_dir.join(EGRESS_FENCED_MARKER_FILENAME));
+            return Ok(());
+        }
         if self.inner.config.backend == VethPoolBackend::LinuxSystem {
             set_linux_veth_state(&att.host_veth, true)?;
         }
@@ -1156,11 +1293,27 @@ impl VethSlotPool {
         Ok(())
     }
 
-    /// Releases a leased slot, immediately stripping its dynamic `nftables`
-    /// allow rules and returning it to the warm recycle pool (or tearing it
-    /// down when pooling is disabled).
+    /// Releases a leased slot, immediately resetting its eBPF map entry to
+    /// fail-closed (or stripping its dynamic `nftables` allow rules) and
+    /// returning it to the warm recycle pool (or tearing it down when pooling
+    /// is disabled).
     pub fn release(&self, att: &VethSlotAttachment) {
-        if self.inner.config.backend == VethPoolBackend::LinuxSystem {
+        let ebpf_reset_ok = self
+            .inner
+            .ebpf
+            .try_reset_interface_fail_closed(&att.host_veth);
+        let has_vmap_nft = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .vmap_attached_slots
+            .contains(&att.slot);
+        if should_flush_linux_veth_nft_on_release(
+            self.inner.config.backend,
+            ebpf_reset_ok,
+            has_vmap_nft,
+        ) {
             let flush = render_slot_nftables_remove(&self.inner.config, att);
             let _ = apply_nft_ruleset(&flush);
         }
@@ -1185,11 +1338,14 @@ impl VethSlotPool {
             guard.descriptors.insert(att.slot, slot_entry);
             self.inner.cv.notify_all();
         } else {
-            guard.vmap_attached_slots.remove(&att.slot);
+            let had_vmap = guard.vmap_attached_slots.remove(&att.slot);
             drop(guard);
-            if self.inner.config.backend == VethPoolBackend::LinuxSystem {
+            self.inner.ebpf.detach_interface(&slot_entry.host_veth);
+            if should_destroy_linux_veth_nft_on_release(self.inner.config.backend, had_vmap) {
                 let remove = render_slot_nftables_destroy(&self.inner.config, att);
                 let _ = apply_nft_ruleset(&remove);
+            }
+            if should_teardown_linux_veth_slot(self.inner.config.backend) {
                 teardown_linux_veth_slot(&slot_entry);
             }
         }
@@ -1225,6 +1381,9 @@ impl VethSlotPool {
             && let Some(handle) = handle_guard.take()
         {
             let _ = handle.join();
+        }
+        for slot in &idle_slots {
+            self.inner.ebpf.detach_interface(&slot.host_veth);
         }
         if self.inner.config.backend == VethPoolBackend::LinuxSystem {
             for slot in &idle_slots {
@@ -1343,6 +1502,7 @@ fn pool_worker_loop(inner: &Arc<PoolInner>) {
                 && should_teardown
                 && inner.config.backend == VethPoolBackend::LinuxSystem
             {
+                inner.ebpf.detach_interface(&recycled.host_veth);
                 teardown_linux_veth_slot(&recycled);
             }
             continue;
@@ -1355,6 +1515,9 @@ fn pool_worker_loop(inner: &Arc<PoolInner>) {
             } else {
                 true
             };
+            if ok {
+                let _ = inner.ebpf.ensure_interface_attached(&new_slot.host_veth);
+            }
             let (kept_in_ready, should_teardown) = {
                 let mut guard = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
                 let kept = guard.fsm.finish_prewarm(slot_id, ok);
@@ -1370,6 +1533,7 @@ fn pool_worker_loop(inner: &Arc<PoolInner>) {
             #[allow(clippy::collapsible_if)]
             if !kept_in_ready {
                 if should_teardown && inner.config.backend == VethPoolBackend::LinuxSystem {
+                    inner.ebpf.detach_interface(&new_slot.host_veth);
                     teardown_linux_veth_slot(&new_slot);
                 }
             }
@@ -2895,5 +3059,207 @@ exit 1\n",
             );
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn veth_slot_pool_ebpf_tcx_plane_handles_acquire_fence_unfence_release_and_fallback_issue_105()
+    {
+        assert!(can_enforce_veth_policy_via_ebpf_only(
+            true,
+            false,
+            MAX_EBPF_SLOT_RULES
+        ));
+        assert!(!can_enforce_veth_policy_via_ebpf_only(false, false, 0));
+        assert!(!can_enforce_veth_policy_via_ebpf_only(true, true, 0));
+        assert!(!can_enforce_veth_policy_via_ebpf_only(
+            true,
+            false,
+            MAX_EBPF_SLOT_RULES + 1
+        ));
+        assert!(super::should_apply_linux_veth_slot_nft(false));
+        assert!(!super::should_apply_linux_veth_slot_nft(true));
+        assert!(super::should_record_veth_vmap_slot(true, false));
+        assert!(!super::should_record_veth_vmap_slot(true, true));
+        assert!(!super::should_record_veth_vmap_slot(false, false));
+        assert!(!super::should_record_veth_vmap_slot(false, true));
+        assert!(super::should_flush_linux_veth_nft_on_release(
+            VethPoolBackend::LinuxSystem,
+            false,
+            false
+        ));
+        assert!(super::should_flush_linux_veth_nft_on_release(
+            VethPoolBackend::LinuxSystem,
+            true,
+            true
+        ));
+        assert!(!super::should_flush_linux_veth_nft_on_release(
+            VethPoolBackend::LinuxSystem,
+            true,
+            false
+        ));
+        assert!(!super::should_flush_linux_veth_nft_on_release(
+            VethPoolBackend::DryRun,
+            false,
+            true
+        ));
+        assert!(super::should_destroy_linux_veth_nft_on_release(
+            VethPoolBackend::LinuxSystem,
+            true
+        ));
+        assert!(!super::should_destroy_linux_veth_nft_on_release(
+            VethPoolBackend::LinuxSystem,
+            false
+        ));
+        assert!(!super::should_destroy_linux_veth_nft_on_release(
+            VethPoolBackend::DryRun,
+            true
+        ));
+        assert!(super::should_teardown_linux_veth_slot(
+            VethPoolBackend::LinuxSystem
+        ));
+        assert!(!super::should_teardown_linux_veth_slot(
+            VethPoolBackend::DryRun
+        ));
+
+        let dir = std::env::temp_dir().join(format!("mabox-veth-ebpf-105-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        // 1) Active eBPF TCX plane: acquire -> fence -> unfence -> release execute as O(1) map updates
+        //    and do NOT attach nftables vmap entries on pure L3/L4 policies.
+        let cfg = VethPoolConfig::for_crun(VethPoolBackend::DryRun, 0);
+        let pool = VethSlotPool::new_with_ebpf_plane(
+            cfg.clone(),
+            EbpfFirewallPlane::new_dry_run(FirewallBackendMode::EbpfTc),
+        );
+        assert_eq!(pool.firewall_backend(), FirewallBackendMode::EbpfTc);
+
+        // Policy with >16 INGRESS-only rules (0 egress rules) still runs eBPF-only (kills `direction == Egress` -> `!=`).
+        let ingress_only_policy = NetworkPolicy {
+            default_egress: NetworkAction::Deny,
+            rules: (0..=MAX_EBPF_SLOT_RULES)
+                .map(|i| mabox_control::NetworkRule {
+                    direction: NetworkDirection::Ingress,
+                    action: NetworkAction::Allow,
+                    cidr: format!("203.0.113.{i}/32"),
+                    port_start: 80,
+                    port_end: 80,
+                    protocol: "tcp".to_owned(),
+                })
+                .collect(),
+            ..NetworkPolicy::default()
+        };
+        let att = pool
+            .acquire(&ingress_only_policy, Some(18443), &dir)
+            .expect("acquire with eBPF");
+        assert_eq!(pool.ebpf_stats().policy_updates, 1);
+        assert_eq!(pool.ebpf_stats().attached_interfaces, 1);
+        let cached_in = pool
+            .inner
+            .ebpf
+            .cached_policy(&att.host_veth)
+            .expect("cached policy");
+        assert_eq!(cached_in.default_egress_allow, 0);
+        assert_eq!(cached_in.rule_count, 0);
+        assert!(
+            !pool
+                .inner
+                .state
+                .lock()
+                .unwrap()
+                .vmap_attached_slots
+                .contains(&att.slot)
+        );
+
+        pool.fence_slot(&att, &dir).expect("O(1) eBPF fence");
+        let marker = fs::read_to_string(dir.join(EGRESS_FENCED_MARKER_FILENAME)).unwrap();
+        assert!(marker.contains("state=ebpf_fenced"));
+        assert_eq!(pool.ebpf_stats().fence_updates, 1);
+
+        pool.unfence_slot(&att, &dir).expect("O(1) eBPF unfence");
+        assert!(!dir.join(EGRESS_FENCED_MARKER_FILENAME).exists());
+        assert_eq!(pool.ebpf_stats().unfence_updates, 1);
+
+        // 2) Transparent egress slot uses eBPF pass-through (default_allow=1, allow_private=1, IMDS+fence)
+        //    AND records vmap for nftables.
+        let att_tp = pool
+            .acquire_with_transparent(
+                &NetworkPolicy::default(),
+                None,
+                Some(TransparentEgressPorts {
+                    tproxy_port: 15001,
+                    dns_port: 15053,
+                    fwmark: 0x100,
+                    route_table: 100,
+                }),
+                &dir,
+            )
+            .expect("acquire transparent with eBPF");
+        assert_eq!(pool.ebpf_stats().policy_updates, 2);
+        let cached_tp = pool
+            .inner
+            .ebpf
+            .cached_policy(&att_tp.host_veth)
+            .expect("cached transparent policy");
+        assert_eq!(cached_tp.default_egress_allow, 1);
+        assert_eq!(cached_tp.allow_private_ips, 1);
+        assert!(
+            pool.inner
+                .state
+                .lock()
+                .unwrap()
+                .vmap_attached_slots
+                .contains(&att_tp.slot)
+        );
+
+        // Failed acquire with invalid policy releases slot cleanly back without leaking.
+        let bad_policy = NetworkPolicy {
+            rules: vec![mabox_control::NetworkRule {
+                direction: NetworkDirection::Egress,
+                action: NetworkAction::Allow,
+                cidr: "not-a-cidr".to_owned(),
+                port_start: 443,
+                port_end: 443,
+                protocol: "tcp".to_owned(),
+            }],
+            ..NetworkPolicy::default()
+        };
+        assert!(pool.acquire(&bad_policy, None, &dir).is_err());
+        assert_eq!(
+            pool.stats().in_use,
+            2,
+            "failed acquire must release slot via release_failed_slot"
+        );
+
+        // Release on unpooled config resets fail-closed and detaches eBPF interface cleanly.
+        pool.release(&att);
+        pool.release(&att_tp);
+        assert_eq!(pool.ebpf_stats().release_resets, 2);
+        assert_eq!(pool.ebpf_stats().attached_interfaces, 0);
+        pool.shutdown();
+
+        // 3) Default DryRun pool falls back to Nftables cleanly and writes `state=down` fence marker.
+        let nft_pool = VethSlotPool::new(cfg);
+        assert_eq!(nft_pool.firewall_backend(), FirewallBackendMode::Nftables);
+        assert_eq!(
+            nft_pool.ebpf_stats().backend_mode,
+            FirewallBackendMode::Nftables
+        );
+        let nft_att = nft_pool
+            .acquire(&NetworkPolicy::default(), None, &dir)
+            .expect("acquire nft fallback");
+        nft_pool
+            .fence_slot(&nft_att, &dir)
+            .expect("nft fallback fence");
+        let nft_marker = fs::read_to_string(dir.join(EGRESS_FENCED_MARKER_FILENAME)).unwrap();
+        assert!(nft_marker.contains("state=down"));
+        nft_pool
+            .unfence_slot(&nft_att, &dir)
+            .expect("nft fallback unfence");
+        nft_pool.release(&nft_att);
+        nft_pool.shutdown();
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

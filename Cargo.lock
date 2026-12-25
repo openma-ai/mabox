@@ -2343,6 +2343,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mabox-ebpf"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "mabox-control",
+ "serde",
+ "tracing",
+]
+
+[[package]]
 name = "mabox-firecracker"
 version = "0.1.0"
 dependencies = [
@@ -2390,6 +2400,7 @@ version = "0.1.0"
 dependencies = [
  "mabox-control",
  "mabox-core",
+ "mabox-ebpf",
  "mabox-firecracker",
  "mabox-guest-agent",
  "mabox-oci",

@@ -1338,6 +1338,15 @@ pub struct OvercommitConfig {
     /// Soft physical RAM utilization watermark (`1..=99`, `0` disables) at which
     /// active microVMs with `virtio-balloon` inflate to return idle pages.
     pub balloon_reclaim_threshold_pct: u8,
+    /// Physical RAM utilization watermark (`1..=99`, `0` = derive from soft - hysteresis)
+    /// at or below which inflated balloons deflate back toward normal guest memory (Issue #145).
+    pub balloon_deflate_threshold_pct: u8,
+    /// Hysteresis release band (`0..=25` percentage points) preventing rapid threshold flapping.
+    pub pressure_hysteresis_pct: u8,
+    /// Integer EWMA smoothing factor (`1..=100`, where `100` uses raw samples).
+    pub pressure_ewma_alpha_pct: u8,
+    /// Protected per-domain minimum `NVMe` cache floor percentage (`0..=30%`).
+    pub nvme_domain_min_floor_pct: u8,
     /// Optional aggregate virtual vCPU ceiling across active sandboxes (`0` = unlimited).
     pub max_allocated_cpu: u32,
     /// Optional aggregate virtual memory ceiling in MiB across active sandboxes (`0` = unlimited).
@@ -1353,10 +1362,14 @@ impl Default for OvercommitConfig {
         Self {
             cpu_ratio: 1.0,
             memory_ratio: 1.0,
-            host_memory_reserve_mib: 512,
+            host_memory_reserve_mib: mabox_core::fsm::node::DEFAULT_HOST_MEMORY_RESERVE_MIB,
             max_host_memory_utilization_pct: 0,
             max_host_cpu_utilization_pct: 0,
             balloon_reclaim_threshold_pct: 0,
+            balloon_deflate_threshold_pct: 0,
+            pressure_hysteresis_pct: mabox_core::fsm::node::DEFAULT_PRESSURE_HYSTERESIS_PCT,
+            pressure_ewma_alpha_pct: mabox_core::fsm::node::DEFAULT_PRESSURE_EWMA_ALPHA_PCT,
+            nvme_domain_min_floor_pct: mabox_core::fsm::node::DEFAULT_NVME_DOMAIN_MIN_FLOOR_PCT,
             max_allocated_cpu: 0,
             max_allocated_memory_mib: 0,
             host_preset: HostPreset::Balanced,
@@ -1366,6 +1379,67 @@ impl Default for OvercommitConfig {
 }
 
 impl OvercommitConfig {
+    /// Projects this overcommit configuration onto the canonical validated
+    /// [`mabox_core::fsm::node::HostPressurePolicy`] (`INV-S40`, Issue #145).
+    #[must_use]
+    pub const fn to_host_pressure_policy(&self) -> mabox_core::fsm::node::HostPressurePolicy {
+        mabox_core::fsm::node::HostPressurePolicy {
+            cpu_overcommit_ratio: self.cpu_ratio,
+            memory_overcommit_ratio: self.memory_ratio,
+            host_memory_reserve_mib: self.host_memory_reserve_mib,
+            balloon_deflate_mem_pct: self.balloon_deflate_threshold_pct,
+            soft_reclaim_mem_pct: self.balloon_reclaim_threshold_pct,
+            hard_cordon_mem_pct: self.max_host_memory_utilization_pct,
+            hard_cordon_cpu_pct: self.max_host_cpu_utilization_pct,
+            pressure_hysteresis_pct: self.pressure_hysteresis_pct,
+            ewma_alpha_pct: self.pressure_ewma_alpha_pct,
+            nvme_domain_min_floor_pct: self.nvme_domain_min_floor_pct,
+        }
+    }
+
+    /// Validates all overcommit ratios and cross-layer pressure thresholds
+    /// (`balloon_deflate < soft_reclaim < hard_cordon`), failing closed on
+    /// invalid or colliding configurations (Issue #145).
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error message when any bound or ordering invariant is violated.
+    pub fn validate(&self) -> Result<(), String> {
+        self.to_host_pressure_policy().validate()
+    }
+
+    /// Applies optional host-pressure and hysteresis environment overrides
+    /// (`MABOX_BALLOON_RECLAIM_THRESHOLD_PCT`, `MABOX_BALLOON_DEFLATE_MEM_PCT`,
+    /// `MABOX_PRESSURE_HYSTERESIS_PCT`, `MABOX_PRESSURE_EWMA_ALPHA_PCT`,
+    /// `MABOX_NVME_DOMAIN_MIN_FLOOR_PCT`) with fail-safe upper clamping (Issue #145).
+    pub fn apply_pressure_policy_env_overrides(
+        &mut self,
+        reclaim_pct: Option<&str>,
+        deflate_pct: Option<&str>,
+        hysteresis_pct: Option<&str>,
+        ewma_alpha_pct: Option<&str>,
+        nvme_floor_pct: Option<&str>,
+    ) {
+        if let Some(pct) = reclaim_pct.and_then(|raw| raw.trim().parse::<u8>().ok()) {
+            let clamped = pct.min(99);
+            self.balloon_reclaim_threshold_pct = clamped;
+            self.idle_reclaim.soft_host_mem_watermark_pct = clamped;
+        }
+        if let Some(pct) = deflate_pct.and_then(|raw| raw.trim().parse::<u8>().ok()) {
+            self.balloon_deflate_threshold_pct = pct.min(99);
+        }
+        if let Some(pct) = hysteresis_pct.and_then(|raw| raw.trim().parse::<u8>().ok()) {
+            self.pressure_hysteresis_pct =
+                pct.min(mabox_core::fsm::node::MAX_PRESSURE_HYSTERESIS_PCT);
+        }
+        if let Some(pct) = ewma_alpha_pct.and_then(|raw| raw.trim().parse::<u8>().ok()) {
+            self.pressure_ewma_alpha_pct = pct.clamp(1, 100);
+        }
+        if let Some(pct) = nvme_floor_pct.and_then(|raw| raw.trim().parse::<u8>().ok()) {
+            self.nvme_domain_min_floor_pct =
+                pct.min(mabox_core::fsm::node::MAX_NVME_DOMAIN_MIN_FLOOR_PCT);
+        }
+    }
     /// Returns whether host physical memory has crossed the hard OOM-guard watermark.
     #[must_use]
     pub fn is_under_hard_memory_pressure(&self, host_mem: &HostMemoryInfo) -> bool {
@@ -1402,30 +1476,26 @@ impl OvercommitConfig {
         physical_cpu: u32,
         host_mem: Option<&HostMemoryInfo>,
     ) -> (u32, u64) {
-        if let Some(mem) = host_mem
-            && self.is_under_hard_memory_pressure(mem)
-        {
+        if let Some(mem) = host_mem {
+            if self.is_under_hard_memory_pressure(mem) {
+                return (0, 0);
+            }
+        } else if self.max_host_memory_utilization_pct > 0 {
+            // Fail closed when a hard host RAM guard is active but host memory
+            // telemetry could not be detected (Issue #145).
             return (0, 0);
         }
-        let cpu_ratio = if self.cpu_ratio.is_finite() && self.cpu_ratio >= 1.0 {
-            self.cpu_ratio
-        } else {
-            1.0
-        };
-        let mem_ratio = if self.memory_ratio.is_finite() && self.memory_ratio >= 1.0 {
-            self.memory_ratio
-        } else {
-            1.0
-        };
+        let policy = self.to_host_pressure_policy();
+        let cpu_ratio = policy.clamped_cpu_ratio();
+        let mem_ratio = policy.clamped_memory_ratio();
         let advertised_cpu = ((f64::from(physical_cpu) * cpu_ratio).floor() as u64)
             .clamp(u64::from(physical_cpu), u64::from(u32::MAX))
             as u32;
         let advertised_mem = host_mem.map_or(0, |mem| {
-            let reserve = if mem.total_mib > self.host_memory_reserve_mib {
-                self.host_memory_reserve_mib
-            } else {
-                0
-            };
+            let reserve = mabox_core::fsm::node::compute_host_memory_reserve_mib(
+                mem.total_mib,
+                self.host_memory_reserve_mib,
+            );
             let allocatable = mem.total_mib.saturating_sub(reserve);
             (allocatable as f64 * mem_ratio).floor() as u64
         });
@@ -1740,18 +1810,41 @@ pub fn auto_layer_store_config(available_bytes: Option<u64>) -> LayerStoreConfig
     }
 }
 
-/// Computes the default disk-admission backpressure budget for background
-/// remote snapshot uploads as `25%` of available filesystem capacity on
-/// `state_dir` (clamped to `512 MiB..=64 GiB`), falling back to
-/// [`CheckpointUploadConfig::default`]'s `max_pending_bytes` when unavailable.
+/// Parses an optional positive `usize` configuration string, falling back to
+/// `default` when absent/invalid/zero and clamping into `1..=max` (Issue #145).
 #[must_use]
-pub fn default_snapshot_upload_max_pending_bytes(state_dir: &Path) -> u64 {
+pub fn parse_clamped_positive_usize(raw: Option<&str>, default: usize, max: usize) -> usize {
+    let ceiling = max.max(1);
+    raw.and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|&value| value != 0)
+        .unwrap_or(default)
+        .clamp(1, ceiling)
+}
+
+/// Pure disk-admission backpressure budget helper (`15%` of available disk so
+/// `hot (25%) + warm (50%) + upload (15%) = 90% < 100%`, with a floor capped by
+/// `avail / 4` so small disks never get a budget exceeding available capacity)
+/// (Issue #145).
+#[must_use]
+pub fn default_snapshot_upload_max_pending_bytes_for_available(
+    available_bytes: Option<u64>,
+) -> u64 {
     const MIN_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
     const MAX_BUDGET_BYTES: u64 = 64 * 1024 * 1024 * 1024;
-    if let Some(avail_bytes) = available_disk_bytes(state_dir).filter(|&b| b > 0) {
-        return (avail_bytes / 4).clamp(MIN_BUDGET_BYTES, MAX_BUDGET_BYTES);
+    if let Some(avail_bytes) = available_bytes.filter(|&b| b > 0) {
+        let floor = MIN_BUDGET_BYTES.min(avail_bytes / 4);
+        let target = u64::try_from(u128::from(avail_bytes).saturating_mul(15) / 100)
+            .unwrap_or(MAX_BUDGET_BYTES);
+        return target.clamp(floor, MAX_BUDGET_BYTES.min(avail_bytes));
     }
     CheckpointUploadConfig::default().max_pending_bytes
+}
+
+/// Computes the default disk-admission backpressure budget for background
+/// remote snapshot uploads on `state_dir`.
+#[must_use]
+pub fn default_snapshot_upload_max_pending_bytes(state_dir: &Path) -> u64 {
+    default_snapshot_upload_max_pending_bytes_for_available(available_disk_bytes(state_dir))
 }
 
 /// Resolves [`LayerStoreConfig`] from optional `MABOX_HOT_CACHE_MIB` and
@@ -2478,6 +2571,10 @@ struct FirecrackerRecord {
     /// Optional synthetic warm-pool storage owner ID to unpin on `destroy`
     /// when this sandbox was woken from a pre-restored frozen slot (Issue #104).
     pre_restored_owner_id: Option<String>,
+    /// Cooldown timestamp for fallback `process_madvise` / `cgroup v2 memory.reclaim`
+    /// steps so non-ballooned VMs cannot be thrashed every 2s under sustained pressure
+    /// (Issue #145).
+    last_fallback_reclaim: Option<Instant>,
 }
 
 /// Frozen (pre-loaded, still-paused) Firecracker microVM parked in the per-node
@@ -5510,20 +5607,70 @@ impl FirecrackerRuntime {
             let step_bytes = pressure_reclaim_step_bytes(mem_mib);
             let pid = record.process.pid();
             let cgroup_dir = record.cgroup_dir.as_deref();
-            let did_reclaim = run_pressure_reclaim_cascade(
-                did_reclaim,
-                || mabox_uffd::reclaim_process_anonymous_pages(pid, step_bytes).is_reclaimed(),
-                || {
-                    cgroup_dir.is_some_and(|dir| {
-                        crate::engine_kit::trigger_cgroup_v2_memory_reclaim(dir, step_bytes)
-                    })
-                },
-            );
+            let now = Instant::now();
+            let fallback_allowed = !did_reclaim
+                && record.last_fallback_reclaim.is_none_or(|prev| {
+                    now.saturating_duration_since(prev) >= Duration::from_secs(30)
+                });
+            let did_reclaim = if fallback_allowed {
+                let fallback_hit = run_pressure_reclaim_cascade(
+                    false,
+                    || mabox_uffd::reclaim_process_anonymous_pages(pid, step_bytes).is_reclaimed(),
+                    || {
+                        cgroup_dir.is_some_and(|dir| {
+                            crate::engine_kit::trigger_cgroup_v2_memory_reclaim(dir, step_bytes)
+                        })
+                    },
+                );
+                if fallback_hit {
+                    record.last_fallback_reclaim = Some(now);
+                }
+                fallback_hit
+            } else {
+                did_reclaim
+            };
             if did_reclaim {
                 reclaimed += 1;
             }
         }
         reclaimed
+    }
+
+    /// Progressively deflates `virtio-balloon` back toward `0 MiB` on active
+    /// microVMs once host physical RAM drops below `balloon_deflate_mem_pct`,
+    /// eliminating the one-way Firecracker balloon ratchet (Issue #145).
+    ///
+    /// Returns `(deflated_vms, remaining_inflated_vms)`.
+    pub fn deflate_balloon_under_relief(&mut self) -> (usize, usize) {
+        let mut deflated = 0_usize;
+        let mut remaining_inflated = 0_usize;
+        for (id, record) in &mut self.sandboxes {
+            if !record.balloon_enabled || record.balloon_mib == 0 {
+                continue;
+            }
+            let max_balloon = record.spec.as_ref().map_or(0, |s| s.memory_mib / 2);
+            let step = (max_balloon / 4).max(16);
+            let next_target = record.balloon_mib.saturating_sub(step);
+            match record.session.patch_balloon(&BalloonUpdate {
+                amount_mib: next_target,
+            }) {
+                Ok(()) => {
+                    record.balloon_mib = next_target;
+                    deflated += 1;
+                }
+                Err(error) => {
+                    eprintln!(
+                        "mabox balloon pressure deflate failed sandbox_id={} target_mib={} error={error}",
+                        id.as_str(),
+                        next_target
+                    );
+                }
+            }
+            if record.balloon_mib > 0 {
+                remaining_inflated += 1;
+            }
+        }
+        (deflated, remaining_inflated)
     }
 
     /// Enforces host overcommit virtual ceilings and Linux physical RAM pressure
@@ -6394,6 +6541,7 @@ impl FirecrackerRuntime {
             admission: mabox_core::fsm::node::PostRestoreAdmissionFsm::new_fresh_boot(),
             pre_restored_slot_dir: None,
             pre_restored_owner_id: None,
+            last_fallback_reclaim: None,
         };
         let _ = self.write_reattach_manifest(id, &record);
         self.evicted_paused.remove(id);
@@ -7138,6 +7286,7 @@ impl FirecrackerRuntime {
                 admission: mabox_core::fsm::node::PostRestoreAdmissionFsm::new_fresh_boot(),
                 pre_restored_slot_dir: None,
                 pre_restored_owner_id: None,
+                last_fallback_reclaim: None,
             };
             let _ = self.write_reattach_manifest(&id, &record);
             self.sandboxes.insert(id.clone(), record);
@@ -10144,6 +10293,7 @@ impl FirecrackerRuntime {
             admission,
             pre_restored_slot_dir,
             pre_restored_owner_id,
+            last_fallback_reclaim: None,
         };
         let _ = self.write_reattach_manifest(id, &record);
         self.evicted_paused.remove(id);
@@ -14813,6 +14963,7 @@ mod tests {
                 admission: mabox_core::fsm::node::PostRestoreAdmissionFsm::new_fresh_boot(),
                 pre_restored_slot_dir: None,
                 pre_restored_owner_id: None,
+                last_fallback_reclaim: None,
             },
         );
 
@@ -14964,6 +15115,7 @@ mod tests {
                 admission: mabox_core::fsm::node::PostRestoreAdmissionFsm::new_fresh_boot(),
                 pre_restored_slot_dir: None,
                 pre_restored_owner_id: None,
+                last_fallback_reclaim: None,
             },
         );
 
@@ -15809,6 +15961,7 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
                 admission: mabox_core::fsm::node::PostRestoreAdmissionFsm::new_fresh_boot(),
                 pre_restored_slot_dir: None,
                 pre_restored_owner_id: None,
+                last_fallback_reclaim: None,
             },
         );
 
@@ -15990,6 +16143,7 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
                     admission: mabox_core::fsm::node::PostRestoreAdmissionFsm::new_fresh_boot(),
                     pre_restored_slot_dir: None,
                     pre_restored_owner_id: None,
+                    last_fallback_reclaim: None,
                 },
             );
             // Drop `rt` without calling `destroy` or `prepare_for_upgrade`.
@@ -18907,5 +19061,259 @@ pub(crate) mod test_script_util {
             path.display(),
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn overcommit_monotonic_reserve_fail_closed_and_disk_budget_bounds_issue_145() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+
+        // Monotonic reserve eliminates 512 vs 513 MiB cliff & clamps ratios.
+        let cfg = super::OvercommitConfig {
+            cpu_ratio: 100.0,
+            memory_ratio: 100.0,
+            host_memory_reserve_mib: 512,
+            max_host_memory_utilization_pct: 85,
+            balloon_reclaim_threshold_pct: 75,
+            balloon_deflate_threshold_pct: 60,
+            ..super::OvercommitConfig::default()
+        };
+        assert!(cfg.validate().is_err());
+
+        let valid_cfg = super::OvercommitConfig {
+            cpu_ratio: 2.0,
+            memory_ratio: 2.0,
+            host_memory_reserve_mib: 512,
+            max_host_memory_utilization_pct: 85,
+            balloon_reclaim_threshold_pct: 75,
+            balloon_deflate_threshold_pct: 60,
+            ..super::OvercommitConfig::default()
+        };
+        assert!(valid_cfg.validate().is_ok());
+
+        // Missing host memory detection MUST fail closed when hard memory watermark > 0.
+        assert_eq!(valid_cfg.effective_advertised_capacity(8, None), (0, 0));
+
+        // Monotonic allocatable memory across 512 MiB -> 513 MiB -> 1024 MiB.
+        let mem_512 = super::HostMemoryInfo {
+            total_mib: 512,
+            available_mib: 400,
+            zram: None,
+        };
+        let mem_513 = super::HostMemoryInfo {
+            total_mib: 513,
+            available_mib: 400,
+            zram: None,
+        };
+        let (_, adv_512) = valid_cfg.effective_advertised_capacity(4, Some(&mem_512));
+        let (_, adv_513) = valid_cfg.effective_advertised_capacity(4, Some(&mem_513));
+        assert!(
+            adv_513 >= adv_512,
+            "513 MiB ({adv_513}) < 512 MiB ({adv_512})"
+        );
+
+        // Tiny disk (256 MiB): upload budget floor must be capped below available disk!
+        let tiny_upload =
+            super::default_snapshot_upload_max_pending_bytes_for_available(Some(256 * MIB));
+        assert!(tiny_upload <= 64 * MIB && tiny_upload > 0);
+
+        // 100 GiB disk: hot (25%) + warm (50%) + upload (15%) = 90% < 100%!
+        let cas = super::auto_layer_store_config(Some(100 * GIB));
+        let upload =
+            super::default_snapshot_upload_max_pending_bytes_for_available(Some(100 * GIB));
+        assert_eq!(upload, 15 * GIB);
+        assert!(cas.hot_cache_capacity_bytes + cas.warm_cache_capacity_bytes + upload < 100 * GIB);
+
+        // None and Some(0) fall back to CheckpointUploadConfig::default().
+        let default_pending = mabox_storage::CheckpointUploadConfig::default().max_pending_bytes;
+        assert_eq!(
+            super::default_snapshot_upload_max_pending_bytes_for_available(None),
+            default_pending
+        );
+        assert_eq!(
+            super::default_snapshot_upload_max_pending_bytes_for_available(Some(0)),
+            default_pending
+        );
+        // 400 MiB disk: 15% = 60 MiB, floor = min(512 MiB, 400/4) = 100 MiB -> clamped to 100 MiB.
+        assert_eq!(
+            super::default_snapshot_upload_max_pending_bytes_for_available(Some(400 * MIB)),
+            100 * MIB
+        );
+        // Very large disk (10 TiB) clamps at 64 GiB ceiling.
+        assert_eq!(
+            super::default_snapshot_upload_max_pending_bytes_for_available(Some(10 * 1024 * GIB)),
+            64 * GIB
+        );
+        // Live path helper returns positive bounded budget on local temp dir.
+        let live_budget = super::default_snapshot_upload_max_pending_bytes(&std::env::temp_dir());
+        assert!(live_budget > 1 && live_budget <= 64 * GIB);
+
+        // `to_host_pressure_policy()` preserves every configured field.
+        let mut custom = super::OvercommitConfig::default();
+        custom.apply_pressure_policy_env_overrides(
+            Some("78"),
+            Some("62"),
+            Some("8"),
+            Some("40"),
+            Some("12"),
+        );
+        let projected = custom.to_host_pressure_policy();
+        assert_eq!(projected.soft_reclaim_mem_pct, 78);
+        assert_eq!(custom.idle_reclaim.soft_host_mem_watermark_pct, 78);
+        assert_eq!(projected.balloon_deflate_mem_pct, 62);
+        assert_eq!(projected.pressure_hysteresis_pct, 8);
+        assert_eq!(projected.ewma_alpha_pct, 40);
+        assert_eq!(projected.nvme_domain_min_floor_pct, 12);
+        assert!(custom.validate().is_ok());
+
+        // `parse_clamped_positive_usize` clamps zero/missing/overflow deterministically.
+        assert_eq!(super::parse_clamped_positive_usize(None, 4, 32), 4);
+        assert_eq!(super::parse_clamped_positive_usize(Some("0"), 4, 32), 4);
+        assert_eq!(super::parse_clamped_positive_usize(Some("999"), 4, 32), 32);
+        assert_eq!(super::parse_clamped_positive_usize(Some("7"), 4, 32), 7);
+
+        // Zero hard watermark allows None host_mem without fail-closing CPU.
+        let no_guard_cfg = super::OvercommitConfig {
+            cpu_ratio: 2.0,
+            max_host_memory_utilization_pct: 0,
+            balloon_reclaim_threshold_pct: 0,
+            balloon_deflate_threshold_pct: 0,
+            ..super::OvercommitConfig::default()
+        };
+        assert_eq!(no_guard_cfg.effective_advertised_capacity(4, None), (8, 0));
+    }
+
+    #[cfg(unix)]
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn firecracker_deflate_balloon_and_fallback_reclaim_cooldown_issue_145() {
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-fc-deflate-cooldown-145-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let fc_bin = dir.join("fake-fc");
+        std::fs::write(&fc_bin, b"#!/bin/sh\n").expect("write bin");
+        let kernel = dir.join("vmlinux");
+        std::fs::write(&kernel, b"k").expect("write kernel");
+        let cfg = super::FirecrackerRuntimeConfig::new(&fc_bin, &kernel, &dir);
+        let mut runtime = super::FirecrackerRuntime::new(cfg);
+
+        let sock_path = dir.join("fc-api.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind fc unix");
+        let srv = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0_u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
+                let _ = stream.flush();
+            }
+        });
+
+        let make_rec = |name: &str, balloon_enabled: bool, balloon_mib: u32, mem_mib: u32| {
+            let child = std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .spawn()
+                .expect("sleep");
+            let sp = mabox_core::SandboxSpec {
+                image_ref: "oci://example/base".to_owned(),
+                vcpu_count: 1,
+                memory_mib: mem_mib,
+                hard_ttl: None,
+                lease_ttl: None,
+                renewal_window: std::time::Duration::from_secs(30),
+            };
+            (
+                mabox_core::SandboxId::new(name).expect("id"),
+                super::FirecrackerRecord {
+                    process: super::FirecrackerProcess::Spawned(child),
+                    session: mabox_firecracker::FirecrackerSession::new(&sock_path),
+                    guest_agent: crate::GuestAgentClient::new(
+                        dir.join("vsock.sock"),
+                        super::GUEST_AGENT_PORT,
+                    ),
+                    socket_path: sock_path.clone(),
+                    vsock_path: dir.join("vsock.sock"),
+                    base_layer: mabox_storage::Digest::from_bytes(b"base"),
+                    writable_rootfs: dir.join(format!("{name}.ext4")),
+                    ublk_rootfs: None,
+                    memory_file: None,
+                    owns_memory_file: false,
+                    uffd_server: None,
+                    lazy_memory_view: None,
+                    egress_proxy: None,
+                    proxy_env: std::collections::BTreeMap::new(),
+                    balloon_enabled,
+                    balloon_mib,
+                    huge_pages: None,
+                    lazy_memory_provider: None,
+                    lazy_memory_lease: None,
+                    _memory_sharing_guard: None,
+                    pid_path: dir.join(format!("{name}.pid")),
+                    last_checkpoint: None,
+                    spec: Some(sp),
+                    policy: crate::SandboxPolicy::default(),
+                    tap_attachment: None,
+                    cpu_pin_lease: None,
+                    cgroup_dir: None,
+                    vfs_pmem_slab: None,
+                    lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
+                    admission: mabox_core::fsm::node::PostRestoreAdmissionFsm::new_fresh_boot(),
+                    pre_restored_slot_dir: None,
+                    pre_restored_owner_id: None,
+                    last_fallback_reclaim: None,
+                },
+            )
+        };
+
+        // 512 MiB VM -> max_balloon = 256, step = 64 MiB.
+        let (id1, rec1) = make_rec("fc-b1", true, 128, 512);
+        let (id2, rec2) = make_rec("fc-b2", true, 64, 512);
+        let (id3, rec3) = make_rec("fc-b3", false, 64, 512);
+        let (id4, rec4) = make_rec("fc-b4", true, 0, 512);
+
+        runtime.sandboxes.insert(id1.clone(), rec1);
+        runtime.sandboxes.insert(id2.clone(), rec2);
+        runtime.sandboxes.insert(id3, rec3);
+        runtime.sandboxes.insert(id4, rec4);
+
+        assert_eq!(runtime.deflate_balloon_under_relief(), (2, 1));
+        assert_eq!(runtime.sandboxes[&id1].balloon_mib, 64);
+        assert_eq!(runtime.sandboxes[&id2].balloon_mib, 0);
+
+        assert_eq!(runtime.deflate_balloon_under_relief(), (1, 0));
+        assert_eq!(runtime.sandboxes[&id1].balloon_mib, 0);
+
+        let _ = srv.join();
+
+        // Fallback reclaim cooldown using a writable temp file pretending to be memory.reclaim.
+        let cg_dir = dir.join("mock-cg");
+        std::fs::create_dir_all(&cg_dir).expect("mkdir cg");
+        std::fs::write(cg_dir.join("memory.reclaim"), b"").expect("write memory.reclaim");
+        let (id_cg, mut rec_cg) = make_rec("fc-cg", false, 0, 512);
+        rec_cg.cgroup_dir = Some(cg_dir.clone());
+        runtime.sandboxes.clear();
+        runtime.sandboxes.insert(id_cg.clone(), rec_cg);
+
+        let r1 = runtime.reclaim_memory_under_pressure();
+        assert_eq!(r1, 1);
+        assert!(runtime.sandboxes[&id_cg].last_fallback_reclaim.is_some());
+        assert_eq!(runtime.reclaim_memory_under_pressure(), 0);
+        runtime
+            .sandboxes
+            .get_mut(&id_cg)
+            .unwrap()
+            .last_fallback_reclaim =
+            std::time::Instant::now().checked_sub(std::time::Duration::from_secs(31));
+        assert_eq!(runtime.reclaim_memory_under_pressure(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

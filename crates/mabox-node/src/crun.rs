@@ -863,6 +863,9 @@ pub struct CrunRuntimeConfig {
     pub cuda_mps_pipe_directory: Option<PathBuf>,
     /// Optional shared GPU device allocator across worker shards.
     pub shared_allocated_gpus: Option<Arc<Mutex<BTreeSet<String>>>>,
+    /// Optional shared node-wide [`EnginePlatform`] (sharing one `VethSlotPool`
+    /// and `EngineCpuPinPool` across `crun` worker shards, Issue #145).
+    pub shared_platform: Option<Arc<EnginePlatform>>,
     /// Opts a trusted bare-metal `crun` node into InfiniBand / RoCE RDMA
     /// passthrough (`RuntimeCapability::RdmaPassthrough`, #233).
     pub enable_rdma: bool,
@@ -922,6 +925,7 @@ impl CrunRuntimeConfig {
             gpu_vram_mib: 0,
             cuda_mps_pipe_directory: None,
             shared_allocated_gpus: None,
+            shared_platform: None,
             enable_rdma: false,
             rdma_devices: Vec::new(),
             default_shm_size_bytes: None,
@@ -1026,6 +1030,14 @@ impl CrunRuntimeConfig {
         allocated_gpus: Arc<Mutex<BTreeSet<String>>>,
     ) -> Self {
         self.shared_allocated_gpus = Some(allocated_gpus);
+        self
+    }
+
+    /// Attaches a node-wide shared [`EnginePlatform`] across `crun` shards so
+    /// all shards share one `VethSlotPool` and `EngineCpuPinPool` (Issue #145).
+    #[must_use]
+    pub fn with_shared_platform(mut self, platform: Arc<EnginePlatform>) -> Self {
+        self.shared_platform = Some(platform);
         self
     }
 
@@ -2614,12 +2626,15 @@ struct StartedCrunProxy {
 pub struct CrunRuntime {
     config: CrunRuntimeConfig,
     state_root: PathBuf,
-    platform: EnginePlatform,
+    platform: Arc<EnginePlatform>,
     erofs_fscache_caps: ErofsFscacheCapabilities,
     erofs_mounts: Arc<SharedErofsMountManager>,
     allocated_gpu_devices: Arc<Mutex<BTreeSet<String>>>,
     allocated_gpu_vram_mib: Arc<Mutex<BTreeMap<String, u32>>>,
     sandboxes: Arc<Mutex<HashMap<String, CrunSandboxEntry>>>,
+    /// Cached per-sandbox `cgroup v2` directories so periodic reclaim never
+    /// spawns `crun state` subprocesses every 2s while holding shard locks (Issue #145).
+    cgroup_dir_cache: Mutex<HashMap<String, PathBuf>>,
     secret_resolver: crate::secret_resolver::SecretResolver,
 }
 
@@ -2686,7 +2701,10 @@ impl CrunRuntime {
             }
         });
         platform_cfg.net_pool = Some(VethPoolConfig::for_crun(pool_backend, prewarm_target));
-        let platform = EnginePlatform::new(platform_cfg);
+        let platform = config
+            .shared_platform
+            .clone()
+            .unwrap_or_else(|| Arc::new(EnginePlatform::new(platform_cfg)));
         let erofs_fscache_caps = probe_erofs_fscache();
         let erofs_mounts = SharedErofsMountManager::shared_or_new(
             config.work_dir.join("erofs-mounts"),
@@ -2708,6 +2726,7 @@ impl CrunRuntime {
             allocated_gpu_devices,
             allocated_gpu_vram_mib: Arc::new(Mutex::new(BTreeMap::new())),
             sandboxes: Arc::new(Mutex::new(HashMap::new())),
+            cgroup_dir_cache: Mutex::new(HashMap::new()),
             secret_resolver: crate::secret_resolver::SecretResolver::from_env(),
         })
     }
@@ -2906,8 +2925,15 @@ impl CrunRuntime {
 
     /// Returns the shared [`EnginePlatform`] powering this runtime.
     #[must_use]
-    pub const fn platform(&self) -> &EnginePlatform {
+    pub fn platform(&self) -> &EnginePlatform {
         &self.platform
+    }
+
+    /// Returns a cloned handle to the shared [`EnginePlatform`] so sibling
+    /// worker shards share one `VethSlotPool` and `EngineCpuPinPool` (Issue #145).
+    #[must_use]
+    pub fn shared_platform(&self) -> Arc<EnginePlatform> {
+        Arc::clone(&self.platform)
     }
 
     /// Returns live [`VethSlotPoolStats`] for this runtime's pre-warmed network pool.
@@ -2922,7 +2948,28 @@ impl CrunRuntime {
         self.platform.flush_async_uploads(timeout)
     }
 
+    fn get_cached_cgroup_dir(&self, id: &str) -> Option<PathBuf> {
+        let mut map = self.cgroup_dir_cache.lock().ok()?;
+        match map.get(id) {
+            Some(path) if path.is_dir() => Some(path.clone()),
+            Some(_) => {
+                map.remove(id);
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn cache_cgroup_dir(&self, id: &str, dir: PathBuf) {
+        if let Ok(mut map) = self.cgroup_dir_cache.lock() {
+            map.insert(id.to_owned(), dir);
+        }
+    }
+
     fn resolve_container_cgroup_dir(&self, id: &SandboxId) -> Option<PathBuf> {
+        if let Some(path) = self.get_cached_cgroup_dir(id.as_str()) {
+            return Some(path);
+        }
         let pid = self.query_crun_container_pid(id.as_str())?;
         let cgroup_raw = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
         let rel = cgroup_raw
@@ -2930,7 +2977,9 @@ impl CrunRuntime {
             .find_map(|line| line.strip_prefix("0::"))
             .map(|p| p.trim().trim_start_matches('/'))
             .filter(|p| !p.is_empty())?;
-        Some(Path::new("/sys/fs/cgroup").join(rel))
+        let resolved = Path::new("/sys/fs/cgroup").join(rel);
+        self.cache_cgroup_dir(id.as_str(), resolved.clone());
+        Some(resolved)
     }
 
     /// Triggers proactive Linux 6.1+ `cgroup v2` `memory.reclaim` for `id` if
@@ -8183,5 +8232,48 @@ relative:x:1001:1001::relative/path:/bin/sh
             status_none.success(),
             "sudo_user_home_dir none child failed"
         );
+    }
+
+    #[test]
+    fn crun_shared_platform_and_cgroup_dir_cache_issue_145() {
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-crun-shared-platform-cg-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let mut cfg1 = CrunRuntimeConfig::new(&dir, dir.join("s1")).with_overlayfs(false);
+        cfg1.crun_bin = dir.join("missing-crun");
+        cfg1.network_backend = CrunNetworkBackend::DryRun;
+        let rt1 = CrunRuntime::new(cfg1).expect("crun rt1");
+        let shared = rt1.shared_platform();
+
+        let mut cfg2 = CrunRuntimeConfig::new(&dir, dir.join("s2"))
+            .with_overlayfs(false)
+            .with_shared_platform(Arc::clone(&shared));
+        cfg2.crun_bin = dir.join("missing-crun");
+        cfg2.network_backend = CrunNetworkBackend::DryRun;
+        let rt2 = CrunRuntime::new(cfg2).expect("crun rt2");
+        assert!(
+            Arc::ptr_eq(&shared, &rt2.shared_platform()),
+            "sibling crun shards must share one EnginePlatform"
+        );
+
+        let cg_dir = dir.join("cg-sb1");
+        fs::create_dir_all(&cg_dir).expect("mkdir cg");
+        let sb = SandboxId::new("sb-cg-cache").expect("id");
+        assert_eq!(rt2.get_cached_cgroup_dir(sb.as_str()), None);
+        rt2.cache_cgroup_dir(sb.as_str(), cg_dir.clone());
+        assert_eq!(rt2.get_cached_cgroup_dir(sb.as_str()), Some(cg_dir.clone()));
+        // resolve_container_cgroup_dir returns cached path directly without spawning `crun`.
+        assert_eq!(rt2.resolve_container_cgroup_dir(&sb), Some(cg_dir.clone()));
+
+        // Deleting the cgroup directory invalidates the cache entry.
+        fs::remove_dir_all(&cg_dir).expect("rmdir cg");
+        assert_eq!(rt2.get_cached_cgroup_dir(sb.as_str()), None);
+        assert_eq!(rt2.resolve_container_cgroup_dir(&sb), None);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

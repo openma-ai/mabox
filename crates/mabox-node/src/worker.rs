@@ -576,6 +576,7 @@ fn observe_sandbox_idle_activity(
     sandbox_name: &str,
     memory_limit_bytes: Option<u64>,
     now_ms: u64,
+    host_pressured: bool,
 ) {
     if !policy.is_enabled() {
         return;
@@ -590,7 +591,7 @@ fn observe_sandbox_idle_activity(
             *state = IdleReclaimState::new(limit, policy.max_total_pct, now_ms);
             return;
         }
-        state.observe_activity(now_ms);
+        state.observe_activity_with_pressure(now_ms, host_pressured);
     } else {
         let limit = memory_limit_bytes
             .filter(|&b| b > 0)
@@ -611,11 +612,14 @@ fn remove_sandbox_idle_state(
     }
 }
 
-/// Evaluates [`IdleReclaimState`] across active sandboxes and returns bounded
-/// `(sandbox_id, reclaim_bytes, reason)` candidates whose aggregate reclaim
-/// fits strictly inside remaining `zram_headroom_bytes`.
+/// Evaluates [`IdleReclaimState`] across active sandboxes in **longest-idle-first**
+/// order (`last_activity_ms` ascending, tie-broken by sandbox name) without
+/// prematurely committing cooldown/budget (`INV-S40`, Issue #145).
+///
+/// Call [`commit_idle_zram_reclaim_success`] for each sandbox whose kernel
+/// `cgroup v2 memory.reclaim` write succeeds.
 #[must_use]
-pub fn plan_idle_zram_reclaims(
+pub fn plan_idle_zram_reclaims_staged(
     states: &StdMutex<HashMap<String, IdleReclaimState>>,
     active_sandboxes: &HashSet<String>,
     policy: IdleReclaimPolicy,
@@ -641,19 +645,65 @@ pub fn plan_idle_zram_reclaims(
     }
     let mut remaining_headroom = zram_headroom_bytes;
     let mut planned = Vec::new();
-    let mut names: Vec<String> = guard.keys().cloned().collect();
-    names.sort();
-    for sb in names {
+    // Longest-idle-first ordering (oldest `last_activity_ms` first, tie-break by name).
+    let mut ordered: Vec<(u64, String)> = guard
+        .iter()
+        .map(|(sb, st)| (st.last_activity_ms, sb.clone()))
+        .collect();
+    ordered.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+    for (_, sb) in ordered {
         if remaining_headroom == 0 {
             break;
         }
-        if let Some(state) = guard.get_mut(&sb)
+        if let Some(state) = guard.get(&sb)
             && let Some((bytes, reason)) =
-                state.evaluate_tick(policy, now_ms, host_mem_used_pct, remaining_headroom)
+                state.plan_tick(policy, now_ms, host_mem_used_pct, remaining_headroom)
         {
             remaining_headroom = remaining_headroom.saturating_sub(bytes);
             planned.push((sb, bytes, reason));
         }
+    }
+    planned
+}
+
+/// Commits cooldown and cumulative reclaim budget into `states` ONLY after the
+/// underlying kernel `cgroup v2 memory.reclaim` write succeeds (`INV-S40`).
+pub fn commit_idle_zram_reclaim_success(
+    states: &StdMutex<HashMap<String, IdleReclaimState>>,
+    sandbox_name: &str,
+    now_ms: u64,
+    reclaimed_bytes: u64,
+) {
+    if let Ok(mut guard) = states.lock()
+        && let Some(state) = guard.get_mut(sandbox_name)
+    {
+        state.commit_reclaim(now_ms, reclaimed_bytes);
+    }
+}
+
+/// Evaluates [`IdleReclaimState`] across active sandboxes in longest-idle-first
+/// order and commits planned reclaim steps immediately, returning bounded
+/// `(sandbox_id, reclaim_bytes, reason)` candidates within `zram_headroom_bytes`.
+#[cfg(test)]
+#[must_use]
+pub fn plan_idle_zram_reclaims(
+    states: &StdMutex<HashMap<String, IdleReclaimState>>,
+    active_sandboxes: &HashSet<String>,
+    policy: IdleReclaimPolicy,
+    now_ms: u64,
+    host_mem_used_pct: u8,
+    zram_headroom_bytes: u64,
+) -> Vec<(String, u64, IdleReclaimTriggerReason)> {
+    let planned = plan_idle_zram_reclaims_staged(
+        states,
+        active_sandboxes,
+        policy,
+        now_ms,
+        host_mem_used_pct,
+        zram_headroom_bytes,
+    );
+    for (sb, bytes, _) in &planned {
+        commit_idle_zram_reclaim_success(states, sb, now_ms, *bytes);
     }
     planned
 }
@@ -919,6 +969,7 @@ struct WorkerShared<T> {
     active_fences: Arc<StdMutex<HashMap<String, ActiveSandboxFence>>>,
     idle_reclaim_states: Arc<StdMutex<HashMap<String, IdleReclaimState>>>,
     idle_reclaim_policy: IdleReclaimPolicy,
+    host_soft_pressured: Arc<AtomicBool>,
     warmed_affinity_keys: Arc<StdMutex<HashSet<String>>>,
     peer_hints: Option<mabox_storage::PeerHintDirectory>,
     metrics: Option<Arc<NodeMetrics>>,
@@ -1024,6 +1075,7 @@ impl<T: Clone> Clone for WorkerShared<T> {
             active_fences: Arc::clone(&self.active_fences),
             idle_reclaim_states: Arc::clone(&self.idle_reclaim_states),
             idle_reclaim_policy: self.idle_reclaim_policy,
+            host_soft_pressured: Arc::clone(&self.host_soft_pressured),
             warmed_affinity_keys: Arc::clone(&self.warmed_affinity_keys),
             peer_hints: self.peer_hints.clone(),
             metrics: self.metrics.clone(),
@@ -1314,6 +1366,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         active_fences: Arc::new(StdMutex::new(initial_active_fences)),
         idle_reclaim_states: Arc::new(StdMutex::new(HashMap::new())),
         idle_reclaim_policy: config.overcommit.idle_reclaim,
+        host_soft_pressured: Arc::new(AtomicBool::new(false)),
         warmed_affinity_keys: Arc::new(StdMutex::new(HashSet::new())),
         peer_hints: config.peer_hints.clone(),
         metrics: config.metrics.clone(),
@@ -1470,6 +1523,20 @@ pub async fn run_sharded_worker<T: ControlTransport>(
     }
     let mut prev_cpu_sample = crate::detect_host_cpu_sample();
     let mut host_cpu_used_pct: u8 = 0;
+    let pressure_thresholds = mabox_core::fsm::node::HostPressureThresholds::from(
+        config.overcommit.to_host_pressure_policy(),
+    );
+    let mut pressure_hysteresis = mabox_core::fsm::node::HostPressureHysteresisState::new();
+    let _ = pressure_hysteresis.observe_sample(
+        pressure_thresholds,
+        initial_mem.as_ref().map(HostMemoryInfo::used_pct),
+        Some(host_cpu_used_pct),
+    );
+    shared.host_soft_pressured.store(
+        pressure_hysteresis.is_soft_reclaim_active(),
+        Ordering::Release,
+    );
+    let mut consecutive_poll_errors: u32 = 0;
     let (mut capacity_cpu, mut capacity_memory_mib) =
         compute_worker_advertised_capacity(&config, initial_mem.as_ref());
     let (mut advertised_physical_cpu, mut advertised_physical_memory_mib) =
@@ -1500,10 +1567,25 @@ pub async fn run_sharded_worker<T: ControlTransport>(
                 metrics.set_host_memory_used_pct(host_memory_used_pct);
                 metrics.set_zram_telemetry(host_mem.as_ref(), config.overcommit.host_preset);
             }
-            if let Some(mem) = host_mem.as_ref()
-                && config.overcommit.is_under_balloon_pressure(mem)
-            {
-                reclaim_across_shards(&shared.shards, config.log_prefix).await;
+            let pressure_action = pressure_hysteresis.observe_sample(
+                pressure_thresholds,
+                host_mem.as_ref().map(HostMemoryInfo::used_pct),
+                Some(host_cpu_used_pct),
+            );
+            shared.host_soft_pressured.store(
+                pressure_hysteresis.is_soft_reclaim_active(),
+                Ordering::Release,
+            );
+            match pressure_action {
+                mabox_core::fsm::node::HostPressureAction::ReclaimSoft => {
+                    reclaim_across_shards(&shared.shards, config.log_prefix).await;
+                }
+                mabox_core::fsm::node::HostPressureAction::DeflateBalloon => {
+                    let (_, remaining_inflated) =
+                        deflate_balloon_across_shards(&shared.shards, config.log_prefix).await;
+                    maybe_mark_balloon_deflated(&mut pressure_hysteresis, remaining_inflated);
+                }
+                mabox_core::fsm::node::HostPressureAction::Hold => {}
             }
             let zram_headroom_bytes = latest_host_zram
                 .as_ref()
@@ -1511,17 +1593,24 @@ pub async fn run_sharded_worker<T: ControlTransport>(
                 .map_or(0, |z| z.headroom_bytes);
             if zram_headroom_bytes > 0 && shared.idle_reclaim_policy.is_enabled() {
                 let active_names = snapshot_active_sandbox_names(&shared.active_fences);
-                let planned = plan_idle_zram_reclaims(
+                let reclaim_now_ms = unix_now_ms();
+                // Eliminate duplicate 75% trigger on the exact same tick as `reclaim_across_shards`:
+                // when `ReclaimSoft` already ran, only truly idle (`IdleConnected`) sandboxes run here.
+                let idle_eval_mem_pct =
+                    idle_reclaim_eval_mem_pct(pressure_action, host_memory_used_pct);
+                let planned = plan_idle_zram_reclaims_staged(
                     &shared.idle_reclaim_states,
                     &active_names,
                     shared.idle_reclaim_policy,
-                    unix_now_ms(),
-                    host_memory_used_pct,
+                    reclaim_now_ms,
+                    idle_eval_mem_pct,
                     zram_headroom_bytes,
                 );
                 if !planned.is_empty() {
-                    let _ = reclaim_idle_sandboxes_across_shards(
+                    let _ = reclaim_idle_sandboxes_across_shards_committed(
                         &shared.shards,
+                        &shared.idle_reclaim_states,
+                        reclaim_now_ms,
                         planned,
                         shared.metrics.as_ref(),
                         config.log_prefix,
@@ -1529,19 +1618,25 @@ pub async fn run_sharded_worker<T: ControlTransport>(
                     .await;
                 }
             }
+            // Compute uncordoned baseline capacity; hard cordon is governed by
+            // `pressure_hysteresis.is_hard_cordoned()` so 84% <-> 85% never flaps.
+            let mut baseline_cfg = config.clone();
+            if host_mem.is_some() {
+                baseline_cfg.overcommit.max_host_memory_utilization_pct = 0;
+            }
             (capacity_cpu, capacity_memory_mib) =
-                compute_worker_advertised_capacity(&config, host_mem.as_ref());
+                compute_worker_advertised_capacity(&baseline_cfg, host_mem.as_ref());
             (advertised_physical_cpu, advertised_physical_memory_mib) =
                 compute_worker_physical_capacity(&config, host_mem.as_ref());
         }
 
         let is_cache_only = config.role.is_cache_only();
         let preempting = preempting_flag.load(std::sync::atomic::Ordering::Acquire);
-        let cordoned = is_cache_only
-            || preempting
-            || config
-                .overcommit
-                .is_under_hard_cpu_pressure(host_cpu_used_pct);
+        let cordoned = compute_effective_cordon(
+            is_cache_only,
+            preempting,
+            pressure_hysteresis.is_hard_cordoned(),
+        );
         let (poll_cpu, poll_mem, capacity_cpu_millicores, capacity_gpus) =
             compute_effective_poll_capacities(
                 capacity_cpu,
@@ -1772,6 +1867,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         let sent_recent_activity = recent_activity_sandboxes.clone();
         if !recent_activity_sandboxes.is_empty() {
             let now_ms = unix_now_ms();
+            let host_pressured = shared.host_soft_pressured.load(Ordering::Acquire);
             for sb in &recent_activity_sandboxes {
                 observe_sandbox_idle_activity(
                     &shared.idle_reclaim_states,
@@ -1779,6 +1875,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
                     sb,
                     None,
                     now_ms,
+                    host_pressured,
                 );
             }
         }
@@ -2053,14 +2150,23 @@ pub async fn run_sharded_worker<T: ControlTransport>(
                     "control poll unavailable"
                 );
             }
+            let err_backoff_ms = mabox_core::fsm::node::compute_jittered_backoff_ms(
+                consecutive_poll_errors,
+                250,
+                10_000,
+                unix_now_ms(),
+            );
+            consecutive_poll_errors = consecutive_poll_errors.saturating_add(1);
             tokio::select! {
-                () = tokio::time::sleep(Duration::from_millis(250)) => {}
+                () = tokio::time::sleep(Duration::from_millis(err_backoff_ms)) => {}
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
                 }
             }
+        } else {
+            consecutive_poll_errors = 0;
         }
     }
 
@@ -3551,6 +3657,7 @@ async fn execute_data_rpc_dispatch<T: ControlTransport>(
         &dispatch.sandbox,
         None,
         unix_now_ms(),
+        ctx.host_soft_pressured.load(Ordering::Acquire),
     );
     let rpc_id = dispatch.rpc_id.clone();
     if let SandboxDataRpcKind::Exec {
@@ -5588,6 +5695,7 @@ async fn execute_command_dispatch<T: ControlTransport>(
             &command.sandbox,
             sandbox_mem_bytes,
             unix_now_ms(),
+            ctx.host_soft_pressured.load(Ordering::Acquire),
         );
     } else {
         remove_sandbox_idle_state(&ctx.idle_reclaim_states, &command.sandbox);
@@ -5702,6 +5810,7 @@ async fn execute_exec_dispatch<T: ControlTransport>(
         &sandbox_name,
         None,
         started_at_unix_ms,
+        ctx.host_soft_pressured.load(Ordering::Acquire),
     );
     let shard = Arc::clone(&ctx.shards[worker_shard_index(&sandbox_name, ctx.shards.len())]);
     let permit = ctx.exec_sem.clone().acquire_owned().await.ok();
@@ -5920,6 +6029,72 @@ pub async fn reclaim_across_shards(shards: &Arc<Vec<NodeShard>>, log_prefix: &st
     total_reclaimed
 }
 
+fn maybe_mark_balloon_deflated(
+    hysteresis: &mut mabox_core::fsm::node::HostPressureHysteresisState,
+    remaining_inflated: usize,
+) {
+    if remaining_inflated == 0 {
+        hysteresis.mark_balloon_deflated();
+    }
+}
+
+const fn idle_reclaim_eval_mem_pct(
+    pressure_action: mabox_core::fsm::node::HostPressureAction,
+    host_memory_used_pct: u8,
+) -> u8 {
+    if matches!(
+        pressure_action,
+        mabox_core::fsm::node::HostPressureAction::ReclaimSoft
+    ) {
+        0
+    } else {
+        host_memory_used_pct
+    }
+}
+
+const fn compute_effective_cordon(
+    is_cache_only: bool,
+    preempting: bool,
+    hard_cordoned: bool,
+) -> bool {
+    is_cache_only || preempting || hard_cordoned
+}
+
+/// Progressively deflates `virtio-balloon` across non-busy shards once host
+/// physical RAM drops below `balloon_deflate_mem_pct` (Issue #145).
+///
+/// Returns `(deflated_vms, remaining_inflated_vms)`.
+pub async fn deflate_balloon_across_shards(
+    shards: &Arc<Vec<NodeShard>>,
+    log_prefix: &str,
+) -> (usize, usize) {
+    let mut total_deflated = 0_usize;
+    let mut total_remaining = 0_usize;
+    for shard in shards.iter() {
+        if let Ok(mut guard) = shard.clone().try_lock_owned() {
+            let (deflated, remaining) = tokio::task::spawn_blocking(move || {
+                guard
+                    .agent_mut()
+                    .runtime_mut()
+                    .deflate_balloon_under_relief()
+            })
+            .await
+            .unwrap_or((0, 0));
+            total_deflated += deflated;
+            total_remaining += remaining;
+        }
+    }
+    if total_deflated > 0 {
+        tracing::info!(
+            component = log_prefix,
+            deflated_vms = total_deflated,
+            remaining_inflated_vms = total_remaining,
+            "hysteresis-guarded balloon deflation completed"
+        );
+    }
+    (total_deflated, total_remaining)
+}
+
 fn snapshot_active_sandbox_names(
     active_fences: &StdMutex<HashMap<String, ActiveSandboxFence>>,
 ) -> HashSet<String> {
@@ -5930,9 +6105,12 @@ fn snapshot_active_sandbox_names(
 
 /// Triggers gentle bounded `cgroup v2` `memory.reclaim` toward `zram` on
 /// idle-but-connected sandboxes across non-busy shards without pausing them
-/// or dropping active TCP connections.
-pub async fn reclaim_idle_sandboxes_across_shards(
+/// or dropping active TCP connections, committing cooldown & budget into
+/// `idle_reclaim_states` strictly AFTER each kernel reclaim succeeds (`INV-S40`).
+pub async fn reclaim_idle_sandboxes_across_shards_committed(
     shards: &Arc<Vec<NodeShard>>,
+    idle_reclaim_states: &StdMutex<HashMap<String, IdleReclaimState>>,
+    now_ms: u64,
     candidates: Vec<(String, u64, IdleReclaimTriggerReason)>,
     metrics: Option<&Arc<NodeMetrics>>,
     log_prefix: &str,
@@ -5947,28 +6125,39 @@ pub async fn reclaim_idle_sandboxes_across_shards(
         };
         let shard = Arc::clone(&shards[worker_shard_index(&sandbox_name, shards.len())]);
         if let Ok(mut guard) = shard.try_lock_owned() {
-            let reclaimed = tokio::task::spawn_blocking(move || {
+            let applied_bytes = tokio::task::spawn_blocking(move || {
                 let capped = guard
                     .agent()
                     .runtime()
                     .sandbox_memory_limit_bytes(&sb_id)
                     .map_or(requested_bytes, |limit| requested_bytes.min(limit / 2));
                 if capped == 0 {
-                    return false;
+                    return 0_u64;
                 }
-                guard
+                if guard
                     .agent_mut()
                     .runtime_mut()
                     .reclaim_sandbox_memory(&sb_id, capped)
+                {
+                    capped
+                } else {
+                    0_u64
+                }
             })
             .await
-            .unwrap_or(false);
-            if reclaimed {
+            .unwrap_or(0);
+            if applied_bytes > 0 {
+                commit_idle_zram_reclaim_success(
+                    idle_reclaim_states,
+                    &sandbox_name,
+                    now_ms,
+                    applied_bytes,
+                );
                 total_reclaimed += 1;
                 tracing::debug!(
                     component = log_prefix,
                     sandbox = %sandbox_name,
-                    reclaim_bytes = requested_bytes,
+                    reclaim_bytes = applied_bytes,
                     reason = ?reason,
                     "triggered idle-aware proactive zram memory reclaim"
                 );
@@ -11571,6 +11760,7 @@ mod tests {
             ]))),
             idle_reclaim_states: Arc::new(StdMutex::new(HashMap::new())),
             idle_reclaim_policy: IdleReclaimPolicy::default(),
+            host_soft_pressured: Arc::new(AtomicBool::new(false)),
             warmed_affinity_keys: Arc::new(StdMutex::new(HashSet::new())),
             peer_hints: None,
             metrics: None,
@@ -11680,6 +11870,167 @@ mod tests {
                 .expect("in_flight")
                 .contains_key("sb-guard-drop-196"),
             "InFlightSandboxGuard::drop must decrement and remove the sandbox entry"
+        );
+    }
+
+    #[test]
+    fn idle_reclaim_longest_idle_first_staged_commit_and_pressure_cooldown_issue_145() {
+        use std::collections::{HashMap, HashSet};
+        use std::sync::Mutex as StdMutex;
+
+        use crate::engine_kit::{IdleReclaimPolicy, IdleReclaimState, IdleReclaimTriggerReason};
+
+        const MIB: u64 = 1024 * 1024;
+        let policy = IdleReclaimPolicy {
+            idle_threshold_ms: 10_000,
+            reclaim_cooldown_ms: 30_000,
+            step_pct: 25,
+            max_total_pct: 50,
+            soft_host_mem_watermark_pct: 75,
+            min_step_bytes: 4 * MIB,
+        };
+        let states = StdMutex::new(HashMap::new());
+        {
+            let mut guard = states.lock().expect("lock");
+            // `sb-z` has OLDER `last_activity_ms` (1_000) than `sb-a` (5_000),
+            // so longest-idle-first MUST pick `sb-z` BEFORE `sb-a` despite name order!
+            guard.insert(
+                "sb-a".to_owned(),
+                IdleReclaimState::new(512 * MIB, policy.max_total_pct, 5_000),
+            );
+            guard.insert(
+                "sb-z".to_owned(),
+                IdleReclaimState::new(512 * MIB, policy.max_total_pct, 1_000),
+            );
+        }
+        let active: HashSet<String> = ["sb-a", "sb-z"].into_iter().map(str::to_owned).collect();
+
+        // Staged plan with 128 MiB headroom picks ONLY `sb-z` (longest idle) and
+        // does NOT commit cooldown/budget until `commit_idle_zram_reclaim_success`!
+        let staged =
+            super::plan_idle_zram_reclaims_staged(&states, &active, policy, 20_000, 50, 128 * MIB);
+        assert_eq!(
+            staged,
+            vec![(
+                "sb-z".to_owned(),
+                128 * MIB,
+                IdleReclaimTriggerReason::IdleConnected
+            )]
+        );
+        // Uncommitted: state still has zero cumulative reclaim and no cooldown timestamp!
+        {
+            let guard = states.lock().expect("lock");
+            assert_eq!(guard["sb-z"].cumulative_reclaimed_bytes, 0);
+            assert_eq!(guard["sb-z"].last_reclaim_ms, None);
+        }
+
+        // Now commit success for `sb-z`, then observe activity while `host_pressured = true`:
+        // cooldown & cumulative budget MUST be preserved (anti-thrash INV-S40)!
+        super::commit_idle_zram_reclaim_success(&states, "sb-z", 20_000, 128 * MIB);
+        super::observe_sandbox_idle_activity(&states, policy, "sb-z", None, 22_000, true);
+        {
+            let guard = states.lock().expect("lock");
+            assert_eq!(guard["sb-z"].cumulative_reclaimed_bytes, 128 * MIB);
+            assert_eq!(guard["sb-z"].last_reclaim_ms, Some(20_000));
+        }
+        // Within 30s cooldown, `sb-z` is NOT re-planned even under 85% host pressure.
+        let under_cd =
+            super::plan_idle_zram_reclaims_staged(&states, &active, policy, 25_000, 85, 512 * MIB);
+        assert!(!under_cd.iter().any(|(sb, _, _)| sb == "sb-z"));
+
+        // Verify worker pressure-tick helper boundaries.
+        assert_eq!(
+            super::idle_reclaim_eval_mem_pct(
+                mabox_core::fsm::node::HostPressureAction::ReclaimSoft,
+                82
+            ),
+            0
+        );
+        assert_eq!(
+            super::idle_reclaim_eval_mem_pct(mabox_core::fsm::node::HostPressureAction::Hold, 82),
+            82
+        );
+        assert!(!super::compute_effective_cordon(false, false, false));
+        assert!(super::compute_effective_cordon(true, false, false));
+        assert!(super::compute_effective_cordon(false, true, false));
+        assert!(super::compute_effective_cordon(false, false, true));
+
+        let mut hyst = mabox_core::fsm::node::HostPressureHysteresisState::new();
+        let thresholds = mabox_core::fsm::node::HostPressureThresholds::from(
+            mabox_core::fsm::node::HostPressurePolicy {
+                balloon_deflate_mem_pct: 60,
+                soft_reclaim_mem_pct: 75,
+                hard_cordon_mem_pct: 85,
+                ..mabox_core::fsm::node::HostPressurePolicy::default()
+            },
+        );
+        assert_eq!(
+            hyst.observe_sample(thresholds, Some(80), Some(10)),
+            mabox_core::fsm::node::HostPressureAction::ReclaimSoft
+        );
+        // Drop memory below deflate threshold so FSM transitions into holding/deflate mode.
+        assert_eq!(
+            hyst.observe_sample(thresholds, Some(40), Some(10)),
+            mabox_core::fsm::node::HostPressureAction::DeflateBalloon
+        );
+        super::maybe_mark_balloon_deflated(&mut hyst, 2);
+        assert!(hyst.is_balloon_inflated());
+        super::maybe_mark_balloon_deflated(&mut hyst, 0);
+        assert!(!hyst.is_balloon_inflated());
+    }
+
+    #[tokio::test]
+    async fn worker_deflate_and_committed_idle_reclaim_across_shards_issue_145() {
+        use std::collections::HashMap;
+
+        use mabox_core::fsm::node::{IdleReclaimPolicy, IdleReclaimTriggerReason};
+
+        let shards = Arc::new(vec![Arc::new(tokio::sync::Mutex::new(LoopbackNode::new(
+            NodeAgent::new(ManagedRuntime::InMemory(Box::new(InMemoryRuntime::new(
+                crate::InMemoryRuntimeConfig::default(),
+            )))),
+        )))]);
+
+        // InMemory runtime has no inflated balloons -> returns (0, 0).
+        let (deflated, rem) = super::deflate_balloon_across_shards(&shards, "test-worker").await;
+        assert_eq!((deflated, rem), (0, 0));
+
+        // Failed kernel reclaim on InMemory MUST NOT commit into `idle_reclaim_states`.
+        let states = StdMutex::new(HashMap::new());
+        let policy = IdleReclaimPolicy::default();
+        super::observe_sandbox_idle_activity(&states, policy, "sb-inmem", None, 1_000, false);
+        let candidates = vec![(
+            "sb-inmem".to_owned(),
+            64 * 1024 * 1024,
+            IdleReclaimTriggerReason::IdleConnected,
+        )];
+        let metrics = Arc::new(crate::NodeMetrics::new());
+        let reclaimed = super::reclaim_idle_sandboxes_across_shards_committed(
+            &shards,
+            &states,
+            20_000,
+            candidates,
+            Some(&metrics),
+            "test-worker",
+        )
+        .await;
+        assert_eq!(reclaimed, 0);
+        let st = states.lock().expect("lock")["sb-inmem"];
+        assert_eq!(st.cumulative_reclaimed_bytes, 0);
+        assert_eq!(st.last_reclaim_ms, None);
+
+        // Empty candidates short-circuits cleanly.
+        assert_eq!(
+            super::reclaim_idle_sandboxes_across_shards_committed(
+                &shards,
+                &states,
+                21_000,
+                Vec::new(),
+                None,
+                "test-worker",
+            )
+            .await,
+            0
         );
     }
 }

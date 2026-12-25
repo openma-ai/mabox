@@ -31,7 +31,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use mabox_core::fsm::PureStateMachine;
 use mabox_core::fsm::checkpoint::{
     UploadAttemptOutcome, UploadEnqueueDecision, UploadQueueState, UploadRetryDecision,
-    evaluate_upload_attempt,
+    evaluate_upload_attempt_jittered,
 };
 use mabox_core::fsm::workspace::{
     OciContainmentEffect, OciContainmentEvent, OciContainmentState, OciPathContainmentFsm,
@@ -48,6 +48,8 @@ static ASYNC_TAR_SEQ: AtomicU64 = AtomicU64::new(1);
 const DEFAULT_MAX_RETRIES: u32 = 5;
 const BASE_RETRY_BACKOFF: Duration = Duration::from_millis(50);
 const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(5);
+const MAX_PENDING_ASYNC_CAS_UPLOADS: usize = 1_024;
+const PACING_SLEEP_SLICE: Duration = Duration::from_millis(100);
 
 /// Durable WAL record persisted under `<storage_root>/pending_engine_uploads/`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -252,6 +254,12 @@ impl AsyncCasWriteback {
                 if guard.fsm.is_shutdown() {
                     return Err("async CAS writeback is shut down".to_owned());
                 }
+                if guard.fsm.active_count() >= MAX_PENDING_ASYNC_CAS_UPLOADS {
+                    return Err(format!(
+                        "async CAS writeback queue full ({} pending >= {MAX_PENDING_ASYNC_CAS_UPLOADS})",
+                        guard.fsm.active_count()
+                    ));
+                }
                 let entry = PendingEngineUpload {
                     digest: digest_hex.clone(),
                     label: label.to_owned(),
@@ -410,6 +418,7 @@ impl AsyncCasWriteback {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn process_one(inner: &Arc<WritebackInner>, entry: &PendingEngineUpload) -> bool {
         let Ok(digest) = Digest::parse(&entry.digest) else {
             Self::remove_wal_file(&inner.wal_dir, &entry.digest);
@@ -441,7 +450,23 @@ impl AsyncCasWriteback {
                             let sleep_nanos =
                                 u64::try_from((target_nanos - elapsed_nanos).min(5_000_000_000))
                                     .unwrap_or(5_000_000_000);
-                            thread::sleep(Duration::from_nanos(sleep_nanos));
+                            let mut rem = Duration::from_nanos(sleep_nanos);
+                            while !rem.is_zero() {
+                                let slice = rem.min(PACING_SLEEP_SLICE);
+                                let guard =
+                                    inner.state.lock().unwrap_or_else(PoisonError::into_inner);
+                                if guard.fsm.is_shutdown() {
+                                    break;
+                                }
+                                let (g, _) = inner
+                                    .cv
+                                    .wait_timeout(guard, slice)
+                                    .unwrap_or_else(PoisonError::into_inner);
+                                if g.fsm.is_shutdown() {
+                                    break;
+                                }
+                                rem = rem.saturating_sub(slice);
+                            }
                         }
                     }
                     Self::remove_wal_file(&inner.wal_dir, &entry.digest);
@@ -465,12 +490,13 @@ impl AsyncCasWriteback {
                     );
                     let cur_ms = u64::try_from(backoff.as_millis()).unwrap_or(u64::MAX);
                     if let UploadRetryDecision::RetryWithNextBackoffMs(next_ms) =
-                        evaluate_upload_attempt(
+                        evaluate_upload_attempt_jittered(
                             UploadAttemptOutcome::TransientError,
                             attempt,
                             inner.max_retries,
                             cur_ms,
                             max_backoff_ms,
+                            u64::from(attempt).wrapping_add(entry.enqueued_unix_ms),
                         )
                     {
                         let shutdown_now = {
@@ -1065,6 +1091,51 @@ mod tests {
             b"busybox-binary-bytes"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_cas_bounds_pending_queue_and_interrupts_pacing_on_shutdown_issue_145() {
+        let dir = temp_dir("async-cas-bounds-145");
+        let remote: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(
+            FilesystemObjectStore::new(dir.join("remote")),
+        ));
+        let store = LayerStore::with_backend(
+            dir.join("cas"),
+            LayerStoreConfig::default(),
+            Arc::clone(&remote),
+        );
+        let wb = AsyncCasWriteback::new(store);
+        wb.set_io_max_bytes_per_sec(1_000);
+
+        // Fill queue exactly to `MAX_PENDING_ASYNC_CAS_UPLOADS` via FSM so the
+        // next `commit_file_async` hits the backpressure guard deterministically.
+        {
+            let mut guard = wb.inner.state.lock().expect("lock");
+            for i in 0..super::MAX_PENDING_ASYNC_CAS_UPLOADS {
+                let d = format!("{i:064x}");
+                let _ = guard.fsm.enqueue(0, d.clone(), 0);
+                guard.payloads.insert(
+                    d.clone(),
+                    PendingEngineUpload {
+                        digest: d,
+                        label: "fill".to_owned(),
+                        enqueued_unix_ms: 0,
+                    },
+                );
+            }
+        }
+        let sample = dir.join("sample.bin");
+        fs::write(&sample, b"bounded-queue-payload").expect("write sample");
+        let err = wb
+            .commit_file_async("overflow", &sample)
+            .expect_err("queue at MAX_PENDING_ASYNC_CAS_UPLOADS must fail closed");
+        assert!(err.contains("full"), "unexpected error: {err}");
+
+        // Shutdown interrupts worker/pacing promptly without hanging.
+        let started = Instant::now();
+        wb.shutdown();
+        assert!(started.elapsed() < Duration::from_secs(2));
         let _ = fs::remove_dir_all(&dir);
     }
 }

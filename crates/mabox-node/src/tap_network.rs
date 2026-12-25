@@ -281,7 +281,9 @@ impl TapNetworkConfig {
             pool.reused_slots_capacity = cap;
         }
         if let Some(delay_ms) = env_opt_u64("MABOX_TAP_RETURN_DELAY_MS")? {
-            pool.return_delay_ms = delay_ms;
+            // Upper-clamp to 60s so `Instant::now() + Duration::from_millis(delay_ms)`
+            // can never overflow/panic under extreme values like `u64::MAX` (Issue #145).
+            pool.return_delay_ms = delay_ms.min(60_000);
         }
         if let Some(workers) = env_opt_usize("MABOX_TAP_TEARDOWN_WORKERS")? {
             pool.teardown_workers = workers.clamp(1, 16);
@@ -2860,6 +2862,7 @@ impl Drop for RefillInflightGuard<'_> {
 
 fn refill_worker_loop(inner: &TapSlotPoolInner) {
     let target = inner.config.pool.new_slots_target;
+    let mut consecutive_errors: u32 = 0;
     loop {
         {
             let mut guard = inner
@@ -2882,6 +2885,7 @@ fn refill_worker_loop(inner: &TapSlotPoolInner) {
 
         let mut inflight_guard = RefillInflightGuard::new(inner);
         if let Ok(slot) = allocate_and_create_slot(inner) {
+            consecutive_errors = 0;
             let mut guard = inner
                 .state
                 .lock()
@@ -2905,8 +2909,15 @@ fn refill_worker_loop(inner: &TapSlotPoolInner) {
             guard.new_slots.push_back(slot);
             inner.ready_cv.notify_all();
         } else {
-            // Release our in-flight reservation before backing off on transient failure.
+            // Release our in-flight reservation before jittered exponential backoff on error.
             drop(inflight_guard);
+            let backoff_ms = mabox_core::fsm::node::compute_jittered_backoff_ms(
+                consecutive_errors,
+                100,
+                5_000,
+                u64::from(consecutive_errors).wrapping_add(17),
+            );
+            consecutive_errors = consecutive_errors.saturating_add(1);
             let guard = inner
                 .state
                 .lock()
@@ -2916,7 +2927,7 @@ fn refill_worker_loop(inner: &TapSlotPoolInner) {
             }
             let _ = inner
                 .refill_cv
-                .wait_timeout(guard, Duration::from_millis(250));
+                .wait_timeout(guard, Duration::from_millis(backoff_ms));
         }
     }
 }

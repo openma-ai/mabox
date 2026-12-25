@@ -74,7 +74,8 @@ pub enum UploadRetryDecision {
     TerminalFailure,
 }
 
-/// Evaluates one background remote upload attempt and computes exponential backoff.
+/// Evaluates one background remote upload attempt and computes bounded
+/// exponential backoff (never returning `0` ms so transient errors cannot spin).
 #[must_use]
 pub fn evaluate_upload_attempt(
     outcome: UploadAttemptOutcome,
@@ -88,12 +89,41 @@ pub fn evaluate_upload_attempt(
         UploadAttemptOutcome::ManifestRemoved => UploadRetryDecision::RemovedCheckUnpin,
         UploadAttemptOutcome::TransientError => {
             if attempt < max_attempts {
-                let next_backoff = current_backoff_ms.saturating_mul(2).min(max_backoff_ms);
+                let ceil = max_backoff_ms.max(1);
+                let next_backoff = current_backoff_ms.max(1).saturating_mul(2).min(ceil);
                 UploadRetryDecision::RetryWithNextBackoffMs(next_backoff)
             } else {
                 UploadRetryDecision::TerminalFailure
             }
         }
+    }
+}
+
+/// Evaluates one background remote upload attempt with deterministic jitter
+/// (`+-25%`, strictly within `1..=max_backoff_ms.max(1)`) (Issue #145).
+#[must_use]
+pub fn evaluate_upload_attempt_jittered(
+    outcome: UploadAttemptOutcome,
+    attempt: u32,
+    max_attempts: u32,
+    current_backoff_ms: u64,
+    max_backoff_ms: u64,
+    jitter_seed: u64,
+) -> UploadRetryDecision {
+    match evaluate_upload_attempt(
+        outcome,
+        attempt,
+        max_attempts,
+        current_backoff_ms,
+        max_backoff_ms,
+    ) {
+        UploadRetryDecision::RetryWithNextBackoffMs(base_next) => {
+            let ceil = max_backoff_ms.max(1);
+            let jittered =
+                crate::fsm::node::compute_jittered_backoff_ms(0, base_next, ceil, jitter_seed);
+            UploadRetryDecision::RetryWithNextBackoffMs(jittered)
+        }
+        other => other,
     }
 }
 
@@ -181,6 +211,7 @@ pub struct UploadQueueState<K: Ord> {
     pub completed_durable: BTreeSet<K>,
     pub completed_order: VecDeque<K>,
     pub failed_outcomes: BTreeMap<K, String>,
+    pub failed_order: VecDeque<K>,
     pub uploaded_ok: u64,
     pub uploaded_failed: u64,
 }
@@ -202,6 +233,7 @@ impl<K: Clone + Ord> UploadQueueState<K> {
             completed_durable: BTreeSet::new(),
             completed_order: VecDeque::new(),
             failed_outcomes: BTreeMap::new(),
+            failed_order: VecDeque::new(),
             uploaded_ok: 0,
             uploaded_failed: 0,
         }
@@ -291,6 +323,29 @@ impl<K: Clone + Ord> UploadQueueState<K> {
         }
     }
 
+    fn remove_failed_outcome(&mut self, key: &K) {
+        if self.failed_outcomes.remove(key).is_some()
+            && let Some(pos) = self.failed_order.iter().position(|k| k == key)
+        {
+            self.failed_order.remove(pos);
+        }
+    }
+
+    fn record_failed_outcome(&mut self, key: K, reason: String) {
+        if self.max_tracked_outcomes == 0 {
+            return;
+        }
+        let is_new = self.failed_outcomes.insert(key.clone(), reason).is_none();
+        if is_new {
+            self.failed_order.push_back(key);
+            while self.failed_order.len() > self.max_tracked_outcomes {
+                if let Some(oldest) = self.failed_order.pop_front() {
+                    self.failed_outcomes.remove(&oldest);
+                }
+            }
+        }
+    }
+
     /// Evaluates disk-admission backpressure and records a TTL-bounded byte
     /// reservation when admitted.
     pub fn admit(
@@ -325,21 +380,19 @@ impl<K: Clone + Ord> UploadQueueState<K> {
         self.consume_reservation(estimated_bytes);
         match self.phase {
             UploadQueuePhase::ShutDown => {
-                if self.max_tracked_outcomes > 0 {
-                    self.remove_completed_durable(&key);
-                    self.failed_outcomes
-                        .insert(key, "checkpoint upload manager is shut down".to_owned());
-                }
+                self.remove_completed_durable(&key);
+                self.record_failed_outcome(
+                    key,
+                    "checkpoint upload manager is shut down".to_owned(),
+                );
                 return UploadEnqueueDecision::RejectedShutdown;
             }
             UploadQueuePhase::NoWorkers => {
-                if self.max_tracked_outcomes > 0 {
-                    self.remove_completed_durable(&key);
-                    self.failed_outcomes.insert(
-                        key,
-                        "checkpoint upload manager has no live worker threads".to_owned(),
-                    );
-                }
+                self.remove_completed_durable(&key);
+                self.record_failed_outcome(
+                    key,
+                    "checkpoint upload manager has no live worker threads".to_owned(),
+                );
                 return UploadEnqueueDecision::RejectedNoWorkers;
             }
             UploadQueuePhase::Running => {}
@@ -348,7 +401,7 @@ impl<K: Clone + Ord> UploadQueueState<K> {
             return UploadEnqueueDecision::CoalescedDuplicate;
         }
         self.remove_completed_durable(&key);
-        self.failed_outcomes.remove(&key);
+        self.remove_failed_outcome(&key);
         self.pending_bytes = self.pending_bytes.saturating_add(estimated_bytes);
         self.active_bytes.insert(key.clone(), estimated_bytes);
         self.queued.push_back(key);
@@ -375,8 +428,8 @@ impl<K: Clone + Ord> UploadQueueState<K> {
         }
         if succeeded {
             self.uploaded_ok = self.uploaded_ok.saturating_add(1);
-            self.failed_outcomes.remove(key);
-            if self.completed_durable.insert(key.clone()) {
+            self.remove_failed_outcome(key);
+            if self.max_tracked_outcomes > 0 && self.completed_durable.insert(key.clone()) {
                 self.completed_order.push_back(key.clone());
                 if self.completed_order.len() > self.max_tracked_outcomes
                     && let Some(oldest) = self.completed_order.pop_front()
@@ -388,7 +441,7 @@ impl<K: Clone + Ord> UploadQueueState<K> {
             self.uploaded_failed = self.uploaded_failed.saturating_add(1);
             self.remove_completed_durable(key);
             if let Some(reason) = failure_reason {
-                self.failed_outcomes.insert(key.clone(), reason);
+                self.record_failed_outcome(key.clone(), reason);
             }
         }
         true
@@ -453,6 +506,15 @@ impl<K: Clone + Ord> UploadQueueState<K> {
                 .all(|k| self.completed_durable.contains(k))
         {
             return Err("BoundedCompletedOutcomesBijection");
+        }
+        if self.failed_outcomes.len() != self.failed_order.len()
+            || self.failed_outcomes.len() > self.max_tracked_outcomes
+            || !self
+                .failed_order
+                .iter()
+                .all(|k| self.failed_outcomes.contains_key(k))
+        {
+            return Err("BoundedFailedOutcomesBijection");
         }
         if self
             .completed_durable
@@ -974,9 +1036,105 @@ mod tests {
 
         let mut bad_out = out_done.state;
         bad_out.failed_outcomes.insert(7, "conflict".to_owned());
+        bad_out.failed_order.push_back(7);
         assert_eq!(
             UploadQueueFsm::check_invariants(&bad_out),
             Err("OutcomeDisjointness")
         );
+    }
+
+    #[test]
+    fn upload_queue_bounds_failed_outcomes_and_jittered_backoff_issue_145() {
+        // Non-zero backoff floor when current_backoff_ms == 0 or max_backoff_ms == 0.
+        assert_eq!(
+            evaluate_upload_attempt(UploadAttemptOutcome::TransientError, 1, 3, 0, 5_000),
+            UploadRetryDecision::RetryWithNextBackoffMs(2)
+        );
+        assert_eq!(
+            evaluate_upload_attempt(UploadAttemptOutcome::TransientError, 1, 3, 0, 0),
+            UploadRetryDecision::RetryWithNextBackoffMs(1)
+        );
+        match evaluate_upload_attempt_jittered(
+            UploadAttemptOutcome::TransientError,
+            1,
+            3,
+            500,
+            5_000,
+            42,
+        ) {
+            UploadRetryDecision::RetryWithNextBackoffMs(ms) => {
+                assert!((1_000..=5_000).contains(&ms), "jittered ms={ms}");
+            }
+            other => panic!("expected retry decision, got {other:?}"),
+        }
+        assert_eq!(
+            evaluate_upload_attempt_jittered(UploadAttemptOutcome::Published, 1, 3, 500, 5_000, 42),
+            UploadRetryDecision::Succeeded
+        );
+        assert_eq!(
+            evaluate_upload_attempt_jittered(
+                UploadAttemptOutcome::TransientError,
+                3,
+                3,
+                500,
+                5_000,
+                42
+            ),
+            UploadRetryDecision::TerminalFailure
+        );
+
+        // Bounded failed_outcomes FIFO eviction respects max_tracked_outcomes.
+        let mut q = UploadQueueState::<u8>::new(1_024, 2);
+        q.set_workers_alive(true);
+        for key in [1_u8, 2, 3] {
+            assert_eq!(q.enqueue(0, key, 10), UploadEnqueueDecision::Enqueued);
+            assert_eq!(q.claim_next(), Some(key));
+            assert!(q.complete(&key, false, Some(format!("err-{key}"))));
+            assert!(q.check_invariants().is_ok());
+        }
+        assert_eq!(q.failed_outcomes.len(), 2);
+        assert!(!q.failed_outcomes.contains_key(&1));
+        assert!(q.failed_outcomes.contains_key(&2));
+        assert!(q.failed_outcomes.contains_key(&3));
+
+        // Succeeding a previously failed key removes it cleanly from both failed_outcomes & failed_order.
+        assert_eq!(q.enqueue(1, 2, 10), UploadEnqueueDecision::Enqueued);
+        assert!(!q.failed_outcomes.contains_key(&2));
+        assert_eq!(q.failed_order.len(), 1);
+        assert!(q.check_invariants().is_ok());
+
+        // Anti-vacuity for BoundedFailedOutcomesBijection (len, cap, key mismatch).
+        let mut bad_len = q.clone();
+        bad_len.failed_order.clear();
+        assert_eq!(
+            bad_len.check_invariants(),
+            Err("BoundedFailedOutcomesBijection")
+        );
+        let mut bad_key = q.clone();
+        bad_key.failed_order.clear();
+        bad_key.failed_order.push_back(99);
+        assert_eq!(
+            bad_key.check_invariants(),
+            Err("BoundedFailedOutcomesBijection")
+        );
+        let mut bad_cap = q.clone();
+        bad_cap.max_tracked_outcomes = 0;
+        assert_eq!(
+            bad_cap.check_invariants(),
+            Err("BoundedFailedOutcomesBijection")
+        );
+
+        // Zero max_tracked_outcomes tracks neither completed nor failed outcomes.
+        let mut zero_q = UploadQueueState::<u8>::new(1_024, 0);
+        zero_q.set_workers_alive(true);
+        assert_eq!(zero_q.enqueue(0, 1, 10), UploadEnqueueDecision::Enqueued);
+        assert_eq!(zero_q.claim_next(), Some(1));
+        assert!(zero_q.complete(&1, false, Some("err".to_owned())));
+        assert!(zero_q.failed_outcomes.is_empty());
+        assert_eq!(zero_q.enqueue(1, 2, 10), UploadEnqueueDecision::Enqueued);
+        assert_eq!(zero_q.claim_next(), Some(2));
+        assert!(zero_q.complete(&2, true, None));
+        assert!(zero_q.completed_durable.is_empty());
+        assert!(zero_q.check_invariants().is_ok());
     }
 }

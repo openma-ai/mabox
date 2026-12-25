@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "module": "idle_reclaim_hysteresis",
+  "ilvm_version": "v1.0.0",
+  "recorded_at_utc": "2026-12-24T15:40:00Z",
+  "updated_at_utc": "2026-12-24T15:40:00Z",
+  "spec_path": "formal/ilvm/idle_reclaim_hysteresis.ilvm",
+  "rust_fsm_path": "crates/mabox-core/src/fsm/node/zram.rs",
+  "paper_tracks": ["ilvm", "runtime"],
+  "issue": 145,
+  "invariants": {
+    "safety": [
+      "INV_NO_ILLEGAL_TRANSITION",
+      "INV_NO_COOLDOWN_BYPASS",
+      "INV_COMMIT_AFTER_SUCCESS"
+    ],
+    "liveness": [
+      "LIVE_IN_FLIGHT_SETTLES",
+      "LIVE_COOLDOWN_EXPIRES"
+    ]
+  },
+  "verification": {
+    "status": "OK",
+    "states_explored": 42,
+    "edges_explored": 130,
+    "truncated": false,
+    "u64_bound_clipped": false,
+    "reachable_checkpoints": ["cgroup_reclaim"],
+    "unreachable_checkpoints": 0,
+    "mutant_kill": {
+      "killed": 10,
+      "total": 10
+    }
+  },
+  "bugs_caught_by_ilvm": [
+    "Cancel(applied=true) followed by Rejected on cgroup memory.reclaim must reconcile applied_in_episode before clearing in-flight so committed budget never diverges from kernel reclaim."
+  ],
+  "hardware_escaped_bugs": [],
+  "upstream_ilvm_feedback": [],
+  "repro_command": "ilvm check formal/ilvm/idle_reclaim_hysteresis.ilvm --mutate && cargo test -p mabox-core zram --locked && python3 scripts/check_ilvm_ci.py"
+}

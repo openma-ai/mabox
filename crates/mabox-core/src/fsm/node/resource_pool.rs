@@ -389,6 +389,21 @@ impl NetworkSlotPoolState {
         }
     }
 
+    /// Returns `true` iff the pool is running, below `target` ready slots, AND
+    /// still has at least one free slot below `max_slots` for pre-warming (`INV-S41`).
+    #[must_use]
+    pub fn has_prewarm_capacity(&self, target: usize) -> bool {
+        !self.shutdown && self.ready.len() < target && self.slots.len() < self.max_slots as usize
+    }
+
+    /// Returns `true` iff the background pool worker should park on `cv.wait`
+    /// rather than spin (no pending recycles AND either ready target met OR pool
+    /// exhausted at `max_slots`) (`INV-S41`, `INV-L28`, Issue #145).
+    #[must_use]
+    pub fn worker_should_wait(&self, prewarm_target: usize) -> bool {
+        !self.shutdown && self.recycle.is_empty() && !self.has_prewarm_capacity(prewarm_target)
+    }
+
     /// Reserves a fresh slot in `Provisioning` phase for background pre-warming
     /// when `ready.len() < target` and the pool is not shut down.
     pub fn begin_prewarm(&mut self, target: usize) -> Option<u32> {
@@ -1314,5 +1329,38 @@ mod tests {
         )
         .unwrap();
         assert_eq!(step_acq.effects, vec![true]);
+    }
+
+    #[test]
+    fn network_slot_pool_worker_should_wait_prevents_exhaustion_busy_spin_issue_145() {
+        let mut pool = NetworkSlotPoolState::new(2);
+        // Empty pool with target 1: has capacity -> worker should NOT wait.
+        assert!(pool.has_prewarm_capacity(1));
+        assert!(!pool.worker_should_wait(1));
+
+        // Fill all 2 slots as InUse (pool exhausted, ready == 0 < target 1):
+        // worker MUST park on cv.wait instead of spinning at 100% CPU!
+        assert_eq!(pool.allocate_cold_skipping(|_| false), Some(1));
+        assert!(pool.has_prewarm_capacity(1));
+        assert!(!pool.worker_should_wait(1));
+
+        assert_eq!(pool.allocate_cold_skipping(|_| false), Some(2));
+        assert!(!pool.has_prewarm_capacity(1));
+        assert!(pool.worker_should_wait(1));
+
+        // Releasing one slot into recycle wakes the worker immediately.
+        assert!(pool.release_to_recycle(1, true));
+        assert!(!pool.worker_should_wait(1));
+        assert_eq!(pool.begin_recycle(), Some(1));
+        assert!(pool.finish_recycle(1, true, true));
+
+        // Ready target (1) satisfied and no pending recycles -> park on cv.wait.
+        assert!(!pool.has_prewarm_capacity(1));
+        assert!(pool.worker_should_wait(1));
+
+        // Shutdown wakes worker out of wait immediately.
+        let _ = pool.shutdown_drain_idle();
+        assert!(!pool.has_prewarm_capacity(1));
+        assert!(!pool.worker_should_wait(1));
     }
 }

@@ -4,18 +4,18 @@
   "base_commit": "f83f6b43",
   "ilvm_version": "1.0.0",
   "repository_formal_inventory": {
-    "ilvm_specs": 35,
-    "ilvm_non_comment_loc": 7001,
-    "ilvm_safety_invariants": 147,
-    "ilvm_liveness_properties": 59,
-    "ilvm_total_properties": 206,
-    "ilvm_states_explored": 42244,
-    "ilvm_edges_explored": 176258,
-    "ilvm_mutants_killed": 567,
-    "ilvm_mutants_total": 567,
+    "ilvm_specs": 37,
+    "ilvm_non_comment_loc": 7299,
+    "ilvm_safety_invariants": 154,
+    "ilvm_liveness_properties": 64,
+    "ilvm_total_properties": 218,
+    "ilvm_states_explored": 42348,
+    "ilvm_edges_explored": 176540,
+    "ilvm_mutants_killed": 591,
+    "ilvm_mutants_total": 591,
     "ilvm_mutant_kill_rate_pct": 100.0,
-    "ilvm_check_total_wall_ms": 899.1,
-    "ilvm_check_mutate_total_wall_ms": 1000.8,
+    "ilvm_check_total_wall_ms": 903.6,
+    "ilvm_check_mutate_total_wall_ms": 1008.4,
     "tla_files": 37,
     "lean4_files": 7,
     "sans_io_rust_fsm_modules": 68
@@ -203,6 +203,18 @@
       "mutate_ms": 8.8
     },
     {
+      "spec": "idle_reclaim_hysteresis.ilvm",
+      "loc": 120,
+      "safety": 3,
+      "liveness": 2,
+      "states": 42,
+      "edges": 130,
+      "mutants_killed": 10,
+      "mutants_total": 10,
+      "check_ms": 2.1,
+      "mutate_ms": 3.4
+    },
+    {
       "spec": "lifecycle_preemption.ilvm",
       "loc": 189,
       "safety": 5,
@@ -385,6 +397,18 @@
       "mutants_total": 19,
       "check_ms": 6.2,
       "mutate_ms": 9.4
+    },
+    {
+      "spec": "veth_slot_pool.ilvm",
+      "loc": 178,
+      "safety": 4,
+      "liveness": 3,
+      "states": 62,
+      "edges": 152,
+      "mutants_killed": 14,
+      "mutants_total": 14,
+      "check_ms": 2.4,
+      "mutate_ms": 4.2
     },
     {
       "spec": "vfs_inode_reclamation.ilvm",

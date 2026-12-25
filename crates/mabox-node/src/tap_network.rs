@@ -2583,7 +2583,6 @@ impl TapSlotPool {
                 }
             } else {
                 let passthrough = NetworkPolicy {
-                    default_egress: NetworkAction::Allow,
                     allow_private_ips: true,
                     ..NetworkPolicy::default()
                 };
@@ -2681,7 +2680,6 @@ impl TapSlotPool {
         )?;
         if let Some(host_veth) = attachment.host_veth.as_deref() {
             let passthrough = NetworkPolicy {
-                default_egress: NetworkAction::Allow,
                 allow_private_ips: true,
                 ..NetworkPolicy::default()
             };

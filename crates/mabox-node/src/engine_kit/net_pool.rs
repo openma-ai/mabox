@@ -79,6 +79,11 @@ const fn should_destroy_linux_veth_nft_on_release(
     matches!(backend, VethPoolBackend::LinuxSystem) && had_vmap
 }
 
+#[must_use]
+const fn should_teardown_linux_veth_slot(backend: VethPoolBackend) -> bool {
+    matches!(backend, VethPoolBackend::LinuxSystem)
+}
+
 /// Marker file written in `<bundle_dir>` while a slot's L2/L3 egress is fenced (PR #68).
 pub const EGRESS_FENCED_MARKER_FILENAME: &str = "egress-fenced";
 
@@ -1166,7 +1171,6 @@ impl VethSlotPool {
                 // IMDS blocking, anti-spoofing, and atomic `fenced = 1` cutover while
                 // delegating TPROXY / extended rule sets to `nftables`.
                 let passthrough_policy = NetworkPolicy {
-                    default_egress: NetworkAction::Allow,
                     allow_private_ips: true,
                     ..NetworkPolicy::default()
                 };
@@ -1341,7 +1345,7 @@ impl VethSlotPool {
                 let remove = render_slot_nftables_destroy(&self.inner.config, att);
                 let _ = apply_nft_ruleset(&remove);
             }
-            if self.inner.config.backend == VethPoolBackend::LinuxSystem {
+            if should_teardown_linux_veth_slot(self.inner.config.backend) {
                 teardown_linux_veth_slot(&slot_entry);
             }
         }
@@ -3110,6 +3114,12 @@ exit 1\n",
         assert!(!super::should_destroy_linux_veth_nft_on_release(
             VethPoolBackend::DryRun,
             true
+        ));
+        assert!(super::should_teardown_linux_veth_slot(
+            VethPoolBackend::LinuxSystem
+        ));
+        assert!(!super::should_teardown_linux_veth_slot(
+            VethPoolBackend::DryRun
         ));
 
         let dir = std::env::temp_dir().join(format!("mabox-veth-ebpf-105-{}", std::process::id()));

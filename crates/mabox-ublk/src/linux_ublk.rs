@@ -3259,12 +3259,15 @@ mod tests {
         use super::{LinuxUblkCowBackend, is_ublk_zero_copy_supported};
         use crate::rootfs::{COW_BLOCK_BYTES, LazyCowRootfsDevice};
 
-        // Page-aligned buffers for O_DIRECT.
+        // Page-aligned 4 KiB buffer for O_DIRECT.
         #[repr(C, align(4096))]
         struct Aligned4K([u8; COW_BLOCK_BYTES]);
 
-        #[repr(C, align(4096))]
-        struct Aligned128K([u8; 128 * 1024]);
+        fn aligned_slice_mut(backing: &mut [u8], len: usize) -> &mut [u8] {
+            let addr = backing.as_ptr() as usize;
+            let align_off = (COW_BLOCK_BYTES - (addr % COW_BLOCK_BYTES)) % COW_BLOCK_BYTES;
+            &mut backing[align_off..align_off + len]
+        }
 
         assert!(
             is_ublk_zero_copy_supported(),
@@ -3315,20 +3318,21 @@ mod tests {
             let elapsed_4k = t0.elapsed();
 
             // 2. 128 KiB QD=1 R/W (1,000 write + 1,000 read = 256 MiB)
-            let mut big_w = Box::new(Aligned128K([0x7E_u8; 128 * 1024]));
-            let mut big_r = Box::new(Aligned128K([0_u8; 128 * 1024]));
+            let chunk_128k = 128 * 1024;
+            let mut big_w_raw = vec![0x7E_u8; chunk_128k + COW_BLOCK_BYTES];
+            let mut big_r_raw = vec![0_u8; chunk_128k + COW_BLOCK_BYTES];
+            let big_w = aligned_slice_mut(&mut big_w_raw, chunk_128k);
+            let big_r = aligned_slice_mut(&mut big_r_raw, chunk_128k);
             let ops_128k = 1_000_usize;
             let t1 = Instant::now();
             for i in 0..ops_128k {
                 let slot = (i * 13) % 128;
-                let off = (slot * 128 * 1024) as u64;
-                big_w.0[0] = u8::try_from(i & 0xff).unwrap_or(0);
-                blk.write_all_at(&big_w.0, off)
-                    .expect("O_DIRECT 128K write");
-                blk.read_exact_at(&mut big_r.0, off)
-                    .expect("O_DIRECT 128K read");
-                assert_eq!(big_r.0[0], big_w.0[0]);
-                assert_eq!(big_r.0[128 * 1024 - 1], 0x7E);
+                let off = (slot * chunk_128k) as u64;
+                big_w[0] = u8::try_from(i & 0xff).unwrap_or(0);
+                blk.write_all_at(big_w, off).expect("O_DIRECT 128K write");
+                blk.read_exact_at(big_r, off).expect("O_DIRECT 128K read");
+                assert_eq!(big_r[0], big_w[0]);
+                assert_eq!(big_r[chunk_128k - 1], 0x7E);
             }
             let elapsed_128k = t1.elapsed();
 
@@ -3364,17 +3368,18 @@ mod tests {
             for tid in 0..8_usize {
                 let b = Arc::clone(&blk);
                 h128.push(std::thread::spawn(move || {
-                    let mut w = Box::new(Aligned128K(
-                        [u8::try_from(0x50 + tid).unwrap_or(0); 128 * 1024],
-                    ));
-                    let mut r = Box::new(Aligned128K([0_u8; 128 * 1024]));
+                    let mut w_raw =
+                        vec![u8::try_from(0x50 + tid).unwrap_or(0); chunk_128k + COW_BLOCK_BYTES];
+                    let mut r_raw = vec![0_u8; chunk_128k + COW_BLOCK_BYTES];
+                    let w = aligned_slice_mut(&mut w_raw, chunk_128k);
+                    let r = aligned_slice_mut(&mut r_raw, chunk_128k);
                     for j in 0..256_usize {
                         let slot = tid * 16 + (j % 16);
-                        let off = (slot * 128 * 1024) as u64;
-                        w.0[0] = u8::try_from((tid * 17 + j) & 0xff).unwrap_or(0);
-                        b.write_all_at(&w.0, off).expect("MT 128K write");
-                        b.read_exact_at(&mut r.0, off).expect("MT 128K read");
-                        assert_eq!(r.0[0], w.0[0]);
+                        let off = (slot * chunk_128k) as u64;
+                        w[0] = u8::try_from((tid * 17 + j) & 0xff).unwrap_or(0);
+                        b.write_all_at(w, off).expect("MT 128K write");
+                        b.read_exact_at(r, off).expect("MT 128K read");
+                        assert_eq!(r[0], w[0]);
                     }
                 }));
             }

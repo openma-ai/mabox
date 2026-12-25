@@ -1348,7 +1348,9 @@ mod tests {
             if done {
                 break code;
             }
-            notify.notified().await;
+            tokio::time::timeout(std::time::Duration::from_secs(2), notify.notified())
+                .await
+                .expect("live exec stream waiter timed out before completion");
         };
 
         assert_eq!(final_exit, Some(0));

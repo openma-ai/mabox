@@ -10507,6 +10507,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn lsm_prune_history_uses_persisted_terminal_at_and_restart_counters_with_external_audit_sink_issue_145()
      {
         let dir = std::env::temp_dir().join(format!(
@@ -10516,8 +10517,97 @@ mod tests {
         ));
         let mut lsm = LsmStore::open(&dir).expect("open lsm");
         let node = NodeId::new("node-ext-1").expect("node");
-        lsm.heartbeat_with_metrics(&node, NodeHeartbeatMetrics::default(), 1_000)
-            .expect("hb");
+        let node_idle = NodeId::new("node-ext-idle").expect("node idle");
+        let node_reattach = NodeId::new("node-ext-reattach").expect("node reattach");
+        for nid in [&node, &node_idle, &node_reattach] {
+            lsm.heartbeat_with_metrics(nid, NodeHeartbeatMetrics::default(), 1_000)
+                .expect("hb");
+        }
+        // Zero-sandbox restart & reattach must NOT stamp last_unexpected_restart_unix_ms
+        // (kills `failed_sandboxes > 0` -> `>=` and `failed_closed_count > 0` -> `>=`/`==`).
+        assert_eq!(
+            lsm.reconcile_node_restart_at(&node_idle, 1_500)
+                .expect("zero restart"),
+            0
+        );
+        let zero_reattach = lsm
+            .reconcile_node_reattach(&node_idle, &[], 1_600)
+            .expect("zero reattach");
+        assert_eq!(zero_reattach.failed_closed_count, 0);
+        let idle_after_zero = lsm
+            .load()
+            .expect("load zero")
+            .nodes
+            .into_iter()
+            .find(|n| n.id == "node-ext-idle")
+            .expect("idle node");
+        assert_eq!(idle_after_zero.unexpected_restart_count, 0);
+        assert_eq!(idle_after_zero.last_unexpected_restart_unix_ms, None);
+
+        // Fail-closed reattach with 1 active sandbox MUST increment persisted restart counter
+        // (kills `failed_closed_count > 0` -> `<` in LsmStore::reconcile_node_reattach).
+        let reattach_key = SandboxKey::new(
+            "acme",
+            mabox_core::SandboxId::new("sb-ext-reattach").expect("sb"),
+        )
+        .expect("key");
+        let cr_re = lsm
+            .create_with_policy(
+                &CreateRequest {
+                    key: reattach_key.clone(),
+                    spec: mabox_core::SandboxSpec {
+                        image_ref: "/rootfs.ext4".into(),
+                        vcpu_count: 1,
+                        memory_mib: 256,
+                        hard_ttl: None,
+                        lease_ttl: None,
+                        renewal_window: std::time::Duration::from_secs(30),
+                    },
+                    idempotency_key: IdempotencyKey::new("cr-ext-re").expect("idem"),
+                    now_unix_ms: 1_000,
+                },
+                &SandboxPolicy::default(),
+            )
+            .expect("create re");
+        let as_re = lsm
+            .assign_node(
+                &reattach_key,
+                &node_reattach,
+                cr_re.sandbox.revision,
+                &IdempotencyKey::new("as-ext-re").expect("idem"),
+            )
+            .expect("assign re");
+        lsm.apply_node_event_at(
+            &reattach_key,
+            &NodeEvent {
+                operation_id: as_re.operation_id,
+                sandbox: reattach_key.sandbox.as_str().to_owned(),
+                generation: as_re.generation,
+                fence_token: as_re.fence_token,
+                observed: SandboxStateWire::Running,
+                checkpoint: None,
+                error: None,
+                attestation: None,
+            },
+            2_000,
+        )
+        .expect("running re");
+        let fail_reattach = lsm
+            .reconcile_node_reattach(&node_reattach, &[], 2_500)
+            .expect("fail reattach");
+        assert_eq!(fail_reattach.failed_closed_count, 1);
+        let reattach_node_after = lsm
+            .load()
+            .expect("load reattach")
+            .nodes
+            .into_iter()
+            .find(|n| n.id == "node-ext-reattach")
+            .expect("reattach node");
+        assert_eq!(reattach_node_after.unexpected_restart_count, 1);
+        assert_eq!(
+            reattach_node_after.last_unexpected_restart_unix_ms,
+            Some(2_500)
+        );
 
         let key = SandboxKey::new("acme", mabox_core::SandboxId::new("sb-ext-1").expect("sb"))
             .expect("key");

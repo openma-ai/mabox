@@ -634,6 +634,37 @@ fn instance_name_matches_pool(name: &str, pool: &str) -> bool {
         || lower_name.contains(&format!("-{lower_pool}-"))
 }
 
+fn collect_other_known_pools<'a>(
+    control_state: &'a ControlState,
+    target_pool: Option<&str>,
+) -> HashSet<&'a str> {
+    target_pool.map_or_default(|target| {
+        let mut pools = HashSet::new();
+        for p in control_state
+            .nodes
+            .iter()
+            .map(crate::PersistedNode::pool_id)
+            .chain(
+                control_state
+                    .sandboxes
+                    .iter()
+                    .map(crate::PersistedSandbox::pool_id),
+            )
+            .chain(
+                control_state
+                    .rollouts
+                    .iter()
+                    .map(|ro| crate::normalize_pool_id(&ro.pool)),
+            )
+        {
+            if p != target && p != "default" {
+                pools.insert(p);
+            }
+        }
+        pools
+    })
+}
+
 impl AutoscalerState {
     /// Creates an empty autoscaler state with no tracked idle timestamps.
     #[must_use]
@@ -680,28 +711,7 @@ impl AutoscalerState {
             .iter()
             .map(|node| (node.id.as_str(), node.pool_id()))
             .collect();
-        let other_known_pools: HashSet<&str> = target_pool.map_or_default(|target| {
-            let mut pools = HashSet::new();
-            for node in &control_state.nodes {
-                let p = node.pool_id();
-                if p != target && p != "default" {
-                    pools.insert(p);
-                }
-            }
-            for sb in &control_state.sandboxes {
-                let p = sb.pool_id();
-                if p != target && p != "default" {
-                    pools.insert(p);
-                }
-            }
-            for ro in &control_state.rollouts {
-                let p = crate::normalize_pool_id(&ro.pool);
-                if p != target && p != "default" {
-                    pools.insert(p);
-                }
-            }
-            pools
-        });
+        let other_known_pools = collect_other_known_pools(control_state, target_pool);
         // Exclude cloud instances that belong to a DIFFERENT pool in `control_state`
         // (including unregistered booting VMs whose name/zone identifies another pool)
         // so one pool's autoscaler never deletes or counts another pool's VMs.
@@ -1388,7 +1398,7 @@ impl AutoscalerState {
                         scale_down_nodes.push(name);
                     }
                 }
-            } else if current_count.saturating_sub(scale_down_nodes.len()) > policy.min_nodes {
+            } else {
                 let max_stuck_removable = current_count
                     .saturating_sub(policy.min_nodes)
                     .saturating_sub(scale_down_nodes.len());
@@ -1582,28 +1592,7 @@ impl AutoscalerState {
             .iter()
             .map(|node| (node.id.as_str(), node.pool_id()))
             .collect();
-        let other_known_pools: HashSet<&str> = target_pool.map_or_default(|target| {
-            let mut pools = HashSet::new();
-            for node in &control_state.nodes {
-                let p = node.pool_id();
-                if p != target && p != "default" {
-                    pools.insert(p);
-                }
-            }
-            for sb in &control_state.sandboxes {
-                let p = sb.pool_id();
-                if p != target && p != "default" {
-                    pools.insert(p);
-                }
-            }
-            for ro in &control_state.rollouts {
-                let p = crate::normalize_pool_id(&ro.pool);
-                if p != target && p != "default" {
-                    pools.insert(p);
-                }
-            }
-            pools
-        });
+        let other_known_pools = collect_other_known_pools(control_state, target_pool);
         let pool_instances: Vec<&CloudWorkerInstance> = instances
             .iter()
             .filter(|inst| {
@@ -1711,14 +1700,10 @@ impl AutoscalerState {
                 (None, Some(tenant)) => {
                     // Booting VM pinned to `tenant`: count its expected capacity ONLY for `tenant`
                     // if it has not exceeded `BOOT_GRACE_MS` without registering a heartbeat.
-                    let first_seen_ms = if inst.created_unix_ms > 0 {
-                        inst.created_unix_ms
-                    } else {
-                        *self
-                            .idle_since_ms
-                            .entry(inst.name.clone())
-                            .or_insert(now_unix_ms)
-                    };
+                    let first_seen_ms = *self
+                        .idle_since_ms
+                        .entry(inst.name.clone())
+                        .or_insert(now_unix_ms);
                     if mabox_core::fsm::rollout::evaluate_booting_vm_grace(
                         inst.created_unix_ms,
                         first_seen_ms,
@@ -7878,6 +7863,161 @@ mod tests {
             d_mem.scale_down_nodes.is_empty(),
             "next_spare_mem (2192 MiB) < headroom_memory_mib (4096 MiB) must block scale-down"
         );
+        // Exact equality (2192 == 2192) allows scale-down (kills `< -> <=` on next_spare_mem).
+        let exact_mem_policy = AutoscalerPolicy {
+            headroom_memory_mib: 2_192,
+            ..mem_policy.clone()
+        };
+        let d_mem_exact = mem_as.reconcile(&exact_mem_policy, &mem_st, &mem_instances, 26_000);
+        assert_eq!(
+            d_mem_exact.scale_down_nodes,
+            vec!["mabox-worker-m2".to_owned()]
+        );
+
+        // Preempting active node with 0 pending sandboxes & current_count > min_nodes MUST block
+        // idle scale-down (kills both `&&` -> `||` mutants on lines 1408-1409).
+        let mut preempt_plane = ControlPlane::new(MemoryStore::default());
+        preempt_plane
+            .heartbeat_with_metrics(
+                NodeId::new("mabox-worker-pr1").expect("pr1"),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 8,
+                    capacity_memory_mib: 16_384,
+                    physical_cpu: 8,
+                    physical_memory_mib: 16_384,
+                    preempting: true,
+                    ..NodeHeartbeatMetrics::default()
+                },
+                10_000,
+            )
+            .expect("hb pr1");
+        preempt_plane
+            .heartbeat_with_metrics(
+                NodeId::new("mabox-worker-pr2").expect("pr2"),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 8,
+                    capacity_memory_mib: 16_384,
+                    physical_cpu: 8,
+                    physical_memory_mib: 16_384,
+                    ..NodeHeartbeatMetrics::default()
+                },
+                10_000,
+            )
+            .expect("hb pr2");
+        let preempt_policy = AutoscalerPolicy {
+            min_nodes: 1,
+            max_nodes: 4,
+            node_vcpu: 8,
+            node_memory_mib: 16_384,
+            idle_cooldown_ms: 1_000,
+            ..AutoscalerPolicy::default()
+        };
+        let preempt_instances = vec![
+            make_instance("mabox-worker-pr1", 1_000),
+            make_instance("mabox-worker-pr2", 1_000),
+        ];
+        let mut preempt_as = AutoscalerState::new();
+        let preempt_st = preempt_plane.state().expect("st-preempt");
+        let _ = preempt_as.reconcile(&preempt_policy, &preempt_st, &preempt_instances, 20_000);
+        let d_preempt =
+            preempt_as.reconcile(&preempt_policy, &preempt_st, &preempt_instances, 25_000);
+        assert!(
+            d_preempt.scale_down_nodes.is_empty(),
+            "preempting node must block idle scale-down even when pending==0 and count>min_nodes"
+        );
+
+        // Single-dimension post-scale-down utilization hysteresis checks (CPU-only, Mem-only, GPU-only):
+        // kills all three `||` -> `&&` mutants AND `next_spare_gpus < headroom_gpus` -> `>`.
+        for (tag, sb_cpu, sb_mem, sb_gpu, cap_gpu, expect_blocked) in [
+            ("cpu-only", 6_u8, 1_024_u32, 0_u8, 0_u32, true),
+            ("mem-only", 1, 12_288, 0, 0, true),
+            ("gpu-only", 1, 1_024, 1, 1, true),
+            ("gpu-spare-ok", 1, 1_024, 0, 1, false),
+        ] {
+            let mut dim_plane = ControlPlane::new(MemoryStore::default());
+            for nid in ["mabox-worker-dim1", "mabox-worker-dim2"] {
+                dim_plane
+                    .heartbeat_with_metrics(
+                        NodeId::new(nid).expect("dim"),
+                        NodeHeartbeatMetrics {
+                            capacity_cpu: 8,
+                            capacity_memory_mib: 16_384,
+                            physical_cpu: 8,
+                            physical_memory_mib: 16_384,
+                            capacity_gpus: cap_gpu,
+                            ..NodeHeartbeatMetrics::default()
+                        },
+                        10_000,
+                    )
+                    .expect("hb dim");
+            }
+            let dk = test_key("acme", &format!("sb-{tag}"));
+            let dc = dim_plane
+                .create_with_policy(
+                    CreateRequest {
+                        key: dk.clone(),
+                        spec: test_spec(sb_cpu, sb_mem),
+                        idempotency_key: IdempotencyKey::new(format!("cr-{tag}")).expect("idem"),
+                        now_unix_ms: 10_000,
+                    },
+                    crate::SandboxPolicy {
+                        gpu_count: sb_gpu,
+                        ..crate::SandboxPolicy::default()
+                    },
+                )
+                .expect("create dim");
+            let da = dim_plane
+                .assign_node(
+                    &dk,
+                    &NodeId::new("mabox-worker-dim1").expect("d1"),
+                    dc.sandbox.revision,
+                    IdempotencyKey::new(format!("as-{tag}")).expect("idem"),
+                )
+                .expect("assign dim");
+            dim_plane
+                .apply_node_event(
+                    &dk,
+                    NodeEvent {
+                        operation_id: da.operation_id,
+                        sandbox: dk.sandbox.as_str().to_owned(),
+                        generation: da.generation,
+                        fence_token: da.fence_token,
+                        observed: SandboxStateWire::Running,
+                        checkpoint: None,
+                        error: None,
+                        attestation: None,
+                    },
+                )
+                .expect("run dim");
+            let dim_policy = AutoscalerPolicy {
+                min_nodes: 1,
+                max_nodes: 4,
+                node_vcpu: 8,
+                node_memory_mib: 16_384,
+                node_gpus: cap_gpu,
+                headroom_vcpu: 0,
+                headroom_memory_mib: 0,
+                headroom_gpus: 0,
+                scale_up_utilization_pct: 80,
+                scale_down_hysteresis_pct: 15,
+                idle_cooldown_ms: 1_000,
+                ..AutoscalerPolicy::default()
+            };
+            let dim_insts = vec![
+                make_instance("mabox-worker-dim1", 1_000),
+                make_instance("mabox-worker-dim2", 1_000),
+            ];
+            let mut dim_as = AutoscalerState::new();
+            let dim_st = dim_plane.state().expect("dim st");
+            let _ = dim_as.reconcile(&dim_policy, &dim_st, &dim_insts, 20_000);
+            let d_dim = dim_as.reconcile(&dim_policy, &dim_st, &dim_insts, 25_000);
+            assert_eq!(
+                d_dim.scale_down_nodes.is_empty(),
+                expect_blocked,
+                "case {tag}: expected scale_down blocked={expect_blocked}, got {:?}",
+                d_dim.scale_down_nodes
+            );
+        }
 
         // Active-demand headroom gating (`total_active_sandboxes > 0` in AutoscalerState::reconcile):
         // (a) 0 active + 0 pending with min_nodes=0 and headroom_vcpu=4 must NOT scale up (kills == / >=);
@@ -7964,6 +8104,55 @@ mod tests {
         assert_eq!(
             d_active.scale_up_count, 1,
             "1 active sandbox leaving 2 < 4 headroom_vcpu must trigger headroom scale-up"
+        );
+
+        // (c) 1 schedulable pending sandbox (4 vCPU) fitting on 1 idle 8-vCPU node (unfit_cpu == 0,
+        // total_active_sandboxes == 0) with headroom_vcpu=6 requires 4+6=10 > 8 -> MUST scale up
+        // (kills `schedulable_pending_count > 0` -> `<` in AutoscalerState::reconcile).
+        let mut fit_pend_plane = ControlPlane::new(MemoryStore::default());
+        fit_pend_plane
+            .heartbeat_with_metrics(
+                NodeId::new("mabox-worker-p1").expect("p1"),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 8,
+                    capacity_memory_mib: 16_384,
+                    physical_cpu: 8,
+                    physical_memory_mib: 16_384,
+                    ..NodeHeartbeatMetrics::default()
+                },
+                30_000,
+            )
+            .expect("hb p1");
+        fit_pend_plane
+            .create(CreateRequest {
+                key: test_key("acme", "sb-fit-pend"),
+                spec: test_spec(4, 2_048),
+                idempotency_key: IdempotencyKey::new("cr-fit-pend").expect("idem"),
+                now_unix_ms: 30_000,
+            })
+            .expect("create fit pend");
+        let fit_pend_policy = AutoscalerPolicy {
+            min_nodes: 1,
+            max_nodes: 4,
+            node_vcpu: 8,
+            node_memory_mib: 16_384,
+            headroom_vcpu: 6,
+            headroom_memory_mib: 0,
+            headroom_gpus: 0,
+            scale_up_utilization_pct: 95,
+            scale_down_hysteresis_pct: 15,
+            ..AutoscalerPolicy::default()
+        };
+        let mut fit_pend_as = AutoscalerState::new();
+        let d_fit_pend = fit_pend_as.reconcile(
+            &fit_pend_policy,
+            &fit_pend_plane.state().expect("fit-pend"),
+            &[make_instance("mabox-worker-p1", 1_000)],
+            40_000,
+        );
+        assert_eq!(
+            d_fit_pend.scale_up_count, 1,
+            "fitting pending sandbox (4 vCPU) + 6 headroom > 8 spare must trigger scale-up even with 0 active sandboxes"
         );
     }
 
@@ -8143,5 +8332,42 @@ mod tests {
                 .contains(&"foreign-sb-pool-vm-1".to_owned())
         );
         assert_eq!(d.scale_up_count, 0);
+
+        // Directly verify collect_other_known_pools excludes both target and "default" while
+        // collecting foreign pools from nodes, sandboxes, and rollouts.
+        let mut pool_state = st.clone();
+        pool_state.nodes.push(crate::PersistedNode {
+            id: "def-node-1".to_owned(),
+            pool: "default".to_owned(),
+            ..pool_state.nodes[0].clone()
+        });
+        pool_state.rollouts.push(crate::RolloutRecord {
+            rollout_id: "ro-foreign".to_owned(),
+            pool: "foreign-ro-pool".to_owned(),
+            from_release_id: "v1".to_owned(),
+            target_release_id: "v2".to_owned(),
+            requested_strategy: crate::RolloutStrategy::SurgeAndDrain,
+            effective_strategy: crate::RolloutStrategy::SurgeAndDrain,
+            phase: crate::RolloutPhase::WorkerWaves,
+            status: crate::RolloutStatus::Running,
+            waves: Vec::new(),
+            current_wave_index: 0,
+            slo_guardrails: crate::SloGuardrails::default(),
+            auto_promote: true,
+            auto_rollback: true,
+            max_surge: 1,
+            drain_deadline_ms: 60_000,
+            last_slo_report: None,
+            rollback_reason: None,
+            created_unix_ms: 1_000,
+            updated_unix_ms: 1_000,
+            completed_unix_ms: None,
+        });
+        let others = collect_other_known_pools(&pool_state, Some("pt-pool"));
+        assert!(others.contains("foreign-node-pool"));
+        assert!(others.contains("foreign-sb-pool"));
+        assert!(others.contains("foreign-ro-pool"));
+        assert!(!others.contains("pt-pool"));
+        assert!(!others.contains("default"));
     }
 }

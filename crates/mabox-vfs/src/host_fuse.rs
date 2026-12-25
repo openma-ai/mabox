@@ -509,9 +509,13 @@ mod tests {
             body.extend_from_slice(&7_u32.to_ne_bytes());
             body.extend_from_slice(&40_u32.to_ne_bytes());
             body.extend_from_slice(&65_536_u32.to_ne_bytes());
-            body.extend_from_slice(&(init_flags::FUSE_ASYNC_READ as u32).to_ne_bytes());
-            let len = u32::try_from(FUSE_IN_HEADER_LEN + body.len()).unwrap();
-            req.extend_from_slice(&len.to_ne_bytes());
+            body.extend_from_slice(
+                &u32::try_from(init_flags::FUSE_ASYNC_READ)
+                    .unwrap()
+                    .to_ne_bytes(),
+            );
+            let init_len = u32::try_from(FUSE_IN_HEADER_LEN + body.len()).unwrap();
+            req.extend_from_slice(&init_len.to_ne_bytes());
             req.extend_from_slice(&opcode::FUSE_INIT.to_ne_bytes());
             req.extend_from_slice(&1_u64.to_ne_bytes());
             req.extend_from_slice(&0_u64.to_ne_bytes());
@@ -521,25 +525,25 @@ mod tests {
 
             // Trigger 1 cached open + 1 userspace read to verify HostFuseMount::stats().
             let mut lookup = Vec::new();
-            let lname = b"a.txt\0";
-            let llen = u32::try_from(FUSE_IN_HEADER_LEN + lname.len()).unwrap();
-            lookup.extend_from_slice(&llen.to_ne_bytes());
+            let lookup_name = b"a.txt\0";
+            let lookup_len = u32::try_from(FUSE_IN_HEADER_LEN + lookup_name.len()).unwrap();
+            lookup.extend_from_slice(&lookup_len.to_ne_bytes());
             lookup.extend_from_slice(&opcode::FUSE_LOOKUP.to_ne_bytes());
             lookup.extend_from_slice(&2_u64.to_ne_bytes());
             lookup.extend_from_slice(&crate::engine::ROOT_INO.to_ne_bytes());
             lookup.extend_from_slice(&[0_u8; 16]);
-            lookup.extend_from_slice(lname);
+            lookup.extend_from_slice(lookup_name);
             let lreply = session.handle_frame(&lookup).unwrap();
             let ino = u64::from_ne_bytes(lreply[16..24].try_into().unwrap());
 
-            let mut open = Vec::new();
-            let olen = u32::try_from(FUSE_IN_HEADER_LEN + 8).unwrap();
-            open.extend_from_slice(&olen.to_ne_bytes());
-            open.extend_from_slice(&opcode::FUSE_OPEN.to_ne_bytes());
-            open.extend_from_slice(&3_u64.to_ne_bytes());
-            open.extend_from_slice(&ino.to_ne_bytes());
-            open.extend_from_slice(&[0_u8; 24]);
-            let _ = session.handle_frame(&open);
+            let mut open_frame = Vec::new();
+            let open_len = u32::try_from(FUSE_IN_HEADER_LEN + 8).unwrap();
+            open_frame.extend_from_slice(&open_len.to_ne_bytes());
+            open_frame.extend_from_slice(&opcode::FUSE_OPEN.to_ne_bytes());
+            open_frame.extend_from_slice(&3_u64.to_ne_bytes());
+            open_frame.extend_from_slice(&ino.to_ne_bytes());
+            open_frame.extend_from_slice(&[0_u8; 24]);
+            let _ = session.handle_frame(&open_frame);
 
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let mount = HostFuseMount {
@@ -561,6 +565,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "requires Linux 6.9+ kernel, /dev/fuse, and CAP_SYS_ADMIN"]
+    #[allow(clippy::too_many_lines)]
     fn linux_kernel_fuse_passthrough_zero_userspace_reads_and_clean_backing_close() {
         use std::fs::{self, File};
         use std::io::Read as _;
@@ -651,7 +656,7 @@ mod tests {
             "FUSE_PASSTHROUGH reads must invoke ZERO userspace FUSE_READs (before={before:?}, after={after:?})"
         );
         assert!(after.passthrough_opens >= before.passthrough_opens + 2);
-        assert!(after.passthrough_backing_reuses >= before.passthrough_backing_reuses + 1);
+        assert!(after.passthrough_backing_reuses > before.passthrough_backing_reuses);
         assert_eq!(after.backing_opens, after.backing_closes);
         drop(mount);
 

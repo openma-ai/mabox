@@ -4875,4 +4875,29 @@ ens4\t0000800A\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n";
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn tap_network_config_from_env_clamps_return_delay_issue_145() {
+        if std::env::var("MABOX_TEST_TAP_ENV_CHILD").ok().as_deref() == Some("1") {
+            let cfg = TapNetworkConfig::from_env().expect("from_env");
+            assert_eq!(cfg.pool.return_delay_ms, 60_000);
+            return;
+        }
+        let exe = std::env::current_exe().expect("current_exe");
+        let out = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "tap_network::tests::tap_network_config_from_env_clamps_return_delay_issue_145",
+            ])
+            .env("MABOX_TEST_TAP_ENV_CHILD", "1")
+            .env("MABOX_TAP_RETURN_DELAY_MS", u64::MAX.to_string())
+            .output()
+            .expect("spawn child test");
+        assert!(
+            out.status.success(),
+            "tap_network_config_from_env child failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

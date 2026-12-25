@@ -1100,19 +1100,24 @@ mod tests {
         let tracker = TemplateHeatTracker::default();
         assert_eq!(tracker.record_launch("acme", "t1", 1_000), 1);
         assert_eq!(tracker.tracked_template_count(), 1);
-        // Exact TEMPLATE_HEAT_WINDOW_MS boundary keeps the launch (cutoff == ts -> not expired).
+        // Exact TEMPLATE_HEAT_WINDOW_MS boundary keeps the launch (cutoff == ts -> not expired)
+        // in both `heat()` and `record_launch()` (kills `< -> <=` on both).
         assert_eq!(
             tracker.heat("acme", "t1", 1_000 + TEMPLATE_HEAT_WINDOW_MS),
             1
         );
+        assert_eq!(
+            tracker.record_launch("acme", "t1", 1_000 + TEMPLATE_HEAT_WINDOW_MS),
+            2
+        );
         // Recording a launch on another template past t1's expiry reaps t1 inside record_launch.
         assert_eq!(
-            tracker.record_launch("acme", "t2", 1_000 + TEMPLATE_HEAT_WINDOW_MS + 1),
+            tracker.record_launch("acme", "t2", 1_000 + 2 * TEMPLATE_HEAT_WINDOW_MS + 1),
             1
         );
         assert_eq!(tracker.tracked_template_count(), 1);
         assert_eq!(
-            tracker.heat("acme", "t2", 1_000 + 2 * TEMPLATE_HEAT_WINDOW_MS + 2),
+            tracker.heat("acme", "t2", 1_000 + 3 * TEMPLATE_HEAT_WINDOW_MS + 2),
             0
         );
         assert_eq!(tracker.tracked_template_count(), 0);

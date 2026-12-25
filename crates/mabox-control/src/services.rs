@@ -2983,8 +2983,9 @@ mod tests {
         let plan_exact = idle_hub.compute_reconcile_plan(40_000, 5_000, 10_000);
         assert_eq!(plan_exact.drain.len(), 1);
 
-        // Verify scale_down_stabilization_window_ms & scale_down_idle_ms exact upper-bound acceptance.
+        // Verify max_replicas, scale_down_stabilization_window_ms & scale_down_idle_ms exact upper-bound acceptance.
         let at_max = ServiceScalingPolicy {
+            max_replicas: MAX_SERVICE_REPLICAS,
             scale_down_stabilization_window_ms: MAX_SCALE_DOWN_STABILIZATION_MS,
             scale_down_idle_ms: MAX_SCALE_DOWN_IDLE_MS,
             ..ServiceScalingPolicy::default()

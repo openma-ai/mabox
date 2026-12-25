@@ -239,18 +239,14 @@ impl TemplateHeatTracker {
             guard.remove(&key);
             return 0;
         }
-        let resolved = match guard.get(&key).copied() {
+        let (resolved, ts) = match guard.get(&key).copied() {
             Some((prev, last_up_ms))
                 if raw_desired < prev
                     && now_unix_ms.saturating_sub(last_up_ms) < PREWARM_SCALE_DOWN_HOLD_MS =>
             {
-                prev
+                (prev, last_up_ms)
             }
-            _ => raw_desired,
-        };
-        let ts = match guard.get(&key).copied() {
-            Some((prev, last_up_ms)) if resolved == prev && raw_desired < prev => last_up_ms,
-            _ => now_unix_ms,
+            _ => (raw_desired, now_unix_ms),
         };
         guard.insert(key, (resolved, ts));
         resolved
@@ -1088,6 +1084,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn prewarm_zero_disables_hysteresis_holds_and_reaps_offline_entries_issue_145() {
         let mut tmpl = make_ready_template(true, Some(0));
         assert_eq!(
@@ -1103,6 +1100,11 @@ mod tests {
         let tracker = TemplateHeatTracker::default();
         assert_eq!(tracker.record_launch("acme", "t1", 1_000), 1);
         assert_eq!(tracker.tracked_template_count(), 1);
+        // Exact TEMPLATE_HEAT_WINDOW_MS boundary keeps the launch (cutoff == ts -> not expired).
+        assert_eq!(
+            tracker.heat("acme", "t1", 1_000 + TEMPLATE_HEAT_WINDOW_MS),
+            1
+        );
         // Recording a launch on another template past t1's expiry reaps t1 inside record_launch.
         assert_eq!(
             tracker.record_launch("acme", "t2", 1_000 + TEMPLATE_HEAT_WINDOW_MS + 1),
@@ -1144,6 +1146,37 @@ mod tests {
         assert_eq!(
             tracker.stabilize_desired_replicas("acme", "t1", 1, 70_000),
             1
+        );
+        // Equal raw_desired == prev refreshes the hold timestamp (kills < -> <= on raw_desired < prev).
+        assert_eq!(
+            tracker.stabilize_desired_replicas("acme", "t-eq", 3, 10_000),
+            3
+        );
+        assert_eq!(
+            tracker.stabilize_desired_replicas("acme", "t-eq", 3, 50_000),
+            3
+        );
+        assert_eq!(
+            tracker.stabilize_desired_replicas("acme", "t-eq", 1, 80_000),
+            3,
+            "refreshing equal raw_desired at 50s must extend hold through 80s"
+        );
+        // Exact TEMPLATE_HEAT_WINDOW_MS boundary reaps stale latch entries (kills < -> <= on retain).
+        assert_eq!(
+            tracker.stabilize_desired_replicas(
+                "acme",
+                "t-other",
+                1,
+                50_000 + TEMPLATE_HEAT_WINDOW_MS
+            ),
+            1
+        );
+        assert!(
+            !tracker
+                .latched_replicas
+                .lock()
+                .unwrap()
+                .contains_key(&("acme".to_owned(), "t-eq".to_owned()))
         );
         // Explicit 0 clears latch immediately.
         assert_eq!(

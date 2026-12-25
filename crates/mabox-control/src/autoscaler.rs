@@ -2297,6 +2297,14 @@ fn env_bool(name: &str, default: bool) -> bool {
     })
 }
 
+fn clamp_env_hysteresis_pct(scale_up_utilization_pct: u8, raw_hysteresis: u8) -> u8 {
+    if scale_up_utilization_pct == 0 {
+        raw_hysteresis
+    } else {
+        raw_hysteresis.min(scale_up_utilization_pct.saturating_sub(1))
+    }
+}
+
 impl AutoscalerPolicy {
     /// Parses a cloud-agnostic [`AutoscalerPolicy`] from `MABOX_AUTOSCALER_*` environment
     /// variables, optionally inferring default `(node_vcpu, node_memory_mib)` from
@@ -2358,11 +2366,8 @@ impl AutoscalerPolicy {
             .and_then(|v| v.trim().parse::<u8>().ok())
             .unwrap_or(defaults.scale_down_hysteresis_pct)
             .min(100);
-        let scale_down_hysteresis_pct = if scale_up_utilization_pct == 0 {
-            raw_hysteresis
-        } else {
-            raw_hysteresis.min(scale_up_utilization_pct.saturating_sub(1))
-        };
+        let scale_down_hysteresis_pct =
+            clamp_env_hysteresis_pct(scale_up_utilization_pct, raw_hysteresis);
         Self {
             min_nodes,
             max_nodes: max_nodes.max(min_nodes),
@@ -7456,6 +7461,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn parse_machine_vcpu_and_memory_handles_custom_standard_gpu_and_fails_closed_issue_145() {
         assert_eq!(
             parse_machine_vcpu_and_memory("n2-custom-6-12288"),
@@ -7544,6 +7550,127 @@ mod tests {
             ..AutoscalerPolicy::default()
         };
         assert!(invalid_pol.validate().is_err());
+
+        // Verify AutoscalerPolicy::from_env uses machine_type inference (kills -> Default::default())
+        // and clamp_env_hysteresis_pct handles scale_up == 0 vs > 0.
+        let env_pol = AutoscalerPolicy::from_env("n2-custom-6-12288");
+        assert_eq!(env_pol.node_vcpu, 6);
+        assert_eq!(env_pol.node_memory_mib, 12_288);
+        assert_eq!(clamp_env_hysteresis_pct(0, 20), 20);
+        assert_eq!(clamp_env_hysteresis_pct(80, 90), 79);
+        assert_eq!(clamp_env_hysteresis_pct(80, 15), 15);
+
+        // Verify MultiPoolAutoscaler::apply_hybrid_tiers applies primary scale_down_hysteresis_pct
+        // as target_headroom_pct on drain-back (blocking drain onto 72% primary when 80-15=65%).
+        let mut hybrid_plane = ControlPlane::new(MemoryStore::default());
+        let prim_node = NodeId::new("hyb-prim-1").expect("prim");
+        let spill_node = NodeId::new("hyb-spill-1").expect("spill");
+        hybrid_plane
+            .heartbeat_with_metrics(
+                prim_node,
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 16,
+                    capacity_memory_mib: 32_768,
+                    physical_cpu: 16,
+                    physical_memory_mib: 32_768,
+                    host_memory_used_pct: 72,
+                    pool: "primary".to_owned(),
+                    ..NodeHeartbeatMetrics::default()
+                },
+                10_000,
+            )
+            .expect("hb prim");
+        hybrid_plane
+            .heartbeat_with_metrics(
+                spill_node.clone(),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 16,
+                    capacity_memory_mib: 32_768,
+                    physical_cpu: 16,
+                    physical_memory_mib: 32_768,
+                    host_memory_used_pct: 20,
+                    pool: "spillover".to_owned(),
+                    ..NodeHeartbeatMetrics::default()
+                },
+                10_000,
+            )
+            .expect("hb spill");
+        let hyb_sb = test_key("acme", "sb-hyb-1");
+        let hyb_c = hybrid_plane
+            .create_with_policy(
+                CreateRequest {
+                    key: hyb_sb.clone(),
+                    spec: test_spec(2, 2_048),
+                    idempotency_key: IdempotencyKey::new("cr-hyb-1").expect("idem"),
+                    now_unix_ms: 10_000,
+                },
+                crate::SandboxPolicy {
+                    pool: "primary".to_owned(),
+                    fallback_pools: vec!["spillover".to_owned()],
+                    ..crate::SandboxPolicy::default()
+                },
+            )
+            .expect("create hyb");
+        let hyb_a = hybrid_plane
+            .assign_node(
+                &hyb_sb,
+                &spill_node,
+                hyb_c.sandbox.revision,
+                IdempotencyKey::new("as-hyb-1").expect("idem"),
+            )
+            .expect("assign hyb");
+        hybrid_plane
+            .apply_node_event(
+                &hyb_sb,
+                NodeEvent {
+                    operation_id: hyb_a.operation_id,
+                    sandbox: hyb_sb.sandbox.as_str().to_owned(),
+                    generation: hyb_a.generation,
+                    fence_token: hyb_a.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                    attestation: None,
+                },
+            )
+            .expect("run hyb");
+        let mut multi = MultiPoolAutoscaler::new();
+        multi.register_pool(
+            "primary",
+            AutoscalerPolicy {
+                min_nodes: 1,
+                max_nodes: 2,
+                max_host_memory_used_pct: 80,
+                scale_down_hysteresis_pct: 15,
+                ..AutoscalerPolicy::default()
+            },
+            Box::new(StaticPoolDriver::new(
+                vec!["hyb-prim-1".to_owned()],
+                "us-central1-a",
+                "n4-standard-8",
+            )),
+        );
+        multi.register_pool(
+            "spillover",
+            AutoscalerPolicy {
+                min_nodes: 0,
+                max_nodes: 2,
+                ..AutoscalerPolicy::default()
+            },
+            Box::new(StaticPoolDriver::new(
+                vec!["hyb-spill-1".to_owned()],
+                "us-central1-a",
+                "n4-standard-8",
+            )),
+        );
+        multi.register_hybrid_tier(HybridTierPolicy::new("primary", "spillover"));
+        let decisions = multi
+            .reconcile_all(&hybrid_plane.state().expect("st"), 10_500)
+            .expect("reconcile_all");
+        assert!(
+            !decisions["spillover"].trigger_rebalance,
+            "72% primary exceeds 80%-15%=65% hysteresis drain-back ceiling, so spillover must NOT drain back yet"
+        );
     }
 
     #[test]
@@ -7668,6 +7795,86 @@ mod tests {
             d_stuck.scale_down_nodes,
             vec!["mabox-worker-stuck-1".to_owned()],
             "stuck booting VM blocking schedulable pending sandbox at min_nodes==max_nodes==1 must be reaped"
+        );
+
+        // Memory-headroom-only guard (CPU & utilization safe, next_spare_mem strictly < headroom_memory_mib):
+        // kills `next_spare_mem < policy.headroom_memory_mib` -> `==` mutant.
+        let mut mem_plane = ControlPlane::new(MemoryStore::default());
+        for (name, cpu, mem) in [
+            ("mabox-worker-m1", 16_u32, 8_192_u64),
+            ("mabox-worker-m2", 16, 8_192),
+        ] {
+            mem_plane
+                .heartbeat_with_metrics(
+                    NodeId::new(name).expect("node"),
+                    NodeHeartbeatMetrics {
+                        capacity_cpu: cpu,
+                        capacity_memory_mib: mem,
+                        physical_cpu: cpu,
+                        physical_memory_mib: mem,
+                        ..NodeHeartbeatMetrics::default()
+                    },
+                    10_000,
+                )
+                .expect("hb");
+        }
+        let sb_mem = test_key("acme", "sb-mem-heavy");
+        let cr_mem = mem_plane
+            .create(CreateRequest {
+                key: sb_mem.clone(),
+                spec: test_spec(1, 6_000),
+                idempotency_key: IdempotencyKey::new("cr-mem-heavy").expect("idem"),
+                now_unix_ms: 10_000,
+            })
+            .expect("create");
+        let as_mem = mem_plane
+            .assign_node(
+                &sb_mem,
+                &NodeId::new("mabox-worker-m1").expect("m1"),
+                cr_mem.sandbox.revision,
+                IdempotencyKey::new("as-mem-heavy").expect("idem"),
+            )
+            .expect("assign");
+        mem_plane
+            .apply_node_event(
+                &sb_mem,
+                NodeEvent {
+                    operation_id: as_mem.operation_id,
+                    sandbox: sb_mem.sandbox.as_str().to_owned(),
+                    generation: as_mem.generation,
+                    fence_token: as_mem.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                    attestation: None,
+                },
+            )
+            .expect("running");
+        let mem_policy = AutoscalerPolicy {
+            min_nodes: 1,
+            max_nodes: 4,
+            node_vcpu: 16,
+            node_memory_mib: 8_192,
+            headroom_vcpu: 0,
+            headroom_memory_mib: 4_096,
+            headroom_gpus: 0,
+            scale_up_utilization_pct: 90,
+            scale_down_hysteresis_pct: 0,
+            idle_cooldown_ms: 1_000,
+            ..AutoscalerPolicy::default()
+        };
+        let mem_instances = vec![
+            make_instance("mabox-worker-m1", 1_000),
+            make_instance("mabox-worker-m2", 1_000),
+        ];
+        let mut mem_as = AutoscalerState::new();
+        let mem_st = mem_plane.state().expect("st-mem");
+        // First tick starts idle timer for m2; second tick past cooldown checks headroom_memory_mib.
+        let _ = mem_as.reconcile(&mem_policy, &mem_st, &mem_instances, 20_000);
+        let d_mem = mem_as.reconcile(&mem_policy, &mem_st, &mem_instances, 25_000);
+        assert!(
+            d_mem.scale_down_nodes.is_empty(),
+            "next_spare_mem (2192 MiB) < headroom_memory_mib (4096 MiB) must block scale-down"
         );
     }
 

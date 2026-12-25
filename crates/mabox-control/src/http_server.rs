@@ -36222,4 +36222,31 @@ mod tests {
             crate::SandboxStateWire::Stopped
         ));
     }
+
+    #[test]
+    fn parse_rebalance_request_parses_overrides_defaults_and_rejects_bad_json_issue_145() {
+        let (cfg, dry) = super::parse_rebalance_request(
+            br#"{"max_host_memory_used_pct": 72, "dry_run": true}"#,
+            crate::MigrationTransport::Peer,
+        )
+        .expect("parse valid");
+        assert_eq!(cfg.max_host_memory_used_pct, 72);
+        assert_eq!(cfg.target_headroom_pct, 5);
+        assert_eq!(cfg.max_high_density_migrations_per_source, 2);
+        assert_eq!(cfg.migration_transport, crate::MigrationTransport::Peer);
+        assert!(dry);
+
+        let (def_cfg, def_dry) =
+            super::parse_rebalance_request(b"   ", crate::MigrationTransport::Auto)
+                .expect("parse empty");
+        assert!(!def_dry);
+        assert_eq!(
+            def_cfg.max_host_memory_used_pct,
+            crate::RebalanceConfig::default().max_host_memory_used_pct
+        );
+
+        assert!(
+            super::parse_rebalance_request(b"{not-json", crate::MigrationTransport::Auto).is_err()
+        );
+    }
 }

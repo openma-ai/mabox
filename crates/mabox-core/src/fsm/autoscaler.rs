@@ -486,6 +486,16 @@ mod tests {
 
         let mut bad = valid;
         bad.scale_up_utilization_pct = 0;
+        bad.scale_down_hysteresis_pct = 100;
+        assert_eq!(bad.validate(), Ok(()));
+
+        let mut bad = valid;
+        bad.scale_up_utilization_pct = 0;
+        bad.scale_down_hysteresis_pct = 101;
+        assert!(bad.validate().is_err());
+
+        let mut bad = valid;
+        bad.scale_up_utilization_pct = 0;
         bad.scale_down_hysteresis_pct = 15;
         assert_eq!(bad.validate(), Ok(()));
 

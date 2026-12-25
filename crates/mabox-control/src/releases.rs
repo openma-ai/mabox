@@ -629,7 +629,6 @@ pub fn evaluate_rollout_slo(
     let mut persisted_restarts_by_node: HashMap<&str, u64> = HashMap::new();
     for node in &state.nodes {
         if v_new_nodes.contains(node.id.as_str())
-            && node.unexpected_restart_count > 0
             && node
                 .last_unexpected_restart_unix_ms
                 .is_some_and(|ts| ts >= rollout.created_unix_ms)
@@ -1509,6 +1508,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn evaluate_rollout_slo_and_prune_history_work_without_in_memory_audit_events_issue_145() {
         let mut state = ControlState::default();
         state.nodes.push(crate::PersistedNode {
@@ -1592,6 +1592,27 @@ mod tests {
         assert_eq!(slo.v_new_ops_failed, 1);
         assert_eq!(slo.v_new_unexpected_restarts, 2);
         assert!(slo.should_rollback);
+
+        // Pre-rollout persisted restarts on a second v2 node AND a v1 node.restarted audit event
+        // MUST NOT inflate v_new_unexpected_restarts (kills && -> || mutants).
+        let mut extra_state = state.clone();
+        let mut stale_v2_node = extra_state.nodes[0].clone();
+        stale_v2_node.id = "v2-node-stale-restart".to_owned();
+        stale_v2_node.unexpected_restart_count = 5;
+        stale_v2_node.last_unexpected_restart_unix_ms = Some(1_000); // < created_unix_ms 2_000
+        extra_state.nodes.push(stale_v2_node);
+        extra_state.audit_events.push(crate::AuditEvent {
+            event_id: "aud-v1-restart".to_owned(),
+            at_unix_ms: 2_500,
+            tenant: "_system".to_owned(),
+            sandbox: "v1-other-node".to_owned(),
+            action: "node.restarted".to_owned(),
+            actor: "control-plane".to_owned(),
+            operation_id: None,
+            details: serde_json::json!({}),
+        });
+        let slo_extra = evaluate_rollout_slo(&extra_state, &ro, None, 3_000);
+        assert_eq!(slo_extra.v_new_unexpected_restarts, 2);
 
         // ControlPlane::prune_history reclaims op-old (terminal_at 500 < cutoff 1000) with empty audit_events!
         let mut store = crate::MemoryStore::default();

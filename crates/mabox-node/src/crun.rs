@@ -8658,9 +8658,13 @@ relative:x:1001:1001::relative/path:/bin/sh
             // Verify resolv.conf was written using resolved host/fallback DNS servers.
             let bundle_resolv = dir.join("work/bundles/sb-crun-pause-304/rootfs/etc/resolv.conf");
             let resolv_body = fs::read_to_string(&bundle_resolv).expect("read resolv.conf");
+            let ns_lines: Vec<&str> = resolv_body
+                .lines()
+                .filter_map(|l| l.strip_prefix("nameserver "))
+                .collect();
             assert!(
-                resolv_body.contains("nameserver "),
-                "expected nameserver entry in {resolv_body:?}"
+                !ns_lines.is_empty() && ns_lines.iter().all(|s| s.parse::<IpAddr>().is_ok()),
+                "expected valid nameserver IP entries in {resolv_body:?}"
             );
 
             // Pause via NodeAgent (exact path used by `mabox pause` and idle `autopause`).

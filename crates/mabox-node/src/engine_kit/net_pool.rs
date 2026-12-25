@@ -177,7 +177,6 @@ pub fn extract_private_ipv4_dns_servers(servers: &[String]) -> Vec<Ipv4Addr> {
     let mut out = Vec::new();
     for raw in servers {
         if let Ok(v4) = raw.parse::<Ipv4Addr>()
-            && is_usable_container_ipv4_dns(v4)
             && (v4.is_private() || is_cgnat_ipv4(v4))
             && !out.contains(&v4)
         {
@@ -1620,9 +1619,7 @@ pub fn render_slot_nftables_rules_with_dns(
         || policy.upstream_proxy.is_some();
     if !l7_enforced && policy.default_egress == NetworkAction::Allow && !policy.allow_private_ips {
         for dns_ip in direct_dns_servers {
-            if is_usable_container_ipv4_dns(*dns_ip)
-                && (dns_ip.is_private() || is_cgnat_ipv4(*dns_ip))
-            {
+            if dns_ip.is_private() || is_cgnat_ipv4(*dns_ip) {
                 let _ = writeln!(
                     out,
                     "    iifname \"{}\" ip daddr {dns_ip} udp dport 53 accept",
@@ -2469,7 +2466,7 @@ nameserver not-an-ip
 
         // 3. Env override accepts valid IPv4 + global IPv6 and rejects loopback/link-local/multicast.
         let env_parsed = parse_dns_servers_override(
-            " 127.0.0.1, ::1, 0.0.0.0, ::, 169.254.169.254, fe80::1, febf::1, ff02::1, 10.1.0.2, 2606:4700:4700::1111, fe00::1 10.1.0.2 ",
+            " 127.0.0.1,::1,0.0.0.0,::,169.254.169.254,fe80::1,febf::1,ff02::1,10.1.0.2,2606:4700:4700::1111,fe00::1 10.1.0.2 ",
         );
         assert_eq!(
             env_parsed,
@@ -2478,6 +2475,12 @@ nameserver not-an-ip
                 "2606:4700:4700::1111".to_owned(),
                 "fe00::1".to_owned(),
             ]
+        );
+        let host_dns = resolve_host_container_dns_servers();
+        assert_ne!(host_dns, Vec::<String>::new());
+        assert!(
+            host_dns.iter().all(|s| s.parse::<IpAddr>().is_ok()),
+            "resolved host DNS must contain valid IPs: {host_dns:?}"
         );
 
         // 4. Resolution priority: env -> primary /etc/resolv.conf -> systemd -> public fallback.
@@ -2693,7 +2696,7 @@ table ip filter {
             DockerForwardPosture::AllowOrAbsent
         );
 
-        // Partial untagged rule (missing return path) must NOT claim installed.
+        // Partial / non-accept / unrelated-interface rules in DOCKER-USER must NOT claim installed.
         let partial_table = "\
 table ip filter {
   chain FORWARD {
@@ -2701,12 +2704,30 @@ table ip filter {
   }
   chain DOCKER-USER {
     iifname \"mbxc*\" accept
+    oifname \"mbxc*\" drop
+    iifname \"other0\" accept
     return
   }
 }
 ";
         assert_eq!(
             parse_ip_filter_forward_posture(partial_table, "mbxc"),
+            DockerForwardPosture::DropNeedsDockerUserPassthrough
+        );
+        let reverse_partial_table = "\
+table ip filter {
+  chain FORWARD {
+    type filter hook forward priority filter; policy drop;
+  }
+  chain DOCKER-USER {
+    iifname \"mbxc*\" drop
+    oifname \"mbxc*\" ct state established,related accept
+    return
+  }
+}
+";
+        assert_eq!(
+            parse_ip_filter_forward_posture(reverse_partial_table, "mbxc"),
             DockerForwardPosture::DropNeedsDockerUserPassthrough
         );
 

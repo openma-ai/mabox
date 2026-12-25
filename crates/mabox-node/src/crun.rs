@@ -64,18 +64,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 #[cfg(target_os = "linux")]
-use crate::engine_kit::probe_docker_forward_state_with_bin;
+use crate::engine_kit::probe_docker_forward_posture_with_bin;
 use crate::engine_kit::{
-    ChunkedTarWriter, CrunRootfsStorageMode, DetachedSandboxRecord, EnginePlatform,
-    EnginePlatformConfig, ErofsBackingSource, ErofsFscacheCapabilities, ErofsFscacheReadiness,
-    ErofsMountMode, PinnedEngineCpus, SharedErofsMountManager, SharedErofsMountStats,
-    UpperdirSnapshotManifest, VethPoolBackend, VethPoolConfig, VethSlotAttachment,
-    VethSlotPoolStats, attach_erofs_fscache_lowerdir, attach_lazy_oci_vfs_lowerdir, clone_tree_cow,
-    copy_tree_cow_with_hides, discover_static_pause_bin, extract_private_ipv4_dns_servers,
-    materialize_overlay_or_cow, probe_erofs_fscache, read_cgroup_v2_frozen,
-    resolve_cas_erofs_backing, resolve_complete_cas_erofs_backing,
-    resolve_host_container_dns_servers, restore_overlay_upperdir, set_cgroup_v2_frozen,
-    snapshot_overlay_upperdir_with_metadata, trigger_cgroup_v2_memory_reclaim,
+    ChunkedTarWriter, CrunRootfsStorageMode, DetachedSandboxRecord, DockerForwardPosture,
+    EnginePlatform, EnginePlatformConfig, ErofsBackingSource, ErofsFscacheCapabilities,
+    ErofsFscacheReadiness, ErofsMountMode, PinnedEngineCpus, SharedErofsMountManager,
+    SharedErofsMountStats, UpperdirSnapshotManifest, VethPoolBackend, VethPoolConfig,
+    VethSlotAttachment, VethSlotPoolStats, attach_erofs_fscache_lowerdir,
+    attach_lazy_oci_vfs_lowerdir, clone_tree_cow, copy_tree_cow_with_hides,
+    discover_static_pause_bin, extract_private_ipv4_dns_servers, materialize_overlay_or_cow,
+    probe_erofs_fscache, read_cgroup_v2_frozen, resolve_cas_erofs_backing,
+    resolve_complete_cas_erofs_backing, resolve_host_container_dns_servers,
+    restore_overlay_upperdir, set_cgroup_v2_frozen, snapshot_overlay_upperdir_with_metadata,
+    trigger_cgroup_v2_memory_reclaim,
 };
 pub(crate) use crate::engine_kit::{is_dynamically_linked_linux_elf, unmount_overlay_if_mounted};
 use crate::gvisor::{resolve_confined_rootfs_path, stream_child_output};
@@ -794,11 +795,7 @@ pub struct CrunCapabilities {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rdma_devices: Vec<RdmaCharDevice>,
     #[serde(default)]
-    pub docker_forward_policy_drop: bool,
-    #[serde(default)]
-    pub docker_user_chain_present: bool,
-    #[serde(default)]
-    pub docker_user_passthrough_installed: bool,
+    pub docker_forward_posture: DockerForwardPosture,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub userns_default_state_dir_warning: Option<String>,
     pub detail: Option<String>,
@@ -836,9 +833,7 @@ pub fn probe_crun_capabilities() -> CrunCapabilities {
             cuda_checkpoint_binary: None,
             rdma_available: false,
             rdma_devices: Vec::new(),
-            docker_forward_policy_drop: false,
-            docker_user_chain_present: false,
-            docker_user_passthrough_installed: false,
+            docker_forward_posture: DockerForwardPosture::AllowOrAbsent,
             userns_default_state_dir_warning: None,
             detail: Some("daemonless crun container runtime requires Linux".to_owned()),
         }
@@ -855,7 +850,7 @@ pub fn probe_crun_capabilities() -> CrunCapabilities {
         } else {
             crate::engine_kit::NvidiaGpuProbeInfo::default()
         };
-        let docker_fwd = probe_docker_forward_state_with_bin("nft", "mbxc");
+        let docker_forward_posture = probe_docker_forward_posture_with_bin("nft", "mbxc");
         let userns_default_state_dir_warning =
             home_state_dir_from_value(env::var_os("HOME").as_deref()).and_then(|dir| {
                 find_non_traversable_userns_ancestor(&dir)
@@ -877,9 +872,7 @@ pub fn probe_crun_capabilities() -> CrunCapabilities {
                 cuda_checkpoint_binary: gpu_probe.cuda_checkpoint_bin,
                 rdma_available,
                 rdma_devices,
-                docker_forward_policy_drop: docker_fwd.forward_policy_drop,
-                docker_user_chain_present: docker_fwd.docker_user_chain_present,
-                docker_user_passthrough_installed: docker_fwd.mbx_passthrough_installed,
+                docker_forward_posture,
                 userns_default_state_dir_warning,
                 detail: Some(
                     "crun binary not found in MABOX_CRUN_BIN, PATH, or ~/.mabox/artifacts/crun (run `mabox init --runtime crun`)"
@@ -917,9 +910,7 @@ pub fn probe_crun_capabilities() -> CrunCapabilities {
                     cuda_checkpoint_binary: gpu_probe.cuda_checkpoint_bin,
                     rdma_available,
                     rdma_devices,
-                    docker_forward_policy_drop: docker_fwd.forward_policy_drop,
-                    docker_user_chain_present: docker_fwd.docker_user_chain_present,
-                    docker_user_passthrough_installed: docker_fwd.mbx_passthrough_installed,
+                    docker_forward_posture,
                     userns_default_state_dir_warning,
                     detail: Some(if cgroup_v2 {
                         format!("daemonless crun + cgroup v2 ready (storage={storage_mode})")
@@ -945,9 +936,7 @@ pub fn probe_crun_capabilities() -> CrunCapabilities {
                 cuda_checkpoint_binary: gpu_probe.cuda_checkpoint_bin,
                 rdma_available,
                 rdma_devices,
-                docker_forward_policy_drop: docker_fwd.forward_policy_drop,
-                docker_user_chain_present: docker_fwd.docker_user_chain_present,
-                docker_user_passthrough_installed: docker_fwd.mbx_passthrough_installed,
+                docker_forward_posture,
                 userns_default_state_dir_warning,
                 detail: Some("discovered crun binary failed `--version` health check".to_owned()),
             },

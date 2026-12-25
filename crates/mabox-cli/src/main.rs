@@ -583,13 +583,21 @@ fn format_gvisor_doctor_status(
 
 fn format_crun_doctor_diagnostics(crun: &mabox_node::CrunCapabilities) -> Vec<String> {
     let mut lines = Vec::new();
-    if crun.docker_forward_policy_drop && !crun.docker_user_passthrough_installed {
-        let hint = if crun.docker_user_chain_present {
-            "mabox auto-installs scoped `mbxc*` rules in `ip filter DOCKER-USER` on startup (or set MABOX_DOCKER_USER_AUTO_BYPASS=false and run `nft insert rule ip filter DOCKER-USER iifname \"mbxc*\" accept && nft insert rule ip filter DOCKER-USER oifname \"mbxc*\" ct state established,related accept`)"
-        } else {
-            "host `table ip filter` chain `FORWARD` has `policy drop` without `DOCKER-USER`; direct-egress `crun` traffic on `mbxc*` may be dropped"
-        };
-        lines.push(format!("    note (Docker FWD):  {hint}"));
+    match crun.docker_forward_posture {
+        mabox_node::engine_kit::DockerForwardPosture::AllowOrAbsent
+        | mabox_node::engine_kit::DockerForwardPosture::DropWithPassthrough => {}
+        mabox_node::engine_kit::DockerForwardPosture::DropNeedsDockerUserPassthrough => {
+            lines.push(
+                "    note (Docker FWD):  mabox auto-installs scoped `mbxc*` rules in `ip filter DOCKER-USER` on startup (or set MABOX_DOCKER_USER_AUTO_BYPASS=false and run `nft insert rule ip filter DOCKER-USER iifname \"mbxc*\" accept && nft insert rule ip filter DOCKER-USER oifname \"mbxc*\" ct state established,related accept`)"
+                    .to_owned(),
+            );
+        }
+        mabox_node::engine_kit::DockerForwardPosture::DropWithoutDockerUserChain => {
+            lines.push(
+                "    note (Docker FWD):  host `table ip filter` chain `FORWARD` has `policy drop` without `DOCKER-USER`; direct-egress `crun` traffic on `mbxc*` may be dropped"
+                    .to_owned(),
+            );
+        }
     }
     if let Some(warn) = &crun.userns_default_state_dir_warning {
         lines.push(format!("    warn (userns dir):  {warn}"));
@@ -8870,15 +8878,18 @@ mod tests {
             format_crun_doctor_diagnostics(&crun_caps),
             Vec::<String>::new()
         );
-        crun_caps.docker_forward_policy_drop = true;
+        crun_caps.docker_forward_posture =
+            mabox_node::engine_kit::DockerForwardPosture::DropWithoutDockerUserChain;
         let no_du = format_crun_doctor_diagnostics(&crun_caps);
         assert_eq!(no_du.len(), 1);
         assert!(no_du[0].contains("without `DOCKER-USER`"));
-        crun_caps.docker_user_chain_present = true;
+        crun_caps.docker_forward_posture =
+            mabox_node::engine_kit::DockerForwardPosture::DropNeedsDockerUserPassthrough;
         let with_du = format_crun_doctor_diagnostics(&crun_caps);
         assert_eq!(with_du.len(), 1);
         assert!(with_du[0].contains("DOCKER-USER"));
-        crun_caps.docker_user_passthrough_installed = true;
+        crun_caps.docker_forward_posture =
+            mabox_node::engine_kit::DockerForwardPosture::DropWithPassthrough;
         assert_eq!(
             format_crun_doctor_diagnostics(&crun_caps),
             Vec::<String>::new()

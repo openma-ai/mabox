@@ -190,10 +190,16 @@ pub fn extract_private_ipv4_dns_servers(servers: &[String]) -> Vec<Ipv4Addr> {
 /// Observed state of Docker's `table ip filter` `FORWARD` policy and
 /// `DOCKER-USER` extension chain on a Linux host (#304).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub struct DockerForwardState {
-    pub forward_policy_drop: bool,
-    pub docker_user_chain_present: bool,
-    pub mbx_passthrough_installed: bool,
+pub enum DockerForwardPosture {
+    /// Host `ip filter FORWARD` does not drop packets by default (or table is absent).
+    #[default]
+    AllowOrAbsent,
+    /// `ip filter FORWARD` has `policy drop`, and `DOCKER-USER` already has scoped pass-through rules.
+    DropWithPassthrough,
+    /// `ip filter FORWARD` has `policy drop`, `DOCKER-USER` exists, pass-through not yet installed.
+    DropNeedsDockerUserPassthrough,
+    /// `ip filter FORWARD` has `policy drop`, and no `DOCKER-USER` chain exists.
+    DropWithoutDockerUserChain,
 }
 
 /// Canonical `nftables` rule comment tag used to identify and clean up
@@ -203,16 +209,18 @@ pub fn docker_user_comment_tag(iface_prefix: &str) -> String {
     format!("mabox-docker-user-{iface_prefix}")
 }
 
-/// Parses `nft list table ip filter` output to detect whether Docker (or host
+/// Parses `nft list table ip filter` output to classify whether Docker (or host
 /// firewall policy) sets `chain FORWARD` to `policy drop`, whether `chain
 /// DOCKER-USER` exists, and whether scoped pass-through rules for
 /// `<iface_prefix>*` are already installed (#304).
 #[must_use]
-pub fn parse_ip_filter_forward_state(
+pub fn parse_ip_filter_forward_posture(
     nft_table_output: &str,
     iface_prefix: &str,
-) -> DockerForwardState {
-    let mut state = DockerForwardState::default();
+) -> DockerForwardPosture {
+    let mut forward_policy_drop = false;
+    let mut docker_user_chain_present = false;
+    let mut mbx_passthrough_installed = false;
     let tag = format!("comment \"{}\"", docker_user_comment_tag(iface_prefix));
     let iif_pat = format!("iifname \"{iface_prefix}*\"");
     let oif_pat = format!("oifname \"{iface_prefix}*\"");
@@ -225,7 +233,7 @@ pub fn parse_ip_filter_forward_state(
         if let Some(rest) = line.strip_prefix("chain ") {
             let name = rest.split_whitespace().next().unwrap_or("");
             if name == "DOCKER-USER" {
-                state.docker_user_chain_present = true;
+                docker_user_chain_present = true;
                 current_chain = Some("DOCKER-USER");
             } else if name == "FORWARD" {
                 current_chain = Some("FORWARD");
@@ -241,12 +249,12 @@ pub fn parse_ip_filter_forward_state(
         match current_chain {
             Some("FORWARD") => {
                 if line.contains("hook forward") && line.contains("policy drop") {
-                    state.forward_policy_drop = true;
+                    forward_policy_drop = true;
                 }
             }
             Some("DOCKER-USER") => {
                 if line.contains(&tag) && line.contains("accept") {
-                    state.mbx_passthrough_installed = true;
+                    mbx_passthrough_installed = true;
                 }
                 if line.contains(&iif_pat) && line.contains("accept") {
                     saw_ingress_accept = true;
@@ -259,9 +267,17 @@ pub fn parse_ip_filter_forward_state(
         }
     }
     if saw_ingress_accept && saw_egress_accept {
-        state.mbx_passthrough_installed = true;
+        mbx_passthrough_installed = true;
     }
-    state
+    if !forward_policy_drop {
+        DockerForwardPosture::AllowOrAbsent
+    } else if mbx_passthrough_installed {
+        DockerForwardPosture::DropWithPassthrough
+    } else if docker_user_chain_present {
+        DockerForwardPosture::DropNeedsDockerUserPassthrough
+    } else {
+        DockerForwardPosture::DropWithoutDockerUserChain
+    }
 }
 
 /// Renders atomic `nft` `insert` commands placing scoped `<iface_prefix>*`
@@ -342,20 +358,27 @@ pub enum DockerUserReconcileAction {
 /// coexistence without performing host I/O (#304).
 #[must_use]
 pub fn plan_docker_user_reconcile(
-    state: DockerForwardState,
+    posture: DockerForwardPosture,
     iface_prefix: &str,
     auto_enabled: bool,
 ) -> DockerUserReconcileAction {
-    if !state.forward_policy_drop || state.mbx_passthrough_installed {
-        return DockerUserReconcileAction::NoOp;
+    match posture {
+        DockerForwardPosture::AllowOrAbsent | DockerForwardPosture::DropWithPassthrough => {
+            DockerUserReconcileAction::NoOp
+        }
+        DockerForwardPosture::DropWithoutDockerUserChain => {
+            DockerUserReconcileAction::WarnNoDockerUserChain
+        }
+        DockerForwardPosture::DropNeedsDockerUserPassthrough => {
+            if auto_enabled {
+                DockerUserReconcileAction::InstallRules(render_docker_user_passthrough_rules(
+                    iface_prefix,
+                ))
+            } else {
+                DockerUserReconcileAction::WarnAutoBypassDisabled
+            }
+        }
     }
-    if !state.docker_user_chain_present {
-        return DockerUserReconcileAction::WarnNoDockerUserChain;
-    }
-    if !auto_enabled {
-        return DockerUserReconcileAction::WarnAutoBypassDisabled;
-    }
-    DockerUserReconcileAction::InstallRules(render_docker_user_passthrough_rules(iface_prefix))
 }
 
 /// Returns `true` when `VethSlotPool::shutdown` may remove `DOCKER-USER`
@@ -393,10 +416,10 @@ fn apply_nft_ruleset_with_bin(nft_bin: &str, ruleset: &str) -> Result<(), String
 /// Probes `nft list table ip filter` using `nft_bin` for Docker `FORWARD`
 /// policy and `DOCKER-USER` pass-through status (#304).
 #[must_use]
-pub fn probe_docker_forward_state_with_bin(
+pub fn probe_docker_forward_posture_with_bin(
     nft_bin: &str,
     iface_prefix: &str,
-) -> DockerForwardState {
+) -> DockerForwardPosture {
     let Ok(out) = Command::new(nft_bin)
         .args(["list", "table", "ip", "filter"])
         .stdin(Stdio::null())
@@ -404,13 +427,13 @@ pub fn probe_docker_forward_state_with_bin(
         .stderr(Stdio::null())
         .output()
     else {
-        return DockerForwardState::default();
+        return DockerForwardPosture::AllowOrAbsent;
     };
     if !out.status.success() {
-        return DockerForwardState::default();
+        return DockerForwardPosture::AllowOrAbsent;
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    parse_ip_filter_forward_state(&text, iface_prefix)
+    parse_ip_filter_forward_posture(&text, iface_prefix)
 }
 
 fn reconcile_docker_user_passthrough_with_bin(
@@ -418,9 +441,9 @@ fn reconcile_docker_user_passthrough_with_bin(
     config: &VethPoolConfig,
     auto_enabled: bool,
 ) -> Result<bool, String> {
-    let state = probe_docker_forward_state_with_bin(nft_bin, &config.iface_prefix);
+    let posture = probe_docker_forward_posture_with_bin(nft_bin, &config.iface_prefix);
     let iface_glob = format!("{}*", config.iface_prefix);
-    match plan_docker_user_reconcile(state, &config.iface_prefix, auto_enabled) {
+    match plan_docker_user_reconcile(posture, &config.iface_prefix, auto_enabled) {
         DockerUserReconcileAction::NoOp => Ok(false),
         DockerUserReconcileAction::WarnNoDockerUserChain => {
             tracing::warn!(
@@ -2633,14 +2656,21 @@ table ip filter {
   }
 }
 ";
-        let state = parse_ip_filter_forward_state(docker_table, "mbxc");
         assert_eq!(
-            state,
-            DockerForwardState {
-                forward_policy_drop: true,
-                docker_user_chain_present: true,
-                mbx_passthrough_installed: false,
-            }
+            parse_ip_filter_forward_posture(docker_table, "mbxc"),
+            DockerForwardPosture::DropNeedsDockerUserPassthrough
+        );
+
+        let no_du_table = "\
+table ip filter {
+  chain FORWARD {
+    type filter hook forward priority filter; policy drop;
+  }
+}
+";
+        assert_eq!(
+            parse_ip_filter_forward_posture(no_du_table, "mbxc"),
+            DockerForwardPosture::DropWithoutDockerUserChain
         );
 
         let accept_table = "\
@@ -2659,12 +2689,8 @@ table ip filter {
 }
 ";
         assert_eq!(
-            parse_ip_filter_forward_state(accept_table, "mbxc"),
-            DockerForwardState {
-                forward_policy_drop: false,
-                docker_user_chain_present: true,
-                mbx_passthrough_installed: false,
-            }
+            parse_ip_filter_forward_posture(accept_table, "mbxc"),
+            DockerForwardPosture::AllowOrAbsent
         );
 
         // Partial untagged rule (missing return path) must NOT claim installed.
@@ -2679,7 +2705,10 @@ table ip filter {
   }
 }
 ";
-        assert!(!parse_ip_filter_forward_state(partial_table, "mbxc").mbx_passthrough_installed);
+        assert_eq!(
+            parse_ip_filter_forward_posture(partial_table, "mbxc"),
+            DockerForwardPosture::DropNeedsDockerUserPassthrough
+        );
 
         // Both untagged iifname+oifname rules satisfy passthrough detection.
         let manual_table = "\
@@ -2694,7 +2723,10 @@ table ip filter {
   }
 }
 ";
-        assert!(parse_ip_filter_forward_state(manual_table, "mbxc").mbx_passthrough_installed);
+        assert_eq!(
+            parse_ip_filter_forward_posture(manual_table, "mbxc"),
+            DockerForwardPosture::DropWithPassthrough
+        );
 
         // Tagged mabox rules render with `insert` so they run ahead of Docker's trailing `return`.
         let rendered = render_docker_user_passthrough_rules("mbxc");
@@ -2719,7 +2751,10 @@ table ip filter {
   }
 }
 ";
-        assert!(parse_ip_filter_forward_state(installed_table, "mbxc").mbx_passthrough_installed);
+        assert_eq!(
+            parse_ip_filter_forward_posture(installed_table, "mbxc"),
+            DockerForwardPosture::DropWithPassthrough
+        );
         let handles = parse_docker_user_rule_handles(installed_table, "mbxc");
         assert_eq!(handles, vec![42, 43]);
         assert_eq!(
@@ -2739,54 +2774,34 @@ table ip filter {
         assert!(should_cleanup_docker_user_on_shutdown(0));
         assert!(!should_cleanup_docker_user_on_shutdown(1));
         assert_eq!(
-            plan_docker_user_reconcile(DockerForwardState::default(), "mbxc", true),
+            plan_docker_user_reconcile(DockerForwardPosture::AllowOrAbsent, "mbxc", true),
+            DockerUserReconcileAction::NoOp
+        );
+        assert_eq!(
+            plan_docker_user_reconcile(DockerForwardPosture::DropWithPassthrough, "mbxc", true),
             DockerUserReconcileAction::NoOp
         );
         assert_eq!(
             plan_docker_user_reconcile(
-                DockerForwardState {
-                    forward_policy_drop: true,
-                    docker_user_chain_present: true,
-                    mbx_passthrough_installed: true,
-                },
+                DockerForwardPosture::DropWithoutDockerUserChain,
                 "mbxc",
-                true,
-            ),
-            DockerUserReconcileAction::NoOp
-        );
-        assert_eq!(
-            plan_docker_user_reconcile(
-                DockerForwardState {
-                    forward_policy_drop: true,
-                    docker_user_chain_present: false,
-                    mbx_passthrough_installed: false,
-                },
-                "mbxc",
-                true,
+                true
             ),
             DockerUserReconcileAction::WarnNoDockerUserChain
         );
         assert_eq!(
             plan_docker_user_reconcile(
-                DockerForwardState {
-                    forward_policy_drop: true,
-                    docker_user_chain_present: true,
-                    mbx_passthrough_installed: false,
-                },
+                DockerForwardPosture::DropNeedsDockerUserPassthrough,
                 "mbxc",
-                false,
+                false
             ),
             DockerUserReconcileAction::WarnAutoBypassDisabled
         );
         assert_eq!(
             plan_docker_user_reconcile(
-                DockerForwardState {
-                    forward_policy_drop: true,
-                    docker_user_chain_present: true,
-                    mbx_passthrough_installed: false,
-                },
+                DockerForwardPosture::DropNeedsDockerUserPassthrough,
                 "mbxc",
-                true,
+                true
             ),
             DockerUserReconcileAction::InstallRules(render_docker_user_passthrough_rules("mbxc"))
         );
@@ -2822,9 +2837,10 @@ exit 1\n",
             let bin = mock_nft.to_str().expect("utf8 path");
             let cfg = VethPoolConfig::for_crun(VethPoolBackend::DryRun, 0);
 
-            let probed = probe_docker_forward_state_with_bin(bin, "mbxc");
-            assert!(probed.forward_policy_drop && probed.docker_user_chain_present);
-            assert!(!probed.mbx_passthrough_installed);
+            assert_eq!(
+                probe_docker_forward_posture_with_bin(bin, "mbxc"),
+                DockerForwardPosture::DropNeedsDockerUserPassthrough
+            );
             assert!(
                 !super::reconcile_docker_user_passthrough_with_bin(bin, &cfg, false)
                     .expect("disabled")
@@ -2848,8 +2864,8 @@ exit 1\n",
             fs::set_permissions(&fail_nft, fs::Permissions::from_mode(0o755)).expect("chmod fail");
             let fail_bin = fail_nft.to_str().expect("utf8");
             assert_eq!(
-                probe_docker_forward_state_with_bin(fail_bin, "mbxc"),
-                DockerForwardState::default()
+                probe_docker_forward_posture_with_bin(fail_bin, "mbxc"),
+                DockerForwardPosture::AllowOrAbsent
             );
             assert!(super::apply_nft_ruleset_with_bin(fail_bin, "flush ruleset").is_err());
             assert_eq!(

@@ -581,6 +581,30 @@ fn format_gvisor_doctor_status(
     }
 }
 
+fn format_crun_doctor_diagnostics(crun: &mabox_node::CrunCapabilities) -> Vec<String> {
+    let mut lines = Vec::new();
+    match crun.docker_forward_posture {
+        mabox_node::engine_kit::DockerForwardPosture::AllowOrAbsent
+        | mabox_node::engine_kit::DockerForwardPosture::DropWithPassthrough => {}
+        mabox_node::engine_kit::DockerForwardPosture::DropNeedsDockerUserPassthrough => {
+            lines.push(
+                "    note (Docker FWD):  mabox auto-installs scoped `mbxc*` rules in `ip filter DOCKER-USER` on startup (or set MABOX_DOCKER_USER_AUTO_BYPASS=false and run `nft insert rule ip filter DOCKER-USER iifname \"mbxc*\" accept && nft insert rule ip filter DOCKER-USER oifname \"mbxc*\" ct state established,related accept`)"
+                    .to_owned(),
+            );
+        }
+        mabox_node::engine_kit::DockerForwardPosture::DropWithoutDockerUserChain => {
+            lines.push(
+                "    note (Docker FWD):  host `table ip filter` chain `FORWARD` has `policy drop` without `DOCKER-USER`; direct-egress `crun` traffic on `mbxc*` may be dropped"
+                    .to_owned(),
+            );
+        }
+    }
+    if let Some(warn) = &crun.userns_default_state_dir_warning {
+        lines.push(format!("    warn (userns dir):  {warn}"));
+    }
+    lines
+}
+
 #[allow(clippy::too_many_lines)]
 fn cmd_doctor(json_output: bool) -> Result<(), String> {
     let report = probe_host_runtime_report();
@@ -672,6 +696,9 @@ fn cmd_doctor(json_output: bool) -> Result<(), String> {
         )
     };
     println!("  Daemonless crun:      {crun_status}");
+    for line in format_crun_doctor_diagnostics(&report.crun) {
+        println!("{line}");
+    }
     let linux_ns_status = if report.linux_ns.available {
         format!(
             "ready (rootfs={})",
@@ -1010,6 +1037,7 @@ async fn cmd_dev(args: &[String]) -> Result<(), String> {
             "--addr" => opts.addr = take_value(args, &mut i, "--addr")?,
             "--state-dir" => {
                 opts.state_dir = PathBuf::from(take_value(args, &mut i, "--state-dir")?);
+                opts.state_dir_explicit = true;
             }
             "--node-id" => opts.node_id = take_value(args, &mut i, "--node-id")?,
             "--runtime" => {
@@ -8844,6 +8872,43 @@ mod tests {
                 && macos_unavail.contains("Linux-only"),
             "non-linux unavailable gVisor must not show linux install script: {macos_unavail}"
         );
+
+        let mut crun_caps = mabox_node::CrunCapabilities::default();
+        assert_eq!(
+            format_crun_doctor_diagnostics(&crun_caps),
+            Vec::<String>::new()
+        );
+        crun_caps.docker_forward_posture =
+            mabox_node::engine_kit::DockerForwardPosture::DropWithoutDockerUserChain;
+        let no_du = format_crun_doctor_diagnostics(&crun_caps);
+        assert_eq!(no_du.len(), 1);
+        assert!(no_du[0].contains("without `DOCKER-USER`"));
+        crun_caps.docker_forward_posture =
+            mabox_node::engine_kit::DockerForwardPosture::DropNeedsDockerUserPassthrough;
+        let with_du = format_crun_doctor_diagnostics(&crun_caps);
+        assert_eq!(with_du.len(), 1);
+        assert!(with_du[0].contains("DOCKER-USER"));
+        crun_caps.docker_forward_posture =
+            mabox_node::engine_kit::DockerForwardPosture::DropWithPassthrough;
+        assert_eq!(
+            format_crun_doctor_diagnostics(&crun_caps),
+            Vec::<String>::new()
+        );
+        crun_caps.userns_default_state_dir_warning =
+            Some("ancestor /home/u has mode 0700".to_owned());
+        let warn_lines = format_crun_doctor_diagnostics(&crun_caps);
+        assert_eq!(warn_lines.len(), 1);
+        assert!(warn_lines[0].contains("0700"));
+
+        // Verify cmd_dev rejects unknown runtime (ensuring CLI arg validation executes).
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("rt");
+        let bad_dev = rt.block_on(cmd_dev(&[
+            "--runtime".to_owned(),
+            "nonexistent-rt".to_owned(),
+        ]));
+        assert!(bad_dev.is_err());
     }
 
     #[test]

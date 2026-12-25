@@ -70,8 +70,16 @@ pub use gpu_backfill::{
     GpuBackfillController,
 };
 pub use net_pool::{
+    DEFAULT_CONTAINER_DNS_SERVERS, DockerForwardPosture, DockerUserReconcileAction,
     EGRESS_FENCED_MARKER_FILENAME, TransparentEgressPorts, VethPoolBackend, VethPoolConfig,
-    VethSlotAttachment, VethSlotPool, VethSlotPoolStats, parse_orphan_veth_slot_ids,
+    VethSlotAttachment, VethSlotPool, VethSlotPoolStats, docker_user_auto_bypass_enabled,
+    docker_user_comment_tag, extract_private_ipv4_dns_servers, parse_dns_servers_override,
+    parse_docker_user_rule_handles, parse_ip_filter_forward_posture, parse_orphan_veth_slot_ids,
+    parse_usable_container_dns_servers, plan_docker_user_reconcile,
+    probe_docker_forward_posture_with_bin, render_docker_user_cleanup_rules,
+    render_docker_user_passthrough_rules, render_slot_nftables_rules_with_dns,
+    resolve_container_dns_servers_from_sources, resolve_host_container_dns_servers,
+    should_cleanup_docker_user_on_shutdown,
 };
 pub(crate) use oci_rootfs::ChunkedTarWriter;
 pub use oci_rootfs::{
@@ -293,13 +301,44 @@ impl EnginePlatform {
         transparent_egress: Option<TransparentEgressPorts>,
         bundle_dir: &Path,
     ) -> Result<VethSlotAttachment, String> {
+        self.acquire_network_with_transparent_and_dns(
+            policy,
+            proxy_port,
+            transparent_egress,
+            &[],
+            bundle_dir,
+        )
+    }
+
+    /// Acquires a pre-warmed (or freshly provisioned) `(netns, veth)` slot with
+    /// optional transparent L7 DNS/HTTP/TLS `nftables` rules (`Issue #286`) and
+    /// inherited private/VPC IPv4 DNS port-53 allow rules (`Issue #304`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string when networking pool is not configured or slot
+    /// provisioning fails.
+    pub fn acquire_network_with_transparent_and_dns(
+        &self,
+        policy: &NetworkPolicy,
+        proxy_port: Option<u16>,
+        transparent_egress: Option<TransparentEgressPorts>,
+        direct_dns_servers: &[std::net::Ipv4Addr],
+        bundle_dir: &Path,
+    ) -> Result<VethSlotAttachment, String> {
         let pool = self.net_pool.as_ref().ok_or_else(|| {
             format!(
                 "engine {:?} has no configured VethSlotPool",
                 self.engine_tag
             )
         })?;
-        pool.acquire_with_transparent(policy, proxy_port, transparent_egress, bundle_dir)
+        pool.acquire_with_transparent_and_dns(
+            policy,
+            proxy_port,
+            transparent_egress,
+            direct_dns_servers,
+            bundle_dir,
+        )
     }
 
     /// Resets and asynchronously recycles a slot back into the warm pool.

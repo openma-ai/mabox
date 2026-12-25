@@ -1577,6 +1577,44 @@ impl AppleVzRuntime {
         reclaimed
     }
 
+    /// Progressively deflates `virtio-balloon` back toward each active VM's
+    /// configured memory limit when host RAM drops below `balloon_deflate_mem_pct`,
+    /// eliminating the one-way Apple VZ balloon ratchet (Issue #145).
+    ///
+    /// Returns `(deflated_vms, remaining_inflated_vms)`.
+    pub fn deflate_balloon_under_relief(&mut self) -> (usize, usize) {
+        let step_mib = self.config.balloon_step_mib.max(16);
+        let mut deflated = 0_usize;
+        let mut remaining_inflated = 0_usize;
+        for sandbox in self.sandboxes.values_mut() {
+            if sandbox.lifecycle.is_paused() || sandbox.slot_evicted.load(Ordering::Acquire) {
+                continue;
+            }
+            let ceiling_mib = u64::from(sandbox.spec.memory_mib);
+            if sandbox.balloon_target_mib >= ceiling_mib {
+                continue;
+            }
+            let next_mib = sandbox
+                .balloon_target_mib
+                .saturating_add(step_mib)
+                .min(ceiling_mib);
+            let target_bytes = next_mib.saturating_mul(1024 * 1024);
+            let cmd = serde_json::json!({
+                "cmd": "balloon",
+                "target_bytes": target_bytes,
+            })
+            .to_string();
+            if send_ctl_command(&sandbox.ctl_socket, &cmd).is_ok() {
+                sandbox.balloon_target_mib = next_mib;
+                deflated += 1;
+            }
+            if sandbox.balloon_target_mib < ceiling_mib {
+                remaining_inflated += 1;
+            }
+        }
+        (deflated, remaining_inflated)
+    }
+
     /// Pre-bakes a reusable hardware golden snapshot (`vmstate.vz` + APFS
     /// `clonefile` rootfs) for `(vcpu_count, memory_mib)` so subsequent
     /// launches skip Linux kernel boot and restore in ~150-200 ms.
@@ -5517,5 +5555,156 @@ testWatchdogMain()
 
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[cfg(unix)]
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn apple_vz_deflate_balloon_under_relief_issue_145() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::os::unix::net::UnixListener;
+        use std::sync::Mutex as StdMutex;
+
+        let dir = std::env::temp_dir().join(format!("mabox-vz-deflate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let sock_path = dir.join("ctl.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind unix");
+        let received = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let recv_srv = Arc::clone(&received);
+        let srv = thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut line = String::new();
+                let mut reader = BufReader::new(&stream);
+                let _ = reader.read_line(&mut line);
+                recv_srv.lock().expect("lock").push(line.trim().to_owned());
+                let _ = stream.write_all(b"{\"ok\":true}\n");
+                let _ = stream.flush();
+            }
+        });
+
+        let mut cfg = AppleVzRuntimeConfig::new(&dir, dir.join("vmlinux"), dir.join("rootfs.img"));
+        cfg.balloon_step_mib = 64;
+        let mut rt = AppleVzRuntime::new(cfg);
+
+        let make_sb = |name: &str,
+                       mem_mib: u32,
+                       target_mib: u64,
+                       lifecycle: mabox_core::fsm::node::RuntimeInstancePhase,
+                       evicted: bool| {
+            let child = Command::new("/bin/sleep").arg("30").spawn().expect("sleep");
+            (
+                SandboxId::new(name).expect("id"),
+                super::ManagedVzSandbox {
+                    child,
+                    parent_stdin: None,
+                    guest_os: VzGuestOs::Linux,
+                    sandbox_dir: dir.join(name),
+                    sock_dir: dir.join(name),
+                    ctl_socket: sock_path.clone(),
+                    guest_agent: GuestAgentClient::new(dir.join("vsock"), super::GUEST_AGENT_PORT),
+                    rootfs_path: dir.join("rootfs.img"),
+                    data_disk_path: None,
+                    has_placeholder_vdb: false,
+                    machine_id_path: dir.join("mid"),
+                    hardware_model_path: None,
+                    auxiliary_storage_path: None,
+                    eviction_vmstate_path: None,
+                    slot_evicted: Arc::new(AtomicBool::new(evicted)),
+                    spec: SandboxSpec {
+                        image_ref: "oci://example/alpine:latest".to_owned(),
+                        vcpu_count: 1,
+                        memory_mib: mem_mib,
+                        hard_ttl: None,
+                        lease_ttl: None,
+                        renewal_window: Duration::from_secs(30),
+                    },
+                    policy: SandboxPolicy::default(),
+                    host_shares: Vec::new(),
+                    proxy_handle: None,
+                    proxy_env: BTreeMap::new(),
+                    balloon_target_mib: target_mib,
+                    lifecycle,
+                },
+            )
+        };
+
+        // 1. Active inflated by 128 MiB -> needs 2 steps of 64 MiB (1st step still inflated).
+        let (id1, sb1) = make_sb(
+            "vz-inflated-2",
+            512,
+            384,
+            mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
+            false,
+        );
+        // 2. Active inflated by 64 MiB -> reaches ceiling in 1 step.
+        let (id2, sb2) = make_sb(
+            "vz-inflated-1",
+            512,
+            448,
+            mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
+            false,
+        );
+        // 3. Paused VM -> skipped.
+        let (id3, sb3) = make_sb(
+            "vz-paused",
+            512,
+            256,
+            mabox_core::fsm::node::RuntimeInstancePhase::PausedFenced,
+            false,
+        );
+        // 4. Evicted VM -> skipped.
+        let (id4, sb4) = make_sb(
+            "vz-evicted",
+            512,
+            256,
+            mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
+            true,
+        );
+        // 5. Already at ceiling -> skipped.
+        let (id5, sb5) = make_sb(
+            "vz-at-ceiling",
+            512,
+            512,
+            mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
+            false,
+        );
+        rt.sandboxes.insert(id1.clone(), sb1);
+        rt.sandboxes.insert(id2.clone(), sb2);
+        rt.sandboxes.insert(id3, sb3);
+        rt.sandboxes.insert(id4, sb4);
+        rt.sandboxes.insert(id5, sb5);
+
+        let (deflated1, rem1) = rt.deflate_balloon_under_relief();
+        assert_eq!((deflated1, rem1), (2, 1));
+        assert_eq!(rt.sandboxes[&id1].balloon_target_mib, 448);
+        assert_eq!(rt.sandboxes[&id2].balloon_target_mib, 512);
+
+        let (deflated2, rem2) = rt.deflate_balloon_under_relief();
+        assert_eq!((deflated2, rem2), (1, 0));
+        assert_eq!(rt.sandboxes[&id1].balloon_target_mib, 512);
+
+        let _ = srv.join();
+        let cmds = received.lock().expect("lock");
+        assert_eq!(cmds.len(), 3);
+        assert!(
+            cmds.iter()
+                .any(|c| c.contains(&format!("{}", 448_u64 * 1024 * 1024))),
+            "expected 448 MiB target_bytes command, got {cmds:?}"
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| c.contains(&format!("{}", 512_u64 * 1024 * 1024))),
+            "expected 512 MiB target_bytes command, got {cmds:?}"
+        );
+
+        for sb in rt.sandboxes.values_mut() {
+            let _ = sb.child.kill();
+            let _ = sb.child.wait();
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

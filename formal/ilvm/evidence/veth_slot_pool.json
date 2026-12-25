@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "module": "veth_slot_pool",
+  "ilvm_version": "v1.0.0",
+  "recorded_at_utc": "2026-12-24T15:40:00Z",
+  "updated_at_utc": "2026-12-24T15:40:00Z",
+  "spec_path": "formal/ilvm/veth_slot_pool.ilvm",
+  "rust_fsm_path": "crates/mabox-core/src/fsm/node/resource_pool.rs",
+  "paper_tracks": ["ilvm", "runtime"],
+  "issue": 145,
+  "invariants": {
+    "safety": [
+      "INV_NO_ILLEGAL_TRANSITION",
+      "INV_SLOT_CONSERVATION",
+      "INV_ZERO_BUSY_SPIN",
+      "INV_EXITED_CLEAN"
+    ],
+    "liveness": [
+      "LIVE_SHUTDOWN_EXITS",
+      "LIVE_BACKOFF_CLEARS",
+      "LIVE_RECYCLE_DRAINS"
+    ]
+  },
+  "verification": {
+    "status": "OK",
+    "states_explored": 62,
+    "edges_explored": 152,
+    "truncated": false,
+    "u64_bound_clipped": false,
+    "reachable_checkpoints": ["provision_veth"],
+    "unreachable_checkpoints": 0,
+    "mutant_kill": {
+      "killed": 14,
+      "total": 14
+    }
+  },
+  "bugs_caught_by_ilvm": [],
+  "hardware_escaped_bugs": [],
+  "upstream_ilvm_feedback": [],
+  "repro_command": "ilvm check formal/ilvm/veth_slot_pool.ilvm --mutate && cargo test -p mabox-core resource_pool --locked && python3 scripts/check_ilvm_ci.py"
+}

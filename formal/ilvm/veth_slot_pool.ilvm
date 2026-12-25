@@ -1,0 +1,219 @@
+// First-Principles ILVM v1.0 specification: Bounded VethSlotPool Worker
+// Non-Spin Exhaustion & Error Backoff Liveness (Issue #145).
+//
+// Models `max_slots = 2`, `prewarm_target = 1`:
+//   1. `INV_NO_ILLEGAL_TRANSITION`: Every flow enforces fail-closed guards.
+//   2. `INV_SLOT_CONSERVATION`: `ready + in_use + provisioning + queued_recycle + recycling <= 2`
+//      at every reachable state (zero double allocation or leaked slots).
+//   3. `INV_ZERO_BUSY_SPIN`: Whenever `queued_recycle == 0` and either
+//      `ready >= prewarm_target` OR `total_slots >= max_slots` (exhausted pool),
+//      the background worker parks on `cv.wait` instead of spinning (`busy_spin_detected == false`).
+//   4. `INV_EXITED_CLEAN`: Worker exits only after `shutdown == true` with no
+//      in-flight provisioning or recycling work.
+//   5. `LIVE_SHUTDOWN_EXITS`: Shutdown deterministically wakes a parked/backed-off
+//      worker and exits cleanly (`shutdown ~> worker_exited`).
+//   6. `LIVE_RECYCLE_DRAINS`: Pending recycled slots always drain once not shut down.
+
+module veth_slot_pool version 1
+
+state VethSlotPool {
+  ready_slots: u64 = 0,
+  in_use_slots: u64 = 0,
+  provisioning_slots: u64 = 0,
+  queued_recycle: u64 = 0,
+  recycling_slots: u64 = 0,
+  ready_kernel_backed: bool = false,
+  worker_parked: bool = false,
+  backoff_active: bool = false,
+  shutdown: bool = false,
+  worker_exited: bool = false,
+  busy_spin_detected: bool = false,
+  ever_illegal_transition: bool = false,
+}
+
+effects {
+  mutating provision_kernel_veth() -> ()
+    apply {
+      if provisioning_slots > 0 && !ready_kernel_backed {
+        ready_kernel_backed = true;
+      }
+    };
+}
+
+invariant INV_NO_ILLEGAL_TRANSITION "VethSlotPool flows enforce fail-closed guards on every transition" {
+  ever_illegal_transition == false
+}
+
+invariant INV_SLOT_CONSERVATION "Total slots across all exclusive phases never exceed max_slots and every ready slot is kernel-backed" {
+  ready_slots + in_use_slots + provisioning_slots + queued_recycle + recycling_slots <= 2 &&
+  provisioning_slots <= 1 &&
+  recycling_slots <= 1 &&
+  (ready_slots == 0 || ready_kernel_backed)
+}
+
+invariant INV_ZERO_BUSY_SPIN "Exhausted or satisfied pool parks worker on condvar with zero CPU busy-spin" {
+  busy_spin_detected == false &&
+  (!worker_parked || (provisioning_slots == 0 && recycling_slots == 0 && !backoff_active))
+}
+
+invariant INV_EXITED_CLEAN "Worker exits only after shutdown with zero active background work" {
+  !worker_exited || (shutdown && provisioning_slots == 0 && recycling_slots == 0 && !worker_parked && !backoff_active)
+}
+
+eventually strong_fair LIVE_SHUTDOWN_EXITS "Shutdown always wakes and terminates the pool worker cleanly" {
+  shutdown ~> worker_exited
+}
+
+eventually strong_fair LIVE_BACKOFF_CLEARS "Provisioning error backoff always completes or yields to shutdown" {
+  backoff_active ~> (!backoff_active || worker_exited)
+}
+
+eventually strong_fair LIVE_RECYCLE_DRAINS "Queued recycled slots always drain cleanly" {
+  (queued_recycle > 0 && !shutdown) ~> (queued_recycle == 0 || shutdown)
+}
+
+flow acquire_ready() requires !shutdown && ready_slots > 0 {
+  if shutdown || ready_slots == 0 {
+    ever_illegal_transition = true;
+    return Err("illegal_acquire_ready");
+  }
+  ready_slots = ready_slots - 1;
+  ready_kernel_backed = false;
+  in_use_slots = in_use_slots + 1;
+  // Acquiring a ready slot wakes a parked worker if capacity remains for prewarm.
+  if worker_parked && ready_slots + in_use_slots + provisioning_slots + queued_recycle + recycling_slots < 2 {
+    worker_parked = false;
+  }
+  return Ok();
+}
+
+flow acquire_cold() requires !shutdown && ready_slots == 0 && ready_slots + in_use_slots + provisioning_slots + queued_recycle + recycling_slots < 2 {
+  if shutdown || ready_slots > 0 || ready_slots + in_use_slots + provisioning_slots + queued_recycle + recycling_slots >= 2 {
+    ever_illegal_transition = true;
+    return Err("illegal_acquire_cold");
+  }
+  in_use_slots = in_use_slots + 1;
+  return Ok();
+}
+
+flow release_slot() requires in_use_slots > 0 {
+  if in_use_slots == 0 {
+    ever_illegal_transition = true;
+    return Err("illegal_release");
+  }
+  in_use_slots = in_use_slots - 1;
+  queued_recycle = queued_recycle + 1;
+  // Releasing a slot wakes a parked worker so recycle/prewarm resumes cleanly.
+  if worker_parked {
+    worker_parked = false;
+  }
+  return Ok();
+}
+
+flow worker_park_when_idle_or_exhausted() requires !shutdown && !worker_exited && !worker_parked && !backoff_active && provisioning_slots == 0 && recycling_slots == 0 && queued_recycle == 0 && (ready_slots >= 1 || ready_slots + in_use_slots + provisioning_slots + queued_recycle + recycling_slots >= 2) {
+  if shutdown || worker_exited || worker_parked || backoff_active || provisioning_slots > 0 || recycling_slots > 0 || queued_recycle > 0 || (ready_slots < 1 && ready_slots + in_use_slots + provisioning_slots + queued_recycle + recycling_slots < 2) {
+    ever_illegal_transition = true;
+    return Err("illegal_park");
+  }
+  worker_parked = true;
+  return Ok();
+}
+
+flow worker_begin_recycle() requires !shutdown && !worker_exited && !worker_parked && !backoff_active && provisioning_slots == 0 && recycling_slots == 0 && queued_recycle > 0 {
+  if shutdown || worker_exited || worker_parked || backoff_active || provisioning_slots > 0 || recycling_slots > 0 || queued_recycle == 0 {
+    ever_illegal_transition = true;
+    return Err("illegal_begin_recycle");
+  }
+  queued_recycle = queued_recycle - 1;
+  recycling_slots = 1;
+  return Ok();
+}
+
+flow worker_finish_recycle_keep() requires recycling_slots == 1 && !shutdown && ready_slots < 1 {
+  if recycling_slots != 1 || shutdown || ready_slots >= 1 {
+    ever_illegal_transition = true;
+    return Err("illegal_finish_recycle_keep");
+  }
+  recycling_slots = 0;
+  ready_slots = ready_slots + 1;
+  ready_kernel_backed = true;
+  return Ok();
+}
+
+flow worker_finish_recycle_drop() requires recycling_slots == 1 && (shutdown || ready_slots >= 1) {
+  if recycling_slots != 1 || (!shutdown && ready_slots < 1) {
+    ever_illegal_transition = true;
+    return Err("illegal_finish_recycle_drop");
+  }
+  recycling_slots = 0;
+  return Ok();
+}
+
+flow worker_begin_prewarm() requires !shutdown && !worker_exited && !worker_parked && !backoff_active && provisioning_slots == 0 && recycling_slots == 0 && queued_recycle == 0 && ready_slots < 1 && ready_slots + in_use_slots + provisioning_slots + queued_recycle + recycling_slots < 2 {
+  if shutdown || worker_exited || worker_parked || backoff_active || provisioning_slots > 0 || recycling_slots > 0 || queued_recycle > 0 || ready_slots >= 1 || ready_slots + in_use_slots + provisioning_slots + queued_recycle + recycling_slots >= 2 {
+    ever_illegal_transition = true;
+    return Err("illegal_begin_prewarm");
+  }
+  provisioning_slots = 1;
+  return Ok();
+}
+
+flow worker_finish_prewarm() requires provisioning_slots == 1 {
+  if provisioning_slots != 1 {
+    ever_illegal_transition = true;
+    return Err("illegal_finish_prewarm");
+  }
+  @provision_veth
+  perform provision_kernel_veth() on {
+    Rejected | Ambiguous => {
+      // Provisioning failed or was interrupted: tear down any applied kernel
+      // veth, release slot reservation, and enter bounded error backoff.
+      provisioning_slots = 0;
+      if ready_slots == 0 {
+        ready_kernel_backed = false;
+      }
+      if !shutdown {
+        backoff_active = true;
+      }
+      return Err("provision_incomplete");
+    }
+  };
+  provisioning_slots = 0;
+  if !shutdown && ready_slots < 1 {
+    ready_slots = ready_slots + 1;
+  } else {
+    if ready_slots == 0 {
+      ready_kernel_backed = false;
+    }
+  }
+  return Ok();
+}
+
+flow backoff_finish() requires backoff_active && !worker_exited {
+  if !backoff_active || worker_exited {
+    ever_illegal_transition = true;
+    return Err("illegal_backoff_finish");
+  }
+  backoff_active = false;
+  return Ok();
+}
+
+flow request_shutdown() requires !shutdown {
+  if shutdown {
+    ever_illegal_transition = true;
+    return Err("illegal_shutdown");
+  }
+  shutdown = true;
+  worker_parked = false;
+  backoff_active = false;
+  return Ok();
+}
+
+flow worker_exit() requires shutdown && !worker_exited && !worker_parked && !backoff_active && provisioning_slots == 0 && recycling_slots == 0 {
+  if !shutdown || worker_exited || worker_parked || backoff_active || provisioning_slots > 0 || recycling_slots > 0 {
+    ever_illegal_transition = true;
+    return Err("illegal_exit");
+  }
+  worker_exited = true;
+  return Ok();
+}

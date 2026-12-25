@@ -743,14 +743,40 @@ fn build_slot_descriptor(config: &VethPoolConfig, slot: u32) -> Result<Prewarmed
     })
 }
 
+fn handle_post_prewarm_backoff(
+    inner: &Arc<PoolInner>,
+    ok: bool,
+    consecutive_errors: &mut u32,
+    slot_id: u32,
+) {
+    if ok {
+        *consecutive_errors = 0;
+        return;
+    }
+    let backoff_ms = mabox_core::fsm::node::compute_jittered_backoff_ms(
+        *consecutive_errors,
+        100,
+        5_000,
+        u64::from(slot_id),
+    );
+    *consecutive_errors = consecutive_errors.saturating_add(1);
+    let guard = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
+    if guard.fsm.shutdown {
+        return;
+    }
+    let _ = inner
+        .cv
+        .wait_timeout(guard, Duration::from_millis(backoff_ms));
+}
+
 fn pool_worker_loop(inner: &Arc<PoolInner>) {
+    let mut consecutive_provision_errors: u32 = 0;
     loop {
         let (to_recycle, should_prewarm) = {
             let mut guard = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
-            while !guard.fsm.shutdown
-                && guard.fsm.pending_recycle_count() == 0
-                && guard.fsm.ready_count() >= inner.config.prewarm_target
-            {
+            // Park cleanly whenever no recycles are pending AND either ready target
+            // is satisfied OR the pool is exhausted at `max_slots` (INV-S41, zero CPU spin).
+            while guard.fsm.worker_should_wait(inner.config.prewarm_target) {
                 guard = inner.cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
             }
             if guard.fsm.shutdown {
@@ -830,13 +856,13 @@ fn pool_worker_loop(inner: &Arc<PoolInner>) {
                     (false, ok && !owned_by_reattach)
                 }
             };
+            #[allow(clippy::collapsible_if)]
             if !kept_in_ready {
                 if should_teardown && inner.config.backend == VethPoolBackend::LinuxSystem {
                     teardown_linux_veth_slot(&new_slot);
-                } else if !ok {
-                    thread::sleep(Duration::from_millis(200));
                 }
             }
+            handle_post_prewarm_backoff(inner, ok, &mut consecutive_provision_errors, slot_id);
         }
     }
 }
@@ -1797,6 +1823,50 @@ mod tests {
         }
         recycle_pool.release(&second);
         recycle_pool.shutdown();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn veth_slot_pool_exhausted_parks_without_busy_spin_issue_145() {
+        let dir =
+            std::env::temp_dir().join(format!("mabox-veth-exhausted-145-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let mut cfg = VethPoolConfig::for_crun(VethPoolBackend::DryRun, 1);
+        cfg.max_slots = 2;
+        let pool = VethSlotPool::new(cfg);
+        assert!(pool.wait_until_ready(1, Duration::from_secs(2)));
+
+        let policy = NetworkPolicy::default();
+        let a1 = pool.acquire(&policy, None, &dir).expect("acquire slot 1");
+        let a2 = pool.acquire(&policy, None, &dir).expect("acquire slot 2");
+        // Pool is now exhausted (2/2 in-use, ready == 0 < target 1).
+        // Worker must park cleanly on cv.wait rather than spinning.
+        assert!(pool.acquire(&policy, None, &dir).is_err());
+        thread::sleep(Duration::from_millis(20));
+
+        // Releasing a slot wakes the parked worker and recycles back into ready.
+        pool.release(&a1);
+        assert!(pool.wait_until_ready(1, Duration::from_secs(2)));
+        pool.release(&a2);
+
+        // Direct test of `handle_post_prewarm_backoff`: resets counter on `ok`,
+        // increments + sleeps bounded backoff on `!ok` while running, and returns
+        // immediately on `!ok` once shut down.
+        let mut errs = 3_u32;
+        super::handle_post_prewarm_backoff(&pool.inner, true, &mut errs, 1);
+        assert_eq!(errs, 0);
+        let t_err = std::time::Instant::now();
+        super::handle_post_prewarm_backoff(&pool.inner, false, &mut errs, 1);
+        assert_eq!(errs, 1);
+        assert!(t_err.elapsed() >= Duration::from_millis(50));
+        pool.shutdown();
+        let t_shut = std::time::Instant::now();
+        super::handle_post_prewarm_backoff(&pool.inner, false, &mut errs, 1);
+        assert_eq!(errs, 2);
+        assert!(t_shut.elapsed() < Duration::from_millis(50));
 
         let _ = fs::remove_dir_all(&dir);
     }

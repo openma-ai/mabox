@@ -105,9 +105,6 @@ pub const fn evaluate_ksm_guardrail(
 /// Computes `pct%` of `total_bytes` without intermediate `u64` overflow.
 #[must_use]
 pub fn compute_pct_bytes(total_bytes: u64, pct: u8) -> u64 {
-    if total_bytes == 0 || pct == 0 {
-        return 0;
-    }
     let clamped = u128::from(pct.min(100));
     let product = u128::from(total_bytes).saturating_mul(clamped) / 100;
     u64::try_from(product).unwrap_or(u64::MAX)
@@ -130,13 +127,6 @@ pub fn compute_sandbox_swap_max_bytes(
     zram_pool_disksize_bytes: u64,
     max_pool_share_pct: u8,
 ) -> u64 {
-    if memory_limit_bytes == 0
-        || swap_max_pct == 0
-        || zram_pool_disksize_bytes == 0
-        || max_pool_share_pct == 0
-    {
-        return 0;
-    }
     let sandbox_cap = compute_pct_bytes(memory_limit_bytes, swap_max_pct);
     let pool_cap = compute_pct_bytes(zram_pool_disksize_bytes, max_pool_share_pct);
     sandbox_cap.min(pool_cap)
@@ -238,25 +228,41 @@ impl IdleReclaimState {
         }
     }
 
-    /// Records fresh exec, FS RPC, or ingress byte activity, resetting the idle
-    /// reclaim episode while keeping `last_activity_ms` monotonic.
-    pub fn observe_activity(&mut self, now_ms: u64) {
+    /// Records fresh exec, FS RPC, or ingress byte activity.
+    ///
+    /// Keeps `last_reclaim_ms` strictly monotonic across activity so rapid
+    /// active/idle flaps cannot bypass `reclaim_cooldown_ms`, and when
+    /// `host_pressured` is `true` preserves `cumulative_reclaimed_bytes` and
+    /// `phase` so active sandboxes are never thrashed under `HostSoftWatermark`
+    /// (`INV-S40`, Issue #145).
+    pub fn observe_activity_with_pressure(&mut self, now_ms: u64, host_pressured: bool) {
         self.last_activity_ms = self.last_activity_ms.max(now_ms);
-        self.phase = IdleReclaimPhase::Active;
-        self.last_reclaim_ms = None;
-        self.cumulative_reclaimed_bytes = 0;
+        if !host_pressured {
+            self.phase = IdleReclaimPhase::Active;
+            self.cumulative_reclaimed_bytes = 0;
+        }
     }
 
-    /// Evaluates one periodic tick and returns `Some((reclaim_bytes, reason))`
-    /// when a gentle bounded `cgroup v2` `memory.reclaim` toward `zram` should fire.
-    pub fn evaluate_tick(
-        &mut self,
+    /// Records fresh exec, FS RPC, or ingress byte activity under calm host
+    /// conditions, resetting the idle reclaim episode while keeping
+    /// `last_activity_ms` and `last_reclaim_ms` monotonic (`INV-S40`).
+    pub fn observe_activity(&mut self, now_ms: u64) {
+        self.observe_activity_with_pressure(now_ms, false);
+    }
+
+    /// Pure read-only evaluation of one periodic tick without mutating state.
+    ///
+    /// Callers MUST invoke [`Self::commit_reclaim`] only after the underlying
+    /// kernel `cgroup v2` `memory.reclaim` write succeeds (`INV-S40`).
+    #[must_use]
+    pub fn plan_tick(
+        &self,
         policy: IdleReclaimPolicy,
         now_ms: u64,
         host_mem_used_pct: u8,
         zram_headroom_bytes: u64,
     ) -> Option<(u64, IdleReclaimTriggerReason)> {
-        if !policy.is_enabled() || self.max_reclaim_bytes == 0 || zram_headroom_bytes == 0 {
+        if !policy.is_enabled() {
             return None;
         }
         if now_ms < self.last_activity_ms {
@@ -292,12 +298,37 @@ impl IdleReclaimState {
         if reclaim_bytes == 0 || reclaim_bytes < policy.min_step_bytes {
             return None;
         }
+        Some((reclaim_bytes, reason))
+    }
 
+    /// Commits a successful kernel reclaim step into the cumulative budget and
+    /// monotonic cooldown timestamp (`INV-S40`).
+    pub fn commit_reclaim(&mut self, now_ms: u64, reclaim_bytes: u64) {
+        if reclaim_bytes == 0 {
+            return;
+        }
         self.cumulative_reclaimed_bytes = self
             .cumulative_reclaimed_bytes
-            .saturating_add(reclaim_bytes);
-        self.last_reclaim_ms = Some(now_ms);
-        self.phase = IdleReclaimPhase::Reclaimed;
+            .saturating_add(reclaim_bytes)
+            .min(self.max_reclaim_bytes);
+        self.last_reclaim_ms = Some(self.last_reclaim_ms.map_or(now_ms, |prev| prev.max(now_ms)));
+        if self.cumulative_reclaimed_bytes > 0 {
+            self.phase = IdleReclaimPhase::Reclaimed;
+        }
+    }
+
+    /// Evaluates one periodic tick and immediately commits the planned reclaim
+    /// step, returning `Some((reclaim_bytes, reason))` when authorized.
+    pub fn evaluate_tick(
+        &mut self,
+        policy: IdleReclaimPolicy,
+        now_ms: u64,
+        host_mem_used_pct: u8,
+        zram_headroom_bytes: u64,
+    ) -> Option<(u64, IdleReclaimTriggerReason)> {
+        let (reclaim_bytes, reason) =
+            self.plan_tick(policy, now_ms, host_mem_used_pct, zram_headroom_bytes)?;
+        self.commit_reclaim(now_ms, reclaim_bytes);
         Some((reclaim_bytes, reason))
     }
 
@@ -315,7 +346,7 @@ impl IdleReclaimState {
         }
         match self.phase {
             IdleReclaimPhase::Active => {
-                if self.cumulative_reclaimed_bytes != 0 || self.last_reclaim_ms.is_some() {
+                if self.cumulative_reclaimed_bytes != 0 {
                     return Err("ActiveHasZeroReclaim");
                 }
             }
@@ -324,11 +355,6 @@ impl IdleReclaimState {
                     return Err("ReclaimedRequiresBytesAndTimestamp");
                 }
             }
-        }
-        if let Some(reclaim_ts) = self.last_reclaim_ms
-            && reclaim_ts < self.last_activity_ms
-        {
-            return Err("ReclaimNotBeforeActivity");
         }
         Ok(())
     }
@@ -623,14 +649,38 @@ mod tests {
         .unwrap();
         assert_eq!(r4.effects, vec![IdleReclaimEffect::Noop]);
 
-        // Fresh activity resets cumulative reclaim and phase back to Active.
+        // Fresh calm activity resets cumulative reclaim and phase back to Active
+        // while keeping `last_reclaim_ms` monotonic so cooldown cannot be bypassed.
         let r5 =
             IdleReclaimFsm::step(&s, &IdleReclaimEvent::ObserveActivity { now_ms: 210 }).unwrap();
         assert_eq!(r5.effects, vec![IdleReclaimEffect::Noop]);
         assert_eq!(r5.state.phase, IdleReclaimPhase::Active);
         assert_eq!(r5.state.cumulative_reclaimed_bytes, 0);
-        assert_eq!(r5.state.last_reclaim_ms, None);
+        assert_eq!(r5.state.last_reclaim_ms, Some(130));
         assert_eq!(r5.state.last_activity_ms, 210);
+
+        // Activity while under HostSoftWatermark MUST NOT clear cooldown or budget!
+        let mut pressured = s;
+        pressured.observe_activity_with_pressure(135, true);
+        assert_eq!(pressured.phase, IdleReclaimPhase::Reclaimed);
+        assert_eq!(pressured.cumulative_reclaimed_bytes, 500);
+        assert_eq!(pressured.last_reclaim_ms, Some(130));
+        assert_eq!(pressured.plan_tick(policy, 140, 85, 500), None);
+
+        // Commit-after-success: plan_tick leaves state untouched until commit_reclaim.
+        let mut staged = IdleReclaimState::new(1000, 50, 100);
+        assert_eq!(
+            staged.plan_tick(policy, 110, 40, 500),
+            Some((250, IdleReclaimTriggerReason::IdleConnected))
+        );
+        assert_eq!(staged.cumulative_reclaimed_bytes, 0);
+        assert_eq!(staged.last_reclaim_ms, None);
+        staged.commit_reclaim(110, 0);
+        assert_eq!(staged.cumulative_reclaimed_bytes, 0);
+        staged.commit_reclaim(110, 250);
+        assert_eq!(staged.cumulative_reclaimed_bytes, 250);
+        assert_eq!(staged.last_reclaim_ms, Some(110));
+        assert_eq!(staged.phase, IdleReclaimPhase::Reclaimed);
 
         // Regressed timestamp before last_activity_ms is safely ignored.
         let r6 = IdleReclaimFsm::step(
@@ -700,17 +750,87 @@ mod tests {
             Err("ReclaimedRequiresBytesAndTimestamp")
         );
 
-        let mut bad_ts = s;
-        bad_ts.last_activity_ms = 500;
-        assert_eq!(
-            IdleReclaimFsm::check_invariants(&bad_ts),
-            Err("ReclaimNotBeforeActivity")
-        );
-
         // Verify default policy values are non-zero and sensible.
         let def = IdleReclaimPolicy::default();
         assert!(def.is_enabled());
         assert_eq!(def.idle_threshold_ms, DEFAULT_IDLE_RECLAIM_THRESHOLD_MS);
+        assert_eq!(DEFAULT_IDLE_RECLAIM_MIN_STEP_BYTES, 4_194_304);
         assert!(!IdleReclaimPolicy::disabled().is_enabled());
+        assert!(!(IdleReclaimPolicy { step_pct: 0, ..def }).is_enabled());
+        assert!(
+            !(IdleReclaimPolicy {
+                max_total_pct: 0,
+                ..def
+            })
+            .is_enabled()
+        );
+
+        // Exact boundary checks for plan_tick, commit_reclaim, and check_invariants.
+        let mut st = IdleReclaimState::new(100 * 1024 * 1024, 50, 10_000);
+        let p = IdleReclaimPolicy {
+            idle_threshold_ms: 5_000,
+            reclaim_cooldown_ms: 0,
+            step_pct: 25,
+            max_total_pct: 50,
+            soft_host_mem_watermark_pct: 75,
+            min_step_bytes: 25 * 1024 * 1024,
+        };
+        // Clock skew before last_activity_ms -> None; exact equality with host pressure -> Some.
+        assert_eq!(st.plan_tick(p, 9_999, 80, 100 * 1024 * 1024), None);
+        assert_eq!(
+            st.plan_tick(p, 10_000, 80, 100 * 1024 * 1024),
+            Some((
+                25 * 1024 * 1024,
+                IdleReclaimTriggerReason::HostSoftWatermark
+            ))
+        );
+        // Commit at t=10_000; clock skew before last_reclaim_ms -> None; exact equality (cooldown=0) -> Some.
+        st.commit_reclaim(10_000, 25 * 1024 * 1024);
+        st.last_activity_ms = 9_000;
+        assert_eq!(st.plan_tick(p, 9_999, 80, 100 * 1024 * 1024), None);
+        assert_eq!(
+            st.plan_tick(p, 10_000, 80, 100 * 1024 * 1024),
+            Some((
+                25 * 1024 * 1024,
+                IdleReclaimTriggerReason::HostSoftWatermark
+            ))
+        );
+
+        // Disabled triggers (watermark == 0, idle_threshold == 0) never trigger at 0.
+        let p_no_triggers = IdleReclaimPolicy {
+            idle_threshold_ms: 0,
+            soft_host_mem_watermark_pct: 0,
+            ..p
+        };
+        assert_eq!(
+            st.plan_tick(p_no_triggers, 10_000, 0, 100 * 1024 * 1024),
+            None
+        );
+
+        // `commit_reclaim` with `max_reclaim_bytes == 0` stays Active (cumulative stays 0).
+        let mut zero_cap = IdleReclaimState::new(1000, 0, 10);
+        zero_cap.commit_reclaim(20, 100);
+        assert_eq!(zero_cap.phase, IdleReclaimPhase::Active);
+        assert_eq!(zero_cap.cumulative_reclaimed_bytes, 0);
+
+        // Exact `max_reclaim_bytes == memory_limit_bytes` is valid in check_invariants.
+        let full_cap = IdleReclaimState::new(1000, 100, 10);
+        assert!(IdleReclaimFsm::check_invariants(&full_cap).is_ok());
+
+        // Single-clause Reclaimed invariant failures (bytes == 0 with timestamp, and timestamp == None with bytes > 0).
+        let mut bad_reclaimed_zero = IdleReclaimState::new(1000, 50, 10);
+        bad_reclaimed_zero.phase = IdleReclaimPhase::Reclaimed;
+        bad_reclaimed_zero.last_reclaim_ms = Some(10);
+        assert_eq!(
+            IdleReclaimFsm::check_invariants(&bad_reclaimed_zero),
+            Err("ReclaimedRequiresBytesAndTimestamp")
+        );
+        let mut bad_reclaimed_ts = IdleReclaimState::new(1000, 50, 10);
+        bad_reclaimed_ts.phase = IdleReclaimPhase::Reclaimed;
+        bad_reclaimed_ts.cumulative_reclaimed_bytes = 100;
+        assert_eq!(
+            IdleReclaimFsm::check_invariants(&bad_reclaimed_ts),
+            Err("ReclaimedRequiresBytesAndTimestamp")
+        );
     }
 }

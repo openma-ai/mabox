@@ -281,7 +281,9 @@ impl TapNetworkConfig {
             pool.reused_slots_capacity = cap;
         }
         if let Some(delay_ms) = env_opt_u64("MABOX_TAP_RETURN_DELAY_MS")? {
-            pool.return_delay_ms = delay_ms;
+            // Upper-clamp to 60s so `Instant::now() + Duration::from_millis(delay_ms)`
+            // can never overflow/panic under extreme values like `u64::MAX` (Issue #145).
+            pool.return_delay_ms = delay_ms.min(60_000);
         }
         if let Some(workers) = env_opt_usize("MABOX_TAP_TEARDOWN_WORKERS")? {
             pool.teardown_workers = workers.clamp(1, 16);
@@ -2860,6 +2862,7 @@ impl Drop for RefillInflightGuard<'_> {
 
 fn refill_worker_loop(inner: &TapSlotPoolInner) {
     let target = inner.config.pool.new_slots_target;
+    let mut consecutive_errors: u32 = 0;
     loop {
         {
             let mut guard = inner
@@ -2882,6 +2885,7 @@ fn refill_worker_loop(inner: &TapSlotPoolInner) {
 
         let mut inflight_guard = RefillInflightGuard::new(inner);
         if let Ok(slot) = allocate_and_create_slot(inner) {
+            consecutive_errors = 0;
             let mut guard = inner
                 .state
                 .lock()
@@ -2905,8 +2909,15 @@ fn refill_worker_loop(inner: &TapSlotPoolInner) {
             guard.new_slots.push_back(slot);
             inner.ready_cv.notify_all();
         } else {
-            // Release our in-flight reservation before backing off on transient failure.
+            // Release our in-flight reservation before jittered exponential backoff on error.
             drop(inflight_guard);
+            let backoff_ms = mabox_core::fsm::node::compute_jittered_backoff_ms(
+                consecutive_errors,
+                100,
+                5_000,
+                u64::from(consecutive_errors).wrapping_add(17),
+            );
+            consecutive_errors = consecutive_errors.saturating_add(1);
             let guard = inner
                 .state
                 .lock()
@@ -2916,7 +2927,7 @@ fn refill_worker_loop(inner: &TapSlotPoolInner) {
             }
             let _ = inner
                 .refill_cv
-                .wait_timeout(guard, Duration::from_millis(250));
+                .wait_timeout(guard, Duration::from_millis(backoff_ms));
         }
     }
 }
@@ -4863,5 +4874,30 @@ ens4\t0000800A\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n";
         drop(pool);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tap_network_config_from_env_clamps_return_delay_issue_145() {
+        if std::env::var("MABOX_TEST_TAP_ENV_CHILD").ok().as_deref() == Some("1") {
+            let cfg = TapNetworkConfig::from_env().expect("from_env");
+            assert_eq!(cfg.pool.return_delay_ms, 60_000);
+            return;
+        }
+        let exe = std::env::current_exe().expect("current_exe");
+        let out = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "tap_network::tests::tap_network_config_from_env_clamps_return_delay_issue_145",
+            ])
+            .env("MABOX_TEST_TAP_ENV_CHILD", "1")
+            .env("MABOX_TAP_RETURN_DELAY_MS", u64::MAX.to_string())
+            .output()
+            .expect("spawn child test");
+        assert!(
+            out.status.success(),
+            "tap_network_config_from_env child failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

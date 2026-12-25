@@ -1,0 +1,160 @@
+// First-Principles ILVM v1.0 specification: Idle-Aware Proactive Reclaim with
+// Monotonic Cooldown Under Host Pressure & Commit-After-Success (Issue #145).
+//
+// Universal safety & liveness invariants:
+//   1. `INV_NO_ILLEGAL_TRANSITION`: Every flow enforces fail-closed guards on
+//      every transition (`ever_illegal_transition == false`).
+//   2. `INV_NO_COOLDOWN_BYPASS`: Activity observed while `host_pressured == true`
+//      NEVER clears `cooldown_active` or `reclaim_budget_used`, so active
+//      sandboxes cannot be thrashed by repeated reclaim ticks during cooldown
+//      (`ever_reclaimed_during_cooldown == false`).
+//   3. `INV_COMMIT_AFTER_SUCCESS`: `reclaim_budget_used` equals committed
+//      kernel reclaims `applied_in_episode` and stays strictly within cap (`<= 2`);
+//      a failed/ambiguous kernel `memory.reclaim` never burns budget or arms cooldown.
+//   4. `LIVE_IN_FLIGHT_SETTLES`: Every started `memory.reclaim` attempt settles
+//      cleanly to `!in_flight_reclaim`.
+//   5. `LIVE_COOLDOWN_EXPIRES`: Every armed cooldown eventually elapses so future
+//      reclaim steps remain possible.
+
+module idle_reclaim_hysteresis version 1
+
+state IdleReclaimHysteresis {
+  host_pressured: bool = false,
+  sandbox_idle: bool = false,
+  cooldown_active: bool = false,
+  in_flight_reclaim: bool = false,
+  reclaim_budget_used: u64 = 0,
+  applied_in_episode: u64 = 0,
+  ever_reclaimed_during_cooldown: bool = false,
+  ever_illegal_transition: bool = false,
+}
+
+effects {
+  mutating write_cgroup_memory_reclaim() -> ()
+    apply {
+      if in_flight_reclaim && !cooldown_active && reclaim_budget_used < 2 && applied_in_episode == reclaim_budget_used {
+        applied_in_episode = applied_in_episode + 1;
+      }
+    };
+}
+
+invariant INV_NO_ILLEGAL_TRANSITION "IdleReclaim flows enforce fail-closed guards on every transition" {
+  ever_illegal_transition == false
+}
+
+invariant INV_NO_COOLDOWN_BYPASS "Proactive reclaim never fires while cooldown is active even across activity under host pressure" {
+  ever_reclaimed_during_cooldown == false
+}
+
+invariant INV_COMMIT_AFTER_SUCCESS "Reclaim budget only commits after successful kernel memory.reclaim and never exceeds cap" {
+  reclaim_budget_used <= 2 &&
+  applied_in_episode <= 2 &&
+  reclaim_budget_used <= applied_in_episode &&
+  applied_in_episode <= reclaim_budget_used + 1 &&
+  (in_flight_reclaim || reclaim_budget_used == applied_in_episode)
+}
+
+eventually strong_fair LIVE_IN_FLIGHT_SETTLES "Every in-flight cgroup memory.reclaim settles cleanly" {
+  in_flight_reclaim ~> !in_flight_reclaim
+}
+
+eventually strong_fair LIVE_COOLDOWN_EXPIRES "Every armed reclaim cooldown eventually expires" {
+  cooldown_active ~> !cooldown_active
+}
+
+flow host_pressure_rise() requires !host_pressured && !in_flight_reclaim {
+  if host_pressured || in_flight_reclaim {
+    ever_illegal_transition = true;
+    return Err("illegal_pressure_rise");
+  }
+  host_pressured = true;
+  return Ok();
+}
+
+flow host_pressure_drop() requires host_pressured && !in_flight_reclaim {
+  if !host_pressured || in_flight_reclaim {
+    ever_illegal_transition = true;
+    return Err("illegal_pressure_drop");
+  }
+  host_pressured = false;
+  return Ok();
+}
+
+flow become_idle() requires !sandbox_idle && !in_flight_reclaim {
+  if sandbox_idle || in_flight_reclaim {
+    ever_illegal_transition = true;
+    return Err("illegal_become_idle");
+  }
+  sandbox_idle = true;
+  return Ok();
+}
+
+// Activity while host is NOT pressured resets the idle reclaim episode budget,
+// while keeping any active cooldown monotonic so rapid idle/active flaps never
+// bypass `reclaim_cooldown_ms`.
+flow observe_activity_calm() requires !host_pressured && !in_flight_reclaim && (sandbox_idle || reclaim_budget_used > 0) {
+  if host_pressured || in_flight_reclaim {
+    ever_illegal_transition = true;
+    return Err("illegal_activity_calm");
+  }
+  sandbox_idle = false;
+  reclaim_budget_used = 0;
+  applied_in_episode = 0;
+  return Ok();
+}
+
+// Activity while `host_pressured == true` marks sandbox non-idle but MUST NOT
+// clear `cooldown_active` or `reclaim_budget_used` (prevents active-sandbox thrashing).
+flow observe_activity_under_pressure() requires host_pressured && sandbox_idle && !in_flight_reclaim {
+  if !host_pressured || !sandbox_idle || in_flight_reclaim {
+    ever_illegal_transition = true;
+    return Err("illegal_activity_pressured");
+  }
+  sandbox_idle = false;
+  return Ok();
+}
+
+flow cooldown_elapse() requires cooldown_active && !in_flight_reclaim {
+  if !cooldown_active || in_flight_reclaim {
+    ever_illegal_transition = true;
+    return Err("illegal_cooldown_elapse");
+  }
+  cooldown_active = false;
+  return Ok();
+}
+
+flow begin_reclaim_step() requires !in_flight_reclaim && !cooldown_active && reclaim_budget_used < 2 && (host_pressured || sandbox_idle) {
+  if in_flight_reclaim || cooldown_active || reclaim_budget_used >= 2 || (!host_pressured && !sandbox_idle) {
+    ever_illegal_transition = true;
+    return Err("illegal_begin_reclaim");
+  }
+  if cooldown_active {
+    ever_reclaimed_during_cooldown = true;
+  }
+  in_flight_reclaim = true;
+  return Ok();
+}
+
+flow finish_reclaim_step() requires in_flight_reclaim && !cooldown_active && reclaim_budget_used < 2 {
+  if !in_flight_reclaim || cooldown_active || reclaim_budget_used >= 2 {
+    ever_illegal_transition = true;
+    return Err("illegal_finish_reclaim");
+  }
+  @cgroup_reclaim
+  perform write_cgroup_memory_reclaim() on {
+    Rejected | Ambiguous => {
+      // Failed kernel write MUST NOT burn reclaim budget or arm cooldown;
+      // if an interrupted/ambiguous write did apply in the kernel, reconcile it.
+      if applied_in_episode > reclaim_budget_used {
+        reclaim_budget_used = applied_in_episode;
+        cooldown_active = true;
+      }
+      in_flight_reclaim = false;
+      return Err("reclaim_incomplete");
+    }
+  };
+  reclaim_budget_used = reclaim_budget_used + 1;
+  cooldown_active = true;
+  in_flight_reclaim = false;
+  return Ok();
+}

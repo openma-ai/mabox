@@ -1919,6 +1919,24 @@ impl ManagedRuntime {
         }
     }
 
+    /// Progressively deflates `virtio-balloon` across active microVMs once
+    /// host physical RAM drops below `balloon_deflate_mem_pct` (Issue #145).
+    ///
+    /// Returns `(deflated_vms, remaining_inflated_vms)`.
+    pub fn deflate_balloon_under_relief(&mut self) -> (usize, usize) {
+        match self {
+            Self::Firecracker(runtime) => runtime.deflate_balloon_under_relief(),
+            Self::AppleVz(runtime) => runtime.deflate_balloon_under_relief(),
+            Self::GVisor(_)
+            | Self::Crun(_)
+            | Self::Isolate(_)
+            | Self::LinuxNamespace(_)
+            | Self::Wsl(_)
+            | Self::Container(_)
+            | Self::InMemory(_) => (0, 0),
+        }
+    }
+
     /// Triggers bounded `cgroup v2` `memory.reclaim` toward `zram` on one
     /// idle-but-connected sandbox across L1 (`crun`), L2 (`gVisor`), and L3
     /// (`Firecracker`) without pausing the sandbox or dropping TCP connections.
@@ -2092,6 +2110,26 @@ impl ManagedRuntime {
             Self::AppleVz(_)
             | Self::GVisor(_)
             | Self::Crun(_)
+            | Self::Isolate(_)
+            | Self::LinuxNamespace(_)
+            | Self::Wsl(_)
+            | Self::Container(_)
+            | Self::InMemory(_) => None,
+        }
+    }
+
+    /// Returns a cloned handle to the shared [`crate::engine_kit::EnginePlatform`]
+    /// when backed by `crun` or `gVisor` so sibling worker shards share one
+    /// `VethSlotPool` and `EngineCpuPinPool` (Issue #145).
+    #[must_use]
+    pub fn shared_engine_platform(
+        &self,
+    ) -> Option<std::sync::Arc<crate::engine_kit::EnginePlatform>> {
+        match self {
+            Self::Crun(runtime) => Some(runtime.shared_platform()),
+            Self::GVisor(runtime) => Some(runtime.shared_platform()),
+            Self::Firecracker(_)
+            | Self::AppleVz(_)
             | Self::Isolate(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
@@ -4638,6 +4676,40 @@ Pages occupied by compressor:                 200000.
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn managed_runtime_deflate_balloon_and_shared_platform_issue_145() {
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-runtime-deflate-shared-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let mut in_mem = ManagedRuntime::InMemory(Box::new(InMemoryRuntime::new(
+            crate::InMemoryRuntimeConfig::default(),
+        )));
+        assert_eq!(in_mem.deflate_balloon_under_relief(), (0, 0));
+        assert!(in_mem.shared_engine_platform().is_none());
+
+        let mut crun_cfg =
+            crate::CrunRuntimeConfig::new(&dir, dir.join("crun-state")).with_overlayfs(false);
+        crun_cfg.crun_bin = dir.join("missing-crun");
+        crun_cfg.network_backend = crate::CrunNetworkBackend::DryRun;
+        let mut crun_rt =
+            ManagedRuntime::Crun(Box::new(crate::CrunRuntime::new(crun_cfg).expect("crun")));
+        assert!(crun_rt.shared_engine_platform().is_some());
+        assert_eq!(crun_rt.deflate_balloon_under_relief(), (0, 0));
+
+        let mut gv_cfg =
+            crate::GVisorRuntimeConfig::new(dir.join("missing-runsc"), &dir, dir.join("gv-state"))
+                .with_overlayfs(false);
+        gv_cfg.network_backend = crate::GVisorNetworkBackend::DryRun;
+        let gv_rt = ManagedRuntime::GVisor(Box::new(crate::GVisorRuntime::new(gv_cfg)));
+        assert!(gv_rt.shared_engine_platform().is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

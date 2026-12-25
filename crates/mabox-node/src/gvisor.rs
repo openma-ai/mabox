@@ -647,6 +647,9 @@ pub struct GVisorRuntimeConfig {
     /// Optional shared node-wide physical GPU allocation set so sharded
     /// [`GVisorRuntime`] instances never double-allocate the same physical GPU.
     pub shared_allocated_gpus: Option<Arc<Mutex<BTreeSet<String>>>>,
+    /// Optional shared node-wide [`EnginePlatform`] (sharing one `VethSlotPool`
+    /// and `EngineCpuPinPool` across `gVisor` worker shards, Issue #145).
+    pub shared_platform: Option<Arc<EnginePlatform>>,
     /// Optional secret values keyed by `secret_ref` (used by built-in `mabox-proxy`).
     pub secret_overrides: BTreeMap<String, String>,
     /// Optional extra upstream CA PEM trusted by `mabox-proxy`.
@@ -722,6 +725,7 @@ impl GVisorRuntimeConfig {
             profiles: ProfileCatalog::builtin(),
             vfs_manager: None,
             shared_allocated_gpus: None,
+            shared_platform: None,
             secret_overrides: BTreeMap::new(),
             proxy_extra_upstream_ca_pem: None,
             proxy_dns_overrides: BTreeMap::new(),
@@ -750,6 +754,14 @@ impl GVisorRuntimeConfig {
         allocated_gpus: Arc<Mutex<BTreeSet<String>>>,
     ) -> Self {
         self.shared_allocated_gpus = Some(allocated_gpus);
+        self
+    }
+
+    /// Attaches a node-wide shared [`EnginePlatform`] across `gVisor` shards so
+    /// all shards share one `VethSlotPool` and `EngineCpuPinPool` (Issue #145).
+    #[must_use]
+    pub fn with_shared_platform(mut self, platform: Arc<EnginePlatform>) -> Self {
+        self.shared_platform = Some(platform);
         self
     }
 
@@ -2988,9 +3000,12 @@ struct PreparedGVisorBundle {
 pub struct GVisorRuntime {
     config: GVisorRuntimeConfig,
     storage: LayerStore,
-    platform: EnginePlatform,
+    platform: Arc<EnginePlatform>,
     erofs_caps: OnceLock<RunscErofsCapabilities>,
     sandboxes: HashMap<SandboxId, GVisorRecord>,
+    /// Cached per-sandbox `cgroup v2` directories so periodic reclaim never
+    /// spawns `runsc state` subprocesses every 2s while holding shard locks (Issue #145).
+    cgroup_dir_cache: Mutex<HashMap<String, PathBuf>>,
     /// GPU-checkpointed sandboxes that were evicted after `cuda-checkpoint` +
     /// `runsc checkpoint` so their physical GPU slots are held at zero while
     /// `Paused` (scale-to-zero, #93).
@@ -3052,7 +3067,10 @@ impl GVisorRuntime {
             }
         });
         platform_cfg.net_pool = Some(VethPoolConfig::for_gvisor(pool_backend, prewarm_target));
-        let platform = EnginePlatform::new(platform_cfg);
+        let platform = config
+            .shared_platform
+            .clone()
+            .unwrap_or_else(|| Arc::new(EnginePlatform::new(platform_cfg)));
 
         let allocated_gpu_devices = config
             .shared_allocated_gpus
@@ -3064,6 +3082,7 @@ impl GVisorRuntime {
             platform,
             erofs_caps: OnceLock::new(),
             sandboxes: HashMap::new(),
+            cgroup_dir_cache: Mutex::new(HashMap::new()),
             evicted_paused: HashMap::new(),
             used_cpu_millicores: 0,
             used_memory_mib: 0,
@@ -3475,8 +3494,15 @@ impl GVisorRuntime {
 
     /// Returns the shared [`EnginePlatform`] powering this runtime.
     #[must_use]
-    pub const fn platform(&self) -> &EnginePlatform {
+    pub fn platform(&self) -> &EnginePlatform {
         &self.platform
+    }
+
+    /// Returns a cloned handle to the shared [`EnginePlatform`] so sibling
+    /// worker shards share one `VethSlotPool` and `EngineCpuPinPool` (Issue #145).
+    #[must_use]
+    pub fn shared_platform(&self) -> Arc<EnginePlatform> {
+        Arc::clone(&self.platform)
     }
 
     /// Returns live [`VethSlotPoolStats`] for this runtime's pre-warmed network pool.
@@ -3499,18 +3525,45 @@ impl GVisorRuntime {
             .unwrap_or(false)
     }
 
+    fn get_cached_cgroup_dir(&self, id: &str) -> Option<PathBuf> {
+        let mut map = self.cgroup_dir_cache.lock().ok()?;
+        match map.get(id) {
+            Some(path) if path.is_dir() => Some(path.clone()),
+            Some(_) => {
+                map.remove(id);
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn cache_cgroup_dir(&self, id: &str, dir: PathBuf) {
+        if let Ok(mut map) = self.cgroup_dir_cache.lock() {
+            map.insert(id.to_owned(), dir);
+        }
+    }
+
+    fn parse_cgroup_v2_rel_path(cgroup_raw: &str) -> Option<&str> {
+        cgroup_raw
+            .lines()
+            .find_map(|line| line.strip_prefix("0::"))
+            .map(|p| p.trim().trim_start_matches('/'))
+            .filter(|p| !p.is_empty())
+    }
+
     fn resolve_container_cgroup_dir(&self, id: &SandboxId) -> Option<PathBuf> {
+        if let Some(path) = self.get_cached_cgroup_dir(id.as_str()) {
+            return Some(path);
+        }
         let (_, pid) = self.query_runsc_state(id.as_str())?;
         if pid == 0 {
             return None;
         }
         let cgroup_raw = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
-        let rel = cgroup_raw
-            .lines()
-            .find_map(|line| line.strip_prefix("0::"))
-            .map(|p| p.trim().trim_start_matches('/'))
-            .filter(|p| !p.is_empty())?;
-        Some(Path::new("/sys/fs/cgroup").join(rel))
+        let rel = Self::parse_cgroup_v2_rel_path(&cgroup_raw)?;
+        let resolved = Path::new("/sys/fs/cgroup").join(rel);
+        self.cache_cgroup_dir(id.as_str(), resolved.clone());
+        Some(resolved)
     }
 
     /// Triggers proactive Linux 6.1+ `cgroup v2` `memory.reclaim` for `id` if
@@ -11153,6 +11206,56 @@ exit 0
         assert!(
             upgrade_marker.exists(),
             "prepare_for_upgrade drop must preserve null-netns while detached containers remain"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gvisor_shared_platform_and_cgroup_dir_cache_issue_145() {
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-gvisor-shared-platform-cg-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let mut cfg1 = GVisorRuntimeConfig::new(dir.join("missing-runsc"), &dir, dir.join("s1"))
+            .with_overlayfs(false);
+        cfg1.network_backend = GVisorNetworkBackend::DryRun;
+        let rt1 = GVisorRuntime::new(cfg1);
+        let shared = rt1.shared_platform();
+
+        let mut cfg2 = GVisorRuntimeConfig::new(dir.join("missing-runsc"), &dir, dir.join("s2"))
+            .with_overlayfs(false)
+            .with_shared_platform(Arc::clone(&shared));
+        cfg2.network_backend = GVisorNetworkBackend::DryRun;
+        let rt2 = GVisorRuntime::new(cfg2);
+        assert!(
+            Arc::ptr_eq(&shared, &rt2.shared_platform()),
+            "sibling gVisor shards must share one EnginePlatform"
+        );
+
+        let cg_dir = dir.join("cg-gv1");
+        fs::create_dir_all(&cg_dir).expect("mkdir cg");
+        let sb = SandboxId::new("sb-gv-cg-cache").expect("id");
+        assert_eq!(rt2.get_cached_cgroup_dir(sb.as_str()), None);
+        rt2.cache_cgroup_dir(sb.as_str(), cg_dir.clone());
+        assert_eq!(rt2.get_cached_cgroup_dir(sb.as_str()), Some(cg_dir.clone()));
+        assert_eq!(rt2.resolve_container_cgroup_dir(&sb), Some(cg_dir.clone()));
+
+        fs::remove_dir_all(&cg_dir).expect("rmdir cg");
+        assert_eq!(rt2.get_cached_cgroup_dir(sb.as_str()), None);
+        assert_eq!(rt2.resolve_container_cgroup_dir(&sb), None);
+
+        assert_eq!(
+            GVisorRuntime::parse_cgroup_v2_rel_path("0::/mabox/sb1\n"),
+            Some("mabox/sb1")
+        );
+        assert_eq!(GVisorRuntime::parse_cgroup_v2_rel_path("0::/\n"), None);
+        assert_eq!(
+            GVisorRuntime::parse_cgroup_v2_rel_path("1:cpu:/legacy\n"),
+            None
         );
 
         let _ = fs::remove_dir_all(&dir);

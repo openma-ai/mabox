@@ -223,3 +223,54 @@ fn node_agent_http_control_transport_posts_node_poll_issue_196() {
         "mabox-node-agent must invoke HttpControlTransport::poll against POST /v1/node/poll"
     );
 }
+
+#[test]
+fn node_agent_serve_control_rejects_invalid_pressure_thresholds_issue_145() {
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let bin = env!("CARGO_BIN_EXE_mabox-node-agent");
+    let base = std::env::temp_dir().join(format!(
+        "mabox-node-agent-pressure-validate-145-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).expect("mkdir");
+
+    // Balloon deflate >= soft reclaim MUST fail closed on startup (`overcommit.validate()`).
+    let mut child = Command::new(bin)
+        .args(["serve-control", "--role", "cache-only"])
+        .env("MABOX_CONTROL_ENDPOINT", "http://127.0.0.1:1")
+        .env("MABOX_CLOUD_ONLY", "0")
+        .env("MABOX_STATE_DIR", &base)
+        .env("MABOX_PEER_LISTEN_ADDR", "127.0.0.1:0")
+        .env("MABOX_PEER_AUTH_TOKEN", "test-peer-token")
+        .env("MABOX_BALLOON_RECLAIM_THRESHOLD_PCT", "75")
+        .env("MABOX_BALLOON_DEFLATE_MEM_PCT", "80")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn mabox-node-agent");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut exit_status = None;
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            exit_status = Some(status);
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    if exit_status.is_none() {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(&base);
+    let status = exit_status.expect(
+        "mabox-node-agent must exit promptly instead of running when balloon_deflate >= soft_reclaim",
+    );
+    assert!(
+        !status.success(),
+        "mabox-node-agent must fail closed when balloon_deflate >= soft_reclaim"
+    );
+}

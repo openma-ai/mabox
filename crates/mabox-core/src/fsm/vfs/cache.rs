@@ -601,6 +601,9 @@ pub struct NvmeCachePoolState {
     pub total_capacity_bytes: u64,
     pub domain_bytes: BTreeMap<NvmeCacheDomain, u64>,
     pub total_used_bytes: u64,
+    /// Protected per-domain minimum floor percentage (`0..=30%`) preventing
+    /// cross-domain wipe ping-pong under mixed LayerStore/VFS/OCI traffic (Issue #145).
+    pub min_domain_floor_pct: u8,
 }
 
 impl NvmeCachePoolState {
@@ -612,7 +615,26 @@ impl NvmeCachePoolState {
             total_capacity_bytes,
             domain_bytes: BTreeMap::new(),
             total_used_bytes: 0,
+            min_domain_floor_pct: 0,
         }
+    }
+
+    /// Configures the protected per-domain minimum floor percentage (clamped to `0..=30%`).
+    #[must_use]
+    pub fn with_min_domain_floor_pct(mut self, floor_pct: u8) -> Self {
+        self.min_domain_floor_pct = floor_pct.min(crate::fsm::node::MAX_NVME_DOMAIN_MIN_FLOOR_PCT);
+        self
+    }
+
+    /// Returns the protected minimum byte floor for each peer cache domain.
+    #[must_use]
+    pub fn domain_min_floor_bytes(&self) -> u64 {
+        let clamped = u128::from(
+            self.min_domain_floor_pct
+                .min(crate::fsm::node::MAX_NVME_DOMAIN_MIN_FLOOR_PCT),
+        );
+        let prod = u128::from(self.total_capacity_bytes).saturating_mul(clamped) / 100;
+        u64::try_from(prod).unwrap_or(u64::MAX)
     }
 
     /// Returns the bytes currently accounted to `domain`.
@@ -666,7 +688,8 @@ impl NvmeCachePoolState {
 
     /// Computes a deterministic reclaim plan targeting domains other than
     /// `active_domain` in descending usage order (ties broken by domain order)
-    /// to eliminate `excess_bytes()`.
+    /// to eliminate `excess_bytes()`, respecting `min_domain_floor_pct` first
+    /// so active bursts never wipe peer caches to zero unless unavoidable.
     #[must_use]
     pub fn reclaim_plan(&self, active_domain: NvmeCacheDomain) -> Vec<(NvmeCacheDomain, u64)> {
         let mut deficit = self.excess_bytes();
@@ -676,17 +699,21 @@ impl NvmeCachePoolState {
         let mut peers: Vec<(NvmeCacheDomain, u64)> = self
             .domain_bytes
             .iter()
-            .filter_map(|(&d, &used)| (d != active_domain && used > 0).then_some((d, used)))
+            .filter_map(|(&d, &used)| (d != active_domain).then_some((d, used)))
             .collect();
         peers.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+        let floor_bytes = self.domain_min_floor_bytes();
         let mut plan = Vec::new();
         for (peer_domain, used) in peers {
             if deficit == 0 {
                 break;
             }
-            let take = used.min(deficit);
-            plan.push((peer_domain, take));
-            deficit = deficit.saturating_sub(take);
+            let reclaimable = used.saturating_sub(floor_bytes);
+            let take = reclaimable.min(deficit);
+            if take > 0 {
+                plan.push((peer_domain, take));
+                deficit = deficit.saturating_sub(take);
+            }
         }
         plan
     }
@@ -1166,5 +1193,23 @@ mod tests {
         pool.domain_bytes.insert(NvmeCacheDomain::OciLayers, 0);
         let plan_with_zero_peer = pool.reclaim_plan(NvmeCacheDomain::VfsChunks);
         assert_eq!(plan_with_zero_peer, vec![(NvmeCacheDomain::LayerStore, 2)]);
+
+        // Protected per-domain minimum floor prevents cross-domain wipe ping-pong (Issue #145).
+        let mut floored = NvmeCachePoolState::new(1_000).with_min_domain_floor_pct(20);
+        assert_eq!(floored.domain_min_floor_bytes(), 200);
+        floored.set_domain_bytes(NvmeCacheDomain::LayerStore, 500);
+        floored.set_domain_bytes(NvmeCacheDomain::OciLayers, 150);
+        // VfsChunks bursts to 900 -> total 1550, excess 550:
+        // LayerStore can only shed 500 - 200 = 300 (preserving its 200 floor),
+        // and OciLayers (150 <= 200 floor) sheds 0!
+        let floor_plan = floored.set_domain_bytes(NvmeCacheDomain::VfsChunks, 900);
+        assert_eq!(floor_plan, vec![(NvmeCacheDomain::LayerStore, 300)]);
+
+        // Floor percentage > MAX_NVME_DOMAIN_MIN_FLOOR_PCT (30%) clamps cleanly to 30%.
+        let clamped = NvmeCachePoolState::new(1_000).with_min_domain_floor_pct(95);
+        assert_eq!(clamped.min_domain_floor_pct, 30);
+        assert_eq!(clamped.domain_min_floor_bytes(), 300);
+        let max_cap = NvmeCachePoolState::new(u64::MAX).with_min_domain_floor_pct(15);
+        assert!(max_cap.domain_min_floor_bytes() > 0);
     }
 }

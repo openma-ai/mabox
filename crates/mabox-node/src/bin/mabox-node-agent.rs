@@ -803,6 +803,8 @@ fn build_control_backend_runtime(
     shared_macos_slots: Option<Arc<MacosVmSlotCoordinator>>,
     shared_cpu_allocator: Option<PhysicalCoreAllocator>,
     shared_nvidia_gpus: Option<Arc<StdMutex<BTreeSet<String>>>>,
+    shared_engine_platform: Option<Arc<mabox_node::engine_kit::EnginePlatform>>,
+    shared_vfs_manager: Option<Arc<SandboxVfsManager>>,
     peer_hints: Option<PeerHintDirectory>,
     peer_client_config: Option<PeerClientConfig>,
 ) -> Result<
@@ -1095,7 +1097,12 @@ fn build_control_backend_runtime(
             if let Some(pct) = host_settings.cgroup_memory_swap_max_pct {
                 cfg = cfg.with_cgroup_memory_swap_max_pct(pct);
             }
-            if let Ok(vfs_mgr) =
+            if let Some(platform) = shared_engine_platform {
+                cfg = cfg.with_shared_platform(platform);
+            }
+            if let Some(vfs_mgr) = shared_vfs_manager {
+                cfg = cfg.with_vfs_manager(vfs_mgr);
+            } else if let Ok(vfs_mgr) =
                 SandboxVfsManager::new(state_dir.join("vfs"), OutboundEndpointPolicy::from_env())
             {
                 cfg = cfg.with_vfs_manager(Arc::new(vfs_mgr));
@@ -1262,7 +1269,12 @@ fn build_control_backend_runtime(
             if let Some(pct) = host_settings.cgroup_memory_swap_max_pct {
                 cfg = cfg.with_cgroup_memory_swap_max_pct(pct);
             }
-            if let Ok(vfs_mgr) =
+            if let Some(platform) = shared_engine_platform {
+                cfg = cfg.with_shared_platform(platform);
+            }
+            if let Some(vfs_mgr) = shared_vfs_manager {
+                cfg = cfg.with_vfs_manager(vfs_mgr);
+            } else if let Ok(vfs_mgr) =
                 SandboxVfsManager::new(state_dir.join("vfs"), OutboundEndpointPolicy::from_env())
             {
                 cfg = cfg.with_vfs_manager(Arc::new(vfs_mgr));
@@ -1640,14 +1652,16 @@ fn serve_control(
     let poll_interval = Duration::from_millis(
         env::var("MABOX_CONTROL_POLL_MS")
             .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(500),
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(500)
+            .clamp(10, 60_000),
     );
     let idle_poll_max = Duration::from_millis(
         env::var("MABOX_CONTROL_IDLE_POLL_MAX_MS")
             .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(DEFAULT_IDLE_POLL_MAX_MS),
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(DEFAULT_IDLE_POLL_MAX_MS)
+            .clamp(10, 300_000),
     );
     let (long_poll_ms, active_long_poll_ms) = parse_control_long_poll_config(
         env::var("MABOX_CONTROL_LONG_POLL_MS").ok().as_deref(),
@@ -1731,43 +1745,63 @@ fn serve_control(
         tls_client_config: peer_tls_client,
         ..PeerClientConfig::default()
     };
-    let unified_nvme_budget = Arc::new(SharedNvmeCacheBudget::new(
+    let nvme_domain_min_floor_pct = env::var("MABOX_NVME_DOMAIN_MIN_FLOOR_PCT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u8>().ok())
+        .unwrap_or(mabox_core::fsm::node::DEFAULT_NVME_DOMAIN_MIN_FLOOR_PCT)
+        .min(mabox_core::fsm::node::MAX_NVME_DOMAIN_MIN_FLOOR_PCT);
+    let unified_nvme_budget = Arc::new(SharedNvmeCacheBudget::new_with_min_domain_floor_pct(
         resolve_unified_nvme_cache_capacity_bytes(),
+        nvme_domain_min_floor_pct,
     ));
+    let host_vfs_manager = SandboxVfsManager::new_with_shared_nvme_budget(
+        state_dir.join("vfs"),
+        OutboundEndpointPolicy::from_env(),
+        Arc::clone(&unified_nvme_budget),
+    )
+    .map(Arc::new)
+    .ok();
     let shared_nvidia_gpus = shared_nvidia_gpus.or_else(|| {
         matches!(backend_kind, RuntimeBackendKind::Crun)
             .then(|| Arc::new(StdMutex::new(BTreeSet::new())))
     });
 
-    let (first_runtime, profiles, overcommit, fallback_memory_mib) = build_control_backend_runtime(
-        backend_kind,
-        &host_report,
-        &state_dir,
-        &node_id,
-        &node_pool,
-        edge_tunnel_count,
-        &control_endpoint,
-        physical_cpu,
-        if node_role.is_cache_only() {
-            Some(0)
-        } else {
-            explicit_capacity_cpu
-        },
-        if node_role.is_cache_only() {
-            Some(0)
-        } else {
-            explicit_capacity_memory_mib
-        },
-        true,
-        None,
-        None,
-        None,
-        shared_macos_slots.clone(),
-        shared_cpu_allocator.clone(),
-        shared_nvidia_gpus.clone(),
-        Some(peer_hints.clone()),
-        Some(peer_client_config.clone()),
-    )?;
+    let (first_runtime, profiles, mut overcommit, fallback_memory_mib) =
+        build_control_backend_runtime(
+            backend_kind,
+            &host_report,
+            &state_dir,
+            &node_id,
+            &node_pool,
+            edge_tunnel_count,
+            &control_endpoint,
+            physical_cpu,
+            if node_role.is_cache_only() {
+                Some(0)
+            } else {
+                explicit_capacity_cpu
+            },
+            if node_role.is_cache_only() {
+                Some(0)
+            } else {
+                explicit_capacity_memory_mib
+            },
+            true,
+            None,
+            None,
+            None,
+            shared_macos_slots.clone(),
+            shared_cpu_allocator.clone(),
+            shared_nvidia_gpus.clone(),
+            None,
+            host_vfs_manager.clone(),
+            Some(peer_hints.clone()),
+            Some(peer_client_config.clone()),
+        )?;
+    apply_pressure_policy_env_overrides(&mut overcommit);
+    overcommit
+        .validate()
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
     // Share ONE initialized LayerStore (and its single GcsObjectStore Tokio runtime,
     // `known_remote`, `verified_cache`, and `lazy_memory_cache`), ONE node-wide
     // pre-allocated `TapSlotPool`, and ONE bounded `CheckpointUploadManager` pool
@@ -1801,13 +1835,7 @@ fn serve_control(
     }
     let shared_tap_pool = first_runtime.shared_tap_pool();
     let shared_upload_manager = first_runtime.shared_upload_manager();
-    let host_vfs_manager = SandboxVfsManager::new_with_shared_nvme_budget(
-        state_dir.join("vfs"),
-        OutboundEndpointPolicy::from_env(),
-        Arc::clone(&unified_nvme_budget),
-    )
-    .map(Arc::new)
-    .ok();
+    let shared_engine_platform = first_runtime.shared_engine_platform();
     if let Some(vfs) = &host_vfs_manager {
         let peer_backend = Arc::new(PeerFallbackBackend::new(
             None,
@@ -1841,11 +1869,11 @@ fn serve_control(
         .filter(|value| *value > 0)
         .unwrap_or(default_shards);
     let default_concurrency = auto_worker_concurrency(physical_cpu_usize);
-    let concurrency = env::var("MABOX_NODE_CONCURRENCY")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(default_concurrency);
+    let concurrency = mabox_node::parse_clamped_positive_usize(
+        env::var("MABOX_NODE_CONCURRENCY").ok().as_deref(),
+        default_concurrency,
+        256,
+    );
 
     let mut shard_vec: Vec<NodeShard> = Vec::with_capacity(shard_count);
     shard_vec.push(Arc::new(tokio::sync::Mutex::new(LoopbackNode::new(
@@ -1870,6 +1898,8 @@ fn serve_control(
             shared_macos_slots.clone(),
             shared_cpu_allocator.clone(),
             shared_nvidia_gpus.clone(),
+            shared_engine_platform.clone(),
+            host_vfs_manager.clone(),
             Some(peer_hints.clone()),
             Some(peer_client_config.clone()),
         )?;
@@ -4018,16 +4048,21 @@ fn resolve_engine_host_settings(
 ) -> Result<ResolvedEngineHostSettings, Box<dyn std::error::Error>> {
     let host_preset =
         HostPreset::from_env().map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
-    Ok(resolve_engine_host_settings_from_values(
+    let mut resolved = resolve_engine_host_settings_from_values(
         backend,
         host_preset,
         env::var("MABOX_CPU_OVERCOMMIT_RATIO").ok().as_deref(),
         env::var("MABOX_MEMORY_OVERCOMMIT_RATIO").ok().as_deref(),
-        env::var("MABOX_HOST_MEMORY_RESERVE_MIB").ok().as_deref(),
+        env::var("MABOX_HOST_MEMORY_RESERVE_MIB")
+            .or_else(|_| env::var("MABOX_MEMORY_RESERVE_MIB"))
+            .ok()
+            .as_deref(),
         env::var("MABOX_MAX_HOST_MEMORY_UTILIZATION_PCT")
+            .or_else(|_| env::var("MABOX_MEMORY_MAX_UTILIZATION_PCT"))
             .ok()
             .as_deref(),
         env::var("MABOX_MAX_HOST_CPU_UTILIZATION_PCT")
+            .or_else(|_| env::var("MABOX_CPU_MAX_UTILIZATION_PCT"))
             .ok()
             .as_deref(),
         env::var("MABOX_PIN_PHYSICAL_CORES").ok().as_deref(),
@@ -4035,7 +4070,25 @@ fn resolve_engine_host_settings(
         env::var("MABOX_CGROUP_MEMORY_HIGH_PCT").ok().as_deref(),
         env::var("MABOX_CGROUP_MEMORY_SWAP_MAX_PCT").ok().as_deref(),
         env::var("MABOX_LAZY_OCI_VFS").ok().as_deref(),
-    ))
+    );
+    apply_pressure_policy_env_overrides(&mut resolved.overcommit);
+    resolved
+        .overcommit
+        .validate()
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+    Ok(resolved)
+}
+
+fn apply_pressure_policy_env_overrides(overcommit: &mut OvercommitConfig) {
+    overcommit.apply_pressure_policy_env_overrides(
+        env::var("MABOX_BALLOON_RECLAIM_THRESHOLD_PCT")
+            .ok()
+            .as_deref(),
+        env::var("MABOX_BALLOON_DEFLATE_MEM_PCT").ok().as_deref(),
+        env::var("MABOX_PRESSURE_HYSTERESIS_PCT").ok().as_deref(),
+        env::var("MABOX_PRESSURE_EWMA_ALPHA_PCT").ok().as_deref(),
+        env::var("MABOX_NVME_DOMAIN_MIN_FLOOR_PCT").ok().as_deref(),
+    );
 }
 
 fn parse_overcommit_config(
@@ -4087,6 +4140,7 @@ fn parse_overcommit_config(
         max_allocated_memory_mib: 0,
         host_preset: preset,
         idle_reclaim,
+        ..OvercommitConfig::default()
     }
 }
 
@@ -4153,24 +4207,40 @@ fn runtime_config(
     config.remote_prefetch_chunks = env::var("MABOX_REMOTE_PREFETCH_CHUNKS")
         .ok()
         .and_then(|value| value.trim().parse::<usize>().ok())
-        .unwrap_or(DEFAULT_REMOTE_PREFETCH_CHUNKS);
+        .unwrap_or(DEFAULT_REMOTE_PREFETCH_CHUNKS)
+        .min(256);
     config.remote_eager_prefetch_mib = env::var("MABOX_REMOTE_EAGER_PREFETCH_MIB")
         .ok()
         .and_then(|value| value.trim().parse::<usize>().ok())
-        .unwrap_or(DEFAULT_REMOTE_EAGER_PREFETCH_MIB);
+        .unwrap_or(DEFAULT_REMOTE_EAGER_PREFETCH_MIB)
+        .min(2_048);
     config.max_memory_layers =
         parse_max_memory_layers(env::var("MABOX_MAX_MEMORY_LAYERS").ok().as_deref());
     config.overcommit = parse_overcommit_config(
         preset,
         env::var("MABOX_CPU_OVERCOMMIT_RATIO").ok().as_deref(),
         env::var("MABOX_MEMORY_OVERCOMMIT_RATIO").ok().as_deref(),
-        env::var("MABOX_MEMORY_RESERVE_MIB").ok().as_deref(),
-        env::var("MABOX_MEMORY_MAX_UTILIZATION_PCT").ok().as_deref(),
+        env::var("MABOX_MEMORY_RESERVE_MIB")
+            .or_else(|_| env::var("MABOX_HOST_MEMORY_RESERVE_MIB"))
+            .ok()
+            .as_deref(),
+        env::var("MABOX_MEMORY_MAX_UTILIZATION_PCT")
+            .or_else(|_| env::var("MABOX_MAX_HOST_MEMORY_UTILIZATION_PCT"))
+            .ok()
+            .as_deref(),
         env::var("MABOX_BALLOON_RECLAIM_THRESHOLD_PCT")
             .ok()
             .as_deref(),
-        env::var("MABOX_CPU_MAX_UTILIZATION_PCT").ok().as_deref(),
+        env::var("MABOX_CPU_MAX_UTILIZATION_PCT")
+            .or_else(|_| env::var("MABOX_MAX_HOST_CPU_UTILIZATION_PCT"))
+            .ok()
+            .as_deref(),
     );
+    apply_pressure_policy_env_overrides(&mut config.overcommit);
+    config
+        .overcommit
+        .validate()
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
     config.profiles = ProfileCatalog::from_env()?;
     config.storage_config = mabox_node::layer_store_config_from_env_for_path(&config.state_dir);
     config.tap_network = mabox_node::TapNetworkConfig::from_env()
@@ -4192,11 +4262,13 @@ fn runtime_config(
         env::var("MABOX_ASYNC_CHECKPOINT_UPLOAD").ok().as_deref(),
         true,
     );
-    config.snapshot_upload_concurrency = env::var("MABOX_SNAPSHOT_UPLOAD_CONCURRENCY")
-        .ok()
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .filter(|&value| value > 0)
-        .unwrap_or(mabox_node::DEFAULT_SNAPSHOT_UPLOAD_CONCURRENCY);
+    config.snapshot_upload_concurrency = mabox_node::parse_clamped_positive_usize(
+        env::var("MABOX_SNAPSHOT_UPLOAD_CONCURRENCY")
+            .ok()
+            .as_deref(),
+        mabox_node::DEFAULT_SNAPSHOT_UPLOAD_CONCURRENCY,
+        32,
+    );
     config.snapshot_upload_max_pending_bytes =
         match env::var("MABOX_SNAPSHOT_UPLOAD_MAX_PENDING_MIB")
             .ok()

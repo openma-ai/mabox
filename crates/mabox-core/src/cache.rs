@@ -576,9 +576,21 @@ impl SharedNvmeCacheBudget {
     /// across all attached cache domains.
     #[must_use]
     pub fn new(total_capacity_bytes: u64) -> Self {
+        Self::new_with_min_domain_floor_pct(total_capacity_bytes, 0)
+    }
+
+    /// Creates a shared host `NVMe` cache budget enforcing `total_capacity_bytes`
+    /// with a protected per-domain minimum floor (`0..=30%`) to prevent
+    /// cross-domain wipe ping-pong under mixed traffic (Issue #145).
+    #[must_use]
+    pub fn new_with_min_domain_floor_pct(
+        total_capacity_bytes: u64,
+        min_domain_floor_pct: u8,
+    ) -> Self {
         Self {
             inner: Mutex::new(SharedNvmeBudgetInner {
-                pool: NvmeCachePoolState::new(total_capacity_bytes),
+                pool: NvmeCachePoolState::new(total_capacity_bytes)
+                    .with_min_domain_floor_pct(min_domain_floor_pct),
                 reclaimers: BTreeMap::new(),
             }),
             reclaiming: AtomicBool::new(false),

@@ -1,0 +1,151 @@
+{
+  "schema_version": "1.0",
+  "run_id": "2026-12-25_issue-145_bounded-hysteresis-convergence",
+  "timestamp_utc": "2026-12-25T11:33:00Z",
+  "profile": "exploratory",
+  "git": {
+    "commit": "dfb5f606",
+    "branch": "feat/issue-145-phase3-control-proxy-vfs",
+    "baseline_ref": "15ddab82"
+  },
+  "paper_provenance": {
+    "paper_tracks": ["control_plane", "runtime_density"],
+    "issue": 145,
+    "pr": 0,
+    "baseline_ref": "15ddab82",
+    "candidate_sha": "dfb5f606",
+    "target_figure_or_table": "control_plane:Issue145BoundedHysteresisParetoSweepAndConvergence (Real Ubuntu 24.04 Vultr ewr vhp-8c-16gb-intel, Linux 6.8.0-155-generic, --release: 5-point autoscaler hysteresis Pareto sweep {0,5,10,15,25}% vs legacy OFF, scheduler-vs-rebalance ping-pong elimination, host-pressure EWMA+hysteresis & idle-reclaim anti-thrash, ServiceDemandAggregator 1s history bucketing, exhausted NetworkSlotPool non-spin /proc/self/stat CPU ticks, proxy single-flight wake coalescing, and VFS O(log N) LRU prefetch cache)",
+    "tenancy_sku": "Control-Plane & Node Hysteresis Convergence Engineering Ablation (Vultr ewr vhp-8c-16gb-intel Ubuntu 24.04, --release; non-production single-host engineering ablation appendix)",
+    "storage_tier": "Local Host Memory / Control-Plane In-Memory & LSM State (no remote object-store I/O)",
+    "hardware_sku": "Vultr vhp-8c-16gb-intel (8 vCPU Intel Xeon Cascadelake, 15.6 GiB RAM)",
+    "virtualization_detail": "vultr_vhp_ubuntu_2404_x86_64_release_no_kvm",
+    "kernel_version": "6.8.0-155-generic",
+    "region": "ewr",
+    "object_store": "local",
+    "repro_command": "Spawn Vultr ewr vhp-8c-16gb-intel (--no-r2) -> checkout feat/issue-145-phase3-control-proxy-vfs -> cargo test --release -p mabox-control --test issue_145_hysteresis_ablation --locked -- --ignored --nocapture && cargo test --release -p mabox-proxy --lib issue_145 --locked -- --nocapture && cargo test --release -p mabox-vfs --lib issue_145 --locked -- --nocapture -> destroy VM & audit"
+  },
+  "environment": {
+    "provider": "vultr",
+    "region": "ewr",
+    "instance_type": "vhp-8c-16gb-intel",
+    "virtualization": "l1_nested_kvm",
+    "cpu_model": "Intel Xeon Processor (Cascadelake)",
+    "vcpus": 8,
+    "memory_gib": 15.6,
+    "kernel": "6.8.0-155-generic",
+    "clk_tck_hz": 100,
+    "object_store_provider": "local"
+  },
+  "production_checks": {
+    "postgres_normalized": false,
+    "mtls_and_token_auth": false,
+    "tap_and_nftables_firewall": false,
+    "memory_guardrail_85pct": false,
+    "real_remote_object_store": false,
+    "multi_node_private_network": false,
+    "single_hardware_profile": true
+  },
+  "pricing": {
+    "host_hourly_usd": 0.143,
+    "active_2c_2g_slots_100pct": 4
+  },
+  "suites": {
+    "autoscaler_hysteresis_pareto_sweep": {
+      "ticks": 120,
+      "scale_up_utilization_pct": 80,
+      "legacy_off": {
+        "scale_ups": 61,
+        "scale_downs": 60,
+        "oscillations": 59,
+        "oversized_runaways": 119,
+        "avg_nodes": 2.033
+      },
+      "pareto_points": [
+        {
+          "hysteresis_pct": 0,
+          "scale_ups": 15,
+          "scale_downs": 16,
+          "oscillations": 15,
+          "oversized_runaways": 0,
+          "avg_nodes": 1.258
+        },
+        {
+          "hysteresis_pct": 5,
+          "scale_ups": 15,
+          "scale_downs": 16,
+          "oscillations": 15,
+          "oversized_runaways": 0,
+          "avg_nodes": 1.258
+        },
+        {
+          "hysteresis_pct": 10,
+          "scale_ups": 0,
+          "scale_downs": 1,
+          "oscillations": 0,
+          "oversized_runaways": 0,
+          "avg_nodes": 1.5
+        },
+        {
+          "hysteresis_pct": 15,
+          "default_selected": true,
+          "scale_ups": 0,
+          "scale_downs": 1,
+          "oscillations": 0,
+          "oversized_runaways": 0,
+          "avg_nodes": 1.5
+        },
+        {
+          "hysteresis_pct": 25,
+          "scale_ups": 0,
+          "scale_downs": 0,
+          "oscillations": 0,
+          "oversized_runaways": 0,
+          "avg_nodes": 2.0
+        }
+      ]
+    },
+    "scheduler_rebalance_ping_pong": {
+      "placements": 60,
+      "off_immediate_evacuation_migrations": 60,
+      "on_immediate_evacuation_migrations": 0
+    },
+    "host_pressure_and_idle_reclaim": {
+      "noisy_ticks": 100,
+      "off_watermark_tier_flips": 100,
+      "on_watermark_tier_flips": 1,
+      "alternating_activity_ticks": 30,
+      "off_reclaim_fires": 30,
+      "on_reclaim_fires": 2
+    },
+    "service_demand_history_bounding": {
+      "reports_in_5s_window": 10000,
+      "off_unbucketed_entries": 10000,
+      "on_bucketed_entries_max": 5
+    },
+    "exhausted_network_slot_pool_cpu": {
+      "window_ms": 200,
+      "clk_tck_hz": 100,
+      "off_busy_spin_cpu_ticks": 20,
+      "off_busy_spin_iterations": 6636405,
+      "on_condvar_park_cpu_ticks": 0
+    },
+    "proxy_and_vfs_release_checks": {
+      "proxy_single_flight_wake_and_backoff_passed": 3,
+      "vfs_indexed_lru_prefetch_cache_passed": 1
+    },
+    "ilvm_and_rust_formal_verification": {
+      "specs": [
+        "formal/ilvm/host_pressure_hysteresis.ilvm",
+        "formal/ilvm/idle_reclaim_policy.ilvm",
+        "formal/ilvm/network_slot_pool_liveness.ilvm",
+        "formal/ilvm/autoscaler_hysteresis.ilvm"
+      ],
+      "autoscaler_hysteresis_states_explored": 168,
+      "autoscaler_hysteresis_edges_explored": 604,
+      "autoscaler_hysteresis_mutants_killed": 15,
+      "autoscaler_hysteresis_mutants_total": 15,
+      "u64_bound_clipped": false,
+      "invariants": ["INV-S42", "INV-L29"]
+    }
+  }
+}

@@ -10581,7 +10581,8 @@ mod tests {
         let mut stripped = state_after.clone();
         stripped.audit_events.clear();
         stripped.store_revision = stripped.store_revision.saturating_add(1);
-        lsm.commit(&state_after, &stripped).expect("commit stripped");
+        lsm.commit(&state_after, &stripped)
+            .expect("commit stripped");
 
         let pruned = lsm
             .prune_history(Some(5_000), Some(5_000), 100)

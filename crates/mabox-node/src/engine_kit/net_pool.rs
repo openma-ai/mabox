@@ -743,11 +743,16 @@ fn build_slot_descriptor(config: &VethPoolConfig, slot: u32) -> Result<Prewarmed
     })
 }
 
-fn wait_provision_error_backoff(
+fn handle_post_prewarm_backoff(
     inner: &Arc<PoolInner>,
+    ok: bool,
     consecutive_errors: &mut u32,
     slot_id: u32,
-) -> bool {
+) {
+    if ok {
+        *consecutive_errors = 0;
+        return;
+    }
     let backoff_ms = mabox_core::fsm::node::compute_jittered_backoff_ms(
         *consecutive_errors,
         100,
@@ -757,13 +762,11 @@ fn wait_provision_error_backoff(
     *consecutive_errors = consecutive_errors.saturating_add(1);
     let guard = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
     if guard.fsm.shutdown {
-        return true;
+        return;
     }
-    let (after, _) = inner
+    let _ = inner
         .cv
-        .wait_timeout(guard, Duration::from_millis(backoff_ms))
-        .unwrap_or_else(PoisonError::into_inner);
-    after.fsm.shutdown
+        .wait_timeout(guard, Duration::from_millis(backoff_ms));
 }
 
 fn pool_worker_loop(inner: &Arc<PoolInner>) {
@@ -853,22 +856,13 @@ fn pool_worker_loop(inner: &Arc<PoolInner>) {
                     (false, ok && !owned_by_reattach)
                 }
             };
-            if ok {
-                consecutive_provision_errors = 0;
-            }
+            #[allow(clippy::collapsible_if)]
             if !kept_in_ready {
                 if should_teardown && inner.config.backend == VethPoolBackend::LinuxSystem {
                     teardown_linux_veth_slot(&new_slot);
-                } else if !ok
-                    && wait_provision_error_backoff(
-                        inner,
-                        &mut consecutive_provision_errors,
-                        slot_id,
-                    )
-                {
-                    return;
                 }
             }
+            handle_post_prewarm_backoff(inner, ok, &mut consecutive_provision_errors, slot_id);
         }
     }
 }
@@ -1858,22 +1852,19 @@ mod tests {
         assert!(pool.wait_until_ready(1, Duration::from_secs(2)));
         pool.release(&a2);
 
-        // Direct test of `wait_provision_error_backoff`: increments error count,
-        // sleeps bounded backoff while running, and returns `true` immediately after shutdown.
-        let mut errs = 0_u32;
-        assert!(!super::wait_provision_error_backoff(
-            &pool.inner,
-            &mut errs,
-            1
-        ));
+        // Direct test of `handle_post_prewarm_backoff`: resets counter on `ok`,
+        // increments + sleeps bounded backoff on `!ok` while running, and returns
+        // immediately on `!ok` once shut down.
+        let mut errs = 3_u32;
+        super::handle_post_prewarm_backoff(&pool.inner, true, &mut errs, 1);
+        assert_eq!(errs, 0);
+        let t_err = std::time::Instant::now();
+        super::handle_post_prewarm_backoff(&pool.inner, false, &mut errs, 1);
         assert_eq!(errs, 1);
+        assert!(t_err.elapsed() >= Duration::from_millis(50));
         pool.shutdown();
         let t_shut = std::time::Instant::now();
-        assert!(super::wait_provision_error_backoff(
-            &pool.inner,
-            &mut errs,
-            1
-        ));
+        super::handle_post_prewarm_backoff(&pool.inner, false, &mut errs, 1);
         assert_eq!(errs, 2);
         assert!(t_shut.elapsed() < Duration::from_millis(50));
 

@@ -151,14 +151,11 @@ impl AutoscalerRuntimeConfig {
             "no worker driver configured (set MABOX_WORKER_DRIVER=http|static|gce or MABOX_GCE_PROJECT)".to_owned()
         })?;
         let policy = AutoscalerPolicy::from_env(&resolved.hint_machine_type);
-        if !resolved.hint_machine_type.trim().is_empty()
-            && (env_non_empty(&["MABOX_AUTOSCALER_NODE_VCPU"]).is_none()
-                || env_non_empty(&["MABOX_AUTOSCALER_NODE_MEMORY_MIB"]).is_none())
-        {
-            let _ = mabox_control::autoscaler::parse_machine_vcpu_and_memory(
-                &resolved.hint_machine_type,
-            )?;
-        }
+        validate_hint_machine_type(
+            &resolved.hint_machine_type,
+            env_non_empty(&["MABOX_AUTOSCALER_NODE_VCPU"]).as_deref(),
+            env_non_empty(&["MABOX_AUTOSCALER_NODE_MEMORY_MIB"]).as_deref(),
+        )?;
         policy.validate()?;
         let poll_interval_secs = env_u64("MABOX_AUTOSCALER_POLL_INTERVAL_SECS")
             .unwrap_or(DEFAULT_POLL_INTERVAL_SECS)
@@ -376,6 +373,52 @@ ENVIRONMENT VARIABLES:
     );
 }
 
+fn validate_hint_machine_type(
+    hint_machine_type: &str,
+    node_vcpu_override: Option<&str>,
+    node_memory_override: Option<&str>,
+) -> Result<(), String> {
+    if !hint_machine_type.trim().is_empty()
+        && (node_vcpu_override.is_none() || node_memory_override.is_none())
+    {
+        let _ = mabox_control::autoscaler::parse_machine_vcpu_and_memory(hint_machine_type)?;
+    }
+    Ok(())
+}
+
+fn next_cycle_action<T>(
+    result: Result<T, String>,
+    once: bool,
+    base_poll_ms: u64,
+    max_backoff_ms: u64,
+    consecutive_errors: &mut u32,
+    now_ms: u64,
+) -> std::ops::ControlFlow<ExitCode, Duration> {
+    match result {
+        Ok(_) => {
+            if once {
+                return std::ops::ControlFlow::Break(ExitCode::SUCCESS);
+            }
+            *consecutive_errors = 0;
+            std::ops::ControlFlow::Continue(Duration::from_millis(base_poll_ms))
+        }
+        Err(error) => {
+            eprintln!("mabox-autoscaler cycle failed: {error}");
+            if once {
+                return std::ops::ControlFlow::Break(ExitCode::FAILURE);
+            }
+            let delay_ms = mabox_core::fsm::autoscaler::compute_jittered_backoff_ms(
+                base_poll_ms,
+                max_backoff_ms,
+                *consecutive_errors,
+                now_ms,
+            );
+            *consecutive_errors = consecutive_errors.saturating_add(1);
+            std::ops::ControlFlow::Continue(Duration::from_millis(delay_ms))
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let action = match parse_cli_args(env::args().skip(1)) {
         Ok(action) => action,
@@ -406,28 +449,17 @@ fn main() -> ExitCode {
     let max_backoff_ms = base_poll_ms.saturating_mul(8).max(60_000);
     loop {
         let now_ms = unix_now_ms();
-        let sleep_dur = match run_reconcile_cycle(&cfg, driver.as_ref(), &mut state, now_ms) {
-            Ok(_) if once => return ExitCode::SUCCESS,
-            Ok(_) => {
-                consecutive_errors = 0;
-                Duration::from_millis(base_poll_ms)
-            }
-            Err(error) => {
-                eprintln!("mabox-autoscaler cycle failed: {error}");
-                if once {
-                    return ExitCode::FAILURE;
-                }
-                let delay_ms = mabox_core::fsm::autoscaler::compute_jittered_backoff_ms(
-                    base_poll_ms,
-                    max_backoff_ms,
-                    consecutive_errors,
-                    now_ms,
-                );
-                consecutive_errors = consecutive_errors.saturating_add(1);
-                Duration::from_millis(delay_ms)
-            }
-        };
-        thread::sleep(sleep_dur);
+        match next_cycle_action(
+            run_reconcile_cycle(&cfg, driver.as_ref(), &mut state, now_ms),
+            once,
+            base_poll_ms,
+            max_backoff_ms,
+            &mut consecutive_errors,
+            now_ms,
+        ) {
+            std::ops::ControlFlow::Break(code) => return code,
+            std::ops::ControlFlow::Continue(sleep_dur) => thread::sleep(sleep_dur),
+        }
     }
 }
 
@@ -549,5 +581,42 @@ mod tests {
         assert_eq!(decision.scale_up_count, 1);
         assert_eq!(decision.scale_up_roles, vec![ScaleUpRole::Seed]);
         server_thread.join().expect("server thread");
+    }
+
+    #[test]
+    fn validate_hint_machine_type_and_cycle_backoff_decisions_issue_145() {
+        // Empty hint skips parsing even with no overrides.
+        assert!(validate_hint_machine_type("   ", None, None).is_ok());
+        // Valid hint passes with no overrides.
+        assert!(validate_hint_machine_type("n4-highcpu-8", None, None).is_ok());
+        // Invalid hint fails when either override is missing.
+        assert!(validate_hint_machine_type("bogus-shape", None, None).is_err());
+        assert!(validate_hint_machine_type("bogus-shape", Some("8"), None).is_err());
+        assert!(validate_hint_machine_type("bogus-shape", None, Some("16384")).is_err());
+        // Invalid hint is bypassed only when BOTH explicit overrides are supplied.
+        assert!(validate_hint_machine_type("bogus-shape", Some("8"), Some("16384")).is_ok());
+
+        // Cycle action covers once=true/false and Ok/Err + consecutive_errors reset/increment.
+        let mut errs = 3_u32;
+        assert!(matches!(
+            next_cycle_action(Ok(()), true, 5_000, 60_000, &mut errs, 10_000),
+            std::ops::ControlFlow::Break(code) if code == ExitCode::SUCCESS
+        ));
+        assert!(matches!(
+            next_cycle_action(Ok(()), false, 5_000, 60_000, &mut errs, 10_000),
+            std::ops::ControlFlow::Continue(dur) if dur == Duration::from_millis(5_000)
+        ));
+        assert_eq!(errs, 0);
+        assert!(matches!(
+            next_cycle_action::<()>(Err("boom".into()), true, 5_000, 60_000, &mut errs, 10_000),
+            std::ops::ControlFlow::Break(code) if code == ExitCode::FAILURE
+        ));
+        let expected_backoff =
+            mabox_core::fsm::autoscaler::compute_jittered_backoff_ms(5_000, 60_000, 0, 10_000);
+        assert!(matches!(
+            next_cycle_action::<()>(Err("boom".into()), false, 5_000, 60_000, &mut errs, 10_000),
+            std::ops::ControlFlow::Continue(dur) if dur == Duration::from_millis(expected_backoff)
+        ));
+        assert_eq!(errs, 1);
     }
 }

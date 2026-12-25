@@ -918,8 +918,11 @@ impl ServiceDemandAggregator {
         }
         let stab_cutoff = now_unix_ms.saturating_sub(clamped_stab_ms);
         window.history.retain(|(ts, _)| *ts >= stab_cutoff);
-        if window.history.len() > MAX_DEMAND_HISTORY_BUCKETS {
-            let excess = window.history.len() - MAX_DEMAND_HISTORY_BUCKETS;
+        let excess = window
+            .history
+            .len()
+            .saturating_sub(MAX_DEMAND_HISTORY_BUCKETS);
+        if excess != 0 {
             window.history.drain(..excess);
         }
 
@@ -2139,7 +2142,6 @@ impl ServiceRegistryHub {
                 if traffic_weight > 0
                     && rev.status == ServiceRevisionStatus::Active
                     && decision.stabilized_desired_replicas == 0
-                    && rev.scaling.scale_down_idle_ms > 0
                 {
                     let most_recent_active_ms = rev_replicas
                         .iter()

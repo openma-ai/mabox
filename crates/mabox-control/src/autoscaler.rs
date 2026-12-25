@@ -7499,24 +7499,26 @@ mod tests {
             parse_machine_vcpu_and_memory("m1-ultramem-40"),
             Ok((40, 983_040))
         );
-        assert_eq!(
-            parse_machine_vcpu_and_memory("a2-highgpu-1g"),
-            Ok((12, 87_040))
-        );
-        assert_eq!(
-            parse_machine_vcpu_and_memory("a2-ultragpu-8g"),
-            Ok((96, 1_392_640))
-        );
-        assert_eq!(
-            parse_machine_vcpu_and_memory("a3-highgpu-8g"),
-            Ok((208, 1_915_904))
-        );
+        for (gpu_shape, expected) in [
+            ("a2-highgpu-1g", (12, 87_040)),
+            ("a2-highgpu-2g", (24, 174_080)),
+            ("a2-highgpu-4g", (48, 348_160)),
+            ("a2-highgpu-8g", (96, 696_320)),
+            ("a2-ultragpu-1g", (12, 174_080)),
+            ("a2-ultragpu-2g", (24, 348_160)),
+            ("a2-ultragpu-4g", (48, 696_320)),
+            ("a2-ultragpu-8g", (96, 1_392_640)),
+            ("a3-highgpu-8g", (208, 1_915_904)),
+        ] {
+            assert_eq!(parse_machine_vcpu_and_memory(gpu_shape), Ok(expected));
+        }
         // Fail closed on malformed/unknown shapes.
         for bad in [
             "",
             "n2-custom-0-8192",
             "n2-custom-6-0",
             "n2-custom-6-12288-bogus",
+            "n4-standard-0",
             "n2-bogus-8",
             "mystery-shape",
         ] {
@@ -7876,9 +7878,97 @@ mod tests {
             d_mem.scale_down_nodes.is_empty(),
             "next_spare_mem (2192 MiB) < headroom_memory_mib (4096 MiB) must block scale-down"
         );
+
+        // Active-demand headroom gating (`total_active_sandboxes > 0` in AutoscalerState::reconcile):
+        // (a) 0 active + 0 pending with min_nodes=0 and headroom_vcpu=4 must NOT scale up (kills == / >=);
+        // (b) 1 active (6/8 vCPU) + 0 pending with headroom_vcpu=4 and high util threshold (95%) MUST scale up (kills < / ==).
+        let demand_policy = AutoscalerPolicy {
+            min_nodes: 0,
+            max_nodes: 4,
+            node_vcpu: 8,
+            node_memory_mib: 16_384,
+            headroom_vcpu: 4,
+            headroom_memory_mib: 0,
+            headroom_gpus: 0,
+            scale_up_utilization_pct: 95,
+            scale_down_hysteresis_pct: 15,
+            ..AutoscalerPolicy::default()
+        };
+        let empty_plane = ControlPlane::new(MemoryStore::default());
+        let mut demand_as = AutoscalerState::new();
+        let d_idle = demand_as.reconcile(
+            &demand_policy,
+            &empty_plane.state().expect("empty"),
+            &[],
+            30_000,
+        );
+        assert_eq!(
+            d_idle.scale_up_count, 0,
+            "zero active & zero pending sandboxes must not request headroom scale-up"
+        );
+
+        let mut active_plane = ControlPlane::new(MemoryStore::default());
+        let dn1 = NodeId::new("mabox-worker-d1").expect("d1");
+        active_plane
+            .heartbeat_with_metrics(
+                dn1.clone(),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 8,
+                    capacity_memory_mib: 16_384,
+                    physical_cpu: 8,
+                    physical_memory_mib: 16_384,
+                    ..NodeHeartbeatMetrics::default()
+                },
+                30_000,
+            )
+            .expect("hb d1");
+        let sb_d = test_key("acme", "sb-demand-1");
+        let cr_d = active_plane
+            .create(CreateRequest {
+                key: sb_d.clone(),
+                spec: test_spec(6, 2_048),
+                idempotency_key: IdempotencyKey::new("cr-demand-1").expect("idem"),
+                now_unix_ms: 30_000,
+            })
+            .expect("create d");
+        let as_d = active_plane
+            .assign_node(
+                &sb_d,
+                &dn1,
+                cr_d.sandbox.revision,
+                IdempotencyKey::new("as-demand-1").expect("idem"),
+            )
+            .expect("assign d");
+        active_plane
+            .apply_node_event(
+                &sb_d,
+                NodeEvent {
+                    operation_id: as_d.operation_id,
+                    sandbox: sb_d.sandbox.as_str().to_owned(),
+                    generation: as_d.generation,
+                    fence_token: as_d.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                    attestation: None,
+                },
+            )
+            .expect("run d");
+        let mut demand_as2 = AutoscalerState::new();
+        let d_active = demand_as2.reconcile(
+            &demand_policy,
+            &active_plane.state().expect("active"),
+            &[make_instance("mabox-worker-d1", 1_000)],
+            40_000,
+        );
+        assert_eq!(
+            d_active.scale_up_count, 1,
+            "1 active sandbox leaving 2 < 4 headroom_vcpu must trigger headroom scale-up"
+        );
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn reconcile_per_tenant_protects_dormant_and_reaps_stuck_booting_issue_145() {
         let mut plane = ControlPlane::new(MemoryStore::default());
         let n1 = NodeId::new("pt-acme-1").expect("n1");
@@ -7936,6 +8026,52 @@ mod tests {
             )
             .expect("dormant");
 
+        // Pending sandbox for tenant "gamma" covered by a fresh booting VM with created_unix_ms == 0
+        // (kills `inst.created_unix_ms > 0` -> `>=` / `==` in reconcile_per_tenant).
+        plane
+            .create_with_policy(
+                CreateRequest {
+                    key: test_key("gamma", "sb-gamma-pending"),
+                    spec: test_spec(2, 2_048),
+                    idempotency_key: IdempotencyKey::new("cr-gamma-pend").expect("idem"),
+                    now_unix_ms: 99_000,
+                },
+                crate::SandboxPolicy {
+                    pool: "pt-pool".to_owned(),
+                    ..crate::SandboxPolicy::default()
+                },
+            )
+            .expect("create gamma pending");
+        // Foreign pool node + sandbox verify `other_known_pools` exclusion in reconcile_per_tenant.
+        plane
+            .heartbeat_with_metrics(
+                NodeId::new("foreign-node-1").expect("fn1"),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 8,
+                    capacity_memory_mib: 16_384,
+                    physical_cpu: 8,
+                    physical_memory_mib: 16_384,
+                    pool: "foreign-node-pool".to_owned(),
+                    ..NodeHeartbeatMetrics::default()
+                },
+                10_000,
+            )
+            .expect("hb foreign");
+        plane
+            .create_with_policy(
+                CreateRequest {
+                    key: test_key("other", "sb-foreign-pool"),
+                    spec: test_spec(1, 512),
+                    idempotency_key: IdempotencyKey::new("cr-foreign").expect("idem"),
+                    now_unix_ms: 10_000,
+                },
+                crate::SandboxPolicy {
+                    pool: "foreign-sb-pool".to_owned(),
+                    ..crate::SandboxPolicy::default()
+                },
+            )
+            .expect("create foreign");
+
         let policy = AutoscalerPolicy {
             min_nodes: 0,
             max_nodes: 4,
@@ -7963,13 +8099,49 @@ mod tests {
                 created_unix_ms: 1_000,
                 trusted_tenant_scope: Some("beta".to_owned()),
             },
+            CloudWorkerInstance {
+                name: "pt-gamma-fresh".to_owned(),
+                zone: "us-central1-a".to_owned(),
+                machine_type: "n4-highcpu-8".to_owned(),
+                spot: false,
+                created_unix_ms: 0,
+                trusted_tenant_scope: Some("gamma".to_owned()),
+            },
+            CloudWorkerInstance {
+                name: "foreign-node-pool-vm-1".to_owned(),
+                zone: "us-central1-a".to_owned(),
+                machine_type: "n4-highcpu-8".to_owned(),
+                spot: false,
+                created_unix_ms: 1_000,
+                trusted_tenant_scope: Some("other".to_owned()),
+            },
+            CloudWorkerInstance {
+                name: "foreign-sb-pool-vm-1".to_owned(),
+                zone: "us-central1-a".to_owned(),
+                machine_type: "n4-highcpu-8".to_owned(),
+                spot: false,
+                created_unix_ms: 1_000,
+                trusted_tenant_scope: Some("other".to_owned()),
+            },
         ];
         let mut autoscaler = AutoscalerState::new();
         let st = plane.state().expect("st");
         let d = autoscaler.reconcile(&policy, &st, &instances, 100_000);
         // pt-acme-1 has a Dormant sandbox -> MUST NOT be scaled down;
-        // pt-stuck-boot exceeded BOOT_GRACE_MS -> MUST be reaped.
+        // pt-stuck-boot exceeded BOOT_GRACE_MS -> MUST be reaped;
+        // pt-gamma-fresh (created_unix_ms == 0) covers gamma's pending sandbox -> no scale-up and not reaped;
+        // foreign pool VMs must be excluded from pt-pool.
         assert!(!d.scale_down_nodes.contains(&"pt-acme-1".to_owned()));
         assert!(d.scale_down_nodes.contains(&"pt-stuck-boot".to_owned()));
+        assert!(!d.scale_down_nodes.contains(&"pt-gamma-fresh".to_owned()));
+        assert!(
+            !d.scale_down_nodes
+                .contains(&"foreign-node-pool-vm-1".to_owned())
+        );
+        assert!(
+            !d.scale_down_nodes
+                .contains(&"foreign-sb-pool-vm-1".to_owned())
+        );
+        assert_eq!(d.scale_up_count, 0);
     }
 }

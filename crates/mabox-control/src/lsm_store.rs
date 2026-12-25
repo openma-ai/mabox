@@ -10584,13 +10584,14 @@ mod tests {
         lsm.commit(&state_after, &stripped)
             .expect("commit stripped");
 
-        // Cutoff earlier than terminal_at_unix_ms must NOT prune any terminal operations.
+        // Cutoff earlier than or equal to terminal_at_unix_ms (2_000) must NOT prune any terminal operations
+        // (kills both `&&` -> `||` and `<` -> `<=` on `LsmStore::prune_history`).
         let pruned_early = lsm
-            .prune_history(Some(1_000), Some(1_000), 100)
+            .prune_history(Some(2_000), Some(2_000), 100)
             .expect("early prune");
         assert_eq!(
             pruned_early.operations_deleted, 0,
-            "terminal operations newer than ops_cutoff must not be pruned"
+            "terminal operations at or newer than ops_cutoff must not be pruned"
         );
 
         let pruned = lsm

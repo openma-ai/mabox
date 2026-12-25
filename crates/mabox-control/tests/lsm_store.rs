@@ -818,3 +818,15 @@ fn lsm_store_reconciles_hard_expired_leases_and_prunes_aged_history() {
     let reopened = LsmStore::open(&dir.path).expect("reopen pruned");
     assert_eq!(reopened.audit_events_list().len(), before_audits - 1);
 }
+
+#[test]
+fn mabox_autoscaler_binary_exits_nonzero_on_invalid_cli_arg_issue_145() {
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_mabox-autoscaler"))
+        .arg("--bogus-flag-issue-145")
+        .status()
+        .expect("spawn mabox-autoscaler");
+    assert!(
+        !status.success(),
+        "mabox-autoscaler main() must return non-zero ExitCode on invalid flag"
+    );
+}

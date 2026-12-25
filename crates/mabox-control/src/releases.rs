@@ -1611,13 +1611,32 @@ mod tests {
             operation_id: None,
             details: serde_json::json!({}),
         });
+        // Non-restart audit events targeting a v2 node MUST NOT be counted as node restarts
+        // (kills `event.action == "node.restarted" && v_new_nodes.contains(...)` -> `||`).
+        for idx in 0..3_u32 {
+            extra_state.audit_events.push(crate::AuditEvent {
+                event_id: format!("aud-v2-non-restart-{idx}"),
+                at_unix_ms: 2_500 + u64::from(idx),
+                tenant: "acme".to_owned(),
+                sandbox: "v2-node-1".to_owned(),
+                action: "sandbox.created".to_owned(),
+                actor: "control-plane".to_owned(),
+                operation_id: None,
+                details: serde_json::json!({}),
+            });
+        }
         let slo_extra = evaluate_rollout_slo(&extra_state, &ro, None, 3_000);
         assert_eq!(slo_extra.v_new_unexpected_restarts, 2);
 
-        // ControlPlane::prune_history reclaims op-old (terminal_at 500 < cutoff 1000) with empty audit_events!
+        // ControlPlane::prune_history reclaims op-old (terminal_at 500 < cutoff 1000) with empty audit_events,
+        // and keeps op-old when ops_cutoff == 500 (strict `<`, killing `< -> <=`).
         let mut store = crate::MemoryStore::default();
         crate::ControlStore::save(&mut store, &state).expect("save");
         let mut plane = crate::ControlPlane::new(store);
+        let pruned_exact = plane
+            .prune_history(None, Some(500), 100)
+            .expect("prune exact");
+        assert_eq!(pruned_exact.operations_deleted, 0);
         let pruned = plane.prune_history(None, Some(1_000), 100).expect("prune");
         assert_eq!(pruned.operations_deleted, 1);
         assert_eq!(plane.state().expect("st").operations.len(), 1);

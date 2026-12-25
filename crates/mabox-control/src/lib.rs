@@ -24317,5 +24317,126 @@ mod tests {
             1,
             "simulated anti-affinity update must prevent co-locating two Hard peers on p4-dst"
         );
+
+        // Directly verify MemoryStore fast-path ControlStore methods return Ok(Some(...))
+        // rather than silently falling back to load/commit via Ok(None).
+        let mut raw_mem = MemoryStore::default();
+        assert!(
+            raw_mem
+                .try_heartbeat_with_metrics(
+                    &NodeId::new("mem-fast-1").expect("node"),
+                    NodeHeartbeatMetrics {
+                        capacity_cpu: 4,
+                        capacity_memory_mib: 8_192,
+                        physical_cpu: 4,
+                        physical_memory_mib: 8_192,
+                        ..NodeHeartbeatMetrics::default()
+                    },
+                    10_000,
+                )
+                .expect("try_heartbeat_with_metrics")
+                .is_some()
+        );
+        let fast_create = raw_mem
+            .try_create_with_policy(
+                &CreateRequest {
+                    key: SandboxKey::new("acme", SandboxId::new("mem-fast-sb").expect("id"))
+                        .expect("k"),
+                    spec: mk_spec(),
+                    idempotency_key: IdempotencyKey::new("mem-fast-cr").expect("idem"),
+                    now_unix_ms: 10_000,
+                },
+                &SandboxPolicy::default(),
+            )
+            .expect("try_create_with_policy");
+        assert!(fast_create.is_some());
+
+        // Verify reconcile_node_restart_at and reconcile_node_reattach only stamp
+        // persisted restart counters on the restarting node when >=1 sandbox failed closed.
+        let mut rp = ControlPlane::new(MemoryStore::default());
+        let rn1 = NodeId::new("reattach-n1").expect("rn1");
+        let rn2 = NodeId::new("reattach-n2").expect("rn2");
+        for nid in [&rn1, &rn2] {
+            rp.heartbeat_with_metrics(
+                nid.clone(),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 8,
+                    capacity_memory_mib: 16_384,
+                    physical_cpu: 8,
+                    physical_memory_mib: 16_384,
+                    ..NodeHeartbeatMetrics::default()
+                },
+                10_000,
+            )
+            .expect("hb rn");
+        }
+        // Zero-sandbox restart & reattach must NOT stamp last_unexpected_restart_unix_ms.
+        let _ = rp
+            .reconcile_node_restart_at(&rn1, 20_000)
+            .expect("zero restart");
+        let _ = rp
+            .reconcile_node_reattach(&rn1, &[], 21_000)
+            .expect("zero reattach");
+        let st_zero = rp.state().expect("st zero");
+        let rn1_zero = st_zero
+            .nodes
+            .iter()
+            .find(|n| n.id == "reattach-n1")
+            .expect("n1");
+        assert_eq!(rn1_zero.unexpected_restart_count, 0);
+        assert_eq!(rn1_zero.last_unexpected_restart_unix_ms, None);
+
+        // Assign 1 sandbox to rn1, then reattach with empty surviving list -> fails closed on rn1 only.
+        let rsb = SandboxKey::new("acme", SandboxId::new("sb-reattach-1").expect("id")).expect("k");
+        let rc = rp
+            .create(CreateRequest {
+                key: rsb.clone(),
+                spec: mk_spec(),
+                idempotency_key: IdempotencyKey::new("cr-reattach-1").expect("idem"),
+                now_unix_ms: 25_000,
+            })
+            .expect("create");
+        let ra = rp
+            .assign_node(
+                &rsb,
+                &rn1,
+                rc.sandbox.revision,
+                IdempotencyKey::new("as-reattach-1").expect("idem"),
+            )
+            .expect("assign");
+        rp.apply_node_event_at(
+            &rsb,
+            NodeEvent {
+                operation_id: ra.operation_id,
+                sandbox: rsb.sandbox.as_str().to_owned(),
+                generation: ra.generation,
+                fence_token: ra.fence_token,
+                observed: SandboxStateWire::Running,
+                checkpoint: None,
+                error: None,
+                attestation: None,
+            },
+            26_000,
+        )
+        .expect("run");
+        let report = rp
+            .reconcile_node_reattach(&rn1, &[], 30_000)
+            .expect("fail-closed reattach");
+        assert_eq!(report.failed_closed_count, 1);
+        let st_after = rp.state().expect("st after");
+        let rn1_after = st_after
+            .nodes
+            .iter()
+            .find(|n| n.id == "reattach-n1")
+            .expect("n1");
+        let rn2_after = st_after
+            .nodes
+            .iter()
+            .find(|n| n.id == "reattach-n2")
+            .expect("n2");
+        assert_eq!(rn1_after.unexpected_restart_count, 1);
+        assert_eq!(rn1_after.last_unexpected_restart_unix_ms, Some(30_000));
+        assert_eq!(rn2_after.unexpected_restart_count, 0);
+        assert_eq!(rn2_after.last_unexpected_restart_unix_ms, None);
     }
 }

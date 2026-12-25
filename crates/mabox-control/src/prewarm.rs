@@ -1103,33 +1103,59 @@ mod tests {
         let tracker = TemplateHeatTracker::default();
         assert_eq!(tracker.record_launch("acme", "t1", 1_000), 1);
         assert_eq!(tracker.tracked_template_count(), 1);
+        // Recording a launch on another template past t1's expiry reaps t1 inside record_launch.
         assert_eq!(
-            tracker.heat("acme", "t1", 1_000 + TEMPLATE_HEAT_WINDOW_MS + 1),
+            tracker.record_launch("acme", "t2", 1_000 + TEMPLATE_HEAT_WINDOW_MS + 1),
+            1
+        );
+        assert_eq!(tracker.tracked_template_count(), 1);
+        assert_eq!(
+            tracker.heat("acme", "t2", 1_000 + 2 * TEMPLATE_HEAT_WINDOW_MS + 2),
             0
         );
         assert_eq!(tracker.tracked_template_count(), 0);
+
+        // InFlightAffinityHub reaps expired nodes & empty key sets and reports tracked_node_count.
+        let aff = InFlightAffinityHub::default();
+        assert_eq!(aff.tracked_node_count(), 0);
+        aff.record("n1", &["k1".to_owned()], 1_000);
+        assert_eq!(aff.tracked_node_count(), 1);
+        // Only-empty-string key slice must NOT leave an empty node map entry behind.
+        aff.record("n2", &[String::new()], 2_000);
+        assert_eq!(aff.tracked_node_count(), 1);
+        // At exact expiry boundary (1_000 + DEFAULT_IN_FLIGHT_AFFINITY_TTL_MS), n1 is expired (> now_unix_ms).
+        aff.record(
+            "n3",
+            &["k3".to_owned()],
+            1_000 + DEFAULT_IN_FLIGHT_AFFINITY_TTL_MS,
+        );
+        assert_eq!(aff.tracked_node_count(), 1);
 
         assert_eq!(
             tracker.stabilize_desired_replicas("acme", "t1", 3, 10_000),
             3
         );
-        // Brief dip within hold window stays at 3.
+        // Brief dip at 1ms before hold window (69_999 < 70_000) stays at 3.
         assert_eq!(
-            tracker.stabilize_desired_replicas("acme", "t1", 1, 20_000),
+            tracker.stabilize_desired_replicas("acme", "t1", 1, 69_999),
             3
         );
-        // After hold window (>= 60s), steps down to 1.
+        // At exact hold window boundary (70_000 == 10_000 + 60_000), steps down to 1.
         assert_eq!(
-            tracker.stabilize_desired_replicas("acme", "t1", 1, 80_000),
+            tracker.stabilize_desired_replicas("acme", "t1", 1, 70_000),
             1
         );
         // Explicit 0 clears latch immediately.
         assert_eq!(
-            tracker.stabilize_desired_replicas("acme", "t1", 0, 81_000),
+            tracker.stabilize_desired_replicas("acme", "t1", 0, 71_000),
             0
         );
+        assert_eq!(
+            tracker.stabilize_desired_replicas("acme", "t1", 1, 72_000),
+            1
+        );
 
-        // ArtifactPrewarmHub reaps offline nodes.
+        // ArtifactPrewarmHub reaps offline nodes (both queued dispatches AND cooldowns).
         let hub = ArtifactPrewarmHub::default();
         let dispatch = NodeArtifactPrewarmDispatch {
             tenant: "acme".to_owned(),
@@ -1144,10 +1170,13 @@ mod tests {
             reason: "test".to_owned(),
         };
         assert!(hub.enqueue("node-alive", dispatch.clone(), 1_000, true));
-        assert!(hub.enqueue("node-dead", dispatch, 1_000, true));
+        assert!(hub.enqueue("node-dead", dispatch.clone(), 1_000, true));
         assert_eq!(hub.queued_node_count(), 2);
         let active: std::collections::HashSet<&str> = ["node-alive"].into_iter().collect();
         assert_eq!(hub.reap_offline_nodes(&active), 1);
         assert_eq!(hub.queued_node_count(), 1);
+        // Cooldown for node-alive stays active (force=false rejected), while node-dead's cooldown was cleared (force=false accepted).
+        assert!(!hub.enqueue("node-alive", dispatch.clone(), 1_500, false));
+        assert!(hub.enqueue("node-dead", dispatch, 1_500, false));
     }
 }

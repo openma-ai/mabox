@@ -6904,6 +6904,14 @@ impl NodeCapacityView {
     }
 }
 
+fn resolve_eval_now(now_unix_ms: u64) -> u64 {
+    if now_unix_ms > 0 {
+        now_unix_ms
+    } else {
+        unix_now_ms()
+    }
+}
+
 impl ControlState {
     /// Returns sandbox IDs currently serving live ingress streams (HTTP/WS/VNC/PTY)
     /// across all registered worker nodes.
@@ -9529,11 +9537,7 @@ impl ControlState {
         let mut chosen_targets: HashSet<String> = HashSet::new();
         let mut plans = Vec::new();
 
-        let eval_now = if config.now_unix_ms > 0 {
-            config.now_unix_ms
-        } else {
-            unix_now_ms()
-        };
+        let eval_now = resolve_eval_now(config.now_unix_ms);
         let busy_sandboxes = self.busy_sandbox_keys_at(eval_now, config.max_heartbeat_age_ms);
 
         for source in source_nodes {
@@ -9779,11 +9783,7 @@ impl ControlState {
 
         let source_ids: HashSet<String> = sources.iter().map(|(_, _, id)| id.clone()).collect();
         let mut plans = Vec::new();
-        let eval_now = if config.now_unix_ms > 0 {
-            config.now_unix_ms
-        } else {
-            unix_now_ms()
-        };
+        let eval_now = resolve_eval_now(config.now_unix_ms);
         let busy_sandboxes = self.busy_sandbox_keys_at(eval_now, config.max_heartbeat_age_ms);
 
         for (_, reason, source_id) in sources {
@@ -10204,11 +10204,7 @@ impl ControlState {
             return Vec::new();
         }
 
-        let eval_now = if config.now_unix_ms > 0 {
-            config.now_unix_ms
-        } else {
-            unix_now_ms()
-        };
+        let eval_now = resolve_eval_now(config.now_unix_ms);
         let busy_sandboxes = self.busy_sandbox_keys_at(eval_now, config.max_heartbeat_age_ms);
         let mut sim_peers = self.build_simulated_anti_affinity_peers();
         let mut candidates: Vec<&PersistedSandbox> = self
@@ -23962,6 +23958,18 @@ mod tests {
             .expect("running");
         }
         let st_hd = p2.state().expect("st_hd");
+        // Verify serde defaults for target_headroom_pct (== 5) and max_high_density_migrations_per_source (== 2).
+        let mut rebal_json =
+            serde_json::to_value(RebalanceConfig::default()).expect("encode RebalanceConfig");
+        if let Some(obj) = rebal_json.as_object_mut() {
+            obj.remove("target_headroom_pct");
+            obj.remove("max_high_density_migrations_per_source");
+        }
+        let decoded_rebal: RebalanceConfig =
+            serde_json::from_value(rebal_json).expect("decode default RebalanceConfig");
+        assert_eq!(decoded_rebal.target_headroom_pct, 5);
+        assert_eq!(decoded_rebal.max_high_density_migrations_per_source, 2);
+
         let hd_plans = st_hd.plan_rebalance(&RebalanceConfig {
             max_host_memory_used_pct: 80,
             evacuate_overcommitted: false,
@@ -23974,6 +23982,19 @@ mod tests {
             hd_plans.len(),
             2,
             "HighDensity pressure spike must cap per-source migrations at 2"
+        );
+        // With cap=0 (disabled), all 4 sandboxes may migrate (kills > -> >= on line 9893).
+        let hd_uncapped = st_hd.plan_rebalance(&RebalanceConfig {
+            max_host_memory_used_pct: 80,
+            evacuate_overcommitted: false,
+            max_high_density_migrations_per_source: 0,
+            max_migrations: 8,
+            now_unix_ms: 10_500,
+            ..RebalanceConfig::default()
+        });
+        assert!(
+            hd_uncapped.len() > 2,
+            "cap=0 must disable per-source HighDensity cap"
         );
 
         // plan_cross_pool_drain_back skips ephemeral sandboxes.
@@ -23994,7 +24015,7 @@ mod tests {
         )
         .expect("hb spill");
         p3.heartbeat_with_metrics(
-            prim,
+            prim.clone(),
             NodeHeartbeatMetrics {
                 capacity_cpu: 8,
                 capacity_memory_mib: 16_384,
@@ -24056,6 +24077,245 @@ mod tests {
         assert!(
             drain_plans.is_empty(),
             "plan_cross_pool_drain_back must skip ephemeral sandboxes"
+        );
+
+        // Durable sandbox on spillover: verify anti-affinity & now_unix_ms==0 vs >0 busy protection.
+        let dur_k = SandboxKey::new("acme", SandboxId::new("dur-spill").expect("id")).expect("k");
+        let c2 = p3
+            .create_with_policy(
+                CreateRequest {
+                    key: dur_k.clone(),
+                    spec: mk_spec(),
+                    idempotency_key: IdempotencyKey::new("cr-dur-sp").expect("idem"),
+                    now_unix_ms: 10_000,
+                },
+                SandboxPolicy {
+                    pool: "primary".to_owned(),
+                    fallback_pools: vec!["spillover".to_owned()],
+                    anti_affinity: Some(AntiAffinityPolicy::hard_node("db-cluster")),
+                    ..SandboxPolicy::default()
+                },
+            )
+            .expect("create dur");
+        let a2 = p3
+            .assign_node(
+                &dur_k,
+                &spill,
+                c2.sandbox.revision,
+                IdempotencyKey::new("as-dur-sp").expect("idem"),
+            )
+            .expect("assign dur");
+        p3.apply_node_event(
+            &dur_k,
+            NodeEvent {
+                operation_id: a2.operation_id,
+                sandbox: dur_k.sandbox.as_str().to_owned(),
+                generation: a2.generation,
+                fence_token: a2.fence_token,
+                observed: SandboxStateWire::Running,
+                checkpoint: None,
+                error: None,
+                attestation: None,
+            },
+        )
+        .expect("run dur");
+        // Without peer on prim-1, idle durable sandbox drains back cleanly.
+        let ok_drain = p3.state().expect("st3b").plan_cross_pool_drain_back(
+            "spillover",
+            "primary",
+            &RebalanceConfig {
+                now_unix_ms: 10_000,
+                max_heartbeat_age_ms: 60_000,
+                ..RebalanceConfig::default()
+            },
+        );
+        assert_eq!(ok_drain.len(), 1);
+        // Report active ingress on spill-1 at t=10_000: with now_unix_ms=10_000 (fresh), busy sandbox is protected;
+        // with now_unix_ms=0 (wall-clock fallback), old heartbeat 10_000 is stale so it is NOT treated as busy.
+        p3.heartbeat_with_metrics(
+            spill,
+            NodeHeartbeatMetrics {
+                capacity_cpu: 8,
+                capacity_memory_mib: 16_384,
+                physical_cpu: 8,
+                physical_memory_mib: 16_384,
+                pool: "spillover".to_owned(),
+                active_ingress_sandboxes: vec!["dur-spill".to_owned()],
+                ..NodeHeartbeatMetrics::default()
+            },
+            10_000,
+        )
+        .expect("hb spill active ingress");
+        let busy_protected = p3.state().expect("st3-busy").plan_cross_pool_drain_back(
+            "spillover",
+            "primary",
+            &RebalanceConfig {
+                now_unix_ms: 10_000,
+                max_heartbeat_age_ms: 60_000,
+                protect_busy_sandboxes: true,
+                ..RebalanceConfig::default()
+            },
+        );
+        assert!(
+            busy_protected.is_empty(),
+            "now_unix_ms=10_000 must protect busy sandbox on fresh node"
+        );
+        let stale_fallback = p3.state().expect("st3c").plan_cross_pool_drain_back(
+            "spillover",
+            "primary",
+            &RebalanceConfig {
+                now_unix_ms: 0,
+                max_heartbeat_age_ms: 60_000,
+                protect_busy_sandboxes: true,
+                ..RebalanceConfig::default()
+            },
+        );
+        assert_eq!(
+            stale_fallback.len(),
+            1,
+            "now_unix_ms=0 must fall back to wall-clock unix_now_ms (treating old heartbeat 10_000 as stale)"
+        );
+        // Place a Hard anti-affinity peer on prim-1 -> drain-back MUST be blocked even with protect_busy_sandboxes=false!
+        let peer_k = SandboxKey::new("acme", SandboxId::new("peer-prim").expect("id")).expect("k");
+        let cp = p3
+            .create_with_policy(
+                CreateRequest {
+                    key: peer_k.clone(),
+                    spec: mk_spec(),
+                    idempotency_key: IdempotencyKey::new("cr-peer-p").expect("idem"),
+                    now_unix_ms: 10_000,
+                },
+                SandboxPolicy {
+                    pool: "primary".to_owned(),
+                    anti_affinity: Some(AntiAffinityPolicy::hard_node("db-cluster")),
+                    ..SandboxPolicy::default()
+                },
+            )
+            .expect("create peer");
+        let ap = p3
+            .assign_node(
+                &peer_k,
+                &prim,
+                cp.sandbox.revision,
+                IdempotencyKey::new("as-peer-p").expect("idem"),
+            )
+            .expect("assign peer");
+        p3.apply_node_event(
+            &peer_k,
+            NodeEvent {
+                operation_id: ap.operation_id,
+                sandbox: peer_k.sandbox.as_str().to_owned(),
+                generation: ap.generation,
+                fence_token: ap.fence_token,
+                observed: SandboxStateWire::Running,
+                checkpoint: None,
+                error: None,
+                attestation: None,
+            },
+        )
+        .expect("run peer");
+        let blocked_drain = p3.state().expect("st3d").plan_cross_pool_drain_back(
+            "spillover",
+            "primary",
+            &RebalanceConfig {
+                now_unix_ms: 10_000,
+                max_heartbeat_age_ms: 60_000,
+                protect_busy_sandboxes: false,
+                ..RebalanceConfig::default()
+            },
+        );
+        assert!(
+            blocked_drain.is_empty(),
+            "plan_cross_pool_drain_back must enforce Hard anti_affinity"
+        );
+
+        // Two sandboxes with the same Hard anti_affinity key on TWO pressured sources and ONE cool target:
+        // record_simulated_anti_affinity_move MUST allow at most ONE to land on that target!
+        let mut p4 = ControlPlane::new(MemoryStore::default());
+        let p4_src0 = NodeId::new("p4-src-0").expect("src0");
+        let p4_src1 = NodeId::new("p4-src-1").expect("src1");
+        let p4_dst = NodeId::new("p4-dst").expect("dst");
+        for src in [&p4_src0, &p4_src1] {
+            p4.heartbeat_with_metrics(
+                src.clone(),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 16,
+                    capacity_memory_mib: 32_768,
+                    physical_cpu: 16,
+                    physical_memory_mib: 32_768,
+                    host_memory_used_pct: 90,
+                    ..NodeHeartbeatMetrics::default()
+                },
+                10_000,
+            )
+            .expect("hb p4 src");
+        }
+        p4.heartbeat_with_metrics(
+            p4_dst,
+            NodeHeartbeatMetrics {
+                capacity_cpu: 16,
+                capacity_memory_mib: 32_768,
+                physical_cpu: 16,
+                physical_memory_mib: 32_768,
+                host_memory_used_pct: 15,
+                ..NodeHeartbeatMetrics::default()
+            },
+            10_000,
+        )
+        .expect("hb p4 dst");
+        for (idx, src) in [&p4_src0, &p4_src1].into_iter().enumerate() {
+            let k = SandboxKey::new("acme", SandboxId::new(format!("aa-dup-{idx}")).expect("id"))
+                .expect("k");
+            let c = p4
+                .create_with_policy(
+                    CreateRequest {
+                        key: k.clone(),
+                        spec: mk_spec(),
+                        idempotency_key: IdempotencyKey::new(format!("cr-aa-dup-{idx}"))
+                            .expect("idem"),
+                        now_unix_ms: 10_000,
+                    },
+                    SandboxPolicy {
+                        anti_affinity: Some(AntiAffinityPolicy::hard_node("solo-ring")),
+                        ..SandboxPolicy::default()
+                    },
+                )
+                .expect("create");
+            let a = p4
+                .assign_node(
+                    &k,
+                    src,
+                    c.sandbox.revision,
+                    IdempotencyKey::new(format!("as-aa-dup-{idx}")).expect("idem"),
+                )
+                .expect("assign");
+            p4.apply_node_event(
+                &k,
+                NodeEvent {
+                    operation_id: a.operation_id,
+                    sandbox: k.sandbox.as_str().to_owned(),
+                    generation: a.generation,
+                    fence_token: a.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                    attestation: None,
+                },
+            )
+            .expect("run");
+        }
+        let aa_batch = p4.state().expect("st4").plan_rebalance(&RebalanceConfig {
+            max_host_memory_used_pct: 80,
+            evacuate_overcommitted: false,
+            max_high_density_migrations_per_source: 4,
+            max_migrations: 4,
+            now_unix_ms: 10_500,
+            ..RebalanceConfig::default()
+        });
+        assert_eq!(
+            aa_batch.len(),
+            1,
+            "simulated anti-affinity update must prevent co-locating two Hard peers on p4-dst"
         );
     }
 }

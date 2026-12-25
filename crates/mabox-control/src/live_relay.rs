@@ -856,22 +856,32 @@ impl SandboxRouteCache {
 
     /// Inserts or refreshes a `Running` sandbox routing entry.
     pub fn put(&self, sandbox_id: &str, record: &SandboxRecord, node_id: &str) {
+        self.put_with_cap(sandbox_id, record, node_id, MAX_CACHED_SANDBOX_ROUTES);
+    }
+
+    fn put_with_cap(
+        &self,
+        sandbox_id: &str,
+        record: &SandboxRecord,
+        node_id: &str,
+        max_entries: usize,
+    ) {
         if !self.is_enabled() {
             return;
         }
         let now = Instant::now();
         let guard = self.entries.pin();
-        if guard.len() >= MAX_CACHED_SANDBOX_ROUTES {
+        if guard.len() >= max_entries {
             let expired: Vec<String> = guard
                 .iter()
                 .filter(|&(_, v)| now >= v.expires_at)
                 .map(|(k, _)| k.clone())
-                .take(MAX_CACHED_SANDBOX_ROUTES / 2)
+                .take((max_entries / 2).max(1))
                 .collect();
             for key in expired {
                 guard.remove(&key);
             }
-            if guard.len() >= MAX_CACHED_SANDBOX_ROUTES {
+            if guard.len() >= max_entries {
                 let mut oldest: Vec<(Instant, u64, String)> = guard
                     .iter()
                     .map(|(k, v)| (v.expires_at, v.inserted_seq, k.clone()))
@@ -881,7 +891,7 @@ impl SandboxRouteCache {
                         .then_with(|| l.1.cmp(&r.1))
                         .then_with(|| l.2.cmp(&r.2))
                 });
-                for (_, _, key) in oldest.into_iter().take(MAX_CACHED_SANDBOX_ROUTES / 4) {
+                for (_, _, key) in oldest.into_iter().take((max_entries / 4).max(1)) {
                     guard.remove(&key);
                 }
             }
@@ -1529,7 +1539,12 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn mark_finished_enforces_max_buffered_stream_bytes_issue_145() {
+        let s1 = next_lru_seq();
+        let s2 = next_lru_seq();
+        assert!(s2 > s1, "next_lru_seq must be strictly monotonic");
+
         let hub = LiveExecStreamHub::default();
         let huge_out = vec![b'A'; MAX_BUFFERED_STREAM_BYTES + 4096];
         let huge_err = vec![b'E'; 1024];
@@ -1540,5 +1555,83 @@ mod tests {
         assert_eq!(guard.total_buffered_bytes, MAX_BUFFERED_STREAM_BYTES);
         let stored_bytes: usize = guard.chunks.iter().map(|c| c.data.len()).sum();
         assert_eq!(stored_bytes, MAX_BUFFERED_STREAM_BYTES);
+        drop(guard);
+
+        // Partial fallback_stdout + truncated fallback_stderr fits exact remaining budget.
+        let near_cap_out = vec![b'O'; MAX_BUFFERED_STREAM_BYTES - 16];
+        let err_tail = vec![b'E'; 64];
+        hub.mark_finished("op-split", &near_cap_out, &err_tail, Some(1), None);
+        let st_split = hub.get_or_create("op-split");
+        let g_split = st_split.lock().expect("lock");
+        assert_eq!(g_split.chunks.len(), 2);
+        assert_eq!(g_split.chunks[1].data.len(), 16);
+        assert_eq!(g_split.total_buffered_bytes, MAX_BUFFERED_STREAM_BYTES);
+        drop(g_split);
+
+        // When incremental chunks were already streamed, mark_finished MUST NOT append fallback bytes.
+        hub.push_chunk("op-inc", OutputStream::Stdout, b"live".to_vec());
+        hub.mark_finished("op-inc", b"fallback-out", b"fallback-err", Some(0), None);
+        let st_inc = hub.get_or_create("op-inc");
+        let g_inc = st_inc.lock().expect("lock");
+        assert_eq!(g_inc.chunks.len(), 1);
+        assert_eq!(g_inc.chunks[0].data, b"live");
+        drop(g_inc);
+
+        // Deterministic LRU eviction in LiveExecStreamHub: oldest completed op is evicted while refreshed op survives.
+        let lru_hub = LiveExecStreamHub::default();
+        lru_hub.mark_finished("op-keep-hot", b"1", b"", Some(0), None);
+        lru_hub.mark_finished("op-evict-cold", b"1", b"", Some(0), None);
+        for i in 0..(MAX_TRACKED_EXEC_STREAMS - 2) {
+            lru_hub.mark_finished(&format!("op-fill-{i}"), b"1", b"", Some(0), None);
+        }
+        let _ = lru_hub.get_or_create("op-keep-hot");
+        let _ = lru_hub.get_or_create("op-trigger-evict");
+        assert!(
+            lru_hub.streams.pin().get("op-keep-hot").is_some(),
+            "recently touched stream must survive LRU eviction"
+        );
+        assert!(
+            lru_hub.streams.pin().get("op-evict-cold").is_none(),
+            "oldest completed stream must be evicted first"
+        );
+
+        // Deterministic LRU eviction in SandboxRouteCache::put_with_cap.
+        let cache = SandboxRouteCache::new(Duration::from_secs(60));
+        let dummy_rec = SandboxRecord {
+            key: crate::SandboxKey::new("acme", mabox_core::SandboxId::new("sb-0").expect("sb-id"))
+                .expect("key"),
+            spec: mabox_core::SandboxSpec {
+                image_ref: "/rootfs.ext4".to_owned(),
+                vcpu_count: 1,
+                memory_mib: 256,
+                hard_ttl: None,
+                lease_ttl: None,
+                renewal_window: Duration::from_secs(30),
+            },
+            desired: crate::DesiredState::Running,
+            observed: mabox_core::SandboxState::Running,
+            runtime_generation: 1,
+            fence_token: 1,
+            assigned_node: Some(crate::NodeId::new("n-1").expect("nid")),
+            checkpoint: None,
+            lease: crate::LeaseRecord {
+                expires_at_unix_ms: None,
+                hard_deadline_unix_ms: None,
+                renewal_window_ms: 30_000,
+            },
+            revision: 1,
+            policy: crate::SandboxPolicy::default(),
+            last_activity_unix_ms: 0,
+        };
+        for i in 0..4 {
+            cache.put_with_cap(&format!("sb-{i}"), &dummy_rec, "n-1", 4);
+        }
+        cache.put_with_cap("sb-4", &dummy_rec, "n-1", 4);
+        assert!(
+            cache.get("sb-0", "acme").is_none(),
+            "oldest route sb-0 must be evicted first"
+        );
+        assert!(cache.get("sb-3", "acme").is_some());
+        assert!(cache.get("sb-4", "acme").is_some());
     }
 }

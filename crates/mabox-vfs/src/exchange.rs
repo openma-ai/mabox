@@ -1153,5 +1153,40 @@ mod tests {
         assert!(cache.get("k2").is_none(), "cold k2 must be evicted first");
         assert!(cache.get("k3").is_some());
         assert_eq!(cache.total_bytes, 10);
+
+        // Also exercise SealedPackVirtualFsPlugin::with_max_prefetched_bytes exact shrink boundary.
+        let ranges = ExchangeRangesResponse {
+            tenant: "acme".to_owned(),
+            exchange_id: "ex-lru".to_owned(),
+            durability: ExchangeDurabilityMode::Durable,
+            writer_fence: 1,
+            ranges: Vec::new(),
+            partitions: Vec::new(),
+        };
+        let reader = Arc::new(MockPackReader {
+            blob: Vec::new(),
+            item_range_calls: AtomicU64::new(0),
+            partition_span_calls: AtomicU64::new(0),
+        });
+        let plugin =
+            SealedPackVirtualFsPlugin::new(&ranges, reader as Arc<dyn SealedPackRangeReader>, None)
+                .expect("plugin");
+        {
+            let mut guard = plugin.prefetched.lock().unwrap();
+            guard.insert("a".to_owned(), Arc::from(&b"12345"[..]));
+            guard.insert("b".to_owned(), Arc::from(&b"67890"[..]));
+            assert_eq!(guard.total_bytes, 10);
+        }
+        // Shrink ceiling to 5 -> evicts oldest ("a"), retains "b" at exact boundary 5 == 5.
+        let plugin = plugin.with_max_prefetched_bytes(5);
+        {
+            let mut guard = plugin.prefetched.lock().unwrap();
+            assert_eq!(guard.total_bytes, 5);
+            assert!(guard.get("a").is_none());
+            assert!(guard.get("b").is_some());
+        }
+        // Re-applying ceiling == total_bytes (5 == 5) must NOT evict "b".
+        let plugin = plugin.with_max_prefetched_bytes(5);
+        assert_eq!(plugin.prefetched.lock().unwrap().total_bytes, 5);
     }
 }

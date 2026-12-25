@@ -2284,6 +2284,21 @@ pub fn compute_tunnel_reconnect_delay(
     Duration::from_millis(delay_ms)
 }
 
+#[must_use]
+fn next_tunnel_reconnect_state(
+    session_elapsed: Option<Duration>,
+    consecutive_failures: u32,
+    base_delay: Duration,
+    jitter_seed: u64,
+) -> (u32, Duration) {
+    if session_elapsed.is_some_and(|elapsed| elapsed >= TUNNEL_HEALTHY_SESSION_RESET) {
+        (0, base_delay)
+    } else {
+        let delay = compute_tunnel_reconnect_delay(base_delay, consecutive_failures, jitter_seed);
+        (consecutive_failures.saturating_add(1), delay)
+    }
+}
+
 /// Runs a persistent auto-reconnecting worker reverse-tunnel client until `shutdown_rx` fires.
 pub async fn run_worker_tunnel_loop(
     config: WorkerTunnelConfig,
@@ -2302,7 +2317,7 @@ pub async fn run_worker_tunnel_loop(
             _ = shutdown_rx.changed() => return,
             res = timeout(TUNNEL_AUTH_TIMEOUT, connect_fut) => res,
         };
-        let mut healthy_session = false;
+        let mut session_elapsed = None;
         if let Ok(Ok(tcp)) = stream {
             let _ = tcp.set_nodelay(true);
             let started = std::time::Instant::now();
@@ -2315,25 +2330,18 @@ pub async fn run_worker_tunnel_loop(
                 shutdown_rx.clone(),
             )
             .await;
-            if started.elapsed() >= TUNNEL_HEALTHY_SESSION_RESET {
-                healthy_session = true;
-            }
+            session_elapsed = Some(started.elapsed());
         }
         if registry.is_draining() {
             return;
         }
-        let delay = if healthy_session {
-            consecutive_failures = 0;
-            config.reconnect_delay
-        } else {
-            let d = compute_tunnel_reconnect_delay(
-                config.reconnect_delay,
-                consecutive_failures,
-                attempt_seq,
-            );
-            consecutive_failures = consecutive_failures.saturating_add(1);
-            d
-        };
+        let (next_failures, delay) = next_tunnel_reconnect_state(
+            session_elapsed,
+            consecutive_failures,
+            config.reconnect_delay,
+            attempt_seq,
+        );
+        consecutive_failures = next_failures;
         tokio::select! {
             _ = shutdown_rx.changed() => return,
             () = tokio::time::sleep(delay) => {}
@@ -4175,5 +4183,24 @@ mod tests {
         assert!(d0_jitter > d0 && d0_jitter <= Duration::from_millis(250));
         let d_cap = compute_tunnel_reconnect_delay(base, 30, 999_999);
         assert_eq!(d_cap, Duration::from_secs(30));
+
+        // Healthy session (>= TUNNEL_HEALTHY_SESSION_RESET) resets consecutive_failures to 0.
+        assert_eq!(
+            next_tunnel_reconnect_state(Some(TUNNEL_HEALTHY_SESSION_RESET), 5, base, 0),
+            (0, base)
+        );
+        assert_eq!(
+            next_tunnel_reconnect_state(
+                Some(TUNNEL_HEALTHY_SESSION_RESET.saturating_sub(Duration::from_millis(1))),
+                2,
+                base,
+                0
+            ),
+            (3, Duration::from_millis(800))
+        );
+        assert_eq!(
+            next_tunnel_reconnect_state(None, 0, base, 0),
+            (1, Duration::from_millis(200))
+        );
     }
 }

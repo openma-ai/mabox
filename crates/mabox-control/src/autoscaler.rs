@@ -7527,9 +7527,27 @@ mod tests {
             infer_machine_vcpu_and_memory("unknown-custom"),
             (DEFAULT_NODE_VCPU, DEFAULT_NODE_MEMORY_MIB)
         );
+
+        // Verify AutoscalerPolicy::validate() and serde default for scale_down_hysteresis_pct (== 15).
+        let default_pol = AutoscalerPolicy::default();
+        assert_eq!(default_pol.validate(), Ok(()));
+        let mut pol_json = serde_json::to_value(&default_pol).expect("encode policy");
+        if let Some(obj) = pol_json.as_object_mut() {
+            obj.remove("scale_down_hysteresis_pct");
+        }
+        let decoded_pol: AutoscalerPolicy =
+            serde_json::from_value(pol_json).expect("decode policy");
+        assert_eq!(decoded_pol.scale_down_hysteresis_pct, 15);
+        let invalid_pol = AutoscalerPolicy {
+            scale_up_utilization_pct: 80,
+            scale_down_hysteresis_pct: 80,
+            ..AutoscalerPolicy::default()
+        };
+        assert!(invalid_pol.validate().is_err());
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn scale_down_hysteresis_blocks_oscillation_and_oversized_never_runs_away_issue_145() {
         let mut plane = ControlPlane::new(MemoryStore::default());
         let n1 = NodeId::new("w-1").expect("n1");
@@ -7618,6 +7636,38 @@ mod tests {
         assert_eq!(
             d_big.scale_up_count, 0,
             "oversized unschedulable sandbox must never drive runaway scale-up"
+        );
+
+        // Stuck booting VM at min_nodes == max_nodes == 1 with 1 schedulable pending sandbox
+        // MUST be reaped to break deadlock (kills > -> == on schedulable_pending_count > 0).
+        let mut stuck_plane = ControlPlane::new(MemoryStore::default());
+        stuck_plane
+            .create(CreateRequest {
+                key: test_key("acme", "sb-pending-stuck"),
+                spec: test_spec(2, 2_048),
+                idempotency_key: IdempotencyKey::new("cr-pend-stuck").expect("idem"),
+                now_unix_ms: 10_000,
+            })
+            .expect("create pending");
+        let stuck_policy = AutoscalerPolicy {
+            min_nodes: 1,
+            max_nodes: 1,
+            node_vcpu: 8,
+            node_memory_mib: 16_384,
+            ..AutoscalerPolicy::default()
+        };
+        let stuck_instances = vec![make_instance("mabox-worker-stuck-1", 1_000)];
+        let mut stuck_as = AutoscalerState::new();
+        let d_stuck = stuck_as.reconcile(
+            &stuck_policy,
+            &stuck_plane.state().expect("st-stuck"),
+            &stuck_instances,
+            1_000 + BOOT_GRACE_MS + 1_000,
+        );
+        assert_eq!(
+            d_stuck.scale_down_nodes,
+            vec!["mabox-worker-stuck-1".to_owned()],
+            "stuck booting VM blocking schedulable pending sandbox at min_nodes==max_nodes==1 must be reaped"
         );
     }
 

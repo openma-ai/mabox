@@ -8241,5 +8241,42 @@ mod tests {
             assert_eq!(edges, 3, "real active_edge_count=3 must propagate");
         }
         assert_eq!(state.service_wakes.pin().len(), 0);
+
+        // Direct ServiceWakeLeaderGuard checks: mark_ready transitions phase to Ready,
+        // and dropping a stale guard whose map slot was replaced does NOT delete the newer entry.
+        let key = (
+            "acme".to_owned(),
+            "svc-guard".to_owned(),
+            "rev-1".to_owned(),
+        );
+        let old_entry = Arc::new(ServiceWakeEntry::new());
+        let new_entry = Arc::new(ServiceWakeEntry::new());
+        state
+            .service_wakes
+            .pin()
+            .insert(key.clone(), Arc::clone(&old_entry));
+        let guard = ServiceWakeLeaderGuard {
+            map: &state.service_wakes,
+            key: key.clone(),
+            entry: Arc::clone(&old_entry),
+        };
+        guard.mark_ready();
+        assert_eq!(
+            *old_entry.phase.lock().expect("phase"),
+            mabox_core::fsm::checkpoint::peer_fetch::InFlightFetchPhase::ReadyPendingDrop
+        );
+        // Swap map slot to new_entry before dropping old guard; new_entry must remain untouched.
+        state
+            .service_wakes
+            .pin()
+            .insert(key.clone(), Arc::clone(&new_entry));
+        drop(guard);
+        let current = state
+            .service_wakes
+            .pin()
+            .get(&key)
+            .cloned()
+            .expect("newer entry must survive stale guard drop");
+        assert!(Arc::ptr_eq(&current, &new_entry));
     }
 }

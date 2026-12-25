@@ -576,6 +576,10 @@ impl ServiceRouter {
         pruned
     }
 
+    fn is_inflight_counter_idle(counter: &Arc<AtomicU32>) -> bool {
+        counter.load(Ordering::Acquire) == 0 && Arc::strong_count(counter) == 1
+    }
+
     /// Reaps stale zero-count, unreferenced entries from `inflight` across all
     /// replicas (even ones that vanished without a `FRAME_REPLICA_DRAINING`
     /// tombstone) so long-running Edge proxies never leak replica IDs (Issue #145).
@@ -583,19 +587,14 @@ impl ServiceRouter {
         let inflight_guard = self.inflight.pin();
         let candidates: Vec<String> = inflight_guard
             .iter()
-            .filter(|(_, counter)| {
-                counter.load(Ordering::Acquire) == 0 && Arc::strong_count(counter) == 1
-            })
+            .filter(|(_, counter)| Self::is_inflight_counter_idle(counter))
             .map(|(id, _)| id.clone())
             .collect();
         let mut removed = 0;
         for id in candidates {
             if matches!(
                 inflight_guard.compute(id, |entry| match entry {
-                    Some((_, counter))
-                        if counter.load(Ordering::Acquire) == 0
-                            && Arc::strong_count(counter) == 1 =>
-                    {
+                    Some((_, counter)) if Self::is_inflight_counter_idle(counter) => {
                         papaya::Operation::Remove
                     }
                     _ => papaya::Operation::Abort(()),
@@ -1532,6 +1531,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn prune_idle_inflight_and_active_edge_count_issue_145() {
         let route_zero = ServiceRouteInfo {
             tenant: "acme".to_owned(),
@@ -1547,7 +1547,20 @@ mod tests {
             active_edge_count: 0,
         };
         assert_eq!(route_zero.active_edge_count(), 1);
-        let mut route_multi = route_zero;
+        // Verify serde default for active_edge_count when omitted from legacy JSON.
+        let legacy_json = serde_json::json!({
+            "tenant": "acme",
+            "service_id": "svc",
+            "pool": "default",
+            "host": "svc.acme.mabox.dev",
+            "route_version": 1,
+            "auth_mode": "public",
+            "traffic": [],
+            "revisions": []
+        });
+        let decoded: ServiceRouteInfo = serde_json::from_value(legacy_json).expect("decode legacy");
+        assert_eq!(decoded.active_edge_count, 1);
+        let mut route_multi = route_zero.clone();
         route_multi.active_edge_count = 4;
         assert_eq!(route_multi.active_edge_count(), 4);
 
@@ -1589,6 +1602,45 @@ mod tests {
         // Reaps sb-idle (0 inflight, no lease) without touching sb-busy (active lease).
         assert_eq!(router.prune_idle_inflight(), 1);
         assert_eq!(router.inflight_entries_len(), 1);
-        assert_eq!(router.replica_inflight("sb-busy"), 1);
+        // Also verify counter with count==0 & strong_count==2 AND count==1 & strong_count==1 are NOT pruned.
+        let held_zero = Arc::new(AtomicU32::new(0));
+        router
+            .inflight
+            .pin()
+            .insert("sb-held-zero".to_owned(), Arc::clone(&held_zero));
+        router
+            .inflight
+            .pin()
+            .insert("sb-active-unheld".to_owned(), Arc::new(AtomicU32::new(1)));
+        assert_eq!(router.prune_idle_inflight(), 0);
+        assert_eq!(router.inflight_entries_len(), 3);
+        drop(held_zero);
+        assert_eq!(router.prune_idle_inflight(), 1);
+        assert_eq!(router.inflight_entries_len(), 2);
+
+        // Exercise put_route's exact > DEFAULT_INFLIGHT_PRUNE_THRESHOLD boundary.
+        let thresh_router = ServiceRouter::default();
+        for i in 0..DEFAULT_INFLIGHT_PRUNE_THRESHOLD {
+            thresh_router
+                .inflight
+                .pin()
+                .insert(format!("idle-{i}"), Arc::new(AtomicU32::new(0)));
+        }
+        thresh_router.put_route(route_zero.clone());
+        assert_eq!(
+            thresh_router.inflight_entries_len(),
+            DEFAULT_INFLIGHT_PRUNE_THRESHOLD,
+            "at exact threshold (==), put_route must NOT prune yet"
+        );
+        thresh_router
+            .inflight
+            .pin()
+            .insert("idle-over".to_owned(), Arc::new(AtomicU32::new(0)));
+        thresh_router.put_route(route_zero);
+        assert_eq!(
+            thresh_router.inflight_entries_len(),
+            0,
+            "above threshold (>), put_route must prune idle inflight entries"
+        );
     }
 }

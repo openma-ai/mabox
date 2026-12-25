@@ -167,29 +167,23 @@ pub const fn pressure_requires_scale_up(pressure_count: usize, empty_cool_nodes:
 /// Doubles `base_ms` up to `2^10` capped at `max_ms`, then adds deterministic
 /// `[0, clamped / 4]` jitter seeded by `jitter_seed` while staying `<= max_ms`.
 #[must_use]
-pub const fn compute_jittered_backoff_ms(
+pub fn compute_jittered_backoff_ms(
     base_ms: u64,
     max_ms: u64,
     consecutive_errors: u32,
     jitter_seed: u64,
 ) -> u64 {
-    let base = if base_ms == 0 { 1 } else { base_ms };
-    let cap = if max_ms < base { base } else { max_ms };
-    let shift = if consecutive_errors > 10 {
-        10
-    } else {
-        consecutive_errors
-    };
-    let exp = base.saturating_mul(1_u64 << shift);
-    let clamped = if exp > cap { cap } else { exp };
+    let base = base_ms.max(1);
+    let cap = max_ms.max(base);
+    let shift = consecutive_errors.min(10);
+    let clamped = base.saturating_mul(1_u64 << shift).min(cap);
     let jitter_span = clamped / 4;
     let jitter = if jitter_span == 0 {
         0
     } else {
         jitter_seed % (jitter_span + 1)
     };
-    let with_jitter = clamped.saturating_add(jitter);
-    if with_jitter > cap { cap } else { with_jitter }
+    clamped.saturating_add(jitter).min(cap)
 }
 
 /// Pure Sans-I/O state mirroring `formal/ilvm/autoscaler_hysteresis.ilvm`
@@ -239,10 +233,16 @@ impl AutoscalerHysteresisState {
         }
     }
 
+    /// Returns `true` when either a scale-up or scale-down RPC is in flight.
+    #[must_use]
+    pub const fn is_scaling_in_flight(&self) -> bool {
+        self.scale_up_in_flight || self.scale_down_in_flight
+    }
+
     /// Returns whether scale-up is currently eligible under bounded rules.
     #[must_use]
     pub const fn can_scale_up(&self) -> bool {
-        if self.scale_up_in_flight || self.scale_down_in_flight || self.nodes >= self.max_nodes {
+        if self.is_scaling_in_flight() || self.nodes >= self.max_nodes {
             return false;
         }
         let fleet_cap = self.nodes.saturating_mul(self.unit_capacity);
@@ -258,8 +258,7 @@ impl AutoscalerHysteresisState {
     /// Returns whether scale-down is currently eligible under hysteresis rules.
     #[must_use]
     pub const fn can_scale_down(&self) -> bool {
-        if self.scale_up_in_flight
-            || self.scale_down_in_flight
+        if self.is_scaling_in_flight()
             || self.pending_fit
             || self.pressured_nodes > 0
             || self.nodes <= self.min_nodes
@@ -318,19 +317,19 @@ impl PureStateMachine for AutoscalerHysteresisFsm {
         let mut effects = Vec::new();
         match *event {
             AutoscalerHysteresisEvent::PendingFitArrive => {
-                if next.pending_fit || next.scale_up_in_flight || next.scale_down_in_flight {
+                if next.pending_fit || next.is_scaling_in_flight() {
                     return Err("pending_fit_arrive_rejected");
                 }
                 next.pending_fit = true;
             }
             AutoscalerHysteresisEvent::OversizedPendingArrive => {
-                if next.oversized_pending || next.scale_up_in_flight || next.scale_down_in_flight {
+                if next.oversized_pending || next.is_scaling_in_flight() {
                     return Err("oversized_arrive_rejected");
                 }
                 next.oversized_pending = true;
             }
             AutoscalerHysteresisEvent::ClearOversized => {
-                if !next.oversized_pending || next.scale_up_in_flight || next.scale_down_in_flight {
+                if !next.oversized_pending || next.is_scaling_in_flight() {
                     return Err("clear_oversized_rejected");
                 }
                 next.oversized_pending = false;
@@ -338,44 +337,36 @@ impl PureStateMachine for AutoscalerHysteresisFsm {
             AutoscalerHysteresisEvent::PlaceOneUnit => {
                 let fleet_cap = next.nodes.saturating_mul(next.unit_capacity);
                 if !next.pending_fit
-                    || next.scale_up_in_flight
-                    || next.scale_down_in_flight
+                    || next.is_scaling_in_flight()
                     || next.allocated_units >= fleet_cap
                 {
                     return Err("place_one_unit_rejected");
                 }
                 next.pending_fit = false;
                 next.allocated_units += 1;
-                if next.empty_cool_nodes > 0 {
-                    next.empty_cool_nodes -= 1;
-                }
+                next.empty_cool_nodes = next.empty_cool_nodes.saturating_sub(1);
             }
             AutoscalerHysteresisEvent::ReleaseOneUnit => {
-                if next.scale_up_in_flight || next.scale_down_in_flight || next.allocated_units == 0
-                {
+                if next.is_scaling_in_flight() || next.allocated_units == 0 {
                     return Err("release_one_unit_rejected");
                 }
                 next.allocated_units -= 1;
-                if next.empty_cool_nodes + next.pressured_nodes < next.nodes {
-                    next.empty_cool_nodes += 1;
-                }
+                let max_empty = next.nodes.saturating_sub(next.pressured_nodes);
+                next.empty_cool_nodes = next.empty_cool_nodes.saturating_add(1).min(max_empty);
             }
             AutoscalerHysteresisEvent::HostPressureRise => {
-                if next.scale_up_in_flight
-                    || next.scale_down_in_flight
+                if next.is_scaling_in_flight()
                     || next.pressured_nodes >= 1
                     || next.allocated_units == 0
                 {
                     return Err("host_pressure_rise_rejected");
                 }
                 next.pressured_nodes += 1;
-                if next.empty_cool_nodes + next.pressured_nodes > next.nodes {
-                    next.empty_cool_nodes = next.nodes - next.pressured_nodes;
-                }
+                let max_empty = next.nodes.saturating_sub(next.pressured_nodes);
+                next.empty_cool_nodes = next.empty_cool_nodes.min(max_empty);
             }
             AutoscalerHysteresisEvent::HostPressureClear => {
-                if next.scale_up_in_flight || next.scale_down_in_flight || next.pressured_nodes == 0
-                {
+                if next.is_scaling_in_flight() || next.pressured_nodes == 0 {
                     return Err("host_pressure_clear_rejected");
                 }
                 next.pressured_nodes -= 1;
@@ -394,9 +385,7 @@ impl PureStateMachine for AutoscalerHysteresisFsm {
                 next.scale_up_in_flight = false;
                 if applied {
                     next.nodes += 1;
-                    if next.empty_cool_nodes + next.pressured_nodes < next.nodes {
-                        next.empty_cool_nodes += 1;
-                    }
+                    next.empty_cool_nodes += 1;
                 }
             }
             AutoscalerHysteresisEvent::BeginScaleDown => {
@@ -413,9 +402,7 @@ impl PureStateMachine for AutoscalerHysteresisFsm {
                 next.scale_down_in_flight = false;
                 if applied {
                     next.nodes -= 1;
-                    if next.empty_cool_nodes > 0 {
-                        next.empty_cool_nodes -= 1;
-                    }
+                    next.empty_cool_nodes = next.empty_cool_nodes.saturating_sub(1);
                 }
             }
         }
@@ -498,14 +485,14 @@ mod tests {
         assert!(bad.validate().is_err());
 
         let mut bad = valid;
+        bad.scale_up_utilization_pct = 0;
+        bad.scale_down_hysteresis_pct = 15;
+        assert_eq!(bad.validate(), Ok(()));
+
+        let mut bad = valid;
         bad.scale_up_utilization_pct = 80;
         bad.scale_down_hysteresis_pct = 80;
         assert!(bad.validate().is_err());
-
-        let mut bad = valid;
-        bad.scale_up_utilization_pct = 0;
-        bad.scale_down_hysteresis_pct = 0;
-        assert_eq!(bad.validate(), Ok(()));
 
         let mut bad = valid;
         bad.max_host_memory_used_pct = 101;
@@ -658,6 +645,10 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn autoscaler_hysteresis_fsm_exact_transitions_and_guards() {
+        // Scale-from-zero with zero allocated units must NOT trigger watermark scale-up.
+        let zero_nodes = AutoscalerHysteresisState::new(0, 2, 4, 80, 15);
+        assert!(!zero_nodes.can_scale_up());
+
         // Test can_scale_up guards independently.
         let mut s = AutoscalerHysteresisState::new(1, 2, 4, 80, 15);
         assert!(!s.can_scale_up());
@@ -880,6 +871,38 @@ mod tests {
         .state;
         assert_eq!(dn_fail.nodes, 2);
         assert_eq!(dn_fail.empty_cool_nodes, 2);
+        // HostPressureRise clamps empty_cool_nodes to nodes - pressured_nodes when needed.
+        let mut clamp_in = AutoscalerHysteresisState::new(1, 3, 2, 80, 15);
+        clamp_in.nodes = 3;
+        clamp_in.allocated_units = 1;
+        clamp_in.empty_cool_nodes = 3;
+        let clamp_out =
+            AutoscalerHysteresisFsm::step(&clamp_in, &AutoscalerHysteresisEvent::HostPressureRise)
+                .expect("clamp pressure")
+                .state;
+        assert_eq!(clamp_out.pressured_nodes, 1);
+        assert_eq!(clamp_out.empty_cool_nodes, 2);
+
+        // Ensure every non-Finish event is rejected while scaling is in flight.
+        let mut inflight_down = clamp_out;
+        inflight_down.scale_down_in_flight = true;
+        inflight_down.oversized_pending = true;
+        inflight_down.pending_fit = true;
+        for ev in [
+            AutoscalerHysteresisEvent::PendingFitArrive,
+            AutoscalerHysteresisEvent::OversizedPendingArrive,
+            AutoscalerHysteresisEvent::ClearOversized,
+            AutoscalerHysteresisEvent::PlaceOneUnit,
+            AutoscalerHysteresisEvent::ReleaseOneUnit,
+            AutoscalerHysteresisEvent::HostPressureRise,
+            AutoscalerHysteresisEvent::HostPressureClear,
+        ] {
+            assert!(
+                AutoscalerHysteresisFsm::step(&inflight_down, &ev).is_err(),
+                "{ev:?} must be rejected while scale_down_in_flight"
+            );
+        }
+
         let dn_ok = AutoscalerHysteresisFsm::step(
             &dn_out.state,
             &AutoscalerHysteresisEvent::FinishScaleDown { applied: true },

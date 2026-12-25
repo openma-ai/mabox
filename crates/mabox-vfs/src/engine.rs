@@ -1964,10 +1964,7 @@ impl MaboxVfsEngine {
         full_key: &str,
         attr: &VfsAttr,
     ) -> Option<PathBuf> {
-        // Only single-chunk immutable remote objects qualify for direct chunk passthrough.
-        if attr.size == 0
-            || attr.size > u64::try_from(self.cache.chunk_size_bytes()).unwrap_or(u64::MAX)
-        {
+        if attr.size == 0 {
             return None;
         }
         {
@@ -1975,6 +1972,26 @@ impl MaboxVfsEngine {
             if guard.staging.staged.contains_key(rel_path) {
                 return None;
             }
+        }
+        let require_auth = self.backend.requires_auth_gate();
+        // 1) Direct immutable local NVMe backing file (e.g. unpacked CAS OCI layer):
+        //    eligible for Linux 6.9+ FUSE_PASSTHROUGH on first open at any file size.
+        if let Some(backing_path) = self.backend.local_backing_path(full_key) {
+            let authorized = !require_auth
+                || self.cache.is_prefix_scope_authorized(
+                    &self.options.tenant_id,
+                    &self.endpoint_hash,
+                    self.backend.bucket_name(),
+                    full_key,
+                );
+            if authorized && backing_path.is_file() {
+                return Some(backing_path);
+            }
+            return None;
+        }
+        // 2) Single-chunk cached remote object in TenantReadCache.
+        if attr.size > u64::try_from(self.cache.chunk_size_bytes()).unwrap_or(u64::MAX) {
+            return None;
         }
         let etag = attr.etag.as_deref()?;
         let chunk_key = TenantChunkKey {
@@ -1986,7 +2003,7 @@ impl MaboxVfsEngine {
             chunk_idx: 0,
         };
         self.cache
-            .chunk_path_if_authorized(&chunk_key, self.backend.requires_auth_gate())
+            .chunk_path_if_authorized(&chunk_key, require_auth)
     }
 
     /// Reads bytes from an open file handle `fh` at `offset` (served from
@@ -4283,5 +4300,282 @@ mod tests {
         assert_eq!(engine.diff().entries.len(), 0);
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn passthrough_path_supports_arbitrary_size_local_backing_with_auth_and_staging_guards() {
+        struct LocalBackingStore {
+            inner: InMemoryObjectStore,
+            require_auth: bool,
+            local_files: HashMap<String, PathBuf>,
+        }
+        impl VfsObjectStore for LocalBackingStore {
+            fn endpoint_id(&self) -> &str {
+                self.inner.endpoint_id()
+            }
+            fn bucket_name(&self) -> &str {
+                self.inner.bucket_name()
+            }
+            fn requires_auth_gate(&self) -> bool {
+                self.require_auth
+            }
+            fn local_backing_path(&self, key: &str) -> Option<PathBuf> {
+                self.local_files.get(key).cloned()
+            }
+            fn verify_access(&self, prefix: &str) -> Result<(), VfsError> {
+                self.inner.verify_access(prefix)
+            }
+            fn head_object(&self, key: &str) -> Result<Option<crate::ObjectMeta>, VfsError> {
+                self.inner.head_object(key)
+            }
+            fn list_prefix(
+                &self,
+                prefix: &str,
+                delimiter: Option<&str>,
+                continuation_token: Option<&str>,
+                max_keys: usize,
+            ) -> Result<crate::ListPage, VfsError> {
+                self.inner
+                    .list_prefix(prefix, delimiter, continuation_token, max_keys)
+            }
+            fn get_range(
+                &self,
+                key: &str,
+                offset: u64,
+                len: usize,
+            ) -> Result<(Vec<u8>, crate::ObjectMeta), VfsError> {
+                self.inner.get_range(key, offset, len)
+            }
+            fn put_object(
+                &self,
+                key: &str,
+                data: &[u8],
+                if_match: Option<&str>,
+            ) -> Result<crate::ObjectMeta, VfsError> {
+                self.inner.put_object(key, data, if_match)
+            }
+            fn start_multipart(&self, key: &str) -> Result<crate::MultipartUploadHandle, VfsError> {
+                self.inner.start_multipart(key)
+            }
+            fn upload_part(
+                &self,
+                handle: &crate::MultipartUploadHandle,
+                part_number: u32,
+                data: Vec<u8>,
+            ) -> Result<crate::UploadedPart, VfsError> {
+                self.inner.upload_part(handle, part_number, data)
+            }
+            fn complete_multipart(
+                &self,
+                handle: &crate::MultipartUploadHandle,
+                parts: &[crate::UploadedPart],
+                if_match: Option<&str>,
+            ) -> Result<crate::ObjectMeta, VfsError> {
+                self.inner.complete_multipart(handle, parts, if_match)
+            }
+            fn abort_multipart(
+                &self,
+                handle: &crate::MultipartUploadHandle,
+            ) -> Result<(), VfsError> {
+                self.inner.abort_multipart(handle)
+            }
+            fn copy_object(
+                &self,
+                src_key: &str,
+                dst_key: &str,
+                if_match_dst: Option<&str>,
+            ) -> Result<crate::ObjectMeta, VfsError> {
+                self.inner.copy_object(src_key, dst_key, if_match_dst)
+            }
+            fn delete_object(&self, key: &str, if_match: Option<&str>) -> Result<(), VfsError> {
+                self.inner.delete_object(key, if_match)
+            }
+        }
+
+        let root =
+            std::env::temp_dir().join(format!("mabox-vfs-pt-local-backing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // >256 KiB file proves local_backing_path bypasses the single-chunk size ceiling.
+        let big_bytes = vec![0x77_u8; 300 * 1024];
+        let big_disk = root.join("weights.bin");
+        fs::write(&big_disk, &big_bytes).unwrap();
+        let empty_disk = root.join("empty.bin");
+        fs::write(&empty_disk, b"").unwrap();
+        let dir_path = root.join("not-a-file");
+        fs::create_dir_all(&dir_path).unwrap();
+
+        let inner = InMemoryObjectStore::new("https://oss.example.com", "b-pt");
+        inner.seed_object("weights.bin", big_bytes);
+        inner.seed_object("empty.bin", Vec::new());
+        inner.seed_object("dir.bin", b"placeholder".to_vec());
+
+        let mut local_files = HashMap::new();
+        local_files.insert("weights.bin".to_owned(), big_disk.clone());
+        local_files.insert("empty.bin".to_owned(), empty_disk);
+        local_files.insert("dir.bin".to_owned(), dir_path);
+
+        let store = Arc::new(LocalBackingStore {
+            inner,
+            require_auth: true,
+            local_files,
+        });
+        let cache =
+            Arc::new(TenantReadCache::new(VfsCacheConfig::new(root.join("cache"))).unwrap());
+        let cfg = ObjectStoreMountConfig {
+            endpoint: "https://oss.example.com".to_owned(),
+            bucket: "b-pt".to_owned(),
+            sync_mode: VfsSyncMode::BarrierSync,
+            permissions: ObjectStorePermissions {
+                allow_create: true,
+                allow_overwrite: true,
+                ..ObjectStorePermissions::default()
+            },
+            ..ObjectStoreMountConfig::default()
+        };
+        let engine = MaboxVfsEngine::new(
+            VfsEngineOptions::new("b-pt", "t1", "/mnt/b-pt", root.join("stage"), 1, cfg),
+            store,
+            cache,
+        )
+        .unwrap();
+
+        let ro = OpenFlags {
+            read: true,
+            write: false,
+            create: false,
+            truncate: false,
+            append: false,
+            exclusive: false,
+        };
+
+        // 1) Unauthorized tenant does NOT receive local_backing_path when require_auth=true.
+        let dummy_attr = VfsAttr {
+            ino: 42,
+            size: 300 * 1024,
+            is_dir: false,
+            mode: 0o100_644,
+            nlink: 1,
+            mtime_secs: 0,
+            etag: Some("etag-w".to_owned()),
+        };
+        assert_eq!(
+            engine.try_passthrough_path("weights.bin", "weights.bin", &dummy_attr),
+            None
+        );
+
+        // 2) After authorization, >256 KiB file gets local_backing_path on first open!
+        let authed = engine.open_file("weights.bin", ro).unwrap();
+        assert_eq!(authed.passthrough_backing_path, Some(big_disk));
+        engine.finalize_handle(authed.fh, true).unwrap();
+
+        // 3) Zero-byte file and non-regular directory path never return passthrough backing.
+        let zero = engine.open_file("empty.bin", ro).unwrap();
+        assert_eq!(zero.passthrough_backing_path, None);
+        engine.finalize_handle(zero.fh, true).unwrap();
+
+        let non_file = engine.open_file("dir.bin", ro).unwrap();
+        assert_eq!(non_file.passthrough_backing_path, None);
+        engine.finalize_handle(non_file.fh, true).unwrap();
+
+        // 4) Staged overwrite disables passthrough so reads see uncommitted staged bytes.
+        engine
+            .direct_write_file("weights.bin", b"staged-override", true)
+            .unwrap();
+        let staged = engine.open_file("weights.bin", ro).unwrap();
+        assert_eq!(staged.passthrough_backing_path, None);
+        engine.finalize_handle(staged.fh, true).unwrap();
+
+        // 5) Public backend (`requires_auth_gate() == false`) grants local_backing_path
+        //    without prior prefix authorization (e.g. already-authorized OciVfsBackend).
+        let pub_disk = root.join("public.bin");
+        fs::write(&pub_disk, vec![0x99_u8; 300 * 1024]).unwrap();
+        let pub_inner = InMemoryObjectStore::new("https://public.example.com", "b-pub");
+        pub_inner.seed_object("public.bin", vec![0x99_u8; 300 * 1024]);
+        let mut pub_files = HashMap::new();
+        pub_files.insert("public.bin".to_owned(), pub_disk.clone());
+        let pub_store = Arc::new(LocalBackingStore {
+            inner: pub_inner,
+            require_auth: false,
+            local_files: pub_files,
+        });
+        let pub_cache =
+            Arc::new(TenantReadCache::new(VfsCacheConfig::new(root.join("cache-pub"))).unwrap());
+        let pub_engine = MaboxVfsEngine::new(
+            VfsEngineOptions::new(
+                "b-pub",
+                "t-pub",
+                "/mnt/b-pub",
+                root.join("stage-pub"),
+                1,
+                ObjectStoreMountConfig {
+                    endpoint: "https://public.example.com".to_owned(),
+                    bucket: "b-pub".to_owned(),
+                    ..ObjectStoreMountConfig::default()
+                },
+            ),
+            pub_store,
+            pub_cache,
+        )
+        .unwrap();
+        assert_eq!(
+            pub_engine.try_passthrough_path("public.bin", "public.bin", &dummy_attr),
+            Some(pub_disk)
+        );
+
+        // 6) Default `VfsObjectStore::local_backing_path` returns None and single-chunk
+        //    remote objects follow exact boundary: `size == chunk_size` qualifies,
+        //    while `size == chunk_size + 1` does not.
+        let chunk_bytes = crate::cache::MIN_CACHE_CHUNK_BYTES;
+        let plain_store = Arc::new(InMemoryObjectStore::new("https://oss.example.com", "b-sz"));
+        plain_store.seed_object("exact.bin", vec![0x11_u8; chunk_bytes]);
+        plain_store.seed_object("over.bin", vec![0x22_u8; chunk_bytes + 1]);
+        assert_eq!(plain_store.local_backing_path("exact.bin"), None);
+        let mut sz_cache_cfg = VfsCacheConfig::new(root.join("cache-sz"));
+        sz_cache_cfg.chunk_size_bytes = chunk_bytes;
+        let sz_cache = Arc::new(TenantReadCache::new(sz_cache_cfg).unwrap());
+        let sz_engine = MaboxVfsEngine::new(
+            VfsEngineOptions::new(
+                "b-sz",
+                "t-sz",
+                "/mnt/b-sz",
+                root.join("stage-sz"),
+                1,
+                ObjectStoreMountConfig {
+                    endpoint: "https://oss.example.com".to_owned(),
+                    bucket: "b-sz".to_owned(),
+                    ..ObjectStoreMountConfig::default()
+                },
+            ),
+            plain_store,
+            sz_cache,
+        )
+        .unwrap();
+        assert_eq!(
+            sz_engine
+                .direct_read_file("exact.bin", None)
+                .unwrap()
+                .0
+                .len(),
+            chunk_bytes
+        );
+        assert_eq!(
+            sz_engine
+                .direct_read_file("over.bin", None)
+                .unwrap()
+                .0
+                .len(),
+            chunk_bytes + 1
+        );
+        let exact_open = sz_engine.open_file("exact.bin", ro).unwrap();
+        assert!(exact_open.passthrough_backing_path.is_some());
+        sz_engine.finalize_handle(exact_open.fh, true).unwrap();
+        let over_open = sz_engine.open_file("over.bin", ro).unwrap();
+        assert_eq!(over_open.passthrough_backing_path, None);
+        sz_engine.finalize_handle(over_open.fh, true).unwrap();
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

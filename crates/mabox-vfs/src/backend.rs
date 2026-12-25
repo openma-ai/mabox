@@ -2,6 +2,7 @@
 //! fault-injectable [`InMemoryObjectStore`] for offline testing.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -63,6 +64,16 @@ pub trait VfsObjectStore: Send + Sync {
     /// Enables `mabox-vfs` 256 KiB chunk cache misses to consult same-pool
     /// Peer CAS (`Local NVMe -> Same-Pool Peer NVMe -> OSS`).
     fn immutable_cas_digest(&self, _key: &str) -> Option<String> {
+        None
+    }
+
+    /// Optional immutable local `NVMe` file path backing the complete object
+    /// `key` (for example an unpacked content-addressed OCI layer file).
+    ///
+    /// When present, Linux 6.9+ `FUSE_PASSTHROUGH` attaches this backing file
+    /// directly on first read-only open for arbitrary file sizes (0 user-space
+    /// `FUSE_READ` calls).
+    fn local_backing_path(&self, _key: &str) -> Option<PathBuf> {
         None
     }
 

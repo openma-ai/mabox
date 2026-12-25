@@ -69,7 +69,7 @@ use mabox_proxy::{
 use mabox_storage::{
     BlobRef, Digest, LayerStore, RuntimeCompatFingerprint, StorageError, parse_cas_ref,
 };
-use mabox_vfs::{PreparedHostVfsBind, SandboxVfsManager, VfsError};
+use mabox_vfs::{PreparedHostVfsBind, PreparedLisafsMount, SandboxVfsManager, VfsError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -226,6 +226,126 @@ pub fn probe_runsc_erofs_support(runsc_bin: &Path) -> RunscErofsCapabilities {
         caps.detail = Some("disabled via MABOX_GVISOR_EROFS_DISABLE".to_owned());
     }
     caps
+}
+
+/// Negotiated host-to-Sentry VFS transport mode for L2 `gVisor` sandboxes (Issue #101).
+///
+/// Ordered along the Pareto frontier:
+/// 1. [`Self::DirectLisafsUds`] — direct host `lisafs` Unix domain sockets into Sentry
+///    (zero host `/dev/fuse` and zero `runsc-gofer` hop).
+/// 2. [`Self::DirectFsHostFuse`] — host `/dev/fuse` (with Linux 6.9+ `FUSE_PASSTHROUGH`)
+///    bind-mounted with `dev.gvisor.spec.mount.<name>.share=shared` and `runsc --directfs`
+///    (Sentry opens host FUSE mount directly, skipping `runsc-gofer` RPCs).
+/// 3. [`Self::GoferHostFuse`] — standard host `/dev/fuse` bind-mount proxied through `runsc-gofer`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GVisorVfsTransportMode {
+    DirectLisafsUds,
+    DirectFsHostFuse,
+    #[default]
+    GoferHostFuse,
+}
+
+/// Pure parser deciding [`GVisorVfsTransportMode`] from `runsc --help` output.
+#[must_use]
+pub fn parse_runsc_vfs_transport_probe(help_out: &str) -> GVisorVfsTransportMode {
+    resolve_runsc_vfs_transport_mode(help_out, false)
+}
+
+/// Pure resolver applying `MABOX_GVISOR_LISAFS_DISABLE` downgrade onto parsed
+/// `runsc --help` VFS transport capabilities.
+#[must_use]
+pub fn resolve_runsc_vfs_transport_mode(
+    help_out: &str,
+    disable_lisafs: bool,
+) -> GVisorVfsTransportMode {
+    let has_external_lisafs = help_out
+        .lines()
+        .any(|line| line.contains("--lisafs-mounts") || line.contains("-lisafs-mounts"));
+    if has_external_lisafs && !disable_lisafs {
+        return GVisorVfsTransportMode::DirectLisafsUds;
+    }
+    let has_directfs = help_out
+        .lines()
+        .any(|line| line.contains("--directfs") || line.contains("-directfs"));
+    if has_directfs {
+        return GVisorVfsTransportMode::DirectFsHostFuse;
+    }
+    GVisorVfsTransportMode::GoferHostFuse
+}
+
+/// Probes `runsc_bin --help` to auto-negotiate the strictly best VFS transport mode
+/// supported by the installed `runsc` binary.
+///
+/// Respects `MABOX_GVISOR_LISAFS_DISABLE=1` to force fallback from `DirectLisafsUds`
+/// to host bind-mount mode (useful for controlled OFF vs ON ablations).
+#[must_use]
+pub fn probe_runsc_vfs_transport_mode(runsc_bin: &Path) -> GVisorVfsTransportMode {
+    let help_out = Command::new(runsc_bin)
+        .arg("--help")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .ok()
+        .map_or_default(|o| {
+            format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            )
+        });
+    let disable_lisafs = env::var("MABOX_GVISOR_LISAFS_DISABLE").is_ok_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    });
+    resolve_runsc_vfs_transport_mode(&help_out, disable_lisafs)
+}
+
+/// Formats `--lisafs-mounts` argument value (`<guest_path>=<socket_path>[:ro|:rw],...`)
+/// for `runsc` binaries supporting direct external `lisafs` Unix domain socket attachment.
+#[must_use]
+pub fn format_runsc_lisafs_mounts_arg(mounts: &[PreparedLisafsMount]) -> Option<String> {
+    if mounts.is_empty() {
+        return None;
+    }
+    let rendered: Vec<String> = mounts
+        .iter()
+        .map(|m| {
+            let mode = if m.read_only { "ro" } else { "rw" };
+            format!("{}={}({mode})", m.guest_mount_path, m.socket_path.display())
+        })
+        .collect();
+    Some(rendered.join(","))
+}
+
+fn sanitize_gvisor_mount_hint_name(raw: &str, used: &mut HashSet<String>) -> String {
+    let mut base: String = raw
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if base.is_empty() {
+        "vfs".clone_into(&mut base);
+    }
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let mut idx = 2_u32;
+    loop {
+        let candidate = format!("{base}_{idx}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        idx = idx.saturating_add(1);
+    }
 }
 
 const ANTI_SSRF_IPV4_CIDRS: &[&str] = &[
@@ -1039,6 +1159,7 @@ struct GVisorRecord {
     owns_bundle: bool,
     overlay_mounted: bool,
     erofs_rootfs: Option<GVisorErofsAttachment>,
+    vfs_transport_mode: GVisorVfsTransportMode,
     nvproxy_enabled: bool,
     effective_network_mode: GVisorNetworkMode,
     network: Option<VethSlotAttachment>,
@@ -1506,8 +1627,11 @@ pub struct GVisorSpecOverrides {
     pub pause_bin: Option<PathBuf>,
     /// Mount rootfs strictly read-only when `true`.
     pub read_only_rootfs: bool,
-    /// Host-managed VFS bind mounts served via `gofer` (ADR-015 §5).
+    /// Host-managed VFS bind mounts served via `directfs` / `gofer` (ADR-015 §5).
     pub extra_vfs_binds: Vec<PreparedHostVfsBind>,
+    /// Direct `lisafs` Unix domain socket mounts promoted when `runsc` supports
+    /// external `lisafs` socket attachment (Issue #101).
+    pub extra_lisafs_mounts: Vec<PreparedLisafsMount>,
     /// Optional SMT/NUMA pinned logical CPU list (`linux.resources.cpu.cpus`).
     pub cpuset_cpus: Option<String>,
     /// Optional NUMA memory node list (`linux.resources.cpu.mems`).
@@ -2012,6 +2136,49 @@ pub fn build_gvisor_oci_spec_json_with_options(
     let mut annotations = serde_json::Map::new();
     if !allocated_gpus.is_empty() {
         annotations.insert(GVISOR_NVPROXY_ANNOTATION.to_owned(), json!("true"));
+    }
+    let mut used_mount_hint_names = HashSet::new();
+    for vfs_bind in &overrides.extra_vfs_binds {
+        let hint_name =
+            sanitize_gvisor_mount_hint_name(&vfs_bind.mount_name, &mut used_mount_hint_names);
+        let rw_opt = if vfs_bind.read_only { "ro" } else { "rw" };
+        // Upstream `runsc` `PodMountHints` (`runsc/boot/sentryapi/mount_hints.go`):
+        // - `type=bind` + `share=shared` keeps `directfs` active while preventing
+        //   sandbox-local `SelfOverlay`/`tmpfs` wrapping and ensuring remote OSS
+        //   invalidations remain visible inside Sentry.
+        annotations.insert(
+            format!("dev.gvisor.spec.mount.{hint_name}.source"),
+            json!(vfs_bind.host_dir.display().to_string()),
+        );
+        annotations.insert(
+            format!("dev.gvisor.spec.mount.{hint_name}.type"),
+            json!("bind"),
+        );
+        annotations.insert(
+            format!("dev.gvisor.spec.mount.{hint_name}.share"),
+            json!("shared"),
+        );
+        annotations.insert(
+            format!("dev.gvisor.spec.mount.{hint_name}.options"),
+            json!(format!("{rw_opt},nosuid,nodev")),
+        );
+    }
+    for lisafs_mount in &overrides.extra_lisafs_mounts {
+        let hint_name =
+            sanitize_gvisor_mount_hint_name(&lisafs_mount.mount_name, &mut used_mount_hint_names);
+        let rw_opt = if lisafs_mount.read_only { "ro" } else { "rw" };
+        annotations.insert(
+            format!("dev.mabox.vfs.lisafs.{hint_name}.socket"),
+            json!(lisafs_mount.socket_path.display().to_string()),
+        );
+        annotations.insert(
+            format!("dev.mabox.vfs.lisafs.{hint_name}.destination"),
+            json!(lisafs_mount.guest_mount_path),
+        );
+        annotations.insert(
+            format!("dev.mabox.vfs.lisafs.{hint_name}.mode"),
+            json!(rw_opt),
+        );
     }
     if let Some(erofs_image) = &overrides.erofs_rootfs_image {
         annotations.insert(
@@ -2984,6 +3151,8 @@ struct PreparedGVisorBundle {
     owns_bundle: bool,
     overlay_mounted: bool,
     erofs_rootfs: Option<GVisorErofsAttachment>,
+    vfs_transport_mode: GVisorVfsTransportMode,
+    lisafs_mounts: Vec<PreparedLisafsMount>,
     effective_network_mode: GVisorNetworkMode,
     network: Option<VethSlotAttachment>,
     proxy_handle: Option<ProxyServerHandle>,
@@ -3002,6 +3171,7 @@ pub struct GVisorRuntime {
     storage: LayerStore,
     platform: Arc<EnginePlatform>,
     erofs_caps: OnceLock<RunscErofsCapabilities>,
+    vfs_transport_mode: OnceLock<GVisorVfsTransportMode>,
     sandboxes: HashMap<SandboxId, GVisorRecord>,
     /// Cached per-sandbox `cgroup v2` directories so periodic reclaim never
     /// spawns `runsc state` subprocesses every 2s while holding shard locks (Issue #145).
@@ -3081,6 +3251,7 @@ impl GVisorRuntime {
             storage,
             platform,
             erofs_caps: OnceLock::new(),
+            vfs_transport_mode: OnceLock::new(),
             sandboxes: HashMap::new(),
             cgroup_dir_cache: Mutex::new(HashMap::new()),
             evicted_paused: HashMap::new(),
@@ -3110,6 +3281,21 @@ impl GVisorRuntime {
     pub fn erofs_capabilities(&self) -> &RunscErofsCapabilities {
         self.erofs_caps
             .get_or_init(|| probe_runsc_erofs_support(&self.config.runsc_bin))
+    }
+
+    /// Probes and caches the strictly best VFS transport mode supported by
+    /// `config.runsc_bin` (`DirectLisafsUds` > `DirectFsHostFuse` > `GoferHostFuse`).
+    #[must_use]
+    pub fn vfs_transport_mode(&self) -> GVisorVfsTransportMode {
+        *self
+            .vfs_transport_mode
+            .get_or_init(|| probe_runsc_vfs_transport_mode(&self.config.runsc_bin))
+    }
+
+    /// Returns the active VFS transport mode negotiated for running sandbox `id`.
+    #[must_use]
+    pub fn sandbox_vfs_transport(&self, id: &SandboxId) -> Option<GVisorVfsTransportMode> {
+        self.sandboxes.get(id).map(|rec| rec.vfs_transport_mode)
     }
 
     /// Returns `true` when running sandbox `id` was launched with native
@@ -4201,6 +4387,7 @@ impl GVisorRuntime {
                     owns_bundle: true,
                     overlay_mounted: rec.overlay_mounted,
                     erofs_rootfs: None,
+                    vfs_transport_mode: self.vfs_transport_mode(),
                     nvproxy_enabled: rec.nvproxy_enabled,
                     effective_network_mode,
                     network,
@@ -5057,6 +5244,8 @@ impl GVisorRuntime {
                 owns_bundle: false,
                 overlay_mounted: false,
                 erofs_rootfs: None,
+                vfs_transport_mode: self.vfs_transport_mode(),
+                lisafs_mounts: Vec::new(),
                 effective_network_mode,
                 network: None,
                 proxy_handle: None,
@@ -5159,29 +5348,39 @@ impl GVisorRuntime {
             )?
         };
 
+        let probed_vfs_mode = self.vfs_transport_mode();
+        let mut effective_vfs_mode = probed_vfs_mode;
         let mut extra_vfs_binds = Vec::new();
+        let mut extra_lisafs_mounts = Vec::new();
         if let Some(vfs_mgr) = &self.config.vfs_manager {
             let tenant_id = policy
                 .labels
                 .get("mabox.tenant")
                 .map_or("default", String::as_str);
             let empty_secrets = HashMap::new();
-            for mount in &policy.mounts {
-                if matches!(
-                    mount.kind,
-                    MountKind::ObjectStore | MountKind::OciImage | MountKind::VirtualFs
-                ) {
-                    match vfs_mgr.attach_mount_spec(
-                        id.as_str(),
-                        tenant_id,
-                        1,
-                        mount,
-                        &empty_secrets,
-                        cfg!(target_os = "linux"),
-                    ) {
-                        Ok(Some(bind)) => extra_vfs_binds.push(bind),
-                        Ok(None) => {}
-                        Err(err) => {
+            let vfs_mounts: Vec<&mabox_control::MountSpec> = policy
+                .mounts
+                .iter()
+                .filter(|m| {
+                    matches!(
+                        m.kind,
+                        MountKind::ObjectStore | MountKind::OciImage | MountKind::VirtualFs
+                    )
+                })
+                .collect();
+
+            if !vfs_mounts.is_empty() {
+                let mut attached_direct_lisafs = false;
+                if probed_vfs_mode == GVisorVfsTransportMode::DirectLisafsUds {
+                    for mount in &vfs_mounts {
+                        if let Err(err) = vfs_mgr.attach_mount_spec(
+                            id.as_str(),
+                            tenant_id,
+                            1,
+                            mount,
+                            &empty_secrets,
+                            false,
+                        ) {
                             vfs_mgr.teardown_sandbox(id.as_str(), None);
                             if overlay_mounted {
                                 unmount_overlay_if_mounted(&rootfs_dir);
@@ -5193,14 +5392,44 @@ impl GVisorRuntime {
                             )));
                         }
                     }
+                    let lisafs_dir = bundle_dir.join("lisafs");
+                    if let Ok(bound) = vfs_mgr.bind_lisafs_mounts(id.as_str(), &lisafs_dir) {
+                        extra_lisafs_mounts = bound;
+                        attached_direct_lisafs = true;
+                    } else {
+                        // Graceful fallback to host `/dev/fuse` bind-mount when UDS binding
+                        // is unsupported or fails on this host.
+                        vfs_mgr.teardown_sandbox(id.as_str(), None);
+                        effective_vfs_mode = GVisorVfsTransportMode::GoferHostFuse;
+                    }
                 }
-            }
-            // Auto-bind direct `lisafs` Unix domain sockets for zero-FUSE-hop Sentry I/O
-            // on Unix hosts (zero-config Pareto fast path, ADR-015 Phase 3).
-            #[cfg(unix)]
-            {
-                let lisafs_dir = bundle_dir.join("lisafs");
-                let _ = vfs_mgr.bind_lisafs_sockets(id.as_str(), &lisafs_dir);
+
+                if !attached_direct_lisafs {
+                    for mount in &vfs_mounts {
+                        match vfs_mgr.attach_mount_spec(
+                            id.as_str(),
+                            tenant_id,
+                            1,
+                            mount,
+                            &empty_secrets,
+                            cfg!(target_os = "linux"),
+                        ) {
+                            Ok(Some(bind)) => extra_vfs_binds.push(bind),
+                            Ok(None) => {}
+                            Err(err) => {
+                                vfs_mgr.teardown_sandbox(id.as_str(), None);
+                                if overlay_mounted {
+                                    unmount_overlay_if_mounted(&rootfs_dir);
+                                }
+                                let _ = fs::remove_dir_all(&bundle_dir);
+                                return Err(GVisorRuntimeError::InvalidBundle(format!(
+                                    "failed to attach VFS mount {:?}: {err}",
+                                    mount.name
+                                )));
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -5314,6 +5543,7 @@ impl GVisorRuntime {
             pause_bin: self.config.pause_bin.clone(),
             read_only_rootfs: self.config.read_only_rootfs,
             extra_vfs_binds,
+            extra_lisafs_mounts: extra_lisafs_mounts.clone(),
             cpuset_cpus: pinned_cpus.as_ref().map(|p| p.cpuset_cpus().to_owned()),
             cpuset_mems: pinned_cpus
                 .as_ref()
@@ -5344,9 +5574,6 @@ impl GVisorRuntime {
                 }
                 if let Some(att) = &network {
                     self.platform.release_network(att);
-                }
-                if let Some(vfs_mgr) = &self.config.vfs_manager {
-                    vfs_mgr.teardown_sandbox(id.as_str(), None);
                 }
                 if let Some(vfs_mgr) = &self.config.vfs_manager {
                     vfs_mgr.teardown_sandbox(id.as_str(), None);
@@ -5384,6 +5611,8 @@ impl GVisorRuntime {
             owns_bundle: true,
             overlay_mounted,
             erofs_rootfs: erofs_attachment,
+            vfs_transport_mode: effective_vfs_mode,
+            lisafs_mounts: extra_lisafs_mounts,
             effective_network_mode,
             network,
             proxy_handle,
@@ -5739,6 +5968,9 @@ impl RuntimeControl for GVisorRuntime {
             nvproxy_enabled,
             overlay2_cli,
         );
+        if let Some(lisafs_arg) = format_runsc_lisafs_mounts_arg(&prepared.lisafs_mounts) {
+            command.arg(format!("--lisafs-mounts={lisafs_arg}"));
+        }
         command
             .arg("run")
             .arg("--detach")
@@ -5761,9 +5993,6 @@ impl RuntimeControl for GVisorRuntime {
             }
             if let Some(att) = prepared.network.take() {
                 self.platform.release_network(&att);
-            }
-            if let Some(vfs_mgr) = &self.config.vfs_manager {
-                vfs_mgr.teardown_sandbox(id.as_str(), None);
             }
             if prepared.overlay_mounted {
                 unmount_overlay_if_mounted(&prepared.rootfs_dir);
@@ -5834,6 +6063,7 @@ impl RuntimeControl for GVisorRuntime {
                 owns_bundle: prepared.owns_bundle,
                 overlay_mounted: prepared.overlay_mounted,
                 erofs_rootfs: prepared.erofs_rootfs,
+                vfs_transport_mode: prepared.vfs_transport_mode,
                 nvproxy_enabled,
                 effective_network_mode: prepared.effective_network_mode,
                 network: prepared.network,
@@ -7169,6 +7399,7 @@ impl GVisorRuntime {
             pause_bin: self.config.pause_bin.clone(),
             read_only_rootfs: self.config.read_only_rootfs,
             extra_vfs_binds: Vec::new(),
+            extra_lisafs_mounts: Vec::new(),
             cpuset_cpus: pinned_cpus.as_ref().map(|p| p.cpuset_cpus().to_owned()),
             cpuset_mems: pinned_cpus
                 .as_ref()
@@ -7405,6 +7636,7 @@ impl GVisorRuntime {
                 owns_bundle: true,
                 overlay_mounted: restored_overlay_mounted,
                 erofs_rootfs: restored_erofs,
+                vfs_transport_mode: self.vfs_transport_mode(),
                 nvproxy_enabled,
                 effective_network_mode,
                 network,
@@ -11259,5 +11491,300 @@ exit 0
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn gvisor_vfs_transport_probe_annotations_and_direct_lisafs_auto_promotion_issue_101() {
+        // 1) Pure transport capability parser covers all 3 Pareto tiers.
+        assert_eq!(
+            parse_runsc_vfs_transport_probe("  --lisafs-mounts string\n  --directfs\n"),
+            GVisorVfsTransportMode::DirectLisafsUds
+        );
+        assert_eq!(
+            parse_runsc_vfs_transport_probe("  -lisafs-mounts string\n"),
+            GVisorVfsTransportMode::DirectLisafsUds
+        );
+        assert_eq!(
+            parse_runsc_vfs_transport_probe("  --directfs (default true)\n  --overlay2\n"),
+            GVisorVfsTransportMode::DirectFsHostFuse
+        );
+        assert_eq!(
+            parse_runsc_vfs_transport_probe("  -directfs\n"),
+            GVisorVfsTransportMode::DirectFsHostFuse
+        );
+        assert_eq!(
+            parse_runsc_vfs_transport_probe("  --platform=systrap\n"),
+            GVisorVfsTransportMode::GoferHostFuse
+        );
+        assert_eq!(
+            resolve_runsc_vfs_transport_mode("  --lisafs-mounts\n  --directfs\n", true),
+            GVisorVfsTransportMode::DirectFsHostFuse
+        );
+        assert_eq!(
+            resolve_runsc_vfs_transport_mode("  --lisafs-mounts\n", true),
+            GVisorVfsTransportMode::GoferHostFuse
+        );
+        assert_eq!(
+            resolve_runsc_vfs_transport_mode("  --directfs\n", true),
+            GVisorVfsTransportMode::DirectFsHostFuse
+        );
+
+        // 2) Mount-hint name sanitizer strips dots (required by runsc PodMountHints) and deduplicates.
+        let mut used = HashSet::new();
+        assert_eq!(
+            sanitize_gvisor_mount_hint_name("my-bucket_1.v2/x", &mut used),
+            "my-bucket_1_v2_x"
+        );
+        assert_eq!(
+            sanitize_gvisor_mount_hint_name("my-bucket_1.v2/x", &mut used),
+            "my-bucket_1_v2_x_2"
+        );
+        assert_eq!(sanitize_gvisor_mount_hint_name("", &mut used), "vfs");
+
+        // 3) `--lisafs-mounts` formatter returns None on empty and deterministic CSV on populated mounts.
+        assert_eq!(format_runsc_lisafs_mounts_arg(&[]), None);
+        let lisafs_mounts = vec![
+            PreparedLisafsMount {
+                mount_name: "model.ro".to_owned(),
+                guest_mount_path: "/mnt/model".to_owned(),
+                socket_path: PathBuf::from("/run/mabox/lisafs-model.sock"),
+                read_only: true,
+            },
+            PreparedLisafsMount {
+                mount_name: "out".to_owned(),
+                guest_mount_path: "/mnt/out".to_owned(),
+                socket_path: PathBuf::from("/run/mabox/lisafs-out.sock"),
+                read_only: false,
+            },
+        ];
+        assert_eq!(
+            format_runsc_lisafs_mounts_arg(&lisafs_mounts),
+            Some(
+                "/mnt/model=/run/mabox/lisafs-model.sock(ro),/mnt/out=/run/mabox/lisafs-out.sock(rw)"
+                    .to_owned()
+            )
+        );
+
+        // 4) OCI config.json emits valid upstream `dev.gvisor.spec.mount.<name>.*` PodMountHints
+        //    for host FUSE bind-mounts AND `dev.mabox.vfs.lisafs.<name>.*` for direct lisafs mounts.
+        let spec = SandboxSpec {
+            image_ref: "alpine:3.20".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(5),
+        };
+        let policy = SandboxPolicy::default();
+        let doc = build_gvisor_oci_spec_json_with_options(
+            "sb-vfs-101",
+            &spec,
+            &policy,
+            &[],
+            GVisorNetworkMode::None,
+            DEFAULT_PIDS_LIMIT,
+            &GVisorSpecOverrides {
+                extra_vfs_binds: vec![
+                    PreparedHostVfsBind {
+                        mount_name: "data.bucket".to_owned(),
+                        host_dir: PathBuf::from("/var/lib/mabox/mnt/data"),
+                        guest_mount_path: "/mnt/data".to_owned(),
+                        read_only: true,
+                    },
+                    PreparedHostVfsBind {
+                        mount_name: "work".to_owned(),
+                        host_dir: PathBuf::from("/var/lib/mabox/mnt/work"),
+                        guest_mount_path: "/mnt/work".to_owned(),
+                        read_only: false,
+                    },
+                ],
+                extra_lisafs_mounts: lisafs_mounts,
+                ..GVisorSpecOverrides::default()
+            },
+        );
+        let ann = doc["annotations"].as_object().expect("annotations object");
+        assert_eq!(
+            ann.get("dev.gvisor.spec.mount.data_bucket.source"),
+            Some(&json!("/var/lib/mabox/mnt/data"))
+        );
+        assert_eq!(
+            ann.get("dev.gvisor.spec.mount.data_bucket.type"),
+            Some(&json!("bind"))
+        );
+        assert_eq!(
+            ann.get("dev.gvisor.spec.mount.data_bucket.share"),
+            Some(&json!("shared"))
+        );
+        assert_eq!(
+            ann.get("dev.gvisor.spec.mount.data_bucket.options"),
+            Some(&json!("ro,nosuid,nodev"))
+        );
+        assert_eq!(
+            ann.get("dev.gvisor.spec.mount.work.options"),
+            Some(&json!("rw,nosuid,nodev"))
+        );
+        assert_eq!(
+            ann.get("dev.mabox.vfs.lisafs.model_ro.socket"),
+            Some(&json!("/run/mabox/lisafs-model.sock"))
+        );
+        assert_eq!(
+            ann.get("dev.mabox.vfs.lisafs.model_ro.destination"),
+            Some(&json!("/mnt/model"))
+        );
+        assert_eq!(
+            ann.get("dev.mabox.vfs.lisafs.model_ro.mode"),
+            Some(&json!("ro"))
+        );
+        assert_eq!(ann.get("dev.mabox.vfs.lisafs.out.mode"), Some(&json!("rw")));
+
+        // 5) End-to-end mock-`runsc` launch verifies DirectLisafsUds auto-promotion + live UDS
+        //    socket round-trip + clean fallback when `runsc` only advertises `--directfs`.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::net::UnixStream;
+
+            // Keep Unix socket path short (<104 bytes macOS SUN_LEN / <108 bytes Linux).
+            let dir = PathBuf::from(format!("/tmp/mbx-gv101-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            let rootfs_src = dir.join("img");
+            fs::create_dir_all(rootfs_src.join("bin")).unwrap();
+            fs::write(rootfs_src.join("bin/sh"), b"#!/bin/sh\n").unwrap();
+
+            let args_log = dir.join("args.log");
+            let mock_lisafs_runsc = dir.join("runsc-l.sh");
+            fs::write(
+                &mock_lisafs_runsc,
+                format!(
+                    "#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then\n  echo '  --directfs'\n  echo '  --lisafs-mounts string'\n  exit 0\nfi\nif [ \"$1\" = \"--version\" ]; then\n  echo 'runsc version release-20260101.0'\n  exit 0\nfi\necho \"$*\" >> '{}'\nexit 0\n",
+                    args_log.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&mock_lisafs_runsc, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let vfs_mgr = Arc::new(
+                SandboxVfsManager::new(
+                    dir.join("vfs"),
+                    mabox_vfs::OutboundEndpointPolicy::default(),
+                )
+                .unwrap(),
+            );
+            let mut cfg = GVisorRuntimeConfig::new(&mock_lisafs_runsc, &dir, dir.join("st"))
+                .with_overlayfs(false)
+                .with_vfs_manager(Arc::clone(&vfs_mgr));
+            cfg.network_mode = GVisorNetworkMode::None;
+            cfg.network_backend = GVisorNetworkBackend::DryRun;
+            let mut rt = GVisorRuntime::new(cfg);
+            assert_eq!(
+                rt.vfs_transport_mode(),
+                GVisorVfsTransportMode::DirectLisafsUds
+            );
+
+            let sb_id = SandboxId::new("sb-l101").unwrap();
+            let sb_spec = SandboxSpec {
+                image_ref: rootfs_src.display().to_string(),
+                vcpu_count: 1,
+                memory_mib: 256,
+                hard_ttl: None,
+                lease_ttl: None,
+                renewal_window: Duration::from_secs(5),
+            };
+            let mut sb_policy = SandboxPolicy::default();
+            let mut vfs_opts = BTreeMap::new();
+            vfs_opts.insert("seed.hello.txt".to_owned(), "from-lisafs".to_owned());
+            sb_policy.mounts.push(mabox_control::MountSpec {
+                name: "memvfs".to_owned(),
+                mount_path: "/mnt/memvfs".to_owned(),
+                kind: MountKind::VirtualFs,
+                read_only: false,
+                virtual_fs: Some(mabox_control::VirtualFsMountConfig {
+                    plugin_name: "memory".to_owned(),
+                    endpoint: None,
+                    options: vfs_opts,
+                }),
+                ..mabox_control::MountSpec::default()
+            });
+            rt.launch_with_policy(&sb_id, &sb_spec, &sb_policy).unwrap();
+            assert_eq!(
+                rt.sandbox_vfs_transport(&sb_id),
+                Some(GVisorVfsTransportMode::DirectLisafsUds)
+            );
+            let recorded_args = fs::read_to_string(&args_log).unwrap();
+            let expected_sock = dir.join("st/bundles/sb-l101/lisafs/lisafs-memvfs.sock");
+            assert!(
+                recorded_args.contains(&format!(
+                    "--lisafs-mounts=/mnt/memvfs={}(rw)",
+                    expected_sock.display()
+                )),
+                "expected --lisafs-mounts flag in runsc args, got: {recorded_args}"
+            );
+            assert!(expected_sock.exists(), "lisafs UDS socket must be live");
+
+            // Connect directly to the live bound lisafs UDS and perform a real MOUNT RPC.
+            let mut stream = UnixStream::connect(&expected_sock).unwrap();
+            mabox_vfs::write_lisafs_message(&mut stream, mabox_vfs::lisafs_msg_id::MOUNT, &[])
+                .unwrap();
+            let reply = mabox_vfs::read_lisafs_message_opt(&mut stream)
+                .unwrap()
+                .unwrap();
+            assert_eq!(reply.msg_id, mabox_vfs::lisafs_msg_id::MOUNT);
+            drop(stream);
+
+            rt.destroy(&sb_id).unwrap();
+            assert!(!expected_sock.exists(), "destroy must tear down lisafs UDS");
+
+            // Fallback check: stock `runsc` with `--directfs` only (no `--lisafs-mounts`)
+            // selects DirectFsHostFuse and does NOT spawn orphaned lisafs sockets.
+            let mock_directfs_runsc = dir.join("runsc-df.sh");
+            fs::write(
+                &mock_directfs_runsc,
+                "#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then\n  echo '  --directfs'\n  exit 0\nfi\nexit 0\n",
+            )
+            .unwrap();
+            fs::set_permissions(&mock_directfs_runsc, fs::Permissions::from_mode(0o755)).unwrap();
+            let mut cfg_fb =
+                GVisorRuntimeConfig::new(&mock_directfs_runsc, &dir, dir.join("st-df"))
+                    .with_overlayfs(false)
+                    .with_vfs_manager(Arc::clone(&vfs_mgr));
+            cfg_fb.network_mode = GVisorNetworkMode::None;
+            cfg_fb.network_backend = GVisorNetworkBackend::DryRun;
+            let mut rt_fb = GVisorRuntime::new(cfg_fb);
+            assert_eq!(
+                rt_fb.vfs_transport_mode(),
+                GVisorVfsTransportMode::DirectFsHostFuse
+            );
+            let sb_fb = SandboxId::new("sb-df101").unwrap();
+            let empty_policy = SandboxPolicy::default();
+            rt_fb
+                .launch_with_policy(&sb_fb, &sb_spec, &empty_policy)
+                .unwrap();
+            assert_eq!(
+                rt_fb.sandbox_vfs_transport(&sb_fb),
+                Some(GVisorVfsTransportMode::DirectFsHostFuse)
+            );
+            assert!(!dir.join("st-df/bundles/sb-df101/lisafs").exists());
+            rt_fb.destroy(&sb_fb).unwrap();
+
+            // Non-DirectLisafsUds with a VFS mount enters the host-FUSE bind fallback path
+            // (attaching into vfs_mgr without spawning orphaned lisafs sockets).
+            let sb_fb_vfs = SandboxId::new("sb-dfvfs").unwrap();
+            match rt_fb.launch_with_policy(&sb_fb_vfs, &sb_spec, &sb_policy) {
+                Ok(()) => {
+                    assert!(vfs_mgr.get_engine(sb_fb_vfs.as_str(), "memvfs").is_ok());
+                    assert!(!dir.join("st-df/bundles/sb-dfvfs/lisafs").exists());
+                    rt_fb.destroy(&sb_fb_vfs).unwrap();
+                }
+                Err(err) => {
+                    assert!(
+                        err.to_string().contains("failed to attach VFS mount"),
+                        "unexpected DirectFsHostFuse VFS fallback error: {err}"
+                    );
+                }
+            }
+
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

@@ -43,9 +43,20 @@ pub struct PreparedHostVfsBind {
     pub read_only: bool,
 }
 
+/// Direct `gVisor` `lisafs` Unix domain socket binding descriptor produced when
+/// promoting VFS mounts to zero-FUSE-hop direct `lisafs` transport (Issue #101).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PreparedLisafsMount {
+    pub mount_name: String,
+    pub guest_mount_path: String,
+    pub socket_path: PathBuf,
+    pub read_only: bool,
+}
+
 #[derive(Debug)]
 struct MountedVfsEntry {
     normalized_guest_path: String,
+    read_only: bool,
     engine: Arc<MaboxVfsEngine>,
     host_fuse: Option<HostFuseMount>,
     lisafs_server: Option<LisafsUnixServer>,
@@ -175,10 +186,12 @@ impl SandboxVfsManager {
                 "mount path {normalized_guest_path:?} already occupied on sandbox {sandbox_id:?}"
             )));
         }
+        let read_only = engine.config().permissions.is_read_only();
         mounts.insert(
             mount_name,
             MountedVfsEntry {
                 normalized_guest_path,
+                read_only,
                 engine,
                 host_fuse,
                 lisafs_server: None,
@@ -483,6 +496,16 @@ impl SandboxVfsManager {
         };
 
         self.register_engine(sandbox_id, engine, host_fuse)?;
+        if read_only
+            && let Some(entry) = self
+                .sandboxes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_mut(sandbox_id)
+                .and_then(|mounts| mounts.get_mut(&mount.name))
+        {
+            entry.read_only = true;
+        }
         Ok(prepared_bind)
     }
 
@@ -585,6 +608,49 @@ impl SandboxVfsManager {
     /// Binds direct `gVisor` `lisafs` Unix domain sockets under `socket_dir` for
     /// all VFS mounts attached to `sandbox_id` (zero extra FUSE hop on L2; ADR-015 Phase 3).
     ///
+    /// Returns structured [`PreparedLisafsMount`] descriptors sorted deterministically
+    /// by `mount_name`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VfsError`] if socket creation fails or the host is non-Unix.
+    pub fn bind_lisafs_mounts(
+        &self,
+        sandbox_id: &str,
+        socket_dir: &Path,
+    ) -> Result<Vec<PreparedLisafsMount>, VfsError> {
+        let mut guard = self
+            .sandboxes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(mounts) = guard.get_mut(sandbox_id) else {
+            return Ok(Vec::new());
+        };
+        let mut bound = Vec::new();
+        for (name, entry) in mounts.iter_mut() {
+            let socket_path = if let Some(existing) = &entry.lisafs_server {
+                existing.socket_path().to_path_buf()
+            } else {
+                let sock_path = socket_dir.join(format!("lisafs-{name}.sock"));
+                let server = LisafsUnixServer::bind(Arc::clone(&entry.engine), &sock_path)?;
+                let path = server.socket_path().to_path_buf();
+                entry.lisafs_server = Some(server);
+                path
+            };
+            bound.push(PreparedLisafsMount {
+                mount_name: name.clone(),
+                guest_mount_path: entry.normalized_guest_path.clone(),
+                socket_path,
+                read_only: entry.read_only,
+            });
+        }
+        bound.sort_by(|a, b| a.mount_name.cmp(&b.mount_name));
+        Ok(bound)
+    }
+
+    /// Binds direct `gVisor` `lisafs` Unix domain sockets under `socket_dir` for
+    /// all VFS mounts attached to `sandbox_id` (zero extra FUSE hop on L2; ADR-015 Phase 3).
+    ///
     /// Returns `(mount_name, guest_mount_path, socket_path)` tuples for each bound mount.
     ///
     /// # Errors
@@ -595,33 +661,11 @@ impl SandboxVfsManager {
         sandbox_id: &str,
         socket_dir: &Path,
     ) -> Result<Vec<(String, String, PathBuf)>, VfsError> {
-        let mut guard = self
-            .sandboxes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let Some(mounts) = guard.get_mut(sandbox_id) else {
-            return Ok(Vec::new());
-        };
-        let mut bound = Vec::new();
-        for (name, entry) in mounts.iter_mut() {
-            if let Some(existing) = &entry.lisafs_server {
-                bound.push((
-                    name.clone(),
-                    entry.normalized_guest_path.clone(),
-                    existing.socket_path().to_path_buf(),
-                ));
-                continue;
-            }
-            let sock_path = socket_dir.join(format!("lisafs-{name}.sock"));
-            let server = LisafsUnixServer::bind(Arc::clone(&entry.engine), &sock_path)?;
-            bound.push((
-                name.clone(),
-                entry.normalized_guest_path.clone(),
-                server.socket_path().to_path_buf(),
-            ));
-            entry.lisafs_server = Some(server);
-        }
-        Ok(bound)
+        Ok(self
+            .bind_lisafs_mounts(sandbox_id, socket_dir)?
+            .into_iter()
+            .map(|m| (m.mount_name, m.guest_mount_path, m.socket_path))
+            .collect())
     }
 
     /// Auto-flushes every `BarrierSync` object-store mount attached to `sandbox_id`
@@ -949,6 +993,101 @@ mod tests {
         mgr.detach_mount("sb-oci", "oci-data", 999).unwrap();
         assert!(oci_store.get_raw("scratch.tmp").is_none());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bind_lisafs_mounts_preserves_read_only_order_and_reuses_sockets() {
+        let dir = std::env::temp_dir().join(format!("mabox-vfs-mgr-lisafs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mgr = SandboxVfsManager::new(&dir, OutboundEndpointPolicy::default()).unwrap();
+
+        let writable_store = Arc::new(InMemoryObjectStore::new("https://oss.example.com", "rw"));
+        let readonly_store = Arc::new(InMemoryObjectStore::new("https://oss.example.com", "ro"));
+        let writable_mount = MountSpec {
+            name: "z-rw".into(),
+            mount_path: "/mnt/rw".into(),
+            kind: MountKind::ObjectStore,
+            read_only: false,
+            object_store: Some(ObjectStoreMountConfig {
+                endpoint: "https://oss.example.com".into(),
+                bucket: "rw".into(),
+                permissions: ObjectStorePermissions {
+                    allow_create: true,
+                    ..ObjectStorePermissions::default()
+                },
+                ..ObjectStoreMountConfig::default()
+            }),
+            ..MountSpec::default()
+        };
+        let readonly_mount = MountSpec {
+            name: "a-ro".into(),
+            mount_path: "/mnt/ro".into(),
+            kind: MountKind::ObjectStore,
+            read_only: true,
+            object_store: Some(ObjectStoreMountConfig {
+                endpoint: "https://oss.example.com".into(),
+                bucket: "ro".into(),
+                permissions: ObjectStorePermissions {
+                    allow_create: true,
+                    ..ObjectStorePermissions::default()
+                },
+                ..ObjectStoreMountConfig::default()
+            }),
+            ..MountSpec::default()
+        };
+
+        mgr.attach_object_store_with_backend(
+            "sb-l",
+            "t1",
+            1,
+            &writable_mount,
+            writable_store,
+            false,
+        )
+        .unwrap();
+        mgr.attach_object_store_with_backend(
+            "sb-l",
+            "t1",
+            1,
+            &readonly_mount,
+            readonly_store,
+            false,
+        )
+        .unwrap();
+
+        let sock_dir = dir.join("lisafs");
+        let mounts = mgr.bind_lisafs_mounts("sb-l", &sock_dir).unwrap();
+        assert_eq!(mounts.len(), 2);
+        assert_eq!(mounts[0].mount_name, "a-ro");
+        assert_eq!(mounts[0].guest_mount_path, "/mnt/ro");
+        assert!(mounts[0].read_only);
+        assert!(mounts[0].socket_path.exists());
+        assert_eq!(mounts[1].mount_name, "z-rw");
+        assert_eq!(mounts[1].guest_mount_path, "/mnt/rw");
+        assert!(!mounts[1].read_only);
+        assert!(mounts[1].socket_path.exists());
+
+        // Repeat bind reuses existing sockets and tuple helper matches identically.
+        let tuples = mgr.bind_lisafs_sockets("sb-l", &sock_dir).unwrap();
+        assert_eq!(tuples.len(), 2);
+        assert_eq!(tuples[0].0, "a-ro");
+        assert_eq!(tuples[0].1, "/mnt/ro");
+        assert_eq!(tuples[0].2, mounts[0].socket_path);
+        assert_eq!(tuples[1].0, "z-rw");
+        assert_eq!(tuples[1].1, "/mnt/rw");
+        assert_eq!(tuples[1].2, mounts[1].socket_path);
+
+        // Unknown sandbox returns empty without error.
+        assert_eq!(
+            mgr.bind_lisafs_mounts("missing", &sock_dir).unwrap(),
+            Vec::new()
+        );
+
+        let sock0 = mounts[0].socket_path.clone();
+        mgr.teardown_sandbox("sb-l", None);
+        assert!(!sock0.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

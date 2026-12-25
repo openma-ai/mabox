@@ -741,6 +741,8 @@ const fn open_flags_from_posix(flags: u32) -> OpenFlags {
 pub struct LisafsUnixServer {
     socket_path: PathBuf,
     stop: Arc<AtomicBool>,
+    #[cfg(unix)]
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl LisafsUnixServer {
@@ -778,7 +780,7 @@ impl LisafsUnixServer {
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
-        std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name(format!("mabox-lisafs-{}", engine.mount_name()))
             .spawn(move || {
                 while !stop_bg.load(Ordering::Acquire) {
@@ -801,7 +803,11 @@ impl LisafsUnixServer {
                 }
             })?;
 
-        Ok(Self { socket_path, stop })
+        Ok(Self {
+            socket_path,
+            stop,
+            worker: Some(worker),
+        })
     }
 
     /// Non-Unix stub returning [`VfsError::UnsupportedPlatform`].
@@ -823,6 +829,10 @@ impl LisafsUnixServer {
 impl Drop for LisafsUnixServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        #[cfg(unix)]
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
         let _ = std::fs::remove_file(&self.socket_path);
     }
 }

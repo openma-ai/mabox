@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "module": "autoscaler_hysteresis",
+  "ilvm_version": "v1.0.0",
+  "recorded_at_utc": "2026-12-25T10:50:00Z",
+  "updated_at_utc": "2026-12-25T10:50:00Z",
+  "spec_path": "formal/ilvm/autoscaler_hysteresis.ilvm",
+  "rust_fsm_path": "crates/mabox-core/src/fsm/autoscaler.rs",
+  "paper_tracks": ["ilvm", "runtime"],
+  "issue": 145,
+  "invariants": {
+    "safety": [
+      "INV_NO_ILLEGAL_TRANSITION",
+      "INV_NODE_BOUNDS_AND_CONSERVATION",
+      "INV_SCALE_DOWN_HYSTERESIS",
+      "INV_NO_INVALID_SCALE_UP"
+    ],
+    "liveness": [
+      "LIVE_SCALE_UP_SETTLES",
+      "LIVE_SCALE_DOWN_SETTLES"
+    ]
+  },
+  "verification": {
+    "status": "OK",
+    "states_explored": 168,
+    "edges_explored": 604,
+    "truncated": false,
+    "u64_bound_clipped": false,
+    "reachable_checkpoints": ["cloud_provision", "cloud_terminate"],
+    "unreachable_checkpoints": 0,
+    "mutant_kill": {
+      "killed": 15,
+      "total": 15
+    }
+  },
+  "bugs_caught_by_ilvm": [
+    "Post-termination scale-down must enforce strict utilization < scale_up_utilization_pct - scale_down_hysteresis_pct so terminating an idle node never immediately re-triggers watermark scale-up.",
+    "Ambiguous cloud provision/terminate RPCs must reconcile applied_nodes against tracked nodes before clearing in-flight state."
+  ],
+  "hardware_escaped_bugs": [],
+  "upstream_ilvm_feedback": [],
+  "repro_command": "ilvm check formal/ilvm/autoscaler_hysteresis.ilvm --mutate && cargo test -p mabox-core fsm::autoscaler --locked && python3 scripts/check_ilvm_ci.py"
+}

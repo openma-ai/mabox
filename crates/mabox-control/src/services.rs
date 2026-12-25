@@ -346,6 +346,17 @@ pub struct ServiceScalingPolicy {
     pub request_timeout_ms: u64,
 }
 
+/// Hard upper bound on `ServiceScalingPolicy::max_replicas` preventing
+/// runaway per-revision provisioning (Issue #145).
+pub const MAX_SERVICE_REPLICAS: u32 = 1_024;
+/// Hard upper bound on `ServiceScalingPolicy::scale_down_stabilization_window_ms`
+/// (1 hour, preventing unbounded stabilization windows, Issue #145).
+pub const MAX_SCALE_DOWN_STABILIZATION_MS: u64 = 3_600_000;
+/// Hard upper bound on `ServiceScalingPolicy::scale_down_idle_ms` (24 hours, Issue #145).
+pub const MAX_SCALE_DOWN_IDLE_MS: u64 = 86_400_000;
+/// Hard upper bound on 1-second buckets retained per revision demand history (Issue #145).
+const MAX_DEMAND_HISTORY_BUCKETS: usize = 3_600;
+
 const fn default_max_replicas() -> u32 {
     10
 }
@@ -391,10 +402,11 @@ impl ServiceScalingPolicy {
     ///
     /// Returns [`ControlError::InvalidSpec`] when bounds are inconsistent.
     pub fn validate(&self) -> Result<(), ControlError> {
-        if self.max_replicas == 0 {
-            return Err(ControlError::InvalidSpec(
-                "scaling.max_replicas must be >= 1".into(),
-            ));
+        if self.max_replicas == 0 || self.max_replicas > MAX_SERVICE_REPLICAS {
+            return Err(ControlError::InvalidSpec(format!(
+                "scaling.max_replicas ({}) must be in 1..={MAX_SERVICE_REPLICAS}",
+                self.max_replicas
+            )));
         }
         if self.min_replicas > self.max_replicas {
             return Err(ControlError::InvalidSpec(format!(
@@ -411,6 +423,18 @@ impl ServiceScalingPolicy {
             return Err(ControlError::InvalidSpec(format!(
                 "scaling.hard_concurrency ({}) must be >= target_concurrency ({})",
                 self.hard_concurrency, self.target_concurrency
+            )));
+        }
+        if self.scale_down_stabilization_window_ms > MAX_SCALE_DOWN_STABILIZATION_MS {
+            return Err(ControlError::InvalidSpec(format!(
+                "scaling.scale_down_stabilization_window_ms ({}) exceeds max {MAX_SCALE_DOWN_STABILIZATION_MS}",
+                self.scale_down_stabilization_window_ms
+            )));
+        }
+        if self.scale_down_idle_ms > MAX_SCALE_DOWN_IDLE_MS {
+            return Err(ControlError::InvalidSpec(format!(
+                "scaling.scale_down_idle_ms ({}) exceeds max {MAX_SCALE_DOWN_IDLE_MS}",
+                self.scale_down_idle_ms
             )));
         }
         if self.cold_start_timeout_ms == 0 || self.request_timeout_ms == 0 {
@@ -715,6 +739,10 @@ pub struct ServiceRevisionRoute {
     pub replicas: Vec<ServiceReplicaEndpoint>,
 }
 
+const fn default_active_edge_count() -> u32 {
+    1
+}
+
 /// Versioned Edge routing snapshot returned by `GET /v1/ingress/service-route?host=<host>`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ServiceRouteSnapshot {
@@ -726,6 +754,11 @@ pub struct ServiceRouteSnapshot {
     pub auth_mode: ServiceAuthMode,
     pub traffic: Vec<TrafficTarget>,
     pub revisions: Vec<ServiceRevisionRoute>,
+    /// Number of currently healthy active-active Edge proxies serving this pool,
+    /// used by `ServiceRouter` to compute `local_soft_cap = ceil(target / active_edge_count)`
+    /// (Issue #145).
+    #[serde(default = "default_active_edge_count")]
+    pub active_edge_count: u32,
 }
 
 /// Target-state concurrency demand reported by one `mabox-edge-proxy` instance
@@ -797,6 +830,33 @@ impl ServiceDemandAggregator {
         scaling: &ServiceScalingPolicy,
         current_ready_replicas: u32,
         current_active_replicas: u32,
+        report: EdgeScaleDemand,
+        now_unix_ms: u64,
+    ) -> ScaleReconcileDecision {
+        self.record_and_reconcile_with_min(
+            tenant,
+            service_id,
+            scaling,
+            scaling.min_replicas,
+            current_ready_replicas,
+            current_active_replicas,
+            report,
+            now_unix_ms,
+        )
+    }
+
+    /// Records one Edge's demand report using an explicit `effective_min_replicas`
+    /// (e.g. `0` for 0-weight draining revisions) and 1-second bucketed, capped
+    /// stabilization history (Issue #145).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_and_reconcile_with_min(
+        &mut self,
+        tenant: &str,
+        service_id: &str,
+        scaling: &ServiceScalingPolicy,
+        effective_min_replicas: u32,
+        current_ready_replicas: u32,
+        current_active_replicas: u32,
         mut report: EdgeScaleDemand,
         now_unix_ms: u64,
     ) -> ScaleReconcileDecision {
@@ -806,6 +866,12 @@ impl ServiceDemandAggregator {
             service_id.to_owned(),
             revision_id.clone(),
         );
+        let clamped_max = scaling.max_replicas.clamp(1, MAX_SERVICE_REPLICAS);
+        let clamped_min = effective_min_replicas.min(clamped_max);
+        let clamped_stab_ms = scaling
+            .scale_down_stabilization_window_ms
+            .min(MAX_SCALE_DOWN_STABILIZATION_MS);
+
         let window = self.windows.entry(key).or_default();
         // Never allow client-supplied future timestamps to poison demand TTL or
         // stabilization history beyond authoritative server `now_unix_ms`.
@@ -813,7 +879,7 @@ impl ServiceDemandAggregator {
             report.observed_unix_ms,
             now_unix_ms,
         );
-        let entry_ts = now_unix_ms;
+        let bucket_ts = (now_unix_ms / 1_000).saturating_mul(1_000);
         window.by_edge.insert(report.edge_id.clone(), report);
 
         // Prune expired Edge reports.
@@ -833,25 +899,39 @@ impl ServiceDemandAggregator {
         let raw_eval = mabox_core::fsm::service::evaluate_service_demand_scaling(
             total_demand,
             scaling.target_concurrency,
-            scaling.min_replicas,
-            scaling.max_replicas,
+            clamped_min,
+            clamped_max,
             None,
             current_active_replicas,
         );
 
-        // Record into sliding stabilization window and prune older samples.
-        window
-            .history
-            .push((entry_ts, raw_eval.raw_desired_replicas));
-        let stab_cutoff = now_unix_ms.saturating_sub(scaling.scale_down_stabilization_window_ms);
+        // Bucket stabilization history at 1-second resolution and hard-cap length
+        // so high-RPS Edge reports never grow `window.history` without bound.
+        if let Some((last_ts, last_desired)) = window.history.last_mut()
+            && *last_ts == bucket_ts
+        {
+            *last_desired = (*last_desired).max(raw_eval.raw_desired_replicas);
+        } else {
+            window
+                .history
+                .push((bucket_ts, raw_eval.raw_desired_replicas));
+        }
+        let stab_cutoff = now_unix_ms.saturating_sub(clamped_stab_ms);
         window.history.retain(|(ts, _)| *ts >= stab_cutoff);
+        let excess = window
+            .history
+            .len()
+            .saturating_sub(MAX_DEMAND_HISTORY_BUCKETS);
+        if excess != 0 {
+            window.history.drain(..excess);
+        }
 
         let window_max = window.history.iter().map(|(_, desired)| *desired).max();
         let outcome = mabox_core::fsm::service::evaluate_service_demand_scaling(
             total_demand,
             scaling.target_concurrency,
-            scaling.min_replicas,
-            scaling.max_replicas,
+            clamped_min,
+            clamped_max,
             window_max,
             current_active_replicas,
         );
@@ -906,14 +986,19 @@ impl ServiceDemandAggregator {
             total_queued = total_queued.saturating_add(u64::from(sample.queued));
         }
         let total_demand = total_inflight.saturating_add(total_queued);
-        let stab_cutoff = now_unix_ms.saturating_sub(scaling.scale_down_stabilization_window_ms);
+        let clamped_max = scaling.max_replicas.clamp(1, MAX_SERVICE_REPLICAS);
+        let clamped_min = effective_min_replicas.min(clamped_max);
+        let clamped_stab_ms = scaling
+            .scale_down_stabilization_window_ms
+            .min(MAX_SCALE_DOWN_STABILIZATION_MS);
+        let stab_cutoff = now_unix_ms.saturating_sub(clamped_stab_ms);
         window.history.retain(|(ts, _)| *ts >= stab_cutoff);
         let window_max = window.history.iter().map(|(_, desired)| *desired).max();
         let outcome = mabox_core::fsm::service::evaluate_service_demand_scaling(
             total_demand,
             scaling.target_concurrency,
-            effective_min_replicas,
-            scaling.max_replicas,
+            clamped_min,
+            clamped_max,
             window_max,
             current_active_replicas,
         );
@@ -966,13 +1051,15 @@ pub struct ReplicaDrainAction {
     pub node_id: Option<String>,
 }
 
-/// Planned action to destroy an expired `Draining` or `Unhealthy` replica sandbox.
+/// Planned action to destroy (or pause under `ScaleToZeroMode::Pause`) an
+/// expired `Draining` or `Unhealthy` replica sandbox.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReplicaDestroyAction {
     pub tenant: String,
     pub service_id: String,
     pub revision_id: String,
     pub sandbox_id: String,
+    pub scale_to_zero_mode: ScaleToZeroMode,
 }
 
 /// Target-state reconciliation actions computed across all services/revisions.
@@ -1034,6 +1121,24 @@ impl std::fmt::Debug for ServiceRegistryHub {
             .field("revision_count", &guard.revisions.len())
             .field("replica_count", &guard.replicas.len())
             .finish_non_exhaustive()
+    }
+}
+
+fn revision_traffic_weight(svc: Option<&ServiceRecord>, revision_id: &str) -> u8 {
+    svc.and_then(|s| {
+        s.traffic
+            .iter()
+            .find(|t| t.revision_id == revision_id)
+            .map(|t| t.weight)
+    })
+    .unwrap_or(0)
+}
+
+fn revision_effective_min_replicas(traffic_weight: u8, rev: &ServiceRevision) -> u32 {
+    if traffic_weight > 0 && rev.status == ServiceRevisionStatus::Active {
+        rev.scaling.min_replicas
+    } else {
+        0
     }
 }
 
@@ -1740,8 +1845,9 @@ impl ServiceRegistryHub {
                 "scale demand edge_id must not be empty".into(),
             ));
         }
-        let (scaling, ready_count, active_count) = {
+        let (scaling, effective_min, ready_count, active_count) = {
             let inner = self.inner.read().unwrap_or_else(PoisonError::into_inner);
+            let svc_key = (tenant.to_owned(), service_id.to_owned());
             let rev_key = (
                 tenant.to_owned(),
                 service_id.to_owned(),
@@ -1753,6 +1859,9 @@ impl ServiceRegistryHub {
                     report.revision_id
                 ))
             })?;
+            let traffic_weight =
+                revision_traffic_weight(inner.services.get(&svc_key), &rev.revision_id);
+            let effective_min = revision_effective_min_replicas(traffic_weight, rev);
             let mut ready = 0_u32;
             let mut active = 0_u32;
             for rep in inner.replicas.values() {
@@ -1768,14 +1877,15 @@ impl ServiceRegistryHub {
                     }
                 }
             }
-            (rev.scaling.clone(), ready, active)
+            (rev.scaling.clone(), effective_min, ready, active)
         };
 
         let mut agg = self.demand.lock().unwrap_or_else(PoisonError::into_inner);
-        Ok(agg.record_and_reconcile(
+        Ok(agg.record_and_reconcile_with_min(
             tenant,
             service_id,
             &scaling,
+            effective_min,
             ready_count,
             active_count,
             report,
@@ -1943,17 +2053,8 @@ impl ServiceRegistryHub {
             let Some(&svc) = services.get(&(rev.tenant.as_str(), rev.service_id.as_str())) else {
                 continue;
             };
-            let traffic_weight = svc
-                .traffic
-                .iter()
-                .find(|t| t.revision_id == rev.revision_id)
-                .map_or(0, |t| t.weight);
-            let effective_min = if traffic_weight > 0 && rev.status == ServiceRevisionStatus::Active
-            {
-                rev.scaling.min_replicas
-            } else {
-                0
-            };
+            let traffic_weight = revision_traffic_weight(Some(svc), &rev.revision_id);
+            let effective_min = revision_effective_min_replicas(traffic_weight, rev);
 
             let mut rev_replicas: Vec<&ServiceReplica> = snapshot
                 .replicas
@@ -1986,6 +2087,7 @@ impl ServiceRegistryHub {
                         service_id: rep.service_id.clone(),
                         revision_id: rep.revision_id.clone(),
                         sandbox_id: rep.sandbox_id.clone(),
+                        scale_to_zero_mode: rev.scaling.scale_to_zero_mode,
                     });
                 }
             }
@@ -2034,7 +2136,24 @@ impl ServiceRegistryHub {
             if decision.drain_delta > 0 {
                 // Drain least-recently-active replicas first (preferring Ready/Starting).
                 rev_replicas.sort_by_key(|rep| (rep.last_active_unix_ms, rep.sandbox_id.as_str()));
+                // Honor `scale_down_idle_ms` when scaling a live traffic-bearing revision to zero:
+                // keep the final replica alive until it has been idle for `scale_down_idle_ms`.
                 let mut remaining = decision.drain_delta;
+                if traffic_weight > 0
+                    && rev.status == ServiceRevisionStatus::Active
+                    && decision.stabilized_desired_replicas == 0
+                {
+                    let most_recent_active_ms = rev_replicas
+                        .iter()
+                        .filter(|rep| rep.health_state.is_active_capacity())
+                        .map(|rep| rep.last_active_unix_ms)
+                        .max()
+                        .unwrap_or(0);
+                    let idle_ms = now_unix_ms.saturating_sub(most_recent_active_ms);
+                    if idle_ms < rev.scaling.scale_down_idle_ms {
+                        remaining = active_count.saturating_sub(1);
+                    }
+                }
                 for rep in rev_replicas {
                     if remaining == 0 {
                         break;
@@ -2114,6 +2233,7 @@ pub fn build_service_route_snapshot(
         auth_mode: svc.auth_mode,
         traffic: svc.traffic.clone(),
         revisions: route_revisions,
+        active_edge_count: 1,
     }
 }
 
@@ -2703,5 +2823,396 @@ mod tests {
         let mut downgraded = SandboxPolicy::default();
         downgraded.isolation.min_class = IsolationClass::Container;
         assert!(sanitize_policy_for_service_promotion(&dev_policy, Some(&downgraded)).is_err());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn scaling_policy_bounds_bucketed_history_effective_min_and_idle_scale_to_zero_issue_145() {
+        // 1. Validate upper bounds on max_replicas, stabilization window, and idle timeout.
+        let bad = ServiceScalingPolicy {
+            max_replicas: MAX_SERVICE_REPLICAS + 1,
+            ..ServiceScalingPolicy::default()
+        };
+        assert!(bad.validate().is_err());
+
+        let bad = ServiceScalingPolicy {
+            scale_down_stabilization_window_ms: MAX_SCALE_DOWN_STABILIZATION_MS + 1,
+            ..ServiceScalingPolicy::default()
+        };
+        assert!(bad.validate().is_err());
+
+        let bad = ServiceScalingPolicy {
+            scale_down_idle_ms: MAX_SCALE_DOWN_IDLE_MS + 1,
+            ..ServiceScalingPolicy::default()
+        };
+        assert!(bad.validate().is_err());
+
+        // 2. High-RPS reports in the same second collapse into 1 bucket.
+        let mut agg = ServiceDemandAggregator::new(15_000);
+        let scaling = ServiceScalingPolicy {
+            min_replicas: 1,
+            max_replicas: 10,
+            target_concurrency: 10,
+            hard_concurrency: 20,
+            scale_down_stabilization_window_ms: 60_000,
+            ..ServiceScalingPolicy::default()
+        };
+        for offset in 0..500_u64 {
+            let _ = agg.record_and_reconcile(
+                "acme",
+                "svc",
+                &scaling,
+                1,
+                1,
+                EdgeScaleDemand {
+                    edge_id: "edge-1".to_owned(),
+                    revision_id: "rev-1".to_owned(),
+                    inflight: 25,
+                    queued: 0,
+                    observed_unix_ms: 10_000 + (offset % 900),
+                },
+                10_000 + (offset % 900),
+            );
+        }
+        let win = agg
+            .windows
+            .get(&("acme".to_owned(), "svc".to_owned(), "rev-1".to_owned()))
+            .expect("window");
+        assert_eq!(
+            win.history.len(),
+            1,
+            "500 reports inside 1 second must coalesce into 1 bucket"
+        );
+
+        // 3. report_scale_demand passes effective_min = 0 for 0-weight draining revisions.
+        let hub = ServiceRegistryHub::new();
+        hub.upsert_service(
+            sample_service("acme", "drain-svc", "drain.acme.mabox.local"),
+            None,
+            1_000,
+        )
+        .expect("svc");
+        let mut rev_old = sample_revision("acme", "drain-svc", "rev-old", scaling.clone());
+        rev_old.status = ServiceRevisionStatus::Draining;
+        hub.publish_revision(rev_old, 1_000).expect("rev-old");
+        let rev_new = sample_revision("acme", "drain-svc", "rev-new", scaling.clone());
+        hub.publish_revision(rev_new, 1_000).expect("rev-new");
+        hub.set_traffic(
+            "acme",
+            "drain-svc",
+            vec![TrafficTarget {
+                revision_id: "rev-new".to_owned(),
+                weight: 100,
+            }],
+            1_000,
+        )
+        .expect("traffic");
+        let dec = hub
+            .report_scale_demand(
+                "acme",
+                "drain-svc",
+                EdgeScaleDemand {
+                    edge_id: "edge-1".to_owned(),
+                    revision_id: "rev-old".to_owned(),
+                    inflight: 0,
+                    queued: 0,
+                    observed_unix_ms: 2_000,
+                },
+                2_000,
+            )
+            .expect("demand");
+        assert_eq!(
+            dec.raw_desired_replicas, 0,
+            "0-weight draining revision must use effective_min = 0"
+        );
+
+        // 4. compute_reconcile_plan honors scale_down_idle_ms before draining final replica.
+        let idle_hub = ServiceRegistryHub::new();
+        idle_hub
+            .upsert_service(
+                sample_service("acme", "idle-svc", "idle.acme.mabox.local"),
+                None,
+                1_000,
+            )
+            .expect("svc");
+        let idle_scaling = ServiceScalingPolicy {
+            min_replicas: 0,
+            max_replicas: 4,
+            target_concurrency: 10,
+            hard_concurrency: 20,
+            scale_down_idle_ms: 30_000,
+            scale_down_stabilization_window_ms: 0,
+            scale_to_zero_mode: ScaleToZeroMode::Destroy,
+            ..ServiceScalingPolicy::default()
+        };
+        idle_hub
+            .publish_revision(
+                sample_revision("acme", "idle-svc", "rev-1", idle_scaling),
+                1_000,
+            )
+            .expect("rev");
+        idle_hub
+            .set_traffic(
+                "acme",
+                "idle-svc",
+                vec![TrafficTarget {
+                    revision_id: "rev-1".to_owned(),
+                    weight: 100,
+                }],
+                1_000,
+            )
+            .expect("traffic");
+        idle_hub
+            .upsert_replica(
+                ServiceReplica {
+                    tenant: "acme".to_owned(),
+                    service_id: "idle-svc".to_owned(),
+                    revision_id: "rev-1".to_owned(),
+                    sandbox_id: "sb-idle-1".to_owned(),
+                    node_id: Some("n-1".to_owned()),
+                    isolation_class: IsolationClass::MicroVm,
+                    health_state: ReplicaHealthState::Ready,
+                    created_unix_ms: 1_000,
+                    last_active_unix_ms: 10_000,
+                },
+                10_000,
+            )
+            .expect("upsert replica");
+        // Before 30s scale_down_idle_ms elapses (at t=39_999 -> 29_999ms < 30_000): final replica stays!
+        let plan_early = idle_hub.compute_reconcile_plan(39_999, 5_000, 10_000);
+        assert_eq!(plan_early.drain.len(), 0);
+        // At exact boundary (at t=40_000 -> 30_000ms == 30_000): final replica drains! (kills < -> <=)
+        let plan_exact = idle_hub.compute_reconcile_plan(40_000, 5_000, 10_000);
+        assert_eq!(plan_exact.drain.len(), 1);
+
+        // Verify max_replicas, scale_down_stabilization_window_ms & scale_down_idle_ms exact upper-bound acceptance.
+        let at_max = ServiceScalingPolicy {
+            max_replicas: MAX_SERVICE_REPLICAS,
+            scale_down_stabilization_window_ms: MAX_SCALE_DOWN_STABILIZATION_MS,
+            scale_down_idle_ms: MAX_SCALE_DOWN_IDLE_MS,
+            ..ServiceScalingPolicy::default()
+        };
+        assert!(at_max.validate().is_ok());
+
+        // Verify default_active_edge_count serde default (== 1) when omitted from legacy JSON.
+        let legacy_route_json = serde_json::json!({
+            "tenant": "acme",
+            "service_id": "s",
+            "pool": "default",
+            "host": "s.acme.mabox.local",
+            "route_version": 1,
+            "auth_mode": "public",
+            "traffic": [],
+            "revisions": []
+        });
+        let decoded_route: ServiceRouteSnapshot =
+            serde_json::from_value(legacy_route_json).expect("decode legacy ServiceRouteSnapshot");
+        assert_eq!(decoded_route.active_edge_count, 1);
+
+        // Verify revision_traffic_weight & revision_effective_min_replicas across all branches.
+        let mut multi_svc = sample_service("acme", "multi", "multi.acme.mabox.local");
+        multi_svc.traffic = vec![
+            TrafficTarget {
+                revision_id: "rev-a".to_owned(),
+                weight: 0,
+            },
+            TrafficTarget {
+                revision_id: "rev-b".to_owned(),
+                weight: 100,
+            },
+        ];
+        assert_eq!(revision_traffic_weight(Some(&multi_svc), "rev-a"), 0);
+        assert_eq!(revision_traffic_weight(Some(&multi_svc), "rev-b"), 100);
+        let mut rev_min = sample_revision(
+            "acme",
+            "multi",
+            "rev-b",
+            ServiceScalingPolicy {
+                min_replicas: 3,
+                ..ServiceScalingPolicy::default()
+            },
+        );
+        assert_eq!(revision_effective_min_replicas(100, &rev_min), 3);
+        assert_eq!(revision_effective_min_replicas(0, &rev_min), 0);
+        rev_min.status = ServiceRevisionStatus::Draining;
+        assert_eq!(revision_effective_min_replicas(100, &rev_min), 0);
+
+        // Verify MAX_DEMAND_HISTORY_BUCKETS hard cap exact boundary (3600 kept, 3601 evicts oldest spike).
+        let mut cap_agg = ServiceDemandAggregator::new(15_000);
+        let cap_scaling = ServiceScalingPolicy {
+            min_replicas: 0,
+            max_replicas: 10,
+            target_concurrency: 10,
+            hard_concurrency: 20,
+            scale_down_stabilization_window_ms: MAX_SCALE_DOWN_STABILIZATION_MS,
+            ..ServiceScalingPolicy::default()
+        };
+        let base_ts = 10_000_000_u64;
+        // Bucket 0 has a huge spike (desired=5).
+        let _ = cap_agg.record_and_reconcile(
+            "acme",
+            "cap-svc",
+            &cap_scaling,
+            1,
+            1,
+            EdgeScaleDemand {
+                edge_id: "e1".to_owned(),
+                revision_id: "r1".to_owned(),
+                inflight: 50,
+                queued: 0,
+                observed_unix_ms: base_ts,
+            },
+            base_ts,
+        );
+        // Fill remaining MAX_DEMAND_HISTORY_BUCKETS - 1 distinct 1s buckets with 0 demand.
+        for i in 1..MAX_DEMAND_HISTORY_BUCKETS {
+            let ts = base_ts + (i as u64) * 1_000;
+            let dec = cap_agg.record_and_reconcile(
+                "acme",
+                "cap-svc",
+                &cap_scaling,
+                1,
+                1,
+                EdgeScaleDemand {
+                    edge_id: "e1".to_owned(),
+                    revision_id: "r1".to_owned(),
+                    inflight: 0,
+                    queued: 0,
+                    observed_unix_ms: ts,
+                },
+                ts,
+            );
+            if i == MAX_DEMAND_HISTORY_BUCKETS - 1 {
+                // At exact MAX_DEMAND_HISTORY_BUCKETS (3600), oldest bucket 0 (desired=5) MUST still be retained!
+                assert_eq!(dec.stabilized_desired_replicas, 5);
+            }
+        }
+        // Bucket 3600 (3601st bucket, still inside 3600s window if < 3_600_000ms? No: 3600s = 3_600_000ms <= cutoff)
+        // Use 999ms step? No, 1000ms step at i=3600 has bucket_ts = base_ts + 3_600_000 -> stab_cutoff = base_ts!
+        // So retain keeps base_ts (>= stab_cutoff), len becomes 3601 > 3600 -> excess=1 drains bucket 0 -> desired drops to 0!
+        let ts_over = base_ts + (MAX_DEMAND_HISTORY_BUCKETS as u64) * 1_000;
+        let dec_over = cap_agg.record_and_reconcile(
+            "acme",
+            "cap-svc",
+            &cap_scaling,
+            1,
+            1,
+            EdgeScaleDemand {
+                edge_id: "e1".to_owned(),
+                revision_id: "r1".to_owned(),
+                inflight: 0,
+                queued: 0,
+                observed_unix_ms: ts_over,
+            },
+            ts_over,
+        );
+        assert_eq!(dec_over.stabilized_desired_replicas, 0);
+
+        // Verify compute_reconcile_plan scale_down_idle_ms guard conditions:
+        // (a) 0-weight traffic drains immediately even before scale_down_idle_ms.
+        let zero_w_hub = ServiceRegistryHub::new();
+        zero_w_hub
+            .upsert_service(
+                sample_service("acme", "zw", "zw.acme.mabox.local"),
+                None,
+                1_000,
+            )
+            .expect("svc");
+        let zw_scaling = ServiceScalingPolicy {
+            min_replicas: 0,
+            max_replicas: 4,
+            target_concurrency: 10,
+            hard_concurrency: 20,
+            scale_down_idle_ms: 30_000,
+            scale_down_stabilization_window_ms: 0,
+            ..ServiceScalingPolicy::default()
+        };
+        zero_w_hub
+            .publish_revision(
+                sample_revision("acme", "zw", "rev-1", zw_scaling.clone()),
+                1_000,
+            )
+            .expect("rev1");
+        zero_w_hub
+            .publish_revision(sample_revision("acme", "zw", "rev-2", zw_scaling), 1_000)
+            .expect("rev2");
+        zero_w_hub
+            .set_traffic(
+                "acme",
+                "zw",
+                vec![
+                    TrafficTarget {
+                        revision_id: "rev-1".to_owned(),
+                        weight: 0,
+                    },
+                    TrafficTarget {
+                        revision_id: "rev-2".to_owned(),
+                        weight: 100,
+                    },
+                ],
+                1_000,
+            )
+            .expect("traffic");
+        zero_w_hub
+            .upsert_replica(
+                ServiceReplica {
+                    tenant: "acme".to_owned(),
+                    service_id: "zw".to_owned(),
+                    revision_id: "rev-1".to_owned(),
+                    sandbox_id: "sb-zw-1".to_owned(),
+                    node_id: Some("n-1".to_owned()),
+                    isolation_class: IsolationClass::MicroVm,
+                    health_state: ReplicaHealthState::Ready,
+                    created_unix_ms: 1_000,
+                    last_active_unix_ms: 10_000,
+                },
+                10_000,
+            )
+            .expect("rep");
+        let plan_zw = zero_w_hub.compute_reconcile_plan(15_000, 5_000, 10_000);
+        assert_eq!(
+            plan_zw.drain.len(),
+            1,
+            "0-weight revision must drain immediately without waiting for scale_down_idle_ms"
+        );
+
+        // (b) Non-Active (Draining) revision with weight>0 drains immediately without waiting for scale_down_idle_ms.
+        let mut snap_draining = idle_hub.export_state();
+        snap_draining.revisions[0].status = ServiceRevisionStatus::Draining;
+        let plan_draining_rev =
+            idle_hub.compute_reconcile_plan_from_state(&snap_draining, || 1, 15_000, 5_000, 10_000);
+        assert_eq!(plan_draining_rev.drain.len(), 1);
+
+        // (c) scale_down_idle_ms == 0 drains immediately at idle_ms == 0.
+        let mut snap_zero_idle = idle_hub.export_state();
+        snap_zero_idle.revisions[0].scaling.scale_down_idle_ms = 0;
+        let plan_zero_idle = idle_hub.compute_reconcile_plan_from_state(
+            &snap_zero_idle,
+            || 1,
+            10_000,
+            5_000,
+            10_000,
+        );
+        assert_eq!(plan_zero_idle.drain.len(), 1);
+
+        // (d) Scaling 3 -> 1 (desired == 1, NOT 0) drains 2 replicas even before scale_down_idle_ms.
+        let mut snap_partial = idle_hub.export_state();
+        snap_partial.revisions[0].scaling.min_replicas = 1;
+        for idx in 2..=3 {
+            snap_partial.replicas.push(ServiceReplica {
+                tenant: "acme".to_owned(),
+                service_id: "idle-svc".to_owned(),
+                revision_id: "rev-1".to_owned(),
+                sandbox_id: format!("sb-idle-{idx}"),
+                node_id: Some("n-1".to_owned()),
+                isolation_class: IsolationClass::MicroVm,
+                health_state: ReplicaHealthState::Ready,
+                created_unix_ms: 1_000,
+                last_active_unix_ms: 10_000,
+            });
+        }
+        let plan_partial =
+            idle_hub.compute_reconcile_plan_from_state(&snap_partial, || 1, 15_000, 5_000, 10_000);
+        assert_eq!(plan_partial.drain.len(), 2);
     }
 }

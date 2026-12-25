@@ -12355,7 +12355,7 @@ impl ControlServer {
         let Some(host) = parse_query_string(query, "host") else {
             return HttpResponse::error(400, "missing required query parameter 'host'");
         };
-        let snapshot = match self.svc_resolve_service_route(&host).await {
+        let mut snapshot = match self.svc_resolve_service_route(&host).await {
             Ok(Some(snap)) => snap,
             Ok(None) => return HttpResponse::error(404, "service route not found"),
             Err(err) => return error_response(err),
@@ -12363,6 +12363,20 @@ impl ControlServer {
         if let Err(err) = principal.check_tenant_access(&snapshot.tenant) {
             return HttpResponse::error(err.status_code(), err.message());
         }
+        let cutoff = unix_now_ms().saturating_sub(EDGE_HEARTBEAT_TTL_MS);
+        let healthy_edges = match self
+            .repo
+            .list_healthy_edges(Some(&snapshot.pool), cutoff)
+            .await
+        {
+            Ok(Some(edges)) => edges.len(),
+            Ok(None) => self
+                .runtime
+                .list_healthy_edges(Some(&snapshot.pool), cutoff)
+                .len(),
+            Err(_) => 1,
+        };
+        snapshot.active_edge_count = u32::try_from(healthy_edges).unwrap_or(u32::MAX).max(1);
         HttpResponse::json(200, &snapshot)
     }
 
@@ -13072,6 +13086,8 @@ fn parse_rebalance_request(
         max_host_cpu_used_pct: req
             .max_host_cpu_used_pct
             .unwrap_or(defaults.max_host_cpu_used_pct),
+        target_headroom_pct: defaults.target_headroom_pct,
+        max_high_density_migrations_per_source: defaults.max_high_density_migrations_per_source,
         max_migrations: req.max_migrations.unwrap_or(defaults.max_migrations),
         max_heartbeat_age_ms: req
             .max_heartbeat_age_ms
@@ -27538,18 +27554,27 @@ mod tests {
             .count();
         assert_eq!(ready_count, 2);
 
-        // 5. Advance time past demand TTL (15s) and scale-down stabilization (5s) ->
-        // reconciler drains both excess replicas, then after drain_grace_ms destroys them!
-        let drain_report = server
+        // 5. Advance time past demand TTL (15s) and scale-down stabilization (5s),
+        // but BEFORE default scale_down_idle_ms (60s) -> reconciler drains 1 excess
+        // replica while keeping the last warm replica until scale_down_idle_ms elapses!
+        let partial_drain_report = server
             .reconcile_services_tick_with_grace(after_demand + 30_000, 1_000, 5_000)
             .await;
-        assert_eq!(drain_report.replicas_drained, 2);
-        assert_eq!(drain_report.replicas_destroyed, 0);
+        assert_eq!(partial_drain_report.replicas_drained, 1);
+        assert_eq!(partial_drain_report.replicas_destroyed, 0);
+
+        // Once past scale_down_idle_ms (60s), the final replica drains to zero and
+        // the previously drained replica is destroyed past drain_grace_ms (1s).
+        let final_drain_report = server
+            .reconcile_services_tick_with_grace(after_demand + 70_000, 1_000, 5_000)
+            .await;
+        assert_eq!(final_drain_report.replicas_drained, 1);
+        assert_eq!(final_drain_report.replicas_destroyed, 1);
 
         let destroy_report = server
-            .reconcile_services_tick_with_grace(after_demand + 32_000, 1_000, 5_000)
+            .reconcile_services_tick_with_grace(after_demand + 72_000, 1_000, 5_000)
             .await;
-        assert_eq!(destroy_report.replicas_destroyed, 2);
+        assert_eq!(destroy_report.replicas_destroyed, 1);
         assert_eq!(
             server
                 .runtime
@@ -36196,5 +36221,32 @@ mod tests {
             crate::DesiredState::Stopped,
             crate::SandboxStateWire::Stopped
         ));
+    }
+
+    #[test]
+    fn parse_rebalance_request_parses_overrides_defaults_and_rejects_bad_json_issue_145() {
+        let (cfg, dry) = super::parse_rebalance_request(
+            br#"{"max_host_memory_used_pct": 72, "dry_run": true}"#,
+            crate::MigrationTransport::Peer,
+        )
+        .expect("parse valid");
+        assert_eq!(cfg.max_host_memory_used_pct, 72);
+        assert_eq!(cfg.target_headroom_pct, 5);
+        assert_eq!(cfg.max_high_density_migrations_per_source, 2);
+        assert_eq!(cfg.migration_transport, crate::MigrationTransport::Peer);
+        assert!(dry);
+
+        let (def_cfg, def_dry) =
+            super::parse_rebalance_request(b"   ", crate::MigrationTransport::Auto)
+                .expect("parse empty");
+        assert!(!def_dry);
+        assert_eq!(
+            def_cfg.max_host_memory_used_pct,
+            crate::RebalanceConfig::default().max_host_memory_used_pct
+        );
+
+        assert!(
+            super::parse_rebalance_request(b"{not-json", crate::MigrationTransport::Auto).is_err()
+        );
     }
 }

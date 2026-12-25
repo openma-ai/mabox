@@ -2576,6 +2576,13 @@ impl LsmStore {
         let prev_attestation_public_key = existing_arc
             .as_ref()
             .and_then(|e| e.item.attestation_public_key.clone());
+        let (prev_unexpected_restart_count, prev_last_unexpected_restart_unix_ms) =
+            existing_arc.as_ref().map_or((0, None), |e| {
+                (
+                    e.item.unexpected_restart_count,
+                    e.item.last_unexpected_restart_unix_ms,
+                )
+            });
         let capacity_cpu = if role.is_cache_only() {
             0
         } else {
@@ -2651,6 +2658,8 @@ impl LsmStore {
                 attestation_public_key: metrics
                     .attestation_public_key
                     .or(prev_attestation_public_key),
+                unexpected_restart_count: prev_unexpected_restart_count,
+                last_unexpected_restart_unix_ms: prev_last_unexpected_restart_unix_ms,
             },
         });
         let _ = self.inner.bump_store_revision();
@@ -3141,6 +3150,8 @@ impl LsmStore {
                 fence_token: sandbox.fence_token,
                 command: None,
                 error: None,
+                terminal_at_unix_ms: None,
+                node_id: None,
             };
             let public_operation = match operation.to_public() {
                 Ok(public) => public,
@@ -3621,6 +3632,8 @@ impl LsmStore {
                 fence_token,
                 command: Some(command_kind.clone()),
                 error: None,
+                terminal_at_unix_ms: None,
+                node_id: Some(node.0.clone()),
             };
             let audit_seq = self.inner.alloc_seq();
             let audit = make_op_requested_audit(audit_seq, &operation);
@@ -3650,6 +3663,10 @@ impl LsmStore {
                     {
                         let mut updated = op.item.clone();
                         updated.phase = OperationPhase::Succeeded;
+                        updated.terminal_at_unix_ms = Some(unix_now_ms());
+                        if updated.node_id.is_none() {
+                            updated.node_id = Some(node.0.clone());
+                        }
                         Some((
                             id.clone(),
                             Arc::new(Ordered {
@@ -4025,6 +4042,8 @@ impl LsmStore {
                 fence_token,
                 command: Some(command_kind.clone()),
                 error: None,
+                terminal_at_unix_ms: None,
+                node_id: new_arc.item.assigned_node.clone(),
             };
             let public_operation = match operation.to_public() {
                 Ok(public) => public,
@@ -4203,6 +4222,7 @@ impl LsmStore {
         } else {
             OperationPhase::Succeeded
         };
+        let completed_at_ms = at_unix_ms;
         let op_g = self.inner.operations.pin();
         let op_compute = op_g.compute(event.operation_id.clone(), |entry| match entry {
             None => Operation::Abort(false),
@@ -4218,6 +4238,10 @@ impl LsmStore {
                 let mut updated = current.item.clone();
                 updated.phase = target_phase;
                 updated.error.clone_from(&event.error);
+                updated.terminal_at_unix_ms = Some(completed_at_ms);
+                if updated.node_id.is_none() {
+                    updated.node_id.clone_from(&current_sb.assigned_node);
+                }
                 Operation::Insert(Arc::new(Ordered {
                     order: current.order,
                     item: updated,
@@ -4622,6 +4646,8 @@ impl LsmStore {
                 fence_token,
                 command: None,
                 error: None,
+                terminal_at_unix_ms: None,
+                node_id: new_arc.item.assigned_node.clone(),
             };
             let public_operation = match operation.to_public() {
                 Ok(public) => public,
@@ -4786,6 +4812,7 @@ impl LsmStore {
         } else {
             OperationPhase::Succeeded
         };
+        let completed_at_ms = unix_now_ms();
         let op_g = self.inner.operations.pin();
         let op_compute = op_g.compute(result.operation_id.clone(), |entry| match entry {
             None => Operation::Abort(None),
@@ -4800,6 +4827,7 @@ impl LsmStore {
                 let mut updated = current.item.clone();
                 updated.phase = target_phase;
                 updated.error.clone_from(&result.error);
+                updated.terminal_at_unix_ms = Some(completed_at_ms);
                 Operation::Insert(Arc::new(Ordered {
                     order: current.order,
                     item: updated,
@@ -5163,6 +5191,8 @@ impl LsmStore {
                 fence_token: 0,
                 command: None,
                 error: None,
+                terminal_at_unix_ms: Some(now_unix_ms),
+                node_id: None,
             };
             let public_operation = match operation.to_public() {
                 Ok(public) => public,
@@ -5407,6 +5437,7 @@ impl LsmStore {
                         let mut updated = current.item.clone();
                         updated.phase = OperationPhase::Failed;
                         updated.error = Some("node agent restarted before runtime reattach".into());
+                        updated.terminal_at_unix_ms = Some(at_unix_ms);
                         Operation::Insert(Arc::new(Ordered {
                             order: current.order,
                             item: updated,
@@ -5453,6 +5484,24 @@ impl LsmStore {
             &mut batch,
         )?;
 
+        let failed_closed_count = affected.len() as u64;
+        if failed_closed_count > 0 {
+            let nodes_g = self.inner.nodes.pin();
+            if let Some(existing_node) = nodes_g.get(&node.0) {
+                let mut updated_node = existing_node.item.clone();
+                updated_node.unexpected_restart_count = updated_node
+                    .unexpected_restart_count
+                    .saturating_add(failed_closed_count);
+                updated_node.last_unexpected_restart_unix_ms = Some(at_unix_ms);
+                let updated_arc = Arc::new(Ordered {
+                    order: existing_node.order,
+                    item: updated_node,
+                });
+                batch.put_node(&node.0, updated_arc.as_ref())?;
+                nodes_g.insert(node.0.clone(), updated_arc);
+            }
+        }
+
         let _ = self.inner.bump_store_revision();
         self.inner.commit_batch(batch)?;
         if !failed_templates.is_empty() {
@@ -5462,7 +5511,7 @@ impl LsmStore {
             }
         }
         Ok(NodeRestartReconcileReport {
-            failed_sandboxes: affected.len() as u64,
+            failed_sandboxes: failed_closed_count,
             preserved_sandboxes: preserved,
         })
     }
@@ -5692,6 +5741,7 @@ impl LsmStore {
                         updated.phase = OperationPhase::Failed;
                         updated.error =
                             Some("node restarted without verified shim reattach".to_owned());
+                        updated.terminal_at_unix_ms = Some(at_unix_ms);
                         Operation::Insert(Arc::new(Ordered {
                             order: current.order,
                             item: updated,
@@ -5739,6 +5789,22 @@ impl LsmStore {
         )?;
 
         let failed_closed_count = affected.len() as u64;
+        if failed_closed_count > 0 {
+            let nodes_g = self.inner.nodes.pin();
+            if let Some(existing_node) = nodes_g.get(&node.0) {
+                let mut updated_node = existing_node.item.clone();
+                updated_node.unexpected_restart_count = updated_node
+                    .unexpected_restart_count
+                    .saturating_add(failed_closed_count);
+                updated_node.last_unexpected_restart_unix_ms = Some(at_unix_ms);
+                let updated_arc = Arc::new(Ordered {
+                    order: existing_node.order,
+                    item: updated_node,
+                });
+                batch.put_node(&node.0, updated_arc.as_ref())?;
+                nodes_g.insert(node.0.clone(), updated_arc);
+            }
+        }
         if preserved_count > 0 || failed_closed_count > 0 {
             let audit_seq = self.inner.alloc_seq();
             let audit_order = self.inner.alloc_order();
@@ -6624,6 +6690,8 @@ impl LsmStore {
             fence_token,
             command: None,
             error: None,
+            terminal_at_unix_ms: Some(unix_now_ms()),
+            node_id: None,
         };
         let public_operation = match operation.to_public() {
             Ok(public) => public,
@@ -6747,12 +6815,14 @@ impl LsmStore {
                 .pin()
                 .values()
                 .filter(|entry| {
+                    let terminal_at = entry
+                        .item
+                        .terminal_at_unix_ms
+                        .or_else(|| latest_audit_by_op.get(&entry.item.id).copied());
                     matches!(
                         entry.item.phase,
                         OperationPhase::Succeeded | OperationPhase::Failed
-                    ) && latest_audit_by_op
-                        .get(&entry.item.id)
-                        .is_some_and(|&ts| ts < ops_cutoff)
+                    ) && terminal_at.is_some_and(|ts| ts < ops_cutoff)
                 })
                 .map(|entry| (entry.order, entry.item.id.clone()))
                 .collect();
@@ -10432,6 +10502,195 @@ mod tests {
             )
             .expect("lsm destroy event");
         assert_eq!(stopped_lsm.observed, mabox_core::SandboxState::Stopped);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn lsm_prune_history_uses_persisted_terminal_at_and_restart_counters_with_external_audit_sink_issue_145()
+     {
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-lsm-prune-ext-audit-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        let mut lsm = LsmStore::open(&dir).expect("open lsm");
+        let node = NodeId::new("node-ext-1").expect("node");
+        let node_idle = NodeId::new("node-ext-idle").expect("node idle");
+        let node_reattach = NodeId::new("node-ext-reattach").expect("node reattach");
+        for nid in [&node, &node_idle, &node_reattach] {
+            lsm.heartbeat_with_metrics(nid, NodeHeartbeatMetrics::default(), 1_000)
+                .expect("hb");
+        }
+        // Zero-sandbox restart & reattach must NOT stamp last_unexpected_restart_unix_ms
+        // (kills `failed_sandboxes > 0` -> `>=` and `failed_closed_count > 0` -> `>=`/`==`).
+        assert_eq!(
+            lsm.reconcile_node_restart_at(&node_idle, 1_500)
+                .expect("zero restart"),
+            0
+        );
+        let zero_reattach = lsm
+            .reconcile_node_reattach(&node_idle, &[], 1_600)
+            .expect("zero reattach");
+        assert_eq!(zero_reattach.failed_closed_count, 0);
+        let idle_after_zero = lsm
+            .load()
+            .expect("load zero")
+            .nodes
+            .into_iter()
+            .find(|n| n.id == "node-ext-idle")
+            .expect("idle node");
+        assert_eq!(idle_after_zero.unexpected_restart_count, 0);
+        assert_eq!(idle_after_zero.last_unexpected_restart_unix_ms, None);
+
+        // Fail-closed reattach with 1 active sandbox MUST increment persisted restart counter
+        // (kills `failed_closed_count > 0` -> `<` in LsmStore::reconcile_node_reattach).
+        let reattach_key = SandboxKey::new(
+            "acme",
+            mabox_core::SandboxId::new("sb-ext-reattach").expect("sb"),
+        )
+        .expect("key");
+        let cr_re = lsm
+            .create_with_policy(
+                &CreateRequest {
+                    key: reattach_key.clone(),
+                    spec: mabox_core::SandboxSpec {
+                        image_ref: "/rootfs.ext4".into(),
+                        vcpu_count: 1,
+                        memory_mib: 256,
+                        hard_ttl: None,
+                        lease_ttl: None,
+                        renewal_window: std::time::Duration::from_secs(30),
+                    },
+                    idempotency_key: IdempotencyKey::new("cr-ext-re").expect("idem"),
+                    now_unix_ms: 1_000,
+                },
+                &SandboxPolicy::default(),
+            )
+            .expect("create re");
+        let as_re = lsm
+            .assign_node(
+                &reattach_key,
+                &node_reattach,
+                cr_re.sandbox.revision,
+                &IdempotencyKey::new("as-ext-re").expect("idem"),
+            )
+            .expect("assign re");
+        lsm.apply_node_event_at(
+            &reattach_key,
+            &NodeEvent {
+                operation_id: as_re.operation_id,
+                sandbox: reattach_key.sandbox.as_str().to_owned(),
+                generation: as_re.generation,
+                fence_token: as_re.fence_token,
+                observed: SandboxStateWire::Running,
+                checkpoint: None,
+                error: None,
+                attestation: None,
+            },
+            2_000,
+        )
+        .expect("running re");
+        let fail_reattach = lsm
+            .reconcile_node_reattach(&node_reattach, &[], 2_500)
+            .expect("fail reattach");
+        assert_eq!(fail_reattach.failed_closed_count, 1);
+        let reattach_node_after = lsm
+            .load()
+            .expect("load reattach")
+            .nodes
+            .into_iter()
+            .find(|n| n.id == "node-ext-reattach")
+            .expect("reattach node");
+        assert_eq!(reattach_node_after.unexpected_restart_count, 1);
+        assert_eq!(
+            reattach_node_after.last_unexpected_restart_unix_ms,
+            Some(2_500)
+        );
+
+        let key = SandboxKey::new("acme", mabox_core::SandboxId::new("sb-ext-1").expect("sb"))
+            .expect("key");
+        let created = lsm
+            .create_with_policy(
+                &CreateRequest {
+                    key: key.clone(),
+                    spec: mabox_core::SandboxSpec {
+                        image_ref: "/rootfs.ext4".into(),
+                        vcpu_count: 1,
+                        memory_mib: 256,
+                        hard_ttl: None,
+                        lease_ttl: None,
+                        renewal_window: std::time::Duration::from_secs(30),
+                    },
+                    idempotency_key: IdempotencyKey::new("cr-ext-1").expect("idem"),
+                    now_unix_ms: 1_000,
+                },
+                &SandboxPolicy::default(),
+            )
+            .expect("create");
+        let assigned = lsm
+            .assign_node(
+                &key,
+                &node,
+                created.sandbox.revision,
+                &IdempotencyKey::new("as-ext-1").expect("idem"),
+            )
+            .expect("assign");
+        lsm.apply_node_event_at(
+            &key,
+            &NodeEvent {
+                operation_id: assigned.operation_id.clone(),
+                sandbox: key.sandbox.as_str().to_owned(),
+                generation: assigned.generation,
+                fence_token: assigned.fence_token,
+                observed: SandboxStateWire::Running,
+                checkpoint: None,
+                error: None,
+                attestation: None,
+            },
+            2_000,
+        )
+        .expect("running");
+
+        // Trigger unexpected restart to verify persisted restart counter & failed op timestamp.
+        let failed_count = lsm
+            .reconcile_node_restart_at(&node, 3_000)
+            .expect("restart");
+        assert_eq!(failed_count, 1);
+        let state_after = lsm.load().expect("load");
+        let persisted_node = state_after
+            .nodes
+            .iter()
+            .find(|n| n.id == "node-ext-1")
+            .expect("node");
+        assert_eq!(persisted_node.unexpected_restart_count, 1);
+        assert_eq!(persisted_node.last_unexpected_restart_unix_ms, Some(3_000));
+
+        // Wipe in-memory audit events to simulate `external_audit_sink` mode (zero local audit_events).
+        let mut stripped = state_after.clone();
+        stripped.audit_events.clear();
+        stripped.store_revision = stripped.store_revision.saturating_add(1);
+        lsm.commit(&state_after, &stripped)
+            .expect("commit stripped");
+
+        // Cutoff earlier than or equal to terminal_at_unix_ms (2_000) must NOT prune any terminal operations
+        // (kills both `&&` -> `||` and `<` -> `<=` on `LsmStore::prune_history`).
+        let pruned_early = lsm
+            .prune_history(Some(2_000), Some(2_000), 100)
+            .expect("early prune");
+        assert_eq!(
+            pruned_early.operations_deleted, 0,
+            "terminal operations at or newer than ops_cutoff must not be pruned"
+        );
+
+        let pruned = lsm
+            .prune_history(Some(5_000), Some(5_000), 100)
+            .expect("prune");
+        assert!(
+            pruned.operations_deleted >= 1,
+            "prune_history must prune aged terminal operations using persisted terminal_at_unix_ms even with empty audit_events"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

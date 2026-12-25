@@ -42,10 +42,15 @@ const MAX_TRACKED_DIRECT_EXECS: usize = 4096;
 const MAX_CACHED_SANDBOX_ROUTES: usize = 32_768;
 
 static NEXT_RELAY_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_RELAY_LRU_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn next_relay_id(prefix: &str) -> String {
     let seq = NEXT_RELAY_ID.fetch_add(1, Ordering::Relaxed);
     format!("{prefix}-{seq}")
+}
+
+fn next_lru_seq() -> u64 {
+    NEXT_RELAY_LRU_SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Live streaming [`http_body::Body`] backed by a bounded `tokio::sync::mpsc` channel.
@@ -89,6 +94,7 @@ pub struct ExecStreamChunk {
 pub struct LiveExecStreamState {
     /// Authoritative pure Sans-I/O bounded stream budget & terminal FSM (`LiveExecStreamFsm`).
     budget: LiveExecStreamBudgetState,
+    last_touched_seq: u64,
     pub chunks: Vec<ExecStreamChunk>,
     pub total_buffered_bytes: usize,
     pub completed: bool,
@@ -101,6 +107,7 @@ impl Default for LiveExecStreamState {
     fn default() -> Self {
         Self {
             budget: LiveExecStreamBudgetState::new(MAX_BUFFERED_STREAM_BYTES),
+            last_touched_seq: next_lru_seq(),
             chunks: Vec::new(),
             total_buffered_bytes: 0,
             completed: false,
@@ -123,21 +130,26 @@ impl LiveExecStreamHub {
     pub fn get_or_create(&self, operation_id: &str) -> Arc<StdMutex<LiveExecStreamState>> {
         let guard = self.streams.pin();
         if let Some(existing) = guard.get(operation_id) {
+            if let Ok(mut st) = existing.lock() {
+                st.last_touched_seq = next_lru_seq();
+            }
             return Arc::clone(existing);
         }
-        // Opportunistic bounded cleanup of completed entries if table grows large.
+        // Deterministic LRU eviction of oldest completed entries when table reaches cap.
         let evict_count = compute_relay_eviction_batch(guard.len(), MAX_TRACKED_EXEC_STREAMS);
-        if evict_count > 0 {
-            let stale: Vec<String> = guard
+        if evict_count != 0 {
+            let mut stale: Vec<(u64, String)> = guard
                 .iter()
                 .filter_map(|(k, v)| {
-                    v.lock()
-                        .ok()
-                        .and_then(|s| s.budget.is_completed().then(|| k.clone()))
+                    v.lock().ok().and_then(|s| {
+                        s.budget
+                            .is_completed()
+                            .then(|| (s.last_touched_seq, k.clone()))
+                    })
                 })
-                .take(evict_count)
                 .collect();
-            for key in stale {
+            stale.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+            for (_, key) in stale.into_iter().take(evict_count) {
                 guard.remove(&key);
             }
         }
@@ -159,6 +171,7 @@ impl LiveExecStreamHub {
             if guard.budget.is_completed() {
                 return;
             }
+            guard.last_touched_seq = next_lru_seq();
             let accepted = guard.budget.admit_chunk(data.len());
             if accepted > 0 {
                 data.truncate(accepted);
@@ -171,7 +184,8 @@ impl LiveExecStreamHub {
     }
 
     /// Marks `operation_id` finished, seeding buffered stdout/stderr only if no
-    /// incremental chunks were streamed earlier, and wakes all subscribers immediately.
+    /// incremental chunks were streamed earlier (strictly enforcing
+    /// `MAX_BUFFERED_STREAM_BYTES`), and wakes all subscribers immediately.
     pub fn mark_finished(
         &self,
         operation_id: &str,
@@ -183,29 +197,48 @@ impl LiveExecStreamHub {
         let state = self.get_or_create(operation_id);
         let notify = {
             let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
-            let Some(seed_fallback) = guard.budget.mark_finished() else {
+            if guard.budget.is_completed() {
                 return;
-            };
-            if seed_fallback {
-                if !fallback_stdout.is_empty() {
-                    guard.chunks.push(ExecStreamChunk {
-                        stream: OutputStream::Stdout,
-                        data: fallback_stdout.to_vec(),
-                    });
-                }
-                if !fallback_stderr.is_empty() {
-                    guard.chunks.push(ExecStreamChunk {
-                        stream: OutputStream::Stderr,
-                        data: fallback_stderr.to_vec(),
-                    });
-                }
             }
+            guard.last_touched_seq = next_lru_seq();
+            let had_streamed_chunks = guard.budget.total_buffered_bytes > 0;
+            if !had_streamed_chunks {
+                Self::push_bounded_fallback_chunk(
+                    &mut guard,
+                    OutputStream::Stdout,
+                    fallback_stdout,
+                );
+                Self::push_bounded_fallback_chunk(
+                    &mut guard,
+                    OutputStream::Stderr,
+                    fallback_stderr,
+                );
+            }
+            let _ = guard.budget.mark_finished();
             guard.completed = true;
             guard.exit_code = exit_code;
             guard.error = error;
             Arc::clone(&guard.notify)
         };
         notify.notify_waiters();
+    }
+
+    fn push_bounded_fallback_chunk(
+        guard: &mut LiveExecStreamState,
+        stream: OutputStream,
+        bytes: &[u8],
+    ) {
+        if bytes.is_empty() {
+            return;
+        }
+        let accepted = guard.budget.admit_chunk(bytes.len());
+        if accepted > 0 {
+            guard.total_buffered_bytes = guard.budget.total_buffered_bytes;
+            guard.chunks.push(ExecStreamChunk {
+                stream,
+                data: bytes[..accepted].to_vec(),
+            });
+        }
     }
 }
 
@@ -781,6 +814,7 @@ pub struct CachedSandboxRoute {
     pub node_id: String,
     pub record: SandboxRecord,
     expires_at: Instant,
+    inserted_seq: u64,
 }
 
 /// Lock-free short-TTL in-memory cache for `sandbox_id -> (node_id, SandboxRecord)`
@@ -830,28 +864,42 @@ impl SandboxRouteCache {
 
     /// Inserts or refreshes a `Running` sandbox routing entry.
     pub fn put(&self, sandbox_id: &str, record: &SandboxRecord, node_id: &str) {
+        self.put_with_cap(sandbox_id, record, node_id, MAX_CACHED_SANDBOX_ROUTES);
+    }
+
+    fn put_with_cap(
+        &self,
+        sandbox_id: &str,
+        record: &SandboxRecord,
+        node_id: &str,
+        max_entries: usize,
+    ) {
         if !self.is_enabled() {
             return;
         }
         let now = Instant::now();
         let guard = self.entries.pin();
-        if guard.len() >= MAX_CACHED_SANDBOX_ROUTES {
+        if guard.len() >= max_entries {
             let expired: Vec<String> = guard
                 .iter()
                 .filter(|&(_, v)| now >= v.expires_at)
                 .map(|(k, _)| k.clone())
-                .take(MAX_CACHED_SANDBOX_ROUTES / 2)
+                .take((max_entries / 2).max(1))
                 .collect();
             for key in expired {
                 guard.remove(&key);
             }
-            if guard.len() >= MAX_CACHED_SANDBOX_ROUTES {
-                let extra: Vec<String> = guard
-                    .keys()
-                    .take(MAX_CACHED_SANDBOX_ROUTES / 4)
-                    .cloned()
+            if guard.len() >= max_entries {
+                let mut oldest: Vec<(Instant, u64, String)> = guard
+                    .iter()
+                    .map(|(k, v)| (v.expires_at, v.inserted_seq, k.clone()))
                     .collect();
-                for key in extra {
+                oldest.sort_by(|l, r| {
+                    l.0.cmp(&r.0)
+                        .then_with(|| l.1.cmp(&r.1))
+                        .then_with(|| l.2.cmp(&r.2))
+                });
+                for (_, _, key) in oldest.into_iter().take((max_entries / 4).max(1)) {
                     guard.remove(&key);
                 }
             }
@@ -862,6 +910,7 @@ impl SandboxRouteCache {
                 node_id: node_id.to_owned(),
                 record: record.clone(),
                 expires_at: now + self.ttl,
+                inserted_seq: next_lru_seq(),
             },
         );
     }
@@ -929,6 +978,7 @@ struct DirectExecState {
     phase: OperationPhase,
     error: Option<String>,
     result: Option<PersistedExecResult>,
+    last_touched_seq: u64,
     notify: Arc<Notify>,
 }
 
@@ -960,6 +1010,8 @@ pub struct DirectExecHub {
     entries: LockFreeMap<String, Arc<StdMutex<DirectExecState>>>,
     idempotency: LockFreeMap<(String, String), String>,
 }
+
+type StaleDirectExec = (u64, String, Option<(String, String)>);
 
 impl DirectExecHub {
     /// Looks up an existing in-memory direct exec by `(tenant, idempotency_key)`.
@@ -997,8 +1049,8 @@ impl DirectExecHub {
         let guard = self.entries.pin();
         let idem_guard = self.idempotency.pin();
         let evict_count = compute_relay_eviction_batch(guard.len(), MAX_TRACKED_DIRECT_EXECS);
-        if evict_count > 0 {
-            let stale: Vec<(String, Option<(String, String)>)> = guard
+        if evict_count != 0 {
+            let mut stale: Vec<StaleDirectExec> = guard
                 .iter()
                 .filter_map(|(k, v)| {
                     v.lock().ok().and_then(|s| {
@@ -1007,13 +1059,13 @@ impl DirectExecHub {
                                 .idempotency_key
                                 .as_ref()
                                 .map(|ik| (s.tenant.clone(), ik.clone()));
-                            (k.clone(), idem)
+                            (s.last_touched_seq, k.clone(), idem)
                         })
                     })
                 })
-                .take(evict_count)
                 .collect();
-            for (key, idem) in stale {
+            stale.sort_by(|l, r| l.0.cmp(&r.0).then_with(|| l.1.cmp(&r.1)));
+            for (_, key, idem) in stale.into_iter().take(evict_count) {
                 guard.remove(&key);
                 if let Some(idem_key) = idem {
                     let _ = idem_guard.compute(idem_key, |current| match current {
@@ -1039,6 +1091,7 @@ impl DirectExecHub {
                 phase: OperationPhase::Running,
                 error: None,
                 result: None,
+                last_touched_seq: next_lru_seq(),
                 notify: Arc::new(Notify::new()),
             })),
         );
@@ -1295,7 +1348,9 @@ mod tests {
             if done {
                 break code;
             }
-            notify.notified().await;
+            tokio::time::timeout(std::time::Duration::from_secs(2), notify.notified())
+                .await
+                .expect("live exec stream waiter timed out before completion");
         };
 
         assert_eq!(final_exit, Some(0));
@@ -1491,5 +1546,165 @@ mod tests {
         );
         sig_hub.drop_waiter(&sig_id);
         assert_eq!(sig_hub.drain_for_node("node-offline").len(), 0);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn mark_finished_enforces_max_buffered_stream_bytes_issue_145() {
+        let s1 = next_lru_seq();
+        let s2 = next_lru_seq();
+        assert!(s2 > s1, "next_lru_seq must be strictly monotonic");
+
+        let hub = LiveExecStreamHub::default();
+        let huge_out = vec![b'A'; MAX_BUFFERED_STREAM_BYTES + 4096];
+        let huge_err = vec![b'E'; 1024];
+        hub.mark_finished("op-huge", &huge_out, &huge_err, Some(0), None);
+        let st = hub.get_or_create("op-huge");
+        let guard = st.lock().expect("lock");
+        assert!(guard.completed);
+        assert_eq!(
+            guard.chunks.len(),
+            1,
+            "zero-accepted stderr chunk must NOT be pushed"
+        );
+        assert_eq!(guard.total_buffered_bytes, MAX_BUFFERED_STREAM_BYTES);
+        let stored_bytes: usize = guard.chunks.iter().map(|c| c.data.len()).sum();
+        assert_eq!(stored_bytes, MAX_BUFFERED_STREAM_BYTES);
+        drop(guard);
+
+        // Partial fallback_stdout + truncated fallback_stderr fits exact remaining budget.
+        let near_cap_out = vec![b'O'; MAX_BUFFERED_STREAM_BYTES - 16];
+        let err_tail = vec![b'E'; 64];
+        hub.mark_finished("op-split", &near_cap_out, &err_tail, Some(1), None);
+        let st_split = hub.get_or_create("op-split");
+        let g_split = st_split.lock().expect("lock");
+        assert_eq!(g_split.chunks.len(), 2);
+        assert_eq!(g_split.chunks[1].data.len(), 16);
+        assert_eq!(g_split.total_buffered_bytes, MAX_BUFFERED_STREAM_BYTES);
+        drop(g_split);
+
+        // When incremental chunks were already streamed, mark_finished MUST NOT append fallback bytes.
+        hub.push_chunk("op-inc", OutputStream::Stdout, b"live".to_vec());
+        hub.mark_finished("op-inc", b"fallback-out", b"fallback-err", Some(0), None);
+        let st_inc = hub.get_or_create("op-inc");
+        let g_inc = st_inc.lock().expect("lock");
+        assert_eq!(g_inc.chunks.len(), 1);
+        assert_eq!(g_inc.chunks[0].data, b"live");
+        drop(g_inc);
+
+        // Deterministic LRU eviction in LiveExecStreamHub: oldest completed op is evicted while refreshed op survives.
+        let lru_hub = LiveExecStreamHub::default();
+        lru_hub.mark_finished("op-keep-hot", b"1", b"", Some(0), None);
+        lru_hub.mark_finished("op-evict-cold", b"1", b"", Some(0), None);
+        for i in 0..(MAX_TRACKED_EXEC_STREAMS - 2) {
+            lru_hub.mark_finished(&format!("op-fill-{i}"), b"1", b"", Some(0), None);
+        }
+        let _ = lru_hub.get_or_create("op-keep-hot");
+        let _ = lru_hub.get_or_create("op-trigger-evict");
+        assert!(
+            lru_hub.streams.pin().get("op-keep-hot").is_some(),
+            "recently touched stream must survive LRU eviction"
+        );
+        assert!(
+            lru_hub.streams.pin().get("op-evict-cold").is_none(),
+            "oldest completed stream must be evicted first"
+        );
+
+        // Deterministic LRU eviction in SandboxRouteCache::put_with_cap (cap=8 -> evict 8/4=2 live, 8/2=4 expired).
+        let cache = SandboxRouteCache::new(Duration::from_secs(60));
+        let dummy_rec = SandboxRecord {
+            key: crate::SandboxKey::new("acme", mabox_core::SandboxId::new("sb-0").expect("sb-id"))
+                .expect("key"),
+            spec: mabox_core::SandboxSpec {
+                image_ref: "/rootfs.ext4".to_owned(),
+                vcpu_count: 1,
+                memory_mib: 256,
+                hard_ttl: None,
+                lease_ttl: None,
+                renewal_window: Duration::from_secs(30),
+            },
+            desired: crate::DesiredState::Running,
+            observed: mabox_core::SandboxState::Running,
+            runtime_generation: 1,
+            fence_token: 1,
+            assigned_node: Some(crate::NodeId::new("n-1").expect("nid")),
+            checkpoint: None,
+            lease: crate::LeaseRecord {
+                expires_at_unix_ms: None,
+                hard_deadline_unix_ms: None,
+                renewal_window_ms: 30_000,
+            },
+            revision: 1,
+            policy: crate::SandboxPolicy::default(),
+            last_activity_unix_ms: 0,
+        };
+        for i in 0..8 {
+            cache.put_with_cap(&format!("sb-{i}"), &dummy_rec, "n-1", 8);
+        }
+        cache.put_with_cap("sb-8", &dummy_rec, "n-1", 8);
+        assert!(cache.get("sb-0", "acme").is_none());
+        assert!(cache.get("sb-1", "acme").is_none());
+        assert!(cache.get("sb-2", "acme").is_some());
+        assert_eq!(cache.entries.pin().len(), 7);
+
+        // Expired cleanup branch (8/2 = 4 expired evicted when 8 expired entries present -> remaining == 5).
+        let exp_cache = SandboxRouteCache::new(Duration::from_nanos(1));
+        for i in 0..8 {
+            exp_cache.entries.pin().insert(
+                format!("exp-{i}"),
+                CachedSandboxRoute {
+                    node_id: "n-1".to_owned(),
+                    record: dummy_rec.clone(),
+                    expires_at: Instant::now()
+                        .checked_sub(Duration::from_secs(1))
+                        .unwrap_or_else(Instant::now),
+                    inserted_seq: next_lru_seq(),
+                },
+            );
+        }
+        exp_cache.put_with_cap("exp-new", &dummy_rec, "n-1", 8);
+        assert_eq!(
+            exp_cache.entries.pin().len(),
+            5,
+            "expired sweep must evict cap/2=4 entries and insert 1 -> 5 remaining"
+        );
+
+        // Deterministic LRU eviction in DirectExecHub::lookup_or_register.
+        let dexec = DirectExecHub::default();
+        let (first_op, _) = dexec.lookup_or_register(
+            "acme".to_owned(),
+            "sb-0".to_owned(),
+            "n-1".to_owned(),
+            1,
+            1,
+            1,
+            Some("idem-first".to_owned()),
+        );
+        dexec.complete(&first_op, Vec::new(), Vec::new(), Some(0), None);
+        for i in 1..MAX_TRACKED_DIRECT_EXECS {
+            let (oid, _) = dexec.lookup_or_register(
+                "acme".to_owned(),
+                "sb-0".to_owned(),
+                "n-1".to_owned(),
+                (i + 1) as u64,
+                1,
+                1,
+                None,
+            );
+            dexec.complete(&oid, Vec::new(), Vec::new(), Some(0), None);
+        }
+        let _ = dexec.lookup_or_register(
+            "acme".to_owned(),
+            "sb-0".to_owned(),
+            "n-1".to_owned(),
+            999_999,
+            1,
+            1,
+            None,
+        );
+        assert!(
+            dexec.entries.pin().get(&first_op).is_none(),
+            "oldest completed DirectExec entry must be evicted when cap reached"
+        );
     }
 }

@@ -1989,6 +1989,84 @@ impl ResumingEntry {
     }
 }
 
+/// Maximum backoff interval for coalesced Serverless Service cold-start polling (Issue #145).
+const MAX_SERVICE_WAKE_POLL_INTERVAL_MS: u64 = 500;
+
+struct ServiceWakeEntry {
+    phase: std::sync::Mutex<mabox_core::fsm::checkpoint::peer_fetch::InFlightFetchPhase>,
+    queued_waiters: std::sync::atomic::AtomicU32,
+    notify: Notify,
+}
+
+impl ServiceWakeEntry {
+    fn new() -> Self {
+        Self {
+            phase: std::sync::Mutex::new(
+                mabox_core::fsm::checkpoint::peer_fetch::InFlightFetchPhase::Pending,
+            ),
+            queued_waiters: std::sync::atomic::AtomicU32::new(1),
+            notify: Notify::new(),
+        }
+    }
+}
+
+struct ServiceWakeLeaderGuard<'a> {
+    map: &'a ConcurrentHashMap<(String, String, String), Arc<ServiceWakeEntry>>,
+    key: (String, String, String),
+    entry: Arc<ServiceWakeEntry>,
+}
+
+impl ServiceWakeLeaderGuard<'_> {
+    fn mark_ready(&self) {
+        let mut phase = self
+            .entry
+            .phase
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (next, _) = mabox_core::fsm::checkpoint::peer_fetch::InFlightFetchFsm::transition(
+            *phase,
+            mabox_core::fsm::checkpoint::peer_fetch::InFlightFetchEvent::SetReady,
+        );
+        *phase = next;
+    }
+}
+
+impl Drop for ServiceWakeLeaderGuard<'_> {
+    fn drop(&mut self) {
+        let effect = {
+            let mut phase = self
+                .entry
+                .phase
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (next, eff) = mabox_core::fsm::checkpoint::peer_fetch::InFlightFetchFsm::transition(
+                *phase,
+                mabox_core::fsm::checkpoint::peer_fetch::InFlightFetchEvent::DropLeader,
+            );
+            *phase = next;
+            eff
+        };
+        if matches!(
+            effect,
+            Some(
+                mabox_core::fsm::checkpoint::peer_fetch::InFlightFetchEffect::RemoveAndPublishReady
+                    | mabox_core::fsm::checkpoint::peer_fetch::InFlightFetchEffect::RemoveAndPublishFailed
+            )
+        ) {
+            let _ = self
+                .map
+                .pin()
+                .compute(self.key.clone(), |current| match current {
+                    Some((_, existing)) if Arc::ptr_eq(existing, &self.entry) => {
+                        papaya::Operation::Remove
+                    }
+                    _ => papaya::Operation::Abort(()),
+                });
+            self.entry.notify.notify_waiters();
+        }
+    }
+}
+
 pub(crate) struct EdgeProxyState {
     pub(crate) config: EdgeProxyConfig,
     pub(crate) tunnels: Arc<EdgeTunnelRegistry>,
@@ -1998,6 +2076,7 @@ pub(crate) struct EdgeProxyState {
     pub(crate) preview_pool: TenantKeepAlivePool<MuxStream>,
     service_roll_cursor: AtomicU64,
     resuming: ConcurrentHashMap<String, Arc<ResumingEntry>>,
+    service_wakes: ConcurrentHashMap<(String, String, String), Arc<ServiceWakeEntry>>,
     pub(crate) stats: EdgeProxyStats,
     release_id: String,
     ephemeral_resume_secret: String,
@@ -2025,6 +2104,124 @@ impl EdgeProxyState {
 
     pub(crate) fn invalidate_sandbox_route(&self, sandbox_id: &str) {
         self.route_cache.remove(sandbox_id);
+    }
+
+    /// Single-flight coalesced cold-start / saturation wake poll per
+    /// `(tenant, service_id, revision_id)` backed by `InFlightFetchFsm` and
+    /// jittered exponential backoff (Issue #145).
+    ///
+    /// Concurrent callers share ONE `report_service_scale_demand` + ONE
+    /// `lookup_service_route` round-trip per backoff interval while reporting
+    /// the real coalesced `queued` waiter count.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn coalesce_service_wake_poll(
+        &self,
+        tenant: &str,
+        service_id: &str,
+        revision_id: &str,
+        host: &str,
+        edge_id: &str,
+        attempt: u32,
+        deadline: Instant,
+    ) -> Option<(crate::service_router::ServiceRevisionTarget, u32)> {
+        let key = (
+            tenant.to_owned(),
+            service_id.to_owned(),
+            revision_id.to_owned(),
+        );
+        let candidate = Arc::new(ServiceWakeEntry::new());
+        let (is_leader, slot) = {
+            let guard = self.service_wakes.pin();
+            match guard.try_insert(key.clone(), Arc::clone(&candidate)) {
+                Ok(_) => (true, candidate),
+                Err(occupied) => {
+                    occupied
+                        .current
+                        .queued_waiters
+                        .fetch_add(1, Ordering::Relaxed);
+                    (false, Arc::clone(occupied.current))
+                }
+            }
+        };
+
+        if !is_leader {
+            let notified = slot.notify.notified();
+            let already_settled = {
+                let phase = slot
+                    .phase
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *phase != mabox_core::fsm::checkpoint::peer_fetch::InFlightFetchPhase::Pending
+            };
+            if !already_settled {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if !remaining.is_zero() {
+                    let _ = tokio::time::timeout(remaining, notified).await;
+                }
+            }
+            return self
+                .service_router
+                .get_cached_route(host)
+                .and_then(|cached| {
+                    cached
+                        .revision(revision_id)
+                        .map(|rev| (rev.clone(), cached.active_edge_count()))
+                });
+        }
+
+        let leader_guard = ServiceWakeLeaderGuard {
+            map: &self.service_wakes,
+            key,
+            entry: Arc::clone(&slot),
+        };
+        self.stats
+            .auto_resume_triggers
+            .fetch_add(1, Ordering::Relaxed);
+        let coalesced_queued = slot.queued_waiters.load(Ordering::Acquire).max(1);
+        let _ = self
+            .resolver
+            .report_service_scale_demand(
+                tenant,
+                service_id,
+                edge_id,
+                revision_id,
+                0,
+                coalesced_queued,
+            )
+            .await;
+
+        let base_ms = u64::try_from(AUTO_RESUME_POLL_INTERVAL.as_millis())
+            .unwrap_or(25)
+            .max(1);
+        let seed = self.service_roll_cursor.fetch_add(1, Ordering::Relaxed);
+        let backoff_ms = mabox_core::fsm::autoscaler::compute_jittered_backoff_ms(
+            base_ms,
+            MAX_SERVICE_WAKE_POLL_INTERVAL_MS,
+            attempt,
+            seed,
+        );
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let sleep_dur = Duration::from_millis(backoff_ms).min(remaining);
+        if !sleep_dur.is_zero() {
+            tokio::time::sleep(sleep_dur).await;
+        }
+
+        self.service_router.invalidate_host(host);
+        let refreshed_rev =
+            if let Ok(Some(refreshed)) = self.resolver.lookup_service_route(host).await {
+                let active_edges = refreshed.active_edge_count();
+                self.service_router.put_route(refreshed.clone());
+                refreshed
+                    .revision(revision_id)
+                    .map(|rev| (rev.clone(), active_edges))
+            } else {
+                None
+            };
+        if refreshed_rev.is_some() {
+            leader_guard.mark_ready();
+        }
+        drop(leader_guard);
+        refreshed_rev
     }
 
     pub(crate) fn effective_resume_signing_secret(&self) -> &str {
@@ -2271,6 +2468,7 @@ impl EdgeProxyHandle {
             preview_pool: TenantKeepAlivePool::default(),
             service_roll_cursor: AtomicU64::new(0),
             resuming: ConcurrentHashMap::new(),
+            service_wakes: ConcurrentHashMap::new(),
             stats: EdgeProxyStats::default(),
             release_id,
             ephemeral_resume_secret: generate_ephemeral_resume_secret(),
@@ -3530,6 +3728,7 @@ async fn handle_service_http_request(
                 host: ctx.host.to_owned(),
                 revision,
                 last_sandbox_id: chosen_replica.sandbox_id,
+                active_edge_count: route.active_edge_count(),
             };
             crate::parking::serve_hibernating_websocket(
                 client,
@@ -3767,6 +3966,8 @@ async fn acquire_service_stream_with_cold_start(
     let cold_start_budget =
         Duration::from_millis(revision.cold_start_timeout_ms.clamp(250, 15_000));
     let deadline = Instant::now() + cold_start_budget;
+    let mut active_edge_count = route.active_edge_count();
+    let mut attempt: u32 = 0;
 
     loop {
         let max_attempts = revision.replicas.len().max(1);
@@ -3776,7 +3977,7 @@ async fn acquire_service_stream_with_cold_start(
                 &state.tunnels,
                 &route.tenant,
                 revision,
-                1,
+                active_edge_count,
                 max_attempts,
                 allow_pool,
                 affinity_key,
@@ -3795,29 +3996,22 @@ async fn acquire_service_stream_with_cold_start(
                     .await;
                     return Err(());
                 }
-                state
-                    .stats
-                    .auto_resume_triggers
-                    .fetch_add(1, Ordering::Relaxed);
-                let _ = state
-                    .resolver
-                    .report_service_scale_demand(
+                if let Some((updated_rev, updated_edges)) = state
+                    .coalesce_service_wake_poll(
                         &route.tenant,
                         &route.service_id,
+                        revision_id,
+                        host,
                         edge_id,
-                        &revision.revision_id,
-                        0,
-                        1,
+                        attempt,
+                        deadline,
                     )
-                    .await;
-                tokio::time::sleep(AUTO_RESUME_POLL_INTERVAL).await;
-                state.service_router.invalidate_host(host);
-                if let Ok(Some(refreshed)) = state.resolver.lookup_service_route(host).await {
-                    state.service_router.put_route(refreshed.clone());
-                    if let Some(updated_rev) = refreshed.revision(revision_id) {
-                        *revision = updated_rev.clone();
-                    }
+                    .await
+                {
+                    *revision = updated_rev;
+                    active_edge_count = updated_edges;
                 }
+                attempt = attempt.saturating_add(1);
             }
         }
     }
@@ -5302,6 +5496,8 @@ async fn handle_direct_postgres_connection(
             let cold_start_budget =
                 Duration::from_millis(revision.cold_start_timeout_ms.clamp(250, 15_000));
             let deadline = Instant::now() + cold_start_budget;
+            let mut active_edge_count = svc_route.active_edge_count();
+            let mut attempt: u32 = 0;
             let (mux_stream, chosen, lease) = loop {
                 let max_attempts = revision.replicas.len().max(1);
                 match state
@@ -5310,7 +5506,7 @@ async fn handle_direct_postgres_connection(
                         &state.tunnels,
                         &svc_route.tenant,
                         &revision,
-                        1,
+                        active_edge_count,
                         max_attempts,
                     )
                     .await
@@ -5326,31 +5522,22 @@ async fn handle_direct_postgres_connection(
                                 .await;
                             return;
                         }
-                        state
-                            .stats
-                            .auto_resume_triggers
-                            .fetch_add(1, Ordering::Relaxed);
-                        let _ = state
-                            .resolver
-                            .report_service_scale_demand(
+                        if let Some((updated_rev, updated_edges)) = state
+                            .coalesce_service_wake_poll(
                                 &svc_route.tenant,
                                 &svc_route.service_id,
+                                revision_id,
+                                &target_name,
                                 edge_id,
-                                &revision.revision_id,
-                                0,
-                                1,
+                                attempt,
+                                deadline,
                             )
-                            .await;
-                        tokio::time::sleep(AUTO_RESUME_POLL_INTERVAL).await;
-                        state.service_router.invalidate_host(&target_name);
-                        if let Ok(Some(refreshed)) =
-                            state.resolver.lookup_service_route(&target_name).await
+                            .await
                         {
-                            state.service_router.put_route(refreshed.clone());
-                            if let Some(updated_rev) = refreshed.revision(revision_id) {
-                                revision = updated_rev.clone();
-                            }
+                            revision = updated_rev;
+                            active_edge_count = updated_edges;
                         }
+                        attempt = attempt.saturating_add(1);
                     }
                 }
             };
@@ -5367,6 +5554,7 @@ async fn handle_direct_postgres_connection(
                 host: target_name,
                 revision,
                 last_sandbox_id: chosen.sandbox_id,
+                active_edge_count,
             };
             crate::parking::serve_parked_postgres(
                 &mut client,
@@ -5805,6 +5993,7 @@ mod tests {
             preview_pool: TenantKeepAlivePool::default(),
             service_roll_cursor: AtomicU64::new(0),
             resuming: ConcurrentHashMap::new(),
+            service_wakes: ConcurrentHashMap::new(),
             stats: EdgeProxyStats::default(),
             release_id: String::new(),
             ephemeral_resume_secret: "test-ephemeral-secret".to_owned(),
@@ -6291,6 +6480,7 @@ mod tests {
             preview_pool: TenantKeepAlivePool::default(),
             service_roll_cursor: AtomicU64::new(0),
             resuming: ConcurrentHashMap::new(),
+            service_wakes: ConcurrentHashMap::new(),
             stats: EdgeProxyStats::default(),
             release_id: String::new(),
             ephemeral_resume_secret: "test-ephemeral-secret".to_owned(),
@@ -6463,6 +6653,7 @@ mod tests {
                         }],
                         tenancy_mode: crate::service_router::ServiceTenancyMode::Dedicated,
                         tenant_cache_salt: None,
+                        active_edge_count: 1,
                     }))
                 })
             }
@@ -6585,6 +6776,7 @@ mod tests {
             preview_pool: TenantKeepAlivePool::default(),
             service_roll_cursor: AtomicU64::new(0),
             resuming: ConcurrentHashMap::new(),
+            service_wakes: ConcurrentHashMap::new(),
             stats: EdgeProxyStats::default(),
             release_id: String::new(),
             ephemeral_resume_secret: "test-ephemeral-secret".to_owned(),
@@ -6605,6 +6797,7 @@ mod tests {
             revisions: Vec::new(),
             tenancy_mode: crate::service_router::ServiceTenancyMode::Dedicated,
             tenant_cache_salt: None,
+            active_edge_count: 1,
         };
         let peer: SocketAddr = "127.0.0.1:12345".parse().expect("peer");
         let make_ctx = |auth_bearer: Option<&'static str>, token_header: Option<&'static str>| {
@@ -6788,6 +6981,7 @@ mod tests {
             preview_pool: TenantKeepAlivePool::default(),
             service_roll_cursor: AtomicU64::new(0),
             resuming: ConcurrentHashMap::new(),
+            service_wakes: ConcurrentHashMap::new(),
             stats: EdgeProxyStats::default(),
             release_id: String::new(),
             ephemeral_resume_secret: "test-ephemeral-secret".to_owned(),
@@ -6919,6 +7113,7 @@ mod tests {
             preview_pool: TenantKeepAlivePool::default(),
             service_roll_cursor: AtomicU64::new(0),
             resuming: ConcurrentHashMap::new(),
+            service_wakes: ConcurrentHashMap::new(),
             stats: EdgeProxyStats::default(),
             release_id: String::new(),
             ephemeral_resume_secret: "test-ephemeral-secret".to_owned(),
@@ -7441,6 +7636,7 @@ mod tests {
                         }],
                         tenancy_mode: crate::service_router::ServiceTenancyMode::Dedicated,
                         tenant_cache_salt: None,
+                        active_edge_count: 1,
                     }))
                 })
             }
@@ -7749,6 +7945,7 @@ mod tests {
             revisions: Vec::new(),
             tenancy_mode: crate::service_router::ServiceTenancyMode::Shared,
             tenant_cache_salt: Some(auth_salt.clone()),
+            active_edge_count: 1,
         };
         let revision = crate::service_router::ServiceRevisionTarget {
             revision_id: "rev-1".to_owned(),
@@ -7812,6 +8009,7 @@ mod tests {
             preview_pool: TenantKeepAlivePool::default(),
             service_roll_cursor: AtomicU64::new(0),
             resuming: ConcurrentHashMap::new(),
+            service_wakes: ConcurrentHashMap::new(),
             stats: EdgeProxyStats::default(),
             release_id: String::new(),
             ephemeral_resume_secret: "test-ephemeral-secret".to_owned(),
@@ -7846,6 +8044,7 @@ mod tests {
             }],
             tenancy_mode: crate::service_router::ServiceTenancyMode::Shared,
             tenant_cache_salt: None,
+            active_edge_count: 1,
         };
         state.service_router.put_route(route);
 
@@ -7888,5 +8087,196 @@ mod tests {
             text.starts_with("HTTP/1.1 403 Forbidden"),
             "missing Shared cache_salt must fail closed with 403, got: {text}"
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn coalesce_service_wake_poll_deduplicates_concurrent_callers_issue_145() {
+        struct CountingWakeResolver {
+            demand_calls: Arc<AtomicU64>,
+            lookup_calls: Arc<AtomicU64>,
+            max_queued_seen: Arc<std::sync::atomic::AtomicU32>,
+        }
+        impl EdgeRouteResolver for CountingWakeResolver {
+            fn lookup_route<'a>(
+                &'a self,
+                _sandbox_id: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<Option<SandboxRouteInfo>, String>> + Send + 'a>>
+            {
+                Box::pin(async { Ok(None) })
+            }
+            fn trigger_resume<'a>(
+                &'a self,
+                _route: &'a SandboxRouteInfo,
+            ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn lookup_service_route<'a>(
+                &'a self,
+                host: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<Option<ServiceRouteInfo>, String>> + Send + 'a>>
+            {
+                let lookups = Arc::clone(&self.lookup_calls);
+                let host = host.to_owned();
+                Box::pin(async move {
+                    lookups.fetch_add(1, Ordering::SeqCst);
+                    Ok(Some(ServiceRouteInfo {
+                        tenant: "acme".to_owned(),
+                        service_id: "svc-cold".to_owned(),
+                        pool: DEFAULT_POOL_ID.to_owned(),
+                        host,
+                        route_version: 2,
+                        auth_mode: "public".to_owned(),
+                        traffic: vec![crate::service_router::ServiceTrafficTarget {
+                            revision_id: "rev-1".to_owned(),
+                            weight: 100,
+                        }],
+                        revisions: vec![crate::service_router::ServiceRevisionTarget {
+                            revision_id: "rev-1".to_owned(),
+                            port: 8080,
+                            target_concurrency: 10,
+                            hard_concurrency: 20,
+                            min_replicas: 0,
+                            max_replicas: 4,
+                            cold_start_timeout_ms: 2_000,
+                            request_timeout_ms: 5_000,
+                            connection_parking: mabox_core::ConnectionParkingConfig::default(),
+                            replicas: vec![crate::service_router::ServiceReplicaTarget {
+                                sandbox_id: "sb-warm-1".to_owned(),
+                                node_id: Some("n-1".to_owned()),
+                                isolation_class: "micro_vm".to_owned(),
+                                health_state: "ready".to_owned(),
+                                last_active_unix_ms: 2_000,
+                            }],
+                        }],
+                        tenancy_mode: crate::service_router::ServiceTenancyMode::Dedicated,
+                        tenant_cache_salt: None,
+                        active_edge_count: 3,
+                    }))
+                })
+            }
+            fn report_service_scale_demand<'a>(
+                &'a self,
+                _tenant: &'a str,
+                _service_id: &'a str,
+                _edge_id: &'a str,
+                _revision_id: &'a str,
+                _inflight: u32,
+                queued: u32,
+            ) -> Pin<Box<dyn Future<Output = Result<Option<u32>, String>> + Send + 'a>>
+            {
+                let calls = Arc::clone(&self.demand_calls);
+                let max_q = Arc::clone(&self.max_queued_seen);
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    max_q.fetch_max(queued, Ordering::SeqCst);
+                    Ok(Some(1))
+                })
+            }
+        }
+
+        let demand_calls = Arc::new(AtomicU64::new(0));
+        let lookup_calls = Arc::new(AtomicU64::new(0));
+        let max_queued_seen = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let resolver: Arc<dyn EdgeRouteResolver> = Arc::new(CountingWakeResolver {
+            demand_calls: Arc::clone(&demand_calls),
+            lookup_calls: Arc::clone(&lookup_calls),
+            max_queued_seen: Arc::clone(&max_queued_seen),
+        });
+        let (drain_tx, _drain_rx) = watch::channel(false);
+        let state = Arc::new(EdgeProxyState {
+            config: EdgeProxyConfig::default(),
+            tunnels: Arc::new(EdgeTunnelRegistry::new()),
+            resolver,
+            route_cache: ShardedAdmissionCache::new(64, 4),
+            service_router: Arc::new(ServiceRouter::default()),
+            preview_pool: TenantKeepAlivePool::default(),
+            service_roll_cursor: AtomicU64::new(0),
+            resuming: ConcurrentHashMap::new(),
+            service_wakes: ConcurrentHashMap::new(),
+            stats: EdgeProxyStats::default(),
+            release_id: "test".to_owned(),
+            ephemeral_resume_secret: "secret".to_owned(),
+            drain_barrier: AtomicU64::new(
+                mabox_core::fsm::tunnel::DrainBarrierState::new().to_packed(),
+            ),
+            drain_notify: Notify::new(),
+            drain_tx,
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut handles = Vec::new();
+        for _ in 0..10 {
+            let st = Arc::clone(&state);
+            handles.push(tokio::spawn(async move {
+                st.coalesce_service_wake_poll(
+                    "acme",
+                    "svc-cold",
+                    "rev-1",
+                    "cold.acme.apps.mabox.dev",
+                    "edge-1",
+                    0,
+                    deadline,
+                )
+                .await
+            }));
+        }
+        let mut results = Vec::new();
+        for h in handles {
+            results.push(h.await.expect("join"));
+        }
+        assert_eq!(
+            demand_calls.load(Ordering::SeqCst),
+            1,
+            "10 concurrent cold callers must coalesce into ONE scale-demand RPC"
+        );
+        assert_eq!(
+            lookup_calls.load(Ordering::SeqCst),
+            1,
+            "10 concurrent cold callers must coalesce into ONE route lookup"
+        );
+        for res in results {
+            let (rev, edges) = res.expect("all coalesced callers must observe refreshed route");
+            assert_eq!(rev.replicas.len(), 1);
+            assert_eq!(edges, 3, "real active_edge_count=3 must propagate");
+        }
+        assert_eq!(state.service_wakes.pin().len(), 0);
+
+        // Direct ServiceWakeLeaderGuard checks: mark_ready transitions phase to Ready,
+        // and dropping a stale guard whose map slot was replaced does NOT delete the newer entry.
+        let key = (
+            "acme".to_owned(),
+            "svc-guard".to_owned(),
+            "rev-1".to_owned(),
+        );
+        let old_entry = Arc::new(ServiceWakeEntry::new());
+        let new_entry = Arc::new(ServiceWakeEntry::new());
+        state
+            .service_wakes
+            .pin()
+            .insert(key.clone(), Arc::clone(&old_entry));
+        let guard = ServiceWakeLeaderGuard {
+            map: &state.service_wakes,
+            key: key.clone(),
+            entry: Arc::clone(&old_entry),
+        };
+        guard.mark_ready();
+        assert_eq!(
+            *old_entry.phase.lock().expect("phase"),
+            mabox_core::fsm::checkpoint::peer_fetch::InFlightFetchPhase::ReadyPendingDrop
+        );
+        // Swap map slot to new_entry before dropping old guard; new_entry must remain untouched.
+        state
+            .service_wakes
+            .pin()
+            .insert(key.clone(), Arc::clone(&new_entry));
+        drop(guard);
+        let current = state
+            .service_wakes
+            .pin()
+            .get(&key)
+            .cloned()
+            .expect("newer entry must survive stale guard drop");
+        assert!(Arc::ptr_eq(&current, &new_entry));
     }
 }

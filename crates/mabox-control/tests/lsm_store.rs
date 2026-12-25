@@ -114,6 +114,22 @@ fn strip_dynamic_timestamps(mut state: ControlState) -> ControlState {
             checkpoint.created_unix_ms = 0;
         }
     }
+    for op in &mut state.operations {
+        if op
+            .terminal_at_unix_ms
+            .is_some_and(|ts| ts > 1_000_000_000_000)
+        {
+            op.terminal_at_unix_ms = Some(0);
+        }
+    }
+    for node in &mut state.nodes {
+        if node
+            .last_unexpected_restart_unix_ms
+            .is_some_and(|ts| ts > 1_000_000_000_000)
+        {
+            node.last_unexpected_restart_unix_ms = Some(0);
+        }
+    }
     state
 }
 
@@ -801,4 +817,16 @@ fn lsm_store_reconciles_hard_expired_leases_and_prunes_aged_history() {
     drop(store);
     let reopened = LsmStore::open(&dir.path).expect("reopen pruned");
     assert_eq!(reopened.audit_events_list().len(), before_audits - 1);
+}
+
+#[test]
+fn mabox_autoscaler_binary_exits_nonzero_on_invalid_cli_arg_issue_145() {
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_mabox-autoscaler"))
+        .arg("--bogus-flag-issue-145")
+        .status()
+        .expect("spawn mabox-autoscaler");
+    assert!(
+        !status.success(),
+        "mabox-autoscaler main() must return non-zero ExitCode on invalid flag"
+    );
 }

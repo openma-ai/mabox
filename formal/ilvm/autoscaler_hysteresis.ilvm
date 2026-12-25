@@ -1,0 +1,259 @@
+// First-Principles ILVM v1.0 specification: Bounded Worker Autoscaler with
+// Post-Termination Utilization Hysteresis, Oversized-Sandbox Guard, and
+// Pressure-Count Surplus Guard (Issue #145 Phase 3).
+//
+// Discrete unit scale (all u64 values strictly in 0..=4, zero u64_bound_clipped):
+//   - `min_nodes = 1`, `max_nodes = 2`, each worker VM provides `2` capacity units.
+//   - Scale-up watermark: `allocated_units >= nodes + nodes` (100% of current
+//     fleet capacity; at 1 node -> 2 units, at 2 nodes -> 4 units).
+//   - Scale-down hysteresis band (50%): terminating one idle node is permitted
+//     ONLY when `nodes > 1 && allocated_units < nodes - 1` (i.e. post-termination
+//     utilization strictly below `scale_up - hysteresis = 50%`), guaranteeing a
+//     scale-down can NEVER immediately re-trigger watermark scale-up
+//     (`INV_SCALE_DOWN_HYSTERESIS`).
+//   - Pressure-only scale-up requires `pressured_nodes > 0 && empty_cool_nodes < pressured_nodes`
+//     (fixing the `<=` off-by-one bug).
+//   - Oversized unschedulable pending sandboxes (`oversized_pending == true`)
+//     NEVER drive runaway scale-up to `max_nodes`.
+
+module autoscaler_hysteresis version 1
+
+state AutoscalerHysteresis {
+  nodes: u64 = 1,
+  allocated_units: u64 = 0,
+  pending_fit: bool = false,
+  oversized_pending: bool = false,
+  pressured_nodes: u64 = 0,
+  empty_cool_nodes: u64 = 0,
+  scale_up_in_flight: bool = false,
+  scale_down_in_flight: bool = false,
+  applied_nodes: u64 = 1,
+  ever_oscillated_scale_down: bool = false,
+  ever_invalid_scale_up: bool = false,
+  ever_illegal_transition: bool = false,
+}
+
+effects {
+  mutating provision_worker_node() -> ()
+    apply {
+      if scale_up_in_flight && applied_nodes < 2 && applied_nodes == nodes {
+        applied_nodes = applied_nodes + 1;
+      }
+    };
+
+  mutating terminate_worker_node() -> ()
+    apply {
+      if scale_down_in_flight && applied_nodes > 1 && applied_nodes == nodes {
+        applied_nodes = applied_nodes - 1;
+      }
+    };
+}
+
+invariant INV_NO_ILLEGAL_TRANSITION "All autoscaler flows enforce fail-closed guards on every transition" {
+  ever_illegal_transition == false
+}
+
+invariant INV_NODE_BOUNDS_AND_CONSERVATION "Cluster node count stays within [1, 2] and reconciles strictly with applied cloud VMs" {
+  nodes >= 1 &&
+  nodes <= 2 &&
+  applied_nodes >= 1 &&
+  applied_nodes <= 2 &&
+  allocated_units <= nodes + nodes &&
+  !(scale_up_in_flight && scale_down_in_flight) &&
+  (scale_up_in_flight || scale_down_in_flight || nodes == applied_nodes) &&
+  empty_cool_nodes <= nodes &&
+  pressured_nodes <= nodes
+}
+
+invariant INV_SCALE_DOWN_HYSTERESIS "Scale-down never terminates a node if post-termination utilization would reach or exceed scale_up - hysteresis" {
+  ever_oscillated_scale_down == false
+}
+
+invariant INV_NO_INVALID_SCALE_UP "Oversized unschedulable sandboxes and surplus empty cool nodes never trigger invalid scale-up" {
+  ever_invalid_scale_up == false
+}
+
+eventually strong_fair LIVE_SCALE_UP_SETTLES "Every in-flight node provision settles cleanly" {
+  scale_up_in_flight ~> !scale_up_in_flight
+}
+
+eventually strong_fair LIVE_SCALE_DOWN_SETTLES "Every in-flight node termination settles cleanly" {
+  scale_down_in_flight ~> !scale_down_in_flight
+}
+
+flow demand_arrive_fit() requires !pending_fit && !scale_up_in_flight && !scale_down_in_flight {
+  if pending_fit || scale_up_in_flight || scale_down_in_flight {
+    ever_illegal_transition = true;
+    return Err("illegal_demand_arrive_fit");
+  }
+  pending_fit = true;
+  return Ok();
+}
+
+flow demand_arrive_oversized() requires !oversized_pending && !scale_up_in_flight && !scale_down_in_flight {
+  if oversized_pending || scale_up_in_flight || scale_down_in_flight {
+    ever_illegal_transition = true;
+    return Err("illegal_demand_arrive_oversized");
+  }
+  oversized_pending = true;
+  return Ok();
+}
+
+flow clear_oversized() requires oversized_pending && !scale_up_in_flight && !scale_down_in_flight {
+  if !oversized_pending || scale_up_in_flight || scale_down_in_flight {
+    ever_illegal_transition = true;
+    return Err("illegal_clear_oversized");
+  }
+  oversized_pending = false;
+  return Ok();
+}
+
+flow place_pending_on_existing() requires pending_fit && !scale_up_in_flight && !scale_down_in_flight && allocated_units + 1 <= nodes + nodes {
+  if !pending_fit || scale_up_in_flight || scale_down_in_flight || allocated_units + 1 > nodes + nodes {
+    ever_illegal_transition = true;
+    return Err("illegal_place_pending");
+  }
+  pending_fit = false;
+  allocated_units = allocated_units + 1;
+  if empty_cool_nodes > 0 {
+    empty_cool_nodes = empty_cool_nodes - 1;
+  }
+  return Ok();
+}
+
+flow release_workload() requires !scale_up_in_flight && !scale_down_in_flight && allocated_units >= 1 {
+  if scale_up_in_flight || scale_down_in_flight || allocated_units < 1 {
+    ever_illegal_transition = true;
+    return Err("illegal_release_workload");
+  }
+  allocated_units = allocated_units - 1;
+  if empty_cool_nodes + pressured_nodes < nodes {
+    empty_cool_nodes = empty_cool_nodes + 1;
+  }
+  return Ok();
+}
+
+flow host_pressure_rise() requires !scale_up_in_flight && !scale_down_in_flight && pressured_nodes < 1 && allocated_units > 0 {
+  if scale_up_in_flight || scale_down_in_flight || pressured_nodes >= 1 || allocated_units == 0 {
+    ever_illegal_transition = true;
+    return Err("illegal_pressure_rise");
+  }
+  pressured_nodes = pressured_nodes + 1;
+  if empty_cool_nodes + pressured_nodes > nodes {
+    empty_cool_nodes = nodes - pressured_nodes;
+  }
+  return Ok();
+}
+
+flow host_pressure_clear() requires !scale_up_in_flight && !scale_down_in_flight && pressured_nodes > 0 {
+  if scale_up_in_flight || scale_down_in_flight || pressured_nodes == 0 {
+    ever_illegal_transition = true;
+    return Err("illegal_pressure_clear");
+  }
+  pressured_nodes = pressured_nodes - 1;
+  return Ok();
+}
+
+// Begin scale-up ONLY for real schedulable demand, utilization watermark >= 100%,
+// or genuine pressure deficit (`pressured_nodes > 0 && empty_cool_nodes < pressured_nodes`).
+flow begin_scale_up() requires
+  !scale_up_in_flight &&
+  !scale_down_in_flight &&
+  nodes < 2 &&
+  (
+    (pending_fit && allocated_units + 1 > nodes + nodes) ||
+    (allocated_units > 0 && allocated_units >= nodes + nodes) ||
+    (pressured_nodes > 0 && empty_cool_nodes < pressured_nodes)
+  )
+{
+  if scale_up_in_flight || scale_down_in_flight || nodes >= 2 {
+    ever_illegal_transition = true;
+    return Err("illegal_begin_scale_up");
+  }
+  if !(pending_fit && allocated_units + 1 > nodes + nodes)
+    && !(allocated_units > 0 && allocated_units >= nodes + nodes)
+    && !(pressured_nodes > 0 && empty_cool_nodes < pressured_nodes)
+  {
+    ever_invalid_scale_up = true;
+    return Err("invalid_scale_up_trigger");
+  }
+  scale_up_in_flight = true;
+  return Ok();
+}
+
+flow finish_scale_up() requires scale_up_in_flight {
+  if !scale_up_in_flight {
+    ever_illegal_transition = true;
+    return Err("illegal_finish_scale_up");
+  }
+  @cloud_provision
+  perform provision_worker_node() on {
+    Rejected | Ambiguous => {
+      if applied_nodes > nodes {
+        nodes = applied_nodes;
+        if empty_cool_nodes + pressured_nodes < nodes {
+          empty_cool_nodes = empty_cool_nodes + 1;
+        }
+      }
+      scale_up_in_flight = false;
+      return Err("provision_incomplete");
+    }
+  };
+  nodes = nodes + 1;
+  if empty_cool_nodes + pressured_nodes < nodes {
+    empty_cool_nodes = empty_cool_nodes + 1;
+  }
+  scale_up_in_flight = false;
+  return Ok();
+}
+
+// Begin scale-down ONLY when:
+//   - no pending fit demand and no host pressure,
+//   - `nodes > 1` (`min_nodes`) and `empty_cool_nodes > 0`,
+//   - post-termination utilization is strictly below `scale_up - hysteresis` (`allocated_units < nodes - 1`).
+flow begin_scale_down() requires
+  !scale_up_in_flight &&
+  !scale_down_in_flight &&
+  !pending_fit &&
+  pressured_nodes == 0 &&
+  nodes > 1 &&
+  empty_cool_nodes > 0 &&
+  allocated_units < nodes - 1
+{
+  if scale_up_in_flight || scale_down_in_flight || pending_fit || pressured_nodes > 0 || nodes <= 1 || empty_cool_nodes == 0 {
+    ever_illegal_transition = true;
+    return Err("illegal_begin_scale_down");
+  }
+  if allocated_units >= nodes - 1 {
+    ever_oscillated_scale_down = true;
+    return Err("oscillation_guard_tripped");
+  }
+  scale_down_in_flight = true;
+  return Ok();
+}
+
+flow finish_scale_down() requires scale_down_in_flight {
+  if !scale_down_in_flight {
+    ever_illegal_transition = true;
+    return Err("illegal_finish_scale_down");
+  }
+  @cloud_terminate
+  perform terminate_worker_node() on {
+    Rejected | Ambiguous => {
+      if applied_nodes < nodes {
+        nodes = applied_nodes;
+        if empty_cool_nodes > 0 {
+          empty_cool_nodes = empty_cool_nodes - 1;
+        }
+      }
+      scale_down_in_flight = false;
+      return Err("terminate_incomplete");
+    }
+  };
+  nodes = nodes - 1;
+  if empty_cool_nodes > 0 {
+    empty_cool_nodes = empty_cool_nodes - 1;
+  }
+  scale_down_in_flight = false;
+  return Ok();
+}

@@ -76,7 +76,6 @@ const MAX_UPSTREAM_HTTP_HEAD_BYTES: usize = 64 * 1024;
 const PARTIAL_WAKE_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const UPSTREAM_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const RESUME_TOKEN_TTL_SECS: u64 = 300;
-const AUTO_RESUME_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 static NEXT_WS_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -155,6 +154,7 @@ pub(crate) enum ParkingRouteTarget {
         host: String,
         revision: ServiceRevisionTarget,
         last_sandbox_id: String,
+        active_edge_count: u32,
     },
 }
 
@@ -228,6 +228,7 @@ async fn wake_and_attach_upstream(
             host,
             revision,
             last_sandbox_id,
+            active_edge_count,
         } => {
             // Fast path: if the previous replica sandbox is `Paused`/`Pausing`,
             // wake it in-place via `coalesce_auto_resume` first so session state
@@ -264,6 +265,7 @@ async fn wake_and_attach_upstream(
             let cold_start_budget =
                 Duration::from_millis(revision.cold_start_timeout_ms.clamp(250, 15_000));
             let deadline = Instant::now() + cold_start_budget;
+            let mut attempt: u32 = 0;
 
             loop {
                 let max_attempts = revision.replicas.len().max(1);
@@ -273,7 +275,7 @@ async fn wake_and_attach_upstream(
                         &state.tunnels,
                         tenant,
                         revision,
-                        1,
+                        (*active_edge_count).max(1),
                         max_attempts,
                     )
                     .await
@@ -290,30 +292,22 @@ async fn wake_and_attach_upstream(
                         if Instant::now() >= deadline {
                             return Err(format!("service wake timed out: {err}"));
                         }
-                        state
-                            .stats
-                            .auto_resume_triggers
-                            .fetch_add(1, Ordering::Relaxed);
-                        let _ = state
-                            .resolver
-                            .report_service_scale_demand(
+                        if let Some((updated_rev, updated_edges)) = state
+                            .coalesce_service_wake_poll(
                                 tenant,
                                 service_id,
-                                edge_id,
                                 revision_id,
-                                0,
-                                1,
+                                host,
+                                edge_id,
+                                attempt,
+                                deadline.into(),
                             )
-                            .await;
-                        tokio::time::sleep(AUTO_RESUME_POLL_INTERVAL).await;
-                        state.service_router.invalidate_host(host);
-                        if let Ok(Some(refreshed)) = state.resolver.lookup_service_route(host).await
+                            .await
                         {
-                            state.service_router.put_route(refreshed.clone());
-                            if let Some(updated_rev) = refreshed.revision(revision_id) {
-                                *revision = updated_rev.clone();
-                            }
+                            *revision = updated_rev;
+                            *active_edge_count = updated_edges;
                         }
+                        attempt = attempt.saturating_add(1);
                     }
                 }
             }

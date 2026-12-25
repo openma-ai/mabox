@@ -49,8 +49,11 @@ impl InFlightAffinityHub {
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|_, node_keys| {
+            node_keys.retain(|_, exp| *exp > now_unix_ms);
+            !node_keys.is_empty()
+        });
         let node_map = guard.entry(node_id.to_owned()).or_default();
-        node_map.retain(|_, exp| *exp > now_unix_ms);
         for key in keys {
             if !key.is_empty() {
                 node_map
@@ -59,6 +62,18 @@ impl InFlightAffinityHub {
                     .or_insert(expires_at);
             }
         }
+        if node_map.is_empty() {
+            guard.remove(node_id);
+        }
+    }
+
+    /// Number of nodes currently tracked with live in-flight affinity leases.
+    #[must_use]
+    pub fn tracked_node_count(&self) -> usize {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
 
     /// Merges live (unexpired) in-flight affinity keys directly into a precomputed
@@ -143,23 +158,34 @@ impl InFlightAffinityHub {
 #[derive(Default)]
 pub struct TemplateHeatTracker {
     launches: Mutex<HashMap<(String, String), VecDeque<u64>>>,
+    /// Hysteresis latch remembering the last auto-prewarm replica count per
+    /// `(tenant, template_id)` so minor oscillations near pressure thresholds
+    /// do not flap pre-warm target counts up and down every tick (Issue #145).
+    latched_replicas: Mutex<HashMap<(String, String), (usize, u64)>>,
 }
 
+/// Hysteresis hold window (60 seconds) before stepping down a previously
+/// elevated auto-prewarm replica count when Home #1 pressure dips slightly.
+const PREWARM_SCALE_DOWN_HOLD_MS: u64 = 60_000;
+
 impl TemplateHeatTracker {
-    /// Records one sandbox launch against `(tenant, template_id)` and returns
-    /// the live 15-minute launch count.
+    /// Records one sandbox launch against `(tenant, template_id)`, reaps expired
+    /// empty template buckets, and returns the live 15-minute launch count.
     pub fn record_launch(&self, tenant: &str, template_id: &str, now_unix_ms: u64) -> usize {
         let cutoff = now_unix_ms.saturating_sub(TEMPLATE_HEAT_WINDOW_MS);
         let mut guard = self
             .launches
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|_, q| {
+            while q.front().is_some_and(|ts| *ts < cutoff) {
+                q.pop_front();
+            }
+            !q.is_empty()
+        });
         let q = guard
             .entry((tenant.to_owned(), template_id.to_owned()))
             .or_default();
-        while q.front().is_some_and(|ts| *ts < cutoff) {
-            q.pop_front();
-        }
         if q.len() >= MAX_HEAT_SAMPLES_PER_TEMPLATE {
             q.pop_front();
         }
@@ -167,7 +193,8 @@ impl TemplateHeatTracker {
         q.len()
     }
 
-    /// Returns the live 15-minute launch count for `(tenant, template_id)`.
+    /// Returns the live 15-minute launch count for `(tenant, template_id)`,
+    /// reaping the map entry when all timestamps have expired.
     #[must_use]
     pub fn heat(&self, tenant: &str, template_id: &str, now_unix_ms: u64) -> usize {
         let cutoff = now_unix_ms.saturating_sub(TEMPLATE_HEAT_WINDOW_MS);
@@ -175,19 +202,72 @@ impl TemplateHeatTracker {
             .launches
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(q) = guard.get_mut(&(tenant.to_owned(), template_id.to_owned())) else {
-            return 0;
+        let key = (tenant.to_owned(), template_id.to_owned());
+        let len = match guard.get_mut(&key) {
+            Some(q) => {
+                while q.front().is_some_and(|ts| *ts < cutoff) {
+                    q.pop_front();
+                }
+                q.len()
+            }
+            None => return 0,
         };
-        while q.front().is_some_and(|ts| *ts < cutoff) {
-            q.pop_front();
+        if len == 0 {
+            guard.remove(&key);
         }
-        q.len()
+        len
+    }
+
+    /// Stabilizes a raw `desired_auto_prewarm_replicas` value with hysteresis
+    /// hold (`PREWARM_SCALE_DOWN_HOLD_MS`) so brief pressure dips do not flap
+    /// replica counts, while honoring explicit `0` (prewarm disabled) immediately.
+    #[must_use]
+    pub fn stabilize_desired_replicas(
+        &self,
+        tenant: &str,
+        template_id: &str,
+        raw_desired: usize,
+        now_unix_ms: u64,
+    ) -> usize {
+        let mut guard = self
+            .latched_replicas
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|_, (_, ts)| now_unix_ms.saturating_sub(*ts) < TEMPLATE_HEAT_WINDOW_MS);
+        let key = (tenant.to_owned(), template_id.to_owned());
+        if raw_desired == 0 {
+            guard.remove(&key);
+            return 0;
+        }
+        let (resolved, ts) = match guard.get(&key).copied() {
+            Some((prev, last_up_ms))
+                if raw_desired < prev
+                    && now_unix_ms.saturating_sub(last_up_ms) < PREWARM_SCALE_DOWN_HOLD_MS =>
+            {
+                (prev, last_up_ms)
+            }
+            _ => (raw_desired, now_unix_ms),
+        };
+        guard.insert(key, (resolved, ts));
+        resolved
+    }
+
+    /// Number of currently tracked non-empty template heat buckets.
+    #[must_use]
+    pub fn tracked_template_count(&self) -> usize {
+        self.launches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
 }
 
 /// Computes the desired number of CHBL Home replicas for `template` given its
 /// 15-minute launch heat, Home #1's live peak utilization (`max(cpu%, mem%)`),
 /// and the healthy node count in the target pool.
+///
+/// Explicit `template.spec.prewarm_replicas == Some(0)` strictly disables
+/// automatic pre-warming (`0` replicas, Issue #145).
 #[must_use]
 pub fn desired_auto_prewarm_replicas(
     template: &TemplateRecord,
@@ -199,7 +279,10 @@ pub fn desired_auto_prewarm_replicas(
         return 0;
     }
     if let Some(explicit) = template.spec.prewarm_replicas {
-        return (explicit as usize).clamp(1, pool_node_count);
+        if explicit == 0 {
+            return 0;
+        }
+        return (explicit as usize).min(pool_node_count);
     }
     let mut desired = if template.spec.auto_prewarm { 2 } else { 1 };
     if heat_launches_15m >= 4 || (heat_launches_15m >= 1 && home1_pressure_pct >= 60) {
@@ -290,6 +373,33 @@ impl ArtifactPrewarmHub {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.queued.remove(node_id).unwrap_or_default()
+    }
+
+    /// Reaps queued dispatches and cooldown entries belonging to offline/deleted
+    /// nodes not present in `active_node_ids` (Issue #145).
+    pub fn reap_offline_nodes(&self, active_node_ids: &std::collections::HashSet<&str>) -> usize {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = guard.queued.len();
+        guard
+            .queued
+            .retain(|node_id, q| active_node_ids.contains(node_id.as_str()) && !q.is_empty());
+        guard
+            .cooldowns
+            .retain(|(node_id, _), _| active_node_ids.contains(node_id.as_str()));
+        before.saturating_sub(guard.queued.len())
+    }
+
+    /// Number of nodes currently holding queued pre-warm dispatches.
+    #[must_use]
+    pub fn queued_node_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .queued
+            .len()
     }
 }
 
@@ -971,5 +1081,140 @@ mod tests {
             }
         }
         assert_eq!(incremental_caps, after.node_capacities());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn prewarm_zero_disables_hysteresis_holds_and_reaps_offline_entries_issue_145() {
+        let mut tmpl = make_ready_template(true, Some(0));
+        assert_eq!(
+            desired_auto_prewarm_replicas(&tmpl, 100, 95, 4),
+            0,
+            "explicit Some(0) must disable prewarm completely"
+        );
+        tmpl.spec.prewarm_replicas = Some(3);
+        assert_eq!(desired_auto_prewarm_replicas(&tmpl, 0, 10, 4), 3);
+        assert_eq!(desired_auto_prewarm_replicas(&tmpl, 0, 10, 2), 2);
+
+        // TemplateHeatTracker reaps expired empty entries and stabilizes pressure dips.
+        let tracker = TemplateHeatTracker::default();
+        assert_eq!(tracker.record_launch("acme", "t1", 1_000), 1);
+        assert_eq!(tracker.tracked_template_count(), 1);
+        // Exact TEMPLATE_HEAT_WINDOW_MS boundary keeps the launch (cutoff == ts -> not expired)
+        // in both `heat()` and `record_launch()` (kills `< -> <=` on both).
+        assert_eq!(
+            tracker.heat("acme", "t1", 1_000 + TEMPLATE_HEAT_WINDOW_MS),
+            1
+        );
+        assert_eq!(
+            tracker.record_launch("acme", "t1", 1_000 + TEMPLATE_HEAT_WINDOW_MS),
+            2
+        );
+        // Recording a launch on another template past t1's expiry reaps t1 inside record_launch.
+        assert_eq!(
+            tracker.record_launch("acme", "t2", 1_000 + 2 * TEMPLATE_HEAT_WINDOW_MS + 1),
+            1
+        );
+        assert_eq!(tracker.tracked_template_count(), 1);
+        assert_eq!(
+            tracker.heat("acme", "t2", 1_000 + 3 * TEMPLATE_HEAT_WINDOW_MS + 2),
+            0
+        );
+        assert_eq!(tracker.tracked_template_count(), 0);
+
+        // InFlightAffinityHub reaps expired nodes & empty key sets and reports tracked_node_count.
+        let aff = InFlightAffinityHub::default();
+        assert_eq!(aff.tracked_node_count(), 0);
+        aff.record("n1", &["k1".to_owned()], 1_000);
+        assert_eq!(aff.tracked_node_count(), 1);
+        // Only-empty-string key slice must NOT leave an empty node map entry behind.
+        aff.record("n2", &[String::new()], 2_000);
+        assert_eq!(aff.tracked_node_count(), 1);
+        // At exact expiry boundary (1_000 + DEFAULT_IN_FLIGHT_AFFINITY_TTL_MS), n1 is expired (> now_unix_ms).
+        aff.record(
+            "n3",
+            &["k3".to_owned()],
+            1_000 + DEFAULT_IN_FLIGHT_AFFINITY_TTL_MS,
+        );
+        assert_eq!(aff.tracked_node_count(), 1);
+
+        assert_eq!(
+            tracker.stabilize_desired_replicas("acme", "t1", 3, 10_000),
+            3
+        );
+        // Brief dip at 1ms before hold window (69_999 < 70_000) stays at 3.
+        assert_eq!(
+            tracker.stabilize_desired_replicas("acme", "t1", 1, 69_999),
+            3
+        );
+        // At exact hold window boundary (70_000 == 10_000 + 60_000), steps down to 1.
+        assert_eq!(
+            tracker.stabilize_desired_replicas("acme", "t1", 1, 70_000),
+            1
+        );
+        // Equal raw_desired == prev refreshes the hold timestamp (kills < -> <= on raw_desired < prev).
+        assert_eq!(
+            tracker.stabilize_desired_replicas("acme", "t-eq", 3, 10_000),
+            3
+        );
+        assert_eq!(
+            tracker.stabilize_desired_replicas("acme", "t-eq", 3, 50_000),
+            3
+        );
+        assert_eq!(
+            tracker.stabilize_desired_replicas("acme", "t-eq", 1, 80_000),
+            3,
+            "refreshing equal raw_desired at 50s must extend hold through 80s"
+        );
+        // Exact TEMPLATE_HEAT_WINDOW_MS boundary reaps stale latch entries (kills < -> <= on retain).
+        assert_eq!(
+            tracker.stabilize_desired_replicas(
+                "acme",
+                "t-other",
+                1,
+                50_000 + TEMPLATE_HEAT_WINDOW_MS
+            ),
+            1
+        );
+        assert!(
+            !tracker
+                .latched_replicas
+                .lock()
+                .unwrap()
+                .contains_key(&("acme".to_owned(), "t-eq".to_owned()))
+        );
+        // Explicit 0 clears latch immediately.
+        assert_eq!(
+            tracker.stabilize_desired_replicas("acme", "t1", 0, 71_000),
+            0
+        );
+        assert_eq!(
+            tracker.stabilize_desired_replicas("acme", "t1", 1, 72_000),
+            1
+        );
+
+        // ArtifactPrewarmHub reaps offline nodes (both queued dispatches AND cooldowns).
+        let hub = ArtifactPrewarmHub::default();
+        let dispatch = NodeArtifactPrewarmDispatch {
+            tenant: "acme".to_owned(),
+            template_id: "t1".to_owned(),
+            rootfs_digest: Some("sha256:abc".to_owned()),
+            rootfs_path: None,
+            oci_image_ref: None,
+            affinity_key: None,
+            golden_snapshot: None,
+            include_memory: false,
+            peer_hints: Vec::new(),
+            reason: "test".to_owned(),
+        };
+        assert!(hub.enqueue("node-alive", dispatch.clone(), 1_000, true));
+        assert!(hub.enqueue("node-dead", dispatch.clone(), 1_000, true));
+        assert_eq!(hub.queued_node_count(), 2);
+        let active: std::collections::HashSet<&str> = ["node-alive"].into_iter().collect();
+        assert_eq!(hub.reap_offline_nodes(&active), 1);
+        assert_eq!(hub.queued_node_count(), 1);
+        // Cooldown for node-alive stays active (force=false rejected), while node-dead's cooldown was cleared (force=false accepted).
+        assert!(!hub.enqueue("node-alive", dispatch.clone(), 1_500, false));
+        assert!(hub.enqueue("node-dead", dispatch, 1_500, false));
     }
 }

@@ -159,8 +159,7 @@ impl HostPressurePolicy {
                 self.nvme_domain_min_floor_pct
             ));
         }
-        if self.balloon_deflate_mem_pct > 0
-            && self.soft_reclaim_mem_pct > 0
+        if self.soft_reclaim_mem_pct > 0
             && self.balloon_deflate_mem_pct >= self.soft_reclaim_mem_pct
         {
             return Err(format!(
@@ -168,19 +167,14 @@ impl HostPressurePolicy {
                 self.balloon_deflate_mem_pct, self.soft_reclaim_mem_pct
             ));
         }
-        if self.balloon_deflate_mem_pct > 0
-            && self.hard_cordon_mem_pct > 0
-            && self.balloon_deflate_mem_pct >= self.hard_cordon_mem_pct
+        if self.hard_cordon_mem_pct > 0 && self.balloon_deflate_mem_pct >= self.hard_cordon_mem_pct
         {
             return Err(format!(
                 "balloon_deflate_mem_pct ({}) must be strictly less than hard_cordon_mem_pct ({})",
                 self.balloon_deflate_mem_pct, self.hard_cordon_mem_pct
             ));
         }
-        if self.soft_reclaim_mem_pct > 0
-            && self.hard_cordon_mem_pct > 0
-            && self.soft_reclaim_mem_pct >= self.hard_cordon_mem_pct
-        {
+        if self.hard_cordon_mem_pct > 0 && self.soft_reclaim_mem_pct >= self.hard_cordon_mem_pct {
             return Err(format!(
                 "soft_reclaim_mem_pct ({}) must be strictly less than hard_cordon_mem_pct ({})",
                 self.soft_reclaim_mem_pct, self.hard_cordon_mem_pct

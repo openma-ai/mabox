@@ -429,7 +429,7 @@ impl<K: Clone + Ord> UploadQueueState<K> {
         if succeeded {
             self.uploaded_ok = self.uploaded_ok.saturating_add(1);
             self.remove_failed_outcome(key);
-            if self.max_tracked_outcomes > 0 && self.completed_durable.insert(key.clone()) {
+            if self.completed_durable.insert(key.clone()) {
                 self.completed_order.push_back(key.clone());
                 if self.completed_order.len() > self.max_tracked_outcomes
                     && let Some(oldest) = self.completed_order.pop_front()

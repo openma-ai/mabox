@@ -743,7 +743,29 @@ fn build_slot_descriptor(config: &VethPoolConfig, slot: u32) -> Result<Prewarmed
     })
 }
 
-#[allow(clippy::too_many_lines)]
+fn wait_provision_error_backoff(
+    inner: &Arc<PoolInner>,
+    consecutive_errors: &mut u32,
+    slot_id: u32,
+) -> bool {
+    let backoff_ms = mabox_core::fsm::node::compute_jittered_backoff_ms(
+        *consecutive_errors,
+        100,
+        5_000,
+        u64::from(slot_id),
+    );
+    *consecutive_errors = consecutive_errors.saturating_add(1);
+    let guard = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
+    if guard.fsm.shutdown {
+        return true;
+    }
+    let (after, _) = inner
+        .cv
+        .wait_timeout(guard, Duration::from_millis(backoff_ms))
+        .unwrap_or_else(PoisonError::into_inner);
+    after.fsm.shutdown
+}
+
 fn pool_worker_loop(inner: &Arc<PoolInner>) {
     let mut consecutive_provision_errors: u32 = 0;
     loop {
@@ -831,26 +853,21 @@ fn pool_worker_loop(inner: &Arc<PoolInner>) {
                     (false, ok && !owned_by_reattach)
                 }
             };
-            if kept_in_ready {
+            if ok {
                 consecutive_provision_errors = 0;
-            } else if should_teardown && inner.config.backend == VethPoolBackend::LinuxSystem {
-                consecutive_provision_errors = 0;
-                teardown_linux_veth_slot(&new_slot);
-            } else if !ok {
-                let backoff_ms = mabox_core::fsm::node::compute_jittered_backoff_ms(
-                    consecutive_provision_errors,
-                    100,
-                    5_000,
-                    u64::from(slot_id),
-                );
-                consecutive_provision_errors = consecutive_provision_errors.saturating_add(1);
-                let guard = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
-                if guard.fsm.shutdown {
+            }
+            if !kept_in_ready {
+                if should_teardown && inner.config.backend == VethPoolBackend::LinuxSystem {
+                    teardown_linux_veth_slot(&new_slot);
+                } else if !ok
+                    && wait_provision_error_backoff(
+                        inner,
+                        &mut consecutive_provision_errors,
+                        slot_id,
+                    )
+                {
                     return;
                 }
-                let _ = inner
-                    .cv
-                    .wait_timeout(guard, Duration::from_millis(backoff_ms));
             }
         }
     }
@@ -1840,7 +1857,25 @@ mod tests {
         pool.release(&a1);
         assert!(pool.wait_until_ready(1, Duration::from_secs(2)));
         pool.release(&a2);
+
+        // Direct test of `wait_provision_error_backoff`: increments error count,
+        // sleeps bounded backoff while running, and returns `true` immediately after shutdown.
+        let mut errs = 0_u32;
+        assert!(!super::wait_provision_error_backoff(
+            &pool.inner,
+            &mut errs,
+            1
+        ));
+        assert_eq!(errs, 1);
         pool.shutdown();
+        let t_shut = std::time::Instant::now();
+        assert!(super::wait_provision_error_backoff(
+            &pool.inner,
+            &mut errs,
+            1
+        ));
+        assert_eq!(errs, 2);
+        assert!(t_shut.elapsed() < Duration::from_millis(50));
 
         let _ = fs::remove_dir_all(&dir);
     }

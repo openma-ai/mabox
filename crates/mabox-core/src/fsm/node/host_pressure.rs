@@ -896,5 +896,132 @@ mod tests {
             HostPressureHysteresisFsm::check_invariants(&bad_cpu),
             Err("SmoothedCpuWithinPercentBound")
         );
+
+        // Exact upper boundaries (100%) are valid in check_invariants.
+        let ok_bound = HostPressureHysteresisState {
+            smoothed_mem_pct: Some(100),
+            smoothed_cpu_pct: Some(100),
+            ..HostPressureHysteresisState::new()
+        };
+        assert!(HostPressureHysteresisFsm::check_invariants(&ok_bound).is_ok());
+        assert!(!HardCordonPhase::Open.is_cordoned());
+        assert!(!HostPressureHysteresisState::new().is_hard_cordoned());
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn host_pressure_exact_boundaries_and_backoff_jitter_distribution() {
+        // Exact upper-bound valid values kill `>` -> `>=` in HostPressurePolicy::validate.
+        let max_valid = HostPressurePolicy {
+            cpu_overcommit_ratio: MAX_CPU_OVERCOMMIT_RATIO,
+            memory_overcommit_ratio: MAX_MEMORY_OVERCOMMIT_RATIO,
+            host_memory_reserve_mib: 512,
+            balloon_deflate_mem_pct: 0,
+            soft_reclaim_mem_pct: 0,
+            hard_cordon_mem_pct: 99,
+            hard_cordon_cpu_pct: 99,
+            pressure_hysteresis_pct: MAX_PRESSURE_HYSTERESIS_PCT,
+            ewma_alpha_pct: 100,
+            nvme_domain_min_floor_pct: MAX_NVME_DOMAIN_MIN_FLOOR_PCT,
+        };
+        assert!(max_valid.validate().is_ok());
+        assert!(
+            HostPressurePolicy {
+                balloon_deflate_mem_pct: 99,
+                ..HostPressurePolicy::default()
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            HostPressurePolicy {
+                soft_reclaim_mem_pct: 99,
+                ..HostPressurePolicy::default()
+            }
+            .validate()
+            .is_ok()
+        );
+        // Single-enabled / paired-with-zero threshold combinations are all valid.
+        for (d, s, h) in [
+            (0, 75, 0),
+            (60, 0, 0),
+            (0, 0, 85),
+            (0, 75, 85),
+            (60, 0, 85),
+            (60, 75, 0),
+        ] {
+            let p = HostPressurePolicy {
+                balloon_deflate_mem_pct: d,
+                soft_reclaim_mem_pct: s,
+                hard_cordon_mem_pct: h,
+                ..HostPressurePolicy::default()
+            };
+            assert!(p.validate().is_ok(), "expected valid for ({d},{s},{h})");
+        }
+
+        // Clamped ratio helpers return exact non-1.0 ratios when finite & within range.
+        let ratios = HostPressurePolicy {
+            cpu_overcommit_ratio: 2.5,
+            memory_overcommit_ratio: 3.25,
+            ..HostPressurePolicy::default()
+        };
+        assert!((ratios.clamped_cpu_ratio() - 2.5).abs() < f64::EPSILON);
+        assert!((ratios.clamped_memory_ratio() - 3.25).abs() < f64::EPSILON);
+
+        // Jittered backoff stays within 75%..=125% of exp=400 and spans both sides of 400.
+        let mut saw_below = false;
+        let mut saw_above = false;
+        for seed in 0..64_u64 {
+            let ms = compute_jittered_backoff_ms(2, 100, 10_000, seed);
+            assert!(
+                (300..=500).contains(&ms),
+                "seed={seed} backoff={ms} outside [300, 500]"
+            );
+            if ms < 400 {
+                saw_below = true;
+            }
+            if ms > 400 {
+                saw_above = true;
+            }
+        }
+        assert!(saw_below && saw_above);
+
+        // Hysteresis deadband exact boundary (`smoothed == soft - hysteresis`) exits
+        // `InflatedReclaiming` into `InflatedHolding`, while `soft - hysteresis + 1` stays active.
+        let th = HostPressureThresholds {
+            balloon_deflate_mem_pct: 60,
+            soft_reclaim_mem_pct: 75,
+            hard_cordon_mem_pct: 85,
+            hard_cordon_cpu_pct: 0,
+            pressure_hysteresis_pct: 10,
+            ewma_alpha_pct: 100,
+        };
+        let mut st = HostPressureHysteresisState::new();
+        assert_eq!(
+            st.observe_sample(th, Some(80), None),
+            HostPressureAction::ReclaimSoft
+        );
+        assert!(st.is_soft_reclaim_active());
+        assert_eq!(
+            st.observe_sample(th, Some(66), None),
+            HostPressureAction::Hold
+        );
+        assert!(st.is_soft_reclaim_active());
+        assert_eq!(
+            st.observe_sample(th, Some(65), None),
+            HostPressureAction::Hold
+        );
+        assert!(!st.is_soft_reclaim_active());
+        assert!(st.is_balloon_inflated());
+
+        // Disabled `balloon_deflate_mem_pct == 0` MUST NOT emit `DeflateBalloon` even at 0% RAM.
+        let th_no_deflate = HostPressureThresholds {
+            balloon_deflate_mem_pct: 0,
+            ..th
+        };
+        assert_eq!(
+            st.observe_sample(th_no_deflate, Some(0), None),
+            HostPressureAction::Hold
+        );
     }
 }

@@ -3543,6 +3543,14 @@ impl GVisorRuntime {
         }
     }
 
+    fn parse_cgroup_v2_rel_path(cgroup_raw: &str) -> Option<&str> {
+        cgroup_raw
+            .lines()
+            .find_map(|line| line.strip_prefix("0::"))
+            .map(|p| p.trim().trim_start_matches('/'))
+            .filter(|p| !p.is_empty())
+    }
+
     fn resolve_container_cgroup_dir(&self, id: &SandboxId) -> Option<PathBuf> {
         if let Some(path) = self.get_cached_cgroup_dir(id.as_str()) {
             return Some(path);
@@ -3552,11 +3560,7 @@ impl GVisorRuntime {
             return None;
         }
         let cgroup_raw = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
-        let rel = cgroup_raw
-            .lines()
-            .find_map(|line| line.strip_prefix("0::"))
-            .map(|p| p.trim().trim_start_matches('/'))
-            .filter(|p| !p.is_empty())?;
+        let rel = Self::parse_cgroup_v2_rel_path(&cgroup_raw)?;
         let resolved = Path::new("/sys/fs/cgroup").join(rel);
         self.cache_cgroup_dir(id.as_str(), resolved.clone());
         Some(resolved)
@@ -11243,6 +11247,16 @@ exit 0
         fs::remove_dir_all(&cg_dir).expect("rmdir cg");
         assert_eq!(rt2.get_cached_cgroup_dir(sb.as_str()), None);
         assert_eq!(rt2.resolve_container_cgroup_dir(&sb), None);
+
+        assert_eq!(
+            GVisorRuntime::parse_cgroup_v2_rel_path("0::/mabox/sb1\n"),
+            Some("mabox/sb1")
+        );
+        assert_eq!(GVisorRuntime::parse_cgroup_v2_rel_path("0::/\n"), None);
+        assert_eq!(
+            GVisorRuntime::parse_cgroup_v2_rel_path("1:cpu:/legacy\n"),
+            None
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

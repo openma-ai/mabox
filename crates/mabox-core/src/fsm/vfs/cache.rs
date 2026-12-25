@@ -699,7 +699,7 @@ impl NvmeCachePoolState {
         let mut peers: Vec<(NvmeCacheDomain, u64)> = self
             .domain_bytes
             .iter()
-            .filter_map(|(&d, &used)| (d != active_domain && used > 0).then_some((d, used)))
+            .filter_map(|(&d, &used)| (d != active_domain).then_some((d, used)))
             .collect();
         peers.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
         let floor_bytes = self.domain_min_floor_bytes();

@@ -418,6 +418,25 @@ impl AsyncCasWriteback {
         }
     }
 
+    fn sleep_interruptible_pacing(inner: &WritebackInner, total: Duration) {
+        let mut rem = total;
+        while !rem.is_zero() {
+            let slice = rem.min(PACING_SLEEP_SLICE);
+            let guard = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.fsm.is_shutdown() {
+                break;
+            }
+            let (g, _) = inner
+                .cv
+                .wait_timeout(guard, slice)
+                .unwrap_or_else(PoisonError::into_inner);
+            if g.fsm.is_shutdown() {
+                break;
+            }
+            rem = rem.saturating_sub(slice);
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn process_one(inner: &Arc<WritebackInner>, entry: &PendingEngineUpload) -> bool {
         let Ok(digest) = Digest::parse(&entry.digest) else {
@@ -450,23 +469,10 @@ impl AsyncCasWriteback {
                             let sleep_nanos =
                                 u64::try_from((target_nanos - elapsed_nanos).min(5_000_000_000))
                                     .unwrap_or(5_000_000_000);
-                            let mut rem = Duration::from_nanos(sleep_nanos);
-                            while !rem.is_zero() {
-                                let slice = rem.min(PACING_SLEEP_SLICE);
-                                let guard =
-                                    inner.state.lock().unwrap_or_else(PoisonError::into_inner);
-                                if guard.fsm.is_shutdown() {
-                                    break;
-                                }
-                                let (g, _) = inner
-                                    .cv
-                                    .wait_timeout(guard, slice)
-                                    .unwrap_or_else(PoisonError::into_inner);
-                                if g.fsm.is_shutdown() {
-                                    break;
-                                }
-                                rem = rem.saturating_sub(slice);
-                            }
+                            Self::sleep_interruptible_pacing(
+                                inner,
+                                Duration::from_nanos(sleep_nanos),
+                            );
                         }
                     }
                     Self::remove_wal_file(&inner.wal_dir, &entry.digest);
@@ -1132,10 +1138,21 @@ mod tests {
             .expect_err("queue at MAX_PENDING_ASYNC_CAS_UPLOADS must fail closed");
         assert!(err.contains("full"), "unexpected error: {err}");
 
+        // Interruptible pacing actually sleeps when running, and exits immediately once shut down.
+        let t_pace = Instant::now();
+        AsyncCasWriteback::sleep_interruptible_pacing(&wb.inner, Duration::from_millis(30));
+        assert!(
+            t_pace.elapsed() >= Duration::from_millis(20),
+            "sleep_interruptible_pacing must actually sleep when not shut down"
+        );
+
         // Shutdown interrupts worker/pacing promptly without hanging.
         let started = Instant::now();
         wb.shutdown();
         assert!(started.elapsed() < Duration::from_secs(2));
+        let t_post_shutdown = Instant::now();
+        AsyncCasWriteback::sleep_interruptible_pacing(&wb.inner, Duration::from_secs(2));
+        assert!(t_post_shutdown.elapsed() < Duration::from_millis(100));
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -338,10 +338,10 @@ impl<K: Clone + Ord> UploadQueueState<K> {
         let is_new = self.failed_outcomes.insert(key.clone(), reason).is_none();
         if is_new {
             self.failed_order.push_back(key);
-            while self.failed_order.len() > self.max_tracked_outcomes {
-                if let Some(oldest) = self.failed_order.pop_front() {
-                    self.failed_outcomes.remove(&oldest);
-                }
+            if self.failed_order.len() > self.max_tracked_outcomes
+                && let Some(oldest) = self.failed_order.pop_front()
+            {
+                self.failed_outcomes.remove(&oldest);
             }
         }
     }
@@ -1136,5 +1136,26 @@ mod tests {
         assert!(zero_q.complete(&2, true, None));
         assert!(zero_q.completed_durable.is_empty());
         assert!(zero_q.check_invariants().is_ok());
+
+        // Exact-capacity boundary (`len == max_tracked_outcomes`) MUST retain all entries
+        // without prematurely evicting the oldest completed or failed outcome.
+        let mut cap2 = UploadQueueState::<u8>::new(1_024, 2);
+        cap2.set_workers_alive(true);
+        for k in [10_u8, 11_u8] {
+            assert_eq!(cap2.enqueue(0, k, 10), UploadEnqueueDecision::Enqueued);
+            assert_eq!(cap2.claim_next(), Some(k));
+            assert!(cap2.complete(&k, true, None));
+        }
+        assert_eq!(cap2.completed_durable.len(), 2);
+        assert!(cap2.completed_durable.contains(&10));
+        assert!(cap2.completed_durable.contains(&11));
+        for k in [20_u8, 21_u8] {
+            assert_eq!(cap2.enqueue(0, k, 10), UploadEnqueueDecision::Enqueued);
+            assert_eq!(cap2.claim_next(), Some(k));
+            assert!(cap2.complete(&k, false, Some("fail".to_owned())));
+        }
+        assert_eq!(cap2.failed_outcomes.len(), 2);
+        assert!(cap2.failed_outcomes.contains_key(&20));
+        assert!(cap2.failed_outcomes.contains_key(&21));
     }
 }

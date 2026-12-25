@@ -1358,6 +1358,14 @@ mod tests {
         assert!(!pool.has_prewarm_capacity(1));
         assert!(pool.worker_should_wait(1));
 
+        // Exact boundary `ready.len() == target` while `slots.len() < max_slots`:
+        // release slot 2 and destroy it so slots.len() == 1 < max_slots (2), ready.len() == 1 == target.
+        assert!(!pool.release_to_recycle(2, false));
+        assert_eq!(pool.ready.len(), 1);
+        assert_eq!(pool.slots.len(), 1);
+        assert!(!pool.has_prewarm_capacity(1));
+        assert!(pool.worker_should_wait(1));
+
         // Shutdown wakes worker out of wait immediately.
         let _ = pool.shutdown_drain_idle();
         assert!(!pool.has_prewarm_capacity(1));

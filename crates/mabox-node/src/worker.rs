@@ -1606,17 +1606,15 @@ pub async fn run_sharded_worker<T: ControlTransport>(
                     idle_eval_mem_pct,
                     zram_headroom_bytes,
                 );
-                if !planned.is_empty() {
-                    let _ = reclaim_idle_sandboxes_across_shards_committed(
-                        &shared.shards,
-                        &shared.idle_reclaim_states,
-                        reclaim_now_ms,
-                        planned,
-                        shared.metrics.as_ref(),
-                        config.log_prefix,
-                    )
-                    .await;
-                }
+                let _ = reclaim_idle_sandboxes_across_shards_committed(
+                    &shared.shards,
+                    &shared.idle_reclaim_states,
+                    reclaim_now_ms,
+                    planned,
+                    shared.metrics.as_ref(),
+                    config.log_prefix,
+                )
+                .await;
             }
             // Compute uncordoned baseline capacity; hard cordon is governed by
             // `pressure_hysteresis.is_hard_cordoned()` so 84% <-> 85% never flaps.
@@ -6084,14 +6082,12 @@ pub async fn deflate_balloon_across_shards(
             total_remaining += remaining;
         }
     }
-    if total_deflated > 0 {
-        tracing::info!(
-            component = log_prefix,
-            deflated_vms = total_deflated,
-            remaining_inflated_vms = total_remaining,
-            "hysteresis-guarded balloon deflation completed"
-        );
-    }
+    tracing::debug!(
+        component = log_prefix,
+        deflated_vms = total_deflated,
+        remaining_inflated_vms = total_remaining,
+        "hysteresis-guarded balloon deflation pass finished"
+    );
     (total_deflated, total_remaining)
 }
 
@@ -11979,6 +11975,7 @@ mod tests {
         assert!(!hyst.is_balloon_inflated());
     }
 
+    #[allow(clippy::too_many_lines)]
     #[tokio::test]
     async fn worker_deflate_and_committed_idle_reclaim_across_shards_issue_145() {
         use std::collections::HashMap;
@@ -12032,5 +12029,118 @@ mod tests {
             .await,
             0
         );
+
+        // Real CrunRuntime shard with a cached cgroup dir containing writable `memory.reclaim`
+        // exercises the success path (`applied_bytes > 0`, `reclaimed == 1`, committed state)
+        // AND the `capped == 0` guard (`requested_bytes == 0`).
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-worker-committed-reclaim-145-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cg_dir = dir.join("cg-sb-ok");
+        std::fs::create_dir_all(&cg_dir).expect("mkdir cg");
+        std::fs::write(cg_dir.join("memory.reclaim"), b"").expect("write memory.reclaim");
+
+        let mut crun_cfg =
+            crate::CrunRuntimeConfig::new(&dir, dir.join("crun-state")).with_overlayfs(false);
+        crun_cfg.crun_bin = dir.join("missing-crun");
+        crun_cfg.network_backend = crate::CrunNetworkBackend::DryRun;
+        let crun_rt = crate::CrunRuntime::new(crun_cfg).expect("crun rt");
+        crun_rt.cache_cgroup_dir("sb-ok", cg_dir.clone());
+        let crun_shards = Arc::new(vec![Arc::new(tokio::sync::Mutex::new(LoopbackNode::new(
+            NodeAgent::new(ManagedRuntime::Crun(Box::new(crun_rt))),
+        )))]);
+        let states_ok = StdMutex::new(HashMap::new());
+        super::observe_sandbox_idle_activity(
+            &states_ok,
+            policy,
+            "sb-ok",
+            Some(256 * 1024 * 1024),
+            1_000,
+            false,
+        );
+        // Zero requested bytes -> capped == 0 -> skipped without commit.
+        let zero_reclaimed = super::reclaim_idle_sandboxes_across_shards_committed(
+            &crun_shards,
+            &states_ok,
+            22_000,
+            vec![(
+                "sb-ok".to_owned(),
+                0,
+                IdleReclaimTriggerReason::IdleConnected,
+            )],
+            Some(&metrics),
+            "test-worker",
+        )
+        .await;
+        assert_eq!(zero_reclaimed, 0);
+        // Positive requested bytes -> kernel write succeeds -> committed & returns 1.
+        let ok_reclaimed = super::reclaim_idle_sandboxes_across_shards_committed(
+            &crun_shards,
+            &states_ok,
+            25_000,
+            vec![(
+                "sb-ok".to_owned(),
+                16 * 1024 * 1024,
+                IdleReclaimTriggerReason::IdleConnected,
+            )],
+            Some(&metrics),
+            "test-worker",
+        )
+        .await;
+        assert_eq!(ok_reclaimed, 1);
+        let st_ok = states_ok.lock().expect("lock")["sb-ok"];
+        assert_eq!(st_ok.cumulative_reclaimed_bytes, 16 * 1024 * 1024);
+        assert_eq!(st_ok.last_reclaim_ms, Some(25_000));
+
+        // Multi-shard balloon deflation accumulates `(total_deflated, total_remaining)` across shards.
+        #[cfg(unix)]
+        {
+            use std::io::{Read as _, Write as _};
+            use std::os::unix::net::UnixListener;
+
+            let sock_path =
+                std::path::PathBuf::from(format!("/tmp/mbx-w145-{}.sock", std::process::id()));
+            let _ = std::fs::remove_file(&sock_path);
+            let listener = UnixListener::bind(&sock_path).expect("bind unix");
+            let srv = std::thread::spawn(move || {
+                for _ in 0..2 {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    let mut buf = [0_u8; 512];
+                    let _ = stream.read(&mut buf);
+                    let _ =
+                        stream.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
+                    let _ = stream.flush();
+                }
+            });
+            let fc_bin = dir.join("fake-fc");
+            std::fs::write(&fc_bin, b"#!/bin/sh\n").expect("write bin");
+            let kernel = dir.join("vmlinux");
+            std::fs::write(&kernel, b"k").expect("write kernel");
+            let make_fc_shard =
+                |tag: &str, balloon_mib: u32| {
+                    let mut rt = crate::FirecrackerRuntime::new(
+                        crate::FirecrackerRuntimeConfig::new(&fc_bin, &kernel, dir.join(tag)),
+                    );
+                    rt.insert_test_balloon_sandbox(tag, &sock_path, 512, balloon_mib);
+                    Arc::new(tokio::sync::Mutex::new(LoopbackNode::new(NodeAgent::new(
+                        ManagedRuntime::Firecracker(Box::new(rt)),
+                    ))))
+                };
+            // Shard 1: 128 MiB -> deflates by 64 -> (1, 1); Shard 2: 64 MiB -> deflates by 64 -> (1, 0).
+            // Sum across shards MUST be (2, 1), killing `(0, 0)`, `+=` -> `-=`/`*=`.
+            let fc_shards = Arc::new(vec![
+                make_fc_shard("fc-sh1", 128),
+                make_fc_shard("fc-sh2", 64),
+            ]);
+            let (d, rem) = super::deflate_balloon_across_shards(&fc_shards, "test-worker").await;
+            assert_eq!((d, rem), (2, 1));
+            let _ = srv.join();
+            let _ = std::fs::remove_file(&sock_path);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2960,7 +2960,7 @@ impl CrunRuntime {
         }
     }
 
-    fn cache_cgroup_dir(&self, id: &str, dir: PathBuf) {
+    pub(crate) fn cache_cgroup_dir(&self, id: &str, dir: PathBuf) {
         if let Ok(mut map) = self.cgroup_dir_cache.lock() {
             map.insert(id.to_owned(), dir);
         }

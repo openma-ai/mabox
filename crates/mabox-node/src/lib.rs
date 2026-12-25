@@ -5673,6 +5673,65 @@ impl FirecrackerRuntime {
         (deflated, remaining_inflated)
     }
 
+    #[cfg(test)]
+    pub(crate) fn insert_test_balloon_sandbox(
+        &mut self,
+        name: &str,
+        sock_path: &Path,
+        mem_mib: u32,
+        balloon_mib: u32,
+    ) {
+        let id = SandboxId::new(name).expect("id");
+        let dir = self.config.state_dir.clone();
+        let _ = fs::create_dir_all(&dir);
+        let sp = SandboxSpec {
+            image_ref: "oci://example/base".to_owned(),
+            vcpu_count: 1,
+            memory_mib: mem_mib,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        self.sandboxes.insert(
+            id,
+            FirecrackerRecord {
+                process: FirecrackerProcess::Reattached { pid: 0 },
+                session: FirecrackerSession::new(sock_path),
+                guest_agent: GuestAgentClient::new(dir.join("vsock.sock"), GUEST_AGENT_PORT),
+                socket_path: sock_path.to_path_buf(),
+                vsock_path: dir.join("vsock.sock"),
+                base_layer: mabox_storage::Digest::from_bytes(b"base"),
+                writable_rootfs: dir.join(format!("{name}.ext4")),
+                ublk_rootfs: None,
+                memory_file: None,
+                owns_memory_file: false,
+                uffd_server: None,
+                lazy_memory_view: None,
+                egress_proxy: None,
+                proxy_env: BTreeMap::new(),
+                balloon_enabled: true,
+                balloon_mib,
+                huge_pages: None,
+                lazy_memory_provider: None,
+                lazy_memory_lease: None,
+                _memory_sharing_guard: None,
+                pid_path: dir.join(format!("{name}.pid")),
+                last_checkpoint: None,
+                spec: Some(sp),
+                policy: SandboxPolicy::default(),
+                tap_attachment: None,
+                cpu_pin_lease: None,
+                cgroup_dir: None,
+                vfs_pmem_slab: None,
+                lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
+                admission: mabox_core::fsm::node::PostRestoreAdmissionFsm::new_fresh_boot(),
+                pre_restored_slot_dir: None,
+                pre_restored_owner_id: None,
+                last_fallback_reclaim: None,
+            },
+        );
+    }
+
     /// Enforces host overcommit virtual ceilings and Linux physical RAM pressure
     /// guardrails before admitting a new or restored microVM.
     ///
@@ -19284,12 +19343,16 @@ pub(crate) mod test_script_util {
         runtime.sandboxes.insert(id3, rec3);
         runtime.sandboxes.insert(id4, rec4);
 
-        assert_eq!(runtime.deflate_balloon_under_relief(), (2, 1));
-        assert_eq!(runtime.sandboxes[&id1].balloon_mib, 64);
-        assert_eq!(runtime.sandboxes[&id2].balloon_mib, 0);
-
-        assert_eq!(runtime.deflate_balloon_under_relief(), (1, 0));
+        // Drive via `ManagedRuntime::deflate_balloon_under_relief` so the runtime
+        // dispatch wrapper AND `FirecrackerRuntime::deflate_balloon_under_relief` are both exercised.
+        let mut managed = crate::ManagedRuntime::Firecracker(Box::new(runtime));
+        assert_eq!(managed.deflate_balloon_under_relief(), (2, 1));
+        assert_eq!(managed.deflate_balloon_under_relief(), (1, 0));
+        let crate::ManagedRuntime::Firecracker(mut runtime) = managed else {
+            unreachable!("expected Firecracker runtime");
+        };
         assert_eq!(runtime.sandboxes[&id1].balloon_mib, 0);
+        assert_eq!(runtime.sandboxes[&id2].balloon_mib, 0);
 
         let _ = srv.join();
 
@@ -19299,7 +19362,12 @@ pub(crate) mod test_script_util {
         std::fs::write(cg_dir.join("memory.reclaim"), b"").expect("write memory.reclaim");
         let (id_cg, mut rec_cg) = make_rec("fc-cg", false, 0, 512);
         rec_cg.cgroup_dir = Some(cg_dir.clone());
-        runtime.sandboxes.clear();
+        for (_, rec) in runtime.sandboxes.drain() {
+            if let super::FirecrackerProcess::Spawned(mut child) = rec.process {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
         runtime.sandboxes.insert(id_cg.clone(), rec_cg);
 
         let r1 = runtime.reclaim_memory_under_pressure();
@@ -19314,6 +19382,12 @@ pub(crate) mod test_script_util {
             std::time::Instant::now().checked_sub(std::time::Duration::from_secs(31));
         assert_eq!(runtime.reclaim_memory_under_pressure(), 1);
 
+        for (_, rec) in runtime.sandboxes.drain() {
+            if let super::FirecrackerProcess::Spawned(mut child) = rec.process {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

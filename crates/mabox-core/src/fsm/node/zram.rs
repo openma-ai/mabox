@@ -105,9 +105,6 @@ pub const fn evaluate_ksm_guardrail(
 /// Computes `pct%` of `total_bytes` without intermediate `u64` overflow.
 #[must_use]
 pub fn compute_pct_bytes(total_bytes: u64, pct: u8) -> u64 {
-    if total_bytes == 0 || pct == 0 {
-        return 0;
-    }
     let clamped = u128::from(pct.min(100));
     let product = u128::from(total_bytes).saturating_mul(clamped) / 100;
     u64::try_from(product).unwrap_or(u64::MAX)
@@ -130,13 +127,6 @@ pub fn compute_sandbox_swap_max_bytes(
     zram_pool_disksize_bytes: u64,
     max_pool_share_pct: u8,
 ) -> u64 {
-    if memory_limit_bytes == 0
-        || swap_max_pct == 0
-        || zram_pool_disksize_bytes == 0
-        || max_pool_share_pct == 0
-    {
-        return 0;
-    }
     let sandbox_cap = compute_pct_bytes(memory_limit_bytes, swap_max_pct);
     let pool_cap = compute_pct_bytes(zram_pool_disksize_bytes, max_pool_share_pct);
     sandbox_cap.min(pool_cap)
@@ -272,7 +262,7 @@ impl IdleReclaimState {
         host_mem_used_pct: u8,
         zram_headroom_bytes: u64,
     ) -> Option<(u64, IdleReclaimTriggerReason)> {
-        if !policy.is_enabled() || self.max_reclaim_bytes == 0 || zram_headroom_bytes == 0 {
+        if !policy.is_enabled() {
             return None;
         }
         if now_ms < self.last_activity_ms {
@@ -764,6 +754,83 @@ mod tests {
         let def = IdleReclaimPolicy::default();
         assert!(def.is_enabled());
         assert_eq!(def.idle_threshold_ms, DEFAULT_IDLE_RECLAIM_THRESHOLD_MS);
+        assert_eq!(DEFAULT_IDLE_RECLAIM_MIN_STEP_BYTES, 4_194_304);
         assert!(!IdleReclaimPolicy::disabled().is_enabled());
+        assert!(!(IdleReclaimPolicy { step_pct: 0, ..def }).is_enabled());
+        assert!(
+            !(IdleReclaimPolicy {
+                max_total_pct: 0,
+                ..def
+            })
+            .is_enabled()
+        );
+
+        // Exact boundary checks for plan_tick, commit_reclaim, and check_invariants.
+        let mut st = IdleReclaimState::new(100 * 1024 * 1024, 50, 10_000);
+        let p = IdleReclaimPolicy {
+            idle_threshold_ms: 5_000,
+            reclaim_cooldown_ms: 0,
+            step_pct: 25,
+            max_total_pct: 50,
+            soft_host_mem_watermark_pct: 75,
+            min_step_bytes: 25 * 1024 * 1024,
+        };
+        // Clock skew before last_activity_ms -> None; exact equality with host pressure -> Some.
+        assert_eq!(st.plan_tick(p, 9_999, 80, 100 * 1024 * 1024), None);
+        assert_eq!(
+            st.plan_tick(p, 10_000, 80, 100 * 1024 * 1024),
+            Some((
+                25 * 1024 * 1024,
+                IdleReclaimTriggerReason::HostSoftWatermark
+            ))
+        );
+        // Commit at t=10_000; clock skew before last_reclaim_ms -> None; exact equality (cooldown=0) -> Some.
+        st.commit_reclaim(10_000, 25 * 1024 * 1024);
+        st.last_activity_ms = 9_000;
+        assert_eq!(st.plan_tick(p, 9_999, 80, 100 * 1024 * 1024), None);
+        assert_eq!(
+            st.plan_tick(p, 10_000, 80, 100 * 1024 * 1024),
+            Some((
+                25 * 1024 * 1024,
+                IdleReclaimTriggerReason::HostSoftWatermark
+            ))
+        );
+
+        // Disabled triggers (watermark == 0, idle_threshold == 0) never trigger at 0.
+        let p_no_triggers = IdleReclaimPolicy {
+            idle_threshold_ms: 0,
+            soft_host_mem_watermark_pct: 0,
+            ..p
+        };
+        assert_eq!(
+            st.plan_tick(p_no_triggers, 10_000, 0, 100 * 1024 * 1024),
+            None
+        );
+
+        // `commit_reclaim` with `max_reclaim_bytes == 0` stays Active (cumulative stays 0).
+        let mut zero_cap = IdleReclaimState::new(1000, 0, 10);
+        zero_cap.commit_reclaim(20, 100);
+        assert_eq!(zero_cap.phase, IdleReclaimPhase::Active);
+        assert_eq!(zero_cap.cumulative_reclaimed_bytes, 0);
+
+        // Exact `max_reclaim_bytes == memory_limit_bytes` is valid in check_invariants.
+        let full_cap = IdleReclaimState::new(1000, 100, 10);
+        assert!(IdleReclaimFsm::check_invariants(&full_cap).is_ok());
+
+        // Single-clause Reclaimed invariant failures (bytes == 0 with timestamp, and timestamp == None with bytes > 0).
+        let mut bad_reclaimed_zero = IdleReclaimState::new(1000, 50, 10);
+        bad_reclaimed_zero.phase = IdleReclaimPhase::Reclaimed;
+        bad_reclaimed_zero.last_reclaim_ms = Some(10);
+        assert_eq!(
+            IdleReclaimFsm::check_invariants(&bad_reclaimed_zero),
+            Err("ReclaimedRequiresBytesAndTimestamp")
+        );
+        let mut bad_reclaimed_ts = IdleReclaimState::new(1000, 50, 10);
+        bad_reclaimed_ts.phase = IdleReclaimPhase::Reclaimed;
+        bad_reclaimed_ts.cumulative_reclaimed_bytes = 100;
+        assert_eq!(
+            IdleReclaimFsm::check_invariants(&bad_reclaimed_ts),
+            Err("ReclaimedRequiresBytesAndTimestamp")
+        );
     }
 }

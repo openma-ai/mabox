@@ -455,6 +455,11 @@ impl BandwidthLimiter {
         }
     }
 
+    fn from_optional_rate(rate: Option<u64>, shutdown: Arc<AtomicBool>) -> Option<Self> {
+        rate.filter(|&bps| bps > 0)
+            .map(|bps| Self::new(bps, shutdown))
+    }
+
     fn compute_wait_duration(&self, bytes: usize, now: Instant) -> Duration {
         if bytes == 0 || self.shutdown.load(Ordering::Acquire) {
             return Duration::ZERO;
@@ -473,18 +478,17 @@ impl BandwidthLimiter {
         let remaining = (refilled - needed).max(min_debt);
         guard.0 = remaining;
         guard.1 = now;
-        if remaining < 0.0 {
-            let secs =
-                ((-remaining) / self.bytes_per_sec).min(MAX_BANDWIDTH_ACQUIRE_WAIT.as_secs_f64());
-            Duration::from_secs_f64(secs)
-        } else {
-            Duration::ZERO
-        }
+        let deficit = (-remaining).max(0.0);
+        let secs = (deficit / self.bytes_per_sec).min(MAX_BANDWIDTH_ACQUIRE_WAIT.as_secs_f64());
+        Duration::from_secs_f64(secs)
     }
 
     fn acquire(&self, bytes: usize) {
         let mut remaining_wait = self.compute_wait_duration(bytes, Instant::now());
-        while !remaining_wait.is_zero() && !self.shutdown.load(Ordering::Acquire) {
+        while !remaining_wait.is_zero() {
+            if self.shutdown.load(Ordering::Acquire) {
+                break;
+            }
             let slice = remaining_wait.min(MAX_BANDWIDTH_SLEEP_SLICE);
             thread::sleep(slice);
             remaining_wait = remaining_wait.saturating_sub(slice);
@@ -618,10 +622,10 @@ pub fn start_peer_artifact_server(
         max_concurrent_transfers,
         max_connections,
         io_timeout: config.io_timeout.max(Duration::from_millis(100)),
-        bandwidth_limiter: config
-            .max_bandwidth_bytes_per_sec
-            .filter(|&bps| bps > 0)
-            .map(|bps| BandwidthLimiter::new(bps, Arc::clone(&shutdown))),
+        bandwidth_limiter: BandwidthLimiter::from_optional_rate(
+            config.max_bandwidth_bytes_per_sec,
+            Arc::clone(&shutdown),
+        ),
         metrics: Arc::clone(&metrics),
         shutdown: Arc::clone(&shutdown),
         in_flight_upstream: Mutex::new(HashMap::new()),
@@ -3607,6 +3611,9 @@ mod tests {
         use super::{BandwidthLimiter, MAX_BANDWIDTH_ACQUIRE_WAIT};
 
         let shutdown = Arc::new(AtomicBool::new(false));
+        assert!(BandwidthLimiter::from_optional_rate(None, Arc::clone(&shutdown)).is_none());
+        assert!(BandwidthLimiter::from_optional_rate(Some(0), Arc::clone(&shutdown)).is_none());
+        assert!(BandwidthLimiter::from_optional_rate(Some(1), Arc::clone(&shutdown)).is_some());
         // 1_000_000 B/s => burst = 100_000 B, min_debt = -400_000 B => max wait from cap = 0.4s.
         let limiter = BandwidthLimiter::new(1_000_000, Arc::clone(&shutdown));
         let t0 = Instant::now();

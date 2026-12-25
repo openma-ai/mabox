@@ -447,6 +447,14 @@ fn doctor_cli_reports_gvisor_and_crun_in_text_and_json() {
         serde_json::from_slice(&json_out.stdout).expect("doctor --json must emit valid JSON");
     assert!(parsed.get("gvisor").is_some(), "missing gvisor in {parsed}");
     assert!(parsed.get("crun").is_some(), "missing crun in {parsed}");
+    assert!(
+        parsed
+            .get("host_kernel")
+            .and_then(|k| k.get("supports_ublk_zero_copy"))
+            .and_then(Value::as_bool)
+            .is_some(),
+        "missing host_kernel.supports_ublk_zero_copy in {parsed}"
+    );
 
     let text_out = Command::new(mabox_bin())
         .arg("doctor")

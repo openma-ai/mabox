@@ -29,6 +29,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 [lints.rust]
 unsafe_code = "warn"
 unsafe_op_in_unsafe_fn = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(mutants)'] }
 
 [lints.clippy]
 all = "warn"

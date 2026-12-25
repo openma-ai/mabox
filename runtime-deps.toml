@@ -33,6 +33,7 @@ min_full_feature = "6.1.0"
 recommended = "6.12.0"
 fuse_passthrough_min = "6.9.0"
 ublk_min = "6.0.0"
+ublk_zero_copy_min = "6.14.0"
 uffdio_continue_min = "5.13.0"
 
 [alpine_rootfs]

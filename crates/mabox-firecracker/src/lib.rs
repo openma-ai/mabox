@@ -901,6 +901,8 @@ pub const RECOMMENDED_HOST_KERNEL_VERSION: (u32, u32, u32) = (6, 12, 0);
 pub const FUSE_PASSTHROUGH_HOST_KERNEL_MIN: (u32, u32, u32) = (6, 9, 0);
 /// Minimum Linux host kernel version for `ublk_drv` and `io_uring SEND_ZC` (`>= 6.0`).
 pub const UBLK_HOST_KERNEL_MIN: (u32, u32, u32) = (6, 0, 0);
+/// Minimum Linux host kernel version for `UBLK_F_SUPPORT_ZERO_COPY` registered fixed buffers (`>= 6.14`).
+pub const UBLK_ZERO_COPY_HOST_KERNEL_MIN: (u32, u32, u32) = (6, 14, 0);
 /// Minimum Linux host kernel version for `UFFDIO_CONTINUE` (`>= 5.13`).
 pub const UFFDIO_CONTINUE_HOST_KERNEL_MIN: (u32, u32, u32) = (5, 13, 0);
 
@@ -1020,6 +1022,9 @@ pub struct HostKernelCapabilities {
     pub supports_uffdio_continue: bool,
     /// True iff `version >= 6.0.0` (`ublk_drv` zero-copy `CoW` rootfs & `io_uring SEND_ZC`).
     pub supports_ublk_and_send_zc: bool,
+    /// True iff `version >= 6.14.0` (`UBLK_F_SUPPORT_ZERO_COPY` registered fixed `io_uring` buffers).
+    #[serde(default)]
+    pub supports_ublk_zero_copy: bool,
     /// True iff `version >= 6.9.0` (`FUSE_PASSTHROUGH` cached zero-copy reads).
     pub supports_fuse_passthrough: bool,
 }
@@ -1035,6 +1040,7 @@ impl HostKernelCapabilities {
             meets_recommended: version_at_least(version, RECOMMENDED_HOST_KERNEL_VERSION),
             supports_uffdio_continue: version_at_least(version, UFFDIO_CONTINUE_HOST_KERNEL_MIN),
             supports_ublk_and_send_zc: version_at_least(version, UBLK_HOST_KERNEL_MIN),
+            supports_ublk_zero_copy: version_at_least(version, UBLK_ZERO_COPY_HOST_KERNEL_MIN),
             supports_fuse_passthrough: version_at_least(version, FUSE_PASSTHROUGH_HOST_KERNEL_MIN),
         }
     }
@@ -3217,6 +3223,10 @@ mod tests {
             Some(super::UBLK_HOST_KERNEL_MIN)
         );
         assert_eq!(
+            super::parse_semver_triple(&lookup("host_kernel", "ublk_zero_copy_min")),
+            Some(super::UBLK_ZERO_COPY_HOST_KERNEL_MIN)
+        );
+        assert_eq!(
             super::parse_semver_triple(&lookup("host_kernel", "uffdio_continue_min")),
             Some(super::UFFDIO_CONTINUE_HOST_KERNEL_MIN)
         );
@@ -3268,5 +3278,13 @@ mod tests {
         let k612 = super::HostKernelCapabilities::from_osrelease("6.12.9-lts");
         assert!(k612.meets_recommended);
         assert!(k612.supports_fuse_passthrough);
+        assert!(!k612.supports_ublk_zero_copy);
+
+        let k614 = super::HostKernelCapabilities::from_osrelease("6.14.0-generic");
+        assert!(k614.supports_ublk_zero_copy);
+        assert!(k614.supports_fuse_passthrough);
+
+        let k70 = super::HostKernelCapabilities::from_osrelease("7.0.0-1022-gcp");
+        assert!(k70.supports_ublk_zero_copy);
     }
 }

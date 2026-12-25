@@ -34,8 +34,10 @@ pub use io_uring_dataplane::{
 };
 pub use lease::{LeaseManager, UblkProviderStats, compute_graph_digest};
 pub use linux_ublk::{
-    LinuxUblkCowBackend, UBLK_CONTROL_DEV, build_rw_ublk_params, is_ublk_supported,
-    probe_or_load_ublk_driver,
+    LinuxUblkCowBackend, UBLK_CONTROL_DEV, UBLK_F_SUPPORT_ZERO_COPY, UBLK_F_USER_COPY,
+    UblkDataTransferMode, UblkTransferStats, build_rw_ublk_params, is_ublk_supported,
+    is_ublk_zero_copy_supported, probe_or_load_ublk_driver, probe_ublk_features,
+    select_ublk_transfer_mode, ublk_user_copy_offset,
 };
 pub use overlaybd::OverlayBdCowBlockDevice;
 pub use protocol::{
@@ -43,6 +45,8 @@ pub use protocol::{
     ProviderRequest, ProviderStatusReport, ReleaseResponse,
 };
 pub use quorum_wal::{QuorumWalCowBlockDevice, QuorumWalDeviceConfig, QuorumWalDeviceStats};
+#[cfg(unix)]
+pub use rootfs::DirectBackingFile;
 pub use rootfs::{
     COW_BLOCK_BYTES, CowBlockDevice, DEFAULT_BACKGROUND_IO_MAX_BYTES_PER_SEC,
     DEFAULT_BASE_CACHE_MAX_BYTES, DEFAULT_BASE_CACHE_PAGE_BYTES,

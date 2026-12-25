@@ -260,6 +260,19 @@ impl RootfsWorkingSetRecorder {
         }
     }
 }
+/// Direct local file backing target for Linux 6.14+ `UBLK_F_SUPPORT_ZERO_COPY`
+/// `IORING_OP_READ_FIXED` / `IORING_OP_WRITE_FIXED` transfers (0 userspace copies).
+///
+/// Holds an owned `Arc<File>` so the file descriptor stays live for the entire
+/// duration of an in-flight `io_uring` operation even if background generation
+/// rolling replaces the active overlay file concurrently.
+#[cfg(unix)]
+#[derive(Clone, Debug)]
+pub struct DirectBackingFile {
+    pub file: Arc<File>,
+    pub file_offset: u64,
+}
+
 /// Abstract read-write block device consumed by the Linux `ublk` (`io_uring`)
 /// queue worker and cross-platform unit tests.
 pub trait CowBlockDevice: Send + Sync {
@@ -309,6 +322,35 @@ pub trait CowBlockDevice: Send + Sync {
     fn is_local_fast_write(&self, _offset: u64, _len: usize) -> bool {
         false
     }
+
+    /// Resolves a single contiguous local backing file covering `[offset..offset + len)`
+    /// for Linux 6.14+ `UBLK_F_SUPPORT_ZERO_COPY` `IORING_OP_READ_FIXED` transfers.
+    ///
+    /// Returns `None` when the range spans multiple generations, requires remote
+    /// object-store fetches, or cannot be served directly from a single local fd.
+    #[cfg(unix)]
+    fn direct_zero_copy_read_target(&self, _offset: u64, _len: usize) -> Option<DirectBackingFile> {
+        None
+    }
+
+    /// Prepares a 4 KiB-aligned local overlay target for a Linux 6.14+
+    /// `UBLK_F_SUPPORT_ZERO_COPY` `IORING_OP_WRITE_FIXED` transfer.
+    ///
+    /// Every `Some(...)` return MUST be paired with exactly one call to
+    /// [`Self::complete_direct_zero_copy_write`] once the `io_uring` write finishes.
+    #[cfg(unix)]
+    fn prepare_direct_zero_copy_write_target(
+        &self,
+        _offset: u64,
+        _len: usize,
+    ) -> Option<DirectBackingFile> {
+        None
+    }
+
+    /// Finalizes a zero-copy write started via
+    /// [`Self::prepare_direct_zero_copy_write_target`], marking dirty blocks on
+    /// success and releasing any generation-roll drain guard.
+    fn complete_direct_zero_copy_write(&self, _offset: u64, _len: usize, _succeeded: bool) {}
 }
 
 /// Telemetry snapshot for [`PosixBaseReadCache`].
@@ -745,7 +787,7 @@ impl IoThrottle {
 /// unlinking replaced generations is safe across Linux, macOS, and Windows.
 struct OverlayFile {
     path: PathBuf,
-    file: Option<File>,
+    file: Option<Arc<File>>,
     #[cfg(not(unix))]
     io_lock: Mutex<()>,
     unlink_on_drop: AtomicBool,
@@ -765,11 +807,16 @@ impl OverlayFile {
         file.set_len(logical_bytes)?;
         Ok(Self {
             path,
-            file: Some(file),
+            file: Some(Arc::new(file)),
             #[cfg(not(unix))]
             io_lock: Mutex::new(()),
             unlink_on_drop: AtomicBool::new(unlink_on_drop),
         })
+    }
+
+    #[cfg(unix)]
+    fn clone_file(&self) -> Option<Arc<File>> {
+        self.file.as_ref().map(Arc::clone)
     }
 
     fn mark_unlink_on_drop(&self) {
@@ -794,7 +841,7 @@ impl OverlayFile {
                 .io_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut f = file;
+            let mut f = file.as_ref();
             f.seek(SeekFrom::Start(offset))?;
             f.read_exact(buf)
         }
@@ -818,7 +865,7 @@ impl OverlayFile {
                 .io_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut f = file;
+            let mut f = file.as_ref();
             f.seek(SeekFrom::Start(offset))?;
             f.write_all(data)
         }
@@ -1558,6 +1605,10 @@ pub struct LazyCowRootfsDevice {
     shared: Arc<OverlayChainShared>,
     /// Serializes writes, discards, and atomic generation roll cutovers.
     write_lock: Mutex<()>,
+    /// Fence set by `roll_generation()` while draining in-flight zero-copy writes
+    /// so `IORING_OP_WRITE_FIXED` never mutates a sealed generation.
+    zc_write_fence: AtomicBool,
+    in_flight_zc_writes: AtomicU64,
     bg_worker: Mutex<Option<JoinHandle<()>>>,
     dirty_block_count: AtomicU64,
     reads: AtomicU64,
@@ -1762,6 +1813,8 @@ impl LazyCowRootfsDevice {
         Ok(Self {
             shared,
             write_lock: Mutex::new(()),
+            zc_write_fence: AtomicBool::new(false),
+            in_flight_zc_writes: AtomicU64::new(0),
             bg_worker: Mutex::new(None),
             dirty_block_count: AtomicU64::new(0),
             reads: AtomicU64::new(0),
@@ -1812,6 +1865,22 @@ impl LazyCowRootfsDevice {
             .store(max_bytes_per_sec.unwrap_or(0), Ordering::Relaxed);
     }
 
+    /// Waits until all in-flight zero-copy overlay writes complete, returning
+    /// `TimedOut` if `timeout` elapses first so generation rolls never spin forever.
+    fn drain_in_flight_zc_writes(&self, timeout: Duration) -> io::Result<()> {
+        let start = Instant::now();
+        while self.in_flight_zc_writes.load(Ordering::Acquire) != 0 {
+            if start.elapsed().checked_sub(timeout).is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out waiting for in-flight zero-copy writes to drain",
+                ));
+            }
+            std::hint::spin_loop();
+        }
+        Ok(())
+    }
+
     /// Atomically rolls the active writable overlay generation (`gen_N`) into
     /// the immutable sealed chain and swaps writes onto the pre-allocated empty
     /// standby overlay (`gen_{N+1}`) without pausing the guest, invoking
@@ -1852,10 +1921,23 @@ impl LazyCowRootfsDevice {
         // Brief atomic write barrier: pure in-memory pointer & Arc swap ONLY!
         // Zero open(), zero set_len(), zero fsync(), zero FICLONE, zero bitmap alloc!
         let (sealed_gen_id, layers, pinned_earlier_gen_ids, cutover_ns) = {
+            #[cfg(test)]
+            const ZC_WRITE_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+            #[cfg(not(test))]
+            const ZC_WRITE_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+            struct ZcWriteFenceReset<'a>(&'a AtomicBool);
+            impl Drop for ZcWriteFenceReset<'_> {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
             let _write_guard = self
                 .write_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.zc_write_fence.store(true, Ordering::SeqCst);
+            let _zc_fence_reset = ZcWriteFenceReset(&self.zc_write_fence);
+            self.drain_in_flight_zc_writes(ZC_WRITE_DRAIN_TIMEOUT)?;
             let barrier_start = Instant::now();
             let mut guard = self
                 .shared
@@ -2747,6 +2829,118 @@ impl CowBlockDevice for LazyCowRootfsDevice {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         all_blocks_dirty_in_chain_locked(&guard, first_block, last_block)
+    }
+
+    #[cfg(unix)]
+    fn direct_zero_copy_read_target(&self, offset: u64, len: usize) -> Option<DirectBackingFile> {
+        if len == 0 {
+            return None;
+        }
+        let end = self.ensure_bounds(offset, len as u64).ok()?;
+        let block_size = COW_BLOCK_BYTES as u64;
+        let first_block = usize::try_from(offset / block_size).ok()?;
+        let last_block = usize::try_from((end - 1) / block_size).ok()?;
+
+        let uniform_source = {
+            let guard = self
+                .shared
+                .chain
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut blocks = first_block..=last_block;
+            let first = Self::resolve_block_for_read_locked(&guard, blocks.next()?);
+            for block in blocks {
+                let next = Self::resolve_block_for_read_locked(&guard, block);
+                if !option_arc_ptr_eq(first.as_ref(), next.as_ref()) {
+                    return None;
+                }
+            }
+            first
+        };
+
+        if let Some(overlay_file) = uniform_source {
+            let file = overlay_file.clone_file()?;
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.read_bytes_from_overlay
+                .fetch_add(len as u64, Ordering::Relaxed);
+            return Some(DirectBackingFile {
+                file,
+                file_offset: offset,
+            });
+        }
+
+        if let CowBaseSource::LocalPosix(local) = &self.shared.base {
+            if let Some(recorder) = &self.working_set_recorder {
+                recorder.record_range(offset, len as u64);
+            }
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.read_bytes_from_base
+                .fetch_add(len as u64, Ordering::Relaxed);
+            return Some(DirectBackingFile {
+                file: Arc::clone(&local.file),
+                file_offset: offset,
+            });
+        }
+
+        None
+    }
+
+    #[cfg(unix)]
+    fn prepare_direct_zero_copy_write_target(
+        &self,
+        offset: u64,
+        len: usize,
+    ) -> Option<DirectBackingFile> {
+        if len == 0 {
+            return None;
+        }
+        let end = self.ensure_bounds(offset, len as u64).ok()?;
+        let block_size = COW_BLOCK_BYTES as u64;
+        let aligned_start = offset.is_multiple_of(block_size);
+        let aligned_end = end.is_multiple_of(block_size) || end == self.shared.logical_bytes;
+        if !aligned_start || !aligned_end {
+            return None;
+        }
+        self.in_flight_zc_writes.fetch_add(1, Ordering::SeqCst);
+        if self.zc_write_fence.load(Ordering::SeqCst) {
+            self.in_flight_zc_writes.fetch_sub(1, Ordering::Release);
+            return None;
+        }
+        let active_file = {
+            let guard = self
+                .shared
+                .chain
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.active.file.clone_file()
+        };
+        if let Some(file) = active_file {
+            Some(DirectBackingFile {
+                file,
+                file_offset: offset,
+            })
+        } else {
+            self.in_flight_zc_writes.fetch_sub(1, Ordering::Release);
+            None
+        }
+    }
+
+    fn complete_direct_zero_copy_write(&self, offset: u64, len: usize, succeeded: bool) {
+        if succeeded
+            && len > 0
+            && let Ok(end) = self.ensure_bounds(offset, len as u64)
+        {
+            let block_size = COW_BLOCK_BYTES as u64;
+            if let (Ok(first_block), Ok(last_block)) = (
+                usize::try_from(offset / block_size),
+                usize::try_from((end - 1) / block_size),
+            ) {
+                self.set_active_blocks_dirty_range(first_block, last_block);
+                self.writes.fetch_add(1, Ordering::Relaxed);
+                self.written_bytes.fetch_add(len as u64, Ordering::Relaxed);
+            }
+        }
+        self.in_flight_zc_writes.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -4483,5 +4677,243 @@ mod tests {
 
         parent_dev.remove_overlay_file();
         child_dev.remove_overlay_file();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn direct_zero_copy_targets_handle_clean_dirty_mixed_aligned_unaligned_and_fence() {
+        use std::os::unix::fs::FileExt as _;
+
+        let td = TestDir::new("zc-targets");
+        let base_path = td.path().join("base.ext4");
+        let mut base_bytes = vec![0x11_u8; 64 * 1024];
+        base_bytes[0..COW_BLOCK_BYTES].fill(0x22);
+        fs::write(&base_path, &base_bytes).expect("write base");
+
+        let dev = LazyCowRootfsDevice::from_local_file(&base_path, td.path().join("cow.overlay"))
+            .expect("open dev");
+
+        // 1) Clean local POSIX base read returns direct backing target at exact offset.
+        assert!(dev.direct_zero_copy_read_target(0, 0).is_none());
+        let clean_read = dev
+            .direct_zero_copy_read_target(COW_BLOCK_BYTES as u64, COW_BLOCK_BYTES)
+            .expect("clean POSIX base must resolve direct zero-copy read target");
+        assert_eq!(clean_read.file_offset, COW_BLOCK_BYTES as u64);
+        let mut verify = vec![0_u8; COW_BLOCK_BYTES];
+        clean_read
+            .file
+            .read_exact_at(&mut verify, clean_read.file_offset)
+            .expect("read base fd");
+        assert_eq!(verify, vec![0x11_u8; COW_BLOCK_BYTES]);
+
+        // 2) Unaligned write returns None; 4 KiB-aligned write returns active overlay target.
+        assert!(dev.prepare_direct_zero_copy_write_target(0, 0).is_none());
+        assert!(
+            dev.prepare_direct_zero_copy_write_target(512, 4096)
+                .is_none()
+        );
+        assert!(dev.prepare_direct_zero_copy_write_target(0, 512).is_none());
+
+        let zc_write = dev
+            .prepare_direct_zero_copy_write_target(0, COW_BLOCK_BYTES)
+            .expect("aligned write must resolve active overlay target");
+        assert_eq!(zc_write.file_offset, 0);
+        zc_write
+            .file
+            .write_all_at(&vec![0xDD_u8; COW_BLOCK_BYTES], 0)
+            .expect("write overlay fd");
+        // Failed completion leaves bitmap clean and decrements in_flight_zc_writes.
+        dev.complete_direct_zero_copy_write(0, COW_BLOCK_BYTES, false);
+        assert_eq!(dev.export_dirty_extents(), Vec::new());
+        assert_eq!(dev.in_flight_zc_writes.load(Ordering::Acquire), 0);
+
+        let zc_write_ok = dev
+            .prepare_direct_zero_copy_write_target(0, COW_BLOCK_BYTES)
+            .expect("second aligned write");
+        zc_write_ok
+            .file
+            .write_all_at(&vec![0xEE_u8; COW_BLOCK_BYTES], 0)
+            .expect("write overlay fd");
+        dev.complete_direct_zero_copy_write(0, COW_BLOCK_BYTES, true);
+        assert_eq!(
+            dev.export_dirty_extents(),
+            vec![(0, COW_BLOCK_BYTES as u64)]
+        );
+        assert_eq!(dev.in_flight_zc_writes.load(Ordering::Acquire), 0);
+
+        // 3) Dirty block 0 reads directly from overlay; mixed span [0..8KiB] returns None!
+        let dirty_read = dev
+            .direct_zero_copy_read_target(0, COW_BLOCK_BYTES)
+            .expect("dirty block must resolve overlay target");
+        dirty_read
+            .file
+            .read_exact_at(&mut verify, 0)
+            .expect("read overlay fd");
+        assert_eq!(verify, vec![0xEE_u8; COW_BLOCK_BYTES]);
+        assert!(
+            dev.direct_zero_copy_read_target(0, 2 * COW_BLOCK_BYTES)
+                .is_none(),
+            "mixed dirty+clean span must return None for safe fallback"
+        );
+
+        // Multi-block aligned write at non-zero block offset [4096..12288] (blocks 1..=2)
+        // kills block-index division/subtraction/range mutants in both read and complete paths.
+        let multi_w = dev
+            .prepare_direct_zero_copy_write_target(COW_BLOCK_BYTES as u64, 2 * COW_BLOCK_BYTES)
+            .expect("2-block aligned write at offset 4096");
+        assert_eq!(multi_w.file_offset, COW_BLOCK_BYTES as u64);
+        multi_w
+            .file
+            .write_all_at(&vec![0xCC_u8; 2 * COW_BLOCK_BYTES], multi_w.file_offset)
+            .expect("write 2 blocks");
+        // Zero-length completion with `succeeded=true` must be a safe no-op (only decrements counter,
+        // never bumps write stats or underflows offset=0).
+        let writes_before_zero_len = dev.stats().writes;
+        dev.in_flight_zc_writes.fetch_add(1, Ordering::SeqCst);
+        dev.complete_direct_zero_copy_write(3 * COW_BLOCK_BYTES as u64, 0, true);
+        dev.in_flight_zc_writes.fetch_add(1, Ordering::SeqCst);
+        dev.complete_direct_zero_copy_write(0, 0, true);
+        assert_eq!(dev.stats().writes, writes_before_zero_len);
+        assert_eq!(
+            dev.export_dirty_extents(),
+            vec![(0, COW_BLOCK_BYTES as u64)]
+        );
+
+        dev.complete_direct_zero_copy_write(COW_BLOCK_BYTES as u64, 2 * COW_BLOCK_BYTES, true);
+        assert_eq!(
+            dev.export_dirty_extents(),
+            vec![(0, 3 * COW_BLOCK_BYTES as u64)]
+        );
+
+        // Uniform 2-block dirty read [4096..12288] succeeds; clean block 3 [12288..16384] succeeds
+        // from base (killing `offset / block_size` -> `%`); mixed [8192..16384] returns None;
+        // unaligned sub-block clean read [12288+100..12288+200] succeeds from base.
+        let multi_dirty = dev
+            .direct_zero_copy_read_target(COW_BLOCK_BYTES as u64, 2 * COW_BLOCK_BYTES)
+            .expect("uniform 2-block dirty read");
+        let mut two_blocks = vec![0_u8; 2 * COW_BLOCK_BYTES];
+        multi_dirty
+            .file
+            .read_exact_at(&mut two_blocks, multi_dirty.file_offset)
+            .expect("read 2 dirty blocks");
+        assert_eq!(two_blocks, vec![0xCC_u8; 2 * COW_BLOCK_BYTES]);
+        let clean_block3 = dev
+            .direct_zero_copy_read_target(3 * COW_BLOCK_BYTES as u64, COW_BLOCK_BYTES)
+            .expect("clean block 3 while block 0 is dirty must resolve base target");
+        clean_block3
+            .file
+            .read_exact_at(&mut verify, clean_block3.file_offset)
+            .expect("read clean block 3");
+        assert_eq!(verify, vec![0x11_u8; COW_BLOCK_BYTES]);
+        assert!(
+            dev.direct_zero_copy_read_target(2 * COW_BLOCK_BYTES as u64, 2 * COW_BLOCK_BYTES)
+                .is_none(),
+            "mixed dirty block 2 + clean block 3 must return None"
+        );
+        let sub_clean = dev
+            .direct_zero_copy_read_target(3 * COW_BLOCK_BYTES as u64 + 100, 100)
+            .expect("sub-block clean read");
+        assert_eq!(sub_clean.file_offset, 3 * COW_BLOCK_BYTES as u64 + 100);
+        assert!(
+            dev.direct_zero_copy_read_target(64 * 1024, COW_BLOCK_BYTES)
+                .is_none(),
+            "out-of-bounds read must return None"
+        );
+
+        // 4) Non-block-multiple logical size: aligned-start partial-tail EOF write MUST succeed,
+        //    while non-EOF unaligned end MUST still return None!
+        let odd_base = td.path().join("odd-base.ext4");
+        fs::write(&odd_base, vec![0x33_u8; COW_BLOCK_BYTES + 512]).expect("write odd base");
+        let odd_dev =
+            LazyCowRootfsDevice::from_local_file(&odd_base, td.path().join("odd.overlay"))
+                .expect("open odd dev");
+        assert!(
+            odd_dev
+                .prepare_direct_zero_copy_write_target(0, 512)
+                .is_none(),
+            "non-EOF unaligned end must return None"
+        );
+        let eof_tail = odd_dev
+            .prepare_direct_zero_copy_write_target(COW_BLOCK_BYTES as u64, 512)
+            .expect("aligned start + exact EOF tail must resolve zero-copy target");
+        assert_eq!(eof_tail.file_offset, COW_BLOCK_BYTES as u64);
+        odd_dev.complete_direct_zero_copy_write(COW_BLOCK_BYTES as u64, 512, true);
+        assert_eq!(
+            odd_dev.export_dirty_extents(),
+            vec![(COW_BLOCK_BYTES as u64, 512)]
+        );
+        odd_dev.remove_overlay_file();
+
+        // 5) Active generation-roll fence blocks new zero-copy writes cleanly AND
+        //    `roll_generation()` drains an in-flight zero-copy write before sealing!
+        dev.zc_write_fence.store(true, Ordering::SeqCst);
+        assert!(
+            dev.prepare_direct_zero_copy_write_target(0, COW_BLOCK_BYTES)
+                .is_none()
+        );
+        assert_eq!(dev.in_flight_zc_writes.load(Ordering::Acquire), 0);
+        dev.zc_write_fence.store(false, Ordering::SeqCst);
+
+        let dev = Arc::new(dev);
+        let in_flight_target = dev
+            .prepare_direct_zero_copy_write_target(4 * COW_BLOCK_BYTES as u64, COW_BLOCK_BYTES)
+            .expect("start in-flight zero-copy write before generation roll");
+        assert_eq!(dev.in_flight_zc_writes.load(Ordering::Acquire), 1);
+        let drain_err = dev
+            .drain_in_flight_zc_writes(Duration::from_millis(5))
+            .expect_err("drain must time out when an in-flight zero-copy write never completes");
+        assert_eq!(drain_err.kind(), io::ErrorKind::TimedOut);
+
+        let roller_dev = Arc::clone(&dev);
+        let roll_finished = Arc::new(AtomicBool::new(false));
+        let roll_finished_clone = Arc::clone(&roll_finished);
+        let roll_thread = thread::spawn(move || {
+            let snap = roller_dev
+                .roll_generation()
+                .expect("roll after zero-copy write drains");
+            roll_finished_clone.store(true, Ordering::SeqCst);
+            snap
+        });
+
+        // Give `roll_generation()` time to raise `zc_write_fence` and spin on `in_flight_zc_writes`.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !dev.zc_write_fence.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            dev.zc_write_fence.load(Ordering::Acquire),
+            "roll_generation must raise zc_write_fence while waiting"
+        );
+        thread::sleep(Duration::from_millis(15));
+        assert!(
+            !roll_finished.load(Ordering::SeqCst),
+            "roll_generation must wait until in_flight_zc_writes drains to 0"
+        );
+
+        // Complete the in-flight write: `roll_generation()` must now complete and reset the fence!
+        in_flight_target
+            .file
+            .write_all_at(
+                &vec![0xAB_u8; COW_BLOCK_BYTES],
+                in_flight_target.file_offset,
+            )
+            .expect("write block 4");
+        dev.complete_direct_zero_copy_write(4 * COW_BLOCK_BYTES as u64, COW_BLOCK_BYTES, true);
+
+        let rolled = roll_thread.join().expect("join roller");
+        assert_eq!(rolled.gen_id, 0);
+        assert!(
+            !dev.zc_write_fence.load(Ordering::Acquire),
+            "ZcWriteFenceReset::drop must clear zc_write_fence after roll_generation"
+        );
+        // Subsequent zero-copy write after roll must succeed cleanly (proving fence was reset).
+        let after_roll = dev
+            .prepare_direct_zero_copy_write_target(5 * COW_BLOCK_BYTES as u64, COW_BLOCK_BYTES)
+            .expect("zero-copy write must resume after roll_generation");
+        dev.complete_direct_zero_copy_write(5 * COW_BLOCK_BYTES as u64, COW_BLOCK_BYTES, false);
+        drop(after_roll);
+
+        dev.remove_overlay_file();
     }
 }

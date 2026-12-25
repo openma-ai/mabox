@@ -61,6 +61,7 @@ use mabox_core::fsm::mesh::{
     PureMeshIp, is_ip_in_mesh_prefix, is_mesh_blocked_host_or_metadata_ip,
 };
 use mabox_core::fsm::node::resource_pool::NetworkSlotPoolState;
+use mabox_ebpf::{EbpfFirewallPlane, EbpfFirewallStats, FirewallBackendMode, MAX_EBPF_SLOT_RULES};
 use mabox_firecracker::{NetworkInterface, RateLimiter, TokenBucket};
 use serde::{Deserialize, Serialize};
 
@@ -2130,6 +2131,7 @@ struct PoolState {
 
 struct TapSlotPoolInner {
     config: TapNetworkConfig,
+    ebpf: EbpfFirewallPlane,
     /// Serializes one-time creation of `inet mbx_fw_host` across concurrent
     /// refill / on-demand threads without holding `state` during subprocess I/O.
     host_table_init_lock: Mutex<()>,
@@ -2189,6 +2191,9 @@ fn shutdown_pool_inner(inner: &TapSlotPoolInner, workers: &Mutex<Vec<JoinHandle<
         items
     };
     for slot in leftover {
+        if let Some(host_veth) = slot.attachment.host_veth.as_deref() {
+            inner.ebpf.detach_interface(host_veth);
+        }
         if inner.config.backend == TapBackendKind::LinuxSystem {
             destroy_pooled_slot_kernel(&slot.attachment);
         }
@@ -2199,6 +2204,16 @@ fn shutdown_pool_inner(inner: &TapSlotPoolInner, workers: &Mutex<Vec<JoinHandle<
         guard.allocator.release(slot.attachment.slot);
         guard.stats.total_destroyed = guard.stats.total_destroyed.saturating_add(1);
     }
+}
+
+#[must_use]
+const fn can_enforce_tap_policy_via_ebpf_only(ebpf_active: bool, egress_rule_count: usize) -> bool {
+    ebpf_active && egress_rule_count <= MAX_EBPF_SLOT_RULES
+}
+
+#[must_use]
+const fn should_apply_tap_custom_nft(default_policy: bool, ebpf_enforced_only: bool) -> bool {
+    !default_policy && !ebpf_enforced_only
 }
 
 /// Dual-tier pre-allocated network slot pool shared across all worker shards
@@ -2232,6 +2247,24 @@ impl TapSlotPool {
     ///
     /// Returns a descriptive error if `config` is invalid.
     pub fn new(config: TapNetworkConfig) -> Result<Self, String> {
+        let ebpf = if config.backend == TapBackendKind::LinuxSystem && config.pool.use_netns {
+            EbpfFirewallPlane::new_auto("tap")
+        } else {
+            EbpfFirewallPlane::new_dry_run(FirewallBackendMode::Nftables)
+        };
+        Self::new_with_ebpf_plane(config, ebpf)
+    }
+
+    /// Creates a new [`TapSlotPool`] with an explicit [`EbpfFirewallPlane`]
+    /// (used for deterministic eBPF `TCX` vs `nftables` dry-run testing).
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error if `config` is invalid.
+    pub fn new_with_ebpf_plane(
+        config: TapNetworkConfig,
+        ebpf: EbpfFirewallPlane,
+    ) -> Result<Self, String> {
         config.validate()?;
         let allocator = TapSlotAllocator::new(&config.subnet_cidr)?;
         let teardown_workers = config.pool.teardown_workers.clamp(1, 16);
@@ -2245,6 +2278,7 @@ impl TapSlotPool {
         };
         let inner = Arc::new(TapSlotPoolInner {
             config,
+            ebpf,
             host_table_init_lock: Mutex::new(()),
             state: Mutex::new(PoolState {
                 allocator,
@@ -2311,6 +2345,18 @@ impl TapSlotPool {
             .saturating_add(guard.cooling_slots.len());
         s.in_use = guard.in_use.len();
         s
+    }
+
+    /// Returns the active negotiated firewall backend (`EbpfTc` vs `Nftables`).
+    #[must_use]
+    pub fn firewall_backend(&self) -> FirewallBackendMode {
+        self.inner.ebpf.mode()
+    }
+
+    /// Returns live O(1) eBPF `TCX` map update telemetry for this pool.
+    #[must_use]
+    pub fn ebpf_stats(&self) -> EbpfFirewallStats {
+        self.inner.ebpf.stats()
     }
 
     /// Reserves an already-live slot ID during rolling-upgrade reattach so
@@ -2425,6 +2471,9 @@ impl TapSlotPool {
             if self.inner.config.backend == TapBackendKind::LinuxSystem
                 && !slot_kernel_healthy(&slot.attachment)
             {
+                if let Some(host_veth) = slot.attachment.host_veth.as_deref() {
+                    self.inner.ebpf.detach_interface(host_veth);
+                }
                 destroy_pooled_slot_kernel(&slot.attachment);
                 let mut guard = self
                     .inner
@@ -2505,7 +2554,51 @@ impl TapSlotPool {
             }
         };
 
-        if !default_policy {
+        let egress_rules = policy
+            .rules
+            .iter()
+            .filter(|r| r.direction == NetworkDirection::Egress)
+            .count();
+        let ebpf_only_candidate =
+            can_enforce_tap_policy_via_ebpf_only(self.inner.ebpf.is_ebpf_active(), egress_rules);
+        let mut ebpf_enforced_only = false;
+        if let Some(host_veth) = slot.attachment.host_veth.as_deref()
+            && self.inner.ebpf.is_ebpf_active()
+        {
+            if ebpf_only_candidate {
+                if self
+                    .inner
+                    .ebpf
+                    .apply_slot_policy(
+                        host_veth,
+                        policy,
+                        slot.attachment.guest_ip,
+                        slot.attachment.host_ip,
+                        None,
+                        Some(53),
+                    )
+                    .is_ok()
+                {
+                    ebpf_enforced_only = true;
+                }
+            } else {
+                let passthrough = NetworkPolicy {
+                    default_egress: NetworkAction::Allow,
+                    allow_private_ips: true,
+                    ..NetworkPolicy::default()
+                };
+                let _ = self.inner.ebpf.apply_slot_policy(
+                    host_veth,
+                    &passthrough,
+                    slot.attachment.guest_ip,
+                    slot.attachment.host_ip,
+                    None,
+                    Some(53),
+                );
+            }
+        }
+
+        if should_apply_tap_custom_nft(default_policy, ebpf_enforced_only) {
             if self.inner.config.backend == TapBackendKind::LinuxSystem
                 && let Err(err) = update_linux_pooled_slot_firewall(&slot.attachment, &ruleset)
             {
@@ -2586,6 +2679,21 @@ impl TapSlotPool {
             transparent,
             sandbox_dir,
         )?;
+        if let Some(host_veth) = attachment.host_veth.as_deref() {
+            let passthrough = NetworkPolicy {
+                default_egress: NetworkAction::Allow,
+                allow_private_ips: true,
+                ..NetworkPolicy::default()
+            };
+            let _ = self.inner.ebpf.apply_slot_policy(
+                host_veth,
+                &passthrough,
+                attachment.guest_ip,
+                attachment.host_ip,
+                None,
+                Some(53),
+            );
+        }
         let mut guard = self
             .inner
             .state
@@ -2608,7 +2716,20 @@ impl TapSlotPool {
     ///
     /// Returns an error if fencing the underlying TAP/veth fails.
     pub fn fence_slot(&self, attachment: &TapAttachment, sandbox_dir: &Path) -> Result<(), String> {
-        fence_tap_network(&self.inner.config, attachment, sandbox_dir)?;
+        let ebpf_fenced = attachment
+            .host_veth
+            .as_deref()
+            .is_some_and(|veth| self.inner.ebpf.try_fence_interface(veth));
+        if ebpf_fenced {
+            if sandbox_dir.exists() {
+                let _ = fs::write(
+                    sandbox_dir.join(EGRESS_FENCED_MARKER_FILENAME),
+                    format!("iface={} state=ebpf_fenced\n", attachment.host_iface_name()),
+                );
+            }
+        } else {
+            fence_tap_network(&self.inner.config, attachment, sandbox_dir)?;
+        }
         let mut guard = self
             .inner
             .state
@@ -2632,7 +2753,15 @@ impl TapSlotPool {
         policy: &NetworkPolicy,
         sandbox_dir: &Path,
     ) -> Result<(), String> {
-        unfence_tap_network(&self.inner.config, attachment, policy, sandbox_dir)?;
+        let ebpf_unfenced = attachment
+            .host_veth
+            .as_deref()
+            .is_some_and(|veth| self.inner.ebpf.try_unfence_interface(veth));
+        if ebpf_unfenced {
+            let _ = fs::remove_file(sandbox_dir.join(EGRESS_FENCED_MARKER_FILENAME));
+        } else {
+            unfence_tap_network(&self.inner.config, attachment, policy, sandbox_dir)?;
+        }
         let custom = !is_default_pool_policy(policy);
         let mut guard = self
             .inner
@@ -2649,6 +2778,9 @@ impl TapSlotPool {
         let _ = fs::remove_file(sandbox_dir.join(TAP_METADATA_FILENAME));
         let _ = fs::remove_file(sandbox_dir.join(NFTABLES_RULESET_FILENAME));
         let _ = fs::remove_file(sandbox_dir.join(EGRESS_FENCED_MARKER_FILENAME));
+        if let Some(host_veth) = attachment.host_veth.as_deref() {
+            let _ = self.inner.ebpf.try_reset_interface_fail_closed(host_veth);
+        }
 
         let mut slot = {
             let mut guard = self
@@ -2739,6 +2871,9 @@ fn allocate_and_create_slot(inner: &TapSlotPoolInner) -> Result<PooledSlot, Stri
             return Err(err);
         }
     }
+    if let Some(host_veth) = attachment.host_veth.as_deref() {
+        let _ = inner.ebpf.ensure_interface_attached(host_veth);
+    }
     let mut guard = inner
         .state
         .lock()
@@ -2815,6 +2950,9 @@ fn destroy_slots_outside_lock(inner: &TapSlotPoolInner, slots: Vec<PooledSlot>) 
         return;
     }
     for slot in &slots {
+        if let Some(host_veth) = slot.attachment.host_veth.as_deref() {
+            inner.ebpf.detach_interface(host_veth);
+        }
         if inner.config.backend == TapBackendKind::LinuxSystem {
             destroy_pooled_slot_kernel(&slot.attachment);
         }
@@ -2894,6 +3032,9 @@ fn refill_worker_loop(inner: &TapSlotPoolInner) {
             inflight_guard.disarm();
             if guard.shutdown {
                 drop(guard);
+                if let Some(host_veth) = slot.attachment.host_veth.as_deref() {
+                    inner.ebpf.detach_interface(host_veth);
+                }
                 if inner.config.backend == TapBackendKind::LinuxSystem {
                     destroy_pooled_slot_kernel(&slot.attachment);
                 }
@@ -4899,5 +5040,181 @@ ens4\t0000800A\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n";
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn tap_slot_pool_ebpf_tcx_plane_handles_acquire_fence_unfence_release_and_transparent_issue_105()
+     {
+        assert!(super::can_enforce_tap_policy_via_ebpf_only(
+            true,
+            MAX_EBPF_SLOT_RULES
+        ));
+        assert!(!super::can_enforce_tap_policy_via_ebpf_only(false, 0));
+        assert!(!super::can_enforce_tap_policy_via_ebpf_only(
+            true,
+            MAX_EBPF_SLOT_RULES + 1
+        ));
+        assert!(super::should_apply_tap_custom_nft(false, false));
+        assert!(!super::should_apply_tap_custom_nft(true, false));
+        assert!(!super::should_apply_tap_custom_nft(false, true));
+        assert!(!super::should_apply_tap_custom_nft(true, true));
+
+        let dir = std::env::temp_dir().join(format!("mabox-tap-ebpf-105-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let mut cfg = TapNetworkConfig {
+            backend: TapBackendKind::DryRun,
+            ..TapNetworkConfig::default()
+        };
+        cfg.pool.use_netns = true;
+        cfg.pool.new_slots_target = 0;
+        cfg.pool.reused_slots_capacity = 0;
+
+        let pool = TapSlotPool::new_with_ebpf_plane(
+            cfg.clone(),
+            EbpfFirewallPlane::new_dry_run(FirewallBackendMode::EbpfTc),
+        )
+        .expect("ebpf tap pool");
+        assert_eq!(pool.firewall_backend(), FirewallBackendMode::EbpfTc);
+
+        // Policy with exact 16 egress rules + 17 ingress-only rules: proves `<= 16` boundary AND
+        // `direction == Egress` filter (kills `<= -> >` and `== -> !=`!).
+        let mut custom_rules: Vec<NetworkRule> = (0..MAX_EBPF_SLOT_RULES)
+            .map(|i| NetworkRule {
+                direction: NetworkDirection::Egress,
+                action: NetworkAction::Allow,
+                cidr: format!("8.8.8.{i}/32"),
+                port_start: 443,
+                port_end: 443,
+                protocol: "tcp".to_owned(),
+            })
+            .collect();
+        for i in 0..=MAX_EBPF_SLOT_RULES {
+            custom_rules.push(NetworkRule {
+                direction: NetworkDirection::Ingress,
+                action: NetworkAction::Allow,
+                cidr: format!("198.51.100.{i}/32"),
+                port_start: 80,
+                port_end: 80,
+                protocol: "tcp".to_owned(),
+            });
+        }
+        let custom_policy = NetworkPolicy {
+            default_egress: NetworkAction::Deny,
+            rules: custom_rules,
+            ..NetworkPolicy::default()
+        };
+        let att = pool
+            .acquire(&custom_policy, &dir)
+            .expect("acquire custom policy via eBPF");
+        assert_eq!(pool.stats().firewall_mutations, 0);
+        assert_eq!(pool.ebpf_stats().policy_updates, 1);
+        let host_veth_1 = att.host_veth.as_deref().expect("host_veth");
+        let cached_1 = pool
+            .inner
+            .ebpf
+            .cached_policy(host_veth_1)
+            .expect("cached policy 1");
+        assert_eq!(cached_1.rule_count, 16);
+        assert_eq!(cached_1.default_egress_allow, 0);
+
+        // O(1) eBPF fence & unfence
+        pool.fence_slot(&att, &dir).expect("ebpf fence");
+        let marker = fs::read_to_string(dir.join(EGRESS_FENCED_MARKER_FILENAME)).unwrap();
+        assert!(marker.contains("state=ebpf_fenced"));
+        assert_eq!(pool.ebpf_stats().fence_updates, 1);
+
+        pool.unfence_slot(&att, &custom_policy, &dir)
+            .expect("ebpf unfence");
+        assert!(!dir.join(EGRESS_FENCED_MARKER_FILENAME).exists());
+        assert_eq!(pool.ebpf_stats().unfence_updates, 1);
+
+        // Transparent egress updates eBPF to IMDS+fence pass-through (default_allow=1, allow_private=1)
+        // while installing nftables TPROXY.
+        pool.apply_transparent_egress(
+            &att,
+            &custom_policy,
+            crate::engine_kit::TransparentEgressPorts {
+                tproxy_port: 15001,
+                dns_port: 15053,
+                fwmark: 0x100,
+                route_table: 100,
+            },
+            &dir,
+        )
+        .expect("apply transparent egress");
+        assert_eq!(pool.ebpf_stats().policy_updates, 2);
+        assert_eq!(pool.stats().firewall_mutations, 1);
+        let cached_tp = pool
+            .inner
+            .ebpf
+            .cached_policy(host_veth_1)
+            .expect("cached transparent policy");
+        assert_eq!(cached_tp.default_egress_allow, 1);
+        assert_eq!(cached_tp.allow_private_ips, 1);
+
+        // > 16 egress rules fall back cleanly to nftables while preserving eBPF IMDS+fence pass-through.
+        let big_policy = NetworkPolicy {
+            default_egress: NetworkAction::Deny,
+            rules: (0..=MAX_EBPF_SLOT_RULES)
+                .map(|i| NetworkRule {
+                    direction: NetworkDirection::Egress,
+                    action: NetworkAction::Allow,
+                    cidr: format!("203.0.113.{i}/32"),
+                    port_start: 443,
+                    port_end: 443,
+                    protocol: "tcp".to_owned(),
+                })
+                .collect(),
+            ..NetworkPolicy::default()
+        };
+        let dir2 = dir.join("big");
+        fs::create_dir_all(&dir2).expect("mkdir big");
+        let att2 = pool
+            .acquire(&big_policy, &dir2)
+            .expect("acquire >16 rules fallback");
+        assert_eq!(pool.stats().firewall_mutations, 2);
+        assert_eq!(pool.ebpf_stats().policy_updates, 3);
+        let host_veth_2 = att2.host_veth.as_deref().expect("host_veth 2");
+        let cached_2 = pool
+            .inner
+            .ebpf
+            .cached_policy(host_veth_2)
+            .expect("cached fallback policy");
+        assert_eq!(cached_2.default_egress_allow, 1);
+        assert_eq!(cached_2.allow_private_ips, 1);
+
+        pool.release(&att, &dir);
+        pool.release(&att2, &dir2);
+        assert_eq!(pool.ebpf_stats().release_resets, 2);
+        pool.shutdown();
+        assert_eq!(pool.ebpf_stats().attached_interfaces, 0);
+
+        let nft_pool = TapSlotPool::new(cfg).expect("nft tap pool");
+        assert_eq!(nft_pool.firewall_backend(), FirewallBackendMode::Nftables);
+        assert_eq!(
+            nft_pool.ebpf_stats().backend_mode,
+            FirewallBackendMode::Nftables
+        );
+        let dir3 = dir.join("nft");
+        fs::create_dir_all(&dir3).expect("mkdir nft");
+        let nft_att = nft_pool
+            .acquire(&custom_policy, &dir3)
+            .expect("acquire nft fallback");
+        assert_eq!(nft_pool.stats().firewall_mutations, 1);
+        nft_pool
+            .fence_slot(&nft_att, &dir3)
+            .expect("nft fallback fence");
+        let nft_marker = fs::read_to_string(dir3.join(EGRESS_FENCED_MARKER_FILENAME)).unwrap();
+        assert!(nft_marker.contains("state=down"));
+        nft_pool
+            .unfence_slot(&nft_att, &custom_policy, &dir3)
+            .expect("nft fallback unfence");
+        nft_pool.release(&nft_att, &dir3);
+        nft_pool.shutdown();
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

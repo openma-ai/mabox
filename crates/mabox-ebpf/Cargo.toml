@@ -1,0 +1,25 @@
+[package]
+name = "mabox-ebpf"
+version = "0.1.0"
+description = "Pure-Rust Linux eBPF TCX + BPF HashMap O(1) sandbox firewall and atomic egress fencing for mabox"
+readme = "../../README.md"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+mabox-control = { path = "../mabox-control", version = "0.1.0" }
+serde = { version = "1", features = ["derive"] }
+tracing = "0.1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[lints.rust]
+unsafe_code = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(mutants)'] }
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"

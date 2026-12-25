@@ -10,6 +10,7 @@ license.workspace = true
 [dependencies]
 mabox-control = { path = "../mabox-control", version = "0.1.0" }
 mabox-core = { path = "../mabox-core", version = "0.1.0" }
+mabox-ebpf = { path = "../mabox-ebpf", version = "0.1.0" }
 mabox-firecracker = { path = "../mabox-firecracker", version = "0.1.0" }
 mabox-oci = { path = "../mabox-oci", version = "0.1.0" }
 mabox-protocol = { path = "../mabox-protocol", version = "0.1.0" }

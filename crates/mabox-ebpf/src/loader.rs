@@ -202,6 +202,7 @@ mod linux_bpf {
 
     /// Holds live kernel BPF objects for one host firewall plane:
     /// one `BPF_MAP_TYPE_HASH` + two immutable `BPF_PROG_TYPE_SCHED_CLS` programs.
+    #[allow(clippy::struct_field_names)]
     pub(super) struct KernelEbpfPlane {
         policy_map_fd: OwnedFd,
         ingress_prog_fd: OwnedFd,

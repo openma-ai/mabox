@@ -592,13 +592,14 @@ fn cmd_doctor(json_output: bool) -> Result<(), String> {
     println!("mabox host diagnostics ({}/{})", report.os, report.arch);
     if report.host_kernel.version.is_some() {
         println!(
-            "  Host Linux kernel:    {} (min_supported={} full_feature={} recommended={} uffdio_continue={} ublk_send_zc={} fuse_passthrough={})",
+            "  Host Linux kernel:    {} (min_supported={} full_feature={} recommended={} uffdio_continue={} ublk_send_zc={} ublk_zero_copy={} fuse_passthrough={})",
             report.host_kernel.version_label(),
             report.host_kernel.meets_min_supported,
             report.host_kernel.meets_full_feature,
             report.host_kernel.meets_recommended,
             report.host_kernel.supports_uffdio_continue,
             report.host_kernel.supports_ublk_and_send_zc,
+            report.host_kernel.supports_ublk_zero_copy,
             report.host_kernel.supports_fuse_passthrough,
         );
     }

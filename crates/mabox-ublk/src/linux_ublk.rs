@@ -3319,20 +3319,22 @@ mod tests {
 
             // 2. 128 KiB QD=1 R/W (1,000 write + 1,000 read = 256 MiB)
             let chunk_128k = 128 * 1024;
-            let mut big_w_raw = vec![0x7E_u8; chunk_128k + COW_BLOCK_BYTES];
-            let mut big_r_raw = vec![0_u8; chunk_128k + COW_BLOCK_BYTES];
-            let big_w = aligned_slice_mut(&mut big_w_raw, chunk_128k);
-            let big_r = aligned_slice_mut(&mut big_r_raw, chunk_128k);
+            let mut write_slab = vec![0x7E_u8; chunk_128k + COW_BLOCK_BYTES];
+            let mut read_slab = vec![0_u8; chunk_128k + COW_BLOCK_BYTES];
+            let write_buf = aligned_slice_mut(&mut write_slab, chunk_128k);
+            let read_buf = aligned_slice_mut(&mut read_slab, chunk_128k);
             let ops_128k = 1_000_usize;
             let t1 = Instant::now();
             for i in 0..ops_128k {
                 let slot = (i * 13) % 128;
                 let off = (slot * chunk_128k) as u64;
-                big_w[0] = u8::try_from(i & 0xff).unwrap_or(0);
-                blk.write_all_at(big_w, off).expect("O_DIRECT 128K write");
-                blk.read_exact_at(big_r, off).expect("O_DIRECT 128K read");
-                assert_eq!(big_r[0], big_w[0]);
-                assert_eq!(big_r[chunk_128k - 1], 0x7E);
+                write_buf[0] = u8::try_from(i & 0xff).unwrap_or(0);
+                blk.write_all_at(write_buf, off)
+                    .expect("O_DIRECT 128K write");
+                blk.read_exact_at(read_buf, off)
+                    .expect("O_DIRECT 128K read");
+                assert_eq!(read_buf[0], write_buf[0]);
+                assert_eq!(read_buf[chunk_128k - 1], 0x7E);
             }
             let elapsed_128k = t1.elapsed();
 
@@ -3368,11 +3370,11 @@ mod tests {
             for tid in 0..8_usize {
                 let b = Arc::clone(&blk);
                 h128.push(std::thread::spawn(move || {
-                    let mut w_raw =
+                    let mut write_backing =
                         vec![u8::try_from(0x50 + tid).unwrap_or(0); chunk_128k + COW_BLOCK_BYTES];
-                    let mut r_raw = vec![0_u8; chunk_128k + COW_BLOCK_BYTES];
-                    let w = aligned_slice_mut(&mut w_raw, chunk_128k);
-                    let r = aligned_slice_mut(&mut r_raw, chunk_128k);
+                    let mut read_backing = vec![0_u8; chunk_128k + COW_BLOCK_BYTES];
+                    let w = aligned_slice_mut(&mut write_backing, chunk_128k);
+                    let r = aligned_slice_mut(&mut read_backing, chunk_128k);
                     for j in 0..256_usize {
                         let slot = tid * 16 + (j % 16);
                         let off = (slot * chunk_128k) as u64;

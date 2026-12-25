@@ -226,8 +226,7 @@ pub fn resolve_crun_dev_state_dir(
     #[cfg(target_os = "linux")]
     {
         let is_root = fs::read_to_string("/proc/self/status")
-            .ok()
-            .is_some_and(|raw| parse_proc_status_effective_uid_is_root(&raw));
+            .is_ok_and(|raw| parse_proc_status_effective_uid_is_root(&raw));
         let issue = find_non_traversable_userns_ancestor(state_dir);
         resolve_crun_dev_state_dir_with_probe(
             state_dir,

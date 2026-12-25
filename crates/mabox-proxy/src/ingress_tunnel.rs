@@ -2262,23 +2262,50 @@ pub struct WorkerTunnelConfig {
     pub reconnect_delay: Duration,
 }
 
+/// Minimum healthy tunnel lifetime required before resetting reconnect backoff.
+const TUNNEL_HEALTHY_SESSION_RESET: Duration = Duration::from_secs(5);
+
+/// Computes bounded jittered exponential backoff delay for worker reverse-tunnel
+/// reconnect attempts (Issue #145).
+#[must_use]
+pub fn compute_tunnel_reconnect_delay(
+    base: Duration,
+    consecutive_failures: u32,
+    jitter_seed: u64,
+) -> Duration {
+    let base_ms = u64::try_from(base.as_millis()).unwrap_or(1_000).max(1);
+    let max_ms = base_ms.saturating_mul(16).max(30_000);
+    let delay_ms = mabox_core::fsm::autoscaler::compute_jittered_backoff_ms(
+        base_ms,
+        max_ms,
+        consecutive_failures,
+        jitter_seed,
+    );
+    Duration::from_millis(delay_ms)
+}
+
 /// Runs a persistent auto-reconnecting worker reverse-tunnel client until `shutdown_rx` fires.
 pub async fn run_worker_tunnel_loop(
     config: WorkerTunnelConfig,
     registry: Arc<WorkerIngressRegistry>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    let mut consecutive_failures: u32 = 0;
+    let mut attempt_seq: u64 = 0;
     loop {
         if *shutdown_rx.borrow() || registry.is_draining() {
             return;
         }
+        attempt_seq = attempt_seq.wrapping_add(1);
         let connect_fut = TcpStream::connect(&config.edge_tunnel_addr);
         let stream = tokio::select! {
             _ = shutdown_rx.changed() => return,
             res = timeout(TUNNEL_AUTH_TIMEOUT, connect_fut) => res,
         };
+        let mut healthy_session = false;
         if let Ok(Ok(tcp)) = stream {
             let _ = tcp.set_nodelay(true);
+            let started = std::time::Instant::now();
             let _ = serve_worker_tunnel_connection(
                 tcp,
                 &config.node_id,
@@ -2288,13 +2315,28 @@ pub async fn run_worker_tunnel_loop(
                 shutdown_rx.clone(),
             )
             .await;
+            if started.elapsed() >= TUNNEL_HEALTHY_SESSION_RESET {
+                healthy_session = true;
+            }
         }
         if registry.is_draining() {
             return;
         }
+        let delay = if healthy_session {
+            consecutive_failures = 0;
+            config.reconnect_delay
+        } else {
+            let d = compute_tunnel_reconnect_delay(
+                config.reconnect_delay,
+                consecutive_failures,
+                attempt_seq,
+            );
+            consecutive_failures = consecutive_failures.saturating_add(1);
+            d
+        };
         tokio::select! {
             _ = shutdown_rx.changed() => return,
-            () = tokio::time::sleep(config.reconnect_delay) => {}
+            () = tokio::time::sleep(delay) => {}
         }
     }
 }
@@ -4117,5 +4159,21 @@ mod tests {
         let _ = shutdown_tx.send(true);
         worker_task.abort();
         echo_task.abort();
+    }
+
+    #[test]
+    fn compute_tunnel_reconnect_delay_applies_bounded_jittered_backoff_issue_145() {
+        let base = Duration::from_millis(200);
+        let d0 = compute_tunnel_reconnect_delay(base, 0, 0);
+        let d1 = compute_tunnel_reconnect_delay(base, 1, 0);
+        let d2 = compute_tunnel_reconnect_delay(base, 2, 0);
+        assert_eq!(d0, Duration::from_millis(200));
+        assert_eq!(d1, Duration::from_millis(400));
+        assert_eq!(d2, Duration::from_millis(800));
+        // Jitter adds within [0, clamped/4] while staying <= max_ms (30s).
+        let d0_jitter = compute_tunnel_reconnect_delay(base, 0, 50);
+        assert!(d0_jitter > d0 && d0_jitter <= Duration::from_millis(250));
+        let d_cap = compute_tunnel_reconnect_delay(base, 30, 999_999);
+        assert_eq!(d_cap, Duration::from_secs(30));
     }
 }

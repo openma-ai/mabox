@@ -575,14 +575,21 @@ pub fn evaluate_rollout_slo(
         if !matches!(op.phase, OperationPhase::Succeeded | OperationPhase::Failed) {
             continue;
         }
-        // Exclude historical operations that completed before this rollout started when
-        // audit timestamps are available for the operation.
-        if let Some(&op_at) = op_latest_at.get(op.id.as_str())
+        // Exclude historical operations that completed before this rollout started using
+        // persisted `terminal_at_unix_ms` (works with `external_audit_sink`) or audit fallback.
+        let op_at = op
+            .terminal_at_unix_ms
+            .or_else(|| op_latest_at.get(op.id.as_str()).copied());
+        if let Some(op_at) = op_at
             && op_at < rollout.created_unix_ms
         {
             continue;
         }
-        let on_v_new = v_new_sandboxes.contains(&(op.tenant.as_str(), op.sandbox.as_str()));
+        let on_v_new = op
+            .node_id
+            .as_deref()
+            .is_some_and(|n| v_new_nodes.contains(n))
+            || v_new_sandboxes.contains(&(op.tenant.as_str(), op.sandbox.as_str()));
         if !on_v_new {
             continue;
         }
@@ -592,8 +599,10 @@ pub fn evaluate_rollout_slo(
         }
     }
 
-    // Count unexpected v_new restarts / fail-closed reattach events since rollout started.
-    let mut v_new_unexpected_restarts = 0_u64;
+    // Count unexpected v_new restarts / fail-closed reattach events since rollout started,
+    // combining persisted node counters (independent of in-memory `audit_events` when
+    // `external_audit_sink` is active) with any audit records without double-counting.
+    let mut audit_restarts_by_node: HashMap<&str, u64> = HashMap::new();
     for event in &state.audit_events {
         if event.at_unix_ms < rollout.created_unix_ms {
             continue;
@@ -606,10 +615,40 @@ pub fn evaluate_rollout_slo(
                 .get("failed_closed_count")
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(0);
-            v_new_unexpected_restarts = v_new_unexpected_restarts.saturating_add(failed_closed);
+            let entry = audit_restarts_by_node
+                .entry(event.sandbox.as_str())
+                .or_insert(0);
+            *entry = entry.saturating_add(failed_closed);
         } else if event.action == "node.restarted" && v_new_nodes.contains(event.sandbox.as_str()) {
-            v_new_unexpected_restarts = v_new_unexpected_restarts.saturating_add(1);
+            let entry = audit_restarts_by_node
+                .entry(event.sandbox.as_str())
+                .or_insert(0);
+            *entry = entry.saturating_add(1);
         }
+    }
+    let mut persisted_restarts_by_node: HashMap<&str, u64> = HashMap::new();
+    for node in &state.nodes {
+        if v_new_nodes.contains(node.id.as_str())
+            && node.unexpected_restart_count > 0
+            && node
+                .last_unexpected_restart_unix_ms
+                .is_some_and(|ts| ts >= rollout.created_unix_ms)
+        {
+            persisted_restarts_by_node.insert(node.id.as_str(), node.unexpected_restart_count);
+        }
+    }
+    let mut v_new_unexpected_restarts = 0_u64;
+    for node_id in &v_new_nodes {
+        let audit_n = audit_restarts_by_node
+            .get(node_id.as_str())
+            .copied()
+            .unwrap_or(0);
+        let persisted_n = persisted_restarts_by_node
+            .get(node_id.as_str())
+            .copied()
+            .unwrap_or(0);
+        v_new_unexpected_restarts =
+            v_new_unexpected_restarts.saturating_add(audit_n.max(persisted_n));
     }
 
     // Check Golden Snapshot re-bake gate if target release introduces a compat class.
@@ -1467,5 +1506,100 @@ mod tests {
                 .lifecycle_state,
             NodeLifecycleState::Active
         );
+    }
+
+    #[test]
+    fn evaluate_rollout_slo_and_prune_history_work_without_in_memory_audit_events_issue_145() {
+        let mut state = ControlState::default();
+        state.nodes.push(crate::PersistedNode {
+            id: "v2-node-1".to_owned(),
+            last_heartbeat_unix_ms: 5_000,
+            capacity_cpu: 8,
+            capacity_memory_mib: 16_384,
+            physical_cpu: 8,
+            physical_memory_mib: 16_384,
+            host_memory_used_pct: 20,
+            host_cpu_used_pct: 20,
+            preempting: false,
+            pool: "default".to_owned(),
+            availability_zone: None,
+            role: crate::NodeRole::Compute,
+            active_ingress_sandboxes: Vec::new(),
+            cached_artifacts: Vec::new(),
+            peer_advertise_addr: None,
+            mesh_advertise_addr: None,
+            release_id: "v2".to_owned(),
+            agent_version: "0.2.0".to_owned(),
+            supported_compat_classes: Vec::new(),
+            lifecycle_state: NodeLifecycleState::Active,
+            drain_reason: None,
+            drain_deadline_unix_ms: None,
+            reattach_capable: true,
+            isolation_classes: Vec::new(),
+            capabilities: Vec::new(),
+            capacity_cpu_millicores: 8_000,
+            capacity_gpus: 0,
+            gpu_model: None,
+            gpu_vram_mib: 0,
+            cuda_driver_version: None,
+            gpu_arch: None,
+            cuda_checkpoint_available: false,
+            trusted_tenant_scope: None,
+            host_zram: None,
+            attestation_public_key: None,
+            unexpected_restart_count: 2,
+            last_unexpected_restart_unix_ms: Some(2_500),
+        });
+        // Zero audit_events (simulating external_audit_sink), operations carry terminal_at_unix_ms + node_id.
+        state.operations.push(crate::PersistedOperation {
+            id: "op-old".to_owned(),
+            kind: OperationKind::Start,
+            tenant: "acme".to_owned(),
+            sandbox: "sb-old".to_owned(),
+            phase: OperationPhase::Failed,
+            generation: 1,
+            fence_token: 1,
+            command: None,
+            error: Some("old pre-rollout failure".to_owned()),
+            terminal_at_unix_ms: Some(500),
+            node_id: Some("v2-node-1".to_owned()),
+        });
+        state.operations.push(crate::PersistedOperation {
+            id: "op-new-fail".to_owned(),
+            kind: OperationKind::Start,
+            tenant: "acme".to_owned(),
+            sandbox: "sb-new".to_owned(),
+            phase: OperationPhase::Failed,
+            generation: 1,
+            fence_token: 1,
+            command: None,
+            error: Some("post-rollout failure".to_owned()),
+            terminal_at_unix_ms: Some(2_200),
+            node_id: Some("v2-node-1".to_owned()),
+        });
+        assert_eq!(state.audit_events.len(), 0);
+
+        let mut ro = sample_rollout_record(RolloutStrategy::SurgeAndDrain);
+        ro.created_unix_ms = 2_000;
+        ro.slo_guardrails.min_sample_ops = 1;
+        ro.slo_guardrails.max_start_restore_error_bps = 100;
+        ro.slo_guardrails.max_unexpected_restarts = 1;
+        ro.slo_guardrails.require_golden_rebake = false;
+
+        let slo = evaluate_rollout_slo(&state, &ro, None, 3_000);
+        // op-old (at 500 < created_unix_ms 2000) is excluded; op-new-fail is attributed via op.node_id!
+        assert_eq!(slo.v_new_ops_total, 1);
+        assert_eq!(slo.v_new_ops_failed, 1);
+        assert_eq!(slo.v_new_unexpected_restarts, 2);
+        assert!(slo.should_rollback);
+
+        // ControlPlane::prune_history reclaims op-old (terminal_at 500 < cutoff 1000) with empty audit_events!
+        let mut store = crate::MemoryStore::default();
+        crate::ControlStore::save(&mut store, &state).expect("save");
+        let mut plane = crate::ControlPlane::new(store);
+        let pruned = plane.prune_history(None, Some(1_000), 100).expect("prune");
+        assert_eq!(pruned.operations_deleted, 1);
+        assert_eq!(plane.state().expect("st").operations.len(), 1);
+        assert_eq!(plane.state().expect("st").operations[0].id, "op-new-fail");
     }
 }

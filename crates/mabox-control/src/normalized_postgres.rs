@@ -7590,6 +7590,8 @@ pub(crate) fn decode_operation(row: &Row, offset: usize) -> Result<PersistedOper
         fence_token,
         command: command.map(|value| value.0),
         error,
+        terminal_at_unix_ms: None,
+        node_id: None,
     })
 }
 
@@ -7703,6 +7705,8 @@ fn decode_node(row: &Row) -> Result<PersistedNode, StoreError> {
             .ok()
             .flatten()
             .map(|v| v.0),
+        unexpected_restart_count: 0,
+        last_unexpected_restart_unix_ms: None,
     })
 }
 

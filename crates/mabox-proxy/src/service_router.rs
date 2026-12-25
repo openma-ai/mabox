@@ -53,6 +53,13 @@ pub const DEFAULT_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Default TTL for per-replica draining tombstones retained in [`ServiceRouter`]
 /// before reaping `draining`, `pool`'s draining set, and zero-count `inflight` entries.
 pub const DEFAULT_DRAINING_TOMBSTONE_TTL: Duration = Duration::from_secs(300);
+/// Opportunistic threshold above which `ServiceRouter` sweeps zero-count idle
+/// `inflight` replica counters for vanished ephemeral replicas (Issue #145).
+const DEFAULT_INFLIGHT_PRUNE_THRESHOLD: usize = 1_024;
+
+const fn default_active_edge_count() -> u32 {
+    1
+}
 
 /// Wire representation of `ServiceTrafficTarget` returned by `mabox-control`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -123,6 +130,10 @@ pub struct ServiceRouteInfo {
     /// Gateway-injected 256-bit hex per-tenant cache salt for `Shared` services (`INV-S37`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant_cache_salt: Option<String>,
+    /// Number of currently healthy active-active Edge proxies serving this pool
+    /// (`local_soft_cap = ceil(target / active_edge_count)`, Issue #145).
+    #[serde(default = "default_active_edge_count")]
+    pub active_edge_count: u32,
 }
 
 /// Derives a deterministic 256-bit (64 lowercase hex chars) per-tenant
@@ -171,6 +182,17 @@ pub fn derive_tenant_cache_salt(
 }
 
 impl ServiceRouteInfo {
+    /// Returns the effective active Edge count (`>= 1`) for `local_soft_cap`
+    /// calculation across active-active Edge deployments.
+    #[must_use]
+    pub const fn active_edge_count(&self) -> u32 {
+        if self.active_edge_count == 0 {
+            1
+        } else {
+            self.active_edge_count
+        }
+    }
+
     /// Finds a revision entry by `revision_id`.
     #[must_use]
     pub fn revision(&self, revision_id: &str) -> Option<&ServiceRevisionTarget> {
@@ -453,6 +475,9 @@ impl ServiceRouter {
             cached_at: Instant::now(),
         };
         let _ = self.route_cache.insert(key, entry);
+        if self.inflight.pin().len() > DEFAULT_INFLIGHT_PRUNE_THRESHOLD {
+            let _ = self.prune_idle_inflight();
+        }
     }
 
     /// Looks up a fresh cached [`ServiceRouteInfo`] for `host` (stripping `:port`).
@@ -549,6 +574,38 @@ impl ServiceRouter {
             }
         }
         pruned
+    }
+
+    /// Reaps stale zero-count, unreferenced entries from `inflight` across all
+    /// replicas (even ones that vanished without a `FRAME_REPLICA_DRAINING`
+    /// tombstone) so long-running Edge proxies never leak replica IDs (Issue #145).
+    pub fn prune_idle_inflight(&self) -> usize {
+        let inflight_guard = self.inflight.pin();
+        let candidates: Vec<String> = inflight_guard
+            .iter()
+            .filter(|(_, counter)| {
+                counter.load(Ordering::Acquire) == 0 && Arc::strong_count(counter) == 1
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut removed = 0;
+        for id in candidates {
+            if matches!(
+                inflight_guard.compute(id, |entry| match entry {
+                    Some((_, counter))
+                        if counter.load(Ordering::Acquire) == 0
+                            && Arc::strong_count(counter) == 1 =>
+                    {
+                        papaya::Operation::Remove
+                    }
+                    _ => papaya::Operation::Abort(()),
+                }),
+                papaya::Compute::Removed(_, _)
+            ) {
+                removed += 1;
+            }
+        }
+        removed
     }
 
     /// Number of currently stored draining replica tombstones.
@@ -1472,5 +1529,66 @@ mod tests {
             assert_eq!(cas_router.replica_inflight("sb-single-hot"), 1);
             drop(outcomes);
         }
+    }
+
+    #[test]
+    fn prune_idle_inflight_and_active_edge_count_issue_145() {
+        let route_zero = ServiceRouteInfo {
+            tenant: "acme".to_owned(),
+            service_id: "svc".to_owned(),
+            pool: "default".to_owned(),
+            host: "svc.acme.mabox.dev".to_owned(),
+            route_version: 1,
+            auth_mode: "public".to_owned(),
+            traffic: Vec::new(),
+            revisions: Vec::new(),
+            tenancy_mode: ServiceTenancyMode::Dedicated,
+            tenant_cache_salt: None,
+            active_edge_count: 0,
+        };
+        assert_eq!(route_zero.active_edge_count(), 1);
+        let mut route_multi = route_zero;
+        route_multi.active_edge_count = 4;
+        assert_eq!(route_multi.active_edge_count(), 4);
+
+        let router = ServiceRouter::default();
+        let rev = ServiceRevisionTarget {
+            revision_id: "rev-1".to_owned(),
+            port: 8080,
+            target_concurrency: 10,
+            hard_concurrency: 20,
+            min_replicas: 1,
+            max_replicas: 2,
+            cold_start_timeout_ms: 1_000,
+            request_timeout_ms: 1_000,
+            connection_parking: mabox_core::ConnectionParkingConfig::default(),
+            replicas: vec![
+                ServiceReplicaTarget {
+                    sandbox_id: "sb-idle".to_owned(),
+                    node_id: Some("n-1".to_owned()),
+                    isolation_class: "micro_vm".to_owned(),
+                    health_state: "ready".to_owned(),
+                    last_active_unix_ms: 1_000,
+                },
+                ServiceReplicaTarget {
+                    sandbox_id: "sb-busy".to_owned(),
+                    node_id: Some("n-1".to_owned()),
+                    isolation_class: "micro_vm".to_owned(),
+                    health_state: "ready".to_owned(),
+                    last_active_unix_ms: 1_000,
+                },
+            ],
+        };
+        let empty = HashSet::new();
+        let l1 = router.select_replica(&rev, 1, &empty);
+        drop(l1);
+        let mut excl = HashSet::new();
+        excl.insert("sb-idle".to_owned());
+        let _l2 = router.select_replica(&rev, 1, &excl);
+        assert_eq!(router.inflight_entries_len(), 2);
+        // Reaps sb-idle (0 inflight, no lease) without touching sb-busy (active lease).
+        assert_eq!(router.prune_idle_inflight(), 1);
+        assert_eq!(router.inflight_entries_len(), 1);
+        assert_eq!(router.replica_inflight("sb-busy"), 1);
     }
 }

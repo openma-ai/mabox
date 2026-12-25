@@ -14,6 +14,7 @@
 //!   the VFS engine delegate core transition decisions here rather than
 //!   duplicating ad-hoc condition branches.
 
+pub mod autoscaler;
 pub mod buildkit_sandbox;
 pub mod checkpoint;
 pub mod evacuate_hydrate;

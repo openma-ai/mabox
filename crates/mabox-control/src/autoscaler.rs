@@ -28,7 +28,10 @@ use crate::{
 const DEFAULT_IDLE_COOLDOWN_MS: u64 = 300_000;
 const DEFAULT_NODE_VCPU: u32 = 8;
 const DEFAULT_NODE_MEMORY_MIB: u64 = 16_384;
-const DEFAULT_SCALE_UP_UTILIZATION_PCT: u8 = 80;
+const DEFAULT_SCALE_UP_UTILIZATION_PCT: u8 =
+    mabox_core::fsm::autoscaler::DEFAULT_SCALE_UP_UTILIZATION_PCT;
+const DEFAULT_SCALE_DOWN_HYSTERESIS_PCT: u8 =
+    mabox_core::fsm::autoscaler::DEFAULT_SCALE_DOWN_HYSTERESIS_PCT;
 const DEFAULT_MAX_HOST_MEMORY_USED_PCT: u8 = 80;
 const DEFAULT_MAX_HOST_CPU_USED_PCT: u8 = 80;
 const DEFAULT_GCE_API_BASE: &str = "https://compute.googleapis.com";
@@ -44,6 +47,10 @@ const fn default_true() -> bool {
 
 const fn default_scale_up_utilization_pct() -> u8 {
     DEFAULT_SCALE_UP_UTILIZATION_PCT
+}
+
+const fn default_scale_down_hysteresis_pct() -> u8 {
+    DEFAULT_SCALE_DOWN_HYSTERESIS_PCT
 }
 
 const fn default_max_host_memory_used_pct() -> u8 {
@@ -166,6 +173,12 @@ pub struct AutoscalerPolicy {
     /// `HighDensity` mode.
     #[serde(default = "default_scale_up_utilization_pct")]
     pub scale_up_utilization_pct: u8,
+    /// Post-termination utilization hysteresis band (`0..=100`, default `15`):
+    /// idle scale-down is blocked whenever removing a worker would leave fleet
+    /// utilization at or above `scale_up_utilization_pct - scale_down_hysteresis_pct`
+    /// (`INV-S42`, Issue #145).
+    #[serde(default = "default_scale_down_hysteresis_pct")]
+    pub scale_down_hysteresis_pct: u8,
     /// Declarative oversubscription density policy (`strict`, `mild_sponge`, `high_density`).
     #[serde(default)]
     pub oversubscription_mode: OversubscriptionMode,
@@ -213,6 +226,27 @@ pub struct AutoscalerPolicy {
 }
 
 impl AutoscalerPolicy {
+    /// Validates cross-field autoscaler bounds fail-closed (`INV-S42`, Issue #145).
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive diagnostic message when watermarks, hysteresis,
+    /// node count range, or unit worker capacities are invalid.
+    pub fn validate(&self) -> Result<(), String> {
+        mabox_core::fsm::autoscaler::AutoscalerHysteresisConfig {
+            min_nodes: self.min_nodes,
+            max_nodes: self.max_nodes,
+            node_vcpu: self.node_vcpu,
+            node_memory_mib: self.node_memory_mib,
+            scale_up_utilization_pct: self.scale_up_utilization_pct,
+            scale_down_hysteresis_pct: self.scale_down_hysteresis_pct,
+            max_host_memory_used_pct: self.max_host_memory_used_pct,
+            max_host_cpu_used_pct: self.max_host_cpu_used_pct,
+        }
+        .validate()
+        .map_err(str::to_owned)
+    }
+
     /// Returns whether rebalance planning is enabled for `pool`.
     #[must_use]
     pub fn rebalance_enabled_for_pool(&self, pool: &str) -> bool {
@@ -304,6 +338,7 @@ impl Default for AutoscalerPolicy {
             headroom_gpus: 0,
             enable_defrag: true,
             scale_up_utilization_pct: DEFAULT_SCALE_UP_UTILIZATION_PCT,
+            scale_down_hysteresis_pct: DEFAULT_SCALE_DOWN_HYSTERESIS_PCT,
             oversubscription_mode: OversubscriptionMode::MildSponge,
             scale_up_on_overcommit: true,
             enable_rebalance: true,
@@ -581,6 +616,7 @@ pub struct AutoscalerState {
 }
 
 const BOOT_GRACE_MS: u64 = 60_000;
+type EligibleIdleEntry = (bool, u64, String, u32, u64, u32, u64, u64, u64);
 
 fn instance_name_matches_pool(name: &str, pool: &str) -> bool {
     if pool.is_empty() {
@@ -891,10 +927,19 @@ impl AutoscalerState {
         // Simulate bin-packing pending sandboxes onto existing slots to catch
         // fragmentation and GPU slot exhaustion where CPU/RAM headroom exists
         // but no single worker has contiguous CPU/RAM/GPU capacity.
+        // Guard against oversized unschedulable sandboxes exceeding a single
+        // unit worker VM's `(node_vcpu, node_memory_mib, node_gpus)` so they
+        // never trigger runaway scale-up to `max_nodes` (INV-S42).
+        let unit_vcpu = policy.node_vcpu.max(1);
+        let single_node_mem = policy.node_memory_mib.max(1);
         let mut unfit_count: usize = 0;
         let mut unfit_cpu: u64 = 0;
         let mut unfit_mem: u64 = 0;
         let mut unfit_gpus: u64 = 0;
+        let mut oversized_pending_cpu: u64 = 0;
+        let mut oversized_pending_mem: u64 = 0;
+        let mut oversized_pending_gpus: u64 = 0;
+        let mut schedulable_pending_count: usize = 0;
         for &(need_cpu, need_mem, need_gpu) in &pending_sandboxes {
             if let Some((slot_idx, _)) = sim_slots
                 .iter()
@@ -909,13 +954,29 @@ impl AutoscalerState {
                 sim_slots[slot_idx].0 = sim_slots[slot_idx].0.saturating_sub(need_cpu);
                 sim_slots[slot_idx].1 = sim_slots[slot_idx].1.saturating_sub(need_mem);
                 sim_slots[slot_idx].2 = sim_slots[slot_idx].2.saturating_sub(need_gpu);
-            } else {
+                schedulable_pending_count += 1;
+            } else if mabox_core::fsm::autoscaler::is_sandbox_schedulable_on_unit_node(
+                need_cpu,
+                need_mem,
+                need_gpu,
+                unit_vcpu,
+                single_node_mem,
+                policy.node_gpus,
+            ) {
+                schedulable_pending_count += 1;
                 unfit_count += 1;
                 unfit_cpu = unfit_cpu.saturating_add(u64::from(need_cpu));
                 unfit_mem = unfit_mem.saturating_add(need_mem);
                 unfit_gpus = unfit_gpus.saturating_add(u64::from(need_gpu));
+            } else {
+                oversized_pending_cpu = oversized_pending_cpu.saturating_add(u64::from(need_cpu));
+                oversized_pending_mem = oversized_pending_mem.saturating_add(need_mem);
+                oversized_pending_gpus = oversized_pending_gpus.saturating_add(u64::from(need_gpu));
             }
         }
+        let schedulable_pending_cpu = pending_cpu.saturating_sub(oversized_pending_cpu);
+        let schedulable_pending_mem = pending_mem.saturating_sub(oversized_pending_mem);
+        let schedulable_pending_gpus = pending_gpus.saturating_sub(oversized_pending_gpus);
 
         let current_count = pool_instances.len();
         let healthy_instance_count = current_count
@@ -957,19 +1018,19 @@ impl AutoscalerState {
         let max_additional = effective_max_nodes.saturating_sub(current_count);
         let min_deficit = policy.min_nodes.saturating_sub(healthy_instance_count);
 
-        let has_active_demand = pending_count > 0 || total_active_sandboxes > 0;
+        let has_active_demand = schedulable_pending_count > 0 || total_active_sandboxes > 0;
         let required_cpu = if has_active_demand {
-            pending_cpu.saturating_add(u64::from(policy.headroom_vcpu))
+            schedulable_pending_cpu.saturating_add(u64::from(policy.headroom_vcpu))
         } else {
             0
         };
         let required_mem = if has_active_demand {
-            pending_mem.saturating_add(policy.headroom_memory_mib)
+            schedulable_pending_mem.saturating_add(policy.headroom_memory_mib)
         } else {
             0
         };
         let required_gpus = if has_active_demand {
-            pending_gpus.saturating_add(u64::from(policy.headroom_gpus))
+            schedulable_pending_gpus.saturating_add(u64::from(policy.headroom_gpus))
         } else {
             0
         };
@@ -1060,9 +1121,12 @@ impl AutoscalerState {
             };
             // Evaluate physical host pressure independently of `watermark_denom`
             // (preventing deadlock when all hosts soft-cordon to capacity 0) while
-            // capping pressure-only scale-up once surplus empty cool peers already exist
-            // (preventing runaway scale-to-`max_nodes` when a busy sandbox cannot migrate).
-            let pressure_needs_capacity = pressure_count > 0 && empty_cool_nodes <= pressure_count;
+            // capping pressure-only scale-up once enough empty cool peers already exist
+            // (`empty_cool_nodes < pressure_count`, INV-S42).
+            let pressure_needs_capacity = mabox_core::fsm::autoscaler::pressure_requires_scale_up(
+                pressure_count,
+                empty_cool_nodes,
+            );
             if utilization_hit || pressure_needs_capacity {
                 demand_nodes = 1;
                 watermark_triggered = true;
@@ -1128,7 +1192,8 @@ impl AutoscalerState {
         // Also collect immediately-terminable `Drained` nodes (ADR-012) which
         // bypass idle cooldown once empty so Track B rotation retires v_old fast,
         // and stuck unregistered booting VMs past `BOOT_GRACE_MS`.
-        let mut eligible_idle: Vec<(bool, u64, String, u32, u64, u32)> = Vec::new();
+        // Tuple: (is_seed_like, idle_since, name, avail_cpu, avail_mem, avail_gpus, denom_cpu, denom_mem, cap_gpus)
+        let mut eligible_idle: Vec<EligibleIdleEntry> = Vec::new();
         let mut immediately_drained: Vec<String> = Vec::new();
         let mut stuck_booting_to_terminate: Vec<String> = Vec::new();
         for inst in &pool_instances {
@@ -1138,39 +1203,76 @@ impl AutoscalerState {
                 node.lifecycle_state == crate::NodeLifecycleState::Drained
                     && node.active_sandboxes == 0
             });
-            let (active_sandboxes, avail_cpu, avail_mem, avail_gpus, is_preempting) = node_view
-                .map_or_else(
-                    || {
-                        (
-                            0,
-                            policy.node_vcpu,
-                            policy.node_memory_mib,
-                            policy.node_gpus,
-                            false,
-                        )
-                    },
-                    |node| {
-                        (
-                            node.active_sandboxes,
-                            if node.schedulable {
-                                node.available_cpu
-                            } else {
-                                0
-                            },
-                            if node.schedulable {
-                                node.available_memory_mib
-                            } else {
-                                0
-                            },
-                            if node.schedulable {
-                                node.available_gpus
-                            } else {
-                                0
-                            },
-                            node.preempting,
-                        )
-                    },
-                );
+            let (
+                active_sandboxes,
+                avail_cpu,
+                avail_mem,
+                avail_gpus,
+                node_denom_cpu,
+                node_denom_mem,
+                node_cap_gpus,
+                is_preempting,
+            ) = node_view.map_or_else(
+                || {
+                    (
+                        0,
+                        policy.node_vcpu,
+                        policy.node_memory_mib,
+                        policy.node_gpus,
+                        u64::from(policy.node_vcpu),
+                        policy.node_memory_mib,
+                        u64::from(policy.node_gpus),
+                        false,
+                    )
+                },
+                |node| {
+                    let denom_cpu = if node.schedulable {
+                        if high_density {
+                            u64::from(node.capacity_cpu)
+                        } else {
+                            u64::from(node.physical_cpu)
+                        }
+                    } else {
+                        0
+                    };
+                    let denom_mem = if node.schedulable {
+                        if high_density {
+                            node.capacity_memory_mib
+                        } else {
+                            node.physical_memory_mib
+                        }
+                    } else {
+                        0
+                    };
+                    let cap_gpus = if node.schedulable {
+                        u64::from(node.capacity_gpus)
+                    } else {
+                        0
+                    };
+                    (
+                        node.active_sandboxes,
+                        if node.schedulable {
+                            node.available_cpu
+                        } else {
+                            0
+                        },
+                        if node.schedulable {
+                            node.available_memory_mib
+                        } else {
+                            0
+                        },
+                        if node.schedulable {
+                            node.available_gpus
+                        } else {
+                            0
+                        },
+                        denom_cpu,
+                        denom_mem,
+                        cap_gpus,
+                        node.preempting,
+                    )
+                },
+            );
 
             let since_preview = self
                 .idle_since_ms
@@ -1193,7 +1295,7 @@ impl AutoscalerState {
                     is_drained_and_empty,
                     is_protected: protected_nodes.contains(inst.name.as_str()),
                     active_sandboxes,
-                    pending_demand: pending_count > 0,
+                    pending_demand: schedulable_pending_count > 0,
                     scaling_up: scale_up_count > 0,
                     trigger_rebalance,
                     blocks_consolidation,
@@ -1233,6 +1335,9 @@ impl AutoscalerState {
                         avail_cpu,
                         avail_mem,
                         avail_gpus,
+                        node_denom_cpu,
+                        node_denom_mem,
+                        node_cap_gpus,
                     ));
                 }
                 mabox_core::fsm::rollout::AutoscalerNodeScaleDownDecision::NotEligible => {}
@@ -1275,7 +1380,7 @@ impl AutoscalerState {
         }
         if !stuck_booting_to_terminate.is_empty() {
             stuck_booting_to_terminate.sort();
-            if pending_count > 0 {
+            if schedulable_pending_count > 0 {
                 // Always reclaim dead booting VMs blocking pending sandboxes so the
                 // autoscaler cannot deadlock even at `max_nodes == current_count`.
                 for name in stuck_booting_to_terminate {
@@ -1301,7 +1406,7 @@ impl AutoscalerState {
             && !trigger_rebalance
             && !blocks_consolidation
             && preempting_count == 0
-            && pending_count == 0
+            && schedulable_pending_count == 0
             && current_count.saturating_sub(scale_down_nodes.len()) > policy.min_nodes
         {
             // Non-seed (burst) nodes first (false < true), then oldest idle first.
@@ -1315,8 +1420,22 @@ impl AutoscalerState {
             let mut remaining_spare_cpu = spare_cpu;
             let mut remaining_spare_mem = spare_mem;
             let mut remaining_spare_gpus = spare_gpus;
+            let mut remaining_denom_cpu = watermark_denom_cpu;
+            let mut remaining_denom_mem = watermark_denom_mem;
+            let mut remaining_cap_gpus = total_capacity_gpus;
 
-            for (_, _, name, node_avail_cpu, node_avail_mem, node_avail_gpus) in eligible_idle {
+            for (
+                _,
+                _,
+                name,
+                node_avail_cpu,
+                node_avail_mem,
+                node_avail_gpus,
+                node_denom_cpu,
+                node_denom_mem,
+                node_cap_gpus,
+            ) in eligible_idle
+            {
                 if scale_down_nodes.len() >= max_removable {
                     break;
                 }
@@ -1324,16 +1443,40 @@ impl AutoscalerState {
                 let next_spare_mem = remaining_spare_mem.saturating_sub(node_avail_mem);
                 let next_spare_gpus =
                     remaining_spare_gpus.saturating_sub(u64::from(node_avail_gpus));
+                let next_denom_cpu = remaining_denom_cpu.saturating_sub(node_denom_cpu);
+                let next_denom_mem = remaining_denom_mem.saturating_sub(node_denom_mem);
+                let next_cap_gpus = remaining_cap_gpus.saturating_sub(node_cap_gpus);
                 if total_active_sandboxes > 0
                     && (next_spare_cpu < u64::from(policy.headroom_vcpu)
                         || next_spare_mem < policy.headroom_memory_mib
-                        || next_spare_gpus < u64::from(policy.headroom_gpus))
+                        || next_spare_gpus < u64::from(policy.headroom_gpus)
+                        || !mabox_core::fsm::autoscaler::is_post_scale_down_utilization_safe(
+                            total_allocated_cpu,
+                            next_denom_cpu,
+                            policy.scale_up_utilization_pct,
+                            policy.scale_down_hysteresis_pct,
+                        )
+                        || !mabox_core::fsm::autoscaler::is_post_scale_down_utilization_safe(
+                            total_allocated_mem,
+                            next_denom_mem,
+                            policy.scale_up_utilization_pct,
+                            policy.scale_down_hysteresis_pct,
+                        )
+                        || !mabox_core::fsm::autoscaler::is_post_scale_down_utilization_safe(
+                            total_allocated_gpus,
+                            next_cap_gpus,
+                            policy.scale_up_utilization_pct,
+                            policy.scale_down_hysteresis_pct,
+                        ))
                 {
                     continue;
                 }
                 remaining_spare_cpu = next_spare_cpu;
                 remaining_spare_mem = next_spare_mem;
                 remaining_spare_gpus = next_spare_gpus;
+                remaining_denom_cpu = next_denom_cpu;
+                remaining_denom_mem = next_denom_mem;
+                remaining_cap_gpus = next_cap_gpus;
                 scale_down_nodes.push(name);
             }
         }
@@ -1439,13 +1582,42 @@ impl AutoscalerState {
             .iter()
             .map(|node| (node.id.as_str(), node.pool_id()))
             .collect();
+        let other_known_pools: HashSet<&str> = target_pool.map_or_default(|target| {
+            let mut pools = HashSet::new();
+            for node in &control_state.nodes {
+                let p = node.pool_id();
+                if p != target && p != "default" {
+                    pools.insert(p);
+                }
+            }
+            for sb in &control_state.sandboxes {
+                let p = sb.pool_id();
+                if p != target && p != "default" {
+                    pools.insert(p);
+                }
+            }
+            for ro in &control_state.rollouts {
+                let p = crate::normalize_pool_id(&ro.pool);
+                if p != target && p != "default" {
+                    pools.insert(p);
+                }
+            }
+            pools
+        });
         let pool_instances: Vec<&CloudWorkerInstance> = instances
             .iter()
             .filter(|inst| {
                 target_pool.is_none_or(|p| {
-                    all_node_pools
-                        .get(inst.name.as_str())
-                        .is_none_or(|node_pool| *node_pool == p)
+                    if let Some(node_pool) = all_node_pools.get(inst.name.as_str()) {
+                        return *node_pool == p;
+                    }
+                    if instance_name_matches_pool(&inst.name, p) {
+                        return true;
+                    }
+                    !other_known_pools.iter().any(|other| {
+                        instance_name_matches_pool(&inst.name, other)
+                            || crate::normalize_pool_id(&inst.zone) == *other
+                    })
                 })
             })
             .collect();
@@ -1476,6 +1648,7 @@ impl AutoscalerState {
                     SandboxStateWire::Creating
                         | SandboxStateWire::Running
                         | SandboxStateWire::Stopping
+                        | SandboxStateWire::Dormant
                 ) || (sb.observed == SandboxStateWire::Paused
                     && sb.checkpoint.is_none());
                 live_or_unbacked.then_some(assigned)
@@ -1536,12 +1709,29 @@ impl AutoscalerState {
                     }
                 }
                 (None, Some(tenant)) => {
-                    // Booting VM pinned to `tenant`: count its expected capacity ONLY for `tenant`.
-                    slots_by_tenant.entry(tenant).or_default().push((
-                        policy.node_vcpu,
-                        policy.node_memory_mib,
-                        policy.node_gpus,
-                    ));
+                    // Booting VM pinned to `tenant`: count its expected capacity ONLY for `tenant`
+                    // if it has not exceeded `BOOT_GRACE_MS` without registering a heartbeat.
+                    let first_seen_ms = if inst.created_unix_ms > 0 {
+                        inst.created_unix_ms
+                    } else {
+                        *self
+                            .idle_since_ms
+                            .entry(inst.name.clone())
+                            .or_insert(now_unix_ms)
+                    };
+                    if mabox_core::fsm::rollout::evaluate_booting_vm_grace(
+                        inst.created_unix_ms,
+                        first_seen_ms,
+                        now_unix_ms,
+                        BOOT_GRACE_MS,
+                    ) != mabox_core::fsm::rollout::BootingVmGrace::StuckPastGrace
+                    {
+                        slots_by_tenant.entry(tenant).or_default().push((
+                            policy.node_vcpu,
+                            policy.node_memory_mib,
+                            policy.node_gpus,
+                        ));
+                    }
                 }
                 (Some(node), None) => {
                     total_active_sandboxes =
@@ -1581,6 +1771,8 @@ impl AutoscalerState {
             let mut unfit_cpu: u64 = 0;
             let mut unfit_mem: u64 = 0;
             let mut unfit_gpus: u64 = 0;
+            let unit_vcpu = policy.node_vcpu.max(1);
+            let single_node_mem = policy.node_memory_mib.max(1);
             for &(need_cpu, need_mem, need_gpu) in pending {
                 if let Some((slot_idx, _)) = sim_slots
                     .iter()
@@ -1595,7 +1787,14 @@ impl AutoscalerState {
                     sim_slots[slot_idx].0 = sim_slots[slot_idx].0.saturating_sub(need_cpu);
                     sim_slots[slot_idx].1 = sim_slots[slot_idx].1.saturating_sub(need_mem);
                     sim_slots[slot_idx].2 = sim_slots[slot_idx].2.saturating_sub(need_gpu);
-                } else {
+                } else if mabox_core::fsm::autoscaler::is_sandbox_schedulable_on_unit_node(
+                    need_cpu,
+                    need_mem,
+                    need_gpu,
+                    unit_vcpu,
+                    single_node_mem,
+                    policy.node_gpus,
+                ) {
                     unfit_count += 1;
                     unfit_cpu = unfit_cpu.saturating_add(u64::from(need_cpu));
                     unfit_mem = unfit_mem.saturating_add(need_mem);
@@ -1664,8 +1863,21 @@ impl AutoscalerState {
             let owner = owner_by_instance.get(inst.name.as_str()).copied().flatten();
             let owner_has_pending = owner.is_some_and(|t| pending_by_tenant.contains_key(t));
 
-            let boot_grace_ms = 60_000_u64;
-            if active_sandboxes == 0
+            let since_preview = self
+                .idle_since_ms
+                .get(&inst.name)
+                .copied()
+                .unwrap_or(now_unix_ms);
+            let is_stuck_booting = is_booting
+                && mabox_core::fsm::rollout::evaluate_booting_vm_grace(
+                    inst.created_unix_ms,
+                    since_preview,
+                    now_unix_ms,
+                    BOOT_GRACE_MS,
+                ) == mabox_core::fsm::rollout::BootingVmGrace::StuckPastGrace;
+            if is_stuck_booting {
+                eligible_idle.push((since_preview, inst.name.clone()));
+            } else if active_sandboxes == 0
                 && !protected_nodes.contains(inst.name.as_str())
                 && !owner_has_pending
                 && !is_preempting
@@ -1675,14 +1887,7 @@ impl AutoscalerState {
                     .entry(inst.name.clone())
                     .or_insert(now_unix_ms);
                 let required_cooldown = policy.cooldown_ms_for_instance(&inst.name);
-                let boot_grace_satisfied = !is_booting
-                    || mabox_core::fsm::rollout::evaluate_booting_vm_grace(
-                        inst.created_unix_ms,
-                        since,
-                        now_unix_ms,
-                        boot_grace_ms,
-                    ) == mabox_core::fsm::rollout::BootingVmGrace::StuckPastGrace;
-                if boot_grace_satisfied && now_unix_ms.saturating_sub(since) >= required_cooldown {
+                if !is_booting && now_unix_ms.saturating_sub(since) >= required_cooldown {
                     eligible_idle.push((since, inst.name.clone()));
                 }
             } else {
@@ -1939,23 +2144,102 @@ pub fn is_gce_stockout_error(stderr: &str) -> bool {
         || upper.contains("NOT AVAILABLE IN ZONE")
 }
 
-/// Infers `(vcpu, memory_mib)` from a standard GCP machine type string
-/// (for example `c3-highcpu-4` -> `(4, 8192)`, `n4-highcpu-8` -> `(8, 16384)`).
+/// Parses `(vcpu, memory_mib)` from a known GCP machine type string,
+/// failing closed on unknown or malformed custom shapes (Issue #145).
+///
+/// Supported forms:
+/// - Custom shapes: `[<family>-]custom-<vcpu>-<mem_mib>[-ext]`
+///   (e.g. `n2-custom-6-12288` -> `Ok((6, 12_288))`, `e2-custom-4-8192-ext` -> `Ok((4, 8_192))`).
+/// - Standard GCE shapes: `<family>-<tier>-<vcpu>[-lssd|-metal]` where `<tier>` is
+///   `highcpu` (2 GiB/vCPU), `standard` (4 GiB/vCPU), `highmem` (8 GiB/vCPU),
+///   `megamem` (15 GiB/vCPU), or `ultramem` (24 GiB/vCPU).
+/// - Known GPU shapes: `a2-highgpu-{1,2,4,8}g`, `a2-ultragpu-{1,2,4,8}g`,
+///   `a3-highgpu-8g`, `a3-megagpu-8g`, and `g2-standard-*`.
+///
+/// # Errors
+///
+/// Returns a descriptive error on unrecognized or malformed shapes instead of
+/// silently guessing `vcpu` from an arbitrary numeric token.
+pub fn parse_machine_vcpu_and_memory(machine_type: &str) -> Result<(u32, u64), String> {
+    let lowered = machine_type.trim().to_ascii_lowercase();
+    if lowered.is_empty() {
+        return Err("GCE machine_type must not be empty".to_owned());
+    }
+
+    // Explicit GPU table (fixed vCPU / RAM per SKU).
+    match lowered.as_str() {
+        "a2-highgpu-1g" => return Ok((12, 87_040)),
+        "a2-highgpu-2g" => return Ok((24, 174_080)),
+        "a2-highgpu-4g" => return Ok((48, 348_160)),
+        "a2-highgpu-8g" => return Ok((96, 696_320)),
+        "a2-ultragpu-1g" => return Ok((12, 174_080)),
+        "a2-ultragpu-2g" => return Ok((24, 348_160)),
+        "a2-ultragpu-4g" => return Ok((48, 696_320)),
+        "a2-ultragpu-8g" => return Ok((96, 1_392_640)),
+        "a3-highgpu-8g" | "a3-megagpu-8g" => return Ok((208, 1_915_904)),
+        _ => {}
+    }
+
+    let parts: Vec<&str> = lowered.split('-').collect();
+
+    // Custom shapes: `custom-<vcpu>-<mem_mib>[-ext]` or `<family>-custom-<vcpu>-<mem_mib>[-ext]`.
+    if let Some(custom_idx) = parts.iter().position(|&p| p == "custom") {
+        let rest = &parts[custom_idx + 1..];
+        let valid_len = rest.len() == 2 || (rest.len() == 3 && matches!(rest[2], "ext" | "lssd"));
+        if valid_len
+            && let (Ok(vcpu), Ok(mem_mib)) = (rest[0].parse::<u32>(), rest[1].parse::<u64>())
+            && vcpu > 0
+            && mem_mib > 0
+        {
+            return Ok((vcpu, mem_mib));
+        }
+        return Err(format!(
+            "unrecognized custom GCE machine_type {machine_type:?}; expected [<family>-]custom-<vcpu>-<memory_mib>[-ext] or explicit node_vcpu/node_memory_mib"
+        ));
+    }
+
+    // Standard shapes: `<family>-<tier>-<vcpu>[-lssd|-metal]`.
+    let trimmed_parts = if parts
+        .last()
+        .is_some_and(|last| matches!(*last, "lssd" | "metal"))
+    {
+        &parts[..parts.len() - 1]
+    } else {
+        &parts[..]
+    };
+    if trimmed_parts.len() == 3
+        && !trimmed_parts[0].is_empty()
+        && let Ok(vcpu) = trimmed_parts[2].parse::<u32>()
+        && vcpu > 0
+    {
+        let gib_per_vcpu: u64 = match trimmed_parts[1] {
+            "highcpu" => 2,
+            "standard" => 4,
+            "highmem" => 8,
+            "megamem" => 15,
+            "ultramem" => 24,
+            _ => {
+                return Err(format!(
+                    "unsupported GCE machine tier {:?} in machine_type {machine_type:?}; configure explicit node_vcpu and node_memory_mib",
+                    trimmed_parts[1]
+                ));
+            }
+        };
+        return Ok((vcpu, u64::from(vcpu) * gib_per_vcpu * 1024));
+    }
+
+    Err(format!(
+        "unsupported GCE machine_type {machine_type:?}; configure explicit node_vcpu and node_memory_mib"
+    ))
+}
+
+/// Infers `(vcpu, memory_mib)` from a GCP machine type string using
+/// [`parse_machine_vcpu_and_memory`], falling back to default worker sizing
+/// `(8, 16384)` when unrecognized.
 #[must_use]
 pub fn infer_machine_vcpu_and_memory(machine_type: &str) -> (u32, u64) {
-    let lowered = machine_type.trim().to_ascii_lowercase();
-    let vcpu = lowered
-        .rsplit('-')
-        .find_map(|part| part.parse::<u32>().ok())
-        .unwrap_or(DEFAULT_NODE_VCPU);
-    let gib_per_vcpu: u64 = if lowered.contains("highcpu") {
-        2
-    } else if lowered.contains("highmem") {
-        8
-    } else {
-        4
-    };
-    (vcpu, u64::from(vcpu) * gib_per_vcpu * 1024)
+    parse_machine_vcpu_and_memory(machine_type)
+        .unwrap_or((DEFAULT_NODE_VCPU, DEFAULT_NODE_MEMORY_MIB))
 }
 
 /// Infers bundled physical NVIDIA GPU count from GCE GPU machine types
@@ -2018,6 +2302,7 @@ impl AutoscalerPolicy {
     /// variables, optionally inferring default `(node_vcpu, node_memory_mib)` from
     /// `machine_type` when explicit `MABOX_AUTOSCALER_NODE_*` env vars are unset.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn from_env(machine_type: &str) -> Self {
         let (inferred_vcpu, inferred_mem_mib) = if machine_type.trim().is_empty() {
             (DEFAULT_NODE_VCPU, DEFAULT_NODE_MEMORY_MIB)
@@ -2063,17 +2348,34 @@ impl AutoscalerPolicy {
             .and_then(|v| v.trim().parse::<u32>().ok())
             .filter(|c| *c > 0)
             .unwrap_or_else(|| infer_machine_gpus(machine_type));
+        let scale_up_utilization_pct = std::env::var("MABOX_AUTOSCALER_SCALE_UP_UTILIZATION_PCT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u8>().ok())
+            .unwrap_or(defaults.scale_up_utilization_pct)
+            .min(100);
+        let raw_hysteresis = std::env::var("MABOX_AUTOSCALER_SCALE_DOWN_HYSTERESIS_PCT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u8>().ok())
+            .unwrap_or(defaults.scale_down_hysteresis_pct)
+            .min(100);
+        let scale_down_hysteresis_pct = if scale_up_utilization_pct == 0 {
+            raw_hysteresis
+        } else {
+            raw_hysteresis.min(scale_up_utilization_pct.saturating_sub(1))
+        };
         Self {
             min_nodes,
             max_nodes: max_nodes.max(min_nodes),
             node_vcpu: std::env::var("MABOX_AUTOSCALER_NODE_VCPU")
                 .ok()
                 .and_then(|v| v.trim().parse::<u32>().ok())
-                .unwrap_or(inferred_vcpu),
+                .unwrap_or(inferred_vcpu)
+                .max(1),
             node_memory_mib: std::env::var("MABOX_AUTOSCALER_NODE_MEMORY_MIB")
                 .ok()
                 .and_then(|v| v.trim().parse::<u64>().ok())
-                .unwrap_or(inferred_mem_mib),
+                .unwrap_or(inferred_mem_mib)
+                .max(1),
             node_gpus: std::env::var("MABOX_AUTOSCALER_NODE_GPUS")
                 .ok()
                 .and_then(|v| v.trim().parse::<u32>().ok())
@@ -2093,10 +2395,8 @@ impl AutoscalerPolicy {
                 .and_then(|v| v.trim().parse::<u32>().ok())
                 .unwrap_or(0),
             enable_defrag: env_bool("MABOX_AUTOSCALER_ENABLE_DEFRAG", defaults.enable_defrag),
-            scale_up_utilization_pct: std::env::var("MABOX_AUTOSCALER_SCALE_UP_UTILIZATION_PCT")
-                .ok()
-                .and_then(|v| v.trim().parse::<u8>().ok())
-                .unwrap_or(defaults.scale_up_utilization_pct),
+            scale_up_utilization_pct,
+            scale_down_hysteresis_pct,
             oversubscription_mode,
             scale_up_on_overcommit,
             enable_rebalance: env_bool(
@@ -2106,11 +2406,13 @@ impl AutoscalerPolicy {
             max_host_memory_used_pct: std::env::var("MABOX_AUTOSCALER_MAX_HOST_MEMORY_USED_PCT")
                 .ok()
                 .and_then(|v| v.trim().parse::<u8>().ok())
-                .unwrap_or(defaults.max_host_memory_used_pct),
+                .unwrap_or(defaults.max_host_memory_used_pct)
+                .min(100),
             max_host_cpu_used_pct: std::env::var("MABOX_AUTOSCALER_MAX_HOST_CPU_USED_PCT")
                 .ok()
                 .and_then(|v| v.trim().parse::<u8>().ok())
-                .unwrap_or(defaults.max_host_cpu_used_pct),
+                .unwrap_or(defaults.max_host_cpu_used_pct)
+                .min(100),
             pool: env_non_empty(&["MABOX_AUTOSCALER_POOL"]),
             disable_rebalance_pools: parse_pool_set_env("MABOX_AUTOSCALER_DISABLE_REBALANCE_POOLS"),
             disable_defrag_pools: parse_pool_set_env("MABOX_AUTOSCALER_DISABLE_DEFRAG_POOLS"),
@@ -4760,9 +5062,15 @@ impl MultiPoolAutoscaler {
                 // Never scale down fast-boot capacity while primary is still booting/preempting.
                 spill_decision.scale_down_nodes.clear();
             } else if tier.drain_back_to_primary && primary_healthy_nodes > 0 {
+                // Apply hysteresis headroom so spillover sandboxes only drain back
+                // onto primary hosts strictly below pressure watermark - hysteresis,
+                // preventing immediate spillover bounce-back (Issue #145).
+                let drain_headroom_pct =
+                    primary_entry.policy.scale_down_hysteresis_pct.clamp(5, 25);
                 let drain_cfg = RebalanceConfig {
                     max_host_memory_used_pct: primary_entry.policy.max_host_memory_used_pct,
                     max_host_cpu_used_pct: primary_entry.policy.max_host_cpu_used_pct,
+                    target_headroom_pct: drain_headroom_pct,
                     max_heartbeat_age_ms: 0,
                     now_unix_ms,
                     evacuate_overcommitted: primary_entry.policy.should_evacuate_overcommitted(),
@@ -5346,7 +5654,9 @@ mod tests {
         assert_eq!(d2.scale_down_nodes, vec!["mabox-worker-burst-2".to_owned()]);
 
         // Now raise live host physical RAM on seed to 84% (>= 80% max_host_memory_used_pct):
-        // HighDensity mode IMMEDIATELY scales up AND triggers pressure rebalance!
+        // With burst-2 still present as 1 empty cool peer (`empty_cool_nodes == pressure_count == 1`),
+        // HighDensity mode triggers pressure rebalance onto burst-2 and blocks scale-down WITHOUT
+        // spinning up a redundant 3rd node (fixes `<=` off-by-one, Issue #145).
         plane
             .heartbeat_with_metrics(
                 seed,
@@ -5363,12 +5673,21 @@ mod tests {
             )
             .expect("pressure hb");
         let d3 = autoscaler.reconcile(&policy, &plane.state().expect("state"), &instances, 76_000);
-        assert_eq!(d3.scale_up_count, 1);
+        assert_eq!(d3.scale_up_count, 0);
         assert!(d3.trigger_rebalance);
         assert_eq!(d3.scale_down_nodes, Vec::<String>::new());
 
+        // Once burst-2 is removed (`empty_cool_nodes == 0 < pressure_count == 1`),
+        // HighDensity mode IMMEDIATELY scales up on RAM pressure!
+        let seed_only = vec![instances[0].clone()];
+        let d3_no_peer =
+            autoscaler.reconcile(&policy, &plane.state().expect("state"), &seed_only, 76_500);
+        assert_eq!(d3_no_peer.scale_up_count, 1);
+        assert_eq!(d3_no_peer.scale_down_nodes, Vec::<String>::new());
+
         // Cool RAM back down (35%) and instead spike host physical CPU to 85% (>= 80%):
-        // HighDensity mode must ALSO scale up + trigger CPU-pressure rebalance + block scale-down!
+        // HighDensity mode must ALSO scale up (when no empty cool peer exists) + trigger
+        // CPU-pressure rebalance (when peer exists) + block scale-down!
         plane
             .heartbeat_with_metrics(
                 NodeId::new("mabox-worker-seed-1").expect("seed"),
@@ -5386,9 +5705,13 @@ mod tests {
             )
             .expect("cpu pressure hb");
         let d4 = autoscaler.reconcile(&policy, &plane.state().expect("state"), &instances, 81_000);
-        assert_eq!(d4.scale_up_count, 1);
+        assert_eq!(d4.scale_up_count, 0);
         assert!(d4.trigger_rebalance);
         assert_eq!(d4.scale_down_nodes, Vec::<String>::new());
+        let d4_no_peer =
+            autoscaler.reconcile(&policy, &plane.state().expect("state"), &seed_only, 81_500);
+        assert_eq!(d4_no_peer.scale_up_count, 1);
+        assert_eq!(d4_no_peer.scale_down_nodes, Vec::<String>::new());
     }
 
     #[test]
@@ -7130,5 +7453,266 @@ mod tests {
             per_tenant_policy.resolved_provision_isolation_class(false),
             Some(mabox_core::IsolationClass::Container)
         );
+    }
+
+    #[test]
+    fn parse_machine_vcpu_and_memory_handles_custom_standard_gpu_and_fails_closed_issue_145() {
+        assert_eq!(
+            parse_machine_vcpu_and_memory("n2-custom-6-12288"),
+            Ok((6, 12_288))
+        );
+        assert_eq!(
+            parse_machine_vcpu_and_memory("e2-custom-4-8192-ext"),
+            Ok((4, 8_192))
+        );
+        assert_eq!(
+            parse_machine_vcpu_and_memory("custom-2-4096"),
+            Ok((2, 4_096))
+        );
+        assert_eq!(
+            parse_machine_vcpu_and_memory("c3-highcpu-4"),
+            Ok((4, 8_192))
+        );
+        assert_eq!(
+            parse_machine_vcpu_and_memory("c3-highcpu-8-lssd"),
+            Ok((8, 16_384))
+        );
+        assert_eq!(
+            parse_machine_vcpu_and_memory("n4-standard-16"),
+            Ok((16, 65_536))
+        );
+        assert_eq!(
+            parse_machine_vcpu_and_memory("n2-highmem-8"),
+            Ok((8, 65_536))
+        );
+        assert_eq!(
+            parse_machine_vcpu_and_memory("m1-megamem-96"),
+            Ok((96, 1_474_560))
+        );
+        assert_eq!(
+            parse_machine_vcpu_and_memory("m1-ultramem-40"),
+            Ok((40, 983_040))
+        );
+        assert_eq!(
+            parse_machine_vcpu_and_memory("a2-highgpu-1g"),
+            Ok((12, 87_040))
+        );
+        assert_eq!(
+            parse_machine_vcpu_and_memory("a2-ultragpu-8g"),
+            Ok((96, 1_392_640))
+        );
+        assert_eq!(
+            parse_machine_vcpu_and_memory("a3-highgpu-8g"),
+            Ok((208, 1_915_904))
+        );
+        // Fail closed on malformed/unknown shapes.
+        for bad in [
+            "",
+            "n2-custom-0-8192",
+            "n2-custom-6-0",
+            "n2-custom-6-12288-bogus",
+            "n2-bogus-8",
+            "mystery-shape",
+        ] {
+            assert!(
+                parse_machine_vcpu_and_memory(bad).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+        assert_eq!(
+            infer_machine_vcpu_and_memory("n2-custom-6-12288"),
+            (6, 12_288)
+        );
+        assert_eq!(
+            infer_machine_vcpu_and_memory("unknown-custom"),
+            (DEFAULT_NODE_VCPU, DEFAULT_NODE_MEMORY_MIB)
+        );
+    }
+
+    #[test]
+    fn scale_down_hysteresis_blocks_oscillation_and_oversized_never_runs_away_issue_145() {
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        let n1 = NodeId::new("w-1").expect("n1");
+        let n2 = NodeId::new("w-2").expect("n2");
+        for node in [&n1, &n2] {
+            plane
+                .heartbeat_with_metrics(
+                    node.clone(),
+                    NodeHeartbeatMetrics {
+                        capacity_cpu: 8,
+                        capacity_memory_mib: 16_384,
+                        physical_cpu: 8,
+                        physical_memory_mib: 16_384,
+                        ..NodeHeartbeatMetrics::default()
+                    },
+                    10_000,
+                )
+                .expect("hb");
+        }
+        // Place one 6C/12G sandbox on w-1 (75% of 1 node, 37.5% of 2 nodes).
+        let sb_key = test_key("acme", "sb-75pct");
+        let created = plane
+            .create(CreateRequest {
+                key: sb_key.clone(),
+                spec: test_spec(6, 12_288),
+                idempotency_key: IdempotencyKey::new("cr-75").expect("idem"),
+                now_unix_ms: 10_000,
+            })
+            .expect("create");
+        let assigned = plane
+            .assign_node(
+                &sb_key,
+                &n1,
+                created.sandbox.revision,
+                IdempotencyKey::new("as-75").expect("idem"),
+            )
+            .expect("assign");
+        plane
+            .apply_node_event(
+                &sb_key,
+                NodeEvent {
+                    operation_id: assigned.operation_id,
+                    sandbox: sb_key.sandbox.as_str().to_owned(),
+                    generation: assigned.generation,
+                    fence_token: assigned.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                    attestation: None,
+                },
+            )
+            .expect("running");
+
+        let policy = AutoscalerPolicy {
+            min_nodes: 1,
+            max_nodes: 4,
+            node_vcpu: 8,
+            node_memory_mib: 16_384,
+            idle_cooldown_ms: 10_000,
+            scale_up_utilization_pct: 80,
+            scale_down_hysteresis_pct: 15, // post-termination ceiling = 65%
+            ..AutoscalerPolicy::default()
+        };
+        assert_eq!(policy.validate(), Ok(()));
+
+        let instances = vec![make_instance("w-1", 1_000), make_instance("w-2", 1_000)];
+        let mut autoscaler = AutoscalerState::new();
+        let _ = autoscaler.reconcile(&policy, &plane.state().expect("st"), &instances, 10_000);
+        // Past cooldown: removing w-2 would jump utilization to 75% >= 65% -> BLOCKED!
+        let d_blocked =
+            autoscaler.reconcile(&policy, &plane.state().expect("st"), &instances, 25_000);
+        assert_eq!(d_blocked.scale_down_nodes, Vec::<String>::new());
+        assert_eq!(d_blocked.scale_up_count, 0);
+
+        // Oversized pending sandbox (16C/32G > 8C/16G unit node) MUST NOT trigger runaway scale-up.
+        let big_key = test_key("acme", "sb-oversized");
+        plane
+            .create(CreateRequest {
+                key: big_key,
+                spec: test_spec(16, 32_768),
+                idempotency_key: IdempotencyKey::new("cr-big").expect("idem"),
+                now_unix_ms: 26_000,
+            })
+            .expect("create big");
+        let d_big = autoscaler.reconcile(&policy, &plane.state().expect("st"), &instances, 26_000);
+        assert_eq!(
+            d_big.scale_up_count, 0,
+            "oversized unschedulable sandbox must never drive runaway scale-up"
+        );
+    }
+
+    #[test]
+    fn reconcile_per_tenant_protects_dormant_and_reaps_stuck_booting_issue_145() {
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        let n1 = NodeId::new("pt-acme-1").expect("n1");
+        plane
+            .heartbeat_with_metrics(
+                n1.clone(),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 8,
+                    capacity_memory_mib: 16_384,
+                    physical_cpu: 8,
+                    physical_memory_mib: 16_384,
+                    pool: "pt-pool".to_owned(),
+                    trusted_tenant_scope: Some("acme".to_owned()),
+                    ..NodeHeartbeatMetrics::default()
+                },
+                10_000,
+            )
+            .expect("hb");
+        let sb_key = test_key("acme", "sb-dormant");
+        let created = plane
+            .create_with_policy(
+                CreateRequest {
+                    key: sb_key.clone(),
+                    spec: test_spec(2, 2_048),
+                    idempotency_key: IdempotencyKey::new("cr-dormant").expect("idem"),
+                    now_unix_ms: 10_000,
+                },
+                crate::SandboxPolicy {
+                    pool: "pt-pool".to_owned(),
+                    ..crate::SandboxPolicy::default()
+                },
+            )
+            .expect("create");
+        let assigned = plane
+            .assign_node(
+                &sb_key,
+                &n1,
+                created.sandbox.revision,
+                IdempotencyKey::new("as-dormant").expect("idem"),
+            )
+            .expect("assign");
+        plane
+            .apply_node_event(
+                &sb_key,
+                NodeEvent {
+                    operation_id: assigned.operation_id,
+                    sandbox: sb_key.sandbox.as_str().to_owned(),
+                    generation: assigned.generation,
+                    fence_token: assigned.fence_token,
+                    observed: SandboxStateWire::Dormant,
+                    checkpoint: None,
+                    error: None,
+                    attestation: None,
+                },
+            )
+            .expect("dormant");
+
+        let policy = AutoscalerPolicy {
+            min_nodes: 0,
+            max_nodes: 4,
+            node_vcpu: 8,
+            node_memory_mib: 16_384,
+            idle_cooldown_ms: 5_000,
+            pool: Some("pt-pool".to_owned()),
+            per_tenant_dedicated_vms: true,
+            ..AutoscalerPolicy::default()
+        };
+        let instances = vec![
+            CloudWorkerInstance {
+                name: "pt-acme-1".to_owned(),
+                zone: "us-central1-a".to_owned(),
+                machine_type: "n4-highcpu-8".to_owned(),
+                spot: false,
+                created_unix_ms: 1_000,
+                trusted_tenant_scope: Some("acme".to_owned()),
+            },
+            CloudWorkerInstance {
+                name: "pt-stuck-boot".to_owned(),
+                zone: "us-central1-a".to_owned(),
+                machine_type: "n4-highcpu-8".to_owned(),
+                spot: false,
+                created_unix_ms: 1_000,
+                trusted_tenant_scope: Some("beta".to_owned()),
+            },
+        ];
+        let mut autoscaler = AutoscalerState::new();
+        let st = plane.state().expect("st");
+        let d = autoscaler.reconcile(&policy, &st, &instances, 100_000);
+        // pt-acme-1 has a Dormant sandbox -> MUST NOT be scaled down;
+        // pt-stuck-boot exceeded BOOT_GRACE_MS -> MUST be reaped.
+        assert!(!d.scale_down_nodes.contains(&"pt-acme-1".to_owned()));
+        assert!(d.scale_down_nodes.contains(&"pt-stuck-boot".to_owned()));
     }
 }

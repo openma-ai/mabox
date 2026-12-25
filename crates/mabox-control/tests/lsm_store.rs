@@ -114,6 +114,22 @@ fn strip_dynamic_timestamps(mut state: ControlState) -> ControlState {
             checkpoint.created_unix_ms = 0;
         }
     }
+    for op in &mut state.operations {
+        if op
+            .terminal_at_unix_ms
+            .is_some_and(|ts| ts > 1_000_000_000_000)
+        {
+            op.terminal_at_unix_ms = Some(0);
+        }
+    }
+    for node in &mut state.nodes {
+        if node
+            .last_unexpected_restart_unix_ms
+            .is_some_and(|ts| ts > 1_000_000_000_000)
+        {
+            node.last_unexpected_restart_unix_ms = Some(0);
+        }
+    }
     state
 }
 

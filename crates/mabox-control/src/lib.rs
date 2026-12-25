@@ -5536,6 +5536,8 @@ impl ControlStore for MemoryStore {
             fence_token: sandbox.fence_token,
             command: None,
             error: None,
+            terminal_at_unix_ms: None,
+            node_id: None,
         };
         let public_operation = operation.to_public()?;
         push_operation_requested_audit(&mut self.state, &operation);
@@ -5728,6 +5730,8 @@ impl ControlStore for MemoryStore {
                 trusted_tenant_scope: metrics.trusted_tenant_scope,
                 host_zram: metrics.host_zram,
                 attestation_public_key,
+                unexpected_restart_count: 0,
+                last_unexpected_restart_unix_ms: None,
             });
             self.indexes.node_by_id.insert(node.0.clone(), index);
         }
@@ -5984,6 +5988,17 @@ pub struct PersistedOperation {
     pub fence_token: u64,
     pub command: Option<NodeCommandKind>,
     pub error: Option<String>,
+    /// Authoritative Unix timestamp (ms) when this operation reached a terminal
+    /// phase (`Succeeded` or `Failed`), enabling `prune_history` and rollout SLO
+    /// windowing even when `external_audit_sink` disables in-memory `audit_events`
+    /// (Issue #145).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_at_unix_ms: Option<u64>,
+    /// Optional worker node associated with this operation, enabling cohort-scoped
+    /// `evaluate_rollout_slo` attribution independent of in-memory `audit_events`
+    /// (Issue #145).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -6500,6 +6515,14 @@ pub struct PersistedNode {
     pub host_zram: Option<HostZramStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attestation_public_key: Option<AttestationPublicKey>,
+    /// Cumulative unexpected restarts / fail-closed reattach count persisted
+    /// independently of in-memory `audit_events` for `evaluate_rollout_slo`
+    /// when `external_audit_sink` is active (Issue #145).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub unexpected_restart_count: u64,
+    /// Timestamp (ms) of the latest unexpected restart / fail-closed reattach.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_unexpected_restart_unix_ms: Option<u64>,
 }
 
 impl PersistedNode {
@@ -7596,7 +7619,7 @@ pub fn select_gpu_backfill_preemption_plan(
 /// Pure scheduler selection over precomputed `capacities` and optional
 /// anti-affinity `existing_peers`, requiring zero full [`ControlState`] load.
 #[must_use]
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub fn select_node_for_requirements_from_capacities_and_peers(
     capacities: &[NodeCapacityView],
     existing_peers: Option<&[mabox_core::fsm::postgres_ha::PlacedPeer]>,
@@ -7606,6 +7629,36 @@ pub fn select_node_for_requirements_from_capacities_and_peers(
     strategy: SchedulerStrategy,
     pool: Option<&str>,
     preferred_artifacts: &[String],
+) -> Option<NodeCapacityView> {
+    select_node_for_requirements_from_capacities_and_peers_with_rebalance(
+        capacities,
+        existing_peers,
+        req,
+        now_unix_ms,
+        max_heartbeat_age_ms,
+        strategy,
+        pool,
+        preferred_artifacts,
+        &RebalanceConfig::default(),
+    )
+}
+
+/// Pure scheduler selection over precomputed `capacities` and optional
+/// anti-affinity `existing_peers` using configurable [`RebalanceConfig`]
+/// coolness thresholds so scheduler placement and rebalance evacuation share
+/// the exact same pressure boundary without ping-pong (Issue #145).
+#[must_use]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn select_node_for_requirements_from_capacities_and_peers_with_rebalance(
+    capacities: &[NodeCapacityView],
+    existing_peers: Option<&[mabox_core::fsm::postgres_ha::PlacedPeer]>,
+    req: &SchedulingRequirements<'_>,
+    now_unix_ms: u64,
+    max_heartbeat_age_ms: u64,
+    strategy: SchedulerStrategy,
+    pool: Option<&str>,
+    preferred_artifacts: &[String],
+    rebalance_cfg: &RebalanceConfig,
 ) -> Option<NodeCapacityView> {
     let target_pool = pool.map(normalize_pool_id);
     let need_millicores = u64::from(req.cpu_millicores);
@@ -7672,17 +7725,17 @@ pub fn select_node_for_requirements_from_capacities_and_peers(
         primary_artifact.map_or(0, |key| hrw_affinity_score(key, &node.id))
     };
     let is_cool = |node: &NodeCapacityView| -> bool {
-        node.host_memory_used_pct < 75 && node.host_cpu_used_pct < 75
+        rebalance_cfg.is_node_cool(node.host_memory_used_pct, node.host_cpu_used_pct)
     };
     let chosen = match strategy {
         SchedulerStrategy::LeastLoaded => candidates.max_by(
             |(left, left_class, left_penalty), (right, right_class, right_penalty)| {
                 let left_comfort = fits_comfort(left);
                 let right_comfort = fits_comfort(right);
+                let left_cool = is_cool(left);
+                let right_cool = is_cool(right);
                 let left_affinity = affinity_rank(left);
                 let right_affinity = affinity_rank(right);
-                let left_chbl_bound = left_comfort && is_cool(left);
-                let right_chbl_bound = right_comfort && is_cool(right);
                 let left_hrw = chbl_score(left);
                 let right_hrw = chbl_score(right);
                 right_class
@@ -7691,20 +7744,37 @@ pub fn select_node_for_requirements_from_capacities_and_peers(
                     .then_with(|| left_comfort.cmp(&right_comfort))
                     .then_with(|| {
                         if left_comfort {
-                            left_affinity
-                                .cmp(&right_affinity)
-                                .then_with(|| left_chbl_bound.cmp(&right_chbl_bound))
-                                .then_with(|| {
-                                    if left_chbl_bound && primary_artifact.is_some() {
-                                        left_hrw.cmp(&right_hrw)
-                                    } else {
-                                        std::cmp::Ordering::Equal
-                                    }
-                                })
-                                .then_with(|| {
-                                    right.host_memory_used_pct.cmp(&left.host_memory_used_pct)
-                                })
-                                .then_with(|| right.host_cpu_used_pct.cmp(&left.host_cpu_used_pct))
+                            // Evaluate host coolness strictly BEFORE cache affinity so
+                            // warm-cached pressured nodes never ping-pong against rebalance.
+                            left_cool.cmp(&right_cool).then_with(|| {
+                                if left_cool {
+                                    left_affinity
+                                        .cmp(&right_affinity)
+                                        .then_with(|| {
+                                            if primary_artifact.is_some() {
+                                                left_hrw.cmp(&right_hrw)
+                                            } else {
+                                                std::cmp::Ordering::Equal
+                                            }
+                                        })
+                                        .then_with(|| {
+                                            right
+                                                .host_memory_used_pct
+                                                .cmp(&left.host_memory_used_pct)
+                                        })
+                                        .then_with(|| {
+                                            right.host_cpu_used_pct.cmp(&left.host_cpu_used_pct)
+                                        })
+                                } else {
+                                    right
+                                        .host_memory_used_pct
+                                        .cmp(&left.host_memory_used_pct)
+                                        .then_with(|| {
+                                            right.host_cpu_used_pct.cmp(&left.host_cpu_used_pct)
+                                        })
+                                        .then_with(|| left_affinity.cmp(&right_affinity))
+                                }
+                            })
                         } else {
                             right
                                 .host_memory_used_pct
@@ -7726,10 +7796,10 @@ pub fn select_node_for_requirements_from_capacities_and_peers(
             |(left, left_class, left_penalty), (right, right_class, right_penalty)| {
                 let left_comfort = fits_comfort(left);
                 let right_comfort = fits_comfort(right);
+                let left_cool = is_cool(left);
+                let right_cool = is_cool(right);
                 let left_affinity = affinity_rank(left);
                 let right_affinity = affinity_rank(right);
-                let left_chbl_bound = left_comfort && is_cool(left);
-                let right_chbl_bound = right_comfort && is_cool(right);
                 let left_hrw = chbl_score(left);
                 let right_hrw = chbl_score(right);
                 let left_active = left.active_sandboxes > 0;
@@ -7740,25 +7810,40 @@ pub fn select_node_for_requirements_from_capacities_and_peers(
                     .then_with(|| left_comfort.cmp(&right_comfort))
                     .then_with(|| {
                         if left_comfort {
-                            left_affinity
-                                .cmp(&right_affinity)
-                                .then_with(|| left_chbl_bound.cmp(&right_chbl_bound))
-                                .then_with(|| {
-                                    if left_chbl_bound && primary_artifact.is_some() {
-                                        left_hrw.cmp(&right_hrw)
-                                    } else {
-                                        std::cmp::Ordering::Equal
-                                    }
-                                })
-                                .then_with(|| left_active.cmp(&right_active))
-                                .then_with(|| {
-                                    right.available_memory_mib.cmp(&left.available_memory_mib)
-                                })
-                                .then_with(|| {
+                            // Evaluate host coolness strictly BEFORE cache affinity so
+                            // warm-cached pressured nodes never ping-pong against rebalance.
+                            left_cool.cmp(&right_cool).then_with(|| {
+                                if left_cool {
+                                    left_affinity
+                                        .cmp(&right_affinity)
+                                        .then_with(|| {
+                                            if primary_artifact.is_some() {
+                                                left_hrw.cmp(&right_hrw)
+                                            } else {
+                                                std::cmp::Ordering::Equal
+                                            }
+                                        })
+                                        .then_with(|| left_active.cmp(&right_active))
+                                        .then_with(|| {
+                                            right
+                                                .available_memory_mib
+                                                .cmp(&left.available_memory_mib)
+                                        })
+                                        .then_with(|| {
+                                            right
+                                                .available_cpu_millicores
+                                                .cmp(&left.available_cpu_millicores)
+                                        })
+                                } else {
                                     right
-                                        .available_cpu_millicores
-                                        .cmp(&left.available_cpu_millicores)
-                                })
+                                        .host_memory_used_pct
+                                        .cmp(&left.host_memory_used_pct)
+                                        .then_with(|| {
+                                            right.host_cpu_used_pct.cmp(&left.host_cpu_used_pct)
+                                        })
+                                        .then_with(|| left_affinity.cmp(&right_affinity))
+                                }
+                            })
                         } else {
                             right
                                 .host_memory_used_pct
@@ -9250,11 +9335,133 @@ impl ControlState {
         )
     }
 
+    /// Builds a mutable anti-affinity placement table keyed by
+    /// `(tenant, normalized_key) -> Vec<(sandbox_id, PlacedPeer)>` so batch
+    /// migration planners (`plan_defrag`, `plan_rebalance`,
+    /// `plan_cross_pool_drain_back`) never violate `Hard` anti-affinity
+    /// constraints even when multiple peers move in the same pass (Issue #145).
+    fn build_simulated_anti_affinity_peers(
+        &self,
+    ) -> HashMap<(String, String), Vec<(String, mabox_core::fsm::postgres_ha::PlacedPeer)>> {
+        let node_az_by_id: HashMap<&str, Option<&str>> = self
+            .nodes
+            .iter()
+            .map(|n| (n.id.as_str(), n.availability_zone.as_deref()))
+            .collect();
+        let mut by_group: HashMap<
+            (String, String),
+            Vec<(String, mabox_core::fsm::postgres_ha::PlacedPeer)>,
+        > = HashMap::new();
+        for sb in &self.sandboxes {
+            if !matches!(
+                sb.observed,
+                SandboxStateWire::Creating
+                    | SandboxStateWire::Running
+                    | SandboxStateWire::Stopping
+                    | SandboxStateWire::Dormant
+            ) {
+                continue;
+            }
+            let Some(node_id) = sb.assigned_node.as_deref() else {
+                continue;
+            };
+            let Some(aa) = sb.policy.anti_affinity.as_ref() else {
+                continue;
+            };
+            let az = node_az_by_id
+                .get(node_id)
+                .and_then(|opt| opt.map(str::to_owned));
+            by_group
+                .entry((sb.tenant.clone(), aa.normalized_key().to_owned()))
+                .or_default()
+                .push((
+                    sb.sandbox.clone(),
+                    mabox_core::fsm::postgres_ha::PlacedPeer {
+                        node_id: node_id.to_owned(),
+                        availability_zone: az,
+                    },
+                ));
+        }
+        by_group
+    }
+
+    fn candidate_satisfies_anti_affinity(
+        sandbox: &PersistedSandbox,
+        candidate: &NodeCapacityView,
+        sim_peers: &HashMap<
+            (String, String),
+            Vec<(String, mabox_core::fsm::postgres_ha::PlacedPeer)>,
+        >,
+    ) -> bool {
+        let Some(aa) = sandbox.policy.anti_affinity.as_ref() else {
+            return true;
+        };
+        let peers: Vec<mabox_core::fsm::postgres_ha::PlacedPeer> = sim_peers
+            .get(&(sandbox.tenant.clone(), aa.normalized_key().to_owned()))
+            .map_or_default(|entries| {
+                entries
+                    .iter()
+                    .filter(|(sb_id, _)| sb_id != &sandbox.sandbox)
+                    .map(|(_, peer)| peer.clone())
+                    .collect()
+            });
+        matches!(
+            mabox_core::fsm::postgres_ha::evaluate_anti_affinity_candidate(
+                aa,
+                &candidate.id,
+                candidate.availability_zone.as_deref(),
+                placement_role_from_node_role(candidate.role),
+                &peers,
+            ),
+            mabox_core::fsm::postgres_ha::AntiAffinityDecision::Eligible { .. }
+        )
+    }
+
+    fn record_simulated_anti_affinity_move(
+        sandbox: &PersistedSandbox,
+        target_node: &NodeCapacityView,
+        sim_peers: &mut HashMap<
+            (String, String),
+            Vec<(String, mabox_core::fsm::postgres_ha::PlacedPeer)>,
+        >,
+    ) {
+        let Some(aa) = sandbox.policy.anti_affinity.as_ref() else {
+            return;
+        };
+        let group = sim_peers
+            .entry((sandbox.tenant.clone(), aa.normalized_key().to_owned()))
+            .or_default();
+        let updated = mabox_core::fsm::postgres_ha::PlacedPeer {
+            node_id: target_node.id.clone(),
+            availability_zone: target_node.availability_zone.clone(),
+        };
+        if let Some((_, existing)) = group
+            .iter_mut()
+            .find(|(sb_id, _)| sb_id == &sandbox.sandbox)
+        {
+            *existing = updated;
+        } else {
+            group.push((sandbox.sandbox.clone(), updated));
+        }
+    }
+
     /// Plans deterministic bin-packing migrations from low-utilization worker nodes
     /// onto denser nodes without ever oversubscribing a target node.
     #[must_use]
-    #[allow(clippy::too_many_lines)]
     pub fn plan_defrag(&self, config: &DefragConfig) -> Vec<DefragMigrationPlan> {
+        self.plan_defrag_with_policy(config, None)
+    }
+
+    /// Plans deterministic bin-packing migrations while enforcing `Hard`
+    /// anti-affinity, optional [`CloudIsolationPolicy`], and heartbeat-fresh
+    /// busy-sandbox detection (Issue #145).
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn plan_defrag_with_policy(
+        &self,
+        config: &DefragConfig,
+        cloud_policy: Option<&CloudIsolationPolicy>,
+    ) -> Vec<DefragMigrationPlan> {
         if config.max_migrations == 0 {
             return Vec::new();
         }
@@ -9317,11 +9524,17 @@ impl ControlState {
             .iter()
             .map(|node| (node.id.clone(), node.clone()))
             .collect();
+        let mut sim_peers = self.build_simulated_anti_affinity_peers();
         let mut chosen_sources: HashSet<String> = HashSet::new();
         let mut chosen_targets: HashSet<String> = HashSet::new();
         let mut plans = Vec::new();
 
-        let busy_sandboxes = self.busy_sandbox_keys();
+        let eval_now = if config.now_unix_ms > 0 {
+            config.now_unix_ms
+        } else {
+            unix_now_ms()
+        };
+        let busy_sandboxes = self.busy_sandbox_keys_at(eval_now, config.max_heartbeat_age_ms);
 
         for source in source_nodes {
             if plans.len() >= config.max_migrations {
@@ -9360,7 +9573,7 @@ impl ControlState {
                 let need_millicores = u64::from(sandbox.effective_cpu_millicores());
                 let need_mem = u64::from(sandbox.spec.memory_mib);
                 let need_gpus = u32::from(sandbox.policy.gpu_count);
-                let sb_req = SchedulingRequirements::from_sandbox(sandbox, None);
+                let sb_req = SchedulingRequirements::from_sandbox(sandbox, cloud_policy);
 
                 let best_target_id = sim_nodes
                     .values()
@@ -9369,6 +9582,9 @@ impl ControlState {
                             && candidate.pool == source.pool
                             && !chosen_sources.contains(&candidate.id)
                             && candidate.active_sandboxes > 0
+                            && Self::candidate_satisfies_anti_affinity(
+                                sandbox, candidate, &sim_peers,
+                            )
                             && candidate.match_isolation_and_resources(&sb_req).is_some()
                             && candidate.available_cpu >= need_cpu
                             && candidate.available_memory_mib >= need_mem
@@ -9436,6 +9652,11 @@ impl ControlState {
                         target_sim.available_gpus =
                             target_sim.available_gpus.saturating_sub(need_gpus);
                         target_sim.active_sandboxes = target_sim.active_sandboxes.saturating_add(1);
+                        Self::record_simulated_anti_affinity_move(
+                            sandbox,
+                            target_sim,
+                            &mut sim_peers,
+                        );
                     }
                     chosen_sources.insert(source.id.clone());
                     chosen_targets.insert(target_id.clone());
@@ -9464,13 +9685,27 @@ impl ControlState {
     /// 3. Temporarily spilling into their mild overcommit sponge zone (`allocated > physical`).
     ///
     /// Target nodes must be healthy, non-preempting, below the host memory pressure
-    /// watermark, and able to absorb the sandbox strictly inside their 1:1 physical
-    /// comfort zone (`target.allocated + need <= target.physical`). Sandboxes with
-    /// active in-flight `Exec` operations are skipped on overcommitted/pressured nodes
-    /// (when `protect_busy_sandboxes` is enabled) so user commands are not interrupted.
+    /// hysteresis ceiling, and able to absorb the sandbox strictly inside their 1:1
+    /// physical comfort zone (`target.allocated + need <= target.physical`). Sandboxes
+    /// with active in-flight `Exec` operations are skipped on overcommitted/pressured
+    /// nodes (when `protect_busy_sandboxes` is enabled) so user commands are not
+    /// interrupted.
+    #[must_use]
+    pub fn plan_rebalance(&self, config: &RebalanceConfig) -> Vec<RebalanceMigrationPlan> {
+        self.plan_rebalance_with_policy(config, None)
+    }
+
+    /// Policy-aware variant of [`Self::plan_rebalance`] enforcing `Hard`
+    /// anti-affinity, optional [`CloudIsolationPolicy`], target pressure
+    /// headroom hysteresis, `HighDensity` per-source spike caps, and
+    /// heartbeat-fresh busy-sandbox detection (Issue #145).
     #[must_use]
     #[allow(clippy::too_many_lines)]
-    pub fn plan_rebalance(&self, config: &RebalanceConfig) -> Vec<RebalanceMigrationPlan> {
+    pub fn plan_rebalance_with_policy(
+        &self,
+        config: &RebalanceConfig,
+        cloud_policy: Option<&CloudIsolationPolicy>,
+    ) -> Vec<RebalanceMigrationPlan> {
         if config.max_migrations == 0 {
             return Vec::new();
         }
@@ -9498,6 +9733,7 @@ impl ControlState {
             .iter()
             .map(|node| (node.id.clone(), node.clone()))
             .collect();
+        let mut sim_peers = self.build_simulated_anti_affinity_peers();
 
         let classify_source = |node: &NodeCapacityView| -> Option<RebalanceReason> {
             if node.active_sandboxes == 0 {
@@ -9541,7 +9777,6 @@ impl ControlState {
             .collect();
         sources.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.2.cmp(&right.2)));
 
-        let busy_sandboxes = self.busy_sandbox_keys();
         let source_ids: HashSet<String> = sources.iter().map(|(_, _, id)| id.clone()).collect();
         let mut plans = Vec::new();
         let eval_now = if config.now_unix_ms > 0 {
@@ -9549,6 +9784,7 @@ impl ControlState {
         } else {
             unix_now_ms()
         };
+        let busy_sandboxes = self.busy_sandbox_keys_at(eval_now, config.max_heartbeat_age_ms);
 
         for (_, reason, source_id) in sources {
             if plans.len() >= config.max_migrations {
@@ -9653,6 +9889,12 @@ impl ControlState {
                         }
                     }
                     RebalanceReason::HostMemoryPressure | RebalanceReason::HostCpuPressure => {
+                        if !config.evacuate_overcommitted
+                            && config.max_high_density_migrations_per_source > 0
+                            && shed_on_source >= config.max_high_density_migrations_per_source
+                        {
+                            break;
+                        }
                         if shed_on_source > 0
                             && source_sim.allocated_cpu <= source_sim.physical_cpu
                             && source_sim.allocated_memory_mib <= source_sim.physical_memory_mib
@@ -9667,7 +9909,7 @@ impl ControlState {
                 let need_millicores = u64::from(sandbox.effective_cpu_millicores());
                 let need_mem = u64::from(sandbox.spec.memory_mib);
                 let need_gpus = u32::from(sandbox.policy.gpu_count);
-                let sb_req = SchedulingRequirements::from_sandbox(sandbox, None);
+                let sb_req = SchedulingRequirements::from_sandbox(sandbox, cloud_policy);
 
                 let allow_remote_park = config.migration_transport != MigrationTransport::Peer;
                 // Park idle sandboxes directly in remote object storage during
@@ -9734,11 +9976,14 @@ impl ControlState {
                             && !source_ids.contains(&candidate.id)
                             && candidate.schedulable
                             && !candidate.preempting
+                            && Self::candidate_satisfies_anti_affinity(
+                                sandbox, candidate, &sim_peers,
+                            )
                             && candidate.match_isolation_and_resources(&sb_req).is_some()
-                            && (config.max_host_memory_used_pct == 0
-                                || candidate.host_memory_used_pct < config.max_host_memory_used_pct)
-                            && (config.max_host_cpu_used_pct == 0
-                                || candidate.host_cpu_used_pct < config.max_host_cpu_used_pct)
+                            && config.is_node_cool(
+                                candidate.host_memory_used_pct,
+                                candidate.host_cpu_used_pct,
+                            )
                             && candidate.available_cpu >= need_cpu
                             && candidate.available_memory_mib >= need_mem
                             && fits_policy_bound
@@ -9827,6 +10072,7 @@ impl ControlState {
                             .saturating_sub(dst.allocated_memory_mib);
                         dst.available_gpus = dst.capacity_gpus.saturating_sub(dst.allocated_gpus);
                         dst.active_sandboxes = dst.active_sandboxes.saturating_add(1);
+                        Self::record_simulated_anti_affinity_move(sandbox, dst, &mut sim_peers);
                     }
                     shed_on_source += 1;
                     plans.push(RebalanceMigrationPlan {
@@ -9898,12 +10144,27 @@ impl ControlState {
     /// bare-metal/high-density pool (`target_pool`) once the primary pool is
     /// ready with spare headroom.
     #[must_use]
-    #[allow(clippy::too_many_lines)]
     pub fn plan_cross_pool_drain_back(
         &self,
         source_pool: &str,
         target_pool: &str,
         config: &RebalanceConfig,
+    ) -> Vec<RebalanceMigrationPlan> {
+        self.plan_cross_pool_drain_back_with_policy(source_pool, target_pool, config, None)
+    }
+
+    /// Policy-aware variant of [`Self::plan_cross_pool_drain_back`] enforcing
+    /// `!sandbox.policy.ephemeral`, `Hard` anti-affinity, optional
+    /// [`CloudIsolationPolicy`], target pressure headroom hysteresis, and
+    /// heartbeat-fresh busy-sandbox detection (Issue #145).
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn plan_cross_pool_drain_back_with_policy(
+        &self,
+        source_pool: &str,
+        target_pool: &str,
+        config: &RebalanceConfig,
+        cloud_policy: Option<&CloudIsolationPolicy>,
     ) -> Vec<RebalanceMigrationPlan> {
         let src_pool = normalize_pool_id(source_pool);
         let dst_pool = normalize_pool_id(target_pool);
@@ -9927,10 +10188,7 @@ impl ControlState {
                 node.pool == dst_pool
                     && node.schedulable
                     && !node.preempting
-                    && (config.max_host_memory_used_pct == 0
-                        || node.host_memory_used_pct < config.max_host_memory_used_pct)
-                    && (config.max_host_cpu_used_pct == 0
-                        || node.host_cpu_used_pct < config.max_host_cpu_used_pct)
+                    && config.is_node_cool(node.host_memory_used_pct, node.host_cpu_used_pct)
             })
             .map(|node| (node.id.clone(), node.clone()))
             .collect();
@@ -9946,7 +10204,13 @@ impl ControlState {
             return Vec::new();
         }
 
-        let busy_sandboxes = self.busy_sandbox_keys();
+        let eval_now = if config.now_unix_ms > 0 {
+            config.now_unix_ms
+        } else {
+            unix_now_ms()
+        };
+        let busy_sandboxes = self.busy_sandbox_keys_at(eval_now, config.max_heartbeat_age_ms);
+        let mut sim_peers = self.build_simulated_anti_affinity_peers();
         let mut candidates: Vec<&PersistedSandbox> = self
             .sandboxes
             .iter()
@@ -9957,6 +10221,7 @@ impl ControlState {
                     .is_some_and(|node_id| source_node_ids.contains(node_id))
                     && sandbox.observed == SandboxStateWire::Running
                     && sandbox.desired == DesiredState::Running
+                    && !sandbox.policy.ephemeral
                     && sandbox.allows_pool(dst_pool)
                     && !(config.protect_busy_sandboxes
                         && busy_sandboxes
@@ -9982,11 +10247,12 @@ impl ControlState {
             let need_millicores = u64::from(sandbox.effective_cpu_millicores());
             let need_mem = u64::from(sandbox.spec.memory_mib);
             let need_gpus = u32::from(sandbox.policy.gpu_count);
-            let sb_req = SchedulingRequirements::from_sandbox(sandbox, None);
+            let sb_req = SchedulingRequirements::from_sandbox(sandbox, cloud_policy);
             let best_target = sim_targets
                 .values()
                 .filter(|candidate| {
-                    candidate.match_isolation_and_resources(&sb_req).is_some()
+                    Self::candidate_satisfies_anti_affinity(sandbox, candidate, &sim_peers)
+                        && candidate.match_isolation_and_resources(&sb_req).is_some()
                         && candidate.available_cpu >= need_cpu
                         && candidate.available_memory_mib >= need_mem
                         && (!config.evacuate_overcommitted
@@ -10021,6 +10287,7 @@ impl ControlState {
                         .saturating_sub(dst.allocated_memory_mib);
                     dst.available_gpus = dst.capacity_gpus.saturating_sub(dst.allocated_gpus);
                     dst.active_sandboxes = dst.active_sandboxes.saturating_add(1);
+                    Self::record_simulated_anti_affinity_move(sandbox, dst, &mut sim_peers);
                 }
                 plans.push(RebalanceMigrationPlan {
                     migration: DefragMigrationPlan {
@@ -10785,6 +11052,14 @@ const fn default_max_host_cpu_used_pct() -> u8 {
     80
 }
 
+const fn default_target_headroom_pct() -> u8 {
+    5
+}
+
+const fn default_max_high_density_migrations_per_source() -> usize {
+    2
+}
+
 /// Configuration for smooth idle-first overflow evacuation and preemption draining.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[allow(clippy::struct_excessive_bools)]
@@ -10794,6 +11069,15 @@ pub struct RebalanceConfig {
     /// Host physical CPU watermark (`0..=100`, `0` disables CPU-pressure-triggered shedding).
     #[serde(default = "default_max_host_cpu_used_pct")]
     pub max_host_cpu_used_pct: u8,
+    /// Target pressure headroom hysteresis (`0..=100`, default `5`): target nodes
+    /// must sit strictly below `max_host_*_used_pct - target_headroom_pct` to
+    /// prevent immediate rebalance bounce-back (Issue #145).
+    #[serde(default = "default_target_headroom_pct")]
+    pub target_headroom_pct: u8,
+    /// Maximum migrations initiated per pressured source node in one pass when
+    /// running in `HighDensity` (`evacuate_overcommitted == false`) mode (`0` = uncapped).
+    #[serde(default = "default_max_high_density_migrations_per_source")]
+    pub max_high_density_migrations_per_source: usize,
     /// Maximum migrations to advance/initiate in one rebalance step.
     pub max_migrations: usize,
     /// Maximum node heartbeat age in milliseconds (`0` disables staleness filtering).
@@ -10825,11 +11109,53 @@ pub struct RebalanceConfig {
     pub migration_transport: MigrationTransport,
 }
 
+impl RebalanceConfig {
+    /// Returns the exclusive host memory ceiling (`max_host_memory_used_pct - target_headroom_pct`,
+    /// clamped to `>= 1` when memory pressure tracking is enabled; `0` when disabled).
+    #[must_use]
+    pub const fn target_memory_ceiling_pct(&self) -> u8 {
+        if self.max_host_memory_used_pct == 0 {
+            return 0;
+        }
+        let diff = self
+            .max_host_memory_used_pct
+            .saturating_sub(self.target_headroom_pct);
+        if diff == 0 { 1 } else { diff }
+    }
+
+    /// Returns the exclusive host CPU ceiling (`max_host_cpu_used_pct - target_headroom_pct`,
+    /// clamped to `>= 1` when CPU pressure tracking is enabled; `0` when disabled).
+    #[must_use]
+    pub const fn target_cpu_ceiling_pct(&self) -> u8 {
+        if self.max_host_cpu_used_pct == 0 {
+            return 0;
+        }
+        let diff = self
+            .max_host_cpu_used_pct
+            .saturating_sub(self.target_headroom_pct);
+        if diff == 0 { 1 } else { diff }
+    }
+
+    /// Returns `true` when a node sits strictly below both configured pressure
+    /// hysteresis ceilings (`target_memory_ceiling_pct` and `target_cpu_ceiling_pct`).
+    #[must_use]
+    pub const fn is_node_cool(&self, host_memory_used_pct: u8, host_cpu_used_pct: u8) -> bool {
+        let mem_cool = self.max_host_memory_used_pct == 0
+            || host_memory_used_pct < self.target_memory_ceiling_pct();
+        let cpu_cool =
+            self.max_host_cpu_used_pct == 0 || host_cpu_used_pct < self.target_cpu_ceiling_pct();
+        mem_cool && cpu_cool
+    }
+}
+
 impl Default for RebalanceConfig {
     fn default() -> Self {
         Self {
             max_host_memory_used_pct: 80,
             max_host_cpu_used_pct: 80,
+            target_headroom_pct: default_target_headroom_pct(),
+            max_high_density_migrations_per_source: default_max_high_density_migrations_per_source(
+            ),
             max_migrations: 8,
             max_heartbeat_age_ms: 60_000,
             now_unix_ms: 0,
@@ -11278,10 +11604,11 @@ impl<S: ControlStore> ControlPlane<S> {
                 .operations
                 .iter()
                 .filter(|op| {
+                    let terminal_at = op
+                        .terminal_at_unix_ms
+                        .or_else(|| latest_audit_by_op.get(&op.id).copied());
                     matches!(op.phase, OperationPhase::Succeeded | OperationPhase::Failed)
-                        && latest_audit_by_op
-                            .get(&op.id)
-                            .is_some_and(|&ts| ts < ops_cutoff)
+                        && terminal_at.is_some_and(|ts| ts < ops_cutoff)
                 })
                 .take(limit)
                 .map(|op| op.id.clone())
@@ -11515,6 +11842,8 @@ impl<S: ControlStore> ControlPlane<S> {
                 fence_token: sandbox.fence_token,
                 command: None,
                 error: None,
+                terminal_at_unix_ms: None,
+                node_id: None,
             };
             let public_operation = operation.to_public()?;
             push_operation_requested_audit(state, &operation);
@@ -11713,6 +12042,8 @@ impl<S: ControlStore> ControlPlane<S> {
                     trusted_tenant_scope: metrics.trusted_tenant_scope.clone(),
                     host_zram: metrics.host_zram.clone(),
                     attestation_public_key: metrics.attestation_public_key.clone(),
+                    unexpected_restart_count: 0,
+                    last_unexpected_restart_unix_ms: None,
                 });
             }
             if !metrics.recent_activity_sandboxes.is_empty() {
@@ -11911,6 +12242,8 @@ impl<S: ControlStore> ControlPlane<S> {
                 fence_token,
                 command: None,
                 error: None,
+                terminal_at_unix_ms: None,
+                node_id: updated_sandbox.assigned_node.clone(),
             };
             let public_operation = operation.to_public()?;
             push_operation_requested_audit(state, &operation);
@@ -12038,6 +12371,7 @@ impl<S: ControlStore> ControlPlane<S> {
                 attestation: record.attestation.clone(),
             };
             state.exec_results.push(record);
+            let completed_at = unix_now_ms();
             let operation = &mut state.operations[operation_index];
             operation.phase = if public.error.is_some() {
                 OperationPhase::Failed
@@ -12045,10 +12379,10 @@ impl<S: ControlStore> ControlPlane<S> {
                 OperationPhase::Succeeded
             };
             operation.error.clone_from(&public.error);
+            operation.terminal_at_unix_ms = Some(completed_at);
             let updated_op = operation.clone();
             // Refresh last_activity_unix_ms on exec completion (without bumping revision)
             // so a long-running Exec does not get autopaused immediately after finishing.
-            let completed_at = unix_now_ms();
             if let Some(sb) = state
                 .sandboxes
                 .iter_mut()
@@ -12212,6 +12546,7 @@ impl<S: ControlStore> ControlPlane<S> {
                         operation.phase = OperationPhase::Failed;
                         operation.error =
                             Some("node agent restarted before runtime reattach".into());
+                        operation.terminal_at_unix_ms = Some(at_unix_ms);
                         transitioned.push(operation.clone());
                     }
                 }
@@ -12234,6 +12569,15 @@ impl<S: ControlStore> ControlPlane<S> {
                         at_unix_ms,
                     );
                 }
+            }
+            if failed_sandboxes > 0
+                && let Some(persisted_node) =
+                    state.nodes.iter_mut().find(|n| n.id == node.0.as_str())
+            {
+                persisted_node.unexpected_restart_count = persisted_node
+                    .unexpected_restart_count
+                    .saturating_add(failed_sandboxes);
+                persisted_node.last_unexpected_restart_unix_ms = Some(at_unix_ms);
             }
             fail_building_templates_for_node(
                 &mut state.templates,
@@ -12474,6 +12818,15 @@ impl<S: ControlStore> ControlPlane<S> {
                     );
                 }
             }
+            if failed_closed_count > 0
+                && let Some(persisted_node) =
+                    state.nodes.iter_mut().find(|n| n.id == node.0.as_str())
+            {
+                persisted_node.unexpected_restart_count = persisted_node
+                    .unexpected_restart_count
+                    .saturating_add(failed_closed_count);
+                persisted_node.last_unexpected_restart_unix_ms = Some(at_unix_ms);
+            }
             fail_building_templates_for_node(
                 &mut state.templates,
                 node.0.as_str(),
@@ -12676,6 +13029,8 @@ impl<S: ControlStore> ControlPlane<S> {
                 fence_token,
                 command: Some(command_kind.clone()),
                 error: None,
+                terminal_at_unix_ms: None,
+                node_id: Some(node.0.clone()),
             };
             for op in &mut state.operations {
                 if op.tenant == key.tenant
@@ -12684,6 +13039,10 @@ impl<S: ControlStore> ControlPlane<S> {
                     && op.phase == OperationPhase::Pending
                 {
                     op.phase = OperationPhase::Succeeded;
+                    op.terminal_at_unix_ms = Some(unix_now_ms());
+                    if op.node_id.is_none() {
+                        op.node_id = Some(node.0.clone());
+                    }
                 }
             }
             push_operation_requested_audit(state, &operation);
@@ -12950,6 +13309,8 @@ impl<S: ControlStore> ControlPlane<S> {
                 fence_token,
                 command: Some(command_kind.clone()),
                 error: None,
+                terminal_at_unix_ms: None,
+                node_id: Some(node.0.clone()),
             };
             for op in &mut state.operations {
                 if op.tenant == key.tenant
@@ -12958,6 +13319,10 @@ impl<S: ControlStore> ControlPlane<S> {
                     && op.phase == OperationPhase::Pending
                 {
                     op.phase = OperationPhase::Succeeded;
+                    op.terminal_at_unix_ms = Some(unix_now_ms());
+                    if op.node_id.is_none() {
+                        op.node_id = Some(node.0.clone());
+                    }
                 }
             }
             push_operation_requested_audit(state, &operation);
@@ -13276,6 +13641,7 @@ impl<S: ControlStore> ControlPlane<S> {
                     });
                 }
             }
+            let prev_assigned_node = updated_sandbox.assigned_node.clone();
             if effects.clear_assigned_node {
                 updated_sandbox.assigned_node = None;
             }
@@ -13293,6 +13659,10 @@ impl<S: ControlStore> ControlPlane<S> {
                 OperationPhase::Succeeded
             };
             operation.error = error;
+            operation.terminal_at_unix_ms = Some(at_unix_ms);
+            if operation.node_id.is_none() {
+                operation.node_id = prev_assigned_node;
+            }
             let updated_op = operation.clone();
             push_operation_transitioned_audit_at(state, &updated_op, at_unix_ms);
             if effects.emit_metering_transition {
@@ -13460,6 +13830,8 @@ impl<S: ControlStore> ControlPlane<S> {
                 fence_token,
                 command: Some(command_kind.clone()),
                 error: None,
+                terminal_at_unix_ms: None,
+                node_id: updated_sandbox.assigned_node.clone(),
             };
             let public_operation = operation.to_public()?;
             push_operation_requested_audit(state, &operation);
@@ -13844,6 +14216,8 @@ impl<S: ControlStore> ControlPlane<S> {
                 fence_token: 0,
                 command: None,
                 error: None,
+                terminal_at_unix_ms: Some(now_unix_ms),
+                node_id: None,
             };
             let public_operation = operation.to_public()?;
             push_operation_requested_audit(state, &operation);
@@ -16385,6 +16759,8 @@ impl<S: ControlStore> ControlPlane<S> {
                 fence_token,
                 command: None,
                 error: None,
+                terminal_at_unix_ms: Some(unix_now_ms()),
+                node_id: None,
             };
             let public_operation = operation.to_public()?;
             push_operation_requested_audit(state, &operation);
@@ -23341,5 +23717,345 @@ mod tests {
             ..SandboxPolicy::default()
         };
         assert!(!is_ephemeral_fork_local_only("fork-1", &coding));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn scheduler_coolness_beats_cache_affinity_and_planners_enforce_anti_affinity_ephemeral_and_hd_cap_issue_145()
+     {
+        // 1. RebalanceConfig ceiling math & Scheduler coolness before cache affinity.
+        let cfg = RebalanceConfig::default();
+        assert_eq!(cfg.target_memory_ceiling_pct(), 75);
+        assert_eq!(cfg.target_cpu_ceiling_pct(), 75);
+        assert!(cfg.is_node_cool(74, 74));
+        assert!(!cfg.is_node_cool(75, 10));
+        assert!(!cfg.is_node_cool(10, 75));
+
+        let disabled_cfg = RebalanceConfig {
+            max_host_memory_used_pct: 0,
+            max_host_cpu_used_pct: 0,
+            ..RebalanceConfig::default()
+        };
+        assert_eq!(disabled_cfg.target_memory_ceiling_pct(), 0);
+        assert_eq!(disabled_cfg.target_cpu_ceiling_pct(), 0);
+        assert!(disabled_cfg.is_node_cool(99, 99));
+
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        let hot_cached = NodeId::new("node-hot-cached").expect("hot");
+        let cool_cold = NodeId::new("node-cool-cold").expect("cool");
+        plane
+            .heartbeat_with_metrics(
+                hot_cached.clone(),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 8,
+                    capacity_memory_mib: 16_384,
+                    physical_cpu: 8,
+                    physical_memory_mib: 16_384,
+                    host_memory_used_pct: 82,
+                    host_cpu_used_pct: 30,
+                    cached_artifacts: vec!["tmpl:python-ml".to_owned()],
+                    ..NodeHeartbeatMetrics::default()
+                },
+                10_000,
+            )
+            .expect("hb hot");
+        plane
+            .heartbeat_with_metrics(
+                cool_cold.clone(),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 8,
+                    capacity_memory_mib: 16_384,
+                    physical_cpu: 8,
+                    physical_memory_mib: 16_384,
+                    host_memory_used_pct: 25,
+                    host_cpu_used_pct: 20,
+                    ..NodeHeartbeatMetrics::default()
+                },
+                10_000,
+            )
+            .expect("hb cool");
+        let st = plane.state().expect("st");
+        let caps = st.node_capacities();
+        let req = SchedulingRequirements {
+            tenant: "acme",
+            cpu_millicores: 2_000,
+            memory_mib: 2_048,
+            gpu_count: 0,
+            gpu_vram_mib: None,
+            gpu_scheduling_class: mabox_core::fsm::node::GpuSchedulingClass::Interactive,
+            gpu_model: None,
+            min_cuda_driver: None,
+            isolation: IsolationRequirement::default(),
+            required_compat_class: None,
+            gpu_checkpoint_compat: None,
+            cloud_policy: None,
+            anti_affinity: None,
+            exclude_sandbox: None,
+        };
+        let pref = vec!["tmpl:python-ml".to_owned()];
+        for strategy in [
+            SchedulerStrategy::LeastLoaded,
+            SchedulerStrategy::MostLoaded,
+        ] {
+            let chosen = select_node_for_requirements_from_capacities_and_peers(
+                &caps, None, &req, 10_000, 60_000, strategy, None, &pref,
+            )
+            .expect("chosen");
+            assert_eq!(
+                chosen.id, "node-cool-cold",
+                "{strategy:?} must prefer cool node over warm-cached pressured node"
+            );
+        }
+
+        // 2. Hard anti-affinity blocks co-location in plan_rebalance & plan_defrag;
+        //    HighDensity caps per-source spike migrations; drain-back skips ephemeral.
+        let mut p2 = ControlPlane::new(MemoryStore::default());
+        let src = NodeId::new("n-src").expect("src");
+        let dst_conflict = NodeId::new("n-dst-conflict").expect("dst1");
+        let dst_warm = NodeId::new("n-dst-warm").expect("dst2");
+        for (nid, az, mem_pct) in [
+            (&src, "az-a", 88),
+            (&dst_conflict, "az-b", 30),
+            (&dst_warm, "az-c", 77), // >= 75% ceiling -> rejected by hysteresis!
+        ] {
+            p2.heartbeat_with_metrics(
+                nid.clone(),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 16,
+                    capacity_memory_mib: 32_768,
+                    physical_cpu: 8,
+                    physical_memory_mib: 16_384,
+                    host_memory_used_pct: mem_pct,
+                    availability_zone: Some(az.to_owned()),
+                    ..NodeHeartbeatMetrics::default()
+                },
+                10_000,
+            )
+            .expect("hb");
+        }
+        let aa_policy = SandboxPolicy {
+            anti_affinity: Some(AntiAffinityPolicy::hard_node("db-cluster")),
+            ..SandboxPolicy::default()
+        };
+        let mk_spec = || SandboxSpec {
+            image_ref: "/rootfs.ext4".to_owned(),
+            vcpu_count: 2,
+            memory_mib: 2_048,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(60),
+        };
+        // Put peer-a on n-dst-conflict, peer-b on n-src (pressured).
+        for (name, target_node, pol) in [
+            ("peer-a", &dst_conflict, aa_policy.clone()),
+            ("peer-b", &src, aa_policy),
+        ] {
+            let k = SandboxKey::new("acme", SandboxId::new(name).expect("id")).expect("k");
+            let c = p2
+                .create_with_policy(
+                    CreateRequest {
+                        key: k.clone(),
+                        spec: mk_spec(),
+                        idempotency_key: IdempotencyKey::new(format!("cr-{name}")).expect("idem"),
+                        now_unix_ms: 10_000,
+                    },
+                    pol,
+                )
+                .expect("create");
+            let a = p2
+                .assign_node(
+                    &k,
+                    target_node,
+                    c.sandbox.revision,
+                    IdempotencyKey::new(format!("as-{name}")).expect("idem"),
+                )
+                .expect("assign");
+            p2.apply_node_event(
+                &k,
+                NodeEvent {
+                    operation_id: a.operation_id,
+                    sandbox: k.sandbox.as_str().to_owned(),
+                    generation: a.generation,
+                    fence_token: a.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                    attestation: None,
+                },
+            )
+            .expect("running");
+        }
+        let st2 = p2.state().expect("st2");
+        // peer-b cannot go to n-dst-conflict (Hard anti-affinity with peer-a) and cannot
+        // go to n-dst-warm (77% >= 75% hysteresis ceiling) -> 0 rebalance plans!
+        let reb_plans = st2.plan_rebalance(&RebalanceConfig {
+            max_host_memory_used_pct: 80,
+            target_headroom_pct: 5,
+            evacuate_overcommitted: false,
+            now_unix_ms: 10_000,
+            ..RebalanceConfig::default()
+        });
+        assert!(
+            reb_plans.is_empty(),
+            "Hard anti-affinity and target headroom hysteresis must block unsafe rebalance"
+        );
+        // Same Hard anti-affinity check in plan_defrag!
+        let defrag_plans = st2.plan_defrag(&DefragConfig {
+            max_source_utilization_pct: 100,
+            now_unix_ms: 10_000,
+            ..DefragConfig::default()
+        });
+        assert!(
+            defrag_plans
+                .iter()
+                .all(|p| !(p.sandbox == "peer-b" && p.target_node == "n-dst-conflict")),
+            "plan_defrag must never violate Hard anti-affinity"
+        );
+
+        // HighDensity per-source spike cap: put 3 non-aa sandboxes on n-src and cool n-dst-warm to 20%.
+        p2.heartbeat_with_metrics(
+            dst_warm,
+            NodeHeartbeatMetrics {
+                capacity_cpu: 16,
+                capacity_memory_mib: 32_768,
+                physical_cpu: 8,
+                physical_memory_mib: 16_384,
+                host_memory_used_pct: 20,
+                availability_zone: Some("az-c".to_owned()),
+                ..NodeHeartbeatMetrics::default()
+            },
+            10_500,
+        )
+        .expect("cool dst_warm");
+        for idx in 0..6 {
+            let k = SandboxKey::new("acme", SandboxId::new(format!("hd-{idx}")).expect("id"))
+                .expect("k");
+            let c = p2
+                .create(CreateRequest {
+                    key: k.clone(),
+                    spec: mk_spec(),
+                    idempotency_key: IdempotencyKey::new(format!("cr-hd-{idx}")).expect("idem"),
+                    now_unix_ms: 10_500,
+                })
+                .expect("create");
+            let a = p2
+                .assign_node(
+                    &k,
+                    &src,
+                    c.sandbox.revision,
+                    IdempotencyKey::new(format!("as-hd-{idx}")).expect("idem"),
+                )
+                .expect("assign");
+            p2.apply_node_event(
+                &k,
+                NodeEvent {
+                    operation_id: a.operation_id,
+                    sandbox: k.sandbox.as_str().to_owned(),
+                    generation: a.generation,
+                    fence_token: a.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                    attestation: None,
+                },
+            )
+            .expect("running");
+        }
+        let st_hd = p2.state().expect("st_hd");
+        let hd_plans = st_hd.plan_rebalance(&RebalanceConfig {
+            max_host_memory_used_pct: 80,
+            evacuate_overcommitted: false,
+            max_high_density_migrations_per_source: 2,
+            max_migrations: 8,
+            now_unix_ms: 10_500,
+            ..RebalanceConfig::default()
+        });
+        assert_eq!(
+            hd_plans.len(),
+            2,
+            "HighDensity pressure spike must cap per-source migrations at 2"
+        );
+
+        // plan_cross_pool_drain_back skips ephemeral sandboxes.
+        let mut p3 = ControlPlane::new(MemoryStore::default());
+        let spill = NodeId::new("spill-1").expect("spill");
+        let prim = NodeId::new("prim-1").expect("prim");
+        p3.heartbeat_with_metrics(
+            spill.clone(),
+            NodeHeartbeatMetrics {
+                capacity_cpu: 8,
+                capacity_memory_mib: 16_384,
+                physical_cpu: 8,
+                physical_memory_mib: 16_384,
+                pool: "spillover".to_owned(),
+                ..NodeHeartbeatMetrics::default()
+            },
+            10_000,
+        )
+        .expect("hb spill");
+        p3.heartbeat_with_metrics(
+            prim,
+            NodeHeartbeatMetrics {
+                capacity_cpu: 8,
+                capacity_memory_mib: 16_384,
+                physical_cpu: 8,
+                physical_memory_mib: 16_384,
+                pool: "primary".to_owned(),
+                ..NodeHeartbeatMetrics::default()
+            },
+            10_000,
+        )
+        .expect("hb prim");
+        let eph_k = SandboxKey::new("acme", SandboxId::new("eph-spill").expect("id")).expect("k");
+        let c = p3
+            .create_with_policy(
+                CreateRequest {
+                    key: eph_k.clone(),
+                    spec: mk_spec(),
+                    idempotency_key: IdempotencyKey::new("cr-eph-sp").expect("idem"),
+                    now_unix_ms: 10_000,
+                },
+                SandboxPolicy {
+                    pool: "primary".to_owned(),
+                    fallback_pools: vec!["spillover".to_owned()],
+                    ephemeral: true,
+                    ..SandboxPolicy::default()
+                },
+            )
+            .expect("create eph");
+        let a = p3
+            .assign_node(
+                &eph_k,
+                &spill,
+                c.sandbox.revision,
+                IdempotencyKey::new("as-eph-sp").expect("idem"),
+            )
+            .expect("assign eph");
+        p3.apply_node_event(
+            &eph_k,
+            NodeEvent {
+                operation_id: a.operation_id,
+                sandbox: eph_k.sandbox.as_str().to_owned(),
+                generation: a.generation,
+                fence_token: a.fence_token,
+                observed: SandboxStateWire::Running,
+                checkpoint: None,
+                error: None,
+                attestation: None,
+            },
+        )
+        .expect("run eph");
+        let drain_plans = p3.state().expect("st3").plan_cross_pool_drain_back(
+            "spillover",
+            "primary",
+            &RebalanceConfig {
+                now_unix_ms: 10_000,
+                ..RebalanceConfig::default()
+            },
+        );
+        assert!(
+            drain_plans.is_empty(),
+            "plan_cross_pool_drain_back must skip ephemeral sandboxes"
+        );
     }
 }

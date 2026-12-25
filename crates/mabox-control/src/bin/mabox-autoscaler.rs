@@ -151,8 +151,18 @@ impl AutoscalerRuntimeConfig {
             "no worker driver configured (set MABOX_WORKER_DRIVER=http|static|gce or MABOX_GCE_PROJECT)".to_owned()
         })?;
         let policy = AutoscalerPolicy::from_env(&resolved.hint_machine_type);
-        let poll_interval_secs =
-            env_u64("MABOX_AUTOSCALER_POLL_INTERVAL_SECS").unwrap_or(DEFAULT_POLL_INTERVAL_SECS);
+        if !resolved.hint_machine_type.trim().is_empty()
+            && (env_non_empty(&["MABOX_AUTOSCALER_NODE_VCPU"]).is_none()
+                || env_non_empty(&["MABOX_AUTOSCALER_NODE_MEMORY_MIB"]).is_none())
+        {
+            let _ = mabox_control::autoscaler::parse_machine_vcpu_and_memory(
+                &resolved.hint_machine_type,
+            )?;
+        }
+        policy.validate()?;
+        let poll_interval_secs = env_u64("MABOX_AUTOSCALER_POLL_INTERVAL_SECS")
+            .unwrap_or(DEFAULT_POLL_INTERVAL_SECS)
+            .max(1);
         let dry_run = env_bool("MABOX_AUTOSCALER_DRY_RUN", false);
 
         Ok((
@@ -391,18 +401,33 @@ fn main() -> ExitCode {
     };
 
     let mut state = AutoscalerState::new();
+    let mut consecutive_errors: u32 = 0;
+    let base_poll_ms = cfg.poll_interval_secs.max(1).saturating_mul(1_000);
+    let max_backoff_ms = base_poll_ms.saturating_mul(8).max(60_000);
     loop {
-        match run_reconcile_cycle(&cfg, driver.as_ref(), &mut state, unix_now_ms()) {
+        let now_ms = unix_now_ms();
+        let sleep_dur = match run_reconcile_cycle(&cfg, driver.as_ref(), &mut state, now_ms) {
             Ok(_) if once => return ExitCode::SUCCESS,
-            Ok(_) => {}
+            Ok(_) => {
+                consecutive_errors = 0;
+                Duration::from_millis(base_poll_ms)
+            }
             Err(error) => {
                 eprintln!("mabox-autoscaler cycle failed: {error}");
                 if once {
                     return ExitCode::FAILURE;
                 }
+                let delay_ms = mabox_core::fsm::autoscaler::compute_jittered_backoff_ms(
+                    base_poll_ms,
+                    max_backoff_ms,
+                    consecutive_errors,
+                    now_ms,
+                );
+                consecutive_errors = consecutive_errors.saturating_add(1);
+                Duration::from_millis(delay_ms)
             }
-        }
-        thread::sleep(Duration::from_secs(cfg.poll_interval_secs));
+        };
+        thread::sleep(sleep_dur);
     }
 }
 

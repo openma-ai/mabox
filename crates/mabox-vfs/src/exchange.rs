@@ -13,10 +13,11 @@
 //!   single-item verified `206 Range` reads and whole-partition single-Range
 //!   batch prefetch via [`SealedPackRangeReader`].
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use mabox_control::fsm::vfs::IndexedLruQueue;
 use mabox_control::{MountSpec, ObjectStoreMountConfig, ObjectStorePermissions, VfsSyncMode};
 use mabox_protocol::exchange::{
     ExchangePartitionRangeEntry, ExchangeRangeEntry, ExchangeRangesResponse,
@@ -301,7 +302,7 @@ pub const DEFAULT_SEALED_PACK_PREFETCH_MAX_BYTES: usize = 128 * 1024 * 1024;
 #[derive(Debug)]
 struct BoundedPrefetchCache {
     entries: HashMap<String, Arc<[u8]>>,
-    order: VecDeque<String>,
+    lru: IndexedLruQueue<String>,
     total_bytes: usize,
     max_bytes: usize,
 }
@@ -310,14 +311,17 @@ impl BoundedPrefetchCache {
     fn new(max_bytes: usize) -> Self {
         Self {
             entries: HashMap::new(),
-            order: VecDeque::new(),
+            lru: IndexedLruQueue::new(),
             total_bytes: 0,
             max_bytes,
         }
     }
 
-    fn get(&self, key: &str) -> Option<Arc<[u8]>> {
-        self.entries.get(key).map(Arc::clone)
+    fn get(&mut self, key: &str) -> Option<Arc<[u8]>> {
+        let val = self.entries.get(key).map(Arc::clone)?;
+        let key_owned = key.to_owned();
+        self.lru.move_to_back(&key_owned);
+        Some(val)
     }
 
     fn insert(&mut self, key: String, bytes: Arc<[u8]>) {
@@ -327,12 +331,11 @@ impl BoundedPrefetchCache {
         }
         if let Some(prev) = self.entries.insert(key.clone(), bytes) {
             self.total_bytes = self.total_bytes.saturating_sub(prev.len());
-        } else {
-            self.order.push_back(key);
         }
+        self.lru.touch_or_push_back(key);
         self.total_bytes = self.total_bytes.saturating_add(len);
         while self.total_bytes > self.max_bytes {
-            let Some(oldest) = self.order.pop_front() else {
+            let Some(oldest) = self.lru.pop_front() else {
                 break;
             };
             if let Some(removed) = self.entries.remove(&oldest) {
@@ -461,7 +464,7 @@ impl SealedPackVirtualFsPlugin {
                 .unwrap_or_else(PoisonError::into_inner);
             cache.max_bytes = max_bytes;
             while cache.total_bytes > cache.max_bytes {
-                let Some(oldest) = cache.order.pop_front() else {
+                let Some(oldest) = cache.lru.pop_front() else {
                     break;
                 };
                 if let Some(removed) = cache.entries.remove(&oldest) {
@@ -1133,5 +1136,22 @@ mod tests {
         assert_eq!(peer_fetcher.calls.load(Ordering::SeqCst), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bounded_prefetch_cache_evicts_coldest_via_lru_promotion_issue_145() {
+        let mut cache = BoundedPrefetchCache::new(10);
+        cache.insert("k1".to_owned(), Arc::from(&b"12345"[..]));
+        cache.insert("k2".to_owned(), Arc::from(&b"67890"[..]));
+        // Promote k1 so k2 becomes the LRU cold victim.
+        assert_eq!(cache.get("k1").as_deref(), Some(&b"12345"[..]));
+        cache.insert("k3".to_owned(), Arc::from(&b"abcde"[..]));
+        assert!(
+            cache.get("k1").is_some(),
+            "hot k1 must survive LRU eviction"
+        );
+        assert!(cache.get("k2").is_none(), "cold k2 must be evicted first");
+        assert!(cache.get("k3").is_some());
+        assert_eq!(cache.total_bytes, 10);
     }
 }

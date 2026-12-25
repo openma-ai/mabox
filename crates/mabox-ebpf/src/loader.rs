@@ -27,6 +27,21 @@ pub struct EbpfFirewallStats {
     pub release_resets: u64,
 }
 
+/// Returns `(log_level, log_buf_bytes)` for `bpf(BPF_PROG_LOAD)`:
+/// - fast path (`diagnostic_retry = false`): `(0, 0)` so the Linux kernel
+///   verifier never fails a valid program with `-ENOSPC` due to a truncated
+///   verbose log buffer;
+/// - diagnostic retry (`diagnostic_retry = true`): `(1, 256 * 1024)` to capture
+///   the verifier rejection trace only after the fast-path load failed.
+#[must_use]
+pub const fn prog_load_verifier_log_config(diagnostic_retry: bool) -> (u32, usize) {
+    if diagnostic_retry {
+        (1, 256 * 1024)
+    } else {
+        (0, 0)
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 mod linux_bpf {
@@ -150,27 +165,38 @@ mod linux_bpf {
         expected_attach_type: u32,
     ) -> Result<OwnedFd, String> {
         let license = b"Apache-2.0\0";
-        let mut log_buf = vec![0_u8; 16 * 1024];
-        let attr = BpfAttrProgLoad {
+        let insn_cnt = u32::try_from(insns.len()).map_err(|_| "eBPF prog too large".to_owned())?;
+        let prog_name = copy_bpf_name(name);
+        let (fast_log_level, _) = super::prog_load_verifier_log_config(false);
+        let fast_attr = BpfAttrProgLoad {
             prog_type: BPF_PROG_TYPE_SCHED_CLS,
-            insn_cnt: u32::try_from(insns.len()).map_err(|_| "eBPF prog too large".to_owned())?,
+            insn_cnt,
             insns: insns.as_ptr() as u64,
             license: license.as_ptr() as u64,
-            log_level: 1,
-            log_size: u32::try_from(log_buf.len()).unwrap_or(0),
-            log_buf: log_buf.as_mut_ptr() as u64,
+            log_level: fast_log_level,
+            log_size: 0,
+            log_buf: 0,
             kern_version: 0,
             prog_flags: 0,
-            prog_name: copy_bpf_name(name),
+            prog_name,
             prog_ifindex: 0,
             expected_attach_type,
         };
-        match sys_bpf(BPF_PROG_LOAD, &attr) {
+        match sys_bpf(BPF_PROG_LOAD, &fast_attr) {
             Ok(fd) => {
                 // SAFETY: `sys_bpf(BPF_PROG_LOAD)` returned a freshly allocated fd.
                 Ok(unsafe { OwnedFd::from_raw_fd(fd) })
             }
             Err(err) => {
+                let (diag_log_level, diag_buf_len) = super::prog_load_verifier_log_config(true);
+                let mut log_buf = vec![0_u8; diag_buf_len];
+                let diag_attr = BpfAttrProgLoad {
+                    log_level: diag_log_level,
+                    log_size: u32::try_from(log_buf.len()).unwrap_or(0),
+                    log_buf: log_buf.as_mut_ptr() as u64,
+                    ..fast_attr
+                };
+                let _ = sys_bpf(BPF_PROG_LOAD, &diag_attr);
                 let nul = log_buf
                     .iter()
                     .position(|&b| b == 0)

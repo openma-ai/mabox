@@ -88,10 +88,14 @@ pub use cpu_pinning::{CpuPinLease, HostCpuTopology, PhysicalCore, PhysicalCoreAl
 pub use crun::{
     CrunCapabilities, CrunExecHandle, CrunNetworkAttachment, CrunNetworkBackend, CrunNetworkMode,
     CrunRuntime, CrunRuntimeConfig, CrunRuntimeError, CrunSpecOverrides, DEFAULT_DENIED_SYSCALLS,
-    PINNED_CRUN_MIN_SUPPORTED, PINNED_CRUN_SHA256_AARCH64, PINNED_CRUN_SHA256_X86_64,
-    PINNED_CRUN_VERSION, allocate_crun_slot_ips, build_crun_oci_spec_json_with_options,
-    build_hardened_crun_oci_spec_json, discover_crun_binary, pinned_crun_download_url,
-    pinned_crun_sha256, probe_crun_capabilities, render_crun_nftables_ruleset,
+    DEFAULT_ROOT_CRUN_STATE_DIR, PINNED_CRUN_MIN_SUPPORTED, PINNED_CRUN_SHA256_AARCH64,
+    PINNED_CRUN_SHA256_X86_64, PINNED_CRUN_VERSION, UsernsTraverseIssue, allocate_crun_slot_ips,
+    build_crun_oci_spec_json_with_options, build_hardened_crun_oci_spec_json, discover_crun_binary,
+    find_non_traversable_userns_ancestor, format_userns_traverse_error,
+    is_mode_traversable_by_userns, parse_proc_status_effective_uid_is_root,
+    pinned_crun_download_url, pinned_crun_sha256, probe_crun_capabilities,
+    render_crun_nftables_ruleset, resolve_crun_dev_state_dir,
+    resolve_crun_dev_state_dir_with_probe,
 };
 pub use dormant_fs::{
     DormantFsHandler, DormantHandlerError, DormantLocalState, DormantSandboxSnapshot,

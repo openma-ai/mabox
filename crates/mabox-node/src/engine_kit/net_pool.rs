@@ -27,7 +27,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write as _;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
@@ -40,6 +40,443 @@ use serde::{Deserialize, Serialize};
 
 /// Marker file written in `<bundle_dir>` while a slot's L2/L3 egress is fenced (PR #68).
 pub const EGRESS_FENCED_MARKER_FILENAME: &str = "egress-fenced";
+
+/// Last-resort public DNS fallback used only when `MABOX_DNS_SERVERS` is unset
+/// and neither `/etc/resolv.conf` nor `/run/systemd/resolve/resolv.conf`
+/// contains any usable non-loopback IPv4 resolver (#304).
+pub const DEFAULT_CONTAINER_DNS_SERVERS: &[&str] = &["1.1.1.1", "8.8.8.8"];
+
+const fn is_cgnat_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    a == 100 && b >= 64 && b <= 127
+}
+
+const fn is_usable_container_ipv4_dns(ip: Ipv4Addr) -> bool {
+    !ip.is_loopback()
+        && !ip.is_unspecified()
+        && !ip.is_link_local()
+        && !ip.is_multicast()
+        && !ip.is_broadcast()
+}
+
+fn is_usable_override_dns(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_usable_container_ipv4_dns(v4),
+        IpAddr::V6(v6) => {
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && (v6.segments()[0] & 0xffc0) != 0xfe80
+        }
+    }
+}
+
+/// Parses usable non-loopback, non-link-local IPv4 `nameserver` entries from a
+/// `resolv.conf` file body, deduplicating while preserving declaration order (#304).
+#[must_use]
+pub fn parse_usable_container_dns_servers(resolv_conf: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in resolv_conf.lines() {
+        let body = line.split(['#', ';']).next().unwrap_or("");
+        let mut tokens = body.split_whitespace();
+        let Some(keyword) = tokens.next() else {
+            continue;
+        };
+        if !keyword.eq_ignore_ascii_case("nameserver") {
+            continue;
+        }
+        let Some(raw_ip) = tokens.next() else {
+            continue;
+        };
+        if let Ok(v4) = raw_ip.parse::<Ipv4Addr>()
+            && is_usable_container_ipv4_dns(v4)
+        {
+            let formatted = v4.to_string();
+            if !out.contains(&formatted) {
+                out.push(formatted);
+            }
+        }
+    }
+    out
+}
+
+/// Parses an explicit `MABOX_DNS_SERVERS` override (comma- or whitespace-separated
+/// IP addresses), rejecting loopback, unspecified, and link-local/IMDS addresses (#304).
+#[must_use]
+pub fn parse_dns_servers_override(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for token in raw.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+        if let Ok(ip) = token.parse::<IpAddr>()
+            && is_usable_override_dns(ip)
+        {
+            let formatted = ip.to_string();
+            if !out.contains(&formatted) {
+                out.push(formatted);
+            }
+        }
+    }
+    out
+}
+
+/// Resolves container DNS resolvers in priority order (#304):
+/// 1. Explicit `MABOX_DNS_SERVERS` override;
+/// 2. Non-loopback IPv4 `nameserver` entries in host `/etc/resolv.conf`;
+/// 3. Non-loopback IPv4 `nameserver` entries in `/run/systemd/resolve/resolv.conf`
+///    (when `/etc/resolv.conf` only holds the `127.0.0.53` systemd-resolved stub);
+/// 4. Last-resort public fallback (`1.1.1.1`, `8.8.8.8`).
+#[must_use]
+pub fn resolve_container_dns_servers_from_sources(
+    env_override: Option<&str>,
+    primary_resolv_conf: Option<&str>,
+    systemd_resolv_conf: Option<&str>,
+) -> Vec<String> {
+    if let Some(raw) = env_override {
+        let parsed = parse_dns_servers_override(raw);
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    if let Some(primary) = primary_resolv_conf {
+        let parsed = parse_usable_container_dns_servers(primary);
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    if let Some(systemd) = systemd_resolv_conf {
+        let parsed = parse_usable_container_dns_servers(systemd);
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    DEFAULT_CONTAINER_DNS_SERVERS
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
+}
+
+/// Resolves host DNS servers for containers from `MABOX_DNS_SERVERS`,
+/// `/etc/resolv.conf`, `/run/systemd/resolve/resolv.conf`, and finally
+/// [`DEFAULT_CONTAINER_DNS_SERVERS`] (#304).
+#[must_use]
+pub fn resolve_host_container_dns_servers() -> Vec<String> {
+    let env_override = std::env::var("MABOX_DNS_SERVERS").ok();
+    let primary = fs::read_to_string("/etc/resolv.conf").ok();
+    let systemd = fs::read_to_string("/run/systemd/resolve/resolv.conf").ok();
+    resolve_container_dns_servers_from_sources(
+        env_override.as_deref(),
+        primary.as_deref(),
+        systemd.as_deref(),
+    )
+}
+
+/// Filters resolved DNS server strings to non-IMDS private/CGNAT IPv4 resolvers
+/// that require explicit port-53 allow rules in direct-egress `nftables` chains
+/// when `policy.allow_private_ips == false` (#304).
+#[must_use]
+pub fn extract_private_ipv4_dns_servers(servers: &[String]) -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    for raw in servers {
+        if let Ok(v4) = raw.parse::<Ipv4Addr>()
+            && is_usable_container_ipv4_dns(v4)
+            && (v4.is_private() || is_cgnat_ipv4(v4))
+            && !out.contains(&v4)
+        {
+            out.push(v4);
+        }
+    }
+    out
+}
+
+/// Observed state of Docker's `table ip filter` `FORWARD` policy and
+/// `DOCKER-USER` extension chain on a Linux host (#304).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DockerForwardState {
+    pub forward_policy_drop: bool,
+    pub docker_user_chain_present: bool,
+    pub mbx_passthrough_installed: bool,
+}
+
+/// Canonical `nftables` rule comment tag used to identify and clean up
+/// `mabox`-managed pass-through rules in `ip filter DOCKER-USER` (#304).
+#[must_use]
+pub fn docker_user_comment_tag(iface_prefix: &str) -> String {
+    format!("mabox-docker-user-{iface_prefix}")
+}
+
+/// Parses `nft list table ip filter` output to detect whether Docker (or host
+/// firewall policy) sets `chain FORWARD` to `policy drop`, whether `chain
+/// DOCKER-USER` exists, and whether scoped pass-through rules for
+/// `<iface_prefix>*` are already installed (#304).
+#[must_use]
+pub fn parse_ip_filter_forward_state(
+    nft_table_output: &str,
+    iface_prefix: &str,
+) -> DockerForwardState {
+    let mut state = DockerForwardState::default();
+    let tag = format!("comment \"{}\"", docker_user_comment_tag(iface_prefix));
+    let iif_pat = format!("iifname \"{iface_prefix}*\"");
+    let oif_pat = format!("oifname \"{iface_prefix}*\"");
+    let mut current_chain: Option<&str> = None;
+    let mut saw_ingress_accept = false;
+    let mut saw_egress_accept = false;
+
+    for raw_line in nft_table_output.lines() {
+        let line = raw_line.trim();
+        if let Some(rest) = line.strip_prefix("chain ") {
+            let name = rest.split_whitespace().next().unwrap_or("");
+            if name == "DOCKER-USER" {
+                state.docker_user_chain_present = true;
+                current_chain = Some("DOCKER-USER");
+            } else if name == "FORWARD" {
+                current_chain = Some("FORWARD");
+            } else {
+                current_chain = None;
+            }
+            continue;
+        }
+        if line == "}" {
+            current_chain = None;
+            continue;
+        }
+        match current_chain {
+            Some("FORWARD") => {
+                if line.contains("hook forward") && line.contains("policy drop") {
+                    state.forward_policy_drop = true;
+                }
+            }
+            Some("DOCKER-USER") => {
+                if line.contains(&tag) && line.contains("accept") {
+                    state.mbx_passthrough_installed = true;
+                }
+                if line.contains(&iif_pat) && line.contains("accept") {
+                    saw_ingress_accept = true;
+                }
+                if line.contains(&oif_pat) && line.contains("accept") {
+                    saw_egress_accept = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if saw_ingress_accept && saw_egress_accept {
+        state.mbx_passthrough_installed = true;
+    }
+    state
+}
+
+/// Renders atomic `nft` `insert` commands placing scoped `<iface_prefix>*`
+/// pass-through rules at the top of `ip filter DOCKER-USER` (ahead of Docker's
+/// trailing `return`) so `table inet <nft_table>` remains authoritative for
+/// IMDS/SSRF/egress enforcement without Docker's `FORWARD policy drop`
+/// blackholing direct-egress sandbox traffic (#304).
+#[must_use]
+pub fn render_docker_user_passthrough_rules(iface_prefix: &str) -> String {
+    let tag = docker_user_comment_tag(iface_prefix);
+    format!(
+        "insert rule ip filter DOCKER-USER oifname \"{iface_prefix}*\" ct state established,related accept comment \"{tag}\"\n\
+insert rule ip filter DOCKER-USER iifname \"{iface_prefix}*\" accept comment \"{tag}\"\n"
+    )
+}
+
+/// Extracts `nft` rule handles tagged with [`docker_user_comment_tag`] from
+/// `nft -a list chain ip filter DOCKER-USER` output (#304).
+#[must_use]
+pub fn parse_docker_user_rule_handles(
+    nft_chain_with_handles: &str,
+    iface_prefix: &str,
+) -> Vec<u64> {
+    let tag = format!("comment \"{}\"", docker_user_comment_tag(iface_prefix));
+    let mut handles = Vec::new();
+    for line in nft_chain_with_handles.lines() {
+        if !line.contains(&tag) {
+            continue;
+        }
+        if let Some((_, after)) = line.rsplit_once("# handle ")
+            && let Ok(handle) = after.trim().parse::<u64>()
+            && !handles.contains(&handle)
+        {
+            handles.push(handle);
+        }
+    }
+    handles
+}
+
+/// Renders `nft` rule deletion statements for previously installed
+/// `DOCKER-USER` handles (#304).
+#[must_use]
+pub fn render_docker_user_cleanup_rules(handles: &[u64]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for handle in handles {
+        let _ = writeln!(out, "delete rule ip filter DOCKER-USER handle {handle}");
+    }
+    out
+}
+
+/// Returns whether automatic `ip filter DOCKER-USER` pass-through rule
+/// management is enabled (`MABOX_DOCKER_USER_AUTO_BYPASS`, default `true`) (#304).
+#[must_use]
+pub fn docker_user_auto_bypass_enabled(env_val: Option<&str>) -> bool {
+    !env_val.is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        )
+    })
+}
+
+/// Pure decision for Docker `ip filter DOCKER-USER` coexistence (#304).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DockerUserReconcileAction {
+    /// No action required (either `FORWARD` policy is not `drop` or pass-through is already present).
+    NoOp,
+    /// Install the rendered atomic `nft` pass-through rules at the top of `ip filter DOCKER-USER`.
+    InstallRules(String),
+    /// `FORWARD` policy is `drop`, but `DOCKER-USER` chain does not exist; emit warning.
+    WarnNoDockerUserChain,
+    /// `FORWARD` policy is `drop` and `DOCKER-USER` exists, but auto-bypass is explicitly disabled.
+    WarnAutoBypassDisabled,
+}
+
+/// Computes the deterministic reconciliation action for Docker `FORWARD`
+/// coexistence without performing host I/O (#304).
+#[must_use]
+pub fn plan_docker_user_reconcile(
+    state: DockerForwardState,
+    iface_prefix: &str,
+    auto_enabled: bool,
+) -> DockerUserReconcileAction {
+    if !state.forward_policy_drop || state.mbx_passthrough_installed {
+        return DockerUserReconcileAction::NoOp;
+    }
+    if !state.docker_user_chain_present {
+        return DockerUserReconcileAction::WarnNoDockerUserChain;
+    }
+    if !auto_enabled {
+        return DockerUserReconcileAction::WarnAutoBypassDisabled;
+    }
+    DockerUserReconcileAction::InstallRules(render_docker_user_passthrough_rules(iface_prefix))
+}
+
+/// Returns `true` when `VethSlotPool::shutdown` may remove `DOCKER-USER`
+/// pass-through rules (only when zero live Track A slots remain in use) (#304).
+#[must_use]
+pub const fn should_cleanup_docker_user_on_shutdown(remaining_in_use: usize) -> bool {
+    remaining_in_use == 0
+}
+
+fn apply_nft_ruleset_with_bin(nft_bin: &str, ruleset: &str) -> Result<(), String> {
+    let mut child = Command::new(nft_bin)
+        .args(["-f", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("spawn {nft_bin}: {err}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(ruleset.as_bytes())
+            .map_err(|err| format!("write nft ruleset: {err}"))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|err| format!("wait {nft_bin}: {err}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{nft_bin} -f - failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+/// Probes `nft list table ip filter` using `nft_bin` for Docker `FORWARD`
+/// policy and `DOCKER-USER` pass-through status (#304).
+#[must_use]
+pub fn probe_docker_forward_state_with_bin(
+    nft_bin: &str,
+    iface_prefix: &str,
+) -> DockerForwardState {
+    let Ok(out) = Command::new(nft_bin)
+        .args(["list", "table", "ip", "filter"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return DockerForwardState::default();
+    };
+    if !out.status.success() {
+        return DockerForwardState::default();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_ip_filter_forward_state(&text, iface_prefix)
+}
+
+fn reconcile_docker_user_passthrough_with_bin(
+    nft_bin: &str,
+    config: &VethPoolConfig,
+    auto_enabled: bool,
+) -> Result<bool, String> {
+    let state = probe_docker_forward_state_with_bin(nft_bin, &config.iface_prefix);
+    let iface_glob = format!("{}*", config.iface_prefix);
+    match plan_docker_user_reconcile(state, &config.iface_prefix, auto_enabled) {
+        DockerUserReconcileAction::NoOp => Ok(false),
+        DockerUserReconcileAction::WarnNoDockerUserChain => {
+            tracing::warn!(
+                engine = %config.engine_tag,
+                iface_glob = %iface_glob,
+                "host `table ip filter` chain `FORWARD` has `policy drop` without `DOCKER-USER`; direct-egress sandbox traffic may be dropped unless forwarded explicitly"
+            );
+            Ok(false)
+        }
+        DockerUserReconcileAction::WarnAutoBypassDisabled => {
+            tracing::warn!(
+                engine = %config.engine_tag,
+                iface_glob = %iface_glob,
+                "host `ip filter FORWARD` has `policy drop` (Docker) and MABOX_DOCKER_USER_AUTO_BYPASS=false; direct egress requires: nft insert rule ip filter DOCKER-USER iifname \"{iface_glob}\" accept && nft insert rule ip filter DOCKER-USER oifname \"{iface_glob}\" ct state established,related accept"
+            );
+            Ok(false)
+        }
+        DockerUserReconcileAction::InstallRules(rules) => {
+            apply_nft_ruleset_with_bin(nft_bin, &rules)?;
+            tracing::info!(
+                engine = %config.engine_tag,
+                iface_glob = %iface_glob,
+                nft_table = %config.nft_table,
+                "installed scoped ip filter DOCKER-USER pass-through rules for direct-egress sandbox traffic (IMDS/egress enforcement remains in inet table)"
+            );
+            Ok(true)
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn cleanup_docker_user_passthrough_with_bin(nft_bin: &str, config: &VethPoolConfig) -> usize {
+    let Ok(out) = Command::new(nft_bin)
+        .args(["-a", "list", "chain", "ip", "filter", "DOCKER-USER"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return 0;
+    };
+    if !out.status.success() {
+        return 0;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let handles = parse_docker_user_rule_handles(&text, &config.iface_prefix);
+    if handles.is_empty() {
+        return 0;
+    }
+    let cleanup = render_docker_user_cleanup_rules(&handles);
+    if apply_nft_ruleset_with_bin(nft_bin, &cleanup).is_ok() {
+        handles.len()
+    } else {
+        0
+    }
+}
 
 /// Execution backend for [`VethSlotPool`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -307,13 +744,28 @@ impl VethSlotPool {
             cv: Condvar::new(),
         });
 
-        // Pre-initialize the single host nftables table once.
+        // Pre-initialize the single host nftables table once and reconcile
+        // Docker `ip filter DOCKER-USER` coexistence when `FORWARD` defaults to drop (#304).
         if inner.config.backend == VethPoolBackend::LinuxSystem {
             let base_rules = render_base_host_nft_table(&inner.config);
             if apply_nft_ruleset(&base_rules).is_ok()
                 && let Ok(mut guard) = inner.state.lock()
             {
                 guard.base_table_initialized = true;
+            }
+            let auto_enabled = docker_user_auto_bypass_enabled(
+                std::env::var("MABOX_DOCKER_USER_AUTO_BYPASS")
+                    .ok()
+                    .as_deref(),
+            );
+            if let Err(err) =
+                reconcile_docker_user_passthrough_with_bin("nft", &inner.config, auto_enabled)
+            {
+                tracing::warn!(
+                    engine = %inner.config.engine_tag,
+                    error = %err,
+                    "failed to install ip filter DOCKER-USER pass-through rules; direct egress may be dropped by Docker FORWARD policy"
+                );
             }
         } else if let Ok(mut guard) = inner.state.lock() {
             guard.base_table_initialized = true;
@@ -467,17 +919,45 @@ impl VethSlotPool {
 
     /// Acquires one isolated `/30` `(netns, veth)` slot with optional
     /// transparent L7 DNS/HTTP/TLS `nftables` DNAT + QUIC-block rules (Issue #286).
+    /// Acquires a slot with optional transparent L7 DNS/HTTP/TLS interception
+    /// (`Issue #286`), delegating to [`Self::acquire_with_transparent_and_dns`]
+    /// with no private host DNS allowlist.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the pool is exhausted, a network rule is invalid,
+    /// or Linux `ip`/`nft` provisioning fails.
+    pub fn acquire_with_transparent(
+        &self,
+        policy: &NetworkPolicy,
+        proxy_port: Option<u16>,
+        transparent_egress: Option<TransparentEgressPorts>,
+        bundle_dir: &Path,
+    ) -> Result<VethSlotAttachment, String> {
+        self.acquire_with_transparent_and_dns(
+            policy,
+            proxy_port,
+            transparent_egress,
+            &[],
+            bundle_dir,
+        )
+    }
+
+    /// Acquires a slot with optional transparent L7 DNS/HTTP/TLS interception
+    /// (`Issue #286`) and explicit direct-egress UDP/TCP port-53 pass-through
+    /// for inherited private/VPC IPv4 resolvers (`Issue #304`).
     ///
     /// # Errors
     ///
     /// Returns an error if the pool is exhausted, a network rule is invalid,
     /// or Linux `ip`/`nft` provisioning fails.
     #[allow(clippy::too_many_lines)]
-    pub fn acquire_with_transparent(
+    pub fn acquire_with_transparent_and_dns(
         &self,
         policy: &NetworkPolicy,
         proxy_port: Option<u16>,
         transparent_egress: Option<TransparentEgressPorts>,
+        direct_dns_servers: &[Ipv4Addr],
         bundle_dir: &Path,
     ) -> Result<VethSlotAttachment, String> {
         let (slot_entry, from_prewarm) = if let Some(ready) = self.pop_healthy_ready_slot() {
@@ -545,11 +1025,12 @@ impl VethSlotPool {
                 .unwrap_or_else(PoisonError::into_inner);
             !guard.vmap_attached_slots.contains(&attachment.slot)
         };
-        let slot_rules = match render_slot_nftables_rules_with_vmap(
+        let slot_rules = match render_slot_nftables_rules_with_dns(
             &self.inner.config,
             &attachment,
             policy,
             attach_vmap,
+            direct_dns_servers,
         ) {
             Ok(r) => r,
             Err(err) => {
@@ -695,7 +1176,7 @@ impl VethSlotPool {
     /// Shuts down the background pre-warmer thread and tears down all idle
     /// pre-warmed slots (leaving any live in-use slots untouched for Track A).
     pub fn shutdown(&self) {
-        let idle_slots: Vec<PrewarmedSlot> = {
+        let (idle_slots, remaining_in_use): (Vec<PrewarmedSlot>, usize) = {
             let mut guard = self
                 .inner
                 .state
@@ -705,8 +1186,9 @@ impl VethSlotPool {
                 return;
             }
             let drained_ids = guard.fsm.shutdown_drain_idle();
+            let in_use = guard.fsm.in_use_count();
             self.inner.cv.notify_all();
-            drained_ids
+            let slots = drained_ids
                 .into_iter()
                 .filter_map(|slot| {
                     guard
@@ -714,7 +1196,8 @@ impl VethSlotPool {
                         .remove(&slot)
                         .or_else(|| build_slot_descriptor(&self.inner.config, slot).ok())
                 })
-                .collect()
+                .collect();
+            (slots, in_use)
         };
         if let Ok(mut handle_guard) = self.worker.lock()
             && let Some(handle) = handle_guard.take()
@@ -725,6 +1208,12 @@ impl VethSlotPool {
             for slot in &idle_slots {
                 teardown_linux_veth_slot(slot);
             }
+            #[cfg(target_os = "linux")]
+            if should_cleanup_docker_user_on_shutdown(remaining_in_use) {
+                let _ = cleanup_docker_user_passthrough_with_bin("nft", &self.inner.config);
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = remaining_in_use;
         }
     }
 }
@@ -959,12 +1448,30 @@ pub fn render_slot_nftables_rules(
 /// # Errors
 ///
 /// Returns an error if any explicit rule in `policy.rules` fails validation.
-#[allow(clippy::too_many_lines)]
 pub fn render_slot_nftables_rules_with_vmap(
     config: &VethPoolConfig,
     att: &VethSlotAttachment,
     policy: &NetworkPolicy,
     attach_vmap: bool,
+) -> Result<String, String> {
+    render_slot_nftables_rules_with_dns(config, att, policy, attach_vmap, &[])
+}
+
+/// Renders an atomic per-slot `nftables` update with optional UDP/TCP port-53
+/// pass-through rules for inherited private/VPC IPv4 resolvers when direct
+/// egress is enabled (`Issue #304`). Unconditional cloud IMDS (`169.254.0.0/16`)
+/// drops are ALWAYS evaluated first and can never be bypassed.
+///
+/// # Errors
+///
+/// Returns an error if any explicit rule in `policy.rules` fails validation.
+#[allow(clippy::too_many_lines)]
+pub fn render_slot_nftables_rules_with_dns(
+    config: &VethPoolConfig,
+    att: &VethSlotAttachment,
+    policy: &NetworkPolicy,
+    attach_vmap: bool,
+    direct_dns_servers: &[Ipv4Addr],
 ) -> Result<String, String> {
     use std::fmt::Write as _;
 
@@ -1084,6 +1591,28 @@ pub fn render_slot_nftables_rules_with_vmap(
         let _ = writeln!(out, "    iifname \"{}\" udp dport 443 drop", att.host_veth);
         let _ = writeln!(out, "    iifname \"{}\" udp dport 80 drop", att.host_veth);
     }
+    let l7_enforced = att.transparent_egress.is_some()
+        || !policy.allowed_hosts.is_empty()
+        || !policy.blocked_hosts.is_empty()
+        || policy.upstream_proxy.is_some();
+    if !l7_enforced && policy.default_egress == NetworkAction::Allow && !policy.allow_private_ips {
+        for dns_ip in direct_dns_servers {
+            if is_usable_container_ipv4_dns(*dns_ip)
+                && (dns_ip.is_private() || is_cgnat_ipv4(*dns_ip))
+            {
+                let _ = writeln!(
+                    out,
+                    "    iifname \"{}\" ip daddr {dns_ip} udp dport 53 accept",
+                    att.host_veth
+                );
+                let _ = writeln!(
+                    out,
+                    "    iifname \"{}\" ip daddr {dns_ip} tcp dport 53 accept",
+                    att.host_veth
+                );
+            }
+        }
+    }
     if !policy.allow_private_ips {
         for cidr in [
             "10.0.0.0/8",
@@ -1146,10 +1675,6 @@ pub fn render_slot_nftables_rules_with_vmap(
     // When L7 egress interception or domain allowlist/blocklist/upstream proxy
     // is active, drop non-intercepted direct L3 forward traffic by default
     // (explicit L3 `policy.rules` above still take precedence).
-    let l7_enforced = att.transparent_egress.is_some()
-        || !policy.allowed_hosts.is_empty()
-        || !policy.blocked_hosts.is_empty()
-        || policy.upstream_proxy.is_some();
     let default_verdict = if l7_enforced {
         "drop"
     } else {
@@ -1869,5 +2394,469 @@ mod tests {
         assert!(t_shut.elapsed() < Duration::from_millis(50));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn issue_304_host_dns_inheritance_override_and_private_dns_nft_rules() {
+        // 1. Boundary checks for CGNAT and IPv4/IPv6 usability filters.
+        assert!(super::is_cgnat_ipv4(Ipv4Addr::new(100, 64, 0, 1)));
+        assert!(super::is_cgnat_ipv4(Ipv4Addr::new(100, 127, 255, 254)));
+        assert!(!super::is_cgnat_ipv4(Ipv4Addr::new(100, 63, 255, 255)));
+        assert!(!super::is_cgnat_ipv4(Ipv4Addr::new(100, 128, 0, 1)));
+        assert!(!super::is_cgnat_ipv4(Ipv4Addr::new(99, 64, 0, 1)));
+
+        assert!(!super::is_usable_container_ipv4_dns(Ipv4Addr::new(
+            127, 0, 0, 53
+        )));
+        assert!(!super::is_usable_container_ipv4_dns(Ipv4Addr::UNSPECIFIED));
+        assert!(!super::is_usable_container_ipv4_dns(Ipv4Addr::new(
+            169, 254, 169, 254
+        )));
+        assert!(!super::is_usable_container_ipv4_dns(Ipv4Addr::new(
+            224, 0, 0, 1
+        )));
+        assert!(!super::is_usable_container_ipv4_dns(Ipv4Addr::BROADCAST));
+        assert!(super::is_usable_container_ipv4_dns(Ipv4Addr::new(
+            10, 0, 0, 2
+        )));
+
+        // 2. Parse resolv.conf filtering comments, systemd stub, link-local IMDS, IPv6, duplicates.
+        let resolv = "\
+# generated by systemd-resolved
+; ignored semicolon comment
+search corp.internal
+nameserver
+nameserver 127.0.0.53
+nameserver 169.254.169.254
+nameserver 0.0.0.0
+nameserver 224.0.0.1
+nameserver 255.255.255.255
+nameserver fe80::1
+nameserver 2606:4700:4700::1111
+NAMESERVER 10.0.0.2 # vpc dns
+nameserver 10.0.0.2
+nameserver 100.100.2.136 ; aliyun vpc dns
+nameserver not-an-ip
+";
+        assert_eq!(
+            parse_usable_container_dns_servers(resolv),
+            vec!["10.0.0.2".to_owned(), "100.100.2.136".to_owned()]
+        );
+
+        // 3. Env override accepts valid IPv4 + global IPv6 and rejects loopback/link-local/multicast.
+        let env_parsed = parse_dns_servers_override(
+            " 127.0.0.1, ::1, 0.0.0.0, ::, 169.254.169.254, fe80::1, febf::1, ff02::1, 10.1.0.2, 2606:4700:4700::1111, fe00::1 10.1.0.2 ",
+        );
+        assert_eq!(
+            env_parsed,
+            vec![
+                "10.1.0.2".to_owned(),
+                "2606:4700:4700::1111".to_owned(),
+                "fe00::1".to_owned(),
+            ]
+        );
+
+        // 4. Resolution priority: env -> primary /etc/resolv.conf -> systemd -> public fallback.
+        let stub_only = "nameserver 127.0.0.53\noptions edns0\n";
+        let systemd_upstream = "nameserver 172.31.0.2\nnameserver 8.8.4.4\n";
+        assert_eq!(
+            resolve_container_dns_servers_from_sources(
+                Some("9.9.9.9, 10.9.0.2"),
+                Some("nameserver 10.0.0.2\n"),
+                Some(systemd_upstream),
+            ),
+            vec!["9.9.9.9".to_owned(), "10.9.0.2".to_owned()]
+        );
+        // Invalid/loopback-only env override falls through cleanly to primary.
+        assert_eq!(
+            resolve_container_dns_servers_from_sources(
+                Some("127.0.0.53, 169.254.169.254"),
+                Some("nameserver 10.0.0.2\n"),
+                Some(systemd_upstream),
+            ),
+            vec!["10.0.0.2".to_owned()]
+        );
+        // Stub-only /etc/resolv.conf falls through to /run/systemd/resolve/resolv.conf.
+        assert_eq!(
+            resolve_container_dns_servers_from_sources(
+                None,
+                Some(stub_only),
+                Some(systemd_upstream)
+            ),
+            vec!["172.31.0.2".to_owned(), "8.8.4.4".to_owned()]
+        );
+        // Empty/missing all sources falls back to public resolvers.
+        assert_eq!(
+            resolve_container_dns_servers_from_sources(None, Some(stub_only), None),
+            vec!["1.1.1.1".to_owned(), "8.8.8.8".to_owned()]
+        );
+
+        // 5. extract_private_ipv4_dns_servers keeps only non-IMDS private/CGNAT IPv4s.
+        let extracted = extract_private_ipv4_dns_servers(&[
+            "10.0.0.2".to_owned(),
+            "10.0.0.2".to_owned(),
+            "100.100.2.136".to_owned(),
+            "1.1.1.1".to_owned(),
+            "169.254.169.254".to_owned(),
+            "127.0.0.53".to_owned(),
+            "2606:4700:4700::1111".to_owned(),
+        ]);
+        assert_eq!(
+            extracted,
+            vec![Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(100, 100, 2, 136)]
+        );
+
+        // 6. Direct-egress nftables allows ONLY UDP/TCP 53 to private/CGNAT DNS after IMDS drop
+        //    and before private-CIDR SSRF drop, while never allowing IMDS or L7-enforced bypass.
+        let cfg = VethPoolConfig::for_crun(VethPoolBackend::DryRun, 0);
+        let att = VethSlotAttachment {
+            slot: 7,
+            netns_name: "mbx_crun_7".to_owned(),
+            netns_path: PathBuf::from("/var/run/netns/mbx_crun_7"),
+            host_veth: "mbxc7h".to_owned(),
+            container_veth: "mbxc7c".to_owned(),
+            host_ip: Ipv4Addr::new(10, 200, 0, 29),
+            container_ip: Ipv4Addr::new(10, 200, 0, 30),
+            proxy_port: None,
+            transparent_egress: None,
+            imds_blocked: true,
+            nft_table: "mbx_crun_fw".to_owned(),
+            ruleset_path: PathBuf::from("/tmp/nft.conf"),
+            from_prewarm_pool: false,
+        };
+        let direct_policy = NetworkPolicy::default(); // default_egress=Allow, allow_private_ips=false
+        let dns_list = [
+            Ipv4Addr::new(10, 0, 0, 2),
+            Ipv4Addr::new(100, 100, 2, 136),
+            Ipv4Addr::new(1, 1, 1, 1),
+            Ipv4Addr::new(169, 254, 169, 254),
+        ];
+        let rules =
+            render_slot_nftables_rules_with_dns(&cfg, &att, &direct_policy, false, &dns_list)
+                .expect("render direct dns rules");
+        let imds_pos = rules
+            .find("ip daddr 169.254.0.0/16 drop")
+            .expect("imds drop");
+        let dns_udp_pos = rules
+            .find("iifname \"mbxc7h\" ip daddr 10.0.0.2 udp dport 53 accept")
+            .expect("private dns udp 53");
+        let dns_tcp_pos = rules
+            .find("iifname \"mbxc7h\" ip daddr 10.0.0.2 tcp dport 53 accept")
+            .expect("private dns tcp 53");
+        let cgnat_pos = rules
+            .find("iifname \"mbxc7h\" ip daddr 100.100.2.136 udp dport 53 accept")
+            .expect("cgnat dns udp 53");
+        let ssrf_pos = rules
+            .find("iifname \"mbxc7h\" ip daddr 10.0.0.0/8 drop")
+            .expect("ssrf drop");
+        assert!(imds_pos < dns_udp_pos && dns_udp_pos < ssrf_pos);
+        assert!(dns_tcp_pos < ssrf_pos && cgnat_pos < ssrf_pos);
+        assert!(!rules.contains("1.1.1.1 udp dport 53"));
+        assert!(!rules.contains("169.254.169.254 udp dport 53"));
+
+        // L7-enforced (any of allowed_hosts, blocked_hosts, upstream_proxy, transparent_egress),
+        // allow_private_ips=true, or default_egress=Deny must NOT emit direct private DNS port-53 rules.
+        let mut l7_allow = NetworkPolicy::default();
+        l7_allow.allowed_hosts.push("example.com".to_owned());
+        assert!(
+            !render_slot_nftables_rules_with_dns(&cfg, &att, &l7_allow, false, &dns_list)
+                .expect("render l7 allow")
+                .contains("10.0.0.2 udp dport 53")
+        );
+        let mut l7_block = NetworkPolicy::default();
+        l7_block.blocked_hosts.push("evil.com".to_owned());
+        assert!(
+            !render_slot_nftables_rules_with_dns(&cfg, &att, &l7_block, false, &dns_list)
+                .expect("render l7 block")
+                .contains("10.0.0.2 udp dport 53")
+        );
+        let l7_upstream = NetworkPolicy {
+            upstream_proxy: Some(mabox_control::UpstreamProxyPolicy {
+                endpoint: "http://proxy.internal:3128".to_owned(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(
+            !render_slot_nftables_rules_with_dns(&cfg, &att, &l7_upstream, false, &dns_list)
+                .expect("render l7 upstream")
+                .contains("10.0.0.2 udp dport 53")
+        );
+        let mut att_tp = att.clone();
+        att_tp.transparent_egress = Some(TransparentEgressPorts {
+            dns_port: 5353,
+            tproxy_port: 15001,
+            fwmark: 0x4d42_0000,
+            route_table: 100,
+        });
+        assert!(
+            !render_slot_nftables_rules_with_dns(&cfg, &att_tp, &direct_policy, false, &dns_list)
+                .expect("render l7 transparent")
+                .contains("10.0.0.2 udp dport 53")
+        );
+        let allow_priv_policy = NetworkPolicy {
+            allow_private_ips: true,
+            ..Default::default()
+        };
+        assert!(
+            !render_slot_nftables_rules_with_dns(&cfg, &att, &allow_priv_policy, false, &dns_list)
+                .expect("render allow_private_ips")
+                .contains("10.0.0.2 udp dport 53")
+        );
+
+        let deny_policy = NetworkPolicy {
+            default_egress: NetworkAction::Deny,
+            ..Default::default()
+        };
+        let deny_rules =
+            render_slot_nftables_rules_with_dns(&cfg, &att, &deny_policy, false, &dns_list)
+                .expect("render deny");
+        assert!(!deny_rules.contains("10.0.0.2 udp dport 53"));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn issue_304_docker_forward_policy_drop_detection_render_and_handle_cleanup() {
+        let docker_table = "\
+table ip filter {
+  chain INPUT {
+    type filter hook input priority filter; policy accept;
+  }
+  chain FORWARD {
+    type filter hook forward priority filter; policy drop;
+    jump DOCKER-USER
+    jump DOCKER-ISOLATION-STAGE-1
+  }
+  chain DOCKER-USER {
+    counter packets 10 bytes 600 return
+  }
+}
+";
+        let state = parse_ip_filter_forward_state(docker_table, "mbxc");
+        assert_eq!(
+            state,
+            DockerForwardState {
+                forward_policy_drop: true,
+                docker_user_chain_present: true,
+                mbx_passthrough_installed: false,
+            }
+        );
+
+        let accept_table = "\
+table ip filter {
+  chain FORWARD {
+    type filter hook forward priority filter; policy accept;
+  }
+  chain OTHER {
+    type filter hook forward priority filter; policy drop;
+    iifname \"mbxc*\" accept comment \"mabox-docker-user-mbxc\"
+  }
+  chain DOCKER-USER {
+    iifname \"mbxc*\" drop comment \"mabox-docker-user-mbxc\"
+    return
+  }
+}
+";
+        assert_eq!(
+            parse_ip_filter_forward_state(accept_table, "mbxc"),
+            DockerForwardState {
+                forward_policy_drop: false,
+                docker_user_chain_present: true,
+                mbx_passthrough_installed: false,
+            }
+        );
+
+        // Partial untagged rule (missing return path) must NOT claim installed.
+        let partial_table = "\
+table ip filter {
+  chain FORWARD {
+    type filter hook forward priority filter; policy drop;
+  }
+  chain DOCKER-USER {
+    iifname \"mbxc*\" accept
+    return
+  }
+}
+";
+        assert!(!parse_ip_filter_forward_state(partial_table, "mbxc").mbx_passthrough_installed);
+
+        // Both untagged iifname+oifname rules satisfy passthrough detection.
+        let manual_table = "\
+table ip filter {
+  chain FORWARD {
+    type filter hook forward priority filter; policy drop;
+  }
+  chain DOCKER-USER {
+    iifname \"mbxc*\" accept
+    oifname \"mbxc*\" ct state established,related accept
+    return
+  }
+}
+";
+        assert!(parse_ip_filter_forward_state(manual_table, "mbxc").mbx_passthrough_installed);
+
+        // Tagged mabox rules render with `insert` so they run ahead of Docker's trailing `return`.
+        let rendered = render_docker_user_passthrough_rules("mbxc");
+        assert!(rendered.contains(
+            "insert rule ip filter DOCKER-USER iifname \"mbxc*\" accept comment \"mabox-docker-user-mbxc\""
+        ));
+        assert!(rendered.contains(
+            "insert rule ip filter DOCKER-USER oifname \"mbxc*\" ct state established,related accept comment \"mabox-docker-user-mbxc\""
+        ));
+
+        let installed_table = "\
+table ip filter {
+  chain FORWARD {
+    type filter hook forward priority filter; policy drop;
+  }
+  chain DOCKER-USER {
+    iifname \"mbxc*\" accept comment \"mabox-docker-user-mbxc\" # handle 42
+    iifname \"mbxc*\" accept comment \"mabox-docker-user-mbxc\" # handle 42
+    oifname \"mbxc*\" ct state established,related accept comment \"mabox-docker-user-mbxc\" # handle 43
+    iifname \"mbxg*\" accept comment \"mabox-docker-user-mbxg\" # handle 99
+    counter packets 0 bytes 0 return # handle 5
+  }
+}
+";
+        assert!(parse_ip_filter_forward_state(installed_table, "mbxc").mbx_passthrough_installed);
+        let handles = parse_docker_user_rule_handles(installed_table, "mbxc");
+        assert_eq!(handles, vec![42, 43]);
+        assert_eq!(
+            render_docker_user_cleanup_rules(&handles),
+            "delete rule ip filter DOCKER-USER handle 42\ndelete rule ip filter DOCKER-USER handle 43\n"
+        );
+
+        assert!(docker_user_auto_bypass_enabled(None));
+        assert!(docker_user_auto_bypass_enabled(Some("")));
+        assert!(docker_user_auto_bypass_enabled(Some("true")));
+        assert!(docker_user_auto_bypass_enabled(Some("1")));
+        assert!(!docker_user_auto_bypass_enabled(Some("false")));
+        assert!(!docker_user_auto_bypass_enabled(Some("0")));
+        assert!(!docker_user_auto_bypass_enabled(Some("NO")));
+        assert!(!docker_user_auto_bypass_enabled(Some("Off")));
+
+        assert!(should_cleanup_docker_user_on_shutdown(0));
+        assert!(!should_cleanup_docker_user_on_shutdown(1));
+        assert_eq!(
+            plan_docker_user_reconcile(DockerForwardState::default(), "mbxc", true),
+            DockerUserReconcileAction::NoOp
+        );
+        assert_eq!(
+            plan_docker_user_reconcile(
+                DockerForwardState {
+                    forward_policy_drop: true,
+                    docker_user_chain_present: true,
+                    mbx_passthrough_installed: true,
+                },
+                "mbxc",
+                true,
+            ),
+            DockerUserReconcileAction::NoOp
+        );
+        assert_eq!(
+            plan_docker_user_reconcile(
+                DockerForwardState {
+                    forward_policy_drop: true,
+                    docker_user_chain_present: false,
+                    mbx_passthrough_installed: false,
+                },
+                "mbxc",
+                true,
+            ),
+            DockerUserReconcileAction::WarnNoDockerUserChain
+        );
+        assert_eq!(
+            plan_docker_user_reconcile(
+                DockerForwardState {
+                    forward_policy_drop: true,
+                    docker_user_chain_present: true,
+                    mbx_passthrough_installed: false,
+                },
+                "mbxc",
+                false,
+            ),
+            DockerUserReconcileAction::WarnAutoBypassDisabled
+        );
+        assert_eq!(
+            plan_docker_user_reconcile(
+                DockerForwardState {
+                    forward_policy_drop: true,
+                    docker_user_chain_present: true,
+                    mbx_passthrough_installed: false,
+                },
+                "mbxc",
+                true,
+            ),
+            DockerUserReconcileAction::InstallRules(render_docker_user_passthrough_rules("mbxc"))
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir()
+                .join(format!("mabox-mock-nft-docker-user-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("mkdir");
+            let log_file = dir.join("nft.log");
+            let mock_nft = dir.join("mock-nft.sh");
+            let script = format!(
+                "#!/bin/sh\n\
+if [ \"$1\" = \"list\" ]; then\n\
+  printf 'table ip filter {{\\n  chain FORWARD {{\\n    type filter hook forward priority filter; policy drop;\\n  }}\\n  chain DOCKER-USER {{\\n    return\\n  }}\\n}}\\n'\n\
+  exit 0\n\
+fi\n\
+if [ \"$1\" = \"-a\" ]; then\n\
+  printf 'chain DOCKER-USER {{\\n  iifname \"mbxc*\" accept comment \"mabox-docker-user-mbxc\" # handle 77\\n  oifname \"mbxc*\" ct state established,related accept comment \"mabox-docker-user-mbxc\" # handle 78\\n}}\\n'\n\
+  exit 0\n\
+fi\n\
+if [ \"$1\" = \"-f\" ]; then\n\
+  cat >> '{}'\n\
+  exit 0\n\
+fi\n\
+exit 1\n",
+                log_file.display()
+            );
+            fs::write(&mock_nft, script).expect("write mock nft");
+            fs::set_permissions(&mock_nft, fs::Permissions::from_mode(0o755)).expect("chmod");
+            let bin = mock_nft.to_str().expect("utf8 path");
+            let cfg = VethPoolConfig::for_crun(VethPoolBackend::DryRun, 0);
+
+            let probed = probe_docker_forward_state_with_bin(bin, "mbxc");
+            assert!(probed.forward_policy_drop && probed.docker_user_chain_present);
+            assert!(!probed.mbx_passthrough_installed);
+            assert!(
+                !super::reconcile_docker_user_passthrough_with_bin(bin, &cfg, false)
+                    .expect("disabled")
+            );
+            assert!(
+                super::reconcile_docker_user_passthrough_with_bin(bin, &cfg, true)
+                    .expect("install")
+            );
+            assert_eq!(
+                super::cleanup_docker_user_passthrough_with_bin(bin, &cfg),
+                2
+            );
+            let logged = fs::read_to_string(&log_file).expect("read nft log");
+            assert!(logged.contains("insert rule ip filter DOCKER-USER iifname \"mbxc*\""));
+            assert!(logged.contains("delete rule ip filter DOCKER-USER handle 77"));
+            assert!(logged.contains("delete rule ip filter DOCKER-USER handle 78"));
+
+            let fail_nft = dir.join("mock-nft-fail.sh");
+            fs::write(&fail_nft, "#!/bin/sh\necho 'perm denied' >&2\nexit 1\n")
+                .expect("write fail nft");
+            fs::set_permissions(&fail_nft, fs::Permissions::from_mode(0o755)).expect("chmod fail");
+            let fail_bin = fail_nft.to_str().expect("utf8");
+            assert_eq!(
+                probe_docker_forward_state_with_bin(fail_bin, "mbxc"),
+                DockerForwardState::default()
+            );
+            assert!(super::apply_nft_ruleset_with_bin(fail_bin, "flush ruleset").is_err());
+            assert_eq!(
+                super::cleanup_docker_user_passthrough_with_bin(fail_bin, &cfg),
+                0
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

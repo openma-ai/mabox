@@ -63,15 +63,18 @@ use mabox_vfs::{PreparedHostVfsBind, SandboxVfsManager, VfsError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+#[cfg(target_os = "linux")]
+use crate::engine_kit::probe_docker_forward_state_with_bin;
 use crate::engine_kit::{
     ChunkedTarWriter, CrunRootfsStorageMode, DetachedSandboxRecord, EnginePlatform,
     EnginePlatformConfig, ErofsBackingSource, ErofsFscacheCapabilities, ErofsFscacheReadiness,
     ErofsMountMode, PinnedEngineCpus, SharedErofsMountManager, SharedErofsMountStats,
     UpperdirSnapshotManifest, VethPoolBackend, VethPoolConfig, VethSlotAttachment,
     VethSlotPoolStats, attach_erofs_fscache_lowerdir, attach_lazy_oci_vfs_lowerdir, clone_tree_cow,
-    copy_tree_cow_with_hides, discover_static_pause_bin, materialize_overlay_or_cow,
-    probe_erofs_fscache, read_cgroup_v2_frozen, resolve_cas_erofs_backing,
-    resolve_complete_cas_erofs_backing, restore_overlay_upperdir, set_cgroup_v2_frozen,
+    copy_tree_cow_with_hides, discover_static_pause_bin, extract_private_ipv4_dns_servers,
+    materialize_overlay_or_cow, probe_erofs_fscache, read_cgroup_v2_frozen,
+    resolve_cas_erofs_backing, resolve_complete_cas_erofs_backing,
+    resolve_host_container_dns_servers, restore_overlay_upperdir, set_cgroup_v2_frozen,
     snapshot_overlay_upperdir_with_metadata, trigger_cgroup_v2_memory_reclaim,
 };
 pub(crate) use crate::engine_kit::{is_dynamically_linked_linux_elf, unmount_overlay_if_mounted};
@@ -93,7 +96,157 @@ const MAX_CRUN_NET_SLOTS: u32 = 16_382;
 const CRUN_PROXY_CA_REL: &str = "etc/mabox/proxy-ca.pem";
 const CRUN_PROXY_CA_PATH: &str = "/etc/mabox/proxy-ca.pem";
 const CRUN_PAUSE_GUEST_PATH: &str = "/.mabox/pause";
-const DEFAULT_DNS_SERVERS: &[&str] = &["1.1.1.1", "8.8.8.8"];
+/// Default root-owned traversable state directory auto-selected when
+/// `sudo mabox dev --runtime crun` is invoked with an implicit `--state-dir`
+/// under a `0700` `$HOME` (#304).
+pub const DEFAULT_ROOT_CRUN_STATE_DIR: &str = "/var/lib/mabox/state";
+
+/// Describes an ancestor directory that lacks the `o+x` (`0o001`) execute bit
+/// required for mapped unprivileged `crun` user-namespace UIDs to traverse
+/// bundle paths (`#304`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct UsernsTraverseIssue {
+    pub ancestor: PathBuf,
+    pub mode: u32,
+    pub owner_uid: u32,
+}
+
+/// Returns `true` when `mode` grants world traverse (`o+x`, `0o001`) so a
+/// mapped unprivileged `crun` user-namespace UID can traverse this directory (#304).
+#[must_use]
+pub const fn is_mode_traversable_by_userns(mode: u32) -> bool {
+    (mode & 0o001) != 0
+}
+
+/// Walks existing ancestor directories of `path` (excluding `/`) and returns
+/// the first ancestor lacking `o+x` (`0o001`) traverse permission (#304).
+/// Always returns `None` on non-Unix platforms.
+#[must_use]
+pub fn find_non_traversable_userns_ancestor(path: &Path) -> Option<UsernsTraverseIssue> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
+        };
+        let mut cursor: Option<&Path> = Some(abs.as_path());
+        while let Some(dir) = cursor {
+            if dir == Path::new("/") {
+                break;
+            }
+            if let Ok(meta) = fs::metadata(dir) {
+                let perms = meta.mode() & 0o7777;
+                if !is_mode_traversable_by_userns(perms) {
+                    return Some(UsernsTraverseIssue {
+                        ancestor: dir.to_path_buf(),
+                        mode: perms,
+                        owner_uid: meta.uid(),
+                    });
+                }
+            }
+            cursor = dir.parent();
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Formats an actionable error explaining why `state_dir` cannot be traversed
+/// inside a `crun` user namespace and how to fix it (#304).
+#[must_use]
+pub fn format_userns_traverse_error(state_dir: &Path, issue: &UsernsTraverseIssue) -> String {
+    format!(
+        "crun user-namespace preflight failed for state-dir {}: ancestor {} has mode {:04o} (missing o+x traverse bit for mapped userns UID); pass --state-dir {DEFAULT_ROOT_CRUN_STATE_DIR} (0755) or run `chmod o+x {}`",
+        state_dir.display(),
+        issue.ancestor.display(),
+        issue.mode,
+        issue.ancestor.display(),
+    )
+}
+
+/// Pure policy resolver for `mabox dev --runtime crun` state directory (#304):
+/// - If `traverse_issue` is `None`, keeps `state_dir`.
+/// - If `traverse_issue` is `Some` and `!state_dir_explicit && is_root`,
+///   auto-selects [`DEFAULT_ROOT_CRUN_STATE_DIR`] (`/var/lib/mabox/state`).
+/// - Otherwise fails closed with [`format_userns_traverse_error`].
+///
+/// # Errors
+///
+/// Returns an actionable error string when `state_dir` cannot be traversed by a
+/// `crun` user namespace and cannot be auto-redirected.
+pub fn resolve_crun_dev_state_dir_with_probe(
+    state_dir: &Path,
+    state_dir_explicit: bool,
+    is_root: bool,
+    traverse_issue: Option<&UsernsTraverseIssue>,
+) -> Result<PathBuf, String> {
+    let Some(issue) = traverse_issue else {
+        return Ok(state_dir.to_path_buf());
+    };
+    if !state_dir_explicit && is_root {
+        return Ok(PathBuf::from(DEFAULT_ROOT_CRUN_STATE_DIR));
+    }
+    Err(format_userns_traverse_error(state_dir, issue))
+}
+
+/// Parses Linux `/proc/self/status` `Uid:` line (`real effective saved fs`) and
+/// returns `true` iff the effective UID is `0` (safe Rust, zero `unsafe`).
+#[must_use]
+pub fn parse_proc_status_effective_uid_is_root(proc_status: &str) -> bool {
+    for line in proc_status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            let mut cols = rest.split_whitespace();
+            let _real = cols.next();
+            if let Some(eff) = cols.next() {
+                return eff == "0";
+            }
+        }
+    }
+    false
+}
+
+/// Resolves the effective `mabox dev --runtime crun` state directory on the
+/// current host, checking ancestor `o+x` traversal permissions (#304).
+///
+/// # Errors
+///
+/// Returns an actionable error when `state_dir` lies beneath a `0700` (or
+/// otherwise non-traversable) ancestor directory and cannot be auto-redirected.
+pub fn resolve_crun_dev_state_dir(
+    state_dir: &Path,
+    state_dir_explicit: bool,
+) -> Result<PathBuf, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let is_root = fs::read_to_string("/proc/self/status")
+            .ok()
+            .is_some_and(|raw| parse_proc_status_effective_uid_is_root(&raw));
+        let issue = find_non_traversable_userns_ancestor(state_dir);
+        resolve_crun_dev_state_dir_with_probe(
+            state_dir,
+            state_dir_explicit,
+            is_root,
+            issue.as_ref(),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = state_dir_explicit;
+        Ok(state_dir.to_path_buf())
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn home_state_dir_from_value(home: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    home.filter(|h| !h.is_empty())
+        .map(|h| PathBuf::from(h).join(".mabox/state"))
+}
 
 const ANTI_SSRF_IPV4_CIDRS: &[&str] = &[
     "0.0.0.0/8",
@@ -640,6 +793,14 @@ pub struct CrunCapabilities {
     pub rdma_available: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rdma_devices: Vec<RdmaCharDevice>,
+    #[serde(default)]
+    pub docker_forward_policy_drop: bool,
+    #[serde(default)]
+    pub docker_user_chain_present: bool,
+    #[serde(default)]
+    pub docker_user_passthrough_installed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub userns_default_state_dir_warning: Option<String>,
     pub detail: Option<String>,
 }
 
@@ -675,6 +836,10 @@ pub fn probe_crun_capabilities() -> CrunCapabilities {
             cuda_checkpoint_binary: None,
             rdma_available: false,
             rdma_devices: Vec::new(),
+            docker_forward_policy_drop: false,
+            docker_user_chain_present: false,
+            docker_user_passthrough_installed: false,
+            userns_default_state_dir_warning: None,
             detail: Some("daemonless crun container runtime requires Linux".to_owned()),
         }
     }
@@ -690,6 +855,12 @@ pub fn probe_crun_capabilities() -> CrunCapabilities {
         } else {
             crate::engine_kit::NvidiaGpuProbeInfo::default()
         };
+        let docker_fwd = probe_docker_forward_state_with_bin("nft", "mbxc");
+        let userns_default_state_dir_warning =
+            home_state_dir_from_value(env::var_os("HOME").as_deref()).and_then(|dir| {
+                find_non_traversable_userns_ancestor(&dir)
+                    .map(|issue| format_userns_traverse_error(&dir, &issue))
+            });
         let Some(crun_bin) = discover_crun_binary() else {
             return CrunCapabilities {
                 supported: false,
@@ -706,6 +877,10 @@ pub fn probe_crun_capabilities() -> CrunCapabilities {
                 cuda_checkpoint_binary: gpu_probe.cuda_checkpoint_bin,
                 rdma_available,
                 rdma_devices,
+                docker_forward_policy_drop: docker_fwd.forward_policy_drop,
+                docker_user_chain_present: docker_fwd.docker_user_chain_present,
+                docker_user_passthrough_installed: docker_fwd.mbx_passthrough_installed,
+                userns_default_state_dir_warning,
                 detail: Some(
                     "crun binary not found in MABOX_CRUN_BIN, PATH, or ~/.mabox/artifacts/crun (run `mabox init --runtime crun`)"
                         .to_owned(),
@@ -742,6 +917,10 @@ pub fn probe_crun_capabilities() -> CrunCapabilities {
                     cuda_checkpoint_binary: gpu_probe.cuda_checkpoint_bin,
                     rdma_available,
                     rdma_devices,
+                    docker_forward_policy_drop: docker_fwd.forward_policy_drop,
+                    docker_user_chain_present: docker_fwd.docker_user_chain_present,
+                    docker_user_passthrough_installed: docker_fwd.mbx_passthrough_installed,
+                    userns_default_state_dir_warning,
                     detail: Some(if cgroup_v2 {
                         format!("daemonless crun + cgroup v2 ready (storage={storage_mode})")
                     } else {
@@ -766,6 +945,10 @@ pub fn probe_crun_capabilities() -> CrunCapabilities {
                 cuda_checkpoint_binary: gpu_probe.cuda_checkpoint_bin,
                 rdma_available,
                 rdma_devices,
+                docker_forward_policy_drop: docker_fwd.forward_policy_drop,
+                docker_user_chain_present: docker_fwd.docker_user_chain_present,
+                docker_user_passthrough_installed: docker_fwd.mbx_passthrough_installed,
+                userns_default_state_dir_warning,
                 detail: Some("discovered crun binary failed `--version` health check".to_owned()),
             },
         }
@@ -4667,10 +4850,13 @@ impl CrunRuntime {
                     (handle, env, port, transparent_ports)
                 };
 
-            match self.platform.acquire_network_with_transparent(
+            let resolved_dns_servers = resolve_host_container_dns_servers();
+            let private_dns_ipv4s = extract_private_ipv4_dns_servers(&resolved_dns_servers);
+            match self.platform.acquire_network_with_transparent_and_dns(
                 &policy.network,
                 proxy_port,
                 transparent_ports,
+                &private_dns_ipv4s,
                 &bundle_dir,
             ) {
                 Ok(att) => {
@@ -4715,7 +4901,7 @@ impl CrunRuntime {
                     if let Ok(meta_bytes) = serde_json::to_vec_pretty(&att) {
                         let _ = fs::write(bundle_dir.join("crun-network.json"), meta_bytes);
                     }
-                    write_container_resolv_conf(&rootfs_dir)?;
+                    write_container_resolv_conf_with_servers(&rootfs_dir, &resolved_dns_servers)?;
                     net_attachment = Some(att);
                 }
                 Err(err) => {
@@ -4850,6 +5036,18 @@ impl CrunRuntime {
                 ],
                 &bundle_dir.join("runtime.log"),
             )
+            .map_err(|err| {
+                if self.config.enable_user_namespace
+                    && err.to_string().contains("Permission denied")
+                    && let Some(issue) = find_non_traversable_userns_ancestor(&bundle_dir)
+                {
+                    return CrunRuntimeError::Config(format!(
+                        "{err}; {}",
+                        format_userns_traverse_error(&self.config.work_dir, &issue)
+                    ));
+                }
+                err
+            })
         })();
         if let Err(err) = launch_res {
             self.release_crun_gpus(&allocated_gpus, policy.gpu_vram_mib);
@@ -5081,15 +5279,49 @@ impl RuntimeControl for CrunRuntime {
         unfence_res
     }
 
-    fn snapshot(
-        &mut self,
-        _id: &SandboxId,
-        _checkpoint: &CheckpointRef,
-    ) -> Result<(), Self::Error> {
-        Err(CrunRuntimeError::UnsupportedOperation(
-            "crun Container runtime does not advertise MemoryCheckpoint; use MicroVm or UserKernel"
-                .to_owned(),
-        ))
+    fn snapshot(&mut self, id: &SandboxId, checkpoint: &CheckpointRef) -> Result<(), Self::Error> {
+        // `crun` does not advertise `RuntimeCapability::MemoryCheckpoint`, so
+        // `pause` / `autopause` captures a quiescent disk-only `overlayfs`
+        // `upperdir` checkpoint matching `--mode disk` restore semantics (#304).
+        let id_str = id.as_str();
+        let (image_ref, bundle_dir, rootfs_dir, overlay_mounted) = {
+            let guard = self
+                .sandboxes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let entry = guard
+                .get(id_str)
+                .ok_or_else(|| CrunRuntimeError::SandboxNotFound(id_str.to_owned()))?;
+            if entry.lifecycle != mabox_core::fsm::node::RuntimeInstancePhase::PausedFenced {
+                return Err(CrunRuntimeError::Config(format!(
+                    "crun sandbox {id_str} must be paused before snapshot (phase={:?}); use live_disk_snapshot while Running",
+                    entry.lifecycle
+                )));
+            }
+            (
+                entry.image_ref.clone(),
+                entry.bundle_dir.clone(),
+                entry.rootfs_dir.clone(),
+                entry.overlay_mounted,
+            )
+        };
+        let mut metadata = BTreeMap::new();
+        metadata.insert("mabox.checkpoint_kind".to_owned(), "disk_only".to_owned());
+        let _manifest = snapshot_overlay_upperdir_with_metadata(
+            self.platform.async_cas(),
+            &self.config.work_dir,
+            id_str,
+            checkpoint.id.as_str(),
+            "crun",
+            &image_ref,
+            &bundle_dir,
+            &rootfs_dir,
+            overlay_mounted,
+            &metadata,
+            checkpoint.local_only,
+        )
+        .map_err(CrunRuntimeError::Config)?;
+        Ok(())
     }
 
     fn live_disk_snapshot(
@@ -5309,11 +5541,14 @@ impl RuntimeControl for CrunRuntime {
     }
 }
 
-fn write_container_resolv_conf(rootfs_dir: &Path) -> Result<(), CrunRuntimeError> {
+fn write_container_resolv_conf_with_servers(
+    rootfs_dir: &Path,
+    servers: &[String],
+) -> Result<(), CrunRuntimeError> {
     let etc = rootfs_dir.join("etc");
     fs::create_dir_all(&etc)?;
     let mut content = String::new();
-    for ns in DEFAULT_DNS_SERVERS {
+    for ns in servers {
         let _ = writeln!(content, "nameserver {ns}");
     }
     fs::write(etc.join("resolv.conf"), content)?;
@@ -5776,6 +6011,16 @@ mod tests {
         assert!(handle.read_file("/../../etc/passwd", None).is_err());
 
         rt.pause(&sb_id).expect("pause");
+        rt.snapshot(
+            &sb_id,
+            &CheckpointRef {
+                id: "cp-paused-1".to_owned(),
+                source_sandbox: None,
+                local_only: false,
+                eager_handoff: false,
+            },
+        )
+        .expect("paused crun disk-only snapshot succeeds (#304)");
         rt.resume(&sb_id).expect("resume");
         assert!(matches!(
             rt.snapshot(
@@ -5787,7 +6032,7 @@ mod tests {
                     eager_handoff: false,
                 }
             ),
-            Err(CrunRuntimeError::UnsupportedOperation(_))
+            Err(CrunRuntimeError::Config(_))
         ));
         rt.destroy(&sb_id).expect("destroy");
 
@@ -8289,5 +8534,231 @@ relative:x:1001:1001::relative/path:/bin/sh
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn issue_304_crun_disk_only_pause_autopause_and_userns_state_dir_preflight() {
+        // 1. Userns traverse mode & policy resolution checks.
+        assert!(!is_mode_traversable_by_userns(0o700));
+        assert!(!is_mode_traversable_by_userns(0o750));
+        assert!(is_mode_traversable_by_userns(0o701));
+        assert!(is_mode_traversable_by_userns(0o755));
+
+        assert!(parse_proc_status_effective_uid_is_root(
+            "Name:\tmabox\nUid:\t1000\t0\t0\t0\n"
+        ));
+        assert!(!parse_proc_status_effective_uid_is_root(
+            "Name:\tmabox\nUid:\t0\t1000\t1000\t1000\n"
+        ));
+        assert!(!parse_proc_status_effective_uid_is_root("Name:\tmabox\n"));
+        assert_eq!(home_state_dir_from_value(None), None);
+        assert_eq!(
+            home_state_dir_from_value(Some(std::ffi::OsStr::new(""))),
+            None
+        );
+        assert_eq!(
+            home_state_dir_from_value(Some(std::ffi::OsStr::new("/home/u"))),
+            Some(PathBuf::from("/home/u/.mabox/state"))
+        );
+        assert!(probe_crun_capabilities().detail.is_some());
+
+        let fake_state = PathBuf::from("/home/ubuntu/.mabox/state");
+        let issue = UsernsTraverseIssue {
+            ancestor: PathBuf::from("/home/ubuntu"),
+            mode: 0o700,
+            owner_uid: 1000,
+        };
+        assert_eq!(
+            resolve_crun_dev_state_dir_with_probe(&fake_state, false, false, None).expect("ok"),
+            fake_state
+        );
+        // Root with implicit --state-dir auto-redirects to /var/lib/mabox/state.
+        assert_eq!(
+            resolve_crun_dev_state_dir_with_probe(&fake_state, false, true, Some(&issue))
+                .expect("root auto-redirect"),
+            PathBuf::from(DEFAULT_ROOT_CRUN_STATE_DIR)
+        );
+        // Explicit --state-dir or non-root fails closed with actionable remediation.
+        let explicit_err =
+            resolve_crun_dev_state_dir_with_probe(&fake_state, true, true, Some(&issue))
+                .expect_err("explicit 0700 must fail");
+        assert!(explicit_err.contains("0700"));
+        assert!(explicit_err.contains(DEFAULT_ROOT_CRUN_STATE_DIR));
+        assert!(explicit_err.contains("chmod o+x /home/ubuntu"));
+        let non_root_err =
+            resolve_crun_dev_state_dir_with_probe(&fake_state, false, false, Some(&issue))
+                .expect_err("non-root 0700 must fail");
+        assert!(non_root_err.contains("/home/ubuntu"));
+
+        // 2. Real Unix filesystem 0700 ancestor detection.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let base = unique_dir("issue-304-perms");
+            let locked_home = base.join("home_0700");
+            let nested_state = locked_home.join(".mabox/state");
+            fs::create_dir_all(&nested_state).expect("mkdir nested");
+            fs::set_permissions(&base, fs::Permissions::from_mode(0o755)).expect("chmod base");
+            fs::set_permissions(&locked_home, fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700");
+            let found = find_non_traversable_userns_ancestor(&nested_state)
+                .expect("must detect 0700 ancestor");
+            assert_eq!(found.ancestor, locked_home);
+            assert_eq!(found.mode, 0o700);
+            #[cfg(target_os = "linux")]
+            assert!(resolve_crun_dev_state_dir(&nested_state, true).is_err());
+            fs::set_permissions(&locked_home, fs::Permissions::from_mode(0o755))
+                .expect("chmod 0755");
+            assert!(
+                find_non_traversable_userns_ancestor(&nested_state)
+                    .is_none_or(|other| other.ancestor != locked_home)
+            );
+            #[cfg(target_os = "linux")]
+            if find_non_traversable_userns_ancestor(&nested_state).is_none() {
+                assert_eq!(
+                    resolve_crun_dev_state_dir(&nested_state, true).expect("traversable"),
+                    nested_state
+                );
+            }
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        // 3. NodeAgent::pause + NodeAgent::resume end-to-end on CrunRuntime succeeds via
+        //    disk-only upperdir checkpoint while NOT advertising MemoryCheckpoint.
+        assert!(
+            !RuntimeBackendKind::Crun
+                .default_capabilities(false)
+                .contains(&RuntimeCapability::MemoryCheckpoint)
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = unique_dir("issue-304-pause");
+            let rootfs = dir.join("rootfs");
+            fs::create_dir_all(rootfs.join("etc")).expect("mkdir etc");
+            fs::create_dir_all(rootfs.join("workspace")).expect("mkdir ws");
+            fs::write(rootfs.join("etc/hostname"), "crun-pause\n").expect("write hostname");
+
+            let mock_crun = dir.join("mock-crun.sh");
+            fs::write(
+                &mock_crun,
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"crun version 1.32\"; exit 0; fi\nexit 0\n",
+            )
+            .expect("write mock crun");
+            fs::set_permissions(&mock_crun, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+            let mut cfg = CrunRuntimeConfig::new(dir.join("work"), &rootfs)
+                .with_crun_bin(&mock_crun)
+                .with_overlayfs(false)
+                .with_read_only_rootfs(false)
+                .with_network_mode(CrunNetworkMode::VethNftables)
+                .with_network_backend(CrunNetworkBackend::DryRun);
+            cfg.local_dev = true;
+            let rt = CrunRuntime::new(cfg).expect("crun rt");
+            let mut agent = crate::NodeAgent::new(rt);
+            let sb = SandboxId::new("sb-crun-pause-304").expect("id");
+            let spec = SandboxSpec {
+                image_ref: "alpine:3.20".to_owned(),
+                vcpu_count: 1,
+                memory_mib: 256,
+                hard_ttl: None,
+                lease_ttl: None,
+                renewal_window: Duration::from_secs(30),
+            };
+            agent.create(&sb, &spec).expect("create");
+            // Verify resolv.conf was written using resolved host/fallback DNS servers.
+            let bundle_resolv = dir.join("work/bundles/sb-crun-pause-304/rootfs/etc/resolv.conf");
+            let resolv_body = fs::read_to_string(&bundle_resolv).expect("read resolv.conf");
+            assert!(
+                resolv_body.contains("nameserver "),
+                "expected nameserver entry in {resolv_body:?}"
+            );
+
+            // Pause via NodeAgent (exact path used by `mabox pause` and idle `autopause`).
+            let paused = agent
+                .pause(&sb, CheckpointRef::new("pause-op-304"))
+                .expect("NodeAgent::pause must succeed on crun via disk-only checkpoint");
+            assert_eq!(paused.state, mabox_core::SandboxState::Paused);
+            assert_eq!(
+                paused.checkpoint.as_ref().map(|c| c.id.as_str()),
+                Some("pause-op-304")
+            );
+            let cp_manifest_file =
+                dir.join("work/disk-snapshots/sb-crun-pause-304/pause-op-304.json");
+            let cp_manifest_raw = fs::read_to_string(&cp_manifest_file)
+                .expect("disk-only pause snapshot must persist manifest json");
+            assert!(
+                cp_manifest_raw.contains("disk_only"),
+                "expected disk_only checkpoint kind in {cp_manifest_raw}"
+            );
+            // Resume restores Running cleanly.
+            let resumed = agent.resume(&sb).expect("NodeAgent::resume");
+            assert_eq!(resumed.state, mabox_core::SandboxState::Running);
+            agent.destroy(&sb).expect("destroy");
+
+            // 4. Verify `crun run` Permission denied under a 0700 parent enriches with
+            //    user-namespace preflight remediation ONLY when enable_user_namespace=true
+            //    and the error actually indicates Permission denied.
+            let locked_parent = dir.join("locked-0700");
+            let locked_work = locked_parent.join("work");
+            fs::create_dir_all(&locked_work).expect("mkdir locked work");
+            let failing_crun = dir.join("mock-crun-perm.sh");
+            fs::write(
+                &failing_crun,
+                "#!/bin/sh\necho 'cannot stat rootfs: Permission denied' >&2\nexit 1\n",
+            )
+            .expect("write failing crun");
+            fs::set_permissions(&failing_crun, fs::Permissions::from_mode(0o755)).expect("chmod");
+            let other_fail_crun = dir.join("mock-crun-other.sh");
+            fs::write(
+                &other_fail_crun,
+                "#!/bin/sh\necho 'other boom' >&2\nexit 1\n",
+            )
+            .expect("write other fail crun");
+            fs::set_permissions(&other_fail_crun, fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+            fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700");
+            let mut fail_cfg = CrunRuntimeConfig::new(&locked_work, &rootfs)
+                .with_crun_bin(&failing_crun)
+                .with_overlayfs(false)
+                .with_read_only_rootfs(false)
+                .with_network_mode(CrunNetworkMode::Airgapped);
+            fail_cfg.local_dev = true;
+            let mut fail_rt = CrunRuntime::new(fail_cfg.clone()).expect("fail crun rt");
+            let sb_fail = SandboxId::new("sb-crun-perm-304").expect("id");
+            let err_msg = fail_rt
+                .launch(&sb_fail, &spec)
+                .expect_err("expected Permission denied error")
+                .to_string();
+            assert!(
+                err_msg.contains("0700") && err_msg.contains(DEFAULT_ROOT_CRUN_STATE_DIR),
+                "expected enriched userns remediation, got: {err_msg}"
+            );
+            // Non-Permission-denied error must not attach userns preflight noise.
+            let mut other_cfg = fail_cfg.clone().with_crun_bin(&other_fail_crun);
+            other_cfg.local_dev = true;
+            let mut other_rt = CrunRuntime::new(other_cfg).expect("other rt");
+            let sb_other = SandboxId::new("sb-crun-other-304").expect("id");
+            let other_msg = other_rt
+                .launch(&sb_other, &spec)
+                .expect_err("expected other error")
+                .to_string();
+            assert!(!other_msg.contains(DEFAULT_ROOT_CRUN_STATE_DIR));
+            // When enable_user_namespace=false, Permission denied must not attach userns hint.
+            let mut no_userns_cfg = fail_cfg;
+            no_userns_cfg.enable_user_namespace = false;
+            let mut no_userns_rt = CrunRuntime::new(no_userns_cfg).expect("no userns rt");
+            let sb_no_uns = SandboxId::new("sb-crun-nouns-304").expect("id");
+            let no_uns_msg = no_userns_rt
+                .launch(&sb_no_uns, &spec)
+                .expect_err("expected perm error")
+                .to_string();
+            assert!(!no_uns_msg.contains(DEFAULT_ROOT_CRUN_STATE_DIR));
+            fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o755))
+                .expect("restore perms");
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

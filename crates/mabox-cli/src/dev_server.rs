@@ -106,10 +106,12 @@ impl fmt::Display for LocalStoreKind {
 }
 
 /// Configuration for `mabox dev`.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug)]
 pub struct DevServerOptions {
     pub addr: String,
     pub state_dir: PathBuf,
+    pub state_dir_explicit: bool,
     pub node_id: String,
     pub runtime: RuntimeSelection,
     pub store: LocalStoreKind,
@@ -168,6 +170,7 @@ impl DevServerOptions {
         Self {
             addr,
             state_dir,
+            state_dir_explicit: false,
             node_id,
             runtime,
             store,
@@ -632,15 +635,40 @@ impl GoldenBaker {
 ///
 /// Returns an error if no isolated local runtime is available, the embedded
 /// control store cannot be opened, or binding the HTTP listener fails.
+fn maybe_resolve_dev_state_dir(
+    backend_kind: RuntimeBackendKind,
+    state_dir: &Path,
+    state_dir_explicit: bool,
+) -> io::Result<(PathBuf, bool)> {
+    if backend_kind != RuntimeBackendKind::Crun {
+        return Ok((state_dir.to_path_buf(), false));
+    }
+    let resolved = mabox_node::resolve_crun_dev_state_dir(state_dir, state_dir_explicit)
+        .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?;
+    let redirected = resolved != state_dir;
+    Ok((resolved, redirected))
+}
+
 #[allow(clippy::too_many_lines)]
 pub async fn start_dev_server(
-    options: DevServerOptions,
+    mut options: DevServerOptions,
 ) -> Result<RunningDevServer, Box<dyn std::error::Error>> {
     let host_report = probe_host_runtime_report();
     let backend_kind = options
         .runtime
         .resolve(&host_report, false)
         .map_err(|error| io::Error::new(io::ErrorKind::Unsupported, error))?;
+
+    let (resolved_state_dir, redirected) =
+        maybe_resolve_dev_state_dir(backend_kind, &options.state_dir, options.state_dir_explicit)?;
+    if redirected {
+        eprintln!(
+            "mabox dev: default state-dir {} is under a non-traversable ancestor for crun user namespaces; using {} instead",
+            options.state_dir.display(),
+            resolved_state_dir.display()
+        );
+    }
+    options.state_dir = resolved_state_dir;
 
     // Bind the HTTP listener BEFORE opening state stores or cleaning up orphan
     // runtimes so a second `mabox dev` instance fails fast with `AddrInUse`
@@ -2900,5 +2928,30 @@ mod tests {
                 fail_every: None,
             })));
         assert_eq!(managed_runtime_binary(&mem_rt), None);
+
+        let dir2 = TempDir::new("dev-state-preflight");
+        assert_eq!(
+            maybe_resolve_dev_state_dir(RuntimeBackendKind::InMemory, &dir2.0, true)
+                .expect("in-memory passthrough"),
+            (dir2.0.clone(), false)
+        );
+        assert_eq!(
+            maybe_resolve_dev_state_dir(RuntimeBackendKind::Crun, &dir2.0, false)
+                .expect("crun traversable"),
+            (dir2.0.clone(), false)
+        );
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = dir2.0.join("locked-0700");
+            let state = locked.join("state");
+            fs::create_dir_all(&state).expect("mkdir");
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).expect("chmod");
+            assert!(
+                maybe_resolve_dev_state_dir(RuntimeBackendKind::InMemory, &state, true).is_ok()
+            );
+            assert!(maybe_resolve_dev_state_dir(RuntimeBackendKind::Crun, &state, true).is_err());
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("restore");
+        }
     }
 }

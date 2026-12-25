@@ -3226,6 +3226,11 @@ exit 1\n",
             ..NetworkPolicy::default()
         };
         assert!(pool.acquire(&bad_policy, None, &dir).is_err());
+        assert_eq!(
+            pool.stats().in_use,
+            2,
+            "failed acquire must release slot via release_failed_slot"
+        );
 
         // Release on unpooled config resets fail-closed and detaches eBPF interface cleanly.
         pool.release(&att);

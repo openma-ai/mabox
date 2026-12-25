@@ -1865,6 +1865,22 @@ impl LazyCowRootfsDevice {
             .store(max_bytes_per_sec.unwrap_or(0), Ordering::Relaxed);
     }
 
+    /// Waits until all in-flight zero-copy overlay writes complete, returning
+    /// `TimedOut` if `timeout` elapses first so generation rolls never spin forever.
+    fn drain_in_flight_zc_writes(&self, timeout: Duration) -> io::Result<()> {
+        let start = Instant::now();
+        while self.in_flight_zc_writes.load(Ordering::Acquire) != 0 {
+            if start.elapsed().checked_sub(timeout).is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out waiting for in-flight zero-copy writes to drain",
+                ));
+            }
+            std::hint::spin_loop();
+        }
+        Ok(())
+    }
+
     /// Atomically rolls the active writable overlay generation (`gen_N`) into
     /// the immutable sealed chain and swaps writes onto the pre-allocated empty
     /// standby overlay (`gen_{N+1}`) without pausing the guest, invoking
@@ -1905,6 +1921,10 @@ impl LazyCowRootfsDevice {
         // Brief atomic write barrier: pure in-memory pointer & Arc swap ONLY!
         // Zero open(), zero set_len(), zero fsync(), zero FICLONE, zero bitmap alloc!
         let (sealed_gen_id, layers, pinned_earlier_gen_ids, cutover_ns) = {
+            #[cfg(test)]
+            const ZC_WRITE_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+            #[cfg(not(test))]
+            const ZC_WRITE_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
             struct ZcWriteFenceReset<'a>(&'a AtomicBool);
             impl Drop for ZcWriteFenceReset<'_> {
                 fn drop(&mut self) {
@@ -1917,9 +1937,7 @@ impl LazyCowRootfsDevice {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.zc_write_fence.store(true, Ordering::SeqCst);
             let _zc_fence_reset = ZcWriteFenceReset(&self.zc_write_fence);
-            while self.in_flight_zc_writes.load(Ordering::Acquire) > 0 {
-                std::hint::spin_loop();
-            }
+            self.drain_in_flight_zc_writes(ZC_WRITE_DRAIN_TIMEOUT)?;
             let barrier_start = Instant::now();
             let mut guard = self
                 .shared
@@ -2829,8 +2847,9 @@ impl CowBlockDevice for LazyCowRootfsDevice {
                 .chain
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let first = Self::resolve_block_for_read_locked(&guard, first_block);
-            for block in (first_block + 1)..=last_block {
+            let mut blocks = first_block..=last_block;
+            let first = Self::resolve_block_for_read_locked(&guard, blocks.next()?);
+            for block in blocks {
                 let next = Self::resolve_block_for_read_locked(&guard, block);
                 if !option_arc_ptr_eq(first.as_ref(), next.as_ref()) {
                     return None;
@@ -4748,9 +4767,14 @@ mod tests {
             .file
             .write_all_at(&vec![0xCC_u8; 2 * COW_BLOCK_BYTES], multi_w.file_offset)
             .expect("write 2 blocks");
-        // Zero-length completion with `succeeded=true` must be a safe no-op (only decrements counter).
+        // Zero-length completion with `succeeded=true` must be a safe no-op (only decrements counter,
+        // never bumps write stats or underflows offset=0).
+        let writes_before_zero_len = dev.stats().writes;
         dev.in_flight_zc_writes.fetch_add(1, Ordering::SeqCst);
         dev.complete_direct_zero_copy_write(3 * COW_BLOCK_BYTES as u64, 0, true);
+        dev.in_flight_zc_writes.fetch_add(1, Ordering::SeqCst);
+        dev.complete_direct_zero_copy_write(0, 0, true);
+        assert_eq!(dev.stats().writes, writes_before_zero_len);
         assert_eq!(
             dev.export_dirty_extents(),
             vec![(0, COW_BLOCK_BYTES as u64)]
@@ -4762,7 +4786,8 @@ mod tests {
             vec![(0, 3 * COW_BLOCK_BYTES as u64)]
         );
 
-        // Uniform 2-block dirty read [4096..12288] succeeds; mixed [8192..16384] returns None;
+        // Uniform 2-block dirty read [4096..12288] succeeds; clean block 3 [12288..16384] succeeds
+        // from base (killing `offset / block_size` -> `%`); mixed [8192..16384] returns None;
         // unaligned sub-block clean read [12288+100..12288+200] succeeds from base.
         let multi_dirty = dev
             .direct_zero_copy_read_target(COW_BLOCK_BYTES as u64, 2 * COW_BLOCK_BYTES)
@@ -4773,6 +4798,14 @@ mod tests {
             .read_exact_at(&mut two_blocks, multi_dirty.file_offset)
             .expect("read 2 dirty blocks");
         assert_eq!(two_blocks, vec![0xCC_u8; 2 * COW_BLOCK_BYTES]);
+        let clean_block3 = dev
+            .direct_zero_copy_read_target(3 * COW_BLOCK_BYTES as u64, COW_BLOCK_BYTES)
+            .expect("clean block 3 while block 0 is dirty must resolve base target");
+        clean_block3
+            .file
+            .read_exact_at(&mut verify, clean_block3.file_offset)
+            .expect("read clean block 3");
+        assert_eq!(verify, vec![0x11_u8; COW_BLOCK_BYTES]);
         assert!(
             dev.direct_zero_copy_read_target(2 * COW_BLOCK_BYTES as u64, 2 * COW_BLOCK_BYTES)
                 .is_none(),
@@ -4827,6 +4860,10 @@ mod tests {
             .prepare_direct_zero_copy_write_target(4 * COW_BLOCK_BYTES as u64, COW_BLOCK_BYTES)
             .expect("start in-flight zero-copy write before generation roll");
         assert_eq!(dev.in_flight_zc_writes.load(Ordering::Acquire), 1);
+        let drain_err = dev
+            .drain_in_flight_zc_writes(Duration::from_millis(5))
+            .expect_err("drain must time out when an in-flight zero-copy write never completes");
+        assert_eq!(drain_err.kind(), io::ErrorKind::TimedOut);
 
         let roller_dev = Arc::clone(&dev);
         let roll_finished = Arc::new(AtomicBool::new(false));

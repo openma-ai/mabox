@@ -64,7 +64,7 @@ pub const UBLK_PARAM_TYPE_DISCARD: u32 = 1 << 1;
 
 /// Linux 6.14+ `UBLK_F_SUPPORT_ZERO_COPY` (register request bio buffers directly
 /// into `io_uring`'s sparse fixed buffer table for 0-copy `READ_FIXED`/`WRITE_FIXED`).
-pub const UBLK_F_SUPPORT_ZERO_COPY: u64 = 1 << 0;
+pub const UBLK_F_SUPPORT_ZERO_COPY: u64 = 0x0001;
 /// `UBLK_F_CMD_IOCTL_ENCODE` feature flag (Linux 6.5+).
 pub const UBLK_F_CMD_IOCTL_ENCODE: u64 = 1 << 6;
 /// `UBLK_F_USER_COPY` (`pread`/`pwrite` against `/dev/ublkc<id>` at [`ublk_user_copy_offset`]).
@@ -102,12 +102,14 @@ pub const fn ublk_ctrl_cmd_ioctl(nr: u32) -> u32 {
     (3_u32 << 30) | (32_u32 << 16) | ((b'u' as u32) << 8) | nr
 }
 
+const UBLK_CTRL_CMD_IOR_BASE: u32 = 0x8020_7500;
+
 /// Encodes a read-only ublk control `ioctl` command (`_IOR('u', nr, struct ublksrv_ctrl_cmd)`),
 /// required by Linux `UBLK_U_CMD_GET_FEATURES` (`0x13`).
 #[must_use]
 pub const fn ublk_ctrl_cmd_ioctl_read(nr: u32) -> u32 {
     // _IOR('u', nr, struct ublksrv_ctrl_cmd [32 bytes])
-    (2_u32 << 30) | (32_u32 << 16) | ((b'u' as u32) << 8) | nr
+    UBLK_CTRL_CMD_IOR_BASE + nr
 }
 
 #[must_use]
@@ -118,12 +120,16 @@ pub const fn ublk_io_cmd_ioctl(nr: u32) -> u32 {
 
 /// Computes the `/dev/ublkc<id>` file offset for `UBLK_F_USER_COPY` `pread`/`pwrite`
 /// (`UBLKSRV_IO_BUF_OFFSET + (q_id << 41) + (tag << 25) + buf_off`).
+///
+/// Must use addition (not bitwise OR) because Linux `drivers/block/ublk_drv.c`
+/// computes `pos - UBLKSRV_IO_BUF_OFFSET` before shifting out `tag` and `q_id`
+/// (`tag >= 64` sets bit 31, overlapping `UBLKSRV_IO_BUF_OFFSET = 0x8000_0000`).
 #[must_use]
 pub const fn ublk_user_copy_offset(q_id: u16, tag: u16, buf_off: u32) -> u64 {
     UBLKSRV_IO_BUF_OFFSET
-        | ((q_id as u64) << UBLK_QID_OFF)
-        | ((tag as u64) << UBLK_TAG_OFF)
-        | ((buf_off as u64) & UBLK_IO_BUF_BITS_MASK)
+        + ((q_id as u64) << UBLK_QID_OFF)
+        + ((tag as u64) << UBLK_TAG_OFF)
+        + ((buf_off as u64) & UBLK_IO_BUF_BITS_MASK)
 }
 
 /// Data transfer mode negotiated for a Linux `/dev/ublkb<id>` `CoW` device (Issue #102).
@@ -179,10 +185,10 @@ pub fn parse_ublk_zero_copy_disable_env(raw: Option<&str>) -> bool {
 const UBLK_USER_DATA_KIND_SHIFT: u32 = 56;
 const UBLK_USER_DATA_TAG_MASK: u64 = (1_u64 << UBLK_USER_DATA_KIND_SHIFT) - 1;
 
-/// Encodes `(kind, tag)` into an `io_uring` `user_data` cookie (`kind << 56 | tag`).
+/// Encodes `(kind, tag)` into an `io_uring` `user_data` cookie (`(kind << 56) + tag`).
 #[must_use]
 pub const fn encode_ublk_user_data(kind: u64, tag: usize) -> u64 {
-    (kind << UBLK_USER_DATA_KIND_SHIFT) | ((tag as u64) & UBLK_USER_DATA_TAG_MASK)
+    (kind << UBLK_USER_DATA_KIND_SHIFT) + ((tag as u64) & UBLK_USER_DATA_TAG_MASK)
 }
 
 /// Decodes `(kind, tag)` from an `io_uring` `user_data` cookie.
@@ -205,7 +211,9 @@ pub fn finalize_zero_copy_rw_result(
     let Ok(expected) = i32::try_from(byte_len) else {
         return (false, -eio_errno);
     };
-    let raw = rw_res.unwrap_or(-eio_errno);
+    let Some(raw) = rw_res else {
+        return (false, -eio_errno);
+    };
     if raw == expected {
         (true, expected)
     } else if raw < 0 {
@@ -553,7 +561,7 @@ pub mod linux_impl {
     const IORING_OP_POLL_ADD: u8 = 6;
     const IORING_OP_URING_CMD: u8 = 46;
     const IORING_REGISTER_BUFFERS2: u32 = 15;
-    pub(super) const IORING_RSRC_REGISTER_SPARSE: u32 = 1 << 0;
+    pub(super) const IORING_RSRC_REGISTER_SPARSE: u32 = 0x0001;
     const IORING_OFF_SQ_RING: i64 = 0;
     const IORING_OFF_CQ_RING: i64 = 0x0800_0000;
     const IORING_OFF_SQES: i64 = 0x1000_0000;
@@ -1876,6 +1884,7 @@ pub mod linux_impl {
         Some(features)
     }
 
+    #[allow(clippy::struct_field_names)]
     pub(super) struct TransferCounters {
         pub(super) zero_copy_ops: AtomicU64,
         pub(super) user_copy_ops: AtomicU64,
@@ -3080,20 +3089,25 @@ mod tests {
         assert_eq!(UBLK_F_USER_COPY, 128);
         assert_eq!(UBLK_F_AUTO_BUF_REG, 2048);
 
-        // Verify Linux 6.14+ `UBLK_F_USER_COPY` offset encoding (`UBLKSRV_IO_BUF_OFFSET | q<<41 | tag<<25 | off`).
+        // Verify Linux 6.14+ `UBLK_F_USER_COPY` offset encoding (`UBLKSRV_IO_BUF_OFFSET + q<<41 + tag<<25 + off`).
         assert_eq!(ublk_user_copy_offset(0, 0, 0), UBLKSRV_IO_BUF_OFFSET);
         assert_eq!(
             ublk_user_copy_offset(1, 3, 4096),
-            UBLKSRV_IO_BUF_OFFSET | (1_u64 << 41) | (3_u64 << 25) | 4096
+            UBLKSRV_IO_BUF_OFFSET + (1_u64 << 41) + (3_u64 << 25) + 4096
+        );
+        // `tag = 64` overlaps bit 31 (`UBLKSRV_IO_BUF_OFFSET`), proving addition is required.
+        assert_eq!(
+            ublk_user_copy_offset(0, 64, 0),
+            UBLKSRV_IO_BUF_OFFSET + (64_u64 << 25)
         );
         // Oversized `buf_off` MUST be masked to the lower 25 bits without corrupting `tag` or `q_id`.
         assert_eq!(
             ublk_user_copy_offset(0, 0, u32::MAX),
-            UBLKSRV_IO_BUF_OFFSET | ((1_u64 << 25) - 1)
+            UBLKSRV_IO_BUF_OFFSET + ((1_u64 << 25) - 1)
         );
         assert_eq!(
             ublk_user_copy_offset(2, 5, (1_u32 << 25) + 0x7b),
-            UBLKSRV_IO_BUF_OFFSET | (2_u64 << 41) | (5_u64 << 25) | 0x7b
+            UBLKSRV_IO_BUF_OFFSET + (2_u64 << 41) + (5_u64 << 25) + 0x7b
         );
 
         // Verify zero-copy transfer mode negotiation matrix.
@@ -3164,6 +3178,7 @@ mod tests {
             (false, -12)
         );
         assert_eq!(finalize_zero_copy_rw_result(None, 4096, 5), (false, -5));
+        assert_eq!(finalize_zero_copy_rw_result(None, 5, 5), (false, -5));
         assert_eq!(
             finalize_zero_copy_rw_result(Some(5), usize::MAX, 5),
             (false, -5)

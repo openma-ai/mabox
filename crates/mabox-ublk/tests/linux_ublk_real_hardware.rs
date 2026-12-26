@@ -58,6 +58,7 @@ mod linux_hw {
     }
 
     #[test]
+    #[ignore = "requires Linux 6.5+ kernel with /dev/ublk-control and CAP_SYS_ADMIN (run with -- --ignored)"]
     #[allow(clippy::too_many_lines)]
     fn linux_ublk_cow_real_transport_fua_recovery_and_bdev_cache_dedup() {
         if !is_ublk_supported() {

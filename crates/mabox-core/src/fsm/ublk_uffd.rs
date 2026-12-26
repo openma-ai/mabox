@@ -142,24 +142,51 @@ impl PureStateMachine for UblkGraphLeaseFsm {
     }
 }
 
-/// Idempotent kernel `/dev/ublkb<id>` stop guard preventing double-shutdown
+/// Idempotent kernel `/dev/ublkb<id>` lifecycle guard preventing double-shutdown
 /// (`shutdown()` + `Drop::drop()`) from killing a kernel-recycled `dev_id`
-/// (`NeverKillRecycledUblkDevice`).
+/// (`NeverKillRecycledUblkDevice`) and governing `UBLK_F_USER_RECOVERY`
+/// hot-restart detach (`formal/ilvm/ublk_device_recovery.ilvm`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum UblkDeviceLifecycle {
     #[default]
     Running,
+    /// Detached for hot-restart user recovery (`UBLK_F_USER_RECOVERY_REISSUE`):
+    /// the kernel `/dev/ublkb<id>` stays alive with queued I/O, so `Drop` on
+    /// the detached handle MUST NOT send `STOP_DEV`/`DEL_DEV`.
+    DetachedQuiesced,
     Stopped,
 }
 
 impl UblkDeviceLifecycle {
     /// Transitions `Running -> Stopped` and returns `(next_state, should_stop_kernel_dev)`.
-    /// Subsequent calls on `Stopped` always return `false`.
+    /// Subsequent calls on `Stopped` or `DetachedQuiesced` always return `false`.
     #[must_use]
     pub const fn request_shutdown(self) -> (Self, bool) {
         match self {
             Self::Running => (Self::Stopped, true),
+            Self::DetachedQuiesced => (Self::DetachedQuiesced, false),
             Self::Stopped => (Self::Stopped, false),
+        }
+    }
+
+    /// Transitions `Running -> DetachedQuiesced` when `recovery_enabled` is
+    /// `true`, returning `(next_state, should_detach)`. Fails closed (`false`)
+    /// when recovery is disabled or the device is already detached/stopped.
+    #[must_use]
+    pub const fn request_detach_for_recovery(self, recovery_enabled: bool) -> (Self, bool) {
+        match (self, recovery_enabled) {
+            (Self::Running, true) => (Self::DetachedQuiesced, true),
+            (state, _) => (state, false),
+        }
+    }
+
+    /// Transitions `DetachedQuiesced -> Stopped` for explicit force-deletion
+    /// when a replacement daemon fails to recover the device (`should_delete = true`).
+    #[must_use]
+    pub const fn request_force_delete_detached(self) -> (Self, bool) {
+        match self {
+            Self::DetachedQuiesced => (Self::Stopped, true),
+            state => (state, false),
         }
     }
 }
@@ -831,6 +858,47 @@ mod tests {
         assert_eq!(
             evaluate_uffd_replay_schedule(false, UffdReplayQueueState::Exhausted),
             UffdReplayScheduleAction::IdlePoll
+        );
+    }
+
+    #[test]
+    fn ublk_device_lifecycle_preserves_kernel_dev_on_detach_and_forbids_double_stop() {
+        let (stopped, should_stop) = UblkDeviceLifecycle::Running.request_shutdown();
+        assert_eq!(stopped, UblkDeviceLifecycle::Stopped);
+        assert!(should_stop);
+        assert_eq!(
+            stopped.request_shutdown(),
+            (UblkDeviceLifecycle::Stopped, false)
+        );
+
+        assert_eq!(
+            UblkDeviceLifecycle::Running.request_detach_for_recovery(false),
+            (UblkDeviceLifecycle::Running, false)
+        );
+
+        let (detached, should_detach) =
+            UblkDeviceLifecycle::Running.request_detach_for_recovery(true);
+        assert_eq!(detached, UblkDeviceLifecycle::DetachedQuiesced);
+        assert!(should_detach);
+        assert_eq!(
+            detached.request_shutdown(),
+            (UblkDeviceLifecycle::DetachedQuiesced, false)
+        );
+        assert_eq!(
+            detached.request_detach_for_recovery(true),
+            (UblkDeviceLifecycle::DetachedQuiesced, false)
+        );
+
+        let (deleted, should_del) = detached.request_force_delete_detached();
+        assert_eq!(deleted, UblkDeviceLifecycle::Stopped);
+        assert!(should_del);
+        assert_eq!(
+            deleted.request_force_delete_detached(),
+            (UblkDeviceLifecycle::Stopped, false)
+        );
+        assert_eq!(
+            deleted.request_detach_for_recovery(true),
+            (UblkDeviceLifecycle::Stopped, false)
         );
     }
 }

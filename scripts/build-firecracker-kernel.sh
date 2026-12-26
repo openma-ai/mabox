@@ -60,9 +60,12 @@ PRINT_OPTIONS=0
 
 # Required mabox microVM + container runtime options:
 # - virtio-rng (#104), virtio-pmem + DAX, virtio-balloon (#224/#238), FUSE/virtiofs (#143)
+# - DAMON physical-address reclaim for opt-in/profile-scoped guest cold file-backed
+#   page-cache reclamation (paired with virtio-balloon free_page_reporting)
 # - dockerd / containerd / runc / podman, bridge NAT/MASQUERADE/conntrack, overlayfs, tun.
 CONTAINER_KERNEL_OPTIONS=(
     HW_RANDOM_VIRTIO VIRTIO_PMEM BLK_DEV_PMEM FS_DAX VIRTIO_BALLOON VIRTIO_FS
+    DAMON DAMON_PADDR DAMON_SYSFS DAMON_RECLAIM
     NAMESPACES NET_NS PID_NS IPC_NS UTS_NS USER_NS CGROUPS CGROUP_BPF BPF_SYSCALL
     POSIX_MQUEUE KEYS SECCOMP OVERLAY_FS FUSE_FS TUN VETH BRIDGE BRIDGE_NETFILTER
     VXLAN MACVLAN IPVLAN DUMMY

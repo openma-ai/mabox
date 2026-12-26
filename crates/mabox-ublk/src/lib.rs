@@ -34,8 +34,12 @@ pub use io_uring_dataplane::{
 };
 pub use lease::{LeaseManager, UblkProviderStats, compute_graph_digest};
 pub use linux_ublk::{
-    LinuxUblkCowBackend, UBLK_CONTROL_DEV, UBLK_F_SUPPORT_ZERO_COPY, UBLK_F_USER_COPY,
-    UblkDataTransferMode, UblkTransferStats, build_rw_ublk_params, is_ublk_supported,
+    BDEV_DEDUP_MERGE_GAP_BYTES, BdevCacheDedupTracker, DEFAULT_BDEV_DEDUP_THRESHOLD_BYTES,
+    LinuxUblkCowBackend, MAX_TRACKED_DEDUP_RANGES, UBLK_AUTO_BUF_REG_FALLBACK, UBLK_CONTROL_DEV,
+    UBLK_F_AUTO_BUF_REG, UBLK_F_QUIESCE, UBLK_F_SUPPORT_ZERO_COPY, UBLK_F_USER_COPY,
+    UBLK_F_USER_RECOVERY, UBLK_F_USER_RECOVERY_REISSUE, UBLK_USER_RECOVERY_FLAGS, UblkAutoBufReg,
+    UblkDataTransferMode, UblkRecoveryHandle, UblkTransferStats, build_rw_ublk_params,
+    build_ublk_recovery_flags, force_delete_recovery_handle, is_ublk_supported,
     is_ublk_zero_copy_supported, probe_or_load_ublk_driver, probe_ublk_features,
     select_ublk_transfer_mode, ublk_user_copy_offset,
 };

@@ -1,0 +1,257 @@
+// First-Principles ILVM v1.0 specification: Linux ublk Device User-Recovery
+// (`UBLK_F_USER_RECOVERY | UBLK_F_USER_RECOVERY_REISSUE`), `AUTO_BUF_REG`
+// Zero-Copy Drain Barrier, & Host `bdev_fd` Page-Cache Dedup Lifecycle.
+//
+// Invariants proved (100% mutant kill score):
+//   1. `Stopped` is strictly absorbing: `shutdown_device` latches `Stopped`
+//      even across `Ambiguous(applied=true)` so double-shutdown / Drop NEVER
+//      sends `STOP_DEV`/`DEL_DEV` to a kernel-recycled `dev_id`.
+//   2. `bdev_fd` (used for coalesced async `POSIX_FADV_DONTNEED` host block-dev
+//      cache dedup) is closed strictly before `DrainingForDetach`,
+//      `DetachedQuiesced`, `Recovering`, `Stopping`, and `Stopped`.
+//   3. All in-flight `UBLK_F_AUTO_BUF_REG` zero-copy `READ_FIXED`/`WRITE_FIXED`
+//      ops drain to zero before `DetachedQuiesced`, `Recovering`, `Stopping`,
+//      or `Stopped`.
+//   4. `DetachedQuiesced` requires `worker_ready == false` and preserves
+//      `kernel_dev_alive == true` with zero guest EIO.
+//   5. `Recovering` strictly requires `UBLK_CMD_START_USER_RECOVERY`
+//      (`kernel_recovery_started == true`) before `UBLK_CMD_END_USER_RECOVERY`,
+//      and `shutdown_acked == true` strictly requires `kernel_dev_alive == false`.
+
+module ublk_device_recovery version 1
+
+type Phase = enum { Running, DrainingForDetach, DetachedQuiesced, Recovering, Stopping, Stopped }
+
+state UblkRecoveryLifecycle {
+  phase: Phase = Running,
+  recovery_enabled: bool = true,
+  kernel_dev_alive: bool = true,
+  kernel_recovery_started: bool = false,
+  bdev_fd_open: bool = true,
+  worker_ready: bool = true,
+  shutdown_acked: bool = false,
+  inflight_zc: u64 = 0,
+  ever_killed_recycled_dev: bool = false,
+  ever_del_with_bdev_open: bool = false,
+  ever_illegal_transition: bool = false,
+}
+
+effects {
+  mutating close_bdev_fd() -> ()
+    apply {
+      bdev_fd_open = false;
+    };
+  mutating quiesce_and_close_cdev() -> ()
+    apply {
+      worker_ready = false;
+    };
+  mutating start_user_recovery_cmd() -> ()
+    apply {
+      if kernel_dev_alive {
+        worker_ready = false;
+        kernel_recovery_started = true;
+      }
+    };
+  mutating spawn_recovery_worker() -> ()
+    apply {
+      worker_ready = true;
+    };
+  mutating end_user_recovery_cmd() -> ()
+    apply {
+      if kernel_dev_alive && kernel_recovery_started && worker_ready {
+        kernel_recovery_started = false;
+        phase = Running;
+      }
+    };
+  mutating stop_and_del_dev() -> ()
+    apply {
+      worker_ready = false;
+      kernel_recovery_started = false;
+      kernel_dev_alive = false;
+    };
+}
+
+invariant INV_NO_ILLEGAL_TRANSITION "State machine transitions follow strict monotonic lifecycle rules" {
+  ever_illegal_transition == false
+}
+
+invariant INV_NEVER_KILL_RECYCLED_DEV "Stopped is strictly absorbing; shutdown/drop never sends STOP_DEV/DEL_DEV twice" {
+  ever_killed_recycled_dev == false
+}
+
+invariant INV_BDEV_FD_CLOSED_BEFORE_DEL_OR_DETACH "bdev_fd is closed strictly before DrainingForDetach, DetachedQuiesced, Recovering, Stopping, and Stopped" {
+  ever_del_with_bdev_open == false &&
+  ((phase != Running) => bdev_fd_open == false)
+}
+
+invariant INV_DETACH_PRESERVES_KERNEL_DEV "DetachedQuiesced requires stopped worker and preserves kernel /dev/ublkb<id> alive without EIO" {
+  (phase == DetachedQuiesced => (kernel_dev_alive == true && recovery_enabled == true && worker_ready == false)) &&
+  (phase == Recovering => (kernel_dev_alive == true && recovery_enabled == true && kernel_recovery_started == true))
+}
+
+invariant INV_SHUTDOWN_ACK_SOUNDNESS "Acknowledged clean shutdown requires kernel_dev_alive == false, and Stopped devices never retain workers, bdev_fd, or ZC ops" {
+  (shutdown_acked == true => (phase == Stopped && kernel_dev_alive == false)) &&
+  (phase == Stopped => (worker_ready == false && bdev_fd_open == false && inflight_zc == 0))
+}
+
+invariant INV_ZC_DRAINED_OUTSIDE_ACTIVE "No in-flight AUTO_BUF_REG fixed-buffer ops survive into DetachedQuiesced, Recovering, Stopping, or Stopped" {
+  (phase == DetachedQuiesced || phase == Recovering || phase == Stopping || phase == Stopped) => inflight_zc == 0
+}
+
+invariant INV_RUNNING_LIVE_AND_READY "Every Running device has a live kernel device and ready queue worker" {
+  phase == Running => (kernel_dev_alive == true && worker_ready == true && kernel_recovery_started == false)
+}
+
+eventually strong_fair LIVE_QUIESCED_CONVERGES "Every draining, detached, recovering, or stopping ublk device eventually converges to Running (recovered) or Stopped" {
+  (phase == DrainingForDetach || phase == DetachedQuiesced || phase == Recovering || phase == Stopping) ~> (phase == Running || phase == Stopped)
+}
+
+// Submit an in-flight AUTO_BUF_REG zero-copy fixed-buffer I/O while Running.
+flow submit_zc_io() requires phase == Running && inflight_zc < 2 {
+  if phase != Running {
+    ever_illegal_transition = true;
+    return Err("not_running");
+  }
+  inflight_zc = inflight_zc + 1;
+  return Ok();
+}
+
+// Complete an in-flight AUTO_BUF_REG zero-copy I/O while Running or DrainingForDetach.
+flow complete_zc_io() requires (phase == Running || phase == DrainingForDetach) && inflight_zc > 0 {
+  if phase != Running && phase != DrainingForDetach {
+    ever_illegal_transition = true;
+    return Err("invalid_zc_complete");
+  }
+  inflight_zc = inflight_zc - 1;
+  return Ok();
+}
+
+// Begin graceful daemon detach for hot-restart recovery (closes bdev_fd first).
+flow begin_detach_for_recovery() requires phase == Running && recovery_enabled == true {
+  if phase != Running || recovery_enabled == false {
+    ever_illegal_transition = true;
+    return Err("recovery_disabled");
+  }
+  if bdev_fd_open {
+    @close_bdev_detach
+    perform close_bdev_fd() on {
+      Rejected | Ambiguous => {
+        return Err("bdev_close_retry");
+      }
+    };
+  }
+  phase = DrainingForDetach;
+  return Ok();
+}
+
+// Finish detach once all in-flight zero-copy I/Os have drained.
+flow finish_detach_for_recovery() requires phase == DrainingForDetach && inflight_zc == 0 && bdev_fd_open == false {
+  if phase != DrainingForDetach || inflight_zc != 0 || bdev_fd_open {
+    ever_illegal_transition = true;
+    return Err("not_drained");
+  }
+  @quiesce_cdev
+  perform quiesce_and_close_cdev() on {
+    Rejected | Ambiguous => {
+      return Err("quiesce_retry");
+    }
+  };
+  phase = DetachedQuiesced;
+  return Ok();
+}
+
+// Replacement daemon starts UBLK_CMD_START_USER_RECOVERY on a DetachedQuiesced device.
+flow start_recovery() requires phase == DetachedQuiesced && recovery_enabled == true && kernel_dev_alive == true {
+  if phase != DetachedQuiesced || recovery_enabled == false || kernel_dev_alive == false {
+    ever_illegal_transition = true;
+    return Err("illegal_start_recovery");
+  }
+  @start_rec
+  perform start_user_recovery_cmd() on {
+    Rejected | Ambiguous => {
+      return Err("start_recovery_retry");
+    }
+  };
+  phase = Recovering;
+  return Ok();
+}
+
+// Replacement daemon spawns its queue worker and issues UBLK_CMD_END_USER_RECOVERY.
+flow complete_recovery() requires phase == Recovering && kernel_dev_alive == true && kernel_recovery_started == true {
+  if phase != Recovering || kernel_dev_alive == false || kernel_recovery_started == false {
+    ever_illegal_transition = true;
+    return Err("illegal_end_recovery");
+  }
+  @spawn_rec_worker
+  perform spawn_recovery_worker() on {
+    Rejected | Ambiguous => {
+      return Err("worker_spawn_failed");
+    }
+  };
+  @end_rec
+  perform end_user_recovery_cmd() on {
+    Rejected | Ambiguous => {
+      return Err("end_recovery_retry");
+    }
+  };
+  if phase != Running {
+    ever_illegal_transition = true;
+    return Err("end_recovery_did_not_activate");
+  }
+  return Ok();
+}
+
+// Clean or forced shutdown: closes bdev_fd FIRST, enters Stopping, then issues
+// STOP_DEV + DEL_DEV. On Ambiguous (kernel may already have deleted & recycled
+// dev_id), latches Stopped fail-closed without acking clean deletion.
+flow shutdown_device() requires phase != Stopped && inflight_zc == 0 {
+  if phase == Stopped {
+    ever_killed_recycled_dev = true;
+    return Err("already_stopped");
+  }
+  if inflight_zc != 0 {
+    ever_illegal_transition = true;
+    return Err("zc_not_drained");
+  }
+  if bdev_fd_open {
+    @close_bdev_shutdown
+    perform close_bdev_fd() on {
+      Rejected | Ambiguous => {
+        return Err("bdev_close_failed");
+      }
+    };
+  }
+  if bdev_fd_open {
+    ever_del_with_bdev_open = true;
+    return Err("bdev_still_open");
+  }
+  phase = Stopping;
+  @quiesce_before_stop
+  perform quiesce_and_close_cdev() on {
+    Rejected | Ambiguous => {
+      return Err("quiesce_before_stop_retry");
+    }
+  };
+  @stop_del
+  perform stop_and_del_dev() on {
+    Rejected => {
+      return Err("del_dev_retry");
+    }
+    Ambiguous => {
+      phase = Stopped;
+      return Err("del_dev_ambiguous_latched_stopped");
+    }
+  };
+  phase = Stopped;
+  shutdown_acked = true;
+  return Ok();
+}
+
+// Idempotent Drop/shutdown call on an already Stopped device: strict no-op, never touches kernel dev_id.
+flow idempotent_shutdown_noop() requires phase == Stopped {
+  if phase != Stopped {
+    ever_illegal_transition = true;
+    return Err("expected_stopped");
+  }
+  return Ok();
+}

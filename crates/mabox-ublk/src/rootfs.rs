@@ -323,6 +323,14 @@ pub trait CowBlockDevice: Send + Sync {
         false
     }
 
+    /// Reports whether `[offset..offset + len)` is served entirely from a
+    /// shared read-only local base file (zero dirty overlay blocks). Used by
+    /// `mabox-ublk` to asynchronously evict duplicate `/dev/ublkb<id>` host
+    /// block-device page cache pages while keeping the shared base file warm.
+    fn is_shared_base_read(&self, _offset: u64, _len: usize) -> bool {
+        false
+    }
+
     /// Resolves a single contiguous local backing file covering `[offset..offset + len)`
     /// for Linux 6.14+ `UBLK_F_SUPPORT_ZERO_COPY` `IORING_OP_READ_FIXED` transfers.
     ///
@@ -2829,6 +2837,29 @@ impl CowBlockDevice for LazyCowRootfsDevice {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         all_blocks_dirty_in_chain_locked(&guard, first_block, last_block)
+    }
+
+    fn is_shared_base_read(&self, offset: u64, len: usize) -> bool {
+        if len == 0 || !matches!(self.shared.base, CowBaseSource::LocalPosix(_)) {
+            return false;
+        }
+        let Ok(end) = self.ensure_bounds(offset, len as u64) else {
+            return false;
+        };
+        let block_size = COW_BLOCK_BYTES as u64;
+        let Ok(first_block) = usize::try_from(offset / block_size) else {
+            return false;
+        };
+        let Ok(last_block) = usize::try_from((end - 1) / block_size) else {
+            return false;
+        };
+        let guard = self
+            .shared
+            .chain
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (first_block..=last_block)
+            .all(|block| Self::resolve_block_for_read_locked(&guard, block).is_none())
     }
 
     #[cfg(unix)]

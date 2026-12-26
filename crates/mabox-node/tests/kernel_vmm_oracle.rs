@@ -657,6 +657,7 @@ fn profile_trimming_dispatches_per_workload_vmm_and_golden_snapshot() {
         disk_bandwidth_mib_s: None,
         disk_iops_limit: None,
         pin_physical_cores: None,
+        guest_page_cache_reclaim: None,
         required_capabilities: Vec::new(),
     };
     catalog.upsert(golden_profile).expect("upsert fast-golden");
@@ -987,6 +988,7 @@ fn chaos_corrupted_blob_and_missing_golden_fail_closed() {
         disk_bandwidth_mib_s: None,
         disk_iops_limit: None,
         pin_physical_cores: None,
+        guest_page_cache_reclaim: None,
         required_capabilities: Vec::new(),
     };
     let corrupt_golden = RuntimeProfile {
@@ -6943,5 +6945,156 @@ fn egress_fencing_cuts_proxy_and_tap_before_pause_and_restores_on_resume_oracle(
     }
     stop_upstream.store(true, Ordering::Release);
     let _ = upstream_thread.join();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn guest_page_cache_reclaim_presets_and_overrides_firecracker_oracle() {
+    let root = unique_temp_dir("mabox-oracle-damon-reclaim");
+    fs::create_dir_all(&root).expect("create root");
+    let fake_fc = write_fake_firecracker(&root);
+    let rootfs = root.join("rootfs.ext4");
+    fs::write(&rootfs, b"damon-oracle-rootfs").expect("write rootfs");
+
+    let damon_kernel = root.join("vmlinux-damon");
+    fs::write(
+        &damon_kernel,
+        b"ELF\0virtio_balloon\0damon_reclaim.enabled\0damon_reclaim.skip_anon\0page_reporting.page_reporting_order\0",
+    )
+    .expect("write damon kernel");
+
+    let mut config = FirecrackerRuntimeConfig::new(&fake_fc, &damon_kernel, root.join("state"));
+    config.uffd_lazy_memory = false;
+    let mut runtime = FirecrackerRuntime::new(config);
+
+    let spec = SandboxSpec {
+        image_ref: rootfs.display().to_string(),
+        vcpu_count: 2,
+        memory_mib: 2048,
+        hard_ttl: None,
+        lease_ttl: None,
+        renewal_window: Duration::from_secs(30),
+    };
+
+    // Case A: `coding-agent` profile on DAMON kernel gets Gentle preset (2000ms) + FPR balloon.
+    let sb_coding = SandboxId::new("damon-coding").expect("id");
+    let dir_coding = root.join("state/sandboxes/damon-coding");
+    let (srv_a, rx_a) = spawn_mock_fc_server(
+        dir_coding.join("firecracker.sock"),
+        dir_coding.join("firecracker.pid"),
+        "PUT /actions ",
+    );
+    let coding_policy = SandboxPolicy {
+        profile: Some("coding-agent".to_owned()),
+        ..SandboxPolicy::default()
+    };
+    runtime
+        .launch_with_policy(&sb_coding, &spec, &coding_policy)
+        .expect("launch coding-agent");
+    srv_a.join().expect("srv_a");
+    let reqs_a: HashMap<String, serde_json::Value> =
+        rx_a.recv().expect("reqs_a").into_iter().collect();
+    let boot_a = reqs_a["PUT /boot-source HTTP/1.1"]["boot_args"]
+        .as_str()
+        .expect("boot_args a");
+    assert!(boot_a.contains("page_reporting.page_reporting_order=6"));
+    assert!(boot_a.contains("damon_reclaim.enabled=Y"));
+    assert!(boot_a.contains("damon_reclaim.min_age=2000000"));
+    assert!(boot_a.contains("damon_reclaim.skip_anon=Y"));
+    assert_eq!(reqs_a["PUT /balloon HTTP/1.1"]["free_page_reporting"], true);
+    runtime.destroy(&sb_coding).expect("destroy coding");
+
+    // Case B: `coding-agent` with per-sandbox `mode = Off` suppresses DAMON & page_reporting_order.
+    let sb_optout = SandboxId::new("damon-optout").expect("id");
+    let dir_optout = root.join("state/sandboxes/damon-optout");
+    let (srv_b, rx_b) = spawn_mock_fc_server(
+        dir_optout.join("firecracker.sock"),
+        dir_optout.join("firecracker.pid"),
+        "PUT /actions ",
+    );
+    let optout_policy = SandboxPolicy {
+        profile: Some("coding-agent".to_owned()),
+        guest_page_cache_reclaim: Some(mabox_control::GuestPageCacheReclaim::off()),
+        ..SandboxPolicy::default()
+    };
+    runtime
+        .launch_with_policy(&sb_optout, &spec, &optout_policy)
+        .expect("launch optout");
+    srv_b.join().expect("srv_b");
+    let reqs_b: HashMap<String, serde_json::Value> =
+        rx_b.recv().expect("reqs_b").into_iter().collect();
+    let boot_b = reqs_b["PUT /boot-source HTTP/1.1"]["boot_args"]
+        .as_str()
+        .expect("boot_args b");
+    assert!(!boot_b.contains("damon_reclaim."));
+    assert!(!boot_b.contains("page_reporting.page_reporting_order="));
+    runtime.destroy(&sb_optout).expect("destroy optout");
+
+    // Case C: `default` profile with explicit `Pressure` preset + custom `min_age_ms = 3000`
+    // auto-attaches a zero-static-inflation (`amount_mib = 0`, `free_page_reporting = true`) balloon.
+    let sb_pressure = SandboxId::new("damon-pressure").expect("id");
+    let dir_pressure = root.join("state/sandboxes/damon-pressure");
+    let (srv_c, rx_c) = spawn_mock_fc_server(
+        dir_pressure.join("firecracker.sock"),
+        dir_pressure.join("firecracker.pid"),
+        "PUT /actions ",
+    );
+    let pressure_policy = SandboxPolicy {
+        profile: Some("default".to_owned()),
+        guest_page_cache_reclaim: Some(mabox_control::GuestPageCacheReclaim {
+            mode: mabox_control::GuestPageCacheReclaimMode::Pressure,
+            min_age_ms: Some(3_000),
+            ..mabox_control::GuestPageCacheReclaim::default()
+        }),
+        ..SandboxPolicy::default()
+    };
+    runtime
+        .launch_with_policy(&sb_pressure, &spec, &pressure_policy)
+        .expect("launch pressure");
+    srv_c.join().expect("srv_c");
+    let reqs_c: HashMap<String, serde_json::Value> =
+        rx_c.recv().expect("reqs_c").into_iter().collect();
+    let boot_c = reqs_c["PUT /boot-source HTTP/1.1"]["boot_args"]
+        .as_str()
+        .expect("boot_args c");
+    assert!(boot_c.contains("damon_reclaim.min_age=3000000"));
+    assert!(boot_c.contains("damon_reclaim.wmarks_high=600"));
+    assert!(boot_c.contains("damon_reclaim.wmarks_mid=400"));
+    assert!(boot_c.contains("damon_reclaim.wmarks_low=150"));
+    let balloon_c = reqs_c
+        .get("PUT /balloon HTTP/1.1")
+        .expect("pressure override must auto-attach zero-inflation FPR balloon");
+    assert_eq!(balloon_c["amount_mib"], 0);
+    assert_eq!(balloon_c["deflate_on_oom"], true);
+    assert_eq!(balloon_c["free_page_reporting"], true);
+    runtime.destroy(&sb_pressure).expect("destroy pressure");
+
+    // Case D: `ci-runner` on the exact same DAMON kernel stays strictly isolated
+    // (zero balloon, zero DAMON scan overhead).
+    let sb_ci = SandboxId::new("damon-ci").expect("id");
+    let dir_ci = root.join("state/sandboxes/damon-ci");
+    let (srv_d, rx_d) = spawn_mock_fc_server(
+        dir_ci.join("firecracker.sock"),
+        dir_ci.join("firecracker.pid"),
+        "PUT /actions ",
+    );
+    let ci_policy = SandboxPolicy {
+        profile: Some("ci-runner".to_owned()),
+        ..SandboxPolicy::default()
+    };
+    runtime
+        .launch_with_policy(&sb_ci, &spec, &ci_policy)
+        .expect("launch ci-runner");
+    srv_d.join().expect("srv_d");
+    let reqs_d: HashMap<String, serde_json::Value> =
+        rx_d.recv().expect("reqs_d").into_iter().collect();
+    let boot_d = reqs_d["PUT /boot-source HTTP/1.1"]["boot_args"]
+        .as_str()
+        .expect("boot_args d");
+    assert!(!boot_d.contains("damon_reclaim."));
+    assert!(!reqs_d.contains_key("PUT /balloon HTTP/1.1"));
+    runtime.destroy(&sb_ci).expect("destroy ci");
+
     let _ = fs::remove_dir_all(&root);
 }

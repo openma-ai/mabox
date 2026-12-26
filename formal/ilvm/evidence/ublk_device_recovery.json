@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "module": "ublk_device_recovery",
+  "ilvm_version": "v1.0.0",
+  "recorded_at_utc": "2026-12-26T06:06:00Z",
+  "updated_at_utc": "2026-12-26T06:06:00Z",
+  "spec_path": "formal/ilvm/ublk_device_recovery.ilvm",
+  "rust_fsm_path": "crates/mabox-core/src/fsm/ublk_uffd.rs",
+  "paper_tracks": ["ilvm", "runtime", "storage"],
+  "issue": 102,
+  "invariants": {
+    "safety": [
+      "INV_NO_ILLEGAL_TRANSITION",
+      "INV_NEVER_KILL_RECYCLED_DEV",
+      "INV_BDEV_FD_CLOSED_BEFORE_DEL_OR_DETACH",
+      "INV_DETACH_PRESERVES_KERNEL_DEV",
+      "INV_SHUTDOWN_ACK_SOUNDNESS",
+      "INV_ZC_DRAINED_OUTSIDE_ACTIVE",
+      "INV_RUNNING_LIVE_AND_READY"
+    ],
+    "liveness": [
+      "LIVE_QUIESCED_CONVERGES"
+    ]
+  },
+  "verification": {
+    "status": "OK",
+    "states_explored": 51,
+    "edges_explored": 165,
+    "truncated": false,
+    "u64_bound_clipped": false,
+    "reachable_checkpoints": [
+      "close_bdev_detach",
+      "close_bdev_shutdown",
+      "end_rec",
+      "force_del",
+      "quiesce_before_force_del",
+      "quiesce_before_stop",
+      "quiesce_cdev",
+      "spawn_rec_worker",
+      "start_rec",
+      "stop_del"
+    ],
+    "unreachable_checkpoints": 0,
+    "mutant_kill": {
+      "killed": 29,
+      "total": 29
+    }
+  },
+  "bugs_caught_by_ilvm": [
+    "Mutant testing caught that deleting a kernel ublk device without enforcing worker cdev quiesce before DEL_DEV allowed Ambiguous quiesce continuations to race with DEL_DEV; explicit ever_del_with_worker_open enforcement closed the gap.",
+    "Ambiguous STOP_DEV/DEL_DEV must latch Stopped without acking clean deletion so Drop/double-shutdown never sends STOP_DEV/DEL_DEV to a kernel-recycled dev_id."
+  ],
+  "hardware_escaped_bugs": [
+    "Linux 7.0 live /dev/ublk-control testing caught UBLK_F_AUTO_BUF_REG packing UblkAutoBufReg into sqe.addr (offset 16) rather than UblksrvIoCmd.addr (offset 56), UBLK_CMD_QUIESCE_DEV=0x16 / UBLK_F_QUIESCE=1<<12 UAPI constants, UBLK_IO_F_FUA=1<<13 (not 1<<9), and flushing COMMIT_AND_FETCH_REQ before async posix_fadvise(POSIX_FADV_DONTNEED) to avoid PG_locked eviction misses."
+  ],
+  "upstream_ilvm_feedback": [],
+  "repro_command": "ilvm check formal/ilvm/ublk_device_recovery.ilvm --mutate && cargo test -p mabox-core ublk_uffd --locked && python3 scripts/check_ilvm_ci.py"
+}

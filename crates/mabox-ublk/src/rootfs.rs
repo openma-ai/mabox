@@ -323,6 +323,14 @@ pub trait CowBlockDevice: Send + Sync {
         false
     }
 
+    /// Reports whether `[offset..offset + len)` is served entirely from a
+    /// shared read-only local base file (zero dirty overlay blocks). Used by
+    /// `mabox-ublk` to asynchronously evict duplicate `/dev/ublkb<id>` host
+    /// block-device page cache pages while keeping the shared base file warm.
+    fn is_shared_base_read(&self, _offset: u64, _len: usize) -> bool {
+        false
+    }
+
     /// Resolves a single contiguous local backing file covering `[offset..offset + len)`
     /// for Linux 6.14+ `UBLK_F_SUPPORT_ZERO_COPY` `IORING_OP_READ_FIXED` transfers.
     ///
@@ -2831,6 +2839,29 @@ impl CowBlockDevice for LazyCowRootfsDevice {
         all_blocks_dirty_in_chain_locked(&guard, first_block, last_block)
     }
 
+    fn is_shared_base_read(&self, offset: u64, len: usize) -> bool {
+        if len == 0 || !matches!(self.shared.base, CowBaseSource::LocalPosix(_)) {
+            return false;
+        }
+        let Ok(end) = self.ensure_bounds(offset, len as u64) else {
+            return false;
+        };
+        let block_size = COW_BLOCK_BYTES as u64;
+        let Ok(first_block) = usize::try_from(offset / block_size) else {
+            return false;
+        };
+        let Ok(last_block) = usize::try_from((end - 1) / block_size) else {
+            return false;
+        };
+        let guard = self
+            .shared
+            .chain
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (first_block..=last_block)
+            .all(|block| Self::resolve_block_for_read_locked(&guard, block).is_none())
+    }
+
     #[cfg(unix)]
     fn direct_zero_copy_read_target(&self, offset: u64, len: usize) -> Option<DirectBackingFile> {
         if len == 0 {
@@ -4915,5 +4946,98 @@ mod tests {
         drop(after_roll);
 
         dev.remove_overlay_file();
+    }
+
+    #[test]
+    fn is_shared_base_read_distinguishes_clean_dirty_remote_and_bounds() {
+        struct DefaultTraitCow;
+        impl CowBlockDevice for DefaultTraitCow {
+            fn logical_bytes(&self) -> u64 {
+                8 * COW_BLOCK_BYTES as u64
+            }
+            fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> io::Result<()> {
+                Ok(())
+            }
+            fn write_at(&self, _offset: u64, _data: &[u8]) -> io::Result<()> {
+                Ok(())
+            }
+            fn flush(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn discard(&self, _offset: u64, _len: u64) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        assert!(
+            !DefaultTraitCow.is_shared_base_read(0, COW_BLOCK_BYTES),
+            "default CowBlockDevice::is_shared_base_read must fail closed (false)"
+        );
+
+        let root_dir = tempfile::tempdir().expect("tempdir");
+        let root = root_dir.path();
+        let base_path = root.join("base.ext4");
+        fs::write(&base_path, vec![0x42_u8; 8 * COW_BLOCK_BYTES]).expect("write base");
+
+        // Case A: LocalPosix base with block 1 dirty, blocks 0 and 2..8 clean.
+        let dev_a = LazyCowRootfsDevice::from_local_file(&base_path, root.join("a.overlay"))
+            .expect("open dev_a");
+        assert!(!dev_a.is_shared_base_read(0, 0), "empty len must be false");
+        assert!(
+            !dev_a.is_shared_base_read(8 * COW_BLOCK_BYTES as u64, COW_BLOCK_BYTES),
+            "out-of-bounds read must be false"
+        );
+        dev_a
+            .write_at(COW_BLOCK_BYTES as u64, &vec![0xAA_u8; COW_BLOCK_BYTES])
+            .expect("dirty block 1");
+        // Block 0 clean, block 1 dirty: kills `(end - 1) / block_size` arithmetic mutants.
+        assert!(dev_a.is_shared_base_read(0, COW_BLOCK_BYTES));
+        // Block 1 dirty at non-zero offset: kills `offset / block_size` `*` mutant.
+        assert!(!dev_a.is_shared_base_read(COW_BLOCK_BYTES as u64, COW_BLOCK_BYTES));
+        assert!(!dev_a.is_shared_base_read(0, 2 * COW_BLOCK_BYTES));
+        // Block 2 clean right after dirty block 1.
+        assert!(dev_a.is_shared_base_read(2 * COW_BLOCK_BYTES as u64, 2 * COW_BLOCK_BYTES));
+        dev_a.remove_overlay_file();
+
+        // Case B: LocalPosix base with block 0 dirty, block 1 clean -> kills `offset / block_size` `%` mutant.
+        let dev_b = LazyCowRootfsDevice::from_local_file(&base_path, root.join("b.overlay"))
+            .expect("open dev_b");
+        dev_b
+            .write_at(0, &vec![0xBB_u8; COW_BLOCK_BYTES])
+            .expect("dirty block 0");
+        assert!(!dev_b.is_shared_base_read(0, COW_BLOCK_BYTES));
+        assert!(dev_b.is_shared_base_read(COW_BLOCK_BYTES as u64, COW_BLOCK_BYTES));
+        dev_b.remove_overlay_file();
+
+        // Case C: LazyRemote base must NEVER claim `is_shared_base_read` even on clean in-bounds reads.
+        let remote_dir = root.join("remote");
+        let store_dir = root.join("store");
+        let backend: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(
+            FilesystemObjectStore::new(&remote_dir),
+        ));
+        let store = LayerStore::with_backend(
+            &store_dir,
+            LayerStoreConfig::default(),
+            Arc::clone(&backend),
+        )
+        .with_chunked_lazy_rootfs(true)
+        .with_rootfs_chunk_min_bytes(256 * 1024);
+        let remote_base = root.join("remote-base.ext4");
+        fs::write(&remote_base, vec![0x33_u8; 512 * 1024]).expect("write remote base");
+        let blob = store.put_file(&remote_base).expect("put remote base");
+        let _idx = store
+            .build_and_publish_rootfs_chunk_index(&blob.digest)
+            .expect("publish index")
+            .expect("some index");
+        let lazy = store
+            .open_lazy_rootfs(&blob.digest)
+            .expect("open lazy")
+            .expect("some lazy");
+        let dev_remote =
+            LazyCowRootfsDevice::new(lazy, root.join("remote.overlay")).expect("create lazy cow");
+        assert!(
+            !dev_remote.is_shared_base_read(0, COW_BLOCK_BYTES),
+            "LazyRemote base must return false for is_shared_base_read"
+        );
+        dev_remote.remove_overlay_file();
     }
 }

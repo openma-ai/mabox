@@ -1563,6 +1563,11 @@ pub struct SandboxPolicy {
     /// same failure domain (Issue #90).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anti_affinity: Option<AntiAffinityPolicy>,
+    /// Optional per-sandbox override for guest cold file-backed page-cache
+    /// reclamation (`CONFIG_DAMON_RECLAIM` + `virtio-balloon` `free_page_reporting`).
+    /// When omitted, inherits the selected [`RuntimeProfile::guest_page_cache_reclaim`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_page_cache_reclaim: Option<GuestPageCacheReclaim>,
     /// Optional user-defined metadata labels for filtering via
     /// `GET /v1/sandboxes?label=key=value` (max 32 labels).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1854,6 +1859,7 @@ impl Default for SandboxPolicy {
             dormant_idle_ms: None,
             affinity_key: None,
             anti_affinity: None,
+            guest_page_cache_reclaim: None,
             labels: BTreeMap::new(),
         }
     }
@@ -2197,6 +2203,9 @@ impl SandboxPolicy {
             return Err(ControlError::InvalidSpec(format!(
                 "policy dormant_idle_ms {dormant_idle_ms} must be at least 1000 ms"
             )));
+        }
+        if let Some(reclaim) = &self.guest_page_cache_reclaim {
+            reclaim.validate("policy")?;
         }
         validate_sandbox_labels(&self.labels)?;
         if self.autopause.enabled && self.autopause.idle_ttl_ms == 0 {
@@ -3240,6 +3249,302 @@ pub enum ProfileDriveCacheType {
     Unsafe,
 }
 
+/// Named structural operating points on the `(memory density, repeated-read
+/// latency)` Pareto frontier for Linux guest cold file-backed page-cache
+/// reclamation (`CONFIG_DAMON_RECLAIM` + `virtio-balloon` `free_page_reporting`,
+/// skipping guest anonymous heaps).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuestPageCacheReclaimMode {
+    /// Disabled: zero guest scan CPU and zero extra VM-exit/EPT faults on
+    /// repeated reads (`default`, `micro-tool`, `data-sandbox`, `ci-runner`, `rl`).
+    #[default]
+    Off,
+    /// Gentle idle-wait drain (`min_age = 2000 ms`, `wmarks = 990/990/200`,
+    /// `quota = 20 ms / 500 ms`, `page_reporting_order = 6`): keeps bursty
+    /// within-command reads hot in guest RAM while draining cold `ext4` page
+    /// cache across multi-second LLM think intervals (`coding-agent`,
+    /// `browser-agent`).
+    Gentle,
+    /// Pressure-triggered reclaim (`min_age = 5000 ms`, `wmarks = 600/400/150`,
+    /// `quota = 20 ms / 500 ms`, `page_reporting_order = 6`): stays dormant at
+    /// zero scan cost while guest free memory exceeds 60% and reclaims cold
+    /// file pages only under guest memory pressure.
+    Pressure,
+    /// Aggressive high-density drain (`min_age = 100 ms`, `wmarks = 990/990/200`,
+    /// `quota = 20 ms / 500 ms`, `page_reporting_order = 6`): maximizes host
+    /// multi-tenant memory overcommit at the cost of higher repeated-read latency.
+    Dense,
+}
+
+/// Fully resolved numeric parameters for Linux guest `damon_reclaim.*` and
+/// `page_reporting.page_reporting_order`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResolvedGuestPageCacheReclaim {
+    pub mode: GuestPageCacheReclaimMode,
+    pub min_age_ms: u32,
+    pub quota_ms: u32,
+    pub quota_reset_interval_ms: u32,
+    pub quota_mib: u32,
+    pub wmarks_high: u16,
+    pub wmarks_mid: u16,
+    pub wmarks_low: u16,
+    pub page_reporting_order: u8,
+}
+
+impl ResolvedGuestPageCacheReclaim {
+    /// Returns `min_age` converted to microseconds (`damon_reclaim.min_age`).
+    #[must_use]
+    pub const fn min_age_us(self) -> u64 {
+        (self.min_age_ms as u64).saturating_mul(1_000)
+    }
+
+    /// Returns `quota_sz` converted to bytes (`damon_reclaim.quota_sz`).
+    #[must_use]
+    pub const fn quota_bytes(self) -> u64 {
+        (self.quota_mib as u64).saturating_mul(1024 * 1024)
+    }
+}
+
+/// Guest cold file-backed page-cache reclamation preset with optional direct
+/// frontier parameter overrides (`#[serde(default)]` omitted-by-default).
+///
+/// Operators choose a structural mode (`off | gentle | pressure | dense`) and
+/// may override any underlying DAMON or `page_reporting` numeric parameter
+/// directly (`AGENTS.md` §1).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GuestPageCacheReclaim {
+    #[serde(default)]
+    pub mode: GuestPageCacheReclaimMode,
+    /// Coldness threshold in milliseconds (`10..=3_600_000`) before a clean
+    /// file-backed guest page is reclaimed back to the guest buddy allocator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_age_ms: Option<u32>,
+    /// CPU time quota in milliseconds (`1..=quota_reset_interval_ms`) per window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_ms: Option<u32>,
+    /// Quota replenishment window in milliseconds (`10..=60_000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_reset_interval_ms: Option<u32>,
+    /// Max reclaimed volume per quota window in MiB (`1..=65_536`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_mib: Option<u32>,
+    /// High free-memory watermark in permille (`0..=1000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wmarks_high: Option<u16>,
+    /// Mid free-memory watermark in permille (`wmarks_low <= wmarks_mid <= wmarks_high`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wmarks_mid: Option<u16>,
+    /// Low free-memory watermark in permille (`0..=1000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wmarks_low: Option<u16>,
+    /// `page_reporting.page_reporting_order` (`0..=10`, default `6` = 256 KiB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_reporting_order: Option<u8>,
+}
+
+impl GuestPageCacheReclaim {
+    /// Explicitly disables guest `DAMON_RECLAIM` + `page_reporting_order` tuning.
+    #[must_use]
+    pub const fn off() -> Self {
+        Self::from_mode(GuestPageCacheReclaimMode::Off)
+    }
+
+    /// Returns the `Gentle` preset (2 s coldness, 4% vCPU cap, 256 KiB reporting).
+    #[must_use]
+    pub const fn gentle() -> Self {
+        Self::from_mode(GuestPageCacheReclaimMode::Gentle)
+    }
+
+    /// Returns the `Pressure` preset (5 s coldness, dormant while >60% RAM free).
+    #[must_use]
+    pub const fn pressure() -> Self {
+        Self::from_mode(GuestPageCacheReclaimMode::Pressure)
+    }
+
+    /// Returns the `Dense` preset (100 ms coldness for maximum multi-tenant density).
+    #[must_use]
+    pub const fn dense() -> Self {
+        Self::from_mode(GuestPageCacheReclaimMode::Dense)
+    }
+
+    /// Constructs a preset with all numeric overrides left omitted-by-default.
+    #[must_use]
+    pub const fn from_mode(mode: GuestPageCacheReclaimMode) -> Self {
+        Self {
+            mode,
+            min_age_ms: None,
+            quota_ms: None,
+            quota_reset_interval_ms: None,
+            quota_mib: None,
+            wmarks_high: None,
+            wmarks_mid: None,
+            wmarks_low: None,
+            page_reporting_order: None,
+        }
+    }
+
+    /// Parses a named preset (`"off"`, `"gentle"`, `"pressure"`, `"dense"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] on unrecognized preset names.
+    pub fn parse_preset(name: &str) -> Result<Self, ControlError> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "disabled" => Ok(Self::off()),
+            "gentle" => Ok(Self::gentle()),
+            "pressure" => Ok(Self::pressure()),
+            "dense" => Ok(Self::dense()),
+            other => Err(ControlError::InvalidSpec(format!(
+                "invalid guest_page_cache_reclaim preset {other:?}: expected off, gentle, pressure, or dense"
+            ))),
+        }
+    }
+
+    /// Returns `true` when this configuration activates guest page-cache reclaim.
+    #[must_use]
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self.mode, GuestPageCacheReclaimMode::Off)
+    }
+
+    /// Resolves preset defaults overlaid with any explicit numeric overrides.
+    /// Returns `None` when `self.mode == GuestPageCacheReclaimMode::Off`.
+    #[must_use]
+    pub const fn resolve(self) -> Option<ResolvedGuestPageCacheReclaim> {
+        let base = match self.mode {
+            GuestPageCacheReclaimMode::Off => return None,
+            GuestPageCacheReclaimMode::Gentle => ResolvedGuestPageCacheReclaim {
+                mode: GuestPageCacheReclaimMode::Gentle,
+                min_age_ms: 2_000,
+                quota_ms: 20,
+                quota_reset_interval_ms: 500,
+                quota_mib: 1024,
+                wmarks_high: 990,
+                wmarks_mid: 990,
+                wmarks_low: 200,
+                page_reporting_order: 6,
+            },
+            GuestPageCacheReclaimMode::Pressure => ResolvedGuestPageCacheReclaim {
+                mode: GuestPageCacheReclaimMode::Pressure,
+                min_age_ms: 5_000,
+                quota_ms: 20,
+                quota_reset_interval_ms: 500,
+                quota_mib: 1024,
+                wmarks_high: 600,
+                wmarks_mid: 400,
+                wmarks_low: 150,
+                page_reporting_order: 6,
+            },
+            GuestPageCacheReclaimMode::Dense => ResolvedGuestPageCacheReclaim {
+                mode: GuestPageCacheReclaimMode::Dense,
+                min_age_ms: 100,
+                quota_ms: 20,
+                quota_reset_interval_ms: 500,
+                quota_mib: 1024,
+                wmarks_high: 990,
+                wmarks_mid: 990,
+                wmarks_low: 200,
+                page_reporting_order: 6,
+            },
+        };
+        Some(ResolvedGuestPageCacheReclaim {
+            mode: self.mode,
+            min_age_ms: match self.min_age_ms {
+                Some(v) => v,
+                None => base.min_age_ms,
+            },
+            quota_ms: match self.quota_ms {
+                Some(v) => v,
+                None => base.quota_ms,
+            },
+            quota_reset_interval_ms: match self.quota_reset_interval_ms {
+                Some(v) => v,
+                None => base.quota_reset_interval_ms,
+            },
+            quota_mib: match self.quota_mib {
+                Some(v) => v,
+                None => base.quota_mib,
+            },
+            wmarks_high: match self.wmarks_high {
+                Some(v) => v,
+                None => base.wmarks_high,
+            },
+            wmarks_mid: match self.wmarks_mid {
+                Some(v) => v,
+                None => base.wmarks_mid,
+            },
+            wmarks_low: match self.wmarks_low {
+                Some(v) => v,
+                None => base.wmarks_low,
+            },
+            page_reporting_order: match self.page_reporting_order {
+                Some(v) => v,
+                None => base.page_reporting_order,
+            },
+        })
+    }
+
+    /// Validates all numeric bounds (including any explicit override even when
+    /// `mode == Off` so invalid configs always fail closed).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] when any parameter is out of range.
+    pub fn validate(&self, owner: &str) -> Result<(), ControlError> {
+        let effective = self.resolve().unwrap_or(ResolvedGuestPageCacheReclaim {
+            mode: GuestPageCacheReclaimMode::Off,
+            min_age_ms: self.min_age_ms.unwrap_or(2_000),
+            quota_ms: self.quota_ms.unwrap_or(20),
+            quota_reset_interval_ms: self.quota_reset_interval_ms.unwrap_or(500),
+            quota_mib: self.quota_mib.unwrap_or(1024),
+            wmarks_high: self.wmarks_high.unwrap_or(990),
+            wmarks_mid: self.wmarks_mid.unwrap_or(990),
+            wmarks_low: self.wmarks_low.unwrap_or(200),
+            page_reporting_order: self.page_reporting_order.unwrap_or(6),
+        });
+        if !(10..=3_600_000).contains(&effective.min_age_ms) {
+            return Err(ControlError::InvalidSpec(format!(
+                "{owner} guest_page_cache_reclaim.min_age_ms ({}) must be in 10..=3600000",
+                effective.min_age_ms
+            )));
+        }
+        if !(10..=60_000).contains(&effective.quota_reset_interval_ms) {
+            return Err(ControlError::InvalidSpec(format!(
+                "{owner} guest_page_cache_reclaim.quota_reset_interval_ms ({}) must be in 10..=60000",
+                effective.quota_reset_interval_ms
+            )));
+        }
+        if effective.quota_ms == 0 || effective.quota_ms > effective.quota_reset_interval_ms {
+            return Err(ControlError::InvalidSpec(format!(
+                "{owner} guest_page_cache_reclaim.quota_ms ({}) must be in 1..={} (quota_reset_interval_ms)",
+                effective.quota_ms, effective.quota_reset_interval_ms
+            )));
+        }
+        if !(1..=65_536).contains(&effective.quota_mib) {
+            return Err(ControlError::InvalidSpec(format!(
+                "{owner} guest_page_cache_reclaim.quota_mib ({}) must be in 1..=65536",
+                effective.quota_mib
+            )));
+        }
+        if effective.wmarks_high > 1000
+            || effective.wmarks_mid > effective.wmarks_high
+            || effective.wmarks_low > effective.wmarks_mid
+        {
+            return Err(ControlError::InvalidSpec(format!(
+                "{owner} guest_page_cache_reclaim watermarks must satisfy 0 <= low ({}) <= mid ({}) <= high ({}) <= 1000",
+                effective.wmarks_low, effective.wmarks_mid, effective.wmarks_high
+            )));
+        }
+        if effective.page_reporting_order > 10 {
+            return Err(ControlError::InvalidSpec(format!(
+                "{owner} guest_page_cache_reclaim.page_reporting_order ({}) must be in 0..=10",
+                effective.page_reporting_order
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Firecracker guest memory backing page size selected by a [`RuntimeProfile`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -3336,6 +3641,12 @@ pub struct RuntimeProfile {
     /// `SMT` sibling contention) and guest `smt` is forced to `false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin_physical_cores: Option<bool>,
+    /// Optional preset + parameter overrides for Linux guest cold file-backed
+    /// page-cache reclamation (`CONFIG_DAMON_RECLAIM` + `virtio-balloon`
+    /// `free_page_reporting`). Enabled by default only on long-lived
+    /// multi-tenant agent profiles (`coding-agent`, `browser-agent`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_page_cache_reclaim: Option<GuestPageCacheReclaim>,
     /// Required guest kernel/runtime capabilities verified by profile probes.
     #[serde(default)]
     pub required_capabilities: Vec<String>,
@@ -3496,6 +3807,15 @@ impl RuntimeProfile {
                 self.name
             )));
         }
+        if let Some(reclaim) = &self.guest_page_cache_reclaim {
+            reclaim.validate(&format!("profile {}", self.name))?;
+            if self.huge_pages == Some(ProfileHugePages::Size2M) && reclaim.is_enabled() {
+                return Err(ControlError::InvalidSpec(format!(
+                    "profile {} cannot combine huge_pages=2m with guest_page_cache_reclaim",
+                    self.name
+                )));
+            }
+        }
         if self.pin_physical_cores == Some(true) && self.smt == Some(true) {
             return Err(ControlError::InvalidSpec(format!(
                 "profile {} cannot combine pin_physical_cores=true with smt=true",
@@ -3564,6 +3884,7 @@ impl ProfileCatalog {
                 disk_bandwidth_mib_s: None,
                 disk_iops_limit: None,
                 pin_physical_cores: None,
+                guest_page_cache_reclaim: None,
                 required_capabilities: vec![
                     "vsock".to_owned(),
                     "urandom".to_owned(),
@@ -3600,6 +3921,7 @@ impl ProfileCatalog {
                 disk_bandwidth_mib_s: None,
                 disk_iops_limit: None,
                 pin_physical_cores: None,
+                guest_page_cache_reclaim: None,
                 required_capabilities: vec![
                     "vsock".to_owned(),
                     "urandom".to_owned(),
@@ -3635,6 +3957,7 @@ impl ProfileCatalog {
                 disk_bandwidth_mib_s: None,
                 disk_iops_limit: None,
                 pin_physical_cores: None,
+                guest_page_cache_reclaim: Some(GuestPageCacheReclaim::gentle()),
                 required_capabilities: vec![
                     "vsock".to_owned(),
                     "urandom".to_owned(),
@@ -3674,6 +3997,7 @@ impl ProfileCatalog {
                 disk_bandwidth_mib_s: None,
                 disk_iops_limit: None,
                 pin_physical_cores: None,
+                guest_page_cache_reclaim: Some(GuestPageCacheReclaim::gentle()),
                 required_capabilities: vec![
                     "vsock".to_owned(),
                     "urandom".to_owned(),
@@ -3712,6 +4036,7 @@ impl ProfileCatalog {
                 disk_bandwidth_mib_s: None,
                 disk_iops_limit: None,
                 pin_physical_cores: None,
+                guest_page_cache_reclaim: None,
                 required_capabilities: vec![
                     "vsock".to_owned(),
                     "urandom".to_owned(),
@@ -3749,6 +4074,7 @@ impl ProfileCatalog {
                 disk_bandwidth_mib_s: None,
                 disk_iops_limit: None,
                 pin_physical_cores: None,
+                guest_page_cache_reclaim: None,
                 required_capabilities: vec![
                     "vsock".to_owned(),
                     "urandom".to_owned(),
@@ -3789,6 +4115,7 @@ impl ProfileCatalog {
                 disk_bandwidth_mib_s: None,
                 disk_iops_limit: None,
                 pin_physical_cores: None,
+                guest_page_cache_reclaim: None,
                 required_capabilities: vec![
                     "vsock".to_owned(),
                     "urandom".to_owned(),
@@ -24438,5 +24765,229 @@ mod tests {
         assert_eq!(rn1_after.last_unexpected_restart_unix_ms, Some(30_000));
         assert_eq!(rn2_after.unexpected_restart_count, 0);
         assert_eq!(rn2_after.last_unexpected_restart_unix_ms, None);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn guest_page_cache_reclaim_presets_overrides_and_validation() {
+        let catalog = ProfileCatalog::builtin();
+        assert_eq!(
+            catalog
+                .get("coding-agent")
+                .unwrap()
+                .guest_page_cache_reclaim,
+            Some(GuestPageCacheReclaim::gentle())
+        );
+        assert_eq!(
+            catalog
+                .get("browser-agent")
+                .unwrap()
+                .guest_page_cache_reclaim,
+            Some(GuestPageCacheReclaim::gentle())
+        );
+        for off_profile in ["default", "micro-tool", "data-sandbox", "ci-runner", "rl"] {
+            assert_eq!(
+                catalog.get(off_profile).unwrap().guest_page_cache_reclaim,
+                None,
+                "profile {off_profile} must keep guest_page_cache_reclaim disabled by default"
+            );
+        }
+
+        assert_eq!(GuestPageCacheReclaim::off().resolve(), None);
+        assert!(!GuestPageCacheReclaim::off().is_enabled());
+        let gentle = GuestPageCacheReclaim::gentle().resolve().unwrap();
+        assert_eq!(gentle.min_age_ms, 2_000);
+        assert_eq!(gentle.min_age_us(), 2_000_000);
+        assert_eq!(gentle.quota_bytes(), 1024 * 1024 * 1024);
+        assert_eq!(gentle.wmarks_high, 990);
+        assert_eq!(gentle.page_reporting_order, 6);
+
+        let pressure = GuestPageCacheReclaim::pressure().resolve().unwrap();
+        assert_eq!(pressure.min_age_ms, 5_000);
+        assert_eq!(pressure.wmarks_high, 600);
+        assert_eq!(pressure.wmarks_mid, 400);
+        assert_eq!(pressure.wmarks_low, 150);
+
+        let dense = GuestPageCacheReclaim::dense().resolve().unwrap();
+        assert_eq!(dense.min_age_ms, 100);
+        assert_eq!(dense.min_age_us(), 100_000);
+
+        let tuned = GuestPageCacheReclaim {
+            mode: GuestPageCacheReclaimMode::Gentle,
+            min_age_ms: Some(750),
+            quota_ms: Some(15),
+            quota_reset_interval_ms: Some(400),
+            quota_mib: Some(512),
+            wmarks_high: Some(980),
+            wmarks_mid: Some(900),
+            wmarks_low: Some(150),
+            page_reporting_order: Some(7),
+        };
+        tuned.validate("test").expect("valid override");
+        let resolved = tuned.resolve().unwrap();
+        assert_eq!(resolved.min_age_ms, 750);
+        assert_eq!(resolved.quota_ms, 15);
+        assert_eq!(resolved.quota_reset_interval_ms, 400);
+        assert_eq!(resolved.quota_mib, 512);
+        assert_eq!(resolved.quota_bytes(), 512 * 1024 * 1024);
+        assert_eq!(resolved.wmarks_high, 980);
+        assert_eq!(resolved.wmarks_mid, 900);
+        assert_eq!(resolved.wmarks_low, 150);
+        assert_eq!(resolved.page_reporting_order, 7);
+
+        assert_eq!(
+            GuestPageCacheReclaim::parse_preset("off").unwrap(),
+            GuestPageCacheReclaim::off()
+        );
+        assert_eq!(
+            GuestPageCacheReclaim::parse_preset("gentle").unwrap(),
+            GuestPageCacheReclaim::gentle()
+        );
+        assert_eq!(
+            GuestPageCacheReclaim::parse_preset("pressure").unwrap(),
+            GuestPageCacheReclaim::pressure()
+        );
+        assert_eq!(
+            GuestPageCacheReclaim::parse_preset("dense").unwrap(),
+            GuestPageCacheReclaim::dense()
+        );
+        assert!(GuestPageCacheReclaim::parse_preset("turbo").is_err());
+
+        let json = serde_json::to_string(&GuestPageCacheReclaim::pressure()).unwrap();
+        assert_eq!(json, r#"{"mode":"pressure"}"#);
+        let back: GuestPageCacheReclaim = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, GuestPageCacheReclaim::pressure());
+
+        // Exact valid upper/equality boundaries (kills all `>` -> `>=` and `&&` -> `||` mutants).
+        for ok_cfg in [
+            GuestPageCacheReclaim::off(),
+            GuestPageCacheReclaim::gentle(),
+            GuestPageCacheReclaim::pressure(),
+            GuestPageCacheReclaim::dense(),
+            GuestPageCacheReclaim {
+                mode: GuestPageCacheReclaimMode::Gentle,
+                min_age_ms: Some(10),
+                quota_ms: Some(500),
+                quota_reset_interval_ms: Some(500),
+                quota_mib: Some(65_536),
+                wmarks_high: Some(1000),
+                wmarks_mid: Some(1000),
+                wmarks_low: Some(1000),
+                page_reporting_order: Some(10),
+            },
+            GuestPageCacheReclaim {
+                mode: GuestPageCacheReclaimMode::Pressure,
+                min_age_ms: Some(3_600_000),
+                quota_ms: Some(1),
+                quota_reset_interval_ms: Some(60_000),
+                quota_mib: Some(1),
+                wmarks_high: Some(500),
+                wmarks_mid: Some(500),
+                wmarks_low: Some(500),
+                page_reporting_order: Some(0),
+            },
+        ] {
+            ok_cfg
+                .validate("test")
+                .unwrap_or_else(|e| panic!("expected ok for {ok_cfg:?}, got {e}"));
+        }
+
+        // Exact boundary checks (kills all boundary mutants cleanly).
+        for bad in [
+            GuestPageCacheReclaim {
+                mode: GuestPageCacheReclaimMode::Gentle,
+                min_age_ms: Some(9),
+                ..GuestPageCacheReclaim::default()
+            },
+            GuestPageCacheReclaim {
+                mode: GuestPageCacheReclaimMode::Gentle,
+                min_age_ms: Some(3_600_001),
+                ..GuestPageCacheReclaim::default()
+            },
+            GuestPageCacheReclaim {
+                mode: GuestPageCacheReclaimMode::Gentle,
+                quota_reset_interval_ms: Some(9),
+                ..GuestPageCacheReclaim::default()
+            },
+            GuestPageCacheReclaim {
+                mode: GuestPageCacheReclaimMode::Gentle,
+                quota_reset_interval_ms: Some(60_001),
+                ..GuestPageCacheReclaim::default()
+            },
+            GuestPageCacheReclaim {
+                mode: GuestPageCacheReclaimMode::Gentle,
+                quota_ms: Some(0),
+                ..GuestPageCacheReclaim::default()
+            },
+            GuestPageCacheReclaim {
+                mode: GuestPageCacheReclaimMode::Dense,
+                quota_ms: Some(501),
+                quota_reset_interval_ms: Some(500),
+                ..GuestPageCacheReclaim::default()
+            },
+            GuestPageCacheReclaim {
+                mode: GuestPageCacheReclaimMode::Gentle,
+                quota_mib: Some(0),
+                ..GuestPageCacheReclaim::default()
+            },
+            GuestPageCacheReclaim {
+                mode: GuestPageCacheReclaimMode::Gentle,
+                quota_mib: Some(65_537),
+                ..GuestPageCacheReclaim::default()
+            },
+            GuestPageCacheReclaim {
+                mode: GuestPageCacheReclaimMode::Pressure,
+                wmarks_high: Some(1001),
+                ..GuestPageCacheReclaim::default()
+            },
+            GuestPageCacheReclaim {
+                mode: GuestPageCacheReclaimMode::Pressure,
+                wmarks_mid: Some(601),
+                ..GuestPageCacheReclaim::default()
+            },
+            GuestPageCacheReclaim {
+                mode: GuestPageCacheReclaimMode::Pressure,
+                wmarks_low: Some(401),
+                ..GuestPageCacheReclaim::default()
+            },
+            GuestPageCacheReclaim {
+                mode: GuestPageCacheReclaimMode::Gentle,
+                page_reporting_order: Some(11),
+                ..GuestPageCacheReclaim::default()
+            },
+        ] {
+            assert!(bad.validate("test").is_err(), "expected error for {bad:?}");
+        }
+
+        let bad_policy = SandboxPolicy {
+            guest_page_cache_reclaim: Some(GuestPageCacheReclaim {
+                mode: GuestPageCacheReclaimMode::Pressure,
+                wmarks_low: Some(700),
+                ..GuestPageCacheReclaim::default()
+            }),
+            ..SandboxPolicy::default()
+        };
+        assert!(bad_policy.validate().is_err());
+
+        let bad_hp_profile = serde_json::from_str::<RuntimeProfile>(
+            r#"{"name":"bad-hp-damon","huge_pages":"2m","guest_page_cache_reclaim":{"mode":"gentle"}}"#,
+        )
+        .expect("deserialize");
+        assert!(bad_hp_profile.validate().is_err());
+
+        // `huge_pages=2m` combined with explicit `mode=off`, and default 4 KiB pages
+        // combined with `mode=gentle`, must both validate cleanly (`&&` vs `||`).
+        let ok_hp_off_profile = serde_json::from_str::<RuntimeProfile>(
+            r#"{"name":"ok-hp-off","huge_pages":"2m","guest_page_cache_reclaim":{"mode":"off"}}"#,
+        )
+        .expect("deserialize");
+        ok_hp_off_profile
+            .validate()
+            .expect("huge_pages=2m with mode=off must be valid");
+        catalog
+            .get("coding-agent")
+            .unwrap()
+            .validate()
+            .expect("coding-agent with 4 KiB pages + gentle reclaim must be valid");
     }
 }

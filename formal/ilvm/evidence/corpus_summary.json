@@ -4,18 +4,18 @@
   "base_commit": "f83f6b43",
   "ilvm_version": "1.0.0",
   "repository_formal_inventory": {
-    "ilvm_specs": 38,
-    "ilvm_non_comment_loc": 7514,
-    "ilvm_safety_invariants": 158,
-    "ilvm_liveness_properties": 66,
-    "ilvm_total_properties": 224,
-    "ilvm_states_explored": 42516,
-    "ilvm_edges_explored": 177144,
-    "ilvm_mutants_killed": 606,
-    "ilvm_mutants_total": 606,
+    "ilvm_specs": 39,
+    "ilvm_non_comment_loc": 7758,
+    "ilvm_safety_invariants": 165,
+    "ilvm_liveness_properties": 67,
+    "ilvm_total_properties": 232,
+    "ilvm_states_explored": 42567,
+    "ilvm_edges_explored": 177309,
+    "ilvm_mutants_killed": 635,
+    "ilvm_mutants_total": 635,
     "ilvm_mutant_kill_rate_pct": 100.0,
-    "ilvm_check_total_wall_ms": 926.8,
-    "ilvm_check_mutate_total_wall_ms": 1075.0,
+    "ilvm_check_total_wall_ms": 927.2,
+    "ilvm_check_mutate_total_wall_ms": 1034.8,
     "tla_files": 37,
     "lean4_files": 7,
     "sans_io_rust_fsm_modules": 70
@@ -30,8 +30,8 @@
       "edges": 155,
       "mutants_killed": 20,
       "mutants_total": 20,
-      "check_ms": 14.4,
-      "mutate_ms": 5.6
+      "check_ms": 4.2,
+      "mutate_ms": 6.2
     },
     {
       "spec": "auth_fail_closed.ilvm",
@@ -42,8 +42,8 @@
       "edges": 5662,
       "mutants_killed": 25,
       "mutants_total": 25,
-      "check_ms": 17.2,
-      "mutate_ms": 22.9,
+      "check_ms": 17.7,
+      "mutate_ms": 23.6,
       "track_a_soak_issue": 223
     },
     {
@@ -55,8 +55,8 @@
       "edges": 604,
       "mutants_killed": 15,
       "mutants_total": 15,
-      "check_ms": 4.7,
-      "mutate_ms": 7.2
+      "check_ms": 4.8,
+      "mutate_ms": 6.9
     },
     {
       "spec": "base_disk_lifecycle.ilvm",
@@ -67,8 +67,8 @@
       "edges": 1604,
       "mutants_killed": 24,
       "mutants_total": 24,
-      "check_ms": 8.6,
-      "mutate_ms": 12.0
+      "check_ms": 8.8,
+      "mutate_ms": 12.1
     },
     {
       "spec": "buildkit_sandbox.ilvm",
@@ -80,7 +80,7 @@
       "mutants_killed": 17,
       "mutants_total": 17,
       "check_ms": 4.6,
-      "mutate_ms": 6.3
+      "mutate_ms": 6.2
     },
     {
       "spec": "bulk_memory_session.ilvm",
@@ -92,7 +92,7 @@
       "mutants_killed": 11,
       "mutants_total": 11,
       "check_ms": 3.1,
-      "mutate_ms": 3.7
+      "mutate_ms": 3.6
     },
     {
       "spec": "bulk_qos_pacer.ilvm",
@@ -103,8 +103,8 @@
       "edges": 1852,
       "mutants_killed": 9,
       "mutants_total": 9,
-      "check_ms": 7.4,
-      "mutate_ms": 8.5
+      "check_ms": 8.0,
+      "mutate_ms": 7.8
     },
     {
       "spec": "demand_readahead_bdp.ilvm",
@@ -115,8 +115,8 @@
       "edges": 22140,
       "mutants_killed": 8,
       "mutants_total": 8,
-      "check_ms": 98.4,
-      "mutate_ms": 100.4
+      "check_ms": 94.0,
+      "mutate_ms": 93.7
     },
     {
       "spec": "duck_orphan_parquet_gc.ilvm",
@@ -127,8 +127,8 @@
       "edges": 130,
       "mutants_killed": 11,
       "mutants_total": 11,
-      "check_ms": 3.9,
-      "mutate_ms": 4.1
+      "check_ms": 4.0,
+      "mutate_ms": 4.2
     },
     {
       "spec": "duck_pg_wire_parking.ilvm",
@@ -139,8 +139,8 @@
       "edges": 148,
       "mutants_killed": 17,
       "mutants_total": 17,
-      "check_ms": 3.7,
-      "mutate_ms": 5.3
+      "check_ms": 3.6,
+      "mutate_ms": 5.5
     },
     {
       "spec": "duck_session_and_commit_barrier.ilvm",
@@ -151,8 +151,8 @@
       "edges": 1487,
       "mutants_killed": 20,
       "mutants_total": 20,
-      "check_ms": 10.4,
-      "mutate_ms": 16.1
+      "check_ms": 10.5,
+      "mutate_ms": 18.0
     },
     {
       "spec": "evacuate_hydrate.ilvm",
@@ -163,8 +163,8 @@
       "edges": 646,
       "mutants_killed": 12,
       "mutants_total": 12,
-      "check_ms": 6.3,
-      "mutate_ms": 7.7
+      "check_ms": 6.1,
+      "mutate_ms": 7.5
     },
     {
       "spec": "evacuation_budget_rollback.ilvm",
@@ -175,8 +175,8 @@
       "edges": 218,
       "mutants_killed": 11,
       "mutants_total": 11,
-      "check_ms": 3.7,
-      "mutate_ms": 4.2
+      "check_ms": 3.9,
+      "mutate_ms": 5.3
     },
     {
       "spec": "flat_rootfs_gc.ilvm",
@@ -187,7 +187,7 @@
       "edges": 252,
       "mutants_killed": 14,
       "mutants_total": 14,
-      "check_ms": 3.8,
+      "check_ms": 3.7,
       "mutate_ms": 6.4
     },
     {
@@ -199,8 +199,8 @@
       "edges": 216,
       "mutants_killed": 13,
       "mutants_total": 13,
-      "check_ms": 3.8,
-      "mutate_ms": 5.6
+      "check_ms": 3.9,
+      "mutate_ms": 5.1
     },
     {
       "spec": "gpu_backfill_preemption.ilvm",
@@ -211,8 +211,8 @@
       "edges": 870,
       "mutants_killed": 16,
       "mutants_total": 16,
-      "check_ms": 6.1,
-      "mutate_ms": 9.0
+      "check_ms": 6.0,
+      "mutate_ms": 9.1
     },
     {
       "spec": "idle_reclaim_hysteresis.ilvm",
@@ -223,8 +223,8 @@
       "edges": 130,
       "mutants_killed": 10,
       "mutants_total": 10,
-      "check_ms": 3.3,
-      "mutate_ms": 3.5
+      "check_ms": 3.4,
+      "mutate_ms": 3.6
     },
     {
       "spec": "lifecycle_preemption.ilvm",
@@ -248,8 +248,8 @@
       "edges": 1540,
       "mutants_killed": 21,
       "mutants_total": 21,
-      "check_ms": 15.8,
-      "mutate_ms": 28.6
+      "check_ms": 14.5,
+      "mutate_ms": 29.0
     },
     {
       "spec": "node_reattach_lifecycle.ilvm",
@@ -260,8 +260,8 @@
       "edges": 68,
       "mutants_killed": 17,
       "mutants_total": 17,
-      "check_ms": 3.6,
-      "mutate_ms": 4.4,
+      "check_ms": 3.5,
+      "mutate_ms": 4.1,
       "track_a_soak_issue": 220
     },
     {
@@ -273,8 +273,8 @@
       "edges": 35,
       "mutants_killed": 13,
       "mutants_total": 13,
-      "check_ms": 3.2,
-      "mutate_ms": 3.7
+      "check_ms": 3.3,
+      "mutate_ms": 3.8
     },
     {
       "spec": "oss_bdp_estimator.ilvm",
@@ -285,8 +285,8 @@
       "edges": 1926,
       "mutants_killed": 7,
       "mutants_total": 7,
-      "check_ms": 10.9,
-      "mutate_ms": 11.2
+      "check_ms": 10.8,
+      "mutate_ms": 12.2
     },
     {
       "spec": "otlp_spool_sealing.ilvm",
@@ -297,8 +297,8 @@
       "edges": 134,
       "mutants_killed": 10,
       "mutants_total": 10,
-      "check_ms": 3.3,
-      "mutate_ms": 4.3,
+      "check_ms": 3.5,
+      "mutate_ms": 3.9,
       "track_a_soak_issue": 224
     },
     {
@@ -311,7 +311,7 @@
       "mutants_killed": 12,
       "mutants_total": 12,
       "check_ms": 11.8,
-      "mutate_ms": 12.5
+      "mutate_ms": 12.4
     },
     {
       "spec": "post_restore_admission.ilvm",
@@ -323,7 +323,7 @@
       "mutants_killed": 11,
       "mutants_total": 11,
       "check_ms": 4.5,
-      "mutate_ms": 4.9
+      "mutate_ms": 5.0
     },
     {
       "spec": "pre_restored_vm_pool.ilvm",
@@ -334,8 +334,8 @@
       "edges": 7792,
       "mutants_killed": 13,
       "mutants_total": 13,
-      "check_ms": 25.1,
-      "mutate_ms": 26.6
+      "check_ms": 26.6,
+      "mutate_ms": 27.1
     },
     {
       "spec": "quorum_wal.ilvm",
@@ -346,8 +346,8 @@
       "edges": 20092,
       "mutants_killed": 16,
       "mutants_total": 16,
-      "check_ms": 103.2,
-      "mutate_ms": 134.6
+      "check_ms": 111.0,
+      "mutate_ms": 112.5
     },
     {
       "spec": "service_affinity_router.ilvm",
@@ -358,8 +358,8 @@
       "edges": 1004,
       "mutants_killed": 16,
       "mutants_total": 16,
-      "check_ms": 6.5,
-      "mutate_ms": 6.9
+      "check_ms": 6.4,
+      "mutate_ms": 6.8
     },
     {
       "spec": "storage_gc_watermark.ilvm",
@@ -370,8 +370,8 @@
       "edges": 2560,
       "mutants_killed": 18,
       "mutants_total": 18,
-      "check_ms": 10.5,
-      "mutate_ms": 16.4,
+      "check_ms": 9.2,
+      "mutate_ms": 13.5,
       "track_a_soak_issue": 222
     },
     {
@@ -383,7 +383,7 @@
       "edges": 731,
       "mutants_killed": 23,
       "mutants_total": 23,
-      "check_ms": 8.2,
+      "check_ms": 8.0,
       "mutate_ms": 23.7
     },
     {
@@ -395,8 +395,8 @@
       "edges": 2460,
       "mutants_killed": 29,
       "mutants_total": 29,
-      "check_ms": 19.6,
-      "mutate_ms": 39.8
+      "check_ms": 19.5,
+      "mutate_ms": 36.6
     },
     {
       "spec": "tier2_writeback.ilvm",
@@ -407,8 +407,20 @@
       "edges": 696,
       "mutants_killed": 19,
       "mutants_total": 19,
-      "check_ms": 6.7,
-      "mutate_ms": 9.9
+      "check_ms": 6.6,
+      "mutate_ms": 10.6
+    },
+    {
+      "spec": "ublk_device_recovery.ilvm",
+      "loc": 244,
+      "safety": 7,
+      "liveness": 1,
+      "states": 51,
+      "edges": 165,
+      "mutants_killed": 29,
+      "mutants_total": 29,
+      "check_ms": 3.9,
+      "mutate_ms": 8.1
     },
     {
       "spec": "veth_slot_pool.ilvm",
@@ -420,7 +432,7 @@
       "mutants_killed": 14,
       "mutants_total": 14,
       "check_ms": 3.7,
-      "mutate_ms": 4.2
+      "mutate_ms": 4.1
     },
     {
       "spec": "vfs_inode_reclamation.ilvm",
@@ -431,8 +443,8 @@
       "edges": 8174,
       "mutants_killed": 25,
       "mutants_total": 25,
-      "check_ms": 32.3,
-      "mutate_ms": 42.7
+      "check_ms": 32.5,
+      "mutate_ms": 44.2
     },
     {
       "spec": "vfs_pmem_slab_lease.ilvm",
@@ -443,7 +455,7 @@
       "edges": 386,
       "mutants_killed": 15,
       "mutants_total": 15,
-      "check_ms": 5.2,
+      "check_ms": 5.1,
       "mutate_ms": 6.6
     },
     {
@@ -455,8 +467,8 @@
       "edges": 85690,
       "mutants_killed": 20,
       "mutants_total": 20,
-      "check_ms": 420.4,
-      "mutate_ms": 428.6
+      "check_ms": 423.6,
+      "mutate_ms": 410.9
     },
     {
       "spec": "volume_lifecycle.ilvm",
@@ -467,8 +479,8 @@
       "edges": 2515,
       "mutants_killed": 20,
       "mutants_total": 20,
-      "check_ms": 16.4,
-      "mutate_ms": 21.2
+      "check_ms": 16.3,
+      "mutate_ms": 19.2
     },
     {
       "spec": "worker_inflight_poll_dispatch.ilvm",
@@ -479,7 +491,7 @@
       "edges": 1740,
       "mutants_killed": 15,
       "mutants_total": 15,
-      "check_ms": 8.6,
+      "check_ms": 8.7,
       "mutate_ms": 10.3
     }
   ],

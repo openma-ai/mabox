@@ -14,10 +14,10 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mabox_control::{
-    CheckpointRef as ControlCheckpointRef, GoldenSnapshotRef, NodeCommand, NodeCommandKind,
-    NodeEvent, NodeExecRequest, NodeExecResult, ProfileCatalog, ProfileDriveCacheType,
-    ProfileDriveIoEngine, ProfileHugePages, RuntimeProfile, SandboxPolicy, SandboxStateWire,
-    TemplateOciMetadata, TemplateSpec,
+    CheckpointRef as ControlCheckpointRef, GoldenSnapshotRef, GuestPageCacheReclaim, NodeCommand,
+    NodeCommandKind, NodeEvent, NodeExecRequest, NodeExecResult, ProfileCatalog,
+    ProfileDriveCacheType, ProfileDriveIoEngine, ProfileHugePages, ResolvedGuestPageCacheReclaim,
+    RuntimeProfile, SandboxPolicy, SandboxStateWire, TemplateOciMetadata, TemplateSpec,
 };
 use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use mabox_firecracker::{
@@ -2852,6 +2852,9 @@ pub struct FirecrackerRuntime {
     /// Per-custom-kernel cache of whether the uncompressed kernel image
     /// contains `virtio_balloon\0` for automatic `free_page_reporting`.
     kernel_balloon_fpr_cache: Mutex<HashMap<PathBuf, bool>>,
+    /// Per-kernel-image cache of compiled-in `CONFIG_DAMON_RECLAIM` /
+    /// `page_reporting.page_reporting_order` support (`probe_kernel_image_damon_reclaim`).
+    kernel_damon_cache: Mutex<HashMap<PathBuf, KernelDamonCapabilities>>,
     /// Node-wide refcount tracker for active/in-flight restored memory snapshots
     /// so sibling multi-layer restores automatically promote to shared `ublk`
     /// memory while `N = 1` restores stay on `UFFD` (Issue #313).
@@ -2931,6 +2934,7 @@ impl FirecrackerRuntime {
             firecracker_caps: std::sync::OnceLock::new(),
             kernel_pmem_cache: Mutex::new(HashMap::new()),
             kernel_balloon_fpr_cache: Mutex::new(HashMap::new()),
+            kernel_damon_cache: Mutex::new(HashMap::new()),
             memory_snapshot_tracker: shared_memory_tracker_for_state_dir(&state_dir),
             pre_restored_fsm,
             pre_restored_slots: HashMap::new(),
@@ -2985,6 +2989,7 @@ impl FirecrackerRuntime {
             firecracker_caps: std::sync::OnceLock::new(),
             kernel_pmem_cache: Mutex::new(HashMap::new()),
             kernel_balloon_fpr_cache: Mutex::new(HashMap::new()),
+            kernel_damon_cache: Mutex::new(HashMap::new()),
             memory_snapshot_tracker: shared_memory_tracker_for_state_dir(&state_dir),
             pre_restored_fsm,
             pre_restored_slots: HashMap::new(),
@@ -3060,6 +3065,7 @@ impl FirecrackerRuntime {
             firecracker_caps: std::sync::OnceLock::new(),
             kernel_pmem_cache: Mutex::new(HashMap::new()),
             kernel_balloon_fpr_cache: Mutex::new(HashMap::new()),
+            kernel_damon_cache: Mutex::new(HashMap::new()),
             memory_snapshot_tracker: shared_memory_tracker_for_state_dir(&state_dir),
             pre_restored_fsm,
             pre_restored_slots: HashMap::new(),
@@ -3300,6 +3306,24 @@ impl FirecrackerRuntime {
         let supported = probe_kernel_image_supports_virtio_balloon(kernel_image);
         cache.insert(kernel_image.to_path_buf(), supported);
         supported
+    }
+
+    /// Auto-probes whether `kernel_image` has compiled-in `CONFIG_DAMON_RECLAIM=y`
+    /// (`damon_reclaim.enabled\0`), `damon_reclaim.skip_anon\0` (Linux 6.12+), and
+    /// `page_reporting.page_reporting_order\0`. Cached per kernel path and fails
+    /// closed on stock kernels without DAMON.
+    #[must_use]
+    pub fn probe_kernel_damon_reclaim_for(&self, kernel_image: &Path) -> KernelDamonCapabilities {
+        let mut cache = self
+            .kernel_damon_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(&caps) = cache.get(kernel_image) {
+            return caps;
+        }
+        let caps = probe_kernel_image_damon_reclaim(kernel_image);
+        cache.insert(kernel_image.to_path_buf(), caps);
+        caps
     }
     /// Auto-probes whether BOTH the configured Firecracker binary (`>= v1.12`)
     /// AND `kernel_image` (`CONFIG_VIRTIO_PMEM=y` + `CONFIG_BLK_DEV_PMEM=y`)
@@ -4119,6 +4143,7 @@ impl FirecrackerRuntime {
                 disk_bandwidth_mib_s: None,
                 disk_iops_limit: None,
                 pin_physical_cores: None,
+                guest_page_cache_reclaim: None,
                 required_capabilities: Vec::new(),
             });
         profile.default_vcpu_count = request.spec.vcpu_count;
@@ -4128,6 +4153,7 @@ impl FirecrackerRuntime {
             profile.huge_pages = Some(ProfileHugePages::Size2M);
             profile.track_dirty_pages = false;
             profile.balloon_mib = None;
+            profile.guest_page_cache_reclaim = None;
         } else if request.huge_pages == Some(HugePagesConfig::None) {
             profile.huge_pages = None;
         }
@@ -6107,6 +6133,56 @@ impl FirecrackerRuntime {
             settings.huge_pages = Some(HugePagesConfig::Hugetlbfs2M);
             settings.track_dirty_pages = false;
             settings.balloon = None;
+        }
+        // Apply profile/policy guest cold file-backed page-cache reclamation
+        // (`CONFIG_DAMON_RECLAIM` + `virtio-balloon` `free_page_reporting`).
+        // Strictly disabled for `huge_pages=2m` and profiles that omit it
+        // (`ci-runner`, `micro-tool`, `data-sandbox`, `rl`, `default`).
+        let resolved_profile = policy
+            .profile
+            .as_deref()
+            .and_then(|name| self.config.profiles.get(name));
+        let effective_reclaim = policy
+            .guest_page_cache_reclaim
+            .or_else(|| resolved_profile.and_then(|p| p.guest_page_cache_reclaim));
+        if settings.huge_pages != Some(HugePagesConfig::Hugetlbfs2M)
+            && let Some(resolved_reclaim) =
+                effective_reclaim.and_then(GuestPageCacheReclaim::resolve)
+        {
+            let is_custom_kernel = resolved_profile.is_some_and(|p| p.kernel_ref.is_some());
+            let fpr_supported =
+                self.supports_free_page_reporting_for(&settings.kernel_image, is_custom_kernel);
+            if fpr_supported {
+                if let Some(balloon) = settings.balloon.as_mut() {
+                    if balloon.free_page_reporting.is_none() {
+                        balloon.free_page_reporting = Some(true);
+                    }
+                } else {
+                    // Attach a zero-static-inflation balloon strictly for
+                    // asynchronous free-page reporting (`amount_mib = 0`).
+                    settings.balloon = Some(BalloonConfig {
+                        amount_mib: 0,
+                        deflate_on_oom: true,
+                        stats_polling_interval_s: 0,
+                        free_page_reporting: Some(true),
+                    });
+                }
+                let damon_caps = self.probe_kernel_damon_reclaim_for(&settings.kernel_image);
+                let effective_mem_mib = spec
+                    .map(|s| s.memory_mib)
+                    .or_else(|| resolved_profile.map(|p| p.default_memory_mib));
+                let damon_args = format_guest_page_cache_reclaim_boot_args(
+                    &settings.boot_args,
+                    resolved_reclaim,
+                    damon_caps,
+                    effective_mem_mib,
+                    std::env::consts::ARCH,
+                );
+                if !damon_args.is_empty() {
+                    settings.boot_args =
+                        storage_mounts::append_boot_args(&settings.boot_args, &damon_args);
+                }
+            }
         }
         // Auto-promote io_uring Async block I/O for large (>= 4 GiB) cold-boot
         // VMs whose rootfs uses Firecracker's default Unsafe cache (never when
@@ -10410,6 +10486,167 @@ pub fn probe_firecracker_capabilities(firecracker_bin: &Path) -> FirecrackerCapa
             }
         }
     }
+}
+
+/// Compiled-in Linux guest kernel capabilities probed via bounded streaming
+/// `.rodata` scans before appending `damon_reclaim.*` or `page_reporting.*`
+/// kernel command-line arguments.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+// fvdd:allow(multi-bool-struct) reason="Immutable read-only kernel .rodata feature-flag probe result, not a stateful FSM"
+pub struct KernelDamonCapabilities {
+    /// `CONFIG_DAMON_RECLAIM=y` (`damon_reclaim.enabled\0` present in `.rodata`).
+    pub damon_reclaim: bool,
+    /// Linux 6.12+ `damon_reclaim.skip_anon\0` parameter present in `.rodata`.
+    pub skip_anon: bool,
+    /// `CONFIG_PAGE_REPORTING=y` (`page_reporting.page_reporting_order\0` present).
+    pub page_reporting_order: bool,
+}
+
+/// Scans an uncompressed Firecracker guest kernel image (`vmlinux` ELF or
+/// `Image`) in bounded 256 KiB streaming chunks for built-in parameter strings
+/// emitted by `mm/damon/reclaim.c` (`MODULE_PARAM_PREFIX = "damon_reclaim."`)
+/// and `mm/page_reporting.c`. Works with `CONFIG_KALLSYMS=n` and fails closed
+/// on stock kernels lacking `CONFIG_DAMON_RECLAIM=y`.
+fn probe_kernel_image_damon_reclaim(kernel_image: &Path) -> KernelDamonCapabilities {
+    const NEEDLE_DAMON_ENABLED: &[u8] = b"damon_reclaim.enabled\0";
+    const NEEDLE_DAMON_SKIP_ANON: &[u8] = b"damon_reclaim.skip_anon\0";
+    const NEEDLE_PAGE_REPORTING_ORDER: &[u8] = b"page_reporting.page_reporting_order\0";
+    const CHUNK_BYTES: usize = 262_144;
+    const OVERLAP_BYTES: usize = 64;
+
+    let Ok(mut file) = fs::File::open(kernel_image) else {
+        return KernelDamonCapabilities::default();
+    };
+    let mut caps = KernelDamonCapabilities::default();
+    let mut buf = vec![0_u8; OVERLAP_BYTES + CHUNK_BYTES];
+    let mut carry = 0_usize;
+
+    loop {
+        let Ok(n) = file.read(&mut buf[carry..carry + CHUNK_BYTES]) else {
+            return KernelDamonCapabilities::default();
+        };
+        if n == 0 {
+            break;
+        }
+        let total = carry + n;
+        let window = &buf[..total];
+        if !caps.damon_reclaim
+            && window
+                .windows(NEEDLE_DAMON_ENABLED.len())
+                .any(|w| w == NEEDLE_DAMON_ENABLED)
+        {
+            caps.damon_reclaim = true;
+        }
+        if !caps.skip_anon
+            && window
+                .windows(NEEDLE_DAMON_SKIP_ANON.len())
+                .any(|w| w == NEEDLE_DAMON_SKIP_ANON)
+        {
+            caps.skip_anon = true;
+        }
+        if !caps.page_reporting_order
+            && window
+                .windows(NEEDLE_PAGE_REPORTING_ORDER.len())
+                .any(|w| w == NEEDLE_PAGE_REPORTING_ORDER)
+        {
+            caps.page_reporting_order = true;
+        }
+        if caps.damon_reclaim && caps.skip_anon && caps.page_reporting_order {
+            return caps;
+        }
+        let next_carry = total.min(OVERLAP_BYTES);
+        buf.copy_within(total - next_carry..total, 0);
+        carry = next_carry;
+    }
+    caps
+}
+
+/// Computes the Firecracker physical-address `(start, end)` monitor window for
+/// `damon_reclaim.monitor_region_{start,end}`, matching Firecracker's guest
+/// memory map:
+/// - `x86_64`: RAM starts at `0`, with a 1 GiB MMIO hole at `[3 GiB, 4 GiB)`
+///   (and `PCIe` gap above 255 GiB); start at page `4096` to skip physical page 0.
+/// - `aarch64`: RAM starts at `2 GiB` (`0x8000_0000`).
+fn firecracker_damon_monitor_region(mem_size_mib: u32, arch: &str) -> Option<(u64, u64)> {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+
+    let mem_bytes = u64::from(mem_size_mib).checked_mul(MIB)?;
+    if mem_bytes == 0 {
+        return None;
+    }
+    match arch {
+        "x86_64" => {
+            let end = if mem_bytes <= 3 * GIB {
+                mem_bytes
+            } else if mem_bytes <= 255 * GIB {
+                mem_bytes.checked_add(GIB)?
+            } else {
+                mem_bytes.checked_add(257 * GIB)?
+            };
+            Some((4096, end))
+        }
+        "aarch64" => {
+            let start = 2 * GIB;
+            let end = if mem_bytes <= 254 * GIB {
+                start.checked_add(mem_bytes)?
+            } else {
+                mem_bytes.checked_add(258 * GIB)?
+            };
+            Some((start, end))
+        }
+        _ => None,
+    }
+}
+
+/// Renders kernel-probed `page_reporting` + `damon_reclaim.*` boot arguments
+/// without overwriting any caller-supplied overrides in `existing_boot_args`.
+fn format_guest_page_cache_reclaim_boot_args(
+    existing_boot_args: &str,
+    reclaim: ResolvedGuestPageCacheReclaim,
+    caps: KernelDamonCapabilities,
+    mem_size_mib: Option<u32>,
+    arch: &str,
+) -> String {
+    let mut parts = Vec::new();
+    let has_token_prefix = |prefix: &str| {
+        existing_boot_args
+            .split_whitespace()
+            .any(|tok| tok.starts_with(prefix))
+    };
+
+    if caps.page_reporting_order && !has_token_prefix("page_reporting.page_reporting_order=") {
+        parts.push(format!(
+            "page_reporting.page_reporting_order={}",
+            reclaim.page_reporting_order
+        ));
+    }
+
+    if caps.damon_reclaim && !has_token_prefix("damon_reclaim.") {
+        parts.push("damon_reclaim.enabled=Y".to_owned());
+        parts.push(format!("damon_reclaim.min_age={}", reclaim.min_age_us()));
+        parts.push(format!("damon_reclaim.quota_ms={}", reclaim.quota_ms));
+        parts.push(format!("damon_reclaim.quota_sz={}", reclaim.quota_bytes()));
+        parts.push(format!(
+            "damon_reclaim.quota_reset_interval_ms={}",
+            reclaim.quota_reset_interval_ms
+        ));
+        parts.push(format!("damon_reclaim.wmarks_high={}", reclaim.wmarks_high));
+        parts.push(format!("damon_reclaim.wmarks_mid={}", reclaim.wmarks_mid));
+        parts.push(format!("damon_reclaim.wmarks_low={}", reclaim.wmarks_low));
+        parts.push("damon_reclaim.wmarks_interval=1000000".to_owned());
+        if caps.skip_anon {
+            parts.push("damon_reclaim.skip_anon=Y".to_owned());
+        }
+        if let Some((start, end)) =
+            mem_size_mib.and_then(|mib| firecracker_damon_monitor_region(mib, arch))
+        {
+            parts.push(format!("damon_reclaim.monitor_region_start={start}"));
+            parts.push(format!("damon_reclaim.monitor_region_end={end}"));
+        }
+    }
+
+    parts.join(" ")
 }
 
 /// Scans a custom uncompressed Firecracker guest kernel image (`vmlinux` ELF
@@ -19427,5 +19664,134 @@ pub(crate) mod test_script_util {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn damon_reclaim_kernel_probe_and_monitor_region_formatting() {
+        let root = std::env::temp_dir().join(format!(
+            "mabox-damon-probe-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("dir");
+
+        // Stock kernel without DAMON fails closed.
+        let stock = root.join("vmlinux-stock");
+        std::fs::write(&stock, b"Linux stock microvm kernel without damon").expect("write");
+        assert_eq!(
+            super::probe_kernel_image_damon_reclaim(&stock),
+            super::KernelDamonCapabilities::default()
+        );
+
+        // Linux 6.1 kernel with DAMON_RECLAIM + page_reporting_order (no skip_anon),
+        // straddling a 256 KiB chunk boundary.
+        let k61 = root.join("vmlinux-6.1");
+        let mut bytes61 = vec![0_u8; 256 * 1024 - 8];
+        bytes61.extend_from_slice(b"damon_reclaim.enabled\0");
+        bytes61.extend_from_slice(b"pad");
+        bytes61.extend_from_slice(b"page_reporting.page_reporting_order\0");
+        std::fs::write(&k61, &bytes61).expect("write 6.1");
+        let caps61 = super::probe_kernel_image_damon_reclaim(&k61);
+        assert!(caps61.damon_reclaim);
+        assert!(!caps61.skip_anon);
+        assert!(caps61.page_reporting_order);
+
+        // Linux 6.12 kernel with all three needles placed in separate 256 KiB chunks
+        // (kills early-return `&&` -> `||` mutants across chunk boundaries).
+        let k612 = root.join("vmlinux-6.12");
+        let mut bytes612 = Vec::with_capacity(600 * 1024);
+        bytes612.extend_from_slice(b"damon_reclaim.enabled\0");
+        bytes612.resize(270 * 1024, 0);
+        bytes612.extend_from_slice(b"damon_reclaim.skip_anon\0");
+        bytes612.resize(540 * 1024, 0);
+        bytes612.extend_from_slice(b"page_reporting.page_reporting_order\0");
+        std::fs::write(&k612, &bytes612).expect("write 6.12");
+        let caps612 = super::probe_kernel_image_damon_reclaim(&k612);
+        assert!(caps612.damon_reclaim && caps612.skip_anon && caps612.page_reporting_order);
+
+        // Monitor region matches Firecracker x86_64 3 GiB MMIO hole & aarch64 2 GiB base.
+        let gib = 1024_u64 * 1024 * 1024;
+        assert_eq!(
+            super::firecracker_damon_monitor_region(2048, "x86_64"),
+            Some((4096, 2 * gib))
+        );
+        assert_eq!(
+            super::firecracker_damon_monitor_region(3072, "x86_64"),
+            Some((4096, 3 * gib))
+        );
+        assert_eq!(
+            super::firecracker_damon_monitor_region(4096, "x86_64"),
+            Some((4096, 5 * gib))
+        );
+        assert_eq!(
+            super::firecracker_damon_monitor_region(256 * 1024, "x86_64"),
+            Some((4096, (256 + 257) * gib))
+        );
+        assert_eq!(
+            super::firecracker_damon_monitor_region(2048, "aarch64"),
+            Some((2 * gib, 4 * gib))
+        );
+        assert_eq!(
+            super::firecracker_damon_monitor_region(256 * 1024, "aarch64"),
+            Some((2 * gib, (256 + 258) * gib))
+        );
+        assert_eq!(super::firecracker_damon_monitor_region(0, "x86_64"), None);
+        assert_eq!(
+            super::firecracker_damon_monitor_region(2048, "riscv64"),
+            None
+        );
+
+        // Formatted boot args respect skip_anon probe and never duplicate manual overrides.
+        let gentle = mabox_control::GuestPageCacheReclaim::gentle()
+            .resolve()
+            .expect("gentle");
+        let args61 = super::format_guest_page_cache_reclaim_boot_args(
+            "console=ttyS0",
+            gentle,
+            caps61,
+            Some(2048),
+            "x86_64",
+        );
+        assert!(args61.contains("page_reporting.page_reporting_order=6"));
+        assert!(args61.contains("damon_reclaim.enabled=Y"));
+        assert!(args61.contains("damon_reclaim.min_age=2000000"));
+        assert!(args61.contains("damon_reclaim.quota_ms=20"));
+        assert!(args61.contains(&format!(
+            "damon_reclaim.quota_sz={}",
+            1024_u64 * 1024 * 1024
+        )));
+        assert!(args61.contains("damon_reclaim.quota_reset_interval_ms=500"));
+        assert!(args61.contains("damon_reclaim.wmarks_high=990"));
+        assert!(args61.contains("damon_reclaim.wmarks_mid=990"));
+        assert!(args61.contains("damon_reclaim.wmarks_low=200"));
+        assert!(args61.contains("damon_reclaim.wmarks_interval=1000000"));
+        assert!(!args61.contains("damon_reclaim.skip_anon=Y"));
+        assert!(args61.contains("damon_reclaim.monitor_region_start=4096"));
+        assert!(args61.contains(&format!("damon_reclaim.monitor_region_end={}", 2 * gib)));
+
+        let args612 = super::format_guest_page_cache_reclaim_boot_args(
+            "console=ttyS0",
+            gentle,
+            caps612,
+            Some(4096),
+            "x86_64",
+        );
+        assert!(args612.contains("damon_reclaim.skip_anon=Y"));
+        assert!(args612.contains(&format!("damon_reclaim.monitor_region_end={}", 5 * gib)));
+
+        let manual = super::format_guest_page_cache_reclaim_boot_args(
+            "console=ttyS0 damon_reclaim.enabled=N page_reporting.page_reporting_order=9",
+            gentle,
+            caps612,
+            Some(2048),
+            "x86_64",
+        );
+        assert_eq!(manual, "");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

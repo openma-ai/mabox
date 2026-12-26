@@ -28,7 +28,14 @@ pub const UBLK_CMD_START_DEV: u32 = 0x06;
 pub const UBLK_CMD_STOP_DEV: u32 = 0x07;
 pub const UBLK_CMD_SET_PARAMS: u32 = 0x08;
 pub const UBLK_CMD_GET_PARAMS: u32 = 0x09;
+/// Linux 6.5+ `UBLK_U_CMD_START_USER_RECOVERY` (`_IOWR('u', 0x10, struct ublksrv_ctrl_cmd)`).
+pub const UBLK_CMD_START_USER_RECOVERY: u32 = 0x10;
+/// Linux 6.5+ `UBLK_U_CMD_END_USER_RECOVERY` (`_IOWR('u', 0x11, struct ublksrv_ctrl_cmd)`).
+pub const UBLK_CMD_END_USER_RECOVERY: u32 = 0x11;
 pub const UBLK_CMD_GET_FEATURES: u32 = 0x13;
+/// Linux 6.12+ `UBLK_U_CMD_QUIESCE_DEV` (`_IOWR('u', 0x16, struct ublksrv_ctrl_cmd)`).
+/// (Note: `0x14` is `UBLK_U_CMD_DEL_DEV_ASYNC`.)
+pub const UBLK_CMD_QUIESCE_DEV: u32 = 0x16;
 
 /// Linux ublk per-queue I/O `URING_CMD` opcodes (`linux/ublk_cmd.h`).
 pub const UBLK_IO_FETCH_REQ: u32 = 0x20;
@@ -45,8 +52,13 @@ pub const UBLK_IO_OP_FLUSH: u32 = 2;
 pub const UBLK_IO_OP_DISCARD: u32 = 3;
 pub const UBLK_IO_OP_WRITE_ZEROES: u32 = 5;
 
-/// Linux ublk I/O flag indicating Forced Unit Access (`FUA`) on a write request.
-pub const UBLK_IO_F_FUA: u32 = 1 << 9;
+/// Linux ublk I/O flag indicating Forced Unit Access (`FUA`) on a write request
+/// (`UBLK_IO_F_FUA = 1U << 13` in `include/uapi/linux/ublk_cmd.h`).
+pub const UBLK_IO_F_FUA: u32 = 1 << 13;
+/// Linux 6.15+ `UBLK_IO_F_NEED_REG_BUF`: set in `UblksrvIoDesc::op_flags` when
+/// `UBLK_AUTO_BUF_REG_FALLBACK` fell back because the bio buffer could not be
+/// auto-registered into the fixed buffer table.
+pub const UBLK_IO_F_NEED_REG_BUF: u32 = 1 << 16;
 
 /// Linux ublk basic parameter attribute: device is strictly read-only.
 pub const UBLK_ATTR_READ_ONLY: u32 = 1 << 0;
@@ -65,12 +77,41 @@ pub const UBLK_PARAM_TYPE_DISCARD: u32 = 1 << 1;
 /// Linux 6.14+ `UBLK_F_SUPPORT_ZERO_COPY` (register request bio buffers directly
 /// into `io_uring`'s sparse fixed buffer table for 0-copy `READ_FIXED`/`WRITE_FIXED`).
 pub const UBLK_F_SUPPORT_ZERO_COPY: u64 = 0x0001;
+/// Linux 6.5+ `UBLK_F_USER_RECOVERY`: keep `/dev/ublkb<id>` alive while a
+/// replacement daemon reattaches via `START_USER_RECOVERY` / `END_USER_RECOVERY`.
+pub const UBLK_F_USER_RECOVERY: u64 = 1 << 3;
+/// Linux 6.5+ `UBLK_F_USER_RECOVERY_REISSUE`: automatically reissue in-flight
+/// I/Os on recovery with zero `-EIO` exposed to guests.
+pub const UBLK_F_USER_RECOVERY_REISSUE: u64 = 1 << 4;
+/// Combined feature mask required for lossless zero-EIO user recovery.
+pub const UBLK_USER_RECOVERY_FLAGS: u64 = 0x18;
+const UBLK_USER_RECOVERY_QUIESCE_FLAGS: u64 = 0x1018;
 /// `UBLK_F_CMD_IOCTL_ENCODE` feature flag (Linux 6.5+).
 pub const UBLK_F_CMD_IOCTL_ENCODE: u64 = 1 << 6;
 /// `UBLK_F_USER_COPY` (`pread`/`pwrite` against `/dev/ublkc<id>` at [`ublk_user_copy_offset`]).
 pub const UBLK_F_USER_COPY: u64 = 1 << 7;
+/// Linux 6.12+ `UBLK_F_QUIESCE`: supports clean `UBLK_CMD_QUIESCE_DEV` before detach
+/// (`1 << 12` in `include/uapi/linux/ublk_cmd.h`; `1 << 10` is `UBLK_F_USER_RECOVERY_FAIL_IO`).
+pub const UBLK_F_QUIESCE: u64 = 1 << 12;
 /// Linux 6.15+ `UBLK_F_AUTO_BUF_REG` feature flag.
 pub const UBLK_F_AUTO_BUF_REG: u64 = 1 << 11;
+/// `UBLK_AUTO_BUF_REG_FALLBACK`: allow kernel fallback (`UBLK_IO_F_NEED_REG_BUF`)
+/// instead of failing a request if auto buffer registration cannot bind.
+pub const UBLK_AUTO_BUF_REG_FALLBACK: u8 = 1;
+
+const _: () = {
+    assert!(UBLK_USER_RECOVERY_FLAGS == (UBLK_F_USER_RECOVERY | UBLK_F_USER_RECOVERY_REISSUE));
+    assert!(UBLK_USER_RECOVERY_QUIESCE_FLAGS == (UBLK_USER_RECOVERY_FLAGS | UBLK_F_QUIESCE));
+};
+
+/// Default committed shared-base read volume (4 MiB) before triggering an
+/// asynchronous `posix_fadvise(..., POSIX_FADV_DONTNEED)` batch on `/dev/ublkb<id>`.
+pub const DEFAULT_BDEV_DEDUP_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum disjoint byte ranges buffered before flushing a dedup batch.
+pub const MAX_TRACKED_DEDUP_RANGES: usize = 16;
+/// Merge nearby clean shared-base read spans separated by at most 256 KiB to
+/// minimize `fadvise` syscalls.
+pub const BDEV_DEDUP_MERGE_GAP_BYTES: u64 = 256 * 1024;
 
 /// `UBLKSRV_CMD_BUF_OFFSET` mmap offset for `/dev/ublkc<id>` I/O descriptor ring.
 pub const UBLKSRV_CMD_BUF_OFFSET: u64 = 0;
@@ -132,17 +173,89 @@ pub const fn ublk_user_copy_offset(q_id: u16, tag: u16, buf_off: u32) -> u64 {
         + ((buf_off as u64) & UBLK_IO_BUF_BITS_MASK)
 }
 
+/// Linux `struct ublk_auto_buf_reg` (8 bytes, `include/uapi/linux/ublk_cmd.h`)
+/// packed into `sqe->addr` when `UBLK_F_AUTO_BUF_REG` is enabled.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct UblkAutoBufReg {
+    pub index: u16,
+    pub flags: u8,
+    pub reserved0: u8,
+    pub reserved1: u32,
+}
+
+const _: () = {
+    assert!(size_of::<UblkAutoBufReg>() == 8);
+};
+
+impl UblkAutoBufReg {
+    /// Creates an auto-register descriptor targeting sparse fixed buffer slot `index`.
+    #[must_use]
+    pub const fn new(index: u16, flags: u8) -> Self {
+        Self {
+            index,
+            flags,
+            reserved0: 0,
+            reserved1: 0,
+        }
+    }
+
+    /// Packs `self` into the 64-bit `sqe->addr` wire encoding defined by
+    /// `ublk_auto_buf_reg_to_sqe_addr()` in `linux/ublk_cmd.h`.
+    #[must_use]
+    pub const fn to_sqe_addr(self) -> u64 {
+        let idx = self.index.to_le_bytes();
+        let res1 = self.reserved1.to_le_bytes();
+        u64::from_le_bytes([
+            idx[0],
+            idx[1],
+            self.flags,
+            self.reserved0,
+            res1[0],
+            res1[1],
+            res1[2],
+            res1[3],
+        ])
+    }
+
+    /// Unpacks a 64-bit `sqe->addr` back into [`UblkAutoBufReg`].
+    #[must_use]
+    pub const fn from_sqe_addr(sqe_addr: u64) -> Self {
+        let b = sqe_addr.to_le_bytes();
+        Self {
+            index: u16::from_le_bytes([b[0], b[1]]),
+            flags: b[2],
+            reserved0: b[3],
+            reserved1: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+        }
+    }
+}
+
 /// Data transfer mode negotiated for a Linux `/dev/ublkb<id>` `CoW` device (Issue #102).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum UblkDataTransferMode {
+    /// Linux 6.15+ `UBLK_F_AUTO_BUF_REG | UBLK_F_USER_COPY`: kernel auto-binds
+    /// the request bio buffer into sparse slot `tag` on `FETCH_REQ` /
+    /// `COMMIT_AND_FETCH_REQ` so local reads/writes complete in a single
+    /// `READ_FIXED`/`WRITE_FIXED` SQE (zero `REGISTER_IO_BUF`/`UNREGISTER_IO_BUF`
+    /// overhead) while cold/mixed spans fall back to `UBLK_F_USER_COPY`.
+    AutoBufRegZeroCopy,
     /// Linux 6.14+ `UBLK_F_SUPPORT_ZERO_COPY | UBLK_F_USER_COPY`: hot local
-    /// reads/writes use registered sparse `io_uring` buffers (`READ_FIXED` /
-    /// `WRITE_FIXED` with 0 userspace payload copies), while cold/mixed spans
-    /// fall back seamlessly to `UBLK_F_USER_COPY` `pread`/`pwrite`.
+    /// reads/writes use 3 linked `io_uring` SQEs (`REGISTER_IO_BUF` ->
+    /// `READ_FIXED`/`WRITE_FIXED` -> `UNREGISTER_IO_BUF`), while cold/mixed
+    /// spans fall back seamlessly to `UBLK_F_USER_COPY` `pread`/`pwrite`.
     ZeroCopy,
     /// Standard Linux 6.0+ `UBLK_F_CMD_IOCTL_ENCODE` user-buffer copy mode.
     #[default]
     Copy,
+}
+
+impl UblkDataTransferMode {
+    /// Returns `true` for either Linux 6.15+ `AutoBufRegZeroCopy` or Linux 6.14+ `ZeroCopy`.
+    #[must_use]
+    pub const fn is_zero_copy(self) -> bool {
+        matches!(self, Self::AutoBufRegZeroCopy | Self::ZeroCopy)
+    }
 }
 
 /// Point-in-time transfer counters for a [`LinuxUblkCowBackend`] instance.
@@ -162,12 +275,141 @@ pub const fn select_ublk_transfer_mode(
     kernel_features: u64,
     disable_zero_copy: bool,
 ) -> UblkDataTransferMode {
-    let has_zc = (kernel_features & UBLK_F_SUPPORT_ZERO_COPY) != 0
-        && (kernel_features & UBLK_F_USER_COPY) != 0;
-    if has_zc && !disable_zero_copy {
+    if disable_zero_copy {
+        return UblkDataTransferMode::Copy;
+    }
+    let has_user_copy = (kernel_features & UBLK_F_USER_COPY) != 0;
+    if has_user_copy && (kernel_features & UBLK_F_AUTO_BUF_REG) != 0 {
+        UblkDataTransferMode::AutoBufRegZeroCopy
+    } else if has_user_copy && (kernel_features & UBLK_F_SUPPORT_ZERO_COPY) != 0 {
         UblkDataTransferMode::ZeroCopy
     } else {
         UblkDataTransferMode::Copy
+    }
+}
+
+/// Computes the optional `UBLK_F_USER_RECOVERY | UBLK_F_USER_RECOVERY_REISSUE`
+/// (+ `UBLK_F_QUIESCE`) flag bitmask supported by `kernel_features`.
+#[must_use]
+pub const fn build_ublk_recovery_flags(kernel_features: u64) -> u64 {
+    if (kernel_features & UBLK_USER_RECOVERY_FLAGS) != UBLK_USER_RECOVERY_FLAGS {
+        return 0;
+    }
+    if (kernel_features & UBLK_F_QUIESCE) != 0 {
+        UBLK_USER_RECOVERY_QUIESCE_FLAGS
+    } else {
+        UBLK_USER_RECOVERY_FLAGS
+    }
+}
+
+/// Ownership token returned by `detach_for_recovery()` representing a live
+/// quiesced kernel `/dev/ublkb<id>` device awaiting replacement daemon
+/// attachment via `recover()` (or explicit force-deletion via
+/// [`force_delete_recovery_handle`]).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UblkRecoveryHandle {
+    pub dev_id: i32,
+    pub logical_bytes: u64,
+    pub block_path: std::path::PathBuf,
+    pub transfer_mode: UblkDataTransferMode,
+    pub dev_flags: u64,
+}
+
+/// Pure Sans-I/O coalesced byte-range tracker for per-sandbox `/dev/ublkb<id>`
+/// host block-device page-cache deduplication.
+///
+/// Tracks committed clean reads served from an immutable shared base file and
+/// flushes merged 4 KiB-aligned ranges once `threshold_bytes` (default 4 MiB)
+/// or [`MAX_TRACKED_DEDUP_RANGES`] is reached, enabling asynchronous
+/// `posix_fadvise(..., POSIX_FADV_DONTNEED)` off the I/O hot path.
+#[derive(Clone, Debug)]
+pub struct BdevCacheDedupTracker {
+    threshold_bytes: u64,
+    accumulated_bytes: u64,
+    ranges: Vec<(u64, u64)>,
+}
+
+impl Default for BdevCacheDedupTracker {
+    fn default() -> Self {
+        Self::new(DEFAULT_BDEV_DEDUP_THRESHOLD_BYTES)
+    }
+}
+
+impl BdevCacheDedupTracker {
+    /// Creates a new tracker flushing once `threshold_bytes` of committed clean
+    /// shared-base reads have accumulated.
+    #[must_use]
+    pub fn new(threshold_bytes: u64) -> Self {
+        Self {
+            threshold_bytes: threshold_bytes.max(4096),
+            accumulated_bytes: 0,
+            ranges: Vec::with_capacity(MAX_TRACKED_DEDUP_RANGES),
+        }
+    }
+
+    /// Records a committed clean shared-base read `[offset..offset + len)` and
+    /// returns merged `(start, len)` spans to evict once the threshold trips.
+    pub fn record_committed_shared_read(
+        &mut self,
+        offset: u64,
+        len: u64,
+    ) -> Option<Vec<(u64, u64)>> {
+        if len == 0 {
+            return None;
+        }
+        let aligned_start = offset & !4095_u64;
+        let aligned_end = offset.saturating_add(len).saturating_add(4095) & !4095_u64;
+        if aligned_end <= aligned_start {
+            return None;
+        }
+        self.insert_merged(aligned_start, aligned_end);
+        self.accumulated_bytes = self.accumulated_bytes.saturating_add(len);
+        if self.accumulated_bytes >= self.threshold_bytes
+            || self.ranges.len() >= MAX_TRACKED_DEDUP_RANGES
+        {
+            Some(self.take_pending())
+        } else {
+            None
+        }
+    }
+
+    /// Drains all currently pending merged `(start, len)` spans (for example on
+    /// `UBLK_IO_OP_FLUSH`).
+    pub fn take_pending(&mut self) -> Vec<(u64, u64)> {
+        self.accumulated_bytes = 0;
+        self.ranges
+            .drain(..)
+            .map(|(start, end)| (start, end.saturating_sub(start)))
+            .collect()
+    }
+
+    /// Returns the number of tracked disjoint spans currently buffered.
+    #[must_use]
+    pub fn pending_range_count(&self) -> usize {
+        self.ranges.len()
+    }
+
+    fn insert_merged(&mut self, mut start: u64, mut end: u64) {
+        let mut out = Vec::with_capacity(self.ranges.len() + 1);
+        let mut inserted = false;
+        for &(r_start, r_end) in &self.ranges {
+            if r_end.saturating_add(BDEV_DEDUP_MERGE_GAP_BYTES) < start {
+                out.push((r_start, r_end));
+            } else if end.saturating_add(BDEV_DEDUP_MERGE_GAP_BYTES) < r_start {
+                if !inserted {
+                    out.push((start, end));
+                    inserted = true;
+                }
+                out.push((r_start, r_end));
+            } else {
+                start = start.min(r_start);
+                end = end.max(r_end);
+            }
+        }
+        if !inserted {
+            out.push((start, end));
+        }
+        self.ranges = out;
     }
 }
 
@@ -497,9 +739,8 @@ pub fn is_ublk_zero_copy_supported() -> bool {
             .ok()
             .as_deref(),
     );
-    probe_ublk_features().is_some_and(|features| {
-        select_ublk_transfer_mode(features, disabled) == UblkDataTransferMode::ZeroCopy
-    })
+    probe_ublk_features()
+        .is_some_and(|features| select_ublk_transfer_mode(features, disabled).is_zero_copy())
 }
 
 /// Checks whether `/dev/ublk-control` and `io_uring` are usable, and on Linux
@@ -549,17 +790,20 @@ pub mod linux_impl {
     use std::time::{Duration, Instant};
 
     use super::{
-        DEFAULT_UBLK_IO_WORKERS, DEFAULT_UBLK_MAX_IO_BYTES, DEFAULT_UBLK_QUEUE_DEPTH,
-        UBLK_CMD_ADD_DEV, UBLK_CMD_DEL_DEV, UBLK_CMD_GET_FEATURES, UBLK_CMD_SET_PARAMS,
-        UBLK_CMD_START_DEV, UBLK_CMD_STOP_DEV, UBLK_CONTROL_DEV, UBLK_F_CMD_IOCTL_ENCODE,
+        BdevCacheDedupTracker, DEFAULT_UBLK_IO_WORKERS, DEFAULT_UBLK_MAX_IO_BYTES,
+        DEFAULT_UBLK_QUEUE_DEPTH, UBLK_AUTO_BUF_REG_FALLBACK, UBLK_CMD_ADD_DEV, UBLK_CMD_DEL_DEV,
+        UBLK_CMD_END_USER_RECOVERY, UBLK_CMD_GET_FEATURES, UBLK_CMD_QUIESCE_DEV,
+        UBLK_CMD_SET_PARAMS, UBLK_CMD_START_DEV, UBLK_CMD_START_USER_RECOVERY, UBLK_CMD_STOP_DEV,
+        UBLK_CONTROL_DEV, UBLK_F_AUTO_BUF_REG, UBLK_F_CMD_IOCTL_ENCODE, UBLK_F_QUIESCE,
         UBLK_F_SUPPORT_ZERO_COPY, UBLK_F_USER_COPY, UBLK_IO_COMMIT_AND_FETCH_REQ,
-        UBLK_IO_FETCH_REQ, UBLK_IO_OP_FLUSH, UBLK_IO_OP_READ, UBLK_IO_OP_WRITE,
-        UBLK_IO_REGISTER_IO_BUF, UBLK_IO_UNREGISTER_IO_BUF, UBLKSRV_CMD_BUF_OFFSET,
-        UblkDataTransferMode, UblkParams, UblkTransferStats, UblksrvCtrlCmd, UblksrvCtrlDevInfo,
-        UblksrvIoCmd, UblksrvIoDesc, build_readonly_ublk_params, decode_ublk_user_data,
-        encode_ublk_user_data, finalize_zero_copy_rw_result, parse_ublk_zero_copy_disable_env,
-        select_ublk_transfer_mode, ublk_ctrl_cmd_ioctl, ublk_ctrl_cmd_ioctl_read,
-        ublk_io_cmd_ioctl, ublk_user_copy_offset,
+        UBLK_IO_F_NEED_REG_BUF, UBLK_IO_FETCH_REQ, UBLK_IO_OP_FLUSH, UBLK_IO_OP_READ,
+        UBLK_IO_OP_WRITE, UBLK_IO_REGISTER_IO_BUF, UBLK_IO_UNREGISTER_IO_BUF,
+        UBLKSRV_CMD_BUF_OFFSET, UblkAutoBufReg, UblkDataTransferMode, UblkParams,
+        UblkRecoveryHandle, UblkTransferStats, UblksrvCtrlCmd, UblksrvCtrlDevInfo, UblksrvIoCmd,
+        UblksrvIoDesc, build_readonly_ublk_params, build_ublk_recovery_flags,
+        decode_ublk_user_data, encode_ublk_user_data, finalize_zero_copy_rw_result,
+        parse_ublk_zero_copy_disable_env, select_ublk_transfer_mode, ublk_ctrl_cmd_ioctl,
+        ublk_ctrl_cmd_ioctl_read, ublk_io_cmd_ioctl, ublk_user_copy_offset,
     };
     use crate::UblkError;
     use crate::backend::{SharedMemoryBackend, SharedPageCache};
@@ -585,6 +829,7 @@ pub mod linux_impl {
     const USER_DATA_KIND_ZC_REG: u64 = 1;
     const USER_DATA_KIND_ZC_RW: u64 = 2;
     const USER_DATA_KIND_ZC_UNREG: u64 = 3;
+    const USER_DATA_KIND_ZC_AUTO_RW: u64 = 4;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -995,11 +1240,36 @@ pub mod linux_impl {
         }
 
         #[cfg_attr(mutants, mutants::skip)]
+        fn push_io_cmd_with_addr(
+            &mut self,
+            char_fd: RawFd,
+            cmd_op: u32,
+            io_cmd: &UblksrvIoCmd,
+            sqe_addr: u64,
+            user_data: u64,
+        ) {
+            self.push_io_cmd_inner(char_fd, cmd_op, io_cmd, sqe_addr, user_data, 0);
+        }
+
+        #[cfg_attr(mutants, mutants::skip)]
         fn push_io_cmd_with_flags(
             &mut self,
             char_fd: RawFd,
             cmd_op: u32,
             io_cmd: &UblksrvIoCmd,
+            user_data: u64,
+            sqe_flags: u8,
+        ) {
+            self.push_io_cmd_inner(char_fd, cmd_op, io_cmd, 0, user_data, sqe_flags);
+        }
+
+        #[cfg_attr(mutants, mutants::skip)]
+        fn push_io_cmd_inner(
+            &mut self,
+            char_fd: RawFd,
+            cmd_op: u32,
+            io_cmd: &UblksrvIoCmd,
+            sqe_addr: u64,
             user_data: u64,
             sqe_flags: u8,
         ) {
@@ -1009,6 +1279,7 @@ pub mod linux_impl {
             sqe.flags = sqe_flags;
             sqe.fd = char_fd;
             sqe.off_or_cmd_op = u64::from(ublk_io_cmd_ioctl(cmd_op));
+            sqe.addr = sqe_addr;
             sqe.user_data = user_data;
             // SAFETY: `UblksrvIoCmd` is 16 bytes matching `sqe.cmd_payload`.
             unsafe {
@@ -1245,6 +1516,78 @@ pub mod linux_impl {
         tag: usize,
         buf: Vec<u8>,
         result: i32,
+        evict_span: Option<(u64, u64)>,
+    }
+
+    /// Synchronized optional read-only fd to `/dev/ublkb<id>` used solely for
+    /// coalesced async `posix_fadvise(..., POSIX_FADV_DONTNEED)` dedup of
+    /// clean shared-base reads on per-sandbox `CoW` block devices.
+    ///
+    /// Closing via [`Self::close`] holds the mutex so any in-flight `fadvise`
+    /// completes before the fd is closed, guaranteeing zero fd-reuse races and
+    /// zero lingering openers across `DEL_DEV` or `detach_for_recovery`
+    /// (`formal/ilvm/ublk_device_recovery.ilvm`).
+    struct BdevEvictHandle {
+        fd: Mutex<Option<OwnedFd>>,
+    }
+
+    impl BdevEvictHandle {
+        fn empty() -> Self {
+            Self {
+                fd: Mutex::new(None),
+            }
+        }
+
+        #[cfg_attr(mutants, mutants::skip)]
+        fn install(&self, block_path: &Path) {
+            let opened = OpenOptions::new()
+                .read(true)
+                .open(block_path)
+                .ok()
+                .map(OwnedFd::from);
+            let mut guard = self
+                .fd
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = opened;
+        }
+
+        #[cfg_attr(mutants, mutants::skip)]
+        fn close(&self) {
+            let mut guard = self
+                .fd
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = guard.take();
+        }
+
+        #[cfg_attr(mutants, mutants::skip)]
+        fn evict_ranges(&self, ranges: &[(u64, u64)]) {
+            if ranges.is_empty() {
+                return;
+            }
+            let guard = self
+                .fd
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(fd) = guard.as_ref() else {
+                return;
+            };
+            let raw = fd.as_raw_fd();
+            for &(offset, len) in ranges {
+                let (Ok(off), Ok(length)) =
+                    (libc::off_t::try_from(offset), libc::off_t::try_from(len))
+                else {
+                    continue;
+                };
+                if length <= 0 {
+                    continue;
+                }
+                // SAFETY: `raw` is owned and pinned by `guard`; advisory
+                // `POSIX_FADV_DONTNEED` only evicts clean unlocked pages.
+                let _ = unsafe { libc::posix_fadvise(raw, off, length, libc::POSIX_FADV_DONTNEED) };
+            }
+        }
     }
 
     struct PoolQueue<J> {
@@ -1266,6 +1609,8 @@ pub mod linux_impl {
     }
 
     impl<J: Send + 'static> UblkIoWorkerPool<J> {
+        // Linux eventfd + OS thread pool backing live `/dev/ublkc<id>` I/O workers.
+        #[cfg_attr(mutants, mutants::skip)]
         fn spawn<F>(
             worker_count: usize,
             thread_prefix: &str,
@@ -1273,7 +1618,7 @@ pub mod linux_impl {
             handler: F,
         ) -> io::Result<Self>
         where
-            F: Fn(J) -> CompletedIo + Send + Sync + 'static,
+            F: Fn(J) -> Option<CompletedIo> + Send + Sync + 'static,
         {
             let shared = Arc::new(PoolShared {
                 queue: Mutex::new(PoolQueue {
@@ -1314,16 +1659,17 @@ pub mod linux_impl {
                             let Some(job) = job else {
                                 continue;
                             };
-                            let done = worker_handler(job);
-                            {
-                                let mut completed = worker_shared
-                                    .completed
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                completed.push(done);
-                            }
-                            if !worker_shared.wakeup_pending.swap(true, Ordering::AcqRel) {
-                                worker_shared.wakeup.notify();
+                            if let Some(done) = worker_handler(job) {
+                                {
+                                    let mut completed = worker_shared
+                                        .completed
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    completed.push(done);
+                                }
+                                if !worker_shared.wakeup_pending.swap(true, Ordering::AcqRel) {
+                                    worker_shared.wakeup.notify();
+                                }
                             }
                         }
                     }) {
@@ -1407,7 +1753,94 @@ pub mod linux_impl {
         byte_len: usize,
         discard_len: u64,
         is_fua: bool,
+        is_shared_base: bool,
         buf: Vec<u8>,
+    }
+
+    enum CowWorkerJob {
+        Io(CowIoJob),
+        EvictBdev(Vec<(u64, u64)>),
+    }
+
+    #[cfg_attr(mutants, mutants::skip)]
+    fn start_user_recovery_with_retry(
+        ctrl_ring: &mut MiniUring,
+        ctrl_fd: RawFd,
+        raw_dev_id: u32,
+        timeout: Duration,
+    ) -> io::Result<()> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let cmd = UblksrvCtrlCmd {
+                dev_id: raw_dev_id,
+                queue_id: u16::MAX,
+                ..UblksrvCtrlCmd::default()
+            };
+            match ctrl_ring.submit_ctrl_cmd(ctrl_fd, UBLK_CMD_START_USER_RECOVERY, &cmd) {
+                Ok(_) => return Ok(()),
+                Err(err)
+                    if err.raw_os_error() == Some(libc::EBUSY) && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    #[cfg_attr(mutants, mutants::skip)]
+    fn end_user_recovery_cmd(
+        ctrl_ring: &mut MiniUring,
+        ctrl_fd: RawFd,
+        raw_dev_id: u32,
+    ) -> io::Result<()> {
+        let cmd = UblksrvCtrlCmd {
+            dev_id: raw_dev_id,
+            queue_id: u16::MAX,
+            data: [u64::from(std::process::id())],
+            ..UblksrvCtrlCmd::default()
+        };
+        ctrl_ring
+            .submit_ctrl_cmd(ctrl_fd, UBLK_CMD_END_USER_RECOVERY, &cmd)
+            .map(|_| ())
+    }
+
+    #[cfg_attr(mutants, mutants::skip)]
+    fn quiesce_ublk_device(
+        ctrl_ring: &mut MiniUring,
+        ctrl_fd: RawFd,
+        raw_dev_id: u32,
+    ) -> io::Result<()> {
+        let cmd = UblksrvCtrlCmd {
+            dev_id: raw_dev_id,
+            queue_id: u16::MAX,
+            ..UblksrvCtrlCmd::default()
+        };
+        ctrl_ring
+            .submit_ctrl_cmd(ctrl_fd, UBLK_CMD_QUIESCE_DEV, &cmd)
+            .map(|_| ())
+    }
+
+    /// Force-deletes a detached [`UblkRecoveryHandle`] if replacement recovery
+    /// fails so waiting guests receive clean `-EIO` instead of hanging forever.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UblkError`] if `/dev/ublk-control` cannot be opened or `DEL_DEV` fails.
+    #[cfg_attr(mutants, mutants::skip)]
+    pub fn force_delete_recovery_handle(handle: &UblkRecoveryHandle) -> Result<(), UblkError> {
+        let ctrl_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(UBLK_CONTROL_DEV)
+            .map_err(|e| UblkError::Backend(format!("open {UBLK_CONTROL_DEV}: {e}")))?;
+        let mut ctrl_ring = MiniUring::new(4, true, true)
+            .map_err(|e| UblkError::Backend(format!("setup ublk control io_uring: {e}")))?;
+        let raw_dev_id = u32::try_from(handle.dev_id).map_err(|_| {
+            UblkError::Backend(format!("invalid recovery dev_id {}", handle.dev_id))
+        })?;
+        delete_ublk_device(&mut ctrl_ring, ctrl_file.as_raw_fd(), raw_dev_id)
+            .map_err(|e| UblkError::Backend(format!("force-delete ublk dev {raw_dev_id}: {e}")))
     }
 
     /// Running Linux `/dev/ublkb<id>` shared-memory backend device.
@@ -1415,6 +1848,8 @@ pub mod linux_impl {
         dev_id: i32,
         logical_bytes: u64,
         block_path: PathBuf,
+        dev_flags: u64,
+        recovery_enabled: bool,
         ctrl_fd: OwnedFd,
         ctrl_ring: MiniUring,
         stop_flag: Arc<AtomicBool>,
@@ -1433,6 +1868,7 @@ pub mod linux_impl {
         /// # Errors
         ///
         /// Returns [`UblkError`] if `/dev/ublk-control` or `io_uring` fails.
+        #[cfg_attr(mutants, mutants::skip)]
         #[allow(clippy::too_many_lines)]
         pub fn start(cache: Arc<SharedPageCache>) -> Result<Self, UblkError> {
             let logical_bytes = cache.logical_bytes();
@@ -1445,13 +1881,34 @@ pub mod linux_impl {
             let mut ctrl_ring = MiniUring::new(4, true, true)
                 .map_err(|e| UblkError::Backend(format!("setup ublk control io_uring: {e}")))?;
 
+            let mut features_buf: u64 = 0;
+            let feat_cmd = UblksrvCtrlCmd {
+                dev_id: u32::MAX,
+                queue_id: u16::MAX,
+                len: u16::try_from(size_of::<u64>()).unwrap_or(8),
+                addr: ptr::from_mut(&mut features_buf) as u64,
+                ..UblksrvCtrlCmd::default()
+            };
+            let probed_features = ctrl_ring
+                .submit_ctrl_cmd_ioctl(
+                    ctrl_fd.as_raw_fd(),
+                    ublk_ctrl_cmd_ioctl_read(UBLK_CMD_GET_FEATURES),
+                    UBLK_CMD_GET_FEATURES,
+                    &feat_cmd,
+                )
+                .ok()
+                .map_or(0, |_| features_buf);
+            let recovery_flags = build_ublk_recovery_flags(probed_features);
+            let mut dev_flags = UBLK_F_CMD_IOCTL_ENCODE | recovery_flags;
+            let mut recovery_enabled = recovery_flags != 0;
+
             let mut dev_info = UblksrvCtrlDevInfo {
                 nr_hw_queues: 1,
                 queue_depth: DEFAULT_UBLK_QUEUE_DEPTH,
                 max_io_buf_bytes: DEFAULT_UBLK_MAX_IO_BYTES,
                 dev_id: u32::MAX, // auto-allocate device ID
                 ublksrv_pid: std::process::id().cast_signed(),
-                flags: super::UBLK_F_CMD_IOCTL_ENCODE,
+                flags: dev_flags,
                 ..UblksrvCtrlDevInfo::default()
             };
             let add_cmd = UblksrvCtrlCmd {
@@ -1461,9 +1918,30 @@ pub mod linux_impl {
                 addr: ptr::from_mut(&mut dev_info) as u64,
                 ..UblksrvCtrlCmd::default()
             };
-            ctrl_ring
-                .submit_ctrl_cmd(ctrl_fd.as_raw_fd(), UBLK_CMD_ADD_DEV, &add_cmd)
-                .map_err(|e| UblkError::Backend(format!("UBLK_CMD_ADD_DEV failed: {e}")))?;
+            if let Err(add_err) =
+                ctrl_ring.submit_ctrl_cmd(ctrl_fd.as_raw_fd(), UBLK_CMD_ADD_DEV, &add_cmd)
+            {
+                if recovery_enabled {
+                    dev_flags = UBLK_F_CMD_IOCTL_ENCODE;
+                    recovery_enabled = false;
+                    dev_info.dev_id = u32::MAX;
+                    dev_info.flags = dev_flags;
+                    let fallback_cmd = UblksrvCtrlCmd {
+                        dev_id: u32::MAX,
+                        queue_id: u16::MAX,
+                        len: u16::try_from(size_of::<UblksrvCtrlDevInfo>()).unwrap_or(64),
+                        addr: ptr::from_mut(&mut dev_info) as u64,
+                        ..UblksrvCtrlCmd::default()
+                    };
+                    ctrl_ring
+                        .submit_ctrl_cmd(ctrl_fd.as_raw_fd(), UBLK_CMD_ADD_DEV, &fallback_cmd)
+                        .map_err(|e| UblkError::Backend(format!("UBLK_CMD_ADD_DEV failed: {e}")))?;
+                } else {
+                    return Err(UblkError::Backend(format!(
+                        "UBLK_CMD_ADD_DEV failed: {add_err}"
+                    )));
+                }
+            }
             let dev_id = dev_info.dev_id.cast_signed();
 
             let mut params: UblkParams =
@@ -1561,6 +2039,163 @@ pub mod linux_impl {
                 dev_id,
                 logical_bytes,
                 block_path,
+                dev_flags,
+                recovery_enabled,
+                ctrl_fd,
+                ctrl_ring,
+                stop_flag,
+                wakeup,
+                worker: Some(worker),
+                lifecycle: mabox_core::fsm::ublk_uffd::UblkDeviceLifecycle::Running,
+            })
+        }
+
+        /// Returns whether lossless `UBLK_F_USER_RECOVERY_REISSUE` is active.
+        #[cfg_attr(mutants, mutants::skip)]
+        #[must_use]
+        #[allow(dead_code)]
+        pub const fn recovery_enabled(&self) -> bool {
+            self.recovery_enabled
+        }
+
+        /// Detaches the queue worker while leaving `/dev/ublkb<id>` live and
+        /// quiesced so a replacement daemon can reattach via [`Self::recover`].
+        ///
+        /// # Errors
+        ///
+        /// Fails closed with [`UblkError::Unsupported`] when recovery is not enabled.
+        #[cfg_attr(mutants, mutants::skip)]
+        #[allow(dead_code)]
+        pub fn detach_for_recovery(&mut self) -> Result<UblkRecoveryHandle, UblkError> {
+            let (next, should_detach) = self
+                .lifecycle
+                .request_detach_for_recovery(self.recovery_enabled);
+            if !should_detach {
+                return Err(UblkError::Unsupported(
+                    "ublk device does not have UBLK_F_USER_RECOVERY_REISSUE enabled or is not Running"
+                        .to_owned(),
+                ));
+            }
+            self.lifecycle = next;
+            let raw_dev_id = u32::try_from(self.dev_id).unwrap_or(0);
+            if (self.dev_flags & UBLK_F_QUIESCE) != 0 {
+                let _ =
+                    quiesce_ublk_device(&mut self.ctrl_ring, self.ctrl_fd.as_raw_fd(), raw_dev_id);
+            }
+            self.stop_flag.store(true, Ordering::Release);
+            self.wakeup.notify();
+            if let Some(handle) = self.worker.take() {
+                let _ = handle.join();
+            }
+            Ok(UblkRecoveryHandle {
+                dev_id: self.dev_id,
+                logical_bytes: self.logical_bytes,
+                block_path: self.block_path.clone(),
+                transfer_mode: UblkDataTransferMode::Copy,
+                dev_flags: self.dev_flags,
+            })
+        }
+
+        /// Reattaches a replacement read-only worker to a quiesced `/dev/ublkb<id>`
+        /// via `UBLK_CMD_START_USER_RECOVERY` + `UBLK_CMD_END_USER_RECOVERY`.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`UblkError`] if recovery fails (force-deleting the device on
+        /// post-start failure so guests never hang indefinitely).
+        #[cfg_attr(mutants, mutants::skip)]
+        #[allow(dead_code)]
+        pub fn recover(
+            handle: UblkRecoveryHandle,
+            cache: Arc<SharedPageCache>,
+        ) -> Result<Self, UblkError> {
+            let raw_dev_id = u32::try_from(handle.dev_id).map_err(|_| {
+                UblkError::Backend(format!("invalid recovery dev_id {}", handle.dev_id))
+            })?;
+            let ctrl_file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(UBLK_CONTROL_DEV)
+                .map_err(|e| UblkError::Backend(format!("open {UBLK_CONTROL_DEV}: {e}")))?;
+            let ctrl_fd: OwnedFd = ctrl_file.into();
+            let mut ctrl_ring = MiniUring::new(4, true, true)
+                .map_err(|e| UblkError::Backend(format!("setup ublk control io_uring: {e}")))?;
+
+            start_user_recovery_with_retry(
+                &mut ctrl_ring,
+                ctrl_fd.as_raw_fd(),
+                raw_dev_id,
+                Duration::from_secs(5),
+            )
+            .map_err(|e| UblkError::Backend(format!("UBLK_CMD_START_USER_RECOVERY failed: {e}")))?;
+
+            let char_path = PathBuf::from(format!("/dev/ublkc{}", handle.dev_id));
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let wakeup = Arc::new(EventWakeup::new().map_err(|e| {
+                let _ = delete_ublk_device(&mut ctrl_ring, ctrl_fd.as_raw_fd(), raw_dev_id);
+                UblkError::Backend(format!("create recovery wakeup eventfd: {e}"))
+            })?);
+            let worker_stop = Arc::clone(&stop_flag);
+            let worker_wakeup = Arc::clone(&wakeup);
+            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+
+            let dev_id = handle.dev_id;
+            let worker = thread::Builder::new()
+                .name(format!("mabox-ublk-rec-{dev_id}"))
+                .spawn(move || {
+                    run_ublk_queue_worker(
+                        dev_id,
+                        &char_path,
+                        DEFAULT_UBLK_QUEUE_DEPTH,
+                        DEFAULT_UBLK_MAX_IO_BYTES as usize,
+                        cache,
+                        &worker_stop,
+                        worker_wakeup,
+                        &ready_tx,
+                    );
+                })
+                .map_err(|e| {
+                    let _ = delete_ublk_device(&mut ctrl_ring, ctrl_fd.as_raw_fd(), raw_dev_id);
+                    UblkError::Backend(format!("spawn recovery ublk worker: {e}"))
+                })?;
+
+            match ready_rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(Ok(())) => {}
+                Ok(Err(msg)) => {
+                    stop_flag.store(true, Ordering::Release);
+                    wakeup.notify();
+                    let _ = worker.join();
+                    let _ = delete_ublk_device(&mut ctrl_ring, ctrl_fd.as_raw_fd(), raw_dev_id);
+                    return Err(UblkError::Backend(msg));
+                }
+                Err(_) => {
+                    stop_flag.store(true, Ordering::Release);
+                    wakeup.notify();
+                    let _ = delete_ublk_device(&mut ctrl_ring, ctrl_fd.as_raw_fd(), raw_dev_id);
+                    return Err(UblkError::Backend(
+                        "recovery ublk worker startup timed out".to_owned(),
+                    ));
+                }
+            }
+
+            if let Err(err) = end_user_recovery_cmd(&mut ctrl_ring, ctrl_fd.as_raw_fd(), raw_dev_id)
+            {
+                stop_flag.store(true, Ordering::Release);
+                wakeup.notify();
+                let _ = stop_ublk_device(&mut ctrl_ring, ctrl_fd.as_raw_fd(), raw_dev_id);
+                let _ = worker.join();
+                let _ = del_ublk_device_only(&mut ctrl_ring, ctrl_fd.as_raw_fd(), raw_dev_id);
+                return Err(UblkError::Backend(format!(
+                    "UBLK_CMD_END_USER_RECOVERY failed: {err}"
+                )));
+            }
+
+            Ok(Self {
+                dev_id,
+                logical_bytes: handle.logical_bytes,
+                block_path: handle.block_path,
+                dev_flags: handle.dev_flags,
+                recovery_enabled: true,
                 ctrl_fd,
                 ctrl_ring,
                 stop_flag,
@@ -1571,6 +2206,8 @@ pub mod linux_impl {
         }
     }
 
+    // Kernel `STOP_DEV` + `DEL_DEV` teardown shell requiring live `/dev/ublk-control`.
+    #[cfg_attr(mutants, mutants::skip)]
     fn delete_ublk_device(
         ctrl_ring: &mut MiniUring,
         ctrl_fd: RawFd,
@@ -1591,6 +2228,8 @@ pub mod linux_impl {
         Ok(())
     }
 
+    // Kernel `io_uring` + `/dev/ublkc<id>` read-only queue worker requiring live `/dev/ublk-control`.
+    #[cfg_attr(mutants, mutants::skip)]
     #[allow(
         clippy::too_many_lines,
         clippy::too_many_arguments,
@@ -1658,11 +2297,12 @@ pub mod linux_impl {
                     Ok(_) => i32::try_from(job.byte_len).unwrap_or(-libc::EIO),
                     Err(_) => -libc::EIO,
                 };
-                CompletedIo {
+                Some(CompletedIo {
                     tag: job.tag,
                     buf: job.buf,
                     result,
-                }
+                    evict_span: None,
+                })
             },
         ) {
             Ok(pool) => pool,
@@ -1928,6 +2568,7 @@ pub mod linux_impl {
     struct InFlightZeroCopy {
         _backing: DirectBackingFile,
         is_write: bool,
+        is_shared_base: bool,
         byte_offset: u64,
         byte_len: usize,
         rw_res: Option<i32>,
@@ -1939,6 +2580,9 @@ pub mod linux_impl {
         dev_id: i32,
         logical_bytes: u64,
         block_path: PathBuf,
+        dev_flags: u64,
+        recovery_enabled: bool,
+        bdev_evict: Arc<BdevEvictHandle>,
         ctrl_fd: OwnedFd,
         ctrl_ring: MiniUring,
         stop_flag: Arc<AtomicBool>,
@@ -2017,51 +2661,89 @@ pub mod linux_impl {
                 .map_or(0, |_| features_buf);
             let mut transfer_mode = mode_override
                 .unwrap_or_else(|| select_ublk_transfer_mode(probed_features, disable_zc));
+            let recovery_flags = build_ublk_recovery_flags(probed_features);
+            let mut recovery_enabled = recovery_flags != 0;
 
+            let flags_for = |mode: UblkDataTransferMode, rec: bool| -> u64 {
+                let rec_bits = if rec { recovery_flags } else { 0 };
+                match mode {
+                    UblkDataTransferMode::AutoBufRegZeroCopy => {
+                        UBLK_F_CMD_IOCTL_ENCODE | UBLK_F_AUTO_BUF_REG | UBLK_F_USER_COPY | rec_bits
+                    }
+                    UblkDataTransferMode::ZeroCopy => {
+                        UBLK_F_CMD_IOCTL_ENCODE
+                            | UBLK_F_SUPPORT_ZERO_COPY
+                            | UBLK_F_USER_COPY
+                            | rec_bits
+                    }
+                    UblkDataTransferMode::Copy => UBLK_F_CMD_IOCTL_ENCODE | rec_bits,
+                }
+            };
+
+            let mut dev_flags = flags_for(transfer_mode, recovery_enabled);
             let mut dev_info = UblksrvCtrlDevInfo {
                 nr_hw_queues: 1,
                 queue_depth: DEFAULT_UBLK_QUEUE_DEPTH,
                 max_io_buf_bytes: DEFAULT_UBLK_MAX_IO_BYTES,
                 dev_id: u32::MAX, // auto-allocate device ID
                 ublksrv_pid: std::process::id().cast_signed(),
-                flags: match transfer_mode {
-                    UblkDataTransferMode::ZeroCopy => {
-                        UBLK_F_CMD_IOCTL_ENCODE | UBLK_F_SUPPORT_ZERO_COPY | UBLK_F_USER_COPY
-                    }
-                    UblkDataTransferMode::Copy => UBLK_F_CMD_IOCTL_ENCODE,
-                },
+                flags: dev_flags,
                 ..UblksrvCtrlDevInfo::default()
             };
-            let add_cmd = UblksrvCtrlCmd {
-                dev_id: u32::MAX,
-                queue_id: u16::MAX,
-                len: u16::try_from(size_of::<UblksrvCtrlDevInfo>()).unwrap_or(64),
-                addr: ptr::from_mut(&mut dev_info) as u64,
-                ..UblksrvCtrlCmd::default()
-            };
-            if let Err(zc_err) =
-                ctrl_ring.submit_ctrl_cmd(ctrl_fd.as_raw_fd(), UBLK_CMD_ADD_DEV, &add_cmd)
-            {
-                if transfer_mode == UblkDataTransferMode::ZeroCopy {
-                    // Fallback transparently to copy mode if kernel/policy rejects ZERO_COPY.
-                    transfer_mode = UblkDataTransferMode::Copy;
-                    dev_info.dev_id = u32::MAX;
-                    dev_info.flags = UBLK_F_CMD_IOCTL_ENCODE;
-                    let fallback_add_cmd = UblksrvCtrlCmd {
-                        dev_id: u32::MAX,
-                        queue_id: u16::MAX,
-                        len: u16::try_from(size_of::<UblksrvCtrlDevInfo>()).unwrap_or(64),
-                        addr: ptr::from_mut(&mut dev_info) as u64,
-                        ..UblksrvCtrlCmd::default()
-                    };
-                    ctrl_ring
-                        .submit_ctrl_cmd(ctrl_fd.as_raw_fd(), UBLK_CMD_ADD_DEV, &fallback_add_cmd)
-                        .map_err(|e| UblkError::Backend(format!("UBLK_CMD_ADD_DEV failed: {e}")))?;
-                } else {
-                    return Err(UblkError::Backend(format!(
-                        "UBLK_CMD_ADD_DEV failed: {zc_err}"
-                    )));
+            let mut add_ok = false;
+            let mut last_add_err: Option<io::Error> = None;
+            let mut candidates: Vec<(UblkDataTransferMode, bool)> = Vec::new();
+            candidates.push((transfer_mode, recovery_enabled));
+            if recovery_enabled {
+                candidates.push((transfer_mode, false));
+            }
+            if mode_override.is_none() {
+                if transfer_mode == UblkDataTransferMode::AutoBufRegZeroCopy
+                    && (probed_features & (UBLK_F_SUPPORT_ZERO_COPY | UBLK_F_USER_COPY))
+                        == (UBLK_F_SUPPORT_ZERO_COPY | UBLK_F_USER_COPY)
+                {
+                    candidates.push((UblkDataTransferMode::ZeroCopy, recovery_enabled));
+                    if recovery_enabled {
+                        candidates.push((UblkDataTransferMode::ZeroCopy, false));
+                    }
                 }
+                if transfer_mode != UblkDataTransferMode::Copy {
+                    candidates.push((UblkDataTransferMode::Copy, recovery_enabled));
+                    if recovery_enabled {
+                        candidates.push((UblkDataTransferMode::Copy, false));
+                    }
+                }
+            }
+            for (cand_mode, cand_rec) in candidates {
+                let cand_flags = flags_for(cand_mode, cand_rec);
+                dev_info.dev_id = u32::MAX;
+                dev_info.flags = cand_flags;
+                let add_cmd = UblksrvCtrlCmd {
+                    dev_id: u32::MAX,
+                    queue_id: u16::MAX,
+                    len: u16::try_from(size_of::<UblksrvCtrlDevInfo>()).unwrap_or(64),
+                    addr: ptr::from_mut(&mut dev_info) as u64,
+                    ..UblksrvCtrlCmd::default()
+                };
+                match ctrl_ring.submit_ctrl_cmd(ctrl_fd.as_raw_fd(), UBLK_CMD_ADD_DEV, &add_cmd) {
+                    Ok(_) => {
+                        transfer_mode = cand_mode;
+                        recovery_enabled = cand_rec;
+                        dev_flags = cand_flags;
+                        add_ok = true;
+                        break;
+                    }
+                    Err(err) => {
+                        last_add_err = Some(err);
+                    }
+                }
+            }
+            if !add_ok {
+                let err_msg =
+                    last_add_err.map_or_else(|| "unknown error".to_owned(), |e| e.to_string());
+                return Err(UblkError::Backend(format!(
+                    "UBLK_CMD_ADD_DEV failed: {err_msg}"
+                )));
             }
             let dev_id = dev_info.dev_id.cast_signed();
 
@@ -2086,12 +2768,14 @@ pub mod linux_impl {
             let char_path = PathBuf::from(format!("/dev/ublkc{dev_id}"));
             let block_path = PathBuf::from(format!("/dev/ublkb{dev_id}"));
             let stop_flag = Arc::new(AtomicBool::new(false));
+            let bdev_evict = Arc::new(BdevEvictHandle::empty());
             let wakeup = Arc::new(EventWakeup::new().map_err(|e| {
                 let _ = delete_ublk_device(&mut ctrl_ring, ctrl_fd.as_raw_fd(), dev_info.dev_id);
                 UblkError::Backend(format!("create ublk cow wakeup eventfd: {e}"))
             })?);
             let worker_stop = Arc::clone(&stop_flag);
             let worker_wakeup = Arc::clone(&wakeup);
+            let worker_evict = Arc::clone(&bdev_evict);
             let counters = Arc::new(TransferCounters::new());
             let worker_counters = Arc::clone(&counters);
             let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
@@ -2099,12 +2783,29 @@ pub mod linux_impl {
             let worker = thread::Builder::new()
                 .name(format!("mabox-ublk-cow-{dev_id}"))
                 .spawn(move || match transfer_mode {
+                    UblkDataTransferMode::AutoBufRegZeroCopy => {
+                        run_ublk_cow_zero_copy_queue_worker(
+                            dev_id,
+                            &char_path,
+                            DEFAULT_UBLK_QUEUE_DEPTH,
+                            DEFAULT_UBLK_MAX_IO_BYTES as usize,
+                            true,
+                            device,
+                            worker_evict,
+                            &worker_stop,
+                            worker_wakeup,
+                            worker_counters,
+                            &ready_tx,
+                        );
+                    }
                     UblkDataTransferMode::ZeroCopy => run_ublk_cow_zero_copy_queue_worker(
                         dev_id,
                         &char_path,
                         DEFAULT_UBLK_QUEUE_DEPTH,
                         DEFAULT_UBLK_MAX_IO_BYTES as usize,
+                        false,
                         device,
+                        worker_evict,
                         &worker_stop,
                         worker_wakeup,
                         worker_counters,
@@ -2116,6 +2817,7 @@ pub mod linux_impl {
                         DEFAULT_UBLK_QUEUE_DEPTH,
                         DEFAULT_UBLK_MAX_IO_BYTES as usize,
                         device,
+                        worker_evict,
                         &worker_stop,
                         worker_wakeup,
                         worker_counters,
@@ -2181,10 +2883,15 @@ pub mod linux_impl {
                 )));
             }
 
+            bdev_evict.install(&block_path);
+
             Ok(Self {
                 dev_id,
                 logical_bytes,
                 block_path,
+                dev_flags,
+                recovery_enabled,
+                bdev_evict,
                 ctrl_fd,
                 ctrl_ring,
                 stop_flag,
@@ -2229,14 +2936,214 @@ pub mod linux_impl {
             self.counters.snapshot(self.transfer_mode)
         }
 
-        /// Stops the ublk device, joins the queue worker so `/dev/ublkc<id>` is
-        /// closed, and deletes `/dev/ublkb<id>` cleanly.
+        /// Returns whether lossless `UBLK_F_USER_RECOVERY_REISSUE` is active.
+        #[cfg_attr(mutants, mutants::skip)]
+        #[must_use]
+        pub const fn recovery_enabled(&self) -> bool {
+            self.recovery_enabled
+        }
+
+        /// Detaches the `CoW` queue worker while keeping `/dev/ublkb<id>` live
+        /// and quiesced so a replacement daemon can reattach via [`Self::recover`]
+        /// with zero guest `-EIO` (`formal/ilvm/ublk_device_recovery.ilvm`).
+        ///
+        /// # Errors
+        ///
+        /// Fails closed with [`UblkError::Unsupported`] when recovery is not enabled.
+        #[cfg_attr(mutants, mutants::skip)]
+        pub fn detach_for_recovery(&mut self) -> Result<UblkRecoveryHandle, UblkError> {
+            let (next, should_detach) = self
+                .lifecycle
+                .request_detach_for_recovery(self.recovery_enabled);
+            if !should_detach {
+                return Err(UblkError::Unsupported(
+                    "ublk cow device does not have UBLK_F_USER_RECOVERY_REISSUE enabled or is not Running"
+                        .to_owned(),
+                ));
+            }
+            self.lifecycle = next;
+            // Close `/dev/ublkb<id>` fd strictly before quiescing/detaching.
+            self.bdev_evict.close();
+            let raw_dev_id = u32::try_from(self.dev_id).unwrap_or(0);
+            if (self.dev_flags & UBLK_F_QUIESCE) != 0 {
+                let _ =
+                    quiesce_ublk_device(&mut self.ctrl_ring, self.ctrl_fd.as_raw_fd(), raw_dev_id);
+            }
+            self.stop_flag.store(true, Ordering::Release);
+            self.wakeup.notify();
+            if let Some(handle) = self.worker.take() {
+                let _ = handle.join();
+            }
+            Ok(UblkRecoveryHandle {
+                dev_id: self.dev_id,
+                logical_bytes: self.logical_bytes,
+                block_path: self.block_path.clone(),
+                transfer_mode: self.transfer_mode,
+                dev_flags: self.dev_flags,
+            })
+        }
+
+        /// Reattaches a replacement worker to an existing quiesced `CoW` `/dev/ublkb<id>`
+        /// via `UBLK_CMD_START_USER_RECOVERY` + `UBLK_CMD_END_USER_RECOVERY`.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`UblkError`] if recovery fails (force-deleting the device on
+        /// post-start failure so guests never hang indefinitely).
+        #[cfg_attr(mutants, mutants::skip)]
+        #[allow(clippy::too_many_lines)]
+        pub fn recover(
+            handle: UblkRecoveryHandle,
+            device: Arc<dyn crate::rootfs::CowBlockDevice>,
+        ) -> Result<Self, UblkError> {
+            let raw_dev_id = u32::try_from(handle.dev_id).map_err(|_| {
+                UblkError::Backend(format!("invalid recovery dev_id {}", handle.dev_id))
+            })?;
+            let ctrl_file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(UBLK_CONTROL_DEV)
+                .map_err(|e| UblkError::Backend(format!("open {UBLK_CONTROL_DEV}: {e}")))?;
+            let ctrl_fd: OwnedFd = ctrl_file.into();
+            let mut ctrl_ring = MiniUring::new(4, true, true)
+                .map_err(|e| UblkError::Backend(format!("setup ublk control io_uring: {e}")))?;
+
+            start_user_recovery_with_retry(
+                &mut ctrl_ring,
+                ctrl_fd.as_raw_fd(),
+                raw_dev_id,
+                Duration::from_secs(5),
+            )
+            .map_err(|e| UblkError::Backend(format!("UBLK_CMD_START_USER_RECOVERY failed: {e}")))?;
+
+            let char_path = PathBuf::from(format!("/dev/ublkc{}", handle.dev_id));
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let bdev_evict = Arc::new(BdevEvictHandle::empty());
+            let wakeup = Arc::new(EventWakeup::new().map_err(|e| {
+                let _ = delete_ublk_device(&mut ctrl_ring, ctrl_fd.as_raw_fd(), raw_dev_id);
+                UblkError::Backend(format!("create recovery cow wakeup eventfd: {e}"))
+            })?);
+            let worker_stop = Arc::clone(&stop_flag);
+            let worker_wakeup = Arc::clone(&wakeup);
+            let worker_evict = Arc::clone(&bdev_evict);
+            let counters = Arc::new(TransferCounters::new());
+            let worker_counters = Arc::clone(&counters);
+            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+
+            let transfer_mode = handle.transfer_mode;
+            let dev_id = handle.dev_id;
+            let worker = thread::Builder::new()
+                .name(format!("mabox-ublk-cow-rec-{dev_id}"))
+                .spawn(move || match transfer_mode {
+                    UblkDataTransferMode::AutoBufRegZeroCopy => {
+                        run_ublk_cow_zero_copy_queue_worker(
+                            dev_id,
+                            &char_path,
+                            DEFAULT_UBLK_QUEUE_DEPTH,
+                            DEFAULT_UBLK_MAX_IO_BYTES as usize,
+                            true,
+                            device,
+                            worker_evict,
+                            &worker_stop,
+                            worker_wakeup,
+                            worker_counters,
+                            &ready_tx,
+                        );
+                    }
+                    UblkDataTransferMode::ZeroCopy => run_ublk_cow_zero_copy_queue_worker(
+                        dev_id,
+                        &char_path,
+                        DEFAULT_UBLK_QUEUE_DEPTH,
+                        DEFAULT_UBLK_MAX_IO_BYTES as usize,
+                        false,
+                        device,
+                        worker_evict,
+                        &worker_stop,
+                        worker_wakeup,
+                        worker_counters,
+                        &ready_tx,
+                    ),
+                    UblkDataTransferMode::Copy => run_ublk_cow_queue_worker(
+                        dev_id,
+                        &char_path,
+                        DEFAULT_UBLK_QUEUE_DEPTH,
+                        DEFAULT_UBLK_MAX_IO_BYTES as usize,
+                        device,
+                        worker_evict,
+                        &worker_stop,
+                        worker_wakeup,
+                        worker_counters,
+                        &ready_tx,
+                    ),
+                })
+                .map_err(|e| {
+                    let _ = delete_ublk_device(&mut ctrl_ring, ctrl_fd.as_raw_fd(), raw_dev_id);
+                    UblkError::Backend(format!("spawn recovery cow worker: {e}"))
+                })?;
+
+            match ready_rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(Ok(())) => {}
+                Ok(Err(msg)) => {
+                    stop_flag.store(true, Ordering::Release);
+                    wakeup.notify();
+                    let _ = worker.join();
+                    let _ = delete_ublk_device(&mut ctrl_ring, ctrl_fd.as_raw_fd(), raw_dev_id);
+                    return Err(UblkError::Backend(msg));
+                }
+                Err(_) => {
+                    stop_flag.store(true, Ordering::Release);
+                    wakeup.notify();
+                    let _ = delete_ublk_device(&mut ctrl_ring, ctrl_fd.as_raw_fd(), raw_dev_id);
+                    return Err(UblkError::Backend(
+                        "recovery ublk cow worker startup timed out".to_owned(),
+                    ));
+                }
+            }
+
+            if let Err(err) = end_user_recovery_cmd(&mut ctrl_ring, ctrl_fd.as_raw_fd(), raw_dev_id)
+            {
+                stop_flag.store(true, Ordering::Release);
+                wakeup.notify();
+                let _ = stop_ublk_device(&mut ctrl_ring, ctrl_fd.as_raw_fd(), raw_dev_id);
+                let _ = worker.join();
+                let _ = del_ublk_device_only(&mut ctrl_ring, ctrl_fd.as_raw_fd(), raw_dev_id);
+                return Err(UblkError::Backend(format!(
+                    "UBLK_CMD_END_USER_RECOVERY failed: {err}"
+                )));
+            }
+
+            bdev_evict.install(&handle.block_path);
+
+            Ok(Self {
+                dev_id,
+                logical_bytes: handle.logical_bytes,
+                block_path: handle.block_path,
+                dev_flags: handle.dev_flags,
+                recovery_enabled: true,
+                bdev_evict,
+                ctrl_fd,
+                ctrl_ring,
+                stop_flag,
+                wakeup,
+                worker: Some(worker),
+                transfer_mode,
+                counters,
+                lifecycle: mabox_core::fsm::ublk_uffd::UblkDeviceLifecycle::Running,
+            })
+        }
+
+        /// Stops the ublk device, closes `bdev_fd`, joins the queue worker so
+        /// `/dev/ublkc<id>` is closed, and deletes `/dev/ublkb<id>` cleanly.
+        // Live `/dev/ublk-control` teardown shell; idempotency/lifecycle FSM is verified via `UblkDeviceLifecycle` and `ublk_device_recovery.ilvm`.
+        #[cfg_attr(mutants, mutants::skip)]
         pub fn shutdown(&mut self) {
             let (next, should_stop) = self.lifecycle.request_shutdown();
             self.lifecycle = next;
             if !should_stop {
                 return;
             }
+            // Close `/dev/ublkb<id>` fd strictly before STOP_DEV + DEL_DEV.
+            self.bdev_evict.close();
             let raw_dev_id = u32::try_from(self.dev_id).unwrap_or(0);
             self.stop_flag.store(true, Ordering::Release);
             self.wakeup.notify();
@@ -2330,7 +3237,9 @@ pub mod linux_impl {
         char_path: &Path,
         queue_depth: u16,
         max_io_bytes: usize,
+        auto_buf_reg: bool,
         device: Arc<dyn crate::rootfs::CowBlockDevice>,
+        bdev_evict: Arc<BdevEvictHandle>,
         stop_flag: &AtomicBool,
         wakeup: Arc<EventWakeup>,
         counters: Arc<TransferCounters>,
@@ -2395,58 +3304,72 @@ pub mod linux_impl {
         }
 
         // Worker pool serves cold/mixed/FUA/FLUSH/DISCARD requests via `UBLK_F_USER_COPY`
-        // (`pread`/`pwrite` against `/dev/ublkc<id>` at `ublk_user_copy_offset(0, tag, 0)`).
+        // (`pread`/`pwrite` against `/dev/ublkc<id>` at `ublk_user_copy_offset(0, tag, 0)`)
+        // and runs coalesced async `posix_fadvise(DONTNEED)` off the I/O hot loop.
         let pool_device = Arc::clone(&device);
         let pool_char = Arc::clone(&char_file);
         let pool_counters = Arc::clone(&counters);
+        let pool_evict = Arc::clone(&bdev_evict);
         let pool = match UblkIoWorkerPool::spawn(
             DEFAULT_UBLK_IO_WORKERS,
             &format!("ublk-zc-uc-{dev_id}"),
             Arc::clone(&wakeup),
-            move |mut job: CowIoJob| {
-                let tag_u16 = u16::try_from(job.tag).unwrap_or(0);
-                let ublk_pos = ublk_user_copy_offset(0, tag_u16, 0);
-                let result = match job.op {
-                    UBLK_IO_OP_READ => {
-                        match pool_device.read_at(job.byte_offset, &mut job.buf[..job.byte_len]) {
-                            Ok(()) => {
-                                match pool_char.write_all_at(&job.buf[..job.byte_len], ublk_pos) {
-                                    Ok(()) => i32::try_from(job.byte_len).unwrap_or(-libc::EIO),
-                                    Err(_) => -libc::EIO,
+            move |worker_job: CowWorkerJob| match worker_job {
+                CowWorkerJob::EvictBdev(ranges) => {
+                    pool_evict.evict_ranges(&ranges);
+                    None
+                }
+                CowWorkerJob::Io(mut job) => {
+                    let tag_u16 = u16::try_from(job.tag).unwrap_or(0);
+                    let ublk_pos = ublk_user_copy_offset(0, tag_u16, 0);
+                    let result = match job.op {
+                        UBLK_IO_OP_READ => {
+                            match pool_device.read_at(job.byte_offset, &mut job.buf[..job.byte_len])
+                            {
+                                Ok(()) => {
+                                    match pool_char.write_all_at(&job.buf[..job.byte_len], ublk_pos)
+                                    {
+                                        Ok(()) => i32::try_from(job.byte_len).unwrap_or(-libc::EIO),
+                                        Err(_) => -libc::EIO,
+                                    }
                                 }
+                                Err(_) => -libc::EIO,
                             }
-                            Err(_) => -libc::EIO,
                         }
-                    }
-                    UBLK_IO_OP_WRITE => {
-                        match pool_char.read_exact_at(&mut job.buf[..job.byte_len], ublk_pos) {
-                            Ok(()) => execute_cow_op(
-                                pool_device.as_ref(),
-                                job.op,
-                                job.byte_offset,
-                                job.byte_len,
-                                job.discard_len,
-                                job.is_fua,
-                                &mut job.buf,
-                            ),
-                            Err(_) => -libc::EIO,
+                        UBLK_IO_OP_WRITE => {
+                            match pool_char.read_exact_at(&mut job.buf[..job.byte_len], ublk_pos) {
+                                Ok(()) => execute_cow_op(
+                                    pool_device.as_ref(),
+                                    job.op,
+                                    job.byte_offset,
+                                    job.byte_len,
+                                    job.discard_len,
+                                    job.is_fua,
+                                    &mut job.buf,
+                                ),
+                                Err(_) => -libc::EIO,
+                            }
                         }
-                    }
-                    _ => execute_cow_op(
-                        pool_device.as_ref(),
-                        job.op,
-                        job.byte_offset,
-                        job.byte_len,
-                        job.discard_len,
-                        job.is_fua,
-                        &mut job.buf,
-                    ),
-                };
-                pool_counters.user_copy_ops.fetch_add(1, Ordering::Relaxed);
-                CompletedIo {
-                    tag: job.tag,
-                    buf: job.buf,
-                    result,
+                        _ => execute_cow_op(
+                            pool_device.as_ref(),
+                            job.op,
+                            job.byte_offset,
+                            job.byte_len,
+                            job.discard_len,
+                            job.is_fua,
+                            &mut job.buf,
+                        ),
+                    };
+                    pool_counters.user_copy_ops.fetch_add(1, Ordering::Relaxed);
+                    let evict_span =
+                        (job.op == UBLK_IO_OP_READ && result > 0 && job.is_shared_base)
+                            .then_some((job.byte_offset, job.byte_len as u64));
+                    Some(CompletedIo {
+                        tag: job.tag,
+                        buf: job.buf,
+                        result,
+                        evict_span,
+                    })
                 }
             },
         ) {
@@ -2461,7 +3384,17 @@ pub mod linux_impl {
             }
         };
 
-        // Submit initial `UBLK_IO_FETCH_REQ` with `addr = 0` (mandatory for `ZERO_COPY | USER_COPY`).
+        let fetch_addr = |tag: usize| -> u64 {
+            if auto_buf_reg {
+                UblkAutoBufReg::new(u16::try_from(tag).unwrap_or(0), UBLK_AUTO_BUF_REG_FALLBACK)
+                    .to_sqe_addr()
+            } else {
+                0
+            }
+        };
+
+        // Submit initial `UBLK_IO_FETCH_REQ` (`auto_buf_reg` puts `UblkAutoBufReg`
+        // into `sqe.addr` while `io_cmd.addr` stays `0`, per `linux/ublk_cmd.h`).
         for tag in 0..depth {
             let io_cmd = UblksrvIoCmd {
                 q_id: 0,
@@ -2469,10 +3402,11 @@ pub mod linux_impl {
                 result: 0,
                 addr: 0,
             };
-            ring.push_io_cmd(
+            ring.push_io_cmd_with_addr(
                 char_fd,
                 UBLK_IO_FETCH_REQ,
                 &io_cmd,
+                fetch_addr(tag),
                 encode_ublk_user_data(USER_DATA_KIND_UBLK_IO, tag),
             );
         }
@@ -2496,6 +3430,8 @@ pub mod linux_impl {
         let mut in_flight_zc: Vec<Option<InFlightZeroCopy>> = (0..depth).map(|_| None).collect();
         let mut incoming_tags: Vec<usize> = Vec::with_capacity(depth);
         let mut completed_batch: Vec<CompletedIo> = Vec::with_capacity(depth);
+        let mut dedup_tracker = BdevCacheDedupTracker::default();
+        let mut pending_evicts: Vec<Vec<(u64, u64)>> = Vec::new();
 
         while !stop_flag.load(Ordering::Acquire) {
             let to_submit = ring.unsubmitted_sqes();
@@ -2555,6 +3491,14 @@ pub mod linux_impl {
                                     state.byte_len,
                                     succeeded,
                                 );
+                            } else if succeeded
+                                && state.is_shared_base
+                                && let Some(ranges) = dedup_tracker.record_committed_shared_read(
+                                    state.byte_offset,
+                                    state.byte_len as u64,
+                                )
+                            {
+                                pending_evicts.push(ranges);
                             }
                             counters.zero_copy_ops.fetch_add(1, Ordering::Relaxed);
                             let commit_cmd = UblksrvIoCmd {
@@ -2563,10 +3507,49 @@ pub mod linux_impl {
                                 result: final_res,
                                 addr: 0,
                             };
-                            ring.push_io_cmd(
+                            ring.push_io_cmd_with_addr(
                                 char_fd,
                                 UBLK_IO_COMMIT_AND_FETCH_REQ,
                                 &commit_cmd,
+                                fetch_addr(tag),
+                                encode_ublk_user_data(USER_DATA_KIND_UBLK_IO, tag),
+                            );
+                        }
+                    }
+                    USER_DATA_KIND_ZC_AUTO_RW => {
+                        if let Some(state) = in_flight_zc[tag].take() {
+                            let (succeeded, final_res) = finalize_zero_copy_rw_result(
+                                Some(cqe_res),
+                                state.byte_len,
+                                libc::EIO,
+                            );
+                            if state.is_write {
+                                device.complete_direct_zero_copy_write(
+                                    state.byte_offset,
+                                    state.byte_len,
+                                    succeeded,
+                                );
+                            } else if succeeded
+                                && state.is_shared_base
+                                && let Some(ranges) = dedup_tracker.record_committed_shared_read(
+                                    state.byte_offset,
+                                    state.byte_len as u64,
+                                )
+                            {
+                                pending_evicts.push(ranges);
+                            }
+                            counters.zero_copy_ops.fetch_add(1, Ordering::Relaxed);
+                            let commit_cmd = UblksrvIoCmd {
+                                q_id: 0,
+                                tag: u16::try_from(tag).unwrap_or(0),
+                                result: final_res,
+                                addr: 0,
+                            };
+                            ring.push_io_cmd_with_addr(
+                                char_fd,
+                                UBLK_IO_COMMIT_AND_FETCH_REQ,
+                                &commit_cmd,
+                                fetch_addr(tag),
                                 encode_ublk_user_data(USER_DATA_KIND_UBLK_IO, tag),
                             );
                         }
@@ -2589,16 +3572,23 @@ pub mod linux_impl {
                     continue;
                 }
                 fallback_bufs[tag] = Some(done.buf);
+                if let Some((evict_off, evict_len)) = done.evict_span
+                    && let Some(ranges) =
+                        dedup_tracker.record_committed_shared_read(evict_off, evict_len)
+                {
+                    pending_evicts.push(ranges);
+                }
                 let commit_cmd = UblksrvIoCmd {
                     q_id: 0,
                     tag: u16::try_from(tag).unwrap_or(0),
                     result: done.result,
                     addr: 0,
                 };
-                ring.push_io_cmd(
+                ring.push_io_cmd_with_addr(
                     char_fd,
                     UBLK_IO_COMMIT_AND_FETCH_REQ,
                     &commit_cmd,
+                    fetch_addr(tag),
                     encode_ublk_user_data(USER_DATA_KIND_UBLK_IO, tag),
                 );
             }
@@ -2615,56 +3605,88 @@ pub mod linux_impl {
                 let byte_len = raw_byte_len.min(max_io_bytes);
                 let discard_len = u64::try_from(raw_byte_len).unwrap_or(u64::MAX);
                 let is_fua = desc.is_fua();
+                let auto_buf_available =
+                    !auto_buf_reg || (desc.op_flags & UBLK_IO_F_NEED_REG_BUF) == 0;
 
-                let direct_target: Option<(u8, bool, DirectBackingFile)> = match op {
-                    UBLK_IO_OP_READ if byte_len > 0 => device
-                        .direct_zero_copy_read_target(byte_offset, byte_len)
-                        .map(|t| (IORING_OP_READ_FIXED, false, t)),
-                    UBLK_IO_OP_WRITE if !is_fua && byte_len > 0 => device
-                        .prepare_direct_zero_copy_write_target(byte_offset, byte_len)
-                        .map(|t| (IORING_OP_WRITE_FIXED, true, t)),
-                    _ => None,
+                if op == UBLK_IO_OP_FLUSH {
+                    let pending = dedup_tracker.take_pending();
+                    if !pending.is_empty() {
+                        pending_evicts.push(pending);
+                    }
+                }
+
+                let is_shared_base = op == UBLK_IO_OP_READ
+                    && byte_len > 0
+                    && device.is_shared_base_read(byte_offset, byte_len);
+
+                let direct_target: Option<(u8, bool, DirectBackingFile)> = if auto_buf_available {
+                    match op {
+                        UBLK_IO_OP_READ if byte_len > 0 => device
+                            .direct_zero_copy_read_target(byte_offset, byte_len)
+                            .map(|t| (IORING_OP_READ_FIXED, false, t)),
+                        UBLK_IO_OP_WRITE if !is_fua && byte_len > 0 => device
+                            .prepare_direct_zero_copy_write_target(byte_offset, byte_len)
+                            .map(|t| (IORING_OP_WRITE_FIXED, true, t)),
+                        _ => None,
+                    }
+                } else {
+                    None
                 };
 
                 if let Some((uring_op, is_write, target)) = direct_target {
                     let tag_u16 = u16::try_from(tag).unwrap_or(0);
-                    let buf_idx = u64::from(tag_u16);
-                    let reg_cmd = UblksrvIoCmd {
-                        q_id: 0,
-                        tag: tag_u16,
-                        result: 0,
-                        addr: buf_idx,
-                    };
-                    // 3-SQE linked zero-copy pipeline (matches Linux selftests/ublk/file_backed.c):
-                    // 1. REGISTER_IO_BUF (IOSQE_IO_LINK | IOSQE_CQE_SKIP_SUCCESS)
-                    // 2. READ_FIXED / WRITE_FIXED directly on backing fd (IOSQE_IO_HARDLINK)
-                    // 3. UNREGISTER_IO_BUF (always executes after successful register)
-                    ring.push_io_cmd_with_flags(
-                        char_fd,
-                        UBLK_IO_REGISTER_IO_BUF,
-                        &reg_cmd,
-                        encode_ublk_user_data(USER_DATA_KIND_ZC_REG, tag),
-                        IOSQE_IO_LINK | IOSQE_CQE_SKIP_SUCCESS,
-                    );
-                    ring.push_rw_fixed(
-                        uring_op,
-                        target.file.as_raw_fd(),
-                        target.file_offset,
-                        u32::try_from(byte_len).unwrap_or(u32::MAX),
-                        tag_u16,
-                        IOSQE_IO_HARDLINK,
-                        encode_ublk_user_data(USER_DATA_KIND_ZC_RW, tag),
-                    );
-                    ring.push_io_cmd_with_flags(
-                        char_fd,
-                        UBLK_IO_UNREGISTER_IO_BUF,
-                        &reg_cmd,
-                        encode_ublk_user_data(USER_DATA_KIND_ZC_UNREG, tag),
-                        0,
-                    );
+                    if auto_buf_reg {
+                        // Linux 6.15+ `UBLK_F_AUTO_BUF_REG`: kernel already bound
+                        // bio pages to sparse slot `tag_u16` — 1 single SQE!
+                        ring.push_rw_fixed(
+                            uring_op,
+                            target.file.as_raw_fd(),
+                            target.file_offset,
+                            u32::try_from(byte_len).unwrap_or(u32::MAX),
+                            tag_u16,
+                            0,
+                            encode_ublk_user_data(USER_DATA_KIND_ZC_AUTO_RW, tag),
+                        );
+                    } else {
+                        let buf_idx = u64::from(tag_u16);
+                        let reg_cmd = UblksrvIoCmd {
+                            q_id: 0,
+                            tag: tag_u16,
+                            result: 0,
+                            addr: buf_idx,
+                        };
+                        // Linux 6.14 3-SQE linked zero-copy pipeline:
+                        // 1. REGISTER_IO_BUF (IOSQE_IO_LINK | IOSQE_CQE_SKIP_SUCCESS)
+                        // 2. READ_FIXED / WRITE_FIXED directly on backing fd (IOSQE_IO_HARDLINK)
+                        // 3. UNREGISTER_IO_BUF (always executes after successful register)
+                        ring.push_io_cmd_with_flags(
+                            char_fd,
+                            UBLK_IO_REGISTER_IO_BUF,
+                            &reg_cmd,
+                            encode_ublk_user_data(USER_DATA_KIND_ZC_REG, tag),
+                            IOSQE_IO_LINK | IOSQE_CQE_SKIP_SUCCESS,
+                        );
+                        ring.push_rw_fixed(
+                            uring_op,
+                            target.file.as_raw_fd(),
+                            target.file_offset,
+                            u32::try_from(byte_len).unwrap_or(u32::MAX),
+                            tag_u16,
+                            IOSQE_IO_HARDLINK,
+                            encode_ublk_user_data(USER_DATA_KIND_ZC_RW, tag),
+                        );
+                        ring.push_io_cmd_with_flags(
+                            char_fd,
+                            UBLK_IO_UNREGISTER_IO_BUF,
+                            &reg_cmd,
+                            encode_ublk_user_data(USER_DATA_KIND_ZC_UNREG, tag),
+                            0,
+                        );
+                    }
                     in_flight_zc[tag] = Some(InFlightZeroCopy {
                         _backing: target,
                         is_write,
+                        is_shared_base,
                         byte_offset,
                         byte_len,
                         rw_res: None,
@@ -2673,21 +3695,35 @@ pub mod linux_impl {
                     let buf = fallback_bufs[tag]
                         .take()
                         .unwrap_or_else(|| vec![0_u8; max_io_bytes]);
-                    pool.submit(CowIoJob {
+                    pool.submit(CowWorkerJob::Io(CowIoJob {
                         tag,
                         op,
                         byte_offset,
                         byte_len,
                         discard_len,
                         is_fua,
+                        is_shared_base,
                         buf,
-                    });
+                    }));
                 }
             }
 
             if !poll_armed && !stop_flag.load(Ordering::Acquire) {
                 ring.push_poll_add(wakeup.as_raw_fd(), poll_mask, WAKEUP_USER_DATA);
                 poll_armed = true;
+            }
+
+            // Flush all `UBLK_IO_COMMIT_AND_FETCH_REQ` SQEs into the kernel BEFORE
+            // dispatching `posix_fadvise(POSIX_FADV_DONTNEED)` so every bio in the
+            // evicted span completes and unlocks its page-cache folios first.
+            if !pending_evicts.is_empty() {
+                let to_flush = ring.unsubmitted_sqes();
+                if to_flush > 0 {
+                    let _ = ring.enter(to_flush, 0);
+                }
+                for ranges in pending_evicts.drain(..) {
+                    pool.submit(CowWorkerJob::EvictBdev(ranges));
+                }
             }
         }
 
@@ -2722,6 +3758,7 @@ pub mod linux_impl {
         queue_depth: u16,
         max_io_bytes: usize,
         device: Arc<dyn crate::rootfs::CowBlockDevice>,
+        bdev_evict: Arc<BdevEvictHandle>,
         stop_flag: &AtomicBool,
         wakeup: Arc<EventWakeup>,
         counters: Arc<TransferCounters>,
@@ -2770,25 +3807,36 @@ pub mod linux_impl {
 
         let pool_device = Arc::clone(&device);
         let pool_counters = Arc::clone(&counters);
+        let pool_evict = Arc::clone(&bdev_evict);
         let pool = match UblkIoWorkerPool::spawn(
             DEFAULT_UBLK_IO_WORKERS,
             &format!("ublk-cow-{dev_id}"),
             Arc::clone(&wakeup),
-            move |mut job: CowIoJob| {
-                let result = execute_cow_op(
-                    pool_device.as_ref(),
-                    job.op,
-                    job.byte_offset,
-                    job.byte_len,
-                    job.discard_len,
-                    job.is_fua,
-                    &mut job.buf,
-                );
-                pool_counters.copy_ops.fetch_add(1, Ordering::Relaxed);
-                CompletedIo {
-                    tag: job.tag,
-                    buf: job.buf,
-                    result,
+            move |worker_job: CowWorkerJob| match worker_job {
+                CowWorkerJob::EvictBdev(ranges) => {
+                    pool_evict.evict_ranges(&ranges);
+                    None
+                }
+                CowWorkerJob::Io(mut job) => {
+                    let result = execute_cow_op(
+                        pool_device.as_ref(),
+                        job.op,
+                        job.byte_offset,
+                        job.byte_len,
+                        job.discard_len,
+                        job.is_fua,
+                        &mut job.buf,
+                    );
+                    pool_counters.copy_ops.fetch_add(1, Ordering::Relaxed);
+                    let evict_span =
+                        (job.op == UBLK_IO_OP_READ && result > 0 && job.is_shared_base)
+                            .then_some((job.byte_offset, job.byte_len as u64));
+                    Some(CompletedIo {
+                        tag: job.tag,
+                        buf: job.buf,
+                        result,
+                        evict_span,
+                    })
                 }
             },
         ) {
@@ -2834,6 +3882,8 @@ pub mod linux_impl {
         let mut cqe_batch: Vec<(u64, i32)> = Vec::with_capacity(depth + 1);
         let mut completed_batch: Vec<CompletedIo> = Vec::with_capacity(depth);
         let mut in_flight_offloaded: usize = 0;
+        let mut dedup_tracker = BdevCacheDedupTracker::default();
+        let mut pending_evicts: Vec<Vec<(u64, u64)>> = Vec::new();
 
         while !stop_flag.load(Ordering::Acquire) {
             let to_submit = ring.unsubmitted_sqes();
@@ -2878,6 +3928,12 @@ pub mod linux_impl {
                     continue;
                 }
                 io_bufs[tag] = Some(done.buf);
+                if let Some((evict_off, evict_len)) = done.evict_span
+                    && let Some(ranges) =
+                        dedup_tracker.record_committed_shared_read(evict_off, evict_len)
+                {
+                    pending_evicts.push(ranges);
+                }
                 if let Some(buf) = io_bufs[tag].as_mut() {
                     let commit_cmd = UblksrvIoCmd {
                         q_id: 0,
@@ -2914,6 +3970,16 @@ pub mod linux_impl {
                 let discard_len = u64::try_from(raw_byte_len).unwrap_or(u64::MAX);
                 let is_fua = desc.is_fua();
 
+                if op == UBLK_IO_OP_FLUSH {
+                    let pending = dedup_tracker.take_pending();
+                    if !pending.is_empty() {
+                        pending_evicts.push(pending);
+                    }
+                }
+                let is_shared_base = op == UBLK_IO_OP_READ
+                    && byte_len > 0
+                    && device.is_shared_base_read(byte_offset, byte_len);
+
                 let inline_fast = match op {
                     super::UBLK_IO_OP_READ => {
                         allow_inline_fast_path && device.is_local_fast_read(byte_offset, byte_len)
@@ -2941,6 +4007,14 @@ pub mod linux_impl {
                             buf,
                         );
                         counters.copy_ops.fetch_add(1, Ordering::Relaxed);
+                        if op == UBLK_IO_OP_READ
+                            && io_res > 0
+                            && is_shared_base
+                            && let Some(ranges) = dedup_tracker
+                                .record_committed_shared_read(byte_offset, byte_len as u64)
+                        {
+                            pending_evicts.push(ranges);
+                        }
                         let commit_cmd = UblksrvIoCmd {
                             q_id: 0,
                             tag: u16::try_from(tag).unwrap_or(0),
@@ -2955,15 +4029,16 @@ pub mod linux_impl {
                         );
                     }
                 } else if let Some(buf) = io_bufs[tag].take() {
-                    pool.submit(CowIoJob {
+                    pool.submit(CowWorkerJob::Io(CowIoJob {
                         tag,
                         op,
                         byte_offset,
                         byte_len,
                         discard_len,
                         is_fua,
+                        is_shared_base,
                         buf,
-                    });
+                    }));
                     in_flight_offloaded = in_flight_offloaded.saturating_add(1);
                 }
             }
@@ -2971,6 +4046,16 @@ pub mod linux_impl {
             if !poll_armed && !stop_flag.load(Ordering::Acquire) {
                 ring.push_poll_add(wakeup.as_raw_fd(), poll_mask, WAKEUP_USER_DATA);
                 poll_armed = true;
+            }
+
+            if !pending_evicts.is_empty() {
+                let to_flush = ring.unsubmitted_sqes();
+                if to_flush > 0 {
+                    let _ = ring.enter(to_flush, 0);
+                }
+                for ranges in pending_evicts.drain(..) {
+                    pool.submit(CowWorkerJob::EvictBdev(ranges));
+                }
             }
         }
 
@@ -3038,11 +4123,57 @@ impl LinuxUblkCowBackend {
         }
     }
 
+    #[cfg_attr(mutants, mutants::skip)]
+    #[must_use]
+    pub const fn recovery_enabled(&self) -> bool {
+        false
+    }
+
+    /// Always returns [`crate::UblkError::Unsupported`] on non-Linux hosts.
+    ///
+    /// # Errors
+    ///
+    /// Always returns [`crate::UblkError::Unsupported`].
+    #[cfg_attr(mutants, mutants::skip)]
+    pub fn detach_for_recovery(&mut self) -> Result<UblkRecoveryHandle, crate::UblkError> {
+        Err(crate::UblkError::Unsupported(
+            "Linux ublk recovery requires a Linux 6.5+ host with /dev/ublk-control".to_owned(),
+        ))
+    }
+
+    /// Always returns [`crate::UblkError::Unsupported`] on non-Linux hosts.
+    ///
+    /// # Errors
+    ///
+    /// Always returns [`crate::UblkError::Unsupported`].
+    #[cfg_attr(mutants, mutants::skip)]
+    pub fn recover(
+        _handle: UblkRecoveryHandle,
+        _device: std::sync::Arc<dyn crate::rootfs::CowBlockDevice>,
+    ) -> Result<Self, crate::UblkError> {
+        Err(crate::UblkError::Unsupported(
+            "Linux ublk recovery requires a Linux 6.5+ host with /dev/ublk-control".to_owned(),
+        ))
+    }
+
     pub fn shutdown(&mut self) {}
 }
 
+/// Always returns [`crate::UblkError::Unsupported`] on non-Linux hosts.
+///
+/// # Errors
+///
+/// Always returns [`crate::UblkError::Unsupported`].
+#[cfg(not(target_os = "linux"))]
+#[cfg_attr(mutants, mutants::skip)]
+pub fn force_delete_recovery_handle(_handle: &UblkRecoveryHandle) -> Result<(), crate::UblkError> {
+    Err(crate::UblkError::Unsupported(
+        "Linux ublk recovery requires a Linux 6.5+ host with /dev/ublk-control".to_owned(),
+    ))
+}
+
 #[cfg(target_os = "linux")]
-pub use linux_impl::LinuxUblkCowBackend;
+pub use linux_impl::{LinuxUblkCowBackend, force_delete_recovery_handle};
 
 #[cfg(target_os = "linux")]
 pub(crate) use linux_impl::punch_hole;
@@ -3050,12 +4181,16 @@ pub(crate) use linux_impl::punch_hole;
 #[cfg(test)]
 mod tests {
     use super::{
-        UBLK_ATTR_FUA, UBLK_ATTR_READ_ONLY, UBLK_ATTR_VOLATILE_CACHE, UBLK_CMD_ADD_DEV,
-        UBLK_CMD_GET_FEATURES, UBLK_F_AUTO_BUF_REG, UBLK_F_CMD_IOCTL_ENCODE,
-        UBLK_F_SUPPORT_ZERO_COPY, UBLK_F_USER_COPY, UBLK_IO_F_FUA, UBLK_IO_OP_READ,
-        UBLK_IO_OP_WRITE, UBLK_IO_REGISTER_IO_BUF, UBLK_IO_UNREGISTER_IO_BUF,
-        UBLK_PARAM_TYPE_BASIC, UBLK_PARAM_TYPE_DISCARD, UBLKSRV_IO_BUF_OFFSET,
-        UblkDataTransferMode, UblksrvIoDesc, build_readonly_ublk_params, build_rw_ublk_params,
+        BDEV_DEDUP_MERGE_GAP_BYTES, BdevCacheDedupTracker, DEFAULT_BDEV_DEDUP_THRESHOLD_BYTES,
+        MAX_TRACKED_DEDUP_RANGES, UBLK_ATTR_FUA, UBLK_ATTR_READ_ONLY, UBLK_ATTR_VOLATILE_CACHE,
+        UBLK_AUTO_BUF_REG_FALLBACK, UBLK_CMD_ADD_DEV, UBLK_CMD_END_USER_RECOVERY,
+        UBLK_CMD_GET_FEATURES, UBLK_CMD_QUIESCE_DEV, UBLK_CMD_START_USER_RECOVERY,
+        UBLK_F_AUTO_BUF_REG, UBLK_F_CMD_IOCTL_ENCODE, UBLK_F_QUIESCE, UBLK_F_SUPPORT_ZERO_COPY,
+        UBLK_F_USER_COPY, UBLK_F_USER_RECOVERY, UBLK_F_USER_RECOVERY_REISSUE, UBLK_IO_F_FUA,
+        UBLK_IO_F_NEED_REG_BUF, UBLK_IO_OP_READ, UBLK_IO_OP_WRITE, UBLK_IO_REGISTER_IO_BUF,
+        UBLK_IO_UNREGISTER_IO_BUF, UBLK_PARAM_TYPE_BASIC, UBLK_PARAM_TYPE_DISCARD,
+        UBLK_USER_RECOVERY_FLAGS, UBLKSRV_IO_BUF_OFFSET, UblkAutoBufReg, UblkDataTransferMode,
+        UblksrvIoDesc, build_readonly_ublk_params, build_rw_ublk_params, build_ublk_recovery_flags,
         decode_ublk_user_data, encode_ublk_user_data, finalize_zero_copy_rw_result,
         parse_ublk_zero_copy_disable_env, select_ublk_transfer_mode, ublk_ctrl_cmd_ioctl,
         ublk_ctrl_cmd_ioctl_read, ublk_io_cmd_ioctl, ublk_user_copy_offset,
@@ -3122,10 +4257,143 @@ mod tests {
         assert_ne!(ublk_io_cmd_ioctl(super::UBLK_IO_FETCH_REQ), 0);
 
         // Verify exact UAPI feature bit positions (`include/uapi/linux/ublk_cmd.h`).
+        assert_eq!(UBLK_IO_F_FUA, 1 << 13);
+        assert_eq!(UBLK_IO_F_NEED_REG_BUF, 1 << 16);
         assert_eq!(UBLK_F_SUPPORT_ZERO_COPY, 1);
+        assert_eq!(UBLK_F_USER_RECOVERY, 8);
+        assert_eq!(UBLK_F_USER_RECOVERY_REISSUE, 16);
+        assert_eq!(UBLK_USER_RECOVERY_FLAGS, 24);
         assert_eq!(UBLK_F_CMD_IOCTL_ENCODE, 64);
         assert_eq!(UBLK_F_USER_COPY, 128);
         assert_eq!(UBLK_F_AUTO_BUF_REG, 2048);
+        assert_eq!(UBLK_F_QUIESCE, 4096);
+        assert_eq!(UBLK_CMD_START_USER_RECOVERY, 0x10);
+        assert_eq!(UBLK_CMD_END_USER_RECOVERY, 0x11);
+        assert_eq!(UBLK_CMD_QUIESCE_DEV, 0x16);
+
+        // Verify `UblkAutoBufReg` 64-bit `sqe->addr` wire encoding roundtrip.
+        let reg = UblkAutoBufReg::new(0x002a, UBLK_AUTO_BUF_REG_FALLBACK);
+        assert_eq!(reg.to_sqe_addr(), 0x0001_002a);
+        assert_eq!(UblkAutoBufReg::from_sqe_addr(reg.to_sqe_addr()), reg);
+        let full_reg = UblkAutoBufReg {
+            index: 0x1234,
+            flags: 0x56,
+            reserved0: 0x78,
+            reserved1: 0x9abc_def0,
+        };
+        assert_eq!(
+            UblkAutoBufReg::from_sqe_addr(full_reg.to_sqe_addr()),
+            full_reg
+        );
+
+        // Verify Linux 6.15+ `AUTO_BUF_REG`, Linux 6.14 `ZERO_COPY`, and `Copy` negotiation.
+        assert_eq!(
+            select_ublk_transfer_mode(
+                UBLK_F_CMD_IOCTL_ENCODE
+                    | UBLK_F_SUPPORT_ZERO_COPY
+                    | UBLK_F_AUTO_BUF_REG
+                    | UBLK_F_USER_COPY,
+                false
+            ),
+            UblkDataTransferMode::AutoBufRegZeroCopy
+        );
+        assert_eq!(
+            select_ublk_transfer_mode(
+                UBLK_F_CMD_IOCTL_ENCODE | UBLK_F_AUTO_BUF_REG | UBLK_F_USER_COPY,
+                true
+            ),
+            UblkDataTransferMode::Copy
+        );
+        assert_eq!(
+            select_ublk_transfer_mode(UBLK_F_CMD_IOCTL_ENCODE | UBLK_F_AUTO_BUF_REG, false),
+            UblkDataTransferMode::Copy
+        );
+        assert!(UblkDataTransferMode::AutoBufRegZeroCopy.is_zero_copy());
+        assert!(UblkDataTransferMode::ZeroCopy.is_zero_copy());
+        assert!(!UblkDataTransferMode::Copy.is_zero_copy());
+
+        // Verify `build_ublk_recovery_flags` truth table.
+        assert_eq!(build_ublk_recovery_flags(0), 0);
+        assert_eq!(build_ublk_recovery_flags(UBLK_F_USER_RECOVERY), 0);
+        assert_eq!(build_ublk_recovery_flags(UBLK_F_USER_RECOVERY_REISSUE), 0);
+        assert_eq!(
+            build_ublk_recovery_flags(UBLK_USER_RECOVERY_FLAGS),
+            UBLK_USER_RECOVERY_FLAGS
+        );
+        assert_eq!(
+            build_ublk_recovery_flags(UBLK_USER_RECOVERY_FLAGS | UBLK_F_QUIESCE),
+            UBLK_USER_RECOVERY_FLAGS | UBLK_F_QUIESCE
+        );
+
+        // Verify `BdevCacheDedupTracker` coalescing, threshold, range-cap, and drain behavior.
+        assert_eq!(DEFAULT_BDEV_DEDUP_THRESHOLD_BYTES, 4 * 1024 * 1024);
+        assert_eq!(BDEV_DEDUP_MERGE_GAP_BYTES, 262_144);
+        let mut tracker = BdevCacheDedupTracker::new(64 * 1024);
+        assert!(tracker.record_committed_shared_read(0, 0).is_none());
+        assert_eq!(tracker.pending_range_count(), 0);
+        // Unaligned read rounds to [0..8192); second read within 256 KiB gap merges into one span.
+        assert!(tracker.record_committed_shared_read(512, 4096).is_none());
+        assert_eq!(tracker.pending_range_count(), 1);
+        assert!(
+            tracker
+                .record_committed_shared_read(8192 + BDEV_DEDUP_MERGE_GAP_BYTES, 4096)
+                .is_none()
+        );
+        assert_eq!(tracker.pending_range_count(), 1);
+        // Disjoint read beyond gap stays separate until threshold trips.
+        let far_off = 2 * 1024 * 1024;
+        let flushed = tracker
+            .record_committed_shared_read(far_off, 64 * 1024)
+            .expect("threshold flush");
+        assert_eq!(tracker.pending_range_count(), 0);
+        assert_eq!(
+            flushed,
+            vec![
+                (0, 8192 + BDEV_DEDUP_MERGE_GAP_BYTES + 4096),
+                (far_off, 64 * 1024)
+            ]
+        );
+        // Inserting an earlier range before an existing far range preserves sorted order,
+        // and an earlier range separated by exactly `BDEV_DEDUP_MERGE_GAP_BYTES` merges (`<` vs `<=`).
+        let mut sorted = BdevCacheDedupTracker::new(1024 * 1024);
+        let second_start = 4 * 1024 * 1024;
+        assert!(
+            sorted
+                .record_committed_shared_read(second_start, 4096)
+                .is_none()
+        );
+        assert!(
+            sorted
+                .record_committed_shared_read(
+                    second_start - BDEV_DEDUP_MERGE_GAP_BYTES - 4096,
+                    4096
+                )
+                .is_none()
+        );
+        assert_eq!(sorted.pending_range_count(), 1);
+        assert!(sorted.record_committed_shared_read(0, 4096).is_none());
+        assert_eq!(
+            sorted.take_pending(),
+            vec![
+                (0, 4096),
+                (
+                    second_start - BDEV_DEDUP_MERGE_GAP_BYTES - 4096,
+                    BDEV_DEDUP_MERGE_GAP_BYTES + 8192
+                )
+            ]
+        );
+        // Range-cap flush at `MAX_TRACKED_DEDUP_RANGES` disjoint spans.
+        let mut capped = BdevCacheDedupTracker::new(100 * 1024 * 1024);
+        let mut cap_flushed = None;
+        for idx in 0..MAX_TRACKED_DEDUP_RANGES {
+            let off = (idx as u64) * (1024 * 1024);
+            cap_flushed = capped.record_committed_shared_read(off, 4096);
+        }
+        assert_eq!(
+            cap_flushed.as_ref().map(Vec::len),
+            Some(MAX_TRACKED_DEDUP_RANGES)
+        );
+        assert_eq!(capped.pending_range_count(), 0);
 
         // Verify Linux 6.14+ `UBLK_F_USER_COPY` offset encoding (`UBLKSRV_IO_BUF_OFFSET + q<<41 + tag<<25 + off`).
         assert_eq!(ublk_user_copy_offset(0, 0, 0), UBLKSRV_IO_BUF_OFFSET);

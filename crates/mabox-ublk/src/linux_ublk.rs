@@ -171,6 +171,21 @@ pub const fn select_ublk_transfer_mode(
     }
 }
 
+/// Byte size of Linux `struct io_uring_rsrc_register` passed as `nr_args` to
+/// `io_uring_register(IORING_REGISTER_BUFFERS2)` (`fs/io_uring/rsrc.c` checks
+/// `size != sizeof(struct io_uring_rsrc_register)` and returns `-EINVAL`).
+pub const IO_URING_RSRC_REGISTER_BYTES: u32 = 32;
+
+/// Computes the `io_uring` submission queue size for the zero-copy worker:
+/// a full queue-depth burst can stage 3 linked SQEs per tag (`REGISTER_IO_BUF` +
+/// `READ_FIXED`/`WRITE_FIXED` + `UNREGISTER_IO_BUF`), `queue_depth` concurrent
+/// `COMMIT_AND_FETCH_REQ` SQEs, plus `POLL_ADD` (`4 * depth + 1`), so `8 * depth`
+/// guarantees power-of-two headroom with zero SQ wrap-around.
+#[must_use]
+pub const fn zero_copy_io_uring_sq_entries(queue_depth: u16) -> u32 {
+    (queue_depth as u32) * 8
+}
+
 /// Pure parser for the `MABOX_UBLK_ZERO_COPY_DISABLE` ablation environment flag.
 #[must_use]
 pub fn parse_ublk_zero_copy_disable_env(raw: Option<&str>) -> bool {
@@ -582,7 +597,7 @@ pub mod linux_impl {
     }
 
     const _: () = {
-        assert!(size_of::<IoUringRsrcRegister>() == 32);
+        assert!(size_of::<IoUringRsrcRegister>() == super::IO_URING_RSRC_REGISTER_BYTES as usize);
     };
 
     /// Reclaims physical backing blocks in `[offset..offset + len)` of a sparse
@@ -911,14 +926,14 @@ pub mod linux_impl {
                 tags: 0,
             };
             // SAFETY: `ring_fd` is a valid `io_uring` fd and `reg` matches
-            // Linux `struct io_uring_rsrc_register` (32 bytes).
+            // Linux `struct io_uring_rsrc_register` (`IO_URING_RSRC_REGISTER_BYTES` = 32).
             let ret = unsafe {
                 libc::syscall(
                     libc::SYS_io_uring_register,
                     self.ring_fd.as_raw_fd(),
                     IORING_REGISTER_BUFFERS2,
                     ptr::from_ref(&reg).cast::<libc::c_void>(),
-                    1_u32,
+                    super::IO_URING_RSRC_REGISTER_BYTES,
                 )
             };
             if ret < 0 {
@@ -1949,8 +1964,25 @@ pub mod linux_impl {
         // Live `/dev/ublk-control` device registration; verified end-to-end by
         // `linux_ublk_zero_copy_off_vs_on_4k_random_iops` on real Linux 6.14+/7.0 hardware.
         #[cfg_attr(mutants, mutants::skip)]
-        #[allow(clippy::too_many_lines)]
         pub fn start(device: Arc<dyn crate::rootfs::CowBlockDevice>) -> Result<Self, UblkError> {
+            Self::start_inner(device, None)
+        }
+
+        #[cfg(test)]
+        #[cfg_attr(mutants, mutants::skip)]
+        pub(crate) fn start_with_mode_override(
+            device: Arc<dyn crate::rootfs::CowBlockDevice>,
+            mode_override: Option<UblkDataTransferMode>,
+        ) -> Result<Self, UblkError> {
+            Self::start_inner(device, mode_override)
+        }
+
+        #[cfg_attr(mutants, mutants::skip)]
+        #[allow(clippy::too_many_lines)]
+        fn start_inner(
+            device: Arc<dyn crate::rootfs::CowBlockDevice>,
+            mode_override: Option<UblkDataTransferMode>,
+        ) -> Result<Self, UblkError> {
             let logical_bytes = device.logical_bytes();
             let ctrl_file = OpenOptions::new()
                 .read(true)
@@ -1983,7 +2015,8 @@ pub mod linux_impl {
                 )
                 .ok()
                 .map_or(0, |_| features_buf);
-            let mut transfer_mode = select_ublk_transfer_mode(probed_features, disable_zc);
+            let mut transfer_mode = mode_override
+                .unwrap_or_else(|| select_ublk_transfer_mode(probed_features, disable_zc));
 
             let mut dev_info = UblksrvCtrlDevInfo {
                 nr_hw_queues: 1,
@@ -2333,8 +2366,13 @@ pub mod linux_impl {
             return;
         }
         // Each in-flight zero-copy request submits 3 linked SQEs (`REGISTER_IO_BUF`
-        // -> `READ_FIXED`/`WRITE_FIXED` -> `UNREGISTER_IO_BUF`), plus `POLL_ADD`.
-        let mut ring = match MiniUring::new(u32::from(queue_depth) * 4, false, false) {
+        // -> `READ_FIXED`/`WRITE_FIXED` -> `UNREGISTER_IO_BUF`), plus concurrent
+        // `COMMIT_AND_FETCH_REQ` and `POLL_ADD`.
+        let mut ring = match MiniUring::new(
+            super::zero_copy_io_uring_sq_entries(queue_depth),
+            false,
+            false,
+        ) {
             Ok(r) => r,
             Err(e) => {
                 // SAFETY: unmapping `desc_ptr` on failure.
@@ -3183,6 +3221,9 @@ mod tests {
             finalize_zero_copy_rw_result(Some(5), usize::MAX, 5),
             (false, -5)
         );
+        assert_eq!(super::IO_URING_RSRC_REGISTER_BYTES, 32);
+        assert_eq!(super::zero_copy_io_uring_sq_entries(64), 512);
+        assert_eq!(super::zero_copy_io_uring_sq_entries(16), 128);
 
         #[cfg(target_os = "linux")]
         {
@@ -3208,6 +3249,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "requires Linux 6.14+ kernel with /dev/ublk-control and CAP_SYS_ADMIN"]
+    #[allow(clippy::too_many_lines)]
     fn linux_ublk_zero_copy_off_vs_on_4k_random_iops() {
         use std::fs::{self, OpenOptions};
         use std::os::unix::fs::{FileExt, OpenOptionsExt};
@@ -3219,7 +3261,13 @@ mod tests {
 
         // Page-aligned 4 KiB buffer for O_DIRECT.
         #[repr(C, align(4096))]
-        struct AlignedPage([u8; COW_BLOCK_BYTES]);
+        struct Aligned4K([u8; COW_BLOCK_BYTES]);
+
+        fn aligned_slice_mut(backing: &mut [u8], len: usize) -> &mut [u8] {
+            let addr = backing.as_ptr() as usize;
+            let align_off = (COW_BLOCK_BYTES - (addr % COW_BLOCK_BYTES)) % COW_BLOCK_BYTES;
+            &mut backing[align_off..align_off + len]
+        }
 
         assert!(
             is_ublk_zero_copy_supported(),
@@ -3231,55 +3279,151 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
 
         let base_path = root.join("base.ext4");
-        let logical_bytes: u64 = 16 * 1024 * 1024;
+        let logical_bytes: u64 = 32 * 1024 * 1024;
         let base_data = vec![0x5A_u8; usize::try_from(logical_bytes).unwrap()];
         fs::write(&base_path, &base_data).unwrap();
 
-        let dev = Arc::new(
-            LazyCowRootfsDevice::from_local_file(&base_path, root.join("cow-zc.overlay")).unwrap(),
-        );
-        let mut backend = LinuxUblkCowBackend::start(dev).expect("start zero-copy ublk device");
-        assert_eq!(backend.transfer_mode(), UblkDataTransferMode::ZeroCopy);
+        let run_bench = |label: &str, mode: UblkDataTransferMode, overlay_name: &str| {
+            let dev = Arc::new(
+                LazyCowRootfsDevice::from_local_file(&base_path, root.join(overlay_name)).unwrap(),
+            );
+            let mut backend = LinuxUblkCowBackend::start_with_mode_override(dev, Some(mode))
+                .expect("start ublk device");
+            assert_eq!(backend.transfer_mode(), mode);
 
-        // Open block device with O_DIRECT so every 4 KiB read/write exercises the real
-        // ublk queue + `UBLK_F_SUPPORT_ZERO_COPY` `READ_FIXED`/`WRITE_FIXED` path.
-        let blk = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_DIRECT)
-            .open(backend.block_path())
-            .expect("open /dev/ublkb<id> O_DIRECT");
+            let blk = Arc::new(
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(libc::O_DIRECT)
+                    .open(backend.block_path())
+                    .expect("open /dev/ublkb<id> O_DIRECT"),
+            );
 
-        let mut page_w = Box::new(AlignedPage([0xC3_u8; COW_BLOCK_BYTES]));
-        let mut page_r = Box::new(AlignedPage([0_u8; COW_BLOCK_BYTES]));
+            // 1. 4 KiB QD=1 random R/W (2,000 write + 2,000 read = 4,000 ops)
+            let mut page_w = Box::new(Aligned4K([0xC3_u8; COW_BLOCK_BYTES]));
+            let mut page_r = Box::new(Aligned4K([0_u8; COW_BLOCK_BYTES]));
+            let ops_4k = 2_000_usize;
+            let t0 = Instant::now();
+            for i in 0..ops_4k {
+                let blk_idx = (i * 37) % 1024;
+                let off = (blk_idx * COW_BLOCK_BYTES) as u64;
+                page_w.0[0] = u8::try_from(i & 0xff).unwrap_or(0);
+                blk.write_all_at(&page_w.0, off).expect("O_DIRECT 4K write");
+                blk.read_exact_at(&mut page_r.0, off)
+                    .expect("O_DIRECT 4K read");
+                assert_eq!(page_r.0[0], page_w.0[0]);
+                assert_eq!(page_r.0[4095], 0xC3);
+            }
+            let elapsed_4k = t0.elapsed();
 
-        let ops = 2_000_usize;
-        let t0 = Instant::now();
-        for i in 0..ops {
-            let blk_idx = (i * 37) % 1024;
-            let off = (blk_idx * COW_BLOCK_BYTES) as u64;
-            page_w.0[0] = u8::try_from(i & 0xff).unwrap_or(0);
-            blk.write_all_at(&page_w.0, off).expect("O_DIRECT write");
-            blk.read_exact_at(&mut page_r.0, off)
-                .expect("O_DIRECT read");
-            assert_eq!(page_r.0[0], page_w.0[0]);
-            assert_eq!(page_r.0[4095], 0xC3);
-        }
-        let elapsed = t0.elapsed();
-        let stats = backend.transfer_stats();
+            // 2. 128 KiB QD=1 R/W (1,000 write + 1,000 read = 256 MiB)
+            let chunk_128k = 128 * 1024;
+            let mut write_slab = vec![0x7E_u8; chunk_128k + COW_BLOCK_BYTES];
+            let mut read_slab = vec![0_u8; chunk_128k + COW_BLOCK_BYTES];
+            let write_buf = aligned_slice_mut(&mut write_slab, chunk_128k);
+            let read_buf = aligned_slice_mut(&mut read_slab, chunk_128k);
+            let ops_128k = 1_000_usize;
+            let t1 = Instant::now();
+            for i in 0..ops_128k {
+                let slot = (i * 13) % 128;
+                let off = (slot * chunk_128k) as u64;
+                write_buf[0] = u8::try_from(i & 0xff).unwrap_or(0);
+                blk.write_all_at(write_buf, off)
+                    .expect("O_DIRECT 128K write");
+                blk.read_exact_at(read_buf, off)
+                    .expect("O_DIRECT 128K read");
+                assert_eq!(read_buf[0], write_buf[0]);
+                assert_eq!(read_buf[chunk_128k - 1], 0x7E);
+            }
+            let elapsed_128k = t1.elapsed();
+
+            // 3. 8-thread concurrent 4 KiB O_DIRECT R/W (8,000 ops)
+            let t2 = Instant::now();
+            let mut handles = Vec::new();
+            for tid in 0..8_usize {
+                let b = Arc::clone(&blk);
+                handles.push(std::thread::spawn(move || {
+                    let mut w = Box::new(Aligned4K(
+                        [u8::try_from(0xA0 + tid).unwrap_or(0); COW_BLOCK_BYTES],
+                    ));
+                    let mut r = Box::new(Aligned4K([0_u8; COW_BLOCK_BYTES]));
+                    for j in 0..500_usize {
+                        let blk_idx = 2048 + tid * 256 + (j % 256);
+                        let off = (blk_idx * COW_BLOCK_BYTES) as u64;
+                        w.0[0] = u8::try_from((tid * 31 + j) & 0xff).unwrap_or(0);
+                        b.write_all_at(&w.0, off).expect("MT 4K write");
+                        b.read_exact_at(&mut r.0, off).expect("MT 4K read");
+                        assert_eq!(r.0[0], w.0[0]);
+                        assert_eq!(r.0[4095], w.0[4095]);
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().expect("mt 4k worker join");
+            }
+            let elapsed_mt4k = t2.elapsed();
+
+            // 4. 8-thread concurrent 128 KiB O_DIRECT R/W (512 MiB)
+            let t3 = Instant::now();
+            let mut h128 = Vec::new();
+            for tid in 0..8_usize {
+                let b = Arc::clone(&blk);
+                h128.push(std::thread::spawn(move || {
+                    let mut write_backing =
+                        vec![u8::try_from(0x50 + tid).unwrap_or(0); chunk_128k + COW_BLOCK_BYTES];
+                    let mut read_backing = vec![0_u8; chunk_128k + COW_BLOCK_BYTES];
+                    let w = aligned_slice_mut(&mut write_backing, chunk_128k);
+                    let r = aligned_slice_mut(&mut read_backing, chunk_128k);
+                    for j in 0..256_usize {
+                        let slot = tid * 16 + (j % 16);
+                        let off = (slot * chunk_128k) as u64;
+                        w[0] = u8::try_from((tid * 17 + j) & 0xff).unwrap_or(0);
+                        b.write_all_at(w, off).expect("MT 128K write");
+                        b.read_exact_at(r, off).expect("MT 128K read");
+                        assert_eq!(r[0], w[0]);
+                    }
+                }));
+            }
+            for h in h128 {
+                h.join().expect("mt 128k worker join");
+            }
+            let elapsed_mt128k = t3.elapsed();
+
+            let stats = backend.transfer_stats();
+            println!(
+                "ABLATION_METRIC ublk_{label} qd1_4k_ms={:.2} qd1_128k_ms={:.2} qd8_4k_ms={:.2} qd8_128k_ms={:.2} zc_ops={} uc_ops={} copy_ops={}",
+                elapsed_4k.as_secs_f64() * 1000.0,
+                elapsed_128k.as_secs_f64() * 1000.0,
+                elapsed_mt4k.as_secs_f64() * 1000.0,
+                elapsed_mt128k.as_secs_f64() * 1000.0,
+                stats.zero_copy_ops,
+                stats.user_copy_ops,
+                stats.copy_ops
+            );
+            drop(blk);
+            backend.shutdown();
+            stats
+        };
+
+        let off_stats = run_bench("off_copy", UblkDataTransferMode::Copy, "cow-off.overlay");
         assert!(
-            stats.zero_copy_ops >= u64::try_from(ops).unwrap_or(u64::MAX),
-            "expected >= {ops} zero-copy ops, got {stats:?}"
+            off_stats.copy_ops >= 18_000,
+            "expected >= 18000 copy ops, got {off_stats:?}"
         );
-        println!(
-            "ABLATION_METRIC ublk_zero_copy_4k_rw_ops={} elapsed_ms={:.2} zc_ops={} uc_ops={}",
-            ops * 2,
-            elapsed.as_secs_f64() * 1000.0,
-            stats.zero_copy_ops,
-            stats.user_copy_ops
+        assert_eq!(off_stats.zero_copy_ops, 0);
+
+        let on_stats = run_bench(
+            "on_zerocopy",
+            UblkDataTransferMode::ZeroCopy,
+            "cow-on.overlay",
         );
-        drop(blk);
-        backend.shutdown();
+        assert!(
+            on_stats.zero_copy_ops >= 18_000,
+            "expected >= 18000 zero-copy ops, got {on_stats:?}"
+        );
+        assert_eq!(on_stats.copy_ops, 0);
+
         let _ = fs::remove_dir_all(&root);
     }
 }

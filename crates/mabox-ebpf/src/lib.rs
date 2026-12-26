@@ -754,6 +754,11 @@ mod tests {
         assert!(EbpfFirewallPlane::kernel_link_matches_ifindex(Some(7), 7));
         assert!(!EbpfFirewallPlane::kernel_link_matches_ifindex(Some(7), 8));
         assert!(!EbpfFirewallPlane::kernel_link_matches_ifindex(None, 7));
+        assert_eq!(crate::loader::prog_load_verifier_log_config(false), (0, 0));
+        assert_eq!(
+            crate::loader::prog_load_verifier_log_config(true),
+            (1, 256 * 1024)
+        );
 
         assert!(plane.try_fence_interface("mbxc1h"));
         assert_eq!(plane.cached_policy("mbxc1h").unwrap().fenced, 1);

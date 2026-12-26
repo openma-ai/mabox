@@ -24858,6 +24858,40 @@ mod tests {
         let back: GuestPageCacheReclaim = serde_json::from_str(&json).unwrap();
         assert_eq!(back, GuestPageCacheReclaim::pressure());
 
+        // Exact valid upper/equality boundaries (kills all `>` -> `>=` and `&&` -> `||` mutants).
+        for ok_cfg in [
+            GuestPageCacheReclaim::off(),
+            GuestPageCacheReclaim::gentle(),
+            GuestPageCacheReclaim::pressure(),
+            GuestPageCacheReclaim::dense(),
+            GuestPageCacheReclaim {
+                mode: GuestPageCacheReclaimMode::Gentle,
+                min_age_ms: Some(10),
+                quota_ms: Some(500),
+                quota_reset_interval_ms: Some(500),
+                quota_mib: Some(65_536),
+                wmarks_high: Some(1000),
+                wmarks_mid: Some(1000),
+                wmarks_low: Some(1000),
+                page_reporting_order: Some(10),
+            },
+            GuestPageCacheReclaim {
+                mode: GuestPageCacheReclaimMode::Pressure,
+                min_age_ms: Some(3_600_000),
+                quota_ms: Some(1),
+                quota_reset_interval_ms: Some(60_000),
+                quota_mib: Some(1),
+                wmarks_high: Some(500),
+                wmarks_mid: Some(500),
+                wmarks_low: Some(500),
+                page_reporting_order: Some(0),
+            },
+        ] {
+            ok_cfg
+                .validate("test")
+                .unwrap_or_else(|e| panic!("expected ok for {ok_cfg:?}, got {e}"));
+        }
+
         // Exact boundary checks (kills all boundary mutants cleanly).
         for bad in [
             GuestPageCacheReclaim {
@@ -24940,5 +24974,20 @@ mod tests {
         )
         .expect("deserialize");
         assert!(bad_hp_profile.validate().is_err());
+
+        // `huge_pages=2m` combined with explicit `mode=off`, and default 4 KiB pages
+        // combined with `mode=gentle`, must both validate cleanly (`&&` vs `||`).
+        let ok_hp_off_profile = serde_json::from_str::<RuntimeProfile>(
+            r#"{"name":"ok-hp-off","huge_pages":"2m","guest_page_cache_reclaim":{"mode":"off"}}"#,
+        )
+        .expect("deserialize");
+        ok_hp_off_profile
+            .validate()
+            .expect("huge_pages=2m with mode=off must be valid");
+        catalog
+            .get("coding-agent")
+            .unwrap()
+            .validate()
+            .expect("coding-agent with 4 KiB pages + gentle reclaim must be valid");
     }
 }

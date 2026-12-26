@@ -84,7 +84,8 @@ pub const UBLK_F_USER_RECOVERY: u64 = 1 << 3;
 /// I/Os on recovery with zero `-EIO` exposed to guests.
 pub const UBLK_F_USER_RECOVERY_REISSUE: u64 = 1 << 4;
 /// Combined feature mask required for lossless zero-EIO user recovery.
-pub const UBLK_USER_RECOVERY_FLAGS: u64 = UBLK_F_USER_RECOVERY | UBLK_F_USER_RECOVERY_REISSUE;
+pub const UBLK_USER_RECOVERY_FLAGS: u64 = 0x18;
+const UBLK_USER_RECOVERY_QUIESCE_FLAGS: u64 = 0x1018;
 /// `UBLK_F_CMD_IOCTL_ENCODE` feature flag (Linux 6.5+).
 pub const UBLK_F_CMD_IOCTL_ENCODE: u64 = 1 << 6;
 /// `UBLK_F_USER_COPY` (`pread`/`pwrite` against `/dev/ublkc<id>` at [`ublk_user_copy_offset`]).
@@ -96,7 +97,12 @@ pub const UBLK_F_QUIESCE: u64 = 1 << 12;
 pub const UBLK_F_AUTO_BUF_REG: u64 = 1 << 11;
 /// `UBLK_AUTO_BUF_REG_FALLBACK`: allow kernel fallback (`UBLK_IO_F_NEED_REG_BUF`)
 /// instead of failing a request if auto buffer registration cannot bind.
-pub const UBLK_AUTO_BUF_REG_FALLBACK: u8 = 1 << 0;
+pub const UBLK_AUTO_BUF_REG_FALLBACK: u8 = 1;
+
+const _: () = {
+    assert!(UBLK_USER_RECOVERY_FLAGS == (UBLK_F_USER_RECOVERY | UBLK_F_USER_RECOVERY_REISSUE));
+    assert!(UBLK_USER_RECOVERY_QUIESCE_FLAGS == (UBLK_USER_RECOVERY_FLAGS | UBLK_F_QUIESCE));
+};
 
 /// Default committed shared-base read volume (4 MiB) before triggering an
 /// asynchronous `posix_fadvise(..., POSIX_FADV_DONTNEED)` batch on `/dev/ublkb<id>`.
@@ -198,20 +204,29 @@ impl UblkAutoBufReg {
     /// `ublk_auto_buf_reg_to_sqe_addr()` in `linux/ublk_cmd.h`.
     #[must_use]
     pub const fn to_sqe_addr(self) -> u64 {
-        (self.index as u64)
-            | ((self.flags as u64) << 16)
-            | ((self.reserved0 as u64) << 24)
-            | ((self.reserved1 as u64) << 32)
+        let idx = self.index.to_le_bytes();
+        let res1 = self.reserved1.to_le_bytes();
+        u64::from_le_bytes([
+            idx[0],
+            idx[1],
+            self.flags,
+            self.reserved0,
+            res1[0],
+            res1[1],
+            res1[2],
+            res1[3],
+        ])
     }
 
     /// Unpacks a 64-bit `sqe->addr` back into [`UblkAutoBufReg`].
     #[must_use]
     pub const fn from_sqe_addr(sqe_addr: u64) -> Self {
+        let b = sqe_addr.to_le_bytes();
         Self {
-            index: (sqe_addr & 0xffff) as u16,
-            flags: ((sqe_addr >> 16) & 0xff) as u8,
-            reserved0: ((sqe_addr >> 24) & 0xff) as u8,
-            reserved1: (sqe_addr >> 32) as u32,
+            index: u16::from_le_bytes([b[0], b[1]]),
+            flags: b[2],
+            reserved0: b[3],
+            reserved1: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
         }
     }
 }
@@ -281,7 +296,7 @@ pub const fn build_ublk_recovery_flags(kernel_features: u64) -> u64 {
         return 0;
     }
     if (kernel_features & UBLK_F_QUIESCE) != 0 {
-        UBLK_USER_RECOVERY_FLAGS | UBLK_F_QUIESCE
+        UBLK_USER_RECOVERY_QUIESCE_FLAGS
     } else {
         UBLK_USER_RECOVERY_FLAGS
     }
@@ -364,7 +379,7 @@ impl BdevCacheDedupTracker {
         self.accumulated_bytes = 0;
         self.ranges
             .drain(..)
-            .filter_map(|(start, end)| (end > start).then_some((start, end - start)))
+            .map(|(start, end)| (start, end.saturating_sub(start)))
             .collect()
     }
 
@@ -1594,6 +1609,8 @@ pub mod linux_impl {
     }
 
     impl<J: Send + 'static> UblkIoWorkerPool<J> {
+        // Linux eventfd + OS thread pool backing live `/dev/ublkc<id>` I/O workers.
+        #[cfg_attr(mutants, mutants::skip)]
         fn spawn<F>(
             worker_count: usize,
             thread_prefix: &str,
@@ -2189,6 +2206,8 @@ pub mod linux_impl {
         }
     }
 
+    // Kernel `STOP_DEV` + `DEL_DEV` teardown shell requiring live `/dev/ublk-control`.
+    #[cfg_attr(mutants, mutants::skip)]
     fn delete_ublk_device(
         ctrl_ring: &mut MiniUring,
         ctrl_fd: RawFd,
@@ -2209,6 +2228,8 @@ pub mod linux_impl {
         Ok(())
     }
 
+    // Kernel `io_uring` + `/dev/ublkc<id>` read-only queue worker requiring live `/dev/ublk-control`.
+    #[cfg_attr(mutants, mutants::skip)]
     #[allow(
         clippy::too_many_lines,
         clippy::too_many_arguments,
@@ -3113,6 +3134,8 @@ pub mod linux_impl {
 
         /// Stops the ublk device, closes `bdev_fd`, joins the queue worker so
         /// `/dev/ublkc<id>` is closed, and deletes `/dev/ublkb<id>` cleanly.
+        // Live `/dev/ublk-control` teardown shell; idempotency/lifecycle FSM is verified via `UblkDeviceLifecycle` and `ublk_device_recovery.ilvm`.
+        #[cfg_attr(mutants, mutants::skip)]
         pub fn shutdown(&mut self) {
             let (next, should_stop) = self.lifecycle.request_shutdown();
             self.lifecycle = next;
@@ -4304,6 +4327,7 @@ mod tests {
 
         // Verify `BdevCacheDedupTracker` coalescing, threshold, range-cap, and drain behavior.
         assert_eq!(DEFAULT_BDEV_DEDUP_THRESHOLD_BYTES, 4 * 1024 * 1024);
+        assert_eq!(BDEV_DEDUP_MERGE_GAP_BYTES, 262_144);
         let mut tracker = BdevCacheDedupTracker::new(64 * 1024);
         assert!(tracker.record_committed_shared_read(0, 0).is_none());
         assert_eq!(tracker.pending_range_count(), 0);
@@ -4329,17 +4353,34 @@ mod tests {
                 (far_off, 64 * 1024)
             ]
         );
-        // Inserting an earlier range before an existing far range preserves sorted order.
+        // Inserting an earlier range before an existing far range preserves sorted order,
+        // and an earlier range separated by exactly `BDEV_DEDUP_MERGE_GAP_BYTES` merges (`<` vs `<=`).
         let mut sorted = BdevCacheDedupTracker::new(1024 * 1024);
+        let second_start = 4 * 1024 * 1024;
         assert!(
             sorted
-                .record_committed_shared_read(4 * 1024 * 1024, 4096)
+                .record_committed_shared_read(second_start, 4096)
                 .is_none()
         );
+        assert!(
+            sorted
+                .record_committed_shared_read(
+                    second_start - BDEV_DEDUP_MERGE_GAP_BYTES - 4096,
+                    4096
+                )
+                .is_none()
+        );
+        assert_eq!(sorted.pending_range_count(), 1);
         assert!(sorted.record_committed_shared_read(0, 4096).is_none());
         assert_eq!(
             sorted.take_pending(),
-            vec![(0, 4096), (4 * 1024 * 1024, 4096)]
+            vec![
+                (0, 4096),
+                (
+                    second_start - BDEV_DEDUP_MERGE_GAP_BYTES - 4096,
+                    BDEV_DEDUP_MERGE_GAP_BYTES + 8192
+                )
+            ]
         );
         // Range-cap flush at `MAX_TRACKED_DEDUP_RANGES` disjoint spans.
         let mut capped = BdevCacheDedupTracker::new(100 * 1024 * 1024);

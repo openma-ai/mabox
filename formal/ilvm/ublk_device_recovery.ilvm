@@ -33,6 +33,7 @@ state UblkRecoveryLifecycle {
   inflight_zc: u64 = 0,
   ever_killed_recycled_dev: bool = false,
   ever_del_with_bdev_open: bool = false,
+  ever_del_with_worker_open: bool = false,
   ever_illegal_transition: bool = false,
 }
 
@@ -60,11 +61,15 @@ effects {
     apply {
       if kernel_dev_alive && kernel_recovery_started && worker_ready {
         kernel_recovery_started = false;
+        bdev_fd_open = true;
         phase = Running;
       }
     };
   mutating stop_and_del_dev() -> ()
     apply {
+      if worker_ready {
+        ever_del_with_worker_open = true;
+      }
       worker_ready = false;
       kernel_recovery_started = false;
       kernel_dev_alive = false;
@@ -79,8 +84,9 @@ invariant INV_NEVER_KILL_RECYCLED_DEV "Stopped is strictly absorbing; shutdown/d
   ever_killed_recycled_dev == false
 }
 
-invariant INV_BDEV_FD_CLOSED_BEFORE_DEL_OR_DETACH "bdev_fd is closed strictly before DrainingForDetach, DetachedQuiesced, Recovering, Stopping, and Stopped" {
+invariant INV_BDEV_FD_CLOSED_BEFORE_DEL_OR_DETACH "bdev_fd and worker cdev are closed strictly before detach or DEL_DEV" {
   ever_del_with_bdev_open == false &&
+  ever_del_with_worker_open == false &&
   ((phase != Running) => bdev_fd_open == false)
 }
 
@@ -132,14 +138,12 @@ flow begin_detach_for_recovery() requires phase == Running && recovery_enabled =
     ever_illegal_transition = true;
     return Err("recovery_disabled");
   }
-  if bdev_fd_open {
-    @close_bdev_detach
-    perform close_bdev_fd() on {
-      Rejected | Ambiguous => {
-        return Err("bdev_close_retry");
-      }
-    };
-  }
+  @close_bdev_detach
+  perform close_bdev_fd() on {
+    Rejected | Ambiguous => {
+      return Err("bdev_close_retry");
+    }
+  };
   phase = DrainingForDetach;
   return Ok();
 }
@@ -201,26 +205,25 @@ flow complete_recovery() requires phase == Recovering && kernel_dev_alive == tru
   return Ok();
 }
 
-// Clean or forced shutdown: closes bdev_fd FIRST, enters Stopping, then issues
-// STOP_DEV + DEL_DEV. On Ambiguous (kernel may already have deleted & recycled
-// dev_id), latches Stopped fail-closed without acking clean deletion.
-flow shutdown_device() requires phase != Stopped && inflight_zc == 0 {
-  if phase == Stopped {
+// Clean shutdown of an active Running device: closes bdev_fd FIRST, enters
+// Stopping, stops worker/cdev, then issues STOP_DEV + DEL_DEV. On Ambiguous
+// (kernel may already have deleted & recycled dev_id), latches Stopped
+// fail-closed without acking clean deletion.
+flow shutdown_active() requires phase == Running && inflight_zc == 0 {
+  if phase != Running {
     ever_killed_recycled_dev = true;
-    return Err("already_stopped");
+    return Err("not_running");
   }
   if inflight_zc != 0 {
     ever_illegal_transition = true;
     return Err("zc_not_drained");
   }
-  if bdev_fd_open {
-    @close_bdev_shutdown
-    perform close_bdev_fd() on {
-      Rejected | Ambiguous => {
-        return Err("bdev_close_failed");
-      }
-    };
-  }
+  @close_bdev_shutdown
+  perform close_bdev_fd() on {
+    Rejected | Ambiguous => {
+      return Err("bdev_close_failed");
+    }
+  };
   if bdev_fd_open {
     ever_del_with_bdev_open = true;
     return Err("bdev_still_open");
@@ -240,6 +243,43 @@ flow shutdown_device() requires phase != Stopped && inflight_zc == 0 {
     Ambiguous => {
       phase = Stopped;
       return Err("del_dev_ambiguous_latched_stopped");
+    }
+  };
+  phase = Stopped;
+  shutdown_acked = true;
+  return Ok();
+}
+
+// Force-delete a draining, detached, recovering, or stopping device whose
+// bdev_fd is already closed (mirrors `force_delete_recovery_handle()`).
+flow force_delete_detached() requires (phase == DrainingForDetach || phase == DetachedQuiesced || phase == Recovering || phase == Stopping) && inflight_zc == 0 {
+  if phase == Running || phase == Stopped {
+    ever_killed_recycled_dev = true;
+    return Err("illegal_force_delete");
+  }
+  if inflight_zc != 0 {
+    ever_illegal_transition = true;
+    return Err("zc_not_drained");
+  }
+  if bdev_fd_open {
+    ever_del_with_bdev_open = true;
+    return Err("bdev_still_open");
+  }
+  phase = Stopping;
+  @quiesce_before_force_del
+  perform quiesce_and_close_cdev() on {
+    Rejected | Ambiguous => {
+      return Err("quiesce_force_del_retry");
+    }
+  };
+  @force_del
+  perform stop_and_del_dev() on {
+    Rejected => {
+      return Err("force_del_retry");
+    }
+    Ambiguous => {
+      phase = Stopped;
+      return Err("force_del_ambiguous_latched_stopped");
     }
   };
   phase = Stopped;

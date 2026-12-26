@@ -10492,6 +10492,7 @@ pub fn probe_firecracker_capabilities(firecracker_bin: &Path) -> FirecrackerCapa
 /// `.rodata` scans before appending `damon_reclaim.*` or `page_reporting.*`
 /// kernel command-line arguments.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+// fvdd:allow(multi-bool-struct) reason="Immutable read-only kernel .rodata feature-flag probe result, not a stateful FSM"
 pub struct KernelDamonCapabilities {
     /// `CONFIG_DAMON_RECLAIM=y` (`damon_reclaim.enabled\0` present in `.rodata`).
     pub damon_reclaim: bool,
@@ -10510,7 +10511,7 @@ fn probe_kernel_image_damon_reclaim(kernel_image: &Path) -> KernelDamonCapabilit
     const NEEDLE_DAMON_ENABLED: &[u8] = b"damon_reclaim.enabled\0";
     const NEEDLE_DAMON_SKIP_ANON: &[u8] = b"damon_reclaim.skip_anon\0";
     const NEEDLE_PAGE_REPORTING_ORDER: &[u8] = b"page_reporting.page_reporting_order\0";
-    const CHUNK_BYTES: usize = 256 * 1024;
+    const CHUNK_BYTES: usize = 262_144;
     const OVERLAP_BYTES: usize = 64;
 
     let Ok(mut file) = fs::File::open(kernel_image) else {
@@ -19666,6 +19667,7 @@ pub(crate) mod test_script_util {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn damon_reclaim_kernel_probe_and_monitor_region_formatting() {
         let root = std::env::temp_dir().join(format!(
             "mabox-damon-probe-{}-{}",
@@ -19698,10 +19700,15 @@ pub(crate) mod test_script_util {
         assert!(!caps61.skip_anon);
         assert!(caps61.page_reporting_order);
 
-        // Linux 6.12 kernel with skip_anon.
+        // Linux 6.12 kernel with all three needles placed in separate 256 KiB chunks
+        // (kills early-return `&&` -> `||` mutants across chunk boundaries).
         let k612 = root.join("vmlinux-6.12");
-        let mut bytes612 = bytes61;
+        let mut bytes612 = Vec::with_capacity(600 * 1024);
+        bytes612.extend_from_slice(b"damon_reclaim.enabled\0");
+        bytes612.resize(270 * 1024, 0);
         bytes612.extend_from_slice(b"damon_reclaim.skip_anon\0");
+        bytes612.resize(540 * 1024, 0);
+        bytes612.extend_from_slice(b"page_reporting.page_reporting_order\0");
         std::fs::write(&k612, &bytes612).expect("write 6.12");
         let caps612 = super::probe_kernel_image_damon_reclaim(&k612);
         assert!(caps612.damon_reclaim && caps612.skip_anon && caps612.page_reporting_order);
@@ -19721,8 +19728,16 @@ pub(crate) mod test_script_util {
             Some((4096, 5 * gib))
         );
         assert_eq!(
+            super::firecracker_damon_monitor_region(256 * 1024, "x86_64"),
+            Some((4096, (256 + 257) * gib))
+        );
+        assert_eq!(
             super::firecracker_damon_monitor_region(2048, "aarch64"),
             Some((2 * gib, 4 * gib))
+        );
+        assert_eq!(
+            super::firecracker_damon_monitor_region(256 * 1024, "aarch64"),
+            Some((2 * gib, (256 + 258) * gib))
         );
         assert_eq!(super::firecracker_damon_monitor_region(0, "x86_64"), None);
         assert_eq!(

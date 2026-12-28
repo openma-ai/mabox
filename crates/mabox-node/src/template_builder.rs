@@ -1476,9 +1476,11 @@ pub fn build_airgapped_oci_suffix_policy(
     spec: &TemplateSpec,
     init_path: Option<String>,
 ) -> SandboxPolicy {
+    // `SandboxPolicy::default()` already enforces `NetworkPolicy::default()`
+    // (`NetworkMode::Airgapped`, zero `virtio-net` NIC, zero `mabox-proxy`),
+    // zero secrets, and zero host mounts.
     SandboxPolicy {
         pool: spec.pool.clone(),
-        network: NetworkPolicy::default(),
         template_init_path: init_path,
         ..SandboxPolicy::default()
     }

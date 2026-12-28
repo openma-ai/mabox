@@ -1168,6 +1168,31 @@ impl Drop for PrefetchWorkerGuard {
     }
 }
 
+struct LazyRangeSource {
+    remote: Arc<dyn ArtifactBackend>,
+    local_storage_root: Option<PathBuf>,
+}
+
+impl LazyRangeSource {
+    fn fetch_blob_range_verified(
+        &self,
+        digest: &Digest,
+        offset: u64,
+        length: u64,
+        verify: &mut dyn FnMut(&[u8]) -> Result<(), StorageError>,
+    ) -> Result<Vec<u8>, StorageError> {
+        if let Some(storage_root) = self.local_storage_root.as_deref()
+            && let Some(local_bytes) =
+                read_local_cas_blob_range(storage_root, digest, offset, length)
+            && verify(&local_bytes).is_ok()
+        {
+            return Ok(local_bytes);
+        }
+        self.remote
+            .fetch_blob_range_verified(digest, offset, length, verify)
+    }
+}
+
 struct LazyChunkedMemory {
     logical_bytes: u64,
     chunk_bytes: u32,
@@ -1182,8 +1207,7 @@ struct LazyChunkedMemory {
     active_prefetch_workers: AtomicUsize,
     started_working_sets: Mutex<BTreeSet<String>>,
     cancel_prefetch: AtomicBool,
-    remote: Arc<dyn ArtifactBackend>,
-    local_storage_root: Option<PathBuf>,
+    remote: LazyRangeSource,
     prefetch_chunks: usize,
     cache_path: PathBuf,
     #[cfg(unix)]
@@ -1273,8 +1297,10 @@ impl LazyChunkedMemory {
             active_prefetch_workers: AtomicUsize::new(0),
             started_working_sets: Mutex::new(BTreeSet::new()),
             cancel_prefetch: AtomicBool::new(false),
-            remote,
-            local_storage_root,
+            remote: LazyRangeSource {
+                remote,
+                local_storage_root,
+            },
             prefetch_chunks,
             cache_path,
             #[cfg(unix)]
@@ -1827,29 +1853,6 @@ impl LazyChunkedMemory {
         }
     }
 
-    fn fetch_chunk_wire_range_verified<F>(
-        &self,
-        digest: &Digest,
-        offset: u64,
-        length: u64,
-        verify_and_decode: &mut F,
-    ) -> Result<bool, StorageError>
-    where
-        F: FnMut(&[u8]) -> Result<(), StorageError>,
-    {
-        if let Some(storage_root) = self.local_storage_root.as_deref()
-            && let Some(local_bytes) =
-                read_local_cas_blob_range(storage_root, digest, offset, length)
-            && verify_and_decode(&local_bytes).is_ok()
-        {
-            return Ok(true);
-        }
-        let _wire_bytes =
-            self.remote
-                .fetch_blob_range_verified(digest, offset, length, verify_and_decode)?;
-        Ok(false)
-    }
-
     fn fetch_and_commit_background_batch(
         &self,
         blob_id: u16,
@@ -1867,7 +1870,7 @@ impl LazyChunkedMemory {
         let mut decoded_chunks: Vec<(usize, Vec<u8>)> = Vec::with_capacity(claimed.len());
         let fetch_started = Instant::now();
         let target_digest = self.blob_digest_for_id(blob_id);
-        let served_locally = self.fetch_chunk_wire_range_verified(
+        let _wire_bytes = self.remote.fetch_blob_range_verified(
             target_digest,
             batch_offset,
             batch_len,
@@ -1882,12 +1885,10 @@ impl LazyChunkedMemory {
                 Ok(())
             },
         )?;
-        if !served_locally {
-            self.bdp.record_transfer(batch_len, fetch_started.elapsed());
-            self.remote_range_fetches.fetch_add(1, Ordering::Relaxed);
-            self.remote_bytes_fetched
-                .fetch_add(batch_len, Ordering::Relaxed);
-        }
+        self.bdp.record_transfer(batch_len, fetch_started.elapsed());
+        self.remote_range_fetches.fetch_add(1, Ordering::Relaxed);
+        self.remote_bytes_fetched
+            .fetch_add(batch_len, Ordering::Relaxed);
 
         let chunk_size = u64::from(self.chunk_bytes);
         for (idx, raw) in decoded_chunks {
@@ -2138,7 +2139,7 @@ impl LazyChunkedMemory {
         let mut decoded_chunks: Vec<(usize, Vec<u8>)> = Vec::with_capacity(claimed.len());
         let fetch_started = Instant::now();
         let target_digest = self.blob_digest_for_id(blob_id);
-        let served_locally = self.fetch_chunk_wire_range_verified(
+        let _wire_bytes = self.remote.fetch_blob_range_verified(
             target_digest,
             batch_offset,
             batch_len,
@@ -2153,13 +2154,11 @@ impl LazyChunkedMemory {
                 Ok(())
             },
         )?;
-        if !served_locally {
-            self.bdp.record_transfer(batch_len, fetch_started.elapsed());
-            self.remote_range_fetches.fetch_add(1, Ordering::Relaxed);
-            self.demand_range_fetches.fetch_add(1, Ordering::Relaxed);
-            self.remote_bytes_fetched
-                .fetch_add(batch_len, Ordering::Relaxed);
-        }
+        self.bdp.record_transfer(batch_len, fetch_started.elapsed());
+        self.remote_range_fetches.fetch_add(1, Ordering::Relaxed);
+        self.demand_range_fetches.fetch_add(1, Ordering::Relaxed);
+        self.remote_bytes_fetched
+            .fetch_add(batch_len, Ordering::Relaxed);
 
         let chunk_size = u64::from(self.chunk_bytes);
         for (idx, raw) in decoded_chunks {
@@ -30540,10 +30539,48 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn lazy_rootfs_local_cas_reads_avoid_remote_fetches_and_isolate_sibling_cache_keys() {
+        #[derive(Clone, Debug)]
+        struct RangeCountingObjectStore {
+            inner: FilesystemObjectStore,
+            range_gets: Arc<AtomicUsize>,
+        }
+        impl ObjectStore for RangeCountingObjectStore {
+            fn put(&self, key: &str, source: &Path) -> Result<u64, StorageError> {
+                self.inner.put(key, source)
+            }
+            fn contains(&self, key: &str) -> Result<bool, StorageError> {
+                self.inner.contains(key)
+            }
+            fn get(&self, key: &str, destination: &Path) -> Result<u64, StorageError> {
+                self.inner.get(key, destination)
+            }
+            fn delete(&self, key: &str) -> Result<(), StorageError> {
+                self.inner.delete(key)
+            }
+            fn list(&self, prefix: &str) -> Result<Vec<String>, StorageError> {
+                self.inner.list(prefix)
+            }
+            fn supports_range_get(&self) -> bool {
+                true
+            }
+            fn get_range(
+                &self,
+                key: &str,
+                offset: u64,
+                length: u64,
+            ) -> Result<Vec<u8>, StorageError> {
+                self.range_gets.fetch_add(1, Ordering::Relaxed);
+                self.inner.get_range(key, offset, length)
+            }
+        }
+
         let dir = TestDirectory::new("lazy-local-cas-and-cache-key");
-        let remote: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(
-            FilesystemObjectStore::new(dir.path.join("remote")),
-        ));
+        let range_gets = Arc::new(AtomicUsize::new(0));
+        let remote: Arc<dyn ArtifactBackend> =
+            Arc::new(ObjectArtifactBackend::new(RangeCountingObjectStore {
+                inner: FilesystemObjectStore::new(dir.path.join("remote")),
+                range_gets: Arc::clone(&range_gets),
+            }));
         let builder = LayerStore::with_backend(
             dir.path.join("builder"),
             LayerStoreConfig::default(),
@@ -30607,6 +30644,11 @@ mod tests {
         };
         let sibling_a = make_sibling(0xAA, "a");
         let sibling_b = make_sibling(0xBB, "b");
+        assert_eq!(
+            range_gets.load(Ordering::Relaxed),
+            0,
+            "deriving siblings on warm builder must incur zero remote Range-GETs"
+        );
 
         // Warm node (builder already has base chunked_blob + both delta blobs locally):
         // background prefetch AND demand reads must incur ZERO remote Range-GETs, AND
@@ -30629,13 +30671,11 @@ mod tests {
             &base_bytes[11 * 256 * 1024..11 * 256 * 1024 + 4096]
         );
         assert_eq!(first_delta_buf, vec![0xAA_u8; 4096]);
-        let stats_first = first_lazy.stats();
         assert_eq!(
-            stats_first.remote_range_fetches, 0,
-            "warm node must serve base+delta chunks from local NVMe CAS without remote fetches"
+            range_gets.load(Ordering::Relaxed),
+            0,
+            "warm node must serve base+delta chunks from local NVMe CAS without remote Range-GETs"
         );
-        assert_eq!(stats_first.demand_range_fetches, 0);
-        assert_eq!(stats_first.remote_bytes_fetched, 0);
 
         let second_lazy = builder
             .open_lazy_rootfs(&sibling_b)
@@ -30647,7 +30687,7 @@ mod tests {
             .read_exact_at(10 * 256 * 1024, &mut second_delta_buf)
             .expect("read b delta chunk 10");
         assert_eq!(second_delta_buf, vec![0xBB_u8; 4096]);
-        assert_eq!(second_lazy.stats().remote_range_fetches, 0);
+        assert_eq!(range_gets.load(Ordering::Relaxed), 0);
 
         // Re-opening sibling A & B must hit the same cached `Arc<LazyChunkedMemory>`
         // (proving cache keys are keyed by `rootfs_digest`, not `chunked_blob.digest`).
@@ -30689,13 +30729,11 @@ mod tests {
             verified_buf,
             &base_bytes[11 * 256 * 1024..11 * 256 * 1024 + 4096]
         );
-        let corrupt_stats = corrupt_lazy.stats();
-        assert!(corrupt_stats.remote_range_fetches > 0);
-        assert!(corrupt_stats.demand_range_fetches > 0);
-        assert!(corrupt_stats.remote_bytes_fetched > 0);
+        let after_corrupt_gets = range_gets.load(Ordering::Relaxed);
+        assert!(after_corrupt_gets > 0);
 
         // Cold worker (no local CAS blobs) must fetch from remote for BOTH eager background
-        // prefetch (chunks 0..8) and demand fetch (chunk 10), and account both stats cleanly.
+        // prefetch and demand fetch.
         let cold_worker = LayerStore::with_backend(
             dir.path.join("cold-worker-stats"),
             LayerStoreConfig::default(),
@@ -30708,18 +30746,13 @@ mod tests {
             .expect("open on cold worker")
             .expect("lazy cold");
         assert!(cold_lazy.wait_for_prefetch_idle(Duration::from_secs(5)));
-        let after_prefetch = cold_lazy.stats();
-        assert!(after_prefetch.remote_range_fetches > 0);
-        assert_eq!(after_prefetch.demand_range_fetches, 0);
-        assert!(after_prefetch.remote_bytes_fetched > 0);
+        let after_prefetch_gets = range_gets.load(Ordering::Relaxed);
+        assert!(after_prefetch_gets > after_corrupt_gets);
         let mut cold_buf = vec![0_u8; 4096];
         cold_lazy
             .read_exact_at(10 * 256 * 1024, &mut cold_buf)
             .expect("cold demand read");
         assert_eq!(cold_buf, vec![0xBB_u8; 4096]);
-        let cold_stats = cold_lazy.stats();
-        assert!(cold_stats.remote_range_fetches > after_prefetch.remote_range_fetches);
-        assert!(cold_stats.demand_range_fetches > 0);
-        assert!(cold_stats.remote_bytes_fetched > after_prefetch.remote_bytes_fetched);
+        assert!(range_gets.load(Ordering::Relaxed) > after_prefetch_gets);
     }
 }

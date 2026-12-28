@@ -7083,6 +7083,14 @@ impl FirecrackerRuntime {
         Ok(())
     }
 
+    fn should_try_ublk_lazy_rootfs(
+        ublk_enabled: bool,
+        ublk_supported: bool,
+        has_local_blob: bool,
+    ) -> bool {
+        ublk_enabled && ublk_supported && !has_local_blob
+    }
+
     fn ublk_allows_disk_size(disk_size_mib: Option<u32>, logical_bytes: u64) -> bool {
         disk_size_mib.is_none_or(|mib| u64::from(mib) * 1024 * 1024 <= logical_bytes)
     }
@@ -8946,13 +8954,18 @@ impl RuntimeControl for FirecrackerRuntime {
         let mut ublk_rootfs: Option<ActiveUblkRootfs> = None;
         let (base_blob, writable_rootfs) = if let Some(parsed) = parse_cas_ref(&spec.image_ref) {
             let digest = parsed.map_err(FirecrackerRuntimeError::Storage)?;
-            let try_ublk = self.config.ublk_lazy_rootfs
-                && mabox_ublk::is_ublk_supported()
-                && !self.storage.has_local_blob(&digest);
+            let try_ublk = Self::should_try_ublk_lazy_rootfs(
+                self.config.ublk_lazy_rootfs,
+                mabox_ublk::is_ublk_supported(),
+                self.storage.has_local_blob(&digest),
+            );
             let mut ublk_ready: Option<(mabox_storage::BlobRef, PathBuf, ActiveUblkRootfs)> = None;
             if try_ublk
-                && let Ok(Some(lazy_rootfs)) = self.storage.open_lazy_rootfs(&digest)
-                && Self::ublk_allows_disk_size(policy.disk_size_mib, lazy_rootfs.logical_bytes())
+                && let Ok(Some(lazy_rootfs)) = self.storage.open_lazy_rootfs(&digest).map(|opt| {
+                    opt.filter(|r| {
+                        Self::ublk_allows_disk_size(policy.disk_size_mib, r.logical_bytes())
+                    })
+                })
                 && fs::create_dir_all(&sandbox_dir).is_ok()
             {
                 let overlay_path = sandbox_dir.join("cow.overlay");
@@ -20624,6 +20637,21 @@ pub(crate) mod test_script_util {
     #[test]
     fn ublk_allows_disk_size_enforces_exact_logical_ceiling() {
         const MIB: u64 = 1024 * 1024;
+        assert!(crate::FirecrackerRuntime::should_try_ublk_lazy_rootfs(
+            true, true, false
+        ));
+        assert!(!crate::FirecrackerRuntime::should_try_ublk_lazy_rootfs(
+            false, true, false
+        ));
+        assert!(!crate::FirecrackerRuntime::should_try_ublk_lazy_rootfs(
+            true, false, false
+        ));
+        assert!(!crate::FirecrackerRuntime::should_try_ublk_lazy_rootfs(
+            true, true, true
+        ));
+        assert!(!crate::FirecrackerRuntime::should_try_ublk_lazy_rootfs(
+            false, false, false
+        ));
         assert!(crate::FirecrackerRuntime::ublk_allows_disk_size(None, 0));
         assert!(crate::FirecrackerRuntime::ublk_allows_disk_size(Some(0), 0));
         assert!(!crate::FirecrackerRuntime::ublk_allows_disk_size(

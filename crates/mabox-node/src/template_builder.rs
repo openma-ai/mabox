@@ -20,13 +20,16 @@ use mabox_core::fsm::flat_rootfs_gc::{GdsfGhostRing, compute_gdsf_priority};
 use mabox_core::fsm::node::GpuCheckpointCompatSpec;
 use mabox_core::fsm::template_build::find_longest_cached_prefix_index;
 use mabox_oci::{
-    BuiltOciRootfs, ErofsPackOptions, Ext4PackOptions, GUEST_INIT_PATH, OciBuildRequest,
-    OciImageConfig, OciPlatform, OciRegistryClient, OciSource, RegistryAuth, base64_decode,
+    BuiltOciRootfs, ErofsPackOptions, Ext4PackOptions, Ext4PackResult, GUEST_INIT_PATH,
+    OciBuildRequest, OciImageConfig, OciLayerDescriptor, OciPlatform, OciRegistryClient, OciSource,
+    PulledLayer, PulledOciManifestPlan, RegistryAuth, UnpackReport, base64_decode,
     build_rootfs_from_oci, compute_step_cache_key, default_oci_cache_dir,
+    pack_oci_prefix_base_ext4,
 };
 use mabox_storage::{
     CheckpointManifest, DEFAULT_ROOTFS_WORKING_SET_MAX_BYTES, DEFAULT_WORKING_SET_MAX_BYTES,
-    Digest, LayerStore, WorkingSetProfile,
+    Digest, DiskDeltaRef, LayerStore, OCI_PREFIX_INDEX_SCHEMA_VERSION, OciPrefixIndexEntry,
+    WorkingSetProfile,
 };
 use serde::{Deserialize, Serialize};
 
@@ -517,6 +520,7 @@ pub fn oci_config_to_metadata(cfg: &OciImageConfig) -> TemplateOciMetadata {
         user: cfg.user.clone(),
         entrypoint: cfg.entrypoint.clone(),
         cmd: cfg.cmd.clone(),
+        rootfs_diff_ids: cfg.rootfs_diff_ids.clone(),
     }
 }
 
@@ -677,6 +681,31 @@ pub const DEFAULT_MAX_CACHED_BASE_ROOTFS: usize = 128;
 pub const DEFAULT_MAX_CACHED_STEP_CHECKPOINTS: usize = 512;
 pub const DEFAULT_MAX_CACHED_FULL_BUILDS: usize = 256;
 
+/// Cached pure-disk OCI `rootfs.diff_ids` prefix `Base ext4` lookup entry
+/// (ADR-024 / Issue #97).
+///
+/// Stores ONLY immutable disk `RootfsChunkIndex` pointers (never VM memory
+/// snapshots). Evicting this lookup entry via GDSF never deletes live blobs.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CachedOciPrefixEntry {
+    pub prefix_key: String,
+    pub diff_ids: Vec<String>,
+    pub rootfs_digest: String,
+    pub logical_bytes: u64,
+    #[serde(default)]
+    pub chain_depth: u16,
+    #[serde(default)]
+    pub accumulated_dead_bytes: u64,
+    #[serde(default)]
+    pub oci_metadata: TemplateOciMetadata,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub init_path: Option<String>,
+    pub last_used_unix_ms: u64,
+}
+
+const DEFAULT_MAX_CACHED_OCI_PREFIXES: usize = 256;
+const DEFAULT_MAX_OBSERVED_OCI_DIFF_IDS: usize = 512;
+
 /// Cached deterministic OCI base `ext4`/`erofs` rootfs entry (ADR-024 Phase 2).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CachedBaseRootfsEntry {
@@ -780,6 +809,13 @@ const DEFAULT_MAX_GHOST_EVICTIONS: usize = 512;
 pub struct TemplateBuildCacheIndex {
     #[serde(default)]
     pub base_rootfs: BTreeMap<String, CachedBaseRootfsEntry>,
+    /// Pure-disk OCI `rootfs.diff_ids` Longest Common Prefix (LCP) index (#97).
+    #[serde(default)]
+    pub oci_prefixes: BTreeMap<String, CachedOciPrefixEntry>,
+    /// Bounded FIFO history of observed external OCI `rootfs.diff_ids`
+    /// sequences powering 2-competitive online sibling prefix discovery (#97).
+    #[serde(default)]
+    pub observed_oci_diff_ids: Vec<Vec<String>>,
     #[serde(default)]
     pub step_checkpoints: BTreeMap<String, CachedStepCheckpointEntry>,
     #[serde(default)]
@@ -904,8 +940,109 @@ impl TemplateBuildCacheIndex {
         );
     }
 
-    /// Looks up a cached OCI base rootfs entry and verifies its CAS blob is
-    /// still resolvable in `storage` (purging stale entries fail-closed).
+    /// Cost-aware GDSF insertion for pure-disk OCI `diff_ids` prefix entries (#97).
+    ///
+    /// Evicts ONLY lookup entries exceeding `DEFAULT_MAX_CACHED_OCI_PREFIXES`
+    /// (never deleting live CAS or remote blobs referenced by templates/VMs).
+    pub fn put_oci_prefix_with_cost(
+        &mut self,
+        key: String,
+        entry: CachedOciPrefixEntry,
+        rebuild_cost_ms: u64,
+        size_bytes: u64,
+    ) {
+        self.record_gdsf_insert(&key, rebuild_cost_ms, size_bytes);
+        self.oci_prefixes.insert(key, entry);
+        Self::prune_gdsf_map(
+            &mut self.oci_prefixes,
+            &mut self.gdsf_meta,
+            &mut self.gdsf_inflation_l,
+            &mut self.ghost_evictions,
+            DEFAULT_MAX_CACHED_OCI_PREFIXES,
+            |e| e.last_used_unix_ms,
+        );
+    }
+
+    /// Records an observed external OCI `rootfs.diff_ids` sequence in the
+    /// bounded FIFO sibling-discovery ring (`DEFAULT_MAX_OBSERVED_OCI_DIFF_IDS`) (#97).
+    pub fn record_observed_oci_diff_ids(&mut self, diff_ids: Vec<String>) {
+        if diff_ids.is_empty() {
+            return;
+        }
+        if let Some(pos) = self
+            .observed_oci_diff_ids
+            .iter()
+            .position(|existing| existing == &diff_ids)
+        {
+            self.observed_oci_diff_ids.remove(pos);
+        }
+        while self.observed_oci_diff_ids.len() >= DEFAULT_MAX_OBSERVED_OCI_DIFF_IDS {
+            self.observed_oci_diff_ids.remove(0);
+        }
+        self.observed_oci_diff_ids.push(diff_ids);
+    }
+
+    /// Looks up a pure-disk OCI `diff_ids` prefix entry locally first and then
+    /// falls back to the cluster-shared remote `OciPrefixIndexEntry` in
+    /// `storage`, verifying its `RootfsChunkIndex` / CAS blob is resolvable
+    /// (purging stale index entries fail-closed) (#97).
+    pub fn lookup_verified_oci_prefix(
+        &mut self,
+        storage: &LayerStore,
+        key: &str,
+        now_unix_ms: u64,
+    ) -> Option<CachedOciPrefixEntry> {
+        let local_candidate = self.oci_prefixes.get(key).cloned();
+        let entry = if let Some(candidate) = local_candidate {
+            candidate
+        } else if let Ok(Some(remote_entry)) = storage.fetch_oci_prefix_entry(key) {
+            let hydrated = CachedOciPrefixEntry {
+                prefix_key: remote_entry.prefix_key,
+                diff_ids: remote_entry.diff_ids,
+                rootfs_digest: remote_entry.rootfs_digest.as_str().to_owned(),
+                logical_bytes: remote_entry.logical_bytes,
+                chain_depth: remote_entry.chain_depth,
+                accumulated_dead_bytes: remote_entry.accumulated_dead_bytes,
+                oci_metadata: TemplateOciMetadata::default(),
+                init_path: Some(default_oci_init_path()),
+                last_used_unix_ms: now_unix_ms,
+            };
+            self.put_oci_prefix_with_cost(
+                key.to_owned(),
+                hydrated.clone(),
+                5_000,
+                hydrated.logical_bytes.max(4096),
+            );
+            hydrated
+        } else {
+            self.record_miss_and_ghost(TemplateCacheTier::OciBase, key);
+            return None;
+        };
+
+        let Ok(digest) = Digest::parse(&entry.rootfs_digest) else {
+            self.oci_prefixes.remove(key);
+            self.remove_gdsf_meta_if_unreferenced(key);
+            self.record_miss_and_ghost(TemplateCacheTier::OciBase, key);
+            return None;
+        };
+        if !storage.has_resolvable_rootfs(&digest) {
+            self.oci_prefixes.remove(key);
+            self.remove_gdsf_meta_if_unreferenced(key);
+            self.record_miss_and_ghost(TemplateCacheTier::OciBase, key);
+            return None;
+        }
+        self.record_gdsf_hit(key);
+        record_template_cache_lookup(TemplateCacheTier::OciBase, true);
+        if let Some(slot) = self.oci_prefixes.get_mut(key) {
+            slot.last_used_unix_ms = now_unix_ms;
+            return Some(slot.clone());
+        }
+        Some(entry)
+    }
+
+    /// Looks up a cached OCI base rootfs entry and verifies its CAS blob or
+    /// multi-blob `RootfsChunkIndex` is still resolvable in `storage`
+    /// (purging stale entries fail-closed).
     pub fn lookup_verified_base(
         &mut self,
         storage: &LayerStore,
@@ -922,7 +1059,7 @@ impl TemplateBuildCacheIndex {
             self.record_miss_and_ghost(TemplateCacheTier::OciBase, key);
             return None;
         };
-        if storage.ensure_blob_local(&digest).is_err() {
+        if !storage.has_resolvable_rootfs(&digest) {
             self.base_rootfs.remove(key);
             self.remove_gdsf_meta_if_unreferenced(key);
             self.record_miss_and_ghost(TemplateCacheTier::OciBase, key);
@@ -936,8 +1073,8 @@ impl TemplateBuildCacheIndex {
     }
 
     /// Looks up a tenant-scoped `full_cache_key` hit and verifies every
-    /// referenced CAS blob and Golden Snapshot checkpoint still exists in
-    /// `storage`.
+    /// referenced CAS blob / `RootfsChunkIndex` and Golden Snapshot checkpoint
+    /// still exists in `storage`.
     pub fn lookup_verified_full(
         &mut self,
         storage: &LayerStore,
@@ -960,7 +1097,7 @@ impl TemplateBuildCacheIndex {
                 self.record_miss_and_ghost(TemplateCacheTier::FullBuild, full_key);
                 return None;
             };
-            if storage.ensure_blob_local(&digest).is_err() {
+            if !storage.has_resolvable_rootfs(&digest) {
                 self.full_builds.remove(full_key);
                 self.remove_gdsf_meta_if_unreferenced(full_key);
                 self.record_miss_and_ghost(TemplateCacheTier::FullBuild, full_key);
@@ -1104,6 +1241,7 @@ impl TemplateBuildCacheIndex {
 
     fn remove_gdsf_meta_if_unreferenced(&mut self, key: &str) {
         if !self.base_rootfs.contains_key(key)
+            && !self.oci_prefixes.contains_key(key)
             && !self.step_checkpoints.contains_key(key)
             && !self.full_builds.contains_key(key)
         {
@@ -1194,7 +1332,7 @@ pub fn protect_parent_template_artifacts(
     if let Some(raw) = parent.rootfs_digest.as_deref()
         && let Ok(digest) = Digest::parse(raw)
     {
-        protected.push(digest);
+        protected.extend(storage.referenced_rootfs_blob_digests(&digest));
     }
     if let Some(raw) = parent.erofs_digest.as_deref()
         && let Ok(digest) = Digest::parse(raw)
@@ -1204,7 +1342,7 @@ pub fn protect_parent_template_artifacts(
     if let Some(golden) = parent.golden_snapshot_for_compat(host_compat_class_id)
         && let Ok(manifest) = storage.load_checkpoint(&golden.source_sandbox, &golden.checkpoint_id)
     {
-        protected.push(manifest.base_layer.digest.clone());
+        protected.extend(storage.referenced_rootfs_blob_digests(&manifest.base_layer.digest));
         if let Some(delta) = &manifest.writable_delta
             && let Some(packed) = &delta.packed_blob
         {
@@ -1327,6 +1465,170 @@ pub fn build_isolated_incremental_build_policy_for_host(
     policy.restore_mode = RestoreMode::Disk;
     policy.disk_size_mib = spec.disk_size_mib;
     policy
+}
+
+/// Constructs a strictly **airgapped** build-time [`SandboxPolicy`] used when
+/// unpacking untrusted OCI suffix layers inside an isolated ephemeral build VM
+/// (`INV-S29`, Issue #97): `default_egress = Deny`, empty `allowed_hosts`,
+/// zero secrets, zero host mounts.
+#[must_use]
+pub fn build_airgapped_oci_suffix_policy(
+    spec: &TemplateSpec,
+    init_path: Option<String>,
+) -> SandboxPolicy {
+    let network = NetworkPolicy {
+        default_egress: NetworkAction::Deny,
+        ..NetworkPolicy::default()
+    };
+    SandboxPolicy {
+        pool: spec.pool.clone(),
+        network,
+        template_init_path: init_path,
+        ..SandboxPolicy::default()
+    }
+}
+
+/// Computes the deterministic content-addressed logical [`Digest`] for a
+/// derived multi-blob flat [`mabox_storage::RootfsChunkIndex`] produced by
+/// applying `delta` on top of `parent_rootfs_digest` (#97).
+#[must_use]
+pub fn compute_derived_flat_rootfs_digest(
+    parent_rootfs_digest: &Digest,
+    delta: &DiskDeltaRef,
+    target_diff_ids: &[String],
+) -> Digest {
+    let delta_seed = delta
+        .packed_blob
+        .as_ref()
+        .map_or("empty", |b| b.digest.as_str());
+    let mut payload = format!(
+        "mabox-oci-flat-rootfs-v1\0parent={}\0delta={delta_seed}\0logical={}\0extents={}",
+        parent_rootfs_digest.as_str(),
+        delta.logical_bytes,
+        delta.extents.len()
+    );
+    for id in target_diff_ids {
+        payload.push('\0');
+        payload.push_str(id);
+    }
+    Digest::from_bytes(payload.as_bytes())
+}
+
+/// Builds a cluster-shared [`OciPrefixIndexEntry`] from a cached prefix entry (#97).
+#[must_use]
+pub fn to_remote_oci_prefix_entry(entry: &CachedOciPrefixEntry) -> Option<OciPrefixIndexEntry> {
+    let digest = Digest::parse(&entry.rootfs_digest).ok()?;
+    Some(OciPrefixIndexEntry {
+        schema_version: OCI_PREFIX_INDEX_SCHEMA_VERSION,
+        prefix_key: entry.prefix_key.clone(),
+        diff_ids: entry.diff_ids.clone(),
+        rootfs_digest: digest,
+        logical_bytes: entry.logical_bytes,
+        chain_depth: entry.chain_depth,
+        accumulated_dead_bytes: entry.accumulated_dead_bytes,
+        updated_unix_ms: entry.last_used_unix_ms,
+    })
+}
+
+fn resolve_oci_source_and_auth(
+    spec: &TemplateSpec,
+) -> Result<(OciSource, OciPlatform, RegistryAuth), String> {
+    let source = OciSource::parse(&spec.base_image).map_err(|e| e.to_string())?;
+    let platform = OciPlatform::linux_for_arch(&spec.arch).map_err(|e| e.to_string())?;
+    let auth = match spec.registry_auth_ref.as_deref() {
+        Some(secret_ref) => RegistryAuth::from_secret_ref(secret_ref).map_err(|e| e.to_string())?,
+        None => match &source {
+            OciSource::Registry(img) => {
+                RegistryAuth::from_docker_config(&img.registry).unwrap_or(RegistryAuth::Anonymous)
+            }
+            OciSource::LocalLayout { .. } => RegistryAuth::Anonymous,
+        },
+    };
+    Ok((source, platform, auth))
+}
+
+/// Resolves an OCI image's platform manifest and `config.json` (including
+/// `rootfs.diff_ids` and layer descriptors) synchronously WITHOUT downloading
+/// layer blobs yet (#97).
+///
+/// # Errors
+///
+/// Returns an error string on reference, auth, registry, or platform failure.
+pub fn resolve_oci_image_plan_blocking(
+    spec: &TemplateSpec,
+    cache_dir: Option<PathBuf>,
+) -> Result<PulledOciManifestPlan, String> {
+    let (source, platform, auth) = resolve_oci_source_and_auth(spec)?;
+    let effective_cache_dir = cache_dir.unwrap_or_else(default_oci_cache_dir);
+    let client = OciRegistryClient::new(effective_cache_dir).map_err(|e| e.to_string())?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("failed to build tokio runtime for OCI plan: {e}"))?;
+    rt.block_on(client.resolve_image_plan(&source, &platform, &auth))
+        .map_err(|e| e.to_string())
+}
+
+/// Downloads/verifies ONLY the specified OCI layer descriptors synchronously (#97).
+///
+/// # Errors
+///
+/// Returns an error string on download or SHA-256 verification failure.
+pub fn pull_oci_layer_descriptors_blocking(
+    spec: &TemplateSpec,
+    descriptors: &[OciLayerDescriptor],
+    cache_dir: Option<PathBuf>,
+) -> Result<Vec<PulledLayer>, String> {
+    let (source, _platform, auth) = resolve_oci_source_and_auth(spec)?;
+    let effective_cache_dir = cache_dir.unwrap_or_else(default_oci_cache_dir);
+    let client = OciRegistryClient::new(effective_cache_dir).map_err(|e| e.to_string())?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("failed to build tokio runtime for OCI layer pull: {e}"))?;
+    rt.block_on(client.pull_layer_descriptors(&source, &auth, descriptors))
+        .map_err(|e| e.to_string())
+}
+
+/// Computes [`Ext4PackOptions`] for a shared OCI prefix `Base ext4` (#97).
+///
+/// When `spec.disk_size_mib` is omitted, reserves `2048 MiB` of sparse virtual
+/// headroom so arbitrary suffix layers fit cleanly without hitting `-ENOSPC`;
+/// all-zero ext4 blocks cost 0 wire/OSS bytes in `RootfsChunkIndex`.
+#[must_use]
+pub fn oci_prefix_ext4_pack_options(spec: &TemplateSpec) -> Ext4PackOptions {
+    let mut ext4_options = Ext4PackOptions {
+        size_mib: spec.disk_size_mib,
+        ..Ext4PackOptions::default()
+    };
+    if ext4_options.size_mib.is_none() {
+        ext4_options.headroom_mib = ext4_options.headroom_mib.max(2048);
+    }
+    ext4_options
+}
+
+/// Packs a deterministic pure-disk `Base ext4` from `prefix_layers` (`0..k`)
+/// with `mabox-guest-agent` injected (#97).
+///
+/// # Errors
+///
+/// Returns an error string on unpack, runtime injection, or `mke2fs` failure.
+pub fn pack_oci_prefix_base_ext4_blocking(
+    prefix_layers: &[PulledLayer],
+    config: &OciImageConfig,
+    work_dir: &Path,
+    spec: &TemplateSpec,
+) -> Result<(UnpackReport, Ext4PackResult, String), String> {
+    let guest_agent_bin = discover_guest_agent_bin();
+    let ext4_options = oci_prefix_ext4_pack_options(spec);
+    pack_oci_prefix_base_ext4(
+        prefix_layers,
+        config,
+        guest_agent_bin.as_deref(),
+        work_dir,
+        &ext4_options,
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// Resolves an OCI base image's canonical manifest digest (`sha256:...`)
@@ -3344,5 +3646,305 @@ mod tests {
         )
         .expect("running sandbox becomes ready");
         assert!(req_id > before);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn issue_97_oci_prefix_cache_gdsf_remote_hydration_observed_ring_and_airgap_policy() {
+        use std::sync::Arc;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use mabox_control::{NetworkAction, NetworkMode, TemplateSpec};
+        use mabox_storage::{
+            ArtifactBackend, DiskDeltaExtent, DiskDeltaRef, FilesystemObjectStore, LayerStore,
+            LayerStoreConfig, ObjectArtifactBackend,
+        };
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!(
+            "mabox-tmpl-oci-prefix-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let remote: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(
+            FilesystemObjectStore::new(root.join("remote")),
+        ));
+        let worker_a = LayerStore::with_backend(
+            root.join("worker-a"),
+            LayerStoreConfig::default(),
+            Arc::clone(&remote),
+        )
+        .with_chunked_lazy_rootfs(true)
+        .with_rootfs_chunk_min_bytes(256 * 1024);
+        let worker_b = LayerStore::with_backend(
+            root.join("worker-b"),
+            LayerStoreConfig::default(),
+            Arc::clone(&remote),
+        )
+        .with_chunked_lazy_rootfs(true);
+
+        // Publish a pure-disk base + multi-blob derived flat view on worker A.
+        let mut base_bytes = vec![0_u8; 512 * 1024];
+        base_bytes[..4096].fill(0x55);
+        let base_path = root.join("base.ext4");
+        std::fs::write(&base_path, &base_bytes).expect("write base");
+        let base_blob = worker_a.put_file(&base_path).expect("put base");
+        worker_a
+            .build_and_publish_rootfs_chunk_index(&base_blob.digest)
+            .expect("publish chunk idx");
+
+        let d_path = root.join("delta.bin");
+        std::fs::write(&d_path, vec![0xAA_u8; 4096]).expect("write delta");
+        let d_blob = worker_a.put_file(&d_path).expect("put delta");
+        let delta = DiskDeltaRef {
+            logical_bytes: base_bytes.len() as u64,
+            block_bytes: 4096,
+            packed_blob: Some(d_blob),
+            extents: vec![DiskDeltaExtent {
+                offset_bytes: 256 * 1024,
+                length_bytes: 4096,
+                blob_offset_bytes: 0,
+            }],
+        };
+        let target_diff_ids = vec!["sha256:l0".to_owned(), "sha256:l1".to_owned()];
+        let derived_digest =
+            super::compute_derived_flat_rootfs_digest(&base_blob.digest, &delta, &target_diff_ids);
+        let derived_digest_other = super::compute_derived_flat_rootfs_digest(
+            &base_blob.digest,
+            &delta,
+            &["sha256:l0".to_owned(), "sha256:l2".to_owned()],
+        );
+        assert_ne!(derived_digest, derived_digest_other);
+        let derived = worker_a
+            .derive_multi_blob_rootfs_chunk_index_with_report(
+                &base_blob.digest,
+                &derived_digest,
+                &delta,
+                16,
+                0,
+            )
+            .expect("derive")
+            .expect("derived view");
+
+        let prefix_entry = super::CachedOciPrefixEntry {
+            prefix_key: "cafebabe00112233".to_owned(),
+            diff_ids: target_diff_ids.clone(),
+            rootfs_digest: derived_digest.as_str().to_owned(),
+            logical_bytes: base_bytes.len() as u64,
+            chain_depth: derived.index.chunk_index.chain_depth,
+            accumulated_dead_bytes: derived.index.chunk_index.accumulated_dead_bytes,
+            oci_metadata: super::TemplateOciMetadata::default(),
+            init_path: Some("/sbin/mabox-init".to_owned()),
+            last_used_unix_ms: 1_000,
+        };
+        let remote_entry =
+            super::to_remote_oci_prefix_entry(&prefix_entry).expect("valid remote entry");
+        worker_a
+            .publish_oci_prefix_entry(&remote_entry)
+            .expect("publish remote prefix");
+
+        // Cold worker B has empty local cache, hydrates prefix from remote OSS, and verifies
+        // the derived multi-blob RootfsChunkIndex without any monolithic raw blob!
+        let mut cache_b = super::TemplateBuildCacheIndex::default();
+        let hydrated = cache_b
+            .lookup_verified_oci_prefix(&worker_b, "cafebabe00112233", 2_000)
+            .expect("worker B must hydrate remote OCI prefix");
+        assert_eq!(hydrated.rootfs_digest, derived_digest.as_str());
+        assert_eq!(hydrated.last_used_unix_ms, 2_000);
+        assert!(cache_b.oci_prefixes.contains_key("cafebabe00112233"));
+        // Live oci_prefixes entry retains its GDSF metadata when absent from other tiers.
+        assert!(cache_b.gdsf_meta.contains_key("cafebabe00112233"));
+        cache_b.remove_gdsf_meta_if_unreferenced("cafebabe00112233");
+        assert!(cache_b.gdsf_meta.contains_key("cafebabe00112233"));
+
+        // Stale/corrupt local prefix entry is purged fail-closed.
+        let mut stale = prefix_entry.clone();
+        stale.prefix_key = "dead000011112222".to_owned();
+        stale.rootfs_digest = "0".repeat(64);
+        cache_b.put_oci_prefix_with_cost(stale.prefix_key.clone(), stale, 100, 4096);
+        assert!(
+            cache_b
+                .lookup_verified_oci_prefix(&worker_b, "dead000011112222", 3_000)
+                .is_none()
+        );
+        assert!(!cache_b.oci_prefixes.contains_key("dead000011112222"));
+        assert!(!cache_b.gdsf_meta.contains_key("dead000011112222"));
+
+        // Observed diff_ids ring deduplicates, preserves recency order, and enforces capacity.
+        cache_b.record_observed_oci_diff_ids(Vec::new());
+        assert_eq!(cache_b.observed_oci_diff_ids.len(), 0);
+        cache_b.record_observed_oci_diff_ids(vec!["sha256:a".to_owned()]);
+        cache_b.record_observed_oci_diff_ids(vec!["sha256:b".to_owned()]);
+        cache_b.record_observed_oci_diff_ids(vec!["sha256:a".to_owned()]);
+        assert_eq!(
+            cache_b.observed_oci_diff_ids,
+            vec![vec!["sha256:b".to_owned()], vec!["sha256:a".to_owned()]]
+        );
+        for i in 0..520_u32 {
+            cache_b.record_observed_oci_diff_ids(vec![format!("sha256:seq-{i}")]);
+        }
+        assert_eq!(cache_b.observed_oci_diff_ids.len(), 512);
+        assert_eq!(
+            cache_b.observed_oci_diff_ids[0],
+            vec!["sha256:seq-8".to_owned()]
+        );
+
+        // Airgapped OCI suffix policy drops build_network_allowed_hosts and stays Airgapped (INV-S29).
+        let spec = TemplateSpec {
+            base_image: "ghcr.io/org/app:v1".to_owned(),
+            base_template_id: None,
+            isolation_class: None,
+            steps: Vec::new(),
+            vcpu_count: 1,
+            memory_mib: 512,
+            disk_size_mib: Some(1024),
+            arch: "amd64".to_owned(),
+            pool: "custom-pool".to_owned(),
+            build_network_allowed_hosts: vec!["pypi.org".to_owned()],
+            registry_auth_ref: Some("env://SECRET".to_owned()),
+            bake_snapshot: false,
+            profile: Some("prod-prof".to_owned()),
+            harness: None,
+            auto_prewarm: false,
+            prewarm_replicas: None,
+            gpu_count: 0,
+            dockerfile: None,
+        };
+        let suffix_policy =
+            super::build_airgapped_oci_suffix_policy(&spec, Some("/sbin/mabox-init".to_owned()));
+        assert_eq!(suffix_policy.network.mode, NetworkMode::Airgapped);
+        assert_eq!(suffix_policy.network.default_ingress, NetworkAction::Deny);
+        assert_eq!(suffix_policy.network.default_egress, NetworkAction::Deny);
+        assert!(!suffix_policy.network.allow_private_ips);
+        assert_eq!(suffix_policy.network.rules.len(), 0);
+        assert_eq!(suffix_policy.network.allowed_hosts.len(), 0);
+        assert_eq!(suffix_policy.secrets.len(), 0);
+        assert_eq!(suffix_policy.mounts.len(), 0);
+        assert!(suffix_policy.profile.is_none());
+        assert_eq!(suffix_policy.pool, "custom-pool");
+        assert_eq!(
+            suffix_policy.template_init_path.as_deref(),
+            Some("/sbin/mabox-init")
+        );
+        assert!(suffix_policy.disk_size_mib.is_none());
+
+        // `oci_prefix_ext4_pack_options` honors explicit `disk_size_mib` and sets 2048 MiB sparse
+        // headroom when `disk_size_mib` is omitted.
+        let explicit_opts = super::oci_prefix_ext4_pack_options(&spec);
+        assert_eq!(explicit_opts.size_mib, Some(1024));
+        let mut auto_spec = spec.clone();
+        auto_spec.disk_size_mib = None;
+        let auto_opts = super::oci_prefix_ext4_pack_options(&auto_spec);
+        assert_eq!(auto_opts.size_mib, None);
+        assert!(auto_opts.headroom_mib >= 2048);
+
+        // Blocking OCI plan + selective layer descriptor pull against a local `oci-layout://`.
+        let layout_dir = root.join("oci-layout");
+        let blobs_dir = layout_dir.join("blobs/sha256");
+        std::fs::create_dir_all(&blobs_dir).expect("mkdir layout blobs");
+        let mut tar_buf = Vec::new();
+        {
+            let mut tb = tar::Builder::new(&mut tar_buf);
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(4);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            tb.append_data(&mut hdr, "hi.txt", &b"test"[..])
+                .expect("append");
+            tb.finish().expect("finish");
+        }
+        let layer_hex = mabox_storage::Digest::from_bytes(&tar_buf)
+            .as_str()
+            .to_owned();
+        let layer_digest = format!("sha256:{layer_hex}");
+        std::fs::write(blobs_dir.join(&layer_hex), &tar_buf).expect("write layer blob");
+        let cfg_bytes = serde_json::to_vec(&serde_json::json!({
+            "architecture": "amd64",
+            "os": "linux",
+            "config": { "WorkingDir": "/app" },
+            "rootfs": { "type": "layers", "diff_ids": [layer_digest] }
+        }))
+        .expect("cfg json");
+        let cfg_hex = mabox_storage::Digest::from_bytes(&cfg_bytes)
+            .as_str()
+            .to_owned();
+        let cfg_digest = format!("sha256:{cfg_hex}");
+        std::fs::write(blobs_dir.join(&cfg_hex), &cfg_bytes).expect("write cfg blob");
+        let man_bytes = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": cfg_digest,
+                "size": cfg_bytes.len()
+            },
+            "layers": [{
+                "mediaType": "application/vnd.oci.image.layer.v1.tar",
+                "digest": layer_digest,
+                "size": tar_buf.len()
+            }]
+        }))
+        .expect("man json");
+        let man_hex = mabox_storage::Digest::from_bytes(&man_bytes)
+            .as_str()
+            .to_owned();
+        let man_digest = format!("sha256:{man_hex}");
+        std::fs::write(blobs_dir.join(&man_hex), &man_bytes).expect("write man blob");
+        let idx_bytes = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "manifests": [{
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "digest": man_digest,
+                "size": man_bytes.len(),
+                "platform": { "os": "linux", "architecture": "amd64" }
+            }]
+        }))
+        .expect("idx json");
+        std::fs::write(layout_dir.join("index.json"), &idx_bytes).expect("write index.json");
+        let mut layout_spec = spec;
+        layout_spec.base_image = format!("oci-layout://{}", layout_dir.display());
+        layout_spec.registry_auth_ref = None;
+        let oci_cache = root.join("oci-cache");
+        let resolved_plan =
+            super::resolve_oci_image_plan_blocking(&layout_spec, Some(oci_cache.clone()))
+                .expect("resolve plan blocking");
+        assert_eq!(resolved_plan.layers.len(), 1);
+        assert_eq!(resolved_plan.config.rootfs_diff_ids.len(), 1);
+        let pulled = super::pull_oci_layer_descriptors_blocking(
+            &layout_spec,
+            &resolved_plan.layers,
+            Some(oci_cache),
+        )
+        .expect("pull descriptors blocking");
+        assert_eq!(pulled.len(), 1);
+        assert_eq!(pulled[0].digest, layer_digest);
+
+        // `protect_parent_template_artifacts` expands derived multi-blob RootfsChunkIndex
+        // so both `chunked_blob` and `extra_blobs` are marked template-protected (INV-S28).
+        let parent = super::ResolvedParentTemplate {
+            template_id: "parent-derived".to_owned(),
+            version: 1,
+            rootfs_digest: Some(derived_digest.as_str().to_owned()),
+            erofs_digest: None,
+            artifacts_by_format: std::collections::BTreeMap::new(),
+            resolved_oci_digest: None,
+            init_path: Some("/sbin/mabox-init".to_owned()),
+            oci_metadata: super::TemplateOciMetadata::default(),
+            cache_key: None,
+            golden_snapshot: None,
+            golden_snapshots_by_compat: std::collections::BTreeMap::new(),
+        };
+        let protected = super::protect_parent_template_artifacts(&worker_b, &parent, None);
+        assert!(protected.contains(&derived_digest));
+        for backing in derived.index.referenced_blob_digests() {
+            assert!(
+                protected.contains(&backing),
+                "protect_parent_template_artifacts must protect backing blob {backing}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

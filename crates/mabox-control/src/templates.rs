@@ -129,6 +129,9 @@ pub struct TemplateOciMetadata {
     pub entrypoint: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cmd: Vec<String>,
+    /// Ordered uncompressed layer digests from OCI Image Config `rootfs.diff_ids` (#97).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rootfs_diff_ids: Vec<String>,
 }
 
 const fn default_template_vcpu() -> u8 {

@@ -1469,20 +1469,18 @@ pub fn build_isolated_incremental_build_policy_for_host(
 
 /// Constructs a strictly **airgapped** build-time [`SandboxPolicy`] used when
 /// unpacking untrusted OCI suffix layers inside an isolated ephemeral build VM
-/// (`INV-S29`, Issue #97): `default_egress = Deny`, empty `allowed_hosts`,
-/// zero secrets, zero host mounts.
+/// (`INV-S29`, Issue #97): `NetworkMode::Airgapped` (zero `virtio-net` NIC,
+/// zero `mabox-proxy`), empty `allowed_hosts`, zero secrets, zero host mounts.
 #[must_use]
 pub fn build_airgapped_oci_suffix_policy(
     spec: &TemplateSpec,
     init_path: Option<String>,
 ) -> SandboxPolicy {
-    let network = NetworkPolicy {
-        default_egress: NetworkAction::Deny,
-        ..NetworkPolicy::default()
-    };
+    // `SandboxPolicy::default()` already enforces `NetworkPolicy::default()`
+    // (`NetworkMode::Airgapped`, zero `virtio-net` NIC, zero `mabox-proxy`),
+    // zero secrets, and zero host mounts.
     SandboxPolicy {
         pool: spec.pool.clone(),
-        network,
         template_init_path: init_path,
         ..SandboxPolicy::default()
     }
@@ -3814,9 +3812,12 @@ mod tests {
         };
         let suffix_policy =
             super::build_airgapped_oci_suffix_policy(&spec, Some("/sbin/mabox-init".to_owned()));
+        assert_eq!(
+            suffix_policy.network,
+            mabox_control::NetworkPolicy::default()
+        );
         assert_eq!(suffix_policy.network.mode, NetworkMode::Airgapped);
         assert_eq!(suffix_policy.network.default_ingress, NetworkAction::Deny);
-        assert_eq!(suffix_policy.network.default_egress, NetworkAction::Deny);
         assert!(!suffix_policy.network.allow_private_ips);
         assert_eq!(suffix_policy.network.rules.len(), 0);
         assert_eq!(suffix_policy.network.allowed_hosts.len(), 0);

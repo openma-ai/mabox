@@ -1168,6 +1168,31 @@ impl Drop for PrefetchWorkerGuard {
     }
 }
 
+struct LazyRangeSource {
+    remote: Arc<dyn ArtifactBackend>,
+    local_storage_root: Option<PathBuf>,
+}
+
+impl LazyRangeSource {
+    fn fetch_blob_range_verified(
+        &self,
+        digest: &Digest,
+        offset: u64,
+        length: u64,
+        verify: &mut dyn FnMut(&[u8]) -> Result<(), StorageError>,
+    ) -> Result<Vec<u8>, StorageError> {
+        if let Some(storage_root) = self.local_storage_root.as_deref()
+            && let Some(local_bytes) =
+                read_local_cas_blob_range(storage_root, digest, offset, length)
+            && verify(&local_bytes).is_ok()
+        {
+            return Ok(local_bytes);
+        }
+        self.remote
+            .fetch_blob_range_verified(digest, offset, length, verify)
+    }
+}
+
 struct LazyChunkedMemory {
     logical_bytes: u64,
     chunk_bytes: u32,
@@ -1182,7 +1207,7 @@ struct LazyChunkedMemory {
     active_prefetch_workers: AtomicUsize,
     started_working_sets: Mutex<BTreeSet<String>>,
     cancel_prefetch: AtomicBool,
-    remote: Arc<dyn ArtifactBackend>,
+    remote: LazyRangeSource,
     prefetch_chunks: usize,
     cache_path: PathBuf,
     #[cfg(unix)]
@@ -1226,6 +1251,7 @@ impl LazyChunkedMemory {
         logical_bytes: u64,
         chunk_index: &MemoryChunkIndex,
         remote: Arc<dyn ArtifactBackend>,
+        local_storage_root: Option<PathBuf>,
         prefetch_chunks: usize,
         bdp_policy: OssBdpPolicy,
     ) -> Result<Self, StorageError> {
@@ -1271,7 +1297,10 @@ impl LazyChunkedMemory {
             active_prefetch_workers: AtomicUsize::new(0),
             started_working_sets: Mutex::new(BTreeSet::new()),
             cancel_prefetch: AtomicBool::new(false),
-            remote,
+            remote: LazyRangeSource {
+                remote,
+                local_storage_root,
+            },
             prefetch_chunks,
             cache_path,
             #[cfg(unix)]
@@ -8634,6 +8663,8 @@ impl LayerStore {
             index.logical_bytes,
             &index.chunk_index,
             remote,
+            Some(&index.rootfs_digest),
+            Some(self.root.clone()),
             self.remote_prefetch_chunks
                 .clamp(1, DEFAULT_ROOTFS_REMOTE_PREFETCH_CHUNKS),
             eager_budget,
@@ -11641,6 +11672,29 @@ impl LayerStore {
                 }
                 Ok(())
             };
+        let ensure_rootfs = |digest: &Digest,
+                             rep: &mut PrewarmTemplateReport,
+                             digests: &mut Vec<Digest>|
+         -> Result<(), StorageError> {
+            match ensure_one(digest, rep) {
+                Ok(()) => {
+                    digests.push(digest.clone());
+                    Ok(())
+                }
+                Err(err @ (StorageError::BlobNotFound(_) | StorageError::ObjectNotFound(_))) => {
+                    let Some(lazy) = self.open_lazy_rootfs(digest)? else {
+                        return Err(err);
+                    };
+                    digests.push(digest.clone());
+                    for ref_digest in lazy.index().referenced_blob_digests() {
+                        ensure_one(&ref_digest, rep)?;
+                        digests.push(ref_digest);
+                    }
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            }
+        };
 
         // Pre-warm Golden Snapshot metadata & raw guest memory FIRST (before
         // pulling the multi-GiB base rootfs), so concurrent heartbeat scans of
@@ -11708,8 +11762,11 @@ impl LayerStore {
                     }
                 }
             }
-            ensure_one(&manifest.base_layer.digest, &mut report)?;
-            template_digests.push(manifest.base_layer.digest.clone());
+            ensure_rootfs(
+                &manifest.base_layer.digest,
+                &mut report,
+                &mut template_digests,
+            )?;
             let cas_key = format!("cas:{}", manifest.base_layer.digest.as_str());
             if !report.warmed_affinity_keys.contains(&cas_key) {
                 report.warmed_affinity_keys.push(cas_key);
@@ -11721,8 +11778,7 @@ impl LayerStore {
         }
 
         if let Some(digest) = rootfs_digest {
-            ensure_one(digest, &mut report)?;
-            template_digests.push(digest.clone());
+            ensure_rootfs(digest, &mut report, &mut template_digests)?;
             let cas_key = format!("cas:{}", digest.as_str());
             if !report.warmed_affinity_keys.contains(&cas_key) {
                 report.warmed_affinity_keys.push(cas_key);
@@ -14880,17 +14936,22 @@ impl LayerStore {
             logical_bytes,
             chunk_index,
             remote,
+            None,
+            None,
             self.remote_prefetch_chunks,
             eager_budget,
             active_ws,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_or_create_lazy_chunked_with_tuning(
         &self,
         logical_bytes: u64,
         chunk_index: &MemoryChunkIndex,
         remote: &Arc<dyn ArtifactBackend>,
+        cache_key_override: Option<&Digest>,
+        local_storage_root: Option<PathBuf>,
         prefetch_chunks: usize,
         eager_prefetch_bytes: u64,
         working_set: Option<&WorkingSetProfile>,
@@ -14909,7 +14970,7 @@ impl LayerStore {
             }
         };
 
-        let key = &chunk_index.chunked_blob.digest;
+        let key = cache_key_override.unwrap_or(&chunk_index.chunked_blob.digest);
         let guard = self.lazy_memory_cache.pin();
         if let Some(existing) = guard.get(key)
             && existing.matches(logical_bytes, chunk_index)
@@ -14929,6 +14990,7 @@ impl LayerStore {
             logical_bytes,
             chunk_index,
             Arc::clone(remote),
+            local_storage_root,
             prefetch_chunks,
             self.bdp_policy,
         )?);
@@ -17912,6 +17974,29 @@ fn object_path_under(storage_root: &Path, digest: &Digest) -> Option<PathBuf> {
             .join(&digest.0[..2])
             .join(&digest.0[2..]),
     )
+}
+
+fn read_local_cas_blob_range(
+    storage_root: &Path,
+    digest: &Digest,
+    offset: u64,
+    length: u64,
+) -> Option<Vec<u8>> {
+    let path = object_path_under(storage_root, digest)?;
+    let len = usize::try_from(length).ok()?;
+    let mut buf = vec![0_u8; len];
+    #[cfg(unix)]
+    {
+        let file = File::open(path).ok()?;
+        file.read_exact_at(&mut buf, offset).ok()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let mut file = File::open(path).ok()?;
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        file.read_exact(&mut buf).ok()?;
+    }
+    Some(buf)
 }
 
 fn object_exists_under(storage_root: &Path, digest: &Digest) -> bool {
@@ -30292,5 +30377,382 @@ mod tests {
                 .contains_blob(&expected_digest)
                 .expect("check remote")
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn prewarm_template_artifacts_warms_derived_multi_blob_rootfs_and_golden_checkpoint() {
+        let dir = TestDirectory::new("prewarm-derived-multi-blob");
+        let remote: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(
+            FilesystemObjectStore::new(dir.path.join("remote")),
+        ));
+        let builder = LayerStore::with_backend(
+            dir.path.join("builder"),
+            LayerStoreConfig::default(),
+            Arc::clone(&remote),
+        )
+        .with_chunked_lazy_rootfs(true)
+        .with_rootfs_chunk_min_bytes(256 * 1024);
+
+        // Publish a 1 MiB base rootfs chunk index.
+        let mut base_bytes = vec![0_u8; 1024 * 1024];
+        for c in 0..4_usize {
+            let start = c * 256 * 1024;
+            for (i, b) in base_bytes[start..start + 4096].iter_mut().enumerate() {
+                *b = u8::try_from((c * 29 + i) & 0xff).expect("u8");
+            }
+        }
+        let base_path = dir.path.join("base.ext4");
+        fs::write(&base_path, &base_bytes).expect("write base");
+        let base_blob = builder.put_file(&base_path).expect("put base");
+        let base_idx = builder
+            .build_and_publish_rootfs_chunk_index(&base_blob.digest)
+            .expect("publish base")
+            .expect("base index");
+
+        // Derive a multi-blob child view whose `derived_digest` has NO raw monolithic blob.
+        let delta_bytes = vec![0x5A_u8; 4096];
+        let delta_path = dir.path.join("delta.bin");
+        fs::write(&delta_path, &delta_bytes).expect("write delta");
+        let delta_blob = builder.put_file(&delta_path).expect("put delta");
+        let delta = DiskDeltaRef {
+            logical_bytes: base_bytes.len() as u64,
+            block_bytes: 4096,
+            packed_blob: Some(delta_blob),
+            extents: vec![DiskDeltaExtent {
+                offset_bytes: 2 * 256 * 1024,
+                length_bytes: 4096,
+                blob_offset_bytes: 0,
+            }],
+        };
+        let derived_digest = Digest::parse("1".repeat(64)).expect("derived digest");
+        let derived = builder
+            .derive_multi_blob_rootfs_chunk_index_with_report(
+                &base_blob.digest,
+                &derived_digest,
+                &delta,
+                8,
+                0,
+            )
+            .expect("derive")
+            .expect("derived view");
+        assert_eq!(derived.index.chunk_index.extra_blobs.len(), 1);
+        assert!(
+            !remote.contains_blob(&derived_digest).expect("remote check"),
+            "derived digest must have no raw monolithic blob"
+        );
+        let expected_wire_bytes = base_idx.chunk_index.chunked_blob.bytes
+            + derived.index.chunk_index.extra_blobs[0].bytes;
+
+        // Cold worker prewarms `derived_digest` via rootfs_digest path.
+        let cold_worker = LayerStore::with_backend(
+            dir.path.join("cold-worker"),
+            LayerStoreConfig::default(),
+            Arc::clone(&remote),
+        )
+        .with_chunked_lazy_rootfs(true)
+        .with_rootfs_chunk_min_bytes(256 * 1024);
+
+        let first = cold_worker
+            .prewarm_template_artifacts(Some(&derived_digest), None, false)
+            .expect("prewarm derived multi-blob rootfs");
+        assert!(!first.already_warm);
+        assert_eq!(first.blobs_fetched, 2);
+        assert_eq!(first.bytes_fetched, expected_wire_bytes);
+        assert_eq!(
+            first.warmed_affinity_keys,
+            vec![format!("cas:{}", derived_digest.as_str())]
+        );
+        for ref_digest in derived.index.referenced_blob_digests() {
+            assert!(cold_worker.has_local_blob(&ref_digest));
+        }
+
+        // Second prewarm is already warm with zero remote fetches.
+        let second = cold_worker
+            .prewarm_template_artifacts(Some(&derived_digest), None, false)
+            .expect("second prewarm");
+        assert!(second.already_warm);
+        assert_eq!(second.blobs_fetched, 0);
+        assert_eq!(second.bytes_fetched, 0);
+
+        // Missing digest still fails closed with BlobNotFound / ObjectNotFound.
+        let missing = Digest::parse("9".repeat(64)).expect("missing digest");
+        assert!(matches!(
+            cold_worker.prewarm_template_artifacts(Some(&missing), None, false),
+            Err(StorageError::BlobNotFound(_) | StorageError::ObjectNotFound(_))
+        ));
+
+        // Publish a golden manifest whose `base_layer` is `derived_digest` (no raw blob)
+        // and verify prewarming via the golden path warms all referenced chunk blobs too.
+        let golden_manifest = CheckpointManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            sandbox_id: "sb-derived".to_owned(),
+            checkpoint_id: "cp-derived".to_owned(),
+            snapshot_kind: CheckpointKind::DiskOnly,
+            base_layer: BlobRef {
+                digest: derived_digest.clone(),
+                bytes: base_bytes.len() as u64,
+            },
+            writable_layer: BlobRef {
+                digest: derived_digest.clone(),
+                bytes: base_bytes.len() as u64,
+            },
+            writable_delta: None,
+            vm_state: None,
+            memory: None,
+            memory_chunk_index: None,
+            memory_layers: Vec::new(),
+            working_set: None,
+            runtime_compat: None,
+            metadata: BTreeMap::new(),
+            created_at_unix_ms: 1,
+        };
+        remote
+            .publish_manifest(&golden_manifest)
+            .expect("publish golden manifest");
+
+        let cold_golden_worker = LayerStore::with_backend(
+            dir.path.join("cold-golden-worker"),
+            LayerStoreConfig::default(),
+            Arc::clone(&remote),
+        )
+        .with_chunked_lazy_rootfs(true)
+        .with_rootfs_chunk_min_bytes(256 * 1024);
+        let golden_rep = cold_golden_worker
+            .prewarm_template_artifacts(None, Some(("sb-derived", "cp-derived")), false)
+            .expect("prewarm golden derived multi-blob");
+        assert!(!golden_rep.already_warm);
+        assert_eq!(golden_rep.blobs_fetched, 2);
+        assert_eq!(golden_rep.bytes_fetched, expected_wire_bytes);
+        assert!(
+            golden_rep
+                .warmed_affinity_keys
+                .contains(&format!("cas:{}", derived_digest.as_str()))
+        );
+        assert!(
+            golden_rep
+                .warmed_affinity_keys
+                .contains(&"cp:sb-derived/cp-derived".to_owned())
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn lazy_rootfs_local_cas_reads_avoid_remote_fetches_and_isolate_sibling_cache_keys() {
+        #[derive(Clone, Debug)]
+        struct RangeCountingObjectStore {
+            inner: FilesystemObjectStore,
+            range_gets: Arc<AtomicUsize>,
+        }
+        impl ObjectStore for RangeCountingObjectStore {
+            fn put(&self, key: &str, source: &Path) -> Result<u64, StorageError> {
+                self.inner.put(key, source)
+            }
+            fn contains(&self, key: &str) -> Result<bool, StorageError> {
+                self.inner.contains(key)
+            }
+            fn get(&self, key: &str, destination: &Path) -> Result<u64, StorageError> {
+                self.inner.get(key, destination)
+            }
+            fn delete(&self, key: &str) -> Result<(), StorageError> {
+                self.inner.delete(key)
+            }
+            fn list(&self, prefix: &str) -> Result<Vec<String>, StorageError> {
+                self.inner.list(prefix)
+            }
+            fn supports_range_get(&self) -> bool {
+                true
+            }
+            fn get_range(
+                &self,
+                key: &str,
+                offset: u64,
+                length: u64,
+            ) -> Result<Vec<u8>, StorageError> {
+                self.range_gets.fetch_add(1, Ordering::Relaxed);
+                self.inner.get_range(key, offset, length)
+            }
+        }
+
+        let dir = TestDirectory::new("lazy-local-cas-and-cache-key");
+        let range_gets = Arc::new(AtomicUsize::new(0));
+        let remote: Arc<dyn ArtifactBackend> =
+            Arc::new(ObjectArtifactBackend::new(RangeCountingObjectStore {
+                inner: FilesystemObjectStore::new(dir.path.join("remote")),
+                range_gets: Arc::clone(&range_gets),
+            }));
+        let builder = LayerStore::with_backend(
+            dir.path.join("builder"),
+            LayerStoreConfig::default(),
+            Arc::clone(&remote),
+        )
+        .with_chunked_lazy_rootfs(true)
+        .with_rootfs_chunk_min_bytes(256 * 1024);
+
+        // 3 MiB incompressible base image (12 x 256 KiB chunks): compressed wire size
+        // exceeds `DEFAULT_ROOTFS_EAGER_PREFETCH_BYTES` (2 MiB), so early chunks exercise
+        // background eager prefetch while chunk 10 & 11 are deterministically demand-fetched.
+        let mut base_bytes = vec![0_u8; 3 * 1024 * 1024];
+        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+        for chunk in base_bytes.as_chunks_mut::<8>().0 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            chunk.copy_from_slice(&rng.to_le_bytes());
+        }
+        let base_path = dir.path.join("base.ext4");
+        fs::write(&base_path, &base_bytes).expect("write base");
+        let base_blob = builder.put_file(&base_path).expect("put base");
+        let base_idx = builder
+            .build_and_publish_rootfs_chunk_index(&base_blob.digest)
+            .expect("publish base")
+            .expect("base index");
+        assert!(
+            base_idx.chunk_index.chunked_blob.bytes > DEFAULT_ROOTFS_EAGER_PREFETCH_BYTES,
+            "compressed base must exceed eager prefetch budget so high chunks stay demand-fetched"
+        );
+
+        // Derive two siblings sharing the SAME `chunked_blob.digest` with different overlays
+        // on demand chunk 10.
+        let make_sibling = |tag: u8, hex_char: &str| -> Digest {
+            let delta_bytes = vec![tag; 4096];
+            let delta_path = dir.path.join(format!("delta-{tag}.bin"));
+            fs::write(&delta_path, &delta_bytes).expect("write delta");
+            let delta_blob = builder.put_file(&delta_path).expect("put delta");
+            let delta = DiskDeltaRef {
+                logical_bytes: base_bytes.len() as u64,
+                block_bytes: 4096,
+                packed_blob: Some(delta_blob),
+                extents: vec![DiskDeltaExtent {
+                    offset_bytes: 10 * 256 * 1024,
+                    length_bytes: 4096,
+                    blob_offset_bytes: 0,
+                }],
+            };
+            let digest = Digest::parse(hex_char.repeat(64)).expect("sibling digest");
+            builder
+                .derive_multi_blob_rootfs_chunk_index_with_report(
+                    &base_blob.digest,
+                    &digest,
+                    &delta,
+                    8,
+                    0,
+                )
+                .expect("derive sibling")
+                .expect("derived sibling");
+            digest
+        };
+        let sibling_a = make_sibling(0xAA, "a");
+        let sibling_b = make_sibling(0xBB, "b");
+        assert_eq!(
+            range_gets.load(Ordering::Relaxed),
+            0,
+            "deriving siblings on warm builder must incur zero remote Range-GETs"
+        );
+
+        // Warm node (builder already has base chunked_blob + both delta blobs locally):
+        // background prefetch AND demand reads must incur ZERO remote Range-GETs, AND
+        // both siblings must stay resident in `lazy_memory_cache` simultaneously.
+        let first_lazy = builder
+            .open_lazy_rootfs(&sibling_a)
+            .expect("open sibling a")
+            .expect("lazy a");
+        assert!(first_lazy.wait_for_prefetch_idle(Duration::from_secs(5)));
+        let mut first_base_buf = vec![0_u8; 4096];
+        let mut first_delta_buf = vec![0_u8; 4096];
+        first_lazy
+            .read_exact_at(11 * 256 * 1024, &mut first_base_buf)
+            .expect("read a base chunk 11");
+        first_lazy
+            .read_exact_at(10 * 256 * 1024, &mut first_delta_buf)
+            .expect("read a delta chunk 10");
+        assert_eq!(
+            first_base_buf,
+            &base_bytes[11 * 256 * 1024..11 * 256 * 1024 + 4096]
+        );
+        assert_eq!(first_delta_buf, vec![0xAA_u8; 4096]);
+        assert_eq!(
+            range_gets.load(Ordering::Relaxed),
+            0,
+            "warm node must serve base+delta chunks from local NVMe CAS without remote Range-GETs"
+        );
+
+        let second_lazy = builder
+            .open_lazy_rootfs(&sibling_b)
+            .expect("open sibling b")
+            .expect("lazy b");
+        assert!(second_lazy.wait_for_prefetch_idle(Duration::from_secs(5)));
+        let mut second_delta_buf = vec![0_u8; 4096];
+        second_lazy
+            .read_exact_at(10 * 256 * 1024, &mut second_delta_buf)
+            .expect("read b delta chunk 10");
+        assert_eq!(second_delta_buf, vec![0xBB_u8; 4096]);
+        assert_eq!(range_gets.load(Ordering::Relaxed), 0);
+
+        // Re-opening sibling A & B must hit the same cached `Arc<LazyChunkedMemory>`
+        // (proving cache keys are keyed by `rootfs_digest`, not `chunked_blob.digest`).
+        let reopened_first = builder
+            .open_lazy_rootfs(&sibling_a)
+            .expect("reopen a")
+            .expect("lazy a2");
+        let reopened_second = builder
+            .open_lazy_rootfs(&sibling_b)
+            .expect("reopen b")
+            .expect("lazy b2");
+        assert!(Arc::ptr_eq(&first_lazy.lazy, &reopened_first.lazy));
+        assert!(Arc::ptr_eq(&second_lazy.lazy, &reopened_second.lazy));
+        assert!(!Arc::ptr_eq(&first_lazy.lazy, &second_lazy.lazy));
+
+        // Corrupt local CAS blob fails closed and falls back cleanly to remote.
+        let corrupt_worker = LayerStore::with_backend(
+            dir.path.join("corrupt-worker"),
+            LayerStoreConfig::default(),
+            Arc::clone(&remote),
+        )
+        .with_chunked_lazy_rootfs(true)
+        .with_rootfs_chunk_min_bytes(256 * 1024);
+        let corrupt_path = corrupt_worker.object_path(&base_idx.chunk_index.chunked_blob.digest);
+        fs::create_dir_all(corrupt_path.parent().expect("parent")).expect("mkdir");
+        let corrupt_len =
+            usize::try_from(base_idx.chunk_index.chunked_blob.bytes).expect("blob len fits usize");
+        fs::write(&corrupt_path, vec![0xFF_u8; corrupt_len]).expect("write corrupt local blob");
+        let corrupt_lazy = corrupt_worker
+            .open_lazy_rootfs(&sibling_a)
+            .expect("open on corrupt worker")
+            .expect("lazy corrupt");
+        assert!(corrupt_lazy.wait_for_prefetch_idle(Duration::from_secs(5)));
+        let mut verified_buf = vec![0_u8; 4096];
+        corrupt_lazy
+            .read_exact_at(11 * 256 * 1024, &mut verified_buf)
+            .expect("fallback read must succeed from remote");
+        assert_eq!(
+            verified_buf,
+            &base_bytes[11 * 256 * 1024..11 * 256 * 1024 + 4096]
+        );
+        let after_corrupt_gets = range_gets.load(Ordering::Relaxed);
+        assert!(after_corrupt_gets > 0);
+
+        // Cold worker (no local CAS blobs) must fetch from remote for BOTH eager background
+        // prefetch and demand fetch.
+        let cold_worker = LayerStore::with_backend(
+            dir.path.join("cold-worker-stats"),
+            LayerStoreConfig::default(),
+            Arc::clone(&remote),
+        )
+        .with_chunked_lazy_rootfs(true)
+        .with_rootfs_chunk_min_bytes(256 * 1024);
+        let cold_lazy = cold_worker
+            .open_lazy_rootfs(&sibling_b)
+            .expect("open on cold worker")
+            .expect("lazy cold");
+        assert!(cold_lazy.wait_for_prefetch_idle(Duration::from_secs(5)));
+        let after_prefetch_gets = range_gets.load(Ordering::Relaxed);
+        assert!(after_prefetch_gets > after_corrupt_gets);
+        let mut cold_buf = vec![0_u8; 4096];
+        cold_lazy
+            .read_exact_at(10 * 256 * 1024, &mut cold_buf)
+            .expect("cold demand read");
+        assert_eq!(cold_buf, vec![0xBB_u8; 4096]);
+        assert!(range_gets.load(Ordering::Relaxed) > after_prefetch_gets);
     }
 }

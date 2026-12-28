@@ -4513,27 +4513,43 @@ impl FirecrackerRuntime {
                 total_stream_bytes = total_stream_bytes.saturating_add(stats.total_bytes);
             }
 
-            // Belt-and-suspenders guest sync alongside `nix::unistd::sync()` in
-            // `extract_oci_layer_stream` (tolerates distroless images with no sh).
-            let sync_req = req_id;
-            let _ = self.exec(
-                &derive_id,
-                &ExecRequest {
-                    request_id: sync_req,
-                    program: "/bin/sh".to_owned(),
-                    args: vec!["-c".to_owned(), "sync".to_owned()],
-                    cwd: None,
-                    env: BTreeMap::new(),
-                    timeout_ms: Some(15_000),
-                },
-            );
-
+            // `extract_oci_layer_stream` already flushed guest buffers via
+            // `nix::unistd::sync()`. Export dirty 4 KiB extents via O(1) `ublk`
+            // generation roll when backed by `ublk`, or terminate the ephemeral
+            // Firecracker VM first so local XFS/APFS `FICLONE` reflinks stay
+            // intact for O(dirty extents) `FIEMAP` diff without a full staging copy.
+            let has_ublk = self
+                .sandboxes
+                .get(&derive_id)
+                .is_some_and(|rec| rec.ublk_rootfs.is_some());
             let stage_meta = BTreeMap::new();
-            self.live_disk_snapshot(&derive_id, &stage_cp_ref, &stage_meta)?;
-            let manifest = self
-                .storage
-                .load_checkpoint(derive_id.as_str(), &stage_cp_id)
-                .map_err(FirecrackerRuntimeError::Storage)?;
+            let manifest = if has_ublk {
+                self.live_disk_snapshot(&derive_id, &stage_cp_ref, &stage_meta)?;
+                self.storage
+                    .load_checkpoint(derive_id.as_str(), &stage_cp_id)
+                    .map_err(FirecrackerRuntimeError::Storage)?
+            } else {
+                let writable_path = {
+                    let record = self
+                        .sandboxes
+                        .get_mut(&derive_id)
+                        .ok_or_else(|| FirecrackerRuntimeError::NotFound(derive_id.clone()))?;
+                    let _ = record.process.terminate();
+                    record.writable_rootfs.clone()
+                };
+                self.storage
+                    .commit_disk_only_checkpoint_from_writable_file(
+                        derive_id.as_str(),
+                        &stage_cp_id,
+                        prefix_digest,
+                        &writable_path,
+                        None,
+                        stage_meta,
+                        true,
+                    )
+                    .map_err(FirecrackerRuntimeError::Storage)?
+                    .manifest
+            };
             let delta = manifest
                 .writable_delta
                 .unwrap_or(mabox_storage::DiskDeltaRef {
@@ -5376,20 +5392,24 @@ impl FirecrackerRuntime {
                                 .fold(0_u64, u64::saturating_add)
                                 .max(1)
                         });
-                        pending_oci_prefix_remote_entry = Self::record_cold_oci_prefix_entry(
-                            &mut build_cache,
-                            tenant,
-                            spec,
-                            &guest_agent_sha256,
-                            is_private_auth,
-                            &built.config.rootfs_diff_ids,
-                            &blob,
-                            &oci_metadata,
-                            init_path.clone(),
-                            now_ms,
-                            rebuild_cost_ms,
-                            size_bytes,
-                        );
+                        pending_oci_prefix_remote_entry = if prefix_sharing_enabled {
+                            Self::record_cold_oci_prefix_entry(
+                                &mut build_cache,
+                                tenant,
+                                spec,
+                                &guest_agent_sha256,
+                                is_private_auth,
+                                &built.config.rootfs_diff_ids,
+                                &blob,
+                                &oci_metadata,
+                                init_path.clone(),
+                                now_ms,
+                                rebuild_cost_ms,
+                                size_bytes,
+                            )
+                        } else {
+                            None
+                        };
                         let _ = build_cache.save(&cache_index_path);
                         blob
                     }
@@ -7063,6 +7083,18 @@ impl FirecrackerRuntime {
         Ok(())
     }
 
+    fn should_try_ublk_lazy_rootfs(
+        ublk_enabled: bool,
+        ublk_supported: bool,
+        has_local_blob: bool,
+    ) -> bool {
+        ublk_enabled && ublk_supported && !has_local_blob
+    }
+
+    fn ublk_allows_disk_size(disk_size_mib: Option<u32>, logical_bytes: u64) -> bool {
+        disk_size_mib.is_none_or(|mib| u64::from(mib) * 1024 * 1024 <= logical_bytes)
+    }
+
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn boot_cold_vm_from_prepared_rootfs(
         &mut self,
@@ -7083,7 +7115,9 @@ impl FirecrackerRuntime {
             }
         };
         let mut needs_online_grow = false;
-        if let Some(target_disk_mib) = policy.disk_size_mib {
+        if ublk_rootfs.is_none()
+            && let Some(target_disk_mib) = policy.disk_size_mib
+        {
             match storage_mounts::expand_ext4_disk_image(&writable_rootfs, target_disk_mib) {
                 Ok(report) => {
                     needs_online_grow = report.needs_online_grow;
@@ -8920,13 +8954,18 @@ impl RuntimeControl for FirecrackerRuntime {
         let mut ublk_rootfs: Option<ActiveUblkRootfs> = None;
         let (base_blob, writable_rootfs) = if let Some(parsed) = parse_cas_ref(&spec.image_ref) {
             let digest = parsed.map_err(FirecrackerRuntimeError::Storage)?;
-            let try_ublk = self.config.ublk_lazy_rootfs
-                && policy.disk_size_mib.is_none()
-                && mabox_ublk::is_ublk_supported()
-                && !self.storage.has_local_blob(&digest);
+            let try_ublk = Self::should_try_ublk_lazy_rootfs(
+                self.config.ublk_lazy_rootfs,
+                mabox_ublk::is_ublk_supported(),
+                self.storage.has_local_blob(&digest),
+            );
             let mut ublk_ready: Option<(mabox_storage::BlobRef, PathBuf, ActiveUblkRootfs)> = None;
             if try_ublk
-                && let Ok(Some(lazy_rootfs)) = self.storage.open_lazy_rootfs(&digest)
+                && let Ok(Some(lazy_rootfs)) = self.storage.open_lazy_rootfs(&digest).map(|opt| {
+                    opt.filter(|r| {
+                        Self::ublk_allows_disk_size(policy.disk_size_mib, r.logical_bytes())
+                    })
+                })
                 && fs::create_dir_all(&sandbox_dir).is_ok()
             {
                 let overlay_path = sandbox_dir.join("cow.overlay");
@@ -20591,6 +20630,106 @@ pub(crate) mod test_script_util {
                 .fetch_oci_prefix_entry("bbbb2222cccc3333")
                 .expect("fetch published prefix entry"),
             Some(prefix_entry)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ublk_allows_disk_size_enforces_exact_logical_ceiling() {
+        const MIB: u64 = 1024 * 1024;
+        assert!(crate::FirecrackerRuntime::should_try_ublk_lazy_rootfs(
+            true, true, false
+        ));
+        assert!(!crate::FirecrackerRuntime::should_try_ublk_lazy_rootfs(
+            false, true, false
+        ));
+        assert!(!crate::FirecrackerRuntime::should_try_ublk_lazy_rootfs(
+            true, false, false
+        ));
+        assert!(!crate::FirecrackerRuntime::should_try_ublk_lazy_rootfs(
+            true, true, true
+        ));
+        assert!(!crate::FirecrackerRuntime::should_try_ublk_lazy_rootfs(
+            false, false, false
+        ));
+        assert!(crate::FirecrackerRuntime::ublk_allows_disk_size(None, 0));
+        assert!(crate::FirecrackerRuntime::ublk_allows_disk_size(Some(0), 0));
+        assert!(!crate::FirecrackerRuntime::ublk_allows_disk_size(
+            Some(1),
+            MIB - 1
+        ));
+        assert!(crate::FirecrackerRuntime::ublk_allows_disk_size(
+            Some(1),
+            MIB
+        ));
+        assert!(crate::FirecrackerRuntime::ublk_allows_disk_size(
+            Some(1),
+            MIB + 1
+        ));
+        assert!(!crate::FirecrackerRuntime::ublk_allows_disk_size(
+            Some(2),
+            2 * MIB - 1
+        ));
+        assert!(crate::FirecrackerRuntime::ublk_allows_disk_size(
+            Some(2),
+            2 * MIB
+        ));
+        assert!(crate::FirecrackerRuntime::ublk_allows_disk_size(
+            Some(1024),
+            1024 * MIB
+        ));
+        assert!(!crate::FirecrackerRuntime::ublk_allows_disk_size(
+            Some(1025),
+            1024 * MIB
+        ));
+    }
+
+    #[test]
+    fn airgapped_oci_suffix_policy_passes_apply_policy_hooks_without_tap() {
+        let root = std::env::temp_dir().join(format!(
+            "mabox-oci-suffix-policy-hook-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("sandbox dir");
+        let id = mabox_core::SandboxId::new("oci-suffix-hook-test").expect("valid id");
+        let spec = mabox_control::TemplateSpec {
+            base_image: "python:3.12-slim".to_owned(),
+            base_template_id: None,
+            isolation_class: None,
+            steps: Vec::new(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            disk_size_mib: Some(1024),
+            arch: "amd64".to_owned(),
+            pool: "default".to_owned(),
+            build_network_allowed_hosts: Vec::new(),
+            registry_auth_ref: None,
+            bake_snapshot: false,
+            profile: None,
+            harness: None,
+            auto_prewarm: false,
+            prewarm_replicas: None,
+            gpu_count: 0,
+            dockerfile: None,
+        };
+        let policy = crate::template_builder::build_airgapped_oci_suffix_policy(
+            &spec,
+            Some("/sbin/mabox-init".to_owned()),
+        );
+        assert_eq!(policy.network.mode, mabox_control::NetworkMode::Airgapped);
+        assert!(!policy.network.uses_tap_networking());
+        crate::FirecrackerRuntime::apply_policy_hooks(
+            &id,
+            &root,
+            &root.join("rootfs.ext4"),
+            &policy,
+        )
+        .expect(
+            "airgapped OCI suffix policy must pass policy hooks without TAP or MABOX_NETWORK_HOOK",
         );
         let _ = std::fs::remove_dir_all(&root);
     }

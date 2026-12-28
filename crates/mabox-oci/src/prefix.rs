@@ -21,7 +21,7 @@ use crate::{
 /// Automatically covers standard OS/language bases (`ubuntu:24.04`,
 /// `python:3.12-slim`, `node:22-slim`, PyTorch/CUDA bases) while skipping tiny
 /// scratch/busybox layers whose full pack already completes in milliseconds.
-pub const DEFAULT_OCI_PREFIX_MIN_BYTES: u64 = 16 * 1024 * 1024;
+pub const DEFAULT_OCI_PREFIX_MIN_BYTES: u64 = 16_777_216;
 
 /// Pure parser for the `MABOX_OCI_PREFIX_SHARING_DISABLE` ablation switch.
 #[must_use]
@@ -152,9 +152,7 @@ where
         let mut best_lcp = 0_usize;
         for seen in observed_sequences {
             let lcp = longest_common_diff_id_prefix(diff_ids, seen).min(n - 1);
-            if lcp > best_lcp {
-                best_lcp = lcp;
-            }
+            best_lcp = best_lcp.max(lcp);
         }
         if best_lcp >= 1 && cumulative_prefix_bytes(layer_sizes, best_lcp) >= min_prefix_bytes {
             return OciPrefixMatch::MaterializeSharedPrefix {
@@ -239,6 +237,7 @@ mod tests {
         assert!(parse_oci_prefix_sharing_disable_env(Some("TRUE")));
         assert!(parse_oci_prefix_sharing_disable_env(Some(" yes ")));
 
+        assert_eq!(DEFAULT_OCI_PREFIX_MIN_BYTES, 16_777_216);
         assert_eq!(
             parse_oci_prefix_min_bytes_env(None),
             DEFAULT_OCI_PREFIX_MIN_BYTES
@@ -421,7 +420,17 @@ mod tests {
             .expect("pack prefix");
             assert_eq!(report.layers_applied, 1);
             assert!(packed.path.is_file());
-            assert_eq!(sha.len(), 64);
+            let expected_sha = {
+                use sha2::Digest as _;
+                crate::hex_encode(&sha2::Sha256::digest(
+                    fs::read(&packed.path).expect("read ext4"),
+                ))
+            };
+            assert_eq!(sha, expected_sha);
+            assert_ne!(
+                sha,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            );
             assert!(out_dir.join("prefix-rootfs/etc/prefix.txt").is_file());
             assert!(out_dir.join("prefix-rootfs/sbin/mabox-init").is_file());
             assert!(

@@ -7021,7 +7021,6 @@ impl<S: ObjectStore> ArtifactBackend for ObjectArtifactBackend<S> {
                     Ok(None)
                 }
             }
-            Err(StorageError::Io(err)) if err.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(StorageError::ObjectNotFound(_) | StorageError::BlobNotFound(_)) => Ok(None),
             Err(err) => Err(err),
         };
@@ -15211,24 +15210,16 @@ impl LayerStore {
         };
         let defer_rootfs = lazy_rootfs.is_some();
         let defer_writable_materialize = defer_rootfs || local_cow_base.is_some();
-        let materialize_lazy_rootfs = if !defer_rootfs
-            && !rootfs_is_local
-            && !self
-                .remote
-                .as_ref()
-                .is_some_and(|r| r.contains_blob(&rootfs_blob_ref.digest).unwrap_or(false))
-        {
-            self.open_lazy_rootfs_with_working_set(
-                &rootfs_blob_ref.digest,
-                manifest.effective_rootfs_working_set(),
-            )?
-            .filter(|lazy| lazy.logical_bytes() == rootfs_blob_ref.bytes)
-        } else {
-            None
-        };
+        let materialize_lazy_rootfs = self.open_materialize_lazy_rootfs_fallback(
+            &rootfs_blob_ref,
+            &manifest,
+            defer_rootfs,
+            rootfs_is_local,
+        )?;
+        let needs_raw_rootfs = !defer_rootfs && materialize_lazy_rootfs.is_none();
 
         let mut required = Vec::new();
-        if !defer_rootfs && materialize_lazy_rootfs.is_none() {
+        if needs_raw_rootfs {
             required.push(rootfs_blob_ref.digest.clone());
         }
         if let Some(delta) = &manifest.writable_delta
@@ -15244,8 +15235,7 @@ impl LayerStore {
                 verified_sizes.insert(digest.clone(), verified.bytes);
             }
         }
-        if !defer_rootfs
-            && materialize_lazy_rootfs.is_none()
+        if needs_raw_rootfs
             && verified_sizes.get(&rootfs_blob_ref.digest) != Some(&rootfs_blob_ref.bytes)
         {
             return Err(StorageError::Backend(format!(
@@ -15317,6 +15307,31 @@ impl LayerStore {
             local_cow_base,
             target_owner: target_owner.to_owned(),
         })
+    }
+
+    fn open_materialize_lazy_rootfs_fallback(
+        &self,
+        rootfs_blob_ref: &BlobRef,
+        manifest: &CheckpointManifest,
+        defer_rootfs: bool,
+        rootfs_is_local: bool,
+    ) -> Result<Option<LazyChunkedRootfs>, StorageError> {
+        if defer_rootfs || rootfs_is_local {
+            return Ok(None);
+        }
+        if self
+            .remote
+            .as_ref()
+            .is_some_and(|r| r.contains_blob(&rootfs_blob_ref.digest).unwrap_or(false))
+        {
+            return Ok(None);
+        }
+        Ok(self
+            .open_lazy_rootfs_with_working_set(
+                &rootfs_blob_ref.digest,
+                manifest.effective_rootfs_working_set(),
+            )?
+            .filter(|lazy| lazy.logical_bytes() == rootfs_blob_ref.bytes))
     }
 
     /// Aborts a prepared disk-only checkpoint restore and releases its durable
@@ -15490,21 +15505,13 @@ impl LayerStore {
         };
         let defer_rootfs = lazy_rootfs.is_some();
         let defer_writable_materialize = defer_rootfs || local_cow_base.is_some();
-        let materialize_lazy_rootfs = if !defer_rootfs
-            && !rootfs_is_local
-            && !self
-                .remote
-                .as_ref()
-                .is_some_and(|r| r.contains_blob(&rootfs_blob_ref.digest).unwrap_or(false))
-        {
-            self.open_lazy_rootfs_with_working_set(
-                &rootfs_blob_ref.digest,
-                manifest.effective_rootfs_working_set(),
-            )?
-            .filter(|lazy| lazy.logical_bytes() == rootfs_blob_ref.bytes)
-        } else {
-            None
-        };
+        let materialize_lazy_rootfs = self.open_materialize_lazy_rootfs_fallback(
+            rootfs_blob_ref,
+            &manifest,
+            defer_rootfs,
+            rootfs_is_local,
+        )?;
+        let needs_raw_rootfs = !defer_rootfs && materialize_lazy_rootfs.is_none();
 
         // Kick off parallel background memory prefetch as soon as the manifest
         // arrives so compressed memory stripes (or directed working-set blobs)
@@ -15542,13 +15549,13 @@ impl LayerStore {
             }
         }
         if let Some(delta) = &manifest.writable_delta {
-            if !defer_rootfs && materialize_lazy_rootfs.is_none() {
+            if needs_raw_rootfs {
                 required.push(manifest.base_layer.digest.clone());
             }
             if let Some(packed) = &delta.packed_blob {
                 required.push(packed.digest.clone());
             }
-        } else if !defer_rootfs && materialize_lazy_rootfs.is_none() {
+        } else if needs_raw_rootfs {
             required.push(manifest.writable_layer.digest.clone());
         }
         for layer in &manifest.memory_layers {
@@ -15574,8 +15581,7 @@ impl LayerStore {
             }
         }
         if let Some(delta) = &manifest.writable_delta {
-            if !defer_rootfs
-                && materialize_lazy_rootfs.is_none()
+            if needs_raw_rootfs
                 && verified_sizes.get(&manifest.base_layer.digest)
                     != Some(&manifest.base_layer.bytes)
             {
@@ -29585,9 +29591,39 @@ mod tests {
             None
         );
         assert!(cold.fetch_oci_prefix_entry("../escape").is_err());
+        assert!(cold.fetch_oci_prefix_entry("abcdef").is_err());
+        assert!(cold.fetch_oci_prefix_entry("deadbeef!@#$$").is_err());
+        // Tampered schema_version or mismatched prefix_key in remote store must return Ok(None).
+        let remote_prefix_path = dir
+            .path
+            .join("remote/oci-prefixes/de/deadbeef01234567.json");
+        let saved_valid = fs::read(&remote_prefix_path).expect("read valid remote prefix");
+        let mut wrong_key = prefix_entry.clone();
+        wrong_key.prefix_key = "ffffffff00000000".to_owned();
+        fs::write(
+            &remote_prefix_path,
+            serde_json::to_vec(&wrong_key).expect("encode wrong_key"),
+        )
+        .expect("write wrong_key");
+        assert_eq!(
+            cold.fetch_oci_prefix_entry("deadbeef01234567")
+                .expect("mismatched key fetch"),
+            None
+        );
         let mut bad_ver = prefix_entry;
         bad_ver.schema_version = 99;
         assert!(store.publish_oci_prefix_entry(&bad_ver).is_err());
+        fs::write(
+            &remote_prefix_path,
+            serde_json::to_vec(&bad_ver).expect("encode bad_ver"),
+        )
+        .expect("write bad_ver");
+        assert_eq!(
+            cold.fetch_oci_prefix_entry("deadbeef01234567")
+                .expect("bad schema version fetch"),
+            None
+        );
+        fs::write(&remote_prefix_path, saved_valid).expect("restore valid remote prefix");
 
         // Local-only store returns Ok(()) / Ok(None) cleanly without remote backend.
         let local_only = LayerStore::new(dir.path.join("local-only"));

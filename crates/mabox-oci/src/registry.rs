@@ -2254,6 +2254,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn resolve_image_plan_extracts_rootfs_diff_ids_and_pulls_only_suffix_layers() {
         let dir = std::env::temp_dir().join(format!(
             "mabox-oci-plan-diff-ids-{}-{}",
@@ -2353,6 +2354,56 @@ mod tests {
         assert_eq!(suffix.len(), 1);
         assert_eq!(suffix[0].digest, l1_digest);
         assert_eq!(suffix[0].size_bytes, l1_bytes.len() as u64);
+
+        // Remote HTTP registry returning an OCI index with a generic Content-Type
+        // (`application/octet-stream`) must still trigger `looks_like_index` in
+        // `resolve_image_plan` without downloading layer blobs.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let idx_body = index_bytes.clone();
+        let man_body = manifest_bytes.clone();
+        let cfg_body = config_bytes.clone();
+        let man_dig_srv = man_digest.clone();
+        let cfg_dig_srv = cfg_digest.clone();
+        let srv = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = vec![0_u8; 4096];
+                let n = stream.read(&mut req_buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (ct, body): (&str, &[u8]) = if first_line.contains("/manifests/latest") {
+                    ("application/octet-stream", &idx_body)
+                } else if first_line.contains(&format!("/manifests/{man_dig_srv}")) {
+                    ("application/vnd.oci.image.manifest.v1+json", &man_body)
+                } else if first_line.contains(&format!("/blobs/{cfg_dig_srv}")) {
+                    ("application/vnd.oci.image.config.v1+json", &cfg_body)
+                } else {
+                    ("text/plain", b"not found")
+                };
+                let status = if body == b"not found" {
+                    "404 Not Found"
+                } else {
+                    "200 OK"
+                };
+                let hdr = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes()).await;
+                let _ = stream.write_all(body).await;
+            }
+        });
+        let remote_source = OciSource::parse(&format!("{addr}/demo/app:latest")).expect("parse");
+        let remote_plan = client
+            .resolve_image_plan(&remote_source, &platform, &RegistryAuth::Anonymous)
+            .await
+            .expect("resolve remote plan via looks_like_index fallback");
+        assert_eq!(remote_plan.resolved_manifest_digest, man_digest);
+        assert_eq!(remote_plan.config.rootfs_diff_ids.len(), 2);
+        srv.abort();
 
         let _ = fs::remove_dir_all(&dir);
     }

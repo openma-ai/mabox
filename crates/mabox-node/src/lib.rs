@@ -4299,6 +4299,109 @@ impl FirecrackerRuntime {
         }
     }
 
+    fn should_enable_oci_prefix_sharing(
+        disable_env: Option<&str>,
+        has_remote: bool,
+        chunked_lazy_rootfs: bool,
+    ) -> bool {
+        !mabox_oci::parse_oci_prefix_sharing_disable_env(disable_env)
+            && has_remote
+            && chunked_lazy_rootfs
+    }
+
+    fn ensure_prefix_chunk_index_ready(
+        storage: &LayerStore,
+        prefix_digest: &Digest,
+    ) -> Result<u64, FirecrackerRuntimeError> {
+        if let Some(parent_lazy) = storage
+            .open_lazy_rootfs(prefix_digest)
+            .map_err(FirecrackerRuntimeError::Storage)?
+        {
+            return Ok(parent_lazy.logical_bytes());
+        }
+        if storage.has_local_blob(prefix_digest) {
+            let _ = storage
+                .build_and_publish_rootfs_chunk_index(prefix_digest)
+                .map_err(FirecrackerRuntimeError::Storage)?;
+        }
+        let parent_lazy = storage
+            .open_lazy_rootfs(prefix_digest)
+            .map_err(FirecrackerRuntimeError::Storage)?
+            .ok_or_else(|| {
+                FirecrackerRuntimeError::Policy(format!(
+                    "OCI prefix {} has no remote RootfsChunkIndex for suffix derivation",
+                    prefix_digest.as_str()
+                ))
+            })?;
+        Ok(parent_lazy.logical_bytes())
+    }
+
+    fn wait_for_guest_agent_root_ready(
+        guest_agent: &GuestAgentClient,
+        req_id: &mut u64,
+        timeout: Duration,
+    ) -> Result<(), FirecrackerRuntimeError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let probe_req = *req_id;
+            *req_id = req_id.saturating_add(1);
+            let last_err = match guest_agent.stat_path(probe_req, "/") {
+                Ok(stat) if stat.exists => return Ok(()),
+                Ok(_) => "`/` missing".to_owned(),
+                Err(err) => err.to_string(),
+            };
+            if Instant::now() >= deadline {
+                return Err(FirecrackerRuntimeError::Policy(format!(
+                    "airgapped OCI suffix VM readiness timed out: {last_err}"
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_cold_oci_prefix_entry(
+        build_cache: &mut template_builder::TemplateBuildCacheIndex,
+        tenant: &str,
+        spec: &TemplateSpec,
+        guest_agent_sha256: &str,
+        is_private_auth: bool,
+        diff_ids: &[String],
+        blob: &mabox_storage::BlobRef,
+        oci_metadata: &TemplateOciMetadata,
+        init_path: Option<String>,
+        now_ms: u64,
+        rebuild_cost_ms: u64,
+        size_bytes: u64,
+    ) -> Option<mabox_storage::OciPrefixIndexEntry> {
+        if diff_ids.is_empty() {
+            return None;
+        }
+        let full_pkey = mabox_oci::compute_oci_prefix_cache_key(
+            tenant,
+            diff_ids,
+            &spec.arch,
+            spec.disk_size_mib,
+            guest_agent_sha256,
+            is_private_auth,
+        );
+        let full_entry = template_builder::CachedOciPrefixEntry {
+            prefix_key: full_pkey.clone(),
+            diff_ids: diff_ids.to_vec(),
+            rootfs_digest: blob.digest.as_str().to_owned(),
+            logical_bytes: blob.bytes,
+            chain_depth: 0,
+            accumulated_dead_bytes: 0,
+            oci_metadata: oci_metadata.clone(),
+            init_path,
+            last_used_unix_ms: now_ms,
+        };
+        let remote_entry = template_builder::to_remote_oci_prefix_entry(&full_entry);
+        build_cache.put_oci_prefix_with_cost(full_pkey, full_entry, rebuild_cost_ms, size_bytes);
+        build_cache.record_observed_oci_diff_ids(diff_ids.to_vec());
+        remote_entry
+    }
+
     /// Streams OCI suffix layers `[prefix_len..]` into an airgapped ephemeral
     /// build VM (`INV-S29`, zero host `mount -o loop`) booted on
     /// `cas://<prefix_digest>`, captures the dirty 4 KiB disk delta via
@@ -4319,32 +4422,8 @@ impl FirecrackerRuntime {
         logs: &mut Vec<String>,
     ) -> Result<(mabox_storage::BlobRef, mabox_storage::DerivedRootfsView), FirecrackerRuntimeError>
     {
-        // Ensure the parent prefix has a published `RootfsChunkIndex` even if
-        // its async background upload is still in flight on this node.
-        if self
-            .storage
-            .open_lazy_rootfs(prefix_digest)
-            .map_err(FirecrackerRuntimeError::Storage)?
-            .is_none()
-            && self.storage.has_local_blob(prefix_digest)
-        {
-            let _ = self
-                .storage
-                .build_and_publish_rootfs_chunk_index(prefix_digest)
-                .map_err(FirecrackerRuntimeError::Storage)?;
-        }
-        let parent_lazy = self
-            .storage
-            .open_lazy_rootfs(prefix_digest)
-            .map_err(FirecrackerRuntimeError::Storage)?
-            .ok_or_else(|| {
-                FirecrackerRuntimeError::Policy(format!(
-                    "OCI prefix {} has no remote RootfsChunkIndex for suffix derivation",
-                    prefix_digest.as_str()
-                ))
-            })?;
-        let parent_logical_bytes = parent_lazy.logical_bytes();
-        drop(parent_lazy);
+        let parent_logical_bytes =
+            Self::ensure_prefix_chunk_index_ready(&self.storage, prefix_digest)?;
 
         let safe_tenant = template_builder::sanitize_template_path_segment(tenant);
         let safe_tpl = template_builder::sanitize_template_path_segment(template_id);
@@ -4390,25 +4469,11 @@ impl FirecrackerRuntime {
             // Wait for guest-agent readiness via `stat_path("/")` so even
             // distroless/scratch images lacking `/bin/sh` become ready cleanly.
             let mut req_id = 1_u64;
-            let deadline = Instant::now() + template_builder::default_build_ready_timeout();
-            loop {
-                let probe_req = req_id;
-                req_id = req_id.saturating_add(1);
-                match guest_agent.stat_path(probe_req, "/") {
-                    Ok(stat) if stat.exists => break,
-                    Ok(_) if Instant::now() >= deadline => {
-                        return Err(FirecrackerRuntimeError::Policy(
-                            "airgapped OCI suffix VM readiness timed out: `/` missing".to_owned(),
-                        ));
-                    }
-                    Err(err) if Instant::now() >= deadline => {
-                        return Err(FirecrackerRuntimeError::Policy(format!(
-                            "airgapped OCI suffix VM readiness timed out: {err}"
-                        )));
-                    }
-                    _ => std::thread::sleep(Duration::from_millis(5)),
-                }
-            }
+            Self::wait_for_guest_agent_root_ready(
+                &guest_agent,
+                &mut req_id,
+                template_builder::default_build_ready_timeout(),
+            )?;
 
             // Persist derived image config before extracting layers (protected
             // from overwrite by `is_protected_oci_guest_rel_path`).
@@ -4822,12 +4887,13 @@ impl FirecrackerRuntime {
                     ));
                     blob
                 } else {
-                    let prefix_sharing_enabled = !mabox_oci::parse_oci_prefix_sharing_disable_env(
+                    let prefix_sharing_enabled = Self::should_enable_oci_prefix_sharing(
                         std::env::var("MABOX_OCI_PREFIX_SHARING_DISABLE")
                             .ok()
                             .as_deref(),
-                    ) && self.storage.has_remote()
-                        && self.config.chunked_lazy_rootfs;
+                        self.storage.has_remote(),
+                        self.config.chunked_lazy_rootfs,
+                    );
                     let mut prefix_derived_blob: Option<mabox_storage::BlobRef> = None;
                     let mut prefetched_plan: Option<mabox_oci::PulledOciManifestPlan> = None;
 
@@ -5300,47 +5366,30 @@ impl FirecrackerRuntime {
                                 last_used_unix_ms: now_ms,
                             },
                         );
-                        if !built.config.rootfs_diff_ids.is_empty() {
-                            let full_pkey = mabox_oci::compute_oci_prefix_cache_key(
-                                tenant,
-                                &built.config.rootfs_diff_ids,
-                                &spec.arch,
-                                spec.disk_size_mib,
-                                &guest_agent_sha256,
-                                is_private_auth,
-                            );
-                            let full_entry = template_builder::CachedOciPrefixEntry {
-                                prefix_key: full_pkey.clone(),
-                                diff_ids: built.config.rootfs_diff_ids.clone(),
-                                rootfs_digest: blob.digest.as_str().to_owned(),
-                                logical_bytes: blob.bytes,
-                                chain_depth: 0,
-                                accumulated_dead_bytes: 0,
-                                oci_metadata: oci_metadata.clone(),
-                                init_path: init_path.clone(),
-                                last_used_unix_ms: now_ms,
-                            };
-                            let rebuild_cost_ms = u64::try_from(cold_started.elapsed().as_millis())
-                                .unwrap_or(u64::MAX)
-                                .max(1);
-                            let size_bytes =
-                                prefetched_plan.as_ref().map_or(blob.bytes.max(1), |p| {
-                                    p.layers
-                                        .iter()
-                                        .map(|l| l.size_bytes.unwrap_or(0))
-                                        .fold(0_u64, u64::saturating_add)
-                                        .max(1)
-                                });
-                            pending_oci_prefix_remote_entry =
-                                template_builder::to_remote_oci_prefix_entry(&full_entry);
-                            build_cache.put_oci_prefix_with_cost(
-                                full_pkey,
-                                full_entry,
-                                rebuild_cost_ms,
-                                size_bytes,
-                            );
-                            build_cache.record_observed_oci_diff_ids(built.config.rootfs_diff_ids);
-                        }
+                        let rebuild_cost_ms = u64::try_from(cold_started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX)
+                            .max(1);
+                        let size_bytes = prefetched_plan.as_ref().map_or(blob.bytes.max(1), |p| {
+                            p.layers
+                                .iter()
+                                .map(|l| l.size_bytes.unwrap_or(0))
+                                .fold(0_u64, u64::saturating_add)
+                                .max(1)
+                        });
+                        pending_oci_prefix_remote_entry = Self::record_cold_oci_prefix_entry(
+                            &mut build_cache,
+                            tenant,
+                            spec,
+                            &guest_agent_sha256,
+                            is_private_auth,
+                            &built.config.rootfs_diff_ids,
+                            &blob,
+                            &oci_metadata,
+                            init_path.clone(),
+                            now_ms,
+                            rebuild_cost_ms,
+                            size_bytes,
+                        );
                         let _ = build_cache.save(&cache_index_path);
                         blob
                     }
@@ -12529,7 +12578,7 @@ impl GuestAgentClient {
         dest_dir: impl Into<String>,
         reader: &mut dyn Read,
     ) -> Result<GuestArchiveStats, GuestAgentError> {
-        const MAX_OCI_LAYER_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+        const MAX_OCI_LAYER_BYTES: u64 = 4_294_967_296;
         self.archive_upload_inner(
             request_id,
             dest_dir,
@@ -20237,15 +20286,17 @@ pub(crate) mod test_script_util {
 
         let server = thread::spawn(move || {
             let agent = GuestAgent::default();
-            let (stream, _) = listener.accept().expect("accept");
-            let mut writer = stream.try_clone().expect("clone stream");
-            let mut reader = BufReader::new(stream);
-            let mut handshake = String::new();
-            reader.read_line(&mut handshake).expect("handshake");
-            writeln!(writer, "OK 1024").expect("OK");
-            agent
-                .serve_one(&mut reader, &mut writer)
-                .expect("serve archive_upload_oci_layer");
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().expect("accept");
+                let mut writer = stream.try_clone().expect("clone stream");
+                let mut reader = BufReader::new(stream);
+                let mut handshake = String::new();
+                reader.read_line(&mut handshake).expect("handshake");
+                writeln!(writer, "OK 1024").expect("OK");
+                agent
+                    .serve_one(&mut reader, &mut writer)
+                    .expect("serve archive_upload");
+            }
         });
 
         let tar_bytes = {
@@ -20283,7 +20334,140 @@ pub(crate) mod test_script_util {
             std::fs::read(dest_root.join("app/added.txt")).expect("read added"),
             b"derived"
         );
+
+        // Also exercise regular non-OCI `archive_upload` through `GuestAgentClient`.
+        let plain_tar = {
+            let mut buf = Vec::new();
+            let mut b = tar::Builder::new(&mut buf);
+            let mut h = tar::Header::new_gnu();
+            h.set_size(5);
+            h.set_mode(0o644);
+            h.set_cksum();
+            b.append_data(&mut h, "plain.txt", &b"hello"[..])
+                .expect("append plain");
+            b.finish().expect("finish plain");
+            drop(b);
+            buf
+        };
+        let plain_dest = root.join("plain-dest");
+        let mut plain_cursor = std::io::Cursor::new(plain_tar);
+        let plain_stats = client
+            .archive_upload(
+                78,
+                plain_dest.to_string_lossy().as_ref(),
+                true,
+                None,
+                &mut plain_cursor,
+            )
+            .expect("plain archive_upload must succeed");
+        assert_eq!(plain_stats.entries, 1);
+        assert!(plain_stats.total_bytes > 0);
+        assert_eq!(
+            std::fs::read(plain_dest.join("plain.txt")).expect("read plain"),
+            b"hello"
+        );
         server.join().expect("server join");
+
+        // Truth table for `should_enable_oci_prefix_sharing`.
+        assert!(FirecrackerRuntime::should_enable_oci_prefix_sharing(
+            None, true, true
+        ));
+        assert!(!FirecrackerRuntime::should_enable_oci_prefix_sharing(
+            Some("1"),
+            true,
+            true
+        ));
+        assert!(!FirecrackerRuntime::should_enable_oci_prefix_sharing(
+            None, false, true
+        ));
+        assert!(!FirecrackerRuntime::should_enable_oci_prefix_sharing(
+            None, true, false
+        ));
+
+        // Readiness helper covers retry -> exists=true, exists=false timeout, and error timeout.
+        let ready_sock = root.join("ready.sock");
+        let ready_listener = UnixListener::bind(&ready_sock).expect("bind ready sock");
+        let ready_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ready_stop_srv = Arc::clone(&ready_stop);
+        let ready_srv = thread::spawn(move || {
+            let responses = [
+                Some(false), // Case 1 poll 1 -> retry
+                Some(true),  // Case 1 poll 2 -> ready
+            ];
+            let mut idx = 0_usize;
+            while !ready_stop_srv.load(std::sync::atomic::Ordering::Acquire) {
+                let Ok((stream, _)) = ready_listener.accept() else {
+                    break;
+                };
+                if ready_stop_srv.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                let mut writer = stream.try_clone().expect("clone ready");
+                let mut reader = BufReader::new(stream);
+                let mut hs = String::new();
+                if reader.read_line(&mut hs).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let _ = writeln!(writer, "OK 1024");
+                let Ok(frame) = mabox_protocol::read_frame(&mut reader) else {
+                    continue;
+                };
+                let exists = responses.get(idx).copied().flatten().unwrap_or(false);
+                idx += 1;
+                let resp = mabox_protocol::Frame::new(
+                    frame.request_id,
+                    mabox_protocol::Payload::PathStat {
+                        exists,
+                        is_dir: exists,
+                        is_file: false,
+                        size_bytes: 0,
+                        mode: 0o755,
+                    },
+                );
+                let _ = mabox_protocol::write_frame(&mut writer, &resp);
+            }
+        });
+        let ready_client =
+            GuestAgentClient::new(&ready_sock, 1024).with_timeout(Duration::from_secs(2));
+        let mut req_id = 1_u64;
+        FirecrackerRuntime::wait_for_guest_agent_root_ready(
+            &ready_client,
+            &mut req_id,
+            Duration::from_secs(2),
+        )
+        .expect("ready after retry");
+        assert!(req_id >= 3);
+        let mut miss_req = 1_u64;
+        let err_missing = FirecrackerRuntime::wait_for_guest_agent_root_ready(
+            &ready_client,
+            &mut miss_req,
+            Duration::from_millis(15),
+        )
+        .expect_err("exists=false must time out");
+        assert!(err_missing.to_string().contains("`/` missing"));
+        assert!(
+            miss_req >= 3,
+            "must poll multiple times before 15ms deadline (kills + -> - and >= -> <)"
+        );
+        ready_stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = std::os::unix::net::UnixStream::connect(&ready_sock);
+        ready_srv.join().expect("ready srv join");
+
+        // Error timeout case against an unreachable socket.
+        let dead_client = GuestAgentClient::new(root.join("missing.sock"), 1024)
+            .with_timeout(Duration::from_millis(50));
+        let mut dead_req = 1_u64;
+        let err_dead = FirecrackerRuntime::wait_for_guest_agent_root_ready(
+            &dead_client,
+            &mut dead_req,
+            Duration::from_millis(15),
+        )
+        .expect_err("dead socket must time out");
+        assert!(err_dead.to_string().contains("readiness timed out"));
+        assert!(
+            dead_req >= 3,
+            "must poll multiple times before 15ms deadline (kills + -> - and >= -> <)"
+        );
 
         // Sync publish_oci_base_rootfs_remote publishes OciPrefixIndexEntry right after RootfsChunkIndex.
         let remote_dir = root.join("remote");
@@ -20305,6 +20489,81 @@ pub(crate) mod test_script_util {
         let blob = rt
             .import_oci_base_rootfs(&ext4_file, None)
             .expect("import prefix base");
+        // `ensure_prefix_chunk_index_ready` builds chunk index from local blob on first call,
+        // hits published chunk index on second call, and fails closed for unknown digest.
+        let missing_digest = mabox_storage::Digest::parse("f".repeat(64)).expect("missing");
+        assert!(
+            FirecrackerRuntime::ensure_prefix_chunk_index_ready(&rt.storage, &missing_digest)
+                .is_err()
+        );
+        let ready_bytes =
+            FirecrackerRuntime::ensure_prefix_chunk_index_ready(&rt.storage, &blob.digest)
+                .expect("build chunk index from local blob");
+        assert_eq!(ready_bytes, blob.bytes);
+        let ready_bytes2 =
+            FirecrackerRuntime::ensure_prefix_chunk_index_ready(&rt.storage, &blob.digest)
+                .expect("reuse existing chunk index");
+        assert_eq!(ready_bytes2, blob.bytes);
+
+        // `record_cold_oci_prefix_entry` skips empty diff_ids and records non-empty diff_ids.
+        let mut cache_idx = super::template_builder::TemplateBuildCacheIndex::default();
+        let dummy_spec = mabox_control::TemplateSpec {
+            base_image: "python:3.12-slim".to_owned(),
+            base_template_id: None,
+            isolation_class: None,
+            steps: Vec::new(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            disk_size_mib: None,
+            arch: "amd64".to_owned(),
+            pool: "default".to_owned(),
+            build_network_allowed_hosts: Vec::new(),
+            registry_auth_ref: None,
+            bake_snapshot: false,
+            profile: None,
+            harness: None,
+            auto_prewarm: false,
+            prewarm_replicas: None,
+            gpu_count: 0,
+            dockerfile: None,
+        };
+        assert!(
+            FirecrackerRuntime::record_cold_oci_prefix_entry(
+                &mut cache_idx,
+                "acme",
+                &dummy_spec,
+                "ga-1",
+                false,
+                &[],
+                &blob,
+                &mabox_control::TemplateOciMetadata::default(),
+                Some("/sbin/mabox-init".to_owned()),
+                100,
+                50,
+                4096,
+            )
+            .is_none()
+        );
+        assert_eq!(cache_idx.oci_prefixes.len(), 0);
+        let cold_remote = FirecrackerRuntime::record_cold_oci_prefix_entry(
+            &mut cache_idx,
+            "acme",
+            &dummy_spec,
+            "ga-1",
+            false,
+            &["sha256:l0".to_owned()],
+            &blob,
+            &mabox_control::TemplateOciMetadata::default(),
+            Some("/sbin/mabox-init".to_owned()),
+            100,
+            50,
+            4096,
+        )
+        .expect("non-empty diff_ids must produce remote prefix entry");
+        assert_eq!(cold_remote.rootfs_digest, blob.digest);
+        assert_eq!(cache_idx.oci_prefixes.len(), 1);
+        assert_eq!(cache_idx.observed_oci_diff_ids.len(), 1);
+
         let prefix_entry = OciPrefixIndexEntry {
             schema_version: OCI_PREFIX_INDEX_SCHEMA_VERSION,
             prefix_key: "bbbb2222cccc3333".to_owned(),

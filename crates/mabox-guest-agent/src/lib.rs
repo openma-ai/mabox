@@ -29,7 +29,7 @@ const STREAM_CHANNEL_CAPACITY: usize = 32;
 const MAX_READ_FILE_BYTES: u64 = 512 * 1024;
 const ARCHIVE_CHUNK_BYTES: usize = 1_048_576;
 const DEFAULT_MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
-const MAX_OCI_LAYER_ARCHIVE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_OCI_LAYER_ARCHIVE_BYTES: u64 = 4_294_967_296;
 const DEFAULT_SERVICE_LOG_RING_BYTES: usize = 64 * 1024;
 const DEFAULT_SERVICE_TAIL_LOG_BYTES: usize = 8 * 1024;
 const OCI_WHITEOUT_PREFIX: &str = ".wh.";
@@ -3783,14 +3783,18 @@ fn remove_existing_oci_target(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn apply_oci_uid_gid(path: &Path, uid: Option<u32>, gid: Option<u32>) {
+fn apply_oci_uid_gid(path: &Path, uid: Option<u32>, gid: Option<u32>) -> bool {
     if uid.is_some() || gid.is_some() {
-        let _ = std::os::unix::fs::lchown(path, uid, gid);
+        std::os::unix::fs::lchown(path, uid, gid).is_ok()
+    } else {
+        false
     }
 }
 
 #[cfg(not(unix))]
-fn apply_oci_uid_gid(_path: &Path, _uid: Option<u32>, _gid: Option<u32>) {}
+fn apply_oci_uid_gid(_path: &Path, _uid: Option<u32>, _gid: Option<u32>) -> bool {
+    false
+}
 
 #[allow(clippy::too_many_lines)]
 fn extract_oci_layer_stream<R: Read>(reader: &mut R, dest_dir: &Path) -> Result<u64, String> {
@@ -5155,6 +5159,8 @@ mod tests {
                 "app/.wh.old_dir",
                 "sbin/.wh.mabox-init",
                 "app/.wh.",
+                "app/.wh..",
+                "app/.wh...",
             ] {
                 let mut h = tar::Header::new_gnu();
                 h.set_size(0);
@@ -5257,6 +5263,90 @@ mod tests {
             b"fresh"
         );
         assert_eq!(fs::read(root.join("app/new.sh")).unwrap(), b"#!/bin\n");
+        assert_eq!(super::MAX_OCI_LAYER_ARCHIVE_BYTES, 4_294_967_296);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let dir_mode = fs::metadata(root.join("app/file_becomes_dir"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(dir_mode, 0o755);
+            let file_meta = fs::metadata(root.join("app/new.sh")).unwrap();
+            assert_eq!(file_meta.permissions().mode() & 0o7777, 0o755);
+            let uid = file_meta.uid();
+            let gid = file_meta.gid();
+            assert!(super::apply_oci_uid_gid(
+                &root.join("app/new.sh"),
+                Some(uid),
+                None
+            ));
+            assert!(super::apply_oci_uid_gid(
+                &root.join("app/new.sh"),
+                None,
+                Some(gid)
+            ));
+            assert!(!super::apply_oci_uid_gid(
+                &root.join("app/new.sh"),
+                None,
+                None
+            ));
+        }
+
+        // Non-OCI archive upload must still reject both absolute and `..` symlinks/hardlinks.
+        for (link_name, link_target, is_hard) in [
+            ("abs_sym", "/etc/passwd", false),
+            ("rel_escape", "../outside.txt", false),
+            ("abs_hl", "/etc/passwd", true),
+        ] {
+            let mut bad_tar = Vec::new();
+            {
+                let mut b = tar::Builder::new(&mut bad_tar);
+                let mut h = tar::Header::new_gnu();
+                h.set_entry_type(if is_hard {
+                    tar::EntryType::Link
+                } else {
+                    tar::EntryType::Symlink
+                });
+                h.set_size(0);
+                h.set_cksum();
+                b.append_link(&mut h, link_name, link_target).unwrap();
+                b.finish().unwrap();
+            }
+            let mut bad_wire = Vec::new();
+            write_frame(
+                &mut bad_wire,
+                &Frame::new(
+                    302,
+                    Payload::ArchiveUploadStart {
+                        dest_dir: root.display().to_string(),
+                        create_parents: false,
+                        max_bytes: None,
+                        oci_layer: false,
+                    },
+                ),
+            )
+            .unwrap();
+            write_frame(
+                &mut bad_wire,
+                &Frame::new(302, Payload::ArchiveChunk { data: bad_tar }),
+            )
+            .unwrap();
+            write_frame(&mut bad_wire, &Frame::new(302, Payload::ArchiveUploadEnd)).unwrap();
+            let mut bad_out = Vec::new();
+            agent
+                .serve_connection(&mut Cursor::new(bad_wire), &mut bad_out)
+                .unwrap();
+            let bad_frames = decode_all_frames(bad_out);
+            assert!(
+                matches!(
+                    bad_frames.first().map(|f| &f.payload),
+                    Some(Payload::Error { code, .. }) if code == "archive_error"
+                ),
+                "expected archive_error for {link_name} -> {link_target}, got {bad_frames:?}"
+            );
+        }
         assert_eq!(
             fs::read(root.join("app/new_hardlink.sh")).unwrap(),
             b"#!/bin\n"

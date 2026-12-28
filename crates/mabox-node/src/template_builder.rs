@@ -1477,21 +1477,13 @@ pub fn build_airgapped_oci_suffix_policy(
     init_path: Option<String>,
 ) -> SandboxPolicy {
     let network = NetworkPolicy {
-        default_ingress: NetworkAction::Deny,
         default_egress: NetworkAction::Deny,
-        rules: Vec::new(),
-        allowed_hosts: Vec::new(),
-        blocked_hosts: Vec::new(),
-        allow_private_ips: false,
-        mode: mabox_control::NetworkMode::Airgapped,
         ..NetworkPolicy::default()
     };
     SandboxPolicy {
-        profile: None,
         pool: spec.pool.clone(),
         network,
         template_init_path: init_path,
-        disk_size_mib: None,
         ..SandboxPolicy::default()
     }
 }
@@ -1598,6 +1590,23 @@ pub fn pull_oci_layer_descriptors_blocking(
         .map_err(|e| e.to_string())
 }
 
+/// Computes [`Ext4PackOptions`] for a shared OCI prefix `Base ext4` (#97).
+///
+/// When `spec.disk_size_mib` is omitted, reserves `2048 MiB` of sparse virtual
+/// headroom so arbitrary suffix layers fit cleanly without hitting `-ENOSPC`;
+/// all-zero ext4 blocks cost 0 wire/OSS bytes in `RootfsChunkIndex`.
+#[must_use]
+pub fn oci_prefix_ext4_pack_options(spec: &TemplateSpec) -> Ext4PackOptions {
+    let mut ext4_options = Ext4PackOptions {
+        size_mib: spec.disk_size_mib,
+        ..Ext4PackOptions::default()
+    };
+    if ext4_options.size_mib.is_none() {
+        ext4_options.headroom_mib = ext4_options.headroom_mib.max(2048);
+    }
+    ext4_options
+}
+
 /// Packs a deterministic pure-disk `Base ext4` from `prefix_layers` (`0..k`)
 /// with `mabox-guest-agent` injected (#97).
 ///
@@ -1611,17 +1620,7 @@ pub fn pack_oci_prefix_base_ext4_blocking(
     spec: &TemplateSpec,
 ) -> Result<(UnpackReport, Ext4PackResult, String), String> {
     let guest_agent_bin = discover_guest_agent_bin();
-    let mut ext4_options = Ext4PackOptions {
-        size_mib: spec.disk_size_mib,
-        ..Ext4PackOptions::default()
-    };
-    if ext4_options.size_mib.is_none() {
-        // Reserve generous sparse virtual headroom on shared prefixes so
-        // arbitrary suffix layers fit cleanly without hitting -ENOSPC;
-        // empty ext4 blocks are all-zero chunks skipped by `RootfsChunkIndex`
-        // (0 compressed wire/OSS bytes).
-        ext4_options.headroom_mib = ext4_options.headroom_mib.max(2048);
-    }
+    let ext4_options = oci_prefix_ext4_pack_options(spec);
     pack_oci_prefix_base_ext4(
         prefix_layers,
         config,
@@ -3768,7 +3767,7 @@ mod tests {
         );
         assert!(!cache_b.oci_prefixes.contains_key("dead000011112222"));
 
-        // Observed diff_ids ring deduplicates and preserves recency order.
+        // Observed diff_ids ring deduplicates, preserves recency order, and enforces capacity.
         cache_b.record_observed_oci_diff_ids(Vec::new());
         assert_eq!(cache_b.observed_oci_diff_ids.len(), 0);
         cache_b.record_observed_oci_diff_ids(vec!["sha256:a".to_owned()]);
@@ -3777,6 +3776,14 @@ mod tests {
         assert_eq!(
             cache_b.observed_oci_diff_ids,
             vec![vec!["sha256:b".to_owned()], vec!["sha256:a".to_owned()]]
+        );
+        for i in 0..520_u32 {
+            cache_b.record_observed_oci_diff_ids(vec![format!("sha256:seq-{i}")]);
+        }
+        assert_eq!(cache_b.observed_oci_diff_ids.len(), 512);
+        assert_eq!(
+            cache_b.observed_oci_diff_ids[0],
+            vec!["sha256:seq-8".to_owned()]
         );
 
         // Airgapped OCI suffix policy drops build_network_allowed_hosts and stays Airgapped (INV-S29).
@@ -3789,11 +3796,11 @@ mod tests {
             memory_mib: 512,
             disk_size_mib: Some(1024),
             arch: "amd64".to_owned(),
-            pool: "default".to_owned(),
+            pool: "custom-pool".to_owned(),
             build_network_allowed_hosts: vec!["pypi.org".to_owned()],
             registry_auth_ref: Some("env://SECRET".to_owned()),
             bake_snapshot: false,
-            profile: None,
+            profile: Some("prod-prof".to_owned()),
             harness: None,
             auto_prewarm: false,
             prewarm_replicas: None,
@@ -3803,11 +3810,111 @@ mod tests {
         let suffix_policy =
             super::build_airgapped_oci_suffix_policy(&spec, Some("/sbin/mabox-init".to_owned()));
         assert_eq!(suffix_policy.network.mode, NetworkMode::Airgapped);
+        assert_eq!(suffix_policy.network.default_ingress, NetworkAction::Deny);
         assert_eq!(suffix_policy.network.default_egress, NetworkAction::Deny);
+        assert!(!suffix_policy.network.allow_private_ips);
+        assert_eq!(suffix_policy.network.rules.len(), 0);
         assert_eq!(suffix_policy.network.allowed_hosts.len(), 0);
         assert_eq!(suffix_policy.secrets.len(), 0);
         assert_eq!(suffix_policy.mounts.len(), 0);
+        assert!(suffix_policy.profile.is_none());
+        assert_eq!(suffix_policy.pool, "custom-pool");
+        assert_eq!(
+            suffix_policy.template_init_path.as_deref(),
+            Some("/sbin/mabox-init")
+        );
         assert!(suffix_policy.disk_size_mib.is_none());
+
+        // `oci_prefix_ext4_pack_options` honors explicit `disk_size_mib` and sets 2048 MiB sparse
+        // headroom when `disk_size_mib` is omitted.
+        let explicit_opts = super::oci_prefix_ext4_pack_options(&spec);
+        assert_eq!(explicit_opts.size_mib, Some(1024));
+        let mut auto_spec = spec.clone();
+        auto_spec.disk_size_mib = None;
+        let auto_opts = super::oci_prefix_ext4_pack_options(&auto_spec);
+        assert_eq!(auto_opts.size_mib, None);
+        assert!(auto_opts.headroom_mib >= 2048);
+
+        // Blocking OCI plan + selective layer descriptor pull against a local `oci-layout://`.
+        let layout_dir = root.join("oci-layout");
+        let blobs_dir = layout_dir.join("blobs/sha256");
+        std::fs::create_dir_all(&blobs_dir).expect("mkdir layout blobs");
+        let mut tar_buf = Vec::new();
+        {
+            let mut tb = tar::Builder::new(&mut tar_buf);
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(4);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            tb.append_data(&mut hdr, "hi.txt", &b"test"[..])
+                .expect("append");
+            tb.finish().expect("finish");
+        }
+        let layer_hex = mabox_storage::Digest::from_bytes(&tar_buf)
+            .as_str()
+            .to_owned();
+        let layer_digest = format!("sha256:{layer_hex}");
+        std::fs::write(blobs_dir.join(&layer_hex), &tar_buf).expect("write layer blob");
+        let cfg_bytes = serde_json::to_vec(&serde_json::json!({
+            "architecture": "amd64",
+            "os": "linux",
+            "config": { "WorkingDir": "/app" },
+            "rootfs": { "type": "layers", "diff_ids": [layer_digest] }
+        }))
+        .expect("cfg json");
+        let cfg_hex = mabox_storage::Digest::from_bytes(&cfg_bytes)
+            .as_str()
+            .to_owned();
+        let cfg_digest = format!("sha256:{cfg_hex}");
+        std::fs::write(blobs_dir.join(&cfg_hex), &cfg_bytes).expect("write cfg blob");
+        let man_bytes = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": cfg_digest,
+                "size": cfg_bytes.len()
+            },
+            "layers": [{
+                "mediaType": "application/vnd.oci.image.layer.v1.tar",
+                "digest": layer_digest,
+                "size": tar_buf.len()
+            }]
+        }))
+        .expect("man json");
+        let man_hex = mabox_storage::Digest::from_bytes(&man_bytes)
+            .as_str()
+            .to_owned();
+        let man_digest = format!("sha256:{man_hex}");
+        std::fs::write(blobs_dir.join(&man_hex), &man_bytes).expect("write man blob");
+        let idx_bytes = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "manifests": [{
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "digest": man_digest,
+                "size": man_bytes.len(),
+                "platform": { "os": "linux", "architecture": "amd64" }
+            }]
+        }))
+        .expect("idx json");
+        std::fs::write(layout_dir.join("index.json"), &idx_bytes).expect("write index.json");
+        let mut layout_spec = spec;
+        layout_spec.base_image = format!("oci-layout://{}", layout_dir.display());
+        layout_spec.registry_auth_ref = None;
+        let oci_cache = root.join("oci-cache");
+        let resolved_plan =
+            super::resolve_oci_image_plan_blocking(&layout_spec, Some(oci_cache.clone()))
+                .expect("resolve plan blocking");
+        assert_eq!(resolved_plan.layers.len(), 1);
+        assert_eq!(resolved_plan.config.rootfs_diff_ids.len(), 1);
+        let pulled = super::pull_oci_layer_descriptors_blocking(
+            &layout_spec,
+            &resolved_plan.layers,
+            Some(oci_cache),
+        )
+        .expect("pull descriptors blocking");
+        assert_eq!(pulled.len(), 1);
+        assert_eq!(pulled[0].digest, layer_digest);
 
         // `protect_parent_template_artifacts` expands derived multi-blob RootfsChunkIndex
         // so both `chunked_blob` and `extra_blobs` are marked template-protected (INV-S28).

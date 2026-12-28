@@ -29733,6 +29733,39 @@ mod tests {
             .prepare_checkpoint_disk_only("sb-lazy-dst", "sb-mat", "cp-disk-derived", true)
             .expect("prepare lazy disk-only restore");
         assert!(prep_lazy.lazy_rootfs.is_some());
+        assert!(
+            cold2
+                .open_materialize_lazy_rootfs_fallback(
+                    &resolved,
+                    &disk_commit.manifest,
+                    false,
+                    false
+                )
+                .expect("fallback opens lazy rootfs")
+                .is_some()
+        );
+        assert!(
+            cold2
+                .open_materialize_lazy_rootfs_fallback(
+                    &resolved,
+                    &disk_commit.manifest,
+                    true,
+                    false
+                )
+                .expect("defer_rootfs skips fallback")
+                .is_none()
+        );
+        assert!(
+            cold2
+                .open_materialize_lazy_rootfs_fallback(
+                    &resolved,
+                    &disk_commit.manifest,
+                    false,
+                    true
+                )
+                .expect("rootfs_is_local skips fallback")
+                .is_none()
+        );
         let prep_eager = cold2
             .prepare_checkpoint_disk_only("sb-eager-dst", "sb-mat", "cp-disk-derived", false)
             .expect("prepare non-ublk disk-only restore");

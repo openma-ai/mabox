@@ -673,9 +673,7 @@ pub fn compute_overwritten_ancestor_dead_bytes(
 ) -> u64 {
     let mut dead = 0_u64;
     for &idx in touched_chunk_indices {
-        if let Some(chunk) = parent_chunks.get(idx)
-            && chunk.blob_len > 0
-        {
+        if let Some(chunk) = parent_chunks.get(idx) {
             dead = dead.saturating_add(u64::from(chunk.blob_len));
         }
     }
@@ -6457,7 +6455,9 @@ pub trait ArtifactBackend: Send + Sync + fmt::Debug {
     /// `oci-prefixes/<prefix_key>.json` (#97).
     fn publish_oci_prefix_entry(&self, entry: &OciPrefixIndexEntry) -> Result<(), StorageError> {
         let _ = entry;
-        Ok(())
+        Err(StorageError::Backend(
+            "OCI prefix index publish unsupported by backend".to_owned(),
+        ))
     }
 
     /// Fetches a cluster-shared pure-disk [`OciPrefixIndexEntry`] by canonical
@@ -6467,7 +6467,9 @@ pub trait ArtifactBackend: Send + Sync + fmt::Debug {
         prefix_key: &str,
     ) -> Result<Option<OciPrefixIndexEntry>, StorageError> {
         let _ = prefix_key;
-        Ok(None)
+        Err(StorageError::Backend(
+            "OCI prefix index fetch unsupported by backend".to_owned(),
+        ))
     }
 }
 
@@ -29590,6 +29592,22 @@ mod tests {
                 .expect("missing prefix"),
             None
         );
+        // Boundary valid keys: exact 8-char length, hyphen, and underscore.
+        assert_eq!(
+            cold.fetch_oci_prefix_entry("12345678")
+                .expect("8-char key valid"),
+            None
+        );
+        assert_eq!(
+            cold.fetch_oci_prefix_entry("ab12-cd34")
+                .expect("hyphen key valid"),
+            None
+        );
+        assert_eq!(
+            cold.fetch_oci_prefix_entry("ab12_cd34")
+                .expect("underscore key valid"),
+            None
+        );
         assert!(cold.fetch_oci_prefix_entry("../escape").is_err());
         assert!(cold.fetch_oci_prefix_entry("abcdef").is_err());
         assert!(cold.fetch_oci_prefix_entry("deadbeef!@#$$").is_err());
@@ -29633,6 +29651,18 @@ mod tests {
                 .fetch_oci_prefix_entry("deadbeef01234567")
                 .expect("local fetch"),
             None
+        );
+        // Default ArtifactBackend trait methods fail closed as unsupported.
+        assert!(
+            <LayerStore as ArtifactBackend>::publish_oci_prefix_entry(&local_only, &bad_ver)
+                .is_err()
+        );
+        assert!(
+            <LayerStore as ArtifactBackend>::fetch_oci_prefix_entry(
+                &local_only,
+                "deadbeef01234567"
+            )
+            .is_err()
         );
 
         // 4) Multi-blob derived RootfsChunkIndex helpers + non-ublk / ublk checkpoint

@@ -3754,6 +3754,10 @@ mod tests {
         assert_eq!(hydrated.rootfs_digest, derived_digest.as_str());
         assert_eq!(hydrated.last_used_unix_ms, 2_000);
         assert!(cache_b.oci_prefixes.contains_key("cafebabe00112233"));
+        // Live oci_prefixes entry retains its GDSF metadata when absent from other tiers.
+        assert!(cache_b.gdsf_meta.contains_key("cafebabe00112233"));
+        cache_b.remove_gdsf_meta_if_unreferenced("cafebabe00112233");
+        assert!(cache_b.gdsf_meta.contains_key("cafebabe00112233"));
 
         // Stale/corrupt local prefix entry is purged fail-closed.
         let mut stale = prefix_entry.clone();
@@ -3766,6 +3770,7 @@ mod tests {
                 .is_none()
         );
         assert!(!cache_b.oci_prefixes.contains_key("dead000011112222"));
+        assert!(!cache_b.gdsf_meta.contains_key("dead000011112222"));
 
         // Observed diff_ids ring deduplicates, preserves recency order, and enforces capacity.
         cache_b.record_observed_oci_diff_ids(Vec::new());

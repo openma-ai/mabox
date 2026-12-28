@@ -10390,7 +10390,7 @@ impl LayerStore {
             ));
         }
         let writable_len = metadata.len();
-        if writable_len != base.bytes || base.bytes == 0 {
+        if writable_len < base.bytes || base.bytes == 0 {
             let writable_layer = self.put_file_unlocked_with_remote(writable_rootfs, false)?;
             return Ok(ImportedWritableLayer {
                 writable_layer,
@@ -10414,6 +10414,7 @@ impl LayerStore {
             }
             Err(err) => return Err(err),
         };
+        let max_delta_bytes = writable_len / 2;
         let diff_res = (|| -> Result<Option<FileBlockDiff>, StorageError> {
             let mut base_file = File::open(&base_path).map_err(StorageError::Io)?;
             let mut writable_file = File::open(writable_rootfs).map_err(StorageError::Io)?;
@@ -10422,13 +10423,13 @@ impl LayerStore {
                 &mut writable_file,
                 base.bytes,
                 DISK_DELTA_BLOCK_BYTES,
-                base.bytes / 2,
+                max_delta_bytes,
             )
         })();
         if let Some(temp_base) = temp_base_cleanup {
             let _ = fs::remove_file(temp_base);
         }
-        let Some(diff) = diff_res? else {
+        let Some(mut diff) = diff_res? else {
             let writable_layer = self.put_file_unlocked_with_remote(writable_rootfs, false)?;
             return Ok(ImportedWritableLayer {
                 writable_layer,
@@ -10438,6 +10439,23 @@ impl LayerStore {
             });
         };
         let mut writable_file = File::open(writable_rootfs).map_err(StorageError::Io)?;
+        if !append_tail_nonzero_block_ranges(
+            &mut writable_file,
+            base.bytes,
+            writable_len,
+            DISK_DELTA_BLOCK_BYTES,
+            max_delta_bytes,
+            &mut diff,
+        )? {
+            drop(writable_file);
+            let writable_layer = self.put_file_unlocked_with_remote(writable_rootfs, false)?;
+            return Ok(ImportedWritableLayer {
+                writable_layer,
+                writable_delta: None,
+                packed_precompressed_source: None,
+                packed_precompression_attempted: false,
+            });
+        }
         let FileBlockDiff {
             ranges,
             dirty_bytes,
@@ -10447,7 +10465,7 @@ impl LayerStore {
             return Ok(ImportedWritableLayer {
                 writable_layer: base.clone(),
                 writable_delta: Some(DiskDeltaRef {
-                    logical_bytes: base.bytes,
+                    logical_bytes: writable_len,
                     block_bytes: DISK_DELTA_BLOCK_BYTES,
                     packed_blob: None,
                     extents: Vec::new(),
@@ -10479,7 +10497,7 @@ impl LayerStore {
         Ok(ImportedWritableLayer {
             writable_layer: base.clone(),
             writable_delta: Some(DiskDeltaRef {
-                logical_bytes: base.bytes,
+                logical_bytes: writable_len,
                 block_bytes: DISK_DELTA_BLOCK_BYTES,
                 packed_blob: Some(packed_blob),
                 extents,
@@ -15250,28 +15268,12 @@ impl LayerStore {
             manifest.writable_layer.clone()
         };
         let rootfs_is_local = self.object_path(&rootfs_blob_ref.digest).is_file();
-        let lazy_rootfs = if allow_lazy_rootfs && !rootfs_is_local {
-            self.open_lazy_rootfs_with_working_set(
-                &rootfs_blob_ref.digest,
-                manifest.effective_rootfs_working_set(),
-            )?
-            .filter(|lazy| lazy.logical_bytes() == rootfs_blob_ref.bytes)
-        } else {
-            None
-        };
-        let local_cow_base = if allow_lazy_rootfs
-            && lazy_rootfs.is_none()
-            && rootfs_is_local
-            && rootfs_blob_ref.bytes >= LOCAL_UBLK_COW_MIN_BYTES
-            && !self.writable_dir_supports_reflink()
-        {
-            Some((
-                rootfs_blob_ref.clone(),
-                self.object_path(&rootfs_blob_ref.digest),
-            ))
-        } else {
-            None
-        };
+        let (lazy_rootfs, local_cow_base) = self.resolve_checkpoint_rootfs_backing(
+            &manifest,
+            &rootfs_blob_ref,
+            allow_lazy_rootfs,
+            rootfs_is_local,
+        )?;
         let defer_rootfs = lazy_rootfs.is_some();
         let defer_writable_materialize = defer_rootfs || local_cow_base.is_some();
         let materialize_lazy_rootfs = self.open_materialize_lazy_rootfs_fallback(
@@ -15503,6 +15505,50 @@ impl LayerStore {
         )
     }
 
+    fn resolve_checkpoint_rootfs_backing(
+        &self,
+        manifest: &CheckpointManifest,
+        rootfs_blob_ref: &BlobRef,
+        allow_lazy_rootfs: bool,
+        rootfs_is_local: bool,
+    ) -> Result<CheckpointRootfsBacking, StorageError> {
+        let delta_grew_disk = manifest
+            .writable_delta
+            .as_ref()
+            .is_some_and(|delta| delta.logical_bytes > manifest.base_layer.bytes);
+        let location = if rootfs_is_local {
+            RootfsLocation::Local {
+                supports_reflink: self.writable_dir_supports_reflink(),
+            }
+        } else {
+            RootfsLocation::Remote
+        };
+        match select_checkpoint_rootfs_strategy(
+            allow_lazy_rootfs,
+            delta_grew_disk,
+            location,
+            rootfs_blob_ref.bytes,
+        ) {
+            CheckpointRootfsStrategy::LazyRemote => {
+                let lazy = self
+                    .open_lazy_rootfs_with_working_set(
+                        &rootfs_blob_ref.digest,
+                        manifest.effective_rootfs_working_set(),
+                    )?
+                    .filter(|lazy| lazy.logical_bytes() == rootfs_blob_ref.bytes);
+                Ok((lazy, None))
+            }
+            CheckpointRootfsStrategy::LocalCow => Ok((
+                None,
+                Some((
+                    rootfs_blob_ref.clone(),
+                    self.object_path(&rootfs_blob_ref.digest),
+                )),
+            )),
+            CheckpointRootfsStrategy::Materialize => Ok((None, None)),
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn prepare_checkpoint_as_internal(
         &self,
@@ -15545,28 +15591,12 @@ impl LayerStore {
             &manifest.writable_layer
         };
         let rootfs_is_local = self.object_path(&rootfs_blob_ref.digest).is_file();
-        let lazy_rootfs = if allow_lazy_remote_rootfs && !rootfs_is_local {
-            self.open_lazy_rootfs_with_working_set(
-                &rootfs_blob_ref.digest,
-                manifest.effective_rootfs_working_set(),
-            )?
-            .filter(|lazy| lazy.logical_bytes() == rootfs_blob_ref.bytes)
-        } else {
-            None
-        };
-        let local_cow_base = if allow_lazy_remote_rootfs
-            && lazy_rootfs.is_none()
-            && rootfs_is_local
-            && rootfs_blob_ref.bytes >= LOCAL_UBLK_COW_MIN_BYTES
-            && !self.writable_dir_supports_reflink()
-        {
-            Some((
-                rootfs_blob_ref.clone(),
-                self.object_path(&rootfs_blob_ref.digest),
-            ))
-        } else {
-            None
-        };
+        let (lazy_rootfs, local_cow_base) = self.resolve_checkpoint_rootfs_backing(
+            &manifest,
+            rootfs_blob_ref,
+            allow_lazy_remote_rootfs,
+            rootfs_is_local,
+        )?;
         let defer_rootfs = lazy_rootfs.is_some();
         let defer_writable_materialize = defer_rootfs || local_cow_base.is_some();
         let materialize_lazy_rootfs = self.open_materialize_lazy_rootfs_fallback(
@@ -15828,7 +15858,9 @@ impl LayerStore {
         }
         let result = (|| {
             prepare_base(&temp)?;
-            if let Some(packed) = &delta.packed_blob {
+            let current_len = fs::metadata(&temp).map_err(StorageError::Io)?.len();
+            let needs_grow = delta.logical_bytes != current_len;
+            if needs_grow || delta.packed_blob.is_some() {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -15847,8 +15879,6 @@ impl LayerStore {
                         fs::set_permissions(&temp, perms).map_err(StorageError::Io)?;
                     }
                 }
-                let packed_path = self.resolve_unlocked(&packed.digest)?;
-                let packed_file = SnapshotFile::open(&packed_path)?;
                 #[cfg(unix)]
                 let output = OpenOptions::new()
                     .read(true)
@@ -15861,35 +15891,44 @@ impl LayerStore {
                     .write(true)
                     .open(&temp)
                     .map_err(StorageError::Io)?;
-                with_io_buf(|buffer| -> Result<(), StorageError> {
-                    for extent in &delta.extents {
-                        let mut remaining = extent.length_bytes;
-                        let mut src_offset = extent.blob_offset_bytes;
-                        let mut dst_offset = extent.offset_bytes;
-                        while remaining > 0 {
-                            let to_copy = usize::try_from(remaining.min(buffer.len() as u64))
-                                .unwrap_or(buffer.len());
-                            packed_file.read_exact_at(&mut buffer[..to_copy], src_offset)?;
-                            #[cfg(unix)]
-                            output
-                                .write_all_at(&buffer[..to_copy], dst_offset)
-                                .map_err(StorageError::Io)?;
-                            #[cfg(not(unix))]
-                            {
+                if needs_grow {
+                    output
+                        .set_len(delta.logical_bytes)
+                        .map_err(StorageError::Io)?;
+                }
+                if let Some(packed) = &delta.packed_blob {
+                    let packed_path = self.resolve_unlocked(&packed.digest)?;
+                    let packed_file = SnapshotFile::open(&packed_path)?;
+                    with_io_buf(|buffer| -> Result<(), StorageError> {
+                        for extent in &delta.extents {
+                            let mut remaining = extent.length_bytes;
+                            let mut src_offset = extent.blob_offset_bytes;
+                            let mut dst_offset = extent.offset_bytes;
+                            while remaining != 0 {
+                                let to_copy = usize::try_from(remaining.min(buffer.len() as u64))
+                                    .unwrap_or(buffer.len());
+                                packed_file.read_exact_at(&mut buffer[..to_copy], src_offset)?;
+                                #[cfg(unix)]
                                 output
-                                    .seek(SeekFrom::Start(dst_offset))
+                                    .write_all_at(&buffer[..to_copy], dst_offset)
                                     .map_err(StorageError::Io)?;
-                                output
-                                    .write_all(&buffer[..to_copy])
-                                    .map_err(StorageError::Io)?;
+                                #[cfg(not(unix))]
+                                {
+                                    output
+                                        .seek(SeekFrom::Start(dst_offset))
+                                        .map_err(StorageError::Io)?;
+                                    output
+                                        .write_all(&buffer[..to_copy])
+                                        .map_err(StorageError::Io)?;
+                                }
+                                src_offset += to_copy as u64;
+                                dst_offset += to_copy as u64;
+                                remaining -= to_copy as u64;
                             }
-                            src_offset += to_copy as u64;
-                            dst_offset += to_copy as u64;
-                            remaining -= to_copy as u64;
                         }
-                    }
-                    Ok(())
-                })?;
+                        Ok(())
+                    })?;
+                }
             }
             fs::rename(&temp, destination).map_err(StorageError::Io)?;
             Ok(())
@@ -17463,6 +17502,77 @@ impl LayerStore {
             return 0;
         };
         self.enforce_host_disk_watermark_with_probe(total_bytes, avail_bytes, protected)
+    }
+
+    /// Pre-flights available host disk space (`statvfs`) before a potentially
+    /// large checkpoint write (`estimated_write_bytes`).
+    ///
+    /// If available space is below `estimated_write_bytes + hard_floor`, first
+    /// reclaims unpinned remote-backed local cache entries (when a remote
+    /// backend is configured) and re-probes `statvfs`. Fails closed with
+    /// [`io::ErrorKind::StorageFull`] (`ENOSPC`) before writing a single byte if
+    /// free space is still insufficient, preventing host rootfs exhaustion.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Io`] (`StorageFull`) when available host disk
+    /// space cannot satisfy `estimated_write_bytes` while keeping the host
+    /// safety reserve intact.
+    pub fn preflight_host_disk_space(
+        &self,
+        estimated_write_bytes: u64,
+        protected: &[&Digest],
+    ) -> Result<(), StorageError> {
+        if estimated_write_bytes == 0 {
+            return Ok(());
+        }
+        let Some((total_bytes, avail_bytes)) = probe_filesystem_space(&self.root) else {
+            return Ok(());
+        };
+        let explicit_floor = self.host_disk_min_free_bytes.load(Ordering::Relaxed);
+        let Err((required_bytes, deficit_bytes)) = evaluate_host_disk_preflight(
+            total_bytes,
+            avail_bytes,
+            estimated_write_bytes,
+            explicit_floor,
+        ) else {
+            return Ok(());
+        };
+
+        // Reclaim remote-backed cold cache entries before failing closed.
+        let mut current_avail = avail_bytes;
+        if self.has_remote() {
+            let _ = self.evict_cache_bytes_for_budget(deficit_bytes, protected);
+            if let Some(budget) = &self.nvme_budget {
+                budget.set_usage_only(NvmeCacheDomain::LayerStore, self.cached_nvme_bytes());
+            }
+            if let Some((new_total, new_avail)) = probe_filesystem_space(&self.root) {
+                current_avail = new_avail;
+                if evaluate_host_disk_preflight(
+                    new_total,
+                    new_avail,
+                    estimated_write_bytes,
+                    explicit_floor,
+                )
+                .is_ok()
+                {
+                    return Ok(());
+                }
+            }
+        }
+
+        let floor_bytes = required_bytes.saturating_sub(estimated_write_bytes);
+        Err(StorageError::Io(io::Error::new(
+            io::ErrorKind::StorageFull,
+            format!(
+                "insufficient host disk space for checkpoint: need {} MiB (estimated {} MiB + {} MiB host reserve), only {} MiB available on {}",
+                required_bytes.div_ceil(1024 * 1024),
+                estimated_write_bytes.div_ceil(1024 * 1024),
+                floor_bytes.div_ceil(1024 * 1024),
+                current_avail / (1024 * 1024),
+                self.root.display()
+            ),
+        )))
     }
 
     fn sync_shared_nvme_budget(&self, protected: &[&Digest]) {
@@ -19443,6 +19553,141 @@ fn diff_files_by_block(
     }))
 }
 
+type CheckpointRootfsBacking = (Option<LazyChunkedRootfs>, Option<(BlobRef, PathBuf)>);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CheckpointRootfsStrategy {
+    Materialize,
+    LazyRemote,
+    LocalCow,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RootfsLocation {
+    Local { supports_reflink: bool },
+    Remote,
+}
+
+fn select_checkpoint_rootfs_strategy(
+    allow_lazy_rootfs: bool,
+    delta_grew_disk: bool,
+    location: RootfsLocation,
+    rootfs_bytes: u64,
+) -> CheckpointRootfsStrategy {
+    if !allow_lazy_rootfs || delta_grew_disk {
+        return CheckpointRootfsStrategy::Materialize;
+    }
+    match location {
+        RootfsLocation::Remote => CheckpointRootfsStrategy::LazyRemote,
+        RootfsLocation::Local { supports_reflink } => {
+            if rootfs_bytes >= LOCAL_UBLK_COW_MIN_BYTES && !supports_reflink {
+                CheckpointRootfsStrategy::LocalCow
+            } else {
+                CheckpointRootfsStrategy::Materialize
+            }
+        }
+    }
+}
+
+/// Clamps, block-aligns, and merges raw sparse data ranges covering the grown
+/// tail `[base_bytes..writable_len)`.
+fn normalize_tail_spans(
+    raw_ranges: &[(u64, u64)],
+    base_bytes: u64,
+    writable_len: u64,
+    block: u64,
+) -> Vec<(u64, u64)> {
+    let mut tail_spans: Vec<(u64, u64)> = Vec::new();
+    for &(start, len) in raw_ranges {
+        if len == 0 {
+            continue;
+        }
+        let end = start.saturating_add(len).min(writable_len);
+        if end <= base_bytes {
+            continue;
+        }
+        let clamped_start = start.max(base_bytes);
+        let aligned_start = ((clamped_start / block) * block).max(base_bytes);
+        let aligned_end = end.div_ceil(block).saturating_mul(block).min(writable_len);
+        if aligned_end > aligned_start {
+            if let Some(last) = tail_spans.last_mut()
+                && aligned_start <= last.1
+            {
+                last.1 = last.1.max(aligned_end);
+            } else {
+                tail_spans.push((aligned_start, aligned_end));
+            }
+        }
+    }
+    tail_spans
+}
+
+/// Scans the grown tail `[base_bytes..writable_len)` of a resized writable disk
+/// image and appends any non-zero blocks (skipping sparse holes) to `diff`.
+///
+/// Returns `Ok(true)` when total `dirty_bytes` stays within `max_delta_bytes`,
+/// or `Ok(false)` to signal fallback to full-image import.
+fn append_tail_nonzero_block_ranges(
+    writable_file: &mut File,
+    base_bytes: u64,
+    writable_len: u64,
+    block_bytes: u32,
+    max_delta_bytes: u64,
+    diff: &mut FileBlockDiff,
+) -> Result<bool, StorageError> {
+    if writable_len == base_bytes {
+        return Ok(true);
+    }
+    let block = u64::from(block_bytes.max(1));
+    let tail_spans = match sparse_ranges(writable_file, writable_len) {
+        Ok(ranges) => normalize_tail_spans(&ranges, base_bytes, writable_len, block),
+        Err(_) => vec![(base_bytes, writable_len)],
+    };
+    if tail_spans.is_empty() {
+        return Ok(true);
+    }
+
+    let mut buf = vec![0_u8; DISK_DELTA_COMPARE_CHUNK_BYTES];
+    let block_size = block_bytes as usize;
+    for (span_start, span_end) in tail_spans {
+        writable_file
+            .seek(SeekFrom::Start(span_start))
+            .map_err(StorageError::Io)?;
+        let mut offset = span_start;
+        let mut remaining = span_end.saturating_sub(span_start);
+        while remaining != 0 {
+            let chunk_len = usize::try_from(remaining.min(DISK_DELTA_COMPARE_CHUNK_BYTES as u64))
+                .unwrap_or(DISK_DELTA_COMPARE_CHUNK_BYTES);
+            writable_file
+                .read_exact(&mut buf[..chunk_len])
+                .map_err(StorageError::Io)?;
+            for (idx, chunk) in buf[..chunk_len].chunks(block_size).enumerate() {
+                if chunk.iter().any(|&b| b != 0) {
+                    let block_offset = offset + (idx * block_size) as u64;
+                    let block_len = chunk.len() as u64;
+                    diff.dirty_bytes =
+                        diff.dirty_bytes.checked_add(block_len).ok_or_else(|| {
+                            StorageError::Backend("disk delta dirty byte count overflow".into())
+                        })?;
+                    if diff.dirty_bytes > max_delta_bytes {
+                        return Ok(false);
+                    }
+                    if let Some(last) = diff.ranges.last_mut()
+                        && last.0 + last.1 == block_offset
+                    {
+                        last.1 += block_len;
+                    } else {
+                        diff.ranges.push((block_offset, block_len));
+                    }
+                }
+            }
+            offset += chunk_len as u64;
+            remaining -= chunk_len as u64;
+        }
+    }
+    Ok(true)
+}
+
 fn validate_memory_layer(
     layer: &MemoryLayerRef,
     expected_logical_bytes: u64,
@@ -19504,18 +19749,15 @@ fn validate_memory_layer(
     Ok(())
 }
 
-fn validate_disk_delta(
-    delta: &DiskDeltaRef,
-    expected_logical_bytes: u64,
-) -> Result<(), StorageError> {
+fn validate_disk_delta(delta: &DiskDeltaRef, base_logical_bytes: u64) -> Result<(), StorageError> {
     if delta.block_bytes == 0 {
         return Err(StorageError::Backend(
             "disk delta block_bytes must be non-zero".into(),
         ));
     }
-    if delta.logical_bytes != expected_logical_bytes {
+    if delta.logical_bytes == 0 || delta.logical_bytes < base_logical_bytes {
         return Err(StorageError::Backend(format!(
-            "disk delta logical length {} does not match base layer length {expected_logical_bytes}",
+            "disk delta logical length {} cannot be smaller than base layer length {base_logical_bytes}",
             delta.logical_bytes
         )));
     }
@@ -19652,6 +19894,47 @@ fn validate_memory_chunk_index(
         validate_working_set_profile(ws, index)?;
     }
     Ok(())
+}
+
+/// Default hard host disk safety reserve cap (`512 MiB`) enforced by
+/// [`evaluate_host_disk_preflight`] when no explicit `host_disk_min_free_bytes`
+/// floor is configured. Prevents checkpoint writes from driving a host rootfs
+/// to `0` bytes while avoiding false rejections on small developer/CI disks.
+pub const DEFAULT_PREFLIGHT_HARD_RESERVE_CAP_BYTES: u64 = 512 * 1024 * 1024;
+/// Default hard host disk safety reserve percentage (`2%` of total, capped at
+/// [`DEFAULT_PREFLIGHT_HARD_RESERVE_CAP_BYTES`]).
+pub const DEFAULT_PREFLIGHT_HARD_RESERVE_PCT: u64 = 2;
+
+/// Pure preflight check evaluating whether a filesystem with `(total_bytes, avail_bytes)`
+/// can absorb `estimated_write_bytes` without breaching the host hard reserve floor.
+///
+/// # Errors
+///
+/// Returns `Err((required_bytes, deficit_bytes))` when `avail_bytes` is smaller
+/// than `estimated_write_bytes + hard_floor`.
+pub fn evaluate_host_disk_preflight(
+    total_bytes: u64,
+    avail_bytes: u64,
+    estimated_write_bytes: u64,
+    explicit_min_free_bytes: u64,
+) -> Result<(), (u64, u64)> {
+    if total_bytes == 0 || estimated_write_bytes == 0 {
+        return Ok(());
+    }
+    let hard_floor = if explicit_min_free_bytes > 0 {
+        explicit_min_free_bytes.min(total_bytes)
+    } else {
+        total_bytes
+            .saturating_mul(DEFAULT_PREFLIGHT_HARD_RESERVE_PCT)
+            .saturating_div(100)
+            .min(DEFAULT_PREFLIGHT_HARD_RESERVE_CAP_BYTES)
+    };
+    let required_bytes = estimated_write_bytes.saturating_add(hard_floor);
+    if avail_bytes >= required_bytes {
+        Ok(())
+    } else {
+        Err((required_bytes, required_bytes.saturating_sub(avail_bytes)))
+    }
 }
 
 fn probe_filesystem_space(path: &Path) -> Option<(u64, u64)> {
@@ -23898,6 +24181,588 @@ mod tests {
 
     #[test]
     #[allow(clippy::too_many_lines)]
+    fn disk_delta_grown_disk_round_trips_sparse_tail_and_zero_dirty_grow() {
+        const BLOCK: usize = DISK_DELTA_BLOCK_BYTES as usize;
+        const BASE_BYTES: usize = 8 * BLOCK;
+        const GROWN_BYTES: usize = 32 * BLOCK;
+
+        let directory = TestDirectory::new("disk-delta-grown-disk");
+        let remote = UploadTrackingObjectStore::new(directory.path.join("remote"));
+        let backend: Arc<dyn ArtifactBackend> =
+            Arc::new(ObjectArtifactBackend::new(remote).with_positive_existence_cache());
+        let writer = LayerStore::with_backend(
+            directory.path.join("writer"),
+            LayerStoreConfig::default(),
+            Arc::clone(&backend),
+        );
+
+        let mut base_disk = vec![0_u8; BASE_BYTES];
+        base_disk[0..BLOCK].fill(0x11);
+        base_disk[4 * BLOCK..5 * BLOCK].fill(0x22);
+        let base_path = directory.path.join("base.ext4");
+        fs::write(&base_path, &base_disk).expect("write base");
+        let base = writer.put_file(&base_path).expect("put base");
+
+        let vm_state = directory.path.join("vm.state");
+        let memory = directory.path.join("mem.bin");
+        fs::write(&vm_state, b"vmstate").expect("write vmstate");
+        fs::write(&memory, vec![0x33_u8; 4096]).expect("write mem");
+
+        // 1. Sparse resize without writing new blocks: must emit a zero-dirty
+        //    DiskDeltaRef with `logical_bytes == GROWN_BYTES` (no full-disk copy).
+        let grown_zero_path = directory.path.join("grown-zero.ext4");
+        fs::copy(&base_path, &grown_zero_path).expect("copy base");
+        OpenOptions::new()
+            .write(true)
+            .open(&grown_zero_path)
+            .expect("open grown-zero")
+            .set_len(GROWN_BYTES as u64)
+            .expect("grow zero");
+        let cp_zero = writer
+            .commit_checkpoint(
+                "sb-grow",
+                "cp-grow-zero",
+                &base.digest,
+                &grown_zero_path,
+                &vm_state,
+                &memory,
+            )
+            .expect("commit grown zero-dirty");
+        let delta_zero = cp_zero
+            .writable_delta
+            .as_ref()
+            .expect("grown zero-dirty must emit writable_delta");
+        assert_eq!(delta_zero.logical_bytes, GROWN_BYTES as u64);
+        assert!(delta_zero.packed_blob.is_none());
+        assert_eq!(delta_zero.extents.len(), 0);
+
+        // 2. Resized disk spanning > `DISK_DELTA_COMPARE_CHUNK_BYTES` (1 MiB) with:
+        //    - 1 mutated base block at offset `0` (forces non-zero `blob_offset_bytes`
+        //      on later extents),
+        //    - a contiguous multi-buffer extent (`> 2 * COPY_BUFFER_BYTES = 256 KiB`)
+        //      at non-zero offset in the first tail chunk (coalescing adjacent blocks),
+        //    - 2 adjacent tail blocks past the 1 MiB compare-chunk boundary.
+        let large_grown_bytes =
+            u64::try_from(DISK_DELTA_COMPARE_CHUNK_BYTES + 256 * 1024).expect("size");
+        let large_extent_len = 2 * COPY_BUFFER_BYTES + BLOCK;
+        let large_extent_offset = (12 * BLOCK) as u64;
+        let chunk2_offset = (DISK_DELTA_COMPARE_CHUNK_BYTES + 4 * BLOCK) as u64;
+        let grown_tail_path = directory.path.join("grown-tail.ext4");
+        fs::copy(&base_path, &grown_tail_path).expect("copy base");
+        {
+            let mut f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&grown_tail_path)
+                .expect("open grown-tail");
+            f.set_len(large_grown_bytes).expect("grow tail");
+            f.seek(SeekFrom::Start(BLOCK as u64)).expect("seek base");
+            f.write_all(&vec![0xAA_u8; BLOCK]).expect("write base blk");
+            let large_pattern: Vec<u8> = (0..large_extent_len)
+                .map(|i| u8::try_from((i * 13 + 7) % 251 + 1).expect("byte"))
+                .collect();
+            f.seek(SeekFrom::Start(large_extent_offset))
+                .expect("seek large extent");
+            f.write_all(&large_pattern).expect("write large extent");
+            f.seek(SeekFrom::Start(chunk2_offset))
+                .expect("seek chunk2 adjacent blocks");
+            f.write_all(&vec![0xCC_u8; 2 * BLOCK])
+                .expect("write chunk2 adjacent blocks");
+        }
+        let expected_tail = fs::read(&grown_tail_path).expect("read expected grown-tail");
+        let cp_tail = writer
+            .commit_checkpoint(
+                "sb-grow",
+                "cp-grow-tail",
+                &base.digest,
+                &grown_tail_path,
+                &vm_state,
+                &memory,
+            )
+            .expect("commit grown tail-dirty");
+        let delta_tail = cp_tail
+            .writable_delta
+            .as_ref()
+            .expect("grown tail-dirty must emit writable_delta");
+        assert_eq!(delta_tail.logical_bytes, large_grown_bytes);
+        assert_eq!(
+            delta_tail.extents.len(),
+            3,
+            "adjacent tail blocks must coalesce into exactly 3 extents: {:?}",
+            delta_tail.extents
+        );
+        assert_eq!(delta_tail.extents[0].offset_bytes, BLOCK as u64);
+        assert_eq!(delta_tail.extents[0].length_bytes, BLOCK as u64);
+        assert_eq!(delta_tail.extents[1].offset_bytes, large_extent_offset);
+        assert_eq!(delta_tail.extents[1].length_bytes, large_extent_len as u64);
+        assert_eq!(delta_tail.extents[2].offset_bytes, chunk2_offset);
+        assert_eq!(delta_tail.extents[2].length_bytes, (2 * BLOCK) as u64);
+        let expected_dirty = (BLOCK + large_extent_len + 2 * BLOCK) as u64;
+        assert_eq!(
+            disk_delta_stats(&cp_tail),
+            (expected_dirty, large_grown_bytes)
+        );
+
+        // 3. Grown disk whose dirty tail exceeds `writable_len / 2` must fall back
+        //    to full-image import (`writable_delta.is_none()`).
+        let grown_dense_path = directory.path.join("grown-dense.ext4");
+        fs::copy(&base_path, &grown_dense_path).expect("copy base");
+        {
+            let mut f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&grown_dense_path)
+                .expect("open grown-dense");
+            f.set_len(GROWN_BYTES as u64).expect("grow dense");
+            f.seek(SeekFrom::Start(BASE_BYTES as u64))
+                .expect("seek dense tail");
+            f.write_all(&vec![0xDD_u8; 20 * BLOCK])
+                .expect("write dense tail");
+        }
+        let cp_dense = writer
+            .commit_checkpoint(
+                "sb-grow",
+                "cp-grow-dense",
+                &base.digest,
+                &grown_dense_path,
+                &vm_state,
+                &memory,
+            )
+            .expect("commit grown dense");
+        assert!(
+            cp_dense.writable_delta.is_none(),
+            "grown disk with >50% dirty tail must fall back to full writable blob"
+        );
+
+        // Restore both on a fresh reader node and verify exact byte-for-byte parity.
+        let reader = LayerStore::with_backend(
+            directory.path.join("reader"),
+            LayerStoreConfig::default(),
+            backend,
+        );
+        let restored_zero = reader
+            .restore_checkpoint_as("r-grow-zero", "sb-grow", "cp-grow-zero")
+            .expect("restore grown zero");
+        let restored_zero_bytes = fs::read(&restored_zero.writable_rootfs).expect("read r-zero");
+        assert_eq!(restored_zero_bytes.len(), GROWN_BYTES);
+        assert_eq!(&restored_zero_bytes[..BASE_BYTES], &base_disk[..]);
+        assert!(restored_zero_bytes[BASE_BYTES..].iter().all(|&b| b == 0));
+
+        let restored_tail = reader
+            .restore_checkpoint_as("r-grow-tail", "sb-grow", "cp-grow-tail")
+            .expect("restore grown tail");
+        assert_eq!(
+            fs::read(&restored_tail.writable_rootfs).expect("read r-tail"),
+            expected_tail
+        );
+
+        // validate_disk_delta must still reject shrinking below base_layer.bytes.
+        let shrunk = DiskDeltaRef {
+            logical_bytes: (BASE_BYTES / 2) as u64,
+            block_bytes: DISK_DELTA_BLOCK_BYTES,
+            packed_blob: None,
+            extents: Vec::new(),
+        };
+        assert!(validate_disk_delta(&shrunk, BASE_BYTES as u64).is_err());
+    }
+
+    #[test]
+    fn normalize_tail_spans_handles_alignment_overlap_and_boundaries() {
+        const BLK: u64 = 4096;
+        // Empty, zero-length, and ranges ending at or before non-block-aligned `base_bytes`
+        // must all be ignored.
+        assert_eq!(
+            normalize_tail_spans(&[(0, 0), (0, 5000), (1000, 4000)], 5000, 16 * BLK, BLK),
+            Vec::<(u64, u64)>::new()
+        );
+        // Ranges starting at or past `writable_len` must be ignored.
+        assert_eq!(
+            normalize_tail_spans(&[(16 * BLK, BLK), (18 * BLK, BLK)], 4 * BLK, 16 * BLK, BLK),
+            Vec::<(u64, u64)>::new()
+        );
+        // Mid-block start aligns down to block boundary (clamped to `base_bytes`),
+        // adjacent spans (`aligned_start == last.1`) and overlapping spans merge,
+        // while disjoint spans stay separate.
+        let spans = normalize_tail_spans(
+            &[
+                (12 * BLK + 100, 500),  // aligns to [12*BLK, 13*BLK)
+                (13 * BLK + 50, 200),   // aligns to [13*BLK, 14*BLK) -> adjacent, merges
+                (13 * BLK + 200, 5000), // aligns to [13*BLK, 15*BLK) -> overlaps, merges
+                (20 * BLK + 1, 10),     // aligns to [20*BLK, 21*BLK) -> disjoint
+            ],
+            4 * BLK,
+            32 * BLK,
+            BLK,
+        );
+        assert_eq!(spans, vec![(12 * BLK, 15 * BLK), (20 * BLK, 21 * BLK)]);
+    }
+
+    #[test]
+    fn append_tail_nonzero_block_ranges_covers_exact_limit_nonaligned_limit_and_multichunk_offset()
+    {
+        const BLK: usize = DISK_DELTA_BLOCK_BYTES as usize;
+        let dir = TestDirectory::new("tail-nonzero-boundaries");
+        let base_bytes = BLK as u64;
+
+        // 1. Exact `dirty_bytes == max_delta_bytes` must stay `Ok(true)`, whereas a
+        //    non-block-aligned `max_delta_bytes` that `dirty_bytes` jumps past without
+        //    ever equaling must return `Ok(false)` (kills `> -> >=` and `> -> ==`).
+        let boundary_path = dir.path.join("boundary.img");
+        let mut boundary_bytes = vec![0_u8; 4 * BLK];
+        boundary_bytes[BLK..3 * BLK].fill(0x55);
+        fs::write(&boundary_path, &boundary_bytes).expect("write boundary");
+        let mut f = File::open(&boundary_path).expect("open boundary");
+        let mut diff_exact = FileBlockDiff {
+            ranges: Vec::new(),
+            dirty_bytes: 0,
+        };
+        assert!(
+            append_tail_nonzero_block_ranges(
+                &mut f,
+                base_bytes,
+                boundary_bytes.len() as u64,
+                DISK_DELTA_BLOCK_BYTES,
+                (2 * BLK) as u64,
+                &mut diff_exact,
+            )
+            .expect("exact limit"),
+            "dirty_bytes == max_delta_bytes must be accepted"
+        );
+        assert_eq!(diff_exact.dirty_bytes, (2 * BLK) as u64);
+
+        let mut diff_jumped = FileBlockDiff {
+            ranges: Vec::new(),
+            dirty_bytes: 0,
+        };
+        assert!(
+            !append_tail_nonzero_block_ranges(
+                &mut f,
+                base_bytes,
+                boundary_bytes.len() as u64,
+                DISK_DELTA_BLOCK_BYTES,
+                (BLK + 100) as u64,
+                &mut diff_jumped,
+            )
+            .expect("non-aligned limit"),
+            "dirty_bytes jumping strictly past non-aligned max_delta_bytes must return Ok(false)"
+        );
+
+        // 2. Contiguous physically-allocated tail > `DISK_DELTA_COMPARE_CHUNK_BYTES` (no
+        //    sparse holes so `ext4` SEEK_DATA returns a single multi-chunk span): verifies
+        //    `offset += chunk_len` across chunk boundaries (kills `+= -> *=`).
+        let multichunk_path = dir.path.join("multichunk.img");
+        let tail_len = DISK_DELTA_COMPARE_CHUNK_BYTES + 2 * BLK;
+        let total_len = BLK + tail_len;
+        let mut raw = vec![0_u8; total_len];
+        raw[BLK] = 0x11;
+        raw[BLK + DISK_DELTA_COMPARE_CHUNK_BYTES] = 0x22;
+        fs::write(&multichunk_path, &raw).expect("write multichunk");
+        let mut mf = File::open(&multichunk_path).expect("open multichunk");
+        let mut diff_multi = FileBlockDiff {
+            ranges: Vec::new(),
+            dirty_bytes: 0,
+        };
+        assert!(
+            append_tail_nonzero_block_ranges(
+                &mut mf,
+                base_bytes,
+                total_len as u64,
+                DISK_DELTA_BLOCK_BYTES,
+                (16 * BLK) as u64,
+                &mut diff_multi,
+            )
+            .expect("multichunk tail scan")
+        );
+        assert_eq!(
+            diff_multi.ranges,
+            vec![
+                (base_bytes, BLK as u64),
+                (
+                    base_bytes + DISK_DELTA_COMPARE_CHUNK_BYTES as u64,
+                    BLK as u64
+                ),
+            ]
+        );
+        assert_eq!(diff_multi.dirty_bytes, (2 * BLK) as u64);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn checkpoint_rootfs_strategy_and_grown_disk_lazy_bypass() {
+        const BLOCK: usize = DISK_DELTA_BLOCK_BYTES as usize;
+        const BASE_BYTES: usize = 16 * BLOCK;
+        const GROWN_BYTES: usize = 32 * BLOCK;
+
+        // 1. Exhaustive pure truth table for `select_checkpoint_rootfs_strategy`.
+        assert_eq!(
+            select_checkpoint_rootfs_strategy(
+                false,
+                false,
+                RootfsLocation::Remote,
+                LOCAL_UBLK_COW_MIN_BYTES,
+            ),
+            CheckpointRootfsStrategy::Materialize
+        );
+        assert_eq!(
+            select_checkpoint_rootfs_strategy(
+                true,
+                true,
+                RootfsLocation::Remote,
+                LOCAL_UBLK_COW_MIN_BYTES,
+            ),
+            CheckpointRootfsStrategy::Materialize
+        );
+        assert_eq!(
+            select_checkpoint_rootfs_strategy(true, false, RootfsLocation::Remote, 4096),
+            CheckpointRootfsStrategy::LazyRemote
+        );
+        assert_eq!(
+            select_checkpoint_rootfs_strategy(
+                true,
+                false,
+                RootfsLocation::Local {
+                    supports_reflink: false,
+                },
+                LOCAL_UBLK_COW_MIN_BYTES,
+            ),
+            CheckpointRootfsStrategy::LocalCow
+        );
+        assert_eq!(
+            select_checkpoint_rootfs_strategy(
+                true,
+                false,
+                RootfsLocation::Local {
+                    supports_reflink: false,
+                },
+                LOCAL_UBLK_COW_MIN_BYTES - 1,
+            ),
+            CheckpointRootfsStrategy::Materialize
+        );
+        assert_eq!(
+            select_checkpoint_rootfs_strategy(
+                true,
+                false,
+                RootfsLocation::Local {
+                    supports_reflink: true,
+                },
+                LOCAL_UBLK_COW_MIN_BYTES,
+            ),
+            CheckpointRootfsStrategy::Materialize
+        );
+
+        // 2. Real LayerStore integration: remote chunked base rootfs (`!rootfs_is_local`)
+        //    must stay lazy on a same-size delta, and bypass lazy restore on a grown-disk
+        //    delta in BOTH `prepare_checkpoint_disk_only` and `prepare_checkpoint_for_lazy_restore`.
+
+        let dir = TestDirectory::new("grown-disk-lazy-bypass");
+        let remote = UploadTrackingObjectStore::new(dir.path.join("remote"));
+        let backend: Arc<dyn ArtifactBackend> =
+            Arc::new(ObjectArtifactBackend::new(remote).with_positive_existence_cache());
+        let writer = LayerStore::with_backend(
+            dir.path.join("writer"),
+            LayerStoreConfig::default(),
+            Arc::clone(&backend),
+        )
+        .with_rootfs_chunk_min_bytes(4096);
+
+        let base_disk: Vec<u8> = (0..BASE_BYTES)
+            .map(|i| u8::try_from((i * 17 + 3) % 251 + 1).expect("byte"))
+            .collect();
+        let base_path = dir.path.join("base.ext4");
+        fs::write(&base_path, &base_disk).expect("write base");
+        let base = writer.put_file(&base_path).expect("put base");
+        let _chunk_idx = writer
+            .build_and_publish_rootfs_chunk_index(&base.digest)
+            .expect("publish chunked rootfs")
+            .expect("chunk index published");
+
+        let vm_state = dir.path.join("vm.state");
+        let memory = dir.path.join("mem.bin");
+        fs::write(&vm_state, b"vmstate").expect("write vmstate");
+        fs::write(&memory, vec![0x44_u8; 4096]).expect("write mem");
+
+        // Same-size delta checkpoint (`logical_bytes == base.bytes`).
+        let same_path = dir.path.join("same.ext4");
+        fs::copy(&base_path, &same_path).expect("copy same");
+        mutate_in_place(&same_path, &[(BLOCK as u64, &vec![0x7E_u8; BLOCK])]);
+        let _cp_same = writer
+            .commit_checkpoint(
+                "sb-lazy-grow",
+                "cp-same",
+                &base.digest,
+                &same_path,
+                &vm_state,
+                &memory,
+            )
+            .expect("commit same");
+
+        // Grown-disk delta checkpoint (`logical_bytes > base.bytes`).
+        let grown_path = dir.path.join("grown.ext4");
+        fs::copy(&base_path, &grown_path).expect("copy grown");
+        {
+            let mut f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&grown_path)
+                .expect("open grown");
+            f.set_len(GROWN_BYTES as u64).expect("grow");
+            f.seek(SeekFrom::Start((20 * BLOCK) as u64)).expect("seek");
+            f.write_all(&vec![0x5F_u8; BLOCK]).expect("write tail");
+        }
+        let expected_grown = fs::read(&grown_path).expect("read grown");
+        let _cp_grown = writer
+            .commit_checkpoint(
+                "sb-lazy-grow",
+                "cp-grown",
+                &base.digest,
+                &grown_path,
+                &vm_state,
+                &memory,
+            )
+            .expect("commit grown");
+
+        // Cold reader node (base blob NOT local):
+        // - Same-size delta -> `lazy_rootfs.is_some()` and `local_cow_base.is_none()`.
+        let cold_a = LayerStore::with_backend(
+            dir.path.join("cold-a"),
+            LayerStoreConfig::default(),
+            Arc::clone(&backend),
+        );
+        let disk_same = cold_a
+            .prepare_checkpoint_disk_only("owner-disk-same", "sb-lazy-grow", "cp-same", true)
+            .expect("prepare disk same");
+        assert!(disk_same.lazy_rootfs.is_some());
+        assert!(disk_same.local_cow_base.is_none());
+
+        let full_same = cold_a
+            .prepare_checkpoint_for_lazy_restore(
+                "owner-full-same",
+                "sb-lazy-grow",
+                "cp-same",
+                false,
+                true,
+            )
+            .expect("prepare full same");
+        assert!(full_same.lazy_rootfs.is_some());
+        assert!(full_same.local_cow_base.is_none());
+
+        // - Grown-disk delta -> `lazy_rootfs.is_none()` and full grown image materialized
+        //   on BOTH `prepare_checkpoint_disk_only` and `prepare_checkpoint_for_lazy_restore`.
+        let cold_b = LayerStore::with_backend(
+            dir.path.join("cold-b"),
+            LayerStoreConfig::default(),
+            Arc::clone(&backend),
+        );
+        let disk_grown = cold_b
+            .prepare_checkpoint_disk_only("owner-disk-grown", "sb-lazy-grow", "cp-grown", true)
+            .expect("prepare disk grown");
+        assert!(disk_grown.lazy_rootfs.is_none());
+        assert!(disk_grown.local_cow_base.is_none());
+        assert_eq!(
+            fs::read(&disk_grown.writable_rootfs).expect("read disk grown"),
+            expected_grown
+        );
+
+        let cold_c = LayerStore::with_backend(
+            dir.path.join("cold-c"),
+            LayerStoreConfig::default(),
+            backend,
+        );
+        let full_grown = cold_c
+            .prepare_checkpoint_for_lazy_restore(
+                "owner-full-grown",
+                "sb-lazy-grow",
+                "cp-grown",
+                false,
+                true,
+            )
+            .expect("prepare full grown");
+        assert!(full_grown.lazy_rootfs.is_none());
+        assert!(full_grown.local_cow_base.is_none());
+        assert_eq!(
+            fs::read(&full_grown.writable_rootfs).expect("read full grown"),
+            expected_grown
+        );
+    }
+
+    #[test]
+    fn host_disk_preflight_evaluates_boundaries_and_fails_closed() {
+        assert_eq!(DEFAULT_PREFLIGHT_HARD_RESERVE_CAP_BYTES, 536_870_912);
+        assert_eq!(DEFAULT_PREFLIGHT_HARD_RESERVE_PCT, 2);
+
+        // Zero total or zero estimate always succeeds.
+        assert!(evaluate_host_disk_preflight(0, 0, 1024, 0).is_ok());
+        assert!(evaluate_host_disk_preflight(100_000, 10, 0, 1000).is_ok());
+
+        // Small disk where 2% reserve is below the 512 MiB cap.
+        assert!(evaluate_host_disk_preflight(10_000_000, 1_200_000, 1_000_000, 0).is_ok());
+        assert_eq!(
+            evaluate_host_disk_preflight(10_000_000, 1_199_999, 1_000_000, 0),
+            Err((1_200_000, 1))
+        );
+
+        // Default 2% reserve capped at 512 MiB on a 100 GiB disk.
+        let hundred_gib = 100_u64 * 1024 * 1024 * 1024;
+        let one_gib = 1024_u64 * 1024 * 1024;
+        let cap = 536_870_912_u64;
+        assert!(evaluate_host_disk_preflight(hundred_gib, one_gib + cap, one_gib, 0).is_ok());
+        let err = evaluate_host_disk_preflight(hundred_gib, one_gib + cap - 1, one_gib, 0)
+            .expect_err("1 byte short must fail");
+        assert_eq!(err, (one_gib + cap, 1));
+
+        // Explicit floor overrides default cap.
+        let explicit = 4 * one_gib;
+        assert!(
+            evaluate_host_disk_preflight(hundred_gib, one_gib + explicit, one_gib, explicit)
+                .is_ok()
+        );
+        let err_exp = evaluate_host_disk_preflight(hundred_gib, 3 * one_gib, one_gib, explicit)
+            .expect_err("below explicit floor");
+        assert_eq!(err_exp, (5 * one_gib, 2 * one_gib));
+
+        // Live LayerStore::preflight_host_disk_space succeeds for 0 bytes and fails
+        // closed with StorageFull (reclaiming remote-backed cache first) when tight.
+        #[cfg(unix)]
+        {
+            let dir = TestDirectory::new("preflight-enospc");
+            let remote = UploadTrackingObjectStore::new(dir.path.join("remote"));
+            let backend: Arc<dyn ArtifactBackend> =
+                Arc::new(ObjectArtifactBackend::new(remote).with_positive_existence_cache());
+            let budget = Arc::new(SharedNvmeCacheBudget::new(64 * 1024 * 1024));
+            let store = LayerStore::with_backend(
+                dir.path.join("store"),
+                LayerStoreConfig::default(),
+                backend,
+            )
+            .with_shared_nvme_budget(Arc::clone(&budget));
+            let cached = store
+                .put_bytes(&vec![0xAB_u8; 64 * 1024])
+                .expect("put cached");
+            assert!(store.local_object_path(&cached.digest).is_some());
+            store
+                .preflight_host_disk_space(0, &[])
+                .expect("zero estimate succeeds");
+
+            let err = store
+                .preflight_host_disk_space(u64::MAX / 2, &[])
+                .expect_err("impossible estimate must fail closed");
+            match err {
+                StorageError::Io(io_err) => {
+                    assert_eq!(io_err.kind(), io::ErrorKind::StorageFull);
+                    assert!(io_err.to_string().contains("insufficient host disk space"));
+                }
+                other => panic!("expected StorageFull Io error, got {other:?}"),
+            }
+            assert!(
+                store.local_object_path(&cached.digest).is_none(),
+                "tight preflight must reclaim unpinned remote-backed cache blobs before failing"
+            );
+            assert_eq!(budget.domain_used_bytes(NvmeCacheDomain::LayerStore), 0);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
     fn disk_delta_corrupt_packed_blob_fails_closed() {
         const DISK_BYTES: usize = 256 * 1024;
         const BLOCK: usize = DISK_DELTA_BLOCK_BYTES as usize;
@@ -23950,9 +24815,16 @@ mod tests {
                 },
             ),
             (
-                "cp-bad-logical",
+                "cp-bad-logical-shrunk",
                 DiskDeltaRef {
-                    logical_bytes: DISK_BYTES as u64 + 4096,
+                    logical_bytes: DISK_BYTES as u64 - 4096,
+                    ..delta.clone()
+                },
+            ),
+            (
+                "cp-bad-logical-zero",
+                DiskDeltaRef {
+                    logical_bytes: 0,
                     ..delta.clone()
                 },
             ),

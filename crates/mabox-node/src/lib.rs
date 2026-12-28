@@ -9285,6 +9285,13 @@ impl RuntimeControl for FirecrackerRuntime {
                 .admit_or_wait(estimated_upload_bytes, Duration::from_secs(60))
                 .map_err(FirecrackerRuntimeError::Storage)?;
         }
+        // Pre-flight host disk space (`statvfs`) before Firecracker writes the
+        // staging memory snapshot file, reclaiming remote-backed cold cache
+        // entries first when tight and failing closed (`ENOSPC`) before risking
+        // host rootfs exhaustion.
+        self.storage
+            .preflight_host_disk_space(estimated_upload_bytes, &[])
+            .map_err(FirecrackerRuntimeError::Storage)?;
         let staging_dir = self.sandbox_dir(id).join("staging");
         fs::create_dir_all(&staging_dir).map_err(FirecrackerRuntimeError::Io)?;
         let snapshot_path = staging_dir.join(format!("{}.snapshot.tmp", checkpoint.id));
@@ -20843,6 +20850,109 @@ pub(crate) mod test_script_util {
             ),
             Err(crate::FirecrackerRuntimeError::NotFound(_))
         ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn firecracker_snapshot_preflights_host_disk_space_and_fails_closed() {
+        let root = std::env::temp_dir().join(format!(
+            "mabox-fc-preflight-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let cfg = crate::FirecrackerRuntimeConfig::new(
+            root.join("firecracker"),
+            root.join("vmlinux"),
+            root.join("state"),
+        );
+        let mut rt = crate::FirecrackerRuntime::new(cfg);
+        // Set an impossible host free-space reserve so `preflight_host_disk_space`
+        // inside `FirecrackerRuntime::snapshot` fails closed before touching staging.
+        rt.storage().set_host_disk_min_free_bytes(u64::MAX / 2);
+
+        let id = mabox_core::SandboxId::new("fc-preflight-sb").expect("id");
+        let base_blob = rt
+            .storage()
+            .put_bytes(b"base-rootfs-preflight")
+            .expect("put base");
+        let writable = rt
+            .storage()
+            .create_writable_layer(id.as_str(), &base_blob.digest)
+            .expect("writable");
+        let sandbox_dir = rt.sandbox_dir(&id);
+        std::fs::create_dir_all(&sandbox_dir).expect("mkdir sb");
+        let mut spec = crate::SandboxSpec {
+            image_ref: "alpine:latest".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: std::time::Duration::from_secs(30),
+        };
+        spec.memory_mib = 256;
+        rt.sandboxes.insert(
+            id.clone(),
+            crate::FirecrackerRecord {
+                process: crate::FirecrackerProcess::Reattached {
+                    pid: std::process::id(),
+                },
+                session: mabox_firecracker::FirecrackerSession::new(
+                    sandbox_dir.join("firecracker.sock"),
+                ),
+                guest_agent: crate::GuestAgentClient::new(
+                    sandbox_dir.join("guest.vsock"),
+                    crate::GUEST_AGENT_PORT,
+                ),
+                socket_path: sandbox_dir.join("firecracker.sock"),
+                vsock_path: sandbox_dir.join("guest.vsock"),
+                base_layer: base_blob.digest,
+                writable_rootfs: writable.path,
+                ublk_rootfs: None,
+                memory_file: None,
+                owns_memory_file: false,
+                uffd_server: None,
+                lazy_memory_view: None,
+                egress_proxy: None,
+                proxy_env: std::collections::BTreeMap::new(),
+                balloon_enabled: false,
+                balloon_mib: 0,
+                huge_pages: None,
+                lazy_memory_provider: None,
+                lazy_memory_lease: None,
+                _memory_sharing_guard: None,
+                pid_path: sandbox_dir.join("firecracker.pid"),
+                last_checkpoint: None,
+                spec: Some(spec),
+                policy: mabox_control::SandboxPolicy::default(),
+                tap_attachment: None,
+                cpu_pin_lease: None,
+                cgroup_dir: None,
+                vfs_pmem_slab: None,
+                lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
+                admission: mabox_core::fsm::node::PostRestoreAdmissionFsm::new_fresh_boot(),
+                pre_restored_slot_dir: None,
+                pre_restored_owner_id: None,
+                last_fallback_reclaim: None,
+            },
+        );
+        let cp = crate::CheckpointRef::new("cp-enospc").with_local_only(true);
+        let err = crate::RuntimeControl::snapshot(&mut rt, &id, &cp)
+            .expect_err("snapshot must fail closed on insufficient host disk space");
+        assert!(
+            matches!(
+                err,
+                crate::FirecrackerRuntimeError::Storage(mabox_storage::StorageError::Io(ref io_err))
+                    if io_err.kind() == std::io::ErrorKind::StorageFull
+            ),
+            "expected StorageFull error from snapshot preflight, got {err:?}"
+        );
+        // Remove the synthetic AttachedPid record before Drop so Drop never signals our own test PID.
+        rt.sandboxes.remove(&id);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -3782,18 +3782,20 @@ fn remove_existing_oci_target(path: &Path) -> io::Result<()> {
     }
 }
 
-#[cfg(unix)]
 fn apply_oci_uid_gid(path: &Path, uid: Option<u32>, gid: Option<u32>) -> bool {
-    if uid.is_some() || gid.is_some() {
-        std::os::unix::fs::lchown(path, uid, gid).is_ok()
-    } else {
+    #[cfg(unix)]
+    {
+        if uid.is_some() || gid.is_some() {
+            std::os::unix::fs::lchown(path, uid, gid).is_ok()
+        } else {
+            false
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, uid, gid);
         false
     }
-}
-
-#[cfg(not(unix))]
-fn apply_oci_uid_gid(_path: &Path, _uid: Option<u32>, _gid: Option<u32>) -> bool {
-    false
 }
 
 #[allow(clippy::too_many_lines)]

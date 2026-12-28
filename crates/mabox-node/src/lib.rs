@@ -7083,6 +7083,30 @@ impl FirecrackerRuntime {
         Ok(())
     }
 
+    fn effective_rootfs_cache_type(
+        configured: Option<DriveCacheType>,
+        is_ublk_rootfs: bool,
+    ) -> Option<DriveCacheType> {
+        if is_ublk_rootfs {
+            Some(DriveCacheType::Writeback)
+        } else {
+            configured
+        }
+    }
+
+    fn flush_host_block_device_cache(path: &Path) -> io::Result<()> {
+        // Opening `/dev/ublkbN` and calling `sync_all()` triggers Linux's
+        // `blkdev_fsync` -> `sync_blockdev()`, synchronously draining dirty
+        // host block-device page-cache writes from Firecracker down through
+        // `ublk_drv` into `mabox-ublk`'s `dirty_bitmap` and overlay file
+        // before sealing or exporting CoW extents.
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)?
+            .sync_all()
+    }
+
     fn should_try_ublk_lazy_rootfs(
         ublk_enabled: bool,
         ublk_supported: bool,
@@ -7320,6 +7344,8 @@ impl FirecrackerRuntime {
         let fc_nic = tap_attachment
             .as_ref()
             .map(|att| att.to_firecracker_interface(&self.config.tap_network));
+        settings.rootfs_cache_type =
+            Self::effective_rootfs_cache_type(settings.rootfs_cache_type, ublk_rootfs.is_some());
         let session = match self.configure_new_vm_with_settings(
             &socket_path,
             &writable_rootfs,
@@ -9324,6 +9350,7 @@ impl RuntimeControl for FirecrackerRuntime {
             let ublk_cow_snapshot = if snapshot_result.is_ok()
                 && let Some(ublk) = record.ublk_rootfs.as_ref()
             {
+                let _ = Self::flush_host_block_device_cache(&record.writable_rootfs);
                 let _ = mabox_ublk::CowBlockDevice::flush(ublk.device.as_ref());
                 Some((
                     ublk.base.clone(),
@@ -9700,6 +9727,7 @@ impl RuntimeControl for FirecrackerRuntime {
         let commit_started_at = Instant::now();
         let mut promoted_base_layer: Option<Digest> = None;
         let local_commit = if let Some((base_ref, device)) = ublk_rootfs {
+            let _ = Self::flush_host_block_device_cache(&writable_rootfs);
             let rolled = device
                 .roll_generation()
                 .map_err(FirecrackerRuntimeError::Io)?;
@@ -20731,6 +20759,90 @@ pub(crate) mod test_script_util {
         .expect(
             "airgapped OCI suffix policy must pass policy hooks without TAP or MABOX_NETWORK_HOOK",
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ublk_rootfs_forces_writeback_cache_and_flushes_host_block_cache() {
+        use mabox_firecracker::DriveCacheType;
+
+        assert_eq!(
+            crate::FirecrackerRuntime::effective_rootfs_cache_type(None, true),
+            Some(DriveCacheType::Writeback)
+        );
+        assert_eq!(
+            crate::FirecrackerRuntime::effective_rootfs_cache_type(
+                Some(DriveCacheType::Unsafe),
+                true,
+            ),
+            Some(DriveCacheType::Writeback)
+        );
+        assert_eq!(
+            crate::FirecrackerRuntime::effective_rootfs_cache_type(
+                Some(DriveCacheType::Writeback),
+                true,
+            ),
+            Some(DriveCacheType::Writeback)
+        );
+        assert_eq!(
+            crate::FirecrackerRuntime::effective_rootfs_cache_type(None, false),
+            None
+        );
+        assert_eq!(
+            crate::FirecrackerRuntime::effective_rootfs_cache_type(
+                Some(DriveCacheType::Unsafe),
+                false,
+            ),
+            Some(DriveCacheType::Unsafe)
+        );
+        assert_eq!(
+            crate::FirecrackerRuntime::effective_rootfs_cache_type(
+                Some(DriveCacheType::Writeback),
+                false,
+            ),
+            Some(DriveCacheType::Writeback)
+        );
+
+        let root = std::env::temp_dir().join(format!(
+            "mabox-ublk-flush-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let existing = root.join("dev.img");
+        std::fs::write(&existing, b"ublk-dirty-block").expect("write");
+        crate::FirecrackerRuntime::flush_host_block_device_cache(&existing)
+            .expect("flushing an existing writable backing file must succeed");
+        let missing = root.join("does-not-exist");
+        assert!(
+            crate::FirecrackerRuntime::flush_host_block_device_cache(&missing).is_err(),
+            "flushing a nonexistent path must return an error"
+        );
+
+        let cfg = crate::FirecrackerRuntimeConfig::new(
+            root.join("storage"),
+            root.join("firecracker"),
+            root.join("vmlinux"),
+        );
+        let mut rt = crate::FirecrackerRuntime::new(cfg);
+        let missing_id = mabox_core::SandboxId::new("missing-ublk-sb").expect("id");
+        let cp = crate::CheckpointRef::new("cp-1");
+        assert!(matches!(
+            crate::RuntimeControl::snapshot(&mut rt, &missing_id, &cp),
+            Err(crate::FirecrackerRuntimeError::NotFound(_))
+        ));
+        assert!(matches!(
+            crate::RuntimeControl::live_disk_snapshot(
+                &mut rt,
+                &missing_id,
+                &cp,
+                &std::collections::BTreeMap::new(),
+            ),
+            Err(crate::FirecrackerRuntimeError::NotFound(_))
+        ));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

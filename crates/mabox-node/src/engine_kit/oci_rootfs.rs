@@ -657,6 +657,20 @@ pub fn restore_overlay_upperdir(
 ///
 /// Returns an [`io::Error`] if directory creation or cloning a live file fails.
 pub fn copy_dir_cow_live(src: &Path, dst: &Path) -> io::Result<()> {
+    copy_dir_cow_live_filtered(src, dst, &|_| false)
+}
+
+/// Variant of [`copy_dir_cow_live`] that skips any entry whose filename matches
+/// `skip_entry` (for example `.gvisor.filestore.*` when `runsc checkpoint` has
+/// already persisted the Sentry filestore in `runsc-image/pages.img`).
+///
+/// # Errors
+///
+/// Returns an [`io::Error`] if directory creation or cloning a live file fails.
+pub fn copy_dir_cow_live_filtered<F>(src: &Path, dst: &Path, skip_entry: &F) -> io::Result<()>
+where
+    F: Fn(&std::ffi::OsStr) -> bool,
+{
     fs::create_dir_all(dst)?;
     let entries = match fs::read_dir(src) {
         Ok(it) => it,
@@ -669,15 +683,19 @@ pub fn copy_dir_cow_live(src: &Path, dst: &Path) -> io::Result<()> {
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             Err(err) => return Err(err),
         };
+        let file_name = entry.file_name();
+        if skip_entry(&file_name) {
+            continue;
+        }
         let src_path = entry.path();
-        let dst_path = dst.join(entry.file_name());
+        let dst_path = dst.join(&file_name);
         let file_type = match entry.file_type() {
             Ok(ft) => ft,
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             Err(err) => return Err(err),
         };
         if file_type.is_dir() {
-            copy_dir_cow_live(&src_path, &dst_path)?;
+            copy_dir_cow_live_filtered(&src_path, &dst_path, skip_entry)?;
         } else if file_type.is_symlink() {
             #[cfg(unix)]
             match fs::read_link(&src_path) {

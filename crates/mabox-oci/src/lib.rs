@@ -10,6 +10,7 @@ mod builder;
 mod erofs;
 mod ext4;
 mod overlaybd;
+mod prefix;
 mod reference;
 mod registry;
 mod unpack;
@@ -42,11 +43,19 @@ pub use overlaybd::{
     OVERLAYBD_ZFILE_MEDIA_TYPE, OverlayBdLayerDescriptor, detect_overlaybd_layers_from_manifest,
     is_overlaybd_layer,
 };
+pub use prefix::{
+    DEFAULT_OCI_PREFIX_MIN_BYTES, OciPrefixMatch, compute_oci_prefix_cache_key,
+    cumulative_prefix_bytes, longest_common_diff_id_prefix, pack_oci_prefix_base_ext4,
+    parse_oci_prefix_min_bytes_env, parse_oci_prefix_sharing_disable_env, plan_oci_prefix_match,
+};
 pub use reference::{OciImageRef, OciReferenceKind, OciSource};
-pub use registry::{OciRegistryClient, PulledLayer, PulledOciImage, RegistryAuth};
+pub use registry::{
+    OciLayerDescriptor, OciRegistryClient, PulledLayer, PulledOciImage, PulledOciManifestPlan,
+    RegistryAuth,
+};
 pub use unpack::{
     GUEST_IMAGE_CONFIG_PATH, GUEST_INIT_PATH, LayerCompression, UnpackReport,
-    inject_mabox_guest_runtime, unpack_oci_layers,
+    inject_mabox_guest_runtime, open_layer_tar_reader, unpack_oci_layers,
 };
 
 /// Errors produced by OCI reference parsing, registry pulls, unpacking, or
@@ -197,6 +206,10 @@ pub struct OciImageConfig {
     pub architecture: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os: Option<String>,
+    /// Ordered uncompressed layer digests from OCI Image Config `rootfs.diff_ids`,
+    /// used for automatic Longest Common Prefix (LCP) `Base ext4` sharing (#97).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rootfs_diff_ids: Vec<String>,
 }
 
 /// Computes a deterministic SHA-256 cache key for chained template build steps.

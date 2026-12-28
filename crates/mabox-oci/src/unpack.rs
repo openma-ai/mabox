@@ -75,6 +75,25 @@ pub struct UnpackReport {
     pub whiteouts_applied: u64,
 }
 
+/// Opens a single pulled OCI layer as a streaming uncompressed `tar` byte
+/// reader (transparently decompressing `gzip` or `zstd`), allowing callers to
+/// stream suffix layers directly into an isolated build VM over `AF_VSOCK`
+/// without unpacking untrusted tarballs or mounting `ext4` on the host (#97).
+///
+/// # Errors
+///
+/// Returns [`OciError`] if opening the layer file or initializing the stream
+/// decompressor fails.
+pub fn open_layer_tar_reader(layer: &PulledLayer) -> Result<Box<dyn Read + Send>, OciError> {
+    let compression = LayerCompression::detect(&layer.media_type, &layer.path)?;
+    let file = BufReader::with_capacity(UNPACK_IO_BUFFER_BYTES, File::open(&layer.path)?);
+    match compression {
+        LayerCompression::None => Ok(Box::new(file)),
+        LayerCompression::Gzip => Ok(Box::new(GzDecoder::new(file))),
+        LayerCompression::Zstd => Ok(Box::new(zstd::stream::read::Decoder::with_buffer(file)?)),
+    }
+}
+
 /// Applies an ordered list of OCI layers into `dest_dir`, honoring OCI
 /// `.wh.<name>` and `.wh..wh..opq` whiteouts while enforcing strict path
 /// containment.
@@ -1241,6 +1260,71 @@ mod tests {
         assert!(!outside.join("b/pwn.txt").exists());
 
         make_tree_writable(&rootfs);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn open_layer_tar_reader_decompresses_raw_gzip_and_zstd_streams() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let base = std::env::temp_dir().join(format!(
+            "mabox-oci-tar-stream-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).expect("mkdir");
+        let raw_tar = {
+            let mut buf = Vec::new();
+            let mut b = tar::Builder::new(&mut buf);
+            let mut h = tar::Header::new_gnu();
+            h.set_size(5);
+            h.set_mode(0o644);
+            h.set_cksum();
+            b.append_data(&mut h, "hello.txt", &b"world"[..]).unwrap();
+            b.finish().unwrap();
+            drop(b);
+            buf
+        };
+        let gz_tar = {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            enc.write_all(&raw_tar).unwrap();
+            enc.finish().unwrap()
+        };
+        let zst_tar = zstd::bulk::compress(&raw_tar, 1).unwrap();
+
+        for (name, mt, bytes) in [
+            (
+                "raw.tar",
+                "application/vnd.oci.image.layer.v1.tar",
+                &raw_tar,
+            ),
+            (
+                "gz.tar.gz",
+                "application/vnd.oci.image.layer.v1.tar+gzip",
+                &gz_tar,
+            ),
+            (
+                "zst.tar.zst",
+                "application/vnd.oci.image.layer.v1.tar+zstd",
+                &zst_tar,
+            ),
+        ] {
+            let path = base.join(name);
+            fs::write(&path, bytes).unwrap();
+            let layer = PulledLayer {
+                digest: "sha256:00".to_owned(),
+                media_type: mt.to_owned(),
+                path,
+                size_bytes: bytes.len() as u64,
+                cache_hit: true,
+            };
+            let mut reader = super::open_layer_tar_reader(&layer).expect("open tar stream");
+            let mut decoded = Vec::new();
+            reader.read_to_end(&mut decoded).expect("read tar stream");
+            assert_eq!(decoded, raw_tar, "stream mismatch for {name}");
+        }
         let _ = fs::remove_dir_all(&base);
     }
 }

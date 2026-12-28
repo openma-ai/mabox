@@ -1311,6 +1311,13 @@ pub enum Payload {
         create_parents: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_bytes: Option<u64>,
+        /// When `true`, applies full OCI Image Spec v1 layer semantics inside
+        /// the guest (`.wh.<name>` entry whiteouts, `.wh..wh..opq` opaque
+        /// directories, in-guest symlinks/hardlinks, permission/ownership
+        /// preservation, while protecting `/sbin/mabox-init` and pseudo-FS
+        /// mountpoints from deletion) (#97).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        oci_layer: bool,
     },
     /// One raw chunk of a streaming tar archive (download or upload).
     ArchiveChunk {
@@ -2161,6 +2168,13 @@ mod tests {
                 dest_dir: "/workspace/out".to_owned(),
                 create_parents: true,
                 max_bytes: Some(10 * 1024 * 1024),
+                oci_layer: false,
+            },
+            Payload::ArchiveUploadStart {
+                dest_dir: "/".to_owned(),
+                create_parents: false,
+                max_bytes: Some(4 * 1024 * 1024 * 1024),
+                oci_layer: true,
             },
             Payload::ArchiveChunk {
                 data: vec![0x1f, 0x8b, 0x08, 0x00],

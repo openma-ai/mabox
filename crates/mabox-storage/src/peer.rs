@@ -1423,6 +1423,26 @@ impl ArtifactBackend for PeerFallbackBackend {
         remote.fetch_rootfs_chunk_index(rootfs_digest)
     }
 
+    fn publish_oci_prefix_entry(
+        &self,
+        entry: &crate::OciPrefixIndexEntry,
+    ) -> Result<(), StorageError> {
+        let Some(remote) = &self.remote else {
+            return Ok(());
+        };
+        remote.publish_oci_prefix_entry(entry)
+    }
+
+    fn fetch_oci_prefix_entry(
+        &self,
+        prefix_key: &str,
+    ) -> Result<Option<crate::OciPrefixIndexEntry>, StorageError> {
+        let Some(remote) = &self.remote else {
+            return Ok(None);
+        };
+        remote.fetch_oci_prefix_entry(prefix_key)
+    }
+
     fn remove_blob(&self, digest: &Digest) -> Result<(), StorageError> {
         let Some(remote) = &self.remote else {
             return Ok(());
@@ -2238,5 +2258,68 @@ mod tests {
             2,
             "should yield explicit peer hint + single primary HRW cache node"
         );
+    }
+
+    #[test]
+    fn peer_cas_backend_delegates_oci_prefix_entries_to_upstream() {
+        use std::sync::Arc;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use super::{PeerClientConfig, PeerFallbackBackend};
+        use crate::{ArtifactBackend, FilesystemObjectStore, ObjectArtifactBackend};
+
+        let root = std::env::temp_dir().join(format!(
+            "mabox-peer-oci-prefix-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let upstream: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(
+            FilesystemObjectStore::new(root.join("remote")),
+        ));
+        let peer_backend = PeerFallbackBackend::new(
+            Some(Arc::clone(&upstream)),
+            PeerHintDirectory::new(64),
+            PeerClientConfig::default(),
+        );
+        let entry = crate::OciPrefixIndexEntry {
+            schema_version: crate::OCI_PREFIX_INDEX_SCHEMA_VERSION,
+            prefix_key: "0123456789abcdef".to_owned(),
+            diff_ids: vec!["sha256:l0".to_owned()],
+            rootfs_digest: Digest::parse("a".repeat(64)).expect("digest"),
+            logical_bytes: 1024 * 1024,
+            chain_depth: 0,
+            accumulated_dead_bytes: 0,
+            updated_unix_ms: 42,
+        };
+        peer_backend
+            .publish_oci_prefix_entry(&entry)
+            .expect("publish via peer backend");
+        assert_eq!(
+            peer_backend
+                .fetch_oci_prefix_entry("0123456789abcdef")
+                .expect("fetch via peer backend"),
+            Some(entry)
+        );
+        assert_eq!(
+            peer_backend
+                .fetch_oci_prefix_entry("ffffffffffffffff")
+                .expect("missing via peer backend"),
+            None
+        );
+        let no_upstream = PeerFallbackBackend::new(
+            None,
+            PeerHintDirectory::new(64),
+            PeerClientConfig::default(),
+        );
+        assert_eq!(
+            no_upstream
+                .fetch_oci_prefix_entry("0123456789abcdef")
+                .expect("no upstream fetch"),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

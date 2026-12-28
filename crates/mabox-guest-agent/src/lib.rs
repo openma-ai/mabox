@@ -29,6 +29,7 @@ const STREAM_CHANNEL_CAPACITY: usize = 32;
 const MAX_READ_FILE_BYTES: u64 = 512 * 1024;
 const ARCHIVE_CHUNK_BYTES: usize = 1_048_576;
 const DEFAULT_MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_OCI_LAYER_ARCHIVE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const DEFAULT_SERVICE_LOG_RING_BYTES: usize = 64 * 1024;
 const DEFAULT_SERVICE_TAIL_LOG_BYTES: usize = 8 * 1024;
 const OCI_WHITEOUT_PREFIX: &str = ".wh.";
@@ -619,11 +620,13 @@ impl GuestAgent {
                 dest_dir,
                 create_parents,
                 max_bytes,
+                oci_layer,
             } => handle_archive_upload(
                 request_id,
                 &dest_dir,
                 create_parents,
                 max_bytes,
+                oci_layer,
                 reader,
                 writer,
             ),
@@ -3755,17 +3758,199 @@ fn sanitize_archive_rel_path(raw: &Path) -> Result<PathBuf, String> {
     Ok(clean)
 }
 
+fn is_protected_oci_guest_rel_path(rel: &Path) -> bool {
+    let mut parts = rel.components().filter_map(|c| match c {
+        Component::Normal(p) => p.to_str(),
+        _ => None,
+    });
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some("proc" | "sys" | "dev" | "run"), None, _)
+            | (Some("sbin"), Some("mabox-init"), None)
+            | (Some("etc"), Some("mabox"), Some("image-config.json"))
+    )
+}
+
+fn remove_existing_oci_target(path: &Path) -> io::Result<()> {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return Ok(());
+    };
+    if meta.file_type().is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
+#[cfg(unix)]
+fn apply_oci_uid_gid(path: &Path, uid: Option<u32>, gid: Option<u32>) {
+    if uid.is_some() || gid.is_some() {
+        let _ = std::os::unix::fs::lchown(path, uid, gid);
+    }
+}
+
+#[cfg(not(unix))]
+fn apply_oci_uid_gid(_path: &Path, _uid: Option<u32>, _gid: Option<u32>) {}
+
+#[allow(clippy::too_many_lines)]
+fn extract_oci_layer_stream<R: Read>(reader: &mut R, dest_dir: &Path) -> Result<u64, String> {
+    let mut archive = tar::Archive::new(reader);
+    let mut entries_applied = 0_u64;
+    let mut created_in_layer: HashSet<PathBuf> = HashSet::new();
+    let entries = archive.entries().map_err(|e| e.to_string())?;
+
+    for entry_res in entries {
+        let mut entry = entry_res.map_err(|e| e.to_string())?;
+        let entry_path = entry.path().map_err(|e| e.to_string())?.into_owned();
+        let rel = sanitize_archive_rel_path(&entry_path)?;
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let parent_rel = rel.parent().unwrap_or_else(|| Path::new(""));
+        let file_name = rel.file_name().and_then(|n| n.to_str()).unwrap_or("");
+
+        // 1. Opaque directory whiteout (`.wh..wh..opq`): delete lower-layer
+        //    entries while preserving items already created in this layer and
+        //    never removing protected runtime paths.
+        if file_name == OCI_OPAQUE_MARKER {
+            let parent_abs = dest_dir.join(parent_rel);
+            if parent_abs.is_dir() {
+                let read_dir = fs::read_dir(&parent_abs).map_err(|e| e.to_string())?;
+                for child_res in read_dir {
+                    let child = child_res.map_err(|e| e.to_string())?;
+                    let child_rel = parent_rel.join(child.file_name());
+                    if created_in_layer.contains(&child_rel)
+                        || is_protected_oci_guest_rel_path(&child_rel)
+                    {
+                        continue;
+                    }
+                    remove_existing_oci_target(&child.path()).map_err(|e| e.to_string())?;
+                    entries_applied = entries_applied.saturating_add(1);
+                }
+            }
+            continue;
+        }
+
+        // 2. Single-entry whiteout (`.wh.<name>`).
+        if let Some(deleted_name) = file_name.strip_prefix(OCI_WHITEOUT_PREFIX) {
+            if deleted_name.is_empty() || deleted_name == "." || deleted_name == ".." {
+                continue;
+            }
+            let deleted_rel = parent_rel.join(deleted_name);
+            if !is_protected_oci_guest_rel_path(&deleted_rel) {
+                remove_existing_oci_target(&dest_dir.join(&deleted_rel))
+                    .map_err(|e| e.to_string())?;
+                entries_applied = entries_applied.saturating_add(1);
+            }
+            continue;
+        }
+
+        if is_protected_oci_guest_rel_path(&rel) {
+            continue;
+        }
+
+        let target = dest_dir.join(&rel);
+        let entry_type = entry.header().entry_type();
+        let mode = entry.header().mode().ok();
+        let uid = entry
+            .header()
+            .uid()
+            .ok()
+            .and_then(|u| u32::try_from(u).ok());
+        let gid = entry
+            .header()
+            .gid()
+            .ok()
+            .and_then(|g| u32::try_from(g).ok());
+
+        if entry_type.is_dir() {
+            if let Ok(meta) = fs::symlink_metadata(&target)
+                && !meta.file_type().is_dir()
+            {
+                fs::remove_file(&target).map_err(|e| e.to_string())?;
+            }
+            fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+            #[cfg(unix)]
+            if let Some(m) = mode {
+                let _ = fs::set_permissions(&target, fs::Permissions::from_mode(m & 0o7777));
+            }
+            apply_oci_uid_gid(&target, uid, gid);
+        } else if entry_type.is_symlink() {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            remove_existing_oci_target(&target).map_err(|e| e.to_string())?;
+            let link_target = entry
+                .link_name()
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("symlink entry {:?} missing link target", rel.display()))?
+                .into_owned();
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&link_target, &target).map_err(|e| e.to_string())?;
+                apply_oci_uid_gid(&target, uid, gid);
+            }
+            #[cfg(not(unix))]
+            let _ = link_target;
+        } else if entry_type.is_hard_link() {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            remove_existing_oci_target(&target).map_err(|e| e.to_string())?;
+            let raw_link = entry
+                .link_name()
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("hardlink entry {:?} missing link target", rel.display()))?
+                .into_owned();
+            let clean_link = sanitize_archive_rel_path(&raw_link)?;
+            let link_src = dest_dir.join(&clean_link);
+            fs::hard_link(&link_src, &target).map_err(|e| e.to_string())?;
+        } else if entry_type.is_file() {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            remove_existing_oci_target(&target).map_err(|e| e.to_string())?;
+            let mut dst = File::create(&target).map_err(|e| e.to_string())?;
+            io::copy(&mut entry, &mut dst).map_err(|e| e.to_string())?;
+            drop(dst);
+            #[cfg(unix)]
+            if let Some(m) = mode {
+                let _ = fs::set_permissions(&target, fs::Permissions::from_mode(m & 0o7777));
+            }
+            apply_oci_uid_gid(&target, uid, gid);
+        } else {
+            continue;
+        }
+
+        created_in_layer.insert(rel);
+        entries_applied = entries_applied.saturating_add(1);
+    }
+
+    // Flush dirty ext4 data and journal blocks inside the guest kernel before
+    // returning `ArchiveFinished` so host-side `live_disk_snapshot` observes a
+    // clean, complete rootfs delta even on distroless/scratch images lacking
+    // `/bin/sh` or `/bin/sync` (#97).
+    #[cfg(target_os = "linux")]
+    nix::unistd::sync();
+
+    Ok(entries_applied)
+}
+
 fn handle_archive_upload<R: Read, W: Write>(
     request_id: u64,
     raw_dest_dir: &str,
     create_parents: bool,
     max_bytes: Option<u64>,
+    oci_layer: bool,
     reader: &mut R,
     writer: &mut W,
 ) -> io::Result<()> {
-    let limit = max_bytes
-        .unwrap_or(DEFAULT_MAX_ARCHIVE_BYTES)
-        .min(DEFAULT_MAX_ARCHIVE_BYTES);
+    let cap = if oci_layer {
+        MAX_OCI_LAYER_ARCHIVE_BYTES
+    } else {
+        DEFAULT_MAX_ARCHIVE_BYTES
+    };
+    let limit = max_bytes.unwrap_or(cap).min(cap);
     let mut chunk_reader = ArchiveChunkReader::new(request_id, reader, limit);
 
     let dest_dir = match validate_fs_path(raw_dest_dir) {
@@ -3791,44 +3976,48 @@ fn handle_archive_upload<R: Read, W: Write>(
         );
     }
 
-    let extract_res = (|| -> Result<u64, String> {
-        let mut archive = tar::Archive::new(&mut chunk_reader);
-        archive.set_preserve_permissions(true);
-        archive.set_overwrite(true);
-        let mut entries_extracted = 0_u64;
-        let entries = archive.entries().map_err(|e| e.to_string())?;
-        for entry_res in entries {
-            let mut entry = entry_res.map_err(|e| e.to_string())?;
-            let entry_path = entry.path().map_err(|e| e.to_string())?.into_owned();
-            let rel = sanitize_archive_rel_path(&entry_path)?;
-            if rel.as_os_str().is_empty() {
-                continue;
-            }
-            let entry_type = entry.header().entry_type();
-            if (entry_type.is_symlink() || entry_type.is_hard_link())
-                && let Ok(Some(link)) = entry.link_name()
-            {
-                let link_path = link.as_ref();
-                if link_path.is_absolute()
-                    || link_path
-                        .components()
-                        .any(|c| matches!(c, Component::ParentDir))
-                {
-                    return Err(format!(
-                        "unsafe archive link target {:?} rejected",
-                        link_path.display()
-                    ));
+    let extract_res = if oci_layer {
+        extract_oci_layer_stream(&mut chunk_reader, &dest_dir)
+    } else {
+        (|| -> Result<u64, String> {
+            let mut archive = tar::Archive::new(&mut chunk_reader);
+            archive.set_preserve_permissions(true);
+            archive.set_overwrite(true);
+            let mut entries_extracted = 0_u64;
+            let entries = archive.entries().map_err(|e| e.to_string())?;
+            for entry_res in entries {
+                let mut entry = entry_res.map_err(|e| e.to_string())?;
+                let entry_path = entry.path().map_err(|e| e.to_string())?.into_owned();
+                let rel = sanitize_archive_rel_path(&entry_path)?;
+                if rel.as_os_str().is_empty() {
+                    continue;
                 }
+                let entry_type = entry.header().entry_type();
+                if (entry_type.is_symlink() || entry_type.is_hard_link())
+                    && let Ok(Some(link)) = entry.link_name()
+                {
+                    let link_path = link.as_ref();
+                    if link_path.is_absolute()
+                        || link_path
+                            .components()
+                            .any(|c| matches!(c, Component::ParentDir))
+                    {
+                        return Err(format!(
+                            "unsafe archive link target {:?} rejected",
+                            link_path.display()
+                        ));
+                    }
+                }
+                let target = dest_dir.join(&rel);
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                entry.unpack(&target).map_err(|e| e.to_string())?;
+                entries_extracted = entries_extracted.saturating_add(1);
             }
-            let target = dest_dir.join(&rel);
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            entry.unpack(&target).map_err(|e| e.to_string())?;
-            entries_extracted = entries_extracted.saturating_add(1);
-        }
-        Ok(entries_extracted)
-    })();
+            Ok(entries_extracted)
+        })()
+    };
 
     chunk_reader.drain_until_end();
     match extract_res {
@@ -4774,6 +4963,7 @@ mod tests {
                     dest_dir: dest.display().to_string(),
                     create_parents: true,
                     max_bytes: Some((super::ARCHIVE_CHUNK_BYTES as u64) * 2),
+                    oci_layer: false,
                 },
             ),
         )
@@ -4890,6 +5080,7 @@ mod tests {
                     dest_dir: dest.display().to_string(),
                     create_parents: false,
                     max_bytes: None,
+                    oci_layer: false,
                 },
             ),
         )
@@ -4920,6 +5111,169 @@ mod tests {
             }
         );
         assert!(!dir.path.join("escape.txt").exists());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn streaming_oci_layer_upload_applies_whiteouts_opaque_dirs_symlinks_hardlinks_and_protects_init()
+     {
+        use std::path::Path;
+
+        assert!(super::is_protected_oci_guest_rel_path(Path::new("proc")));
+        assert!(super::is_protected_oci_guest_rel_path(Path::new("sys")));
+        assert!(super::is_protected_oci_guest_rel_path(Path::new("dev")));
+        assert!(super::is_protected_oci_guest_rel_path(Path::new("run")));
+        assert!(super::is_protected_oci_guest_rel_path(Path::new(
+            "sbin/mabox-init"
+        )));
+        assert!(super::is_protected_oci_guest_rel_path(Path::new(
+            "etc/mabox/image-config.json"
+        )));
+        assert!(!super::is_protected_oci_guest_rel_path(Path::new(
+            "app/hello.txt"
+        )));
+
+        let root_dir = TempDir::new("oci-layer-stream");
+        let root = &root_dir.path;
+        fs::create_dir_all(root.join("app/old_dir")).expect("mkdir old_dir");
+        fs::create_dir_all(root.join("etc/mabox")).expect("mkdir etc/mabox");
+        fs::create_dir_all(root.join("sbin")).expect("mkdir sbin");
+        fs::create_dir_all(root.join("opt/cache")).expect("mkdir opt/cache");
+        fs::write(root.join("app/keep.txt"), b"keep").expect("write keep");
+        fs::write(root.join("app/remove_me.txt"), b"gone").expect("write remove_me");
+        fs::write(root.join("app/file_becomes_dir"), b"was-file").expect("write file_becomes_dir");
+        fs::write(root.join("app/old_dir/nested.txt"), b"nested").expect("write nested");
+        fs::write(root.join("opt/cache/stale.bin"), b"stale").expect("write stale");
+        fs::write(root.join("sbin/mabox-init"), b"protected-init").expect("write init");
+        fs::write(root.join("etc/mabox/image-config.json"), b"{}").expect("write img cfg");
+
+        let mut tar_bytes = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut tar_bytes);
+            for wh in [
+                "app/.wh.remove_me.txt",
+                "app/.wh.old_dir",
+                "sbin/.wh.mabox-init",
+                "app/.wh.",
+            ] {
+                let mut h = tar::Header::new_gnu();
+                h.set_size(0);
+                h.set_mode(0o644);
+                h.set_cksum();
+                b.append_data(&mut h, wh, &b""[..]).expect("append wh");
+            }
+            let mut h_fresh = tar::Header::new_gnu();
+            h_fresh.set_size(5);
+            h_fresh.set_mode(0o644);
+            h_fresh.set_cksum();
+            b.append_data(&mut h_fresh, "opt/cache/fresh.bin", &b"fresh"[..])
+                .expect("append fresh");
+            let mut h_opq = tar::Header::new_gnu();
+            h_opq.set_size(0);
+            h_opq.set_mode(0o644);
+            h_opq.set_cksum();
+            b.append_data(&mut h_opq, "opt/cache/.wh..wh..opq", &b""[..])
+                .expect("append opq");
+
+            let mut h_dir = tar::Header::new_gnu();
+            h_dir.set_entry_type(tar::EntryType::Directory);
+            h_dir.set_size(0);
+            h_dir.set_mode(0o755);
+            h_dir.set_cksum();
+            b.append_data(&mut h_dir, "app/file_becomes_dir", &b""[..])
+                .expect("append dir replacing file");
+
+            let mut h_new = tar::Header::new_gnu();
+            h_new.set_size(7);
+            h_new.set_mode(0o755);
+            h_new.set_cksum();
+            b.append_data(&mut h_new, "app/new.sh", &b"#!/bin\n"[..])
+                .expect("append new.sh");
+
+            let mut h_hl = tar::Header::new_gnu();
+            h_hl.set_entry_type(tar::EntryType::Link);
+            h_hl.set_size(0);
+            h_hl.set_cksum();
+            b.append_link(&mut h_hl, "app/new_hardlink.sh", "app/new.sh")
+                .expect("append hardlink");
+
+            let mut symlink_hdr = tar::Header::new_gnu();
+            symlink_hdr.set_entry_type(tar::EntryType::Symlink);
+            symlink_hdr.set_size(0);
+            symlink_hdr.set_cksum();
+            b.append_link(&mut symlink_hdr, "app/abs_link", "/usr/bin/python3")
+                .expect("append symlink");
+
+            let mut h_init = tar::Header::new_gnu();
+            h_init.set_size(4);
+            h_init.set_mode(0o755);
+            h_init.set_cksum();
+            b.append_data(&mut h_init, "sbin/mabox-init", &b"evil"[..])
+                .expect("append init");
+
+            b.finish().expect("finish tar");
+        }
+
+        let mut wire = Vec::new();
+        write_frame(
+            &mut wire,
+            &Frame::new(
+                301,
+                Payload::ArchiveUploadStart {
+                    dest_dir: root.display().to_string(),
+                    create_parents: false,
+                    max_bytes: None,
+                    oci_layer: true,
+                },
+            ),
+        )
+        .expect("start");
+        write_frame(
+            &mut wire,
+            &Frame::new(301, Payload::ArchiveChunk { data: tar_bytes }),
+        )
+        .expect("chunk");
+        write_frame(&mut wire, &Frame::new(301, Payload::ArchiveUploadEnd)).expect("end");
+
+        let agent = GuestAgent::default();
+        let mut out = Vec::new();
+        agent
+            .serve_connection(&mut Cursor::new(wire), &mut out)
+            .expect("oci layer upload succeeds");
+        let frames = decode_all_frames(out);
+        assert_eq!(frames.len(), 1);
+        assert!(matches!(
+            frames[0].payload,
+            Payload::ArchiveFinished { entries, .. } if entries >= 7
+        ));
+
+        assert_eq!(fs::read(root.join("app/keep.txt")).unwrap(), b"keep");
+        assert!(!root.join("app/remove_me.txt").exists());
+        assert!(!root.join("app/old_dir").exists());
+        assert!(root.join("app/file_becomes_dir").is_dir());
+        assert!(!root.join("opt/cache/stale.bin").exists());
+        assert_eq!(
+            fs::read(root.join("opt/cache/fresh.bin")).unwrap(),
+            b"fresh"
+        );
+        assert_eq!(fs::read(root.join("app/new.sh")).unwrap(), b"#!/bin\n");
+        assert_eq!(
+            fs::read(root.join("app/new_hardlink.sh")).unwrap(),
+            b"#!/bin\n"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            fs::read_link(root.join("app/abs_link")).unwrap(),
+            PathBuf::from("/usr/bin/python3")
+        );
+        assert_eq!(
+            fs::read(root.join("sbin/mabox-init")).unwrap(),
+            b"protected-init"
+        );
+        assert_eq!(
+            fs::read(root.join("etc/mabox/image-config.json")).unwrap(),
+            b"{}"
+        );
     }
 
     #[cfg(unix)]

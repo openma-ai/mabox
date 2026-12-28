@@ -187,6 +187,27 @@ struct DockerAuthEntry {
     auth: Option<String>,
 }
 
+/// Lightweight layer descriptor resolved from an OCI manifest without
+/// downloading or hashing the layer tarball yet (#97).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OciLayerDescriptor {
+    pub digest: String,
+    pub media_type: String,
+    pub size_bytes: Option<u64>,
+}
+
+/// Resolved OCI manifest + `config.json` (including `rootfs.diff_ids`) fetched
+/// BEFORE downloading any layer blobs so LCP prefix hits skip prefix layer
+/// downloads completely (#97).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PulledOciManifestPlan {
+    pub source_ref: String,
+    pub resolved_manifest_digest: String,
+    pub config_digest: String,
+    pub config: OciImageConfig,
+    pub layers: Vec<OciLayerDescriptor>,
+}
+
 /// One downloaded and SHA-256 verified OCI layer blob on disk.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PulledLayer {
@@ -371,41 +392,94 @@ impl OciRegistryClient {
         Ok(manifest_digest)
     }
 
-    /// Pulls an OCI image (from a remote registry or local `oci-layout://`
-    /// directory) for `platform`, verifying SHA-256 digests of every blob.
+    /// Resolves an OCI image's platform manifest and `config.json` (including
+    /// `rootfs.diff_ids` and layer descriptors) WITHOUT downloading any layer
+    /// blobs yet, enabling Longest Common Prefix (LCP) cache hits to download
+    /// only uncached suffix layers (#97).
     ///
     /// # Errors
     ///
     /// Returns an [`OciError`] on reference, auth, registry, platform, or
     /// digest-verification failure.
-    pub async fn pull_image(
+    pub async fn resolve_image_plan(
         &self,
         source: &OciSource,
         platform: &OciPlatform,
         auth: &RegistryAuth,
-    ) -> Result<PulledOciImage, OciError> {
+    ) -> Result<PulledOciManifestPlan, OciError> {
         match source {
             OciSource::LocalLayout { path, selector } => {
                 let layout_dir = path.clone();
                 let selector = selector.clone();
                 let platform = platform.clone();
                 tokio::task::spawn_blocking(move || {
-                    Self::pull_local_layout(&layout_dir, selector.as_deref(), &platform)
+                    Self::resolve_local_layout_plan(&layout_dir, selector.as_deref(), &platform)
                 })
                 .await
-                .map_err(|err| OciError::Io(io::Error::other(format!("layout pull join: {err}"))))?
+                .map_err(|err| OciError::Io(io::Error::other(format!("layout plan join: {err}"))))?
             }
             OciSource::Registry(image_ref) => {
-                self.pull_remote_registry(image_ref, platform, auth).await
+                let (plan, _) = self
+                    .resolve_remote_registry_plan_with_token(image_ref, platform, auth)
+                    .await?;
+                Ok(plan)
             }
         }
     }
 
-    fn pull_local_layout(
+    /// Downloads (or resolves from local cache / layout) ONLY the requested
+    /// slice of [`OciLayerDescriptor`]s, verifying every blob's SHA-256 (#97).
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`OciError`] on download, cache, or SHA-256 verification failure.
+    pub async fn pull_layer_descriptors(
+        &self,
+        source: &OciSource,
+        auth: &RegistryAuth,
+        descriptors: &[OciLayerDescriptor],
+    ) -> Result<Vec<PulledLayer>, OciError> {
+        if descriptors.is_empty() {
+            return Ok(Vec::new());
+        }
+        match source {
+            OciSource::LocalLayout { path, .. } => {
+                let layout_dir = path.clone();
+                let descs = descriptors.to_vec();
+                tokio::task::spawn_blocking(move || -> Result<Vec<PulledLayer>, OciError> {
+                    let mut layers = Vec::with_capacity(descs.len());
+                    for desc in &descs {
+                        let hex = parse_sha256_hex(&desc.digest)?;
+                        let src = layout_dir.join("blobs").join("sha256").join(hex);
+                        let verified_size = verify_file_sha256(&src, &desc.digest)?;
+                        layers.push(PulledLayer {
+                            digest: desc.digest.clone(),
+                            media_type: desc.media_type.clone(),
+                            path: src,
+                            size_bytes: verified_size,
+                            cache_hit: true,
+                        });
+                    }
+                    Ok(layers)
+                })
+                .await
+                .map_err(|err| {
+                    OciError::Io(io::Error::other(format!("layout layers join: {err}")))
+                })?
+            }
+            OciSource::Registry(image_ref) => {
+                let bearer_token: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
+                self.pull_remote_layer_descriptors(image_ref, auth, &bearer_token, descriptors)
+                    .await
+            }
+        }
+    }
+
+    fn resolve_local_layout_plan(
         layout_dir: &Path,
         selector: Option<&str>,
         platform: &OciPlatform,
-    ) -> Result<PulledOciImage, OciError> {
+    ) -> Result<PulledOciManifestPlan, OciError> {
         let index_path = layout_dir.join("index.json");
         let index_bytes = fs::read(&index_path)?;
         let index: OciIndex = serde_json::from_slice(&index_bytes)?;
@@ -428,7 +502,6 @@ impl OciRegistryClient {
         let mut manifest_bytes = read_layout_blob(layout_dir, &selected.digest)?;
         let mut resolved_digest = selected.digest.clone();
 
-        // Support nested OCI image index inside index.json.
         if is_index_media_type(selected.media_type.as_deref()) {
             let nested: OciIndex = serde_json::from_slice(&manifest_bytes)?;
             let nested_desc =
@@ -451,20 +524,20 @@ impl OciRegistryClient {
         for desc in &manifest.layers {
             let hex = parse_sha256_hex(&desc.digest)?;
             let src = layout_dir.join("blobs").join("sha256").join(hex);
-            let verified_size = verify_file_sha256(&src, &desc.digest)?;
-            layers.push(PulledLayer {
+            let size_bytes = desc
+                .size
+                .or_else(|| fs::metadata(&src).ok().map(|m| m.len()));
+            layers.push(OciLayerDescriptor {
                 digest: desc.digest.clone(),
                 media_type: desc
                     .media_type
                     .clone()
                     .unwrap_or_else(|| "application/vnd.oci.image.layer.v1.tar".to_owned()),
-                path: src,
-                size_bytes: verified_size,
-                cache_hit: true,
+                size_bytes,
             });
         }
 
-        Ok(PulledOciImage {
+        Ok(PulledOciManifestPlan {
             source_ref: format!("oci-layout://{}", layout_dir.display()),
             resolved_manifest_digest: resolved_digest,
             config_digest: manifest.config.digest,
@@ -473,13 +546,12 @@ impl OciRegistryClient {
         })
     }
 
-    #[allow(clippy::too_many_lines)]
-    async fn pull_remote_registry(
+    async fn resolve_remote_registry_plan_with_token(
         &self,
         image_ref: &OciImageRef,
         platform: &OciPlatform,
         auth: &RegistryAuth,
-    ) -> Result<PulledOciImage, OciError> {
+    ) -> Result<(PulledOciManifestPlan, Arc<RwLock<Option<String>>>), OciError> {
         let bearer_token: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
         let manifest_url = format!(
             "{}://{}/v2/{}/manifests/{}",
@@ -495,7 +567,6 @@ impl OciRegistryClient {
             verify_bytes_sha256(&manifest_bytes, pinned)?;
         }
 
-        // Resolve multi-arch Image Index / Docker Manifest List if returned.
         if is_index_media_type(content_type.as_deref()) || looks_like_index(&manifest_bytes) {
             let index: OciIndex = serde_json::from_slice(&manifest_bytes)?;
             let selected =
@@ -538,84 +609,153 @@ impl OciRegistryClient {
             .await
             .map_err(|err| OciError::Io(io::Error::other(format!("config read join: {err}"))))??;
         let config = parse_oci_config_json(&config_bytes)?;
+        let layers = manifest
+            .layers
+            .into_iter()
+            .map(|desc| OciLayerDescriptor {
+                digest: desc.digest,
+                media_type: desc
+                    .media_type
+                    .unwrap_or_else(|| "application/vnd.oci.image.layer.v1.tar+gzip".to_owned()),
+                size_bytes: desc.size,
+            })
+            .collect();
 
-        let layer_count = manifest.layers.len();
-        let layers = if layer_count <= 1 {
+        Ok((
+            PulledOciManifestPlan {
+                source_ref: image_ref.canonical_ref(),
+                resolved_manifest_digest: manifest_digest,
+                config_digest: manifest.config.digest,
+                config,
+                layers,
+            },
+            bearer_token,
+        ))
+    }
+
+    async fn pull_remote_layer_descriptors(
+        &self,
+        image_ref: &OciImageRef,
+        auth: &RegistryAuth,
+        bearer_token: &Arc<RwLock<Option<String>>>,
+        descriptors: &[OciLayerDescriptor],
+    ) -> Result<Vec<PulledLayer>, OciError> {
+        let layer_count = descriptors.len();
+        if layer_count <= 1 {
             let mut single = Vec::with_capacity(layer_count);
-            for desc in &manifest.layers {
+            for desc in descriptors {
                 let (path, size_bytes, cache_hit) = self
-                    .ensure_remote_blob(image_ref, &desc.digest, desc.size, auth, &bearer_token)
+                    .ensure_remote_blob(
+                        image_ref,
+                        &desc.digest,
+                        desc.size_bytes,
+                        auth,
+                        bearer_token,
+                    )
                     .await?;
                 single.push(PulledLayer {
                     digest: desc.digest.clone(),
-                    media_type: desc.media_type.clone().unwrap_or_else(|| {
-                        "application/vnd.oci.image.layer.v1.tar+gzip".to_owned()
-                    }),
+                    media_type: desc.media_type.clone(),
                     path,
                     size_bytes,
                     cache_hit,
                 });
             }
-            single
-        } else {
-            let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_LAYER_PULLS));
-            let mut join_set = JoinSet::new();
-            for (idx, desc) in manifest.layers.into_iter().enumerate() {
-                let client = self.clone();
-                let img = image_ref.clone();
-                let auth_cloned = auth.clone();
-                let token = Arc::clone(&bearer_token);
-                let sem_cloned = Arc::clone(&sem);
-                join_set.spawn(async move {
-                    let _permit = sem_cloned.acquire_owned().await.map_err(|err| {
-                        OciError::Io(io::Error::other(format!("layer pull semaphore: {err}")))
-                    })?;
-                    let (path, size_bytes, cache_hit) = client
-                        .ensure_remote_blob(&img, &desc.digest, desc.size, &auth_cloned, &token)
-                        .await?;
-                    Ok::<(usize, PulledLayer), OciError>((
-                        idx,
-                        PulledLayer {
-                            digest: desc.digest,
-                            media_type: desc.media_type.unwrap_or_else(|| {
-                                "application/vnd.oci.image.layer.v1.tar+gzip".to_owned()
-                            }),
-                            path,
-                            size_bytes,
-                            cache_hit,
-                        },
-                    ))
-                });
-            }
+            return Ok(single);
+        }
 
-            let mut ordered: Vec<Option<PulledLayer>> = vec![None; layer_count];
-            while let Some(joined) = join_set.join_next().await {
-                match joined {
-                    Ok(Ok((idx, layer))) => {
-                        ordered[idx] = Some(layer);
-                    }
-                    Ok(Err(err)) => {
-                        join_set.abort_all();
-                        return Err(err);
-                    }
-                    Err(err) => {
-                        join_set.abort_all();
-                        return Err(OciError::Io(io::Error::other(format!(
-                            "concurrent layer pull task failed: {err}"
-                        ))));
-                    }
+        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_LAYER_PULLS));
+        let mut join_set = JoinSet::new();
+        for (idx, desc) in descriptors.iter().cloned().enumerate() {
+            let client = self.clone();
+            let img = image_ref.clone();
+            let auth_cloned = auth.clone();
+            let token = Arc::clone(bearer_token);
+            let sem_cloned = Arc::clone(&sem);
+            join_set.spawn(async move {
+                let _permit = sem_cloned.acquire_owned().await.map_err(|err| {
+                    OciError::Io(io::Error::other(format!("layer pull semaphore: {err}")))
+                })?;
+                let (path, size_bytes, cache_hit) = client
+                    .ensure_remote_blob(&img, &desc.digest, desc.size_bytes, &auth_cloned, &token)
+                    .await?;
+                Ok::<(usize, PulledLayer), OciError>((
+                    idx,
+                    PulledLayer {
+                        digest: desc.digest,
+                        media_type: desc.media_type,
+                        path,
+                        size_bytes,
+                        cache_hit,
+                    },
+                ))
+            });
+        }
+
+        let mut ordered: Vec<Option<PulledLayer>> = vec![None; layer_count];
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok(Ok((idx, layer))) => {
+                    ordered[idx] = Some(layer);
+                }
+                Ok(Err(err)) => {
+                    join_set.abort_all();
+                    return Err(err);
+                }
+                Err(err) => {
+                    join_set.abort_all();
+                    return Err(OciError::Io(io::Error::other(format!(
+                        "concurrent layer pull task failed: {err}"
+                    ))));
                 }
             }
-            ordered.into_iter().flatten().collect()
-        };
+        }
+        Ok(ordered.into_iter().flatten().collect())
+    }
 
-        Ok(PulledOciImage {
-            source_ref: image_ref.canonical_ref(),
-            resolved_manifest_digest: manifest_digest,
-            config_digest: manifest.config.digest,
-            config,
-            layers,
-        })
+    /// Pulls an OCI image (from a remote registry or local `oci-layout://`
+    /// directory) for `platform`, verifying SHA-256 digests of every blob.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`OciError`] on reference, auth, registry, platform, or
+    /// digest-verification failure.
+    pub async fn pull_image(
+        &self,
+        source: &OciSource,
+        platform: &OciPlatform,
+        auth: &RegistryAuth,
+    ) -> Result<PulledOciImage, OciError> {
+        match source {
+            OciSource::LocalLayout { .. } => {
+                let plan = self.resolve_image_plan(source, platform, auth).await?;
+                let layers = self
+                    .pull_layer_descriptors(source, auth, &plan.layers)
+                    .await?;
+                Ok(PulledOciImage {
+                    source_ref: plan.source_ref,
+                    resolved_manifest_digest: plan.resolved_manifest_digest,
+                    config_digest: plan.config_digest,
+                    config: plan.config,
+                    layers,
+                })
+            }
+            OciSource::Registry(image_ref) => {
+                let (plan, bearer_token) = self
+                    .resolve_remote_registry_plan_with_token(image_ref, platform, auth)
+                    .await?;
+                let layers = self
+                    .pull_remote_layer_descriptors(image_ref, auth, &bearer_token, &plan.layers)
+                    .await?;
+                Ok(PulledOciImage {
+                    source_ref: plan.source_ref,
+                    resolved_manifest_digest: plan.resolved_manifest_digest,
+                    config_digest: plan.config_digest,
+                    config: plan.config,
+                    layers,
+                })
+            }
+        }
     }
 
     async fn fetch_manifest_bytes(
@@ -1302,6 +1442,14 @@ struct RawOciImageConfigDoc {
     os: Option<String>,
     #[serde(default)]
     config: Option<RawOciRuntimeConfig>,
+    #[serde(default)]
+    rootfs: Option<RawOciRootfsDoc>,
+}
+
+#[derive(Deserialize)]
+struct RawOciRootfsDoc {
+    #[serde(default)]
+    diff_ids: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -1327,6 +1475,14 @@ fn parse_oci_config_json(bytes: &[u8]) -> Result<OciImageConfig, OciError> {
     let mut cfg = OciImageConfig {
         architecture: raw.architecture.filter(|s| !s.is_empty()),
         os: raw.os.filter(|s| !s.is_empty()),
+        rootfs_diff_ids: raw
+            .rootfs
+            .and_then(|r| r.diff_ids)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|d| d.trim().to_owned())
+            .filter(|d| !d.is_empty())
+            .collect(),
         ..OciImageConfig::default()
     };
     if let Some(rc) = raw.config {
@@ -2093,6 +2249,110 @@ mod tests {
             .await
             .expect("resolve digest");
         assert_eq!(resolved, expected_digest);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resolve_image_plan_extracts_rootfs_diff_ids_and_pulls_only_suffix_layers() {
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-oci-plan-diff-ids-{}-{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let blobs = dir.join("blobs").join("sha256");
+        fs::create_dir_all(&blobs).expect("mkdir");
+
+        // Layer 0 intentionally absent from disk to prove suffix-only pull never touches it!
+        let missing_l0_digest = format!("sha256:{}", "11".repeat(32));
+        let l1_bytes = b"suffix-layer-payload-bytes".to_vec();
+        let l1_hex = hex_encode(&Sha256::digest(&l1_bytes));
+        let l1_digest = format!("sha256:{l1_hex}");
+        fs::write(blobs.join(&l1_hex), &l1_bytes).expect("write l1");
+
+        let config_bytes = serde_json::to_vec(&serde_json::json!({
+            "architecture": "amd64",
+            "os": "linux",
+            "rootfs": {
+                "type": "layers",
+                "diff_ids": [
+                    "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    " ",
+                    "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                ]
+            }
+        }))
+        .expect("config");
+        let cfg_hex = hex_encode(&Sha256::digest(&config_bytes));
+        let cfg_digest = format!("sha256:{cfg_hex}");
+        fs::write(blobs.join(&cfg_hex), &config_bytes).expect("write cfg");
+
+        let manifest_bytes = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "size": config_bytes.len(),
+                "digest": cfg_digest
+            },
+            "layers": [
+                {
+                    "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                    "size": 100_000_000_u64,
+                    "digest": missing_l0_digest
+                },
+                {
+                    "mediaType": "application/vnd.oci.image.layer.v1.tar",
+                    "digest": l1_digest
+                }
+            ]
+        }))
+        .expect("manifest");
+        let man_hex = hex_encode(&Sha256::digest(&manifest_bytes));
+        let man_digest = format!("sha256:{man_hex}");
+        fs::write(blobs.join(&man_hex), &manifest_bytes).expect("write man");
+
+        let index_bytes = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "manifests": [{
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "digest": man_digest,
+                "size": manifest_bytes.len(),
+                "platform": { "os": "linux", "architecture": "amd64" }
+            }]
+        }))
+        .expect("index");
+        fs::write(dir.join("index.json"), &index_bytes).expect("write index");
+
+        let client = OciRegistryClient::new(dir.join("cache")).expect("client");
+        let source = OciSource::parse(&format!("oci-layout://{}", dir.display())).expect("source");
+        let platform = OciPlatform::linux_for_arch("amd64").expect("platform");
+
+        let plan = client
+            .resolve_image_plan(&source, &platform, &RegistryAuth::Anonymous)
+            .await
+            .expect("resolve plan without layer 0 on disk");
+        assert_eq!(plan.resolved_manifest_digest, man_digest);
+        assert_eq!(plan.config.rootfs_diff_ids.len(), 2);
+        assert_eq!(plan.layers.len(), 2);
+        assert_eq!(plan.layers[0].size_bytes, Some(100_000_000));
+        assert_eq!(plan.layers[1].size_bytes, Some(l1_bytes.len() as u64));
+
+        // Empty slice returns empty vec immediately.
+        let empty = client
+            .pull_layer_descriptors(&source, &RegistryAuth::Anonymous, &[])
+            .await
+            .expect("empty pull");
+        assert_eq!(empty.len(), 0);
+
+        // Pull ONLY suffix layer 1 (layer 0 is never touched).
+        let suffix = client
+            .pull_layer_descriptors(&source, &RegistryAuth::Anonymous, &plan.layers[1..])
+            .await
+            .expect("pull suffix only");
+        assert_eq!(suffix.len(), 1);
+        assert_eq!(suffix[0].digest, l1_digest);
+        assert_eq!(suffix[0].size_bytes, l1_bytes.len() as u64);
 
         let _ = fs::remove_dir_all(&dir);
     }

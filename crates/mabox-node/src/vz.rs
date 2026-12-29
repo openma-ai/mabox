@@ -1248,6 +1248,18 @@ impl VzExecHandle {
 }
 
 #[derive(Debug)]
+struct SharedPosixSandboxLease {
+    sandbox_id: String,
+    manager: Arc<crate::shared_posix::SharedPosixVolumeManager>,
+}
+
+impl Drop for SharedPosixSandboxLease {
+    fn drop(&mut self) {
+        self.manager.release_sandbox(&self.sandbox_id);
+    }
+}
+
+#[derive(Debug)]
 struct ManagedVzSandbox {
     child: Child,
     /// Parent write-end of the piped `stdin` passed to `mabox-vz-helper`.
@@ -1276,6 +1288,7 @@ struct ManagedVzSandbox {
     /// Authoritative pure Sans-I/O execution & egress-fencing phase
     /// (`mabox_core::fsm::node::RuntimeInstanceLifecycleFsm`).
     lifecycle: mabox_core::fsm::node::RuntimeInstancePhase,
+    _shared_posix_lease: Option<SharedPosixSandboxLease>,
 }
 
 #[derive(Clone, Debug)]
@@ -2533,6 +2546,7 @@ impl AppleVzRuntime {
         let mut extra_disks = Vec::new();
         let mut block_mounts = Vec::new();
         let mut data_disk_path = None;
+        let mut shared_posix_lease = None;
 
         let shadow_count = policy
             .mounts
@@ -2623,6 +2637,10 @@ impl AppleVzRuntime {
                             host_path: acquired.host_path.display().to_string(),
                             read_only,
                         });
+                        shared_posix_lease.get_or_insert_with(|| SharedPosixSandboxLease {
+                            sandbox_id: sandbox_id.to_owned(),
+                            manager: Arc::clone(&self.shared_posix_volumes),
+                        });
                     } else {
                         return Err(AppleVzRuntimeError::Policy(format!(
                             "persistent volume mount {} is currently supported on Linux Firecracker microVMs",
@@ -2646,6 +2664,7 @@ impl AppleVzRuntime {
             extra_disks,
             block_mounts,
             data_disk_path,
+            shared_posix_lease,
         })
     }
 
@@ -2838,6 +2857,7 @@ impl AppleVzRuntime {
                 extra_disks,
                 block_mounts,
                 data_disk_path: override_data_disk,
+                shared_posix_lease: None,
             }
         } else {
             self.prepare_host_shares(id.as_str(), &sandbox_dir, policy)?
@@ -3042,6 +3062,7 @@ impl AppleVzRuntime {
             proxy_env,
             balloon_target_mib,
             lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
+            _shared_posix_lease: prepared.shared_posix_lease,
         })
     }
 
@@ -4039,7 +4060,6 @@ impl RuntimeControl for AppleVzRuntime {
 
     fn destroy(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
         self.config.macos_slot_coordinator.release_slot(id);
-        self.shared_posix_volumes.release_sandbox(id.as_str());
         if let Some(evicted) = self.evicted.remove(id) {
             remove_dir_async(&self.config.work_dir, &evicted.sandbox_dir);
             return Ok(());
@@ -4118,6 +4138,7 @@ struct PreparedVzMounts {
     extra_disks: Vec<VzExtraDiskConfig>,
     block_mounts: Vec<(usize, String, bool)>,
     data_disk_path: Option<PathBuf>,
+    shared_posix_lease: Option<SharedPosixSandboxLease>,
 }
 
 fn ensure_sparse_file(path: &Path, size_bytes: u64) -> io::Result<()> {
@@ -5720,6 +5741,7 @@ testWatchdogMain()
                     proxy_env: BTreeMap::new(),
                     balloon_target_mib: target_mib,
                     lifecycle,
+                    _shared_posix_lease: None,
                 },
             )
         };
@@ -5902,7 +5924,9 @@ testWatchdogMain()
         assert_eq!(report.target_volume_id, "ws-vz-branch");
         assert!(rt.remove_volume("acme", "ws-vz-1").is_err());
 
-        mgr.release_sandbox("sb-vz-sp");
+        // Dropping `prepared` triggers RAII `SharedPosixSandboxLease::drop` automatically!
+        drop(prepared);
+        assert_eq!(mgr.attached_sandbox_count("acme", "ws-vz-1"), 0);
         assert!(rt.remove_volume("acme", "ws-vz-1").expect("remove 1"));
         assert!(rt.remove_volume("acme", "ws-vz-2").expect("remove 2"));
         assert!(rt.remove_volume("acme", "ws-vz-3").expect("remove 3"));

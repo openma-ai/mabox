@@ -3483,7 +3483,10 @@ done
                 size_mib: 64,
                 epoch: 1,
                 durable_lsn: 0,
-                shared_posix: Some(mabox_control::SharedPosixVolumeConfig::default()),
+                shared_posix: Some(mabox_control::SharedPosixVolumeConfig {
+                    subpath: Some("sub/dir".to_owned()),
+                    ..mabox_control::SharedPosixVolumeConfig::default()
+                }),
                 forked_from: None,
             }),
             ..mabox_control::MountSpec::default()
@@ -3500,7 +3503,10 @@ done
                 size_mib: 64,
                 epoch: 1,
                 durable_lsn: 0,
-                shared_posix: Some(mabox_control::SharedPosixVolumeConfig::default()),
+                shared_posix: Some(mabox_control::SharedPosixVolumeConfig {
+                    subpath: Some("   ".to_owned()),
+                    ..mabox_control::SharedPosixVolumeConfig::default()
+                }),
                 forked_from: None,
             }),
             ..mabox_control::MountSpec::default()
@@ -3535,7 +3541,21 @@ done
         .expect("prepare shared_posix mounts");
         assert_eq!(prepared_sp.vfs_mounts.len(), 3);
         assert!(!prepared_sp.vfs_mounts[0].read_only);
+        assert_eq!(
+            prepared_sp.vfs_mounts[0]
+                .shared_posix
+                .as_ref()
+                .and_then(|s| s.subpath.as_deref()),
+            Some("sub/dir")
+        );
         assert!(prepared_sp.vfs_mounts[1].read_only);
+        assert_eq!(
+            prepared_sp.vfs_mounts[1]
+                .shared_posix
+                .as_ref()
+                .and_then(|s| s.subpath.as_deref()),
+            None
+        );
         assert!(prepared_sp.vfs_mounts[2].read_only);
 
         let _ = fs::remove_dir_all(&base);

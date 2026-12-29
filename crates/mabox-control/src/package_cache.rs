@@ -137,10 +137,7 @@ fn validate_env_defaults(
         )));
     }
     for key in env_defaults.keys() {
-        if key.is_empty()
-            || key.contains('=')
-            || key.bytes().any(|b| b.is_ascii_control() || b == b'\0')
-        {
+        if key.is_empty() || key.contains('=') || key.bytes().any(|b| b.is_ascii_control()) {
             return Err(ControlError::InvalidSpec(format!(
                 "{label} has invalid env_defaults key {key:?}"
             )));
@@ -425,8 +422,8 @@ impl PackageCacheCatalog {
     /// is malformed or contains an invalid manifest.
     pub fn from_env() -> Result<Self, ControlError> {
         match env::var("MABOX_PACKAGE_CACHES_JSON") {
-            Ok(raw) if !raw.trim().is_empty() => Self::from_json(&raw),
-            _ => Ok(Self::new()),
+            Ok(raw) => Self::from_json(&raw),
+            Err(_) => Ok(Self::new()),
         }
     }
 
@@ -649,12 +646,30 @@ mod tests {
             .insert("BAD=KEY".to_owned(), "1".to_owned());
         assert!(bad_env.validate().is_err());
 
-        let mut too_many_env = valid_pub.clone();
-        for i in 0..=MAX_PACKAGE_CACHE_ENV_ENTRIES {
-            too_many_env
+        let mut ctrl_env = valid_pub.clone();
+        ctrl_env
+            .env_defaults
+            .insert("BAD\nKEY".to_owned(), "1".to_owned());
+        assert!(ctrl_env.validate().is_err());
+
+        let mut empty_key_env = valid_pub.clone();
+        empty_key_env
+            .env_defaults
+            .insert(String::new(), "1".to_owned());
+        assert!(empty_key_env.validate().is_err());
+
+        let mut exact_max_env = valid_pub.clone();
+        for i in 0..MAX_PACKAGE_CACHE_ENV_ENTRIES {
+            exact_max_env
                 .env_defaults
                 .insert(format!("K{i}"), "1".to_owned());
         }
+        assert!(exact_max_env.validate().is_ok());
+
+        let mut too_many_env = exact_max_env;
+        too_many_env
+            .env_defaults
+            .insert("OVER".to_owned(), "1".to_owned());
         assert!(too_many_env.validate().is_err());
 
         let blank_owner = private_cargo_manifest("  ", "1.0.0");
@@ -676,23 +691,27 @@ mod tests {
             .upsert(public_uv_manifest("1.0.0", SHA_A))
             .expect("v1");
         catalog
-            .upsert(public_uv_manifest("1.2.0", SHA_B))
+            .upsert(public_uv_manifest("1.2.0", SHA_A))
             .expect("v1.2");
+        catalog
+            .upsert(public_uv_manifest("1.10.0", SHA_B))
+            .expect("v1.10");
         catalog
             .upsert(private_cargo_manifest("tenant-a", "2.0.0"))
             .expect("t1 priv");
 
         // Listing hides tenant-a's private cache from tenant-b, exposes to tenant-a and admin.
-        assert_eq!(catalog.list_all().len(), 3);
-        assert_eq!(catalog.list_for_caller(Some("tenant-a"), false).len(), 3);
-        assert_eq!(catalog.list_for_caller(Some("tenant-b"), false).len(), 2);
-        assert_eq!(catalog.list_for_caller(None, true).len(), 3);
+        assert_eq!(catalog.list_all().len(), 4);
+        assert_eq!(catalog.list_for_caller(Some("tenant-a"), false).len(), 4);
+        assert_eq!(catalog.list_for_caller(Some("tenant-b"), false).len(), 3);
+        assert_eq!(catalog.list_for_caller(None, true).len(), 4);
 
-        // Unversioned public lookup picks highest version (1.2.0) and matches short arch too.
+        // Unversioned public lookup picks highest numeric semver (1.10.0 > 1.2.0 even though
+        // "1.10.0" < "1.2.0" lexicographically) and matches short arch too.
         let resolved_pub = catalog
             .resolve_for_sandbox("python-uv", Some("tenant-b"), "amd64")
             .expect("resolve latest public");
-        assert_eq!(resolved_pub.cache_ref, "python-uv@1.2.0");
+        assert_eq!(resolved_pub.cache_ref, "python-uv@1.10.0");
         assert_eq!(resolved_pub.sha256.as_deref(), Some(SHA_B));
         assert_eq!(
             resolved_pub
@@ -783,16 +802,121 @@ mod tests {
 
         // Policy validation, RestoreOptions structural change + env refresh, and CHBL affinity keys.
         let mut pol = crate::SandboxPolicy {
-            package_caches: vec!["python-uv@1.2.0".to_owned()],
+            package_caches: vec!["python-uv@1.10.0".to_owned()],
             resolved_package_caches: vec![resolved_pub.clone()],
             ..crate::SandboxPolicy::default()
         };
         assert!(pol.validate().is_ok());
-        let mut too_many = pol.clone();
-        too_many.package_caches = (0..=MAX_PACKAGE_CACHES_PER_SANDBOX)
-            .map(|i| format!("c{i}@1.0"))
-            .collect();
-        assert!(too_many.validate().is_err());
+        // Exactly MAX_PACKAGE_CACHES_PER_SANDBOX selectors passes (`>` vs `>=` boundary).
+        let mut exact_max_sel = crate::SandboxPolicy {
+            package_caches: (0..MAX_PACKAGE_CACHES_PER_SANDBOX)
+                .map(|i| format!("c{i}@1.0"))
+                .collect(),
+            ..crate::SandboxPolicy::default()
+        };
+        assert!(exact_max_sel.validate().is_ok());
+        exact_max_sel.package_caches.push("c8@1.0".to_owned());
+        assert!(exact_max_sel.validate().is_err());
+        let bad_sel = crate::SandboxPolicy {
+            package_caches: vec!["INVALID_REF!".to_owned()],
+            ..crate::SandboxPolicy::default()
+        };
+        assert!(bad_sel.validate().is_err());
+
+        // CHBL preferred artifacts & peer hints include cas:// package cache digests.
+        let mut cp = crate::ControlPlane::new(crate::MemoryStore::default());
+        let peer_metrics: crate::NodeHeartbeatMetrics = serde_json::from_value(serde_json::json!({
+            "capacity_cpu": 8,
+            "capacity_memory_mib": 16384,
+            "availability_zone": "us-central1-a",
+            "cached_artifacts": [format!("cas:{SHA_B}")],
+            "peer_advertise_addr": "http://10.0.0.2:9090"
+        }))
+        .expect("peer metrics");
+        let target_metrics: crate::NodeHeartbeatMetrics =
+            serde_json::from_value(serde_json::json!({
+                "capacity_cpu": 8,
+                "capacity_memory_mib": 16384,
+                "availability_zone": "us-central1-a"
+            }))
+            .expect("target metrics");
+        cp.heartbeat_with_metrics(
+            crate::NodeId::new("peer-warm").unwrap(),
+            peer_metrics,
+            1_000,
+        )
+        .expect("hb peer");
+        cp.heartbeat_with_metrics(
+            crate::NodeId::new("target-node").unwrap(),
+            target_metrics,
+            1_000,
+        )
+        .expect("hb target");
+        let sb_key = crate::SandboxKey {
+            tenant: "tenant-a".to_owned(),
+            sandbox: mabox_core::SandboxId::new("sb-aff").unwrap(),
+        };
+        cp.create_with_policy(
+            crate::CreateRequest {
+                key: sb_key.clone(),
+                spec: mabox_core::SandboxSpec {
+                    image_ref: "/rootfs.ext4".to_owned(),
+                    vcpu_count: 2,
+                    memory_mib: 512,
+                    lease_ttl: None,
+                    hard_ttl: None,
+                    renewal_window: std::time::Duration::from_secs(10),
+                },
+                idempotency_key: crate::IdempotencyKey::new("idem-aff-1").unwrap(),
+                now_unix_ms: 1_000,
+            },
+            pol.clone(),
+        )
+        .expect("create sb");
+        let state = cp.state().expect("state");
+        let sb_rec = state
+            .sandboxes
+            .iter()
+            .find(|s| s.sandbox == sb_key.sandbox.as_str())
+            .expect("sb rec");
+        let pref = crate::sandbox_preferred_artifacts(sb_rec, None, None);
+        assert!(pref.iter().any(|k| k == &format!("cas:{SHA_B}")));
+        let dispatch = crate::NodeDispatch {
+            tenant: "tenant-a".to_owned(),
+            request: crate::NodeApplyRequest {
+                command: crate::NodeCommand {
+                    operation_id: "op-1".to_owned(),
+                    sandbox: sb_key.sandbox.as_str().to_owned(),
+                    generation: 1,
+                    fence_token: 1,
+                    kind: crate::NodeCommandKind::Start,
+                },
+                spec: crate::NodeSpec {
+                    image_ref: "/rootfs.ext4".to_owned(),
+                    vcpu_count: 2,
+                    memory_mib: 512,
+                    disk_size_mib: None,
+                    lease_ttl_ms: None,
+                    hard_ttl_ms: None,
+                    renewal_window_ms: 10_000,
+                    policy: pol.clone(),
+                },
+                peer_hints: Vec::new(),
+                local_only_checkpoint: false,
+                eager_peer_handoff: false,
+            },
+        };
+        let hints = crate::resolve_start_peer_hints_from_nodes(
+            &state.nodes,
+            None,
+            "target-node",
+            &dispatch,
+            None,
+            1_000,
+            30_000,
+        );
+        assert_eq!(hints, vec!["http://10.0.0.2:9090".to_owned()]);
+
         let mut overlap = pol.clone();
         overlap.resolved_package_caches.push(resolved_pub);
         assert!(overlap.validate().is_err());
@@ -848,6 +972,35 @@ mod tests {
         assert_eq!(
             target_pol.template_env.get("KEEP_ME").map(String::as_str),
             Some("1")
+        );
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn from_env_loads_catalog_from_process_environment() {
+        if std::env::var("MABOX_PACKAGE_CACHES_JSON").is_ok() {
+            let loaded = PackageCacheCatalog::from_env().expect("from_env in subprocess");
+            assert_eq!(loaded.list_all().len(), 1);
+            assert_eq!(loaded.list_all()[0].canonical_ref(), "python-uv@1.0.0");
+            return;
+        }
+        assert_eq!(
+            PackageCacheCatalog::from_env().expect("unset env"),
+            PackageCacheCatalog::new()
+        );
+        let json = serde_json::to_string(&vec![public_uv_manifest("1.0.0", SHA_A)]).expect("json");
+        let exe = std::env::current_exe().expect("current_exe");
+        let output = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg("package_cache::tests::from_env_loads_catalog_from_process_environment")
+            .arg("--nocapture")
+            .env("MABOX_PACKAGE_CACHES_JSON", json)
+            .output()
+            .expect("spawn subprocess");
+        assert!(
+            output.status.success(),
+            "from_env subprocess failed: {}",
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 }

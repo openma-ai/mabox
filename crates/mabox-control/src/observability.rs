@@ -2461,5 +2461,13 @@ mod tests {
         let otlp = metrics.otlp_metrics_json_payload("mabox-control", "host-1");
         assert!(otlp.contains("mabox_control_orphan_reaps_issued_total"));
         assert!(otlp.contains("mabox_control_orphan_reaps_confirmed_total"));
+        assert_eq!(
+            normalize_http_route("/v1/package-caches"),
+            "/v1/package-caches"
+        );
+        assert_eq!(
+            normalize_http_route("/v1/package-caches/uv@1.0"),
+            "/v1/package-caches/:id"
+        );
     }
 }

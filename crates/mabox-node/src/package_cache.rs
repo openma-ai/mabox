@@ -702,8 +702,37 @@ mod tests {
         .expect("tenant-b public overlay");
         assert_eq!(overlays_b.len(), 1);
 
-        // Both sandboxes share the exact same immutable lower_dir for the public layer.
+        // Both sandboxes share the exact same immutable lower_dir under `<cache_root>/public/`.
         assert_eq!(overlays_a[0].lower_dir, overlays_b[0].lower_dir);
+        assert!(
+            overlays_a[0]
+                .lower_dir
+                .starts_with(package_cache_root(&storage).join("public"))
+        );
+        // Distinct tenant scopes map to distinct tenant-segregated host directories.
+        let root_dir = package_cache_root(&storage);
+        let pub_scope_dir = scope_cache_dir(&root_dir, &PackageCacheScope::PublicImmutable);
+        let t1_scope_dir = scope_cache_dir(
+            &root_dir,
+            &PackageCacheScope::TenantPrivate {
+                owner_tenant: "tenant-a".to_owned(),
+            },
+        );
+        let t2_scope_dir = scope_cache_dir(
+            &root_dir,
+            &PackageCacheScope::TenantPrivate {
+                owner_tenant: "tenant-b".to_owned(),
+            },
+        );
+        assert_eq!(pub_scope_dir, root_dir.join("public"));
+        assert!(t1_scope_dir.starts_with(root_dir.join("tenants")));
+        assert!(t2_scope_dir.starts_with(root_dir.join("tenants")));
+        assert_ne!(t1_scope_dir, t2_scope_dir);
+        assert_ne!(pub_scope_dir, t1_scope_dir);
+        let stg1 = next_stage_path(&root_dir, "pkg-stage");
+        let stg2 = next_stage_path(&root_dir, "pkg-stage");
+        assert!(stg1.starts_with(&root_dir));
+        assert_ne!(stg1, stg2);
         let lower_sha_before = compute_dir_sha256(&overlays_a[0].lower_dir).expect("lower sha");
 
         // Sandbox A mutates an existing cached file AND installs a new uncached wheel into its overlay.
@@ -839,17 +868,69 @@ mod tests {
         assert_eq!(resolved_sha, ext4_sha.as_str());
 
         // 5. Additional boundary checks: empty overlays, oci:// lowerdir rejection,
-        // missing local artifact, missing/short ext4 magic, valid relative symlink in tar,
-        // and overlapping mount set rejection.
+        // missing local artifact, missing/short/wrong-magic ext4, dir sha error + nested files,
+        // tar path traversal, absolute symlink, FIFO rejection, setuid stripping, and ext4 packing.
         assert_eq!(
             prepare_sandbox_package_cache_overlays(&storage, &root, &[], Some("t1"), false)
                 .expect("empty slice"),
             Vec::new()
         );
+        assert!(compute_dir_sha256(&root.join("no-such-dir")).is_err());
+        let nested_a = root.join("nested-a");
+        fs::create_dir_all(nested_a.join("sub")).expect("mkdir nested");
+        fs::write(nested_a.join("sub/file.txt"), b"v1").expect("nested v1");
+        let sha_n1 = compute_dir_sha256(&nested_a).expect("nested sha 1");
+        fs::write(nested_a.join("sub/file.txt"), b"v2").expect("nested v2");
+        let sha_n2 = compute_dir_sha256(&nested_a).expect("nested sha 2");
+        assert_ne!(sha_n1, sha_n2);
+
+        assert!(validate_tar_rel_path(Path::new("../escape")).is_err());
+        assert!(validate_tar_rel_path(Path::new("/abs/path")).is_err());
+        assert_eq!(
+            validate_tar_rel_path(Path::new("./sub/a.whl")).expect("clean rel"),
+            PathBuf::from("sub/a.whl")
+        );
+
         assert!(!is_ext4_image_file(&root.join("does-not-exist.ext4")));
         let tiny = root.join("tiny.bin");
         fs::write(&tiny, b"short").expect("tiny");
         assert!(!is_ext4_image_file(&tiny));
+        let wrong_magic = root.join("wrong-magic.bin");
+        let mut wrong_buf = vec![0_u8; 2048];
+        wrong_buf[1080] = 0x53;
+        wrong_buf[1081] = 0x00;
+        fs::write(&wrong_magic, &wrong_buf).expect("wrong magic");
+        assert!(!is_ext4_image_file(&wrong_magic));
+
+        // Absolute symlink and forbidden FIFO tar entry fail closed.
+        let abs_sym_tar = root.join("abs-sym.tar");
+        {
+            let mut builder = tar::Builder::new(File::create(&abs_sym_tar).expect("abs sym"));
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Symlink);
+            hdr.set_size(0);
+            hdr.set_mode(0o777);
+            builder
+                .append_link(&mut hdr, "abs", "/etc/passwd")
+                .expect("append abs sym");
+            builder.finish().expect("finish abs sym");
+        }
+        assert!(extract_tar_safely(&abs_sym_tar, &root.join("out-abs")).is_err());
+
+        let fifo_tar = root.join("fifo.tar");
+        {
+            let mut builder = tar::Builder::new(File::create(&fifo_tar).expect("fifo tar"));
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Fifo);
+            hdr.set_size(0);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            builder
+                .append_data(&mut hdr, "bad-pipe", &[][..])
+                .expect("append fifo");
+            builder.finish().expect("finish fifo");
+        }
+        assert!(extract_tar_safely(&fifo_tar, &root.join("out-fifo")).is_err());
 
         let oci_layer = ResolvedPackageCacheLayer {
             cache_ref: "oci-cache@1.0".to_owned(),
@@ -878,6 +959,21 @@ mod tests {
             materialize_package_cache_ext4(&storage, &missing_layer, Some("t1"), None).is_err()
         );
 
+        // Local directory with wrong sha256 fails closed in materialize_package_cache_ext4 too.
+        let bad_dir_ext4_layer = ResolvedPackageCacheLayer {
+            cache_ref: "bad-dir-ext4@1.0".to_owned(),
+            ecosystem: PackageCacheEcosystem::Uv,
+            scope: PackageCacheScope::PublicImmutable,
+            artifact_ref: nested_a.display().to_string(),
+            sha256: Some("0".repeat(64)),
+            mount_path: "/.mabox/pkg-cache/uv".to_owned(),
+            env_defaults: BTreeMap::new(),
+        };
+        assert!(
+            materialize_package_cache_ext4(&storage, &bad_dir_ext4_layer, Some("t1"), None)
+                .is_err()
+        );
+
         // Overlapping mount paths fail closed.
         let dup_layers = vec![ext4_layer.clone(), ext4_layer];
         assert!(
@@ -885,7 +981,8 @@ mod tests {
                 .is_err()
         );
 
-        // Tar with directory + file + safe relative symlink extracts cleanly and caches on 2nd call.
+        // Tar with directory + setuid file + safe relative symlink extracts cleanly, strips setuid,
+        // and caches on 2nd call.
         let good_tar = root.join("good-link.tar");
         {
             let mut builder = tar::Builder::new(File::create(&good_tar).expect("create good tar"));
@@ -899,7 +996,7 @@ mod tests {
                 .expect("dir");
             let mut file_hdr = tar::Header::new_gnu();
             file_hdr.set_size(2);
-            file_hdr.set_mode(0o644);
+            file_hdr.set_mode(0o4755);
             file_hdr.set_cksum();
             builder
                 .append_data(&mut file_hdr, "sub/a.whl", &b"ok"[..])
@@ -932,6 +1029,91 @@ mod tests {
             fs::read(dir1.join("sub/latest.whl")).expect("symlink read"),
             b"ok"
         );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir1.join("sub/a.whl"))
+                .expect("meta")
+                .permissions()
+                .mode();
+            assert_eq!(
+                mode & 0o7000,
+                0,
+                "setuid/setgid/sticky bits must be stripped"
+            );
+            assert_ne!(mode & 0o0400, 0, "owner read bit must stay set");
+        }
+
+        // Mock mke2fs exercises local-tar, cas-tar, and local-dir -> cached ext4 packing + 2nd hit.
+        #[cfg(unix)]
+        {
+            let mock_mke2fs = root.join("mock-mke2fs.sh");
+            crate::test_script_util::write_executable_test_script(
+                &mock_mke2fs,
+                "#!/bin/sh\nfor last; do :; done\nprintf '\\123\\357' | dd of=\"$last\" bs=1 seek=1080 conv=notrunc 2>/dev/null\n",
+            );
+            let (packed_tar_ext4, p_sha1) = materialize_package_cache_ext4(
+                &storage,
+                &good_layer,
+                Some("t1"),
+                Some(&mock_mke2fs),
+            )
+            .expect("pack local tar to ext4");
+            assert!(is_ext4_image_file(&packed_tar_ext4));
+            assert_eq!(p_sha1, good_sha.as_str());
+            let (packed_tar_ext4_cached, _) = materialize_package_cache_ext4(
+                &storage,
+                &good_layer,
+                Some("t1"),
+                Some(&mock_mke2fs),
+            )
+            .expect("cached ext4 hit");
+            assert_eq!(packed_tar_ext4, packed_tar_ext4_cached);
+
+            let cas_tar_blob = storage
+                .put_bytes(&fs::read(&good_tar).expect("read good tar"))
+                .expect("put cas tar");
+            let cas_tar_layer = ResolvedPackageCacheLayer {
+                cache_ref: "cas-tar@1.0".to_owned(),
+                ecosystem: PackageCacheEcosystem::Uv,
+                scope: PackageCacheScope::TenantPrivate {
+                    owner_tenant: "t1".to_owned(),
+                },
+                artifact_ref: format_cas_ref(&cas_tar_blob.digest),
+                sha256: Some(cas_tar_blob.digest.as_str().to_owned()),
+                mount_path: "/.mabox/pkg-cache/uv".to_owned(),
+                env_defaults: BTreeMap::new(),
+            };
+            let (cas_ext4, cas_sha) = materialize_package_cache_ext4(
+                &storage,
+                &cas_tar_layer,
+                Some("t1"),
+                Some(&mock_mke2fs),
+            )
+            .expect("pack cas tar to ext4");
+            assert!(is_ext4_image_file(&cas_ext4));
+            assert!(cas_ext4.starts_with(package_cache_root(&storage).join("tenants")));
+            assert_eq!(cas_sha, cas_tar_blob.digest.as_str());
+
+            let dir_ext4_layer = ResolvedPackageCacheLayer {
+                cache_ref: "dir-ext4@1.0".to_owned(),
+                ecosystem: PackageCacheEcosystem::Cargo,
+                scope: PackageCacheScope::PublicImmutable,
+                artifact_ref: nested_a.display().to_string(),
+                sha256: Some(sha_n2.clone()),
+                mount_path: "/.mabox/pkg-cache/cargo".to_owned(),
+                env_defaults: BTreeMap::new(),
+            };
+            let (dir_ext4, dir_sha) = materialize_package_cache_ext4(
+                &storage,
+                &dir_ext4_layer,
+                Some("t1"),
+                Some(&mock_mke2fs),
+            )
+            .expect("pack dir to ext4");
+            assert!(is_ext4_image_file(&dir_ext4));
+            assert_eq!(dir_sha, sha_n2);
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

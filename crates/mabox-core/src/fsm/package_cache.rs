@@ -825,6 +825,8 @@ mod tests {
             Ok(VALID_SHA.to_owned())
         );
         assert!(!is_valid_sha256_hex("zzzz"));
+        assert!(!is_valid_sha256_hex(&"a".repeat(63)));
+        assert!(!is_valid_sha256_hex(&"z".repeat(64)));
 
         // TenantPrivate fails closed on empty owner, cross-tenant, or missing sandbox tenant.
         assert_eq!(

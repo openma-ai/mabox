@@ -170,7 +170,7 @@ pub fn load_latest_committed_manifest(
     if !manifest_dir.exists() {
         return Ok(None);
     }
-    let mut best: Option<GangCheckpointManifestWire> = None;
+    let mut manifests = Vec::new();
     for entry in fs::read_dir(manifest_dir)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -186,15 +186,9 @@ pub fn load_latest_committed_manifest(
         let Ok(manifest) = decode_gang_manifest_json(&bytes) else {
             continue;
         };
-        let replace = match &best {
-            None => true,
-            Some(prev) => manifest.step > prev.step,
-        };
-        if replace {
-            best = Some(manifest);
-        }
+        manifests.push(manifest);
     }
-    Ok(best)
+    Ok(manifests.into_iter().max_by_key(|m| m.step))
 }
 
 /// Reads a rank's committed checkpoint shard from local [`LayerStore`] (backing

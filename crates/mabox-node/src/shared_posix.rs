@@ -103,7 +103,7 @@ pub struct SharedPosixForkReport {
 
 struct UblkHostMount {
     device: Arc<LazyCowRootfsDevice>,
-    backend: LinuxUblkCowBackend,
+    backend: Option<LinuxUblkCowBackend>,
     mounted: bool,
 }
 
@@ -129,7 +129,9 @@ impl ActiveSharedPosixWorkspace {
                 unmount_host_dir(&self.mount_dir);
                 ublk.mounted = false;
             }
-            ublk.backend.shutdown();
+            if let Some(mut backend) = ublk.backend.take() {
+                backend.shutdown();
+            }
             // Keep overlay file? When cleanly unmounted, flush dirty extents into base.ext4
             // so remounting after zero-refcount unmount preserves all persisted data!
             if let Err(err) = persist_ublk_overlay_into_base(&ublk.device, &self.base_ext4_path) {
@@ -504,11 +506,7 @@ impl SharedPosixVolumeManager {
         // Idempotent: if target is already materialized on disk, return immediately.
         if dst_dir.exists() && (dst_base.is_file() || dst_mnt.is_dir()) {
             let kind = if dst_base.is_file() {
-                if self.allow_kernel_mounts && mabox_ublk::is_ublk_supported() {
-                    SharedPosixHostBackendKind::UblkExt4
-                } else {
-                    SharedPosixHostBackendKind::LoopExt4
-                }
+                self.preferred_ext4_backend_kind()
             } else {
                 SharedPosixHostBackendKind::HostDir
             };
@@ -627,11 +625,7 @@ impl SharedPosixVolumeManager {
         if src_base.is_file() {
             clone_or_copy_file(&src_base, &dst_base)?;
             randomize_ext4_uuid_best_effort(&dst_base);
-            let kind = if self.allow_kernel_mounts && mabox_ublk::is_ublk_supported() {
-                SharedPosixHostBackendKind::UblkExt4
-            } else {
-                SharedPosixHostBackendKind::LoopExt4
-            };
+            let kind = self.preferred_ext4_backend_kind();
             Ok(SharedPosixForkReport {
                 source_volume_id: source_volume_id.to_owned(),
                 target_volume_id: target_volume_id.to_owned(),
@@ -661,6 +655,14 @@ impl SharedPosixVolumeManager {
                 ublk_roll_cutover_ns: None,
                 dirty_extents_applied: 0,
             })
+        }
+    }
+
+    fn preferred_ext4_backend_kind(&self) -> SharedPosixHostBackendKind {
+        if self.allow_kernel_mounts && mabox_ublk::is_ublk_supported() {
+            SharedPosixHostBackendKind::UblkExt4
+        } else {
+            SharedPosixHostBackendKind::LoopExt4
         }
     }
 
@@ -820,7 +822,7 @@ impl SharedPosixVolumeManager {
                                         SharedPosixHostBackendKind::UblkExt4,
                                         Some(UblkHostMount {
                                             device: dev,
-                                            backend,
+                                            backend: Some(backend),
                                             mounted: true,
                                         }),
                                         false,
@@ -1638,6 +1640,9 @@ mod tests {
     fn shared_posix_manager_enforces_refcount_epoch_fencing_live_fork_and_subpath_containment() {
         let root = unique_tmp("mabox-shared-posix-mgr");
         let mgr = SharedPosixVolumeManager::new(&root, "node-a").with_kernel_mounts_enabled(false);
+        let mgr_dbg = format!("{mgr:?}");
+        assert!(mgr_dbg.contains("SharedPosixVolumeManager"));
+        assert!(mgr_dbg.contains("node-a"));
 
         // 1. Two co-located sandboxes acquire the SAME host workspace mount.
         let m1 = mgr
@@ -1737,6 +1742,117 @@ mod tests {
             fs::read(m_branch.host_path.join("shared.txt")).expect("read branch"),
             b"hello-swarm",
             "forked branch must preserve point-in-time snapshot independently of source writes"
+        );
+
+        // Lazy-fork on first acquire_mount when target does NOT exist yet (guards `!=` and `!exists`).
+        let m_lazy = mgr
+            .acquire_mount(
+                "acme",
+                "ws-lazy-fork",
+                "sb-lazy",
+                128,
+                1,
+                None,
+                Some("ws-1"),
+            )
+            .expect("lazy fork on acquire");
+        assert_eq!(
+            fs::read(m_lazy.host_path.join("shared.txt")).expect("read lazy fork"),
+            b"mutated-source"
+        );
+        mgr.release_sandbox("sb-lazy");
+        assert!(mgr.delete_volume("acme", "ws-lazy-fork").expect("rm lazy"));
+
+        // Brand-new volume with self forked_from must NOT attempt self-fork!
+        let m_brand_new_self = mgr
+            .acquire_mount(
+                "acme",
+                "ws-brand-new",
+                "sb-new-self",
+                128,
+                1,
+                None,
+                Some("ws-brand-new"),
+            )
+            .expect("brand-new self forked_from ignored");
+        assert!(m_brand_new_self.host_path.is_dir());
+        mgr.release_sandbox("sb-new-self");
+        assert!(mgr.delete_volume("acme", "ws-brand-new").expect("rm new"));
+
+        // Verify `preferred_ext4_backend_kind` for both kernel-mounts OFF and ON (kills `&& -> ||`).
+        assert_eq!(
+            mgr.preferred_ext4_backend_kind(),
+            SharedPosixHostBackendKind::LoopExt4
+        );
+        let mgr_km_on = SharedPosixVolumeManager::new(root.join("km-on"), "node-km")
+            .with_kernel_mounts_enabled(true);
+        let expected_km_on = if mabox_ublk::is_ublk_supported() {
+            SharedPosixHostBackendKind::UblkExt4
+        } else {
+            SharedPosixHostBackendKind::LoopExt4
+        };
+        assert_eq!(mgr_km_on.preferred_ext4_backend_kind(), expected_km_on);
+
+        // Verify active UblkExt4 #88 generation-roll live CoW fork in userspace (zero /dev/ublk-control needed!).
+        let ublk_vol_dir = mgr.volume_dir("acme", "ws-ublk-src");
+        let ublk_mnt = ublk_vol_dir.join("mnt");
+        let ublk_base = ublk_vol_dir.join("base.ext4");
+        let ublk_overlay = ublk_vol_dir.join("cow.overlay");
+        fs::create_dir_all(&ublk_mnt).expect("mkdir ublk");
+        fs::write(&ublk_base, vec![0_u8; 64 * 4096]).expect("write sparse ublk base");
+        let ublk_dev =
+            Arc::new(LazyCowRootfsDevice::from_local_file(&ublk_base, &ublk_overlay).expect("cow"));
+        let mut dirty_sector = vec![0_u8; 4096];
+        dirty_sector[..22].copy_from_slice(b"UBLK_ROLL_DIRTY_SECTOR");
+        ublk_dev.write_at(0, &dirty_sector).expect("write dirty");
+        let ublk_fsm = SharedPosixWorkspaceFsm::step(
+            &SharedPosixWorkspaceState::available("acme", SharedPosixDurability::LocalNvme),
+            &SharedPosixEvent::MountOnNode {
+                caller_tenant: "acme".to_owned(),
+                node_id: "node-a".to_owned(),
+                node_role: PlacementNodeRole::Compute,
+            },
+        )
+        .expect("ublk fsm mount")
+        .state;
+        mgr.workspaces
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                ("acme".to_owned(), "ws-ublk-src".to_owned()),
+                ActiveSharedPosixWorkspace {
+                    volume_id: "ws-ublk-src".to_owned(),
+                    base_ext4_path: ublk_base,
+                    mount_dir: ublk_mnt,
+                    backend_kind: SharedPosixHostBackendKind::UblkExt4,
+                    ublk: Some(UblkHostMount {
+                        device: ublk_dev,
+                        backend: None,
+                        mounted: false,
+                    }),
+                    loop_mounted: false,
+                    fsm: ublk_fsm,
+                    mounted_epoch: 1,
+                    attached_sandboxes: HashSet::new(),
+                    snapshot_pins: 0,
+                },
+            );
+        let ublk_fork = mgr
+            .fork_volume_live("acme", "ws-ublk-src", "ws-ublk-dst", 64)
+            .expect("ublk live fork");
+        assert_eq!(ublk_fork.backend_kind, SharedPosixHostBackendKind::UblkExt4);
+        assert!(ublk_fork.ublk_roll_cutover_ns.is_some());
+        assert!(ublk_fork.dirty_extents_applied >= 1);
+        let forked_ublk_bytes =
+            fs::read(mgr.volume_dir("acme", "ws-ublk-dst").join("base.ext4")).expect("read ublk");
+        assert_eq!(&forked_ublk_bytes[..22], b"UBLK_ROLL_DIRTY_SECTOR");
+        assert!(
+            mgr.delete_volume("acme", "ws-ublk-src")
+                .expect("rm ublk src")
+        );
+        assert!(
+            mgr.delete_volume("acme", "ws-ublk-dst")
+                .expect("rm ublk dst")
         );
 
         // Verify LoopExt4 active-workspace fork path & clone_or_copy_file directly.
@@ -1941,6 +2057,9 @@ mod tests {
         });
 
         let active = prepared.start_serving(vsock_path.clone());
+        let active_dbg = format!("{active:?}");
+        assert!(active_dbg.contains("ActiveFirecrackerVfsBridge"));
+        assert!(active_dbg.contains("sb-fc-1"));
         active
             .wait_attached(Duration::from_secs(5))
             .expect("MountAttachAck received");

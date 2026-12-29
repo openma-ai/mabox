@@ -5801,6 +5801,7 @@ testWatchdogMain()
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn apple_vz_shared_posix_shares_guest_script_fork_and_remove_volume() {
         let dir = std::env::temp_dir().join(format!("mabox-vz-sp-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -5852,13 +5853,30 @@ testWatchdogMain()
             }),
             ..mabox_control::MountSpec::default()
         });
+        pol.mounts.push(mabox_control::MountSpec {
+            name: "ro-flag".to_owned(),
+            kind: MountKind::Volume,
+            mount_path: "/ws-ro-flag".to_owned(),
+            read_only: true,
+            write_mode: MountWriteMode::ReadWrite,
+            volume: Some(mabox_control::VolumeMountConfig {
+                volume_id: "ws-vz-3".to_owned(),
+                driver: mabox_control::VolumeDriverKind::SharedPosix,
+                size_mib: 64,
+                epoch: 1,
+                durable_lsn: 0,
+                shared_posix: Some(mabox_control::SharedPosixVolumeConfig::default()),
+                forked_from: None,
+            }),
+            ..mabox_control::MountSpec::default()
+        });
 
         let sb_dir = dir.join("sb-vz-sp");
         fs::create_dir_all(&sb_dir).expect("mkdir sb");
         let prepared = rt
             .prepare_host_shares("sb-vz-sp", &sb_dir, &pol)
             .expect("prepare shares");
-        assert_eq!(prepared.shares.len(), 3); // stage share + 2 SharedPosix shares
+        assert_eq!(prepared.shares.len(), 4); // stage share + 3 SharedPosix shares
         assert!(
             !prepared.shares[1].read_only,
             "RW SharedPosix share must be writable"
@@ -5867,10 +5885,15 @@ testWatchdogMain()
             prepared.shares[2].read_only,
             "MountWriteMode::ReadOnly SharedPosix share must be read-only"
         );
+        assert!(
+            prepared.shares[3].read_only,
+            "read_only=true SharedPosix share must be read-only"
+        );
         let script = build_guest_mount_script(&pol, &prepared.shadow_copies, false, &[], false)
             .expect("mount script");
         assert!(script.contains("mount -t virtiofs  mabox_m0 '/ws-rw'"));
         assert!(script.contains("mount -t virtiofs -o ro mabox_m1 '/ws-ro'"));
+        assert!(script.contains("mount -t virtiofs -o ro mabox_m2 '/ws-ro-flag'"));
 
         // Live fork while mounted succeeds; remove while mounted fails closed.
         let report = rt
@@ -5882,6 +5905,7 @@ testWatchdogMain()
         mgr.release_sandbox("sb-vz-sp");
         assert!(rt.remove_volume("acme", "ws-vz-1").expect("remove 1"));
         assert!(rt.remove_volume("acme", "ws-vz-2").expect("remove 2"));
+        assert!(rt.remove_volume("acme", "ws-vz-3").expect("remove 3"));
         assert!(
             rt.remove_volume("acme", "ws-vz-branch")
                 .expect("remove branch")

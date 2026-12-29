@@ -374,6 +374,7 @@ mod tests {
     #[tokio::test]
     async fn publish_delivers_exec_exited_under_5ms_and_never_blocks_on_lagging_subscriber() {
         let bus = NodeLifecycleEventBus::new("node-gpu-1", 16);
+        assert!(format!("{bus:?}").contains("node-gpu-1"));
         let mut fast_sub = bus.subscribe();
         let mut slow_sub = bus.subscribe();
         let mut async_slow_sub = bus.subscribe();
@@ -388,12 +389,12 @@ mod tests {
             exit_code: 0,
             duration_ms: 17,
         });
-        let received = fast_sub
-            .recv()
+        assert_eq!(seq, 1);
+        let received = tokio::time::timeout(Duration::from_secs(1), fast_sub.recv())
             .await
+            .expect("fast_sub recv must not hang")
             .expect("fast subscriber receives event");
         let elapsed = t0.elapsed();
-        assert_eq!(seq, 1);
         assert_eq!(received.seq, 1);
         assert_eq!(received.node_id, "node-gpu-1");
         assert!(
@@ -427,12 +428,13 @@ mod tests {
         // publish MUST remain completely non-blocking and both recv() & try_recv() observe Lagged.
         let burst_start = Instant::now();
         for i in 0..40_u64 {
-            bus.publish(NodeLifecycleEvent::SandboxStarted {
+            let next_seq = bus.publish(NodeLifecycleEvent::SandboxStarted {
                 sandbox_id: format!("sb-{i}"),
                 tenant: "t-1".to_owned(),
                 isolation_class: "micro_vm".to_owned(),
                 generation: i + 1,
             });
+            assert_eq!(next_seq, i + 2);
         }
         assert!(
             burst_start.elapsed() < Duration::from_millis(50),
@@ -443,9 +445,9 @@ mod tests {
             slow_err,
             LifecycleSubscriberError::Lagged { skipped } if skipped > 0
         ));
-        let async_lag_err = async_slow_sub
-            .recv()
+        let async_lag_err = tokio::time::timeout(Duration::from_secs(1), async_slow_sub.recv())
             .await
+            .expect("async_slow_sub recv must not hang")
             .expect_err("async slow sub must observe lag");
         assert!(matches!(
             async_lag_err,
@@ -471,15 +473,26 @@ mod tests {
             123_456,
         );
         assert_eq!(seq, 1);
+        let seq2 = bus.publish_at(
+            NodeLifecycleEvent::MemoryPressure {
+                host_memory_used_pct: 50,
+                host_cpu_used_pct: 20,
+                level: MemoryPressureLevel::Normal,
+                active_surplus_sandboxes: 2,
+            },
+            123_500,
+        );
+        assert_eq!(seq2, 2);
         let stats = bus.stats();
         assert_eq!(stats.capacity, DEFAULT_LIFECYCLE_EVENT_CAPACITY);
-        assert_eq!(stats.published_total, 1);
-        assert_eq!(stats.no_subscriber_total, 1);
+        assert_eq!(stats.published_total, 2);
+        assert_eq!(stats.no_subscriber_total, 2);
         assert_eq!(stats.active_subscribers, 0);
     }
 
     #[cfg(unix)]
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn unix_socket_ndjson_server_streams_exec_exited_under_5ms_with_0600_mode() {
         use std::os::unix::fs::PermissionsExt;
         use tokio::io::{AsyncBufReadExt, BufReader};
@@ -500,6 +513,7 @@ mod tests {
             DEFAULT_SUBSCRIBER_WRITE_TIMEOUT,
         )
         .expect("start UDS event server");
+        assert!(format!("{server:?}").contains("e.sock"));
         let mode = std::fs::metadata(server.socket_path())
             .expect("stat socket")
             .permissions()
@@ -529,7 +543,10 @@ mod tests {
             duration_ms: 9,
         });
         let mut line = String::new();
-        reader.read_line(&mut line).await.expect("read NDJSON line");
+        tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut line))
+            .await
+            .expect("UDS read_line 1 must not hang")
+            .expect("read NDJSON line");
         let delivery = t0.elapsed();
         assert!(
             delivery < Duration::from_millis(5),
@@ -555,7 +572,10 @@ mod tests {
             target_tier: Some(EvacuationTier::Tier1Ram),
         });
         line.clear();
-        reader.read_line(&mut line).await.expect("read second line");
+        tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut line))
+            .await
+            .expect("UDS read_line 2 must not hang")
+            .expect("read second line");
         let env2 = decode_lifecycle_event_ndjson(line.as_bytes()).expect("decode second");
         assert_eq!(env2.seq, 2);
         assert!(matches!(

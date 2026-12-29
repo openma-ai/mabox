@@ -1839,11 +1839,14 @@ mod tests {
 
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            let frames = decode_all_frames(&out.0.lock().unwrap());
-            let fuse_reqs = frames
-                .iter()
-                .filter(|f| matches!(f, VfsVsockFrame::FuseRequest { .. }))
-                .count();
+            let bytes = out.0.lock().unwrap().clone();
+            let mut cursor = Cursor::new(bytes.as_slice());
+            let mut fuse_reqs = 0_usize;
+            while let Ok(Some(frame)) = read_vfs_vsock_frame_opt(&mut cursor) {
+                if matches!(frame, VfsVsockFrame::FuseRequest { .. }) {
+                    fuse_reqs += 1;
+                }
+            }
             if fuse_reqs == 25 {
                 break;
             }
@@ -1871,6 +1874,7 @@ mod tests {
             &VfsVsockFrame::QuiesceReq { fence_token: 1 },
         )
         .unwrap();
+        dev.close();
         drop(host_to_guest_w);
         srv.join().unwrap().unwrap();
 
